@@ -1,0 +1,61 @@
+---
+title: Error Handling
+description: Learn how to handle errors in Bun's development server
+---
+
+`Bun.serve()` runs in production mode unless you opt into development with `development: true`, `--hot` or `--watch`.
+
+```ts title="server.ts" icon="/icons/typescript.svg"
+Bun.serve({
+  development: true, // [!code ++]
+  fetch(req) {
+    throw new Error("woops!");
+  },
+});
+```
+
+Without that option, the command decides.
+
+```bash terminal icon="terminal"
+bun server.ts                           # production
+bun --hot server.ts                     # development, also with --watch
+NODE_ENV=production bun --hot server.ts # production
+NODE_ENV=development bun server.ts      # production
+```
+
+The mode decides what happens when a request handler throws and you have no `error` handler. In production mode, Bun logs the error and responds with a plain `500`. In development mode, Bun responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
+
+<Frame>![Bun's built-in 500 page](/images/exception_page.png)</Frame>
+
+<Warning>
+  The development error page sends source code and file paths to whoever made the request. Don't deploy with
+  `development: true`, `--hot` or `--watch`.
+</Warning>
+
+### `error` callback
+
+To handle server-side errors, implement an `error` handler. Return a `Response` to serve to the client when an error occurs. In `development` mode, this response replaces Bun's default error page.
+
+Error messages and stack traces can contain request input and absolute file paths. Escape them with [`Bun.escapeHTML()`](/runtime/utils#bun-escapehtml) before you put them in HTML, and don't send them to clients in production.
+
+```ts
+Bun.serve({
+  fetch(req) {
+    throw new Error("woops!");
+  },
+  error(error) {
+    console.error(error);
+    if (process.env.NODE_ENV === "production" || !this.development) {
+      return new Response("Internal Server Error", { status: 500 });
+    }
+    return new Response(`<pre>${Bun.escapeHTML(`${error}\n${error.stack}`)}</pre>`, {
+      status: 500,
+      headers: {
+        "Content-Type": "text/html",
+      },
+    });
+  },
+});
+```
+
+<Info>[Learn more about debugging in Bun](/runtime/debugger)</Info>

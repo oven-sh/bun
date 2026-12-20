@@ -1,0 +1,1932 @@
+use bun_collections::VecExt;
+use std::io::Write as _;
+
+use crate::api::bun_process::Status;
+use crate::api::bun_process::sync as spawn_sync;
+use bun_archive::{Archiver, archiver};
+use bun_clap as clap;
+use bun_core::Progress::{NodeId, Progress};
+use bun_core::{Global, Output, pretty_error, pretty_errorln};
+use bun_core::{LosslessFrom, MutableString, strings};
+use bun_dotenv as DotEnv;
+use bun_http as HTTP;
+use bun_js_printer as JSPrinter;
+use bun_parsers::json as JSON;
+use bun_paths::portable::from_portable_rooted;
+use bun_paths::{OSPathSlice, Path};
+use bun_resolver::fs;
+use bun_sys::FdDirExt as _;
+#[cfg(not(windows))]
+use bun_sys::copy_file as CopyFile;
+use bun_url::URL;
+use bun_which::which;
+use bun_zlib::{Inflater, inflate};
+
+use crate::Command;
+use crate::cli::run_command::RunCommand;
+
+#[path = "create/SourceFileProjectGenerator.rs"]
+pub(crate) mod SourceFileProjectGenerator;
+
+#[cfg(not(windows))]
+const SKIP_DIRS: &[&OSPathSlice] = &[b"node_modules", b".git"];
+// `.git` as a file points a worktree or submodule at its repository.
+#[cfg(not(windows))]
+const SKIP_FILES: &[&OSPathSlice] = &[
+    b"package-lock.json",
+    b"yarn.lock",
+    b"pnpm-lock.yaml",
+    b".git",
+];
+#[cfg(windows)]
+const SKIP_DIRS: &[&OSPathSlice] = &[bun_core::w!("node_modules"), bun_core::w!(".git")];
+#[cfg(windows)]
+const SKIP_FILES: &[&OSPathSlice] = &[
+    bun_core::w!("package-lock.json"),
+    bun_core::w!("yarn.lock"),
+    bun_core::w!("pnpm-lock.yaml"),
+    bun_core::w!(".git"),
+];
+
+const NEVER_CONFLICT: &[&[u8]] = &[b"README.md", b"gitignore", b".git/"];
+
+/// Runs one `bun-create` task like a package.json script. A non-zero exit ends the process.
+fn exec_task(
+    ctx: Command::Context<'_>,
+    task: &[u8],
+    name: &[u8],
+    cwd: &[u8],
+    env_loader: &mut DotEnv::Loader,
+) -> crate::Result<()> {
+    let task = strings::trim(task, b" \n\r\t");
+    if task.is_empty() {
+        return Ok(());
+    }
+
+    let use_system_shell = ctx.debug.use_system_shell;
+    Output::flush();
+    let _unbuffered = Output::disable_buffering_scope();
+    RunCommand::run_package_script_foreground(
+        ctx,
+        task,
+        name,
+        cwd,
+        env_loader,
+        &[],
+        false,
+        use_system_shell,
+    )
+}
+
+struct CreateOptions {
+    skip_install: bool,
+    ignore_scripts: bool,
+    overwrite: bool,
+    skip_git: bool,
+    skip_package_json: bool,
+    positionals: Vec<&'static [u8]>,
+    verbose: bool,
+    open: bool,
+}
+
+impl CreateOptions {
+    fn parse() -> crate::Result<CreateOptions> {
+        static PARAMS: &[clap::Param<clap::Help>] = &[
+            clap::param!("-h, --help                     Print this menu"),
+            clap::param!("--force                        Overwrite existing files"),
+            clap::param!("--no-install                   Don't install node_modules"),
+            clap::param!("--ignore-scripts               Don't run tasks or lifecycle scripts"),
+            clap::param!("--no-git                      Don't create a git repository"),
+            clap::param!("--verbose                      Too many logs"),
+            clap::param!("--no-package-json              Disable package.json transforms"),
+            clap::param!("--open                         On finish, start bun & open in-browser"),
+            clap::param!(
+                "--use-system-ca                Use the system's trusted certificate authorities"
+            ),
+            clap::param!(
+                "--use-openssl-ca               Use OpenSSL's default CA store instead of the bundled one"
+            ),
+            clap::param!("--use-bundled-ca               Use bundled CA store"),
+            clap::param!("<POS>...                       "),
+        ];
+        let mut diag = clap::Diagnostic::default();
+
+        let args = match clap::parse::<clap::Help>(
+            PARAMS,
+            clap::ParseOptions {
+                diagnostic: Some(&mut diag),
+                ..Default::default()
+            },
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                diag.report(Output::error_writer(), err);
+                return Err(err.into());
+            }
+        };
+
+        Global::set_ca_store_from_flags(|flag| args.flag(flag));
+
+        let mut positionals = args.positionals().to_vec();
+        if !positionals.is_empty() && (positionals[0] == b"c" || positionals[0] == b"create") {
+            positionals.remove(0);
+        }
+
+        Ok(CreateOptions {
+            positionals,
+            skip_package_json: args.flag(b"--no-package-json"),
+            verbose: args.flag(b"--verbose") || Output::is_verbose(),
+            open: args.flag(b"--open"),
+            skip_install: args.flag(b"--no-install"),
+            ignore_scripts: args.flag(b"--ignore-scripts"),
+            skip_git: args.flag(b"--no-git"),
+            overwrite: args.flag(b"--force"),
+        })
+    }
+}
+
+const BUN_CREATE_DIR: &[u8] = b".bun-create";
+
+/// `name`, joined onto a template dir, stays inside it, whether or not `\` is a separator.
+fn names_path_inside_dir(name: &[u8]) -> bool {
+    if !bun_paths::volume(name).is_empty() && bun_paths::is_absolute(name) {
+        return true;
+    }
+    let name = strings::trim_left(&name[bun_paths::volume(name).len()..], b"/\\");
+    let is_inside =
+        |name: &[u8]| !bun_paths::climbs_out(name) && Path::resolve(&[name]).as_bytes() != b".";
+    is_inside(name) && is_inside(&bun_paths::from_portable(name))
+}
+
+/// Such a copy would truncate its source or walk into its own output.
+fn destination_is_inside_template(
+    template_dir: &bun_sys::Dir,
+    abs_template_path: &[u8],
+    destination: &[u8],
+) -> bool {
+    use bun_paths::{ParentEqual, is_parent_or_equal};
+    if is_parent_or_equal(abs_template_path, destination) != ParentEqual::Unrelated {
+        return true;
+    }
+
+    let mut template_buf = bun_paths::path_buffer_pool::get();
+    let mut existing_buf = bun_paths::path_buffer_pool::get();
+    let Ok(template_real) = template_dir.get_fd_path(&mut template_buf) else {
+        return false;
+    };
+    // The destination may not exist yet: its deepest existing directory decides.
+    let mut path = destination;
+    loop {
+        if let Ok(existing) = bun_sys::Dir::open(path) {
+            return existing.get_fd_path(&mut existing_buf).is_ok_and(|real| {
+                is_parent_or_equal(template_real, real) != ParentEqual::Unrelated
+            });
+        }
+        match bun_paths::dirname(path) {
+            Some(parent) if parent.len() < path.len() => path = parent,
+            _ => return false,
+        }
+    }
+}
+
+/// A component of `path` is a link in `destination`. `overwrite` removes the link instead.
+fn leaves_destination(destination: &[u8], path: &[u8], overwrite: bool) -> bun_sys::Result<bool> {
+    use bun_sys::FileKind;
+    let mut component = Path::from(destination);
+    for name in bun_paths::components(path) {
+        component.push(name);
+        match bun_sys::lstat(&component) {
+            Ok(stat) => match bun_sys::kind_from_mode(stat.st_mode as _) {
+                FileKind::Directory => {}
+                FileKind::SymLink if overwrite => {
+                    let removed = bun_sys::unlink(&component);
+                    #[cfg(windows)]
+                    let removed = removed.or_else(|_| bun_sys::rmdir(&component));
+                    return removed.map(|()| false);
+                }
+                kind => return Ok(kind == FileKind::SymLink),
+            },
+            Err(err) if err.get_errno() == bun_sys::E::ENOENT => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+/// The template's files that have something of `destination` in their way, relative to it.
+fn local_template_conflicts(
+    abs_template_path: &[u8],
+    destination: &[u8],
+    overwrite: bool,
+) -> crate::Result<Vec<Vec<u8>>> {
+    let Ok(existing) = bun_sys::Dir::open(destination) else {
+        return Ok(Vec::new());
+    };
+    let mut walker = bun_sys::walker_skippable::walk_owned(
+        bun_sys::Dir::open(abs_template_path)?,
+        SKIP_FILES,
+        SKIP_DIRS,
+    );
+    let mut conflicts = Vec::new();
+    while let Some(entry) = walker.next()? {
+        let is_file = entry.kind == bun_sys::FileKind::File;
+        // On Windows the copy makes the template's directories too, even empty ones.
+        if !is_file && !(cfg!(windows) && entry.kind == bun_sys::FileKind::Directory) {
+            continue;
+        }
+        #[cfg(windows)]
+        let path: Vec<u8> = strings::to_utf8_alloc(entry.path);
+        #[cfg(not(windows))]
+        let path: Vec<u8> = entry.path.as_bytes().to_vec();
+        if leaves_destination(destination, &path, overwrite)?
+            || (is_file
+                && !overwrite
+                && match existing.open_file(&path, bun_sys::O::WRONLY, 0) {
+                    // Windows opens a directory for writing.
+                    Ok(_) => {
+                        !NEVER_CONFLICT.contains(&path.as_slice())
+                            || (cfg!(windows) && existing.open_at(&path).is_ok())
+                    }
+                    Err(err) => matches!(err.get_errno(), bun_sys::E::EISDIR | bun_sys::E::ENOTDIR),
+                })
+        {
+            conflicts.push(path);
+        }
+    }
+    Ok(conflicts)
+}
+
+fn exit_with_conflicts<'a>(destination: &[u8], paths: impl Iterator<Item = &'a [u8]>) -> ! {
+    // Thank you create-react-app for this copy (and idea)
+    pretty_errorln!(
+        "<r>\n<red>error<r><d>: <r>The directory <b><blue>{}<r>/ contains files that could conflict:\n\n",
+        bstr::BStr::new(bun_paths::basename(destination)),
+    );
+    for path in paths {
+        if strings::ends_with(path, bun_paths::SEP_STR.as_bytes()) {
+            pretty_error!(
+                "<r>  <blue>{}<r>",
+                bun_core::fmt::escape_control_chars(&path[0..path.len().max(1) - 1]),
+            );
+            pretty_errorln!("{}", bun_paths::SEP_STR);
+        } else {
+            pretty_errorln!("<r>  {}", bun_core::fmt::escape_control_chars(path));
+        }
+    }
+
+    pretty_errorln!("<r>\n<d>To overwrite them, use --force<r>");
+    Global::exit(1);
+}
+
+pub(crate) struct CreateCommand;
+
+impl CreateCommand {
+    #[cold]
+    pub(crate) fn exec(
+        ctx: Command::Context<'_>,
+        example_tag: ExampleTag,
+        template: &[u8],
+    ) -> crate::Result<()> {
+        Global::configure_allocator(Global::AllocatorConfiguration {
+            long_running: false,
+            ..Default::default()
+        });
+        HTTP::http_thread::init(&Default::default());
+
+        let mut create_options = CreateOptions::parse()?;
+        let positionals = &create_options.positionals;
+
+        if positionals.is_empty() {
+            return CreateListExamplesCommand::exec(&ctx);
+        }
+
+        fs::FileSystem::init(None)?;
+        let filesystem = fs::FileSystem::get();
+        // Leaked: `set_instance` stores the pointer for the lifetime of the process.
+        let env_loader: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
+        DotEnv::set_instance(std::ptr::from_mut::<DotEnv::Loader>(env_loader));
+
+        env_loader.load_process();
+
+        let dirname: &[u8] = &if positionals.len() == 1 {
+            bun_paths::basename(template).into()
+        } else {
+            bun_sys::converted_spelling(positionals[1], from_portable_rooted)
+        };
+
+        let destination = (filesystem.dirname_store)
+            .append_slice(&Path::resolve(&[filesystem.top_level_dir(), dirname]))?;
+
+        let mut progress = Progress::default();
+        progress.supports_ansi_escape_codes = Output::enable_ansi_colors_stderr();
+        let verb = if example_tag == ExampleTag::JslikeFile {
+            "Analyzing "
+        } else {
+            "Loading "
+        };
+        progress.start(verb.as_bytes(), 0);
+        progress.root().append_to_name(template);
+
+        // alacritty is fast
+        if env_loader.map.get(b"ALACRITTY_LOG").is_some() {
+            progress.refresh_rate_ns = (bun_core::time::NS_PER_MS * 8) as u64;
+        }
+
+        let mut progress = scopeguard::guard(&mut progress, |progress| progress.refresh());
+
+        let mut package_json_contents: MutableString = MutableString::default();
+        let mut package_json_file: Option<bun_sys::File> = None;
+
+        // What the destination already holds is the user's, not the template's.
+        let (had_gitignore, had_dot_gitignore, had_npmignore, had_git) =
+            match bun_sys::Dir::open(destination) {
+                Ok(dir) => (
+                    bun_sys::exists_at(&dir, bun_core::zstr!("gitignore")),
+                    bun_sys::exists_at(&dir, bun_core::zstr!(".gitignore")),
+                    bun_sys::exists_at(&dir, bun_core::zstr!(".npmignore")),
+                    bun_sys::exists_at_type(dir.fd(), bun_core::zstr!(".git")).is_ok(),
+                ),
+                Err(_) => (false, false, false, false),
+            };
+        let mut template_has_dot_gitignore = false;
+
+        if example_tag != ExampleTag::LocalFolder && create_options.verbose {
+            pretty_errorln!("Downloading as {}\n", <&'static str>::from(example_tag),);
+        }
+
+        match example_tag {
+            ExampleTag::JslikeFile => {
+                return run_on_entry_point(ctx, create_options.overwrite, template, &progress);
+            }
+            ExampleTag::GithubRepository | ExampleTag::Official => {
+                let tarball_bytes: MutableString = match example_tag {
+                    ExampleTag::Official => {
+                        match Example::fetch(&ctx, env_loader, template, &mut progress) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                progress.end();
+                                progress.refresh();
+
+                                if !matches!(
+                                    err,
+                                    crate::Error::HTTPForbidden | crate::Error::ExampleNotFound
+                                ) {
+                                    pretty_errorln!("\n\n");
+                                    return Err(err);
+                                }
+                                pretty_error!(
+                                    "\n<r><red>error:<r> <b>\"{}\"<r> was not found. Here are templates you can use:\n\n",
+                                    bstr::BStr::new(template),
+                                );
+                                Output::flush();
+
+                                let examples = Example::fetch_all_local_and_remote(
+                                    &ctx, None, env_loader, filesystem,
+                                )?;
+                                Example::print(&examples, Some(dirname));
+                                Global::exit(1);
+                            }
+                        }
+                    }
+                    ExampleTag::GithubRepository => {
+                        match Example::fetch_from_github(env_loader, template, &mut progress) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                progress.end();
+                                progress.refresh();
+
+                                if matches!(
+                                    err,
+                                    crate::Error::HTTPForbidden | crate::Error::HTTPTooManyRequests
+                                ) {
+                                    pretty_error!(
+                                        "\n<r><red>error:<r> GitHub returned {}. This usually means GitHub is rate limiting your requests.\nTo fix this, either:<r>  <b>A) pass a <r><cyan>GITHUB_ACCESS_TOKEN<r> environment variable to bun<r>\n  <b>B)Wait a little and try again<r>\n",
+                                        if matches!(err, crate::Error::HTTPForbidden) {
+                                            "403"
+                                        } else {
+                                            "429"
+                                        },
+                                    );
+                                } else if matches!(err, crate::Error::GitHubIsDown) {
+                                    pretty_error!(
+                                        "\n<r><red>error:<r> GitHub returned a server error while fetching the tarball for <b>\"{}\"<r>. GitHub may be temporarily unavailable; wait a moment and try again.\n",
+                                        bstr::BStr::new(template),
+                                    );
+                                } else if matches!(err, crate::Error::GitHubRepositoryNotFound) {
+                                    pretty_error!(
+                                        "\n<r><red>error:<r> <b>\"{}\"<r> was not found on GitHub. Here are templates you can use:\n\n",
+                                        bstr::BStr::new(template),
+                                    );
+                                    Output::flush();
+
+                                    let examples = Example::fetch_all_local_and_remote(
+                                        &ctx, None, env_loader, filesystem,
+                                    )?;
+                                    Example::print(&examples, Some(dirname));
+                                } else {
+                                    pretty_errorln!("\n\n");
+                                    return Err(err);
+                                }
+                                Global::crash();
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+
+                progress.root().set_name(b"Decompressing ");
+                progress.root().append_to_name(template);
+                progress.root().completed_items.set(0);
+                progress.root().estimated_total_items.set(0);
+
+                progress.refresh();
+
+                let mut tarball_buf_list: Vec<u8> = Vec::with_capacity(16384);
+                let status = Inflater::new(inflate::Container::ZlibOrGzip).inflate_to_vec(
+                    &mut tarball_bytes.list.as_slice(),
+                    &mut tarball_buf_list,
+                    usize::MAX,
+                );
+                match status {
+                    Ok(inflate::Status::StreamEnd) => {}
+                    Err(bun_zlib::Error::Alloc(error)) => return Err(error.into()),
+                    _ => return Err(bun_http::Error::Zlib.into()),
+                }
+
+                progress.root().set_name(b"Extracting ");
+                progress.root().append_to_name(template);
+
+                progress.refresh();
+
+                let package_json_lit: &OSPathSlice = bun_paths::os_path_literal!("package.json");
+                let pluckers: Vec<archiver::Plucker> = if !create_options.skip_package_json {
+                    vec![archiver::Plucker::init(package_json_lit, 2048)]
+                } else {
+                    Vec::new()
+                };
+
+                let mut archive_context = archiver::Context {
+                    pluckers,
+                    overwrite_list: bun_collections::StringArrayHashMap::<()>::default(),
+                };
+
+                {
+                    Archiver::get_overwriting_file_list::<1>(
+                        &tarball_buf_list,
+                        destination,
+                        &mut archive_context,
+                        &mut |path: &[u8]| {
+                            template_has_dot_gitignore |= path == b".gitignore";
+                            leaves_destination(destination, path, create_options.overwrite)
+                        },
+                    )?;
+
+                    for never_conflict_path in NEVER_CONFLICT {
+                        if !leaves_destination(destination, never_conflict_path, false)? {
+                            let _ = archive_context
+                                .overwrite_list
+                                .swap_remove(never_conflict_path);
+                        }
+                    }
+
+                    if !create_options.overwrite && archive_context.overwrite_list.count() > 0 {
+                        progress.end();
+                        progress.refresh();
+                        exit_with_conflicts(
+                            destination,
+                            archive_context.overwrite_list.keys().iter().map(|k| &**k),
+                        );
+                    }
+                }
+
+                let _ = Archiver::extract_to_disk(
+                    &tarball_buf_list,
+                    destination,
+                    Some(&mut archive_context),
+                    &mut (),
+                    archiver::ExtractOptions {
+                        depth_to_skip: 1,
+                        ..Default::default()
+                    },
+                )?;
+
+                if !create_options.skip_package_json {
+                    let plucker = &mut archive_context.pluckers[0];
+
+                    if let Some(file) = plucker.file.take() {
+                        progress.root().set_name(b"Updating package.json");
+                        progress.refresh();
+
+                        package_json_contents = plucker.contents.clone();
+                        package_json_file = Some(file);
+                    }
+                }
+            }
+            ExampleTag::LocalFolder => {
+                progress.root().set_name(b"Copying files");
+                progress.refresh();
+
+                let abs_template_path =
+                    crate::cli::cli_dupe(&Path::resolve(&[filesystem.top_level_dir(), template]));
+                let template_dir = match bun_sys::Dir::open(abs_template_path) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        progress.end();
+                        progress.refresh();
+
+                        pretty_errorln!(
+                            "<r><red>error<r><d>:<r> could not open the template folder {}: {}",
+                            bstr::BStr::new(template),
+                            bstr::BStr::new(err.name()),
+                        );
+                        Global::exit(1);
+                    }
+                };
+
+                if destination_is_inside_template(&template_dir, abs_template_path, destination) {
+                    progress.end();
+                    progress.refresh();
+
+                    pretty_errorln!(
+                        "<r><red>error<r>: destination <b>{}<r> is inside template <b>{}<r>",
+                        bstr::BStr::new(destination),
+                        bstr::BStr::new(abs_template_path),
+                    );
+                    Global::exit(1);
+                }
+
+                let conflicts = local_template_conflicts(
+                    abs_template_path,
+                    destination,
+                    create_options.overwrite,
+                )?;
+                if !conflicts.is_empty() {
+                    progress.end();
+                    progress.refresh();
+                    exit_with_conflicts(destination, conflicts.iter().map(Vec::as_slice));
+                }
+
+                let destination_dir = match bun_sys::Fd::cwd().make_open_path(destination) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        progress.end();
+                        progress.refresh();
+
+                        pretty_errorln!(
+                            "<r><red>error<r><d>:<r> could not create the folder {}: {}",
+                            bstr::BStr::new(destination),
+                            bstr::BStr::new(err.name()),
+                        );
+                        Global::exit(1);
+                    }
+                };
+
+                let mut walker_ = bun_sys::walker_skippable::walk(
+                    bun_sys::Fd::from_std_dir(&template_dir),
+                    SKIP_FILES,
+                    SKIP_DIRS,
+                );
+
+                file_copier_copy(
+                    &destination_dir,
+                    &mut walker_,
+                    &progress,
+                    #[cfg(windows)]
+                    bun_paths::OSPath::from(destination),
+                    #[cfg(windows)]
+                    bun_paths::OSPath::from(abs_template_path),
+                )?;
+
+                template_has_dot_gitignore =
+                    bun_sys::exists_at(&template_dir, bun_core::zstr!(".gitignore"));
+                if bun_sys::exists_at(&template_dir, bun_core::zstr!("package.json")) {
+                    package_json_file = destination_dir
+                        .open_file(b"package.json", bun_sys::O::RDWR, 0)
+                        .ok();
+                }
+
+                'read_package_json: {
+                    if let Some(ref pkg) = package_json_file {
+                        let size: u64 = 'brk: {
+                            #[cfg(windows)]
+                            {
+                                break 'brk pkg.get_end_pos()? as u64;
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let stat = match pkg.stat() {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        progress.end();
+                                        progress.refresh();
+
+                                        package_json_file = None;
+                                        pretty_errorln!(
+                                            "<r><red>error<r><d>:<r> could not read package.json: {}",
+                                            bstr::BStr::new(err.name()),
+                                        );
+                                        break 'read_package_json;
+                                    }
+                                };
+
+                                if bun_sys::kind_from_mode(stat.st_mode as _)
+                                    != bun_sys::FileKind::File
+                                    || stat.st_size == 0
+                                {
+                                    package_json_file = None;
+                                    progress.end();
+                                    progress.refresh();
+                                    break 'read_package_json;
+                                }
+
+                                break 'brk stat.st_size as u64;
+                            }
+                        };
+
+                        package_json_contents = MutableString::init(usize::lossless_from(size));
+                        // Set len to capacity so the buffer is readable.
+                        let cap = package_json_contents.list.capacity();
+                        package_json_contents.list.resize(cap, 0);
+
+                        #[cfg(windows)]
+                        let prev_file_pos = pkg.get_pos()?;
+
+                        if let Err(err) =
+                            pkg.pread_all(package_json_contents.list.as_mut_slice(), 0)
+                        {
+                            package_json_file = None;
+                            progress.end();
+                            progress.refresh();
+
+                            pretty_errorln!(
+                                "<r><red>error<r><d>:<r> could not read package.json: {}",
+                                bstr::BStr::new(err.name()),
+                            );
+                            break 'read_package_json;
+                        }
+                        #[cfg(windows)]
+                        pkg.seek_to(prev_file_pos)?;
+                        // The printer doesn't truncate, so we must do so manually
+                        let _ = bun_sys::ftruncate(pkg.handle(), 0);
+
+                        bun_ast::initialize_store();
+                    }
+                }
+            }
+        }
+
+        progress.end();
+        progress.refresh();
+
+        let mut preinstall_tasks: Vec<&[u8]> = Vec::new();
+        let mut postinstall_tasks: Vec<&[u8]> = Vec::new();
+        let mut has_dependencies: bool = false;
+        let path_env: Vec<u8> = env_loader.map.get(b"PATH").unwrap_or(b"").to_vec();
+        let path_env: &[u8] = &path_env;
+
+        {
+            let parent_dir = bun_sys::Dir::open(destination)?;
+            if !had_gitignore {
+                // The template's `gitignore` does not replace a `.gitignore` that the template also
+                // ships. It only replaces the user's existing `.gitignore` with `--force`.
+                let replaces_the_users =
+                    create_options.overwrite && had_dot_gitignore && !template_has_dot_gitignore;
+                if !replaces_the_users
+                    && matches!(
+                        bun_sys::exists_at_type(parent_dir.fd(), bun_core::zstr!(".gitignore")),
+                        Ok(bun_sys::ExistsAtType::File)
+                    )
+                {
+                    let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!("gitignore"));
+                } else if let Err(err) = bun_sys::renameat(
+                    &parent_dir,
+                    bun_core::zstr!("gitignore"),
+                    &parent_dir,
+                    bun_core::zstr!(".gitignore"),
+                ) && err.get_errno() != bun_sys::E::ENOENT
+                {
+                    pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not rename gitignore to .gitignore: {}",
+                        bstr::BStr::new(err.name()),
+                    );
+                    Global::exit(1);
+                }
+            }
+            if !had_npmignore {
+                let _ = bun_sys::unlinkat(&parent_dir, bun_core::zstr!(".npmignore"));
+            }
+        }
+
+        let mut start_command: &[u8] = b"bun dev";
+
+        'process_package_json: {
+            if create_options.skip_package_json {
+                package_json_file = None;
+            }
+
+            if let Some(package_json_file) = &package_json_file {
+                bun_ast::initialize_store();
+
+                let source = bun_ast::Source::init_path_string(
+                    b"package.json",
+                    package_json_contents.list.as_slice(),
+                );
+
+                let log = ctx.log;
+                let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
+                let parsed = match JSON::parse_package_json_utf8_with_opts(
+                    JSON::JSONOptions {
+                        guess_indentation: true,
+                        ..JSON::JSONOptions::DEFAULT
+                    },
+                    &source,
+                    log,
+                    bump,
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        if log.has_errors() {
+                            let _ = log.print(Output::error_writer());
+                        }
+                        break 'process_package_json;
+                    }
+                };
+                let indentation = parsed.indentation;
+                let package_json_expr = parsed.root;
+
+                let Some(mut root_object) = package_json_expr.data.e_object() else {
+                    break 'process_package_json;
+                };
+
+                if log.has_errors() {
+                    let _ = log.print(Output::error_writer());
+
+                    break 'process_package_json;
+                }
+
+                if let Some(name_expr) = package_json_expr.as_property(b"name")
+                    && let Some(mut s) = name_expr.expr.data.e_string()
+                {
+                    // `destination` is interned in the process-global DirnameStore.
+                    s.data = bun_ast::StoreStr::new(bun_paths::basename(destination));
+                }
+
+                for key in [b"devDependencies".as_slice(), b"dependencies".as_slice()] {
+                    if let Some(q) = package_json_expr.as_property(key)
+                        && let Some(object) = q.expr.data.e_object()
+                        && object.properties.len_u32() > 0
+                    {
+                        has_dependencies = true;
+                    }
+                }
+
+                root_object.is_single_line = false;
+
+                {
+                    use bun_ast::ExprData as LExprData;
+                    let mut i: usize = 0;
+                    let mut property_i: usize = 0;
+                    let props = &mut root_object.properties;
+                    while i < props.len_u32() as usize {
+                        let key_expr = props.slice()[i].key.unwrap();
+                        let key = key_expr
+                            .as_utf8_string_literal()
+                            .expect("infallible: is_string checked");
+
+                        // A copy of the `StoreRef`: mutating through it mutates the same arena E::Object.
+                        if key == b"scripts"
+                            && let Some(mut scripts_obj) =
+                                props.slice()[i].value.unwrap().data.e_object()
+                        {
+                            let scripts_properties = scripts_obj.properties.slice_mut();
+                            let mut script_property_out_i: usize = 0;
+
+                            // Starting the app with "react-scripts start" or "next dev" won't make sense.
+                            for script_property_i in 0..scripts_properties.len() {
+                                if let Some(script_value) =
+                                    scripts_properties[script_property_i].value
+                                    && let Some(script_value) = script_value.data.e_string()
+                                {
+                                    let script = script_value.data.slice();
+
+                                    if strings::contains(script, b"react-scripts start")
+                                        || strings::contains(script, b"next dev")
+                                        || strings::contains(script, b"react-scripts eject")
+                                    {
+                                        if create_options.verbose {
+                                            bun_core::pretty_errorln!(
+                                                "<r><d>[package.json] Pruned unnecessary script: {}<r>",
+                                                bun_core::fmt::escape_control_chars(script),
+                                            );
+                                        }
+                                        continue;
+                                    }
+
+                                    if strings::contains(script, b"react-scripts build") {
+                                        scripts_properties[script_property_i].value =
+                                            Some(bun_ast::Expr::init(
+                                                bun_ast::E::EString::init(
+                                                    b"npx react-scripts build",
+                                                ),
+                                                bun_ast::Loc::EMPTY,
+                                            ));
+                                    }
+                                }
+
+                                scripts_properties.swap(script_property_out_i, script_property_i);
+                                script_property_out_i += 1;
+                            }
+
+                            scripts_obj
+                                .properties
+                                .shrink_retaining_capacity(script_property_out_i);
+                        }
+
+                        if key != b"bun-create" {
+                            props.slice_mut().swap(property_i, i);
+                            property_i += 1;
+                            i += 1;
+                            continue;
+                        }
+
+                        let value = props.slice()[i].value.unwrap();
+                        let arena_str = |s: &[u8]| -> &'static [u8] {
+                            // SAFETY: `s` points into the JSON arena, which lives for the rest of `exec`.
+                            unsafe { &*std::ptr::from_ref::<[u8]>(s) }
+                        };
+                        for (name, tasks) in [
+                            (b"postinstall".as_slice(), &mut postinstall_tasks),
+                            (b"preinstall".as_slice(), &mut preinstall_tasks),
+                        ] {
+                            match value.as_property(name).map(|property| property.expr.data) {
+                                Some(LExprData::EString(single_task)) => {
+                                    tasks.push(arena_str(single_task.data.slice()));
+                                }
+                                Some(LExprData::EArray(array)) => {
+                                    for task in array.slice() {
+                                        if let Some(task_entry) = task.as_utf8_string_literal() {
+                                            tasks.push(arena_str(task_entry));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        if let Some(start) = value.as_property(b"start")
+                            && let Some(start_str) = start.expr.as_utf8_string_literal()
+                            && !start_str.is_empty()
+                        {
+                            start_command = arena_str(start_str);
+                        }
+
+                        i += 1;
+                    }
+                    props.shrink_retaining_capacity(property_i);
+                }
+
+                // A task that is the name of a package.json script runs that script.
+                if let Some(scripts) = package_json_expr.as_property(b"scripts") {
+                    for task in preinstall_tasks.iter_mut().chain(&mut postinstall_tasks) {
+                        if scripts.expr.as_property(*task).is_some() {
+                            *task = crate::cli::cli_dupe(&strings::concat(&[b"bun run ", *task]));
+                        }
+                    }
+                }
+
+                let mut buffer_writer = JSPrinter::BufferWriter::init();
+                buffer_writer.append_newline = true;
+                let mut package_json_writer = JSPrinter::BufferPrinter::init(buffer_writer);
+
+                if let Err(err) = JSPrinter::print_json(
+                    &mut package_json_writer,
+                    package_json_expr,
+                    &source,
+                    JSPrinter::PrintJsonOptions {
+                        mangled_props: None,
+                        indent: indentation,
+                        ..Default::default()
+                    },
+                ) {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
+                        err,
+                    );
+                    break 'process_package_json;
+                }
+                let written = package_json_writer.ctx.get_written();
+                if let Err(err) = package_json_file.write_all(written).and_then(|()| {
+                    bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
+                }) {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
+                        bstr::BStr::new(err.name()),
+                    );
+                }
+            }
+        }
+
+        if create_options.verbose {
+            bun_core::pretty_errorln!("Has dependencies? {}", has_dependencies as u8,);
+        }
+
+        // Settings that make `bun install` skip scripts in the current directory also apply to the
+        // template's tasks and to the install in the new project.
+        let ignore_scripts = create_options.ignore_scripts
+            || (!create_options.skip_install
+                && bun_install::package_manager::config_ignores_scripts(
+                    ctx,
+                    env_loader,
+                    filesystem.top_level_dir(),
+                ));
+
+        // `--no-install` skips the tasks too. No dependencies skips only `bun install`.
+        let run_tasks = !create_options.skip_install
+            && !ignore_scripts
+            && !(preinstall_tasks.is_empty() && postinstall_tasks.is_empty());
+        create_options.skip_install = create_options.skip_install || !has_dependencies;
+
+        // `git add` reads the destination, so git must exit before the tasks and the install.
+        if !create_options.skip_git {
+            create_options.skip_git = had_git
+                || !GitHandler::run(destination, path_env, create_options.verbose).unwrap_or(false);
+        }
+
+        let bun_exe = if create_options.skip_install {
+            None
+        } else {
+            Some(bun_core::self_exe_path()?)
+        };
+
+        if run_tasks {
+            // `bun` in a task is this bun, as it is for the install below.
+            let path = RunCommand::path_for_run(env_loader, b"", None, destination, true)?;
+            env_loader.map.put(b"PATH", &path);
+            env_loader
+                .map
+                .put(b"npm_package_name", bun_paths::basename(destination));
+
+            for task in &preinstall_tasks {
+                exec_task(ctx, task, b"preinstall", destination, env_loader)?;
+            }
+        }
+
+        if let Some(bun_exe) = bun_exe {
+            let start_time = bun_core::time::nano_timestamp();
+            let mut install_args: Vec<&[u8]> = vec![bun_exe, b"install"];
+            if ignore_scripts {
+                install_args.push(b"--ignore-scripts");
+            }
+            install_args.extend(Global::ca_store_flag().map(|flag| flag.as_bytes()));
+            Output::flush();
+            bun_core::pretty!("\n<r><d>$ <b><cyan>bun<r><d>");
+            for arg in &install_args[1..] {
+                bun_core::pretty!(" {}", bstr::BStr::new(arg));
+            }
+            bun_core::pretty!("<r>\n");
+            Output::flush();
+
+            let process = spawn_sync::spawn(&spawn_sync::Options {
+                argv: install_args.iter().map(|s| Box::<[u8]>::from(*s)).collect(),
+                envp: None,
+                cwd: Box::from(destination),
+                stderr: spawn_sync::SyncStdio::Inherit,
+                stdout: spawn_sync::SyncStdio::Inherit,
+                stdin: spawn_sync::SyncStdio::Inherit,
+                ..Default::default()
+            });
+
+            Output::print_errorln("");
+            Output::print_start_end(start_time, bun_core::time::nano_timestamp());
+            bun_core::pretty_error!(" <r><d>bun install<r>\n");
+            Output::flush();
+
+            Output::print(format_args!("\n"));
+            Output::flush();
+
+            let status = process??.status;
+            if !status.is_ok() {
+                pretty_errorln!(
+                    "<r><red>error<r><d>:<r> <b>bun install<r> failed in {} ({})\n<blue>note<r><d>:<r> template files were written. run <b>bun install<r> there once the error is fixed",
+                    bun_core::fmt::quote(destination),
+                    status,
+                );
+                Global::exit(match (status.signal(), &status) {
+                    (Some(signal), _) => u32::from(signal.to_exit_code()),
+                    (None, Status::Exited(exited)) => u32::from(exited.code),
+                    _ => 1,
+                });
+            }
+        }
+
+        if run_tasks {
+            for task in &postinstall_tasks {
+                exec_task(ctx, task, b"postinstall", destination, env_loader)?;
+            }
+        }
+
+        Output::print_error("\n");
+        Output::print_start_end(ctx.start_time, bun_core::time::nano_timestamp());
+        bun_core::pretty_errorln!(" <r><d>bun create {}<r>", bstr::BStr::new(template));
+
+        Output::flush();
+
+        bun_core::pretty!("\n<d>Come hang out in bun's Discord: https://bun.com/discord<r>\n",);
+
+        if !create_options.skip_install {
+            bun_core::pretty!("\n<r><d>-----<r>\n");
+            Output::flush();
+        }
+
+        if !create_options.skip_git && !create_options.skip_install {
+            bun_core::pretty!(
+                "\n<d>A local git repository was created for you and dependencies were installed automatically.<r>\n",
+            );
+        } else if !create_options.skip_git {
+            bun_core::pretty!("\n<d>A local git repository was created for you.<r>\n",);
+        } else if !create_options.skip_install {
+            bun_core::pretty!("\n<d>Dependencies were installed automatically.<r>\n",);
+        }
+
+        if example_tag == ExampleTag::GithubRepository {
+            let mut display_name = template;
+
+            if let Some(first_slash) = strings::index_of_char_usize(template, b'/')
+                && let Some(second_slash) =
+                    strings::index_of_char_usize(&template[first_slash + 1..], b'/')
+            {
+                display_name = &template[0..first_slash + 1 + second_slash];
+            }
+
+            bun_core::pretty!(
+                "\n<b><green>Success!<r> <b>{}<r> loaded into <b>{}<r>\n",
+                bstr::BStr::new(display_name),
+                bstr::BStr::new(bun_paths::basename(destination)),
+            );
+        } else {
+            bun_core::pretty!(
+                "\n<b>Created <green>{}<r> project successfully\n",
+                bstr::BStr::new(bun_paths::basename(template)),
+            );
+        }
+
+        let rel_destination: &[u8] = &Path::relative(filesystem.top_level_dir(), destination);
+        if rel_destination.is_empty() {
+            bun_core::pretty!(
+                "\n<d>#<r><b> To get started, run:<r>\n\n  <b><cyan>{}<r>\n\n",
+                bun_core::fmt::EscapeControlChars(bstr::BStr::new(start_command)),
+            );
+        } else {
+            bun_core::pretty!(
+                "\n<d>#<r><b> To get started, run:<r>\n\n  <b><cyan>cd {}<r>\n  <b><cyan>{}<r>\n\n",
+                bstr::BStr::new(rel_destination),
+                bun_core::fmt::EscapeControlChars(bstr::BStr::new(start_command)),
+            );
+        }
+
+        Output::flush();
+
+        if create_options.open {
+            if let Some(bin) = which(path_env, destination, b"bun") {
+                let argv: [&[u8]; 1] = [bin.as_bytes()];
+                crate::cli::open::open_url(bun_core::zstr!("http://localhost:3000/"));
+
+                let _ = spawn_sync::spawn(&spawn_sync::Options {
+                    argv: argv.iter().map(|s| Box::<[u8]>::from(*s)).collect(),
+                    cwd: Box::from(destination),
+                    stdin: spawn_sync::SyncStdio::Inherit,
+                    stdout: spawn_sync::SyncStdio::Inherit,
+                    stderr: spawn_sync::SyncStdio::Inherit,
+                    ..Default::default()
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn extract_info() -> crate::Result<ExtractedInfo> {
+        let example_tag;
+        fs::FileSystem::init(None)?;
+        let filesystem = fs::FileSystem::get();
+
+        let create_options = CreateOptions::parse()?;
+        let positionals = &create_options.positionals;
+        if positionals.is_empty() {
+            crate::cli::command::tag_print_help(crate::Command::Tag::CreateCommand, false);
+            Global::crash();
+        }
+
+        let mut env_loader = DotEnv::Loader::init();
+
+        env_loader.load_process();
+
+        let positional = positionals[0];
+        let join = |parts: &[&[u8]]| {
+            let mut path = Path::from_top_level_dir();
+            path.resolve_in_place(parts);
+            path.copy_trailing_sep_from(positional);
+            path
+        };
+        let template: &[u8] = 'brk: {
+            let typed = typed_path(positional);
+            let Ok(outdir_path) = join(&[&typed]).check_len() else {
+                pretty_errorln!("<r><red>error<r>: template name too long");
+                Global::exit(1);
+            };
+            if matches!(
+                bun_sys::exists_at_type(bun_sys::Fd::cwd(), &outdir_path),
+                Ok(bun_sys::ExistsAtType::File)
+            ) {
+                let extension = bun_paths::extension(&typed);
+                if let Some(tag) = ExampleTag::from_file_extension(extension) {
+                    example_tag = tag;
+                    break 'brk crate::cli::cli_dupe(&outdir_path);
+                }
+                // Not for .js: a lot of create-* npm packages have .js in the name.
+                else if !extension.is_empty() && extension != b".js" {
+                    bun_core::warn!(
+                        "bun create [local file] only supports .jsx and .tsx files currently",
+                    );
+                }
+            }
+
+            if !names_path_inside_dir(positional) || !names_path_inside_dir(&typed) {
+                pretty_errorln!(
+                    "<r><red>error<r>: <b>\"{}\"<r> is not a template name. Pass a template name, a <b>user/repo<r> on GitHub, or the absolute path of a folder.",
+                    bstr::BStr::new(positional),
+                );
+                Global::exit(1);
+            }
+
+            if bun_paths::is_absolute(&typed) {
+                example_tag = ExampleTag::LocalFolder;
+                break 'brk crate::cli::cli_dupe(&typed);
+            }
+
+            let create_dir = env_loader.map.get(b"BUN_CREATE_DIR").map(typed_path);
+            let home_dir = env_loader.map.get(b"HOME");
+            let template_dirs: [Option<[&[u8]; 2]>; 3] = [
+                create_dir.as_deref().map(|dir| [dir, b""]),
+                Some([filesystem.top_level_dir(), BUN_CREATE_DIR]),
+                home_dir.map(|dir| [dir, BUN_CREATE_DIR]),
+            ];
+            let converted = from_portable_rooted(positional);
+            for name in [&converted, positional] {
+                for [dir, subdir] in template_dirs.into_iter().flatten() {
+                    let outdir_path = join(&[dir, subdir, name]);
+                    if let Ok(true) = bun_sys::directory_exists_at(bun_sys::Fd::cwd(), &outdir_path)
+                    {
+                        example_tag = ExampleTag::LocalFolder;
+                        break 'brk crate::cli::cli_dupe(&outdir_path);
+                    }
+                }
+            }
+
+            // "https://github.com/foo/bar", "github.com/foo/bar" or "foo/bar"
+            let remainder = positional
+                .strip_prefix(b"https://github.com/")
+                .or_else(|| positional.strip_prefix(b"github.com/"))
+                .unwrap_or(positional);
+            if let Some(i) = strings::index_of_char_usize(remainder, b'/')
+                && i > 0
+                && !remainder[i + 1..].is_empty()
+            {
+                let end = strings::index_of_char_usize(&remainder[i + 1..], b'/')
+                    .map_or(remainder.len(), |slash| i + 1 + slash);
+                example_tag = ExampleTag::GithubRepository;
+                break 'brk strings::trim(&remainder[..end], b"# \r\t");
+            }
+
+            example_tag = ExampleTag::Official;
+            break 'brk positional;
+        };
+        Ok(ExtractedInfo {
+            example_tag,
+            template,
+        })
+    }
+}
+
+fn typed_path(path: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    bun_sys::typed_spelling(bun_core::top_level_dir(), path, from_portable_rooted)
+}
+
+pub(crate) struct ExtractedInfo {
+    pub example_tag: ExampleTag,
+    // A positional or a copy in the CLI arena, both process-lifetime.
+    pub template: &'static [u8],
+}
+
+fn file_copier_copy(
+    destination_dir_: &bun_sys::Dir,
+    walker: &mut bun_sys::walker_skippable::Walker,
+    progress: &Progress,
+    #[cfg(windows)] mut destination: bun_paths::OSPath,
+    #[cfg(windows)] mut template: bun_paths::OSPath,
+) -> crate::Result<()> {
+    while let Some(entry) = walker.next()? {
+        #[cfg(windows)]
+        {
+            use bun_sys::windows::Win32ErrorExt as _;
+
+            let is_directory = match entry.kind {
+                bun_sys::FileKind::Directory => true,
+                bun_sys::FileKind::File => false,
+                _ => continue,
+            };
+
+            let dst: &bun_core::WStr = &destination.push_scoped(entry.path);
+            let src: &bun_core::WStr = &template.push_scoped(entry.path);
+
+            if is_directory {
+                if bun_sys::windows::CreateDirectoryExW(src, dst).is_err() {
+                    let _ = bun_sys::make_path::make_path(destination_dir_, entry.path);
+                }
+                continue;
+            }
+
+            scopeguard::defer! { progress.complete_one(NodeId::Root) }
+            let mut result = bun_sys::windows::CopyFileW(src, dst, false);
+            if result.is_err()
+                && let Some(entry_dirname) = bun_paths::dirname(entry.path)
+            {
+                let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
+                result = bun_sys::windows::CopyFileW(src, dst, false);
+            }
+            if let Err(err) = result {
+                Output::err(
+                    err.to_e(),
+                    "failed to copy file {}",
+                    format_args!(
+                        "{}",
+                        bun_core::fmt::fmt_os_path(entry.path, Default::default())
+                    ),
+                );
+                progress.end();
+                progress.refresh();
+                Global::crash();
+            }
+
+            continue;
+        }
+        #[cfg(not(windows))]
+        {
+            if entry.kind != bun_sys::FileKind::File {
+                continue;
+            }
+
+            let open_outfile = || {
+                bun_sys::openat(
+                    destination_dir_.fd,
+                    entry.path,
+                    bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
+                    0o666,
+                )
+            };
+            let outfile = match open_outfile().or_else(|_| {
+                if let Some(entry_dirname) = bun_paths::dirname(entry.path.as_bytes()) {
+                    let _ = destination_dir_.make_path(entry_dirname);
+                }
+                open_outfile()
+            }) {
+                Ok(fd) => bun_sys::CloseOnDrop::new(fd),
+                Err(err) => exit_copy_failed(err, entry.path.as_bytes(), progress),
+            };
+            scopeguard::defer! { progress.complete_one(NodeId::Root) }
+
+            let infile = bun_sys::openat(entry.dir, entry.basename, bun_sys::O::RDONLY, 0)
+                .map(bun_sys::CloseOnDrop::new)?;
+
+            // What was executable stays executable.
+            if let Ok(stat) = infile.stat() {
+                let _ = bun_sys::fchmod(outfile.fd(), stat.st_mode as bun_core::Mode);
+            }
+
+            if let Err(err) = CopyFile::copy_file(infile.fd(), outfile.fd()) {
+                exit_copy_failed(err, entry.path.as_bytes(), progress);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[cold]
+fn exit_copy_failed(err: bun_sys::Error, path: &[u8], progress: &Progress) -> ! {
+    progress.end();
+    progress.refresh();
+    Output::err(
+        err,
+        "failed to copy file {}",
+        format_args!("{}", bun_core::fmt::fmt_os_path(path, Default::default())),
+    );
+    Global::crash();
+}
+
+fn run_on_entry_point(
+    ctx: Command::Context<'_>,
+    overwrite: bool,
+    entry_point: &[u8],
+    progress: &Progress,
+) -> crate::Result<()> {
+    let fetcher = crate::cli::build_command::DependenciesScanner {
+        analyze: &mut |_, result| {
+            progress.end();
+            SourceFileProjectGenerator::generate(overwrite, entry_point, result).map_err(Into::into)
+        },
+        entry_points: vec![Box::<[u8]>::from(entry_point)].into_boxed_slice(),
+    };
+    crate::cli::build_command::BuildCommand::exec(ctx, Some(fetcher))
+}
+
+pub(crate) struct Example {
+    // Static literals, the CLI arena (remote examples) or `filesystem.filename_store` (local ones).
+    pub name: &'static [u8],
+    pub(crate) description: &'static [u8],
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
+pub enum ExampleTag {
+    GithubRepository,
+    Official,
+    LocalFolder,
+    JslikeFile,
+}
+
+impl ExampleTag {
+    pub(crate) fn from_file_extension(extension: &[u8]) -> Option<ExampleTag> {
+        matches!(extension, b".tsx" | b".jsx").then_some(ExampleTag::JslikeFile)
+    }
+}
+
+impl Example {
+    const EXAMPLES_URL: &'static [u8] = b"https://registry.npmjs.org/bun-examples-all/latest";
+
+    pub(crate) fn print(examples: &[Example], default_app_name: Option<&[u8]>) {
+        for example in examples {
+            let generated = format!(
+                "./{}-app",
+                bstr::BStr::new(&example.name[0..example.name.len().min(492)])
+            );
+            let app_name: &[u8] = default_app_name.unwrap_or(generated.as_bytes());
+
+            if !example.description.is_empty() {
+                bun_core::pretty!(
+                    "  <r># {}<r>\n  <b>bun create <cyan>{}<r><b> {}<r>\n<d>  \n\n",
+                    bun_core::fmt::escape_control_chars(example.description),
+                    bun_core::fmt::escape_control_chars(example.name),
+                    bun_core::fmt::escape_control_chars(app_name),
+                );
+            } else {
+                bun_core::pretty!(
+                    "  <r><b>bun create <cyan>{}<r><b> {}<r>\n\n",
+                    bun_core::fmt::escape_control_chars(example.name),
+                    bun_core::fmt::escape_control_chars(app_name),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn fetch_all_local_and_remote(
+        ctx: &Command::Context,
+        mut progress: Option<&mut Progress>,
+        env_loader: &mut DotEnv::Loader,
+        filesystem: &fs::FileSystem,
+    ) -> crate::Result<Vec<Example>> {
+        let mut examples = Example::fetch_all(ctx, env_loader, progress.as_deref_mut());
+        if let Some(progress) = progress {
+            progress.end();
+        }
+
+        let create_dir = env_loader.map.get(b"BUN_CREATE_DIR").map(typed_path);
+        let home_dir = env_loader.map.get(bun_core::env_var::HOME.key());
+        let folders: [Option<bun_sys::Dir>; 3] = [
+            create_dir.as_deref().map(|dir| vec![dir]),
+            Some(vec![filesystem.top_level_dir(), BUN_CREATE_DIR]),
+            home_dir.map(|dir| vec![dir, BUN_CREATE_DIR]),
+        ]
+        .map(|parts| -> Option<bun_sys::Dir> {
+            let mut path = Path::from_top_level_dir();
+            path.resolve_in_place(&parts?);
+            bun_sys::Dir::open(&path).ok()
+        });
+
+        for folder in folders.iter().flatten() {
+            let mut iter = bun_sys::dir_iterator::iterate(folder.fd());
+
+            while let Ok(Some(entry)) = iter.next() {
+                if entry.kind() != bun_sys::FileKind::Directory
+                    || SKIP_DIRS.contains(&entry.name.slice())
+                {
+                    continue;
+                }
+
+                let entry_name = entry.name.slice_u8();
+                let path = Path::from_parts(&[entry_name, b"package.json"]);
+
+                if bun_sys::faccessat(folder, &path) {
+                    examples.push(Example {
+                        name: filesystem.filename_store.append_slice(entry_name)?,
+                        description: b"",
+                    });
+                }
+            }
+        }
+
+        Ok(examples)
+    }
+
+    pub(crate) fn fetch_from_github(
+        env_loader: &mut DotEnv::Loader,
+        name: &[u8],
+        refresher: &mut Progress,
+    ) -> crate::Result<MutableString> {
+        let owner_i = strings::index_of_char_usize(name, b'/').unwrap();
+        let owner = &name[0..owner_i];
+        let mut repository = &name[owner_i + 1..];
+
+        if let Some(i) = strings::index_of_char_usize(repository, b'/') {
+            repository = &repository[0..i];
+        }
+
+        let mut name = Vec::new();
+        let _ = bun_core::write_pretty!(
+            name,
+            Output::enable_ansi_colors_stderr(),
+            "<d>[github] <b>GET<r> <blue>{}/{}<r>",
+            bstr::BStr::new(owner),
+            bstr::BStr::new(repository)
+        );
+        refresher.root().set_name(&name);
+        refresher.refresh();
+
+        let mut github_api_domain: &[u8] = b"api.github.com";
+        if let Some(api_domain) = env_loader.map.get(b"GITHUB_API_DOMAIN") {
+            if !api_domain.is_empty() {
+                github_api_domain = api_domain;
+            }
+        }
+
+        let mut url_buf = [0u8; 1024];
+        let api_url = URL::parse({
+            let mut cursor: &mut [u8] = &mut url_buf[..];
+            let cap = cursor.len();
+            write!(
+                &mut cursor,
+                "https://{}/repos/{}/{}/tarball",
+                bstr::BStr::new(github_api_domain),
+                bstr::BStr::new(owner),
+                bstr::BStr::new(repository)
+            )?;
+            let written = cap - cursor.len();
+            &url_buf[..written]
+        });
+
+        let mut header_entries: bun_http::headers::EntryList = Default::default();
+        let mut headers_buf: &[u8] = b"";
+
+        if let Some(access_token) = env_loader
+            .map
+            .get(b"GITHUB_TOKEN")
+            .or_else(|| env_loader.map.get(b"GITHUB_ACCESS_TOKEN"))
+            && !access_token.is_empty()
+        {
+            let mut buf = Vec::new();
+            write!(
+                &mut buf,
+                "AuthorizationBearer {}",
+                bstr::BStr::new(access_token)
+            )?;
+            headers_buf = crate::cli::cli_dupe(&buf);
+            header_entries.append(bun_http::headers::Entry {
+                name: bun_http_types::ETag::StringPointer {
+                    offset: 0,
+                    length: u32::try_from(b"Authorization".len()).expect("int cast"),
+                },
+                value: bun_http_types::ETag::StringPointer {
+                    offset: u32::try_from(b"Authorization".len()).expect("int cast"),
+                    length: u32::try_from(headers_buf.len() - b"Authorization".len())
+                        .expect("int cast"),
+                },
+            })?;
+        }
+
+        let mut mutable = MutableString::default();
+
+        let mut async_http = HTTP::AsyncHTTP::init_sync(
+            HTTP::Method::GET,
+            api_url,
+            header_entries,
+            headers_buf,
+            b"",
+            HTTP::ProxySettings::from_env(env_loader),
+            HTTP::FetchRedirect::Follow,
+        );
+        async_http.client.progress = Some(refresher);
+        async_http.client.flags.reject_unauthorized = env_loader.get_tls_reject_unauthorized();
+
+        let response = async_http.send_sync(&mut mutable)?;
+
+        match response.status_code() {
+            404 => return Err(crate::Error::GitHubRepositoryNotFound),
+            403 => return Err(crate::Error::HTTPForbidden),
+            429 => return Err(crate::Error::HTTPTooManyRequests),
+            499..=599 => return Err(crate::Error::GitHubIsDown),
+            200 => {}
+            _ => return Err(crate::Error::HTTPError),
+        }
+
+        let content_type: &[u8] = response.header(b"content-type").unwrap_or(b"");
+        if content_type != b"application/x-gzip" {
+            refresher.end();
+            refresher.refresh();
+
+            if !content_type.is_empty() {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Unexpected content type from GitHub: {}",
+                    bun_core::fmt::escape_control_chars(content_type),
+                );
+            } else {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Invalid response from GitHub (missing content type)",
+                );
+            }
+            Global::crash();
+        }
+
+        if mutable.list.is_empty() {
+            refresher.end();
+            refresher.refresh();
+
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Invalid response from GitHub (missing body)"
+            );
+            Global::crash();
+        }
+
+        Ok(mutable)
+    }
+
+    pub(crate) fn fetch(
+        ctx: &Command::Context,
+        env_loader: &mut DotEnv::Loader,
+        name: &[u8],
+        refresher: &mut Progress,
+    ) -> crate::Result<MutableString> {
+        refresher.root().set_name(b"Fetching package.json");
+        refresher.refresh();
+
+        let mut url_buf = [0u8; 1024];
+        let mut mutable = MutableString::default();
+
+        let api_url = URL::parse({
+            let mut cursor: &mut [u8] = &mut url_buf[..];
+            let cap = cursor.len();
+            write!(
+                &mut cursor,
+                "https://registry.npmjs.org/@bun-examples/{}/latest",
+                bstr::BStr::new(name)
+            )?;
+            let written = cap - cursor.len();
+            &url_buf[..written]
+        });
+
+        let mut async_http = HTTP::AsyncHTTP::init_sync(
+            HTTP::Method::GET,
+            api_url,
+            Default::default(),
+            b"",
+            b"",
+            HTTP::ProxySettings::from_env(env_loader),
+            HTTP::FetchRedirect::Follow,
+        );
+        async_http.client.progress = Some(refresher);
+        async_http.client.flags.reject_unauthorized = env_loader.get_tls_reject_unauthorized();
+
+        let mut response = async_http.send_sync(&mut mutable)?;
+
+        match response.status_code() {
+            404 => return Err(crate::Error::ExampleNotFound),
+            403 => return Err(crate::Error::HTTPForbidden),
+            429 => return Err(crate::Error::HTTPTooManyRequests),
+            499..=599 => return Err(crate::Error::NPMIsDown),
+            200 => {}
+            _ => return Err(crate::Error::HTTPError),
+        }
+
+        refresher.root().set_name(b"Parsing package.json");
+        refresher.refresh();
+        bun_ast::initialize_store();
+        let source = bun_ast::Source::init_path_string(b"package.json", mutable.list.as_slice());
+        let log = ctx.log;
+        let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
+        let expr = match JSON::parse_utf8(&source, log, bump) {
+            Ok(e) => e,
+            Err(err) => {
+                refresher.end();
+                refresher.refresh();
+
+                if log.has_errors() {
+                    let _ = log.print(Output::error_writer());
+                } else {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the package manifest: {}",
+                        err.name(),
+                    );
+                }
+                Global::exit(1);
+            }
+        };
+
+        if log.has_errors() {
+            refresher.end();
+            refresher.refresh();
+
+            let _ = log.print(Output::error_writer());
+            Global::exit(1);
+        }
+        let tarball_url: &[u8] = if let Some(q) = expr.as_property(b"dist")
+            && let Some(p) = q.expr.as_property(b"tarball")
+            && let Some(s) = p.expr.as_utf8_string_literal()
+            && (strings::starts_with(s, b"https://") || strings::starts_with(s, b"http://"))
+        {
+            crate::cli::cli_dupe(s)
+        } else {
+            refresher.end();
+            refresher.refresh();
+
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> the package manifest has no tarball URL. This is a bug in Bun",
+            );
+            Global::exit(1);
+        };
+
+        refresher.root().set_name(b"Downloading tarball");
+        refresher.refresh();
+
+        // The tarball url was copied out of it.
+        mutable.reset();
+
+        let parsed_tarball_url = URL::parse(tarball_url);
+
+        refresher.maybe_refresh();
+
+        let mut async_http = HTTP::AsyncHTTP::init_sync(
+            HTTP::Method::GET,
+            parsed_tarball_url,
+            Default::default(),
+            b"",
+            b"",
+            HTTP::ProxySettings::from_env(env_loader),
+            HTTP::FetchRedirect::Follow,
+        );
+        async_http.client.progress = Some(refresher);
+        async_http.client.flags.reject_unauthorized = env_loader.get_tls_reject_unauthorized();
+
+        response = async_http.send_sync(&mut mutable)?;
+
+        refresher.maybe_refresh();
+
+        if response.status_code() != 200 {
+            refresher.end();
+            refresher.refresh();
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> could not download the template: {}",
+                response.status_code(),
+            );
+            Global::exit(1);
+        }
+
+        refresher.refresh();
+
+        Ok(mutable)
+    }
+
+    pub(crate) fn fetch_all(
+        ctx: &Command::Context,
+        env_loader: &mut DotEnv::Loader,
+        progress: Option<&mut Progress>,
+    ) -> Vec<Example> {
+        let url = URL::parse(Self::EXAMPLES_URL);
+        // Never freed because the returned `Example` names borrow from the body.
+        let mutable: &'static mut MutableString =
+            crate::cli::cli_arena().alloc(MutableString::default());
+        bun_core::asan::register_root_region(
+            std::ptr::from_ref::<MutableString>(mutable).cast(),
+            core::mem::size_of::<MutableString>(),
+        );
+
+        let mut async_http = HTTP::AsyncHTTP::init_sync(
+            HTTP::Method::GET,
+            url,
+            Default::default(),
+            b"",
+            b"",
+            HTTP::ProxySettings::from_env(env_loader),
+            HTTP::FetchRedirect::Follow,
+        );
+        async_http.client.flags.reject_unauthorized = env_loader.get_tls_reject_unauthorized();
+
+        if Output::enable_ansi_colors_stdout() {
+            async_http.client.progress = progress;
+        }
+
+        let response = match async_http.send_sync(mutable) {
+            Ok(r) => r,
+            Err(err) => {
+                if err.name() == "EAGAIN" {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> the request for the list of templates timed out",
+                    );
+                } else {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not fetch the list of templates: {}",
+                        err.name(),
+                    );
+                }
+                bun_core::note!("Try again");
+                Global::exit(1);
+            }
+        };
+
+        if response.status_code() != 200 {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> could not fetch the list of templates: the server answered with status {}: {}",
+                response.status_code(),
+                bun_core::fmt::escape_control_chars_multiline(mutable.list.as_slice()),
+            );
+            Global::exit(1);
+        }
+
+        bun_ast::initialize_store();
+        let source = bun_ast::Source::init_path_string(b"examples.json", mutable.list.as_slice());
+        // Process-lifetime: the examples borrow from it.
+        let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
+        let log = ctx.log;
+        let examples_object = match JSON::parse_utf8(&source, log, bump) {
+            Ok(e) => e,
+            Err(err) => {
+                if log.has_errors() {
+                    let _ = log.print(Output::error_writer());
+                } else {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the list of templates: {}",
+                        err.name(),
+                    );
+                }
+                Global::exit(1);
+            }
+        };
+
+        if log.has_errors() {
+            let _ = log.print(Output::error_writer());
+            Global::exit(1);
+        }
+
+        if let Some(q) = examples_object.as_property(b"examples")
+            && let Some(object) = q.expr.data.e_object()
+        {
+            let to_example = |property: &bun_ast::G::Property| {
+                let name: &'static [u8] = property
+                    .key
+                    .expect("infallible: prop has key")
+                    .data
+                    .e_string()
+                    .expect("infallible: variant checked")
+                    .data
+                    .slice();
+                Example {
+                    name: strings::index_of_char_usize(name, b'/')
+                        .map_or(name, |slash| &name[slash + 1..]),
+                    description: property
+                        .value
+                        .and_then(|v| v.as_property(b"description"))
+                        .and_then(|q| q.expr.data.e_string())
+                        .map(|s| s.data.slice())
+                        .unwrap_or(b""),
+                }
+            };
+            return object.properties.slice().iter().map(to_example).collect();
+        }
+
+        bun_core::pretty_errorln!(
+            "<r><red>error<r><d>:<r> the list of templates is malformed: expected an object but received {}",
+            examples_object.data.tag_name(),
+        );
+        Global::exit(1);
+    }
+}
+
+struct CreateListExamplesCommand;
+
+impl CreateListExamplesCommand {
+    fn exec(ctx: &Command::Context) -> crate::Result<()> {
+        fs::FileSystem::init(None)?;
+        let filesystem = fs::FileSystem::get();
+        let mut env_loader = DotEnv::Loader::init();
+
+        env_loader.load_process();
+
+        let mut progress = Progress::default();
+        progress.supports_ansi_escape_codes = Output::enable_ansi_colors_stderr();
+        progress.start(b"Fetching manifest", 0);
+        progress.refresh();
+
+        let examples = Example::fetch_all_local_and_remote(
+            ctx,
+            Some(&mut progress),
+            &mut env_loader,
+            filesystem,
+        )?;
+        bun_core::prettyln!(
+            "Welcome to bun! Create a new project by pasting any of the following:\n",
+        );
+        Output::flush();
+
+        Example::print(&examples, None);
+
+        bun_core::prettyln!(
+            "<r><d>#<r> You can also paste a GitHub repository:\n\n  <b>bun create <cyan>ahfarmer/calculator calc<r>\n",
+        );
+
+        let homedir = env_loader.map.get(bun_core::env_var::HOME.key());
+        bun_core::prettyln!(
+            "<d>This command is completely optional. To add a new local template, create a folder in {}/.bun-create/. To publish a new template, git clone https://github.com/oven-sh/bun, add a new folder to the \"examples\" folder, and submit a PR.<r>",
+            bstr::BStr::new(homedir.unwrap_or(b"$HOME")),
+        );
+
+        Output::flush();
+        Ok(())
+    }
+}
+
+struct GitHandler;
+
+impl GitHandler {
+    fn run(destination: &[u8], path: &[u8], verbose: bool) -> crate::Result<bool> {
+        let git_start = bun_core::time::nano_timestamp();
+
+        // The git CLI: libgit2 took three times as long for this.
+        if let Some(git) = which(path, destination, b"git") {
+            let git: &[u8] = git.as_bytes();
+
+            if verbose {
+                bun_core::pretty_errorln!("git backend: {}", bstr::BStr::new(git));
+            }
+
+            let env = DotEnv::Map::for_git_child().to_envp();
+            use spawn_sync::SyncStdio::{self, Buffer, Ignore, Inherit};
+            let spawn = |args: &[&[u8]], output: SyncStdio| -> crate::Result<spawn_sync::Result> {
+                Ok(spawn_sync::spawn(&spawn_sync::Options {
+                    argv: core::iter::once(&git)
+                        .chain(args)
+                        .map(|s| Box::<[u8]>::from(*s))
+                        .collect(),
+                    cwd: Box::from(destination),
+                    envp: Some(env.as_list()),
+                    stdin: Inherit,
+                    stdout: output,
+                    stderr: output,
+                    ..Default::default()
+                })??)
+            };
+
+            if !spawn(&[b"init", b"--quiet"], Inherit)?.is_ok() {
+                return Ok(false);
+            }
+            // `--ignore-errors` still exits non-zero after it skipped a file.
+            let _ = spawn(&[b"add", destination, b"--ignore-errors"], Inherit)?;
+            let commit = spawn(
+                &[
+                    b"commit",
+                    b"-am",
+                    b"Initial commit (via bun create)",
+                    b"--quiet",
+                ],
+                Buffer,
+            )?;
+            if !commit.is_ok() {
+                if spawn(&[b"var", b"GIT_COMMITTER_IDENT"], Ignore)?.is_ok() {
+                    pretty_error!(
+                        "{}{}",
+                        bun_core::fmt::escape_control_chars_multiline(&commit.stdout),
+                        bun_core::fmt::escape_control_chars_multiline(&commit.stderr),
+                    );
+                } else {
+                    bun_core::pretty_errorln!(
+                        "<r><blue>note<r><d>:<r> git has no <b>user.name<r> and <b>user.email<r>, files staged but not committed",
+                    );
+                }
+            }
+
+            bun_core::pretty_error!("\n");
+            Output::print_start_end(git_start, bun_core::time::nano_timestamp());
+            bun_core::pretty_error!(" <d>git<r>\n");
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+}

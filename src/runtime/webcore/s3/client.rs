@@ -1,0 +1,705 @@
+use bun_collections::VecExt;
+use bun_core::MutableString;
+use bun_core::fmt::PushFmt as _;
+use bun_jsc::{GlobalRef, JSValue, JsResult};
+use bun_ptr::RefPtr;
+
+// Re-exports (thin aliases)
+pub(crate) use crate::webcore::s3::download_stream::S3HttpDownloadStreamingTask;
+pub(crate) use bun_s3_signing::MultiPartUploadOptions;
+pub(crate) use bun_s3_signing::acl::ACL;
+pub(crate) use bun_s3_signing::storage_class::StorageClass;
+
+pub(crate) use bun_s3_signing::error as Error;
+// `throw_sign_error` / `get_js_sign_error` live in `error_jsc.rs` (jsc-side
+// of the s3_signing error tables). The pure error module is `bun_s3_signing::error`;
+// the jsc helpers are mounted here as a child module of this umbrella
+// re-export hub.
+#[path = "error_jsc.rs"]
+pub(crate) mod error_jsc;
+pub(crate) use error_jsc::S3ErrorJsc;
+pub(crate) use error_jsc::get_js_sign_error;
+pub(crate) use error_jsc::s3_error_to_js;
+pub(crate) use error_jsc::throw_sign_error;
+
+pub(crate) use bun_s3_signing::credentials::S3Credentials;
+pub(crate) use bun_s3_signing::credentials::S3CredentialsWithOptions;
+use bun_s3_signing::credentials::encode_uri_component;
+
+pub(crate) use crate::webcore::s3::list_objects::S3ListObjectsOptions;
+pub(crate) use crate::webcore::s3::list_objects::get_list_objects_options_from_js;
+pub(crate) use crate::webcore::s3::simple_request::S3DeleteResult;
+pub(crate) use crate::webcore::s3::simple_request::S3ListObjectsResult;
+pub(crate) use crate::webcore::s3::simple_request::S3StatResult;
+pub(crate) use crate::webcore::s3::simple_request::S3UploadResult;
+
+use crate::webcore::s3::simple_request as s3_simple_request;
+
+use crate::generated_bindgen::s3_upload_stream::{
+    Bun__S3UploadStream__onRejectStream, Bun__S3UploadStream__onResolveStream,
+};
+use crate::webcore::ByteStream;
+use crate::webcore::ReadableStream;
+use crate::webcore::readable_stream::Source as ReadableStreamSource;
+use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
+use crate::webcore::s3::multipart::{NetworkSink, Owed, Target};
+use crate::webcore::sink::{JSSink, ReadableSinkController};
+use crate::webcore::streams::{SourceHandle, StreamResult, Writable};
+use bun_jsc::bindgen::{JsLocal, JsScope};
+
+#[inline(never)]
+pub(crate) fn stat(
+    this: &S3Credentials,
+    context: &bun_jsc::ScriptExecutionContext,
+    path: &[u8],
+    callback: s3_simple_request::OnStat,
+    request_payer: bool,
+) -> JsResult<()> {
+    bun_removable_features::removable_definition!(S3Client, stat);
+    s3_simple_request::execute_simple_s3_request(
+        this,
+        context,
+        s3_simple_request::Options {
+            path,
+            method: bun_http::Method::HEAD,
+            body: b"",
+            request_payer,
+            ..Default::default()
+        },
+        s3_simple_request::Callback::Stat(callback),
+    )
+}
+
+#[inline(never)]
+pub(crate) fn download(
+    this: &S3Credentials,
+    context: &bun_jsc::ScriptExecutionContext,
+    path: &[u8],
+    callback: s3_simple_request::OnDownload,
+    request_payer: bool,
+) -> JsResult<()> {
+    bun_removable_features::removable_definition!(S3Client, download);
+    s3_simple_request::execute_simple_s3_request(
+        this,
+        context,
+        s3_simple_request::Options {
+            path,
+            method: bun_http::Method::GET,
+            body: b"",
+            request_payer,
+            ..Default::default()
+        },
+        s3_simple_request::Callback::Download(callback),
+    )
+}
+
+#[inline(never)]
+pub(crate) fn download_slice(
+    this: &S3Credentials,
+    context: &bun_jsc::ScriptExecutionContext,
+    path: &[u8],
+    offset: usize,
+    size: Option<usize>,
+    callback: s3_simple_request::OnDownload,
+    request_payer: bool,
+) -> JsResult<()> {
+    bun_removable_features::removable_definition!(S3Client, download_slice);
+    let range: Option<Vec<u8>> = 'brk: {
+        if let Some(size_) = size {
+            let mut end = offset + size_;
+            if size_ > 0 {
+                end -= 1;
+            }
+            break 'brk Some(format!("bytes={}-{}", offset, end).into_bytes());
+        }
+        if offset == 0 {
+            break 'brk None;
+        }
+        Some(format!("bytes={}-", offset).into_bytes())
+    };
+
+    s3_simple_request::execute_simple_s3_request(
+        this,
+        context,
+        s3_simple_request::Options {
+            path,
+            method: bun_http::Method::GET,
+            body: b"",
+            range: range.map(Vec::into_boxed_slice),
+            request_payer,
+            ..Default::default()
+        },
+        s3_simple_request::Callback::Download(callback),
+    )
+}
+
+#[inline(never)]
+pub(crate) fn delete(
+    this: &S3Credentials,
+    context: &bun_jsc::ScriptExecutionContext,
+    path: &[u8],
+    callback: s3_simple_request::OnDelete,
+    request_payer: bool,
+) -> JsResult<()> {
+    bun_removable_features::removable_definition!(S3Client, delete);
+    s3_simple_request::execute_simple_s3_request(
+        this,
+        context,
+        s3_simple_request::Options {
+            path,
+            method: bun_http::Method::DELETE,
+            body: b"",
+            request_payer,
+            ..Default::default()
+        },
+        s3_simple_request::Callback::Delete(callback),
+    )
+}
+
+fn encode_query_value(value: &[u8]) -> Vec<u8> {
+    let mut buffer = vec![0u8; value.len() * 3];
+    let encoded = encode_uri_component::<true>(value, &mut buffer);
+    let len = encoded.expect("a byte takes at most three").len();
+    buffer.truncate(len);
+    buffer
+}
+
+#[inline(never)]
+pub(crate) fn list_objects(
+    this: &S3Credentials,
+    context: &bun_jsc::ScriptExecutionContext,
+    list_options: &S3ListObjectsOptions,
+    callback: s3_simple_request::OnListObjects,
+) -> JsResult<()> {
+    bun_removable_features::removable_definition!(S3Client, list_objects);
+    let mut search_params: Vec<u8> = Vec::<u8>::default();
+
+    let _ = search_params.append_slice(b"?"); // OOM/capacity: fire-and-forget
+
+    if let Some(continuation_token) = list_options.continuation_token.as_ref().map(|s| s.slice()) {
+        let encoded = &encode_query_value(continuation_token);
+        search_params.push_fmt(format_args!(
+            "continuation-token={}",
+            bstr::BStr::new(encoded)
+        ));
+    }
+
+    if let Some(delimiter) = list_options.delimiter.as_ref().map(|s| s.slice()) {
+        let encoded = &encode_query_value(delimiter);
+
+        if list_options.continuation_token.is_some() {
+            search_params.push_fmt(format_args!("&delimiter={}", bstr::BStr::new(encoded)));
+        } else {
+            search_params.push_fmt(format_args!("delimiter={}", bstr::BStr::new(encoded)));
+        }
+    }
+
+    if list_options.encoding_type.is_some() {
+        if list_options.continuation_token.is_some() || list_options.delimiter.is_some() {
+            let _ = search_params.append_slice(b"&encoding-type=url"); // OOM/capacity: fire-and-forget
+        } else {
+            let _ = search_params.append_slice(b"encoding-type=url"); // OOM/capacity: fire-and-forget
+        }
+    }
+
+    if let Some(fetch_owner) = list_options.fetch_owner {
+        if list_options.continuation_token.is_some()
+            || list_options.delimiter.is_some()
+            || list_options.encoding_type.is_some()
+        {
+            search_params.push_fmt(format_args!("&fetch-owner={}", fetch_owner));
+        } else {
+            search_params.push_fmt(format_args!("fetch-owner={}", fetch_owner));
+        }
+    }
+
+    if list_options.continuation_token.is_some()
+        || list_options.delimiter.is_some()
+        || list_options.encoding_type.is_some()
+        || list_options.fetch_owner.is_some()
+    {
+        let _ = search_params.append_slice(b"&list-type=2"); // OOM/capacity: fire-and-forget
+    } else {
+        let _ = search_params.append_slice(b"list-type=2"); // OOM/capacity: fire-and-forget
+    }
+
+    if let Some(max_keys) = list_options.max_keys {
+        search_params.push_fmt(format_args!("&max-keys={}", max_keys));
+    }
+
+    if let Some(prefix) = list_options.prefix.as_ref().map(|s| s.slice()) {
+        let encoded = &encode_query_value(prefix);
+        search_params.push_fmt(format_args!("&prefix={}", bstr::BStr::new(encoded)));
+    }
+
+    if let Some(start_after) = list_options.start_after.as_ref().map(|s| s.slice()) {
+        let encoded = &encode_query_value(start_after);
+        search_params.push_fmt(format_args!("&start-after={}", bstr::BStr::new(encoded)));
+    }
+
+    let result = match this.sign_request::<true>(
+        &bun_s3_signing::SignOptions {
+            path: b"",
+            method: bun_http::Method::GET,
+            search_params: Some(search_params.slice()),
+            content_hash: None,
+            content_md5: None,
+            content_disposition: None,
+            content_type: None,
+            content_encoding: None,
+            acl: None,
+            storage_class: None,
+            request_payer: false,
+        },
+        None,
+    ) {
+        Ok(r) => r,
+        Err(sign_err) => {
+            drop(search_params);
+
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
+            return callback(S3ListObjectsResult::Failure(Error::S3Error {
+                code: error_code_and_message.code,
+                message: error_code_and_message.message,
+            }));
+        }
+    };
+
+    drop(search_params);
+
+    let headers = result.headers(None, None);
+    s3_simple_request::send(
+        context,
+        bun_http::Method::GET,
+        result,
+        headers,
+        None,
+        Box::default(),
+        s3_simple_request::Callback::ListObjects(callback),
+    );
+    Ok(())
+}
+
+#[inline(never)]
+pub(crate) fn upload(
+    this: &S3Credentials,
+    context: &bun_jsc::ScriptExecutionContext,
+    path: &[u8],
+    content: &[u8],
+    content_type: Option<&[u8]>,
+    content_disposition: Option<&[u8]>,
+    content_encoding: Option<&[u8]>,
+    acl: Option<ACL>,
+    storage_class: Option<StorageClass>,
+    request_payer: bool,
+    callback: s3_simple_request::OnUpload,
+) -> JsResult<()> {
+    bun_removable_features::removable_definition!(S3Client, upload);
+    s3_simple_request::execute_simple_s3_request(
+        this,
+        context,
+        s3_simple_request::Options {
+            path,
+            method: bun_http::Method::PUT,
+            body: content,
+            content_type,
+            content_disposition,
+            content_encoding,
+            acl,
+            storage_class,
+            request_payer,
+            ..Default::default()
+        },
+        s3_simple_request::Callback::Upload(callback),
+    )
+}
+
+/// returns a writable stream that writes to the s3 path
+#[inline(never)]
+pub(crate) fn writable_stream(
+    credentials: bun_ptr::RefPtr<S3Credentials>,
+    path: &[u8],
+    cx: &bun_jsc::JsThread<'_>,
+    options: MultiPartUploadOptions,
+    content_type: Option<&[u8]>,
+    content_disposition: Option<&[u8]>,
+    content_encoding: Option<&[u8]>,
+    storage_class: Option<StorageClass>,
+    request_payer: bool,
+) -> JsResult<JSValue> {
+    bun_removable_features::removable_definition!(S3Client, writable_stream);
+    if credentials.endpoint_is_refused() {
+        // A writer loses a failure that comes while nothing waits for it, so this one is thrown now.
+        return Err(throw_sign_error(
+            bun_s3_signing::Error::EndpointHasNoHost,
+            cx.global(),
+        ));
+    }
+    let target = Target {
+        credentials,
+        path: path.into(),
+        proxy: None,
+        content_type: content_type.map(Box::from),
+        content_disposition: content_disposition.map(Box::from),
+        content_encoding: content_encoding.map(Box::from),
+        acl: None,
+        storage_class,
+        request_payer,
+    };
+    let sink = NetworkSink::new(cx, target, options, Owed::Nothing);
+    Ok(JSSink::<NetworkSink>::create_object(
+        cx.global(),
+        sink,
+        None,
+    ))
+}
+
+pub(crate) fn on_resolve_upload_stream(
+    _: &mut JsScope<'_>,
+    _: JsLocal<'_>,
+    context: Option<RefPtr<NetworkSink>>,
+) {
+    if let Some(sink) = context {
+        sink.on_pump_done();
+    }
+}
+
+pub(crate) fn on_reject_upload_stream(
+    _: &mut JsScope<'_>,
+    err: JsLocal<'_>,
+    context: Option<RefPtr<NetworkSink>>,
+) {
+    if let Some(sink) = context {
+        sink.on_pump_rejected(err.to_js());
+    }
+}
+
+/// consumes the readable stream and upload to s3
+#[inline(never)]
+pub(crate) fn upload_stream(
+    credentials: bun_ptr::RefPtr<S3Credentials>,
+    path: &[u8],
+    readable_stream: ReadableStream,
+    cx: &bun_jsc::JsThread<'_>,
+    options: MultiPartUploadOptions,
+    acl: Option<ACL>,
+    storage_class: Option<StorageClass>,
+    content_type: Option<&[u8]>,
+    content_disposition: Option<&[u8]>,
+    content_encoding: Option<&[u8]>,
+    proxy: Option<&[u8]>,
+    request_payer: bool,
+    callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
+) -> JSValue {
+    bun_removable_features::removable_definition!(S3Client, upload_stream);
+    if readable_stream.is_disturbed(cx.global()) {
+        return bun_jsc::JSPromise::rejected_promise(
+            cx.global(),
+            cx.global()
+                .create_error_instance(format_args!("ReadableStream is already disturbed")),
+        )
+        .to_js();
+    }
+    if let ReadableStreamSource::Bytes(stream) = readable_stream.source().get()
+        && let Some(err) = stream.take_pending_error()
+    {
+        let js_err = err.to_js(cx.global());
+        return bun_jsc::JSPromise::rejected_promise(cx.global(), js_err).to_js();
+    }
+
+    let target = Target {
+        credentials,
+        path: path.into(),
+        proxy: proxy.map(Box::from),
+        content_type: content_type.map(Box::from),
+        content_disposition: content_disposition.map(Box::from),
+        content_encoding: content_encoding.map(Box::from),
+        acl,
+        storage_class,
+        request_payer,
+    };
+    let promise = bun_jsc::JSPromiseStrong::init(cx.global());
+    let end_promise_value = promise.value();
+    let owed = Owed::Result {
+        promise,
+        callback,
+        stream: ReadableStreamStrong::init(readable_stream, cx.global()),
+        stream_error: Default::default(),
+    };
+    let sink = NetworkSink::new(cx, target, options, owed);
+
+    // Native ByteStream fast-path: wire the source/sink handles directly so
+    // bytes flow via `ByteStream::on_data` → `SinkHandle::write` without the JS
+    // `readStreamIntoSink` pump.
+    if let ReadableStreamSource::Bytes(byte_stream) = readable_stream.source().get() {
+        if byte_stream.sink.get().is_none() && readable_stream.try_lock_native(cx.global()) {
+            let source = bun_ptr::BackRef::new(byte_stream);
+            sink.source.set(SourceHandle::ByteStream(source));
+            let sink_handle = crate::webcore::SinkHandle::S3Upload(bun_ptr::BackRef::new(&sink));
+            byte_stream.sink.set(sink_handle);
+            byte_stream.sink_paused.set(false);
+            byte_stream.signal_consumer_attached();
+
+            if let Some(err) = byte_stream.take_pending_error() {
+                byte_stream.detach_sink(Some(&err));
+                sink.on_pump_rejected(err.to_js(cx.global()));
+                return end_promise_value;
+            }
+
+            let buffered = StreamResult::Owned(byte_stream.take_buffer());
+            let had_last = byte_stream.has_received_last_chunk.get();
+            if !buffered.slice().is_empty()
+                && let Writable::Backpressure(_) = sink.write(&buffered)
+            {
+                byte_stream.sink_paused.set(true);
+            }
+            if had_last || sink.is_ended() {
+                sink.on_pump_done();
+                sink.finish_input();
+            } else if !byte_stream.sink_paused.get() {
+                // Wake the producer after the older bytes are in the sink.
+                byte_stream.signal_drained();
+            }
+            return end_promise_value;
+        }
+        // sink already attached: fall through to the JS pump.
+    }
+
+    // SAFETY: the ref in `sink` lives until the pump settles, and `self_ref` until the upload finishes.
+    // Both events detach `source`.
+    let controller = unsafe { ReadableSinkController::create(cx.global(), sink.as_non_null()) };
+    let pump = ReadableSinkController::assign_to_stream(
+        cx.global(),
+        readable_stream.value(),
+        controller,
+        &sink.source,
+    );
+    if let Some(err) = pump.to_error() {
+        sink.on_pump_rejected(err);
+        return end_promise_value;
+    }
+    let Some(promise) = pump.as_any_promise() else {
+        if pump.is_termination_exception() {
+            sink.on_pump_terminated();
+        } else {
+            // A direct stream closed inside `pull()`.
+            sink.finish_input();
+            sink.on_pump_done();
+        }
+        return end_promise_value;
+    };
+    match promise.status() {
+        // The ref rides a cell the reaction owns: a pump that never settles releases it when the promise is collected.
+        bun_jsc::js_promise::Status::Pending => pump.then_with_value(
+            cx.global(),
+            crate::api::native_promise_context::create(cx.global(), sink, JSValue::ZERO),
+            Bun__S3UploadStream__onResolveStream,
+            Bun__S3UploadStream__onRejectStream,
+        ),
+        bun_jsc::js_promise::Status::Fulfilled => sink.on_pump_done(),
+        bun_jsc::js_promise::Status::Rejected => {
+            promise.set_handled(cx.global().vm());
+            sink.on_pump_rejected(promise.result(cx.global().vm()));
+        }
+    }
+    end_promise_value
+}
+
+/// download a file from s3 chunk by chunk aka streaming (used on readableStream)
+#[inline(never)]
+fn download_stream(
+    this: &S3Credentials,
+    context: &bun_jsc::ScriptExecutionContext,
+    offset: usize,
+    size: Option<usize>,
+    request_payer: bool,
+    wrapper: S3DownloadStreamWrapper,
+) {
+    bun_removable_features::removable_definition!(S3Client, download_stream);
+    if s3_simple_request::nothing_new_leaves(context) {
+        return wrapper.on_error(&s3_simple_request::NOTHING_NEW_LEAVES);
+    }
+    let range: Option<Vec<u8>> = 'brk: {
+        if let Some(size_) = size {
+            let mut end = offset + size_;
+            if size_ > 0 {
+                end -= 1;
+            }
+            break 'brk Some(format!("bytes={}-{}", offset, end).into_bytes());
+        }
+        if offset == 0 {
+            break 'brk None;
+        }
+        Some(format!("bytes={}-", offset).into_bytes())
+    };
+
+    let result = match this.sign_request::<false>(
+        &bun_s3_signing::SignOptions {
+            path: &wrapper.path,
+            method: bun_http::Method::GET,
+            request_payer,
+            content_hash: None,
+            content_md5: None,
+            search_params: None,
+            content_disposition: None,
+            content_type: None,
+            content_encoding: None,
+            acl: None,
+            storage_class: None,
+        },
+        None,
+    ) {
+        Ok(r) => r,
+        Err(sign_err) => {
+            drop(range);
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
+            return wrapper.on_error(&Error::S3Error {
+                code: error_code_and_message.code,
+                message: error_code_and_message.message,
+            });
+        }
+    };
+
+    let headers = result.headers(range.as_deref(), None);
+    let request = s3_simple_request::SignedRequest::new(result, headers.buf, None);
+    S3HttpDownloadStreamingTask::send(context, request, headers.entries, wrapper);
+}
+
+pub(crate) struct S3DownloadStreamWrapper {
+    pub(crate) stream: crate::webcore::byte_stream::ProducerHold,
+    pub path: Box<[u8]>,
+    pub global: GlobalRef, // JSC_BORROW
+}
+
+impl S3DownloadStreamWrapper {
+    const OUT_OF_MEMORY: Error::S3Error<'static> = Error::S3Error {
+        code: b"OutOfMemory",
+        message: b"Out of memory",
+    };
+
+    pub(crate) fn on_error(&self, err: &Error::S3Error) {
+        if let Some(bytes) = self.stream.take() {
+            self.fail(&bytes, err);
+        }
+    }
+
+    fn fail(&self, bytes: &crate::webcore::byte_stream::Source, err: &Error::S3Error) {
+        bytes.on_data(crate::webcore::streams::StreamResult::Err(
+            crate::webcore::streams::StreamError::JSValue(bun_jsc::strong::Optional::create(
+                s3_error_to_js(err, &self.global, Some(&self.path)),
+                &self.global,
+            )),
+        ));
+    }
+}
+
+impl S3HttpDownloadStreamingTask {
+    pub(crate) fn on_chunk(&self, chunk: &MutableString, has_more: bool) {
+        let wrapper = &self.wrapper;
+        if has_more {
+            let Some(bytes) = wrapper.stream.bytes() else {
+                return;
+            };
+            let chunk = crate::webcore::streams::StreamResult::Temporary(chunk.list.as_slice());
+            if bytes.try_on_data(chunk).is_err() {
+                self.on_stream_cancelled();
+                return wrapper.fail(&bytes, &S3DownloadStreamWrapper::OUT_OF_MEMORY);
+            }
+            // `on_data` can cancel us, which releases the hold.
+            if wrapper.stream.is_held() {
+                self.after_chunk_delivered(&bytes);
+            }
+            return;
+        }
+        let Some(bytes) = wrapper.stream.take() else {
+            return;
+        };
+        let chunk = crate::webcore::streams::StreamResult::TemporaryAndDone(chunk.list.as_slice());
+        if bytes.try_on_data(chunk).is_err() {
+            wrapper.fail(&bytes, &S3DownloadStreamWrapper::OUT_OF_MEMORY);
+        }
+    }
+
+    /// The other half of this rule is in `HttpThreadState::store` (HTTP thread).
+    fn after_chunk_delivered(&self, bytes: &ByteStream) {
+        use crate::webcore::byte_stream::AfterDelivery;
+        if self.is_cancelled.get() {
+            return;
+        }
+        match self.wrapper.stream.after_delivery(bytes) {
+            AfterDelivery::Resume => self.resume_receive(),
+            AfterDelivery::Pause => self.signal_store.pause_receive(),
+            AfterDelivery::Park => {
+                self.signal_store.pause_receive();
+                if self.wrapper.stream.park() {
+                    self.poll_ref.unref(bun_io::js_vm_ctx());
+                }
+            }
+        }
+    }
+
+    fn unpark(&self) {
+        if self.wrapper.stream.unpark() && !self.is_cancelled.get() {
+            self.poll_ref.ref_(bun_io::js_vm_ctx());
+        }
+    }
+
+    pub(crate) fn on_stream_drained(&self) {
+        self.unpark();
+        if !self.is_cancelled.get() {
+            self.resume_receive();
+        }
+    }
+
+    pub(crate) fn on_consumer_attached(&self) {
+        self.unpark();
+    }
+
+    /// The stream's wrapper was collected: nothing can read the rest. Inside a GC sweep;
+    /// touches no JS cell.
+    pub(crate) fn on_stream_collected(&self) {
+        self.on_stream_cancelled();
+    }
+
+    pub(crate) fn on_stream_cancelled(&self) {
+        // The download may still be in progress, but `on_chunk` will see no stream and skip
+        // delivery.
+        self.wrapper.stream.release();
+        // The final callback frees the task, and the server may never send the last chunk.
+        if !self.is_cancelled.replace(true) {
+            self.poll_ref.unref(bun_io::js_vm_ctx());
+            self.abort();
+        }
+    }
+}
+
+/// returns a readable stream that reads from the s3 path
+#[inline(never)]
+pub(crate) fn readable_stream(
+    this: &S3Credentials,
+    path: &[u8],
+    offset: usize,
+    size: Option<usize>,
+    request_payer: bool,
+    cx: &bun_jsc::JsThread<'_>,
+) -> JsResult<JSValue> {
+    bun_removable_features::removable_definition!(S3Client, readable_stream);
+    // SAFETY (JSC_BORROW): `global_this` outlives the wrapper (it owns the JS heap that
+    // owns the readable stream which keeps the wrapper reachable via the producer handle);
+    // store as `'static` for the heap-allocated wrapper.
+    let global_static = GlobalRef::from(cx.global());
+
+    let reader = crate::webcore::byte_stream::Source::new(cx.global(), Default::default());
+    let reader = crate::webcore::byte_stream::Source::wrap(reader, cx);
+    let readable_value = ReadableStream::from_native(cx.global(), reader.to_js())?;
+
+    let wrapper = S3DownloadStreamWrapper {
+        stream: Default::default(),
+        path: Box::<[u8]>::from(path),
+        global: global_static,
+    };
+    wrapper.stream.hold(&reader);
+
+    download_stream(this, cx.context(), offset, size, request_payer, wrapper);
+    Ok(readable_value)
+}

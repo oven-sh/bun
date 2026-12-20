@@ -1,0 +1,207 @@
+//! `WTFTimer` — a timer created by WTF (WebKit) code and invoked by Bun's
+//! event loop. Backs `WTF::RunLoop::TimerBase` on the Bun runloop.
+
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use bun_core::{Timespec, TimespecMockMode};
+use bun_ptr::AliasableBox;
+
+use crate::jsc::virtual_machine::VirtualMachine;
+use crate::webcore::script_execution_context::Identifier as ScriptExecutionContextIdentifier;
+
+use super::{All, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
+
+const NS_PER_S: i64 = bun_core::time::NS_PER_S as i64;
+
+bun_opaque::opaque_handle! {
+    /// This is `WTF::RunLoop::TimerBase` from WebKit — opaque FFI handle.
+    pub(crate) struct RunLoopTimer;
+}
+
+impl RunLoopTimer {
+    /// Takes `NonNull` (not `&self`) so callers holding the raw FFI handle
+    /// don't need an `unsafe { as_ref() }` just to forward it — `NonNull<T>`
+    /// is ABI-identical to `*mut T` and the extern is `safe fn`.
+    #[inline]
+    fn fire(this: NonNull<RunLoopTimer>) {
+        WTFTimer__fire(this)
+    }
+}
+
+/// A timer created by WTF code and invoked by Bun's event loop.
+pub(crate) struct WTFTimer {
+    // The timers of the VM of the thread that created this timer.
+    timers: NonNull<All>,
+    // FFI handle into WebKit's RunLoop::TimerBase; owned by C++.
+    run_loop_timer: NonNull<RunLoopTimer>,
+    pub(crate) event_loop_timer: EventLoopTimer,
+    // Backref into `vm.eventLoop().imminent_gc_timer`. Low tier stores
+    // `AtomicPtr<()>` (PORTING.md §Dispatch); `self` is cast to `*mut ()` at
+    // each compare_exchange (the hook in `dispatch.rs` casts back to
+    // `*mut WTFTimer`).
+    imminent: bun_ptr::BackRef<AtomicPtr<()>>,
+    script_execution_context_id: ScriptExecutionContextIdentifier,
+}
+
+impl WTFTimer {
+    /// Fire the underlying `RunLoop::TimerBase`,
+    /// removing `self` from the timer heap first if it's currently scheduled.
+    /// Reached from `bun_jsc::event_loop` via `__bun_run_wtf_timer`
+    /// (definer in [`crate::dispatch`]).
+    ///
+    /// # Safety
+    /// `this` was published by [`WTFTimer::update`] into
+    /// `imminent_gc_timer` and remains live; `vm` owns this timer.
+    pub(crate) unsafe fn run(this: *mut Self, vm: &VirtualMachine) {
+        // SAFETY: per fn contract — `this` is live until `fire`, which is handed a copy.
+        let t = unsafe { &*this };
+        crate::jsc_hooks::timer_all_of(vm).wtf_disarm(&t.event_loop_timer);
+        RunLoopTimer::fire(t.run_loop_timer);
+    }
+
+    #[bun_uws::uws_callback(export = "WTFTimer__isActive", no_catch)]
+    pub(crate) fn is_active(&self) -> bool {
+        if self.event_loop_timer.state.get() == EventLoopTimerState::ACTIVE {
+            return true;
+        }
+        // `imminent` is a `BackRef` into the VM's event loop, which outlives this timer.
+        let loaded = self.imminent.load(Ordering::SeqCst);
+        // Null can never equal `this`, so a single pointer compare suffices.
+        loaded.cast_const().cast::<WTFTimer>() == ptr::from_ref(self)
+    }
+
+    #[bun_uws::uws_callback(export = "WTFTimer__secondsUntilTimer", no_catch)]
+    pub(crate) fn seconds_until_timer(&self) -> f64 {
+        if self.event_loop_timer.state.get() == EventLoopTimerState::ACTIVE {
+            let next = self.event_loop_timer.next.get();
+            let until = next.duration(&Timespec::now(TimespecMockMode::ForceRealTime));
+            let sec = until.sec as f64;
+            let nsec = until.nsec as f64;
+            return sec + nsec / NS_PER_S as f64;
+        }
+        f64::INFINITY
+    }
+
+    #[bun_uws::uws_callback(export = "WTFTimer__update", no_catch)]
+    fn update(&self, seconds: f64, _repeat: bool) {
+        let this = ptr::from_ref(self);
+        let self_opaque = this.cast_mut().cast::<()>();
+        let imminent = self.imminent.get();
+
+        // There's only one of these per VM, and each VM has its own imminent_gc_timer.
+        // Only set imminent if it's not already set to avoid overwriting another timer.
+        if seconds.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            let _ = imminent.compare_exchange(
+                ptr::null_mut(),
+                self_opaque,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            return;
+        }
+        // Clear imminent if this timer was the one that set it.
+        let _ = imminent.compare_exchange(
+            self_opaque,
+            ptr::null_mut(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+
+        // seconds can be +inf: JSC's GC scheduler divides by gcTimeSlice, which is 0 whenever
+        // bytes*deathRate truncates to 0. Other WTF::RunLoop backends saturate Seconds→int;
+        // do the same so the float→int cast below can't overflow.
+        let clamped = seconds.min(i32::MAX as f64);
+
+        let ipart = clamped.trunc();
+        let fpart = clamped - ipart;
+        let mut interval = Timespec::now(TimespecMockMode::ForceRealTime);
+        interval.sec += ipart as i64;
+        interval.nsec += (fpart * NS_PER_S as f64) as i64;
+        if interval.nsec >= NS_PER_S {
+            interval.sec += 1;
+            interval.nsec -= NS_PER_S;
+        }
+
+        // SAFETY: WTF arms a timer only while the VM that owns `timers` is live; `wtf_arm` is thread-safe.
+        // `self` is pinned in the box that `WTFTimer__create` allocated.
+        unsafe {
+            self.timers
+                .as_ref()
+                .wtf_arm(&raw const (*this).event_loop_timer, &interval)
+        };
+    }
+
+    #[bun_uws::uws_callback(export = "WTFTimer__cancel", no_catch)]
+    fn cancel(&self) {
+        if self.script_execution_context_id.valid() {
+            // Only clear imminent if this timer was the one that set it.
+            let self_opaque = ptr::from_ref(self).cast_mut().cast::<()>();
+            // `imminent` is a `BackRef` into the VM's event loop, which
+            // outlives this timer.
+            let _ = self.imminent.compare_exchange(
+                self_opaque,
+                ptr::null_mut(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+
+            // SAFETY: the context is valid, so the VM that owns `timers` is live; `wtf_disarm` is thread-safe
+            // and is a no-op for a node that is no longer linked.
+            unsafe { self.timers.as_ref() }.wtf_disarm(&self.event_loop_timer);
+        }
+    }
+
+    /// `dispatch::fire_timer` arm body for `Tag::WTFTimer`.
+    ///
+    /// # Safety
+    /// `this` is the container of an `EventLoopTimer` just popped from
+    /// `All.wtf_timers`.
+    pub(crate) unsafe fn fire(this: *mut Self) {
+        // SAFETY: as in `run`.
+        let t = unsafe { &*this };
+        // Only clear imminent if this timer was the one that set it.
+        let self_opaque = this.cast::<()>();
+        // `imminent` is a `BackRef` into the VM's event loop, which outlives
+        // this timer.
+        let imminent_br = t.imminent;
+        let _ = imminent_br.compare_exchange(
+            self_opaque,
+            ptr::null_mut(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        RunLoopTimer::fire(t.run_loop_timer);
+    }
+}
+
+/// A `WTF::RunLoop` timer backed by this thread's event loop. Null when the thread has no `RuntimeState` or no Bun
+/// `VirtualMachine` (a `JSC::VM` on a bundler thread generating bytecode, say): the timer then never fires, which
+/// `RunLoop::TimerBase` accepts.
+///
+/// # Safety
+/// `run_loop_timer` owns the result and passes it to [`WTFTimer__deinit`] before it is destroyed.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn WTFTimer__create(
+    run_loop_timer: NonNull<RunLoopTimer>,
+) -> Option<AliasableBox<WTFTimer>> {
+    let vm = VirtualMachine::get_or_null()?;
+    Some(AliasableBox::new(WTFTimer {
+        timers: NonNull::from(crate::jsc_hooks::try_timer_all()?),
+        imminent: bun_ptr::BackRef::new(&vm.event_loop().imminent_gc_timer),
+        event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::WTFTimer),
+        run_loop_timer,
+        script_execution_context_id: ScriptExecutionContextIdentifier(
+            vm.initial_script_execution_context_identifier as u32,
+        ),
+    }))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn WTFTimer__deinit(this: AliasableBox<WTFTimer>) {
+    this.cancel();
+}
+
+unsafe extern "C" {
+    safe fn WTFTimer__fire(this: NonNull<RunLoopTimer>);
+}

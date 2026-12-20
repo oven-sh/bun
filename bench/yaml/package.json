@@ -1,0 +1,8 @@
+{
+  "name": "yaml-benchmark",
+  "version": "1.0.0",
+  "dependencies": {
+    "js-yaml": "^5.5.0",
+    "yaml": "^2.9.1"
+  }
+}

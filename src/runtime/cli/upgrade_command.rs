@@ -1,0 +1,1081 @@
+use bun_collections::VecExt;
+use std::sync::Arc;
+
+use bun_alloc::Arena as Bump;
+use bun_archive::input::Input;
+use bun_core::MutableString;
+use bun_core::UnwrapOrOom as _;
+use bun_core::fmt::PushFmt as _;
+use bun_core::{self, Environment, Global, Output, Progress, fmt as bun_fmt};
+use bun_core::{ZStr, strings};
+use bun_dotenv as DotEnv;
+use bun_http::{self as HTTP, headers};
+use bun_install::integrity::{Integrity, Tag as IntegrityTag};
+use bun_parsers::json as JSON;
+use bun_paths::{self, SEP_STR};
+use bun_resolver::fs;
+use bun_sys as sys;
+use bun_url::URL;
+use bun_wyhash::hash;
+
+use crate::api::bun::process::Status;
+use crate::api::bun::process::sync as spawn_sync;
+use crate::cli::Command;
+
+// `sync::Options.argv` is `Vec<Box<[u8]>>` (owns its rows). Helper
+// to build it from borrowed slices.
+#[inline]
+fn build_argv(parts: &[&[u8]]) -> Vec<Box<[u8]>> {
+    parts.iter().map(|p| Box::<[u8]>::from(*p)).collect()
+}
+
+// `bun_resolver::fs::FileSystem` (the inline canonical type surface
+// in `resolver/lib.rs`) does not yet expose `tmpdir()`; the full impl lives in
+// the un-exported `fs_full` module. Shim it locally — open
+// `RealFS::tmpdir_path()` as a `sys::Dir`, mirroring `RealFS::open_tmp_dir`.
+pub(crate) trait FileSystemTmpdirExt {
+    fn tmpdir(&self) -> sys::Result<sys::Dir>;
+}
+impl FileSystemTmpdirExt for fs::FileSystem {
+    fn tmpdir(&self) -> sys::Result<sys::Dir> {
+        sys::Dir::open(fs::RealFS::tmpdir_path())
+    }
+}
+
+// `bun.argv` is an `Argv` newtype (not `&[&[u8]]`), so
+// `strings::contains_any` can't take it directly. Local helper that scans the
+// process argv for an exact match.
+#[inline]
+fn argv_contains(target: &[u8]) -> bool {
+    bun_core::argv().iter().any(|a| a == target)
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) struct Version {
+    pub(crate) zip_url: Box<[u8]>,
+    pub(crate) tag: Box<[u8]>,
+    pub(crate) size: u32,
+    pub(crate) digest: Integrity,
+}
+
+impl Version {
+    pub(crate) fn name(&self) -> Vec<u8> {
+        if self.tag.len() <= b"bun-v".len() || !self.tag.starts_with(b"bun-v") {
+            if &*self.tag == b"canary" {
+                use crate::cli as Cli;
+                let start_time = Cli::start_time();
+                let bytes = &start_time.to_ne_bytes()[..];
+                let hash = bun_fmt::hex_int_lower::<16>(hash(bytes));
+                return format!("bun-canary-timestamp-{hash}").into_bytes();
+            }
+            return self.tag.to_vec();
+        }
+
+        self.tag[b"bun-v".len()..].to_vec()
+    }
+
+    // "windows" not "win32"; Android folds to "linux" (`SUFFIX_ABI` below adds
+    // "-android", matching `bun-linux-aarch64-android.zip` on the release page).
+    pub(crate) const PLATFORM_LABEL: &'static str = bun_core::env::OS_NAME_NPM;
+
+    pub(crate) const ARCH_LABEL: &'static str = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x64"
+    };
+    pub(crate) const TRIPLET: &'static str =
+        const_format::concatcp!(Version::PLATFORM_LABEL, "-", Version::ARCH_LABEL);
+    const SUFFIX_ABI: &'static str = if Environment::IS_MUSL {
+        "-musl"
+    } else if Environment::IS_ANDROID {
+        "-android"
+    } else {
+        ""
+    };
+    const SUFFIX: &'static str = Version::SUFFIX_ABI;
+    pub(crate) const FOLDER_NAME: &'static str =
+        const_format::concatcp!("bun-", Version::TRIPLET, Version::SUFFIX);
+    pub(crate) const ZIP_FILENAME: &'static str =
+        const_format::concatcp!(Version::FOLDER_NAME, ".zip");
+
+    pub(crate) const PROFILE_FOLDER_NAME: &'static str =
+        const_format::concatcp!("bun-", Version::TRIPLET, Version::SUFFIX, "-profile");
+    pub(crate) const PROFILE_ZIP_FILENAME: &'static str =
+        const_format::concatcp!(Version::PROFILE_FOLDER_NAME, ".zip");
+
+    const CURRENT_VERSION: &'static str =
+        const_format::concatcp!("bun-v", Global::package_json_version);
+
+    pub(crate) fn is_current(&self) -> bool {
+        &*self.tag == Self::CURRENT_VERSION.as_bytes()
+    }
+
+    pub(crate) fn parse_asset_digest(buf: &[u8]) -> Integrity {
+        const PREFIX: &[u8] = b"sha256:";
+        const HEX_LEN: usize = 64;
+        if buf.len() != PREFIX.len() + HEX_LEN || !strings::starts_with(buf, PREFIX) {
+            return Integrity::default();
+        }
+
+        let mut digest = Integrity {
+            tag: IntegrityTag::SHA256,
+            ..Default::default()
+        };
+        for (i, pair) in buf[PREFIX.len()..].as_chunks::<2>().0.iter().enumerate() {
+            match bun_fmt::hex_pair_value(pair[0], pair[1]) {
+                Some(byte) => digest.value[i] = byte,
+                None => return Integrity::default(),
+            }
+        }
+
+        digest
+    }
+}
+
+const GITHUB_URL_Z: &str = const_format::concatcp!(
+    "https://github.com/oven-sh/bun/releases/download/bun-v",
+    Global::package_json_version,
+    "/",
+    Version::ZIP_FILENAME,
+    "\0"
+);
+// Exported C symbol — null-terminated
+// Moved out of `impl Version` — Rust impl blocks cannot hold `static` items.
+// A `const char*` to C++: a reference to an array is one pointer wide.
+#[unsafe(no_mangle)]
+static Bun__githubURL: &[u8; GITHUB_URL_Z.len()] = GITHUB_URL_Z.as_bytes().as_array().unwrap();
+
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) struct UpgradeCommand;
+
+impl UpgradeCommand {
+    const DEFAULT_GITHUB_HEADERS: &'static [u8] = b"Acceptapplication/vnd.github.v3+json";
+
+    pub(crate) fn get_latest_version<const SILENT: bool>(
+        env_loader: &mut DotEnv::Loader,
+        refresher: &mut Progress::Progress,
+        use_profile: bool,
+    ) -> crate::Result<Option<Version>> {
+        let mut headers_buf: Vec<u8> = Self::DEFAULT_GITHUB_HEADERS.to_vec();
+
+        let mut header_entries: headers::EntryList = headers::EntryList::default();
+        let accept = headers::Entry {
+            name: HTTP::ETag::StringPointer {
+                offset: 0,
+                length: u32::try_from(b"Accept".len()).expect("int cast"),
+            },
+            value: HTTP::ETag::StringPointer {
+                offset: u32::try_from(b"Accept".len()).expect("int cast"),
+                length: u32::try_from(b"application/vnd.github.v3+json".len()).expect("int cast"),
+            },
+        };
+        header_entries.append(accept).unwrap_or_oom();
+
+        // Incase they're using a GitHub proxy in e.g. China
+        let mut github_api_domain: &[u8] = b"api.github.com";
+        if let Some(api_domain) = env_loader.map.get(b"GITHUB_API_DOMAIN") {
+            if !api_domain.is_empty() {
+                github_api_domain = api_domain;
+            }
+        }
+
+        // `AsyncHTTP::init_sync` wants `URL<'static>` / `&'static [u8]`, so back
+        // the buffers in the process-lifetime CLI arena.
+        let url_buf: &'static mut Vec<u8> = crate::cli::cli_arena().alloc(Vec::new());
+        url_buf.push_fmt(format_args!(
+            "https://{}/repos/Jarred-Sumner/bun-releases-for-updater/releases/latest",
+            bstr::BStr::new(github_api_domain),
+        ));
+        let api_url = URL::parse(&url_buf[..]);
+
+        if let Some(access_token) = env_loader
+            .map
+            .get(b"GITHUB_TOKEN")
+            .or_else(|| env_loader.map.get(b"GITHUB_ACCESS_TOKEN"))
+        {
+            if !access_token.is_empty() {
+                headers_buf.clear();
+                headers_buf.push_fmt(format_args!(
+                    "{}AuthorizationBearer {}",
+                    bstr::BStr::new(Self::DEFAULT_GITHUB_HEADERS),
+                    bstr::BStr::new(access_token),
+                ));
+                header_entries
+                    .append(headers::Entry {
+                        name: HTTP::ETag::StringPointer {
+                            offset: accept.value.offset + accept.value.length,
+                            length: u32::try_from(b"Authorization".len()).expect("int cast"),
+                        },
+                        value: HTTP::ETag::StringPointer {
+                            offset: u32::try_from(
+                                (accept.value.offset + accept.value.length) as usize
+                                    + b"Authorization".len(),
+                            )
+                            .unwrap(),
+                            length: u32::try_from(b"Bearer ".len() + access_token.len())
+                                .expect("int cast"),
+                        },
+                    })
+                    .unwrap_or_oom();
+            }
+        }
+
+        let metadata_body: &'static mut MutableString =
+            crate::cli::cli_arena().alloc(MutableString::init(2048));
+        let headers_buf: &'static [u8] = crate::cli::cli_dupe(&headers_buf);
+
+        let mut async_http = HTTP::AsyncHTTP::init_sync(
+            HTTP::Method::GET,
+            api_url,
+            header_entries,
+            headers_buf,
+            b"",
+            HTTP::ProxySettings::from_env(env_loader),
+            HTTP::FetchRedirect::Follow,
+        );
+        async_http.client.flags.reject_unauthorized = env_loader.get_tls_reject_unauthorized();
+
+        if !SILENT {
+            async_http.client.progress = Some(&mut *refresher);
+        }
+        let response = async_http.send_sync(metadata_body)?;
+
+        match response.status_code() {
+            404 => return Err(crate::Error::HTTP404),
+            403 => return Err(crate::Error::HTTPForbidden),
+            429 => return Err(crate::Error::HTTPTooManyRequests),
+            499..=599 => return Err(crate::Error::GitHubIsDown),
+            200 => {}
+            _ => return Err(crate::Error::HTTPError),
+        }
+
+        let log = bun_ast::Log::init();
+        let source =
+            bun_ast::Source::init_path_string(b"releases.json", metadata_body.list.as_slice());
+        bun_ast::initialize_store();
+        // `JSON::parse_utf8` needs a bump arena; this is a one-shot
+        // CLI path so use the process-lifetime CLI arena.
+        let bump: &'static Bump = crate::cli::cli_arena();
+        let expr = match JSON::parse_utf8(&source, &log, bump) {
+            Ok(e) => e,
+            Err(err) => {
+                if !SILENT {
+                    refresher.end();
+                    refresher.refresh();
+
+                    if log.has_errors() {
+                        let _ = log.print(Output::error_writer());
+                        Global::exit(1);
+                    } else {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error<r><d>:<r> could not parse the list of releases from GitHub: {}",
+                            err.name()
+                        );
+                        Global::exit(1);
+                    }
+                }
+
+                return Ok(None);
+            }
+        };
+
+        if log.has_errors() {
+            if !SILENT {
+                refresher.end();
+                refresher.refresh();
+
+                let _ = log.print(Output::error_writer());
+                Global::exit(1);
+            }
+
+            return Ok(None);
+        }
+
+        let mut version = Version {
+            zip_url: Box::default(),
+            tag: Box::default(),
+            size: 0,
+            digest: Integrity::default(),
+        };
+
+        if !expr.is_object() {
+            if !SILENT {
+                refresher.end();
+                refresher.refresh();
+
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r><d>:<r> unexpected response from GitHub: expected a JSON object but received {:?}",
+                    core::mem::discriminant(&expr.data)
+                );
+                Global::exit(1);
+            }
+
+            return Ok(None);
+        }
+
+        if let Some(tag_name_) = expr.as_property(b"tag_name") {
+            if let Some(tag_name) = tag_name_.expr.as_utf8_string_literal() {
+                version.tag = Box::<[u8]>::from(tag_name);
+            }
+        }
+
+        if version.tag.is_empty() {
+            if !SILENT {
+                refresher.end();
+                refresher.refresh();
+
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r><d>:<r> unexpected response from GitHub: the release has no <b>tag_name<r>\n{}",
+                    // `version.buf` is still empty at this point;
+                    // print the raw payload instead.
+                    bstr::BStr::new(metadata_body.list.as_slice())
+                );
+                Global::exit(1);
+            }
+
+            return Ok(None);
+        }
+
+        'get_asset: {
+            let Some(assets_) = expr.as_property(b"assets") else {
+                break 'get_asset;
+            };
+            // `bun_ast::Expr` only exposes the raw `EArray` payload,
+            // so unwrap it and iterate `items` directly.
+            let Some(assets) = assets_.expr.data.e_array() else {
+                break 'get_asset;
+            };
+
+            for asset in assets.items.slice() {
+                if let Some(content_type) = asset.as_property(b"content_type") {
+                    let Some(content_type_) = content_type.expr.as_utf8_string_literal() else {
+                        continue;
+                    };
+                    if bun_core::env::IS_DEBUG {
+                        bun_core::prettyln!("Content-type: {}", bstr::BStr::new(content_type_));
+                        Output::flush();
+                    }
+
+                    if content_type_ != b"application/zip" {
+                        continue;
+                    }
+                }
+
+                if let Some(name_) = asset.as_property(b"name") {
+                    if let Some(name) = name_.expr.as_utf8_string_literal() {
+                        if bun_core::env::IS_DEBUG {
+                            let filename = if !use_profile {
+                                Version::ZIP_FILENAME
+                            } else {
+                                Version::PROFILE_ZIP_FILENAME
+                            };
+                            bun_core::prettyln!(
+                                "Comparing {} vs {}",
+                                bstr::BStr::new(name),
+                                filename
+                            );
+                            Output::flush();
+                        }
+
+                        if !use_profile && name != Version::ZIP_FILENAME.as_bytes() {
+                            continue;
+                        }
+                        if use_profile && name != Version::PROFILE_ZIP_FILENAME.as_bytes() {
+                            continue;
+                        }
+
+                        version.zip_url = match asset.as_property(b"browser_download_url") {
+                            Some(p) => match p.expr.as_utf8_string_literal() {
+                                Some(s) => Box::<[u8]>::from(s),
+                                None => break 'get_asset,
+                            },
+                            None => break 'get_asset,
+                        };
+                        if bun_core::env::IS_DEBUG {
+                            bun_core::prettyln!("Found Zip {}", bstr::BStr::new(&*version.zip_url));
+                            Output::flush();
+                        }
+
+                        if let Some(digest_) = asset.as_property(b"digest") {
+                            if let Some(digest) = digest_.expr.as_utf8_string_literal() {
+                                version.digest = Version::parse_asset_digest(digest);
+                            }
+                        }
+
+                        if let Some(size_) = asset.as_property(b"size") {
+                            if let bun_ast::ExprData::ENumber(n) = &size_.expr.data {
+                                version.size = (n.value().ceil() as i32).max(0).unsigned_abs();
+                            }
+                        }
+                        return Ok(Some(version));
+                    }
+                }
+            }
+        }
+
+        if !SILENT {
+            refresher.end();
+            refresher.refresh();
+            bun_core::pretty_errorln!(
+                "Bun v{} is out, but not for this platform ({}) yet.",
+                bstr::BStr::new(&version.name()),
+                Version::TRIPLET
+            );
+
+            Global::exit(0);
+        }
+
+        Ok(None)
+    }
+
+    const EXE_SUFFIX: &'static str = if cfg!(windows) { ".exe" } else { "" };
+
+    const EXE_SUBPATH: &'static str = const_format::concatcp!(
+        Version::FOLDER_NAME,
+        SEP_STR,
+        "bun",
+        UpgradeCommand::EXE_SUFFIX
+    );
+    const PROFILE_EXE_SUBPATH: &'static str = const_format::concatcp!(
+        Version::PROFILE_FOLDER_NAME,
+        SEP_STR,
+        "bun-profile",
+        UpgradeCommand::EXE_SUFFIX
+    );
+
+    const MANUAL_UPGRADE_COMMAND: &'static str = {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        {
+            "curl -fsSL https://bun.com/install | bash"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "powershell -c 'irm bun.sh/install.ps1|iex'"
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows"
+        )))]
+        {
+            // No install script exists for this platform; point at the docs instead.
+            "(no install script for this platform — see https://bun.com/docs/installation)"
+        }
+    };
+
+    #[cold]
+    pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
+        let args = bun_core::argv();
+        if args.len() > 2 {
+            for arg in args.iter().skip(2) {
+                if !strings::contains(arg, b"--") {
+                    bun_core::pretty_error!(
+                        "<r><red>error<r><d>:<r> This command updates Bun itself, and does not take package names.\n<blue>note<r><d>:<r> Use `bun update"
+                    );
+                    for arg_err in args.iter().skip(2) {
+                        bun_core::pretty_error!(" {}", bstr::BStr::new(arg_err));
+                    }
+                    bun_core::pretty_errorln!("` instead.");
+                    Global::exit(1);
+                }
+            }
+        }
+
+        let exit_code = Self::_exec(ctx).unwrap_or_else(|err| {
+            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> bun upgrade failed: {}", err.name());
+            bun_core::note!(
+                "Upgrade manually with: <b>{}<r>",
+                Self::MANUAL_UPGRADE_COMMAND
+            );
+            1
+        });
+        Global::exit(exit_code);
+    }
+
+    /// Returns the exit code.
+    fn _exec(ctx: Command::Context) -> crate::Result<u32> {
+        HTTP::http_thread::init(&Default::default());
+
+        fs::FileSystem::init(None)?;
+        let filesystem = fs::FileSystem::get();
+        let mut env_loader = DotEnv::Loader::init();
+        env_loader.load_process();
+
+        let use_canary: bool = 'brk: {
+            let default_use_canary = Environment::IS_CANARY;
+
+            if default_use_canary && argv_contains(b"--stable") {
+                break 'brk false;
+            }
+
+            break 'brk (env_loader.map.get(b"BUN_CANARY").unwrap_or(b"0") == b"1")
+                || argv_contains(b"--canary")
+                || default_use_canary;
+        };
+
+        let use_profile = argv_contains(b"--profile");
+
+        let mut version: Version = if !use_canary {
+            let refresher = &mut Progress::Progress::default();
+            refresher.start(b"Fetching version tags", 0);
+
+            let Some(version) =
+                Self::get_latest_version::<false>(&mut env_loader, refresher, use_profile)?
+            else {
+                return Ok(0);
+            };
+
+            refresher.end();
+            refresher.refresh();
+
+            if !Environment::IS_CANARY {
+                if version.is_current() {
+                    bun_core::pretty_errorln!(
+                        "<r><green>Congrats!<r> You're already on the latest version of Bun <d>(which is v{})<r>",
+                        bstr::BStr::new(&version.name())
+                    );
+                    Global::exit(0);
+                }
+            }
+
+            if !Environment::IS_CANARY {
+                bun_core::pretty_errorln!(
+                    "<r><b>Bun <cyan>v{}<r> is out<r>! You're on <blue>v{}<r>\n",
+                    bstr::BStr::new(&version.name()),
+                    Global::package_json_version
+                );
+            } else {
+                bun_core::pretty_errorln!(
+                    "<r><b>Downgrading from Bun <blue>{}-canary<r> to Bun <cyan>v{}<r><r>\n",
+                    Global::package_json_version,
+                    bstr::BStr::new(&version.name())
+                );
+            }
+            Output::flush();
+
+            version
+        } else {
+            Version {
+                tag: b"canary"[..].into(),
+                zip_url: const_format::concatcp!(
+                    "https://github.com/oven-sh/bun/releases/download/canary/",
+                    Version::ZIP_FILENAME
+                )
+                .as_bytes()
+                .into(),
+                size: 0,
+                digest: Integrity::default(),
+            }
+        };
+
+        let zip_url_bytes = core::mem::take(&mut version.zip_url);
+        let zip_url = URL::parse(&zip_url_bytes);
+        {
+            let refresher = &mut Progress::Progress::default();
+            refresher.start(b"Downloading", version.size as usize);
+            refresher.root().unit.set(Progress::Unit::Bytes);
+            refresher.refresh();
+            // Store in the process-lifetime CLI arena.
+            let zip_file_buffer: &'static mut MutableString =
+                crate::cli::cli_arena().alloc(MutableString::init(version.size.max(1024) as usize));
+
+            let mut async_http = HTTP::AsyncHTTP::init_sync(
+                HTTP::Method::GET,
+                zip_url,
+                headers::EntryList::default(),
+                b"",
+                b"",
+                HTTP::ProxySettings::from_env(&env_loader),
+                HTTP::FetchRedirect::Follow,
+            );
+            async_http.client.progress = Some(refresher);
+            async_http.client.flags.reject_unauthorized = env_loader.get_tls_reject_unauthorized();
+
+            let response = async_http.send_sync(zip_file_buffer)?;
+
+            match response.status_code() {
+                404 => {
+                    if use_canary {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error:<r> Canary builds are not available for this platform yet\n\n   Release: <cyan>https://github.com/oven-sh/bun/releases/tag/canary<r>\n  Filename: <b>{}<r>\n",
+                            Version::ZIP_FILENAME
+                        );
+                        Global::exit(1);
+                    }
+
+                    return Err(crate::Error::HTTP404);
+                }
+                403 => return Err(crate::Error::HTTPForbidden),
+                429 => return Err(crate::Error::HTTPTooManyRequests),
+                499..=599 => return Err(crate::Error::GitHubIsDown),
+                200 => {}
+                _ => return Err(crate::Error::HTTPError),
+            }
+
+            let bytes = zip_file_buffer.slice();
+
+            refresher.end();
+            refresher.refresh();
+
+            if bytes.is_empty() {
+                bun_core::pretty_errorln!(
+                    "<r><red>error:<r> Failed to download the latest version of Bun. Received empty content"
+                );
+                Global::exit(1);
+            }
+
+            if version.digest.tag.is_supported() && !version.digest.verify(bytes) {
+                bun_core::pretty_errorln!(
+                    "<r><red>error:<r> The file downloaded from {} did not match the checksum reported by the GitHub API for this release.\n<r>note: run <b>bun upgrade<r> again to retry the download",
+                    bstr::BStr::new(&zip_url_bytes)
+                );
+                Global::exit(1);
+            }
+
+            let version_name = version.name();
+
+            if version_name.is_empty()
+                || version_name.as_slice() == b"."
+                || version_name.as_slice() == b".."
+                || strings::index_of_char(&version_name, 0).is_some()
+                || strings::index_of_char(&version_name, b'/').is_some()
+                || strings::index_of_char(&version_name, b'\\').is_some()
+            {
+                Output::err_generic(
+                    "Refusing to use release tag as a directory name: {}",
+                    (bstr::BStr::new(&version_name),),
+                );
+                Global::exit(1);
+            }
+
+            let mut tmpdir_path = bun_paths::Path::resolve_as_os(
+                filesystem.top_level_dir(),
+                fs::RealFS::tmpdir_path(),
+            );
+            let save_dir_: sys::Dir = match sys::Dir::open(&tmpdir_path) {
+                Ok(d) => d,
+                Err(err) => {
+                    Output::err_generic(
+                        "Failed to open temporary directory: {}",
+                        (bstr::BStr::new(err.name()),),
+                    );
+                    Global::exit(1);
+                }
+            };
+
+            let _ = save_dir_.delete_tree(&version_name);
+            let version_name_z = bun_core::ZBox::from_bytes(&version_name);
+            if let Err(err) = sys::mkdirat(&save_dir_, version_name_z.as_zstr(), 0o700) {
+                Output::err_generic(
+                    "Failed to create temporary directory: {}",
+                    (bstr::BStr::new(err.name()),),
+                );
+                Global::exit(1);
+            }
+            let save_dir_it = match save_dir_.open_at(&version_name) {
+                Ok(d) => d,
+                Err(err) => {
+                    Output::err_generic(
+                        "Failed to open temporary directory: {}",
+                        (bstr::BStr::new(err.name()),),
+                    );
+                    Global::exit(1);
+                }
+            };
+            let save_dir: sys::Dir = save_dir_it;
+
+            tmpdir_path.push(&version_name);
+            let tmpdir_z: &ZStr = &tmpdir_path;
+            let _ = sys::chdir(tmpdir_z);
+
+            let exe: &[u8] = if use_profile {
+                Self::PROFILE_EXE_SUBPATH.as_bytes()
+            } else {
+                Self::EXE_SUBPATH.as_bytes()
+            };
+
+            let zip = Input::Memory(Arc::new(core::mem::take(&mut zip_file_buffer.list)));
+            // The executable has to run for all who share the installation.
+            let umask = sys::umask(0o022);
+            let unzipped =
+                bun_archive::zip::extract(zip, tmpdir_z.as_bytes(), None, None, <_>::default());
+            sys::umask(umask);
+            if let Err(err) = unzipped {
+                let _ = save_dir.delete_children();
+                bun_core::pretty_errorln!(
+                    "<r><red>error:<r> Failed to unzip the download: {}",
+                    bun_fmt::EscapeControlChars(err)
+                );
+                return Ok(1);
+            }
+            let unpacked = sys::DeleteTreeOnDrop::new(&save_dir_, version_name_z);
+            {
+                let verify_argv: [&[u8]; 2] = [
+                    exe,
+                    if use_canary {
+                        b"--revision"
+                    } else {
+                        b"--version"
+                    },
+                ];
+
+                // Diagnostic output is capped at 512 bytes by slicing the captured
+                // stdout below (`..min(len, 512)`).
+                let result: spawn_sync::Result = 'spawn: {
+                    let spawned = spawn_sync::spawn(&spawn_sync::Options {
+                        argv: build_argv(&verify_argv),
+                        envp: None,
+                        cwd: Box::<[u8]>::from(tmpdir_z.as_bytes()),
+                        stdout: spawn_sync::SyncStdio::Buffer,
+                        stderr: spawn_sync::SyncStdio::Ignore,
+                        stdin: spawn_sync::SyncStdio::Ignore,
+                        ..Default::default()
+                    });
+                    // Any spawn-time failure (allocator/OOM surfaces as
+                    // `crate::Error`, posix_spawn surfaces as
+                    // `bun_sys::Error`) → same diagnostic + cleanup.
+                    let err_name: &'static [u8] = match spawned {
+                        Ok(Ok(r)) => break 'spawn r,
+                        Ok(Err(sys_err)) => sys_err.name(),
+                        Err(core_err) => core_err.name().as_bytes(),
+                    };
+
+                    // The spawn path may report a missing file as either
+                    // `FileNotFound` or `ENOENT`; accept both.
+                    if err_name == b"FileNotFound" || err_name == b"ENOENT" {
+                        // We already chdir'd to tmpdir, so the relative `exe` path works.
+                        if sys::exists(exe) {
+                            // On systems like NixOS, the FileNotFound is actually the system-wide linker,
+                            // as they do not have one (most systems have it at a known path). This is how
+                            // ChildProcess returns FileNotFound despite the actual
+                            //
+                            // In these cases, prebuilt binaries from GitHub will never work without
+                            // extra patching, so we will print a message deferring them to their system
+                            // package manager.
+                            bun_core::pretty_errorln!(
+                                "<r><red>error<r><d>:<r> 'bun upgrade' is unsupported on systems without ld\n\nYou are likely on an immutable system such as NixOS, where dynamic\nlibraries are stored in a global cache.\n"
+                            );
+                            bun_core::note!("Upgrade Bun with your system's package manager");
+                            return Ok(1);
+                        }
+                    }
+
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> Failed to verify Bun (code: {})<r>",
+                        bstr::BStr::new(err_name)
+                    );
+                    return Ok(1);
+                };
+
+                if !result.status.is_ok() {
+                    let exit_code: u32 = match &result.status {
+                        Status::Exited(e) => u32::from(e.code),
+                        Status::Signaled(sig) => 128 + u32::from(*sig),
+                        _ => 1,
+                    };
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> failed to verify Bun<r> (exit code: {})",
+                        exit_code
+                    );
+                    return Ok(1);
+                }
+
+                // It should run successfully
+                // but we don't care about the version number if we're doing a canary build
+                if use_canary {
+                    let version_string = result.stdout.as_slice();
+                    if let Some(i) = strings::index_of_char(version_string, b'+') {
+                        version.tag = version_string[(i as usize + 1)..].into();
+                    }
+                } else {
+                    let mut version_string = result.stdout.as_slice();
+                    if let Some(i) = strings::index_of_char(version_string, b' ') {
+                        version_string = &version_string[..i as usize];
+                    }
+
+                    let trimmed = bun_core::trim(version_string, b" \n\r\t");
+                    if trimmed != version_name.as_slice() {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error<r>: The downloaded version of Bun (<red>{}<r>) doesn't match the expected version (<b>{}<r>)<r>. Cancelled upgrade",
+                            bstr::BStr::new(&version_string[..version_string.len().min(512)]),
+                            bstr::BStr::new(&version_name)
+                        );
+                        return Ok(1);
+                    }
+                }
+            }
+
+            // Keep the `&ZStr` form for Windows `sys::rename` (needs
+            // a NUL-terminated path); `destination_executable` (bytes view) is
+            // used everywhere else.
+            let destination_executable_z: &ZStr = bun_core::self_exe_path()
+                .map_err(|_| crate::Error::UpgradeFailedMissingExecutable)?;
+            let destination_executable: &[u8] = destination_executable_z.as_bytes();
+            if destination_executable.len() >= bun_paths::MAX_PATH_BYTES {
+                return Err(crate::Error::PathTooLong);
+            }
+
+            // NUL is no separator, so the base name of the path with its NUL keeps the NUL.
+            let target_filename = ZStr::from_slice_with_nul(bun_paths::basename(
+                destination_executable_z.as_bytes_with_nul(),
+            ));
+            let target_dirname = bun_paths::dirname(destination_executable)
+                .ok_or(crate::Error::UpgradeFailedBecauseOfMissingExecutableDir)?;
+            let target_dir_it = match sys::Dir::open(target_dirname) {
+                Ok(d) => d,
+                Err(err) => {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error:<r> Failed to open Bun's install directory {}: {}",
+                        bstr::BStr::new(target_dirname),
+                        bstr::BStr::new(err.name())
+                    );
+                    return Ok(1);
+                }
+            };
+            let target_dir: sys::Dir = target_dir_it;
+
+            let exe_z: &ZStr = &bun_paths::Path::from(exe);
+
+            if use_canary {
+                // Check if the versions are the same
+                let target_stat = match sys::fstatat(&target_dir, target_filename) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error:<r> could not stat the installed bun {}: {}",
+                            bstr::BStr::new(destination_executable),
+                            bstr::BStr::new(err.name())
+                        );
+                        return Ok(1);
+                    }
+                };
+
+                let dest_stat = match sys::fstatat(&save_dir, exe_z) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error:<r> could not stat the downloaded bun {}: {}",
+                            bstr::BStr::new(exe),
+                            bstr::BStr::new(err.name())
+                        );
+                        return Ok(1);
+                    }
+                };
+
+                if target_stat.st_size == dest_stat.st_size && target_stat.st_size > 0 {
+                    let mut input_buf = vec![0u8; target_stat.st_size as usize];
+
+                    let target_hash = hash(
+                        match target_dir
+                            .open_file(target_filename.as_bytes(), sys::O::RDONLY, 0)
+                            .and_then(|f| f.read_all(&mut input_buf))
+                        {
+                            Ok(n) => &input_buf[..n],
+                            Err(err) => {
+                                bun_core::pretty_errorln!(
+                                    "<r><red>error:<r> Failed to read the installed bun {}: {}",
+                                    bstr::BStr::new(destination_executable),
+                                    bstr::BStr::new(err.name())
+                                );
+                                return Ok(1);
+                            }
+                        },
+                    );
+
+                    let source_hash = hash(
+                        match save_dir
+                            .open_file(exe, sys::O::RDONLY, 0)
+                            .and_then(|f| f.read_all(&mut input_buf))
+                        {
+                            Ok(n) => &input_buf[..n],
+                            Err(err) => {
+                                bun_core::pretty_errorln!(
+                                    "<r><red>error:<r> Failed to read the downloaded bun {}: {}",
+                                    bstr::BStr::new(exe),
+                                    bstr::BStr::new(err.name())
+                                );
+                                return Ok(1);
+                            }
+                        },
+                    );
+
+                    if target_hash == source_hash {
+                        bun_core::pretty_errorln!(
+                            "<r><green>Congrats!<r> You're already on the latest <b>canary<r><green> build of Bun\n\nTo downgrade to the latest stable release, run <b><cyan>bun upgrade --stable<r>\n"
+                        );
+                        return Ok(0);
+                    }
+                }
+            }
+
+            if env_loader.map.get(b"BUN_DRY_RUN").is_none() {
+                // TODO: left on disk. A running exe cannot be removed, and a subprocess to do it opens a terminal window that steals focus.
+                #[cfg(windows)]
+                let outdated_filename = {
+                    // On Windows, we cannot replace the running executable directly.
+                    // we rename the old executable to a temporary name, and then move the new executable to the old name.
+                    // This is because Windows locks the executable while it's running.
+                    let buf = format!(
+                        "{}\\{}.outdated",
+                        bstr::BStr::new(target_dirname),
+                        bstr::BStr::new(target_filename.as_bytes())
+                    )
+                    .into_bytes();
+                    // Owned NUL-terminated string.
+                    let outdated_filename = bun_core::ZBox::from_vec(buf);
+                    if let Err(err) = sys::rename(destination_executable_z, &outdated_filename) {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error:<r> Failed to rename current executable {}",
+                            bstr::BStr::new(err.name())
+                        );
+                        return Ok(1);
+                    }
+                    outdated_filename
+                };
+
+                if let Err(err) =
+                    sys::move_file_z(save_dir.fd(), exe_z, target_dir.fd(), target_filename)
+                {
+                    #[cfg(windows)]
+                    {
+                        // Attempt to restore the old executable. If this fails, the user will be left without a working copy of bun.
+                        if sys::rename(&outdated_filename, destination_executable_z).is_err() {
+                            Output::err_generic(
+                                "Failed to move the new version of Bun to {}: {}",
+                                (
+                                    bstr::BStr::new(destination_executable),
+                                    bstr::BStr::new(err.name()),
+                                ),
+                            );
+                            Output::err_generic(
+                                "Failed to restore the working copy of Bun. The installation is now corrupt",
+                                (),
+                            );
+                            bun_core::note!(
+                                "Reinstall Bun manually with: <b>{}<r>",
+                                Self::MANUAL_UPGRADE_COMMAND
+                            );
+                            return Ok(1);
+                        }
+                    }
+
+                    Output::err_generic(
+                        "Failed to move the new version of Bun to {}: {}",
+                        (
+                            bstr::BStr::new(destination_executable),
+                            bstr::BStr::new(err.name()),
+                        ),
+                    );
+                    bun_core::note!(
+                        "Reinstall Bun manually with: <b>{}<r>",
+                        Self::MANUAL_UPGRADE_COMMAND
+                    );
+                    return Ok(1);
+                }
+            }
+
+            // It can hold the old executable now, which a running `bun --watch` restarts from.
+            unpacked.keep();
+
+            // Ensure completions are up to date.
+            {
+                let completions_argv: [&[u8]; 2] = [target_filename.as_bytes(), b"completions"];
+
+                env_loader.map.put(b"IS_BUN_AUTO_UPDATE", b"true");
+                let envp = env_loader.map.to_envp();
+                // Output is buffered and silently dropped along with any spawn error.
+                let _ = spawn_sync::spawn(&spawn_sync::Options {
+                    argv: build_argv(&completions_argv),
+                    envp: Some(envp.as_list()),
+                    cwd: Box::<[u8]>::from(target_dirname),
+                    stdout: spawn_sync::SyncStdio::Buffer,
+                    stderr: spawn_sync::SyncStdio::Buffer,
+                    stdin: spawn_sync::SyncStdio::Ignore,
+                    ..Default::default()
+                });
+            }
+
+            Output::print_start_end(ctx.start_time, bun_core::time::nano_timestamp());
+
+            if use_canary {
+                bun_core::pretty_errorln!(
+                    "<r> Upgraded.\n\n<b><green>Welcome to Bun's latest canary build!<r>\n\nReport any bugs:\n\n    https://github.com/oven-sh/bun/issues\n\nChangelog:\n\n    https://github.com/oven-sh/bun/compare/{}...{}\n",
+                    Environment::GIT_SHA_SHORT,
+                    bstr::BStr::new(&*version.tag)
+                );
+            } else {
+                let bun_v = const_format::concatcp!("bun-v", Global::package_json_version);
+
+                bun_core::pretty_errorln!(
+                    "<r> Upgraded.\n\n<b><green>Welcome to Bun v{}!<r>\n\nWhat's new in Bun v{}:\n\n    <cyan>https://bun.com/blog/release-notes/{}<r>\n\nReport any bugs:\n\n    https://github.com/oven-sh/bun/issues\n\nCommit log:\n\n    https://github.com/oven-sh/bun/compare/{}...{}\n",
+                    bstr::BStr::new(&version_name),
+                    bstr::BStr::new(&version_name),
+                    bstr::BStr::new(&*version.tag),
+                    bun_v,
+                    bstr::BStr::new(&*version.tag)
+                );
+            }
+
+            Output::flush();
+        }
+
+        Ok(0)
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) mod upgrade_js_bindings {
+    #[cfg(windows)]
+    use super::*;
+
+    // Process-global, not threadlocal: if open/close are invoked from different
+    // threads (main vs worker VM) a `thread_local!` would make the close see
+    // `None` and leak the HANDLE. Use a `RacyCell`; access is test-only and
+    // effectively single-threaded.
+    #[cfg(windows)]
+    static TEMPDIR_FD: bun_core::RacyCell<Option<sys::File>> = bun_core::RacyCell::new(None);
+
+    /// For testing upgrades when the temp directory has an open handle without FILE_SHARE_DELETE.
+    /// Windows only
+    pub(crate) fn open_temp_dir_without_sharing_delete() {
+        #[cfg(windows)]
+        {
+            use sys::windows as w;
+
+            let tmpdir = bun_paths::OSPath::from(fs::RealFS::get_default_temp_dir());
+            let Ok(path) = sys::normalize_path_windows(sys::Fd::INVALID, &tmpdir) else {
+                return;
+            };
+
+            let options = sys::NtCreateFileOptions {
+                access_mask: w::STANDARD_RIGHTS_READ
+                    | w::FILE_READ_ATTRIBUTES
+                    | w::FILE_READ_EA
+                    | w::SYNCHRONIZE
+                    | w::FILE_TRAVERSE,
+                disposition: w::FILE_OPEN,
+                options: w::FILE_DIRECTORY_FILE
+                    | w::FILE_SYNCHRONOUS_IO_NONALERT
+                    | w::FILE_OPEN_FOR_BACKUP_INTENT,
+                attributes: 0,
+                sharing_mode: w::FILE_SHARE_READ | w::FILE_SHARE_WRITE,
+            };
+            if let Ok(handle) = w::NtCreateFile(None, &path, options) {
+                // SAFETY: test-only helper; access is single-threaded (JS thread).
+                unsafe { TEMPDIR_FD.write(Some(handle.into())) };
+            }
+        }
+    }
+
+    pub(crate) fn close_temp_dir_handle() {
+        #[cfg(windows)]
+        {
+            // SAFETY: test-only helper; access is single-threaded (JS thread).
+            unsafe { TEMPDIR_FD.write(None) };
+        }
+    }
+}

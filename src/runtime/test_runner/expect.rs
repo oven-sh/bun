@@ -1,0 +1,2528 @@
+use core::cell::Cell;
+use core::fmt;
+
+use bun_core::Output;
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
+use bun_jsc::bun_string_jsc;
+use bun_jsc::{
+    JSGlobalObject, JSValue, JsError, JsResult,
+    ConsoleObject, JSFunction, JSPropertyIterator,
+};
+use bun_jsc::{JsClass as _, StringJsc as _};
+use bun_jsc::js_promise;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_core::strings;
+use bun_ptr::RefPtr;
+
+use super::bun_test::{self, Flavor};
+use super::diff_format::DiffFormatter;
+use super::execution::ExpectAssertions;
+use super::jest::Jest;
+use super::pretty_format::JestPrettyFormat;
+use super::snapshot::{Format as SnapshotFormat, InlineIndent, Outcome as SnapshotOutcome};
+use self::expect_deferred::{Asked, ExpectDeferred, MatcherCall, Pass, Question, Settled};
+use self::matcher::{EXPECTED, Matcher, NO_PARAMS, Verdict, fail, params};
+use self::snapshots::fail_outside_of_a_test;
+pub(crate) use crate::generated_bindgen::expect::js_Expect as js;
+use crate::generated_bindgen::expect::{
+    self as generated, js_ExpectAny, js_ExpectArrayContaining, js_ExpectCloseTo, js_ExpectCustomAsymmetricMatcher,
+    js_ExpectMatcherUtils, js_ExpectObjectContaining, js_ExpectStringContaining,
+    js_ExpectStringMatching,
+};
+
+#[path = "expect/addEqualityTesters.rs"]
+mod add_equality_testers;
+mod collections;
+mod equality;
+#[path = "expect_deferred.rs"]
+pub(crate) mod expect_deferred;
+#[path = "expect/getState.rs"]
+pub(crate) mod get_state;
+mod matcher;
+mod mock;
+mod mock_calls;
+mod mock_results;
+mod numbers;
+mod predicates;
+mod snapshots;
+mod text;
+mod to_throw;
+
+pub(crate) trait JSValueTestExt {
+    fn is_reg_exp(self) -> bool;
+}
+
+impl JSValueTestExt for JSValue {
+    #[inline]
+    fn is_reg_exp(self) -> bool {
+        self.js_type() == bun_jsc::JSType::RegExpObject
+    }
+}
+
+/// Prints values for the message of an error.
+#[cold]
+#[inline(never)]
+pub(crate) fn make_formatter(global: &JSGlobalObject) -> ConsoleObject::Formatter<'_> {
+    let mut formatter = ConsoleObject::Formatter::new(global);
+    formatter.quote_strings = true;
+    formatter.dom_printer = Some(super::dom_format::print_in_message);
+    formatter
+}
+
+fn show(global: &JSGlobalObject, value: JSValue) -> impl fmt::Display {
+    fmt::from_fn(move |f| fmt::Display::fmt(&value.to_fmt(&mut make_formatter(global)), f))
+}
+
+pub(crate) fn show_unquoted(global: &JSGlobalObject, value: JSValue) -> impl fmt::Display {
+    fmt::from_fn(move |f| {
+        let mut formatter = make_formatter(global);
+        formatter.quote_strings = false;
+        fmt::Display::fmt(&value.to_fmt(&mut formatter), f)
+    })
+}
+
+macro_rules! throw_pretty_static {
+    ($global:expr, $template:literal $(,)?) => {
+        if Output::enable_ansi_colors_stderr() {
+            $global.throw(format_args!(bun_core::pretty_fmt!($template, true)))
+        } else {
+            $global.throw(format_args!(bun_core::pretty_fmt!($template, false)))
+        }
+    };
+}
+
+/// https://jestjs.io/docs/expect
+// To support async tests, we need to track the test ID
+// Every JS-exposed method takes `&self`; the only
+// fields mutated post-construction (`flags`, via the `.not`/`.resolves`/`.rejects`
+// chaining getters, and `matcher_ran`) are `Cell`-wrapped. `parent` and `custom_label` are
+// read-only after `call()` constructs the wrapper.
+pub(crate) struct Expect {
+    pub(crate) flags: Cell<Flags>,
+    /// A matcher has run since `.not` was last read, so the next `.not` is a new chain on a kept `expect()`, not `.not.not`.
+    pub(crate) matcher_ran: Cell<bool>,
+    pub(crate) parent: Option<RefPtr<bun_test::RefData>>,
+    pub(crate) custom_label: bun_core::String,
+}
+
+
+// Stored packed inside `Flags(u8)` bits 0..2, so `repr(u8)` here only
+// governs the standalone discriminant size.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Promise {
+    #[default]
+    None = 0,
+    Resolves = 1,
+    Rejects = 2,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AsymmetricMatcherConstructorType {
+    #[default]
+    None = 0,
+    Symbol = 1,
+    String = 2,
+    Object = 3,
+    Array = 4,
+    BigInt = 5,
+    Boolean = 6,
+    Number = 7,
+    Promise = 8,
+    InstanceOf = 9,
+}
+
+unsafe extern "C" {
+    safe fn AsymmetricMatcherConstructorType__fromJS(
+        global_object: &JSGlobalObject,
+        value: JSValue,
+    ) -> i8;
+}
+
+impl AsymmetricMatcherConstructorType {
+    fn from_js(global_object: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
+        // C++ side opens `DECLARE_THROW_SCOPE` and returns -1 ⟺ threw; under
+        // `BUN_JSC_validateExceptionChecks=1` its dtor sets `m_needExceptionCheck`, so
+        // open a validation scope here and assert the sentinel/exception biconditional
+        // (`AsymmetricMatcherConstructorType__fromJS` is `zero_is_throw`-shaped
+        // with -1 as the sentinel).
+        bun_jsc::validation_scope!(scope, global_object);
+        let result = AsymmetricMatcherConstructorType__fromJS(global_object, value);
+        scope.assert_exception_presence_matches(result == -1);
+        Ok(match result {
+            -1 => return Err(JsError::Thrown),
+            1 => Self::Symbol,
+            2 => Self::String,
+            3 => Self::Object,
+            4 => Self::Array,
+            5 => Self::BigInt,
+            6 => Self::Boolean,
+            7 => Self::Number,
+            8 => Self::Promise,
+            9 => Self::InstanceOf,
+            // C++ contract: any non-(-1) value is one of the above; treat
+            // 0 (and any future unknown) as `None` rather than UB.
+            _ => Self::None,
+        })
+    }
+}
+
+/// note: keep this struct in sync with C++ implementation (at bindings.cpp)
+// Bit layout: promise (bits 0..2), not (bit 2), asymmetric_matcher_constructor_type (bits 3..7), soft (bit 7).
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Flags(pub(crate) u8);
+
+pub(crate) type FlagsCppType = u8;
+const _: () = assert!(core::mem::size_of::<Flags>() == core::mem::size_of::<FlagsCppType>());
+
+impl Flags {
+    const PROMISE_MASK: u8 = 0b0000_0011;
+    const NOT_MASK: u8 = 0b0000_0100;
+    const AMCT_MASK: u8 = 0b0111_1000;
+    const AMCT_SHIFT: u8 = 3;
+    const SOFT_MASK: u8 = 0b1000_0000;
+
+    #[inline]
+    pub(crate) fn promise(self) -> Promise {
+        // The bit pattern 3 is representable in the packed bits but
+        // is not a valid discriminant — transmuting it would be instant UB. `Flags` is fed from C++ via
+        // `from_bitset`/`decode`, so the bits are not statically constrained.
+        match self.0 & Self::PROMISE_MASK {
+            1 => Promise::Resolves,
+            2 => Promise::Rejects,
+            // 3 is `poll()`.
+            _ => Promise::None,
+        }
+    }
+    #[inline]
+    pub(crate) fn set_promise(&mut self, p: Promise) {
+        self.0 = (self.0 & !Self::PROMISE_MASK) | (p as u8);
+    }
+    #[inline]
+    pub(crate) fn not(self) -> bool {
+        (self.0 & Self::NOT_MASK) != 0
+    }
+    #[inline]
+    pub(crate) fn set_not(&mut self, v: bool) {
+        self.0 = (self.0 & !Self::NOT_MASK) | ((v as u8) << 2);
+    }
+    #[inline]
+    pub(crate) fn asymmetric_matcher_constructor_type(self) -> AsymmetricMatcherConstructorType {
+        // Values 10..=15 are representable in the packed bits but are not
+        // valid discriminants, and `Flags` arrives from C++ via `from_bitset`, so
+        // a checked match is required (transmute would be UB).
+        match (self.0 & Self::AMCT_MASK) >> Self::AMCT_SHIFT {
+            0 => AsymmetricMatcherConstructorType::None,
+            1 => AsymmetricMatcherConstructorType::Symbol,
+            2 => AsymmetricMatcherConstructorType::String,
+            3 => AsymmetricMatcherConstructorType::Object,
+            4 => AsymmetricMatcherConstructorType::Array,
+            5 => AsymmetricMatcherConstructorType::BigInt,
+            6 => AsymmetricMatcherConstructorType::Boolean,
+            7 => AsymmetricMatcherConstructorType::Number,
+            8 => AsymmetricMatcherConstructorType::Promise,
+            9 => AsymmetricMatcherConstructorType::InstanceOf,
+            _ => AsymmetricMatcherConstructorType::None,
+        }
+    }
+    #[inline]
+    pub(crate) fn set_asymmetric_matcher_constructor_type(&mut self, t: AsymmetricMatcherConstructorType) {
+        self.0 = (self.0 & !Self::AMCT_MASK) | ((t as u8) << Self::AMCT_SHIFT);
+    }
+    /// `expect.poll()` can't be combined with `.resolves` / `.rejects`, so it reuses the spare promise bit pattern.
+    #[inline]
+    pub(crate) fn poll(self) -> bool {
+        (self.0 & Self::PROMISE_MASK) == Self::PROMISE_MASK
+    }
+    #[inline]
+    pub(crate) fn soft(self) -> bool {
+        (self.0 & Self::SOFT_MASK) != 0
+    }
+    /// No `.resolves`, `.rejects`, `poll` or `soft`, so `call_matcher` can take its fast path.
+    #[inline]
+    pub(crate) fn is_plain(self) -> bool {
+        (self.0 & (Self::PROMISE_MASK | Self::SOFT_MASK)) == 0
+    }
+
+    #[inline]
+    pub(crate) fn encode(self) -> FlagsCppType {
+        self.0
+    }
+}
+
+impl Expect {
+    /// R-2 helper: read-modify-write the packed `Cell<Flags>` through `&self`.
+    #[inline]
+    pub(crate) fn update_flags(&self, f: impl FnOnce(&mut Flags)) {
+        let mut v = self.flags.get();
+        f(&mut v);
+        self.flags.set(v);
+    }
+
+    fn increment_expect_call_counter(&self) {
+        self.add_to_expect_call_counter(1);
+    }
+
+    #[optimize(size)]
+    fn add_to_expect_call_counter(&self, count: i32) {
+        let Some(parent) = self.parent.as_ref() else { return }; // not in bun:test
+        let Some(buntest) = parent.bun_test() else { return }; // the test file this expect() call was for is no longer
+        if let Some(sequence) = parent.phase.sequence(&buntest) {
+            // found active sequence
+            sequence.expect_call_count.update(|calls| calls.saturating_add_signed(count));
+        } else {
+            // in concurrent group or otherwise failed to get the sequence; increment the expect call count in the reporter directly
+            buntest.reporter.update_summary(|s| s.expectations = s.expectations.saturating_add_signed(count));
+        }
+    }
+
+    pub(crate) fn bun_test(&self) -> Option<bun_test::BunTestPtr> {
+        let parent = self.parent.as_ref()?;
+        parent.bun_test()
+    }
+
+    pub(crate) fn get_not<'a>(&self, this_value: JsWrapper<'a, Self>) -> JsWrapper<'a, Self> {
+        let is_new_chain = self.matcher_ran.replace(false);
+        // Vitest's `.not` only turns negation on, so its `.not.not` is still negated.
+        let not = !self.flags.get().not() || is_new_chain || self.is_vitest();
+        self.update_flags(|f| f.set_not(not));
+        this_value
+    }
+
+    pub(crate) fn get_resolves<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
+        if self.flags.get().poll() {
+            return Err(heap.error(format_args!("expect.poll() does not support .resolves")));
+        }
+        match self.flags.get().promise() {
+            Promise::Resolves | Promise::None => self.update_flags(|f| f.set_promise(Promise::Resolves)),
+            Promise::Rejects => {
+                return Err(heap.error(format_args!("Cannot chain .resolves() after .rejects()")));
+            }
+        }
+        Ok(this_value)
+    }
+
+    pub(crate) fn get_rejects<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
+        if self.flags.get().poll() {
+            return Err(heap.error(format_args!("expect.poll() does not support .rejects")));
+        }
+        match self.flags.get().promise() {
+            Promise::None | Promise::Rejects => self.update_flags(|f| f.set_promise(Promise::Rejects)),
+            Promise::Resolves => {
+                return Err(heap.error(format_args!("Cannot chain .rejects() after .resolves()")));
+            }
+        }
+        Ok(this_value)
+    }
+
+    /// A promise that settles the way `await value` would, or `None` if `value` isn't thenable.
+    #[optimize(size)]
+    fn promise_to_await<'a>(global_this: &'a JSGlobalObject, value: &'a JSValue) -> JsResult<Option<bun_jsc::AnyPromise<'a>>> {
+        if let Some(promise) = value.as_any_promise() {
+            promise.set_handled(global_this.vm());
+            if promise.status() != js_promise::Status::Pending {
+                return Ok(Some(promise));
+            }
+        }
+        let adopted = bun_jsc::JSPromise::create(global_this);
+        adopted.set_handled();
+        adopted.resolve(global_this, *value)?;
+        // A thenable's `then` only runs in a microtask, so `adopted` is already fulfilled only if `value` isn't thenable.
+        Ok((adopted.status() != js_promise::Status::Fulfilled).then_some(bun_jsc::AnyPromise(adopted)))
+    }
+
+    pub(crate) fn is_asymmetric_matcher(value: JSValue) -> bool {
+        if value.is::<ExpectCustomAsymmetricMatcher>() { return true; }
+        if value.is::<ExpectAny>() { return true; }
+        if value.is::<ExpectAnything>() { return true; }
+        if value.is::<ExpectStringMatching>() { return true; }
+        if value.is::<ExpectCloseTo>() { return true; }
+        if value.is::<ExpectObjectContaining>() { return true; }
+        if value.is::<ExpectStringContaining>() { return true; }
+        if value.is::<ExpectArrayContaining>() { return true; }
+        false
+    }
+
+    /// Called by C++ when matching with asymmetric matchers
+    #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn Expect_readFlagsAndProcessPromise(
+        instance_value: JSValue,
+        global_this: &JSGlobalObject,
+        out_flags: &mut FlagsCppType,
+        value: &mut JSValue,
+        any_constructor_type: &mut u8,
+    ) -> bool {
+        let flags: Flags = if let Some(instance) = instance_value.as_class_ref::<ExpectCustomAsymmetricMatcher>() {
+            instance.flags
+        } else if let Some(instance) = instance_value.as_class_ref::<ExpectAny>() {
+            *any_constructor_type = instance.flags.asymmetric_matcher_constructor_type() as u8;
+            instance.flags
+        } else if let Some(instance) = instance_value.as_class_ref::<ExpectAnything>() {
+            instance.flags
+        } else if let Some(instance) = instance_value.as_class_ref::<ExpectStringMatching>() {
+            instance.flags
+        } else if let Some(instance) = instance_value.as_class_ref::<ExpectCloseTo>() {
+            instance.flags
+        } else if let Some(instance) = instance_value.as_class_ref::<ExpectObjectContaining>() {
+            instance.flags
+        } else if let Some(instance) = instance_value.as_class_ref::<ExpectStringContaining>() {
+            instance.flags
+        } else if let Some(instance) = instance_value.as_class_ref::<ExpectArrayContaining>() {
+            instance.flags
+        } else {
+            Flags::default()
+        };
+
+        *out_flags = flags.encode();
+
+        if flags.promise() == Promise::None {
+            return true;
+        }
+        let received = *value;
+        let question = Question { asked: Asked::Promise, who: JSValue::UNDEFINED, what: received };
+        let settled = Pass::settled(global_this, question, &mut || {
+            Ok(Self::promise_to_await(global_this, &received)?.map_or(JSValue::UNDEFINED, bun_jsc::AnyPromise::as_value))
+        });
+        match (settled, flags.promise()) {
+            (Ok(Settled::Fulfilled(settled)), Promise::Resolves) | (Ok(Settled::Rejected(settled)), Promise::Rejects) => {
+                *value = settled;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_in_vitest_test(&self, buntest: &bun_test::BunTest) -> bool {
+        let Some(parent) = self.parent.as_ref() else { return false };
+        let test = parent.phase.sequence(buntest).and_then(|sequence| sequence.test_entry);
+        let entry = test.or_else(|| parent.phase.entry(buntest));
+        entry.is_some_and(|entry| buntest.entry_of(entry).calling.is_vitest())
+    }
+
+    /// Whether to side with Vitest where it and Jest disagree: the running test was registered through `"vitest"`.
+    pub(crate) fn is_vitest(&self) -> bool {
+        self.bun_test().is_some_and(|buntest| self.is_in_vitest_test(&buntest))
+    }
+
+    pub(crate) fn call(cx: &mut JsScope<'_>, value: JsLocal<'_>, message: JsLocal<'_>) -> JsResult<JSValue> {
+        Self::call_in(cx.global(), value.to_js(), message.to_js(), None)
+    }
+
+    /// `state` is the test this `expect()` belongs to (a test context's bound `expect`). `None` means the running test.
+    pub(crate) fn call_in(
+        global_this: &JSGlobalObject,
+        value: JSValue,
+        message: JSValue,
+        state: Option<bun_test::RefDataValue>,
+    ) -> JsResult<JSValue> {
+
+        let mut custom_label = bun_core::String::EMPTY;
+        if message.is_string() || message.implements_to_string(global_this)? {
+            custom_label = message.to_bun_string(global_this)?;
+        }
+
+        let active_execution_entry_ref = if let Some(buntest) = bun_test::clone_active_strong() {
+            let state = state.unwrap_or_else(|| buntest.get_current_state_data());
+            Some(bun_test::BunTest::ref_(&buntest, state))
+        } else {
+            None
+        };
+        // The ref moves into `Expect` below and `to_js()` is infallible, so
+        // there is no error path between ref creation and the wrapper taking
+        // ownership.
+
+        let expect = Expect {
+            flags: Cell::new(Flags::default()),
+            matcher_ran: Cell::new(false),
+            custom_label,
+            parent: active_execution_entry_ref,
+        };
+        let expect_js_value = expect.to_js(global_this);
+        js::captured_value_set_cached(expect_js_value, global_this, value);
+        global_this.bun_vm().auto_garbage_collect();
+        Ok(expect_js_value)
+    }
+
+    #[optimize(size)]
+    fn call_with_flags(
+        global_this: &JSGlobalObject,
+        value: JSValue,
+        message: JSValue,
+        state: Option<bun_test::RefDataValue>,
+        flags: u8,
+    ) -> JsResult<JSValue> {
+        let expect_js_value = Self::call_in(global_this, value, message, state)?;
+        if let Some(expect) = expect_js_value.as_class_ref::<Expect>() {
+            expect.update_flags(|f| f.0 |= flags);
+        }
+        Ok(expect_js_value)
+    }
+
+    pub(crate) fn soft(cx: &mut JsScope<'_>, value: JsLocal<'_>, message: JsLocal<'_>) -> JsResult<JSValue> {
+        Self::soft_in(cx.global(), value.to_js(), message.to_js(), None)
+    }
+
+    pub(crate) fn soft_in(
+        global_this: &JSGlobalObject,
+        value: JSValue,
+        message: JSValue,
+        state: Option<bun_test::RefDataValue>,
+    ) -> JsResult<JSValue> {
+        Self::call_with_flags(global_this, value, message, state, Flags::SOFT_MASK)
+    }
+
+    pub(crate) fn poll(cx: &mut JsScope<'_>, r#fn: JsLocal<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
+        Self::poll_in(cx.global(), r#fn.to_js(), options.to_js(), None)
+    }
+
+    pub(crate) fn poll_in(
+        global_this: &JSGlobalObject,
+        function: JSValue,
+        options: JSValue,
+        state: Option<bun_test::RefDataValue>,
+    ) -> JsResult<JSValue> {
+        if !function.is_callable() {
+            return Err(global_this.throw_invalid_argument_type_value("fn", "function", function));
+        }
+        let (interval, timeout, message) = if options.is_object() {
+            (
+                options.get(global_this, "interval")?,
+                options.get(global_this, "timeout")?,
+                options.get(global_this, "message")?,
+            )
+        } else if options.is_undefined() {
+            (None, None, None)
+        } else {
+            return Err(global_this.throw_invalid_argument_type_value("options", "object", options));
+        };
+        let times = [
+            JSValue::js_number_from_int32(super::vi_wait::interval_ms(global_this, interval)? as i32),
+            JSValue::js_number_from_int32(super::vi_wait::delay_ms(global_this, timeout, 1000)? as i32),
+        ];
+        let expect_js_value = Self::call_with_flags(
+            global_this,
+            function,
+            message.unwrap_or(JSValue::UNDEFINED),
+            state,
+            Flags::PROMISE_MASK,
+        )?;
+        js::result_value_set_cached(
+            expect_js_value,
+            global_this,
+            JSValue::create_array_from_slice(global_this, &times)?,
+        );
+        Ok(expect_js_value)
+    }
+
+    pub(crate) fn constructor<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, Self> {
+        Err(heap.error(format_args!("expect() cannot be called with new")))
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum Received {
+    Value(JSValue),
+    Thrown(JSValue),
+}
+
+unsafe extern "C" {
+    safe fn Bun__holdRejectedPromises(global: &JSGlobalObject) -> usize;
+    safe fn Bun__releaseRejectedPromises(global: &JSGlobalObject, mark: usize);
+}
+
+/// `toThrow()` takes a rejection that nothing handles during the call for what the function threw. What was rejected
+/// before the call isn't the function's, and can still get its handler, so it waits here until the call is over.
+struct EarlierRejections<'a> {
+    global: &'a JSGlobalObject,
+    mark: usize,
+}
+
+impl<'a> EarlierRejections<'a> {
+    fn hold(global: &'a JSGlobalObject) -> Self {
+        Self { global, mark: Bun__holdRejectedPromises(global) }
+    }
+}
+
+impl Drop for EarlierRejections<'_> {
+    fn drop(&mut self) {
+        Bun__releaseRejectedPromises(self.global, self.mark);
+    }
+}
+
+pub(crate) struct TrimResult<'a> {
+    pub(crate) trimmed: &'a [u8],
+    pub(crate) indent: Option<InlineIndent<&'a [u8]>>,
+}
+
+impl Expect {
+    #[optimize(size)]
+    fn call_to_throw(m: &Matcher<'_>, value: JSValue) -> JsResult<Received> {
+        let global_this = m.global;
+        let vm = global_this.bun_vm();
+
+        if !value.js_type().is_function() {
+            if m.promise() != Promise::None {
+                return Ok(Received::Thrown(value));
+            }
+            return Err(global_this.throw(format_args!("Expected value must be a function")));
+        }
+
+        let mut reported = FirstReport { value: JSValue::ZERO, is_calling: true, outer: vm.unhandled_rejection_scope() };
+        let question = Question { asked: Asked::Call, who: JSValue::UNDEFINED, what: value };
+        let return_value_from_function = Pass::once(global_this, question, &mut || {
+            let _earlier = EarlierRejections::hold(vm.global());
+
+            reported.outer = vm.unhandled_rejection_scope();
+            vm.on_unhandled_rejection_ctx.set(Some((&raw mut reported).cast()));
+            vm.on_unhandled_rejection.set(FirstReport::take);
+            let returned = match value.call(global_this, JSValue::UNDEFINED, &[]) {
+                Ok(v) => v,
+                Err(err) => global_this.take_exception(err),
+            };
+
+            reported.is_calling = false;
+            let _ = vm.global().handle_rejected_promises();
+            reported.outer.apply(vm);
+            Ok(returned)
+        })?;
+        let return_value = Pass::once(global_this, question, &mut || {
+            Ok(if reported.value.is_empty() { return_value_from_function } else { reported.value })
+        })?;
+
+        if let Some(promise) = return_value.as_any_promise() {
+            return match promise.unwrap(global_this.vm(), js_promise::UnwrapMode::MarkHandled) {
+                js_promise::Unwrapped::Fulfilled(_) => Ok(Received::Value(return_value_from_function)),
+                // since we know for sure it rejected, we should always return the error
+                js_promise::Unwrapped::Rejected(rejected) => Ok(Received::Thrown(rejected.to_error().unwrap_or(rejected))),
+                // A Promise subclass can start its work in `then()`, as a `Bun.sql` query does.
+                js_promise::Unwrapped::Pending => {
+                    let awaited = Self::promise_to_await(global_this, &return_value)?.unwrap_or(promise);
+                    Err(Pass::wait_for(global_this, awaited))
+                }
+            };
+        }
+
+        if return_value != return_value_from_function {
+            if let Some(existing) = return_value_from_function.as_any_promise() {
+                existing.set_handled(global_this.vm());
+            }
+        }
+
+        let thrown = return_value.to_error().or_else(|| return_value_from_function.to_error());
+        Ok(thrown.map_or(Received::Value(return_value_from_function), Received::Thrown))
+    }
+
+    fn value_to_snapshot(global_this: &JSGlobalObject, received: Received, format: SnapshotFormat) -> JsResult<JSValue> {
+        let thrown = match received {
+            Received::Value(value) => return Ok(value),
+            Received::Thrown(thrown) => thrown,
+        };
+        match format {
+            SnapshotFormat::Vitest => Ok(thrown),
+            SnapshotFormat::Bun if !thrown.is_any_error() => Ok(JSValue::UNDEFINED),
+            SnapshotFormat::Bun => Ok(thrown.get_truthy(global_this, "message")?.unwrap_or(JSValue::UNDEFINED)),
+            SnapshotFormat::Jest => Self::message_with_causes(global_this, thrown),
+        }
+    }
+
+    /// Mirrors `_toThrowErrorMatchingSnapshot` in jest-snapshot.
+    #[cold]
+    #[optimize(size)]
+    fn message_with_causes(global_this: &JSGlobalObject, thrown: JSValue) -> JsResult<JSValue> {
+        if !thrown.is_object() {
+            return Ok(JSValue::UNDEFINED);
+        }
+        const MAX_CAUSES: usize = 100;
+        let message = thrown.get(global_this, "message")?.unwrap_or(JSValue::UNDEFINED);
+        let Some(mut cause) = thrown.get(global_this, "cause")? else {
+            return Ok(message);
+        };
+        let mut text = message.to_bun_string(global_this)?.to_owned_slice();
+        // Jest follows a `cause` cycle until the string overflows. Stop at the first repeat instead.
+        let mut seen = [thrown; MAX_CAUSES + 1];
+        let mut count = 1;
+        while !seen[..count].contains(&cause) && count <= MAX_CAUSES {
+            let line = if cause.is_any_error() {
+                cause.get(global_this, "message")?.unwrap_or(JSValue::UNDEFINED)
+            } else if cause.is_string() {
+                cause
+            } else {
+                break;
+            };
+            text.extend_from_slice(b"\nCause: ");
+            text.extend_from_slice(&line.to_bun_string(global_this)?.to_owned_slice());
+            seen[count] = cause;
+            count += 1;
+            match if cause.is_object() { cause.get(global_this, "cause")? } else { None } {
+                Some(next) => cause = next,
+                None => break,
+            }
+        }
+        bun_jsc::bun_string_jsc::create_utf8_for_js(global_this, &text)
+    }
+
+    pub(crate) fn trim_leading_whitespace_for_inline_snapshot<'a>(
+        str_in: &'a [u8],
+        trimmed_buf: &'a mut [u8],
+    ) -> TrimResult<'a> {
+        debug_assert!(trimmed_buf.len() == str_in.len());
+        // reshaped for borrowck — track dst as an index into trimmed_buf instead of a moving slice
+        let mut src = str_in;
+        let trimmed_buf_len = trimmed_buf.len();
+        let mut dst_idx: usize = 0;
+        let give_up_1 = TrimResult { trimmed: str_in, indent: None };
+        // if the line is all whitespace, trim fully
+        // the first line containing a character determines the max trim count
+
+        // read first line (should be all-whitespace)
+        let Some(first_newline) = bun_core::index_of(src, b"\n") else { return give_up_1 };
+        for &ch in &src[..first_newline] {
+            if ch != b' ' && ch != b'\t' { return give_up_1; }
+        }
+        src = &src[first_newline + 1..];
+
+        // read first real line and get indent
+        let indent_len = src
+            .iter()
+            .position(|&ch| ch != b' ' && ch != b'\t')
+            .unwrap_or(src.len());
+        let indent_str = &src[..indent_len];
+        macro_rules! give_up_2 {
+            () => {
+                TrimResult { trimmed: str_in, indent: Some(InlineIndent { start: indent_str, end: indent_str }) }
+            };
+        }
+        if indent_len == 0 { return give_up_2!(); } // no indent to trim; save time
+        // we're committed now
+        trimmed_buf[dst_idx] = b'\n';
+        dst_idx += 1;
+        src = &src[indent_len..];
+        let Some(nl) = bun_core::index_of(src, b"\n") else { return give_up_2!(); };
+        let second_newline = nl + 1;
+        trimmed_buf[dst_idx..dst_idx + second_newline].copy_from_slice(&src[..second_newline]);
+        src = &src[second_newline..];
+        dst_idx += second_newline;
+
+        while !src.is_empty() {
+            // try read indent
+            let max_indent_len = src.len().min(indent_len);
+            let line_indent_len = src[..max_indent_len]
+                .iter()
+                .position(|&ch| ch != b' ' && ch != b'\t')
+                .unwrap_or(max_indent_len);
+            src = &src[line_indent_len..];
+
+            if line_indent_len < max_indent_len {
+                if src.is_empty() {
+                    // perfect; done
+                    break;
+                }
+                if let [b'\n', rest @ ..] = src {
+                    // this line has less indentation than the first line, but it's empty so that's okay.
+                    trimmed_buf[dst_idx] = b'\n';
+                    src = rest;
+                    dst_idx += 1;
+                    continue;
+                }
+                // this line had less indentation than the first line, but wasn't empty. give up.
+                return give_up_2!();
+            } else {
+                // this line has the same or more indentation than the first line. copy it.
+                let line_newline = match bun_core::index_of(src, b"\n") {
+                    Some(n) => n + 1,
+                    None => {
+                        // this is the last line. if it's not all whitespace, give up
+                        for &ch in src {
+                            if ch != b' ' && ch != b'\t' { return give_up_2!(); }
+                        }
+                        break;
+                    }
+                };
+                trimmed_buf[dst_idx..dst_idx + line_newline].copy_from_slice(&src[..line_newline]);
+                src = &src[line_newline..];
+                dst_idx += line_newline;
+            }
+        }
+        let Some(c) = strings::last_index_of_char(str_in, b'\n') else { return give_up_2!(); }; // there has to have been at least a single newline to get here
+        let end_indent = c + 1;
+        for &c in &str_in[end_indent..] {
+            if c != b' ' && c != b'\t' { return give_up_2!(); } // we already checked, but the last line is not all whitespace again
+        }
+
+        // done
+        TrimResult {
+            trimmed: &trimmed_buf[..trimmed_buf_len - (trimmed_buf_len - dst_idx)],
+            // equivalent to trimmed_buf[0 .. trimmed_buf.len - dst.len]; with index tracking dst.len == trimmed_buf_len - dst_idx
+            indent: Some(InlineIndent { start: indent_str, end: &str_in[end_indent..] }),
+        }
+    }
+
+    #[optimize(size)]
+    fn inline_snapshot(m: &Matcher<'_>, received: Received, property_matchers: Option<JSValue>, result: Option<&[u8]>) -> Verdict {
+        let (this, global_this) = (m.call.expect, m.global);
+        // jest counts inline snapshots towards the snapshot counter for some reason
+        let Some(runner) = Jest::runner() else { return fail_outside_of_a_test(m, false) };
+        let update = runner.with_snapshots(|snapshots| snapshots.update_snapshots);
+
+        // An inline snapshot has no file header naming its format, so go by the module the test was registered through.
+        let flavor = if this.is_vitest() { Flavor::Vitest } else { Flavor::Jest };
+        let format = if flavor == Flavor::Vitest { SnapshotFormat::Vitest } else { SnapshotFormat::Bun };
+        let mut pretty_value: Vec<u8> = Vec::new();
+        let value = Self::value_to_snapshot(global_this, received, format)?;
+        let (shown, same_as_older_bun) = Self::match_and_fmt_snapshot(m, value, property_matchers, &mut pretty_value, format)?;
+        if this.bun_test().is_some() {
+            match runner.with_snapshots(|snapshots| snapshots.format_of(this).and_then(|format| snapshots.add_count(this, format, b""))) {
+                Ok(_) => {}
+                Err(crate::Error::NoTest | crate::Error::SnapshotInConcurrentGroup | crate::Error::TestNotActive) => {}
+                // Inline snapshots don't need the snapshot file, so leave these errors to a matcher that does.
+                Err(crate::Error::FailedToOpenSnapshotFile | crate::Error::ParseError) => {}
+                Err(err) => return Err(this.throw_snapshot_error(global_this, &err, b"")),
+            }
+        }
+
+        let mut indent: Option<InlineIndent<Box<[u8]>>> = None;
+        if let Some(saved_value) = result {
+            let mut buf = vec![0u8; saved_value.len()];
+            let trim_res = Self::trim_leading_whitespace_for_inline_snapshot(saved_value, &mut buf);
+
+            if format.matches(trim_res.trimmed, &pretty_value) {
+                runner.with_snapshots(|snapshots| snapshots.passed += 1);
+                return m.pass();
+            } else if update {
+                runner.with_snapshots(|snapshots| snapshots.passed += 1);
+                indent = trim_res.indent.map(|InlineIndent { start, end }| InlineIndent { start: start.into(), end: end.into() });
+            } else if Self::was_written_by_another(
+                // Jest and Vitest print a plain value identically, so trying one covers both.
+                match (received, flavor) {
+                    (Received::Value(_), Flavor::Vitest) => &[],
+                    (Received::Value(_), Flavor::Jest) | (Received::Thrown(_), Flavor::Vitest) => {
+                        &[SnapshotFormat::Jest]
+                    }
+                    (Received::Thrown(_), Flavor::Jest) => &[SnapshotFormat::Jest, SnapshotFormat::Vitest],
+                },
+                same_as_older_bun,
+                global_this,
+                received,
+                shown,
+                property_matchers,
+                trim_res.trimmed,
+            )? {
+                runner.with_snapshots(|snapshots| snapshots.passed += 1);
+                return m.pass();
+            } else {
+                runner.with_snapshots(|snapshots| snapshots.failed += 1);
+                let diff = DiffFormatter::from_strings(&pretty_value, trim_res.trimmed, false);
+                return Err(m.with_params(EXPECTED).fail(format_args!("{diff}\n")));
+            }
+        }
+
+        if bun_core::ci_info::is_ci() && !update {
+            // Only creating new snapshots can reach here (updating with mismatches errors earlier with diff)
+            return fail!(
+                m.with_params(NO_PARAMS),
+                "<b>Matcher error<r>: Inline snapshot creation is disabled in CI environments unless --update-snapshots is used.\nTo override, set the environment variable CI=false.\n\nReceived: {}",
+                bstr::BStr::new(&pretty_value),
+            );
+        }
+        let Some(buntest) = this.bun_test() else { return fail_outside_of_a_test(m, false) };
+
+        let srcloc = ExpectDeferred::call_site(global_this, m.call.this).unwrap_or_else(|| global_this.get_caller_src_loc());
+        let path = buntest.file.path;
+        if !srcloc.str.eql_utf8(path) {
+            return fail!(
+                m.with_params(NO_PARAMS),
+                "<b>Matcher error<r>: Inline snapshot matchers must be called from the test file:\n  Expected to be called from file: <green>{:?}<r>\n  {} called from file: <red>{:?}<r>\n",
+                bstr::BStr::new(path),
+                m.name,
+                bstr::BStr::new(srcloc.str.to_utf8().slice()),
+            );
+        }
+
+        let to_write = super::snapshot::InlineSnapshotToWrite {
+            line: core::ffi::c_ulong::from(srcloc.line),
+            col: core::ffi::c_ulong::from(srcloc.column),
+            value: pretty_value.into_boxed_slice(),
+            has_matchers: property_matchers.is_some(),
+            is_added: result.is_none(),
+            kind: m.name.as_bytes(),
+            indent,
+            flavor,
+        };
+        runner.with_snapshots(|snapshots| snapshots.add_inline_snapshot_to_write(buntest.file, to_write));
+        m.pass()
+    }
+
+    #[cold]
+    #[optimize(size)]
+    fn was_written_by_another(
+        formats: &[SnapshotFormat],
+        same_as_older_bun: bool,
+        global_this: &JSGlobalObject,
+        received: Received,
+        with_matchers: JSValue,
+        property_matchers: Option<JSValue>,
+        saved: &[u8],
+    ) -> JsResult<bool> {
+        let or_older_bun = !same_as_older_bun || property_matchers.is_some();
+        for format in or_older_bun.then_some(None).into_iter().chain(formats.iter().copied().map(Some)) {
+            let is_it = (|| {
+                let value = Self::value_to_snapshot(global_this, received, format.unwrap_or(SnapshotFormat::Bun))?;
+                let Some(format) = format else {
+                    // Older Bun wrote the matchers into the object in place, which didn't stick for getters or frozen objects.
+                    return Ok((property_matchers.is_some() && JestPrettyFormat::did_older_bun_print(global_this, with_matchers, saved)?)
+                        || JestPrettyFormat::did_older_bun_print(global_this, value, saved)?);
+                };
+                let mut printed: Vec<u8> = Vec::new();
+                JestPrettyFormat::print_snapshot(global_this, value, property_matchers, &mut printed, format)?;
+                Ok(printed == saved)
+            })();
+            match is_it {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(JsError::Thrown) if global_this.clear_exception_except_termination() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns `value` with `property_matchers` substituted in, and `print_snapshot`'s result.
+    #[optimize(size)]
+    fn match_and_fmt_snapshot(
+        m: &Matcher<'_>,
+        value: JSValue,
+        property_matchers: Option<JSValue>,
+        pretty_value: &mut Vec<u8>,
+        format: SnapshotFormat,
+    ) -> JsResult<(JSValue, bool)> {
+        let global_this = m.global;
+        let mut shown = value;
+        if let Some(property_matchers) = property_matchers {
+            if !value.is_object() {
+                return fail!(m, "<b>Matcher error: <red>received<r> values must be an object when the matcher has <green>properties<r>\n");
+            }
+            let (matched, with_matchers) = value.jest_deep_match(property_matchers, global_this, true)?;
+            if !matched {
+                // TODO: print diff with properties from propertyMatchers
+                return fail!(
+                    m.with_params(params!("<green>propertyMatchers<r>")),
+                    "Expected <green>propertyMatchers<r> to match properties from received object\n\nReceived: {}\n",
+                    show_unquoted(global_this, value),
+                );
+            }
+            shown = with_matchers;
+        }
+
+        let printed = if format.is_pretty_format() { value } else { shown };
+        let same_as_older_bun = JestPrettyFormat::print_snapshot(global_this, printed, property_matchers, pretty_value, format)?;
+        Ok((shown, same_as_older_bun))
+    }
+
+    #[optimize(size)]
+    fn snapshot(m: &Matcher<'_>, received: Received, property_matchers: Option<JSValue>, hint: &[u8]) -> Verdict {
+        let (this, global_this) = (m.call.expect, m.global);
+        let Some(runner) = Jest::runner() else { return fail_outside_of_a_test(m, true) };
+        let mut pretty_value: Vec<u8> = Vec::new();
+        let format = match runner.with_snapshots(|snapshots| snapshots.format_of(this)) {
+            Ok(format) => format,
+            Err(err) => return Err(this.throw_snapshot_error(global_this, &err, &pretty_value)),
+        };
+        let value = Self::value_to_snapshot(global_this, received, format)?;
+        let (shown, same_as_older_bun) = Self::match_and_fmt_snapshot(m, value, property_matchers, &mut pretty_value, format)?;
+
+        match runner.with_snapshots(|snapshots| snapshots.match_or_write(this, &pretty_value, hint)) {
+            Ok(SnapshotOutcome::Passed | SnapshotOutcome::Written) => m.pass(),
+            Ok(SnapshotOutcome::Mismatch { saved }) => {
+                if runner.with_snapshots(|snapshots| snapshots.may_hold_entries_of_bun())
+                    && Self::was_written_by_another(
+                        &[],
+                        same_as_older_bun,
+                        global_this,
+                        received,
+                        shown,
+                        property_matchers,
+                        &saved,
+                    )?
+                {
+                    runner.with_snapshots(|snapshots| snapshots.passed += 1);
+                    return m.pass();
+                }
+                runner.with_snapshots(|snapshots| snapshots.failed += 1);
+                let diff = DiffFormatter::from_strings(&pretty_value, &saved, false);
+                Err(m.with_params(EXPECTED).fail(format_args!("{diff}\n")))
+            }
+            Err(err) => Err(this.throw_snapshot_error(global_this, &err, &pretty_value)),
+        }
+    }
+
+    #[cold]
+    #[optimize(size)]
+    pub(crate) fn throw_snapshot_error(&self, global_this: &JSGlobalObject, err: &crate::Error, pretty_value: &[u8]) -> JsError {
+        let Some(buntest) = self.bun_test() else {
+            return global_this.throw(format_args!("Snapshot matchers cannot be used outside of a test"));
+        };
+        let test_file_path = bstr::BStr::new(buntest.file.path);
+        match err {
+            crate::Error::FailedToOpenSnapshotFile => {
+                global_this.throw(format_args!("Failed to open snapshot file for test file: {test_file_path}"))
+            }
+            crate::Error::FailedToMakeSnapshotDirectory => {
+                global_this.throw(format_args!("Failed to make snapshot directory for test file: {test_file_path}"))
+            }
+            crate::Error::FailedToWriteSnapshotFile => {
+                global_this.throw(format_args!("Failed write to snapshot file: {test_file_path}"))
+            }
+            crate::Error::SyntaxError | crate::Error::ParseError => {
+                global_this.throw(format_args!("Failed to parse snapshot file for: {test_file_path}"))
+            }
+            crate::Error::SnapshotCreationNotAllowedInCI => {
+                let snapshot_name = buntest.reporter.jest.with_snapshots(|snapshots| snapshots.last_error_snapshot_name.take());
+                if let Some(name) = snapshot_name {
+                    global_this.throw(format_args!(
+                        "Snapshot creation is disabled in CI environments unless --update-snapshots is used\nTo override, set the environment variable CI=false.\n\nSnapshot name: \"{}\"\nReceived: {}",
+                        bstr::BStr::new(&name),
+                        bstr::BStr::new(pretty_value),
+                    ))
+                } else {
+                    global_this.throw(format_args!(
+                        "Snapshot creation is disabled in CI environments unless --update-snapshots is used\nTo override, set the environment variable CI=false.\n\nReceived: {}",
+                        bstr::BStr::new(pretty_value),
+                    ))
+                }
+            }
+            crate::Error::SnapshotInConcurrentGroup => {
+                global_this.throw(format_args!("Snapshot matchers are not supported in concurrent tests"))
+            }
+            crate::Error::TestNotActive => {
+                global_this.throw(format_args!("Snapshot matchers are not supported after the test has finished executing"))
+            }
+            _ => global_this.throw(format_args!("Failed to snapshot value: {}", bstr::BStr::new(pretty_value))),
+        }
+    }
+
+    pub(crate) fn get_static_not<'a>(heap: &JsHeap<'a>) -> JsWrapper<'a, ExpectStatic> {
+        let mut flags = Flags::default();
+        flags.set_not(true);
+        ExpectStatic { flags }.into_js(heap)
+    }
+
+    pub(crate) fn get_static_resolves_to<'a>(heap: &JsHeap<'a>) -> JsWrapper<'a, ExpectStatic> {
+        let mut flags = Flags::default();
+        flags.set_promise(Promise::Resolves);
+        ExpectStatic { flags }.into_js(heap)
+    }
+
+    pub(crate) fn get_static_rejects_to<'a>(heap: &JsHeap<'a>) -> JsWrapper<'a, ExpectStatic> {
+        let mut flags = Flags::default();
+        flags.set_promise(Promise::Rejects);
+        ExpectStatic { flags }.into_js(heap)
+    }
+
+    pub(crate) fn any(cx: &mut JsScope<'_>, constructor: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectAny::create(cx.global(), Flags::default(), constructor.to_js())
+    }
+
+    pub(crate) fn anything(cx: &mut JsScope<'_>) -> JSValue {
+        ExpectAnything::create(cx.global(), Flags::default())
+    }
+
+    pub(crate) fn close_to(cx: &mut JsScope<'_>, number: JsLocal<'_>, precision: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectCloseTo::create(cx.global(), Flags::default(), number.to_js(), precision.to_js())
+    }
+
+    pub(crate) fn object_containing(cx: &mut JsScope<'_>, object: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectObjectContaining::create(cx.global(), Flags::default(), object.to_js())
+    }
+
+    pub(crate) fn string_containing(cx: &mut JsScope<'_>, string: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectStringContaining::create(cx.global(), Flags::default(), string.to_js())
+    }
+
+    pub(crate) fn string_matching(cx: &mut JsScope<'_>, test: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectStringMatching::create(cx.global(), Flags::default(), test.to_js())
+    }
+
+    pub(crate) fn array_containing(cx: &mut JsScope<'_>, array: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectArrayContaining::create(cx.global(), Flags::default(), array.to_js())
+    }
+
+    /// `expect.toSatisfy(predicate, message?)`. As in Vitest, it's what `expect.extend({ toSatisfy })` would add.
+    pub(crate) fn static_to_satisfy(cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
+        Self::to_satisfy_matcher(cx.global(), Flags::default(), JsLocal::to_js_slice(args))
+    }
+
+    #[optimize(size)]
+    fn to_satisfy_matcher(global_this: &JSGlobalObject, flags: Flags, args: &[JSValue]) -> JsResult<JSValue> {
+        if !args.first().is_some_and(|predicate| predicate.is_callable()) {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>toSatisfy<d>(<r>predicate<d>, message?)<r>\n\nExpected a function\n",
+            ));
+        }
+        let utils = ExpectMatcherUtils::singleton(global_this);
+        let matcher_fn =
+            js_ExpectMatcherUtils::to_satisfy_get_cached(utils).unwrap_or_else(|| {
+                let matcher_fn = JSFunction::create(
+                    global_this,
+                    "toSatisfy",
+                    generated::Bun__Expect__toSatisfyAsCustomMatcher,
+                    2,
+                    Default::default(),
+                );
+                js_ExpectMatcherUtils::to_satisfy_set_cached(utils, global_this, matcher_fn);
+                matcher_fn
+            });
+        ExpectCustomAsymmetricMatcher::create_with(global_this, flags, args, matcher_fn)
+    }
+
+    pub(crate) fn to_satisfy_as_custom_matcher(
+        cx: &mut JsScope<'_>,
+        received: JsLocal<'_>,
+        predicate: JsLocal<'_>,
+    ) -> JsResult<JSValue> {
+        let global_this = cx.global();
+        let pass = predicate
+            .to_js()
+            .call(global_this, JSValue::UNDEFINED, &[received.to_js()])?
+            .to_boolean();
+        let result = JSValue::create_empty_object(global_this, 1);
+        result.put(global_this, b"pass", JSValue::from(pass));
+        Ok(result)
+    }
+
+    /// Implements `expect.extend({ ... })`
+    pub(crate) fn extend(cx: &mut JsScope<'_>, matchers: JsLocal<'_>) -> JsResult<()> {
+        let global_this = cx.global();
+
+        let matchers = matchers.to_js();
+        let Some(matchers_to_register) = matchers.get_object() else {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>extend<d>(<r>matchers<d>)<r>\n\nExpected an object containing matchers\n",
+            ));
+        };
+
+        let expect_proto = Expect__getPrototype(global_this);
+        let expect_constructor = js::get_constructor(global_this);
+        let expect_static_proto = ExpectStatic__getPrototype(global_this);
+
+        {
+            let iter = JSPropertyIterator::init(
+                global_this,
+                matchers_to_register,
+                bun_jsc::JSPropertyIteratorOptions {
+                    skip_empty_name: false,
+                    include_value: true,
+                    own_properties_only: false,
+                    observable: true,
+                    only_non_index_properties: false,
+                    include_symbols: false,
+                },
+            )?;
+
+            while let Some((matcher_name, matcher_fn)) = iter.next()? {
+
+                if !matcher_fn.js_type().is_function() {
+                    // `import * as matchers` from a CommonJS package adds these two keys.
+                    if matcher_name.eq_ascii(b"default") || matcher_name.eq_ascii(b"__esModule") {
+                        continue;
+                    }
+                    let type_name = if matcher_fn.is_null() {
+                        bun_core::StringView::static_("null")
+                    } else {
+                        matcher_fn.js_type_string(global_this)
+                    };
+                    return Err(global_this.throw_invalid_arguments(format_args!(
+                        "expect.extend: `{}` is not a valid matcher. Must be a function, is \"{}\"",
+                        matcher_name, type_name,
+                    )));
+                }
+
+                // Mutate the Expect/ExpectStatic prototypes/constructor with new instances of JSCustomExpectMatcherFunction.
+                // Even though they point to the same native functions for all matchers,
+                // multiple instances are created because each instance will hold the matcher_fn as a property
+
+                // SAFETY: `matcher_fn` is a function (checked above), so an object.
+                // C++ takes the function pointer **by value** (`NativeFunctionPtr`), not a
+                // pointer-to-function-pointer — `JSHostFn` already is the
+                // function-pointer type, so pass it directly.
+                let wrapper_fn = unsafe {
+                    Bun__JSWrappingFunction__create(
+                        global_this,
+                        &matcher_name,
+                        generated::Bun__Expect__applyCustomMatcher,
+                        matcher_fn,
+                    )
+                };
+
+                expect_proto.put_may_be_index(global_this, &matcher_name, wrapper_fn)?;
+                expect_constructor.put_may_be_index(global_this, &matcher_name, wrapper_fn)?;
+                expect_static_proto.put_may_be_index(global_this, &matcher_name, wrapper_fn)?;
+            }
+        }
+
+        global_this.bun_vm().auto_garbage_collect();
+
+        Ok(())
+    }
+
+    #[cold]
+    #[optimize(size)]
+    fn throw_invalid_matcher_error(
+        global_this: &JSGlobalObject,
+        matcher_name: &bun_core::String,
+        result: JSValue,
+    ) -> JsError {
+        let err = global_this.create_error_instance(format_args!(
+            "Unexpected return from matcher function `{}`.\n\
+             Matcher functions should return an object in the following format:\n  \
+             {{message?: string | function, pass: boolean}}\n\
+             '{}' was returned",
+            matcher_name,
+            show(global_this, result),
+        ));
+        match bun_core::String::static_("InvalidMatcherError").to_js(global_this) {
+            Ok(name) => err.put(global_this, b"name", name),
+            // An exception (e.g. OOM) is already pending from to_js; propagate it
+            // instead of throwing the partially-constructed error.
+            Err(js_err) => return js_err,
+        }
+        global_this.throw_value(err)
+    }
+
+    /// Runs `call(&[received, ...rest])` with the args visible to the GC, since a `Vec` alone wouldn't root them.
+    #[inline]
+    fn with_matcher_args<R>(
+        received: JSValue,
+        rest_len: usize,
+        mut rest: impl FnMut(usize) -> JsResult<JSValue>,
+        call: impl FnOnce(&[JSValue]) -> JsResult<R>,
+    ) -> JsResult<R> {
+        const ON_STACK: usize = 8;
+        if rest_len < ON_STACK {
+            let mut args = [JSValue::UNDEFINED; ON_STACK];
+            args[0] = received;
+            for (index, arg) in args[1..=rest_len].iter_mut().enumerate() {
+                *arg = rest(index)?;
+            }
+            return call(&args[..=rest_len]);
+        }
+        bun_jsc::MarkedArgumentBuffer::new(|roots| {
+            let mut args = Vec::with_capacity(rest_len.saturating_add(1));
+            roots.append(received);
+            args.push(received);
+            for index in 0..rest_len {
+                let arg = rest(index)?;
+                roots.append(arg);
+                args.push(arg);
+            }
+            call(&args)
+        })
+    }
+
+    /// Execute the custom matcher for the given args (the left value + the args passed to the matcher call).
+    /// This function is called both for symmetric and asymmetric matching.
+    /// If silent=false, throws an exception in JS if the matcher result didn't result in a pass (or if the matcher result is invalid).
+    #[optimize(size)]
+    pub(crate) fn execute_custom_matcher(
+        global_this: &JSGlobalObject,
+        custom_label: &bun_core::String,
+        matcher_name: &bun_core::String,
+        matcher_fn: JSValue,
+        who: JSValue,
+        args: &[JSValue],
+        flags: Flags,
+        parent: Option<&RefPtr<bun_test::RefData>>,
+        silent: bool,
+    ) -> JsResult<bool> {
+        // call the custom matcher implementation
+        let what = args.first().copied().unwrap_or(JSValue::UNDEFINED);
+        let returned = Pass::once_inline(global_this, Question { asked: Asked::Matcher, who, what }, || {
+            matcher_fn.call(global_this, ExpectMatcherContext { flags, parent: parent.cloned() }.to_js(global_this), args)
+        })?;
+        let mut result = returned;
+        // support for async matcher results
+        if let Some(promise) = returned.as_any_promise() {
+            let vm = global_this.vm();
+            promise.set_handled(vm);
+            let is_rejected = match promise.status() {
+                js_promise::Status::Pending => return Err(Pass::wait_for(global_this, promise)),
+                js_promise::Status::Fulfilled => false,
+                js_promise::Status::Rejected => true,
+            };
+
+            result = promise.result(vm);
+            result.ensure_still_alive();
+            debug_assert!(!result.is_empty());
+            if is_rejected {
+                bun_test::print_error(VirtualMachine::get(), global_this, result, None);
+                return Err(global_this.throw(format_args!(
+                    "Matcher `{}` returned a promise that rejected",
+                    matcher_name,
+                )));
+            }
+        }
+
+        let mut pass: bool = false;
+        let mut message: JSValue = JSValue::UNDEFINED;
+
+        // Parse and validate the custom matcher result, which should conform to: { pass: boolean, message?: () => string }
+        let is_valid = 'valid: {
+            if let Some(object) = result.get_object() {
+                if let Some(pass_value) = result.get(global_this, "pass")? {
+                    pass = pass_value.to_boolean();
+
+                    if let Some(message_value) = object.fast_get(global_this, bun_jsc::BuiltinName::Message)? {
+                        if !message_value.is_string() && !message_value.is_callable() {
+                            break 'valid false;
+                        }
+                        message = message_value;
+                    }
+
+                    break 'valid true;
+                }
+            }
+            false
+        };
+        if !is_valid {
+            return Err(Self::throw_invalid_matcher_error(global_this, matcher_name, result));
+        }
+
+        if flags.not() { pass = !pass; }
+        if pass || silent { return Ok(pass); }
+
+        // handle failure
+        if message.is_callable() {
+            // Pass the global object itself as `this`.
+            message = message.call_with_global_this(global_this, &[])?;
+        }
+        let message_text: bun_core::String = if message.to_boolean() {
+            message.to_bun_string(global_this)?
+        } else {
+            bun_core::String::static_("No message was specified for this matcher.")
+        };
+
+        // Like Jest and Vitest, don't prepend a signature. Matchers add their own with `this.utils.matcherHint()`.
+        Err(if custom_label.is_empty() {
+            global_this.throw(format_args!("{message_text}"))
+        } else {
+            global_this.throw(format_args!("{custom_label}\n\n{message_text}"))
+        })
+    }
+
+    /// Function that is run for either `expect.myMatcher()` call or `expect().myMatcher` call,
+    /// and we can known which case it is based on if the `this` value is an instance of Expect
+    pub(crate) fn apply_custom_matcher(
+        cx: &mut JsScope<'_>,
+        this_value: JsLocal<'_>,
+        callee: JsLocal<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        let _gc = cx.global().bun_vm().auto_gc_on_drop();
+        let (this, callee, arguments) = (this_value.to_js(), callee.to_js(), JsLocal::to_js_slice(args));
+
+        // try to retrieve the Expect instance
+        let Some(expect) = this.as_class_ref::<Expect>() else {
+            // if no Expect instance, assume it is a static call (`expect.myMatcher()`), so create an ExpectCustomAsymmetricMatcher instance
+            let global_this = cx.global();
+            let matcher_fn = Self::custom_matcher_fn(global_this, callee)?;
+            return ExpectCustomAsymmetricMatcher::create(global_this, this, arguments, matcher_fn);
+        };
+
+        // if we got an Expect instance, then it's a non-static call (`expect().myMatcher`),
+        // so now execute the symmetric matching
+        let call = MatcherCall::new(&expect, this, callee, arguments);
+        expect.run_matcher(cx, &call, |cx, call| Self::custom_matcher(cx.global(), call))
+    }
+
+    fn custom_matcher_fn(global_this: &JSGlobalObject, func: JSValue) -> JsResult<JSValue> {
+        let matcher_fn: JSValue = get_custom_matcher_fn(func, global_this).unwrap_or(JSValue::UNDEFINED);
+        if !matcher_fn.js_type().is_function() {
+            return Err(global_this.throw(format_args!(
+                "Internal consistency error: failed to retrieve the matcher function for a custom matcher!"
+            )));
+        }
+        Ok(matcher_fn)
+    }
+
+    fn custom_matcher(global_this: &JSGlobalObject, call: &MatcherCall<'_>) -> JsResult<JSValue> {
+        let expect = call.expect;
+        let matcher_fn = Self::custom_matcher_fn(global_this, call.callee)?;
+
+        // retrieve the matcher name
+        let matcher_name = matcher_fn.get_name(global_this)?;
+
+        let matcher_params = CustomMatcherParamsFormatter {
+            colors: Output::enable_ansi_colors_stderr(),
+            matcher_fn,
+        };
+
+        let value = call.received(global_this, &matcher_name, &matcher_params)?;
+        expect.increment_expect_call_counter();
+
+        let args = call.arguments;
+        Self::with_matcher_args(value, args.len(), |index| Ok(args[index]), |matcher_args| {
+            Self::execute_custom_matcher(global_this, &expect.custom_label, &matcher_name, matcher_fn, matcher_fn, matcher_args, call.flags, expect.parent.as_ref(), false)
+        })?;
+
+        Ok(call.this)
+    }
+
+    pub(crate) fn add_snapshot_serializer(cx: &mut JsScope<'_>, serializer: JsLocal<'_>) -> JsResult<()> {
+        JestPrettyFormat::add_snapshot_serializer(cx.global(), serializer.to_js())
+    }
+
+    #[optimize(size)]
+    pub(crate) fn has_assertions(cx: &mut JsScope<'_>) -> JsResult<()> {
+        Self::has_assertions_in(cx.global(), None)
+    }
+
+    #[optimize(size)]
+    pub(crate) fn has_assertions_in(global_this: &JSGlobalObject, state: Option<bun_test::RefDataValue>) -> JsResult<()> {
+        let _gc = global_this.bun_vm().auto_gc_on_drop();
+
+        let Some(buntest) = bun_test::clone_active_strong() else {
+            return Err(global_this.throw(format_args!("expect.assertions() must be called within a test")));
+        };
+        let state_data = state.unwrap_or_else(|| buntest.get_current_state_data());
+        let Some(execution) = state_data.sequence(&buntest) else {
+            return Err(global_this.throw(format_args!("expect.assertions() is not supported in the describe phase, in concurrent tests, between tests, or after test execution has completed")));
+        };
+        if !matches!(execution.expect_assertions.get(), ExpectAssertions::Exact(_)) {
+            execution.expect_assertions.set(ExpectAssertions::AtLeastOne);
+        }
+
+        Ok(())
+    }
+
+    #[optimize(size)]
+    pub(crate) fn assertions(cx: &mut JsScope<'_>, expected: JsLocal<'_>) -> JsResult<()> {
+        Self::assertions_in(cx.global(), expected.to_js(), None)
+    }
+
+    pub(crate) fn assertions_in(
+        global_this: &JSGlobalObject,
+        expected: JSValue,
+        state: Option<bun_test::RefDataValue>,
+    ) -> JsResult<()> {
+        let _gc = global_this.bun_vm().auto_gc_on_drop();
+
+        let expected = Self::non_negative_integer(global_this, expected, f64::from(u32::MAX))? as u32;
+
+        let Some(buntest) = bun_test::clone_active_strong() else {
+            return Err(global_this.throw(format_args!("expect.assertions() must be called within a test")));
+        };
+        let state_data = state.unwrap_or_else(|| buntest.get_current_state_data());
+        let Some(execution) = state_data.sequence(&buntest) else {
+            return Err(global_this.throw(format_args!("expect.assertions() is not supported in the describe phase, in concurrent tests, between tests, or after test execution has completed")));
+        };
+        execution.expect_assertions.set(ExpectAssertions::Exact(expected));
+
+        Ok(())
+    }
+
+    fn non_negative_integer(global_this: &JSGlobalObject, value: JSValue, max: f64) -> JsResult<f64> {
+        match value.get_number() {
+            Some(number) if number.round() == number && (0.0..=max).contains(&number) => Ok(number),
+            _ => Err(global_this.throw(format_args!("Expected value must be a non-negative integer: {}", show(global_this, value)))),
+        }
+    }
+
+    pub(crate) fn unreachable(cx: &mut JsScope<'_>, message: JsLocal<'_>) -> JsResult<()> {
+        let global_this = cx.global();
+        let arg = message.to_js();
+
+        if arg.is_undefined_or_null() {
+            let error_value = global_this.create_error_instance(format_args!("reached unreachable code"));
+            error_value.put(global_this, b"name", bun_core::String::static_("UnreachableError").to_js(global_this)?);
+            return Err(global_this.throw_value(error_value));
+        }
+
+        if arg.is_string() {
+            let error_value = arg.to_bun_string(global_this)?.to_error_instance(global_this);
+            error_value.put(global_this, b"name", bun_core::String::static_("UnreachableError").to_js(global_this)?);
+            return Err(global_this.throw_value(error_value));
+        }
+
+        Err(global_this.throw_value(arg))
+    }
+}
+
+pub(crate) struct CustomMatcherParamsFormatter {
+    pub(crate) colors: bool,
+    pub(crate) matcher_fn: JSValue,
+}
+
+impl fmt::Display for CustomMatcherParamsFormatter {
+    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // try to detect param names from matcher_fn (user function) source code
+        if let Some(source_str) = JSFunction::get_source_code(self.matcher_fn) {
+            let source_slice = source_str.to_utf8();
+
+            let source: &[u8] = source_slice.slice();
+            if let Some(lparen) = strings::index_of_char_usize(source, b'(') {
+                if let Some(rparen) = strings::index_of_char_pos(source, b')', lparen) {
+                    let params_str = &source[lparen + 1..rparen];
+                    let mut param_index: usize = 0;
+                    for param_name in strings::split(params_str, b",") {
+                        if param_index > 0 {
+                            // skip the first param from the matcher_fn, which is the received value
+                            if param_index > 1 {
+                                if self.colors {
+                                    writer.write_str(bun_core::pretty_fmt!("<r><d>, <r><green>", true))?;
+                                } else {
+                                    writer.write_str(", ")?;
+                                }
+                            } else if self.colors {
+                                writer.write_str(bun_core::output::ansi::GREEN)?;
+                            }
+                            let param_name_trimmed = bun_core::trim(param_name, b" ");
+                            if !param_name_trimmed.is_empty() {
+                                write!(writer, "{}", bstr::BStr::new(param_name_trimmed))?;
+                            } else {
+                                write!(writer, "arg{}", param_index - 1)?;
+                            }
+                        }
+                        param_index += 1;
+                    }
+                    if param_index > 1 && self.colors {
+                        writer.write_str(bun_core::output::ansi::RESET)?;
+                    }
+                    return Ok(()); // don't do fallback
+                }
+            }
+        }
+
+        // fallback
+        bun_core::write_pretty!(writer, self.colors, "<green>...args<r>")
+    }
+}
+
+/// Static instance of expect, holding a set of flags.
+/// Returned for example when executing `expect.not`
+pub(crate) struct ExpectStatic {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectStatic {
+    pub(crate) fn get_not<'a>(&self, heap: &JsHeap<'a>) -> JsWrapper<'a, Self> {
+        let mut flags = self.flags;
+        flags.set_not(!self.flags.not());
+        ExpectStatic { flags }.into_js(heap)
+    }
+
+    pub(crate) fn get_resolves_to<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
+        self.chain_async(heap, Promise::Resolves, "resolvesTo")
+    }
+
+    pub(crate) fn get_rejects_to<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
+        self.chain_async(heap, Promise::Rejects, "rejectsTo")
+    }
+
+    fn chain_async<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        promise: Promise,
+        name: &str,
+    ) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
+        let mut flags = self.flags;
+        let called = match flags.promise() {
+            Promise::None => {
+                flags.set_promise(promise);
+                return Ok(ExpectStatic { flags }.into_js(heap));
+            }
+            Promise::Resolves => "resolvesTo",
+            Promise::Rejects => "rejectsTo",
+        };
+        Err(heap.error(format_args!("expect.{name}: already called expect.{called} on this chain")))
+    }
+
+    pub(crate) fn anything(&self, cx: &mut JsScope<'_>) -> JSValue {
+        ExpectAnything::create(cx.global(), self.flags)
+    }
+
+    pub(crate) fn any(&self, cx: &mut JsScope<'_>, constructor: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectAny::create(cx.global(), self.flags, constructor.to_js())
+    }
+
+    pub(crate) fn array_containing(&self, cx: &mut JsScope<'_>, array: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectArrayContaining::create(cx.global(), self.flags, array.to_js())
+    }
+
+    pub(crate) fn close_to(&self, cx: &mut JsScope<'_>, number: JsLocal<'_>, precision: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectCloseTo::create(cx.global(), self.flags, number.to_js(), precision.to_js())
+    }
+
+    pub(crate) fn object_containing(&self, cx: &mut JsScope<'_>, object: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectObjectContaining::create(cx.global(), self.flags, object.to_js())
+    }
+
+    pub(crate) fn string_containing(&self, cx: &mut JsScope<'_>, string: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectStringContaining::create(cx.global(), self.flags, string.to_js())
+    }
+
+    pub(crate) fn string_matching(&self, cx: &mut JsScope<'_>, test: JsLocal<'_>) -> JsResult<JSValue> {
+        ExpectStringMatching::create(cx.global(), self.flags, test.to_js())
+    }
+
+    pub(crate) fn to_satisfy(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
+        Expect::to_satisfy_matcher(cx.global(), self.flags, JsLocal::to_js_slice(args))
+    }
+}
+
+pub(crate) struct ExpectAnything {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectAnything {
+    fn create(global_this: &JSGlobalObject, flags: Flags) -> JSValue {
+        let anything_js_value = ExpectAnything { flags }.to_js(global_this);
+        anything_js_value.ensure_still_alive();
+
+        global_this.bun_vm().auto_garbage_collect();
+
+        anything_js_value
+    }
+}
+
+pub(crate) struct ExpectStringMatching {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectStringMatching {
+    fn create(global_this: &JSGlobalObject, flags: Flags, test_value: JSValue) -> JsResult<JSValue> {
+        if !test_value.is_string() && !test_value.is_reg_exp() {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>stringMatching<d>(<r>string<d>)<r>\n\nExpected a string or regular expression\n",
+            ));
+        }
+
+        // Like in Jest and Vitest, a string is the source of a regular expression.
+        let pattern = if test_value.is_reg_exp() {
+            test_value
+        } else {
+            bun_jsc::call_zero_is_throw(global_this, || {
+                ExpectStringMatching__compile(global_this, test_value)
+            })?
+        };
+
+        let string_matching_js_value = ExpectStringMatching { flags }.to_js(global_this);
+        js_ExpectStringMatching::test_value_set_cached(string_matching_js_value, global_this, test_value);
+        js_ExpectStringMatching::pattern_set_cached(string_matching_js_value, global_this, pattern);
+
+        global_this.bun_vm().auto_garbage_collect();
+        Ok(string_matching_js_value)
+    }
+}
+
+pub(crate) struct ExpectCloseTo {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectCloseTo {
+    fn create(
+        global_this: &JSGlobalObject,
+        flags: Flags,
+        number_value: JSValue,
+        mut precision_value: JSValue,
+    ) -> JsResult<JSValue> {
+        if !number_value.is_number() {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>closeTo<d>(<r>number<d>, precision?)<r>\n\nExpected a number value",
+            ));
+        }
+
+        if precision_value.is_undefined() {
+            precision_value = JSValue::js_number_from_int32(2); // default value from jest
+        }
+        if !precision_value.is_number() {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>closeTo<d>(number, <r>precision?<d>)<r>\n\nPrecision must be a number or undefined",
+            ));
+        }
+
+        let instance_jsvalue = ExpectCloseTo { flags }.to_js(global_this);
+        js_ExpectCloseTo::number_value_set_cached(instance_jsvalue, global_this, number_value);
+        js_ExpectCloseTo::digits_value_set_cached(instance_jsvalue, global_this, precision_value);
+
+        global_this.bun_vm().auto_garbage_collect();
+        Ok(instance_jsvalue)
+    }
+}
+
+pub(crate) struct ExpectObjectContaining {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectObjectContaining {
+    fn create(global_this: &JSGlobalObject, flags: Flags, object_value: JSValue) -> JsResult<JSValue> {
+        if !object_value.is_object() {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>objectContaining<d>(<r>object<d>)<r>\n\nExpected an object\n",
+            ));
+        }
+
+        let instance_jsvalue = ExpectObjectContaining { flags }.to_js(global_this);
+        js_ExpectObjectContaining::object_value_set_cached(instance_jsvalue, global_this, object_value);
+
+        global_this.bun_vm().auto_garbage_collect();
+        Ok(instance_jsvalue)
+    }
+}
+
+pub(crate) struct ExpectStringContaining {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectStringContaining {
+    fn create(global_this: &JSGlobalObject, flags: Flags, string_value: JSValue) -> JsResult<JSValue> {
+        if !string_value.is_string() {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>stringContaining<d>(<r>string<d>)<r>\n\nExpected a string\n",
+            ));
+        }
+
+        let string_containing_js_value = ExpectStringContaining { flags }.to_js(global_this);
+        js_ExpectStringContaining::string_value_set_cached(string_containing_js_value, global_this, string_value);
+
+        global_this.bun_vm().auto_garbage_collect();
+        Ok(string_containing_js_value)
+    }
+}
+
+pub(crate) struct ExpectAny {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectAny {
+    fn create(global_this: &JSGlobalObject, mut flags: Flags, constructor: JSValue) -> JsResult<JSValue> {
+        if constructor.is_undefined() {
+            return Err(global_this.throw(format_args!(
+                "any() expects to be passed a constructor function. Please pass one or use anything() to match any object."
+            )));
+        }
+
+        if !constructor.is_constructor() {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>any<d>(<r>constructor<d>)<r>\n\nExpected a constructor\n",
+            ));
+        }
+
+        let asymmetric_matcher_constructor_type = AsymmetricMatcherConstructorType::from_js(global_this, constructor)?;
+
+        flags.set_asymmetric_matcher_constructor_type(asymmetric_matcher_constructor_type);
+
+        let any_js_value = ExpectAny { flags }.to_js(global_this);
+        any_js_value.ensure_still_alive();
+        js_ExpectAny::constructor_value_set_cached(any_js_value, global_this, constructor);
+        any_js_value.ensure_still_alive();
+
+        global_this.bun_vm().auto_garbage_collect();
+
+        Ok(any_js_value)
+    }
+}
+
+pub(crate) struct ExpectArrayContaining {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectArrayContaining {
+    fn create(global_this: &JSGlobalObject, flags: Flags, array_value: JSValue) -> JsResult<JSValue> {
+        if !array_value.js_type().is_array() {
+            return Err(throw_pretty_static!(
+                global_this,
+                "<d>expect.<r>arrayContaining<d>(<r>array<d>)<r>\n\nExpected a array\n",
+            ));
+        }
+
+        let array_containing_js_value = ExpectArrayContaining { flags }.to_js(global_this);
+        js_ExpectArrayContaining::array_value_set_cached(array_containing_js_value, global_this, array_value);
+
+        global_this.bun_vm().auto_garbage_collect();
+        Ok(array_containing_js_value)
+    }
+}
+
+/// An instantiated asymmetric custom matcher, returned from calls to `expect.toCustomMatch(...)`
+///
+/// Reference: `AsymmetricMatcher` in https://github.com/jestjs/jest/blob/main/packages/expect/src/types.ts
+/// (but only created for *custom* matchers, as built-ins have their own classes)
+// Every JS-exposed method takes `&self`. The only
+// field, `flags`, is set once at construction (`create()`) and never written
+// thereafter, so it stays a bare `Flags` (no `Cell` needed). Both members
+// call into user JS (`execute_impl` → `execute_custom_matcher`, `custom_print`
+// → `matcher_fn.call`) which can re-enter on the same payload; holding a
+// `noalias` `&mut Self` across that call is Stacked-Borrows UB even with no
+// field writes.
+pub(crate) struct ExpectCustomAsymmetricMatcher {
+    pub(crate) flags: Flags,
+}
+
+impl ExpectCustomAsymmetricMatcher {
+    /// Implements the static call of the custom matcher (`expect.myCustomMatcher(<args>)`),
+    /// which creates an asymmetric matcher instance (`ExpectCustomAsymmetricMatcher`).
+    /// This will not run the matcher, but just capture the args etc.
+    pub(crate) fn create(
+        global_this: &JSGlobalObject,
+        this_value: JSValue,
+        args: &[JSValue],
+        matcher_fn: JSValue,
+    ) -> JsResult<JSValue> {
+        // try to retrieve the ExpectStatic instance (to get the flags)
+        let flags = if let Some(expect_static) = this_value.as_class_ref::<ExpectStatic>() {
+            expect_static.flags
+        } else {
+            // if it's not an ExpectStatic instance, assume it was called from the Expect constructor, so use the default flags
+            Flags::default()
+        };
+        Self::create_with(global_this, flags, args, matcher_fn)
+    }
+
+    fn create_with(global_this: &JSGlobalObject, flags: Flags, args: &[JSValue], matcher_fn: JSValue) -> JsResult<JSValue> {
+        // create the matcher instance (flags stored upfront)
+        let instance_jsvalue = ExpectCustomAsymmetricMatcher { flags }.to_js(global_this);
+        instance_jsvalue.ensure_still_alive();
+
+        // store the user-provided matcher function into the instance
+        js_ExpectCustomAsymmetricMatcher::matcher_fn_set_cached(instance_jsvalue, global_this, matcher_fn);
+
+        // capture the args as a JS array saved in the instance, so the matcher can be executed later on with them
+        let array = JSValue::create_array_from_slice(global_this, args)?;
+        js_ExpectCustomAsymmetricMatcher::captured_args_set_cached(instance_jsvalue, global_this, array);
+        array.ensure_still_alive();
+
+        // return the same instance, now fully initialized including the captured args (previously it was incomplete)
+        Ok(instance_jsvalue)
+    }
+
+    fn execute_impl(
+        &self,
+        this_value: JSValue,
+        global_this: &JSGlobalObject,
+        received: JSValue,
+    ) -> JsResult<bool> {
+        // retrieve the user-provided matcher implementation function (the function passed to expect.extend({ ... }))
+        let Some(matcher_fn) = js_ExpectCustomAsymmetricMatcher::matcher_fn_get_cached(this_value) else {
+            return Err(global_this.throw(format_args!(
+                "Internal consistency error: the ExpectCustomAsymmetricMatcher(matcherFn) was garbage collected but it should not have been!"
+            )));
+        };
+        matcher_fn.ensure_still_alive();
+        if !matcher_fn.js_type().is_function() {
+            return Err(global_this.throw(format_args!(
+                "Internal consistency error: the ExpectCustomMatcher(matcherFn) is not a function!"
+            )));
+        }
+
+        // retrieve the matcher name
+        let matcher_name = matcher_fn.get_name(global_this)?;
+
+        // retrieve the asymmetric matcher args
+        // if null, it means the function has not yet been called to capture the args, which is a misuse of the matcher
+        let Some(captured_args) = js_ExpectCustomAsymmetricMatcher::captured_args_get_cached(this_value) else {
+            return Err(global_this.throw(format_args!(
+                "expect.{} misused, it needs to be instantiated by calling it with 0 or more arguments",
+                matcher_name,
+            )));
+        };
+        captured_args.ensure_still_alive();
+
+        // prepare the args array as `[received, ...captured_args]`
+        let args_count = captured_args.get_length(global_this)? as usize;
+        Expect::with_matcher_args(received, args_count, |index| captured_args.get_index(global_this, index as u32), |matcher_args| {
+            Expect::execute_custom_matcher(global_this, &bun_core::String::EMPTY, &matcher_name, matcher_fn, this_value, matcher_args, self.flags, None, true)
+        })
+    }
+
+    /// Function called by c++ function "matchAsymmetricMatcher" to execute the custom matcher against the provided leftValue
+    #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn ExpectCustomAsymmetricMatcher__execute(
+        this: &Self,
+        this_value: JSValue,
+        global_this: &JSGlobalObject,
+        received: JSValue,
+    ) -> bool {
+        this.execute_impl(this_value, global_this, received).unwrap_or(false)
+    }
+
+    pub(crate) fn asymmetric_match(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        received: JsLocal<'_>,
+    ) -> JsResult<bool> {
+        let pass = Pass::barrier();
+        let _entered = pass.enter();
+        self.execute_impl(this_value.to_js(), cx.global(), received.to_js())
+    }
+
+    fn maybe_clear(global_this: &JSGlobalObject, err: JsError, dont_throw: bool) -> crate::Result<bool> {
+        if dont_throw {
+            global_this.clear_exception();
+            return Ok(false);
+        }
+        match err {
+            JsError::OutOfMemory => Err(crate::Error::Alloc(bun_alloc::AllocError)),
+            _ => Err(crate::Error::Unexpected),
+        }
+    }
+
+    /// Calls a custom implementation (if provided) to stringify this asymmetric matcher, and returns true if it was provided and it succeed
+    #[optimize(size)]
+    pub(crate) fn custom_print(
+        &self,
+        this_value: JSValue,
+        global_this: &JSGlobalObject,
+        writer: &mut (impl bun_io::Write + ?Sized),
+        dont_throw: bool,
+    ) -> crate::Result<bool> {
+        let Some(matcher_fn) = js_ExpectCustomAsymmetricMatcher::matcher_fn_get_cached(this_value) else { return Ok(false) };
+        // `expect.toSatisfy()` prints like in Vitest everywhere: `toSatisfy<[Function isOdd], "is odd">`.
+        let utils = ExpectMatcherUtils::singleton(global_this);
+        if js_ExpectMatcherUtils::to_satisfy_get_cached(utils) == Some(matcher_fn) {
+            let mut printed: Vec<u8> = Vec::new();
+            if let Err(e) = JestPrettyFormat::print_snapshot(
+                global_this,
+                this_value,
+                None,
+                &mut printed,
+                SnapshotFormat::Vitest,
+            ) {
+                return Self::maybe_clear(global_this, e, dont_throw);
+            }
+            writer.write_all(&printed)?;
+            return Ok(true);
+        }
+        let fn_value = match matcher_fn.get(global_this, "toAsymmetricMatcher") {
+            Ok(v) => v,
+            Err(e) => return Self::maybe_clear(global_this, e, dont_throw),
+        };
+        if let Some(fn_value) = fn_value {
+            if fn_value.js_type().is_function() {
+                let Some(captured_args) = js_ExpectCustomAsymmetricMatcher::captured_args_get_cached(this_value) else { return Ok(false) };
+                let args_len = match captured_args.get_length(global_this) {
+                    Ok(n) => n,
+                    Err(e) => return Self::maybe_clear(global_this, e, dont_throw),
+                };
+                let mut args: Vec<JSValue> = Vec::with_capacity(args_len as usize);
+                let mut iter = match captured_args.array_iterator(global_this) {
+                    Ok(it) => it,
+                    Err(e) => return Self::maybe_clear(global_this, e, dont_throw),
+                };
+                loop {
+                    match iter.next() {
+                        Ok(Some(arg)) => args.push(arg),
+                        Ok(None) => break,
+                        Err(e) => return Self::maybe_clear(global_this, e, dont_throw),
+                    }
+                }
+
+                let result = match matcher_fn.call(global_this, this_value, &args) {
+                    Ok(r) => r,
+                    Err(e) => return Self::maybe_clear(global_this, e, dont_throw),
+                };
+                let s = match result.to_bun_string(global_this) {
+                    Ok(s) => s,
+                    Err(e) => return Self::maybe_clear(global_this, e, dont_throw),
+                };
+                write!(writer, "{}", s)?;
+            }
+        }
+        Ok(false)
+    }
+
+}
+
+/// Reference: `MatcherContext` in https://github.com/jestjs/jest/blob/main/packages/expect/src/types.ts
+pub(crate) struct ExpectMatcherContext {
+    pub(crate) flags: Flags,
+    pub(crate) parent: Option<RefPtr<bun_test::RefData>>,
+}
+
+impl ExpectMatcherContext {
+    pub(crate) fn get_utils(&self, cx: &mut JsScope<'_>) -> JSValue {
+        ExpectMatcherUtils::singleton(cx.global())
+    }
+
+    pub(crate) fn get_is_not(&self) -> bool {
+        self.flags.not()
+    }
+
+    pub(crate) fn get_promise(&self) -> bun_core::String {
+        match self.flags.promise() {
+            Promise::Rejects => bun_core::String::static_("rejects"),
+            Promise::Resolves => bun_core::String::static_("resolves"),
+            _ => bun_core::String::EMPTY,
+        }
+    }
+
+    pub(crate) fn get_expand(&self) -> bool {
+        // TODO: this should return whether running tests in verbose mode or not (jest flag --expand), but bun currently doesn't have this switch
+        false
+    }
+
+    pub(crate) fn get_equals(&self, cx: &mut JsScope<'_>) -> JSValue {
+        let global_this = cx.global();
+        let utils = ExpectMatcherUtils::singleton(global_this);
+        js_ExpectMatcherUtils::equals_get_cached(utils).unwrap_or_else(|| {
+            let equals = JSFunction::create(global_this, "equals", generated::Bun__ExpectMatcherContext__equals, 4, Default::default());
+            js_ExpectMatcherUtils::equals_set_cached(utils, global_this, equals);
+            equals
+        })
+    }
+
+    pub(crate) fn equals(
+        cx: &mut JsScope<'_>,
+        a: JsLocal<'_>,
+        b: JsLocal<'_>,
+        custom_testers: JsLocal<'_>,
+        strict_check: bool,
+    ) -> JsResult<bool> {
+        let global_this = cx.global();
+        let (a, b, custom_testers) = (a.to_js(), b.to_js(), custom_testers.to_js());
+        // Only an array has testers: `null` is an empty list in Jest and Vitest, and Bun used to ignore this argument.
+        let custom_testers = if !custom_testers.js_type().is_array() || custom_testers.get_length(global_this)? == 0 {
+            JSValue::ZERO
+        } else {
+            custom_testers
+        };
+        let _testers = add_equality_testers::EqualityTestersScope::enter(global_this, custom_testers)?;
+        let pass = Pass::barrier();
+        let _entered = pass.enter();
+        if strict_check {
+            a.jest_strict_deep_equals(b, global_this)
+        } else {
+            a.jest_deep_equals(b, global_this)
+        }
+    }
+}
+
+const NO_VISUAL_DIFFERENCE: &[u8] = b"Compared values have no visual difference.";
+
+/// What `getType` in @jest/get-type returns.
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+enum JestType {
+    Undefined,
+    Null,
+    Array,
+    Boolean,
+    Function,
+    Number,
+    String,
+    BigInt,
+    Symbol,
+    RegExp,
+    Map,
+    Set,
+    Date,
+    Object,
+}
+
+#[derive(Clone, Copy)]
+enum HintColor {
+    Dim,
+    Expected,
+    Received,
+}
+
+impl HintColor {
+    #[optimize(size)]
+    fn paint(self, out: &mut Vec<u8>, text: &[u8]) {
+        if text.is_empty() {
+            return;
+        }
+        if !Output::enable_ansi_colors_stderr() {
+            out.extend_from_slice(text);
+            return;
+        }
+        let open: &'static str = match self {
+            HintColor::Dim => bun_core::pretty_fmt!("<d>", true),
+            HintColor::Expected => bun_core::pretty_fmt!("<green>", true),
+            HintColor::Received => bun_core::pretty_fmt!("<red>", true),
+        };
+        out.extend_from_slice(open.as_bytes());
+        out.extend_from_slice(text);
+        out.extend_from_slice(bun_core::pretty_fmt!("<r>", true).as_bytes());
+    }
+}
+
+/// Catches errors that `toThrow()`'s function reports instead of throwing, e.g. from a native emitter's listener.
+/// The first one counts as thrown and the rest go to the outer handler.
+struct FirstReport {
+    value: JSValue,
+    /// False while draining the rejections the call left behind, which are dropped.
+    is_calling: bool,
+    outer: bun_jsc::virtual_machine::UnhandledRejectionScope,
+}
+
+impl FirstReport {
+    fn take(vm: &VirtualMachine, global: &JSGlobalObject, value: JSValue) {
+        let Some(this) = vm.on_unhandled_rejection_ctx.get() else { return };
+        // SAFETY: `call_to_throw` points the ctx at its local only while this is the handler.
+        let this = unsafe { &mut *this.cast::<FirstReport>() };
+        if !this.is_calling {
+            return;
+        }
+        if this.value.is_empty() {
+            this.value = value;
+            return;
+        }
+        let inner = vm.unhandled_rejection_scope();
+        this.outer.apply(vm);
+        (vm.on_unhandled_rejection.get())(vm, global, value);
+        inner.apply(vm);
+    }
+}
+
+/// Reference: `MatcherUtils` in https://github.com/jestjs/jest/blob/main/packages/expect/src/types.ts
+///
+/// It's the only `expect` cell that each global roots, so `expect`'s per-global state lives here too.
+#[derive(Default)]
+pub(crate) struct ExpectMatcherUtils {
+    /// Per equality tester, whether the test file's own code registered it. Those don't carry over to the next file.
+    /// Testers from preloads and imported modules stay, because those modules are only evaluated once.
+    pub(crate) testers_of_file: bun_jsc::JsCell<Vec<bool>>,
+    /// `BunTestRoot::file_generation` of that test file.
+    pub(crate) testers_file: Cell<u32>,
+    pub(crate) serializers_of_file: bun_jsc::JsCell<Vec<bool>>,
+    pub(crate) serializers_file: Cell<u32>,
+}
+
+impl ExpectMatcherUtils {
+    #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn ExpectMatcherUtils_createSigleton(global_this: &JSGlobalObject) -> JSValue {
+        let utils = ExpectMatcherUtils::default().to_js(global_this);
+        let functions: [(&str, bun_jsc::JSHostFn, u32); 8] = [
+            ("stringify", generated::Bun__ExpectMatcherUtils__stringify, 1),
+            ("printExpected", generated::Bun__ExpectMatcherUtils__printExpected, 1),
+            ("printReceived", generated::Bun__ExpectMatcherUtils__printReceived, 1),
+            ("EXPECTED_COLOR", generated::Bun__ExpectMatcherUtils__expectedColor, 1),
+            ("RECEIVED_COLOR", generated::Bun__ExpectMatcherUtils__receivedColor, 1),
+            ("matcherHint", generated::Bun__ExpectMatcherUtils__matcherHint, 1),
+            ("printWithType", generated::Bun__ExpectMatcherUtils__printWithType, 3),
+            ("diff", generated::Bun__ExpectMatcherUtils__diff, 2),
+        ];
+        for (name, function, length) in functions {
+            let function = JSFunction::create(global_this, name, function, length, Default::default());
+            utils.put(global_this, name.as_bytes(), function);
+        }
+        utils
+    }
+
+    pub(crate) fn singleton(global_this: &JSGlobalObject) -> JSValue {
+        ExpectMatcherUtils__getSingleton(global_this)
+    }
+
+    #[optimize(size)]
+    fn print_value(
+        global_this: &JSGlobalObject,
+        value: JSValue,
+        color_or_null: Option<&'static str>,
+    ) -> JsResult<JSValue> {
+        let mut mutable_string = bun_core::MutableString::init_2048();
+
+        if let Some(color) = color_or_null {
+            if Output::enable_ansi_colors_stderr() {
+                mutable_string.write_all(color.as_bytes());
+            }
+        }
+
+        if value.is_error() {
+            // Like Jest, print `[Error: message]` without the source frame and stack.
+            mutable_string.write_all(b"[");
+            mutable_string.write_all(value.to_bun_string(global_this)?.to_utf8().slice());
+            mutable_string.write_all(b"]");
+        } else {
+            make_formatter(global_this).format_value::<false>(value, &mut mutable_string)?;
+        }
+
+        if color_or_null.is_some() {
+            if Output::enable_ansi_colors_stderr() {
+                mutable_string.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
+            }
+        }
+
+        bun_string_jsc::create_utf8_for_js(global_this, mutable_string.slice())
+    }
+
+    #[optimize(size)]
+    pub(crate) fn stringify(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<JSValue> {
+        Self::print_value(cx.global(), value.to_js(), None)
+    }
+
+    #[optimize(size)]
+    pub(crate) fn print_expected(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<JSValue> {
+        Self::print_value(cx.global(), value.to_js(), Some(bun_core::pretty_fmt!("<green>", true)))
+    }
+
+    #[optimize(size)]
+    pub(crate) fn print_received(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<JSValue> {
+        Self::print_value(cx.global(), value.to_js(), Some(bun_core::pretty_fmt!("<red>", true)))
+    }
+
+    #[optimize(size)]
+    fn color_text(global_this: &JSGlobalObject, texts: &[JsLocal<'_>], color: HintColor) -> JsResult<JSValue> {
+        let mut text: Vec<u8> = Vec::new();
+        for (i, argument) in texts.iter().enumerate() {
+            if i > 0 {
+                text.push(b' ');
+            }
+            text.extend_from_slice(argument.to_js().to_bun_string(global_this)?.to_utf8().slice());
+        }
+        let mut out: Vec<u8> = Vec::new();
+        color.paint(&mut out, &text);
+        bun_string_jsc::create_utf8_for_js(global_this, &out)
+    }
+
+    pub(crate) fn expected_color(cx: &mut JsScope<'_>, texts: &[JsLocal<'_>]) -> JsResult<JSValue> {
+        Self::color_text(cx.global(), texts, HintColor::Expected)
+    }
+
+    pub(crate) fn received_color(cx: &mut JsScope<'_>, texts: &[JsLocal<'_>]) -> JsResult<JSValue> {
+        Self::color_text(cx.global(), texts, HintColor::Received)
+    }
+
+    #[optimize(size)]
+    fn jest_type(value: JSValue) -> JestType {
+        if value.is_undefined() {
+            JestType::Undefined
+        } else if value.is_null() {
+            JestType::Null
+        } else if value.is_array() {
+            JestType::Array
+        } else if value.is_boolean() {
+            JestType::Boolean
+        } else if value.is_callable() {
+            JestType::Function
+        } else if value.is_number() {
+            JestType::Number
+        } else if value.is_string_literal() {
+            JestType::String
+        } else if value.is_big_int() {
+            JestType::BigInt
+        } else if value.is_symbol() {
+            JestType::Symbol
+        } else {
+            match value.js_type() {
+                bun_jsc::JSType::RegExpObject => JestType::RegExp,
+                bun_jsc::JSType::Map => JestType::Map,
+                bun_jsc::JSType::Set => JestType::Set,
+                bun_jsc::JSType::JSDate => JestType::Date,
+                _ => JestType::Object,
+            }
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn print_with_type(
+        cx: &mut JsScope<'_>,
+        name: JsLocal<'_>,
+        value: JsLocal<'_>,
+        print: JsLocal<'_>,
+    ) -> JsResult<JSValue> {
+        let global_this = cx.global();
+        let (value, print) = (value.to_js(), print.to_js());
+        let name = name.to_js().to_bun_string(global_this)?;
+        if !print.is_callable() {
+            return Err(global_this.throw_type_error(format_args!("printWithType: the third argument (print) must be a function")));
+        }
+        let printed = print.call(global_this, JSValue::UNDEFINED, &[value])?.to_bun_string(global_this)?;
+        let text = if value.is_undefined_or_null() {
+            format!("{name} has value: {printed}")
+        } else {
+            format!("{name} has type:  {}\n{name} has value: {printed}", <&str>::from(Self::jest_type(value)))
+        };
+        bun_string_jsc::create_utf8_for_js(global_this, text.as_bytes())
+    }
+
+    /// Like `diff` in jest-matcher-utils, returns `null` when a diff would add nothing to printing the two values.
+    #[optimize(size)]
+    pub(crate) fn diff(cx: &mut JsScope<'_>, expected: JsLocal<'_>, received: JsLocal<'_>) -> JsResult<JSValue> {
+        let global_this = cx.global();
+        let (expected, received) = (expected.to_js(), received.to_js());
+        if (expected.is_number() && received.is_number())
+            || (expected.is_big_int() && received.is_big_int())
+            || (expected.is_boolean() && received.is_boolean())
+        {
+            return Ok(JSValue::NULL);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        if expected.is_same_value(received, global_this)? {
+            HintColor::Dim.paint(&mut out, NO_VISUAL_DIFFERENCE);
+            return bun_string_jsc::create_utf8_for_js(global_this, &out);
+        }
+        if Expect::is_asymmetric_matcher(expected) {
+            return Ok(JSValue::NULL);
+        }
+        let (expected_type, received_type) = (Self::jest_type(expected), Self::jest_type(received));
+        if expected_type != received_type {
+            out.extend_from_slice(b"  Comparing two different types of values. Expected ");
+            HintColor::Expected.paint(&mut out, <&str>::from(expected_type).as_bytes());
+            out.extend_from_slice(b" but received ");
+            HintColor::Received.paint(&mut out, <&str>::from(received_type).as_bytes());
+            out.push(b'.');
+            return bun_string_jsc::create_utf8_for_js(global_this, &out);
+        }
+
+        if expected_type != JestType::String {
+            return Self::diff_text(global_this, &DiffFormatter::new(global_this, received, expected, false)?);
+        }
+        let (expected, received) = (expected.to_bun_string(global_this)?, received.to_bun_string(global_this)?);
+        let (expected, received) = (expected.to_utf8(), received.to_utf8());
+        Self::diff_text(global_this, &DiffFormatter::from_strings(received.slice(), expected.slice(), false))
+    }
+
+    #[optimize(size)]
+    fn diff_text(global_this: &JSGlobalObject, formatter: &DiffFormatter<'_>) -> JsResult<JSValue> {
+        if formatter.received_string == formatter.expected_string {
+            let mut out: Vec<u8> = Vec::new();
+            HintColor::Dim.paint(&mut out, NO_VISUAL_DIFFERENCE);
+            return bun_string_jsc::create_utf8_for_js(global_this, &out);
+        }
+        bun_string_jsc::create_utf8_for_js(global_this, format!("{formatter}").as_bytes())
+    }
+
+    #[optimize(size)]
+    fn paint_label(
+        global_this: &JSGlobalObject,
+        out: &mut Vec<u8>,
+        label: &bun_core::String,
+        default_color: HintColor,
+        option_name: &'static str,
+        color: Option<JSValue>,
+    ) -> JsResult<()> {
+        let Some(color) = color else {
+            default_color.paint(out, label.to_utf8().slice());
+            return Ok(());
+        };
+        if !color.is_callable() {
+            return Err(global_this.throw_type_error(format_args!("matcherHint: options.{option_name} must be a function")));
+        }
+        let painted = color.call(global_this, JSValue::UNDEFINED, &[label.to_js(global_this)?])?;
+        out.extend_from_slice(painted.to_bun_string(global_this)?.to_utf8().slice());
+        Ok(())
+    }
+
+    #[optimize(size)]
+    pub(crate) fn matcher_hint(cx: &mut JsScope<'_>, arguments: &[JsLocal<'_>]) -> JsResult<JSValue> {
+        let global_this = cx.global();
+        let arguments = JsLocal::to_js_slice(arguments);
+        let argument = |i: usize| arguments.get(i).copied().filter(|value| !value.is_undefined());
+        let label = |value: Option<JSValue>, default: &'static str| match value {
+            Some(value) => value.to_bun_string(global_this),
+            None => Ok(bun_core::String::static_(default)),
+        };
+
+        let Some(matcher_name) = argument(0).filter(|name| name.is_string()) else {
+            return Err(global_this.throw(format_args!(
+                "matcherHint: the first argument (matcher name) must be a string"
+            )));
+        };
+        let matcher_name = matcher_name.to_bun_string(global_this)?;
+        let received = label(argument(1), "received")?;
+        let expected = label(argument(2), "expected")?;
+        let options = argument(3).filter(|options| !options.is_null());
+        if options.is_some_and(|options| !options.is_object()) {
+            return Err(global_this.throw(format_args!(
+                "matcherHint: options must be an object (or undefined)"
+            )));
+        }
+        let option = |name: &'static str| match options {
+            Some(options) => options.get(global_this, name),
+            None => Ok(None),
+        };
+
+        let comment = label(option("comment")?, "")?;
+        let expected_color = option("expectedColor")?;
+        let is_direct_expect_call = option("isDirectExpectCall")?.is_some_and(JSValue::to_boolean);
+        let is_not = option("isNot")?.is_some_and(JSValue::to_boolean);
+        let promise = label(option("promise")?, "")?;
+        let received_color = option("receivedColor")?;
+        let second_argument = label(option("secondArgument")?.filter(|second| second.to_boolean()), "")?;
+        let second_argument_color = option("secondArgumentColor")?;
+
+        let mut hint: Vec<u8> = Vec::new();
+        // Like Jest, buffer adjacent dim text and paint it as one span.
+        let mut dim: Vec<u8> = b"expect".to_vec();
+        let paint_dim = |hint: &mut Vec<u8>, dim: &mut Vec<u8>, last: &[u8]| {
+            dim.extend_from_slice(last);
+            HintColor::Dim.paint(hint, dim);
+            dim.clear();
+        };
+
+        if !is_direct_expect_call && !received.is_empty() {
+            paint_dim(&mut hint, &mut dim, b"(");
+            Self::paint_label(global_this, &mut hint, &received, HintColor::Received, "receivedColor", received_color)?;
+            dim.push(b')');
+        }
+        if !promise.is_empty() {
+            paint_dim(&mut hint, &mut dim, b".");
+            hint.extend_from_slice(promise.to_utf8().slice());
+        }
+        if is_not {
+            paint_dim(&mut hint, &mut dim, b".");
+            hint.extend_from_slice(b"not");
+        }
+        if matcher_name.index_of_ascii_char(b'.').is_some() {
+            // Jest's old format, where the name includes its own dots, e.g. ".not.toBeFoo".
+            dim.extend_from_slice(matcher_name.to_utf8().slice());
+        } else {
+            paint_dim(&mut hint, &mut dim, b".");
+            hint.extend_from_slice(matcher_name.to_utf8().slice());
+        }
+        if expected.is_empty() {
+            dim.extend_from_slice(b"()");
+        } else {
+            paint_dim(&mut hint, &mut dim, b"(");
+            Self::paint_label(global_this, &mut hint, &expected, HintColor::Expected, "expectedColor", expected_color)?;
+            if !second_argument.is_empty() {
+                HintColor::Dim.paint(&mut hint, b", ");
+                Self::paint_label(
+                    global_this,
+                    &mut hint,
+                    &second_argument,
+                    HintColor::Expected,
+                    "secondArgumentColor",
+                    second_argument_color,
+                )?;
+            }
+            dim.push(b')');
+        }
+        if !comment.is_empty() {
+            dim.extend_from_slice(b" // ");
+            dim.extend_from_slice(comment.to_utf8().slice());
+        }
+        HintColor::Dim.paint(&mut hint, &dim);
+
+        bun_string_jsc::create_utf8_for_js(global_this, &hint)
+    }
+}
+
+pub(crate) struct ExpectTypeOf {}
+
+impl ExpectTypeOf {
+    pub(crate) fn type_assertion(&self) {}
+
+    pub(crate) fn type_step<'a>(&self, heap: &JsHeap<'a>) -> JsWrapper<'a, Self> {
+        ExpectTypeOf {}.into_js(heap)
+    }
+
+    pub(crate) fn get_type_property<'a>(&self, heap: &JsHeap<'a>) -> JsWrapper<'a, Self> {
+        ExpectTypeOf {}.into_js(heap)
+    }
+
+    pub(crate) fn constructor<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, Self> {
+        Err(heap.error(format_args!("expectTypeOf() cannot be called with new")))
+    }
+
+    pub(crate) fn call<'a>(heap: &JsHeap<'a>) -> JsWrapper<'a, Self> {
+        ExpectTypeOf {}.into_js(heap)
+    }
+}
+
+// Extract the matcher_fn from a JSCustomExpectMatcherFunction instance
+#[inline]
+fn get_custom_matcher_fn(this_value: JSValue, global_this: &JSGlobalObject) -> Option<JSValue> {
+    // SAFETY: `this_value` is the callee of a host call, so it is a cell.
+    let matcher_fn = unsafe { Bun__JSWrappingFunction__getWrappedFunction(this_value, global_this) };
+    if matcher_fn.is_empty() { None } else { Some(matcher_fn) }
+}
+
+unsafe extern "C" {
+    /// `wrapped_fn` must be an object.
+    fn Bun__JSWrappingFunction__create(
+        global_this: &JSGlobalObject,
+        symbol_name: &bun_core::String,
+        // C++: `Bun::NativeFunctionPtr`. Rust's `JSHostFn` is already the pointer type, so no extra `*const`.
+        function_pointer: bun_jsc::JSHostFn,
+        wrapped_fn: JSValue,
+    ) -> JSValue;
+    /// `this` must be a cell: `asCell()` is not checked.
+    fn Bun__JSWrappingFunction__getWrappedFunction(this: JSValue, global_this: &JSGlobalObject) -> JSValue;
+
+    safe fn ExpectMatcherUtils__getSingleton(global_this: &JSGlobalObject) -> JSValue;
+
+    safe fn ExpectStringMatching__compile(global: &JSGlobalObject, source: JSValue) -> JSValue;
+
+    safe fn Expect__getPrototype(global_this: &JSGlobalObject) -> JSValue;
+    safe fn ExpectStatic__getPrototype(global_this: &JSGlobalObject) -> JSValue;
+}
+
+// Exports: handled by #[unsafe(no_mangle)] on:
+//   ExpectMatcherUtils_createSigleton, Expect_readFlagsAndProcessPromise, ExpectCustomAsymmetricMatcher__execute
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_trim_leading_whitespace_for_snapshot(src: &[u8], expected: &[u8]) {
+        let mut cpy = vec![0u8; src.len()];
+
+        let res = Expect::trim_leading_whitespace_for_inline_snapshot(src, &mut cpy);
+        sanity_check(src, &res);
+
+        assert_eq!(expected, res.trimmed);
+    }
+
+    fn sanity_check(input: &[u8], res: &TrimResult<'_>) {
+        // sanity check: output has same number of lines & all input lines endWith output lines
+        let mut input_iter = strings::split(input, b"\n");
+        let mut output_iter = strings::split(res.trimmed, b"\n");
+        loop {
+            let next_input = input_iter.next();
+            let next_output = output_iter.next();
+            if next_input.is_none() {
+                assert!(next_output.is_none());
+                break;
+            }
+            assert!(next_output.is_some());
+            assert!(next_input.unwrap().ends_with(next_output.unwrap()));
+        }
+    }
+
+    #[test]
+    fn trim_leading_whitespace_for_inline_snapshot() {
+        test_trim_leading_whitespace_for_snapshot(
+            b"\nHello, world!\n",
+            b"\nHello, world!\n",
+        );
+        test_trim_leading_whitespace_for_snapshot(
+            b"\n  Hello, world!\n",
+            b"\nHello, world!\n",
+        );
+        test_trim_leading_whitespace_for_snapshot(
+            b"\n  Object{\n    key: value\n  }\n",
+            b"\nObject{\n  key: value\n}\n",
+        );
+        test_trim_leading_whitespace_for_snapshot(
+            b"\n  Object{\n  key: value\n\n  }\n",
+            b"\nObject{\nkey: value\n\n}\n",
+        );
+        test_trim_leading_whitespace_for_snapshot(
+            b"\n    Object{\n  key: value\n  }\n",
+            b"\n    Object{\n  key: value\n  }\n",
+        );
+        test_trim_leading_whitespace_for_snapshot(
+            "\n  \"æ™\n\n  !!!!*5897yhduN\"'\\`Il\"\n".as_bytes(),
+            "\n\"æ™\n\n!!!!*5897yhduN\"'\\`Il\"\n".as_bytes(),
+        );
+    }
+}

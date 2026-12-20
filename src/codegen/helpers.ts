@@ -1,0 +1,102 @@
+import { isAscii } from "buffer";
+import { createHash } from "crypto";
+import fs from "fs";
+import path from "path";
+import { BuildError } from "../../scripts/build/error.ts";
+
+export function cap(str: string) {
+  return str[0].toUpperCase() + str.slice(1);
+}
+
+export function low(str: string) {
+  if (str.startsWith("JS")) {
+    return "js" + str.slice(2);
+  }
+
+  return str[0].toLowerCase() + str.slice(1);
+}
+
+/** Like the patterns of scripts/glob-sources.ts, which the build goes by. */
+export const isHidden = (name: string) => name.startsWith(".");
+
+export const isTypeScriptSource = (name: string) => !isHidden(name) && name.endsWith(".ts") && !name.endsWith(".d.ts");
+
+/** Every file under `root` that is not hidden, sorted by name in each directory. */
+export function readdirRecursive(root: string): string[] {
+  // The order of readdirSync() depends on the runtime and the file system:
+  // node sorts the entries, and bun does not.
+  const files = fs
+    .readdirSync(root, { withFileTypes: true })
+    .filter(file => !isHidden(file.name))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return files.flatMap(file => {
+    const fullPath = path.join(root, file.name);
+    return file.isDirectory() ? readdirRecursive(fullPath) : fullPath;
+  });
+}
+
+export function resolveSyncOrNull(specifier: string, from: string) {
+  try {
+    return Bun.resolveSync(specifier, from);
+  } catch {
+    return null;
+  }
+}
+
+export function checkAscii(str: string) {
+  if (!isAscii(Buffer.from(str))) {
+    throw new Error(`non-ascii character in string "${str}". this will not be a valid ASCIILiteral`);
+  }
+
+  return str;
+}
+
+/** The first four bytes of the SHA-256 digest of the sources, read as a big-endian u32. */
+export function sourceStamp(sources: Iterable<string>): number {
+  const hash = createHash("sha256");
+  for (const source of sources) hash.update(source);
+  return hash.digest().readUInt32BE(0);
+}
+
+/**
+ * Hashes the WebKit version and private names that a bun must share to compile the builtins section.
+ * Never returns 0, which means the section has no stamp.
+ */
+export function engineStamp(webkitVersion: string, privateNames: Iterable<string>): number {
+  return sourceStamp([webkitVersion, ...[...privateNames].sort()].map(part => part + "\n")) || 1;
+}
+
+export function readdirRecursiveWithExclusionsAndExtensionsSync(
+  dir: string,
+  exclusions: string[],
+  exts: string[],
+): string[] {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  return entries.flatMap(entry => {
+    if (exclusions.includes(entry.name)) return [];
+    const fullPath = path.join(dir, entry.name);
+    return entry.isDirectory()
+      ? readdirRecursiveWithExclusionsAndExtensionsSync(fullPath, exclusions, exts)
+      : exts.some(ext => fullPath.endsWith(ext))
+        ? fullPath
+        : [];
+  });
+}
+
+/** Not `{ cause }`: Bun prints none that comes from Bun.Transpiler, which calls every text `input.ts`. */
+export function errorIn(file: string, thrown: unknown): BuildError {
+  return new BuildError(`in ${file}\n${Bun.inspect(thrown).replaceAll(/\binput\.tsx?(?=:)/g, () => file)}`);
+}
+
+/** What build/types imports `file` by. Not a relative path: build may be a link, and tsc goes up from where it leads. */
+export function importPath(file: string): string {
+  return file.replaceAll("\\", "/");
+}
+
+export function pathToUpperSnakeCase(filepath: string) {
+  return filepath
+    .replace(/^.*?:/, "")
+    .split(/[-_./\\]/g)
+    .join("_")
+    .toUpperCase();
+}

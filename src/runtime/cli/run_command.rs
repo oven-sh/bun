@@ -1,0 +1,3584 @@
+//! `RunCommand::exec` classifies the first positional as a file path vs. a
+//! package.json script and either boots the JS VM directly (via `Run::boot` →
+//! `VirtualMachine::init` → `Run::start`) or spawns the script body through the
+//! bun-shell / system shell. PATH stitching, `node_modules/.bin` lookup,
+//! markdown rendering, and the Windows bunx fast-path are all handled here.
+
+use ::core::sync::atomic::{AtomicBool, Ordering};
+
+use bun_ast::Loader;
+use bun_bundler::Transpiler;
+use bun_collections::{ArrayHashMap, StringHashMap};
+use bun_core::strings;
+use bun_core::{self as core, Global, Output, ZStr};
+use bun_core::{pretty, pretty_errorln, prettyln};
+use bun_dotenv as DotEnv;
+use bun_jsc::js_promise::Status as PromiseStatus;
+use bun_jsc::virtual_machine::{
+    ErrorOrigin, InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine, VmThread,
+};
+use bun_jsc::{JSGlobalObject, JSValue};
+use bun_md::root as md;
+use bun_options_types::schema::api;
+use bun_paths::{self as paths, DELIMITER, Path};
+use bun_resolver::package_json::PackageJSON;
+use bun_sys::{self as sys, Fd};
+use bun_which::which;
+
+use crate::cli;
+use crate::cli::arguments;
+use crate::cli::cli_arena;
+use crate::cli::command::{ContextData, Tag as CommandTag};
+use crate::cli::shell_completions::ShellCompletions;
+
+bun_core::declare_scope!(RUN_LOG, visible);
+
+// Passthrough-arg shell escaping. The escape tables + helpers are the lower-tier
+// `bun_shell_parser` crate's canonical copy — import them so future fixes to
+// the shell escaper cannot silently diverge.
+use bun_shell_parser::{escape_8bit, needs_escape_utf8_ascii_latin1};
+
+struct NpmArgs;
+impl NpmArgs {
+    // https://github.com/npm/rfcs/blob/main/implemented/0021-reduce-lifecycle-script-environment.md#detailed-explanation
+    const PACKAGE_NAME: &'static [u8] = b"npm_package_name";
+    const PACKAGE_VERSION: &'static [u8] = b"npm_package_version";
+}
+
+/// Runtime knobs `Command::start` passes through to select the per-tag exec
+/// behavior.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecCfg {
+    pub(crate) invocation: Invocation,
+    pub(crate) log_errors: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invocation {
+    /// `bun <target>`: a file with a known extension comes before a script, and `$PATH` is not searched.
+    Bare,
+    /// `bun run <target>`
+    Run,
+}
+
+/// Per-caller knobs for [`RunCommand::configure_env_for_run`] and
+/// [`RunCommand::configure_env_for_run_without_tsconfig`].
+#[derive(Clone, Copy)]
+pub(crate) struct ConfigureEnvOptions {
+    /// Report a current directory that cannot be read on stderr. When `false`
+    /// it is only returned, as [`crate::Error::CouldntReadCurrentDirectory`].
+    pub(crate) log_errors: bool,
+    /// Keep the current directory's fd open on the returned `DirInfo` (only
+    /// that one: the resolver's `store_fd` is turned back off right after),
+    /// for callers that go on to read files through it, like `bunx` resolving
+    /// a package's `bin`.
+    pub(crate) store_root_fd: bool,
+}
+
+pub(crate) struct RunCommand;
+
+/// What `RunCommand::boot_main` starts the VM with.
+enum BootMain {
+    /// The file at `path`. An `.html` file is served by `src/js/internal/html.ts`.
+    File {
+        path: Box<[u8]>,
+        loader: Option<Loader>,
+    },
+    /// `bun bake`: `src/js/internal/bake.ts` serves the app in the working directory. There is no
+    /// entry module.
+    Bake,
+}
+
+impl RunCommand {
+    /// `bun run --help` body.
+    pub(crate) fn print_help(package_json: Option<&PackageJSON>) {
+        // templates are passed as *string literals* so the
+        // `pretty_fmt!` proc-macro rewrites the `<tag>` color markup at compile
+        // time. Routing them through a `const &str` + `{}` prints the raw
+        // `<b>`/`<r>` tags verbatim.
+        pretty!("<b>Usage<r>: <b><green>bun run<r> <cyan>[flags]<r> \\<file or script\\>\n\n");
+        pretty!("<b>Flags:<r>");
+        bun_clap::simple_help(crate::cli::arguments::RUN_PARAMS);
+        pretty!(
+            "\n\n\
+<b>Examples:<r>
+  <d>Run a JavaScript or TypeScript file<r>
+  <b><green>bun run<r> <blue>./index.js<r>
+  <b><green>bun run<r> <blue>./index.tsx<r>
+
+  <d>Run a package.json script<r>
+  <b><green>bun run<r> <blue>dev<r>
+  <b><green>bun run<r> <blue>lint<r>
+
+Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
+"
+        );
+
+        if let Some(pkg) = package_json {
+            if let Some(scripts) = pkg.scripts.as_deref() {
+                let mut display_name: &[u8] = &pkg.name;
+                if display_name.is_empty() {
+                    display_name = paths::basename(pkg.source.path.name().dir);
+                }
+                let _ = display_name;
+
+                if scripts.count() > 0 {
+                    pretty!("\n<b>package.json scripts ({} found):<r>", scripts.count());
+                    for (key, value) in scripts.keys().iter().zip(scripts.values().iter()) {
+                        prettyln!("\n");
+                        prettyln!(
+                            "  <d>$</r> bun run<r> <blue>{}<r>\n",
+                            bun_core::fmt::escape_control_chars(key.as_ref())
+                        );
+                        prettyln!("  <d>  {}<r>\n", bun_core::fmt::escape_control_chars(value));
+                    }
+                    prettyln!("\n");
+                } else {
+                    prettyln!("\n<r><yellow>No \"scripts\" found in package.json.<r>\n");
+                }
+            } else {
+                prettyln!("\n<r><yellow>No \"scripts\" found in package.json.<r>\n");
+            }
+        }
+
+        Output::flush();
+    }
+
+    #[cfg(not(windows))]
+    const SHELLS_TO_SEARCH: &'static [&'static [u8]] = &[b"bash", b"sh", b"zsh"];
+
+    /// Locates a POSIX shell on `$PATH`, falling back to a hardcoded list.
+    fn find_shell_impl(path: &[u8], cwd: &[u8]) -> Option<bun_core::ZBox> {
+        #[cfg(windows)]
+        {
+            let _ = (path, cwd);
+            return Some(bun_core::ZBox::from_bytes(
+                b"C:\\Windows\\System32\\cmd.exe",
+            ));
+        }
+
+        #[cfg(not(windows))]
+        {
+            for shell in Self::SHELLS_TO_SEARCH {
+                if let Some(found) = which(path, cwd, shell) {
+                    return Some(found.to_zbox());
+                }
+            }
+
+            const HARDCODED_POPULAR_ONES: &[&ZStr] = &[
+                bun_core::zstr!("/bin/bash"),
+                bun_core::zstr!("/usr/bin/bash"),
+                bun_core::zstr!("/usr/local/bin/bash"), // don't think this is a real one
+                bun_core::zstr!("/bin/sh"),
+                bun_core::zstr!("/usr/bin/sh"), // don't think this is a real one
+                bun_core::zstr!("/usr/bin/zsh"),
+                bun_core::zstr!("/usr/local/bin/zsh"),
+                bun_core::zstr!("/system/bin/sh"), // Android
+            ];
+            HARDCODED_POPULAR_ONES
+                .iter()
+                .find(|shell| bun_sys::is_executable_file_path(shell))
+                .map(|shell| shell.to_zbox())
+        }
+    }
+
+    /// Find the "best" shell to use. Cached to only run once.
+    pub(crate) fn find_shell(path: &[u8], cwd: &[u8]) -> Option<&'static ZStr> {
+        static SHELL: bun_core::Once<Option<bun_core::ZBox>> = bun_core::Once::new();
+        SHELL
+            .get_or_init(|| {
+                let path = bun_install::lifecycle_script_runner::strip_bin_dirs(path);
+                Self::find_shell_impl(&path, cwd)
+            })
+            .as_deref()
+    }
+
+    // Look for invocations of any: `yarn run` / `yarn $cmd` / `pnpm run` /
+    // `npm run` / `npx` / `pnpx` and replace them with `bun run` / `bun x`.
+    //
+    // so lifecycle scripts can call it without a bun_runtime → bun_install
+    // → bun_runtime cycle. This is a thin re-export for `bun run` /
+    // filter_run / multi_run callers.
+    #[inline]
+    pub(crate) fn replace_package_manager_run(copy_script: &mut Vec<u8>, script: &[u8]) {
+        bun_install::lifecycle_script_runner::replace_package_manager_run(copy_script, script)
+    }
+
+    /// Spawns the script body via the bun-shell or system shell and exits on
+    /// non-zero.
+    ///
+    /// `passthrough` is `&[Box<[u8]>]` to match `ctx.passthrough` directly.
+    pub(crate) fn run_package_script_foreground(
+        ctx: &mut ContextData,
+        original_script: &[u8],
+        name: &[u8],
+        cwd: &[u8],
+        env: &mut DotEnv::Loader,
+        passthrough: &[Box<[u8]>],
+        silent: bool,
+        use_system_shell: bool,
+    ) -> crate::Result<()> {
+        Self::run_package_script_foreground_with_shell_path(
+            ctx,
+            original_script,
+            name,
+            cwd,
+            env,
+            passthrough,
+            silent,
+            use_system_shell,
+            None,
+        )
+    }
+
+    /// Like [`Self::run_package_script_foreground`], but puts the `node_modules/.bin` of `cwd` and
+    /// of its parents at the front of `PATH` while the script runs.
+    pub(crate) fn run_lifecycle_script_foreground(
+        ctx: &mut ContextData,
+        script: &[u8],
+        name: &[u8],
+        cwd: &[u8],
+        env: &mut DotEnv::Loader,
+        silent: bool,
+    ) -> crate::Result<()> {
+        let mut original_path: Vec<u8> = Vec::new();
+        let path = Self::path_for_run(
+            env,
+            b"",
+            Some(&mut original_path),
+            cwd,
+            ctx.debug.run_in_bun,
+        )?;
+        env.map.put(b"PATH", &path);
+        let use_system_shell = ctx.debug.use_system_shell;
+        let result = Self::run_package_script_foreground_with_shell_path(
+            ctx,
+            script,
+            name,
+            cwd,
+            env,
+            &[],
+            silent,
+            use_system_shell,
+            Some(original_path.as_slice()),
+        );
+        env.map.put(b"PATH", &original_path);
+        result
+    }
+
+    /// Like [`Self::run_package_script_foreground`], but resolves the shell
+    /// interpreter from `shell_path` instead of the loader's `PATH`.
+    pub(crate) fn run_package_script_foreground_with_shell_path(
+        ctx: &mut ContextData,
+        original_script: &[u8],
+        name: &[u8],
+        cwd: &[u8],
+        env: &mut DotEnv::Loader,
+        passthrough: &[Box<[u8]>],
+        silent: bool,
+        use_system_shell: bool,
+        shell_path: Option<&[u8]>,
+    ) -> crate::Result<()> {
+        let shell_search_path = shell_path.unwrap_or_else(|| env.get(b"PATH").unwrap_or(b""));
+        let shell_bin =
+            Self::find_shell(shell_search_path, cwd).ok_or(crate::Error::MissingShell)?;
+        env.map.put(b"npm_lifecycle_event", name);
+        env.map.put(b"npm_lifecycle_script", original_script);
+        crate::cli::script_or_command::note_package_script(env, name, cwd);
+
+        let mut copy_script_capacity: usize = original_script.len();
+        for part in passthrough {
+            copy_script_capacity += 1 + part.len();
+        }
+        let mut copy_script: Vec<u8> = Vec::with_capacity(copy_script_capacity);
+
+        // We're going to do this slowly.
+        // Find exact matches of yarn, pnpm, npm
+
+        Self::replace_package_manager_run(&mut copy_script, original_script);
+
+        for part in passthrough {
+            copy_script.push(b' ');
+            if cfg!(windows) && use_system_shell && bun_which::batch_arg_has_cmd_metachars(part) {
+                if !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r>: Failed to run script <b>{}<r>: argument {} contains a cmd.exe special character and cannot be passed to the system shell",
+                        bstr::BStr::new(name),
+                        bun_core::fmt::quote(&part[..]),
+                    );
+                    Output::flush();
+                }
+                Global::exit(1);
+            }
+            if needs_escape_utf8_ascii_latin1(part) {
+                escape_8bit::<true, false>(part, &mut copy_script);
+                continue;
+            }
+            copy_script.extend_from_slice(part);
+        }
+
+        bun_core::scoped_log!(RUN_LOG, "Script: \"{}\"", bstr::BStr::new(&copy_script));
+
+        if !silent {
+            Output::command(Output::CommandArgv::Single(&copy_script));
+            Output::flush();
+        }
+
+        if !use_system_shell {
+            let code = match crate::shell::Interpreter::init_and_run_from_source(
+                ctx,
+                env,
+                name,
+                &copy_script,
+                Some(cwd),
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    if !silent {
+                        pretty_errorln!(
+                            "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
+                            bstr::BStr::new(name),
+                            bstr::BStr::new(err.name()),
+                        );
+                    }
+                    Global::exit(1);
+                }
+            };
+
+            if code > 0 {
+                if code != 2 && !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r><d>:<r> script <b>\"{}\"<r> exited with code {}<r>",
+                        bstr::BStr::new(name),
+                        code,
+                    );
+                    Output::flush();
+                }
+                Global::exit(code as u32);
+            }
+            return Ok(());
+        }
+
+        use crate::api::bun_process::{Status as SpawnStatus, sync};
+
+        let argv: Vec<Box<[u8]>> = vec![
+            shell_bin.as_bytes().to_vec().into_boxed_slice(),
+            if cfg!(windows) {
+                b"/c".as_slice()
+            } else {
+                b"-c".as_slice()
+            }
+            .to_vec()
+            .into_boxed_slice(),
+            copy_script.clone().into_boxed_slice(),
+        ];
+
+        #[cfg(not(windows))]
+        let ipc_fd: Option<bun_sys::Fd> = bun_core::env_var::NODE_CHANNEL_FD.get().and_then(|s| {
+            bun_core::fmt::parse_int::<u32>(s, 10)
+                .ok()
+                .and_then(|fd| i32::try_from(fd).ok().map(bun_sys::Fd::from_native))
+        });
+        #[cfg(windows)]
+        let ipc_fd: Option<bun_sys::Fd> = None; // TODO: implement on Windows
+
+        // `Loader::load_process` drops these, but a package script inherits `ipc_fd` and needs them.
+        #[cfg(not(windows))]
+        if ipc_fd.is_some() {
+            if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
+                env.map.put(b"NODE_CHANNEL_FD", fd_s);
+            }
+            if let Some(mode) = bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
+                env.map.put(b"NODE_CHANNEL_SERIALIZATION_MODE", mode);
+            }
+        }
+
+        // TODO: remember to free this when we add --filter or --concurrent
+        // in the meantime we don't need to free it.
+        let envp = env.map.to_envp();
+
+        #[cfg(windows)]
+        bun_spawn::ctrl_c::install();
+        let spawn_result = match sync::spawn(&sync::Options {
+            argv,
+            argv0: Some(shell_bin.into()),
+            envp: Some(envp.as_list()),
+            cwd: cwd.to_vec().into_boxed_slice(),
+            stderr: sync::SyncStdio::Inherit,
+            stdout: sync::SyncStdio::Inherit,
+            stdin: sync::SyncStdio::Inherit,
+            ipc: ipc_fd,
+            ..Default::default()
+        }) {
+            Err(err) => {
+                if !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r>: Failed to run script <b>{}<r>: <b>{}<r>",
+                        bstr::BStr::new(name),
+                        bstr::BStr::new(err.name()),
+                    );
+                }
+                Output::flush();
+                return Ok(());
+            }
+            Ok(Err(err)) => {
+                if !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
+                        bstr::BStr::new(name),
+                        err,
+                    );
+                }
+                Output::flush();
+                return Ok(());
+            }
+            Ok(Ok(result)) => result,
+        };
+
+        match spawn_result.status {
+            SpawnStatus::Exited(exit_code) => {
+                if let Some(signal) = spawn_result.status.signal() {
+                    if signal != bun_sys::SignalCode::SIGINT && !silent {
+                        pretty_errorln!(
+                            "<r><red>error<r><d>:<r> script <b>\"{}\"<r> was terminated by signal {}<r>",
+                            bstr::BStr::new(name),
+                            signal.fmt(Output::enable_ansi_colors_stderr()),
+                        );
+                        Output::flush();
+
+                        if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
+                            .get()
+                            == Some(true)
+                        {
+                            bun_crash_handler::suppress_reporting();
+                        }
+
+                        Global::raise_ignoring_panic_handler_raw(::core::ffi::c_int::from(
+                            signal.0,
+                        ));
+                    }
+                }
+
+                // cmd.exe exits 0 after abandoning a line whose command was Ctrl+C'd.
+                #[cfg(windows)]
+                if exit_code.raw == bun_sys::windows::STATUS_CONTROL_C_EXIT
+                    || (bun_spawn::ctrl_c::take_received() && exit_code.raw == 0)
+                {
+                    bun_spawn::ctrl_c::exit_like_child();
+                }
+
+                if exit_code.code != 0 {
+                    if exit_code.code != 2 && !silent {
+                        pretty_errorln!(
+                            "<r><red>error<r><d>:<r> script <b>\"{}\"<r> exited with code {}<r>",
+                            bstr::BStr::new(name),
+                            exit_code.code,
+                        );
+                        Output::flush();
+                    }
+
+                    Global::exit(exit_code.code as u32);
+                }
+            }
+
+            SpawnStatus::Signaled(raw_signal) => {
+                let signal = bun_sys::SignalCode(raw_signal);
+                if signal != bun_sys::SignalCode::SIGINT && !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r><d>:<r> script <b>\"{}\"<r> was terminated by signal {}<r>",
+                        bstr::BStr::new(name),
+                        signal.fmt(Output::enable_ansi_colors_stderr()),
+                    );
+                    Output::flush();
+                }
+
+                if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN.get()
+                    == Some(true)
+                {
+                    bun_crash_handler::suppress_reporting();
+                }
+
+                Global::raise_ignoring_panic_handler_raw(::core::ffi::c_int::from(raw_signal));
+            }
+
+            SpawnStatus::Err(ref err) => {
+                if !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
+                        bstr::BStr::new(name),
+                        err,
+                    );
+                }
+
+                Output::flush();
+                return Ok(());
+            }
+
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    /// Puts a `Transpiler` in `this_transpiler`, primes its resolver/env, reads the
+    /// top-level `DirInfo`, configures the JSX runtime, and
+    /// seeds the `npm_*` env vars.
+    ///
+    /// Returns the initialized `Transpiler` and a `DirInfo` borrowed from the
+    /// resolver's directory cache (process-lifetime).
+    ///
+    /// Hot-path note: the common `bun run <package.json script>` case never
+    /// transpiles anything through this `Transpiler` (it shells out / boots a
+    /// fresh VM with its own transpiler), so it should call
+    /// [`Self::configure_env_for_run_without_tsconfig`] instead.
+    pub(crate) fn configure_env_for_run<'t>(
+        ctx: &mut ContextData,
+        this_transpiler: &'t mut Option<Transpiler<'static>>,
+        env: Option<*mut DotEnv::Loader>,
+        opts: ConfigureEnvOptions,
+    ) -> crate::Result<(&'t mut Transpiler<'static>, bun_resolver::DirInfoRef)> {
+        Self::configure_env_for_run_impl(ctx, this_transpiler, env, opts, true)
+    }
+
+    /// Like [`Self::configure_env_for_run`] but does **not** construct the
+    /// JSX options or enable `load_tsconfig_json` — for callers that only
+    /// use the returned `Transpiler` for module resolution / env / `$PATH`
+    /// lookup (the `bun run <script>` dispatch path), never for transpiling.
+    pub(crate) fn configure_env_for_run_without_tsconfig<'t>(
+        ctx: &mut ContextData,
+        this_transpiler: &'t mut Option<Transpiler<'static>>,
+        env: Option<*mut DotEnv::Loader>,
+        opts: ConfigureEnvOptions,
+    ) -> crate::Result<(&'t mut Transpiler<'static>, bun_resolver::DirInfoRef)> {
+        Self::configure_env_for_run_impl(ctx, this_transpiler, env, opts, false)
+    }
+
+    /// A `#[cold]` callee so the JSX-runtime code it pulls in does
+    /// not share `.text` pages with the hot `bun run <script>` dispatch path.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".text.unlikely.configure_run_transpiler_tsconfig")
+    )]
+    fn configure_run_transpiler_tsconfig(this_transpiler: &mut Transpiler<'static>) {
+        this_transpiler.resolver.opts.load_tsconfig_json = true;
+        this_transpiler.options.load_tsconfig_json = true;
+        this_transpiler.configure_from_tsconfig();
+    }
+
+    fn configure_env_for_run_impl<'t>(
+        ctx: &mut ContextData,
+        this_transpiler: &'t mut Option<Transpiler<'static>>,
+        env: Option<*mut DotEnv::Loader>,
+        opts: ConfigureEnvOptions,
+        with_tsconfig: bool,
+    ) -> crate::Result<(&'t mut Transpiler<'static>, bun_resolver::DirInfoRef)> {
+        let args = ctx.args.clone();
+        let env_is_none = env.is_none();
+        // Process-lifetime arena singleton for the runner's transpiler;
+        // threads an `&'static Arena` per PORTING.md §AST crates.
+        let arena: &'static bun_alloc::Arena = cli_arena();
+        let this_transpiler = this_transpiler.insert(Transpiler::init(arena, ctx.log, args, env)?);
+        this_transpiler.options.env.behavior = api::DotEnvBehavior::LoadAll;
+        let env_loader = this_transpiler.env_mut();
+        env_loader.quiet = true;
+        this_transpiler.options.env.prefix = Box::default();
+
+        this_transpiler.resolver.care_about_bin_folder = true;
+        this_transpiler.resolver.care_about_scripts = true;
+        this_transpiler.resolver.store_fd = opts.store_root_fd;
+        // The VM inherits this dir cache; only an auto-installing resolver records version ranges.
+        this_transpiler.options.global_cache = ctx.debug.global_cache;
+        this_transpiler.resolver.opts.global_cache = ctx.debug.global_cache;
+
+        // Only callers that transpile through this `Transpiler` need it. The
+        // auto-JSX step reads the cwd `DirInfo` (and, with `load_tsconfig_json`
+        // on, its `tsconfig.json`) — keep it ahead of the `read_dir_info` below
+        // so that read populates/uses the same cache entry.
+        if with_tsconfig {
+            Self::configure_run_transpiler_tsconfig(this_transpiler);
+        }
+
+        let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+        let root_dir_info: bun_resolver::DirInfoRef =
+            match this_transpiler.resolver.read_dir_info(top_level_dir) {
+                Err(err) => {
+                    if !opts.log_errors {
+                        return Err(crate::Error::CouldntReadCurrentDirectory);
+                    }
+                    let _ = ctx.log.print(Output::error_writer());
+                    pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not read the directory {}: <b>{}<r>",
+                        bun_core::fmt::QuotedFormatter {
+                            text: top_level_dir
+                        },
+                        bstr::BStr::new(err.name()),
+                    );
+                    Output::flush();
+                    return Err(err.into());
+                }
+                Ok(None) => {
+                    let _ = ctx.log.print(Output::error_writer());
+                    pretty_errorln!("<r><red>error<r><d>:<r> could not read the current directory");
+                    Output::flush();
+                    return Err(crate::Error::CouldntReadCurrentDirectory);
+                }
+                Ok(Some(info)) => info,
+            };
+
+        this_transpiler.resolver.store_fd = false;
+
+        if env_is_none {
+            // Re-derive — borrowck won't let `env_loader` straddle the
+            // `&mut this_transpiler.resolver` above. Scoped to this block so it
+            // does NOT straddle `run_env_loader` below (which itself derives
+            // `env_mut()`, popping any outstanding `&mut Loader` tag).
+            let env_loader = this_transpiler.env_mut();
+            env_loader.load_process();
+
+            if let Some(node_env) = env_loader.get(b"NODE_ENV") {
+                if node_env == b"production" {
+                    this_transpiler.options.production = true;
+                }
+            }
+
+            // Always skip default .env files for package.json script runner
+            // (the script's own bun instance loads .env)
+            let _ = this_transpiler.run_env_loader(true);
+        }
+
+        // Re-derive after `run_env_loader` — that call creates its own
+        // `env_mut()` borrow, which under Stacked Borrows invalidates any
+        // `&mut Loader` derived before it. Take a fresh borrow here for the
+        // remaining env-var seeding.
+        let env_loader = this_transpiler.env_mut();
+
+        // This and `npm_package_*` describe this run, over whatever an outer `bun run` exported.
+        env_loader
+            .map
+            .put(b"npm_config_local_prefix", top_level_dir);
+
+        bun_install::RunCommand::seed_script_env(env_loader);
+
+        if let Some(package_json) = root_dir_info.enclosing_package_json {
+            if !package_json.name.is_empty() {
+                env_loader
+                    .map
+                    .put(NpmArgs::PACKAGE_NAME, &package_json.name);
+            }
+
+            env_loader
+                .map
+                .put(b"npm_package_json", package_json.source.path.text);
+
+            if !package_json.version.is_empty() {
+                env_loader
+                    .map
+                    .put(NpmArgs::PACKAGE_VERSION, &package_json.version);
+            }
+
+            if let Some(config) = package_json.config.as_deref() {
+                env_loader.map.ensure_unused_capacity(config.count());
+                for (k, v) in config.keys().iter().zip(config.values().iter()) {
+                    let key = strings::concat(&[b"npm_package_config_", &k[..]]);
+                    env_loader.map.put_assume_capacity(&key, *v);
+                }
+            }
+        }
+
+        Ok((this_transpiler, root_dir_info))
+    }
+
+    /// Best-effort default-loader lookup by file extension. Thin forwarder to
+    /// `bun_bundler::options::DEFAULT_LOADERS` (the *file-extension*→Loader map
+    /// — NOT `Loader::NAMES`, which is the *loader-name*
+    /// table and has different membership, e.g. `.sh` is unconditional there
+    /// but Windows-only in `DEFAULT_LOADERS`). Single source of truth.
+    #[inline]
+    fn default_loader_for(target: &[u8]) -> Option<Loader> {
+        bun_bundler::options::DEFAULT_LOADERS
+            .get(paths::extension(target))
+            .copied()
+    }
+
+    /// `--check`: whether the main module at `path` and what it imports have no type errors.
+    /// `loader`: that of `boot`. `arguments`: those of the program.
+    #[inline(never)]
+    fn check_main(
+        ctx: &ContextData,
+        path: &[u8],
+        loader: Option<Loader>,
+        arguments: &[Box<[u8]>],
+        before_read: Option<bun_sema_driver::host::BeforeRead>,
+    ) -> bool {
+        bun_removable_features::removable_definition!(Check, Self::check_main);
+        use crate::cli::check_command::{EntryPoint, check_before};
+        let main = EntryPoint {
+            path,
+            loader: Some(Self::loader_of_main(ctx, path, loader)),
+            // `[eval]`, `[stdin]`
+            text: Some(ctx.runtime_options.eval.script).filter(|it| !it.is_empty()),
+        };
+        // src/js/internal/html.ts serves every argument that is a page.
+        let is_page = |path: &&[u8]| path.ends_with(b".html");
+        let more = arguments.iter().map(|it| &it[..]).filter(is_page);
+        let more = more.filter(|_| is_page(&path)).map(EntryPoint::file);
+        let entry_points: Vec<EntryPoint> = std::iter::once(main).chain(more).collect();
+        check_before(&ctx.args, &entry_points, before_read)
+    }
+
+    /// What the module loader loads the main module at `path` with, where `boot` is given `loader`.
+    fn loader_of_main(ctx: &ContextData, path: &[u8], loader: Option<Loader>) -> Loader {
+        use bun_bundler::options::loaders_from_transform_options;
+        let by_name = || {
+            let loaders = ctx.args.loaders.as_ref();
+            let loaders = loaders_from_transform_options(loaders, bun_ast::Target::Bun);
+            crate::jsc_hooks::loader_for_path(&bun_resolver::fs::Path::init(path), &loaders)
+        };
+        let is_in_memory = !ctx.runtime_options.eval.script.is_empty();
+        let named = (!is_in_memory).then(|| loader.or_else(by_name)).flatten();
+        // `[eval]`, `[stdin]`, and a name that says nothing.
+        named.unwrap_or(Loader::Tsx)
+    }
+
+    /// Shared ctx→transpiler/resolver option projection used by [`boot`] and
+    /// [`boot_standalone`].
+    fn transpiler_configuration(ctx: &mut ContextData) -> impl FnOnce(&mut Transpiler<'_>) + use<> {
+        use bun_options_types::context::MacroOptions;
+        use bun_options_types::offline_mode::OfflineMode;
+        use bun_resolver::package_json::MacroImportReplacementMap;
+
+        let install = ctx.install.take();
+        let global_cache = ctx.debug.global_cache;
+        let offline = ctx
+            .debug
+            .offline_mode_setting
+            .unwrap_or(OfflineMode::Online);
+        let reads_configuration = ctx.runtime_options.eval.reads_configuration;
+        let minify_identifiers = ctx.bundler_options.minify_identifiers;
+        let minify_whitespace = ctx.bundler_options.minify_whitespace;
+        let ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
+        let no_macros = matches!(ctx.debug.macros, MacroOptions::Disable);
+        // `ContextData::MacroMap` and
+        // `BundleOptions::macro_remap` are both
+        // `ArrayHashMap<Box<[u8]>, ArrayHashMap<Box<[u8]>, Box<[u8]>>>`
+        // but with different hasher contexts (`Auto` vs
+        // `BoxedSliceContext`), so re-seat by iterating instead of move.
+        // Cold path (only hit when bunfig declares `[macros]`).
+        let mut macro_remap: Vec<(Box<[u8]>, MacroImportReplacementMap)> = Vec::new();
+        if let MacroOptions::Map(macros) = &ctx.debug.macros {
+            for (k, v) in macros.iter() {
+                let mut inner = MacroImportReplacementMap::default();
+                for (ik, iv) in v.iter() {
+                    inner.put(ik, iv.clone());
+                }
+                macro_remap.push((k.clone(), inner));
+            }
+        }
+
+        move |b: &mut Transpiler<'_>| {
+            b.resolver.install = install;
+            b.resolver.opts.global_cache = global_cache;
+            b.resolver.opts.install_preference = offline;
+            b.options.global_cache = global_cache;
+            b.options.install_preference = offline;
+            b.resolver.env_loader = ::core::ptr::NonNull::new(b.env);
+            if reads_configuration {
+                b.resolver.opts.packages_require_like_node();
+            }
+
+            b.options.minify_identifiers = minify_identifiers;
+            b.options.minify_whitespace = minify_whitespace;
+            b.options.ignore_dce_annotations = ignore_dce_annotations;
+            // resolver's forward-decl `BundleOptions` does not project
+            // `minify_*` (resolver never reads them).
+
+            if no_macros {
+                b.options.no_macros = true;
+            }
+            for (k, inner) in macro_remap {
+                b.options.macro_remap.put(&k, inner);
+            }
+        }
+    }
+
+    /// Kick off TCP preconnects for
+    /// `--preconnect <url>` before the entry module loads.
+    fn do_preconnect(preconnect: &[&'static [u8]]) {
+        if preconnect.is_empty() {
+            return;
+        }
+        // `--fetch-preconnect` is refused at start where `--trim` removed `fetch`.
+        bun_removable_features::removable_body!(Fetch, Abort, {
+            bun_http::http_thread::init(&Default::default());
+
+            for &url_str in preconnect {
+                let url = bun_url::URL::parse(url_str);
+
+                if !url.is_http() && !url.is_https() {
+                    bun_core::err_generic!(
+                        "preconnect URL must be HTTP or HTTPS: {}",
+                        bun_core::fmt::quote(url_str),
+                    );
+                    Global::exit(1);
+                }
+                if url.hostname.is_empty() {
+                    bun_core::err_generic!(
+                        "preconnect URL must have a hostname: {}",
+                        bun_core::fmt::quote(url_str),
+                    );
+                    Global::exit(1);
+                }
+                if !url.has_valid_port() {
+                    bun_core::err_generic!(
+                        "preconnect URL must have a valid port: {}",
+                        bun_core::fmt::quote(url_str),
+                    );
+                    Global::exit(1);
+                }
+
+                // A request to an origin the environment proxies never dials it.
+                if VirtualMachine::get()
+                    .env_loader()
+                    .get_http_proxy_for(&url)
+                    .is_some()
+                {
+                    continue;
+                }
+                bun_http::async_http::preconnect(url_str.into(), None);
+            }
+        })
+    }
+
+    /// Run a `.sh`
+    /// entry point through the bun-shell on a `MiniEventLoop` without ever
+    /// initializing JSC.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".text.unlikely.boot_bun_shell")
+    )]
+    fn boot_bun_shell(
+        ctx: &mut ContextData,
+        entry_path: &[u8],
+    ) -> crate::Result<crate::shell::ExitCode> {
+        // Dummy transpiler so we can load .env.
+        let mut args = ctx.args.clone();
+        args.target = Some(api::Target::Bun);
+        let mut bundle = Transpiler::init(cli_arena(), ctx.log, args, None)?;
+        bundle.run_env_loader(bundle.options.env.disable_default_env_files)?;
+
+        // `initAndRunFromFile`: read source then hand off to the interpreter.
+        let src = sys::File::read_from(Fd::cwd(), entry_path)?;
+
+        crate::shell::Interpreter::init_and_run_from_file(ctx, bundle.env(), entry_path, &src)
+    }
+
+    /// `VirtualMachine::init`,
+    /// hand off CLI state, then enter `Run::start` under the JSC API lock.
+    pub(crate) fn boot(
+        ctx: &mut ContextData,
+        entry_path: Box<[u8]>,
+        loader: Option<Loader>,
+    ) -> crate::Result<()> {
+        Self::boot_main(
+            ctx,
+            BootMain::File {
+                path: entry_path,
+                loader,
+            },
+        )
+    }
+
+    fn boot_main(ctx: &mut ContextData, main: BootMain) -> crate::Result<()> {
+        if !ctx.debug.loaded_bunfig {
+            arguments::load_config_path(
+                CommandTag::RunCommand,
+                true,
+                bun_core::zstr!("bunfig.toml"),
+                ctx,
+            )?;
+        }
+
+        // The shell does not need to initialize JSC (saves 1-3ms).
+        if let BootMain::File {
+            path: entry_path, ..
+        } = &main
+            && strings::has_suffix_comptime(entry_path, b".sh")
+        {
+            crate::cli::run_compiled::reject(
+                ctx,
+                crate::cli::run_compiled::NonFileTarget::ShellScript(entry_path),
+            );
+            // It has no entry point to start from, like a script of a package.json.
+            if ctx.runtime_options.check
+                && !crate::cli::check_command::check_project_before(&ctx.args, None)
+            {
+                Global::exit(1);
+            }
+            let exit_code = Self::boot_bun_shell(ctx, entry_path)?;
+            Global::exit(exit_code as u32);
+        }
+
+        // The code of the REPL is not the user's.
+        let is_checked =
+            ctx.runtime_options.check && ctx.runtime_options.eval.interactive_script.is_none();
+        // `Run::start` does it then, once there is a file watcher.
+        let watches = ctx.debug.hot_reload != cli::command::HotReload::None;
+        if is_checked && !watches {
+            // `bun bake` always watches, so it checks in `Run::start`.
+            let BootMain::File { path, loader } = &main else {
+                unreachable!("bun bake always watches")
+            };
+            let has_type_errors = !Self::check_main(ctx, path, *loader, &ctx.passthrough, None);
+            if has_type_errors {
+                Global::exit(1);
+            }
+        }
+
+        if crate::cli::run_compiled::is_requested(ctx) {
+            let BootMain::File { path, .. } = main else {
+                Output::err_generic(
+                    "--aot does not apply to bun bake. It compiles a JavaScript or TypeScript file",
+                    (),
+                );
+                Global::exit(1);
+            };
+            let mut entry_points = vec![path];
+            entry_points.extend(ctx.preloads.iter().cloned());
+            crate::cli::run_compiled::start(ctx, entry_points, 0, &Default::default());
+        }
+        crate::cli::run_compiled::read_no_environment_file_again(ctx);
+
+        // `bun_jsc::initialize`
+        // is real (calls `JSCInitialize` over `bun_sys::environ()`); the
+        // dispatch hooks (`jsc_hooks::install_jsc_hooks`) are installed by
+        // `main.rs` before `Cli::start`, so `VirtualMachine::init` already sees
+        // a populated `RuntimeHooks` table.
+        crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
+        bun_jsc::initialize(bun_jsc::InitializeOptions {
+            eval_mode: ctx.runtime_options.eval.eval_and_print,
+            one_shot: bun_jsc::is_one_shot_eval_invocation()
+                && !ctx.runtime_options.eval.reads_configuration,
+            runs_compiled_code: crate::cli::run_compiled::runs_compiled_code(),
+            locks_builtins: crate::cli::run_compiled::is_checked(),
+            ..Default::default()
+        });
+        if ctx.runtime_options.eval.reads_configuration {
+            bun_jsc::expect_configuration();
+        }
+        bun_ast::initialize_store();
+
+        let options = VmInitOptions {
+            transform_options: ctx.args.clone(),
+            argv: std::mem::take(&mut ctx.passthrough).leak(),
+            debugger: ::core::mem::take(&mut ctx.runtime_options.debugger),
+            global_cache: ctx.debug.global_cache,
+            smol: ctx.runtime_options.smol,
+            mini_mode: ctx.runtime_options.smol,
+            eval_mode: ctx.runtime_options.eval.eval_and_print,
+            thread: VmThread::Main,
+            graph: crate::cli::run_compiled::graph(),
+            ..Default::default()
+        };
+        let vm = VirtualMachine::init(ctx.log, options)?;
+        crate::cli::run_compiled::decode_requested_crash_report();
+
+        vm.preload.set(std::mem::take(&mut ctx.preloads));
+        // `vm.dns_result_order` is a `u8` until the b2-cycle widens
+        // it to `bun_dns::Order`; the enum is `#[repr(u8)]` so `as u8` is exact.
+        vm.dns_result_order
+            .set(bun_dns::Order::from_string_or_die(&ctx.runtime_options.dns_result_order) as u8);
+        // `vm.main` is a BACKREF into these bytes and the runner never returns,
+        // so the allocation is process-lifetime by construction.
+        let (entry, loader): (Option<&'static [u8]>, Option<Loader>) = match main {
+            BootMain::File { path, loader } => (Some(Box::leak(path)), loader),
+            BootMain::Bake => (None, None),
+        };
+        // What `Run::start` passes to `vm.load_entry_point`; `mut` because the
+        // cron-execution branch below may swap in a synthetic `cwd/[eval]` path
+        // while `entry` stays the user's path for the loader check further down.
+        let mut run_entry = entry;
+        vm.set_main(entry);
+
+        if let Some(entry) = entry
+            && !ctx.runtime_options.eval.script.is_empty()
+        {
+            let source = bun_ast::Source::init_path_string(entry, ctx.runtime_options.eval.script);
+            let _ = vm.module_loader.eval_source.set(Box::new(source));
+            vm.module_loader
+                .interactive_eval_script
+                .set(ctx.runtime_options.eval.interactive_script.take());
+            if ctx.runtime_options.eval.eval_and_print {
+                vm.transpiler
+                    .with_mut(|t| t.options.dead_code_elimination = false);
+            }
+        } else if let Some(entry) = entry
+            && !ctx.runtime_options.cron_title.is_empty()
+            && !ctx.runtime_options.cron_period.is_empty()
+        {
+            // Cron execution mode: wrap the entry point in
+            // a script that imports the module and calls
+            // `default.scheduled(controller)`. The synthetic source is keyed at
+            // `cwd/[eval]` so the module loader serves it from `eval_source`.
+            let escaped_path = escape_for_js_string(entry);
+            let escaped_period = escape_for_js_string(&ctx.runtime_options.cron_period);
+            let cron_script = format!(
+                "const mod = await import(\"{path}\");\n\
+                 const handler = mod.default || mod;\n\
+                 if (typeof handler.scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
+                 const controller = {{ cron: \"{period}\", type: \"scheduled\", scheduledTime: Date.now() }};\n\
+                 await handler.scheduled(controller);\n",
+                path = bstr::BStr::new(&escaped_path),
+                period = bstr::BStr::new(&escaped_period),
+            );
+            // process-lifetime (runner never returns) — store both
+            // the script bytes and the synthetic entry path in `cli_arena()`
+            // so the `Source` stored in the VM can backref into them.
+            let cron_script: &'static [u8] = cli_arena().alloc_slice_copy(cron_script.as_bytes());
+
+            // entry_path must end with /[eval] for the transpiler to use eval_source
+            let heap_entry: &'static [u8] =
+                cli_arena().alloc_slice_copy(&synthetic_entry_point(b"[eval]"));
+
+            let source = bun_ast::Source::init_path_string(heap_entry, cron_script);
+            let _ = vm.module_loader.eval_source.set(Box::new(source));
+            // Override what
+            // `Run::start` will pass to `vm.load_entry_point`.
+            run_entry = Some(heap_entry);
+            vm.set_main(Some(heap_entry));
+        }
+
+        // ctx → transpiler/resolver option mapping.
+        let defines_ok = vm.transpiler.with_mut(|b| {
+            Self::transpiler_configuration(ctx)(b);
+            b.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
+            b.configure_defines().is_ok()
+        });
+        if !defines_ok {
+            crate::run_main::fail_with_build_error(vm);
+        }
+
+        Self::set_time_zone_from_env(vm);
+
+        bun_http::async_http::load_env(vm.log, vm.env_loader());
+
+        vm.load_extra_env();
+        bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
+
+        bun_http::EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.store(
+            ctx.runtime_options.experimental_http2_fetch,
+            ::core::sync::atomic::Ordering::Relaxed,
+        );
+        bun_http::EXPERIMENTAL_HTTP3_CLIENT_FROM_CLI.store(
+            ctx.runtime_options.experimental_http3_fetch,
+            ::core::sync::atomic::Ordering::Relaxed,
+        );
+        Self::do_preconnect(&ctx.runtime_options.preconnect);
+
+        // Only `bun bake` boots with no entry module.
+        vm.main_entry_point.set(match entry {
+            None => MainEntryPoint::Bake,
+            Some(entry)
+                if loader.unwrap_or_else(|| {
+                    vm.transpiler.get().options.loader(paths::extension(entry))
+                }) == Loader::Html =>
+            {
+                MainEntryPoint::Html
+            }
+            Some(_) => MainEntryPoint::File,
+        });
+
+        // `ctx.debug.hot_reload` → `vm.hot_reload` (a `u8` until the
+        // b2-cycle widens it to `cli::HotReload`); `Run::start` re-reads it
+        // from `self.ctx` to drive the hot-reloader enable.
+        vm.hot_reload.set(ctx.debug.hot_reload);
+
+        Run {
+            ctx,
+            vm,
+            entry_path: run_entry,
+            unchecked: (is_checked && watches).then_some(match entry {
+                Some(_) => Unchecked::Main(loader),
+                None => Unchecked::Project,
+            }),
+        }
+        .start()
+    }
+
+    /// Allow setting a custom timezone. Without `$TZ`, JSC/ICU lazily
+    /// auto-detects the host zone the first time a `Date` is constructed —
+    /// matching upstream Bun. `.env` files are loaded by
+    /// `configure_defines`, so `$TZ` set in one is honored.
+    fn set_time_zone_from_env(vm: &VirtualMachine) {
+        if let Some(tz) = vm.env_loader().get(b"TZ") {
+            if !tz.is_empty() {
+                let _ = vm
+                    .global()
+                    .set_time_zone(&bun_core::EncodedSlice::from_bytes(tz));
+            }
+        }
+    }
+
+    /// Entry point for
+    /// `bun build --compile` executables. Mirrors [`boot`] but routes through
+    /// `VirtualMachine::init_with_module_graph` and applies the standalone
+    /// runtime flags from the embedded graph before entering `Run::start`.
+    pub(crate) fn boot_standalone(
+        ctx: &mut ContextData,
+        entry_path: Box<[u8]>,
+        graph: &'static bun_standalone_graph::Graph,
+    ) -> crate::Result<()> {
+        use bun_standalone_graph::StandaloneModuleGraph::Flags as GraphFlags;
+
+        crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
+        let program = bun_resolver::StandaloneModuleGraph::compiled_program(graph);
+        let runs_compiled_code = program.is_some();
+        // argv belongs to the compiled program, so a `-e` or `-p` in it is not ours.
+        bun_jsc::initialize(bun_jsc::InitializeOptions {
+            runs_compiled_code,
+            ..Default::default()
+        });
+        bun_analytics::features::standalone_executable.fetch_add(1, Ordering::Relaxed);
+        if graph.flags.contains(GraphFlags::CROSS_COMPILED_BYTECODE) {
+            bun_analytics::features::cross_compiled_bytecode.fetch_add(1, Ordering::Relaxed);
+        }
+        bun_ast::initialize_store();
+
+        // Load bunfig.toml unless disabled by compile flags. Config loading
+        // with execArgv is handled earlier in `Command::start` via `init()`.
+        if !ctx.debug.loaded_bunfig && !graph.flags.contains(GraphFlags::DISABLE_AUTOLOAD_BUNFIG) {
+            arguments::load_config_path(
+                CommandTag::RunCommand,
+                true,
+                bun_core::zstr!("bunfig.toml"),
+                ctx,
+            )?;
+            crate::cli::startup_options::reject_unusable_bunfig_settings(ctx, None);
+        }
+
+        let options = bun_jsc::virtual_machine::Options {
+            args: ctx.args.clone(),
+            argv: std::mem::take(&mut ctx.passthrough).leak(),
+            smol: ctx.runtime_options.smol,
+            // `Options::dns_result_order` is `u8` until the
+            // b2-cycle widens it to `bun_dns::Order`; the enum is
+            // `#[repr(u8)]` so `as u8` is exact.
+            dns_result_order: bun_dns::Order::from_string_or_die(
+                &ctx.runtime_options.dns_result_order,
+            ) as u8,
+            ..Default::default()
+        };
+        let vm = VirtualMachine::init_with_module_graph(ctx.log, graph, options)?;
+        crate::cli::run_compiled::decode_requested_crash_report();
+        if graph.runtime_options.jit_policy > 1.0 {
+            vm.jsc_vm()
+                .set_startup_jit_deferral_scale(f64::from(graph.runtime_options.jit_policy));
+        }
+
+        vm.preload.set(std::mem::take(&mut ctx.preloads));
+
+        // `vm.main` is a BACKREF (`*const [u8]`) into `entry_path`'s heap
+        // buffer and the runner never returns, so the allocation is
+        // process-lifetime by construction.
+        let entry: &'static [u8] = Box::leak(entry_path);
+        vm.set_main(Some(entry));
+
+        let configure_from_ctx = Self::transpiler_configuration(ctx);
+        // `serve_plugins` / `bunfig_path` (standalone-only).
+        let serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
+        let bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
+        let skips_env_files = graph.flags.contains(GraphFlags::DISABLE_DEFAULT_ENV_FILES);
+        let defines_ok = (vm.transpiler).configure_with_defines(skips_env_files, move |b| {
+            configure_from_ctx(b);
+            b.options.serve_plugins = serve_plugins;
+            b.options.bunfig_path = bunfig_path;
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
+        });
+        if !defines_ok {
+            crate::run_main::fail_with_build_error(vm);
+        }
+
+        if runs_compiled_code {
+            Self::set_time_zone_from_env(vm);
+        }
+
+        bun_http::async_http::load_env(vm.log, vm.env_loader());
+
+        vm.load_extra_env();
+        bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
+
+        bun_http::EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.store(
+            ctx.runtime_options.experimental_http2_fetch,
+            ::core::sync::atomic::Ordering::Relaxed,
+        );
+        bun_http::EXPERIMENTAL_HTTP3_CLIENT_FROM_CLI.store(
+            ctx.runtime_options.experimental_http3_fetch,
+            ::core::sync::atomic::Ordering::Relaxed,
+        );
+        Self::do_preconnect(&ctx.runtime_options.preconnect);
+
+        Run {
+            ctx,
+            vm,
+            entry_path: Some(entry),
+            unchecked: None,
+        }
+        .start()
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// `Run` — the canonical (and only)
+// definition lives here so the CLI dispatch path can drive the event loop
+// without a crate-cycle; `crate::run_main` re-exports it.
+// ──────────────────────────────────────────────────────────────────────────
+
+/// `--cpu-prof` and `--heap-prof`. `VirtualMachine::on_exit` writes the profiles.
+pub(crate) fn start_profilers(vm: &VirtualMachine, ctx: &ContextData) {
+    // ── CPU profiler ────────────────────────────────────────────────────
+    if ctx.runtime_options.cpu_prof.enabled {
+        let opts = &ctx.runtime_options.cpu_prof;
+        vm.cpu_profiler_config
+            .set(Some(bun_jsc::bun_cpu_profiler::CPUProfilerConfig {
+                name: opts.name,
+                dir: opts.dir,
+                md_format: opts.md_format,
+                json_format: opts.json_format,
+                interval: opts.interval,
+            }));
+        bun_jsc::bun_cpu_profiler::set_sampling_interval(opts.interval);
+        bun_jsc::bun_cpu_profiler::start_cpu_profiler(vm.jsc_vm());
+        bun_analytics::features::cpu_profile.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // ── Heap profiler ───────────────────────────────────────────────────
+    if ctx.runtime_options.heap_prof.enabled {
+        let opts = &ctx.runtime_options.heap_prof;
+        vm.heap_profiler_config
+            .set(Some(bun_jsc::bun_heap_profiler::HeapProfilerConfig {
+                name: opts.name,
+                dir: opts.dir,
+                text_format: opts.text_format,
+            }));
+        bun_analytics::features::heap_snapshot.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Everything [`Run::start`] needs; built on the stack at the end of
+/// `RunCommand::boot` / `boot_standalone`.
+pub(crate) struct Run<'a> {
+    ctx: &'a ContextData,
+    vm: &'a VirtualMachine,
+    /// `vm.main` already points into these bytes; `'static` because the hot
+    /// reloader stores them too (`boot` leaks the `Box<[u8]>`, cron mode uses
+    /// `cli_arena()`). `None` for `bun bake`, which has no entry module.
+    entry_path: Option<&'static [u8]>,
+    /// `--check` under `--watch`: what to type check before the program runs. With errors the
+    /// program is not run, and the process waits for a change.
+    unchecked: Option<Unchecked>,
+}
+
+/// What `Run::start` type checks under `--check --watch`.
+#[derive(Clone, Copy)]
+enum Unchecked {
+    /// The main module and what it imports. `loader` of `boot`.
+    Main(Option<Loader>),
+    /// The project that contains the working directory, for `bun bake`.
+    Project,
+}
+
+// `on_unhandled_rejection_before_close` is a plain fn pointer stored on the
+// VM, so it has no way to reach the stack-local `Run`; the flag lives here.
+static ANY_UNHANDLED: AtomicBool = AtomicBool::new(false);
+
+impl Run<'_> {
+    /// `onUnhandledRejectionBeforeClose` — record that *something* rejected so
+    /// `start()` sets a non-zero exit code, then route through the VM's
+    /// default error printer.
+    fn on_unhandled_rejection_before_close(
+        this: &VirtualMachine,
+        _global: &JSGlobalObject,
+        value: JSValue,
+    ) {
+        // SAFETY: BORROW_PARAM ptr set by caller, outlives this call.
+        let list = this
+            .on_unhandled_rejection_exception_list
+            .get()
+            .map(|p| unsafe { &mut *p.as_ptr() });
+        // `process.exit()` can come before the run ends by itself.
+        this.exit_handler.exit_code.set(1);
+        this.run_error_handler(value, list);
+        ANY_UNHANDLED.store(true, Ordering::Relaxed);
+    }
+
+    /// Wire `--eval`/`--print`
+    /// node-module globals and `--expose-gc` into the JSC global object.
+    fn add_conditional_globals(global: &JSGlobalObject, ctx: &ContextData) {
+        unsafe extern "C" {
+            safe fn Bun__NodeVM__setNewContextsHaveGC(value: bool);
+        }
+        let ro = &ctx.runtime_options;
+        if !ro.eval.script.is_empty() {
+            bun_jsc::cpp::Bun__ExposeNodeModuleGlobals(global);
+        }
+        if ro.expose_gc {
+            bun_jsc::cpp::JSC__JSGlobalObject__addGc(global);
+            Bun__NodeVM__setNewContextsHaveGC(true);
+        }
+    }
+
+    /// `Run.start`: take the JSC API lock, load the entry point, run the event
+    /// loop until idle, fire `beforeExit`/`exit`, then `globalExit`. The lock
+    /// guard is never dropped because this never returns.
+    fn start(self) -> ! {
+        let Run {
+            ctx,
+            vm,
+            entry_path: mut entry,
+            unchecked,
+        } = self;
+        let global = vm.global();
+        let _api_lock = global.vm().get_api_lock();
+
+        vm.hot_reload.set(ctx.debug.hot_reload);
+        vm.on_unhandled_rejection
+            .set(Run::on_unhandled_rejection_before_close);
+
+        start_profilers(vm, ctx);
+
+        Self::add_conditional_globals(global, ctx);
+
+        if ctx.runtime_options.eval.reads_configuration {
+            bun_removable_features::removable_body_behind_value!(Tools, {
+                crate::read_ahead::enable(vm, true);
+                let script = ctx.runtime_options.eval.script;
+                let configuration = bun_lint_driver::configuration_read_by(script);
+                crate::read_ahead::expect(configuration.into_iter());
+            });
+        }
+
+        // ── redis preconnect (must run under the API lock) ─────────────────
+        'do_redis_preconnect: {
+            if !ctx.runtime_options.redis_preconnect {
+                break 'do_redis_preconnect;
+            }
+            // Go through the global object's getter because `Bun.redis` is a
+            // PropertyCallback (no direct WriteBarrier handle to read).
+            // `--redis-preconnect` is refused at start where `--trim` removed `Bun.redis`.
+            let preconnect = || -> bun_jsc::JsResult<()> {
+                bun_removable_features::removable_body!(Valkey, Abort, {
+                    use crate::valkey_jsc::js_valkey::js;
+                    let Some(bun_object) = global.to_js_value().get(global, "Bun")? else {
+                        return Ok(());
+                    };
+                    let Some(redis) = bun_object.get(global, "redis")? else {
+                        return Ok(());
+                    };
+                    if let Some(wrapper) = js::from_js(&redis)
+                        && let Some(client) = js::ref_from_js(redis)
+                    {
+                        // Not `connect()`: nobody could catch its promise.
+                        client.preconnect((&wrapper).into());
+                    }
+                    Ok(())
+                })
+            };
+            // The process entry is the outermost frame: a preconnect that threw
+            // is reported here, before the entry point loads.
+            crate::dispatch::fold(preconnect());
+        }
+
+        // ── postgres/sql preconnect ───────────────────────────────────────
+        'do_postgres_preconnect: {
+            if !ctx.runtime_options.sql_preconnect {
+                break 'do_postgres_preconnect;
+            }
+            unsafe extern "C" {
+                safe fn Bun__canReadSqlAtStart(global: &JSGlobalObject) -> bool;
+            }
+            if !Bun__canReadSqlAtStart(global) {
+                crate::cli::startup_options::exit_for_sql_preconnect_without_sql();
+            }
+            let preconnect = || -> bun_jsc::JsResult<()> {
+                let Some(bun_object) = global.to_js_value().get(global, "Bun")? else {
+                    return Ok(());
+                };
+                let Some(sql_object) = bun_object.get(global, "sql")? else {
+                    return Ok(());
+                };
+                let Some(connect_fn) = sql_object.get(global, "connect")? else {
+                    return Ok(());
+                };
+                if let Some(promise) = connect_fn.call(global, sql_object, &[])?.as_any_promise() {
+                    promise.set_handled(global.vm());
+                }
+                Ok(())
+            };
+            crate::dispatch::fold(preconnect());
+        }
+
+        // ── hot-reloader enable ─────────────────────────────────────────────
+        // `--hot` and `--watch` are refused at start where `--trim` removed reloading.
+        match ctx.debug.hot_reload {
+            cli::command::HotReload::Hot => {
+                bun_removable_features::removable_body!(HotReload, Abort, {
+                    bun_jsc::hot_reloader::enable_hot_module_reloading(vm, entry, None);
+                    // `bun bake` (no entry module) starts again when `bake.config.ts` changes: the kill signal's JS handlers run first, as in watch mode.
+                    if entry.is_none() {
+                        bun_jsc::posix_signal_handle::set_watch_kill_signal(
+                            ctx.debug.watch_kill_signal,
+                        );
+                    }
+                })
+            }
+            cli::command::HotReload::Watch => {
+                bun_removable_features::removable_body!(HotReload, Abort, {
+                    bun_jsc::hot_reloader::enable_hot_module_reloading(vm, entry, None);
+                    bun_jsc::posix_signal_handle::enable_watch_mode_signals(
+                        ctx.debug.watch_kill_signal,
+                    );
+                    crate::cli::run_compiled::watch_files_of_check(vm);
+                })
+            }
+            _ => {}
+        }
+
+        if entry == Some(b".".as_slice()) {
+            let tld = vm.top_level_dir();
+            if !tld.is_empty() {
+                entry = Some(tld);
+            }
+        }
+
+        let has_type_errors = match unchecked {
+            None => false,
+            Some(Unchecked::Main(loader)) => {
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
+                let main = (vm.main()).expect("a file entry point has a path");
+                let has_type_errors = !RunCommand::check_main(ctx, main, loader, vm.argv, watching);
+                if has_type_errors {
+                    // It is not read if the options are wrong.
+                    vm.add_main_to_watcher_if_needed();
+                }
+                has_type_errors
+            }
+            Some(Unchecked::Project) => {
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
+                !crate::cli::check_command::check_project_before(&ctx.args, watching)
+            }
+        };
+        let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
+        match loaded {
+            None => {}
+            Some(Ok(promise)) => {
+                if promise.status() == PromiseStatus::Rejected {
+                    let handled = report_rejected_entry_point(vm, global, promise);
+                    vm.pending_internal_promise_reported_at
+                        .set(vm.hot_reload_counter.get());
+
+                    // When --hot/--watch is on (or a user
+                    // `uncaughtException` handler swallowed the error), keep the
+                    // process alive instead of hard-exiting on a rejected entry.
+                    // The core run-loop below does the actual waiting.
+                    if vm.hot_reload.get() != cli::command::HotReload::None || handled {
+                        vm.add_main_to_watcher_if_needed();
+                        vm.event_loop().tick();
+                    } else {
+                        exit_with_unhandled_note(vm);
+                    }
+                }
+
+                let _ = promise.result(vm.jsc_vm());
+
+                if !vm.log.msgs.is_empty() {
+                    dump_build_error(vm);
+                    vm.log.msgs.clear();
+                }
+            }
+            Some(Err(err)) => entry_point_load_failed(vm, &err.into()),
+        }
+
+        // Drop what transpiling and linking the entry graph left behind before settling into the event loop. A
+        // standalone executable has no transpiler garbage, and its unlinked code blocks came from the embedded bytecode
+        // cache — deleting them here only means decoding them again on first call — so leave its heap to the collector.
+        if vm.standalone_module_graph.is_none()
+            && !ctx.runtime_options.eval.reads_configuration
+            && (vm.is_event_loop_alive() || vm.event_loop().tick_concurrent_with_count() > 0)
+        {
+            global.vm().release_weak_refs();
+            // `bun_alloc::Arena` has no per-heap collect to run alongside this
+            // GC; it would only be a memory-usage hint, not correctness.
+            let _ = global.vm().run_gc(false);
+            vm.tick();
+        }
+
+        // Initial synchronous evaluation of the entrypoint is done (TLA may
+        // still be pending and will resolve in the loop below); the embedded
+        // source pages are off the hot path now. Skip under --watch/--hot
+        // since those re-read source on every reload.
+        if !vm.is_watcher_enabled() {
+            bun_standalone_graph::Graph::hint_source_pages_dont_need();
+        }
+
+        // ── core run-loop ──────────────────────────────────────────────────
+        if vm.is_watcher_enabled() {
+            vm.report_exception_in_hot_reloaded_module_if_needed();
+            loop {
+                while vm.is_event_loop_alive() {
+                    // After an unhandled error, only immediates keep the loop alive.
+                    vm.timers_ran_after_error
+                        .update(|ran| ran | (vm.unhandled_error_counter.get() > 0));
+                    vm.tick();
+                    vm.report_exception_in_hot_reloaded_module_if_needed();
+                    vm.auto_tick_active();
+                }
+                vm.on_before_exit();
+                vm.report_exception_in_hot_reloaded_module_if_needed();
+                // Watcher arm keeps the process alive across reloads.
+                vm.event_loop().tick_possibly_forever();
+            }
+        } else {
+            while vm.is_event_loop_alive() {
+                vm.tick();
+                vm.auto_tick_active();
+            }
+
+            let prints = ctx.runtime_options.eval.eval_and_print;
+            let entry_is_pending = (vm.pending_internal_promise())
+                .is_some_and(|it| it.status() == PromiseStatus::Pending);
+            if entry_is_pending {
+                unsettled_entry_point(vm, global, prints);
+            } else {
+                if prints {
+                    print_entry_point_result(vm, global);
+                }
+                vm.on_before_exit();
+            }
+        }
+
+        if !vm.log.msgs.is_empty() {
+            dump_build_error(vm);
+            Output::flush();
+        }
+
+        vm.on_unhandled_rejection
+            .set(Run::on_unhandled_rejection_before_close);
+        let _ = global.handle_rejected_promises();
+        // The loop stopped on an uncaught error: Node's fatal-exception exit, not a drain.
+        if vm.unhandled_error_counter.get() > 0 {
+            vm.exit_handler.requested.set(true);
+        }
+        let had_unhandled = ANY_UNHANDLED.load(Ordering::Relaxed);
+        if had_unhandled {
+            vm.exit_handler.exit_code.set(1);
+        }
+        vm.on_exit();
+
+        if ANY_UNHANDLED.load(Ordering::Relaxed) {
+            if !had_unhandled {
+                vm.exit_handler.exit_code.set(1);
+            }
+            print_unhandled_version_note();
+        }
+
+        // These create undefined references to externally-defined C symbols
+        // (uv_* polyfills, v8:: shims) so the linker pulls those archive
+        // members from libbun.a in CI's split link-only mode and keeps them
+        // through `--gc-sections`. Without them, dlopen'd NAPI modules see
+        // `undefined symbol: uv_*` instead of the friendly crash message.
+        // (Rust-defined `#[no_mangle]` exports don't need this; the imported
+        // C symbols do.)
+        bun_removable_features::call_removable!(
+            NativeAddons,
+            ReturnDefault,
+            crate::napi::fix_dead_code_elimination
+        );
+        vm.global_exit();
+    }
+}
+
+/// Returns whether a listener handled the error.
+#[cold]
+fn report_rejected_entry_point(
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+    promise: &bun_jsc::JSInternalPromise,
+) -> bool {
+    let result = promise.result(vm.jsc_vm());
+    // A CJS entry runs synchronously in Node, so its top-level
+    // throw is an uncaughtException; only an ESM entry
+    // rejection reports origin "unhandledRejection".
+    let origin = if vm.entry_point_is_commonjs() {
+        ErrorOrigin::UncaughtException
+    } else {
+        ErrorOrigin::UnhandledRejection
+    };
+    let handled = vm.uncaught_exception(global, result, origin);
+    promise.set_handled();
+    handled
+}
+
+/// `--print`
+fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
+    let to_print: JSValue = 'brk: {
+        let result = vm
+            .entry_point_result
+            .value
+            .get()
+            .unwrap_or(JSValue::UNDEFINED);
+        if let Some(promise) = result.as_any_promise() {
+            match promise.status() {
+                PromiseStatus::Pending => {
+                    result.then2(
+                        global,
+                        JSValue::UNDEFINED,
+                        crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
+                        crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
+                    );
+                    vm.tick();
+                    // Don't block: after an unhandled error the loop can still have active handles.
+                    vm.event_loop().wakeup();
+                    vm.auto_tick_active();
+                    while vm.is_event_loop_alive() {
+                        vm.tick();
+                        vm.auto_tick_active();
+                    }
+                    break 'brk result;
+                }
+                _ => break 'brk promise.result(vm.jsc_vm()),
+            }
+        }
+        result
+    };
+    bun_jsc::ConsoleObject::message_with_type_and_level(
+        bun_jsc::ConsoleObject::MessageType::Log,
+        bun_jsc::ConsoleObject::MessageLevel::Log,
+        global,
+        &[to_print],
+    );
+}
+
+/// `on_before_exit` for an entry point that only a 'beforeExit' listener can still settle.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.unsettled_entry_point")
+)]
+fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: bool) {
+    let Some(promise) = vm.pending_internal_promise() else {
+        return;
+    };
+    // A rejection of the last turn still has to reach its listeners, and they can settle the entry point or start work.
+    let has_jobs = || bun_jsc::cpp::Bun__hasJobsForCheckpoint(global);
+    // The rejection tracker doesn't cover this promise.
+    let mut is_reported = false;
+    let mut report_rejection = || {
+        if !is_reported && promise.status() == PromiseStatus::Rejected {
+            is_reported = true;
+            if !report_rejected_entry_point(vm, global, promise) {
+                exit_with_unhandled_note(vm);
+            }
+            vm.tick();
+        }
+    };
+    // As in Node, 'beforeExit' comes again only behind work of the loop.
+    let mut loop_was_alive = true;
+    while loop_was_alive && vm.emit_before_exit() {
+        report_rejection();
+        loop_was_alive = vm.is_event_loop_alive();
+        while vm.is_event_loop_alive() || has_jobs() {
+            vm.tick();
+            report_rejection();
+            if vm.is_event_loop_alive() {
+                vm.event_loop().auto_tick();
+                report_rejection();
+                loop_was_alive = true;
+            }
+        }
+    }
+    match promise.status() {
+        PromiseStatus::Pending => vm.report_unsettled_entry_point(),
+        PromiseStatus::Fulfilled if prints => print_entry_point_result(vm, global),
+        PromiseStatus::Fulfilled | PromiseStatus::Rejected => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.dump_build_error")
+)]
+fn dump_build_error(vm: &VirtualMachine) {
+    Output::flush();
+    let _ = vm.log.print(Output::error_writer_buffered());
+    Output::flush();
+}
+
+/// Cold tail shared by the rejected-entry-point and load-failure paths in
+/// `Run::start`: flag the exit code, run `on_exit`, optionally print the
+/// "unhandled error" sourcemap note + version string, then hard-exit. Hoisted
+/// out (and parked in `.text.unlikely` on linux) so the linker keeps it off the
+/// `.text.hot` fault-around window the `require('fs')` startup path pulls in.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.exit_with_unhandled_note")
+)]
+fn exit_with_unhandled_note(vm: &VirtualMachine) -> ! {
+    vm.exit_handler.exit_code.set(1);
+    vm.exit_handler.requested.set(true);
+    vm.on_exit();
+    if ANY_UNHANDLED.load(Ordering::Relaxed) {
+        print_unhandled_version_note();
+    }
+    vm.global_exit();
+}
+
+/// Cold `Err(err)` arm of `vm.load_entry_point` in `Run::start`.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.entry_point_load_failed")
+)]
+fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
+    if !vm.log.msgs.is_empty() {
+        dump_build_error(vm);
+        vm.log.msgs.clear();
+    } else {
+        pretty_errorln!(
+            "<r><red>error<r><d>:<r> could not load the entry point: {}",
+            bstr::BStr::new(err.name()),
+        );
+        Output::flush();
+    }
+    exit_with_unhandled_note(vm);
+}
+
+/// Cold tail of `Run::start` when `ANY_UNHANDLED` tripped on an otherwise-clean
+/// exit: print the sourcemap note + version string.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.print_unhandled_version_note")
+)]
+fn print_unhandled_version_note() {
+    bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
+    pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
+}
+
+impl RunCommand {
+    /// Duplicate `path` to a process-lifetime buffer, boot the VM, and on
+    /// failure print the formatted error + `exit(1)`.
+    fn boot_and_handle_error(ctx: &mut ContextData, path: &[u8], loader: Option<Loader>) -> bool {
+        if matches!(
+            loader.or_else(|| Self::default_loader_for(path)),
+            Some(Loader::Md)
+        ) {
+            Self::render_markdown_file_and_exit(path);
+        }
+
+        Global::configure_allocator(core::Global::AllocatorConfiguration {
+            long_running: true,
+            ..Default::default()
+        });
+
+        // `entry_path` must outlive the VM (it's stored in `vm.main`); pass an
+        // owned copy by value.
+        let owned: Box<[u8]> = path.to_vec().into_boxed_slice();
+
+        if let Err(err) = Self::boot(ctx, owned, loader) {
+            Self::boot_failed_exit(ctx, paths::basename(path), &err);
+        }
+        true
+    }
+
+    /// Cold tail of the `bun <file>` / `bun run -` boot path: flush the parse
+    /// log, print `Failed to run <name> due to error <err>`, and `exit(1)`.
+    /// Hoisted into its own `#[cold] #[inline(never)]` (and parked in
+    /// `.text.unlikely` on linux) so PGO + the linker keep it out of the
+    /// `.text.hot` fault-around window the `require('fs')` startup path pulls in.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".text.unlikely.boot_failed_exit")
+    )]
+    fn boot_failed_exit(ctx: &mut ContextData, display_name: &[u8], err: &crate::Error) -> ! {
+        let _ = ctx.log.print(Output::error_writer());
+
+        pretty_errorln!(
+            "<r><red>error<r>: Failed to run <b>{}<r>: <b>{}<r>",
+            bstr::BStr::new(display_name),
+            bstr::BStr::new(err.name()),
+        );
+        bun_core::handle_error_return_trace(err);
+        Global::exit(1);
+    }
+
+    /// Returns the path to the
+    /// fake `node` shim that points back at the running `bun` binary.
+    pub(crate) fn bun_node_file_utf8() -> crate::Result<&'static ZStr> {
+        #[cfg(not(windows))]
+        {
+            Ok(bun_install::RunCommand::bun_node_dir())
+        }
+        #[cfg(windows)]
+        {
+            let shim_dir = bun_install::RunCommand::windows_node_shim_dir()
+                .ok_or(crate::Error::FailedToGetTempPath)?;
+            let mut node = Path::from(shim_dir);
+            node.push(b"node.exe");
+            let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
+            Ok(ZStr::from_slice_with_nul(stored))
+        }
+    }
+
+    /// Creates
+    /// `<tmp>/bun-node*/node` and `<tmp>/bun-node*/bun` symlinks (or hard
+    /// links on Windows) pointing at the running `bun` binary, then appends
+    /// that directory to `path` so child processes resolve `node` to bun.
+    ///
+    /// Implementation lives in `bun_install::RunCommand` (lower tier) so the
+    /// package manager can call it without depending on `bun_runtime`; this is
+    /// a thin delegate so existing `Self::` callers keep compiling.
+    #[inline]
+    pub(crate) fn create_fake_temporary_node_executable(
+        path: &mut Vec<u8>,
+        optional_bun_path: &mut &[u8],
+    ) -> crate::Result<()> {
+        bun_install::RunCommand::create_fake_temporary_node_executable(path, optional_bun_path)
+            .map_err(Into::into)
+    }
+
+    /// Prepends workspace
+    /// `.bin` dirs + the bun-node shim dir to `PATH` and writes the original
+    /// PATH back through `original_path`.
+    pub(crate) fn configure_path_for_run(
+        root_dir_info: bun_resolver::DirInfoRef,
+        this_transpiler: &mut Transpiler<'static>,
+        original_path: Option<&mut Vec<u8>>,
+        cwd: &[u8],
+        force_using_bun: bool,
+    ) -> crate::Result<()> {
+        let mut package_json_dir: &[u8] = b"";
+
+        if let Some(package_json) = root_dir_info.enclosing_package_json {
+            if root_dir_info.package_json.is_none() {
+                // nothing for `/`
+                package_json_dir = match paths::dirname_or_root(package_json.source.path.text) {
+                    b"/" => b"",
+                    dir => paths::without_trailing_sep(dir),
+                };
+            }
+        }
+
+        let new_path = Self::path_for_run(
+            this_transpiler.env_mut(),
+            package_json_dir,
+            original_path,
+            cwd,
+            force_using_bun,
+        )?;
+        this_transpiler.env_mut().map.put(b"PATH", &new_path);
+        Ok(())
+    }
+
+    /// Builds a new PATH with `node_modules/.bin` for each ancestor of `cwd`
+    /// (plus `package_json_dir` and the bun-node shim dir) prepended, returns
+    /// it as an owned buffer, and writes the original PATH out via
+    /// `original_path`.
+    pub(crate) fn path_for_run(
+        env_loader: &mut DotEnv::Loader,
+        package_json_dir: &[u8],
+        original_path: Option<&mut Vec<u8>>,
+        cwd: &[u8],
+        force_using_bun: bool,
+    ) -> crate::Result<Vec<u8>> {
+        // Snapshot PATH up front. The env
+        // map owns `Box<[u8]>` values, so a borrow would dangle once the
+        // caller (`configure_path_for_run`) overwrites PATH. Own a copy instead.
+        let path: Vec<u8> = env_loader
+            .get(b"PATH")
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        if let Some(op) = original_path {
+            op.clone_from(&path);
+        }
+
+        let fs = bun_paths::fs::FileSystem::instance();
+        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"");
+        // Windows is asked about several folders for this one.
+        let bun_node_exe = match found_node {
+            true => None,
+            false => Some(Self::bun_node_file_utf8()?.as_bytes()),
+        };
+        let mut optional_bun_self_path: &[u8] = b"";
+
+        let mut new_path_len: usize = path.len() + 2;
+
+        if !package_json_dir.is_empty() {
+            new_path_len += package_json_dir.len() + 1;
+        }
+
+        for dir in paths::ancestors(cwd) {
+            new_path_len += dir.len() + b"/node_modules/.bin:".len();
+        }
+
+        if let Some(bun_node_exe) = bun_node_exe {
+            new_path_len += bun_node_exe.len() + 1;
+        }
+
+        let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
+
+        if let Some(bun_node_exe) = bun_node_exe {
+            match Self::create_fake_temporary_node_executable(
+                &mut new_path,
+                &mut optional_bun_self_path,
+            ) {
+                Ok(()) => {}
+                Err(crate::Error::Alloc(bun_alloc::AllocError)) => bun_core::out_of_memory(),
+                Err(other) => panic!(
+                    "unexpected error from createFakeTemporaryNodeExecutable: {}",
+                    other.name()
+                ),
+            }
+
+            if force_using_bun {
+                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+            } else {
+                env_loader.map.put(b"NODE", bun_node_exe);
+                env_loader.map.put(b"npm_node_execpath", bun_node_exe);
+                env_loader.map.put(b"npm_execpath", optional_bun_self_path);
+            }
+        }
+
+        {
+            if !package_json_dir.is_empty() {
+                new_path.extend_from_slice(package_json_dir);
+                new_path.push(DELIMITER);
+            }
+
+            for dir in paths::ancestors(cwd) {
+                new_path.extend_from_slice(&paths::Path::from_parts(&[dir, b"node_modules/.bin"]));
+                new_path.push(DELIMITER);
+            }
+
+            new_path.extend_from_slice(&path);
+        }
+
+        Ok(new_path)
+    }
+
+    fn basename_or_bun(str: &[u8]) -> &[u8] {
+        // The full path is not used here, because on windows it is dependant on the
+        // username. Before windows we checked bun_node_dir, but this is not allowed on Windows.
+        let suffix_posix =
+            const_format::concatcp!("/bun-node/node", std::env::consts::EXE_SUFFIX).as_bytes();
+        let suffix_win =
+            const_format::concatcp!("\\bun-node\\node", std::env::consts::EXE_SUFFIX).as_bytes();
+        if str.ends_with(suffix_posix) || (cfg!(windows) && str.ends_with(suffix_win)) {
+            return b"bun";
+        }
+        paths::basename(str)
+    }
+
+    /// On Windows this first probes for
+    /// a sibling `.bunx` shim and direct-launches it via `BunXFastPath` to
+    /// skip the wrapper exe; otherwise (or if the fast path declines) it falls
+    /// through to `run_binary_without_bunx_path`.
+    ///
+    /// This function only returns if an error starting the process is
+    /// encountered; most other errors are handled by printing and exiting.
+    pub(crate) fn run_binary(
+        ctx: &mut ContextData,
+        executable: &[u8],
+        executable_z: &ZStr,
+        cwd: &[u8],
+        env: &mut DotEnv::Loader,
+        passthrough: &[Box<[u8]>],
+        original_script_for_bun_run: Option<&[u8]>,
+    ) -> crate::Result<::core::convert::Infallible> {
+        // Attempt to find a ".bunx" file on disk, and run it, skipping the
+        // wrapper exe.  we build the full exe path even though we could do
+        // a relative lookup, because in the case we do find it, we have to
+        // generate this full path anyways.
+        #[cfg(windows)]
+        if bun_core::FeatureFlags::WINDOWS_BUNX_FAST_PATH && executable.ends_with(b".exe") {
+            debug_assert!(paths::is_absolute(executable));
+
+            let mut bunx = paths::OSPath::resolve(&[executable]);
+            bunx.strip_nt_prefix();
+            bunx.set_extension(b".bunx");
+            BunXFastPath::try_launch(ctx, &bunx, env, passthrough);
+        }
+
+        Self::run_binary_without_bunx_path(
+            ctx,
+            executable,
+            executable_z,
+            cwd,
+            env,
+            passthrough,
+            original_script_for_bun_run,
+        )
+    }
+
+    fn run_binary_generic_error(executable: &[u8], silent: bool, err: &sys::Error) -> ! {
+        if !silent {
+            pretty_errorln!(
+                "<r><red>error<r>: Failed to run \"<b>{}<r>\":\n{}",
+                bstr::BStr::new(Self::basename_or_bun(executable)),
+                err.with_path(executable),
+            );
+        }
+        Global::exit(1);
+    }
+
+    /// `executable_z` is the NUL-terminated form of `executable`.
+    pub(crate) fn run_binary_without_bunx_path(
+        ctx: &mut ContextData,
+        executable: &[u8],
+        executable_z: &ZStr,
+        cwd: &[u8],
+        env: &mut DotEnv::Loader,
+        passthrough: &[Box<[u8]>],
+        original_script_for_bun_run: Option<&[u8]>,
+    ) -> crate::Result<::core::convert::Infallible> {
+        use crate::api::bun_process::{Status as SpawnStatus, sync};
+
+        if cfg!(windows)
+            && bun_which::is_batch_file(executable)
+            && let Some(arg) =
+                (passthrough.iter()).find(|arg| bun_which::batch_arg_has_cmd_metachars(arg))
+        {
+            if !ctx.args.silent {
+                pretty_errorln!(
+                    "<r><red>error<r>: Failed to run \"<b>{}<r>\": argument {} contains a cmd.exe special character and cannot be passed to a .bat/.cmd file",
+                    bstr::BStr::new(Self::basename_or_bun(executable)),
+                    bun_core::fmt::quote(&arg[..]),
+                );
+            }
+            Global::exit(1);
+        }
+
+        let mut argv: Vec<Box<[u8]>> = Vec::with_capacity(1 + passthrough.len());
+        argv.push(executable.to_vec().into_boxed_slice());
+        for p in passthrough {
+            argv.push(p.clone());
+        }
+
+        let silent = ctx.args.silent;
+
+        // TODO: remember to free this when we add --filter or --concurrent
+        // in the meantime we don't need to free it.
+        let envp = env.map.to_envp();
+
+        // POSIX forwards signals inside `sync::spawn`; on Windows the child shares
+        // our console and gets Ctrl+C itself, we just have to outlive it.
+        #[cfg(windows)]
+        bun_spawn::ctrl_c::install();
+        let spawn_result = match sync::spawn(&sync::Options {
+            argv,
+            argv0: Some(executable_z.into()),
+            envp: Some(envp.as_list()),
+            cwd: cwd.to_vec().into_boxed_slice(),
+            stderr: sync::SyncStdio::Inherit,
+            stdout: sync::SyncStdio::Inherit,
+            stdin: sync::SyncStdio::Inherit,
+            use_execve_on_macos: silent,
+            ..Default::default()
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                bun_core::handle_error_return_trace(&err);
+
+                // an error occurred before the process was spawned
+                #[allow(unused_labels)]
+                'print_error: {
+                    if !silent {
+                        #[cfg(unix)]
+                        {
+                            match sys::stat(executable_z) {
+                                Ok(stat) => {
+                                    if sys::S::ISDIR(stat.st_mode as _) {
+                                        pretty_errorln!(
+                                            "<r><red>error<r>: Failed to run directory \"<b>{}<r>\"\n",
+                                            bstr::BStr::new(Self::basename_or_bun(executable)),
+                                        );
+                                        break 'print_error;
+                                    }
+                                }
+                                Err(err2) => match err2.get_errno() {
+                                    sys::E::ENOENT | sys::E::EPERM | sys::E::ENOTDIR => {
+                                        pretty_errorln!(
+                                            "<r><red>error<r>: Failed to run \"<b>{}<r>\":\n{}",
+                                            bstr::BStr::new(Self::basename_or_bun(executable)),
+                                            err2,
+                                        );
+                                        break 'print_error;
+                                    }
+                                    _ => {}
+                                },
+                            }
+                        }
+
+                        pretty_errorln!(
+                            "<r><red>error<r>: Failed to run \"<b>{}<r>\": <r><red>{}<r>",
+                            bstr::BStr::new(Self::basename_or_bun(executable)),
+                            bstr::BStr::new(err.name()),
+                        );
+                    }
+                }
+                Global::exit(1);
+            }
+        };
+
+        match spawn_result {
+            Err(err) => {
+                // an error occurred while spawning the process
+                Self::run_binary_generic_error(executable, silent, &err);
+            }
+            Ok(result) => {
+                match result.status {
+                    // An error occurred after the process was spawned.
+                    SpawnStatus::Err(err) => {
+                        Self::run_binary_generic_error(executable, silent, &err);
+                    }
+
+                    SpawnStatus::Signaled(raw_signal) => {
+                        let signal = bun_sys::SignalCode(raw_signal);
+                        if signal != bun_sys::SignalCode::SIGINT && !silent {
+                            pretty_errorln!(
+                                "<r><red>error<r>: \"<b>{}<r>\" was terminated by signal <b>{}<r>",
+                                bstr::BStr::new(Self::basename_or_bun(executable)),
+                                signal.fmt(Output::enable_ansi_colors_stderr()),
+                            );
+                        }
+
+                        if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
+                            .get()
+                            == Some(true)
+                        {
+                            bun_crash_handler::suppress_reporting();
+                        }
+
+                        Global::raise_ignoring_panic_handler_raw(::core::ffi::c_int::from(
+                            raw_signal,
+                        ));
+                    }
+
+                    SpawnStatus::Exited(exit_code) => {
+                        // A process can be both signaled and exited.
+                        if let Some(signal) = result.status.signal() {
+                            if !silent {
+                                pretty_errorln!(
+                                    "<r><red>error<r>: \"<b>{}<r>\" exited with signal <b>{}<r>",
+                                    bstr::BStr::new(Self::basename_or_bun(executable)),
+                                    signal.fmt(Output::enable_ansi_colors_stderr()),
+                                );
+                            }
+
+                            if bun_core::env_var::feature_flag::BUN_INTERNAL_SUPPRESS_CRASH_IN_BUN_RUN
+                                .get()
+                                == Some(true)
+                            {
+                                bun_crash_handler::suppress_reporting();
+                            }
+
+                            Global::raise_ignoring_panic_handler_raw(::core::ffi::c_int::from(
+                                signal.0,
+                            ));
+                        }
+
+                        #[cfg(windows)]
+                        if exit_code.raw == bun_sys::windows::STATUS_CONTROL_C_EXIT {
+                            bun_spawn::ctrl_c::exit_like_child();
+                        }
+
+                        let code = exit_code.code;
+                        if code != 0 {
+                            if !silent {
+                                let probably_a_pkg_script =
+                                    original_script_for_bun_run.filter(|&script| {
+                                        (code == 1 && script == b"test")
+                                            || (code == 2
+                                                && strings::eql_any_comptime(
+                                                    script,
+                                                    &[b"install", b"kill", b"link"],
+                                                )
+                                                && ctx.positionals.len() == 1)
+                                    });
+
+                                if let Some(script) = probably_a_pkg_script {
+                                    // if you run something like `bun run test`,
+                                    // you get a confusing message because you
+                                    // don't usually think about your global
+                                    // path, let alone "/bin/test"
+                                    //
+                                    // test exits with code 1, the other ones i
+                                    // listed exit with code 2
+                                    //
+                                    // so for these script names, print the
+                                    // entire exe name.
+                                    Output::err_generic(
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
+                                        (bstr::BStr::new(executable), code),
+                                    );
+                                    bun_core::note!(
+                                        "a package.json script \"{}\" was not found",
+                                        bstr::BStr::new(script),
+                                    );
+                                }
+                                // 128 + 2 is the exit code of a process killed
+                                // by SIGINT, which is caused by CTRL + C
+                                else if code > 0 && code != 130 {
+                                    Output::err_generic(
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
+                                        (bstr::BStr::new(Self::basename_or_bun(executable)), code),
+                                    );
+                                } else {
+                                    pretty_errorln!(
+                                        "<r><red>error<r>: \"<b>{}<r>\" exited with code <b>{}<r>",
+                                        bstr::BStr::new(Self::basename_or_bun(executable)),
+                                        code,
+                                    );
+                                }
+                            }
+                        }
+
+                        Global::exit(code as u32);
+                    }
+                    SpawnStatus::Running => panic!("Unexpected state: process is running"),
+                }
+            }
+        }
+    }
+
+    /// Dispatch `bun run <target>`: classify as file path vs. package.json
+    pub(crate) fn exec_with_cfg(ctx: &mut ContextData, cfg: ExecCfg) -> crate::Result<bool> {
+        crate::cli::run_compiled::read_no_environment_file_again(ctx);
+        let log_errors = cfg.log_errors;
+
+        // ── find what to run ────────────────────────────────────────────────
+        let mut positionals: &[Box<[u8]>] = &ctx.positionals[..];
+        if !positionals.is_empty() && positionals[0].as_ref() == b"run" {
+            positionals = &positionals[1..];
+        }
+
+        // `target_name` borrows `ctx.positionals`, but the boot path
+        // mutates `ctx` (takes `preloads`/`passthrough`). Dupe up-front to
+        // dodge the borrowck split; the string is short and `exec` is cold.
+        let target_name: Box<[u8]> = if let Some(first) = positionals.first() {
+            first.clone()
+        } else {
+            Box::default()
+        };
+        let target_name: &[u8] = &target_name;
+        // unclear why passthrough is an escaped string, it should probably be
+        // []const []const u8 and allow its users to escape it.
+
+        let mut try_fast_run = false;
+        let mut skip_script_check = false;
+        if target_name.first() == Some(&b'.') || paths::is_absolute(target_name) {
+            try_fast_run = true;
+            skip_script_check = true;
+        } else if cfg.invocation == Invocation::Bare {
+            if let Some(l) = Self::default_loader_for(target_name) {
+                if l.can_be_run_by_bun() || l == Loader::Md {
+                    try_fast_run = true;
+                }
+            }
+        }
+
+        if !ctx.debug.loaded_bunfig {
+            // `Arguments::load_config_path` — loads global bunfig (if the
+            // command opts in via `read_global_config`) then `bunfig.toml`.
+            let _ = arguments::load_config_path(
+                CommandTag::RunCommand,
+                true,
+                bun_core::zstr!("bunfig.toml"),
+                ctx,
+            );
+        }
+
+        // ── try fast run (file exists & not a dir → boot VM) ────────────────
+        if try_fast_run && Self::maybe_open_with_bun_js(ctx, target_name) {
+            return Ok(true);
+        }
+
+        // ── setup (unconditional) ────────────────────────────────────────────
+        // Use the `_without_tsconfig` variant: nothing reached from here
+        // transpiles through `this_transpiler` — the script-string path shells
+        // out, and the file-entry-point path boots a fresh VM with its own
+        // transpiler — so the `tsconfig.json` / JSX-runtime
+        // setup would be dead weight (and the largest block of bundler code
+        // otherwise faulted in for a plain `bun run <script>`).
+        let (this_transpiler, root_dir_info) = Self::configure_env_for_run_without_tsconfig(
+            ctx,
+            cli_arena().alloc(None),
+            None,
+            ConfigureEnvOptions {
+                log_errors,
+                store_root_fd: false,
+            },
+        )?;
+        bun_core::asan::register_root_region(
+            std::ptr::from_ref::<Transpiler>(this_transpiler).cast(),
+            ::core::mem::size_of::<Transpiler>(),
+        );
+        let force_using_bun = ctx.debug.run_in_bun;
+        let mut original_path: Vec<u8> = Vec::new();
+        Self::configure_path_for_run(
+            root_dir_info,
+            this_transpiler,
+            Some(&mut original_path),
+            root_dir_info.abs_path,
+            force_using_bun,
+        )?;
+        let env_loader: &mut DotEnv::Loader = this_transpiler.env_mut();
+        env_loader.map.put(b"npm_command", b"run-script");
+
+        let root_dir = root_dir_info;
+
+        // ── empty command → print help ──────────────────────────────────────
+        if target_name.is_empty() {
+            if let Some(package_json) = root_dir.enclosing_package_json {
+                Self::print_help(Some(package_json));
+            } else {
+                Self::print_help(None);
+                prettyln!("\n<r><yellow>No package.json found.<r>\n");
+                Output::flush();
+            }
+            return Ok(true);
+        }
+
+        // ── stdin (`bun run -`) ─────────────────────────────────────────────
+        if matches!(target_name, [b'-']) {
+            return Ok(Self::exec_stdin(ctx));
+        }
+
+        // ── package.json script lookup ──────────────────────────────────────
+        if !skip_script_check {
+            if let Some(package_json) = root_dir.enclosing_package_json {
+                if let Some(scripts) = package_json.scripts.as_deref() {
+                    if let Some(&script_content) = scripts.get(target_name) {
+                        bun_core::scoped_log!(
+                            RUN_LOG,
+                            "Found matching script `{}`",
+                            bstr::BStr::new(script_content)
+                        );
+                        Global::configure_allocator(core::Global::AllocatorConfiguration {
+                            long_running: false,
+                            ..Default::default()
+                        });
+                        env_loader.map.put(b"npm_lifecycle_event", target_name);
+
+                        // allocate enough to hold "post${scriptname}"
+                        // byte 0 is a placeholder so the "pre" slice
+                        // (`[1..]`) and the in-place "post" overwrite share one
+                        // buffer.
+                        let mut temp_script_buffer: Vec<u8> =
+                            Vec::with_capacity(b"\x00pre".len() + target_name.len());
+                        temp_script_buffer.extend_from_slice(b"\x00pre");
+                        temp_script_buffer.extend_from_slice(target_name);
+
+                        let package_json_dir = paths::without_trailing_sep(paths::dirname_or_root(
+                            package_json.source.path.text,
+                        ));
+                        bun_core::scoped_log!(
+                            RUN_LOG,
+                            "Running in dir `{}`",
+                            bstr::BStr::new(package_json_dir)
+                        );
+
+                        // borrowck reshape — `ctx.passthrough` is a
+                        // field of `ctx` but `run_package_script_foreground`
+                        // takes `&mut ContextData`; clone the slice up-front.
+                        let passthrough: Vec<Box<[u8]>> = ctx.passthrough.clone();
+                        let silent = ctx.args.silent;
+                        let use_system_shell = ctx.debug.use_system_shell;
+
+                        crate::cli::run_compiled::reject(
+                            ctx,
+                            crate::cli::run_compiled::NonFileTarget::PackageScript(target_name),
+                        );
+                        // A script has no entry point to start from: the project is checked, as by `bun check`.
+                        if ctx.runtime_options.check
+                            && !crate::cli::check_command::check_project_before(&ctx.args, None)
+                        {
+                            Global::exit(1);
+                        }
+
+                        if let Some(&prescript) = scripts.get(&temp_script_buffer[1..]) {
+                            Self::run_package_script_foreground_with_shell_path(
+                                ctx,
+                                prescript,
+                                &temp_script_buffer[1..],
+                                package_json_dir,
+                                env_loader,
+                                &[],
+                                silent,
+                                use_system_shell,
+                                Some(original_path.as_slice()),
+                            )?;
+                        }
+
+                        Self::run_package_script_foreground_with_shell_path(
+                            ctx,
+                            script_content,
+                            target_name,
+                            package_json_dir,
+                            env_loader,
+                            &passthrough,
+                            silent,
+                            use_system_shell,
+                            Some(original_path.as_slice()),
+                        )?;
+
+                        temp_script_buffer[..b"post".len()].copy_from_slice(b"post");
+
+                        if let Some(&postscript) = scripts.get(&temp_script_buffer[..]) {
+                            Self::run_package_script_foreground_with_shell_path(
+                                ctx,
+                                postscript,
+                                &temp_script_buffer,
+                                package_json_dir,
+                                env_loader,
+                                &[],
+                                silent,
+                                use_system_shell,
+                                Some(original_path.as_slice()),
+                            )?;
+                        }
+
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // ── module resolution fallback ───────────────────────────────────────
+        // load module and run that module
+        // TODO: run module resolution here - try the next condition if the module can't be found
+        let fs_top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+        crate::cli::script_or_command::note_file_or_executable(
+            env_loader,
+            target_name,
+            fs_top_level_dir,
+        );
+        bun_core::scoped_log!(
+            RUN_LOG,
+            "Try resolve `{}` in `{}`",
+            bstr::BStr::new(target_name),
+            bstr::BStr::new(fs_top_level_dir),
+        );
+        // Temporarily honor `--preserve-symlinks-main` / NODE_PRESERVE_SYMLINKS_MAIN
+        // for this one resolve.
+        let prefixed: Vec<u8>;
+        let resolution: ::core::result::Result<bun_resolver::Result, bun_resolver::Error> = {
+            let saved_preserve = this_transpiler.resolver.opts.preserve_symlinks;
+            this_transpiler.resolver.opts.preserve_symlinks =
+                ctx.runtime_options.preserve_symlinks_main
+                    || bun_core::env_var::NODE_PRESERVE_SYMLINKS_MAIN
+                        .get()
+                        .unwrap_or(false);
+            let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+            let resolved = match this_transpiler.resolver.resolve(
+                top_level_dir,
+                target_name,
+                bun_ast::ImportKind::EntryPointRun,
+            ) {
+                ok @ Ok(_) => ok,
+                Err(_) => {
+                    // Retry with explicit `./` prefix.
+                    prefixed = [b"./".as_slice(), target_name].concat();
+                    this_transpiler.resolver.resolve(
+                        top_level_dir,
+                        &prefixed,
+                        bun_ast::ImportKind::EntryPointRun,
+                    )
+                }
+            };
+            this_transpiler.resolver.opts.preserve_symlinks = saved_preserve;
+            resolved
+        };
+        // (path, loader) — captured if the resolve hit a real file whose
+        // loader Bun cannot execute (e.g. `.css`); used by the `log_errors`
+        // tail to print "Cannot run … / Bun cannot run {loader} files".
+        let mut resolved_to_unrunnable_file: Option<(Box<[u8]>, Loader)> = None;
+        match resolution {
+            Ok(mut resolved) => {
+                let path = resolved.path().expect("resolved primary path");
+                let ext = path.name().ext;
+                let loader: Loader = this_transpiler
+                    .options
+                    .loaders
+                    .get(ext)
+                    .copied()
+                    .or_else(|| bun_bundler::options::DEFAULT_LOADERS.get(ext).copied())
+                    .unwrap_or(Loader::Tsx);
+                if loader.can_be_run_by_bun() || loader == Loader::Html || loader == Loader::Md {
+                    bun_core::scoped_log!(RUN_LOG, "Resolved to: `{}`", bstr::BStr::new(path.text));
+                    // borrowck — `boot_and_handle_error` takes
+                    // `&mut ctx`; copy `path.text` out of the resolver borrow.
+                    let text: Box<[u8]> = path.text.to_vec().into_boxed_slice();
+                    return Ok(Self::boot_and_handle_error(ctx, &text, Some(loader)));
+                } else {
+                    bun_core::scoped_log!(
+                        RUN_LOG,
+                        "Resolved file `{}` but ignoring because loader is {}",
+                        bstr::BStr::new(path.text),
+                        <&'static str>::from(loader),
+                    );
+                    resolved_to_unrunnable_file =
+                        Some((path.text.to_vec().into_boxed_slice(), loader));
+                }
+            }
+            Err(_) => {
+                // Support globs for HTML entry points.
+                if strings::has_suffix_comptime(target_name, b".html")
+                    && strings::contains_char(target_name, b'*')
+                {
+                    return Ok(Self::boot_and_handle_error(
+                        ctx,
+                        target_name,
+                        Some(Loader::Html),
+                    ));
+                }
+            }
+        }
+
+        // ── Windows .bunx fast-path ──────────────────────────────────────────
+        // With `--check` the way below is taken, on which the project is checked.
+        #[cfg(windows)]
+        if bun_core::FeatureFlags::WINDOWS_BUNX_FAST_PATH
+            && !ctx.runtime_options.check
+            && !crate::cli::run_compiled::is_requested(ctx)
+        {
+            let mut cwd = bun_paths::w_path_buffer_pool::get();
+            if let Ok(cwd_len) = sys::windows::GetCurrentDirectoryW(&mut cwd[..]) {
+                let mut bunx = paths::OSPath::from(&cwd[..cwd_len]);
+                bunx.push(b"node_modules/.bin");
+                bunx.push_trailing_sep();
+                bunx.extend_from_slice(target_name);
+                bunx.extend_from_slice(b".bunx");
+
+                let passthrough: Vec<Box<[u8]>> = ctx.passthrough.clone();
+                BunXFastPath::try_launch(ctx, &bunx, env_loader, &passthrough);
+            }
+        }
+
+        // ── node_modules/.bin / system $PATH fallback ───────────────────────
+        // Search the prepended `.bin` dirs
+        // (PATH minus ORIGINAL_PATH) unless `--bun` was passed, in which case
+        // search the whole stitched PATH.
+        {
+            let fs = bun_resolver::fs::FileSystem::get();
+            let top_level_dir = fs.top_level_dir();
+            let path = env_loader.get(b"PATH").unwrap_or(b"");
+            let mut path_for_which = path;
+            if cfg.invocation == Invocation::Bare {
+                if original_path.len() < path.len() {
+                    path_for_which = &path[..path.len() - (original_path.len() + 1)];
+                } else {
+                    path_for_which = b"";
+                }
+            }
+
+            if !path_for_which.is_empty() {
+                if let Some(destination) = which(path_for_which, top_level_dir, target_name) {
+                    crate::cli::run_compiled::reject(
+                        ctx,
+                        crate::cli::run_compiled::NonFileTarget::Executable(destination.as_bytes()),
+                    );
+                    // It has no entry point to start from, like a script of a package.json.
+                    if ctx.runtime_options.check
+                        && !crate::cli::check_command::check_project_before(&ctx.args, None)
+                    {
+                        Global::exit(1);
+                    }
+                    let out = destination.as_bytes();
+                    let stored = fs.dirname_store.append_slice(out)?;
+                    let passthrough: Vec<Box<[u8]>> = ctx.passthrough.clone();
+                    Self::run_binary_without_bunx_path(
+                        ctx,
+                        stored,
+                        &destination,
+                        top_level_dir,
+                        env_loader,
+                        &passthrough,
+                        Some(target_name),
+                    )?;
+                }
+            }
+        }
+
+        // ── failure ─────────────────────────────────────────────────────────
+        if ctx.runtime_options.if_present {
+            return Ok(true);
+        }
+
+        // `bun bake` in a project with no `bake` script, file or binary of its own.
+        if target_name == b"bake" && bun_core::FeatureFlags::bake() {
+            // These flags of `bun` mean the same after `bake` as before it: `bun bake --check` is
+            // `bun --check bake`.
+            let mut take_flag =
+                |flag: &[u8]| match ctx.passthrough.iter().position(|arg| &arg[..] == flag) {
+                    Some(i) => {
+                        ctx.passthrough.remove(i);
+                        true
+                    }
+                    None => false,
+                };
+            let (check, no_clear_screen) = (take_flag(b"--check"), take_flag(b"--no-clear-screen"));
+            let runs_external_code = take_flag(b"--runExternalCode");
+            if check {
+                ctx.runtime_options.check = true;
+            }
+            if runs_external_code {
+                ctx.runs_external_code = crate::cli::check_command::is_allowed_to_run_code(
+                    bun_core::argv().as_slice().get(1..).unwrap_or_default(),
+                    0,
+                );
+                crate::cli::check_command::set_command_runs_external_code(ctx.runs_external_code);
+            }
+            if no_clear_screen {
+                ctx.debug.no_clear_screen = true;
+            }
+            if ctx.debug.watch_flag {
+                pretty_errorln!(
+                    "<r><red>error<r>: \"bun bake\" reloads app/server.ts on its own. Remove --watch."
+                );
+                Output::flush();
+                Global::exit(1);
+            }
+            // `bun bake` reloads `app/server.ts` in place on a change, as `--hot` does. With
+            // `--check`, it starts again instead, to type check again.
+            ctx.debug.hot_reload = cli::command::HotReload::Hot;
+            if ctx.runtime_options.check {
+                cli::watch_instead_of_hot_for_check(ctx);
+            }
+            // Flags before `bake` that only apply in watch mode, which may only be on now.
+            cli::apply_watch_mode_flags(ctx, true);
+            // A change to `bake.config.ts` starts `bun bake` again, also when it reloads in place
+            // otherwise. On Windows, that needs the watcher-manager parent in every mode.
+            #[cfg(windows)]
+            {
+                if !bun_sys::windows::is_watcher_child() {
+                    bun_sys::windows::become_watcher_manager();
+                } else if ctx.debug.hot_reload == cli::command::HotReload::Watch {
+                    bun_core::set_auto_reload_on_crash(true);
+                }
+            }
+            // Before the type check: a first start with type errors never runs `internal/bake.ts`.
+            // Only `--check` restarts on every change. A restart for `bake.config.ts` is a first
+            // start: it watches no file yet that could fix an error at the start.
+            if ctx.debug.hot_reload == cli::command::HotReload::Watch {
+                crate::bake::config::plugins::mark_restart();
+            }
+            Global::configure_allocator(core::Global::AllocatorConfiguration {
+                long_running: true,
+                ..Default::default()
+            });
+            if let Err(err) = Self::boot_main(ctx, BootMain::Bake) {
+                Self::boot_failed_exit(ctx, b"bake", &err);
+            }
+            return Ok(true);
+        }
+
+        if log_errors {
+            if let Some((path, loader)) = resolved_to_unrunnable_file {
+                bun_core::pretty_error!(
+                    "<r><red>error<r><d>:<r> <b>Cannot run \"{}\"<r>\n",
+                    bstr::BStr::new(&path),
+                );
+                bun_core::pretty_error!(
+                    "<r><d>note<r><d>:<r> Bun cannot run {} files directly\n",
+                    <&'static str>::from(loader),
+                );
+            } else {
+                let default_loader = Self::default_loader_for(target_name);
+                if default_loader
+                    .map(Loader::is_javascript_like_or_json)
+                    .unwrap_or(false)
+                    || (!target_name.is_empty()
+                        && (target_name[0] == b'.'
+                            || target_name[0] == b'/'
+                            || paths::is_absolute(target_name)))
+                {
+                    pretty_errorln!(
+                        "<r><red>error<r><d>:<r> <b>Module not found \"<b>{}<r>\"",
+                        bstr::BStr::new(target_name),
+                    );
+                } else if !paths::extension(target_name).is_empty() {
+                    pretty_errorln!(
+                        "<r><red>error<r><d>:<r> <b>File not found \"<b>{}<r>\"",
+                        bstr::BStr::new(target_name),
+                    );
+                } else {
+                    pretty_errorln!(
+                        "<r><red>error<r><d>:<r> <b>Script not found \"<b>{}<r>\"",
+                        bstr::BStr::new(target_name),
+                    );
+                    if target_name == b"format" {
+                        pretty_errorln!("<r><d>note<r><d>:<r> The formatter is <b>bun fmt<r>");
+                    }
+                }
+            }
+            Global::exit(1);
+        }
+
+        Ok(false)
+    }
+
+    /// Fast-path file probe: if `target` resolves to an existing regular file,
+    /// duplicate its absolute path and boot the VM. Returns `false` if the
+    /// path does not exist / is a directory, so the caller can fall through to
+    /// script lookup.
+    ///
+    /// `Arguments::parse` does not populate `entry_points` yet, so we
+    /// take the target slice explicitly.
+    fn maybe_open_with_bun_js(ctx: &mut ContextData, target: &[u8]) -> bool {
+        let Some(&first) = target.first() else {
+            return false;
+        };
+
+        // We OPEN the file (rather than
+        // just stat()ing the path), fstat() the fd, then derive the canonical
+        // absolute path via `get_fd_path` before booting. The
+        // get_fd_path step matters: it resolves symlinks so module-relative
+        // resolution sees the real location.
+
+        // Build a NUL-terminated path to open (branching for
+        // absolute vs. simple-relative vs. `..`/`~`-prefixed).
+        let to_open = if paths::is_absolute(target) {
+            let mut path = Path::from(target);
+            path.add_current_drive();
+            if cfg!(windows) {
+                path.resolve_in_place::<u8>(&[]);
+            }
+            path
+        } else if !target.starts_with(b"..") && first != b'~' {
+            Path::from(target)
+        } else {
+            let mut cwd_buf = bun_paths::path_buffer_pool::get();
+            let Ok(cwd) = bun_core::getcwd(&mut cwd_buf) else {
+                return false;
+            };
+            let mut path = Path::resolve(&[cwd.as_bytes(), target]);
+            path.copy_trailing_sep_from(target);
+            path
+        };
+
+        let absolute_script_path: Box<[u8]> = {
+            let Ok(file) =
+                bun_sys::open(&to_open, bun_sys::O::RDONLY, 0).map(sys::CloseOnDrop::new)
+            else {
+                return false;
+            };
+
+            match file.stat() {
+                Ok(stat) if !bun_sys::S::ISDIR(stat.st_mode as _) => {}
+                _ => return false,
+            }
+
+            Global::configure_allocator(core::Global::AllocatorConfiguration {
+                long_running: true,
+                ..Default::default()
+            });
+
+            // With symlinks resolved.
+            let mut script_name_buf = bun_paths::path_buffer_pool::get();
+            let Ok(resolved) = file.get_path(&mut script_name_buf) else {
+                return false;
+            };
+            resolved.into()
+        };
+
+        Self::boot_and_handle_error(ctx, &absolute_script_path, None)
+    }
+
+    /// `bun run -` — read script from stdin into `ctx.runtime_options.eval`
+    /// and boot the VM with the synthetic `[stdin]` path.
+    #[must_use]
+    fn exec_stdin(ctx: &mut ContextData) -> bool {
+        bun_core::scoped_log!(RUN_LOG, "Executing from stdin");
+
+        // read from stdin
+        // PERF: could swap to
+        // `SmallVec<[u8; 2048]>` if profiled hot; cold CLI path here.
+        // `read_to_end_into` is the cursor-relative streaming reader
+        // (stdin is a pipe/tty, not seekable; `read_to_end` would `pread(0)`).
+        let mut list: Vec<u8> = Vec::new();
+        if bun_sys::File::borrow(&Fd::stdin())
+            .read_to_end_into(&mut list)
+            .is_err()
+        {
+            return false;
+        }
+        ctx.runtime_options.eval.script = list.leak();
+
+        // Prepend "-" to `ctx.passthrough` so `process.argv[1]` matches
+        // Node's `node -` semantics.
+        let mut passthrough_list: Vec<Box<[u8]>> = Vec::with_capacity(ctx.passthrough.len() + 1);
+        passthrough_list.push(b"-".to_vec().into_boxed_slice());
+        passthrough_list.append(&mut ctx.passthrough);
+        ctx.passthrough = passthrough_list;
+
+        // NOT routed through `boot_and_handle_error` — the
+        // stdin path skips the
+        // `configure_allocator(long_running=true)` / `.md` checks and prints
+        // `basename(target_name)` (= "-"), not `basename(entry_path)`
+        // (= "[stdin]"), in the error message.
+        if let Err(err) = Self::boot(ctx, synthetic_entry_point(b"[stdin]"), None) {
+            Self::boot_failed_exit(ctx, b"-", &err);
+        }
+        true
+    }
+
+    /// `bun --interactive` — boots the embedded `eval/node-repl.ts` script,
+    /// the Node.js-compatible REPL (node:repl). Distinct from `bun repl`,
+    /// which is Bun's own native REPL.
+    pub(crate) fn exec_node_repl(ctx: &mut ContextData) -> crate::Result<()> {
+        // Every caller has already established there's no user script target;
+        // any remaining positionals are dispatch artifacts (e.g. RunCommand's
+        // leading "run"), not user data — keep them out of `process.argv`.
+        ctx.positionals.clear();
+        let bootstrap = bun_core::runtime_embed_file!(Codegen, "eval/node-repl.ts").as_bytes();
+        // Stash the user's `-e` (so `process._eval` is correct) and boot the
+        // bootstrap via `[eval]`; it runs `process._eval` like Node's
+        // internal/main/repl.js — no source splicing.
+        ctx.runtime_options.eval.interactive_script = Some(ctx.runtime_options.eval.script);
+        ctx.runtime_options.eval.script = bootstrap;
+        Self::exec_eval(ctx)
+    }
+
+    /// Synthetic `cwd/[eval]`
+    /// entry point + boot. `Arguments::parse` has already stashed the script
+    /// in `ctx.runtime_options.eval.script`. Public so `Command::start` can
+    /// route the `-e`/`-p` AutoCommand path here without re-implementing the
+    /// path-buffer dance.
+    pub(crate) fn exec_eval(ctx: &mut ContextData) -> crate::Result<()> {
+        // prepend positionals into the existing passthrough vec
+        // (cold path, single allocation).
+        if !ctx.positionals.is_empty() {
+            let mut merged: Vec<Box<[u8]>> =
+                Vec::with_capacity(ctx.positionals.len() + ctx.passthrough.len());
+            merged.extend(ctx.positionals.iter().cloned());
+            merged.append(&mut ctx.passthrough);
+            ctx.passthrough = merged;
+        }
+
+        Self::boot(ctx, synthetic_entry_point(b"[eval]"), None)
+    }
+
+    /// `node` argv0 emulation. Port of `execAsIfNode`.
+    pub(crate) fn exec_as_if_node(ctx: &mut ContextData) -> crate::Result<()> {
+        // SAFETY: single-threaded CLI startup; `PRETEND_TO_BE_NODE` is set in
+        // `Command::which()` before dispatch.
+        debug_assert!(crate::cli::PRETEND_TO_BE_NODE.load(::core::sync::atomic::Ordering::Relaxed));
+
+        // Node.js does not auto-load `.env` files; match that here so tools with
+        // their own `.env.{mode}` resolution (Vite etc.) don't see pre-populated
+        // values. Explicit `--env-file` is still honored. #6338
+        ctx.args.disable_default_env_files = true;
+
+        // `node --interactive [-e code]`: same gate as AutoCommand — a script
+        // positional wins, and `-p` currently bypasses the REPL (see mod.rs).
+        if ctx.runtime_options.interactive
+            && !ctx.runtime_options.eval.eval_and_print
+            && ctx.positionals.is_empty()
+        {
+            return Self::exec_node_repl(ctx);
+        }
+
+        if !ctx.runtime_options.eval.script.is_empty() {
+            return Self::boot(ctx, synthetic_entry_point(b"[eval]"), None);
+        }
+
+        if ctx.positionals.is_empty() {
+            // Node: bare `node` on a TTY starts the REPL. Only in emulation
+            // mode; bun's own `bun` with no args stays the help text. Use
+            // Output's cached stdio flag, as `bun update --interactive` does.
+            if Output::is_stdin_tty() {
+                return Self::exec_node_repl(ctx);
+            }
+            Self::exec_as_if_node_missing_script();
+        }
+
+        // borrowck — `boot_and_handle_error` takes `&mut ctx`, so
+        // dupe the positional out before the call.
+        let filename: Box<[u8]> = ctx.positionals[0].clone();
+
+        let normalized: Box<[u8]> = if paths::is_absolute(&filename) {
+            filename
+        } else {
+            let mut cwd_buf = bun_paths::path_buffer_pool::get();
+            let cwd = crate::cli::getcwd_or_exe_dir(&mut cwd_buf);
+            let mut joined = Path::resolve(&[cwd, &filename]);
+            joined.copy_trailing_sep_from(&filename);
+            joined.as_bytes().into()
+        };
+
+        // This arm calls `Run::boot`
+        // directly — NOT `boot_and_handle_error` — so it (a) does not call
+        // `Global::configure_allocator` and (b) uses the
+        // `Output.err(err, "Failed to run script \"...\"")` form.
+        let basename: Box<[u8]> = paths::basename(&normalized).to_vec().into_boxed_slice();
+        if let Err(err) = Self::boot(ctx, normalized, None) {
+            Self::exec_as_if_node_boot_failed(ctx, &basename, err);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".text.unlikely.exec_as_if_node_missing_script")
+    )]
+    fn exec_as_if_node_missing_script() -> ! {
+        Output::err_generic(
+            "Missing script to execute. Pass --interactive to start the Node.js-compatible REPL.",
+            (),
+        );
+        Global::exit(1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".text.unlikely.exec_as_if_node_boot_failed")
+    )]
+    fn exec_as_if_node_boot_failed(ctx: &mut ContextData, basename: &[u8], err: crate::Error) -> ! {
+        let _ = ctx.log.print(Output::error_writer());
+
+        Output::err(
+            err,
+            bun_core::pretty_str!(stderr, "Failed to run script \"<b>{}<r>\""),
+            (bstr::BStr::new(basename),),
+        );
+        Global::exit(1);
+    }
+}
+
+/// `name` in the working directory. In `/` that is `//[eval]`, whose `__dirname` is `/`.
+fn synthetic_entry_point(name: &[u8]) -> Box<[u8]> {
+    let mut cwd_buf = bun_paths::path_buffer_pool::get();
+    let cwd = crate::cli::getcwd_or_exe_dir(&mut cwd_buf);
+    strings::concat(&[cwd, paths::SEP_STR.as_bytes(), name])
+}
+
+/// Escape `\ " \n \r \t` for
+/// embedding in a double-quoted JS string literal. Used by the cron-execution
+/// wrapper script to inline the entry path and cron period.
+fn escape_for_js_string(input: &[u8]) -> Vec<u8> {
+    if !strings::contains_any(input, b"\\\"\n\r\t") {
+        return input.to_vec();
+    }
+    let mut result: Vec<u8> = Vec::with_capacity(input.len() + 16);
+    for &c in input {
+        match c {
+            b'\\' => result.extend_from_slice(b"\\\\"),
+            b'"' => result.extend_from_slice(b"\\\""),
+            b'\n' => result.extend_from_slice(b"\\n"),
+            b'\r' => result.extend_from_slice(b"\\r"),
+            b'\t' => result.extend_from_slice(b"\\t"),
+            _ => result.push(c),
+        }
+    }
+    result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ::core::marker::ConstParamTy)]
+pub(crate) enum Filter {
+    Script,
+    Bin,
+    BunJs,
+    All,
+    AllPlusBunJs,
+    ScriptExclude,
+    ScriptAndDescriptions,
+}
+
+impl RunCommand {
+    /// Parse `contents` once with an ImageUrlCollector, download every
+    /// http(s) image URL it finds to a temp file, and populate `out_map`
+    /// with url → temp-path entries. Failures are silent — an image that
+    /// can't be downloaded just falls back to alt-text rendering.
+    fn prefetch_remote_images(
+        contents: &[u8],
+        md_opts: md::Options,
+        out_map: &mut StringHashMap<Box<[u8]>>,
+    ) {
+        let mut collector = md::ImageUrlCollector::init();
+        if md::render_with_renderer(contents, md_opts, collector.renderer()).is_err() {
+            return;
+        }
+        if collector.urls.is_empty() {
+            return;
+        }
+
+        // Walk the collected URLs once, deduping and picking out the
+        // http(s) ones. If there are no remote URLs we never spawn the
+        // HTTP worker.
+        let mut seen: StringHashMap<()> = StringHashMap::default();
+        let mut remote_urls: Vec<&[u8]> = Vec::new();
+        for u in collector.urls.iter() {
+            let u: &[u8] = u.as_ref();
+            if !u.starts_with(b"http://") && !u.starts_with(b"https://") {
+                continue;
+            }
+            if seen.fetch_put(u, ()).is_some() {
+                continue;
+            }
+            if remote_urls.try_reserve(1).is_err() {
+                continue;
+            }
+            remote_urls.push(u);
+        }
+        if remote_urls.is_empty() {
+            return;
+        }
+
+        let results = bun_http::AsyncHTTP::send_all_sync(remote_urls.iter().map(|url| {
+            bun_http::AsyncHTTP::init_sync(
+                bun_http::Method::GET,
+                bun_url::URL::parse(url),
+                Default::default(),
+                b"",
+                b"",
+                None,
+                bun_http::FetchRedirect::Follow,
+            )
+        }));
+
+        // Second pass: walk completed downloads, write successful
+        // bodies to temp files, populate out_map. All disk I/O is done
+        // AFTER every network request has settled.
+        let tmpdir = bun_resolver::fs::RealFS::tmpdir_path();
+        for (&url, result) in remote_urls.iter().zip(results) {
+            let metadata = result.metadata.as_ref();
+            if !result.is_success() || metadata.is_none_or(|m| m.status_code() != 200) {
+                continue;
+            }
+            let bytes = result.body_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+
+            // Extension is best-effort from the URL path; Kitty inspects
+            // the file's magic bytes regardless.
+            let ext: &[u8] = if url.ends_with(b".png") {
+                b".png"
+            } else if url.ends_with(b".jpg") || url.ends_with(b".jpeg") {
+                b".jpg"
+            } else if url.ends_with(b".gif") {
+                b".gif"
+            } else if url.ends_with(b".webp") {
+                b".webp"
+            } else {
+                b".bin"
+            };
+            let mut path = Path::from(tmpdir);
+            path.push_fmt(format_args!("bun-md-{:x}", bun_core::fast_random()));
+            path.extend_from_slice(ext);
+
+            let Ok(image) = sys::Tmpfile::open(
+                Fd::cwd(),
+                path,
+                sys::O::WRONLY | sys::O::CREAT | sys::O::EXCL | sys::O::CLOEXEC | sys::O::NOFOLLOW,
+                0o600,
+            ) else {
+                continue;
+            };
+            if image.file.write_all(bytes).is_err() || out_map.try_reserve(1).is_err() {
+                continue;
+            }
+            out_map.put_assume_capacity(url, image.keep().as_bytes().into());
+        }
+    }
+
+    fn render_markdown_file_and_exit(path: &[u8]) -> ! {
+        // Render in a function that returns so its pooled buffers are dropped
+        // before `exit`; LeakSanitizer reports them otherwise.
+        let code = Self::render_markdown_file(path);
+        Global::exit(code);
+    }
+
+    /// Width of stdout's terminal in columns. Uses `COLUMNS` if it's set, then asks the terminal, then falls back to 80.
+    pub(crate) fn columns_of_stdout() -> u16 {
+        // Honor COLUMNS so piped output and tests can pin a width.
+        if let Some(env) = bun_core::getenv_z(bun_core::zstr!("COLUMNS")) {
+            if let Ok(n) = bun_core::fmt::parse_int::<u16>(env, 10) {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        match bun_core::output::File::from(Fd::stdout()).winsize() {
+            Some(size) if size.col > 0 => size.col,
+            _ => 80,
+        }
+    }
+
+    /// Renders `path` to stdout. Returns the process exit code.
+    fn render_markdown_file(path: &[u8]) -> u32 {
+        let contents = match sys::File::read_from(Fd::cwd(), path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                pretty_errorln!("<r><red>error<r>: {}", err);
+                Output::flush();
+                return 1;
+            }
+        };
+
+        // Theme selection: colors when stdout is a TTY (or forced on),
+        // hyperlinks when colors are on. Light/dark detected from env.
+        let colors = Output::enable_ansi_colors_stdout();
+        let columns = Self::columns_of_stdout();
+        let is_tty = Output::is_stdout_tty();
+        let kitty_graphics = colors && is_tty && md::detect_kitty_graphics();
+
+        let md_opts: md::Options = md::Options::TERMINAL;
+
+        // Pre-scan for http(s) image URLs so Kitty can display them
+        // inline. Only runs when kitty_graphics is on and the document
+        // actually contains an image marker — otherwise the whole block
+        // is a no-op.
+        let mut remote_map: StringHashMap<Box<[u8]>> = StringHashMap::default();
+        if kitty_graphics && strings::contains(&contents, b"![") {
+            Self::prefetch_remote_images(&contents, md_opts, &mut remote_map);
+        }
+
+        // Relative image paths in the markdown should resolve against
+        // the document's directory, not the process cwd — otherwise
+        // `bun ./docs/README.md` from `/home/user` can't find `./img.png`
+        // that sits next to README.md.
+        let mut cwd_buf = bun_paths::path_buffer_pool::get();
+        let resolved = (sys::getcwd_z(&mut cwd_buf).ok())
+            .and_then(|cwd| Path::resolve(&[cwd, path]).check_len().ok());
+        // If the absolute path is too long, the relative path can still be opened.
+        let abs_md_path: &[u8] = resolved.as_deref().map_or(path, ZStr::as_bytes);
+        let dir = paths::dirname_or_root(abs_md_path);
+        let image_base_dir: &[u8] = if !dir.is_empty() { dir } else { b"." };
+
+        let theme = md::AnsiTheme {
+            light: md::detect_light_background(),
+            columns,
+            colors,
+            hyperlinks: colors && is_tty,
+            kitty_graphics,
+            remote_image_paths: if remote_map.count() > 0 {
+                Some(&remote_map)
+            } else {
+                None
+            },
+            image_base_dir: Some(image_base_dir),
+        };
+
+        let rendered = match md::render_to_ansi(&contents, md_opts, theme) {
+            Err(bun_md::parser::ParserError::OutOfMemory) => bun_core::out_of_memory(),
+            Err(bun_md::parser::ParserError::StackOverflow) => {
+                pretty_errorln!(
+                    "<r><red>error<r>: markdown rendering exceeded the stack — input is too deeply nested",
+                );
+                Output::flush();
+                return 1;
+            }
+            Err(_) | Ok(None) => {
+                pretty_errorln!("<r><red>error<r>: failed to render markdown");
+                Output::flush();
+                return 1;
+            }
+            Ok(Some(r)) => r,
+        };
+
+        Output::writer().write_all(&rendered);
+        Output::flush();
+        // Temp files prefetchRemoteImages() wrote are deliberately NOT
+        // unlinked here. Output.flush() only guarantees the APC bytes
+        // reached the terminal's PTY ring buffer — Kitty reads the file
+        // asynchronously from its own event loop, so unlinking inside
+        // this process races Kitty's open() and typically drops images
+        // silently (q=2 suppresses the error). System tmp cleanup
+        // (systemd-tmpfiles, /tmp reboot wipe) eventually removes the
+        // bun-md-*.png files, which are small (~100KB each) and rare.
+        0
+    }
+
+    /// Shell-completion entries for `bun run`. Called from
+    /// `cli_body::bun_getcompletes`.
+    pub(crate) fn completions<const FILTER: Filter>(
+        ctx: &mut ContextData,
+        default_completions: Option<&'static [&'static [u8]]>,
+        reject_list: &[&[u8]],
+    ) -> ShellCompletions {
+        let mut shell_out = ShellCompletions::default();
+        if FILTER != Filter::ScriptExclude {
+            if let Some(defaults) = default_completions {
+                shell_out.commands = std::borrow::Cow::Borrowed(defaults);
+            }
+        }
+
+        let args = ctx.args.clone();
+
+        let Ok(mut this_transpiler) = Transpiler::init(cli_arena(), ctx.log, args, None) else {
+            return shell_out;
+        };
+        this_transpiler.options.env.behavior = api::DotEnvBehavior::LoadAll;
+        this_transpiler.options.env.prefix = Box::default();
+        // SAFETY: `Transpiler::env` is a non-null process-lifetime `*mut Loader`.
+        unsafe { (*this_transpiler.env).quiet = true };
+
+        this_transpiler.resolver.care_about_bin_folder = true;
+        this_transpiler.resolver.care_about_scripts = true;
+        this_transpiler.resolver.store_fd = true;
+        this_transpiler.configure_from_tsconfig();
+
+        let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+        let Some(root_dir_info) = this_transpiler
+            .resolver
+            .read_dir_info(top_level_dir)
+            .ok()
+            .flatten()
+        else {
+            this_transpiler.resolver.care_about_bin_folder = false;
+            this_transpiler.resolver.care_about_scripts = false;
+            return shell_out;
+        };
+
+        {
+            this_transpiler.env_mut().load_process();
+
+            if let Some(node_env) = this_transpiler.env().get(b"NODE_ENV") {
+                if node_env == b"production" {
+                    this_transpiler.options.production = true;
+                }
+            }
+        }
+
+        type ResultList = ArrayHashMap<Box<[u8]>, ()>;
+
+        if let Some(shell) = this_transpiler.env().get(b"SHELL") {
+            shell_out.shell = crate::cli::shell_completions::Shell::from_env(shell);
+        }
+
+        let mut results = ResultList::new();
+        let mut descriptions: Vec<&'static [u8]> = Vec::new();
+
+        if FILTER != Filter::ScriptExclude {
+            if let Some(defaults) = default_completions {
+                results.ensure_unused_capacity(defaults.len());
+                for item in defaults {
+                    results.insert(Box::from(*item), ());
+                }
+            }
+        }
+
+        if FILTER == Filter::Bin || FILTER == Filter::All || FILTER == Filter::AllPlusBunJs {
+            for bin_path in bun_resolver::Resolver::bin_dirs() {
+                if let Some(bin_dir) = this_transpiler
+                    .resolver
+                    .read_dir_info(bin_path)
+                    .ok()
+                    .flatten()
+                {
+                    let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                    if let Some(entries) = bin_dir.get_cached_entries(&mut entries_map) {
+                        for &value in entries.data.values() {
+                            if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
+                                == bun_resolver::fs::EntryKind::File
+                            {
+                                let base = value.base();
+                                let path = paths::Path::from_parts(&[value.dir, base]);
+                                if !sys::is_executable_file_path(&path) {
+                                    continue;
+                                }
+                                // we need to dupe because the string may point to a pointer that only exists in the current scope
+                                let Ok(appended) =
+                                    bun_resolver::fs::FilenameStore::instance().append_slice(base)
+                                else {
+                                    continue;
+                                };
+                                results.insert(Box::from(appended), ());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if FILTER == Filter::AllPlusBunJs || FILTER == Filter::BunJs {
+            if let Some(dir_info) = this_transpiler
+                .resolver
+                .read_dir_info(top_level_dir)
+                .ok()
+                .flatten()
+            {
+                let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
+                    for &value in entries.data.values() {
+                        let name = value.base();
+                        if name[0] != b'.'
+                            && this_transpiler
+                                .options
+                                .loader(paths::extension(name))
+                                .can_be_run_by_bun()
+                            && !strings::contains(name, b".config")
+                            && !strings::contains(name, b".d.ts")
+                            && !strings::contains(name, b".d.mts")
+                            && !strings::contains(name, b".d.cts")
+                            && value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
+                                == bun_resolver::fs::EntryKind::File
+                        {
+                            let Ok(appended) =
+                                bun_resolver::fs::FilenameStore::instance().append_slice(name)
+                            else {
+                                continue;
+                            };
+                            results.insert(Box::from(appended), ());
+                        }
+                    }
+                }
+            }
+        }
+
+        if FILTER == Filter::ScriptExclude
+            || FILTER == Filter::Script
+            || FILTER == Filter::All
+            || FILTER == Filter::AllPlusBunJs
+            || FILTER == Filter::ScriptAndDescriptions
+        {
+            if let Some(package_json) = root_dir_info.enclosing_package_json {
+                if let Some(scripts) = package_json.scripts.as_deref() {
+                    results.ensure_unused_capacity(scripts.count());
+                    if FILTER == Filter::ScriptAndDescriptions {
+                        descriptions.reserve(scripts.count());
+                    }
+
+                    let mut max_description_len: usize = 20;
+                    if let Some(max) = this_transpiler.env().get(b"MAX_DESCRIPTION_LEN") {
+                        if let Ok(max_len) = bun_core::fmt::parse_int::<usize>(max, 10) {
+                            max_description_len = max_len;
+                        }
+                    }
+
+                    'loop_: for (key, &command) in scripts.keys().iter().zip(scripts.values()) {
+                        let key: &[u8] = key;
+
+                        if FILTER == Filter::ScriptExclude {
+                            for default in reject_list {
+                                if *default == key {
+                                    continue 'loop_;
+                                }
+                            }
+                        }
+
+                        // npm-style lifecycle hooks: a script named `pre<X>` or `post<X>` runs
+                        // automatically around `<X>`, so there's no reason to list it as a
+                        // completion target. But `prettier`, `prebuild`-with-no-`build`,
+                        // `postgres`, etc. are standalone scripts — keep them.
+                        if let Some(rest) = key.strip_prefix(b"pre") {
+                            if scripts.contains(rest) {
+                                continue 'loop_;
+                            }
+                        } else if let Some(rest) = key.strip_prefix(b"post") {
+                            if scripts.contains(rest) {
+                                continue 'loop_;
+                            }
+                        }
+
+                        let entry_item = results.entry(Box::from(key));
+                        let index = entry_item.index();
+                        entry_item.insert(());
+
+                        if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
+                            let mut description: &[u8] = command;
+
+                            // When the command starts with something like
+                            // NODE_OPTIONS='--max-heap-size foo' bar
+                            // ^--------------------------------^ trim that
+                            // that way, you can see the real command that's being run
+                            if !description.is_empty() {
+                                'trimmer: {
+                                    if !description.is_empty()
+                                        && description.starts_with(b"NODE_OPTIONS=")
+                                    {
+                                        if let Some(i) = strings::index_of_char(description, b'=') {
+                                            let i = i as usize;
+                                            let delimiter: u8 = if description.len() > i + 1 {
+                                                match description[i + 1] {
+                                                    b'\'' => b'\'',
+                                                    b'"' => b'"',
+                                                    _ => b' ',
+                                                }
+                                            } else {
+                                                break 'trimmer;
+                                            };
+
+                                            let delimiter_offset: usize =
+                                                if delimiter == b' ' { 1 } else { 2 };
+                                            if description.len() > delimiter_offset + i {
+                                                if let Some(j) = strings::index_of_char(
+                                                    &description[delimiter_offset + i..],
+                                                    delimiter,
+                                                ) {
+                                                    let j = j as usize;
+                                                    description = strings::trim(
+                                                        &description[delimiter_offset + i..]
+                                                            [j + 1..],
+                                                        b" ",
+                                                    );
+                                                } else {
+                                                    break 'trimmer;
+                                                }
+                                            } else {
+                                                break 'trimmer;
+                                            }
+                                        } else {
+                                            break 'trimmer;
+                                        }
+                                    }
+                                }
+
+                                if description.len() > max_description_len {
+                                    description = &description[..max_description_len];
+                                }
+                            }
+
+                            descriptions.insert(index, description);
+                        }
+                    }
+                }
+            }
+        }
+
+        this_transpiler.resolver.care_about_bin_folder = false;
+        this_transpiler.resolver.care_about_scripts = false;
+
+        // `ShellCompletions` borrows the keys for `'static`: the arena never runs `Drop`.
+        let results: &'static ResultList = cli_arena().alloc(results);
+        bun_core::asan::register_root_region(
+            std::ptr::from_ref::<ResultList>(results).cast(),
+            ::core::mem::size_of::<ResultList>(),
+        );
+        let mut all_keys: Vec<&'static [u8]> = results.keys().iter().map(|k| &**k).collect();
+        strings::sort_asc(&mut all_keys);
+        shell_out.commands = std::borrow::Cow::Borrowed(cli_arena().alloc_slice_copy(&all_keys));
+        shell_out.descriptions =
+            std::borrow::Cow::Borrowed(cli_arena().alloc_slice_copy(&descriptions));
+
+        shell_out
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Windows `.bunx` fast-path: skip the wrapper exe by reading the shim metadata
+// directly and either spawning the target binary or booting Bun in-process.
+// ─────────────────────────────────────────────────────────────────────────────
+
+bun_core::declare_scope!(BUNX_FAST_PATH_LOG, visible);
+
+#[cfg(windows)]
+pub(crate) enum BunXFastPath {}
+
+#[cfg(windows)]
+impl BunXFastPath {
+    /// If this returns, it implies the fast path cannot be taken.
+    pub(crate) fn try_launch(
+        ctx: &mut ContextData,
+        path_to_use: &[u16],
+        env: &mut DotEnv::Loader,
+        passthrough: &[Box<[u8]>],
+    ) {
+        use bun_install::windows_shim::bun_shim_impl;
+
+        if !bun_core::FeatureFlags::WINDOWS_BUNX_FAST_PATH {
+            return;
+        }
+
+        bun_core::scoped_log!(
+            BUNX_FAST_PATH_LOG,
+            "Attempting to find and load bunx file: '{}'",
+            bun_core::fmt::utf16(path_to_use)
+        );
+        debug_assert!(paths::is_absolute(path_to_use));
+
+        let metadata_file = match bun_shim_impl::MetadataFile::open(path_to_use) {
+            Ok(file) => file,
+            Err(err) => {
+                bun_core::scoped_log!(BUNX_FAST_PATH_LOG, "Failed to open bunx file: '{}'", err);
+                return;
+            }
+        };
+
+        let mut command_line = Vec::new();
+        let mut wbuf = bun_paths::w_path_buffer_pool::get();
+        for arg in passthrough {
+            command_line.push(u16::from(b' '));
+            let arg = strings::convert_utf8_to_utf16_in_buffer(&mut wbuf[..], arg);
+            sys::windows_format::command_line::push_argument(&mut command_line, arg);
+        }
+        // `direct_launch_callback` →
+        // `Run::boot` takes `ctx.passthrough` for `vm.argv`, so the assignment must
+        // happen before the shim may call back. Current callers pass a clone of
+        // `ctx.passthrough` so this is a write-back of identical data, but the
+        // contract is that *this* `passthrough` wins.
+        ctx.passthrough = passthrough.to_vec();
+
+        let env_block = env.map.write_windows_env_block();
+
+        let run_ctx = bun_shim_impl::FromBunRunContext {
+            metadata_file,
+            base_path: path_to_use,
+            arguments: &command_line,
+            force_use_bun: ctx.debug.run_in_bun,
+            direct_launch_with_bun_js: Self::direct_launch_callback,
+            cli_context: ctx,
+            environment: &env_block,
+        };
+
+        bun_core::scoped_log!(
+            BUNX_FAST_PATH_LOG,
+            "run_ctx.force_use_bun: '{}'",
+            run_ctx.force_use_bun
+        );
+
+        bun_shim_impl::try_startup_from_bun_js(run_ctx);
+
+        bun_core::scoped_log!(BUNX_FAST_PATH_LOG, "did not start via shim");
+    }
+
+    fn direct_launch_callback(wpath: &mut [u16], ctx: bun_options_types::context::Context<'_>) {
+        let utf8 = strings::to_utf8_alloc(wpath).into_boxed_slice();
+        if let Err(err) = RunCommand::boot(ctx, utf8, None) {
+            let _ = ctx.log.print(Output::error_writer());
+            Output::err(
+                err,
+                bun_core::pretty_str!(stderr, "Failed to run bin \"<b>{}<r>\""),
+                (bun_core::fmt::utf16(paths::basename(wpath)),),
+            );
+            Global::exit(1);
+        }
+    }
+}

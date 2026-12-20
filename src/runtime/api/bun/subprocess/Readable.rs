@@ -1,0 +1,166 @@
+use core::mem;
+
+use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, event_loop::EventLoop};
+use bun_sys::{self, Fd};
+
+use crate::node::types::FdJsc as _;
+
+use crate::api::bun_spawn::stdio::Stdio;
+use crate::webcore::ReadableStream;
+use bun_io::max_buf;
+use bun_ptr::{Attached, ParentRef, RefPtr};
+
+use super::subprocess_pipe_reader::PipeReader;
+use super::{StdioResult, Subprocess};
+
+pub(crate) enum Readable {
+    Fd(Fd),
+    /// Becomes `Buffer` or `Errored` when the read ends.
+    Pipe(Attached<PipeReader>),
+    Inherit,
+    Ignore,
+    Closed,
+    /// What a buffered `pipe` read, once it has finished reading.
+    Buffer(Box<[u8]>),
+    /// A buffered `pipe` whose read failed: the bytes read before the error, then the error.
+    Errored(Box<[u8]>, bun_sys::Error),
+}
+
+impl Readable {
+    /// A ref of the caller's own, for a call that can end the read and so replace `self`.
+    pub(crate) fn pipe(&self) -> Option<RefPtr<PipeReader>> {
+        match self {
+            Readable::Pipe(pipe) => Some(RefPtr::clone(pipe)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn memory_cost(&self) -> usize {
+        match self {
+            Readable::Pipe(pipe) => mem::size_of::<PipeReader>() + pipe.memory_cost(),
+            Readable::Buffer(buffer) | Readable::Errored(buffer, _) => buffer.len(),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn has_pending_activity(&self) -> bool {
+        matches!(self, Readable::Pipe(_))
+    }
+
+    pub(crate) fn ref_(&self) {
+        if let Readable::Pipe(pipe) = self {
+            pipe.update_ref(true);
+        }
+    }
+
+    pub(crate) fn unref(&self) {
+        if let Readable::Pipe(pipe) = self {
+            pipe.update_ref(false);
+        }
+    }
+
+    pub(crate) fn init(
+        stdio: &Stdio,
+        event_loop: &EventLoop,
+        process: ParentRef<Subprocess>,
+        result: StdioResult,
+        max_size: Option<&max_buf::OwnerRef>,
+    ) -> Readable {
+        if matches!(stdio, Stdio::Pipe) {
+            let _ = bun_sys::set_nonblocking(result.as_ref().unwrap().fd());
+        }
+
+        match stdio {
+            Stdio::Inherit => Readable::Inherit,
+            Stdio::Ignore | Stdio::Ipc | Stdio::Path(..) => Readable::Ignore,
+            Stdio::Fd(fd) => Readable::Fd(*fd),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Stdio::Memfd(_) => unreachable!("Memfd at stdout/stderr"),
+            Stdio::FileSlice(_) | Stdio::OwnedFd(_) => {
+                unreachable!("a slice of a file at stdout/stderr")
+            }
+            Stdio::Dup2(_) => panic!("TODO: implement dup2 support in Stdio readable"),
+            Stdio::Pipe => {
+                Readable::Pipe(PipeReader::create(event_loop, process, result, max_size))
+            }
+            Stdio::Blob(..) => panic!("TODO: implement Blob support in Stdio readable"),
+            Stdio::Capture => panic!("TODO: implement capture support in Stdio readable"),
+            Stdio::ReadableStream(..) => {
+                // Nothing reads it, but closing it would fail the child's writes.
+                let _ = result.map(bun_sys::File::into_raw);
+                Readable::Ignore
+            }
+            // Rejected at i < 3 in Stdio::extract(); stdout/stderr never see this.
+            Stdio::SocketFd => unreachable!("SocketFd at stdout/stderr"),
+        }
+    }
+
+    pub(crate) fn close(this: &JsCell<Self>) {
+        match this.get() {
+            Readable::Fd(_) => this.set(Readable::Closed),
+            Readable::Pipe(pipe) => RefPtr::clone(pipe).close(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finalize(&mut self) {
+        if let Readable::Pipe(pipe) = self {
+            pipe.finalize();
+        }
+        *self = Readable::Closed;
+    }
+
+    pub(crate) fn to_js(&mut self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
+        match mem::replace(self, Readable::Closed) {
+            Readable::Fd(fd) => {
+                *self = Readable::Fd(fd);
+                Ok(fd.to_js(cx.global()))
+            }
+            Readable::Pipe(pipe) => pipe.to_js(cx),
+            Readable::Buffer(buffer) => {
+                if buffer.is_empty() {
+                    return ReadableStream::empty(cx.global());
+                }
+
+                ReadableStream::from_owned_slice(cx, buffer.into_vec(), 0)
+            }
+            Readable::Errored(buffer, err) => {
+                ReadableStream::from_bytes_then_error(cx, buffer.into_vec(), err)
+            }
+            other => {
+                *self = other;
+                Ok(JSValue::UNDEFINED)
+            }
+        }
+    }
+
+    pub(crate) fn to_buffered_value(&mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        match self {
+            Readable::Fd(fd) => Ok(fd.to_js(global)),
+            Readable::Pipe(_) => {
+                *self = Readable::Closed;
+                Ok(JSValue::UNDEFINED)
+            }
+            Readable::Buffer(buffer) => {
+                let buffer = mem::take(buffer);
+                *self = Readable::Closed;
+                JSValue::create_buffer_from_box(global, buffer)
+            }
+            _ => Ok(JSValue::UNDEFINED),
+        }
+    }
+
+    /// The error reading this output ended with, taken out of it. `spawnSync` asks before
+    /// `to_buffered_value` and throws it: the output that was lost cannot be returned.
+    pub(crate) fn take_read_error(&mut self) -> Option<bun_sys::Error> {
+        match mem::replace(self, Readable::Closed) {
+            Readable::Errored(_, err) => Some(err),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+use bun_core as _; // bun.Output → bun_core (panics inlined as panic!())

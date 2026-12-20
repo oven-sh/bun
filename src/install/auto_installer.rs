@@ -1,0 +1,470 @@
+//! `impl AutoInstaller for PackageManager` — wires the resolver-side
+//! [`bun_install_types::AutoInstaller`] capability trait to the concrete
+//! `PackageManager` / `Lockfile` implementation. Lives in `bun_install`
+//! (the higher tier) so the lower-tier trait crate carries no install
+//! dependencies.
+//!
+//! All the value types (`Dependency`, `DependencyVersion`, `Behavior`,
+//! `Features`, `ExternalSlice`, `OperatingSystem`, …) are MOVE_DOWN'd into
+//! `bun_install_types` and re-exported here, so `dependency::Version` and
+//! `hooks::DependencyVersion` name the SAME type — no bridge needed for the
+//! dependency-side surface.
+//!
+//! `resolution::Resolution` is still the install-side `ResolutionType<u64>`
+//! (a `#[repr(C)]` struct whose `value` field IS `hooks::ResolutionValue<u64>`
+//! — `resolution::Value<I>` is now a type alias). [`resolution_to_hooks`] /
+//! [`resolution_from_hooks`] bridge them by explicit field copy — the `tag`
+//! fields have different validity domains (open `u8` newtype vs closed
+//! `#[repr(u8)] enum`), so a whole-struct transmute would be unsound. Both
+//! directions are fully safe: to-hooks copies the active variant via
+//! `ResolutionType`'s tag-checked accessors, from-hooks copies the shared
+//! `value` union by plain assignment.
+
+use core::mem::{align_of, size_of};
+use core::sync::atomic::{AtomicU32, Ordering};
+use std::borrow::Cow;
+
+use bun_install_types::resolver_hooks as hooks;
+use bun_paths::{Path, from_portable};
+use bun_semver::{SlicedString, String as SemverString};
+use bun_threading::Futex;
+
+use crate::dependency;
+use crate::lockfile;
+use crate::package_manager::package_manager_directories as directories;
+use crate::package_manager::package_manager_enqueue as enqueue;
+use crate::resolution;
+use crate::{OptionalPackageID, PackageID, PackageManager, PreinstallState};
+
+// ─── Static layout asserts (Resolution overlay) ───────────────────────────
+// `resolution::ResolutionType<u64>` and `hooks::Resolution` are distinct
+// `#[repr(C)]` structs with identical field order
+// (`tag: u8, _padding: [u8;7], value: ResolutionValue<u64>`). Pin that
+// contract. The `value` fields are the SAME nominal type (`resolution::Value`
+// aliases `hooks::ResolutionValue`), so only the whole-struct layout needs
+// pinning.
+//
+// NB: size/align equality is necessary but NOT sufficient for a whole-struct
+// transmute — the two `tag` fields have different validity domains (open `u8`
+// newtype vs closed `#[repr(u8)] enum`). The bridge below therefore copies
+// fields explicitly.
+
+const _: () = assert!(size_of::<resolution::Resolution>() == size_of::<hooks::Resolution>());
+const _: () = assert!(align_of::<resolution::Resolution>() == align_of::<hooks::Resolution>());
+
+// Pin discriminant equality so the two Tag definitions cannot silently diverge.
+const _: () = {
+    assert!(resolution::Tag::Uninitialized.0 == hooks::ResolutionTag::Uninitialized as u8);
+    assert!(resolution::Tag::Root.0 == hooks::ResolutionTag::Root as u8);
+    assert!(resolution::Tag::Npm.0 == hooks::ResolutionTag::Npm as u8);
+    assert!(resolution::Tag::Folder.0 == hooks::ResolutionTag::Folder as u8);
+    assert!(resolution::Tag::LocalTarball.0 == hooks::ResolutionTag::LocalTarball as u8);
+    assert!(resolution::Tag::Github.0 == hooks::ResolutionTag::Github as u8);
+    assert!(resolution::Tag::Git.0 == hooks::ResolutionTag::Git as u8);
+    assert!(resolution::Tag::Symlink.0 == hooks::ResolutionTag::Symlink as u8);
+    assert!(resolution::Tag::Workspace.0 == hooks::ResolutionTag::Workspace as u8);
+    assert!(resolution::Tag::RemoteTarball.0 == hooks::ResolutionTag::RemoteTarball as u8);
+    assert!(resolution::Tag::SingleFileModule.0 == hooks::ResolutionTag::SingleFileModule as u8);
+};
+
+#[inline]
+fn tag_to_hooks(t: resolution::Tag) -> hooks::ResolutionTag {
+    // `resolution::Tag` is a `#[repr(transparent)]` u8 newtype
+    // (non-exhaustive; lockfile bytes may carry any
+    // value). `hooks::ResolutionTag` is a closed `#[repr(u8)] enum`. A blind
+    // transmute would produce an invalid enum discriminant (UB) for any byte
+    // outside the named set, so map explicitly and saturate unknowns to
+    // `Uninitialized` (debug-asserted).
+    match t {
+        resolution::Tag::Uninitialized => hooks::ResolutionTag::Uninitialized,
+        resolution::Tag::Root => hooks::ResolutionTag::Root,
+        resolution::Tag::Npm => hooks::ResolutionTag::Npm,
+        resolution::Tag::Folder => hooks::ResolutionTag::Folder,
+        resolution::Tag::LocalTarball => hooks::ResolutionTag::LocalTarball,
+        resolution::Tag::Github => hooks::ResolutionTag::Github,
+        resolution::Tag::Git => hooks::ResolutionTag::Git,
+        resolution::Tag::Symlink => hooks::ResolutionTag::Symlink,
+        resolution::Tag::Workspace => hooks::ResolutionTag::Workspace,
+        resolution::Tag::RemoteTarball => hooks::ResolutionTag::RemoteTarball,
+        resolution::Tag::SingleFileModule => hooks::ResolutionTag::SingleFileModule,
+        unknown => {
+            debug_assert!(
+                false,
+                "unknown resolution::Tag({}) crossing hooks boundary",
+                unknown.0
+            );
+            hooks::ResolutionTag::Uninitialized
+        }
+    }
+}
+
+#[inline]
+fn resolution_to_hooks(r: &resolution::Resolution) -> hooks::Resolution {
+    // `resolution::Value<u64>` is a type alias for `hooks::ResolutionValue<u64>`,
+    // so `value` copies as the SAME nominal type. `hooks::Resolution` is
+    // in-memory only (never byte-serialized), so trailing union bytes carrying
+    // over from the install-side zero-init contract is fine.
+    hooks::Resolution {
+        tag: tag_to_hooks(r.tag),
+        _padding: r._padding,
+        value: r.value,
+    }
+}
+
+#[inline]
+fn resolution_from_hooks(r: &hooks::Resolution) -> resolution::Resolution {
+    resolution::Resolution {
+        // Every `hooks::ResolutionTag` discriminant is a valid `Tag(u8)` (the
+        // closed enum is a strict subset of the open newtype), so this
+        // direction needs no checked match.
+        tag: resolution::Tag(r.tag as u8),
+        _padding: r._padding,
+        // `resolution::Value<u64>` is a type alias for
+        // `hooks::ResolutionValue<u64>` — same nominal type, plain `Copy`.
+        value: r.value,
+    }
+}
+
+// `dependency::Tag` is a re-export of `hooks::DependencyVersionTag`
+// (src/install/dependency.rs), so no overlay helper is needed — values pass
+// through nominally.
+
+// ─── The wait of a resolve ────────────────────────────────────────────────
+
+/// Bumped by every `Inbox::wake` of the auto-install manager.
+static WAKES: AtomicU32 = AtomicU32::new(0);
+/// Threads blocked on `WAKES`. At zero a wake skips the syscall.
+static PARKED: AtomicU32 = AtomicU32::new(0);
+
+/// Blocks the thread. Uses SeqCst because each side writes its own word and then reads the other's.
+pub(crate) struct Parked(());
+
+impl Parked {
+    pub(crate) fn new() -> Parked {
+        PARKED.fetch_add(1, Ordering::SeqCst);
+        Parked(())
+    }
+
+    /// Read this before draining. A task that finishes after the read then makes [`Parked::wait`]
+    /// return immediately.
+    pub(crate) fn wakes(&self) -> u32 {
+        WAKES.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn wait(&self, wakes: u32) {
+        Futex::wait_forever(&WAKES, wakes);
+    }
+
+    pub(crate) fn wake_all() {
+        WAKES.fetch_add(1, Ordering::SeqCst);
+        if PARKED.load(Ordering::SeqCst) > 0 {
+            Futex::wake(&WAKES, u32::MAX);
+        }
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        PARKED.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// ─── impl AutoInstaller ───────────────────────────────────────────────────
+
+impl hooks::AutoInstaller for PackageManager {
+    // ── Lockfile reads ────────────────────────────────────────────────────
+
+    fn lockfile_package_dependencies(&self, id: PackageID) -> hooks::DependencySlice {
+        let s = self.lockfile.packages.get(id.index()).dependencies;
+        // `lockfile::DependencySlice` and `hooks::DependencySlice` are both
+        // `ExternalSlice<Dependency>` (same `Dependency` after MOVE_DOWN), so
+        // this is a no-op; spelled via `new` for nominal-type clarity.
+        hooks::DependencySlice::new(s.off, s.len)
+    }
+
+    fn lockfile_package_resolutions(&self, id: PackageID) -> hooks::ResolutionSlice {
+        let s = self.lockfile.packages.get(id.index()).resolutions;
+        hooks::ResolutionSlice::new(s.off, s.len)
+    }
+
+    fn lockfile_package_resolution(&self, id: PackageID) -> hooks::Resolution {
+        resolution_to_hooks(&self.lockfile.packages.get(id.index()).resolution)
+    }
+
+    fn lockfile_dependencies_buf(&self) -> &[hooks::Dependency] {
+        // `dependency::Dependency` IS `hooks::Dependency` (re-export).
+        self.lockfile.buffers.dependencies.as_slice()
+    }
+
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID] {
+        self.lockfile.buffers.resolutions.as_slice()
+    }
+
+    fn lockfile_string_bytes(&self) -> &[u8] {
+        self.lockfile.buffers.string_bytes.as_slice()
+    }
+
+    fn lockfile_resolve(
+        &self,
+        name: &[u8],
+        version: &hooks::DependencyVersion,
+        version_buf: &[u8],
+    ) -> Option<PackageID> {
+        self.lockfile
+            .resolve_package_from_name_and_version(name, version, version_buf)
+    }
+
+    // ── PackageManager ops ────────────────────────────────────────────────
+
+    fn project_folder(
+        &mut self,
+        name: &[u8],
+        version: &hooks::DependencyVersion,
+        version_buf: &[u8],
+        package_json_dir: Option<&[u8]>,
+    ) -> Option<Path> {
+        let name_hash = bun_semver::string::Builder::string_hash(match version.try_npm() {
+            Some(npm) if npm.is_alias => npm.name.slice(version_buf),
+            _ => name,
+        });
+        let links = self.options.link_workspace_packages;
+        let member: Option<SemverString> = match &version.value {
+            dependency::Value::Workspace(_) => {
+                self.lockfile.workspace_paths.get(&name_hash).copied()
+            }
+            // A hoisted install links every workspace into the root's node_modules, whether or not
+            // a package.json lists it, so an import without a declared version finds it too.
+            dependency::Value::Uninitialized if links => {
+                self.lockfile.workspace_paths.get(&name_hash).copied()
+            }
+            dependency::Value::Npm(npm) => lockfile::linked_workspace_path_in(
+                links,
+                &self.lockfile.workspace_paths,
+                &self.lockfile.workspace_versions,
+                name_hash,
+                &npm.version,
+                version_buf,
+                self.lockfile.buffers.string_bytes.as_slice(),
+            ),
+            _ => None,
+        };
+        let (base, path): (&[u8], Cow<'_, [u8]>) = if let Some(member) = &member {
+            (self.root_dir.dir, self.lockfile.str(member).into())
+        } else {
+            let package_json_dir = package_json_dir?;
+            match &version.value {
+                dependency::Value::Folder(folder) => {
+                    (package_json_dir, from_portable(folder.slice(version_buf)))
+                }
+                dependency::Value::Symlink(symlink) => {
+                    let target = symlink.slice(version_buf);
+                    if dependency::is_link_path(target) {
+                        (package_json_dir, from_portable(target))
+                    } else {
+                        directories::try_global_link_dir(self).ok()?;
+                        (directories::global_link_dir_path(self), target.into())
+                    }
+                }
+                _ => return None,
+            }
+        };
+        Path::resolve(&[base, &path]).check_len().ok()
+    }
+
+    fn path_for_resolution(
+        &mut self,
+        package_id: PackageID,
+        resolution: &hooks::Resolution,
+    ) -> Result<Path, bun_core::Error> {
+        if let Err(why) = directories::try_get_cache_directory(self) {
+            self.exit_or_log(&why);
+            return Err(bun_core::Error::WriteFailed);
+        }
+        let r = resolution_from_hooks(resolution);
+        let mut path = directories::path_for_resolution(self, package_id, &r);
+        // A package that is `Done` but has no folder was skipped because it is not for this
+        // platform, so it is not downloaded here either.
+        if path.is_err()
+            && r.tag == resolution::Tag::Npm
+            && PackageManager::get_preinstall_state(self, package_id) != PreinstallState::Done
+        {
+            enqueue::download_missing_package(self, package_id).map_err(bun_core::Error::from)?;
+            path = directories::path_for_resolution(self, package_id, &r);
+        } else if path.is_err() && r.tag != resolution::Tag::Npm {
+            let buf = self.lockfile.buffers.string_bytes.as_slice();
+            self.log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "\"{}@{}\" not in cache, run `bun install`",
+                    bun_core::fmt::escape_control_chars(
+                        self.lockfile
+                            .packages
+                            .get(package_id.index())
+                            .name
+                            .slice(buf)
+                    ),
+                    bun_core::fmt::for_terminal(r.fmt(buf, bun_core::fmt::PathSep::Posix)),
+                ),
+            );
+        }
+        path.map_err(bun_core::Error::from)
+    }
+
+    fn get_preinstall_state(&self, package_id: PackageID) -> PreinstallState {
+        PackageManager::get_preinstall_state(self, package_id)
+    }
+
+    fn enqueue_dependency_to_root(
+        &mut self,
+        name: &[u8],
+        version: &hooks::DependencyVersion,
+        version_buf: &[u8],
+        package_json_dir: Option<&[u8]>,
+        behavior: hooks::Behavior,
+    ) -> hooks::EnqueueResult {
+        // The package manager resolves a relative tarball path against the working directory,
+        // which is the project only for `bun install`. Here the path is made absolute first.
+        let mut absolute: Vec<u8> = Vec::new();
+        let mut from_package_json_dir = None;
+        if let Some(package_json_dir) = package_json_dir
+            && let dependency::Value::Tarball(tarball) = &version.value
+            && let hooks::URI::Local(path) = tarball.uri
+        {
+            let path = from_portable(path.slice(version_buf));
+            let Ok(joined) = Path::resolve(&[package_json_dir, &path]).check_len() else {
+                return hooks::EnqueueResult::NotFound;
+            };
+            absolute.extend_from_slice(b"file:");
+            absolute.extend_from_slice(&joined);
+            from_package_json_dir = <Self as hooks::AutoInstaller>::parse_dependency(
+                self,
+                SemverString::init(name, name),
+                None,
+                &absolute,
+                &SlicedString::init(&absolute, &absolute),
+                None,
+            );
+        }
+        let (version, version_buf) = match &from_package_json_dir {
+            Some(version) => (version, absolute.as_slice()),
+            None => (version, version_buf),
+        };
+        match enqueue::enqueue_dependency_to_root(self, name, version, version_buf, behavior) {
+            enqueue::DependencyToEnqueue::Resolution {
+                package_id,
+                resolution,
+            } => hooks::EnqueueResult::Resolution {
+                package_id,
+                resolution: resolution_to_hooks(&resolution),
+            },
+            enqueue::DependencyToEnqueue::NotFound => hooks::EnqueueResult::NotFound,
+            enqueue::DependencyToEnqueue::Failure(e) => hooks::EnqueueResult::Failure(e.into()),
+        }
+    }
+
+    // ── Dependency parsing ────────────────────────────────────────────────
+
+    fn parse_dependency(
+        &mut self,
+        name: SemverString,
+        name_hash: Option<u64>,
+        version: &[u8],
+        sliced: &SlicedString,
+        log: Option<&bun_ast::Log>,
+    ) -> Option<hooks::DependencyVersion> {
+        let aliases = &mut self.known_npm_aliases;
+        dependency::parse(name, name_hash, version, sliced, log, aliases)
+    }
+
+    fn parse_dependency_with_tag(
+        &self,
+        name: SemverString,
+        name_hash: u64,
+        version: &[u8],
+        tag: hooks::DependencyVersionTag,
+        sliced: &SlicedString,
+        log: Option<&bun_ast::Log>,
+    ) -> Option<hooks::DependencyVersion> {
+        dependency::parse_with_tag(name, Some(name_hash), version, tag, sliced, log, None)
+    }
+
+    fn infer_dependency_tag(&self, dep: &[u8]) -> hooks::DependencyVersionTag {
+        <dependency::Tag as dependency::TagExt>::infer(dep)
+    }
+}
+
+// `PackageJSON::parse` runs before the first bare import creates the manager.
+#[bun_core::define_linked(bun_resolver)]
+#[inline(never)]
+fn __bun_resolver_parse_dependency(
+    name: SemverString,
+    name_hash: hooks::PackageNameHash,
+    version: &[u8],
+    sliced: &SlicedString,
+    log: Option<&bun_ast::Log>,
+) -> Option<hooks::DependencyVersion> {
+    dependency::parse(name, name_hash, version, sliced, log, None)
+}
+
+// ─── Lazy factory (resolver → install link-time hook) ─────────────────────
+//
+// `bun_resolver` cannot name `PackageManager` (it would create a dep cycle),
+// so it declares this with `declare_linked!` and we provide the body here. The
+// returned pointer is the process-static `PackageManager` singleton (`get()`),
+// upcast to the `dyn AutoInstaller` trait object the resolver stores.
+//
+// SAFETY (callee contract):
+//   • The manager stores `log`, so only the calling thread may access that field afterwards.
+//   • `env` is the resolver's unwrapped `env_loader` (Transpiler-owned,
+//     process-lifetime). `init_with_runtime` stores it as `NonNull<Loader>`.
+#[bun_core::define_linked(bun_resolver)]
+#[inline(never)]
+unsafe fn __bun_resolver_init_package_manager(
+    log: &'static bun_ast::Log,
+    bun_install: Option<&crate::bun_schema::api::BunInstall>,
+    mut env: core::ptr::NonNull<bun_dotenv::Loader>,
+    prefer_offline: bool,
+    importer_dir: &[u8],
+) -> core::result::Result<core::ptr::NonNull<dyn hooks::AutoInstaller>, bun_resolver::Error> {
+    // The resolver-side `declare_linked!` names its own
+    // `Error`, whose `Sys` variant carries the real errno name, so that an
+    // import fails with `EACCES` and not with `Unexpected`.
+    //
+    // Idempotent.
+    bun_http::http_thread::init(&Default::default());
+
+    // SAFETY: caller guarantees `env` points at process-lifetime
+    // Transpiler-owned storage with no aliasing `&mut` live across this call.
+    let env_ref = unsafe { env.as_mut() };
+
+    let pm: *mut PackageManager = crate::package_manager::init_with_runtime(
+        log,
+        bun_install,
+        &crate::package_manager::CommandLineArguments {
+            prefer_offline,
+            ..Default::default()
+        },
+        env_ref,
+        importer_dir,
+    )
+    .map_err(|e| match e {
+        crate::Error::Sys(errno) => bun_resolver::Error::Sys(errno),
+        crate::Error::Resolver(
+            err @ (bun_resolver::Error::Sys(_)
+            | bun_resolver::Error::SecurityScannerConfigured
+            | bun_resolver::Error::UnreadableConfig),
+        ) => err,
+        other => {
+            log.add_zig_error_with_note(
+                other.name(),
+                format_args!("while initializing the auto-install package manager"),
+            );
+            bun_resolver::Error::Sys(bun_errno::SystemErrno::EIO)
+        }
+    })?;
+    // On success `init_with_runtime` returns the non-null `holder::RAW_PTR`
+    // singleton; upcast to the trait object the resolver stores.
+    Ok(core::ptr::NonNull::new(pm as *mut dyn hooks::AutoInstaller)
+        .expect("init_with_runtime returns the holder::RAW_PTR singleton"))
+}

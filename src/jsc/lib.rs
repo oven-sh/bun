@@ -1,0 +1,1507 @@
+//! Bindings to JavaScriptCore and other JavaScript primitives such as
+//! VirtualMachine, JSGlobalObject (Zig::GlobalObject), and the event loop.
+//!
+//! Web and runtime-specific APIs go in `bun_runtime::{webcore,api}`. `webcore` here has those
+//! that the VM and the crates below `bun_runtime` use: events, signals, messages, workers.
+//!
+//! LAYERING: no `API`/`Node`/`Subprocess` aliases are exported here.
+//! Those targets live in `bun_runtime`, which depends on this crate —
+//! re-exporting them here would create a cycle. Callers reference
+//! `bun_runtime::{webcore,api,node}` directly; lower-tier consumers that
+//! constructed those types (e.g. `output_file_jsc`)
+//! have been moved up into `bun_runtime`.
+
+#![allow(deprecated, non_snake_case)]
+// `ConsoleObject::Formatter::print_as` dispatches on `const FORMAT: Tag`.
+// `Tag` is a fieldless enum, so this is the structural-match subset of the
+// feature.
+#![feature(adt_const_params)]
+#![feature(allocator_ext)]
+#![feature(arbitrary_self_types)]
+#![feature(core_io_borrowed_buf)]
+// `#[thread_local]` for the per-JS-thread VM holder and adjacent hot
+// per-callback statics — bare `__thread`/`.tbss` instead of the
+// `thread_local!` macro's `LocalKey::__getit` wrapper. node:http perf showed
+// the wrapper as the next-largest single fan-in after the e0204b3/80284f8
+// accessor inlining (every `VirtualMachine::get_or_null()` ≥3×/run_callback).
+// Precedent: 064951400fa4 did this for `bun_alloc`/`bun_ast`.
+#![feature(thread_local)]
+
+extern crate alloc;
+// Resolves the `bun_jsc::` paths of `generated_bindgen.rs` inside this crate.
+extern crate self as bun_jsc;
+
+use core::ffi::c_char;
+
+pub enum LinkedSignatures {}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Proc-macro re-export. `#[bun_jsc::host_call]` is implemented in the `bun_jsc_macros` crate
+// (Rust forbids `proc-macro = true` crates from exporting non-macro items).
+// ──────────────────────────────────────────────────────────────────────────
+pub use bun_jsc_macros::host_call;
+
+// ──────────────────────────────────────────────────────────────────────────
+// Submodules. Each `#[path]` points at the actual PascalCase / snake_case
+// .rs file.
+// ──────────────────────────────────────────────────────────────────────────
+pub mod error;
+pub use error::{Error as CrateError, Result as CrateResult};
+#[path = "CommonAbortReason.rs"]
+pub mod common_abort_reason;
+#[path = "CryptoKey.rs"]
+pub mod crypto_key;
+#[path = "CustomGetterSetter.rs"]
+mod custom_getter_setter;
+#[path = "ErrorCode.rs"]
+pub mod error_code;
+#[path = "ErrorInstance.rs"]
+pub mod error_instance;
+#[path = "Errorable.rs"]
+pub mod errorable;
+#[path = "EventType.rs"]
+pub mod event_type;
+#[path = "GetterSetter.rs"]
+pub(crate) mod getter_setter;
+#[path = "JSArrayBuffer.rs"]
+pub mod js_array_buffer;
+#[path = "JSCell.rs"]
+pub mod js_cell;
+#[path = "JSErrorCode.rs"]
+pub mod js_error_code;
+#[path = "JSFinalObject.rs"]
+pub mod js_final_object;
+#[path = "JSMap.rs"]
+pub mod js_map;
+#[path = "JSRuntimeType.rs"]
+pub mod js_runtime_type;
+#[path = "JSUint8Array.rs"]
+pub mod js_uint8_array;
+#[path = "MarkedArgumentBuffer.rs"]
+pub mod marked_argument_buffer;
+#[path = "MarkedList.rs"]
+mod marked_list;
+pub use bun_yarr as regular_expression;
+#[path = "ScriptExecutionStatus.rs"]
+pub mod script_execution_status;
+#[path = "sizes.rs"]
+pub mod sizes;
+#[path = "SourceProvider.rs"]
+pub mod source_provider;
+mod unsettled_top_level_await;
+#[path = "WebAssembly.rs"]
+pub mod web_assembly;
+#[path = "WTF.rs"]
+pub mod wtf;
+#[path = "ZigStackFrameCode.rs"]
+pub mod zig_stack_frame_code;
+#[path = "ZigStackFramePosition.rs"]
+pub mod zig_stack_frame_position;
+
+/// Owned snapshots of a [`ZigException`] (see `ZigException::add_to_error_list`),
+/// collected into an [`ExceptionList`](virtual_machine::ExceptionList) so callers
+/// such as the `Bun.serve` development error page can report errors after the
+/// JSC exception itself is gone.
+pub mod exception_list {
+    use crate::{JSErrorCode, JSRuntimeType, ZigStackFrameCode, ZigStackFramePosition};
+
+    pub struct StackFrame {
+        pub function_name: Box<[u8]>,
+        /// Source URL, remapped relative to the project root / origin.
+        pub file: Box<[u8]>,
+        pub position: ZigStackFramePosition,
+        pub code_type: ZigStackFrameCode,
+    }
+
+    pub struct SourceLine {
+        /// 0-based.
+        pub line: i32,
+        pub text: Box<[u8]>,
+    }
+
+    #[derive(Default)]
+    pub struct StackTrace {
+        pub source_lines: Vec<SourceLine>,
+        pub frames: Vec<StackFrame>,
+    }
+
+    pub struct JsException {
+        pub name: Box<[u8]>,
+        pub message: Box<[u8]>,
+        pub runtime_type: JSRuntimeType,
+        pub code: JSErrorCode,
+        pub stack: StackTrace,
+    }
+}
+#[path = "array_buffer.rs"]
+pub mod array_buffer;
+#[path = "CommonStrings.rs"]
+pub mod common_strings;
+#[path = "ConsoleObject.rs"]
+pub mod console_object;
+#[path = "Counters.rs"]
+pub mod counters;
+#[path = "EncodedSlice.rs"]
+pub mod encoded_slice;
+pub use encoded_slice::EncodedSliceJsc;
+#[path = "Exception.rs"]
+pub mod exception;
+#[path = "JSArray.rs"]
+pub mod js_array;
+#[path = "JSBigInt.rs"]
+pub mod js_big_int;
+#[path = "JSFunction.rs"]
+pub mod js_function;
+#[path = "JSModuleLoader.rs"]
+pub mod js_module_loader;
+#[path = "JSPromise.rs"]
+pub mod js_promise;
+#[path = "JSRef.rs"]
+pub mod js_ref;
+#[path = "JSType.rs"]
+pub mod js_type;
+#[path = "JSValue.rs"]
+pub mod js_value;
+#[path = "rare_data.rs"]
+pub mod rare_data;
+#[path = "SpawnSyncEventLoop.rs"]
+pub mod spawn_sync_event_loop;
+#[path = "StringBuilder.rs"]
+pub mod string_builder;
+#[path = "Strong.rs"]
+pub mod strong;
+#[path = "Task.rs"]
+pub mod task;
+mod thread_isolated;
+#[path = "TopExceptionScope.rs"]
+pub mod top_exception_scope;
+#[path = "uuid.rs"]
+pub mod uuid;
+#[path = "Weak.rs"]
+pub mod weak;
+
+pub use self::js_value::{
+    CoerceTo, ComparisonResult, ForEachCallback, FromAny, FromJsEnum, JSValue,
+    Protected as ProtectedJSValue, ProxyField, SerializeFor, TemporalType,
+};
+
+// LAYERING (PORTING.md §Dispatch): the task dispatch covers every concrete
+// task variant — most of which live in
+// `bun_runtime`. Per the §Dispatch convention, this crate
+// stores the erased `(tag, *mut ())` `Task` and exposes the queue; the high
+// tier (`bun_runtime::dispatch::tick_queue_with_count`) owns the `match` loop
+// and is wired into `event_loop::tick` directly at link time. No fn-pointer
+// hook is re-exported from the crate root.
+pub use self::array_buffer::{
+    ArrayBuffer, BinaryType, JSCArrayBuffer, PinnedArrayBuffer, TypedArrayType,
+};
+pub use self::console_object as ConsoleObject;
+pub use self::console_object::Formatter;
+/// `ConsoleObject.Formatter.Tag` re-exported under both names downstream
+/// drafts use (`FormatAs::Double` in Response.rs, `FormatTag::Private` in
+/// Request.rs / S3Client.rs). Same enum; the split is naming drift only.
+pub use self::console_object::formatter::Tag as FormatTag;
+pub use self::console_object::formatter::Tag as FormatAs;
+pub use self::js_array_iterator::JSArrayIterator;
+pub use self::js_promise::JSPromise;
+/// `JSInternalPromise` was removed upstream; the module loader uses `JSPromise`
+/// everywhere now. Alias kept for existing call sites.
+pub use self::js_promise::JSPromise as JSInternalPromise;
+pub use self::rare_data as RareData;
+pub use self::system_error::SystemError;
+pub use self::task::Taskable;
+pub use self::thread_isolated::{ThreadIsolated, ThreadIsolatedArg};
+
+/// Trait surface for `write_format`-style hooks on runtime types
+/// (`Response::write_format`, `Request::write_format`, `S3File::write_format`,
+/// …). Callers only ever touch `globalThis` and `printAs`, so the trait
+/// exposes just those two and the `bun_jsc::Formatter` struct provides the
+/// canonical impl.
+pub trait ConsoleFormatter {
+    fn global_this(&self) -> &JSGlobalObject;
+    fn print_as<W: core::fmt::Write, const ENABLE_ANSI_COLORS: bool>(
+        &mut self,
+        tag: FormatTag,
+        writer: &mut W,
+        value: JSValue,
+        cell: JSType,
+    ) -> JsResult<()>;
+
+    /// For [`IndentScope`].
+    fn indent_inc(&mut self);
+    /// For [`IndentScope`]. Saturates.
+    fn indent_dec(&mut self);
+    /// Shorthand for [`IndentScope::new`]. Shadow the binding for the indented
+    /// block; the guard `Deref`s to `&mut Self` so method calls auto-deref, and
+    /// `Drop` restores the indent on every exit path (including `?`).
+    #[inline]
+    fn indented(&mut self) -> IndentScope<'_, Self> {
+        IndentScope::new(self)
+    }
+    /// `Formatter.writeIndent(Writer, writer)` — emit `2 * indent` spaces.
+    fn write_indent<W: core::fmt::Write>(&self, writer: &mut W) -> core::fmt::Result;
+    /// `Formatter.resetLine()` — reset `estimated_line_length` to current
+    /// indent so wrap heuristics start fresh on the next line.
+    fn reset_line(&mut self);
+    /// `Formatter.printComma(Writer, writer, enable_ansi_colors)` — dim `,`.
+    fn print_comma<W: core::fmt::Write, const ENABLE_ANSI_COLORS: bool>(
+        &mut self,
+        writer: &mut W,
+    ) -> core::fmt::Result;
+}
+
+/// RAII indent guard for [`ConsoleFormatter`].
+///
+/// Increments on construction, decrements on `Drop`. `Deref`s to the wrapped
+/// formatter so the guard can shadow the original binding for the indented
+/// block:
+///
+/// ```ignore
+/// {
+///     let mut formatter = IndentScope::new(&mut *formatter);
+///     formatter.write_indent(writer)?;   // auto-derefs to &mut F
+///     // …
+/// } // indent restored here, even on `?` early-return
+/// ```
+pub struct IndentScope<'a, F: ConsoleFormatter + ?Sized>(&'a mut F);
+
+impl<'a, F: ConsoleFormatter + ?Sized> IndentScope<'a, F> {
+    #[inline]
+    pub fn new(f: &'a mut F) -> Self {
+        f.indent_inc();
+        Self(f)
+    }
+}
+impl<F: ConsoleFormatter + ?Sized> core::ops::Deref for IndentScope<'_, F> {
+    type Target = F;
+    #[inline]
+    fn deref(&self) -> &F {
+        self.0
+    }
+}
+impl<F: ConsoleFormatter + ?Sized> core::ops::DerefMut for IndentScope<'_, F> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut F {
+        self.0
+    }
+}
+impl<F: ConsoleFormatter + ?Sized> Drop for IndentScope<'_, F> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.indent_dec();
+    }
+}
+
+impl<'a> ConsoleFormatter for self::console_object::Formatter<'a> {
+    #[inline]
+    fn global_this(&self) -> &JSGlobalObject {
+        self.global_this
+    }
+    #[inline]
+    fn indent_inc(&mut self) {
+        self.indent += 1;
+    }
+    #[inline]
+    fn indent_dec(&mut self) {
+        self.indent = self.indent.saturating_sub(1);
+    }
+    #[inline]
+    fn reset_line(&mut self) {
+        self::console_object::Formatter::reset_line(self)
+    }
+    fn write_indent<W: core::fmt::Write>(&self, writer: &mut W) -> core::fmt::Result {
+        // Inherent `Formatter::write_indent` takes `&mut dyn bun_io::Write`;
+        // bridge the `core::fmt::Write` sink the same way `print_as` does.
+        let mut sink = bun_io::FmtAdapter::new(writer);
+        self::console_object::Formatter::write_indent(self, &mut sink).map_err(|_| core::fmt::Error)
+    }
+    fn print_comma<W: core::fmt::Write, const ENABLE_ANSI_COLORS: bool>(
+        &mut self,
+        writer: &mut W,
+    ) -> core::fmt::Result {
+        let mut sink = bun_io::FmtAdapter::new(writer);
+        self::console_object::Formatter::print_comma::<ENABLE_ANSI_COLORS>(self, &mut sink)
+            .map_err(|_| core::fmt::Error)
+    }
+    fn print_as<W: core::fmt::Write, const ENABLE_ANSI_COLORS: bool>(
+        &mut self,
+        tag: FormatTag,
+        writer: &mut W,
+        value: JSValue,
+        cell: JSType,
+    ) -> JsResult<()> {
+        // Downstream `write_format` hooks (Response/Request/S3Client/…) hold a
+        // `core::fmt::Write`; the formatter body is byte-oriented
+        // (`dyn bun_io::Write`). Bridge via `FmtAdapter`, then route through
+        // the runtime-tag dispatcher (`Formatter::format`) which fans out to
+        // the const-generic `print_as::<{ Tag::… }, …>` arms.
+        let mut sink = bun_io::FmtAdapter::new(writer);
+        let result = self::console_object::formatter::TagResult {
+            tag: tag.into(),
+            cell,
+        };
+        let global = self.global_this;
+        self.format::<ENABLE_ANSI_COLORS>(result, &mut sink, value, global)
+    }
+}
+
+pub use self::counters::Counters;
+pub use self::js_array::JSArray;
+pub use self::js_ref::{HasJsRef, JsRef};
+pub use self::string_builder::StringBuilder;
+pub use self::uuid::{UUID, UUID5, UUID7};
+
+pub use self::js_function::JSFunction;
+pub use self::js_module_loader::JSModuleLoader;
+pub use self::strong::{Optional as StrongOptional, Strong, StrongCell};
+pub use self::weak::{Weak, WeakRefType};
+
+pub use self::exception::Exception;
+pub use self::js_type::JSType;
+pub use self::top_exception_scope::{
+    ExceptionValidationScope, ExceptionValidationScopeGuard, SourceLocation, TopExceptionScope,
+    TopExceptionScopeGuard, call_check_slow, call_check_slow_at, call_false_is_throw,
+    call_false_is_throw_at, call_null_is_throw, call_null_is_throw_at, call_zero_is_throw,
+    call_zero_is_throw_at,
+};
+/// Generated FFI wrappers for C++ `[[ZIG_EXPORT(mode)]]` functions.
+/// Emitted by `src/codegen/cppbind.ts` into
+/// `${BUN_CODEGEN_DIR}/cpp.rs` and `include!`d here so every throwing C++ FFI
+/// is reachable as `bun_jsc::cpp::Name(...)` with a properly-scoped exception
+/// check (no `global.has_exception()` after-the-fact).
+pub mod cpp;
+pub use self::common_strings::{CommonStrings, CommonStringsForRust as CommonString};
+pub use self::js_big_int::JSBigInt;
+
+pub use self::common_abort_reason::{CommonAbortReason, CommonAbortReasonExt};
+pub(crate) use self::custom_getter_setter::CustomGetterSetter;
+/// Some drafts spell this `jsc::ErrCode` — keep both until call-sites converge.
+pub use self::error_code::ErrorCode as ErrCode;
+pub use self::error_code::{ErrorBuilder, ErrorCode};
+pub use self::error_instance::ErrorInstance;
+pub use self::errorable::Errorable;
+pub use self::event_type::EventType;
+pub use self::getter_setter::GetterSetter;
+pub use self::js_array_buffer::{JSArrayBuffer, JSArrayBufferView};
+pub use self::js_cell::{JSCell, JsCell};
+pub use self::js_error_code::{DOMExceptionCode, JSErrorCode};
+pub use self::js_final_object::{JSCompiledObject, JSFinalObject};
+pub use self::js_map::{JSMap, JSMapOrSetIterator, JSSet};
+pub use self::js_runtime_type::JSRuntimeType;
+pub use self::js_uint8_array::JSUint8Array;
+pub use self::marked_argument_buffer::MarkedArgumentBuffer;
+pub use self::marked_list::{MarkedList, MarkedValues};
+pub use self::regular_expression::RegularExpression;
+pub use self::script_execution_status::ScriptExecutionStatus;
+pub use self::source_provider::SourceProvider;
+pub use self::web_assembly::{JSWebAssemblyMemory, JSWebAssemblyModule};
+pub use self::zig_stack_frame_code::ZigStackFrameCode;
+pub use self::zig_stack_frame_position::ZigStackFramePosition;
+
+#[path = "GarbageCollectionController.rs"]
+pub mod garbage_collection_controller;
+
+// ──────────────────────────────────────────────────────────────────────────
+// `#[no_mangle]` export modules — compiled so the C++ side links against the
+// real symbols.
+// ──────────────────────────────────────────────────────────────────────────
+#[path = "AbortSignalTimeout.rs"]
+mod abort_signal_timeout;
+pub use abort_signal_timeout::AbortSignalTimeout;
+#[path = "ProcessEnv.rs"]
+mod process_env;
+#[path = "WorkerRoomTimer.rs"]
+mod worker_room_timer;
+pub use worker_room_timer::WorkerRoomTimer;
+#[path = "btjs.rs"]
+pub mod btjs;
+#[path = "CppTask.rs"]
+pub mod cpp_task;
+#[path = "fmt_jsc.rs"]
+pub(crate) mod fmt_jsc;
+#[path = "HTTPServerAgent.rs"]
+pub mod http_server_agent;
+#[path = "JSSecrets.rs"]
+pub mod js_secrets;
+#[path = "NodeModuleModule.rs"]
+pub mod node_module_module;
+#[path = "PosixSignalHandle.rs"]
+pub mod posix_signal_handle;
+#[path = "resolve_path_jsc.rs"]
+pub mod resolve_path_jsc;
+#[path = "resolver_jsc.rs"]
+pub mod resolver_jsc;
+#[path = "virtual_machine_exports.rs"]
+pub mod virtual_machine_exports;
+
+#[rustfmt::skip]
+#[path = "host_fn.rs"] pub mod host_fn;
+#[path = "AnyPromise.rs"]
+pub mod any_promise;
+#[path = "BytecodeOrderRecorder.rs"]
+pub mod bytecode_order_recorder;
+#[path = "CachedBytecode.rs"]
+pub mod cached_bytecode;
+pub mod compiled_program;
+#[path = "JSArrayIterator.rs"]
+pub mod js_array_iterator;
+#[path = "JSGlobalObject.rs"]
+pub mod js_global_object;
+#[path = "JSPropertyIterator.rs"]
+pub mod js_property_iterator;
+#[path = "NodeCompileCache.rs"]
+pub mod node_compile_cache;
+#[path = "SystemError.rs"]
+pub mod system_error;
+#[path = "URL.rs"]
+pub mod url;
+#[path = "VM.rs"]
+pub mod vm;
+#[path = "ZigException.rs"]
+pub mod zig_exception;
+#[path = "ZigStackFrame.rs"]
+pub mod zig_stack_frame;
+#[path = "ZigStackTrace.rs"]
+pub mod zig_stack_trace;
+
+#[path = "bindgen.rs"]
+pub mod bindgen;
+#[cfg(debug_assertions)]
+#[path = "bindgen_test.rs"]
+pub(crate) mod bindgen_test;
+#[path = "BunCPUProfiler.rs"]
+pub mod bun_cpu_profiler;
+#[path = "BunHeapProfiler.rs"]
+pub mod bun_heap_profiler;
+#[path = "bun_string_jsc.rs"]
+pub mod bun_string_jsc;
+pub use bun_string_jsc::{ErrorKind, StringJsc, Utf8WithStringJsc};
+#[path = "comptime_string_map_jsc.rs"]
+pub mod comptime_string_map_jsc;
+#[path = "declared_results_testing.rs"]
+pub(crate) mod declared_results_testing;
+#[path = "EventLoopHandle.rs"]
+pub mod event_loop_handle;
+#[path = "JSCScheduler.rs"]
+pub mod jsc_scheduler;
+#[path = "ProcessAutoKiller.rs"]
+pub mod process_auto_killer;
+#[path = "ScriptExecutionContext.rs"]
+pub mod script_execution_context;
+pub use webcore::WeakDomContext;
+
+/// Flags for `JSCInitialize` in ZigGlobalObject.cpp. JSC is set up once per process: the first call's flags win.
+#[derive(Clone, Copy, Default)]
+pub struct InitializeOptions {
+    /// JSC `evalMode`: keeps completion values, for `bun --print` and the REPL.
+    pub eval_mode: bool,
+    /// `bun -e` / `bun -p` ([`is_one_shot_eval_invocation`]): no concurrent JIT or parallel GC marker threads.
+    pub one_shot: bool,
+    /// `bun test --isolate`/`--parallel`: each file gets a fresh global and per-global JIT code is discarded with it.
+    pub short_lived_globals: bool,
+    pub runs_compiled_code: bool,
+    pub locks_builtins: bool,
+    /// This process is `bun compile`: a release build of Bun takes no B3, Air or macro assembler option from `BUN_JSC_*`.
+    pub is_compiler: bool,
+}
+
+/// Binding for JSCInitialize in ZigGlobalObject.cpp
+pub fn initialize(options: InitializeOptions) {
+    // The counter lives in `bun_core` so this crate doesn't depend on
+    // `bun_analytics`.
+    bun_core::analytics::Features::jsc_inc();
+    if options.runs_compiled_code {
+        bindgen::hold_results_to_declared_types();
+    }
+    // SAFETY: nothing changes the environment during the call, which is made once at startup;
+    // `on_jsc_invalid_env_var` only reads the (ptr,len) it is handed.
+    unsafe {
+        let env = bun_sys::environ();
+        JSCInitialize(
+            env.as_ptr().cast(),
+            env.len(),
+            on_jsc_invalid_env_var,
+            options.eval_mode,
+            options.one_shot,
+            options.short_lived_globals,
+            options.runs_compiled_code,
+            options.locks_builtins,
+            options.is_compiler,
+        )
+    };
+}
+
+#[bun_core::define_linked(bun_yarr)]
+fn __bun_yarr_initialize() {
+    // Idempotent. The callers that can run first (`bun install`, `bun lint`, `bun fmt`) use the default options.
+    initialize(InitializeOptions::default());
+}
+
+/// The process evaluates a configuration for `bun lint` or `bun fmt`. After [`initialize`], and before the first VM.
+pub fn expect_configuration() {
+    // SAFETY: nothing changes the environment during the call, which is made before the first VM.
+    unsafe {
+        let env = bun_sys::environ();
+        JSC__useOptionsForConfiguration(env.as_ptr().cast(), env.len());
+    }
+}
+
+/// In place of [`expect_vm_per_thread`]
+pub fn expect_few_lint_vms() {
+    // SAFETY: nothing changes the environment during the call, which is made before the first VM.
+    unsafe {
+        let env = bun_sys::environ();
+        JSC__useOptionsForFewLintVMs(env.as_ptr().cast(), env.len());
+    }
+}
+
+/// `bun lint` with plugins in JavaScript: there are going to be many VMs, each busy on a thread of its own. After [`initialize`], and before the
+/// first VM, which freezes JSC's options.
+pub fn expect_vm_per_thread(are_short_lived: bool) {
+    // SAFETY: nothing changes the environment during the call, which is made before the first VM.
+    unsafe {
+        let env = bun_sys::environ();
+        JSC__useOptionsForVMPerThread(env.as_ptr().cast(), env.len(), are_short_lived);
+    }
+}
+
+/// Whether this process was launched as `bun -e <code>` / `bun --eval <code>` /
+/// `bun -p <code>` / `bun --print <code>` — i.e. an inline-eval one-shot that
+/// runs a trivial script and exits without entering a long-running event loop.
+///
+/// Kept conservative on purpose: only the explicit eval flags qualify. `bun
+/// <file>` is *not* treated as one-shot (it may start a server), so server
+/// workloads keep the default multi-threaded JIT/GC configuration. Only valid for the `bun` CLI's own argv.
+pub fn is_one_shot_eval_invocation() -> bool {
+    for arg in bun_core::argv().iter().skip(1) {
+        if arg == b"-e" || arg == b"--eval" || arg == b"-p" || arg == b"--print" {
+            return true;
+        }
+        if arg.starts_with(b"--eval=") || arg.starts_with(b"--print=") {
+            return true;
+        }
+        // Skip leading flags (e.g. `--smol`) until the first positional, which
+        // is the subcommand / entry file — at which point this is not an
+        // inline-eval invocation.
+        if arg.first() == Some(&b'-') && arg.len() > 1 {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+extern "C" fn on_jsc_invalid_env_var(name: bun_core::ffi::FfiSlice<'_>) {
+    bun_core::err_generic!(
+        "invalid JSC environment variable\n\n    <b>{}<r>\n\n\
+For a list of options, see this file:\n\n    \
+https://github.com/oven-sh/webkit/blob/main/Source/JavaScriptCore/runtime/OptionsList.h\n\n\
+Environment variables must be prefixed with \"BUN_JSC_\". This code runs before .env files are loaded, so those won't work here.\n\n\
+Warning: options change between releases of Bun and WebKit without notice. This is not a stable API, you should not rely on it beyond debugging something, and it may be removed entirely in a future version of Bun.",
+        bstr::BStr::new(name.as_slice()),
+    );
+    bun_core::exit(1);
+}
+
+/// `bun.JSError` — the canonical Bun JS error union (`error{Thrown, OutOfMemory, Terminated}`),
+/// defined at tier 0 (`bun_core`) so every layer names the one type.
+///
+/// `Err(JsError::Thrown)` means exactly what a JSC `ThrowScope` seeing an exception means: one is
+/// pending on the VM — beneath script that includes the VM's TerminationException, which JSC unwinds.
+/// Where a TerminationException unwinds past the outermost script frame it is taken off the VM at that
+/// boundary (as WebCore's entry helpers do; JSC resets its own termination state there and expects the
+/// embedder to), execution is already forbidden, and the frames above learn of it as `Terminated`:
+/// nothing pending, stand down ([`Stopped`] at loop level). Loop-level code that learns of a stop from
+/// the gate uses [`Stopped::throw`], which only really throws when there is script above to unwind.
+pub use bun_core::JsError;
+/// `bun.JSError!T`. Dropping a `JsResult` leaves a JS exception pending on the
+/// VM: `?`-propagate it to the frame's dispatcher (which folds it —
+/// [`task::report_error_or_terminate`]), run further JS through
+/// `EventLoop::run_callback`, or `let _ =` with a comment saying whose fold
+/// takes it.
+///
+/// Note: `#[must_use]` cannot be applied to type aliases; `Result` already
+/// carries it. We instead `#![warn(unused_must_use)]` in every crate that
+/// blanket-`allow(unused)`s so the underlying lint is never silenced.
+pub type JsResult<T> = core::result::Result<T, JsError>;
+
+/// Converts `bun.JSError` → `std.Io.Writer.Error` for Console formatting paths.
+/// `Display` impls return `fmt::Error`; the JS exception, if any, remains on the VM.
+#[inline]
+pub fn js_error_to_write_error(e: JsError) -> core::fmt::Error {
+    match e {
+        // TODO: this might lose a JSError, causing exception check problems
+        JsError::Thrown | JsError::Terminated => core::fmt::Error,
+        // `bun.handleOom(error.OutOfMemory)` — panic-on-OOM wrapper fed a literal OOM,
+        // i.e. unconditionally abort.
+        JsError::OutOfMemory => bun_alloc::out_of_memory(),
+    }
+}
+
+/// The one sanctioned way to turn a `JsResult<JSValue>` into a bare `JSValue`:
+/// **only in host-function / getter return position**, where JSC's convention
+/// is that an empty value means "the exception is pending on the VM". Anywhere
+/// else (a promise settlement, a callback argument, a property store) an empty
+/// `JSValue` is not a value — carry the `JsResult` to that boundary instead
+/// (`JSPromise::settle`, `?`). `unwrap_or(JSValue::ZERO)` is banned by
+/// test/internal/source-lints for that reason.
+pub trait HostReturn {
+    fn or_pending_exception(self) -> JSValue;
+}
+
+impl HostReturn for JsResult<JSValue> {
+    #[inline]
+    fn or_pending_exception(self) -> JSValue {
+        match self {
+            Ok(v) => v,
+            Err(_) => JSValue::ZERO,
+        }
+    }
+}
+
+impl From<crate::CrateError> for JsError {
+    fn from(_: crate::CrateError) -> Self {
+        // Mapping to `Thrown` here lets `?` propagate while the actual throw
+        // is handled by the host-fn wrapper.
+        JsError::Thrown
+    }
+}
+
+impl From<JsError> for crate::CrateError {
+    /// Widen a `bun.JSError` value back into the crate error enum. Preserves
+    /// the exact error tag so call sites that round-trip through it (e.g. the
+    /// `bun_bundler::dispatch::DevServerVTable` boundary) keep
+    /// `error.OutOfMemory` distinguishable from `error.JSError`.
+    #[inline]
+    fn from(e: JsError) -> Self {
+        match e {
+            JsError::OutOfMemory => crate::CrateError::Alloc(bun_alloc::AllocError),
+            JsError::Thrown => crate::CrateError::JSError,
+            JsError::Terminated => crate::CrateError::WorkerTerminated,
+        }
+    }
+}
+
+/// Debug-only binding-presence marker.
+/// MOVE_DOWN: the macro lives in `bun_core` (no jsc dep) so `bun_io` /
+/// `bun_http_jsc` / `bun_event_loop` can call it without a `bun_jsc` cycle.
+/// Re-exported here so existing `crate::mark_binding!()` call sites resolve.
+pub use bun_core::mark_binding;
+
+pub use self::host_fn::{
+    JSHostFn, from_js_host_call, from_js_host_call_generic, to_js_host_call, to_js_host_fn_result,
+};
+
+// JSC Classes Bindings — re-exported from their per-type modules (declared
+// above with `#[path = "…"] pub mod …;`). These were previously placeholder
+// newtypes; the real opaque-FFI structs now live in their own files and are
+// surfaced here at the crate root.
+pub use self::url::{URL, URLJsc};
+pub use self::zig_stack_frame::ZigStackFrame;
+pub use self::zig_stack_trace::ZigStackTrace;
+pub use script_execution_context::{
+    AbortCause, AbortHandle, AbortHandleOf, AbortHandleOwner, ContextId, ScriptExecutionContext,
+    ScriptTimer, StopReason,
+};
+pub use webcore::{AbortSignal, AbortSignalRef, PendingAbortSignal};
+
+// `VM` / `JSGlobalObject` — opaque FFI handles to C++-owned objects. Defined
+// once in their dedicated port files (`VM.rs` / `JSGlobalObject.rs`) and
+// re-exported here so `crate::VM` and `crate::vm::VM` name the same nominal
+// type (and likewise for `JSGlobalObject`). Both structs carry `UnsafeCell`
+// so `&T → *mut T` for FFI is sound under Stacked Borrows.
+pub use self::js_global_object::{GlobalRef, JSGlobalObject};
+pub use self::vm::VM;
+
+/// Options for `JSGlobalObject::validate_integer_range`.
+/// min/max are `i128` so every
+/// signed/unsigned primitive's bounds + MIN/MAX_SAFE_INTEGER fit without
+/// narrowing. Defined at crate root so `bun_runtime` callers and
+/// `JSGlobalObject.rs` (which re-exports it) share one type.
+#[derive(Clone, Copy)]
+pub struct IntegerRange {
+    pub min: i128,
+    pub max: i128,
+    pub field_name: &'static [u8],
+}
+impl Default for IntegerRange {
+    fn default() -> Self {
+        Self {
+            min: i128::from(MIN_SAFE_INTEGER),
+            max: i128::from(MAX_SAFE_INTEGER),
+            field_name: b"",
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// ResolvedSource — `#[repr(C)]` mirror of the C++ struct in
+// src/jsc/bindings/headers-handwritten.h.
+// ──────────────────────────────────────────────────────────────────────────
+#[path = "ResolvedSource.rs"]
+pub mod resolved_source;
+pub use self::resolved_source::ResolvedSource;
+
+/// `ResolvedSource.Tag` — plain `uint32_t` in C++
+/// (`headers-handwritten.h:123`). Modelled as a transparent `u32` newtype so
+/// the generated InternalModuleRegistry IDs (`(1 << 9) | id`, see
+/// `build/*/codegen/generated_resolved_source_tag.rs`) round-trip without an
+/// exhaustive Rust enum.
+pub mod resolved_source_tag {
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+    pub struct ResolvedSourceTag(pub u32);
+
+    #[allow(non_upper_case_globals)]
+    impl ResolvedSourceTag {
+        // Structural variants — keep in lock-step with the generated
+        // `build/*/codegen/SyntheticModuleType.h` and
+        // `src/jsc/bindings/headers-handwritten.h` (`ResolvedSourceTagPackageJSONTypeModule = 1`).
+        pub const Javascript: Self = Self(0);
+        pub const PackageJsonTypeModule: Self = Self(1);
+        pub const PackageJsonTypeCommonjs: Self = Self(2);
+        pub const Esm: Self = Self(6);
+        pub const JsonForObjectLoader: Self = Self(7);
+        /// Generate an object with `default` set to all the exports, including a `default` property.
+        pub const ExportsObject: Self = Self(8);
+        /// Generate a module that only exports `default` = the input JSValue.
+        pub const ExportDefaultObject: Self = Self(9);
+        /// Signal upwards that the matching value in `require.extensions` should be used.
+        pub const CommonJsCustomExtension: Self = Self(10);
+        pub const ExportDefaultOnly: Self = Self(11);
+
+        /// Map a canonical builtin-module specifier (e.g. `b"node:fs"`) to its
+        /// InternalModuleRegistry tag (`(1 << 9) | id`).
+        pub(crate) fn try_from_name(name: &[u8]) -> Option<Self> {
+            INTERNAL_MODULE_TAG.get(name).copied()
+        }
+
+        pub fn feature(self) -> Option<bun_removable_features::Feature> {
+            if self.0 & (1 << 9) == 0 {
+                return None;
+            }
+            INTERNAL_MODULE_FEATURE
+                .get((self.0 & !(1 << 9)) as usize)
+                .copied()
+                .flatten()
+        }
+
+        /// Unrecognised names debug-panic / release-fall-back to `Javascript`;
+        /// callers feed only `HardcodedModule` strum values, so a miss means a
+        /// `HardcodedModule` variant has no matching entry in the generated
+        /// module table (`INTERNAL_MODULE_TAG`).
+        pub fn from_name(name: &[u8]) -> Self {
+            if let Some(&tag) = INTERNAL_MODULE_TAG.get(name) {
+                return tag;
+            }
+            debug_assert!(
+                false,
+                "ResolvedSourceTag::from_name: unknown builtin specifier {:?}",
+                bstr::BStr::new(name),
+            );
+            Self::Javascript
+        }
+    }
+
+    impl Default for ResolvedSourceTag {
+        #[inline]
+        fn default() -> Self {
+            Self::Javascript
+        }
+    }
+
+    // Generated by `src/codegen/bundle-modules.ts` alongside
+    // `SyntheticModuleType.h`, so this table can never drift from the
+    // generated InternalModuleRegistry module IDs.
+    // Defines `INTERNAL_MODULE_TAG`: keys are the canonical specifier strings
+    // surfaced by `HardcodedModule`'s `strum::IntoStaticStr` impl (which is
+    // what `jsc_hooks::js_synthetic_module` feeds in).
+    include!(concat!(
+        env!("BUN_CODEGEN_DIR"),
+        "/generated_resolved_source_tag.rs"
+    ));
+}
+
+#[cfg(test)]
+mod resolved_source_tag_tests {
+    use super::resolved_source_tag::ResolvedSourceTag;
+    use bun_removable_features::Feature;
+
+    #[test]
+    fn tag_feature() {
+        assert_eq!(ResolvedSourceTag::Esm.feature(), None);
+        assert_eq!(ResolvedSourceTag(u32::MAX).feature(), None);
+        assert_eq!(
+            ResolvedSourceTag::try_from_name(b"bun:sqlite")
+                .unwrap()
+                .feature(),
+            Some(Feature::Sqlite)
+        );
+        assert_eq!(
+            ResolvedSourceTag::try_from_name(b"node:path")
+                .unwrap()
+                .feature(),
+            None
+        );
+    }
+}
+
+/// Index into the codegen'd `BuiltinModuleKeys.h` table for a canonical builtin key (`node:fs`, `bun:sqlite`, `bun`...).
+pub mod builtin_module_key_index {
+    include!(concat!(
+        env!("BUN_CODEGEN_DIR"),
+        "/generated_builtin_module_key_index.rs"
+    ));
+    pub fn get(name: &[u8]) -> Option<u16> {
+        BUILTIN_MODULE_KEY_INDEX.get(name).copied()
+    }
+}
+pub use self::resolved_source_tag::ResolvedSourceTag;
+
+pub use self::webcore::HTTPHeaderName;
+pub use self::webcore::fetch_headers::{self, FetchHeaders, HeadersRef};
+
+/// `BuiltinName` — fast-path property keys preallocated as `JSC::Identifier`s
+/// in C++ (`BunBuiltinNames.h`). Passed to `JSValue::fast_get` as a `u8` index
+/// into `BuiltinNamesMap` (src/jsc/bindings/bindings.cpp).
+///
+/// Variant names are lowercase; downstream
+/// Rust callers were drafted with PascalCase. Associated-const aliases below
+/// keep both spellings working until the call sites converge.
+#[repr(u8)]
+#[allow(non_camel_case_types)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum BuiltinName {
+    method,
+    headers,
+    status,
+    statusText,
+    url,
+    body,
+    data,
+    toString,
+    redirect,
+    inspectCustom,
+    asyncIterator,
+    name,
+    message,
+    error,
+    default,
+    encoding,
+    fatal,
+    ignoreBOM,
+    type_,
+    signal,
+    cmd,
+    errors,
+    maxHeaderPairs,
+    line,
+    column,
+    sourceURL,
+    stack,
+    cause,
+    handleEvent,
+    then,
+    target,
+    code,
+    next,
+    iterator,
+    /// Private name (`$internal` in builtins); user code cannot set it.
+    internal,
+    /// Private name (`$sharedFd` in builtins); user code cannot set it.
+    sharedFd,
+    /// Private name (`$defaultTimeout` in builtins); user code cannot set it.
+    defaultTimeout,
+    /// Private name (`$fdIsWriteOnly` in builtins); user code cannot set it.
+    fdIsWriteOnly,
+    /// Private name (`$detail` in builtins); user code cannot set it.
+    detail,
+}
+
+#[allow(non_upper_case_globals)]
+impl BuiltinName {
+    // PascalCase aliases for downstream callers (Response.rs / Request.rs /
+    // streams.rs / fetch.rs / pretty_format.rs use these).
+    pub const Method: Self = Self::method;
+    pub const Headers: Self = Self::headers;
+    pub const Url: Self = Self::url;
+    pub const Body: Self = Self::body;
+    pub const Data: Self = Self::data;
+    pub(crate) const InspectCustom: Self = Self::inspectCustom;
+    pub const Message: Self = Self::message;
+    pub const Error: Self = Self::error;
+    pub const Encoding: Self = Self::encoding;
+    pub const Type: Self = Self::type_;
+}
+
+/// RAII guard that keeps a `JSValue` reachable across an FFI call by emitting
+/// a use of the value at scope exit. Mirrors `JSC::EnsureStillAliveScope`.
+#[repr(transparent)]
+pub struct EnsureStillAlive(pub JSValue);
+impl Drop for EnsureStillAlive {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: the template is only a comment. As in `JSC::ensureStillAliveHere`, the value is an input and memory is clobbered.
+        unsafe {
+            core::arch::asm!("/* {0} */", in(reg) self.0.encoded(), options(nostack, preserves_flags))
+        };
+    }
+}
+
+/// What a JS wrapper owns. Keeps the wrapper visible to the conservative stack scan until dropped. No root on the heap.
+pub struct WrapperGuard<'a, T, const MAPPED: bool = false> {
+    native: core::ptr::NonNull<T>,
+    wrapper: EnsureStillAlive,
+    /// Borrows the value that was cast.
+    _value: core::marker::PhantomData<&'a JSValue>,
+}
+impl<'a, T> WrapperGuard<'a, T> {
+    /// # Safety
+    /// `native` is null, or points to the struct that `wrapper` holds or to a part of it that is neither `HasJsRef` nor refcounted, valid and only shared until `wrapper` is collected.
+    #[doc(hidden)]
+    pub unsafe fn new(wrapper: &'a JSValue, native: *mut T) -> Option<Self> {
+        // SAFETY: forwarded.
+        Some(unsafe { Self::from_parts(*wrapper, core::ptr::NonNull::new(native)?) })
+    }
+
+    /// SAFETY: as [`new`](Self::new).
+    #[doc(hidden)]
+    pub unsafe fn from_parts(wrapper: JSValue, native: core::ptr::NonNull<T>) -> Self {
+        Self {
+            native,
+            wrapper: EnsureStillAlive(wrapper),
+            _value: core::marker::PhantomData,
+        }
+    }
+}
+impl<'a, T, const MAPPED: bool> WrapperGuard<'a, T, MAPPED> {
+    /// As [`core::cell::Ref::map`].
+    pub fn map<U>(this: Self, f: impl FnOnce(&T) -> &U) -> WrapperGuard<'a, U, true>
+    where
+        T: 'a,
+    {
+        WrapperGuard {
+            native: core::ptr::NonNull::from(f(&this)),
+            wrapper: this.wrapper,
+            _value: core::marker::PhantomData,
+        }
+    }
+
+    pub fn to_js(&self) -> JSValue {
+        self.wrapper.0
+    }
+
+    /// The pointer that the wrapper holds. After [`map`](Self::map), and for the `Blob` of a `BuildArtifact`, the address of the part.
+    pub fn as_ptr(&self) -> *mut T {
+        self.native.as_ptr()
+    }
+}
+impl<T, const MAPPED: bool> core::ops::Deref for WrapperGuard<'_, T, MAPPED> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: the contract of `new`. `map` keeps a borrow of such a struct.
+        unsafe { self.native.as_ref() }
+    }
+}
+
+/// `jsc.JSPromise.Strong` — a `Strong.Optional` typed to hold a `JSPromise`.
+pub use self::js_promise::Strong as JSPromiseStrong;
+pub use self::js_promise::StrongCell as JSPromiseStrongCell;
+
+/// `JSPromise.Status` — surfaced at the crate root as
+/// `PromiseStatus` for downstream callers (web_worker.rs / fetch.rs reference
+/// it via `jsc::PromiseStatus::{Pending,Fulfilled,Rejected}`).
+pub use self::js_promise::Status as PromiseStatus;
+
+/// `bun.String` — refcounted WTF-backed string. Re-exported at the crate root
+/// so submodules can write `crate::String`.
+pub use bun_core::String;
+
+/// Legacy alias used by runtime drafts: `VirtualMachineRef` is just the
+/// `VirtualMachine` struct itself.
+pub use self::virtual_machine::VirtualMachine as VirtualMachineRef;
+
+pub use self::any_promise::AnyPromise;
+
+pub use self::js_promise::UnwrapMode as PromiseUnwrapMode;
+
+/// `JSPromise.Unwrapped` — surfaced at the crate root as
+/// `PromiseResult` for downstream callers (JSBundler.rs references it
+/// via `jsc::PromiseResult::{Pending,Fulfilled,Rejected}`).
+pub use self::js_promise::Unwrapped as PromiseResult;
+
+// `JSGlobalObject` inherent methods that are NOT covered by the dedicated
+// port file (`JSGlobalObject.rs`). The bulk of the surface (throw_*, vm,
+// bun_vm, take_exception, …) lives there; this block only adds the handful
+// of helpers that grew on the lib.rs side during the port.
+impl JSGlobalObject {
+    /// `globalThis.ERR(.INVALID_ARG_TYPE, fmt, args).toJS()` — Node-compat error
+    /// builder. Returns the error JSValue; caller decides whether to throw or wrap.
+    #[allow(non_snake_case)]
+    pub fn ERR_INVALID_ARG_TYPE(&self, args: core::fmt::Arguments<'_>) -> JSValue {
+        ErrorCode::INVALID_ARG_TYPE.fmt(self, args)
+    }
+
+    /// `globalThis.ERR(.INVALID_URL, fmt, args).toJS()`.
+    pub fn err_invalid_url(&self, args: core::fmt::Arguments<'_>) -> JSValue {
+        ErrorCode::INVALID_URL.fmt(self, args)
+    }
+}
+
+/// `bun.fmt.OutOfRangeOptions` — re-exported here under the name dependents
+/// expect (`jsc.RangeErrorOptions`).
+pub type RangeErrorOptions<'a> = bun_core::fmt::OutOfRangeOptions<'a>;
+
+/// Broken-down calendar date/time exchanged with C++.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GregorianDateTime {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
+    pub weekday: i32,
+}
+
+/// Options for `JSGlobalObject::validate_object`.
+#[derive(Default, Copy, Clone)]
+pub struct ValidateObjectOpts {
+    pub(crate) allow_array: bool,
+    pub(crate) allow_function: bool,
+    pub(crate) nullable: bool,
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// JSObject (real module in JSObject.rs).
+// ──────────────────────────────────────────────────────────────────────────
+#[path = "JSObject.rs"]
+pub mod js_object;
+pub use self::js_object::{ExternColumnIdentifier, JSObject, JSWrapperObject};
+
+// ──────────────────────────────────────────────────────────────────────────
+// CallFrame / ArgumentsSlice (real module in CallFrame.rs).
+// ──────────────────────────────────────────────────────────────────────────
+#[path = "CallFrame.rs"]
+pub mod call_frame;
+pub use self::call_frame::{ArgumentsSlice, CallFrame, CallKind};
+
+/// Lives here (not in `bun_sys_jsc`) because the orphan
+/// rule requires either the trait or the type to be local; `FromJsEnum` is.
+impl FromJsEnum for bun_sys::SignalCode {
+    fn from_js_value(
+        v: JSValue,
+        global: &JSGlobalObject,
+        property_name: &'static str,
+    ) -> JsResult<Self> {
+        if !v.is_string() {
+            return Err(
+                global.throw_invalid_arguments(format_args!("{property_name} must be a string"))
+            );
+        }
+        let s = bun_core::String::from_js(v, global)?;
+        let hit = bun_core::SignalCode::from_name(s.to_utf8().slice());
+        match hit {
+            Some(code) => Ok(bun_sys::SignalCode::of(code)),
+            None => {
+                // Expected-names list
+                // (`'SIGHUP', 'SIGINT', … or 'SIGSYS'`), built from the
+                // canonical signal X-macro so names are never re-spelled.
+                let names = bun_core::SignalCode::ALL;
+                let mut one_of = std::string::String::from("'");
+                for (i, entry) in names.iter().enumerate() {
+                    one_of.push_str(entry.name());
+                    one_of.push('\'');
+                    if i < names.len() - 2 {
+                        one_of.push_str(", '");
+                    } else if i == names.len() - 2 {
+                        one_of.push_str(" or '");
+                    }
+                }
+                Err(global.throw_invalid_arguments(format_args!(
+                    "{property_name} must be one of {one_of}"
+                )))
+            }
+        }
+    }
+}
+
+// `FromJsEnum` impls for the `bun_http_types` Fetch* enums. Orphan rule forces
+// these here (the trait crate) — `bun_http_types` is jsc-free and `bun_http_jsc`
+// owns neither the trait nor the type. Powers
+// `JSValue::get_optional_enum::<FetchRedirect>()` in `Request::construct_into`
+// / `fetch.rs`. The `to_js` direction stays in `bun_http_jsc::fetch_enums_jsc`.
+impl FromJsEnum for bun_http_types::FetchRedirect::FetchRedirect {
+    fn from_js_value(
+        v: JSValue,
+        global: &JSGlobalObject,
+        property_name: &'static str,
+    ) -> JsResult<Self> {
+        v.to_enum_from_map(
+            global,
+            property_name,
+            &bun_http_types::FetchRedirect::MAP,
+            "'follow', 'manual' or 'error'",
+        )
+    }
+}
+
+impl FromJsEnum for bun_http_types::FetchRequestMode::FetchRequestMode {
+    fn from_js_value(
+        v: JSValue,
+        global: &JSGlobalObject,
+        property_name: &'static str,
+    ) -> JsResult<Self> {
+        use bun_http_types::FetchRequestMode::FetchRequestMode;
+        v.to_enum_from_map(
+            global,
+            property_name,
+            &FetchRequestMode::MAP,
+            "'same-origin', 'no-cors', 'cors' or 'navigate'",
+        )
+    }
+}
+
+impl FromJsEnum for bun_http_types::FetchCacheMode::FetchCacheMode {
+    fn from_js_value(
+        v: JSValue,
+        global: &JSGlobalObject,
+        property_name: &'static str,
+    ) -> JsResult<Self> {
+        use bun_http_types::FetchCacheMode::FetchCacheMode;
+        v.to_enum_from_map(
+            global,
+            property_name,
+            &FetchCacheMode::MAP,
+            "'default', 'no-store', 'reload', 'no-cache', 'force-cache' or 'only-if-cached'",
+        )
+    }
+}
+
+// JSString (real module in JSString.rs).
+#[path = "JSString.rs"]
+pub mod js_string;
+pub use self::js_string::{JSAtomString, JSString, JSStringView, PreparedString};
+
+pub mod jsc_abi;
+
+#[path = "Debugger.rs"]
+pub mod debugger;
+pub use self::debugger as Debugger;
+#[path = "SavedSourceMap.rs"]
+pub mod saved_source_map;
+pub use self::saved_source_map as SavedSourceMap;
+
+// ──────────────────────────────────────────────────────────────────────────
+// VirtualMachine / ModuleLoader / event_loop. Downstream-compat re-exports
+// (`VirtualMachine`, `ModuleLoader`, `EventLoop`, `VirtualMachineInitOptions`)
+// are preserved.
+// ──────────────────────────────────────────────────────────────────────────
+#[path = "VirtualMachine.rs"]
+pub mod virtual_machine;
+
+pub mod lazy_transpiler;
+#[path = "VmHandle.rs"]
+pub mod vm_handle;
+pub use self::virtual_machine as VirtualMachine;
+pub use self::virtual_machine::InitOptions as VirtualMachineInitOptions;
+pub use self::vm_handle::{ConcurrentPoster, Posted, Ticket, VmBound, VmHandle};
+
+#[path = "ModuleLoader.rs"]
+pub mod module_loader;
+pub use self::module_loader as ModuleLoader;
+
+pub type ErrorableResolvedSource = Errorable<ResolvedSource>;
+pub type ErrorableString = Errorable<bun_core::String>;
+
+#[path = "hot_reloader.rs"]
+pub mod hot_reloader;
+
+mod import_order;
+
+#[path = "RuntimeTranspilerCache.rs"]
+pub mod runtime_transpiler_cache;
+
+#[path = "RuntimeTranspilerStore.rs"]
+pub mod runtime_transpiler_store;
+pub use self::runtime_transpiler_store::RuntimeTranspilerStore;
+
+#[path = "web_worker.rs"]
+pub mod web_worker;
+pub use self::web_worker::WebWorker;
+
+// LAYERING: `Jest`/`TestScope`/`Expect`/`Snapshot` live in
+// `bun_runtime::test_runner` — a forward-dep on `bun_runtime`, which itself
+// depends on `bun_jsc`, so aliasing them here would be a hard cycle. Callers
+// reference `bun_runtime::test_runner::{jest, expect, snapshot}` directly
+// instead of routing through `bun_jsc`. No alias is exported here.
+
+pub use self::js_property_iterator::{
+    JSPropertyIterator, JSPropertyIteratorOptions, PropertyIteratorOptions,
+};
+
+#[path = "event_loop.rs"]
+pub mod event_loop;
+pub use self::event_loop as EventLoop;
+pub mod job;
+pub use self::event_loop::{
+    ConcurrentCppTask, ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
+    GarbageCollectionController, MiniEventLoop, PosixSignalTask, Stopped, Task, WorkPool,
+    WorkPoolTask,
+};
+pub use self::job::{Completion, Job, JobContext, JsPtr, JsThread};
+
+pub use self::array_buffer::JSTypedArrayBytesDeallocator;
+
+// ──────────────────────────────────────────────────────────────────────────
+// Core webcore data types (Blob/Store/BuildArtifact) and node path types,
+// moved DOWN from `bun_runtime` so lower-tier crates (`bun_bundler_jsc`,
+// `bun_http_jsc`, `bun_js_parser_jsc`, `bun_sql_jsc`) can name them without a
+// forward dep. `bun_runtime::webcore` re-exports these and layers behaviour
+// (S3 I/O, streaming, Body mixin, JS host-fns) on top.
+//
+// `Request`/`Response` are NOT defined here: their Body-mixin behaviour is
+// inseparable from `bun_runtime` (streams/fetch). Code that needs to downcast
+// a `JSValue` to `Request`/`Response` lives in `bun_runtime`.
+// ──────────────────────────────────────────────────────────────────────────
+#[path = "node_path.rs"]
+pub mod node_path;
+#[path = "webcore_types.rs"]
+pub mod webcore_types;
+
+/// `jsc.WebCore` (deprecated alias) — only the data-shape subset
+/// that was hoisted to this tier. Reach for `bun_runtime::webcore` for the
+/// full API surface.
+#[allow(non_snake_case)]
+pub mod WebCore {
+    pub use crate::webcore_types::Blob;
+}
+pub mod webcore;
+/// `jsc.Node` (deprecated alias) — `PathLike`/`PathOrFileDescriptor`
+/// hoisted to this tier; full `bun.api.node` lives in `bun_runtime::node`.
+#[allow(non_snake_case)]
+pub mod Node {
+    /// `bun.api.node.ErrorCode` — the Node-compat `ERR_*` codes.
+    pub use crate::ErrorCode;
+    pub use crate::node_path::*;
+}
+pub use self::Node as node;
+
+/// Opt-in `BUN_DEBUG_JSC=1` trace of every FFI binding entry.
+///
+/// LAYERING: the `JSC` scoped logger lives in `bun_core::Global::JSC_SCOPE` (it
+/// has no jsc dep) so lower-tier crates can mark bindings without depending on
+/// `bun_jsc`. This fn is the thin wrapper exposed for in-crate use.
+///
+/// Note: `#[track_caller]` only surfaces file/line, so no function name is
+/// logged. Prefer the `mark_binding!()` macro form (re-exported above) which
+/// captures `module_path!()` at the call site.
+#[track_caller]
+#[inline]
+pub fn mark_binding() {
+    if bun_core::env::IS_DEBUG && bun_core::Global::JSC_SCOPE.is_visible() {
+        let loc = core::panic::Location::caller();
+        bun_core::Global::JSC_SCOPE.log(format_args!("[jsc] ({}:{})\n", loc.file(), loc.line()));
+    }
+}
+
+/// Extension trait providing JSC-aware methods on `bun_sys::Error` (`bun.sys.Error`).
+pub trait SysErrorJsc {
+    fn to_system_error(&self) -> SystemError;
+    fn to_js(&self, global: &JSGlobalObject) -> JSValue;
+    fn throw(&self, global: &JSGlobalObject) -> JsError;
+}
+impl SysErrorJsc for bun_sys::Error {
+    #[cold]
+    #[inline(never)]
+    fn to_system_error(&self) -> SystemError {
+        SystemError::from(bun_sys::Error::to_system_error(self))
+    }
+    #[cold]
+    #[inline(never)]
+    fn to_js(&self, global: &JSGlobalObject) -> JSValue {
+        <Self as SysErrorJsc>::to_system_error(self).to_error_instance(global)
+    }
+    #[cold]
+    #[inline(never)]
+    fn throw(&self, global: &JSGlobalObject) -> JsError {
+        global.throw_value(<Self as SysErrorJsc>::to_js(self, global))
+    }
+}
+
+/// Extension trait providing JSC-aware methods on `bun_ast::Log`.
+pub trait LogJsc {
+    fn to_js(
+        &self,
+        global: &JSGlobalObject,
+        message: core::fmt::Arguments<'_>,
+    ) -> JsResult<JSValue>;
+    fn to_js_array(&self, global: &JSGlobalObject) -> JsResult<JSValue>;
+    /// Unlike `to_js`, always produces an `AggregateError`.
+    fn to_js_aggregate_error(
+        &self,
+        global: &JSGlobalObject,
+        message: core::fmt::Arguments<'_>,
+    ) -> JsResult<JSValue>;
+}
+/// Wrap a single `Msg` in
+/// either a `BuildMessage` or `ResolveMessage` JS cell, dispatching on metadata.
+fn msg_to_js(msg: &bun_ast::Msg, global: &JSGlobalObject) -> JSValue {
+    match msg.metadata {
+        bun_ast::Metadata::Build | bun_ast::Metadata::TypeScript { .. } => {
+            BuildMessage::create(global, msg.clone())
+        }
+        bun_ast::Metadata::Resolve(_) => ResolveMessage::create(global, msg, b""),
+    }
+}
+impl LogJsc for bun_ast::Log {
+    fn to_js(
+        &self,
+        global: &JSGlobalObject,
+        message: core::fmt::Arguments<'_>,
+    ) -> JsResult<JSValue> {
+        // Cap at 256 — the consumer's stack buffer holds at most 256 JSValues.
+        self.msgs.with_taken(|msgs| match msgs.len().min(256) {
+            0 => Ok(JSValue::UNDEFINED),
+            1 => Ok(msg_to_js(&msgs[0], global)),
+            count => {
+                // On-stack array: conservative GC stack scan keeps these
+                // JSValues alive until `create_aggregate_error` stores them;
+                // a heap `Vec` is invisible to the scan, so a GC triggered by
+                // a later `msg_to_js` could sweep the earlier wrappers.
+                let mut errors_stack: [JSValue; 256] = [JSValue::default(); 256];
+                for (i, msg) in msgs[0..count].iter().enumerate() {
+                    errors_stack[i] = msg_to_js(msg, global);
+                }
+                global.create_aggregate_error(&errors_stack[..count], message)
+            }
+        })
+    }
+    fn to_js_array(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        self.msgs.with_taken(|msgs| {
+            JSValue::create_array_from_iter(global, msgs.iter(), |msg| Ok(msg_to_js(msg, global)))
+        })
+    }
+    fn to_js_aggregate_error(
+        &self,
+        global: &JSGlobalObject,
+        message: core::fmt::Arguments<'_>,
+    ) -> JsResult<JSValue> {
+        global.create_aggregate_error_with_array(self.to_js_array(global)?, message)
+    }
+}
+
+/// Extension trait so callers can write `MAP.from_js(global, value)`.
+pub trait ComptimeStringMapExt<V: Copy> {
+    fn from_js(&'static self, global: &JSGlobalObject, input: JSValue) -> JsResult<Option<V>>;
+}
+impl<M> ComptimeStringMapExt<M::Value> for M
+where
+    M: bun_core::comptime_string_map::ComptimeStringMap,
+    M::Value: Copy,
+{
+    fn from_js(
+        &'static self,
+        global: &JSGlobalObject,
+        input: JSValue,
+    ) -> JsResult<Option<M::Value>> {
+        comptime_string_map_jsc::from_js(self, global, input)
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// BuildMessage / ResolveMessage / ZigException::Holder / JsClass.
+// ──────────────────────────────────────────────────────────────────────────
+#[path = "BuildMessage.rs"]
+pub mod build_message;
+pub use self::build_message::BuildMessage;
+
+#[path = "ResolveMessage.rs"]
+pub mod resolve_message;
+pub use self::resolve_message::ResolveMessage;
+
+pub use self::zig_exception::ZigException;
+
+/// What bindgen implements for the struct of a class (`docs/project/bindgen.mdx`).
+pub trait JsClass: Sized {
+    fn to_js(self, global: &JSGlobalObject) -> JSValue;
+    fn from_js(value: &JSValue) -> Option<WrapperGuard<'_, Self>>;
+    /// Only an instance with the structure of the class: no subclass, no own property.
+    fn from_js_direct(value: &JSValue) -> Option<WrapperGuard<'_, Self>>;
+}
+
+/// Track whether an object should keep the event loop alive
+#[derive(Default)]
+pub struct Ref {
+    pub has: core::cell::Cell<bool>,
+}
+
+impl Ref {
+    pub fn unref(&self, vm: &virtual_machine::VirtualMachine) {
+        if !self.has.get() {
+            return;
+        }
+        self.has.set(false);
+        vm.active_tasks.update(|n| n - 1);
+    }
+
+    pub fn r#ref(&self, vm: &virtual_machine::VirtualMachine) {
+        if self.has.get() {
+            return;
+        }
+        self.has.set(true);
+        vm.active_tasks.update(|n| n + 1);
+    }
+}
+
+impl Drop for Ref {
+    fn drop(&mut self) {
+        self.unref(virtual_machine::VirtualMachine::get());
+    }
+}
+
+/// Legacy alias for [`ErrorCode`] (`src/jsc/ErrorCode.rs`) — the same type
+/// under both names.
+pub type Error = ErrorCode;
+
+/// Maximum Date in JavaScript is less than Number.MAX_SAFE_INTEGER (u52).
+pub const INIT_TIMESTAMP: JSTimeType = (1u64 << 52) - 1;
+pub type JSTimeType = u64;
+
+/// Compute in `i128` first so the
+/// `sec * 1000` widening cannot overflow `isize`, then cast to `u64`
+/// (non-negative inputs) before masking to 52 bits.
+pub fn to_js_time(sec: isize, nsec: isize) -> JSTimeType {
+    const MS_PER_S: i128 = bun_core::time::MS_PER_S as i128;
+    let millisec = (nsec as i128) / bun_core::time::NS_PER_MS as i128;
+    let total = (sec as i128) * MS_PER_S + millisec;
+    (total as u64) & ((1u64 << 52) - 1)
+}
+
+pub const MAX_SAFE_INTEGER: i64 = 9007199254740991;
+pub const MIN_SAFE_INTEGER: i64 = -9007199254740991;
+
+unsafe extern "C" {
+    fn JSCInitialize(
+        env: *const *const c_char,
+        count: usize,
+        cb: extern "C" fn(name: bun_core::ffi::FfiSlice<'_>),
+        eval_mode: bool,
+        one_shot_startup: bool,
+        short_lived_globals: bool,
+        runs_compiled_code: bool,
+        locks_builtins: bool,
+        is_compiler: bool,
+    );
+    fn JSC__useOptionsForConfiguration(env: *const *const c_char, count: usize);
+    fn JSC__useOptionsForFewLintVMs(env: *const *const c_char, count: usize);
+    fn JSC__useOptionsForVMPerThread(
+        env: *const *const c_char,
+        count: usize,
+        are_short_lived: bool,
+    );
+}
+
+#[path = "generated_bindgen.rs"]
+pub(crate) mod generated_bindgen;

@@ -1,0 +1,724 @@
+//! Thin Rust wrappers over the statically-linked image codecs and the
+//! highway resize/rotate kernels. Everything works on RGBA8 — decoders are
+//! told to emit RGBA, encoders are fed RGBA, so Image.rs never branches on
+//! channel layout.
+
+use bun_core::bytes_at;
+use core::ffi::c_int;
+
+// Per-format implementations live in their own files; codecs.rs is the
+// dispatch surface only.
+pub(crate) use super::codec_bmp as bmp;
+pub(crate) use super::codec_gif as gif;
+pub(crate) use super::codec_jpeg as jpeg;
+pub(crate) use super::codec_png as png;
+pub(crate) use super::codec_webp as webp;
+
+/// Optional OS-native backend. Absent on Linux (and any platform we haven't
+/// written one for) so the dispatch in `decode`/`encode` compiles away. The
+/// backend module is only `use`d inside the matching cfg arm so non-target
+/// platforms never see its symbols. Exposed for `Image.fromClipboard()`.
+#[cfg(target_os = "macos")]
+pub(crate) use super::backend_coregraphics as system_backend;
+#[cfg(windows)]
+pub(crate) use super::backend_wic as system_backend;
+
+/// `true` on platforms where `system_backend` is present.
+const HAS_SYSTEM_BACKEND: bool = cfg!(any(target_os = "macos", windows));
+
+/// Process-global selector exposed as `Bun.Image.backend`.
+///
+/// `.system` (default on darwin/windows) is the perf-optimal hybrid:
+///   • jpeg/png/webp decode+encode → static codecs (bun_jpeg/bun_png/bun_webp).
+///     Profiling on M-series found ImageIO no faster: Huffman/inflate
+///     dominate and aren't AMX-amenable, and ImageIO bottoms out in stock
+///     libz (measured against zlib-ng). Keeping these static also makes output bytes
+///     and the `quality` scale match Linux.
+///   • lanczos3 resize, rotate90, flip → vImage (AMX, ~3-6× the Highway
+///     kernel on the geometry step).
+///   • heic/avif decode+encode → ImageIO/WIC (no static codec).
+///
+/// `.bun` skips the OS layer entirely (Highway geometry, heic/avif throw)
+/// so behaviour is byte-identical to a Linux build.
+///
+/// Unsynchronised: written from JS, read from WorkPool — a torn read of a
+/// 1-byte enum is fine and the worst case is one task using the previous
+/// mode.
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub enum Backend {
+    System = 0,
+    Bun = 1,
+}
+bun_core::comptime_string_map! {
+    pub(crate) static BACKEND_MAP: Backend = {
+        b"system" => Backend::System,
+        b"bun" => Backend::Bun,
+    };
+}
+
+impl bun_jsc::FromJsEnum for Backend {
+    fn from_js_value(
+        v: bun_jsc::JSValue,
+        global: &bun_jsc::JSGlobalObject,
+        property_name: &'static str,
+    ) -> bun_jsc::JsResult<Self> {
+        v.to_enum_from_map(global, property_name, &BACKEND_MAP, "'system' or 'bun'")
+    }
+}
+
+// Read from WorkPool threads + written from JS; a torn read of a 1-byte enum
+// is harmless, so a relaxed atomic is sufficient.
+pub(crate) static BACKEND: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(if HAS_SYSTEM_BACKEND {
+        Backend::System as u8
+    } else {
+        Backend::Bun as u8
+    });
+
+/// Runtime half of the dispatch check; the compile-time half is the
+/// `#[cfg(any(target_os = "macos", windows))]` gate at each call site (types
+/// can't be runtime-conditional, so the two stay separate). On platforms with
+/// no backend the cfg is compile-time dead and this is never referenced.
+#[cfg(any(target_os = "macos", windows))]
+#[inline]
+fn use_system() -> bool {
+    BACKEND.load(core::sync::atomic::Ordering::Relaxed) == Backend::System as u8
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Format {
+    Jpeg,
+    Png,
+    Webp,
+    /// System-backend-only on macOS/Windows; no static codec.
+    Heic,
+    /// System-backend-only on macOS/Windows; no static codec.
+    Avif,
+    /// Decode-only. Static `BI_RGB`/`BI_BITFIELDS` parser everywhere; the
+    /// system backend is tried first (covers RLE/JPEG-in-BMP). The Windows
+    /// clipboard's `CF_DIB`/`CF_DIBV5` is exactly this.
+    Bmp,
+    /// Decode-only via system backend (ImageIO/WIC); no static codec.
+    /// macOS pasteboard's preferred representation for screenshots.
+    Tiff,
+    /// Decode-only, first frame. Static LZW decoder everywhere; system
+    /// backend tried first (handles disposal/animation we don't).
+    Gif,
+}
+
+impl Format {
+    pub(crate) fn sniff(bytes: &[u8]) -> Option<Format> {
+        if matches!(bytes, [0xFF, 0xD8, 0xFF, ..]) {
+            return Some(Format::Jpeg);
+        }
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(Format::Png);
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return Some(Format::Webp);
+        }
+        if matches!(bytes, [b'B', b'M', ..]) {
+            return Some(Format::Bmp);
+        }
+        if bytes.len() >= 4 && (&bytes[0..4] == b"II*\x00" || &bytes[0..4] == b"MM\x00*") {
+            return Some(Format::Tiff);
+        }
+        if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+            return Some(Format::Gif);
+        }
+        // ISO BMFF: u32be box-size · "ftyp" · major-brand · minor-version ·
+        // compatible-brands… HEIC and AVIF share this container; the brands
+        // distinguish them. `mif1`/`msf1` are codec-agnostic MIAF structural
+        // brands that appear in BOTH, so they can't decide on first sight —
+        // scan the whole brand list and let a codec-specific brand win.
+        if bytes.len() >= 16 && &bytes[4..8] == b"ftyp" {
+            let box_: usize = bytes
+                .len()
+                .min(16usize.max(u32::from_be_bytes(bytes_at(bytes, 0)) as usize));
+            let mut miaf = false;
+            let mut off: usize = 8;
+            while off + 4 <= box_ {
+                if off == 12 {
+                    off += 4;
+                    continue; // minor_version
+                }
+                let b = &bytes[off..off + 4];
+                if b == b"avif" || b == b"avis" {
+                    return Some(Format::Avif);
+                }
+                if b == b"heic" || b == b"heix" || b == b"hevc" || b == b"hevx" {
+                    return Some(Format::Heic);
+                }
+                if b == b"mif1" || b == b"msf1" {
+                    miaf = true;
+                }
+                off += 4;
+            }
+            if miaf {
+                return Some(Format::Heic); // MIAF with no codec brand → assume HEVC
+            }
+        }
+        None
+    }
+
+    /// Best-effort extension → format for `.write(path)`'s default. Only the
+    /// final dotted segment is considered; case-insensitive. Returns `None`
+    /// when there's no extension or it's not one we recognise.
+    pub(crate) fn from_extension(path: &[u8]) -> Option<Format> {
+        let dot = bun_core::strings::last_index_of_char(path, b'.')?;
+        let mut buf = [0u8; 5];
+        let src = &path[dot + 1..];
+        let n = src.len().min(buf.len());
+        buf[..n].copy_from_slice(&src[..n]);
+        for b in &mut buf[..n] {
+            b.make_ascii_lowercase();
+        }
+        EXT_MAP.get(&buf[..n]).copied()
+    }
+
+    pub(crate) fn mime(self) -> &'static bun_core::ZStr {
+        match self {
+            Format::Jpeg => bun_core::zstr!("image/jpeg"),
+            Format::Png => bun_core::zstr!("image/png"),
+            Format::Webp => bun_core::zstr!("image/webp"),
+            Format::Heic => bun_core::zstr!("image/heic"),
+            Format::Avif => bun_core::zstr!("image/avif"),
+            Format::Bmp => bun_core::zstr!("image/bmp"),
+            Format::Tiff => bun_core::zstr!("image/tiff"),
+            Format::Gif => bun_core::zstr!("image/gif"),
+        }
+    }
+}
+
+bun_core::comptime_string_map! {
+    static EXT_MAP: Format = {
+        b"jpg" => Format::Jpeg,  b"jpeg" => Format::Jpeg, b"png" => Format::Png,
+        b"webp" => Format::Webp, b"heic" => Format::Heic, b"heif" => Format::Heic,
+        b"avif" => Format::Avif, b"bmp" => Format::Bmp,   b"gif" => Format::Gif,
+        b"tif" => Format::Tiff,  b"tiff" => Format::Tiff,
+    };
+}
+
+#[derive(Default)]
+pub(crate) struct Decoded {
+    pub(crate) rgba: Vec<u8>, // global allocator (mimalloc)
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// ICC color profile bytes pulled from the source container (JPEG APP2,
+    /// PNG iCCP, WebP ICCP), global-allocator-owned. `None` when the
+    /// source didn't carry one or the decode path doesn't extract it —
+    /// BMP/GIF (no ICC chunk) and system backends (which already colour-
+    /// manage into sRGB during decode, so the profile is no longer
+    /// needed). The image pipeline hands this straight to the matching
+    /// encoder — the RGBA buffer is NOT converted to sRGB, so the bytes
+    /// only have their intended colour meaning when the profile travels
+    /// with them. Dropping it on a Display-P3 / Adobe RGB / XYB source
+    /// would reinterpret the values as sRGB and visibly shift the
+    /// colours. See issue #30197.
+    pub(crate) icc_profile: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
+pub enum Error {
+    #[error("UnknownFormat")]
+    UnknownFormat,
+    #[error("DecodeFailed")]
+    DecodeFailed,
+    #[error("EncodeFailed")]
+    EncodeFailed,
+    /// width × height exceeds the caller's `max_pixels` guard. This is the
+    /// decompression-bomb defence — checked AFTER reading the header but
+    /// BEFORE allocating the full RGBA buffer.
+    #[error("TooManyPixels")]
+    TooManyPixels,
+    /// HEIC/AVIF on a platform with no system backend (Linux), or the system
+    /// backend declined and there's no static codec to fall back to.
+    #[error("UnsupportedOnPlatform")]
+    UnsupportedOnPlatform,
+    #[error("OutOfMemory")]
+    OutOfMemory,
+}
+
+bun_core::oom_from_alloc!(Error);
+
+/// Sharp's default: 0x3FFF * 0x3FFF ≈ 268 MP. A single RGBA8 frame at this
+/// cap is ~1 GiB, which is already past where you'd want to be.
+pub(crate) const DEFAULT_MAX_PIXELS: u64 = 0x3FFF * 0x3FFF;
+
+/// Hint from the pipeline about the eventual output size. JPEG can do M/8
+/// IDCT scaling for free, so when we know the resize target up front we
+/// decode at the smallest factor that still ≥ the target — skipping most of
+/// the IDCT work AND shrinking the RGBA buffer the resize pass touches. This
+/// is the same trick Sharp/libvips use and is where most of the perf gap was.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct DecodeHint {
+    /// Final output dims (after rotate). 0 = "no resize, full decode".
+    pub(crate) target_w: u32,
+    pub(crate) target_h: u32,
+}
+
+pub(crate) fn decode(bytes: &[u8], max_pixels: u64, hint: DecodeHint) -> Result<Decoded, Error> {
+    let fmt = Format::sniff(bytes).ok_or(Error::UnknownFormat)?;
+    match fmt {
+        Format::Jpeg => jpeg::decode(bytes, max_pixels, hint),
+        Format::Png => png::decode(bytes, max_pixels),
+        Format::Webp => webp::decode(bytes, max_pixels),
+        // Static codecs cover everything we ship; profiling on M-series showed
+        // ImageIO is no faster (for JPEG, Huffman is the
+        // bottleneck and isn't vectorisable; for PNG, zlib-ng beat ImageIO's
+        // system libz). The OS backend is purely a *capability* fallback for
+        // containers we don't link a decoder for — and `backend == .bun` opts
+        // out of even that so behaviour is identical to Linux.
+        Format::Heic | Format::Avif | Format::Tiff => match decode_via_system(bytes, max_pixels)? {
+            Some(d) => Ok(d),
+            None => Err(Error::UnsupportedOnPlatform),
+        },
+        // BMP/GIF have static decoders so Linux (and `backend == .bun`) work;
+        // the system backend is tried first because ImageIO/WIC handle the
+        // long tail (RLE BMP, animated GIF disposal, etc.) we don't.
+        Format::Bmp => match decode_via_system(bytes, max_pixels)? {
+            Some(d) => Ok(d),
+            None => bmp::decode(bytes, max_pixels),
+        },
+        Format::Gif => {
+            let mut d = match decode_via_system(bytes, max_pixels)? {
+                Some(d) => d,
+                None => gif::decode(bytes, max_pixels)?,
+            };
+            // GIF transparency is a binary palette-index flag — the RGB at
+            // α=0 is whatever the colour-table slot happened to hold and has
+            // no defined meaning. The static decoder (codec_gif.rs) emits
+            // `[0,0,0,0]` and ImageIO does the
+            // same, but WIC's indexed→32bppRGBA converter expands the palette
+            // entry verbatim, leaving the original RGB with α=0. Normalise
+            // here so
+            // every backend yields identical bytes for the same GIF.
+            for px in d.rgba.as_chunks_mut::<4>().0 {
+                if px[3] == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                }
+            }
+            Ok(d)
+        }
+    }
+}
+
+// `Result<Option<Decoded>, Error>` where `Ok(None)` = BackendUnavailable.
+fn decode_via_system(_bytes: &[u8], _max_pixels: u64) -> Result<Option<Decoded>, Error> {
+    #[cfg(any(target_os = "macos", windows))]
+    if use_system() {
+        return system_backend::BackendError::split(system_backend::decode(_bytes, _max_pixels));
+    }
+    Ok(None)
+}
+
+#[inline]
+pub(crate) fn guard(w: u32, h: u32, max_pixels: u64) -> Result<(), Error> {
+    // u64 mul cannot overflow from two u32 factors.
+    if (w as u64) * (h as u64) > max_pixels {
+        return Err(Error::TooManyPixels);
+    }
+    Ok(())
+}
+
+pub(crate) struct Probe {
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Header-only dimensions probe for `.metadata()`. Decoding the full RGBA for
+/// a 1920×1080 PNG just to read the IHDR is ~70× slower than Sharp; this reads
+/// the few bytes each format needs and stops. Still subject to `max_pixels` so
+/// metadata() and bytes() agree on what's "too big".
+pub(crate) fn probe(bytes: &[u8], max_pixels: u64) -> Result<Probe, Error> {
+    let fmt = Format::sniff(bytes).ok_or(Error::UnknownFormat)?;
+    let w: u32;
+    let h: u32;
+    match fmt {
+        Format::Png => {
+            // sig(8) · IHDR{len(4) type(4) w(4) h(4) ...}
+            if bytes.len() < 24 {
+                return Err(Error::DecodeFailed);
+            }
+            w = u32::from_be_bytes(bytes_at(bytes, 16));
+            h = u32::from_be_bytes(bytes_at(bytes, 20));
+        }
+        Format::Jpeg => (w, h) = jpeg::dimensions(bytes)?,
+        Format::Webp => (w, h) = webp::dimensions(bytes)?,
+        Format::Bmp => {
+            let ih = bmp::parse_header(bytes)?;
+            w = ih.width;
+            h = ih.height;
+        }
+        // The decoder sizes its output from the first frame, not from the logical screen.
+        Format::Gif => match gif::first_frame(bytes) {
+            Ok(frame) => {
+                w = frame.width;
+                h = frame.height;
+            }
+            // No frame to decode, e.g. only the start of a file.
+            Err(_) => {
+                // sig(6) · LSD: w(u16le) h(u16le) …
+                if bytes.len() < 10 {
+                    return Err(Error::DecodeFailed);
+                }
+                w = u16::from_le_bytes(bytes_at(bytes, 6)) as u32;
+                h = u16::from_le_bytes(bytes_at(bytes, 8)) as u32;
+            }
+        },
+        Format::Tiff | Format::Heic | Format::Avif => {
+            // ImageIO reads the dimensions from the container; the codec only runs in decode().
+            #[cfg(not(target_os = "macos"))]
+            return Err(Error::UnsupportedOnPlatform);
+            #[cfg(target_os = "macos")]
+            {
+                if !use_system() {
+                    return Err(Error::UnsupportedOnPlatform);
+                }
+                match system_backend::BackendError::split(system_backend::probe(bytes, max_pixels))
+                {
+                    Ok(Some((pw, ph))) => {
+                        w = pw;
+                        h = ph;
+                    }
+                    Ok(None) => return Err(Error::UnsupportedOnPlatform),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    // The PNG/JPEG/BMP specs all cap each dimension at 2³¹−1; a header with
+    // a larger u32 value is corrupt regardless of `maxPixels`. Reject here so
+    // the i32 `last_width`/`last_height` casts downstream can't trap on a
+    // 24-byte hostile IHDR.
+    if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
+        return Err(Error::DecodeFailed);
+    }
+    guard(w, h, max_pixels)?;
+    Ok(Probe {
+        format: fmt,
+        width: w,
+        height: h,
+    })
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct EncodeOptions {
+    pub(crate) format: Format,
+    /// 0–100 for JPEG/WebP-lossy. Ignored for PNG.
+    pub(crate) quality: u8,
+    /// WebP only: emit lossless VP8L instead of lossy VP8.
+    pub(crate) lossless: bool,
+    /// PNG only: zlib level 0–9. -1 = zlib's default.
+    pub(crate) compression_level: i8,
+    /// PNG only: quantize to ≤ `colors` and emit an indexed PNG.
+    pub(crate) palette: bool,
+    pub(crate) colors: u16,
+    /// PNG palette only: Floyd–Steinberg error-diffusion dither.
+    pub(crate) dither: bool,
+    /// JPEG only: emit a progressive scan script (coarse-to-fine render).
+    pub(crate) progressive: bool,
+    /// JPEG only: lower the quality from `quality` to fit this size.
+    pub(crate) max_bytes: Option<u64>,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            format: Format::Png, // arbitrary; callers set it at construction
+            quality: 80,
+            lossless: false,
+            compression_level: -1,
+            palette: false,
+            colors: 256,
+            dither: false,
+            progressive: false,
+            max_bytes: None,
+        }
+    }
+}
+
+/// Whether an ICC profile has a header, and that is of gray, CMYK or anything else that is not RGB (ICC.1:2022, 7.2).
+fn is_for_other_than_rgb(icc_profile: &[u8]) -> bool {
+    let (color_space, signature) = (icc_profile.get(16..20), icc_profile.get(36..40));
+    signature == Some(b"acsp") && color_space != Some(b"RGB ")
+}
+
+/// `icc` is the ICC profile to embed in the output container (JPEG APP2, PNG
+/// iCCP, WebP ICCP). `None` ⇒ no profile chunk/marker is written. The
+/// pipeline forwards this from the decode step so a non-sRGB source
+/// (P3, Adobe RGB, XYB/Jpegli) preserves its colour meaning through
+/// re-encode.
+pub(crate) fn encode(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    opts: EncodeOptions,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>, Error> {
+    // Every encoder writes RGB.
+    let icc = icc.filter(|profile| !is_for_other_than_rgb(profile));
+    match opts.format {
+        Format::Jpeg => {
+            let at = |quality| jpeg::encode(rgba, width, height, quality, opts.progressive, icc);
+            match opts.max_bytes {
+                Some(max_bytes) => jpeg::encode_within(max_bytes, opts.quality, at),
+                None => at(opts.quality),
+            }
+        }
+        // PNG carries iCCP on both truecolour and indexed images — quantise
+        // operates on raw RGB numbers without converting colour spaces, so
+        // the palette entries are still in the source space and need the
+        // profile to be interpreted correctly (see PNG spec §11.3.3.3).
+        Format::Png => {
+            if opts.palette {
+                png::encode_indexed(
+                    rgba,
+                    width,
+                    height,
+                    opts.compression_level,
+                    opts.colors,
+                    opts.dither,
+                    icc,
+                )
+            } else {
+                png::encode(rgba, width, height, opts.compression_level, icc)
+            }
+        }
+        Format::Webp => webp::encode(rgba, width, height, opts.quality, opts.lossless, icc),
+        // Same routing rationale as decode(): the OS encoder is a capability
+        // fallback, not a fast path — ImageIO's quality scale doesn't match
+        // libjpeg's, and it can't honour compressionLevel/palette/
+        // lossless, so using it for jpeg/png/webp would make output bytes
+        // diverge from Linux for no speed win.
+        Format::Heic | Format::Avif => {
+            #[cfg(any(target_os = "macos", windows))]
+            if use_system() {
+                return match system_backend::BackendError::split(system_backend::encode(
+                    rgba, width, height, &opts,
+                )) {
+                    Ok(Some(buf)) => Ok(buf),
+                    // BackendUnavailable collapses into UnsupportedOnPlatform.
+                    Ok(None) => Err(Error::UnsupportedOnPlatform),
+                    Err(e) => Err(e),
+                };
+            }
+            Err(Error::UnsupportedOnPlatform)
+        }
+        // Decode-only formats — no .bmp()/.tiff()/.gif() chain methods, so the
+        // pipeline never sets these on EncodeOptions.format. Exhaustiveness
+        // arm only.
+        Format::Bmp | Format::Tiff | Format::Gif => Err(Error::UnsupportedOnPlatform),
+    }
+}
+
+// ───────────────────────────── highway kernels ──────────────────────────────
+
+#[repr(i32)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Filter {
+    Box = 0,
+    Bilinear = 1,
+    Lanczos3 = 2,
+    Mitchell = 3,
+    Nearest = 4,
+    Cubic = 5, // Catmull-Rom
+    Lanczos2 = 6,
+    Mks2013 = 7, // Magic Kernel Sharp
+    Mks2021 = 8,
+}
+
+bun_core::comptime_string_map! {
+    /// `JSValue.toEnum` lookup table. Hand-listed (not `ComptimeEnumMap`) so
+    /// Sharp's `'linear'` alias can map to `.bilinear`; the auto-generated
+    /// error message still lists only the canonical tags.
+    pub(crate) static FILTER_MAP: Filter = {
+        b"box" => Filter::Box,
+        b"bilinear" => Filter::Bilinear,
+        b"linear" => Filter::Bilinear,
+        b"lanczos3" => Filter::Lanczos3,
+        b"mitchell" => Filter::Mitchell,
+        b"nearest" => Filter::Nearest,
+        b"cubic" => Filter::Cubic,
+        b"lanczos2" => Filter::Lanczos2,
+        b"mks2013" => Filter::Mks2013,
+        b"mks2021" => Filter::Mks2021,
+    };
+}
+
+unsafe extern "C" {
+    safe fn bun_image_resize_scratch_size(
+        src_w: i32,
+        src_h: i32,
+        dst_w: i32,
+        dst_h: i32,
+        filter: i32,
+    ) -> usize;
+    fn bun_image_resize_rgba8(
+        src: *const u8,
+        src_w: i32,
+        src_h: i32,
+        dst: *mut u8,
+        dst_w: i32,
+        dst_h: i32,
+        filter: i32,
+        scratch: *mut u8,
+    ) -> c_int;
+    fn bun_image_rotate_rgba8(src: *const u8, w: i32, h: i32, dst: *mut u8, deg: i32);
+    fn bun_image_flip_rgba8(src: *const u8, w: i32, h: i32, dst: *mut u8, horiz: i32);
+    fn bun_image_modulate_rgba8(buf: *mut u8, len: usize, brightness: f32, saturation: f32);
+}
+
+/// In-place brightness/saturation. brightness multiplies V (so 1.0 is
+/// identity); saturation linearly interpolates each channel toward the pixel's
+/// luma (0 = greyscale, 1 = identity, >1 = boost).
+pub(crate) fn modulate(rgba: &mut [u8], brightness: f32, saturation: f32) {
+    // SAFETY: ptr+len from a valid slice; C++ kernel writes within bounds.
+    unsafe { bun_image_modulate_rgba8(rgba.as_mut_ptr(), rgba.len(), brightness, saturation) }
+}
+
+fn try_with_capacity(capacity: usize) -> Result<Vec<u8>, Error> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(capacity)
+        .map_err(|_| Error::OutOfMemory)?;
+    Ok(vec)
+}
+
+pub(crate) fn resize(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    f: Filter,
+) -> Result<Vec<u8>, Error> {
+    // Only `backend_coregraphics` provides
+    // scale/rotate/flip (vImage); WIC has decode/encode only.
+    #[cfg(target_os = "macos")]
+    if use_system() {
+        match system_backend::BackendError::split(system_backend::scale(src, sw, sh, dw, dh, f)) {
+            Ok(Some(out)) => return Ok(out),
+            Ok(None) => {} // BackendUnavailable → fall through
+            Err(e) => return Err(e),
+        }
+    }
+    // ONE allocation for output + the kernel's scratch arena (intermediate
+    // dst_w×src_h×4 row buffer + spans/weights tables). Zero mallocs in the
+    // C++; mimalloc here is faster than libc, and the over-allocation rounds
+    // into the same size class as the row buffer alone.
+    let out_sz: usize = (dw as usize) * (dh as usize) * 4;
+    let [sw, sh, dw, dh] = [sw, sh, dw, dh].map(|side| i32::try_from(side).expect("int cast"));
+    let scratch_sz = bun_image_resize_scratch_size(sw, sh, dw, dh, f as i32);
+    let mut block = try_with_capacity(out_sz + scratch_sz)?;
+    // SAFETY: capacity = dst [0..out_sz) + scratch; the kernel fills scratch before reading it.
+    let rc = unsafe {
+        bun_image_resize_rgba8(
+            src.as_ptr(),
+            sw,
+            sh,
+            block.as_mut_ptr(),
+            dw,
+            dh,
+            f as i32,
+            block.as_mut_ptr().add(out_sz),
+        )
+    };
+    if rc != 0 {
+        return Err(Error::OutOfMemory);
+    }
+    // SAFETY: rc 0 means the vertical pass stored all dst_w×dst_h pixels, i.e. out_sz bytes.
+    unsafe { bun_core::vec::commit_spare(&mut block, out_sz) };
+    // Drop the scratch tail; mimalloc's shrink is in-place when the new size
+    // fits the same block, so this is free.
+    let _ = block.try_shrink_to_fit();
+    // PERF: Vec::shrink_to_fit may not be in-place — profile if hot.
+    Ok(block)
+}
+
+pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u16) -> Result<Decoded, Error> {
+    let (dw, dh): (u32, u32) = if degrees == 90 || degrees == 270 {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    #[cfg(target_os = "macos")]
+    if use_system() {
+        match system_backend::BackendError::split(system_backend::rotate(
+            src,
+            w,
+            h,
+            u32::from(degrees / 90),
+        )) {
+            Ok(Some(out)) => {
+                return Ok(Decoded {
+                    rgba: out,
+                    width: dw,
+                    height: dh,
+                    icc_profile: None,
+                });
+            }
+            Ok(None) => {} // BackendUnavailable → fall through
+            Err(e) => return Err(e),
+        }
+    }
+    let out_len = (dw as usize) * (dh as usize) * 4;
+    let mut out = try_with_capacity(out_len)?;
+    // SAFETY: src has w*h*4 bytes; out has dw*dh*4 bytes of capacity; degrees is multiple of 90.
+    unsafe {
+        bun_image_rotate_rgba8(
+            src.as_ptr(),
+            i32::try_from(w).expect("int cast"),
+            i32::try_from(h).expect("int cast"),
+            out.as_mut_ptr(),
+            i32::from(degrees),
+        )
+    };
+    // SAFETY: the rotate kernel is a permutation that stores every one of the dw*dh dst pixels.
+    unsafe { bun_core::vec::commit_spare(&mut out, out_len) };
+    Ok(Decoded {
+        rgba: out,
+        width: dw,
+        height: dh,
+        icc_profile: None,
+    })
+}
+
+/// The values are the `horizontal` argument of the kernels.
+#[repr(i32)]
+#[derive(Copy, Clone)]
+pub(crate) enum Mirror {
+    Vertical = 0,
+    Horizontal = 1,
+}
+
+pub(crate) fn flip(src: &[u8], w: u32, h: u32, mirror: Mirror) -> Result<Vec<u8>, Error> {
+    #[cfg(target_os = "macos")]
+    if use_system() {
+        match system_backend::BackendError::split(system_backend::flip(src, w, h, mirror)) {
+            Ok(Some(out)) => return Ok(out),
+            Ok(None) => {} // BackendUnavailable → fall through
+            Err(e) => return Err(e),
+        }
+    }
+    let out_len = (w as usize) * (h as usize) * 4;
+    let mut out = try_with_capacity(out_len)?;
+    // SAFETY: src has w*h*4 bytes; out has w*h*4 bytes of capacity.
+    unsafe {
+        bun_image_flip_rgba8(
+            src.as_ptr(),
+            i32::try_from(w).expect("int cast"),
+            i32::try_from(h).expect("int cast"),
+            out.as_mut_ptr(),
+            mirror as i32,
+        )
+    };
+    // SAFETY: the flip kernel is a permutation that stores every one of the w*h dst pixels.
+    unsafe { bun_core::vec::commit_spare(&mut out, out_len) };
+    Ok(out)
+}

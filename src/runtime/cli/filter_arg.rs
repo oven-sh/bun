@@ -1,0 +1,332 @@
+use bstr::BStr;
+use bun_ast::{self, ExprData, Log};
+use bun_core::Global;
+use bun_core::Output;
+use bun_glob as glob;
+use bun_install::package_manager::workspace_selection::{
+    self, Candidate, NegatedWorkspaces, RootSelection, WorkspaceGraph, workspaces_entry,
+};
+use bun_parsers::json;
+use bun_paths::{Path, PathBuffer, dirname_or_root, without_trailing_sep};
+use bun_resolver::package_json::{IncludeDependencies, IncludeScripts};
+
+use crate::cli::Command;
+
+const SKIP_LIST: &[&[u8]] = &[
+    // skip hidden directories
+    b".",
+    // skip node_modules
+    b"node_modules",
+    // skip .git folder
+    b".git",
+];
+
+fn glob_ignore_fn(val: &[u8]) -> bool {
+    if val.is_empty() {
+        return false;
+    }
+
+    for skip in SKIP_LIST {
+        if val == *skip {
+            return true;
+        }
+    }
+
+    false
+}
+
+// The ignore filter is a runtime parameter on `init_with_cwd`, and
+// `DirEntryAccessor` lives in `bun_resolver` (it depends on the resolver's
+// DirEntry cache).
+type GlobWalker = glob::GlobWalker<bun_resolver::DirEntryAccessor, false>;
+
+fn get_candidate_package_patterns<'a>(
+    log: &Log,
+    out_patterns: &mut Vec<Box<[u8]>>,
+    negated: &mut NegatedWorkspaces,
+    workdir_: &[u8],
+    root_buf: &'a mut PathBuffer,
+) -> Result<&'a [u8], crate::Error> {
+    bun_ast::expr::data::Store::create();
+    bun_ast::stmt::data::Store::create();
+    let _store_guard = bun_ast::StoreResetGuard::new();
+
+    let mut workdir = workdir_;
+
+    // Labeled loop with an inner labeled block; `continue` → `break 'body`,
+    // `break` → `break 'walk`.
+    'walk: loop {
+        'body: {
+            let json_path = Path::resolve(&[workdir, b"package.json"]);
+
+            log.msgs.clear();
+            log.errors.set(0);
+            log.warnings.set(0);
+
+            // Note: `bun.sys.File.toSource` was MOVE_DOWN'd to `bun_ast::to_source`
+            // (T1 cannot name T2 — see src/sys/File.rs:446).
+            let json_source = match bun_ast::to_source(&json_path, Default::default()) {
+                Err(err) => match err.get_errno() {
+                    bun_sys::Errno::ENOENT
+                    | bun_sys::Errno::EACCES
+                    | bun_sys::Errno::EPERM
+                    | bun_sys::Errno::ENAMETOOLONG => break 'body,
+                    _ => return Err(err.into()),
+                },
+                Ok(source) => source,
+            };
+            // `defer allocator.free(json_source.contents)` — deleted; `json_source` owns its
+            // contents and drops at end of scope.
+
+            let parsed = json::ParsedJson::parse_package_json(&json_source, log)?;
+            let json = parsed.root;
+
+            let Some(prop) = json.as_property(b"workspaces") else {
+                break 'body;
+            };
+
+            let json_array = match prop.expr.data {
+                ExprData::EArrayJSON(arr) => arr,
+                ExprData::EObjectJSON(obj) => match (*obj).get(b"packages") {
+                    Some(bun_ast::e::JsonValue::Array(arr)) => *arr,
+                    _ => break 'walk,
+                },
+                _ => break 'walk,
+            };
+
+            for item in json_array.get().items() {
+                match item {
+                    bun_ast::e::JsonValue::String(pattern_str) => {
+                        let pattern_bytes = pattern_str.slice();
+                        if negated.take(pattern_bytes) {
+                            continue;
+                        }
+                        let entry = workspaces_entry(pattern_bytes);
+                        out_patterns.push([&entry[..], b"/package.json"].concat().into());
+                    }
+                    _ => {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error<r>: Failed to parse \"workspaces\" property: all items must be strings"
+                        );
+                        Global::exit(1);
+                    }
+                }
+            }
+
+            let parent_trimmed = without_trailing_sep(workdir);
+            root_buf[0..parent_trimmed.len()].copy_from_slice(parent_trimmed);
+            return Ok(&root_buf[0..parent_trimmed.len()]);
+        }
+
+        workdir = match bun_paths::dirname(workdir) {
+            Some(d) => d,
+            None => break 'walk,
+        };
+    }
+
+    // if we were not able to find a workspace root, we simply glob for all package.json files
+    out_patterns.push(Box::<[u8]>::from(b"**/package.json".as_slice()));
+    let root_dir = without_trailing_sep(workdir_);
+    root_buf[0..root_dir.len()].copy_from_slice(root_dir);
+    Ok(&root_buf[0..root_dir.len()])
+}
+
+pub(crate) struct WorkspacePackage {
+    pub(crate) package_json_path: Box<[u8]>,
+    pub(crate) dir: Box<[u8]>,
+    pub(crate) json: bun_resolver::PackageJSON,
+}
+
+pub(crate) struct SelectedPackages {
+    pub(crate) root_dir: Box<[u8]>,
+    pub(crate) packages: Vec<WorkspacePackage>,
+}
+
+/// Discovers the workspace packages under `cwd` and returns the ones `--filter` / `--workspaces` select, in discovery order.
+pub(crate) fn select_packages(
+    ctx: &Command::ContextData,
+    resolver: &mut bun_resolver::Resolver<'_>,
+    cwd: &[u8],
+) -> Result<SelectedPackages, crate::Error> {
+    let patterns: Vec<&[u8]> = if ctx.workspaces {
+        vec![b"*".as_slice()]
+    } else {
+        ctx.filters.iter().map(|f| &f[..]).collect()
+    };
+
+    let mut glob_patterns: Vec<Box<[u8]>> = Vec::new();
+    let mut negated = NegatedWorkspaces::default();
+    let mut root_buf = bun_paths::path_buffer_pool::get();
+    let root_dir: Box<[u8]> = get_candidate_package_patterns(
+        ctx.log,
+        &mut glob_patterns,
+        &mut negated,
+        cwd,
+        &mut root_buf,
+    )?
+    .into();
+
+    let mut discovered: Vec<WorkspacePackage> = Vec::new();
+    for_each_package_json(&glob_patterns, &negated, &root_dir, |package_json_path| {
+        let dir = without_trailing_sep(dirname_or_root(&package_json_path));
+        if ctx.workspaces && dir == &*root_dir {
+            return;
+        }
+        let Some(json) = bun_resolver::PackageJSON::parse::<{ IncludeDependencies::Main }>(
+            resolver,
+            dir,
+            bun_sys::Fd::invalid(),
+            None,
+            IncludeScripts::IncludeScripts,
+            None,
+        ) else {
+            bun_core::warn!(
+                "Failed to read {}, skipping this workspace package\n",
+                bun_core::fmt::quote(&*package_json_path),
+            );
+            return;
+        };
+        discovered.push(WorkspacePackage {
+            dir: dir.into(),
+            package_json_path,
+            json,
+        });
+    })?;
+
+    let posix_dirs: Vec<Box<[u8]>> = discovered
+        .iter()
+        .map(|p| workspace_selection::abs_posix_dir(&p.dir, b"."))
+        .collect();
+
+    let candidates: Vec<Candidate<'_>> = discovered
+        .iter()
+        .zip(&posix_dirs)
+        .map(|(p, dir)| Candidate {
+            name: &p.json.name,
+            abs_posix_dir: dir,
+            is_root: false,
+        })
+        .collect();
+
+    let graph: Option<WorkspaceGraph> =
+        workspace_selection::first_relational(&patterns).map(|_| {
+            let names: Vec<&[u8]> = discovered.iter().map(|p| &p.json.name[..]).collect();
+            WorkspaceGraph::from_dependency_names(&names, |i| {
+                let deps = &discovered[i].json.dependencies;
+                let buf: &[u8] = &deps.source_buf;
+                deps.map.keys().iter().map(move |k| k.slice(buf))
+            })
+        });
+
+    let selection = workspace_selection::select(
+        &patterns,
+        cwd,
+        &candidates,
+        graph.as_ref(),
+        RootSelection::Implicit,
+    );
+    let packages: Vec<WorkspacePackage> = discovered
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| selection.selected.is_set(i))
+        .map(|(_, p)| p)
+        .collect();
+    if packages.is_empty() {
+        if ctx.if_present {
+            Global::exit(0);
+        }
+        if ctx.workspaces {
+            Output::err_generic("No workspace packages found", ());
+            Global::exit(1);
+        }
+        workspace_selection::error_unmatched(&patterns);
+    }
+    workspace_selection::warn_unmatched(&patterns, &selection.unmatched_patterns);
+    Ok(SelectedPackages { root_dir, packages })
+}
+
+impl WorkspacePackage {
+    /// `package.json` name, or the directory relative to the workspace root for unnamed packages.
+    pub(crate) fn display_name(&self, root_dir: &[u8]) -> Box<[u8]> {
+        if self.json.name.is_empty() {
+            (Path::relative(root_dir, &self.dir)
+                .into_portable()
+                .as_bytes())
+            .into()
+        } else {
+            Box::from(&self.json.name[..])
+        }
+    }
+}
+
+impl SelectedPackages {
+    /// `error: Script "x" not found in package "a"` / `... in 3 packages matching "a*"` /
+    /// `... in 3 workspace packages`, then exit 1. `scripts` is already quoted.
+    pub(crate) fn error_script_not_found(&self, ctx: &Command::ContextData, scripts: &[u8]) -> ! {
+        let n = self.packages.len();
+        if let [only] = &self.packages[..] {
+            Output::err_generic(
+                "Script {} not found in package \"{}\"",
+                (
+                    BStr::new(scripts),
+                    BStr::new(&only.display_name(&self.root_dir)),
+                ),
+            );
+        } else if ctx.workspaces {
+            Output::err_generic(
+                "Script {} not found in {} workspace packages",
+                (BStr::new(scripts), n),
+            );
+        } else {
+            let patterns: Vec<&[u8]> = ctx.filters.iter().map(|f| &**f).collect();
+            Output::err_generic(
+                "Script {} not found in {} packages matching {}",
+                (
+                    BStr::new(scripts),
+                    n,
+                    BStr::new(&workspace_selection::quote_patterns(&patterns)),
+                ),
+            );
+        }
+        Global::exit(1);
+    }
+}
+
+fn for_each_package_json(
+    patterns: &[Box<[u8]>],
+    negated: &NegatedWorkspaces,
+    root_dir: &[u8],
+    mut found: impl FnMut(glob::walk::MatchedPath),
+) -> Result<(), crate::Error> {
+    for pattern in patterns {
+        let mut walker = GlobWalker::init_with_cwd(
+            pattern,
+            root_dir,
+            glob::walk::Options {
+                dot: true,
+                absolute: true,
+                follow_symlinks: false,
+                error_on_broken_symlinks: true,
+                only_files: true,
+            },
+            Some(glob_ignore_fn),
+        );
+        let mut iter = glob::walk::Iterator::new(&mut walker);
+        iter.init()??;
+        loop {
+            match iter.next()? {
+                // As in `bun install`, a `!` entry never removes a path that's listed literally.
+                Ok(Some(path))
+                    if glob::detect_glob_syntax(pattern)
+                        && negated.excludes(&Path::relative(root_dir, dirname_or_root(&path))) => {}
+                Ok(Some(path)) => found(path),
+                Ok(None) => break,
+                Err(err) => bun_core::pretty_errorln!(
+                    "<r><red>error<r>: could not search for workspace packages: {}",
+                    err
+                ),
+            }
+        }
+    }
+    Ok(())
+}

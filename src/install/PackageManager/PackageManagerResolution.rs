@@ -1,0 +1,267 @@
+use crate::lockfile::package::PackageColumns as _;
+
+use bun_collections::IdSlice;
+use bun_core::Output;
+use bun_core::strings;
+use bun_semver as semver;
+
+use crate::dependency;
+use crate::lockfile::{DependencySlice, ResolutionSlice};
+use crate::npm;
+use crate::resolution::Kind as ResolutionKind;
+use crate::{DependencyID, GetJsonResult, PackageID, PackageNameHash, Resolution};
+
+use super::PackageManager;
+use super::add_remove_with_filter::root_package_json_path;
+use super::options::LogLevel;
+
+impl PackageManager {
+    pub(crate) fn format_later_version_in_cache(
+        &self,
+        package_name: &[u8],
+        name_hash: PackageNameHash,
+        resolution: &Resolution,
+    ) -> Option<semver::version::Formatter<'_, u64>> {
+        match resolution.kind() {
+            ResolutionKind::Npm(npm) => {
+                let npm_version = npm.version;
+                if npm_version.tag.has_pre() {
+                    // TODO:
+                    return None;
+                }
+
+                let manifest = self
+                    .manifests
+                    .by_name_hash_in_memory(package_name, name_hash)?;
+
+                if let Some(latest_version) = manifest
+                    .find_by_dist_tag_with_filter(
+                        b"latest",
+                        self.options.minimum_release_age_ms,
+                        self.options.minimum_release_age_excludes,
+                    )
+                    .unwrap()
+                {
+                    if latest_version.version.order(
+                        npm_version,
+                        &manifest.string_buf,
+                        self.lockfile.buffers.string_bytes.as_slice(),
+                    ) != core::cmp::Ordering::Greater
+                    {
+                        return None;
+                    }
+                    return Some(latest_version.version.fmt(&manifest.string_buf));
+                }
+
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn scope_for_package_name(&self, name: &[u8]) -> &npm::registry::Scope {
+        self.options.scope_for_package_name(name)
+    }
+
+    pub(crate) fn assign_resolution(&mut self, dependency_id: DependencyID, package_id: PackageID) {
+        // reshaped for borrowck — capture lengths before mutable borrows.
+        debug_assert!(self.lockfile.buffers.resolutions.has(dependency_id));
+        debug_assert!(package_id.index() < self.lockfile.packages.len());
+        // debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id].is_none());
+        self.lockfile.take_refreshing(dependency_id);
+        let buffers = &mut self.lockfile.buffers;
+        buffers.resolutions.as_mut_slice()[dependency_id] = package_id.into();
+        let string_buf = buffers.string_bytes.as_slice();
+        let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id];
+        if dep.name.is_empty()
+            || dep.name.slice(string_buf) == dep.version.literal.slice(string_buf)
+        {
+            dep.name = self.lockfile.packages.items_name()[package_id];
+            dep.name_hash = self.lockfile.packages.items_name_hash()[package_id];
+        }
+    }
+
+    pub(crate) fn assign_root_resolution(
+        &mut self,
+        dependency_id: DependencyID,
+        package_id: PackageID,
+    ) {
+        // reshaped for borrowck — capture lengths before mutable borrows.
+        debug_assert!(self.lockfile.buffers.resolutions.has(dependency_id));
+        debug_assert!(package_id.index() < self.lockfile.packages.len());
+        debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id].is_none());
+        let buffers = &mut self.lockfile.buffers;
+        buffers.resolutions.as_mut_slice()[dependency_id] = package_id.into();
+        let string_buf = buffers.string_bytes.as_slice();
+        let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id];
+        if dep.name.is_empty()
+            || dep.name.slice(string_buf) == dep.version.literal.slice(string_buf)
+        {
+            dep.name = self.lockfile.packages.items_name()[package_id];
+            dep.name_hash = self.lockfile.packages.items_name_hash()[package_id];
+        }
+    }
+
+    pub(crate) fn verify_resolutions(&mut self, log_level: LogLevel) {
+        let lockfile = &self.lockfile;
+        let resolutions_lists: &IdSlice<PackageID, ResolutionSlice> =
+            lockfile.packages.items_resolutions();
+        let dependency_lists: &IdSlice<PackageID, DependencySlice> =
+            lockfile.packages.items_dependencies();
+        let pkg_resolutions = lockfile.packages.items_resolution();
+        let dependencies_buffer = lockfile.buffers.dependencies.as_slice();
+        let resolutions_buffer = lockfile.buffers.resolutions.as_slice();
+
+        let mut any_failed = false;
+        // Read for the first `catalog:` row without an entry.
+        let mut root_has_workspaces: Option<bool> = None;
+        let string_buf = lockfile.buffers.string_bytes.as_slice();
+
+        debug_assert_eq!(resolutions_lists.len(), dependency_lists.len());
+        for ((parent_id, resolution_list), dependency_list) in resolutions_lists
+            .iter_enumerated()
+            .zip(dependency_lists.iter())
+        {
+            let res_slice = resolution_list.get(resolutions_buffer);
+            let dep_slice = dependency_list.get(dependencies_buffer);
+            debug_assert_eq!(res_slice.len(), dep_slice.len());
+            for (package_id, failed_dep) in res_slice.iter().copied().zip(dep_slice.iter()) {
+                if package_id.within(pkg_resolutions).is_some() {
+                    continue;
+                }
+
+                // Unmet peers only warn (`warn_unmet_peer_dependency`).
+                if failed_dep.behavior.is_peer() {
+                    continue;
+                }
+
+                let features = (self.options).dependency_features(pkg_resolutions[parent_id].tag);
+                // even if optional dependencies are enabled, it's still allowed to fail
+                if failed_dep.behavior.is_optional() || !failed_dep.behavior.is_enabled(features) {
+                    continue;
+                }
+
+                if log_level != LogLevel::Silent {
+                    if !any_failed {
+                        Output::flush();
+                    }
+                    // A row whose entry exists failed on the entry's version, not on the catalog.
+                    let missing_from = match &failed_dep.version.value {
+                        dependency::Value::Catalog(catalog) => (lockfile.catalogs)
+                            .get_ref(string_buf, *catalog, failed_dep.name)
+                            .is_none()
+                            .then_some(catalog),
+                        _ => None,
+                    };
+                    if missing_from.is_some() && root_has_workspaces.is_none() {
+                        let log = self.log;
+                        root_has_workspaces = Some(
+                            match self.workspace_package_json_cache.get_with_path(
+                                log,
+                                &root_package_json_path(),
+                                Default::default(),
+                            ) {
+                                GetJsonResult::Entry(entry) => {
+                                    entry.root.get(b"workspaces").is_some()
+                                }
+                                _ => true,
+                            },
+                        );
+                    }
+                    if let Some(catalog) = missing_from
+                        && root_has_workspaces == Some(true)
+                    {
+                        // `bun add --catalog` refuses the name of the root and of a workspace.
+                        let can_add = failed_dep.name_hash
+                            != lockfile.packages.items_name_hash()[PackageID::ROOT]
+                            && !lockfile.workspace_paths.contains(&failed_dep.name_hash);
+                        let name = bstr::BStr::new(failed_dep.name.slice(string_buf));
+                        let literal =
+                            bun_core::fmt::for_terminal(failed_dep.version.literal.fmt(string_buf));
+                        let catalog_name = catalog.slice(string_buf);
+                        let is_default = catalog_name.is_empty() || catalog_name == b"default";
+                        let catalog_exists = is_default
+                            || lockfile
+                                .catalogs
+                                .groups
+                                .keys()
+                                .iter()
+                                .any(|k| k.slice(string_buf) == catalog_name);
+                        if !catalog_exists {
+                            Output::err_generic(
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "<b>{}@{}<r>: there is no catalog named \"{}\" in the root package.json"
+                                ),
+                                (
+                                    name,
+                                    literal,
+                                    bun_core::fmt::for_terminal(bstr::BStr::new(catalog_name)),
+                                ),
+                            );
+                        } else if is_default {
+                            Output::err_generic(
+                                bun_core::pretty_str!(stderr, "<b>{}@{}<r> not in catalog"),
+                                (name, literal),
+                            );
+                            if can_add {
+                                bun_core::pretty_errorln!("  bun add --catalog {}", name);
+                            }
+                        } else {
+                            Output::err_generic(
+                                bun_core::pretty_str!(stderr, "<b>{}@{}<r> not in catalog \"{}\""),
+                                (name, literal, bstr::BStr::new(catalog_name)),
+                            );
+                            if can_add {
+                                bun_core::pretty_errorln!(
+                                    "  bun add --catalog={} {}",
+                                    bstr::BStr::new(catalog_name),
+                                    name
+                                );
+                            }
+                        }
+                    } else if failed_dep.name.is_empty()
+                        || strings::eql_long(
+                            failed_dep.name.slice(string_buf),
+                            failed_dep.version.literal.slice(string_buf),
+                        )
+                    {
+                        Output::err_generic(
+                            bun_core::pretty_str!(stderr, "<b>{}<r><d> failed to resolve<r>"),
+                            (bun_core::fmt::for_terminal(
+                                failed_dep.version.literal.fmt(string_buf),
+                            ),),
+                        );
+                    } else {
+                        Output::err_generic(
+                            bun_core::pretty_str!(
+                                stderr,
+                                "<b>{}<r><d>@<b>{}<r><d> failed to resolve<r>"
+                            ),
+                            (
+                                bun_core::fmt::for_terminal(bstr::BStr::new(
+                                    failed_dep.name.slice(string_buf),
+                                )),
+                                bun_core::fmt::for_terminal(
+                                    failed_dep.version.literal.fmt(string_buf),
+                                ),
+                            ),
+                        );
+                    }
+                }
+                // track this so we can log each failure instead of just the first
+                any_failed = true;
+            }
+        }
+
+        if any_failed {
+            if root_has_workspaces == Some(false) {
+                bun_core::note!(
+                    "catalogs require a \"workspaces\" field in the root package.json. {} was used as root and has none",
+                    bun_core::fmt::quote(&root_package_json_path()),
+                );
+            }
+            self.crash();
+        }
+    }
+}

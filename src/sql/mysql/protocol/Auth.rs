@@ -1,0 +1,188 @@
+// Authentication methods
+
+use bun_boringssl as boringssl;
+
+use bun_sha_hmac::{SHA1, SHA256};
+
+use super::any_mysql_error::Error as AnyMySQLError;
+use super::packet_writer::PacketWriter;
+
+bun_core::declare_scope!(Auth, hidden);
+
+pub(crate) const NONCE_LENGTH: usize = 20;
+pub(crate) type Nonce = [u8; NONCE_LENGTH];
+
+/// The server terminates the nonce with a NUL that is not part of it.
+pub(crate) fn nonce(plugin_data: &[u8]) -> Result<Nonce, AnyMySQLError> {
+    plugin_data
+        .first_chunk()
+        .copied()
+        .ok_or(AnyMySQLError::MissingAuthData)
+}
+
+pub(crate) mod mysql_native_password {
+    use super::*;
+
+    pub(crate) fn scramble(password: &[u8], nonce: &Nonce) -> [u8; 20] {
+        // SHA1( password ) XOR SHA1( nonce + SHA1( SHA1( password ) ) ) )
+        let mut stage1 = [0u8; 20];
+        let mut stage2 = [0u8; 20];
+        let mut stage3 = [0u8; 20];
+        let mut result: [u8; 20] = [0u8; 20];
+
+        // Stage 1: SHA1(password)
+        SHA1::hash(password, &mut stage1);
+
+        // Stage 2: SHA1(SHA1(password))
+        SHA1::hash(&stage1, &mut stage2);
+
+        // Stage 3: SHA1(nonce + SHA1(SHA1(password)))
+        let mut sha1 = SHA1::init();
+        sha1.update(nonce);
+        sha1.update(&stage2);
+        sha1.r#final(&mut stage3);
+        // `defer sha1.deinit()` → handled by Drop on SHA1
+
+        // Final: stage1 XOR stage3
+        debug_assert_eq!(stage1.len(), stage3.len());
+        for ((out, d1), d3) in result.iter_mut().zip(stage1.iter()).zip(stage3.iter()) {
+            *out = d3 ^ d1;
+        }
+
+        result
+    }
+}
+
+pub(crate) mod caching_sha2_password {
+    use super::*;
+
+    pub(crate) fn scramble(password: &[u8], nonce: &Nonce) -> [u8; 32] {
+        // XOR(SHA256(password), SHA256(SHA256(SHA256(password)), nonce))
+        let mut digest1 = [0u8; 32];
+        let mut digest2 = [0u8; 32];
+        let mut digest3 = [0u8; 32];
+        let mut result: [u8; 32] = [0u8; 32];
+
+        // SHA256(password)
+        SHA256::hash(password, &mut digest1);
+
+        // SHA256(SHA256(password))
+        SHA256::hash(&digest1, &mut digest2);
+
+        // SHA256(SHA256(SHA256(password)) + nonce): the double hash comes FIRST.
+        // mysql_native_password concatenates the other way around; the server's
+        // Generate_scramble (sha2_password_common.cc) updates digest_stage2 then m_rnd.
+        let mut sha256 = SHA256::init();
+        sha256.update(&digest2);
+        sha256.update(nonce);
+        sha256.r#final(&mut digest3);
+
+        // XOR(SHA256(password), digest3)
+        debug_assert_eq!(digest1.len(), digest3.len());
+        for ((out, d1), d3) in result.iter_mut().zip(digest1.iter()).zip(digest3.iter()) {
+            *out = d1 ^ d3;
+        }
+
+        result
+    }
+
+    pub(crate) const FAST_AUTH_SUCCESS: u8 = 0x03;
+    pub(crate) const PERFORM_FULL_AUTHENTICATION: u8 = 0x04;
+
+    pub(crate) struct EncryptedPassword<'a> {
+        pub(crate) password: &'a [u8],
+        pub(crate) public_key: &'a [u8],
+        pub(crate) nonce: Nonce,
+        pub(crate) sequence_id: u8,
+    }
+
+    impl EncryptedPassword<'_> {
+        // https://mariadb.com/kb/en/sha256_password-plugin/#rsa-encrypted-password
+        // RSA encrypted value of XOR(password, seed) using server public key (RSA_PKCS1_OAEP_PADDING).
+
+        pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<(), AnyMySQLError> {
+            let (password, public_key) = (self.password, self.public_key);
+
+            if public_key.is_empty() {
+                return Err(AnyMySQLError::InvalidPublicKey);
+            }
+            // 1024 is overkill but lets cover all cases
+            let needed_len = password.len() + 1;
+            let mut plain_password = vec![0u8; needed_len];
+            plain_password[0..password.len()].copy_from_slice(password);
+            plain_password[password.len()] = 0;
+
+            for (i, c) in plain_password.iter_mut().enumerate() {
+                *c ^= self.nonce[i % NONCE_LENGTH];
+            }
+            boringssl::load();
+            boringssl::c::ERR_clear_error();
+            // Decode public key
+            let bio =
+                boringssl::c::MemBio::new(public_key).ok_or(AnyMySQLError::InvalidPublicKey)?;
+
+            // SAFETY: `bio` is live; null callback/userdata are permitted.
+            let rsa = unsafe {
+                boringssl::c::PEM_read_bio_RSA_PUBKEY(
+                    bio.as_ptr(),
+                    core::ptr::null_mut(),
+                    None,
+                    core::ptr::null_mut(),
+                )
+            };
+            if rsa.is_null() {
+                #[cfg(debug_assertions)]
+                {
+                    boringssl::c::ERR_load_ERR_strings();
+                    boringssl::c::ERR_load_crypto_strings();
+                    let mut buf = [0u8; 256];
+                    let s = boringssl::c::error_string(boringssl::c::ERR_get_error(), &mut buf);
+                    bun_core::scoped_log!(
+                        Auth,
+                        "Failed to read public key: {}",
+                        bstr::BStr::new(s)
+                    );
+                }
+                return Err(AnyMySQLError::InvalidPublicKey);
+            }
+            let rsa = OwnedRsa(rsa);
+            // encrypt password
+
+            // SAFETY: rsa.0 is a valid RSA*.
+            let rsa_size = unsafe { boringssl::c::RSA_size(rsa.0) } as usize;
+            // should never ne bigger than 4096 but lets cover all cases
+            let mut encrypted_password = vec![0u8; rsa_size];
+
+            // SAFETY: plain_password and encrypted_password are valid for the given
+            // lengths; rsa.0 is a valid RSA*; padding constant is a valid mode.
+            let encrypted_password_len = unsafe {
+                boringssl::c::RSA_public_encrypt(
+                    plain_password.len(),
+                    plain_password.as_ptr(),
+                    encrypted_password.as_mut_ptr(),
+                    rsa.0,
+                    boringssl::c::RSA_PKCS1_OAEP_PADDING,
+                )
+            };
+            if encrypted_password_len == -1 {
+                return Err(AnyMySQLError::FailedToEncryptPassword);
+            }
+            let encrypted_password_slice =
+                &encrypted_password[0..usize::try_from(encrypted_password_len).expect("int cast")];
+
+            let mut packet = PacketWriter::start(out, self.sequence_id);
+            packet.write(encrypted_password_slice);
+            packet.end();
+            Ok(())
+        }
+    }
+
+    struct OwnedRsa(*mut boringssl::c::RSA);
+
+    impl Drop for OwnedRsa {
+        fn drop(&mut self) {
+            // SAFETY: a non-null RSA* from PEM_read_bio_RSA_PUBKEY, freed once.
+            unsafe { boringssl::c::RSA_free(self.0) };
+        }
+    }
+}

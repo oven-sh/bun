@@ -1,0 +1,21 @@
+[package]
+name = "bun_spawn_sys"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+bstr.workspace = true
+libc.workspace = true
+bun_core.workspace = true
+bun_sys.workspace = true
+enumset.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+bun_analytics.workspace = true

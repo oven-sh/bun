@@ -1,0 +1,9 @@
+{
+  "name": "expect-to-equal",
+  "module": "index.ts",
+  "type": "module",
+  "devDependencies": {
+    "jest": "^30.5.2",
+    "vitest": "^5.1.1"
+  }
+}

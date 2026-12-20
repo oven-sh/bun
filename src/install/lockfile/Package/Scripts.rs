@@ -1,0 +1,443 @@
+use bstr::BStr;
+
+use bun_core::ZBox;
+use bun_core::fmt::{PathSep, escape_control_chars};
+use bun_core::strings;
+use bun_install::lockfile::Lockfile;
+use bun_install::lockfile::Scripts as LockfileScripts;
+use bun_install::{Resolution, ResolutionTag, initialize_store};
+use bun_paths::{Path, SEP_STR};
+use bun_semver::String as SemverString;
+use bun_sys::{self, Fd};
+
+use crate::bun_json::{self, Expr};
+// The only concrete builder instantiation in install is the lockfile's,
+// so we take `crate::lockfile_real::StringBuilder` directly (matches Meta.rs).
+use crate::lockfile_real::{Lockfile as RealLockfile, StringBuilder as LockfileStringBuilder};
+
+bun_output::declare_scope!(Lockfile, hidden);
+
+const SCRIPT_NAMES_LEN: usize = LockfileScripts::NAMES.len();
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct Scripts {
+    pub(crate) preinstall: SemverString,
+    pub(crate) install: SemverString,
+    pub(crate) postinstall: SemverString,
+    pub(crate) preprepare: SemverString,
+    pub(crate) prepare: SemverString,
+    pub(crate) postprepare: SemverString,
+    pub(crate) filled: bool,
+}
+
+impl Scripts {
+    /// (name, getter) table used by debug JSON serialization in place of
+    /// field reflection.
+    pub(crate) const FIELD_NAMES: &'static [(&'static str, fn(&Scripts) -> &SemverString)] = &[
+        (LockfileScripts::NAMES[0], |s| &s.preinstall),
+        (LockfileScripts::NAMES[1], |s| &s.install),
+        (LockfileScripts::NAMES[2], |s| &s.postinstall),
+        (LockfileScripts::NAMES[3], |s| &s.preprepare),
+        (LockfileScripts::NAMES[4], |s| &s.prepare),
+        (LockfileScripts::NAMES[5], |s| &s.postprepare),
+    ];
+
+    /// Helper: indexed access matching `Lockfile.Scripts.names` order.
+    /// The 6 hooks are tabulated explicitly (no field-by-name reflection).
+    #[inline]
+    pub(crate) fn hooks(&self) -> [&SemverString; SCRIPT_NAMES_LEN] {
+        [
+            &self.preinstall,
+            &self.install,
+            &self.postinstall,
+            &self.preprepare,
+            &self.prepare,
+            &self.postprepare,
+        ]
+    }
+
+    #[inline]
+    pub(crate) fn hooks_mut(&mut self) -> [&mut SemverString; SCRIPT_NAMES_LEN] {
+        [
+            &mut self.preinstall,
+            &mut self.install,
+            &mut self.postinstall,
+            &mut self.preprepare,
+            &mut self.prepare,
+            &mut self.postprepare,
+        ]
+    }
+
+    pub(crate) fn eql(&self, r: &Scripts, l_buf: &[u8], r_buf: &[u8]) -> bool {
+        self.preinstall.eql(r.preinstall, l_buf, r_buf)
+            && self.install.eql(r.install, l_buf, r_buf)
+            && self.postinstall.eql(r.postinstall, l_buf, r_buf)
+            && self.preprepare.eql(r.preprepare, l_buf, r_buf)
+            && self.prepare.eql(r.prepare, l_buf, r_buf)
+            && self.postprepare.eql(r.postprepare, l_buf, r_buf)
+    }
+
+    /// Named `clone_into` (not `clone`) to avoid shadowing `Clone::clone`.
+    pub(crate) fn clone_into(
+        &self,
+        buf: &[u8],
+        builder: &mut LockfileStringBuilder<'_>,
+    ) -> Scripts {
+        if !self.filled {
+            return Scripts::default();
+        }
+        let mut scripts = Scripts {
+            filled: true,
+            ..Scripts::default()
+        };
+        for (dst, src) in scripts.hooks_mut().into_iter().zip(self.hooks()) {
+            *dst = builder.append::<SemverString>(src.slice(buf));
+        }
+        scripts
+    }
+
+    pub(crate) fn has_any(&self) -> bool {
+        for hook in self.hooks() {
+            if !hook.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// npm's rule for the default `node-gyp rebuild` script. Pass `None` to read `gypfile` from
+    /// disk only if it matters.
+    pub(crate) fn wants_default_node_gyp(&self, package_dir: &[u8], gypfile: Option<bool>) -> bool {
+        if !self.install.is_empty() || !self.preinstall.is_empty() {
+            return false;
+        }
+        bun_sys::exists_z(&Path::join(&[package_dir, b"binding.gyp"]))
+            && gypfile.unwrap_or_else(|| read_gypfile(package_dir))
+    }
+
+    /// return: (first_index, total, entries)
+    /// Takes only `lockfile_buf` (not the whole `Lockfile`) so callers can
+    /// split-borrow `lockfile.{packages, scripts}`.
+    pub(crate) fn get_script_entries(
+        &self,
+        lockfile_buf: &[u8],
+        resolution_tag: ResolutionTag,
+        add_node_gyp_rebuild_script: bool,
+    ) -> (Option<usize>, u8, [Option<Box<[u8]>>; SCRIPT_NAMES_LEN]) {
+        let mut script_index: usize = 0;
+        let mut first_script_index: Option<usize> = None;
+        let mut scripts: [Option<Box<[u8]>>; 6] = [const { None }; 6];
+        let mut counter: u8 = 0;
+
+        if add_node_gyp_rebuild_script {
+            {
+                script_index += 1;
+                first_script_index.get_or_insert(script_index);
+                scripts[script_index] = Some(Box::<[u8]>::from(b"node-gyp rebuild".as_slice()));
+                script_index += 1;
+                counter += 1;
+            }
+
+            // missing install and preinstall, only need to check postinstall
+            if !self.postinstall.is_empty() {
+                first_script_index.get_or_insert(script_index);
+                scripts[script_index] =
+                    Some(Box::<[u8]>::from(self.postinstall.slice(lockfile_buf)));
+                counter += 1;
+            }
+            script_index += 1;
+        } else {
+            let install_scripts = [&self.preinstall, &self.install, &self.postinstall];
+
+            for script in install_scripts {
+                if !script.is_empty() {
+                    first_script_index.get_or_insert(script_index);
+                    scripts[script_index] = Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
+                    counter += 1;
+                }
+                script_index += 1;
+            }
+        }
+
+        match resolution_tag {
+            ResolutionTag::Git | ResolutionTag::Github | ResolutionTag::Root => {
+                let prepare_scripts = [&self.preprepare, &self.prepare, &self.postprepare];
+
+                for script in prepare_scripts {
+                    if !script.is_empty() {
+                        first_script_index.get_or_insert(script_index);
+                        scripts[script_index] = Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
+                        counter += 1;
+                    }
+                    script_index += 1;
+                }
+            }
+            ResolutionTag::Workspace => {
+                script_index += 1;
+                if !self.prepare.is_empty() {
+                    first_script_index.get_or_insert(script_index);
+                    scripts[script_index] =
+                        Some(Box::<[u8]>::from(self.prepare.slice(lockfile_buf)));
+                    counter += 1;
+                }
+            }
+            _ => {}
+        }
+
+        (first_script_index, counter, scripts)
+    }
+
+    pub(crate) fn create_list(
+        &self,
+        lockfile_buf: &[u8],
+        cwd_: &[u8],
+        package_name: &[u8],
+        resolution_tag: ResolutionTag,
+        add_node_gyp_rebuild_script: bool,
+    ) -> Option<List> {
+        let (first_index, total, scripts) =
+            self.get_script_entries(lockfile_buf, resolution_tag, add_node_gyp_rebuild_script);
+        if let Some(first_index) = first_index {
+            #[cfg(windows)]
+            let mut cwd_buf = bun_paths::path_buffer_pool::get();
+
+            #[cfg(not(windows))]
+            let cwd: &[u8] = cwd_;
+
+            #[cfg(windows)]
+            let cwd: &[u8] = 'brk: {
+                let Ok(cwd_handle) =
+                    bun_sys::open_dir_no_renaming_or_deleting_windows(Fd::INVALID, cwd_)
+                        .map(bun_sys::Dir::from_fd)
+                else {
+                    break 'brk cwd_;
+                };
+                match cwd_handle.get_fd_path(&mut cwd_buf) {
+                    Ok(p) => p,
+                    Err(_) => cwd_,
+                }
+            };
+
+            return Some(List {
+                items: scripts,
+                first_index,
+                total,
+                is_dependency: !matches!(
+                    resolution_tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace
+                ),
+                // Owned NUL-terminated copy.
+                cwd: ZBox::from_bytes(cwd),
+                package_name: Box::<[u8]>::from(package_name),
+                bin_conflicts: Vec::new(),
+            });
+        }
+
+        None
+    }
+
+    pub(crate) fn parse_alloc<B: bun_semver::StringBuilder>(
+        &mut self,
+        builder: &mut B,
+        json: Expr,
+    ) {
+        if let Some(scripts_prop) = json.as_property(b"scripts") {
+            if scripts_prop.expr.is_object() {
+                let dsts = self.hooks_mut();
+                for (dst, script_name) in dsts.into_iter().zip(LockfileScripts::NAMES) {
+                    if let Some(script) = scripts_prop.expr.get(script_name.as_bytes()) {
+                        if let Some(input) = script.as_utf8_string_literal() {
+                            *dst = builder.append::<SemverString>(input);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs on the isolated linker's task threads. Pass `trusted: true` to also list the scripts
+    /// that would run.
+    pub fn get_list(
+        &mut self,
+        log: &bun_ast::Log,
+        folder_path: &[u8],
+        folder_name: &[u8],
+        resolution: &Resolution,
+        trusted: bool,
+    ) -> Result<Option<List>, crate::Error> {
+        let allow_node_gyp = trusted || (!self.has_any() && !self.filled);
+        // `self` may come from a bun.lockb.
+        *self = Scripts::default();
+        let list = self.create_from_package_json(
+            log,
+            folder_path,
+            folder_name,
+            resolution.tag,
+            allow_node_gyp,
+        );
+        // A `link:` or `file:` dependency may point to a directory without a package.json.
+        if matches!(
+            resolution.tag,
+            ResolutionTag::Symlink | ResolutionTag::Folder
+        ) && matches!(list, Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)))
+        {
+            return Ok(None);
+        }
+        list
+    }
+
+    /// Also returns the `gypfile` setting for `wants_default_node_gyp`.
+    pub(crate) fn fill_from_package_json(
+        &mut self,
+        string_builder: &mut LockfileStringBuilder<'_>,
+        log: &bun_ast::Log,
+        folder_path: &[u8],
+    ) -> Result<bool, crate::Error> {
+        let json_path = Path::from_parts(&[folder_path, b"package.json"]);
+        let json_buf = bun_sys::File::read_from(Fd::cwd(), &json_path)?;
+        let json_src = bun_ast::Source::init_path_string(json_path.as_bytes(), json_buf.as_slice());
+
+        initialize_store();
+        let parsed = bun_json::ParsedJson::parse_package_json(&json_src, log)?;
+        let json: Expr = parsed.root;
+
+        self.parse_alloc(string_builder, json);
+        self.filled = true;
+        Ok(gypfile_from_json(json))
+    }
+
+    pub(crate) fn create_from_package_json(
+        &mut self,
+        log: &bun_ast::Log,
+        folder_path: &[u8],
+        folder_name: &[u8],
+        resolution_tag: ResolutionTag,
+        allow_node_gyp: bool,
+    ) -> Result<Option<List>, crate::Error> {
+        let mut tmp = RealLockfile::init_empty_value();
+        // `defer tmp.deinit()` — `tmp` stays empty (only `string_builder` borrows it), so field
+        // auto-drop suffices; Lockfile has no `impl Drop`.
+        let mut builder = tmp.string_builder();
+        let gypfile = self.fill_from_package_json(&mut builder, log, folder_path)?;
+
+        let add_node_gyp_rebuild_script =
+            allow_node_gyp && self.wants_default_node_gyp(folder_path, Some(gypfile));
+
+        Ok(self.create_list(
+            tmp.buffers.string_bytes.as_slice(),
+            folder_path,
+            folder_name,
+            resolution_tag,
+            add_node_gyp_rebuild_script,
+        ))
+    }
+}
+
+/// The `gypfile` property of a package.json. Only a literal `false` opts out.
+pub(crate) fn gypfile_from_json(json: Expr) -> bool {
+    json.get(b"gypfile").and_then(|value| value.as_bool()) != Some(false)
+}
+
+/// An unreadable package.json keeps the default script.
+fn read_gypfile(package_dir: &[u8]) -> bool {
+    let path = Path::join(&[package_dir, b"package.json"]);
+    let Ok(json_buf) = bun_sys::File::read_from(Fd::cwd(), &path) else {
+        return true;
+    };
+    let json_src = bun_ast::Source::init_path_string(path.as_bytes(), json_buf.as_slice());
+    let log = bun_ast::Log::init();
+    initialize_store();
+    bun_json::ParsedJson::parse_package_json(&json_src, &log)
+        .map_or(true, |parsed| gypfile_from_json(parsed.root))
+}
+
+// ─── Scripts.List ────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrintFormat {
+    Completed,
+    Untrusted,
+}
+
+// `Clone` — `List` owns `cwd`/`package_name`/`items`, but
+// `runTasks.rs` (`.run_scripts` arm) and `lifecycle_script_runner` need a
+// by-value copy while the original allocation in the isolated `Task.scripts`
+// must stay live for the post-install pass, so a deep clone is required.
+#[derive(Clone)]
+pub struct List {
+    pub items: [Option<Box<[u8]>>; SCRIPT_NAMES_LEN],
+    pub(crate) first_index: usize,
+    pub total: u8,
+    /// True if these aren't the project's or a workspace's own scripts.
+    pub(crate) is_dependency: bool,
+    // Owned NUL-terminated heap string, not a borrow.
+    pub(crate) cwd: ZBox,
+    pub(crate) package_name: Box<[u8]>,
+    /// Set for a package in a hoisted tree.
+    pub bin_conflicts: Vec<crate::bin::BinConflict>,
+}
+
+impl List {
+    pub fn print_scripts(
+        &self,
+        resolution: &Resolution,
+        resolution_buf: &[u8],
+        format_type: PrintFormat,
+    ) {
+        let resolution =
+            bun_core::fmt::for_terminal(resolution.fmt(resolution_buf, PathSep::Posix));
+        let needle = bun_paths::NODE_MODULES_NEEDLE;
+        if let Some(i) = strings::index_of(self.cwd.as_bytes(), needle) {
+            bun_core::pretty!(
+                "<d>.{s}{s} @{f}<r>\n",
+                BStr::new(SEP_STR.as_bytes()),
+                escape_control_chars(bun_paths::without_trailing_sep(
+                    &self.cwd.as_bytes()[i + 1..]
+                )),
+                resolution,
+            );
+        } else {
+            bun_core::pretty!(
+                "<d>{s} @{f}<r>\n",
+                escape_control_chars(bun_paths::without_trailing_sep(self.cwd.as_bytes())),
+                resolution,
+            );
+        }
+
+        for (script_index, maybe_script) in self.items.iter().enumerate() {
+            if let Some(script) = maybe_script {
+                let name = LockfileScripts::NAMES[script_index];
+                match format_type {
+                    PrintFormat::Completed => bun_core::pretty!(
+                        " <green>✓<r> [{s}]<d>:<r> <cyan>{s}<r>\n",
+                        BStr::new(name),
+                        escape_control_chars(script),
+                    ),
+                    PrintFormat::Untrusted => bun_core::pretty!(
+                        " <yellow>»<r> [{s}]<d>:<r> <cyan>{s}<r>\n",
+                        BStr::new(name),
+                        escape_control_chars(script),
+                    ),
+                }
+            }
+        }
+    }
+
+    // No manual deinit: `Box<[u8]>` fields drop automatically.
+
+    pub(crate) fn append_to_lockfile(&self, lockfile: &mut Lockfile) {
+        for (maybe_script, hook) in self.items.iter().zip(lockfile.scripts.hooks_mut()) {
+            if let Some(script) = maybe_script {
+                bun_output::scoped_log!(
+                    Lockfile,
+                    "enqueue({}, {}) in {}",
+                    "prepare",
+                    BStr::new(&self.package_name),
+                    BStr::new(self.cwd.as_bytes()),
+                );
+                hook.push(script.to_vec().into_boxed_slice());
+            }
+        }
+    }
+}

@@ -1,0 +1,4101 @@
+use core::cell::{Cell, OnceCell, RefCell};
+
+use bun_io::Write as _;
+
+use crate::cli::Command;
+use crate::cli::run_compiled;
+use crate::cli::test::changed_files_filter as ChangedFilesFilter;
+use crate::cli::test::parallel::runner as ParallelRunner;
+use crate::cli::test::scanner::{self, Scanner};
+use crate::cli::test::timings::Timings;
+use bun_collections::BoundedArray;
+use bun_core::UnwrapOrOom as _;
+use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
+use bun_core::{EncodedSlice, strings};
+use bun_core::{pretty_error, pretty_errorln};
+use bun_dotenv as DotEnv;
+use bun_jsc::event_loop::TopLevelWaitError;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::{self as jsc};
+use bun_options_types::aot_options::ReplacedByTests;
+use bun_options_types::code_coverage_options::CodeCoverageOptions;
+use bun_options_types::context::{JunitSuites, ReactCompilerScope, TestEnvironment, TestGlobals};
+use bun_paths as bun_path;
+use bun_paths::{Path, dirname_or_root, without_trailing_sep};
+use bun_ptr::{CellExt as _, Interned};
+use bun_resolver::fs::FileSystem;
+use bun_sys::{self, Fd, File};
+
+// Debug log scope for test-runner entrypoint loading.
+bun_output::declare_scope!(bun_test, hidden);
+
+mod coverage {
+    pub(super) use bun_sourcemap_jsc::code_coverage::{
+        ByteRangeMapping, Fraction, Report as CodeCoverageReport, lcov, text,
+    };
+
+    pub(super) fn is_ignored(
+        ignore_patterns: &[bun_glob::Prepared<&[u8]>],
+        relative_dir: &[u8],
+        source_url: &[u8],
+    ) -> bool {
+        if ignore_patterns.is_empty() {
+            return false;
+        }
+        let relative_path: &[u8] = &bun_paths::Path::relative(relative_dir, source_url);
+        ignore_patterns
+            .iter()
+            .any(|pattern| pattern.r#match(relative_path).matches())
+    }
+}
+use coverage::{ByteRangeMapping, CodeCoverageReport, Fraction};
+
+fn end_of_string(text: &[u8], mut at: usize, quote: u8) -> usize {
+    while at < text.len()
+        && let Some(found) = strings::index_of_any(&text[at..], &[quote, b'\\', b'\n'])
+    {
+        at += found;
+        match text[at] {
+            b'\\' => at += 2,
+            _ => return at + 1,
+        }
+    }
+    text.len()
+}
+
+fn end_of_template_part(text: &[u8], mut at: usize, open_braces: &mut Vec<u32>) -> usize {
+    while at < text.len()
+        && let Some(found) = strings::index_of_any(&text[at..], b"`\\$")
+    {
+        at += found;
+        match text[at] {
+            b'\\' => at += 2,
+            b'`' => return at + 1,
+            _ if text.get(at + 1) == Some(&b'{') => {
+                open_braces.push(0);
+                return at + 2;
+            }
+            _ => at += 1,
+        }
+    }
+    text.len()
+}
+
+fn end_of_regular_expression(text: &[u8], mut at: usize) -> usize {
+    let mut is_in_class = false;
+    while at < text.len() {
+        match text[at] {
+            b'\\' => at += 1,
+            b'[' => is_in_class = true,
+            b']' => is_in_class = false,
+            b'/' if !is_in_class => return at + 1,
+            b'\n' => return at,
+            _ => {}
+        }
+        at += 1;
+    }
+    text.len()
+}
+
+fn begins_regular_expression(before_slash: &[u8]) -> bool {
+    const WORDS: [&[u8]; 14] = [
+        b"return",
+        b"typeof",
+        b"case",
+        b"do",
+        b"else",
+        b"in",
+        b"of",
+        b"void",
+        b"delete",
+        b"throw",
+        b"new",
+        b"instanceof",
+        b"yield",
+        b"await",
+    ];
+    let before = before_slash.trim_ascii_end();
+    let Some(&last) = before.last() else {
+        return true;
+    };
+    if is_identifier_byte(last) {
+        let start = before.iter().rposition(|&byte| !is_identifier_byte(byte));
+        return WORDS.contains(&&before[start.map_or(0, |at| at + 1)..]);
+    }
+    !matches!(last, b')' | b']' | b'}' | b'"' | b'\'' | b'`')
+}
+
+// What reads like an import in a comment names no file. Every other byte stays where it is.
+fn blank_comments(text: &mut [u8]) {
+    let mut open_braces: Vec<u32> = Vec::new();
+    let mut at = 0;
+    while at < text.len()
+        && let Some(found) = strings::index_of_any(&text[at..], b"\"'`/{}")
+    {
+        at += found;
+        match text[at] {
+            quote @ (b'"' | b'\'') => at = end_of_string(text, at + 1, quote),
+            b'`' => at = end_of_template_part(text, at + 1, &mut open_braces),
+            b'{' => {
+                if let Some(open) = open_braces.last_mut() {
+                    *open += 1;
+                }
+                at += 1;
+            }
+            b'}' => match open_braces.last_mut() {
+                Some(0) => {
+                    open_braces.pop();
+                    at = end_of_template_part(text, at + 1, &mut open_braces);
+                }
+                Some(open) => {
+                    *open -= 1;
+                    at += 1;
+                }
+                None => at += 1,
+            },
+            _ => match text.get(at + 1) {
+                Some(b'/') => {
+                    let length = strings::index_of_char_usize(&text[at..], b'\n');
+                    let end = length.map_or(text.len(), |length| at + length);
+                    text[at..end].fill(b' ');
+                    at = end;
+                }
+                Some(b'*') => {
+                    let length = strings::index_of(&text[at + 2..], b"*/");
+                    let end = length.map_or(text.len(), |length| at + length + 4);
+                    for byte in text[at..end].iter_mut().filter(|byte| **byte != b'\n') {
+                        *byte = b' ';
+                    }
+                    at = end;
+                }
+                _ if begins_regular_expression(&text[..at]) => {
+                    at = end_of_regular_expression(text, at + 1);
+                }
+                _ => at += 1,
+            },
+        }
+    }
+}
+
+fn read_code(path: &[u8]) -> Option<Vec<u8>> {
+    let mut text = File::read_from(Fd::cwd(), path).ok()?;
+    blank_comments(&mut text);
+    Some(text)
+}
+
+// What `for_each_name` finds in each file, and how many bytes the file holds. 0: it could not be read.
+fn find_names_and_sizes_in<Path: core::ops::Deref<Target = [u8]> + Sync>(
+    files: &[Path],
+    for_each_name: fn(&[u8], &mut dyn FnMut(&[u8])),
+) -> (Vec<Vec<Box<[u8]>>>, Vec<u64>) {
+    const MAX_READERS: usize = 64;
+    const MIN_FILES_OF_READER: usize = 16;
+    let mut names: Vec<Vec<Box<[u8]>>> = Vec::new();
+    names.resize_with(files.len(), Vec::new);
+    let mut sizes = vec![0; files.len()];
+    let share = files.len().div_ceil(MAX_READERS).max(MIN_FILES_OF_READER);
+    let shares = (files.chunks(share).zip(names.chunks_mut(share))).zip(sizes.chunks_mut(share));
+    run_compiled::for_each_on_threads(shares.collect(), |((files, names), sizes)| {
+        for ((file, names), size) in files.iter().zip(names).zip(sizes) {
+            if let Some(text) = read_code(file) {
+                *size = text.len() as u64;
+                for_each_name(&text, &mut |name| names.push(Box::from(name)));
+            }
+        }
+    });
+    (names, sizes)
+}
+
+// The specifiers that `for_each_name_in_statement` finds, and the string literals passed to `import()` and `require()`.
+fn for_each_name_that_loads(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
+    for_each_name_in_statement(text, &mut *visit);
+    let mut at = 0;
+    while let Some(found) = strings::index_of_char_usize(&text[at..], b'(') {
+        let before = text[..at + found].trim_ascii_end();
+        at += found + 1;
+        if !before.ends_with(b"import") && !before.ends_with(b"require") {
+            continue;
+        }
+        if let Some((name, _)) = read_string(text, skip_space(text, at), b"\"'`")
+            && !strings::contains(name, b"${")
+        {
+            visit(name);
+        }
+    }
+}
+
+// And what the build of a program follows beside them: `for_each_pattern_that_loads`, and the file that a Worker starts from,
+// `new Worker("./a.ts")` or `new Worker(new URL("./a.ts", import.meta.url))`. A URL that goes elsewhere loads nothing.
+fn for_each_name_that_build_follows(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
+    const URL: &[u8] = b"new URL(";
+    for_each_name_that_loads(text, &mut *visit);
+    for_each_pattern_that_loads(text, &mut *visit);
+    let mut at = 0;
+    while let Some(found) = strings::index_of(&text[at..], b"Worker(") {
+        at += found + b"Worker(".len();
+        let mut start = skip_space(text, at);
+        if text[start..].starts_with(URL) {
+            start = skip_space(text, start + URL.len());
+        }
+        if let Some((name, _)) = read_string(text, start, b"\"'`")
+            && !strings::contains(name, b"${")
+        {
+            visit(name);
+        }
+    }
+}
+
+// `import(`a/b/${name}.js`)`, and `require()` alike: what stands in front of the first `${`, a zero byte, and what stands behind the last `}`.
+fn for_each_pattern_that_loads(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
+    let mut at = 0;
+    while let Some(found) = strings::index_of_char_usize(&text[at..], b'(') {
+        let before = text[..at + found].trim_ascii_end();
+        at += found + 1;
+        if !before.ends_with(b"import") && !before.ends_with(b"require") {
+            continue;
+        }
+        let Some((template, _)) = read_string(text, skip_space(text, at), b"`") else {
+            continue;
+        };
+        let first = strings::index_of(template, b"${");
+        let last = strings::last_index_of_char(template, b'}');
+        if let (Some(first), Some(last)) = (first, last)
+            && first < last
+        {
+            visit(&[&template[..first], b"\0", &template[last + 1..]].concat());
+        }
+    }
+}
+
+// The folder of the package that `name` names for a file in `folder`.
+fn find_folder_of_package(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let installed = bun_path::ancestors(folder)
+        .map(|ancestor| Path::from_parts(&[ancestor, b"node_modules", name]))
+        .find(|it| bun_sys::directory_exists_at(Fd::cwd(), it).unwrap_or(false))?;
+    let mut real = bun_paths::path_buffer_pool::get();
+    Some(match bun_sys::realpath(&installed, &mut real) {
+        Ok(real) => real.to_vec(),
+        Err(_) => installed.to_vec(),
+    })
+}
+
+// Whether the folder is a package: it has a package.json with a name.
+fn holds_named_manifest(folder: &[u8]) -> bool {
+    let manifest = bun_paths::Path::from_parts(&[folder, b"package.json"]);
+    File::read_from(Fd::cwd(), &manifest).is_ok_and(|text| strings::contains(&text, b"\"name\""))
+}
+
+// The files with code below `root` whose paths from there begin with `start` and end with `end`. As the build walks: not what is
+// installed below it, no folder whose name begins with a dot, no package below it.
+fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u8]>>) {
+    const EXTENSIONS: [&[u8]; 8] = [
+        b".ts", b".tsx", b".js", b".jsx", b".mjs", b".cjs", b".mts", b".cts",
+    ];
+    let mut folders: Vec<Vec<u8>> = vec![Vec::new()];
+    while let Some(relative) = folders.pop() {
+        let Ok(folder) = bun_sys::Dir::open(&[root, &relative[..]].concat()) else {
+            continue;
+        };
+        let mut entries = bun_sys::dir_iterator::iterate(folder.fd());
+        while let Ok(Some(entry)) = entries.next() {
+            let name = entry.name.slice_u8();
+            let below = [&relative[..], b"/", name].concat();
+            // Without the slash in front.
+            let written = &below[1..];
+            let may_match = written.starts_with(start) || start.starts_with(written);
+            match entry.kind() {
+                bun_sys::EntryKind::Directory
+                    if name != b"node_modules"
+                        && !name.starts_with(b".")
+                        && may_match
+                        && !holds_named_manifest(&[root, &below[..]].concat()) =>
+                {
+                    folders.push(below);
+                }
+                bun_sys::EntryKind::File
+                    if written.starts_with(start)
+                        && written.len() >= start.len() + end.len()
+                        && written.ends_with(end)
+                        && EXTENSIONS.iter().any(|it| name.ends_with(it))
+                        && !name.ends_with(b".d.ts") =>
+                {
+                    found.push([root, &below[..]].concat().into_boxed_slice());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// The files that `import(`<prefix>${..}<suffix>`)` in a file of `folder` may stand for.
+fn add_files_behind_pattern(
+    folder: &[u8],
+    prefix: &[u8],
+    suffix: &[u8],
+    found: &mut Vec<Box<[u8]>>,
+) {
+    let folder = without_trailing_sep(folder);
+    let Some(slash) = strings::last_index_of_char(prefix, b'/') else {
+        return;
+    };
+    let (written_folder, start) = (&prefix[..slash], &prefix[slash + 1..]);
+    let root = match prefix {
+        // `/` alone means nothing: a name that is made when the program runs.
+        [b'/', ..] => (!written_folder.is_empty()).then(|| written_folder.to_vec()),
+        // As long as it stays in the package of the file.
+        [b'.', ..] => {
+            let joined = Path::resolve(&[folder, written_folder]).to_vec();
+            let mut package = folder;
+            while !holds_named_manifest(package) {
+                let parent = without_trailing_sep(dirname_or_root(package));
+                if parent.len() >= package.len() || parent.is_empty() {
+                    break;
+                }
+                package = parent;
+            }
+            (bun_path::strip_prefix(&joined, package).is_some()).then_some(joined)
+        }
+        _ => {
+            let parts_of_name = if prefix.starts_with(b"@") { 2 } else { 1 };
+            let mut slashes = (0..written_folder.len())
+                .filter(|&at| written_folder[at] == b'/')
+                .chain([written_folder.len()]);
+            slashes.nth(parts_of_name - 1).and_then(|end_of_name| {
+                let package = find_folder_of_package(folder, &written_folder[..end_of_name])?;
+                Some([&package[..], &written_folder[end_of_name..]].concat())
+            })
+        }
+    };
+    if let Some(root) = root {
+        add_files_below(without_trailing_sep(&root), start, suffix, found);
+    }
+}
+
+// `roots` and all that they reach, packages too, `roots` first: the paths, what each imports, and its bytes of source.
+fn find_all_that_is_reached_from(
+    vm: &VirtualMachine,
+    roots: Vec<Box<[u8]>>,
+) -> (Vec<Box<[u8]>>, Vec<Vec<u32>>, Vec<u64>) {
+    const EXTENSIONS: [&[u8]; 8] = [
+        b".ts", b".tsx", b".js", b".jsx", b".mjs", b".cjs", b".mts", b".cts",
+    ];
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
+    let mut position_of = bun_collections::StringHashMap::<u32>::default();
+    let mut paths = roots;
+    for (position, path) in paths.iter().enumerate() {
+        position_of.put(path, position as u32);
+    }
+    let mut imports: Vec<Vec<u32>> = Vec::new();
+    let mut sizes: Vec<u64> = Vec::new();
+    // Files of one folder name the same files over and over. The folder, a zero byte, the name.
+    let mut resolved = bun_collections::StringHashMap::<Option<u32>>::default();
+    let mut asked: Vec<u8> = Vec::new();
+    while imports.len() < paths.len() {
+        let first = imports.len();
+        let (names_of_level, mut sizes_of_level) = find_names_and_sizes_in(
+            &paths[first..],
+            match first {
+                0 => for_each_name_that_loads,
+                _ => for_each_name_that_build_follows,
+            },
+        );
+        sizes.append(&mut sizes_of_level);
+        for (file, names) in (first..).zip(names_of_level) {
+            let folder = dirname_or_root(&paths[file]).to_vec();
+            let mut place = |path: Box<[u8]>| match position_of.get(&*path) {
+                Some(&position) => position,
+                None => {
+                    let position = paths.len() as u32;
+                    position_of.put(&path, position);
+                    paths.push(path);
+                    position
+                }
+            };
+            let mut loaded: Vec<u32> = Vec::new();
+            let mut behind_pattern: Vec<Box<[u8]>> = Vec::new();
+            for name in &names {
+                let name = &name[..];
+                if let Some((prefix, suffix)) = strings::split_once_char(name, 0) {
+                    add_files_behind_pattern(&folder, prefix, suffix, &mut behind_pattern);
+                    loaded.extend(behind_pattern.drain(..).map(&mut place));
+                    continue;
+                }
+                asked.clear();
+                asked.extend_from_slice(&folder);
+                asked.push(0);
+                asked.extend_from_slice(name);
+                if let Some(&position) = resolved.get(&asked[..]) {
+                    loaded.extend(position);
+                    continue;
+                }
+                let kind = bun_ast::ImportKind::Stmt;
+                let result = vm
+                    .transpiler
+                    .with_mut(|t| t.resolver.resolve(&folder, name, kind))
+                    .ok();
+                let path = result.as_ref().map(|it| it.path_pair.primary.text());
+                let is_code = |path: &&[u8]| {
+                    bun_path::is_absolute(path)
+                        && EXTENSIONS.iter().any(|extension| path.ends_with(extension))
+                };
+                let position = path.filter(is_code).map(|path| place(Box::from(path)));
+                resolved.put(&asked, position);
+                loaded.extend(position);
+            }
+            let mut imported: Vec<u32> = Vec::new();
+            for position in loaded {
+                if position as usize != file && !imported.contains(&position) {
+                    imported.push(position);
+                }
+            }
+            imports.push(imported);
+        }
+    }
+    (paths, imports, sizes)
+}
+
+/// By how much a thousand bytes of source to build hold a shard up, in microseconds of the recorded times of test files, where as many
+/// test files run at once as there are processors: both the build and the run take all of them. On a large application (16
+/// processors, 24 workers): the first test comes 0.44 s later for a million bytes, and the run takes 0.0352 s for a second of recorded time.
+/// Too low, a shard with much to build keeps some files too many, and still builds no more than where the files are dealt otherwise.
+const MICROSECONDS_OF_TEST_FILES_FOR_THOUSAND_BYTES_TO_BUILD: u64 = 8300;
+
+// `bun test --aot --shard`. Keeps the files of the shard, compacted to the front of `test_files`, and returns how many they are.
+fn select_shard_by_reach(
+    vm: &VirtualMachine,
+    ctx: &crate::cli::command::ContextData,
+    test_files: &mut [Interned],
+    shard: bun_options_types::context::Shard,
+    timings: Option<&Timings>,
+) -> usize {
+    use crate::cli::test::shards_by_reach::{Costs, Reach, deal};
+    index_sort::sort_slice_by(test_files, |a, b| {
+        strings::order(a.as_bytes(), b.as_bytes())
+    });
+    let (tests, shards) = (test_files.len(), shard.count as usize);
+    // As without `--aot`.
+    let otherwise: Vec<u32> = match timings {
+        Some(timings) => {
+            let ranges = timings.partition(test_files, shard.count);
+            let shard_of = |test: u32| ranges.iter().position(|it| it.contains(&(test as usize)));
+            (0..tests as u32)
+                .map(|test| shard_of(test).unwrap_or(0) as u32)
+                .collect()
+        }
+        None => (0..tests).map(|test| (test % shards) as u32).collect(),
+    };
+    let mut roots: Vec<Box<[u8]>> = (test_files.iter())
+        .map(|path| Box::from(path.as_bytes()))
+        .collect();
+    let mut preloads: Vec<u32> = Vec::new();
+    for path in find_files_of_preloads(vm, &ctx.preloads) {
+        let position = roots.iter().position(|other| **other == *path);
+        preloads.push(position.unwrap_or(roots.len()) as u32);
+        if position.is_none() {
+            roots.push(path);
+        }
+    }
+    let (paths, imports, sizes) = find_all_that_is_reached_from(vm, roots);
+    run_compiled::log_step_of_test_run(format_args!(
+        "what the test files of all {shards} shards reach is found: {} files",
+        paths.len() - tests
+    ));
+    // Every machine deals for itself, so nothing that may differ between them has a say: not this one's processors, and not its
+    // `--parallel`, which may be written as their number. How many test files run at once is what the table of times says, which all
+    // shards read. Where it says nothing, nobody knows how a build compares with a run, and the shards are made equal by their times.
+    let at_once = timings.map_or(0, |timings| u64::from(timings.workers()));
+    let of_run: Vec<u64> = match timings {
+        Some(timings) => (timings.costs(test_files).into_iter())
+            .map(|milliseconds| (milliseconds * 1000).max(1))
+            .collect(),
+        None => vec![1; tests],
+    };
+    let of_heavy: Vec<u32> = (test_files.iter())
+        .map(|file| {
+            let heavy = timings.filter(|timings| timings.is_heavy(file.as_bytes()));
+            heavy.and_then(|timings| timings.growth_of(file.as_bytes()))
+        })
+        .map(|megabytes| megabytes.unwrap_or(0))
+        .collect();
+    let costs = Costs {
+        of_run: &of_run,
+        of_thousand_bytes: match at_once {
+            0 => 0,
+            _ => MICROSECONDS_OF_TEST_FILES_FOR_THOUSAND_BYTES_TO_BUILD,
+        },
+        at_once,
+        of_heavy: &of_heavy,
+    };
+    let reach = Reach {
+        test_count: tests,
+        imports: &imports,
+        sizes: &sizes,
+        preloads: &preloads,
+    };
+    let dealt = deal(&reach, &costs, shards, otherwise);
+    let mine = shard.index - 1;
+    run_compiled::log_step_of_test_run(format_args!(
+        "the shards are dealt by what the test files reach: this one builds {} KB, the others {:?} | the longest takes {}",
+        dealt.bytes_of[mine as usize] / 1000,
+        (dealt.bytes_of.iter().enumerate())
+            .filter(|&(other, _)| other != mine as usize)
+            .map(|(_, bytes)| bytes / 1000)
+            .collect::<Vec<u64>>(),
+        dealt.longest,
+    ));
+    // Shards that were dealt otherwise leave files out, or run them twice, and none of them can tell by itself.
+    if !run_compiled::is_second_process() {
+        let mix = |hash: u64, &shard: &u32| (hash ^ u64::from(shard)).wrapping_mul(0x100_0000_01b3);
+        pretty_error!(
+            "<r><d>--shard: dealt by what the test files reach, the same on every shard: {:016x}<r>\n",
+            dealt.shard_of.iter().fold(0xcbf2_9ce4_8422_2325, mix)
+        );
+    }
+    let mut write = 0;
+    for test in 0..tests {
+        if dealt.shard_of[test] == mine {
+            test_files[write] = test_files[test];
+            write += 1;
+        }
+    }
+    write
+}
+
+// A preload is named as it was written: "./test/preload.ts", "dotenv/config". Whoever looks for what it imports needs its file.
+fn find_files_of_preloads(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> Vec<Box<[u8]>> {
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
+    let top = FileSystem::get().top_level_dir();
+    let file_of = |name: &[u8]| -> Box<[u8]> {
+        let kind = bun_ast::ImportKind::Stmt;
+        match vm
+            .transpiler
+            .with_mut(|t| t.resolver.resolve(top, name, kind))
+        {
+            Ok(found) if bun_path::is_absolute(found.path_pair.primary.text()) => {
+                Box::from(found.path_pair.primary.text())
+            }
+            // Whoever loads it says what is wrong with it.
+            _ => Box::from(name),
+        }
+    };
+    preloads.iter().map(|name| file_of(name)).collect()
+}
+
+// Only what the runner itself replaces, which no file of the run spells. The build finds what the files replace.
+fn find_what_tests_replace(has_file_with_window: bool) -> ReplacedByTests {
+    ReplacedByTests {
+        // It stores the globals of a window for a test file that asks for a DOM.
+        builtins: match has_file_with_window {
+            true => bun_aot::builtins::globals_that_a_window_replaces(),
+            false => Vec::new(),
+        },
+        ..ReplacedByTests::default()
+    }
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+fn skip_space(text: &[u8], at: usize) -> usize {
+    text.len() - text[at..].trim_ascii_start().len()
+}
+
+fn read_identifier(text: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let bytes = text[at..].iter();
+    let length = bytes.take_while(|&&byte| is_identifier_byte(byte)).count();
+    (length > 0).then(|| (&text[at..at + length], at + length))
+}
+
+// What stands between two of `quotes` on one line, and where the text goes on.
+fn read_string<'a>(text: &'a [u8], at: usize, quotes: &[u8]) -> Option<(&'a [u8], usize)> {
+    let (quote, rest) = text[at..].split_first()?;
+    if !quotes.contains(quote) {
+        return None;
+    }
+    let end = strings::index_of_any(rest, &[*quote, b'\n'])?;
+    (end > 0 && rest[end] == *quote).then(|| (&rest[..end], at + end + 2))
+}
+
+// `a, { b, c as d } from "x"`, `* as n from "x"`, `* from "x"`, `"x"`: what follows `import` or `export`. The "x". Nothing of a declaration that takes types alone.
+fn read_specifier_of_declaration(text: &[u8], at: usize) -> Option<&[u8]> {
+    let mut at = skip_space(text, at);
+    if let Some((specifier, _)) = read_string(text, at, b"\"'") {
+        return Some(specifier);
+    }
+    let mut takes_a_value = false;
+    if let Some((word, next)) = read_identifier(text, at) {
+        at = skip_space(text, next);
+        let is_name = text[at..].starts_with(b",") || text[at..].starts_with(b"from");
+        if word == b"type" && !is_name {
+            return None;
+        }
+        takes_a_value = true;
+        if text[at..].starts_with(b",") {
+            at = skip_space(text, at + 1);
+        }
+    }
+    match text.get(at) {
+        Some(b'{') => {
+            let end = at + strings::index_of_char_usize(&text[at..], b'}')?;
+            for part in strings::split(&text[at + 1..end], b",") {
+                let part = part.trim_ascii();
+                let name = read_identifier(part, 0).or_else(|| read_string(part, 0, b"\"'"));
+                let Some((name, next)) = name else {
+                    continue;
+                };
+                let rest = part[next..].trim_ascii_start();
+                takes_a_value |= name != b"type" || rest.is_empty() || rest.starts_with(b"as ");
+            }
+            at = end + 1;
+        }
+        Some(b'*') => {
+            at = skip_space(text, at + 1);
+            takes_a_value = true;
+            if text[at..].starts_with(b"as") {
+                at = read_identifier(text, skip_space(text, at + 2))?.1;
+            }
+        }
+        _ => {}
+    }
+    at = skip_space(text, at);
+    if !text[at..].starts_with(b"from") {
+        return None;
+    }
+    let (specifier, _) = read_string(text, skip_space(text, at + 4), b"\"'")?;
+    takes_a_value.then_some(specifier)
+}
+
+// `import .. from "x"`, `import "x"`, `export .. from "x"`: the names without which the file does not load. Reads words, not syntax: the word has to
+// begin its line. A sentence in a comment or a string, ` * import { a } from "./gone.js"`, is no statement.
+fn for_each_name_in_statement<'a>(text: &'a [u8], mut visit: impl FnMut(&'a [u8])) {
+    let mut at = 0;
+    while let Some(found) = strings::index_of_any(&text[at..], b"ie") {
+        at += found;
+        let blanks = text[..at].trim_ascii_end().len();
+        let begins_line = blanks == 0 || strings::contains_char(&text[blanks..at], b'\n');
+        let is_word = text[at..].starts_with(b"import") || text[at..].starts_with(b"export");
+        at += 1;
+        if !begins_line || !is_word {
+            continue;
+        }
+        if let Some(specifier) = read_specifier_of_declaration(text, at + 5) {
+            visit(specifier);
+        }
+    }
+}
+
+fn has_file_with_window<'a>(
+    mut test_files: impl Iterator<Item = &'a [u8]>,
+    environment_of_project: Option<TestEnvironment>,
+) -> bool {
+    // Preloads run in the environment of the project, whatever the test files ask for.
+    environment_of_project.is_some_and(|kind| kind != TestEnvironment::Node)
+        || test_files.any(|path| Environment::of_file(path, None).has_window())
+}
+
+// No file of the run spells what the runner does for a test file that asks for a DOM: it loads a module of Bun's own code from its text and the package that makes the window from
+// disk, and defines the names of the window on `globalThis`. This file stands in for that: it stores what a module under a name that nothing says answers, under such a name. So the
+// image admits that code, and a name which nothing else stores isn't taken for absent. The built-in objects among the names: `globals_that_a_window_replaces`.
+fn make_stand_in_for_window() -> Box<[u8]> {
+    let text = b"const name = process.argv.at(-1)!;
+if (name === \"\\0never\") (globalThis as any)[name] = require(name);
+";
+    // The name of the module. No file is there.
+    let mut path = Path::from_top_level_dir();
+    path.push(b"node_modules/.cache/bun-test-window.ts");
+    run_compiled::set_stand_in(&path, text);
+    path.as_bytes().into()
+}
+
+// ─── compat shim: map legacy paths onto the test_runner crate ────────────────
+// The body was originally written against `bun_jsc::jest::{bun_test, Snapshots,
+// TestRunner}` before `crate::test_runner` existed. Those types now live under
+// `crate::test_runner::*`; the façade below adapts the body's nested-path
+// usage (`bun_test::Execution::Result`, `bun_test::BasicResult`, …) without a
+// 2k-line body rewrite.
+use crate::test_runner::environment::Environment;
+use crate::test_runner::jest::{self, Summary, TestRunner};
+use crate::test_runner::snapshot::Snapshots;
+use bun_collections::index_sort;
+
+mod bun_test {
+    //! Façade over `crate::test_runner` that preserves the legacy paths
+    //! the body uses (`bun_test::Execution::Result`, `bun_test::BasicResult`,
+    //! `bun_test::DescribeScope`, …). Drop once the body is normalised.
+
+    /// `add_result()` queue payload.
+    pub(super) use crate::test_runner::bun_test::RefDataValue as ResultMsg;
+    pub(super) use crate::test_runner::bun_test::*;
+    pub(super) use crate::test_runner::execution::{
+        Basic as BasicResult, ExpectAssertions, PendingIs as PendingMode,
+    };
+    #[allow(non_snake_case)]
+    pub(super) mod Execution {
+        pub(crate) use crate::test_runner::execution::*;
+    }
+}
+
+pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate::Result<()> {
+    let mut last: usize = 0;
+    let mut i: usize = 0;
+    let len = str_.len();
+    while i < len {
+        let c = str_[i];
+        match c {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
+                if i > last {
+                    writer.write_all(&str_[last..i])?;
+                }
+                writer.write_all(entity)?;
+                last = i + 1;
+            }
+            b'\t' | b'\n' | b'\r' => {
+                // Valid XML 1.0 Char. Emit as a numeric reference so the literal
+                // byte survives attribute-value normalisation (XML 1.0 §3.3.3).
+                if i > last {
+                    writer.write_all(&str_[last..i])?;
+                }
+                write!(writer, "&#{};", c)?;
+                last = i + 1;
+            }
+            0..=0x1f => {
+                // Any other C0 control character is not a valid XML 1.0 Char and
+                // cannot be represented even as a numeric reference, so drop it.
+                if i > last {
+                    writer.write_all(&str_[last..i])?;
+                }
+                last = i + 1;
+            }
+            0xEF if matches!(str_[i..], [_, 0xBF, 0xBE | 0xBF, ..]) => {
+                // U+FFFE and U+FFFF aren't valid XML 1.0 Chars either.
+                if i > last {
+                    writer.write_all(&str_[last..i])?;
+                }
+                i += 2;
+                last = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if len > last {
+        writer.write_all(&str_[last..])?;
+    }
+    Ok(())
+}
+
+fn fmt_status_text_line(status: bun_test::Execution::Result, emoji_or_color: bool) -> &'static str {
+    // emoji and color might be split into two different options in the future
+    // some terminals support color, but not emoji.
+    // For now, they are the same.
+    match emoji_or_color {
+        true => match status.basic_result() {
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>…<r>", true),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>✓<r>", true),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>✗<r>", true),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>»<d>", true),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>✎<r>", true),
+        },
+        false => match status.basic_result() {
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>(pending)<r>", false),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>(pass)<r>", false),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>(fail)<r>", false),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>(skip)<d>", false),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>(todo)<r>", false),
+        },
+    }
+}
+
+/// Name, message and stack of the error(s) thrown by the test that is
+/// currently failing, captured as they are printed so structured reporters
+/// get them without re-running the exception formatter.
+#[derive(Default)]
+pub(crate) struct TestFailure {
+    pub name: Vec<u8>,
+    pub(crate) message: Vec<u8>,
+    pub(crate) body: Vec<u8>,
+    /// An uncaught exception or unhandled rejection while the test was running, not an error from the test function's own call.
+    pub(crate) uncaught: bool,
+}
+
+/// How a test file is named in the JUnit document: relative to the project
+/// root when inside it, else as given.
+pub(crate) fn junit_file_name(path: &[u8]) -> &[u8] {
+    bun_path::strip_prefix(path, FileSystem::get().top_level_dir()).unwrap_or(path)
+}
+
+/// One finished test as structured reporters see it.
+pub(crate) struct TestCaseReport<'a> {
+    /// Relative to the project root.
+    pub file: &'a [u8],
+    /// Enclosing named `describe` blocks, outermost first: (name, line).
+    pub scopes: Vec<(&'a [u8], u32)>,
+    pub name: &'a [u8],
+    pub status: bun_test::Execution::Result,
+    pub assertions: u32,
+    pub elapsed_ns: u64,
+    pub line_number: u32,
+    pub failure: Option<TestFailure>,
+    /// Failures from earlier attempts of a retried test, oldest first.
+    pub earlier_failures: Vec<TestFailure>,
+}
+
+/// Append `input` to `out`, dropping CSI sequences (`ESC '[' ... final`), so a
+/// matcher message built with colour does not reach the report as SGR residue.
+fn push_stripping_ansi(out: &mut Vec<u8>, input: &[u8]) {
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == 0x1b && i + 1 < input.len() && input[i + 1] == b'[' {
+            i += 2;
+            while i < input.len() && !(0x40..=0x7e).contains(&input[i]) {
+                i += 1;
+            }
+            if i < input.len() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+}
+
+/// Writes a Unix time in milliseconds the way `Date.prototype.toISOString` does.
+fn write_iso_8601(out: &mut Vec<u8>, unix_ms: i64) {
+    let days = unix_ms.div_euclid(86_400_000);
+    let ms = unix_ms.rem_euclid(86_400_000);
+    // Days to a civil date: https://howardhinnant.github.io/date_algorithms.html#civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let _ = write!(
+        out,
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year,
+        month,
+        day,
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000,
+    );
+}
+
+// Remaining TODOs:
+// - Add stdout/stderr to the JUnit report
+#[derive(Default)]
+pub(crate) struct JunitReporter {
+    pub(crate) contents: Vec<u8>,
+    pub(crate) total_metrics: Metrics,
+    pub(crate) offset_of_testsuites_value: usize,
+    pub(crate) current_file: Box<[u8]>,
+    pub(crate) file_start_ns: u64,
+    /// Unix time in milliseconds. The `timestamp` of every suite in the file.
+    pub(crate) file_start_unix_ms: i64,
+    pub(crate) properties_list_to_repeat_in_every_test_suite: Option<Box<[u8]>>,
+
+    pub(crate) suite_stack: Vec<SuiteInfo>,
+    pub(crate) current_depth: u32,
+    pub(crate) suites: JunitSuites,
+
+    pub(crate) hostname_value: Option<Box<[u8]>>,
+}
+
+pub(crate) struct SuiteInfo {
+    pub name: Box<[u8]>,
+    pub(crate) offset_of_attributes: usize,
+    pub(crate) metrics: Metrics,
+    pub(crate) kind: SuiteKind,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum SuiteKind {
+    File { started_ns: u64 },
+    Describe { line: u32 },
+}
+
+// We dupe the name unconditionally in begin_test_suite_of_kind, so the
+// unconditional drop is correct.
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Metrics {
+    pub(crate) test_cases: u32,
+    pub(crate) assertions: u32,
+    pub(crate) failures: u32,
+    pub(crate) skipped: u32,
+    pub(crate) elapsed_time: u64,
+}
+
+impl Metrics {
+    fn add(&mut self, other: &Metrics) {
+        self.test_cases += other.test_cases;
+        self.assertions += other.assertions;
+        self.failures += other.failures;
+        self.skipped += other.skipped;
+    }
+}
+
+impl JunitReporter {
+    pub(crate) fn get_hostname(&mut self) -> Option<&[u8]> {
+        if self.hostname_value.is_none() {
+            #[cfg(windows)]
+            {
+                return None;
+            }
+
+            #[cfg(not(windows))]
+            {
+                const HOST_NAME_MAX: usize = 256;
+                let mut name_buffer = [0u8; HOST_NAME_MAX];
+                if bun_sys::posix::gethostname(&mut name_buffer).is_err() {
+                    self.hostname_value = Some(Box::default());
+                    return None;
+                }
+                let hostname = bun_core::slice_to_nul(&name_buffer);
+
+                let mut arraylist_writer: Vec<u8> = Vec::new();
+                if escape_xml(hostname, &mut arraylist_writer).is_err() {
+                    self.hostname_value = Some(Box::default());
+                    return None;
+                }
+                self.hostname_value = Some(arraylist_writer.into_boxed_slice());
+            }
+        }
+
+        if let Some(hostname) = &self.hostname_value {
+            if !hostname.is_empty() {
+                return Some(hostname);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn init(suites: JunitSuites) -> Box<JunitReporter> {
+        Box::new(JunitReporter {
+            suites,
+            ..Default::default()
+        })
+    }
+}
+
+impl TestFailure {
+    /// Returns the failure to report for a result that has no thrown error, like a timeout.
+    pub(crate) fn from_result(
+        result: bun_test::Execution::Result,
+        assertions: u32,
+    ) -> Option<TestFailure> {
+        use bun_test::Execution::Result as R;
+        let message: Vec<u8> = match result {
+            _ if result.is_timeout() => b"test timed out".to_vec(),
+            R::FailBecauseFailingTestPassed => {
+                b"test marked with .failing() did not throw".to_vec()
+            }
+            R::FailBecauseFailsTestPassed => b"test marked with .fails() did not fail".to_vec(),
+            R::FailBecauseExpectedAssertionCount => {
+                format!("Expected more assertions, but only received {assertions}").into_bytes()
+            }
+            R::FailBecauseTodoPassed => b"TODO passed".to_vec(),
+            R::FailBecauseExpectedHasAssertions => {
+                b"Expected to have assertions, but none were run".to_vec()
+            }
+            _ => return None,
+        };
+        Some(TestFailure {
+            name: if result.is_timeout() {
+                b"TimeoutError".to_vec()
+            } else {
+                b"AssertionError".to_vec()
+            },
+            message,
+            ..Default::default()
+        })
+    }
+
+    /// Fold in a `ZigException` that `print_error_instance_body` has already
+    /// populated. A test can throw more than once (body, then `afterEach`);
+    /// the first name/message win and every stack is appended.
+    pub(crate) fn record(slot: &mut Option<TestFailure>, exception: &jsc::ZigException<'_>) {
+        let failure = slot.get_or_insert_default();
+        let name = exception.name.to_utf8();
+        let raw_message = exception.message.to_utf8();
+        let mut message = Vec::with_capacity(raw_message.slice().len());
+        push_stripping_ansi(&mut message, raw_message.slice());
+
+        let is_assertion = strings::has_prefix_comptime(&message, b"expect(")
+            && (name.slice().is_empty() || strings::eql(name.slice(), b"Error"));
+
+        if failure.name.is_empty() {
+            if is_assertion {
+                failure.name.extend_from_slice(b"AssertionError");
+            } else {
+                failure.name.extend_from_slice(name.slice());
+            }
+        }
+        if failure.message.is_empty() {
+            failure.message.extend_from_slice(&message);
+        }
+
+        let body = &mut failure.body;
+        if !body.is_empty() {
+            body.push(b'\n');
+        }
+        let header: &[u8] = if is_assertion {
+            b"AssertionError"
+        } else {
+            name.slice()
+        };
+        match (header.is_empty(), message.is_empty()) {
+            (true, true) => body.extend_from_slice(b"error"),
+            (true, false) => body.extend_from_slice(&message),
+            (false, true) => body.extend_from_slice(header),
+            (false, false) => {
+                body.extend_from_slice(header);
+                body.extend_from_slice(b": ");
+                body.extend_from_slice(&message);
+            }
+        }
+        body.push(b'\n');
+        let dir = FileSystem::get().top_level_dir();
+        for frame in exception.stack.frames() {
+            let source_url = frame.source_url.to_utf8();
+            let file: &[u8] = &jsc::ZigStackFrame::relative_source_url(dir, source_url.slice());
+            let func = frame.function_name.to_utf8();
+            if file.is_empty() && func.slice().is_empty() {
+                continue;
+            }
+            body.extend_from_slice(b"      at ");
+            if !func.slice().is_empty() {
+                let _ = write!(body, "{} (", frame.name_formatter(false));
+            }
+            body.extend_from_slice(&bun_paths::to_portable(file));
+            let pos = frame.position;
+            if pos.line.is_valid() && pos.column.is_valid() {
+                let _ = write!(body, ":{}:{}", pos.line.one_based(), pos.column.one_based());
+            } else if pos.line.is_valid() {
+                let _ = write!(body, ":{}", pos.line.one_based());
+            }
+            if !func.slice().is_empty() {
+                body.push(b')');
+            }
+            body.push(b'\n');
+        }
+    }
+
+    /// A module that can't be found or parsed throws one of these two. They are printed as log messages, with no `ZigException`.
+    #[optimize(size)]
+    pub(crate) fn record_log_message(slot: &mut Option<TestFailure>, thrown: jsc::JSValue) {
+        let (name, msg): (&[u8], _) =
+            if let Some(error) = thrown.as_class_ref::<jsc::ResolveMessage>() {
+                (
+                    b"ResolveMessage",
+                    jsc::WrapperGuard::map(error, |error| &error.msg),
+                )
+            } else if let Some(error) = thrown.as_class_ref::<jsc::BuildMessage>() {
+                (
+                    b"BuildMessage",
+                    jsc::WrapperGuard::map(error, |error| &error.msg),
+                )
+            } else {
+                return;
+            };
+        let failure = slot.get_or_insert_default();
+        if failure.name.is_empty() {
+            failure.name.extend_from_slice(name);
+        }
+        if failure.message.is_empty() {
+            failure.message.extend_from_slice(&msg.data.text);
+        }
+        if !failure.body.is_empty() {
+            failure.body.push(b'\n');
+        }
+        let _ = msg.write_format::<false>(&mut bun_io::AsFmt::new(&mut failure.body));
+        failure.body.push(b'\n');
+    }
+}
+
+impl JunitReporter {
+    fn generate_properties_list(&mut self) -> crate::Result<()> {
+        struct PropertiesList<'a> {
+            ci: &'a [u8],
+            commit: &'a [u8],
+        }
+
+        let ci_buf: Vec<u8>;
+        let ci: &[u8] = 'brk: {
+            if let Some(github_run_id) = env_var::GITHUB_RUN_ID.get() {
+                if let Some(github_server_url) = env_var::GITHUB_SERVER_URL.get() {
+                    if let Some(github_repository) = env_var::GITHUB_REPOSITORY.get() {
+                        if !github_run_id.is_empty()
+                            && !github_server_url.is_empty()
+                            && !github_repository.is_empty()
+                        {
+                            let mut v = Vec::new();
+                            // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
+                            let _ = write!(
+                                &mut v,
+                                "{}/{}/actions/runs/{}",
+                                bstr::BStr::new(github_server_url),
+                                bstr::BStr::new(github_repository),
+                                bstr::BStr::new(github_run_id)
+                            );
+                            ci_buf = v;
+                            break 'brk &ci_buf[..];
+                        }
+                    }
+                }
+            }
+
+            if let Some(ci_job_url) = env_var::CI_JOB_URL.get() {
+                if !ci_job_url.is_empty() {
+                    break 'brk ci_job_url;
+                }
+            }
+
+            break 'brk b"";
+        };
+
+        let commit: &[u8] = 'brk: {
+            if let Some(github_sha) = env_var::GITHUB_SHA.get() {
+                if !github_sha.is_empty() {
+                    break 'brk github_sha;
+                }
+            }
+
+            if let Some(sha) = env_var::CI_COMMIT_SHA.get() {
+                if !sha.is_empty() {
+                    break 'brk sha;
+                }
+            }
+
+            if let Some(git_sha) = env_var::GIT_SHA.get() {
+                if !git_sha.is_empty() {
+                    break 'brk git_sha;
+                }
+            }
+
+            break 'brk b"";
+        };
+
+        let properties = PropertiesList { ci, commit };
+
+        if properties.ci.is_empty() && properties.commit.is_empty() {
+            self.properties_list_to_repeat_in_every_test_suite = Some(Box::default());
+            return Ok(());
+        }
+
+        let mut buffer: Vec<u8> = Vec::new();
+        let writer = &mut buffer;
+
+        writer.write_all(b"    <properties>\n")?;
+
+        if !properties.ci.is_empty() {
+            writer.write_all(b"      <property name=\"ci\" value=\"")?;
+            escape_xml(properties.ci, writer)?;
+            writer.write_all(b"\" />\n")?;
+        }
+        if !properties.commit.is_empty() {
+            writer.write_all(b"      <property name=\"commit\" value=\"")?;
+            escape_xml(properties.commit, writer)?;
+            writer.write_all(b"\" />\n")?;
+        }
+
+        writer.write_all(b"    </properties>\n")?;
+
+        self.properties_list_to_repeat_in_every_test_suite = Some(buffer.into_boxed_slice());
+        Ok(())
+    }
+
+    fn get_indent(depth: u32) -> &'static [u8] {
+        const SPACES: &[u8] =
+            b"                                                                                ";
+        const INDENT_SIZE: u32 = 2;
+        let total_spaces = (depth + 1) * INDENT_SIZE;
+        &SPACES[0..(total_spaces as usize).min(SPACES.len())]
+    }
+
+    fn start_document(&mut self) {
+        if self.contents.is_empty() {
+            self.contents
+                .extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+            self.contents
+                .extend_from_slice(b"<testsuites name=\"bun test\" ");
+            self.offset_of_testsuites_value = self.contents.len();
+            self.contents.extend_from_slice(b">\n");
+        }
+    }
+
+    pub(crate) fn begin_test_suite(&mut self, name: &[u8]) -> crate::Result<()> {
+        let started_ns = self.file_start_ns;
+        self.begin_test_suite_of_kind(name, SuiteKind::File { started_ns })
+    }
+
+    #[optimize(size)]
+    pub(crate) fn begin_test_suite_of_kind(
+        &mut self,
+        name: &[u8],
+        kind: SuiteKind,
+    ) -> crate::Result<()> {
+        self.start_document();
+
+        let indent = Self::get_indent(self.current_depth);
+        self.contents.extend_from_slice(indent);
+        self.contents.extend_from_slice(b"<testsuite name=\"");
+        escape_xml(name, &mut self.contents)?;
+        self.contents.extend_from_slice(b"\"");
+
+        if let SuiteKind::File { .. } = kind {
+            self.contents.extend_from_slice(b" file=\"");
+            escape_xml(name, &mut self.contents)?;
+            self.contents.extend_from_slice(b"\"");
+        } else if !self.current_file.is_empty() {
+            self.contents.extend_from_slice(b" file=\"");
+            // Reshaped for borrowck — clone current_file slice before mutable borrow of contents
+            let cf = self.current_file.clone();
+            escape_xml(&cf, &mut self.contents)?;
+            self.contents.extend_from_slice(b"\"");
+        }
+
+        if let SuiteKind::Describe { line } = kind
+            && line > 0
+        {
+            // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
+            let _ = write!(&mut self.contents, " line=\"{}\"", line);
+        }
+
+        self.contents.extend_from_slice(b" ");
+        let offset_of_attributes = self.contents.len();
+        self.contents.extend_from_slice(b">\n");
+
+        if let SuiteKind::File { .. } = kind {
+            if self.properties_list_to_repeat_in_every_test_suite.is_none() {
+                self.generate_properties_list()?;
+            }
+
+            if let Some(properties_list) = &self.properties_list_to_repeat_in_every_test_suite {
+                if !properties_list.is_empty() {
+                    self.contents.extend_from_slice(properties_list);
+                }
+            }
+        }
+
+        self.suite_stack.push(SuiteInfo {
+            name: Box::<[u8]>::from(name),
+            offset_of_attributes,
+            metrics: Metrics::default(),
+            kind,
+        });
+
+        self.current_depth += 1;
+        if let SuiteKind::File { .. } = kind {
+            self.current_file = Box::<[u8]>::from(name);
+        }
+        Ok(())
+    }
+
+    /// Close every suite still open for the current file. The file suite's
+    /// `time` is `elapsed_ns` when the caller measured it (the `--parallel`
+    /// coordinator replaying a worker's file), else now − `file_start_ns`.
+    /// A `file` with no test cases gets an empty suite, so the report lists every file that ran.
+    pub(crate) fn end_file(
+        &mut self,
+        file: Option<&[u8]>,
+        elapsed_ns: Option<u64>,
+    ) -> crate::Result<()> {
+        if let Some(file) = file
+            && !strings::eql(&self.current_file, file)
+        {
+            self.end_file(None, None)?;
+            self.begin_test_suite(file)?;
+        }
+        while !self.suite_stack.is_empty() {
+            self.end_test_suite(elapsed_ns);
+        }
+        self.current_file = Box::default();
+        Ok(())
+    }
+
+    #[optimize(size)]
+    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) {
+        if self.suite_stack.is_empty() {
+            return;
+        }
+
+        self.current_depth -= 1;
+        let suite_info = self.suite_stack.swap_remove(self.suite_stack.len() - 1);
+
+        let elapsed_time_seconds = if let SuiteKind::File { .. } = suite_info.kind
+            && let Some(ns) = file_elapsed_ns
+        {
+            ns as f64 / bun::time::NS_PER_S as f64
+        } else if let SuiteKind::File { started_ns } = suite_info.kind
+            && started_ns > 0
+        {
+            bun::Timespec::now(bun::TimespecMockMode::ForceRealTime)
+                .ns()
+                .saturating_sub(started_ns) as f64
+                / bun::time::NS_PER_S as f64
+        } else {
+            suite_info.metrics.elapsed_time as f64 / bun::time::MS_PER_S as f64
+        };
+
+        // Reshaped for borrowck — get hostname first
+        let hostname = self.get_hostname().map(|h| h.to_vec()).unwrap_or_default();
+
+        // Insert the summary attributes
+        let mut summary = Vec::new();
+        {
+            // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
+            let _ = write!(
+                &mut summary,
+                "tests=\"{}\" assertions=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\" hostname=\"{}\" timestamp=\"",
+                suite_info.metrics.test_cases,
+                suite_info.metrics.assertions,
+                suite_info.metrics.failures,
+                suite_info.metrics.skipped,
+                elapsed_time_seconds,
+                bstr::BStr::new(&hostname),
+            );
+            write_iso_8601(&mut summary, self.file_start_unix_ms);
+            summary.push(b'"');
+        }
+
+        self.contents.splice(
+            suite_info.offset_of_attributes..suite_info.offset_of_attributes,
+            summary.iter().copied(),
+        );
+
+        let indent = Self::get_indent(self.current_depth);
+        self.contents.extend_from_slice(indent);
+        self.contents.extend_from_slice(b"</testsuite>\n");
+
+        if !self.suite_stack.is_empty() {
+            let last = self.suite_stack.len() - 1;
+            self.suite_stack[last].metrics.add(&suite_info.metrics);
+        } else {
+            self.total_metrics.add(&suite_info.metrics);
+        }
+    }
+
+    /// Open/close `<testsuite>` elements so the stack matches `t.file` and
+    /// `t.scopes`, then write the `<testcase>`.
+    #[optimize(size)]
+    pub(crate) fn record_test_case(&mut self, t: &TestCaseReport<'_>) -> crate::Result<()> {
+        if !strings::eql(&self.current_file, t.file) {
+            while let Some(top) = self.suite_stack.last()
+                && let SuiteKind::Describe { .. } = top.kind
+            {
+                self.end_test_suite(None);
+            }
+            if !self.current_file.is_empty() {
+                self.end_test_suite(None);
+            }
+            self.begin_test_suite(t.file)?;
+        }
+
+        if self.suites == JunitSuites::Flat {
+            let mut name: Vec<u8> = Vec::new();
+            for &(scope, _) in &t.scopes {
+                name.extend_from_slice(scope);
+                name.extend_from_slice(b" > ");
+            }
+            name.extend_from_slice(t.name);
+            return self.write_test_case(t, &name, t.file);
+        }
+
+        // Only the flat form includes describe blocks with an empty title, like Vitest.
+        let mut scopes = t.scopes.clone();
+        scopes.retain(|(name, _)| !name.is_empty());
+
+        // Keep the longest prefix of open describe suites that matches
+        // `scopes`; close the rest, then open what is missing.
+        let open = &self.suite_stack[1..];
+        let keep = open
+            .iter()
+            .zip(&scopes)
+            .take_while(|(suite, (name, _))| strings::eql(&suite.name, name))
+            .count();
+        for _ in keep..open.len() {
+            self.end_test_suite(None);
+        }
+        for &(name, line) in &scopes[keep..] {
+            self.begin_test_suite_of_kind(name, SuiteKind::Describe { line })?;
+        }
+
+        // Innermost scope first, matching what the serial reporter always did.
+        let mut class_name: Vec<u8> = Vec::new();
+        for (i, &(name, _)) in scopes.iter().rev().enumerate() {
+            if i > 0 {
+                class_name.extend_from_slice(b" > ");
+            }
+            class_name.extend_from_slice(name);
+        }
+
+        self.write_test_case(t, t.name, &class_name)
+    }
+
+    /// Writes `<failure>`, or Surefire's `<flakyFailure>` / `<rerunFailure>` for a retried test.
+    #[optimize(size)]
+    fn write_failure(
+        &mut self,
+        indent: &[u8],
+        element: &[u8],
+        failure: Option<&TestFailure>,
+    ) -> crate::Result<()> {
+        let type_name: &[u8] = failure
+            .map(|f| f.name.as_slice())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(b"Error");
+        self.contents.extend_from_slice(indent);
+        self.contents.extend_from_slice(b"  <");
+        self.contents.extend_from_slice(element);
+        self.contents.extend_from_slice(b" type=\"");
+        escape_xml(type_name, &mut self.contents)?;
+        self.contents.extend_from_slice(b"\"");
+        if let Some(f) = failure.filter(|f| !f.message.is_empty()) {
+            self.contents.extend_from_slice(b" message=\"");
+            escape_xml(&f.message, &mut self.contents)?;
+            self.contents.extend_from_slice(b"\"");
+        }
+        if failure.is_some_and(|f| f.uncaught) {
+            self.contents.extend_from_slice(b" uncaught=\"true\"");
+        }
+        match failure.filter(|f| !f.body.is_empty()) {
+            Some(f) => {
+                self.contents.extend_from_slice(b">");
+                escape_xml(&f.body, &mut self.contents)?;
+                self.contents.extend_from_slice(b"</");
+                self.contents.extend_from_slice(element);
+                self.contents.extend_from_slice(b">\n");
+            }
+            None => {
+                self.contents.extend_from_slice(b" />\n");
+            }
+        }
+        Ok(())
+    }
+
+    #[optimize(size)]
+    fn write_test_case(
+        &mut self,
+        t: &TestCaseReport<'_>,
+        name: &[u8],
+        class_name: &[u8],
+    ) -> crate::Result<()> {
+        let TestCaseReport {
+            file,
+            status,
+            assertions,
+            elapsed_ns,
+            line_number,
+            ..
+        } = *t;
+        let failure = t.failure.as_ref();
+        // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
+        let elapsed_ns_f64: f64 = elapsed_ns as f64;
+        let elapsed_ms = elapsed_ns_f64 / bun::time::NS_PER_MS as f64;
+
+        if !self.suite_stack.is_empty() {
+            let last = self.suite_stack.len() - 1;
+            let current_suite = &mut self.suite_stack[last];
+            current_suite.metrics.elapsed_time = current_suite
+                .metrics
+                .elapsed_time
+                .saturating_add(elapsed_ms as u64);
+            current_suite.metrics.test_cases += 1;
+            current_suite.metrics.assertions += assertions;
+        }
+
+        let indent = Self::get_indent(self.current_depth);
+        self.contents.extend_from_slice(indent);
+        self.contents.extend_from_slice(b"<testcase");
+        self.contents.extend_from_slice(b" name=\"");
+        escape_xml(name, &mut self.contents)?;
+        self.contents.extend_from_slice(b"\" classname=\"");
+        escape_xml(class_name, &mut self.contents)?;
+        self.contents.extend_from_slice(b"\"");
+
+        let elapsed_seconds = elapsed_ms / bun::time::MS_PER_S as f64;
+        let _ = write!(
+            &mut self.contents,
+            " time=\"{}\"",
+            bun_fmt::trimmed_precision::<6>(elapsed_seconds)
+        );
+
+        self.contents.extend_from_slice(b" file=\"");
+        escape_xml(file, &mut self.contents)?;
+        self.contents.extend_from_slice(b"\"");
+
+        if line_number > 0 {
+            let _ = write!(&mut self.contents, " line=\"{}\"", line_number);
+        }
+
+        let _ = write!(&mut self.contents, " assertions=\"{}\"", assertions);
+
+        use bun_test::Execution::Result as R;
+        match status {
+            R::Pass if t.earlier_failures.is_empty() => {
+                self.contents.extend_from_slice(b" />\n");
+            }
+            R::Pass => {
+                self.contents.extend_from_slice(b">\n");
+                for earlier in &t.earlier_failures {
+                    self.write_failure(indent, b"flakyFailure", Some(earlier))?;
+                }
+                self.contents.extend_from_slice(indent);
+                self.contents.extend_from_slice(b"</testcase>\n");
+            }
+            _ if status.is_fail() => {
+                if !self.suite_stack.is_empty() {
+                    let last = self.suite_stack.len() - 1;
+                    self.suite_stack[last].metrics.failures += 1;
+                }
+                self.contents.extend_from_slice(b">\n");
+                let described = TestFailure::from_result(status, assertions);
+                self.write_failure(indent, b"failure", described.as_ref().or(failure))?;
+                for earlier in &t.earlier_failures {
+                    self.write_failure(indent, b"rerunFailure", Some(earlier))?;
+                }
+                self.contents.extend_from_slice(indent);
+                self.contents.extend_from_slice(b"</testcase>\n");
+            }
+            R::SkippedBecauseLabel | R::Skip => {
+                if !self.suite_stack.is_empty() {
+                    let last = self.suite_stack.len() - 1;
+                    self.suite_stack[last].metrics.skipped += 1;
+                }
+                self.contents.extend_from_slice(b">\n");
+                self.contents.extend_from_slice(indent);
+                self.contents.extend_from_slice(b"  <skipped />\n");
+                self.contents.extend_from_slice(indent);
+                self.contents.extend_from_slice(b"</testcase>\n");
+            }
+            R::Todo => {
+                if !self.suite_stack.is_empty() {
+                    let last = self.suite_stack.len() - 1;
+                    self.suite_stack[last].metrics.skipped += 1;
+                }
+                self.contents.extend_from_slice(b">\n");
+                self.contents.extend_from_slice(indent);
+                self.contents
+                    .extend_from_slice(b"  <skipped message=\"TODO\" />\n");
+                self.contents.extend_from_slice(indent);
+                self.contents.extend_from_slice(b"</testcase>\n");
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_to_file(&mut self, path: &[u8]) -> crate::Result<()> {
+        if self.contents.is_empty() {
+            return Ok(());
+        }
+
+        self.end_file(None, None)?;
+
+        {
+            let metrics = self.total_metrics;
+            let elapsed_time = (bun::time::nano_timestamp() - bun::start_time()) as f64
+                / bun::time::NS_PER_S as f64;
+            let mut summary = Vec::new();
+            {
+                // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
+                let _ = write!(
+                    &mut summary,
+                    "tests=\"{}\" assertions=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{}\"",
+                    metrics.test_cases,
+                    metrics.assertions,
+                    metrics.failures,
+                    metrics.skipped,
+                    elapsed_time,
+                );
+            }
+            self.contents.splice(
+                self.offset_of_testsuites_value..self.offset_of_testsuites_value,
+                summary.iter().copied(),
+            );
+            self.contents.extend_from_slice(b"</testsuites>\n");
+        }
+
+        match File::make_open(
+            path,
+            bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
+            0o664,
+        ) {
+            bun_sys::Result::Err(err) => {
+                Output::err(
+                    crate::Error::JUnitReportFailed,
+                    "Failed to write JUnit report to {}\n{}",
+                    (bstr::BStr::new(path), err),
+                );
+            }
+            bun_sys::Result::Ok(fd) => match File::write_all(&fd, &self.contents) {
+                bun_sys::Result::Ok(()) => {}
+                bun_sys::Result::Err(err) => {
+                    Output::err(
+                        crate::Error::JUnitReportFailed,
+                        "Failed to write JUnit report to {}\n{}",
+                        (bstr::BStr::new(path), err),
+                    );
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
+/// An entry of `include` or `exclude`.
+struct ReactCompilerEntry {
+    /// As written. A pattern like "**/*.stories.tsx" is matched against the file's path relative to the run directory.
+    written: Box<[u8]>,
+    /// Resolved against the run directory, so that ".", "../../apps/web" and "../.." mean the folders they point to.
+    absolute: Box<[u8]>,
+}
+
+/// Leaked on purpose: every thread's transpiler calls it until the process exits.
+pub(crate) fn react_compiler_filter(
+    scope: &ReactCompilerScope,
+    root: &'static [u8],
+) -> &'static (dyn Fn(&[u8]) -> bool + Sync) {
+    let entries = |written: &[Box<[u8]>]| -> Vec<ReactCompilerEntry> {
+        written
+            .iter()
+            .map(|written| {
+                let written: &[u8] = written;
+                let absolute =
+                    Path::resolve(&[root, &bun_path::from_portable(written)]).into_portable();
+                let written = written.strip_prefix(b"./").unwrap_or(written);
+                ReactCompilerEntry {
+                    written: Box::from(written),
+                    absolute: Box::from(absolute.strip_suffix(b"/").unwrap_or(&absolute)),
+                }
+            })
+            .collect()
+    };
+    let (include, exclude) = (entries(&scope.include), entries(&scope.exclude));
+    Box::leak(Box::new(move |path: &[u8]| {
+        // A `data:` URL is in no folder, and can be longer than the buffers `relative()` uses.
+        if !bun_paths::is_absolute(path) {
+            return false;
+        }
+        // The original of a mocked module is loaded as "file.ts?actual".
+        let path = &path[..strings::index_of_char(path, b'?').map_or(path.len(), |at| at as usize)];
+        let name = bun_paths::basename(path);
+        let stem = &name[..name.len() - bun_paths::extension(name).len()];
+        if scanner::TEST_NAME_SUFFIXES
+            .iter()
+            .any(|suffix| stem.ends_with(suffix))
+        {
+            return false;
+        }
+        let relative = Path::relative(root, path).into_portable();
+        let path = bun_path::to_portable(path);
+        let matches = |entry: &ReactCompilerEntry| {
+            // A folder matches everything inside it.
+            path.strip_prefix(&*entry.absolute)
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
+                || bun_glob::r#match(&entry.written, &relative).matches()
+                || bun_glob::r#match(&entry.absolute, &path).matches()
+        };
+        (include.is_empty() || include.iter().any(matches)) && !exclude.iter().any(matches)
+    }))
+}
+
+/// Drain the event loop after a file's tests finish, like a node process
+/// would before exiting; the vendored-node-test runner opts in via
+/// `BUN_TEST_DRAIN_EVENT_LOOP=1` so mustCall()-style exit checks see
+/// completed async work. Off by default: bun suites keep exit-after-tests.
+fn should_drain_event_loop() -> bool {
+    env_var::BUN_TEST_DRAIN_EVENT_LOOP.get().unwrap_or(false)
+}
+
+/// jest and vitest never run a test file's `process.on('exit')` listeners; node's test harness asserts from them.
+pub(crate) fn skip_exit_listeners(reporter: &CommandLineReporter) -> bool {
+    !(reporter.jest.node_test_used.get() || should_drain_event_loop())
+}
+
+/// `ExitHandler::requested` at the end of a run, which does not wait for the event loop to run dry.
+pub(crate) fn exit_is_requested() -> bool {
+    !should_drain_event_loop()
+}
+
+pub(crate) struct CommandLineReporter {
+    pub(crate) jest: TestRunner,
+    pub(crate) repeat_count: u32,
+    pub(crate) last_printed_dot: Cell<bool>,
+
+    /// Set in a `--parallel` worker, which sends per-test output to the coordinator instead of to stderr.
+    pub(crate) worker: OnceCell<ParallelRunner::CoordinatorLink>,
+
+    pub(crate) failures_to_repeat_buf: Cell<Vec<u8>>,
+    pub(crate) skips_to_repeat_buf: Cell<Vec<u8>>,
+    pub(crate) todos_to_repeat_buf: Cell<Vec<u8>>,
+
+    pub(crate) reporters: ReportersConfig,
+    reporter_outfile: Option<Box<[u8]>>,
+
+    /// `--timings`: loaded before the run, updated per file, written back under `--update-timings`.
+    pub(crate) timings: Cell<Option<Box<Timings>>>,
+    update_timings: bool,
+    is_shard: bool,
+}
+
+pub(crate) struct ReportersConfig {
+    pub(crate) dots: bool,
+    pub(crate) only_failures: bool,
+    junit: Cell<Option<Box<JunitReporter>>>,
+}
+
+impl CommandLineReporter {
+    fn print_test_line<const DIM: bool>(
+        status: bun_test::Execution::Result,
+        buntest: &bun_test::BunTest,
+        sequence: &bun_test::Execution::ExecutionSequence,
+        test_entry: &bun_test::ExecutionEntry,
+        elapsed_ns: u64,
+        writer: &mut impl bun_io::Write,
+    ) {
+        let initial_retry_count = test_entry.retry_count;
+        let attempts = (initial_retry_count - sequence.remaining_retry_count.get()) + 1;
+        let initial_repeat_count = test_entry.repeat_count;
+        let repeats = (initial_repeat_count - sequence.remaining_repeat_count.get()) + 1;
+        let mut scopes_stack: BoundedArray<&bun_test::DescribeScope, 64> = BoundedArray::default();
+
+        for scope in buntest.scopes_from(test_entry.base.parent) {
+            if scopes_stack.push(scope).is_err() {
+                break;
+            }
+        }
+
+        let scopes: &[&bun_test::DescribeScope] = scopes_stack.as_slice();
+        let display_label: &[u8] = test_entry.base.name.as_deref().unwrap_or(b"(unnamed)");
+
+        // Quieter output when claude code is in use.
+        if !Output::is_ai_agent() || !status.is_pass(bun_test::PendingMode::PendingIsFail) {
+            // `color_code`/`line_color_code` literals are inlined at use sites
+            // below via `if DIM { ... } else { ... }` to avoid runtime `format!`.
+
+            // `switch (Output.enable_ansi_colors_stderr) { inline else => |_| ... }` — the
+            // captured bool was unused except for monomorphization; collapsed to runtime.
+            match status {
+                bun_test::Execution::Result::FailBecauseExpectedAssertionCount => {
+                    // not sent to writer so it doesn't get printed twice
+                    let expected_count = if let bun_test::ExpectAssertions::Exact(n) =
+                        sequence.expect_assertions.get()
+                    {
+                        n
+                    } else {
+                        12345
+                    };
+                    Output::err(
+                        crate::Error::AssertionError,
+                        bun_core::pretty_str!(
+                            stderr,
+                            "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n"
+                        ),
+                        (
+                            expected_count,
+                            if expected_count == 1 { "" } else { "s" },
+                            sequence.expect_call_count.get(),
+                            if sequence.expect_call_count.get() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            },
+                        ),
+                    );
+                    Output::flush();
+                }
+                bun_test::Execution::Result::FailBecauseExpectedHasAssertions => {
+                    Output::err(
+                        crate::Error::AssertionError,
+                        bun_core::pretty_str!(
+                            stderr,
+                            "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n"
+                        ),
+                        (),
+                    );
+                    Output::flush();
+                }
+                bun_test::Execution::Result::FailBecauseTimeout
+                | bun_test::Execution::Result::FailBecauseHookTimeout
+                | bun_test::Execution::Result::FailBecauseTimeoutWithDoneCallback
+                | bun_test::Execution::Result::FailBecauseHookTimeoutWithDoneCallback => {
+                    if Output::is_github_action() {
+                        Output::print_error(format_args!(
+                            "::error title=error: Test \"{}\" timed out after {}ms::\n",
+                            bun_fmt::github_action_property(display_label),
+                            test_entry.timeout
+                        ));
+                        Output::flush();
+                    }
+                }
+                _ => {}
+            }
+
+            if Output::enable_ansi_colors_stderr() {
+                for i in 0..scopes.len() {
+                    let index = (scopes.len() - 1) - i;
+                    let name: &[u8] = scopes[index].base.name.as_deref().unwrap_or(b"");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let _ = writer.write_all(b" ");
+
+                    let prefix = if DIM {
+                        bun_core::pretty_fmt!("<r><d>", true)
+                    } else {
+                        bun_core::pretty_fmt!("<r>", true)
+                    };
+                    let _ = writer.write_all(prefix.as_bytes());
+                    let _ = writer.write_all(name);
+                    let _ = writer.write_all(bun_core::pretty_fmt!("<d>", true).as_bytes());
+                    let _ = writer.write_all(b" >");
+                }
+            } else {
+                for i in 0..scopes.len() {
+                    let index = (scopes.len() - 1) - i;
+                    let name: &[u8] = scopes[index].base.name.as_deref().unwrap_or(b"");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let _ = writer.write_all(b" ");
+                    let _ = writer.write_all(name);
+                    let _ = writer.write_all(b" >");
+                }
+            }
+
+            if Output::enable_ansi_colors_stderr() {
+                let label_prefix = if DIM {
+                    bun_core::pretty_fmt!("<r><d> ", true)
+                } else {
+                    bun_core::pretty_fmt!("<r><b> ", true)
+                };
+                let _ = writer.write_all(label_prefix.as_bytes());
+                let _ = writer.write_all(display_label);
+                let _ = writer.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
+            } else {
+                let _ = writer.write_all(b" ");
+                let _ = writer.write_all(display_label);
+            }
+
+            // Print attempt count if test was retried (attempts > 1)
+            if attempts > 1 {
+                let _ = bun_core::write_pretty!(
+                    writer,
+                    Output::enable_ansi_colors_stderr(),
+                    " <d>(attempt {d})<r>",
+                    attempts,
+                );
+            }
+
+            // Print repeat count if test failed on a repeat (repeats > 1)
+            if repeats > 1 {
+                let _ = bun_core::write_pretty!(
+                    writer,
+                    Output::enable_ansi_colors_stderr(),
+                    " <d>(run {d})<r>",
+                    repeats,
+                );
+            }
+
+            if elapsed_ns > (bun::time::NS_PER_US * 10) {
+                let _ = write!(
+                    writer,
+                    " {}",
+                    Output::ElapsedFormatter {
+                        colors: Output::enable_ansi_colors_stderr(),
+                        duration_ns: elapsed_ns,
+                    }
+                );
+            }
+
+            let _ = writer.write_all(b"\n");
+
+            let colors = Output::enable_ansi_colors_stderr();
+            use bun_test::Execution::Result as R;
+            match status {
+                R::Pending | R::Pass | R::Skip | R::SkippedBecauseLabel | R::Todo | R::Fail => {}
+
+                R::FailBecauseFailingTestPassed | R::FailBecauseFailsTestPassed => {
+                    let _ = bun_core::write_pretty!(
+                        writer,
+                        colors,
+                        "  <d>^<r> <red>this test is marked as failing but it passed.<r> <d>Remove `.{s}` if tested behavior now works<r>\n",
+                        test_entry.base.mode.tag_name()
+                    );
+                }
+                R::FailBecauseTodoPassed => {
+                    let _ = bun_core::write_pretty!(
+                        writer,
+                        colors,
+                        "  <d>^<r> <red>this test is marked as todo but passes.<r> <d>Remove `.todo` if tested behavior now works<r>\n"
+                    );
+                }
+                R::FailBecauseExpectedAssertionCount | R::FailBecauseExpectedHasAssertions => {} // printed above
+                R::FailBecauseTimeout => {
+                    let _ = bun_core::write_pretty!(
+                        writer,
+                        colors,
+                        "  <d>^<r> <red>this test timed out after {d}ms.<r>\n",
+                        test_entry.timeout
+                    );
+                }
+                R::FailBecauseHookTimeout => {
+                    let _ = bun_core::write_pretty!(
+                        writer,
+                        colors,
+                        "  <d>^<r> <red>a beforeEach/afterEach hook timed out for this test.<r>\n"
+                    );
+                }
+                R::FailBecauseTimeoutWithDoneCallback => {
+                    let _ = bun_core::write_pretty!(
+                        writer,
+                        colors,
+                        "  <d>^<r> <red>this test timed out after {d}ms, before its done callback was called.<r> <d>If a done callback was not intended, remove the last parameter from the test callback function<r>\n",
+                        test_entry.timeout
+                    );
+                }
+                R::FailBecauseHookTimeoutWithDoneCallback => {
+                    let _ = bun_core::write_pretty!(
+                        writer,
+                        colors,
+                        "  <d>^<r> <red>a beforeEach/afterEach hook timed out before its done callback was called.<r> <d>If a done callback was not intended, remove the last parameter from the hook callback function<r>\n"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Everything a structured reporter needs about one finished test. Built
+    /// once in `handle_test_completed`; the serial runner hands it straight
+    /// to `JunitReporter::record_test_case`, a `--parallel` worker encodes it
+    /// on its `TestDone` frame and the coordinator replays it.
+    fn test_case_report<'a>(
+        status: bun_test::Execution::Result,
+        buntest: &'a bun_test::BunTest,
+        sequence: &bun_test::Execution::ExecutionSequence,
+        test_entry: &'a bun_test::ExecutionEntry,
+        elapsed_ns: u64,
+        failure: Option<TestFailure>,
+        earlier_failures: Vec<TestFailure>,
+    ) -> TestCaseReport<'a> {
+        let file = junit_file_name(buntest.file.path);
+
+        // Innermost first while walking up; reversed below.
+        let mut scopes: Vec<(&'a [u8], u32)> = Vec::new();
+        for scope in buntest.scopes_from(test_entry.base.parent) {
+            if scopes.len() == 64 {
+                break;
+            }
+            if let Some(name) = scope.base.name.as_deref() {
+                scopes.push((name, scope.base.line_no));
+            }
+        }
+        scopes.reverse();
+
+        TestCaseReport {
+            file,
+            scopes,
+            name: test_entry.base.name.as_deref().unwrap_or(b"(unnamed)"),
+            status,
+            assertions: sequence.expect_call_count.get(),
+            elapsed_ns,
+            line_number: test_entry.base.line_no,
+            failure,
+            earlier_failures,
+        }
+    }
+
+    /// An error outside of any test fails the run, so structured reporters get it as a failed test case of its file.
+    pub(crate) fn record_unhandled_error(&self, file_path: &[u8], failure: TestFailure) {
+        let report = TestCaseReport {
+            file: junit_file_name(file_path),
+            scopes: Vec::new(),
+            name: b"(unhandled error)",
+            status: bun_test::Execution::Result::Fail,
+            assertions: 0,
+            elapsed_ns: 0,
+            line_number: 0,
+            failure: Some(failure),
+            earlier_failures: Vec::new(),
+        };
+        if let Some(worker) = self.worker.get() {
+            ParallelRunner::worker_emit_test_done(worker, b"", Some(&report));
+        } else {
+            self.with_junit(|junit| junit.record_test_case(&report).expect("oom"));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn summary(&self) -> Summary {
+        self.jest.summary.get()
+    }
+
+    pub(crate) fn update_summary(&self, update: impl FnOnce(&mut Summary)) {
+        self.jest.summary.with_taken(update);
+    }
+
+    pub(crate) fn count_failed_file(&self) {
+        self.update_summary(|summary| {
+            summary.fail += 1;
+            summary.files += 1;
+        });
+    }
+
+    pub(crate) fn with_junit(&self, f: impl FnOnce(&mut JunitReporter)) {
+        (self.reporters.junit).with_taken(|junit| junit.as_deref_mut().map(f));
+    }
+
+    fn record_timing(&self, file: &[u8], started_ms: i64) {
+        self.timings.with_taken(|timings| {
+            if let Some(timings) = timings {
+                timings.record_since(file, started_ms);
+            }
+        });
+    }
+
+    pub(crate) fn handle_test_completed(
+        buntest: &bun_test::BunTest,
+        sequence: &bun_test::Execution::ExecutionSequence,
+        test_entry: &bun_test::ExecutionEntry,
+        elapsed_ns: u64,
+    ) {
+        let this = buntest.reporter;
+        let mut output_buf: Vec<u8> = Vec::new();
+
+        let initial_length = output_buf.len();
+        let writer = &mut output_buf;
+
+        let result = sequence.result.get();
+        if result != bun_test::Execution::Result::SkippedBecauseLabel {
+            let basic = result.basic_result();
+            let dots_branch = this.reporters.dots
+                && matches!(
+                    basic,
+                    bun_test::BasicResult::Pass
+                        | bun_test::BasicResult::Skip
+                        | bun_test::BasicResult::Todo
+                        | bun_test::BasicResult::Pending
+                );
+            if dots_branch {
+                let colors = Output::enable_ansi_colors_stderr();
+                match basic {
+                    bun_test::BasicResult::Pass => {
+                        let _ = bun_core::write_pretty!(writer, colors, "<r><green>.<r>");
+                    }
+                    bun_test::BasicResult::Skip => {
+                        let _ = bun_core::write_pretty!(writer, colors, "<r><yellow>.<d>");
+                    }
+                    bun_test::BasicResult::Todo => {
+                        let _ = bun_core::write_pretty!(writer, colors, "<r><magenta>.<r>");
+                    }
+                    bun_test::BasicResult::Pending => {
+                        let _ = bun_core::write_pretty!(writer, colors, "<r><d>.<r>");
+                    }
+                    bun_test::BasicResult::Fail => {
+                        let _ = bun_core::write_pretty!(writer, colors, "<r><red>.<r>");
+                    }
+                }
+                this.last_printed_dot.set(true);
+            } else if basic != bun_test::BasicResult::Fail && this.reporters.only_failures {
+                // when using --only-failures, only print failures
+            } else {
+                this.jest.bun_test_root.on_before_print();
+
+                if Output::enable_ansi_colors_stderr() {
+                    let _ = writer.write_all(fmt_status_text_line(result, true).as_bytes());
+                } else {
+                    let _ = writer.write_all(fmt_status_text_line(result, false).as_bytes());
+                }
+                let dim = match basic {
+                    bun_test::BasicResult::Todo => !this.jest.run_todo,
+                    bun_test::BasicResult::Skip | bun_test::BasicResult::Pending => true,
+                    bun_test::BasicResult::Pass | bun_test::BasicResult::Fail => false,
+                };
+                if dim {
+                    Self::print_test_line::<true>(
+                        result, buntest, sequence, test_entry, elapsed_ns, writer,
+                    );
+                } else {
+                    Self::print_test_line::<false>(
+                        result, buntest, sequence, test_entry, elapsed_ns, writer,
+                    );
+                }
+                if basic == bun_test::BasicResult::Fail {
+                    run_compiled::write_note_on_refusal(writer);
+                }
+            }
+        }
+        let formatted_line = &output_buf[initial_length..];
+
+        let report = this.jest.reports_to_junit.then(|| {
+            let failure = sequence.failure.take();
+            let earlier = sequence.earlier_failures.take();
+            Self::test_case_report(
+                result, buntest, sequence, test_entry, elapsed_ns, failure, earlier,
+            )
+        });
+        if let Some(worker) = this.worker.get() {
+            ParallelRunner::worker_emit_test_done(worker, formatted_line, report.as_ref());
+        } else {
+            Output::error_writer().write_all(formatted_line);
+            if let Some(report) = &report {
+                this.with_junit(|junit| junit.record_test_case(report).expect("oom"));
+            }
+        }
+
+        if !this.reporters.dots && !this.reporters.only_failures {
+            let to_repeat = match result.basic_result() {
+                bun_test::BasicResult::Skip => Some(&this.skips_to_repeat_buf),
+                bun_test::BasicResult::Todo => Some(&this.todos_to_repeat_buf),
+                bun_test::BasicResult::Fail => Some(&this.failures_to_repeat_buf),
+                bun_test::BasicResult::Pass | bun_test::BasicResult::Pending => None,
+            };
+            if let Some(to_repeat) = to_repeat {
+                to_repeat.with_taken(|buf| buf.extend_from_slice(formatted_line));
+            }
+        }
+
+        use bun_test::Execution::Result as R;
+        match result {
+            R::Pending => {}
+            R::Pass => this.update_summary(|summary| summary.pass += 1),
+            R::Skip => this.update_summary(|summary| summary.skip += 1),
+            R::Todo => this.update_summary(|summary| summary.todo += 1),
+            R::SkippedBecauseLabel => {
+                this.update_summary(|summary| summary.skipped_because_label += 1)
+            }
+
+            R::Fail
+            | R::FailBecauseFailingTestPassed
+            | R::FailBecauseFailsTestPassed
+            | R::FailBecauseTodoPassed
+            | R::FailBecauseExpectedHasAssertions
+            | R::FailBecauseExpectedAssertionCount
+            | R::FailBecauseTimeout
+            | R::FailBecauseTimeoutWithDoneCallback
+            | R::FailBecauseHookTimeout
+            | R::FailBecauseHookTimeoutWithDoneCallback => {
+                this.update_summary(|summary| summary.fail += 1);
+
+                if this.summary().fail == this.jest.bail {
+                    this.bail_out(VirtualMachine::get());
+                }
+            }
+        }
+        this.update_summary(|summary| {
+            summary.expectations =
+                (summary.expectations).saturating_add(sequence.expect_call_count.get());
+        });
+    }
+
+    pub(crate) fn print_summary(&self) {
+        let summary_ = self.summary();
+        let tests = summary_.fail + summary_.pass + summary_.skip + summary_.todo;
+        let files = summary_.files;
+
+        pretty_error!(
+            "Ran {} test{} across {} file{}. ",
+            tests,
+            if tests == 1 { "" } else { "s" },
+            files,
+            if files == 1 { "" } else { "s" }
+        );
+
+        Output::print_start_end(bun::start_time(), bun::time::nano_timestamp());
+    }
+
+    /// Prints that `--bail` hit its failure count, then exits with code 1. Tears down the VM the same way `exec` does.
+    /// A `--parallel` worker never gets here: its `jest.bail` is 0, and the coordinator counts the failures.
+    pub(crate) fn bail_out(&self, vm: &VirtualMachine) -> ! {
+        self.print_summary();
+        pretty_error!(
+            "\nBailed out after {} failure{}<r>\n",
+            self.jest.bail,
+            if self.jest.bail == 1 { "" } else { "s" }
+        );
+        Output::flush();
+        self.write_junit_report_if_needed();
+        self.write_timings_if_needed();
+
+        vm.exit_handler.exit_code.set(1);
+        vm.exit_handler
+            .skip_exit_listeners
+            .set(skip_exit_listeners(self));
+        vm.exit_handler.requested.set(true);
+        vm.run_with_api_lock(|| vm.on_exit());
+        // Exit listeners need the runner, so release the `bun:test` GC roots after they run.
+        self.jest.bun_test_root.deinit_for_exit();
+        vm.run_with_api_lock(|| vm.global_exit())
+    }
+
+    /// Like the JUnit report, called before every exit path (including bail) so measured durations aren't lost.
+    #[optimize(size)]
+    pub(crate) fn write_timings_if_needed(&self) {
+        if self.update_timings
+            && let Some(mut timings) = self.timings.take()
+        {
+            timings.write(self.is_shard);
+        }
+    }
+
+    /// Writes the JUnit reporter output file if a JUnit reporter is active and
+    /// an outfile path was configured. This must be called before any early exit
+    /// (e.g. bail) so that the report is not lost.
+    #[optimize(size)]
+    pub(crate) fn write_junit_report_if_needed(&self) {
+        if let Some(outfile) = self.reporter_outfile.as_deref() {
+            self.with_junit(|junit| {
+                let _ = junit.write_to_file(outfile);
+            });
+        }
+    }
+
+    /// `bun test --aot --coverage`: the files that ran as compiled code join those that JSC has counted.
+    pub(crate) fn add_compiled_files_to_coverage(vm: &VirtualMachine) {
+        let mut files: Vec<(Vec<u8>, Vec<u64>)> = Vec::new();
+        bun_jsc::compiled_program::for_each_counted_file(
+            vm.global(),
+            &mut |description, counts| {
+                files.push((description.to_vec(), counts.to_vec()));
+            },
+        );
+        for (description, counts) in &files {
+            let Some(end_of_path) = strings::index_of_char_usize(description, b'\n') else {
+                continue;
+            };
+            let (path, ranges) = (&description[..end_of_path], &description[end_of_path + 1..]);
+            if !BunTest__shouldGenerateCodeCoverage(&bun_core::StringView::from_bytes(path)) {
+                continue;
+            }
+            let Ok(text) = File::read_from(Fd::cwd(), path) else {
+                continue;
+            };
+            let Some(transpiled) = crate::jsc_hooks::transpile_as_loaded(vm.global(), path, &text)
+            else {
+                continue;
+            };
+            ByteRangeMapping::add_compiled_file(
+                path,
+                &text,
+                &transpiled.source_code,
+                transpiled.already_bundled,
+                ranges,
+                counts,
+            );
+        }
+    }
+
+    /// This process's coverage, one `Report` per instrumented file, sorted by
+    /// path, with `coveragePathIgnorePatterns` applied.
+    pub(crate) fn for_each_coverage_report(
+        vm: &VirtualMachine,
+        opts: &CodeCoverageOptions,
+        mut each: impl FnMut(CodeCoverageReport<'_>),
+    ) {
+        ByteRangeMapping::with_map(|map| {
+            if map.is_empty() {
+                return;
+            }
+            let relative_dir = FileSystem::get().top_level_dir();
+            let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
+                .ignore_patterns
+                .iter()
+                .map(|it| bun_glob::Prepared::new(&**it)))
+            .collect();
+            let mut byte_ranges: Vec<&ByteRangeMapping> = Vec::with_capacity(map.len());
+            for entry in map.values() {
+                if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
+                    byte_ranges.push(entry);
+                }
+            }
+            index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
+                bun_core::order(a.source_url.slice(), b.source_url.slice())
+            });
+
+            for entry in byte_ranges {
+                if let Some(report) =
+                    CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
+                {
+                    each(report);
+                }
+            }
+        });
+    }
+
+    /// Returns false if `lcov.info` could not be written.
+    pub(crate) fn generate_code_coverage(
+        &self,
+        vm: &VirtualMachine,
+        opts: &mut CodeCoverageOptions,
+    ) -> bool {
+        let _trace = bun::perf::trace("TestCommand.printCodeCoverage");
+        Self::add_compiled_files_to_coverage(vm);
+        if ByteRangeMapping::with_map(|map| map.is_empty()) {
+            return true;
+        }
+        let mut reports: Vec<CodeCoverageReport<'static>> = Vec::new();
+        Self::for_each_coverage_report(vm, opts, |report| reports.push(report.into_owned()));
+        if let Err(err) = print_coverage_reports(opts, &reports) {
+            Output::err(err, "Failed to write lcov.info", ());
+            return false;
+        }
+        true
+    }
+}
+
+/// Write the `--coverage` text table to stderr and/or `lcov.info` for
+/// `reports` (sorted by path), and set `opts.fractions.failing`. The serial
+/// runner passes this process's reports; the `--parallel` coordinator passes
+/// reports merged from every worker. Errors only from writing `lcov.info`.
+#[optimize(size)]
+pub(crate) fn print_coverage_reports(
+    opts: &mut CodeCoverageOptions,
+    reports: &[CodeCoverageReport<'_>],
+) -> bun_sys::Result<()> {
+    if Output::enable_ansi_colors_stderr() {
+        print_coverage_reports_::<true>(opts, reports)
+    } else {
+        print_coverage_reports_::<false>(opts, reports)
+    }
+}
+
+fn print_coverage_reports_<const COLORS: bool>(
+    opts: &mut CodeCoverageOptions,
+    reports: &[CodeCoverageReport<'_>],
+) -> bun_sys::Result<()> {
+    let relative_dir = FileSystem::get().top_level_dir();
+    let thresholds = opts.fractions;
+
+    let fractions: Vec<Fraction> = reports.iter().map(|r| r.fraction(&thresholds)).collect();
+    let failing = fractions.iter().any(|f| f.failing);
+    opts.fractions.failing = failing;
+
+    if opts.reporters.text {
+        print_coverage_table::<COLORS>(relative_dir, &thresholds, reports, &fractions, failing);
+    }
+    if opts.reporters.lcov {
+        write_lcov_report(opts, relative_dir, reports)?;
+    }
+    Ok(())
+}
+
+fn print_coverage_table<const COLORS: bool>(
+    relative_dir: &[u8],
+    thresholds: &Fraction,
+    reports: &[CodeCoverageReport<'_>],
+    fractions: &[Fraction],
+    failing: bool,
+) {
+    use coverage::text;
+    let thresholds = *thresholds;
+    let max_filepath_length = reports
+        .iter()
+        .map(|r| Path::relative(relative_dir, &r.source_url).len())
+        .fold(b"All files".len(), usize::max);
+
+    let zero = Fraction {
+        functions: 0.0,
+        lines: 0.0,
+        stmts: 0.0,
+        failing: false,
+    };
+    let mut avg = zero;
+    for f in fractions {
+        avg.functions += f.functions;
+        avg.lines += f.lines;
+        avg.stmts += f.stmts;
+    }
+    let avg_thresholds = if fractions.is_empty() {
+        zero
+    } else {
+        let n = fractions.len() as f64;
+        avg.functions /= n;
+        avg.lines /= n;
+        avg.stmts /= n;
+        thresholds
+    };
+
+    // Writes below target a Vec and cannot fail.
+    let mut out: Vec<u8> = Vec::new();
+    let separator = |out: &mut Vec<u8>| {
+        let _ = bun_core::write_pretty!(out, COLORS, "<r><d>");
+        out.resize(out.len() + max_filepath_length + 2, b'-');
+        let _ =
+            bun_core::write_pretty!(out, COLORS, "|---------|---------|-------------------<r>\n");
+    };
+    separator(&mut out);
+    out.extend_from_slice(b"File");
+    out.resize(out.len() + max_filepath_length - b"File".len() + 1, b' ');
+    let _ = bun_core::write_pretty!(
+        out,
+        COLORS,
+        " <d>|<r> % Funcs <d>|<r> % Lines <d>|<r> Uncovered Line #s\n"
+    );
+    separator(&mut out);
+    let _ = text::write_format_with_values::<COLORS>(
+        b"All files",
+        max_filepath_length,
+        avg,
+        avg_thresholds,
+        failing,
+        &mut out,
+        false,
+    );
+    let _ = bun_core::write_pretty!(out, COLORS, "<r><d> |<r>\n");
+    for (report, fraction) in reports.iter().zip(fractions) {
+        let _ = text::write_format::<COLORS>(
+            report,
+            max_filepath_length,
+            fraction,
+            &thresholds,
+            relative_dir,
+            &mut out,
+        );
+        out.push(b'\n');
+    }
+    separator(&mut out);
+
+    // A closed stderr is not a reason to fail the run.
+    Output::error_writer().write_all(&out);
+    Output::flush();
+}
+
+/// Render to `<reports_directory>/.lcov.info.<hex>.tmp` and rename it over
+/// `lcov.info`, so an interrupted run never leaves a truncated report.
+#[optimize(size)]
+fn write_lcov_report(
+    opts: &CodeCoverageOptions,
+    relative_dir: &[u8],
+    reports: &[CodeCoverageReport<'_>],
+) -> bun_sys::Result<()> {
+    let mut contents: Vec<u8> = Vec::with_capacity(64 * 1024);
+    for report in reports {
+        // Writing into a Vec cannot fail.
+        let _ = coverage::lcov::write_format(report, relative_dir, &mut contents);
+    }
+
+    let mut rand = [0u8; 8];
+    bun_boringssl_sys::rand_bytes(&mut rand);
+    let mut tmpname: Vec<u8> = Vec::new();
+    let _ = write!(
+        &mut tmpname,
+        ".lcov.info.{}.tmp",
+        bun_core::fmt::hex_lower(&rand)
+    );
+    let too_long = || {
+        bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open)
+            .with_path(&opts.reports_directory)
+    };
+    let in_reports = |name: &[u8]| {
+        Path::resolve(&[relative_dir, &opts.reports_directory, name])
+            .check_len()
+            .map_err(|_| too_long())
+    };
+    let tmp_path: &bun_core::ZStr = &in_reports(&tmpname)?;
+    let path: &bun_core::ZStr = &in_reports(b"lcov.info")?;
+    if let Some(dir) = bun_path::dirname(path.as_bytes()) {
+        let mut fs = crate::node::fs::NodeFS::default();
+        let _ = fs.mkdir_recursive(&crate::node::fs::args::Mkdir {
+            path: crate::node::PathLike::borrowed(dir),
+            always_return_none: true,
+            recursive: true,
+            ..Default::default()
+        });
+    }
+
+    let tmp = bun_sys::Tmpfile::open(
+        Fd::cwd(),
+        tmp_path,
+        bun_sys::O::CREAT | bun_sys::O::RDWR | bun_sys::O::TRUNC | bun_sys::O::CLOEXEC,
+        0o644,
+    )?;
+    tmp.file.write_all(&contents)?;
+    tmp.finish(path).map_err(|(err, _)| err)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn BunTest__shouldGenerateCodeCoverage(test_name_str: &bun_core::String) -> bool {
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+    // `node:inspector` turns the profiler on too.
+    !is_removed(Feature::CodeCoverage)
+        && removable_body_behind_value!(CodeCoverage, { is_covered(test_name_str) })
+}
+
+fn is_covered(test_name_str: &bun_core::String) -> bool {
+    let zig_slice = test_name_str.to_utf8();
+    // In this particular case, we don't actually care about non-ascii latin1 characters.
+    // so we skip the ascii check
+    let slice: &[u8] = zig_slice.slice();
+
+    // always ignore node_modules.
+    if strings::contains(slice, b"/node_modules/")
+        || (cfg!(windows) && strings::contains(slice, bun_paths::NODE_MODULES_NEEDLE))
+    {
+        return false;
+    }
+
+    let options = &VirtualMachine::get().transpiler.get().options;
+
+    // Skip the wrapper modules Bun generates for these suffixes. Other queries (a plugin's `./a.vue?x`) are user code.
+    if let Some(query) = strings::index_of_char_usize(slice, b'?') {
+        use bun_bundler::options::ImportSuffix;
+        let by_extension = options.loader(bun_path::extension(&slice[..query]));
+        if matches!(
+            ImportSuffix::find(&slice[query..], Some(by_extension)),
+            Some(ImportSuffix::Inline | ImportSuffix::Init | ImportSuffix::Worker(_))
+        ) {
+            return false;
+        }
+    }
+
+    let ext = bun_path::extension(slice);
+    let loader_by_ext = options.loader(ext);
+
+    // allow file loader just incase they use a custom loader with a non-standard extension
+    if !(loader_by_ext.is_javascript_like() || loader_by_ext == bun_ast::Loader::File) {
+        return false;
+    }
+
+    if let Some(runner) = jest::Jest::runner() {
+        if runner.coverage_skips_test_files {
+            let name_without_extension = &slice[0..slice.len() - ext.len()];
+            for suffix in scanner::TEST_NAME_SUFFIXES {
+                if strings::ends_with(name_without_extension, suffix) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
+}
+
+pub(crate) struct TestCommand;
+
+impl TestCommand {
+    // pub use bun_options_types::code_coverage_options::{CodeCoverageOptions, Reporter, Reporters};
+    // Re-exports moved to top-level `use` per crate map.
+
+    // Its frame has to fit in the 64 KB that `exec_test` zeroed.
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
+        Output::IS_GITHUB_ACTION.store(
+            Output::is_github_action(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+
+        if !ctx.test_options.test_worker && !run_compiled::is_second_process() {
+            // print the version so you know its doing stuff if it takes a sec
+            let w = Output::writer();
+            let colors = Output::enable_ansi_colors_stdout();
+            bun_core::write_pretty!(
+                w,
+                colors,
+                "<r><b>bun test <r><d>v{}<r>",
+                Global::package_json_version_with_sha
+            );
+            if ctx.test_options.parallel > 0 {
+                if colors {
+                    write!(
+                        w,
+                        " \x1b[1;2m{}\u{00d7} PARALLEL\x1b[0m",
+                        ctx.test_options.parallel
+                    );
+                } else {
+                    write!(w, " {}x PARALLEL", ctx.test_options.parallel);
+                }
+            }
+            w.write_all(b"\n");
+            Output::flush();
+        }
+
+        // `exec()` never returns before process exit, so the heap allocation
+        // outlives all observers.
+        let mut env_loader: Box<DotEnv::Loader> = Box::new(DotEnv::Loader::init());
+        crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
+        jsc::initialize(jsc::InitializeOptions {
+            short_lived_globals: ctx.test_options.isolate
+                && !run_compiled::test_files_share_global(ctx),
+            runs_compiled_code: run_compiled::runs_compiled_code(),
+            locks_builtins: run_compiled::is_checked(),
+            ..Default::default()
+        });
+        run_compiled::list_refused_changes();
+        bun_http::http_thread::init(&Default::default());
+
+        let enable_random = ctx.test_options.randomize;
+        // `describe.shuffle` needs a seed even without --randomize.
+        let seed: u32 = ctx
+            .test_options
+            .seed
+            .unwrap_or_else(|| bun::fast_random() as u32); // @truncate
+        // seed is limited to u32 so storing it in js doesn't lose precision
+        // Persist the chosen seed so --parallel forwards it to every worker;
+        // otherwise each worker would draw its own and the printed --seed=N
+        // would not reproduce the run.
+        ctx.test_options.seed = Some(seed);
+        // `DefaultPrng` is `Copy`, so pass the prng by value to TestRunner
+        // and keep a local copy for shuffling.
+        let random_instance: Option<bun::rand::DefaultPrng> = if enable_random {
+            Some(bun::rand::DefaultPrng::init(seed as u64))
+        } else {
+            None
+        };
+
+        jsc::virtual_machine::isBunTest.store(true, core::sync::atomic::Ordering::Relaxed);
+        run_compiled::TEST_FILES_RUN_AGAIN.store(
+            ctx.test_options.repeat_count > 1,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+
+        let reporter: &'static CommandLineReporter = Box::leak(Box::new(CommandLineReporter {
+            jest: TestRunner {
+                default_timeout_ms: ctx.test_options.default_timeout_ms,
+                concurrent: ctx.test_options.concurrent,
+                concurrent_test_glob: ctx
+                    .test_options
+                    .concurrent_test_glob
+                    .take()
+                    .map(|globs| globs.into_iter().map(bun_glob::Prepared::new).collect()),
+                run_todo: ctx.test_options.run_todo,
+                only: ctx.test_options.only,
+                // The coordinator counts the failures for `--bail`.
+                bail: if ctx.test_options.test_worker {
+                    0
+                } else {
+                    ctx.test_options.bail
+                },
+                max_concurrency: ctx.test_options.max_concurrency,
+                randomize: enable_random,
+                seed,
+                retry: ctx.test_options.retry,
+                resets_before_each_test: ctx.test_options.resets_before_each_test,
+                environment: ctx.test_options.environment,
+                coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
+                reports_to_junit: ctx.test_options.reporters.junit,
+                filter_regex: ctx.test_options.test_filter_regex.take(),
+                snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
+                bun_test_root: bun_test::BunTestRoot::init(),
+                current_file: jest::CurrentFile::default(),
+                file_ids: Cell::default(),
+                default_timeout_override: Cell::new(u32::MAX),
+                vi_config: Cell::default(),
+                vi_config_of_preload: Cell::default(),
+                unhandled_errors_between_tests: Cell::new(0),
+                summary: Cell::default(),
+                node_test_used: Cell::new(false),
+                environment_is_left: Cell::new(false),
+            },
+            repeat_count: ctx.test_options.repeat_count.max(1),
+            last_printed_dot: Cell::new(false),
+            worker: OnceCell::new(),
+            failures_to_repeat_buf: Cell::default(),
+            skips_to_repeat_buf: Cell::default(),
+            todos_to_repeat_buf: Cell::default(),
+            reporters: ReportersConfig {
+                dots: ctx.test_options.reporters.dots,
+                // only-failures defaults to true for ai agents
+                only_failures: ctx.test_options.reporters.only_failures || Output::is_ai_agent(),
+                junit: Cell::new(
+                    (ctx.test_options.reporters.junit && !ctx.test_options.test_worker).then(
+                        || {
+                            JunitReporter::init(
+                                ctx.test_options.reporters.junit_suites.unwrap_or_default(),
+                            )
+                        },
+                    ),
+                ),
+            },
+            reporter_outfile: ctx.test_options.reporter_outfile.take(),
+            timings: Cell::new(
+                if ctx.test_options.test_worker || ctx.test_options.timings_files.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(Timings::load(&ctx.test_options.timings_files)))
+                },
+            ),
+            update_timings: ctx.test_options.update_timings,
+            is_shard: ctx.test_options.shard.is_some(),
+        }));
+
+        // The worker's environment already holds the coordinator's env file values, and `BUN_OPTIONS` in it can carry `--env-file`.
+        if ctx.test_options.test_worker || run_compiled::has_environment_of_first_process() {
+            ctx.args.env_files.clear();
+            ctx.args.disable_default_env_files = true;
+        }
+
+        bun_ast::initialize_store();
+        let options = jsc::virtual_machine::InitOptions {
+            // Clone (not take): build_worker_argv reads ctx.args to forward them to workers.
+            transform_options: ctx.args.clone(),
+            argv: core::mem::take(&mut ctx.passthrough).leak(),
+            debugger: core::mem::take(&mut ctx.runtime_options.debugger),
+            env_loader: core::ptr::NonNull::new(&raw mut *env_loader),
+            smol: ctx.runtime_options.smol,
+            thread: jsc::virtual_machine::VmThread::Main,
+            graph: run_compiled::graph(),
+            ..Default::default()
+        };
+        let vm = VirtualMachine::init(ctx.log, options)?;
+        crate::jsc_hooks::runtime_state_of(vm)
+            .test_runner
+            .set(Some(&reporter.jest));
+        // Clone (not take): build_worker_argv reads ctx.preloads to forward --preload.
+        vm.preload.set(ctx.preloads.clone());
+        vm.dns_result_order.set(bun_dns::Order::for_connect() as u8);
+        if reporter.jest.reports_to_junit {
+            vm.on_print_error_zig_exception
+                .set(Some(bun_test::BunTest::record_printed_error));
+        }
+        vm.transpiler.with_mut(|t| {
+            t.options.rewrite_jest_for_tests = true;
+            t.options.vitest_globals = ctx.test_options.globals == Some(TestGlobals::Vitest);
+            if let Some(scope) = &ctx.test_options.react_compiler {
+                t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
+                t.options.react_compiler_filter = Some(react_compiler_filter(
+                    scope,
+                    FileSystem::get().top_level_dir(),
+                ));
+            }
+            t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
+        });
+        bun_http::EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.store(
+            ctx.runtime_options.experimental_http2_fetch,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        bun_http::EXPERIMENTAL_HTTP3_CLIENT_FROM_CLI.store(
+            ctx.runtime_options.experimental_http3_fetch,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+
+        env_loader.map.put_default(b"NODE_ENV", b"test");
+
+        vm.transpiler.with_mut(|t| t.configure_defines())?;
+        if run_compiled::is_requested(ctx) {
+            run_compiled::hand_on_environment(&env_loader.map);
+        }
+
+        vm.load_extra_env();
+        VirtualMachine::set_is_main_thread_vm(true);
+
+        if ctx.test_options.isolate {
+            vm.test_isolation_enabled.set(true);
+            vm.auto_killer.enabled.set(true);
+        }
+        vm.test_isolation_state
+            .shares_global
+            .set(run_compiled::test_files_share_global(ctx));
+        crate::jsc_hooks::timer_all()
+            .zero_delay_is_due_when_idle
+            .set(true);
+
+        if ctx.test_options.coverage.enabled {
+            vm.transpiler.with_mut(|t| {
+                t.options.code_coverage = true;
+                t.options.minify_syntax = false;
+                t.options.minify_identifiers = false;
+                t.options.minify_whitespace = false;
+                t.options.dead_code_elimination = false;
+            });
+            bun_removable_features::removable_body!(CodeCoverage, Abort, {
+                vm.global().vm().enable_control_flow_profiler();
+            });
+        }
+
+        // For tests, we default to UTC time zone
+        // unless the user inputs TZ="", in which case we use local time zone
+        let mut tz_name: &[u8] =
+            // We use the string "Etc/UTC" instead of "UTC" so there is no normalization difference.
+            b"Etc/UTC";
+
+        // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
+        if let Some(tz) = unsafe { (*vm.transpiler.get().env).get(b"TZ") } {
+            tz_name = tz;
+        }
+
+        if !tz_name.is_empty() {
+            _ = vm
+                .global()
+                .set_time_zone(&EncodedSlice::from_bytes(tz_name));
+        }
+        let _ = vm.test_isolation_state.time_zone.set(Box::from(tz_name));
+        if vm.test_isolation_enabled.get() {
+            let _ = vm.test_isolation_state.proxy_env.set(
+                bun_jsc::rare_data::ProxyEnvSnapshot::capture(&vm.env_loader().map),
+            );
+            vm.test_isolation_state
+                .synthetic_allocation_limit
+                .set(Some(bun_jsc::virtual_machine::synthetic_allocation_limit()));
+        }
+
+        if ctx.test_options.test_worker {
+            // Worker mode: skip discovery; files arrive over stdin and
+            // results go out over fd 3. Never returns.
+            crate::run_command::start_profilers(vm, ctx);
+            ParallelRunner::run_as_worker(reporter, vm, ctx);
+        }
+
+        // Start the debugger before we scan for files
+        // But, don't block the main thread waiting if they used --inspect-wait.
+        vm.ensure_debugger(false);
+
+        // `scanner` borrows these, so they are declared before it.
+        let path_ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = ctx
+            .test_options
+            .path_ignore_patterns
+            .iter()
+            .map(|b| bun_glob::Prepared::new(&**b))
+            .collect();
+        #[cfg(windows)]
+        let filter_names_normalized: Vec<Box<[u8]>>;
+
+        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len());
+        scanner.path_ignore_patterns = &path_ignore_patterns;
+        if let Some(found) = run_compiled::test_files_found_before_build() {
+            scanner.search_count = found.search_count;
+            scanner.test_files = (found.paths.iter())
+                .map(|path| Interned::from_static(path))
+                .collect();
+        } else if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg))
+        {
+            // One of the files is a filepath. Instead of treating the
+            // arguments as filters, treat them as filepaths
+            let file_or_dirnames = &ctx.positionals[1..];
+            for arg in file_or_dirnames {
+                match scanner.scan(arg) {
+                    Ok(()) => {}
+                    Err(scanner::ScanError::OutOfMemory) => bun::out_of_memory(),
+                    // don't error if multiple are passed; one might fail
+                    // but the others may not
+                    Err(scanner::ScanError::DoesNotExist) => {
+                        if file_or_dirnames.len() == 1 {
+                            if Output::is_ai_agent() {
+                                pretty_errorln!(
+                                    "Test filter <b>{}<r> had no matches in --cwd={}",
+                                    bun_fmt::quote(arg),
+                                    bun_fmt::quote(FileSystem::get().top_level_dir())
+                                );
+                            } else {
+                                pretty_errorln!(
+                                    "Test filter <b>{}<r> had no matches",
+                                    bun_fmt::quote(arg)
+                                );
+                            }
+                            vm.exit_handler.exit_code.set(1);
+                            vm.begin_shutdown();
+                            vm.run_with_api_lock(|| vm.global_exit());
+                        }
+                    }
+                }
+            }
+        } else {
+            // Treat arguments as filters and scan the codebase
+            let filters: &[Box<[u8]>] = ctx.positionals.get(1..).unwrap_or_default();
+            #[cfg(windows)]
+            let filters: &[Box<[u8]>] = {
+                filter_names_normalized = filters
+                    .iter()
+                    .map(|filter| {
+                        let mut normalized = filter.clone();
+                        bun_path::to_native_in_place::<u8>(&mut normalized);
+                        normalized
+                    })
+                    .collect();
+                &filter_names_normalized
+            };
+            scanner.filter_names = filters;
+
+            let (top_level_dir, root) = (scanner.fs().top_level_dir(), &ctx.debug.test_directory);
+            let mut joined = Path::resolve(&[top_level_dir, root]);
+            joined.copy_trailing_sep_from(root);
+            let dir_to_scan: &[u8] = if root.is_empty() {
+                top_level_dir
+            } else if joined.len() < bun_path::MAX_PATH_BYTES {
+                &joined
+            } else {
+                root
+            };
+            let scanned = scanner.scan(if root.is_empty() { top_level_dir } else { root });
+            match scanned {
+                Ok(()) => {}
+                Err(scanner::ScanError::OutOfMemory) => bun::out_of_memory(),
+                Err(scanner::ScanError::DoesNotExist) => {
+                    if Output::is_ai_agent() {
+                        pretty_errorln!(
+                            "<red>error<r><d>:<r> the test root directory {} does not exist in --cwd={}",
+                            bun_fmt::quote(dir_to_scan),
+                            bun_fmt::quote(FileSystem::get().top_level_dir())
+                        );
+                    } else {
+                        pretty_errorln!(
+                            "<red>error<r><d>:<r> the test root directory {} does not exist",
+                            bun_fmt::quote(dir_to_scan)
+                        );
+                    }
+                    vm.exit_handler.exit_code.set(1);
+                    vm.begin_shutdown();
+                    vm.run_with_api_lock(|| vm.global_exit());
+                }
+            }
+        }
+
+        let mut all_test_files = scanner.take_found_test_files();
+        run_compiled::log_step_of_test_run(format_args!(
+            "{} test files are found",
+            all_test_files.len()
+        ));
+        // Snapshot the count before `test_files` mutably borrows `all_test_files`
+        // so the watcher-enable check below can read it without reborrowing.
+        let all_test_files_count = all_test_files.len();
+        let search_count = scanner.search_count;
+        drop(scanner);
+        let found_test_files = run_compiled::is_requested(ctx).then(|| {
+            let paths = all_test_files.iter().map(|path| Box::from(&**path));
+            run_compiled::FoundTestFiles {
+                paths: paths.collect(),
+                search_count,
+            }
+        });
+
+        // When --changed or --shard filters the discovered test files
+        // down to zero, the "No tests found!" error path is suppressed
+        // and the run exits 0 — an empty shard or an unchanged tree
+        // is not a misconfiguration.
+        let mut pass_with_no_tests_from_filter = false;
+        let mut changed_module_graph_files: Vec<Box<[u8]>> = Vec::new();
+        // Defer free handled by Drop.
+        let mut test_files: &mut [Interned] = if let Some(changed_since) = &ctx.test_options.changed
+        {
+            'brk: {
+                // If the Scanner found nothing, fall through to the existing
+                // "no tests found" error path rather than treating it as a
+                // --changed success.
+                if all_test_files.is_empty() {
+                    break 'brk &mut all_test_files[..];
+                }
+                let result =
+                    ChangedFilesFilter::filter(&ctx, vm, &mut all_test_files[..], changed_since);
+                changed_module_graph_files = result.module_graph_files;
+                if result.test_files.is_empty() && result.changed_count == 0 {
+                    pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");
+                    pass_with_no_tests_from_filter = true;
+                } else if result.test_files.is_empty() {
+                    pretty_error!(
+                        "<r><d>--changed:<r> {} changed file{}, but no test files are affected\n",
+                        result.changed_count,
+                        if result.changed_count == 1 { "" } else { "s" }
+                    );
+                    pass_with_no_tests_from_filter = true;
+                } else if !run_compiled::is_second_process() {
+                    pretty_error!(
+                        "<r><d>--changed:<r> {} changed file{}, running {}/{} test file{}\n",
+                        result.changed_count,
+                        if result.changed_count == 1 { "" } else { "s" },
+                        result.test_files.len(),
+                        result.total_tests,
+                        if result.total_tests == 1 { "" } else { "s" }
+                    );
+                }
+                Output::flush();
+                break 'brk result.test_files;
+            }
+        } else {
+            &mut all_test_files[..]
+        };
+        // --shard=M/N: sort the test files for determinism, then keep only
+        // every Nth file starting at M-1. This round-robin distribution
+        // keeps shards roughly balanced regardless of how many files there
+        // are, and is stable across runs and machines as long as the set of
+        // test files is the same.
+        //
+        // Only runs when there are files to shard — if the scanner or
+        // --changed already produced an empty list, fall through to the
+        // existing "No tests found!" / --changed messaging rather than
+        // printing a confusing "running 0/0 test files".
+        if let Some(shard) = &ctx.test_options.shard {
+            if !test_files.is_empty() {
+                let mut write: usize = 0;
+                let loaded_timings = reporter.timings.take();
+                let timings = loaded_timings.as_deref().filter(|t| !t.is_empty());
+                // The process that runs what another has compiled finds the same files.
+                let is_compiled =
+                    run_compiled::is_requested(ctx) || run_compiled::runs_compiled_code();
+                if is_compiled && shard.count > 1 {
+                    write = select_shard_by_reach(vm, ctx, test_files, *shard, timings);
+                } else if let Some(timings) = timings {
+                    write = timings.select_shard(test_files, *shard);
+                } else {
+                    index_sort::sort_slice_by(test_files, |a, b| {
+                        strings::order(a.as_bytes(), b.as_bytes())
+                    });
+                    let total = test_files.len();
+                    for i in 0..total {
+                        if i % (shard.count as usize) == (shard.index as usize) - 1 {
+                            test_files[write] = test_files[i];
+                            write += 1;
+                        }
+                    }
+                }
+                reporter.timings.set(loaded_timings);
+
+                if !run_compiled::is_second_process() {
+                    pretty_error!(
+                        "<r><d>--shard={}/{}:<r> running {}/{} test file{}\n",
+                        shard.index,
+                        shard.count,
+                        write,
+                        test_files.len(),
+                        if test_files.len() == 1 { "" } else { "s" }
+                    );
+                }
+                Output::flush();
+
+                if write == 0 {
+                    // There were test files, but fewer than the shard count so
+                    // this shard got none. That's fine — not a "no tests
+                    // found" error.
+                    pass_with_no_tests_from_filter = true;
+                }
+                test_files = &mut test_files[0..write];
+            }
+        }
+
+        // Normally the watcher is only enabled when there are test files to
+        // run; `bun test --watch` with nothing matching should still exit.
+        // With --changed we always want to keep watching as long as any test
+        // files exist, since "nothing changed yet" is the common starting
+        // state and editing a source file should kick off a run.
+        if !test_files.is_empty()
+            || (ctx.test_options.changed.is_some() && all_test_files_count != 0)
+        {
+            vm.hot_reload.set(ctx.debug.hot_reload);
+
+            match vm.hot_reload.get() {
+                jsc::virtual_machine::HotReload::Hot => {
+                    jsc::hot_reloader::enable_hot_module_reloading(vm, None, None);
+                }
+                jsc::virtual_machine::HotReload::Watch => {
+                    let trigger_file = (ctx.test_options.changed.as_ref())
+                        .and_then(|_| ChangedFilesFilter::init_watch_trigger());
+                    jsc::hot_reloader::enable_hot_module_reloading(vm, None, trigger_file);
+                    run_compiled::watch_files_of_check(vm);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(found_test_files) = found_test_files
+            && !test_files.is_empty()
+        {
+            let mut entry_points: Vec<Box<[u8]>> =
+                test_files.iter().map(|path| Box::from(&**path)).collect();
+            let file_count = entry_points.len();
+            entry_points.extend(ctx.preloads.iter().cloned());
+            let files = test_files.iter().map(|path| &**path);
+            let has_window = has_file_with_window(files, ctx.test_options.environment);
+            if has_window {
+                entry_points.push(make_stand_in_for_window());
+            }
+            let preloads = find_files_of_preloads(vm, &ctx.preloads);
+            if let Some(aot) = (ctx.bundler_options.aot.as_mut()).filter(|aot| !aot.checks_only) {
+                aot.replaced_by_tests = find_what_tests_replace(has_window);
+                aot.replaced_by_tests.test_files =
+                    test_files.iter().map(|path| (**path).to_vec()).collect();
+                aot.replaced_by_tests.preloads =
+                    preloads.iter().map(|path| path.to_vec()).collect();
+            }
+            run_compiled::start(ctx, entry_points, file_count, &found_test_files);
+        }
+
+        // After the file watcher is enabled: see `watching`.
+        let has_type_errors = ctx.runtime_options.check && {
+            use crate::cli::check_command::{EntryPoint, check_before, watching};
+            let paths = test_files.iter().map(|path| EntryPoint::file(path));
+            !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
+        };
+        if has_type_errors {
+            // No test is run.
+            if !vm.is_watcher_enabled() {
+                Global::exit(1);
+            }
+            vm.run_with_api_lock(|| Self::run_event_loop_for_watch(vm));
+        }
+
+        let mut coverage_options: CodeCoverageOptions = ctx.test_options.coverage.clone();
+        let mut ran_parallel = false;
+
+        if !test_files.is_empty() {
+            // Randomize the order of test files if --randomize flag is set
+            if let Some(mut rand) = random_instance {
+                // `std.Random.shuffle` → Fisher–Yates over `DefaultPrng::next_u64`.
+                let n = test_files.len();
+                if n > 1 {
+                    let mut i = n - 1;
+                    while i > 0 {
+                        // Unbiased range via 128-bit mul (Lemire).
+                        let j = ((rand.next_u64() as u128 * (i as u128 + 1)) >> 64) as usize;
+                        test_files.swap(i, j);
+                        i -= 1;
+                    }
+                }
+            }
+
+            if ctx.test_options.parallel > 0 {
+                run_compiled::log_step_of_test_run(format_args!(
+                    "{} test files are to run",
+                    test_files.len()
+                ));
+                ran_parallel = ParallelRunner::run_as_coordinator(
+                    reporter,
+                    vm,
+                    test_files,
+                    &mut *ctx,
+                    &mut coverage_options,
+                )?;
+            } else {
+                // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
+                ParallelRunner::set_ids_without_workers(unsafe { &mut *vm.transpiler.get().env });
+            }
+            if !ran_parallel {
+                crate::run_command::start_profilers(vm, ctx);
+                Self::run_all_tests(reporter, vm, test_files);
+            }
+        }
+
+        // With --changed, only a subset of test files (possibly none) runs,
+        // so the module loader won't naturally add every source file to the
+        // watcher. Seed it from the module graph so editing any local source
+        // file — including files only reachable from tests that were
+        // filtered out — still triggers a restart under --watch.
+        //
+        // This must happen AFTER runAllTests: during the run the module
+        // loader registers loaded files with a readable fd, which
+        // RuntimeTranspilerStore reuses on the next load. On macOS
+        // addFileByPathSlow opens with O_EVTONLY (not readable); seeding
+        // first would hand that fd to the transpiler. Seeding after means
+        // loaded files are already present (indexOf early-returns) and only
+        // the never-loaded filtered-out subgraph gets an O_EVTONLY entry,
+        // which the transpiler never touches. The test harness syncs on the
+        // "Ran N tests" summary (printed after this), so seeding completes
+        // before the next file edit.
+        if ctx.test_options.changed.is_some() && vm.is_watcher_enabled() {
+            for path in &changed_module_graph_files {
+                vm.add_to_watcher_if_needed(path);
+            }
+        }
+
+        let runner = &reporter.jest;
+        let write_snapshots_success = runner.with_snapshots(Snapshots::write_inline_snapshots)?;
+        runner.with_snapshots(Snapshots::write_snapshot_file)?;
+        let mut write_coverage_success = true;
+        if reporter.summary().pass > 20
+            && !Output::is_ai_agent()
+            && !reporter.reporters.dots
+            && !reporter.reporters.only_failures
+        {
+            if reporter.summary().skip > 0 {
+                pretty_error!("\n<r><d>{} tests skipped:<r>\n", reporter.summary().skip);
+                Output::flush();
+
+                let error_writer = Output::error_writer();
+                error_writer.write_all(&reporter.skips_to_repeat_buf.take());
+            }
+
+            if reporter.summary().todo > 0 {
+                if reporter.summary().skip > 0 {
+                    pretty_error!("\n");
+                }
+
+                pretty_error!("\n<r><d>{} tests todo:<r>\n", reporter.summary().todo);
+                Output::flush();
+
+                let error_writer = Output::error_writer();
+                error_writer.write_all(&reporter.todos_to_repeat_buf.take());
+            }
+
+            if reporter.summary().fail > 0 {
+                if reporter.summary().skip > 0 || reporter.summary().todo > 0 {
+                    pretty_error!("\n");
+                }
+
+                pretty_error!("\n<r><d>{} tests failed:<r>\n", reporter.summary().fail);
+                Output::flush();
+
+                let error_writer = Output::error_writer();
+                error_writer.write_all(&reporter.failures_to_repeat_buf.take());
+            }
+        }
+
+        Output::flush();
+
+        let mut failed_to_find_any_tests = false;
+
+        if test_files.is_empty() && !pass_with_no_tests_from_filter {
+            failed_to_find_any_tests = true;
+
+            // "bun test" - positionals[0] == "test"
+            // Therefore positionals starts at [1].
+            if ctx.positionals.len() < 2 {
+                if Output::is_ai_agent() {
+                    // Be very clear to ai.
+                    Output::err_generic(
+                        "0 test files matching **{{.test,.spec,_test_,_spec_}}.{{js,ts,jsx,tsx}} in --cwd={}",
+                        (bun_fmt::quote(FileSystem::get().top_level_dir()),),
+                    );
+                } else {
+                    // Be friendlier to humans.
+                    pretty_errorln!(
+                        "<yellow>No tests found!<r>\n\nTests need \".test\", \"_test_\", \".spec\" or \"_spec_\" in the filename <d>(ex: \"MyApp.test.ts\")<r>\n"
+                    );
+                }
+            } else {
+                if Output::is_ai_agent() {
+                    pretty_errorln!(
+                        "<yellow>The following filters did not match any test files in --cwd={}:<r>",
+                        bun_fmt::quote(FileSystem::get().top_level_dir())
+                    );
+                } else {
+                    pretty_errorln!(
+                        "<yellow>The following filters did not match any test files:<r>"
+                    );
+                }
+                let mut has_file_like: Option<usize> = None;
+                for (i, filter) in ctx.positionals[1..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i + 1, f))
+                {
+                    pretty_error!(" {}", bstr::BStr::new(filter));
+
+                    if has_file_like.is_none()
+                        && (strings::ends_with(filter, b".ts")
+                            || strings::ends_with(filter, b".tsx")
+                            || strings::ends_with(filter, b".js")
+                            || strings::ends_with(filter, b".jsx"))
+                    {
+                        has_file_like = Some(i);
+                    }
+                }
+                if search_count > 0 {
+                    pretty_error!("\n{} files were searched ", search_count);
+                    Output::print_start_end(ctx.start_time, bun::time::nano_timestamp());
+                }
+
+                pretty_errorln!(
+                    "\n\n<blue>note<r><d>:<r> Tests need \".test\", \"_test_\", \".spec\" or \"_spec_\" in the filename <d>(ex: \"MyApp.test.ts\")<r>"
+                );
+
+                // print a helpful note
+                if let Some(i) = has_file_like {
+                    pretty_errorln!(
+                        "<blue>note<r><d>:<r> To treat the \"{}\" filter as a path, run \"bun test ./{}\"<r>",
+                        bstr::BStr::new(&ctx.positionals[i]),
+                        bstr::BStr::new(&ctx.positionals[i]),
+                    );
+                }
+            }
+            if !Output::is_ai_agent() {
+                pretty_error!(
+                    "\nLearn more about bun test: <magenta>https://bun.com/docs/cli/test<r>",
+                );
+            }
+        } else {
+            pretty_error!("\n");
+
+            if coverage_options.enabled && !ran_parallel {
+                write_coverage_success = reporter.generate_code_coverage(vm, &mut coverage_options);
+            }
+
+            let summary: Summary = reporter.summary();
+            let unhandled_errors = reporter.jest.unhandled_errors_between_tests.get();
+            let did_label_filter_out_all_tests =
+                summary.did_label_filter_out_all_tests() && unhandled_errors == 0;
+
+            if !did_label_filter_out_all_tests {
+                struct DotIndenter {
+                    indent: bool,
+                }
+
+                impl core::fmt::Display for DotIndenter {
+                    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        if self.indent {
+                            f.write_str(" ")?;
+                        }
+                        Ok(())
+                    }
+                }
+
+                let indenter = DotIndenter {
+                    indent: !ctx.test_options.reporters.dots,
+                };
+                if !indenter.indent {
+                    pretty_error!("\n");
+                }
+
+                // Display the random seed if tests were randomized
+                if random_instance.is_some() || summary.shuffled > 0 {
+                    pretty_error!("{}<r>--seed={}<r>\n", &indenter, seed);
+                }
+
+                if summary.pass > 0 {
+                    pretty_error!("<r><green>");
+                }
+
+                pretty_error!("{}{:5>} pass<r>\n", &indenter, summary.pass);
+
+                if summary.skip > 0 {
+                    pretty_error!("{}<r><yellow>{:5>} skip<r>\n", &indenter, summary.skip);
+                } else if summary.skipped_because_label > 0 {
+                    pretty_error!(
+                        "{}<r><d>{:5>} filtered out<r>\n",
+                        &indenter,
+                        summary.skipped_because_label
+                    );
+                }
+
+                if summary.todo > 0 {
+                    pretty_error!("{}<r><magenta>{:5>} todo<r>\n", &indenter, summary.todo);
+                }
+
+                if summary.fail > 0 {
+                    pretty_error!("<r><red>");
+                } else {
+                    pretty_error!("<r><d>");
+                }
+
+                pretty_error!("{}{:5>} fail<r>\n", &indenter, summary.fail);
+                if unhandled_errors > 0 {
+                    pretty_error!(
+                        "{}<r><red>{:5>} error{}<r>\n",
+                        &indenter,
+                        unhandled_errors,
+                        if unhandled_errors > 1 { "s" } else { "" }
+                    );
+                }
+
+                let mut print_expect_calls = summary.expectations > 0;
+                let (total, passed, failed, added) =
+                    runner.with_snapshots(|it| (it.total, it.passed, it.failed, it.added));
+                if total > 0 {
+                    let mut first = true;
+                    if print_expect_calls && added == 0 && failed == 0 {
+                        print_expect_calls = false;
+                        pretty_error!(
+                            "{}{:5>} snapshots, {:5>} expect() calls",
+                            &indenter,
+                            total,
+                            summary.expectations
+                        );
+                    } else {
+                        pretty_error!("<d>snapshots:<r> ");
+
+                        if passed > 0 {
+                            pretty_error!("<d>{} passed<r>", passed);
+                            first = false;
+                        }
+
+                        if added > 0 {
+                            if first {
+                                first = false;
+                                pretty_error!("<b>+{} added<r>", added);
+                            } else {
+                                pretty_error!("<b>, {} added<r>", added);
+                            }
+                        }
+
+                        if failed > 0 {
+                            if first {
+                                pretty_error!("<red>{} failed<r>", failed);
+                            } else {
+                                pretty_error!(", <red>{} failed<r>", failed);
+                            }
+                        }
+                    }
+
+                    pretty_error!("\n");
+                }
+
+                if print_expect_calls {
+                    pretty_error!("{}{:5>} expect() calls\n", &indenter, summary.expectations);
+                }
+
+                reporter.print_summary();
+            } else {
+                pretty_error!(
+                    "<red>error<r><d>:<r> regex <b>{}<r> matched 0 tests. Searched {} file{} (skipping {} test{}) ",
+                    bun_fmt::quote(ctx.test_options.test_filter_pattern.as_ref().unwrap()),
+                    summary.files,
+                    if summary.files == 1 { "" } else { "s" },
+                    summary.skipped_because_label,
+                    if summary.skipped_because_label == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                );
+                Output::print_start_end(ctx.start_time, bun::time::nano_timestamp());
+            }
+        }
+
+        pretty_error!("\n");
+        let (refused_loads, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            (run_compiled::refused_changes().into_iter())
+                .partition(|refusal| refusal.starts_with(run_compiled::REFUSED_LOAD));
+        if !refused_loads.is_empty() {
+            pretty_error!(
+                "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, even where the error was caught. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                refused_loads.len(),
+                if refused_loads.len() == 1 { "" } else { "s" }
+            );
+            for refusal in &refused_loads {
+                pretty_error!("  {}\n", bstr::BStr::new(refusal));
+            }
+            for (asker, importer) in run_compiled::find_why_askers_are_of_product(&refused_loads) {
+                pretty_error!(
+                    "  <d>{} is part of your program, not your tests: {} imports it. If your program doesn't need that import, remove it, and tests can load any file through {}.<r>\n",
+                    bstr::BStr::new(&asker),
+                    bstr::BStr::new(&importer),
+                    bstr::BStr::new(&asker)
+                );
+            }
+        }
+        let (unreached, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::UNREACHED_FILE));
+        if !unreached.is_empty() {
+            pretty_error!(
+                "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, even where the error was caught. The build found no import() or require() of a computed path that can reach the file, and it can't see code in a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
+                unreached.len(),
+                if unreached.len() == 1 { "" } else { "s" }
+            );
+            for refusal in &unreached {
+                pretty_error!("  {}\n", bstr::BStr::new(refusal));
+            }
+        }
+        let (from_source, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_FROM_SOURCE));
+        if !from_source.is_empty() {
+            pretty_error!(
+                "<yellow>{} file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
+                from_source.len(),
+                if from_source.len() == 1 { "" } else { "s" }
+            );
+            for line in &from_source {
+                pretty_error!(
+                    "  {}\n",
+                    bstr::BStr::new(&line[run_compiled::RAN_FROM_SOURCE.len()..])
+                );
+            }
+        }
+        let (kept_runs, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::KEPT_RUN));
+        if !kept_runs.is_empty() {
+            pretty_error!(
+                "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` would run it again, because a module mock that it imports started or ended. The values its top-level code computed were kept:\n",
+                kept_runs.len(),
+                if kept_runs.len() == 1 { "" } else { "s" }
+            );
+            for line in &kept_runs {
+                pretty_error!(
+                    "  {}\n",
+                    bstr::BStr::new(&line[run_compiled::KEPT_RUN.len()..])
+                );
+            }
+        }
+        let (more_often, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_MORE_OFTEN));
+        if !more_often.is_empty() {
+            pretty_error!(
+                "<yellow>{} mocked file{} may have run more often, or had other values,<r> during this run than without --aot:\n",
+                more_often.len(),
+                if more_often.len() == 1 { "" } else { "s" }
+            );
+            for line in &more_often {
+                pretty_error!(
+                    "  {}\n",
+                    bstr::BStr::new(&line[run_compiled::RAN_MORE_OFTEN.len()..])
+                );
+            }
+        }
+        let (addons, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::LOADED_ADDON));
+        if !addons.is_empty() {
+            pretty_error!(
+                "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable includes an addon only if the file is passed to the build as an entry point:\n",
+                addons.len(),
+                if addons.len() == 1 { "" } else { "s" }
+            );
+            for addon in &addons {
+                pretty_error!("  {}\n", bstr::BStr::new(addon));
+            }
+        }
+        let (missing_exports, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::MISSING_EXPORT));
+        if !missing_exports.is_empty() {
+            pretty_error!(
+                "<yellow>{} import{} of a name that the build left out<r> failed during this run, even where the error was caught. Code loaded from disk asked a compiled module for the name. Unless the name is misspelled, this is a bug in Bun:\n",
+                missing_exports.len(),
+                if missing_exports.len() == 1 { "" } else { "s" }
+            );
+            for line in &missing_exports {
+                pretty_error!(
+                    "  {}\n",
+                    bstr::BStr::new(&line[run_compiled::MISSING_EXPORT.len()..])
+                );
+            }
+        }
+        if !refused.is_empty() {
+            pretty_error!(
+                "<yellow>{} write{} to read-only built-ins<r> failed during this run, even where the error was caught. Code that continued after one may have left its work half done:\n",
+                refused.len(),
+                if refused.len() == 1 { "" } else { "s" }
+            );
+            for refusal in &refused {
+                pretty_error!("  {}\n", bstr::BStr::new(refusal));
+            }
+            pretty_error!(
+                "<d>Only test code can replace a built-in: test files, preloads, and files that nothing else imports. To let a helper that your program also imports replace one, import from \"bun:test\" in it or load it as a preload.<r>\n",
+            );
+        }
+        Output::flush();
+
+        reporter.write_junit_report_if_needed();
+        if !test_files.is_empty() || ctx.test_options.shard.is_some() {
+            reporter.write_timings_if_needed();
+        }
+
+        if vm.hot_reload.get() == jsc::virtual_machine::HotReload::Watch {
+            vm.run_with_api_lock(|| Self::run_event_loop_for_watch(vm));
+        }
+        let summary = reporter.summary();
+
+        let should_fail_on_no_tests = !ctx.test_options.pass_with_no_tests
+            && (failed_to_find_any_tests || summary.did_label_filter_out_all_tests());
+        if should_fail_on_no_tests
+            || summary.fail > 0
+            || (coverage_options.enabled
+                && coverage_options.fractions.failing
+                && coverage_options.fail_on_low_coverage)
+            || !write_snapshots_success
+            || !write_coverage_success
+            || reporter.jest.unhandled_errors_between_tests.get() > 0
+        {
+            vm.exit_handler.exit_code.set(1);
+        }
+        vm.exit_handler
+            .skip_exit_listeners
+            .set(skip_exit_listeners(reporter));
+        vm.exit_handler.requested.set(exit_is_requested());
+        // Must precede the GC-root release below: exit listeners are user JS and may touch still-live state.
+        vm.run_with_api_lock(|| vm.on_exit());
+        // on_exit() already set is_shutting_down; global_exit() asserts it.
+        // Release `bun:test` GC roots before `global_exit()` so
+        // `Zig__GlobalObject__destructOnExit()`'s `collectNow()` can reach the closures they pin
+        // (preload hooks, per-file describe/test callbacks).
+        reporter.jest.bun_test_root.deinit_for_exit();
+        // `global_exit()` does not return, so nothing is dropped after it.
+        drop(all_test_files);
+        vm.run_with_api_lock(|| vm.global_exit());
+        Ok(())
+    }
+
+    fn run_event_loop_for_watch(vm: &VirtualMachine) {
+        vm.event_loop().tick_possibly_forever();
+
+        loop {
+            while vm.is_event_loop_alive() {
+                vm.tick();
+                vm.event_loop().auto_tick_active();
+            }
+
+            vm.event_loop().tick_possibly_forever();
+        }
+    }
+
+    pub(crate) fn run_all_tests(
+        reporter_: &'static CommandLineReporter,
+        vm_: &VirtualMachine,
+        files_: &[Interned],
+    ) {
+        struct Context<'a> {
+            reporter: &'static CommandLineReporter,
+            vm: &'a VirtualMachine,
+            files: &'a [Interned],
+        }
+        impl<'a> Context<'a> {
+            fn begin(&self) {
+                let reporter = self.reporter;
+                let vm = self.vm;
+                let files = self.files;
+                debug_assert!(!files.is_empty());
+
+                let isolate = vm.test_isolation_enabled.get();
+
+                if files.len() > 1 {
+                    for (i, file_name) in files[0..files.len() - 1].iter().enumerate() {
+                        let started = bun::time::milli_timestamp();
+                        if let Err(err) = TestCommand::run(
+                            reporter,
+                            vm,
+                            file_name.as_bytes(),
+                            bun_test::FirstLast {
+                                first: isolate || i == 0,
+                                last: isolate,
+                            },
+                        ) {
+                            handle_top_level_test_error_before_javascript_start(&err);
+                        }
+                        reporter.record_timing(file_name.as_bytes(), started);
+                        reporter.jest.default_timeout_override.set(u32::MAX);
+                        Global::mimalloc_cleanup(false);
+                        if isolate {
+                            crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
+                            vm.swap_global_for_test_isolation();
+                            reporter
+                                .jest
+                                .bun_test_root
+                                .reset_preload_for_test_isolation();
+                            crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+                            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+                        }
+                    }
+                }
+
+                let last = files[files.len() - 1];
+                let started = bun::time::milli_timestamp();
+                if let Err(err) = TestCommand::run(
+                    reporter,
+                    vm,
+                    last.as_bytes(),
+                    bun_test::FirstLast {
+                        first: isolate || files.len() == 1,
+                        last: true,
+                    },
+                ) {
+                    handle_top_level_test_error_before_javascript_start(&err);
+                }
+                reporter.record_timing(last.as_bytes(), started);
+            }
+        }
+
+        vm_.run_with_api_lock(|| {
+            Context {
+                reporter: reporter_,
+                vm: vm_,
+                files: files_,
+            }
+            .begin()
+        });
+    }
+
+    // Not inlined: the bytes of the resolver's result that nothing wrote are old stack, and the GC scans `run`'s frame while the file runs.
+    #[inline(never)]
+    fn resolve_test_file(vm: &VirtualMachine, file_name: &[u8]) -> crate::Result<&'static [u8]> {
+        let dot_slash = core::cell::OnceCell::new();
+        let resolution = vm
+            .transpiler
+            .with_mut(|t| t.resolve_entry_point(file_name, &dot_slash))?;
+        // `append_slice` interns into the process-static `FilenameStore` and
+        // returns `&'static [u8]`.
+        Ok(FileSystem::get()
+            .filename_store
+            .append_slice(resolution.path_pair.primary.text)
+            .unwrap_or_oom())
+    }
+
+    fn never_settled<'a>(
+        global: &'a jsc::JSGlobalObject,
+        what: &str,
+        file_path: &[u8],
+    ) -> &'a jsc::JSInternalPromise {
+        let rejected = jsc::JSPromise::rejected_promise(
+            global,
+            global.create_error_instance(format_args!(
+                "{what} never settled in {}\nnote: {}",
+                bun_fmt::quote(file_path),
+                TopLevelWaitError::NothingLeft,
+            )),
+        );
+        rejected.set_handled();
+        rejected
+    }
+
+    fn undo_module_mocks(
+        vm: &VirtualMachine,
+        global: &jsc::JSGlobalObject,
+        file_path: &[u8],
+        next_load_shares_global: bool,
+        runs_again: bool,
+    ) {
+        unsafe extern "C" {
+            safe fn JSMock__replaceModuleOfTestFile(
+                global: &jsc::JSGlobalObject,
+                path: &bun::String,
+            );
+            safe fn JSMock__willRunTestFileAgain(global: &jsc::JSGlobalObject, path: &bun::String);
+        }
+        bun_jsc::cpp::JSMock__forgetPendingModulePatches(global);
+        bun_jsc::cpp::JSMock__undoModuleMocksOfTestFile(global, next_load_shares_global);
+        if !next_load_shares_global {
+            return;
+        }
+        if runs_again {
+            JSMock__willRunTestFileAgain(global, &bun::StringView::from_bytes(file_path));
+        }
+        // Wait for in-flight modules to load and be evicted, or the next file would get them with this file's mocks.
+        // Uses the hook timeout. A leaked timer or server keeps the loop alive, so a load that never settles would
+        // block here forever.
+        let timeout = jest::Jest::runner().map_or(0, |runner| runner.default_timeout_ms);
+        let real_time = bun::TimespecMockMode::ForceRealTime;
+        let deadline = bun::Timespec::ms_from_now(real_time, timeout.into());
+        let waited = vm.event_loop().wait_at_top_level(|| {
+            !bun_jsc::cpp::JSMock__hasModulesToEvict(global)
+                || (timeout != 0 && bun::Timespec::now(real_time).greater(&deadline))
+        });
+        if waited != Err(TopLevelWaitError::Stopped)
+            && bun_jsc::cpp::JSMock__hasModulesToEvict(global)
+        {
+            // The next file would hang on them and take the blame.
+            drop(bun_jsc::cpp::Bun__evictUnfinishedModules(global));
+        }
+        // Also evict the test file: it holds its own copies of the mock's importers.
+        JSMock__replaceModuleOfTestFile(global, &bun::StringView::from_bytes(file_path));
+    }
+
+    /// Returns a description for the error, and the step's identity so the caller can tell if the runner moved on.
+    fn what_runner_waits_for(
+        buntest: &bun_test::BunTest,
+    ) -> (&'static str, Option<bun_test::RefDataValue>) {
+        match buntest.get_current_state_data() {
+            step @ bun_test::RefDataValue::Collection { .. } => {
+                ("A describe() callback", Some(step))
+            }
+            step @ bun_test::RefDataValue::Execution {
+                entry_data: Some(_),
+                ..
+            } => ("A test or hook with no timeout", Some(step)),
+            bun_test::RefDataValue::Done => ("An un-awaited matcher's promise", None),
+            _ => ("A test or hook with no timeout", None),
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn run(
+        reporter: &'static CommandLineReporter,
+        vm: &VirtualMachine,
+        file_name: &[u8],
+        first_last: bun_test::FirstLast,
+    ) -> crate::Result<()> {
+        let _print_log = PrintLogAfterFile(vm.log);
+
+        let file_path = Self::resolve_test_file(vm, file_name)?;
+        vm.clear_entry_point()?;
+        vm.enter_module_graph_for_test_isolation()?;
+
+        let file_title = Path::relative(FileSystem::get().top_level_dir(), file_path);
+        run_compiled::will_run_test_file(&file_title);
+        let file = reporter.jest.get_or_put_file(file_path);
+
+        // In Github Actions, append a special prefix that will group
+        // subsequent log lines into a collapsable group.
+        // https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions#grouping-log-lines
+        let file_prefix: &'static [u8] = if Output::is_github_action() {
+            b"::group::"
+        } else {
+            b""
+        };
+
+        let repeat_count = reporter.repeat_count;
+        let mut repeat_index: u32 = 0;
+        vm.on_unhandled_rejection_ctx.set(None);
+        vm.on_unhandled_rejection
+            .set(jest::on_unhandled_rejection::on_unhandled_rejection);
+        vm.is_running_vitest_entry.set(false);
+        let mut environment = Environment::of_file(file_path, reporter.jest.environment);
+
+        while repeat_index < repeat_count {
+            // Clear the module cache before re-running (except for the first run)
+            if repeat_index > 0 {
+                vm.clear_entry_point()?;
+                let key = jsc::compiled_program::entry_module_key(file_path);
+                vm.global()
+                    .delete_module_registry_entry(&EncodedSlice::from_bytes(key))?;
+                jsc::compiled_program::will_run_entry_point_again(vm.global(), key);
+            }
+            if repeat_index > 0 {
+                // Reset per-test snapshot counters so rerun N matches the same
+                // snapshot keys as run 1 instead of looking for "test name 2", etc.
+                reporter.jest.with_snapshots(Snapshots::reset_counts);
+            }
+
+            let bun_test_root = &reporter.jest.bun_test_root;
+            // Determine if this file should run tests concurrently based on glob pattern
+            let should_run_concurrent = reporter.jest.should_file_run_concurrently(file_path);
+            bun_test_root.enter_file(file, reporter, should_run_concurrent, first_last);
+            let global = vm.global();
+            // `--isolate` swaps the global after the last repeat.
+            let next_load_shares_global = !vm.test_isolation_enabled.get()
+                || vm.test_isolation_state.shares_global.get()
+                || repeat_index + 1 < repeat_count;
+            let _entered_file = EnteredFile {
+                bun_test_root,
+                global,
+                next_load_shares_global,
+            };
+
+            reporter.jest.current_file.set(
+                &file_title,
+                file_prefix,
+                repeat_count,
+                repeat_index,
+                reporter.worker.get().is_some(),
+                &reporter.reporters,
+            );
+
+            bun_output::scoped_log!(
+                bun_test,
+                "loadEntryPointForTestRunner(\"{}\")",
+                bstr::BStr::new(file_path)
+            );
+            // Bun.jsc.Jest.bun_test.debug.group.log → local declare_scope!(bun_test).
+
+            reporter.with_junit(|junit| {
+                junit.file_start_ns = bun::Timespec::now(bun::TimespecMockMode::ForceRealTime).ns();
+                junit.file_start_unix_ms = bun::time::milli_timestamp();
+            });
+            // need to wake up so autoTick() doesn't wait for 16-100ms after loading the entrypoint
+            vm.wakeup();
+            let mut promise = environment.load_entry_point(vm, file_path)?;
+            // Only count the file once, not once per repeat
+            if repeat_index == 0 {
+                reporter.update_summary(|summary| summary.files += 1);
+            }
+
+            if promise.status() != jsc::js_promise::Status::Rejected {
+                vm.event_loop().tick();
+
+                // Tests start after top-level mock.module() calls with a pending factory have patched their module.
+                let patched = vm
+                    .event_loop()
+                    .wait_at_top_level(|| !bun_jsc::cpp::JSMock__hasPendingModulePatches(global));
+                if patched == Err(TopLevelWaitError::NothingLeft) {
+                    // As in Vitest, a vi.mock() or vi.doMock() factory may wait for something a test does.
+                    bun_jsc::cpp::JSMock__clearPendingVitestPatches(global);
+                    if bun_jsc::cpp::JSMock__hasPendingModulePatches(global) {
+                        promise = Self::never_settled(global, "A mock.module() factory", file_path);
+                    }
+                }
+            }
+
+            let failed_to_load = promise.status() == jsc::js_promise::Status::Rejected;
+            if failed_to_load {
+                let global = vm.global();
+                vm.unhandled_rejection(global, promise.result(global.vm()), promise.to_js());
+            }
+
+            'blk: {
+                // Check if bun_test is available and has tests to run
+                let Some(buntest) = bun_test_root.clone_active_file() else {
+                    debug_assert!(false);
+                    break 'blk;
+                };
+                buntest.is_loading.set(false);
+                // Skips this file's tests, but preload hooks due with this file still run.
+                if failed_to_load {
+                    buntest.scope(bun_test::ScopeId::ROOT).failed.set(true);
+                }
+
+                // Automatically execute bun_test tests
+                if !buntest.has_queued_results() {
+                    buntest.add_result(bun_test::ResultMsg::Start);
+                }
+                bun_test::BunTest::run(&buntest, vm.global())?;
+
+                // Process event loop while bun_test tests are running
+                vm.event_loop().tick();
+
+                let mut prev_unhandled_count = vm.unhandled_error_counter.get();
+                while buntest.phase.get() != bun_test::Phase::Done {
+                    // A step that throws ends `BunTest::run` with the other results still queued.
+                    if buntest.has_queued_results() {
+                        bun_test::BunTest::run_next_tick(
+                            &std::rc::Rc::downgrade(&buntest),
+                            global,
+                            bun_test::ResultMsg::Start,
+                        );
+                    }
+                    if buntest.wants_wakeup.take() {
+                        vm.wakeup();
+                    }
+                    if buntest.timer.state.get() != crate::timer::EventLoopTimerState::ACTIVE
+                        && !vm.has_work_left()
+                    {
+                        let (what, waits_for) = Self::what_runner_waits_for(&buntest);
+                        let p = Self::never_settled(global, what, file_path);
+                        vm.unhandled_rejection(global, p.result(global.vm()), p.to_js());
+                        vm.event_loop().tick();
+                        // The error ends a describe() or a test. Anything else stays stuck, so abandon the file.
+                        if waits_for.is_none()
+                            || waits_for == Self::what_runner_waits_for(&buntest).1
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    vm.event_loop().auto_tick_asleep();
+                    vm.event_loop().tick();
+
+                    while prev_unhandled_count < vm.unhandled_error_counter.get() {
+                        let _ = vm.global().handle_rejected_promises();
+                        prev_unhandled_count = vm.unhandled_error_counter.get();
+                    }
+                }
+
+                // Under --aot a call of import() that asks for a mocked file waits in the run time for its text, by a task that would be lost here.
+                // `bun test` has a read under way in its place. A plain run holds no such call, so it does nothing here.
+                if bun_jsc::cpp::JSMock__hasHeldImports(global) {
+                    bun_jsc::cpp::JSMock__releaseHeldImports(global);
+                    let _ = vm
+                        .event_loop()
+                        .wait_at_top_level(|| !bun_jsc::cpp::JSMock__hasHeldImports(global));
+                    while prev_unhandled_count < vm.unhandled_error_counter.get() {
+                        let _ = vm.global().handle_rejected_promises();
+                        prev_unhandled_count = vm.unhandled_error_counter.get();
+                    }
+                }
+
+                vm.event_loop().tick_immediate_tasks();
+
+                // Node parity: a node test file exits only when its loop drains.
+                // on_before_exit() drains and dispatches 'beforeExit' like `bun run`;
+                // it early-returns when unhandled_error_counter > 0, which is fine
+                // here since such a file already failed. Opt-in; one file per process.
+                if should_drain_event_loop() {
+                    vm.on_before_exit();
+                }
+                (reporter.jest).with_snapshots(|snapshots| snapshots.remove_obsolete(&buntest));
+            }
+
+            if failed_to_load {
+                reporter.update_summary(|summary| summary.fail += 1);
+                // It has no test to list under "N tests failed:".
+                if !reporter.reporters.dots && !reporter.reporters.only_failures {
+                    let mut failures = reporter.failures_to_repeat_buf.take();
+                    failures.extend_from_slice(
+                        fmt_status_text_line(
+                            bun_test::Execution::Result::Fail,
+                            Output::enable_ansi_colors_stderr(),
+                        )
+                        .as_bytes(),
+                    );
+                    let top_level_dir = FileSystem::get().top_level_dir();
+                    let title = Path::relative(top_level_dir, file_path);
+                    let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
+                    reporter.failures_to_repeat_buf.set(failures);
+                }
+
+                if reporter.jest.bail == reporter.summary().fail {
+                    // This never returns, so `EnteredFile`'s `Drop` doesn't run.
+                    reporter.bail_out(vm);
+                }
+            }
+
+            crate::test_runner::vi_utils::on_test_file_end(vm.global(), next_load_shares_global);
+            if next_load_shares_global {
+                crate::test_runner::timers::fake_timers::on_test_file_end(vm.global());
+            }
+            Self::undo_module_mocks(
+                vm,
+                global,
+                file_path,
+                next_load_shares_global,
+                !failed_to_load && repeat_index + 1 < repeat_count,
+            );
+            // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
+            let _ = vm.global().handle_rejected_promises();
+
+            if Output::is_github_action() && reporter.worker.get().is_none() {
+                pretty_errorln!("<r>\n::endgroup::\n");
+                Output::flush();
+            }
+
+            if !vm.test_isolation_enabled.get() {
+                // Ensure these never linger across files. Under --isolate this
+                // is done by swapGlobalForTestIsolation() (kill+clear) and we
+                // need tracking to remain enabled and populated until then.
+                vm.auto_killer.clear();
+                vm.auto_killer.disable();
+            }
+
+            repeat_index = if failed_to_load {
+                repeat_count
+            } else {
+                repeat_index + 1
+            };
+            // Tear down before `EnteredFile` drops, so an error it throws is reported in this file.
+            if repeat_index == repeat_count {
+                environment.teardown(vm);
+            }
+        }
+        reporter.with_junit(|junit| {
+            let _ = junit.end_file(Some(junit_file_name(file_path)), None);
+        });
+        Ok(())
+    }
+}
+
+struct PrintLogAfterFile<'a>(&'a bun_ast::Log);
+
+impl Drop for PrintLogAfterFile<'_> {
+    fn drop(&mut self) {
+        bun_ast::Expr::data_store_reset();
+        bun_ast::Stmt::data_store_reset();
+
+        let log = self.0;
+        if log.has_errors() {
+            let _ = log.print(Output::error_writer());
+            log.msgs.clear();
+            log.errors.set(0);
+        }
+
+        Output::flush();
+    }
+}
+
+struct EnteredFile<'a> {
+    bun_test_root: &'a bun_test::BunTestRoot,
+    global: &'a jsc::JSGlobalObject,
+    next_load_shares_global: bool,
+}
+
+impl Drop for EnteredFile<'_> {
+    fn drop(&mut self) {
+        self.bun_test_root.exit_file();
+        // A mock.module() patch still pending must not hold up the next file.
+        bun_jsc::cpp::JSMock__forgetPendingModulePatches(self.global);
+        bun_jsc::cpp::JSMock__undoModuleMocksOfTestFile(self.global, self.next_load_shares_global);
+    }
+}
+
+pub(crate) fn handle_top_level_test_error_before_javascript_start(err: &crate::Error) -> ! {
+    if cfg!(debug_assertions) {
+        if !matches!(err, crate::Error::ModuleNotFound) {
+            bun_core::debug_warn!("Unhandled error: {}", err.name());
+        }
+    }
+    Global::exit(1);
+}

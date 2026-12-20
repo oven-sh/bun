@@ -1,0 +1,99 @@
+use crate::mal_prelude::*;
+
+use bun_ast::Scope;
+use bun_js_printer as js_printer;
+
+use crate::analyze_transpiled_module::ModuleInfo;
+use crate::bun_renamer::ChunkRenamer;
+use crate::linker_context_mod::LinkerContext;
+use crate::options::OutputFormat;
+use crate::thread_pool::Worker;
+use crate::{Chunk, CompileResult, Index, PartRange};
+
+use super::generate_code_for_file_in_chunk_js::generate_code_for_file_in_chunk_js;
+
+pub(crate) fn generate_compile_result_for_js_chunk(
+    worker: &mut Worker,
+    c: &LinkerContext,
+    chunk: &Chunk,
+    chunk_renamer: &ChunkRenamer,
+    part_range: PartRange,
+) -> CompileResult {
+    let _trace = bun_core::perf::trace("Bundler.generateCodeForFileInChunkJS");
+    // `defer trace.end()` → handled by Drop on _trace
+
+    // Client and server bundles for Bake must outlive the bundle task.
+    // `BufferWriter::init()` output is allocated from the global heap and
+    // outlives the task's CompileResult consumption, so a per-dev-server
+    // arena would only be a perf optimization.
+    let _ = c.dev_server;
+
+    let worker_alloc = worker.arena();
+    let mut buffer_writer = js_printer::BufferWriter::init();
+    // `temporary_arena` is a `MimallocArena`
+    // here because `temp_arena` flows into `Stmt::allocate`/`Expr::allocate`/
+    // `Binding::alloc`/`ArenaVec`, all of which take `&MimallocArena` concretely;
+    // a plain `reset()` would be `mi_heap_destroy + mi_heap_new` *per part_range*
+    // (perf-probe: 46× for one elysia build). Use `reset_retain_with_limit`
+    // (see `ModuleLoader`'s `transpile_source_code_arena`):
+    // keep the heap warm across part_ranges and
+    // only pay the destroy+new round-trip once accumulated scratch exceeds the
+    // limit. 8 MiB matches the module-arena precedent and comfortably covers a
+    // worker's full part_range set for typical bundles, so this is ~one
+    // `mi_heap_new` per worker instead of one per module.
+    let arena = scopeguard::guard(&mut worker.temporary_arena, |a| {
+        let _ = a.reset_retain_with_limit(8 * 1024 * 1024);
+    });
+    let stmt_list = &mut worker.stmt_list;
+    stmt_list.reset();
+
+    let runtime_scope: &Scope = &c.graph.ast.items_module_scope()[Index::RUNTIME.get() as usize];
+    let runtime_members = &runtime_scope.members;
+    let to_common_js_ref = c.graph.symbols.follow(
+        runtime_members
+            .get(b"__toCommonJS".as_slice())
+            .unwrap()
+            .ref_,
+    );
+    let to_esm_ref = c
+        .graph
+        .symbols
+        .follow(runtime_members.get(b"__toESM".as_slice()).unwrap().ref_);
+    let runtime_require_ref = if c.options.output_format == OutputFormat::Cjs {
+        None
+    } else {
+        Some(
+            c.graph
+                .symbols
+                .follow(runtime_members.get(b"__require".as_slice()).unwrap().ref_),
+        )
+    };
+
+    // Collects what the printer emits for this part range; `post_process_js_chunk`
+    // appends it to the chunk's ModuleInfo, which is the one that gets finalized,
+    // so the `loader` of this accumulator is never read.
+    let mut module_info: Option<Box<ModuleInfo>> = c
+        .options
+        .generates_module_info()
+        .then(|| ModuleInfo::create(bun_ast::Loader::Js));
+    let result = generate_code_for_file_in_chunk_js(
+        c,
+        &mut buffer_writer,
+        c.renamer(chunk_renamer),
+        chunk,
+        part_range,
+        to_common_js_ref,
+        to_esm_ref,
+        runtime_require_ref,
+        stmt_list,
+        worker_alloc,
+        &**arena,
+        module_info.as_deref_mut(),
+    );
+
+    CompileResult::Javascript {
+        source_index: part_range.source_index.get(),
+        result,
+        module_info,
+    }
+}

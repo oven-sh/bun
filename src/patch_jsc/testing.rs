@@ -1,0 +1,77 @@
+//! JS testing bindings for `bun.patch`. Keeps `src/patch/` free of JSC types.
+
+use bun_core::fmt::PushFmt as _;
+use bun_jsc::bindgen::{self, JsHeap, JsScope};
+use bun_jsc::{JsResult, SysErrorJsc};
+use bun_patch::{ApplyError, ParseErrAt, PatchFile, git_diff_internal, parse_patch_file};
+use bun_sys::{Fd, File};
+
+pub(crate) fn make_diff(
+    cx: &mut JsScope<'_>,
+    old_folder: &[u8],
+    new_folder: &[u8],
+) -> JsResult<Vec<u8>> {
+    let global = cx.global();
+    let diff = match git_diff_internal(old_folder, new_folder) {
+        Ok(d) => d,
+        Err(e) => return Err(global.throw_error(e, "failed to create the diff")),
+    };
+    diff.map_err(|e| {
+        global.throw(format_args!(
+            "failed to create the diff: {}",
+            bstr::BStr::new(e.as_slice())
+        ))
+    })
+}
+
+pub(crate) fn apply(cx: &mut JsScope<'_>, patchfile: &[u8], dir: Option<&[u8]>) -> JsResult<bool> {
+    let global = cx.global();
+    let dir = match dir {
+        Some(path) => {
+            let path = bun_core::ZBox::from_bytes(path);
+
+            match bun_sys::open(
+                path.as_zstr(),
+                bun_sys::O::DIRECTORY | bun_sys::O::RDONLY,
+                0,
+            ) {
+                Err(e) => {
+                    let js_err = SysErrorJsc::to_js(&e.with_path(path.as_bytes()), global);
+                    return Err(global.throw_value(js_err));
+                }
+                Ok(fd) => Some(File::from_fd(fd)),
+            }
+        }
+        None => None,
+    };
+
+    let patchfile: PatchFile<'_> = match parse_patch_file(patchfile) {
+        Ok(patchfile) => patchfile,
+        Err(ParseErrAt { err: e, .. }) => {
+            return Err(global.throw_error(bun_patch::Error::from(e), "failed to parse patchfile"));
+        }
+    };
+
+    match patchfile.apply(dir.as_ref().map_or_else(Fd::cwd, File::fd)) {
+        Ok(()) => {}
+        Err(ApplyError::Sys(err)) => {
+            return Err(global.throw_value(SysErrorJsc::to_js(&err, global)));
+        }
+        Err(err @ ApplyError::HunkDoesNotApply { .. }) => {
+            return Err(global.throw(format_args!("{}", err)));
+        }
+    }
+
+    Ok(true)
+}
+
+/// Used in JS tests, see `internal-for-testing.ts` and patch tests.
+pub(crate) fn parse<'a>(heap: &JsHeap<'a>, patchfile_src: &[u8]) -> bindgen::Result<'a, Vec<u8>> {
+    let patchfile = parse_patch_file(patchfile_src).map_err(|ParseErrAt { err: e, .. }| {
+        heap.error(format_args!("failed to parse patch file: {e}"))
+    })?;
+
+    let mut str: Vec<u8> = Vec::new();
+    str.push_fmt(format_args!("{}", bun_patch::json_fmt(&patchfile)));
+    Ok(str)
+}

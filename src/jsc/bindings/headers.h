@@ -1,0 +1,425 @@
+// clang-format off
+// This file used to be generated but now in hard coded.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#define AUTO_EXTERN_C extern "C"
+#ifdef WIN32
+  #define AUTO_EXTERN_C_ZIG extern "C"
+#else
+  #define AUTO_EXTERN_C_ZIG extern "C" __attribute__((weak))
+#endif
+
+#define ZIG_DECL AUTO_EXTERN_C_ZIG
+#define CPP_DECL AUTO_EXTERN_C
+
+#include "root.h"
+#include <JavaScriptCore/JSClassRef.h>
+#include "headers-handwritten.h"
+
+namespace JSC {
+class JSGlobalObject;
+class Exception;
+class JSObject;
+class JSString;
+class JSCell;
+class JSMap;
+class JSPromise;
+class TopExceptionScope;
+class VM;
+class ThrowScope;
+class CallFrame;
+}
+
+#pragma mark - JSC::JSObject
+
+CPP_DECL JSC::EncodedJSValue JSC__JSObject__getIndex(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, uint32_t arg2);
+CPP_DECL JSC::EncodedJSValue EncodedSlice__external(const EncodedSlice* arg0, JSC::JSGlobalObject* arg1, void* arg2, void(* ArgFn3)(void* arg0, void* arg1, size_t arg2));
+CPP_DECL JSC::EncodedJSValue EncodedSlice__toExternalValue(const EncodedSlice* arg0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::EncodedJSValue EncodedSlice__toValueGC(const EncodedSlice* arg0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::EncodedJSValue SystemError__toErrorInstance(const SystemError* arg0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::EncodedJSValue SystemError__toTypeErrorInstance(const SystemError* arg0, JSC::JSGlobalObject* arg1);
+
+#pragma mark - JSC::JSString
+
+CPP_DECL size_t JSC__JSString__length(const JSC::JSString* arg0);
+CPP_DECL BunString JSC__JSString__view(JSC::JSString* arg0, JSC::JSGlobalObject* arg1, const JSC::JSString** owner);
+
+#pragma mark - JSC::JSModuleLoader
+
+CPP_DECL JSC::JSPromise* JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* arg0, const BunString* arg1);
+
+#pragma mark - JSC::JSPromise
+
+CPP_DECL JSC::JSPromise* JSC__JSPromise__create(JSC::JSGlobalObject* arg0);
+CPP_DECL void JSC__JSPromise__reject(JSC::JSPromise* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL void JSC__JSPromise__rejectAsHandled(JSC::JSPromise* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL JSC::JSPromise* JSC__JSPromise__rejectedPromise(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL void JSC__JSPromise__resolve(JSC::JSPromise* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL JSC::JSPromise* JSC__JSPromise__resolvedPromise(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL JSC::EncodedJSValue JSC__JSPromise__resolvedPromiseValue(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+CPP_DECL JSC::EncodedJSValue JSC__JSPromise__result(JSC::JSPromise* arg0, JSC::VM* arg1);
+CPP_DECL void JSC__JSPromise__setHandled(JSC::JSPromise* arg0);
+CPP_DECL uint32_t JSC__JSPromise__status(const JSC::JSPromise* arg0);
+
+#pragma mark - JSC::JSInternalPromise (now aliased to JSPromise)
+
+CPP_DECL JSC::JSPromise* JSC__JSInternalPromise__resolvedPromise(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+
+#pragma mark - JSC::JSFunction
+
+#pragma mark - REPL Functions
+
+CPP_DECL JSC::EncodedJSValue Bun__REPL__evaluate(JSC::JSGlobalObject* globalObject, const unsigned char* sourcePtr, size_t sourceLen, const unsigned char* filenamePtr, size_t filenameLen, JSC::EncodedJSValue* exception);
+CPP_DECL JSC::EncodedJSValue Bun__REPL__getCompletions(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue targetValue, const unsigned char* prefixPtr, size_t prefixLen);
+CPP_DECL JSC::EncodedJSValue Bun__REPL__getProperty(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue baseValue, const unsigned char* namePtr, size_t nameLen);
+
+#pragma mark - JSC::JSGlobalObject
+
+CPP_DECL VirtualMachine* JSC__JSGlobalObject__bunVM(JSC::JSGlobalObject* arg0);
+CPP_DECL JSC::EncodedJSValue JSC__JSGlobalObject__createAggregateError(JSC::JSGlobalObject* arg0, const JSC::JSValue* arg1, size_t arg2, const BunString* arg3);
+CPP_DECL void JSC__JSGlobalObject__deleteModuleRegistryEntry(JSC::JSGlobalObject* arg0, const EncodedSlice* arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObject* arg0);
+CPP_DECL void JSC__JSGlobalObject__handleRejectedPromises(JSC::JSGlobalObject* arg0);
+CPP_DECL void JSC__JSGlobalObject__addGc(JSC::JSGlobalObject* globalObject);
+CPP_DECL double JSC__JSGlobalObject__jsDateNow(JSC::JSGlobalObject* globalObject);
+CPP_DECL void JSC__JSGlobalObject__queueMicrotaskJob(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue JSValue2, JSC::EncodedJSValue JSValue3);
+CPP_DECL void JSC__JSGlobalObject__reload(JSC::JSGlobalObject* arg0);
+CPP_DECL JSC::VM* JSC__JSGlobalObject__vm(JSC::JSGlobalObject* arg0);
+
+#pragma mark - JSC::JSMap
+
+CPP_DECL JSC::EncodedJSValue JSC__JSMap__create(JSC::JSGlobalObject* arg0);
+CPP_DECL JSC::EncodedJSValue JSC__JSMap__get(JSC::JSMap* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL bool JSC__JSMap__remove(JSC::JSMap* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL void JSC__JSMap__set(JSC::JSMap* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2, JSC::EncodedJSValue JSValue3);
+CPP_DECL uint32_t JSC__JSMap__size(JSC::JSMap* arg0);
+
+#pragma mark - JSC::JSValue
+
+CPP_DECL bool JSC__JSValue__asArrayBuffer(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, Bun__ArrayBuffer* arg2);
+CPP_DECL unsigned char JSC__JSValue__asBigIntCompare(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1);
+CPP_DECL int32_t JSC__JSValue__coerceToInt32(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL int64_t JSC__JSValue__coerceToInt64(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__createEmptyArray(JSC::JSGlobalObject* arg0, size_t arg1);
+CPP_DECL JSC::JSObject* JSC__JSValue__createEmptyObject(JSC::JSGlobalObject* arg0, size_t arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__createObject2(JSC::JSGlobalObject* arg0, const EncodedSlice* arg1, const EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, JSC::EncodedJSValue JSValue4);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__createUninitializedUint8Array(JSC::JSGlobalObject* arg0, size_t arg1);
+CPP_DECL bool JSC__JSValue__eqlValue(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__fastGet(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, unsigned char arg2);
+CPP_DECL void JSC__JSValue__forEach(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, void* arg2, void(* ArgFn3)(JSC::VM* arg0, JSC::JSGlobalObject* arg1, void* arg2, JSC::EncodedJSValue JSValue3));
+CPP_DECL void JSC__JSValue__forEachProperty(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, void* arg2, void(* ArgFn3)(JSC::JSGlobalObject* arg0, void* arg1, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool arg4, bool arg5));
+CPP_DECL void JSC__JSValue__forEachPropertyOrdered(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, void* arg2, void(* ArgFn3)(JSC::JSGlobalObject* arg0, void* arg1, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool arg4, bool arg5));
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__fromInt64NoTruncate(JSC::JSGlobalObject* arg0, int64_t arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__fromUInt64NoTruncate(JSC::JSGlobalObject* arg0, uint64_t arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__bigIntFromLatin1(JSC::JSGlobalObject* arg0, const uint8_t* arg1, size_t arg2);
+CPP_DECL BunString JSC__JSValue__getClassName(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__getIfPropertyExistsFromPath(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL BunString JSC__JSValue__getNameProperty(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__getPrototype(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL BunString JSC__JSValue__getSymbolDescription(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL double JSC__JSValue__getUnixTimestamp(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isAggregateError(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL bool JSC__JSValue__isAnyError(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isAnyInt(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isBigInt(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isCallable(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isClass(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL bool JSC__JSValue__isConstructor(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isException(JSC::EncodedJSValue JSValue0, JSC::VM* arg1);
+CPP_DECL bool JSC__JSValue__isHeapBigInt(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isInstanceOf(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL bool JSC__JSValue__isIterable(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL bool JSC__JSValue__isPrimitive(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isSameValue(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1, JSC::JSGlobalObject* arg2);
+CPP_DECL bool JSC__JSValue__isSymbol(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isTerminationException(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__isUInt32AsAnyInt(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__jestDeepEquals(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1, JSC::JSGlobalObject* arg2);
+CPP_DECL bool JSC__JSValue__jestDeepMatch(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1, JSC::JSGlobalObject* arg2, bool arg3, JSC::EncodedJSValue* arg4);
+CPP_DECL bool JSC__JSValue__jestStrictDeepEquals(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1, JSC::JSGlobalObject* arg2);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__jsNumberFromDouble(double arg0);
+CPP_DECL void JSC__JSValue__jsonStringify(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, uint32_t arg2, BunString* arg3);
+CPP_DECL void JSC__JSValue__jsonStringifyFast(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, BunString* arg3);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__keys(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue arg1);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__values(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue arg1);
+CPP_DECL void JSC__JSValue__push(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL void JSC__JSValue__put(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, const EncodedSlice* arg2, JSC::EncodedJSValue JSValue3);
+CPP_DECL void JSC__JSValue__putNonEnumerable(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, const EncodedSlice* arg2, JSC::EncodedJSValue JSValue3);
+CPP_DECL void JSC__JSValue__putIndex(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, uint32_t arg2, JSC::EncodedJSValue JSValue3);
+CPP_DECL bool JSC__JSValue__strictDeepEquals(JSC::EncodedJSValue JSValue0, JSC::EncodedJSValue JSValue1, JSC::JSGlobalObject* arg2);
+CPP_DECL bool JSC__JSValue__stringIncludes(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__symbolFor(JSC::JSGlobalObject* arg0, const BunString* arg1);
+CPP_DECL bool JSC__JSValue__toBoolean(JSC::EncodedJSValue JSValue0);
+CPP_DECL JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0);
+CPP_DECL int32_t JSC__JSValue__toInt32(JSC::EncodedJSValue JSValue0);
+CPP_DECL int64_t JSC__JSValue__toInt64(JSC::EncodedJSValue JSValue0);
+CPP_DECL bool JSC__JSValue__toMatch(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+CPP_DECL JSC::JSObject* JSC__JSValue__toObject(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::JSString* JSC__JSValue__toStringOrNull(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1);
+CPP_DECL JSC::JSString* JSC__JSValue__toJSStringView(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* global, BunString* view, const JSC::JSString** owner);
+CPP_DECL uint64_t JSC__JSValue__toUInt64NoTruncate(JSC::EncodedJSValue JSValue0);
+CPP_DECL void JSC__JSValue__toZigException(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, ZigException* arg2);
+
+#pragma mark - JSC::VM
+
+CPP_DECL size_t JSC__VM__blockBytesAllocated(JSC::VM* arg0);
+CPP_DECL void JSC__VM__collectAsync(JSC::VM* arg0, bool full);
+CPP_DECL void JSC__VM__collectAsyncIdle(JSC::VM* arg0);
+CPP_DECL bool JSC__VM__shrinkFootprintNow(JSC::VM* arg0);
+CPP_DECL void JSC__VM__setStartupJITDeferralScale(JSC::VM* arg0, double scale);
+CPP_DECL void JSC__VM__drainMicrotasks(JSC::VM* arg0);
+CPP_DECL bool JSC__VM__executionForbidden(JSC::VM* arg0);
+CPP_DECL size_t JSC__VM__heapSize(JSC::VM* arg0);
+CPP_DECL bool JSC__VM__isEntered(JSC::VM* arg0);
+CPP_DECL void JSC__VM__notifyNeedTermination(JSC::VM* arg0);
+CPP_DECL void JSC__VM__releaseWeakRefs(JSC::VM* arg0);
+CPP_DECL size_t JSC__VM__runGC(JSC::VM* arg0, bool arg1);
+CPP_DECL void JSC__VM__enableControlFlowProfiler(JSC::VM* arg0);
+CPP_DECL void JSC__VM__shrinkFootprint(JSC::VM* arg0);
+CPP_DECL void JSC__VM__throwError(JSC::VM* arg0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue2);
+
+CPP_DECL void FFI__ptr__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI FFI__ptr__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__u8__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u8__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__u16__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u16__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__u32__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u32__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__ptr__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__ptr__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__i8__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i8__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__i16__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i16__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__i32__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i32__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__f32__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__f32__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__f64__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__f64__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__i64__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__i64__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__u64__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__u64__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+CPP_DECL void Reader__intptr__put(JSC::JSGlobalObject* arg0, JSC::JSObject* arg1);
+
+#ifdef __cplusplus
+
+extern "C" JSC::EncodedJSValue SYSV_ABI Reader__intptr__slowpath(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1, JSC::EncodedJSValue* arg2, size_t arg3);
+
+#endif
+
+#pragma mark - Zig::GlobalObject
+
+
+#ifdef __cplusplus
+
+ZIG_DECL void Zig__GlobalObject__onCrash();
+ZIG_DECL void Zig__GlobalObject__resolve(ErrorableString* arg0, JSC::JSGlobalObject* arg1, const BunString* arg2, const BunString* arg3, Bun::OwnedString* arg4);
+
+#endif
+
+#ifdef __cplusplus
+
+
+#endif
+
+#ifdef __cplusplus
+
+ZIG_DECL /*[[noreturn]]*/ void Bun__Process__exit(JSC::JSGlobalObject* arg0, uint8_t arg1); // TODO(@190n) figure out why with a real [[noreturn]] annotation this trips ASan before calling the function
+ZIG_DECL JSC::EncodedJSValue Bun__Process__createArgv(JSC::JSGlobalObject* arg0);
+ZIG_DECL JSC::EncodedJSValue Bun__Process__createArgv0(JSC::JSGlobalObject* arg0);
+ZIG_DECL JSC::EncodedJSValue Bun__Process__getCwd(JSC::JSGlobalObject* arg0);
+ZIG_DECL JSC::EncodedJSValue Bun__Process__createExecArgv(JSC::JSGlobalObject* arg0);
+ZIG_DECL JSC::EncodedJSValue Bun__Process__getExecPath(JSC::JSGlobalObject* arg0);
+ZIG_DECL BunString Bun__Process__getTitle(JSC::JSGlobalObject* arg0);
+ZIG_DECL void Bun__Process__setTitle(JSC::JSGlobalObject* arg0, const BunString* arg1);
+ZIG_DECL JSC::EncodedJSValue Bun__Process__setCwd(JSC::JSGlobalObject* arg0, const EncodedSlice* arg1);
+ZIG_DECL JSC::EncodedJSValue Bun__Process__getEval(JSC::JSGlobalObject* arg0);
+
+#endif
+
+#pragma mark - Bun::ConsoleObject
+
+
+#ifdef __cplusplus
+
+extern "C" SYSV_ABI void Bun__ConsoleObject__count(JSC::JSGlobalObject* arg1, const BunString* arg2);
+extern "C" SYSV_ABI void Bun__ConsoleObject__countReset(JSC::JSGlobalObject* arg1, const BunString* arg2);
+extern "C" SYSV_ABI void Bun__ConsoleObject__messageWithTypeAndLevel(uint32_t MessageType1, uint32_t MessageLevel2, JSC::JSGlobalObject* arg3, JSC::EncodedJSValue* arg4, size_t arg5);
+extern "C" SYSV_ABI void Bun__ConsoleObject__takeHeapSnapshot(JSC::JSGlobalObject* arg1);
+extern "C" SYSV_ABI void Bun__ConsoleObject__time(const BunString* arg2);
+extern "C" SYSV_ABI void Bun__ConsoleObject__timeEnd(JSC::JSGlobalObject* arg1, const BunString* arg2);
+extern "C" SYSV_ABI void Bun__ConsoleObject__timeLog(JSC::JSGlobalObject* arg1, const BunString* arg2, JSC::EncodedJSValue* arg3, size_t arg4);
+
+#endif
+
+#pragma mark - Bun__Timer
+
+
+#ifdef __cplusplus
+
+ZIG_DECL JSC::EncodedJSValue Bun__Timer__clearImmediate(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+ZIG_DECL JSC::EncodedJSValue Bun__Timer__clearInterval(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+ZIG_DECL JSC::EncodedJSValue Bun__Timer__clearTimeout(JSC::JSGlobalObject* arg0, JSC::EncodedJSValue JSValue1);
+ZIG_DECL JSC::EncodedJSValue Bun__Timer__setInterval(JSC::JSGlobalObject* globalThis, JSC::EncodedJSValue callback, JSC::EncodedJSValue arguments, JSC::EncodedJSValue countdown);
+ZIG_DECL JSC::EncodedJSValue Bun__Timer__setTimeout(JSC::JSGlobalObject* globalThis, JSC::EncodedJSValue callback, JSC::EncodedJSValue arguments, JSC::EncodedJSValue countdown);
+ZIG_DECL JSC::EncodedJSValue Bun__Timer__sleep(JSC::JSGlobalObject* globalThis, JSC::EncodedJSValue promise, JSC::EncodedJSValue countdown);
+ZIG_DECL JSC::EncodedJSValue Bun__Timer__setImmediate(JSC::JSGlobalObject* globalThis, JSC::EncodedJSValue callback, JSC::EncodedJSValue arguments);
+
+#endif
+
+#ifdef __cplusplus
+
+BUN_DECLARE_HOST_FUNCTION(BunServe__onResolvePlugins);
+BUN_DECLARE_HOST_FUNCTION(BunServe__onRejectPlugins);
+
+#endif
+
+#ifdef __cplusplus
+
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContext__onReject);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContext__onRejectStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContext__onResolve);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContext__onResolveStream);
+
+BUN_DECLARE_HOST_FUNCTION(Bun__NodeHTTPRequest__onResolve);
+BUN_DECLARE_HOST_FUNCTION(Bun__NodeHTTPRequest__onReject);
+
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMux__onResolve);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMux__onReject);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMux__onResolveStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMux__onRejectStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMuxTLS__onResolve);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMuxTLS__onReject);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMuxTLS__onResolveStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextMuxTLS__onRejectStream);
+
+BUN_DECLARE_HOST_FUNCTION(Bun__FileSink__onResolveStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__FileSink__onRejectStream);
+
+#endif
+
+#ifdef __cplusplus
+
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextTLS__onReject);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextTLS__onRejectStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextTLS__onResolve);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTTPRequestContextTLS__onResolveStream);
+
+#endif
+
+#pragma mark - Bun__HTMLRewriter
+
+
+#ifdef __cplusplus
+
+BUN_DECLARE_HOST_FUNCTION(Bun__HTMLRewriter__onHandlerResolve);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTMLRewriter__onHandlerReject);
+
+#endif
+
+#ifdef __cplusplus
+
+BUN_DECLARE_HOST_FUNCTION(Bun__TestScope__Describe2__bunTestThen);
+BUN_DECLARE_HOST_FUNCTION(Bun__TestScope__Describe2__bunTestCatch);
+BUN_DECLARE_HOST_FUNCTION(Bun__CronJob__onPromiseResolve);
+BUN_DECLARE_HOST_FUNCTION(Bun__CronJob__onPromiseReject);
+
+#endif
+
+#ifdef __cplusplus
+
+CPP_DECL bool JSC__GetterSetter__isGetterNull(JSC::GetterSetter *arg);
+CPP_DECL bool JSC__GetterSetter__isSetterNull(JSC::GetterSetter *arg);
+
+CPP_DECL bool JSC__CustomGetterSetter__isGetterNull(JSC::CustomGetterSetter *arg);
+CPP_DECL bool JSC__CustomGetterSetter__isSetterNull(JSC::CustomGetterSetter *arg);
+
+#endif
+
+// handwritten
+
+#ifdef __cplusplus
+
+BUN_DECLARE_HOST_FUNCTION(Bun__onResolveEntryPointResult);
+BUN_DECLARE_HOST_FUNCTION(Bun__onRejectEntryPointResult);
+
+
+BUN_DECLARE_HOST_FUNCTION(Bun__FetchTasklet__onResolveRequestStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__FetchTasklet__onRejectRequestStream);
+
+BUN_DECLARE_HOST_FUNCTION(Bun__S3UploadStream__onResolveStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__S3UploadStream__onRejectStream);
+
+BUN_DECLARE_HOST_FUNCTION(Bun__HTMLRewriter__onResolveInputStream);
+BUN_DECLARE_HOST_FUNCTION(Bun__HTMLRewriter__onRejectInputStream);
+
+
+#endif

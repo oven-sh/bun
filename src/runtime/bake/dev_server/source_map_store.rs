@@ -1,0 +1,601 @@
+//! Storage for source maps on `/_bun/client/{id}.js.map`
+//!
+//! All source maps are reference counted, so that when a websocket disconnects
+//! or a bundle is replaced, the unreachable source map URLs are revoked. Source
+//! maps that aren't reachable from IncrementalGraph can still be reached by
+//! a browser tab if it has a callback to a previously loaded chunk; so DevServer
+//! should be aware of it.
+
+use bun_collections::{ArrayHashMap, LinearFifo, MapEntry, linear_fifo::StaticBuffer};
+use bun_core::string_joiner::StringJoiner;
+use bun_core::{Timespec, TimespecMockMode};
+use bun_sourcemap::{self as source_map, SourceMapState};
+
+use crate::bake::{self, Side};
+use crate::timer::EventLoopTimerState;
+
+use super::{ChunkKind, EventLoopTimer, OwnedTimer, TimerTag, packed_map};
+
+/// See `SourceId` for what the content of u64 is.
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Default)]
+pub(crate) struct Key(pub(crate) u64);
+impl Key {
+    #[inline]
+    pub(crate) const fn init(v: u64) -> Self {
+        Self(v)
+    }
+    #[inline]
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Route bundle keys clear the bottom 32 bits of this value, using only the
+/// top 32 bits to represent the map. For JS chunks, these bottom 32 bits are
+/// used as an index into `dev.route_bundles` to know what route it refers to.
+///
+/// HMR patches set the bottom bit to `1`, and use the remaining 63 bits as
+/// an ID. This is fine since the JS chunks are never served after the update
+/// is emitted.
+// TODO: Rewrite this `SourceMapStore.Key` and some other places that use bit
+// shifts and u64 to use this struct.
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) struct SourceId(pub u64);
+impl SourceId {
+    #[inline]
+    pub(crate) const fn kind(self) -> ChunkKind {
+        if self.0 & 1 == 0 {
+            ChunkKind::InitialResponse
+        } else {
+            ChunkKind::HmrChunk
+        }
+    }
+}
+
+const WEAK_REF_EXPIRY_SECONDS: i64 = 10;
+const WEAK_REF_ENTRY_MAX: usize = 16;
+
+/// IncrementalGraph stores partial source maps for each file. A
+/// `SourceMapStore.Entry` is the information + refcount holder to
+/// construct the actual JSON file associated with a bundle/hot update.
+#[derive(Default)]
+pub(crate) struct Entry {
+    /// Sum of:
+    /// - How many active sockets have code that could reference this source map?
+    /// - For route bundle client scripts, +1 until invalidation.
+    pub(crate) ref_count: u32,
+    /// Indexes are off by one because this excludes the HMR Runtime.
+    // Borrowing inner slices from `IncrementalGraph.bundled_files.keys()`
+    // would be self-referential w.r.t. `DevServer`, so owned copies are
+    // stored instead. See `IncrementalGraph::take_source_map`.
+    pub(crate) paths: Box<[Box<[u8]>]>,
+    /// Indexes are off by one because this excludes the HMR Runtime.
+    // An SoA column split buys nothing for a 2-word payload (and
+    // `MultiArrayElement` cannot be derived for an enum), so this is a plain `Vec`.
+    pub(crate) files: Vec<packed_map::Shared>,
+    /// The memory cost can be shared between many entries and IncrementalGraph
+    /// so this is only used for eviction logic, to pretend this was the only
+    /// entry. To compute the memory cost of DevServer, this cannot be used.
+    pub(crate) overlapping_memory_cost: u32,
+}
+
+impl Entry {
+    /// `SourceMapStore.Entry.renderMappings`.
+    pub(crate) fn render_mappings(&self, kind: ChunkKind) -> Vec<u8> {
+        let mut j = StringJoiner::default();
+        j.push_static(b"AAAA");
+        self.join_vlq(kind, &mut j, Side::Client);
+        j.done().into_vec()
+    }
+
+    /// `SourceMapStore.Entry.renderJSON`.
+    pub(crate) fn render_json(&self, kind: ChunkKind, side: Side) -> crate::Result<Vec<u8>> {
+        let map_files = self.files.as_slice();
+        let paths = &self.paths;
+
+        let mut j = StringJoiner::default();
+
+        j.push_static(br#"{"version":3,"sources":["bun://Bun/Bun HMR Runtime""#);
+
+        // This buffer is temporary, holding the quoted source paths, joined with commas.
+        // `percent_encode_write` takes `&mut Vec<u8>`.
+        let mut source_map_strings: Vec<u8> = Vec::new();
+
+        for native_file_path in paths.iter() {
+            source_map_strings.extend_from_slice(b",");
+            let path: &[u8] = &bun_paths::to_portable(native_file_path);
+
+            if bun_paths::is_absolute(path) {
+                let is_windows_drive_path = cfg!(windows) && path[0] != b'/';
+
+                // On the client we prefix the sourcemap path with "file://" and
+                // percent encode it
+                if side == Side::Client {
+                    source_map_strings.extend_from_slice(if is_windows_drive_path {
+                        b"\"file:///"
+                    } else {
+                        b"\"file://"
+                    });
+                } else {
+                    source_map_strings.push(b'"');
+                }
+
+                if cfg!(windows) && !is_windows_drive_path {
+                    // UNC namespace -> file://server/share/path.ext
+                    let unc_path = match path {
+                        [b'/', b'/', rest @ ..] if !rest.is_empty() => rest,
+                        _ => path, // invalid but must not crash
+                    };
+                    Self::encode_source_map_path(side, unc_path, &mut source_map_strings)?;
+                } else {
+                    // posix paths always start with '/'
+                    // -> file:///path/to/file.js
+                    // windows drive letter paths have the extra slash added
+                    // -> file:///C:/path/to/file.js
+                    Self::encode_source_map_path(side, path, &mut source_map_strings)?;
+                }
+                source_map_strings.extend_from_slice(b"\"");
+            } else {
+                source_map_strings.extend_from_slice(b"\"bun://");
+                // As a host, "namespace:path" has an invalid port.
+                if bun_core::strings::contains_char(path, b':') {
+                    source_map_strings.push(b'/');
+                }
+                bun_core::percent_encode_write(path, &mut source_map_strings);
+                source_map_strings.extend_from_slice(b"\"");
+            }
+        }
+        // `push_static` borrows the buffer for the lifetime of `j`;
+        // `source_map_strings` outlives `j.done_with_end()` below so the
+        // borrow is sound.
+        j.push_static(source_map_strings.as_slice());
+        j.push_static(br#"],"sourcesContent":["// (Bun's internal HMR runtime is minified)""#);
+        for chunk in map_files {
+            let Some(source_map) = chunk.get() else {
+                // For empty chunks, put a blank entry. This allows HTML files to get their stack
+                // remapped, despite having no actual mappings.
+                j.push_static(b",\"\"");
+                continue;
+            };
+            j.push_static(b",");
+            let quoted_slice = source_map.quoted_contents();
+            if quoted_slice.is_empty() {
+                debug_assert!(false); // vlq without source contents!
+                j.push_static(b",\"// Did not have source contents for this file.\n// This is a bug in Bun's bundler and should be reported with a reproduction.\"");
+                continue;
+            }
+            // Store the location of the source file. Since it is going
+            // to be stored regardless for use by the served source map.
+            // These 8 bytes per file allow remapping sources without
+            // reading from disk, as well as ensuring that remaps to
+            // this exact sourcemap can print the previous state of
+            // the code when it was modified.
+            debug_assert_eq!(quoted_slice.first(), Some(&b'"'));
+            debug_assert_eq!(quoted_slice.last(), Some(&b'"'));
+            j.push_static(quoted_slice);
+        }
+        // This first mapping makes the bytes from line 0 column 0 to the next mapping
+        j.push_static(br#"],"names":[],"mappings":"AAAA"#);
+        self.join_vlq(kind, &mut j, side);
+
+        let json_bytes = j.done_with_end(b"\"}").into_vec();
+        // errdefer @compileError("last try should be the final alloc") — no further fallible ops below.
+
+        Ok(json_bytes)
+    }
+
+    fn encode_source_map_path(
+        side: Side,
+        utf8_input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeSourceMapPathError> {
+        // On the client, percent encode everything so it works in the browser
+        if side == Side::Client {
+            bun_core::percent_encode_write(utf8_input, out);
+            return Ok(());
+        }
+        bun_js_printer::write_pre_quoted_string::<
+            _,
+            b'"',
+            false,
+            true,
+            { bun_js_printer::Encoding::Utf8 },
+        >(utf8_input, out)
+        .map_err(|_| EncodeSourceMapPathError::OutOfMemory)
+    }
+
+    fn join_vlq<'a>(&'a self, kind: ChunkKind, j: &mut StringJoiner<'a>, side: Side) {
+        let _ = side;
+        let map_files = self.files.as_slice();
+
+        // Only the line count of the prefix matters here; the literal has
+        // exactly one '\n'.
+        const HMR_CHUNK_PREFIX: &[u8] = b"self[Symbol.for(\"bun:hmr\")]({\n";
+        let runtime_line_count: u32 = match kind {
+            ChunkKind::InitialResponse => bake::get_hmr_runtime(Side::Client).line_count,
+            ChunkKind::HmrChunk => bun_core::strings::count_char(HMR_CHUNK_PREFIX, b'\n') as u32,
+        };
+
+        let mut prev_end_state = SourceMapState {
+            generated_line: 0,
+            generated_column: 0,
+            source_index: 0,
+            original_line: 0,
+            original_column: 0,
+        };
+
+        // The runtime.line_count counts newlines (e.g., 2941 for a 2942-line file).
+        // The runtime ends at line 2942 with })({ so modules start after that.
+        let mut lines_between: u32 = runtime_line_count;
+
+        // Join all of the mappings together.
+        for (i, file) in map_files.iter().enumerate() {
+            match file {
+                packed_map::Shared::Some(source_map) => {
+                    let source_index = i32::try_from(i + 1).expect("int cast");
+                    let content: &packed_map::PackedMap = source_map.as_ref();
+                    let start_state = SourceMapState {
+                        source_index,
+                        generated_line: i32::try_from(lines_between).expect("int cast"),
+                        generated_column: 0,
+                        original_line: 0,
+                        original_column: 0,
+                    };
+                    lines_between = 0;
+
+                    source_map::append_source_map_chunk(
+                        j,
+                        prev_end_state,
+                        start_state,
+                        content.vlq(),
+                    );
+
+                    prev_end_state = SourceMapState {
+                        source_index,
+                        generated_line: 0,
+                        generated_column: 0,
+                        original_line: content.end_state.original_line,
+                        original_column: content.end_state.original_column,
+                    };
+                }
+                packed_map::Shared::LineCount(count) => {
+                    lines_between += count.get();
+                    // - Empty file has no breakpoints that could remap.
+                    // - Codegen of HTML files cannot throw.
+                }
+                packed_map::Shared::None => {
+                    // NOTE: It is too late to compute the line count since the bundled text may
+                    // have been freed already. For example, a HMR chunk is never persisted.
+                    // We could return an error here but what would be a better behavior for renderJSON and renderMappings?
+                    // This is a dev server, crashing is not a good DX, we could fail the request but that's not a good DX either.
+                    if cfg!(debug_assertions) {
+                        map_log!(
+                            "Skipping source map entry with missing line count at index {}",
+                            i
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum EncodeSourceMapPathError {
+    OutOfMemory,
+}
+impl From<EncodeSourceMapPathError> for crate::Error {
+    fn from(EncodeSourceMapPathError::OutOfMemory: EncodeSourceMapPathError) -> Self {
+        Self::Alloc(bun_alloc::AllocError)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct WeakRef {
+    /// This encoding only supports route bundle scripts, which do not
+    /// utilize the bottom 32 bits of their keys. This is because the bottom
+    /// 32 bits are used for the index of the route bundle. While those bits
+    /// are present in the JS file's key, it is not present in the source
+    /// map key. This allows this struct to be cleanly packed to 128 bits.
+    pub(crate) key_top_bits: u32,
+    /// When this ref expires, it must subtract this many from `refs`
+    pub(crate) count: u32,
+    /// Seconds since epoch. Every time `weak_refs` is incremented, this is
+    /// updated to the current time + 1 minute. When the timer expires, all
+    /// references are removed.
+    pub(crate) expire: i64,
+}
+
+impl WeakRef {
+    #[inline]
+    pub(crate) fn key(self) -> Key {
+        Key::init((self.key_top_bits as u64) << 32)
+    }
+
+    #[inline]
+    pub(crate) fn init(k: Key, count: u32, expire: i64) -> WeakRef {
+        WeakRef {
+            key_top_bits: u32::try_from(k.get() >> 32).expect("int cast"),
+            count,
+            expire,
+        }
+    }
+}
+
+/// Result of `SourceMapStore::put_or_increment_ref_count`.
+pub(crate) enum PutOrIncrementRefCount<'a> {
+    /// If an *Entry is returned, caller must initialize some
+    /// fields with the source map data.
+    Uninitialized(&'a mut Entry),
+    /// Already exists, ref count was incremented.
+    Shared(&'a mut Entry),
+}
+
+/// Action for `SourceMapStore::remove_or_upgrade_weak_ref`.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum RemoveOrUpgradeMode {
+    /// Remove the weak ref entirely
+    Remove = 0,
+    /// Convert the weak ref into a strong ref
+    Upgrade = 1,
+}
+
+pub(crate) struct LocateWeakRefResult {
+    pub(crate) r#ref: WeakRef,
+}
+
+pub(crate) struct GetResult<'a> {
+    pub(crate) mappings: source_map::mapping::List,
+    pub(crate) file_paths: &'a [Box<[u8]>],
+    pub(crate) entry_files: &'a [packed_map::Shared],
+}
+pub(crate) struct SourceMapStore {
+    pub(crate) entries: ArrayHashMap<Key, Entry>,
+    /// When a HTML bundle is loaded, it places a "weak reference" to the
+    /// script's source map. This reference is held until either:
+    /// - The script loads and moves the ref into "strongly held" by the HmrSocket
+    /// - The expiry time passes
+    /// - Too many different weak references exist
+    pub(crate) weak_refs: LinearFifo<WeakRef, StaticBuffer<WeakRef, WEAK_REF_ENTRY_MAX>>,
+    /// Shared
+    pub(crate) weak_ref_sweep_timer: OwnedTimer,
+}
+
+bun_event_loop::impl_timer_owner!(SourceMapStore; from_timer_ptr => weak_ref_sweep_timer);
+
+impl Default for SourceMapStore {
+    fn default() -> Self {
+        Self {
+            entries: ArrayHashMap::new(),
+            weak_refs: LinearFifo::<WeakRef, StaticBuffer<WeakRef, WEAK_REF_ENTRY_MAX>>::init(),
+            weak_ref_sweep_timer: OwnedTimer::init_paused(TimerTag::DevServerSweepSourceMaps),
+        }
+    }
+}
+
+impl SourceMapStore {
+    /// ArrayHashMap/LinearFifo have no `const fn` ctors; callers use
+    /// this in lieu of a `const`.
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn put_or_increment_ref_count(
+        &mut self,
+        script_id: Key,
+        ref_count: u32,
+    ) -> PutOrIncrementRefCount<'_> {
+        match self.entries.entry(script_id) {
+            MapEntry::Vacant(entry) => {
+                debug_assert!(ref_count > 0); // invalid state
+                PutOrIncrementRefCount::Uninitialized(entry.insert(Entry {
+                    ref_count,
+                    // Caller fills these.
+                    overlapping_memory_cost: 0,
+                    paths: Box::default(),
+                    files: Vec::new(),
+                }))
+            }
+            MapEntry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.ref_count += ref_count;
+                PutOrIncrementRefCount::Shared(entry)
+            }
+        }
+    }
+
+    pub(crate) fn unref(&mut self, key: Key) {
+        self.unref_count(key, 1);
+    }
+
+    pub(crate) fn unref_count(&mut self, key: Key, count: u32) {
+        let Some(index) = self.entries.get_index(&key) else {
+            debug_assert!(false);
+            return;
+        };
+        self.unref_at_index(index, count);
+    }
+
+    fn unref_at_index(&mut self, index: usize, count: u32) {
+        let e = &mut self.entries.values_mut()[index];
+        e.ref_count -= count;
+        if cfg!(debug_assertions) {
+            let rc = e.ref_count;
+            let key = self.entries.keys()[index].get();
+            map_log!("dec {:x}, {} | {} -> {}", key, count, rc + count, rc);
+        }
+        if self.entries.values()[index].ref_count == 0 {
+            // `swap_remove_at` drops the Entry, freeing `files`/`paths`;
+            // the `ref_count == 0` invariant is the branch condition itself.
+            self.entries.swap_remove_at(index);
+        }
+    }
+
+    /// `SourceMapStore.addWeakRef`.
+    pub(crate) fn add_weak_ref(&mut self, key: Key) {
+        // This function expects that `weak_ref_entry_max` is low.
+        let Some(entry) = self.entries.get_mut(&key) else {
+            debug_assert!(false);
+            return;
+        };
+        entry.ref_count += 1;
+        let entry_ref_count = entry.ref_count;
+
+        let mut new_weak_ref_count: u32 = 1;
+
+        let mut found = false;
+        for i in 0..self.weak_refs.readable_length() {
+            let r = self.weak_refs.peek_item(i);
+            if r.key() == key {
+                new_weak_ref_count += r.count;
+                self.weak_refs.ordered_remove_item(i);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            // If full, one must be expired to make room.
+            if self.weak_refs.readable_length() >= WEAK_REF_ENTRY_MAX {
+                let first = self.weak_refs.read_item().unwrap();
+                self.unref_count(first.key(), first.count);
+                if self.weak_ref_sweep_timer.next.get().sec == first.expire {
+                    self.weak_ref_sweep_timer.disarm();
+                }
+            }
+        }
+
+        let expire = Timespec::ms_from_now(
+            TimespecMockMode::ForceRealTime,
+            WEAK_REF_EXPIRY_SECONDS * 1000,
+        );
+        self.weak_refs
+            .write_item(WeakRef::init(key, new_weak_ref_count, expire.sec))
+            .expect("unreachable"); // space has been cleared above
+
+        if self.weak_ref_sweep_timer.state.get() != EventLoopTimerState::ACTIVE {
+            map_log!("arming weak ref sweep timer");
+            crate::jsc_hooks::timer_all().update(
+                OwnedTimer::node(&raw const self.weak_ref_sweep_timer),
+                &expire,
+            );
+        }
+        map_log!("addWeakRef {:x}, ref_count: {}", key.get(), entry_ref_count);
+    }
+
+    /// Returns true if the ref count was incremented (meaning there was a
+    /// source map to transfer).
+    pub(crate) fn remove_or_upgrade_weak_ref(
+        &mut self,
+        key: Key,
+        mode: RemoveOrUpgradeMode,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        let weak_refs = &self.weak_refs;
+        if let Some(i) =
+            (0..weak_refs.readable_length()).find(|&i| weak_refs.peek_item(i).key() == key)
+        {
+            let r = self.weak_refs.peek_item_mut(i);
+            r.count = r.count.saturating_sub(1);
+            let r_count = r.count;
+            if mode == RemoveOrUpgradeMode::Remove {
+                self.unref(key);
+            }
+            if r_count == 0 {
+                self.weak_refs.ordered_remove_item(i);
+            }
+        } else {
+            entry.ref_count += mode as u32;
+        }
+        let entry_ref_count = self.entries.get(&key).map(|e| e.ref_count).unwrap_or(0);
+        map_log!(
+            "maybeUpgradeWeakRef {:x}, ref_count: {}",
+            key.get(),
+            entry_ref_count
+        );
+        true
+    }
+
+    pub(crate) fn locate_weak_ref(&self, key: Key) -> Option<LocateWeakRefResult> {
+        for i in 0..self.weak_refs.readable_length() {
+            let r = self.weak_refs.peek_item(i);
+            if r.key() == key {
+                return Some(LocateWeakRefResult { r#ref: r });
+            }
+        }
+        None
+    }
+
+    /// `SourceMapStore.sweepWeakRefs` — pop expired weak-refs, decrement,
+    /// reschedule. Called from the high-tier `EventLoopTimer` dispatch with
+    /// the raw `*EventLoopTimer`.
+    ///
+    /// # Safety
+    /// `timer` must point to the `weak_ref_sweep_timer` field of a live
+    /// `SourceMapStore`.
+    pub(crate) fn sweep_weak_refs(timer: *mut EventLoopTimer, now_ts: &Timespec) {
+        map_log!("sweepWeakRefs");
+        // SAFETY: `timer` points to the `weak_ref_sweep_timer` field of a SourceMapStore.
+        let store: &mut SourceMapStore = unsafe { &mut *SourceMapStore::from_timer_ptr(timer) };
+
+        // Mixed-sign comparison: a negative `expire` must count as expired.
+        // Keep `now` as i64 (already clamped ≥0) so the comparison stays
+        // sign-correct without u64 wrap.
+        let now: i64 = now_ts.sec.max(0);
+
+        while let Some(item) = store.weak_refs.read_item() {
+            if item.expire <= now {
+                store.unref_count(item.key(), item.count);
+            } else {
+                store.weak_refs.unget(&[item]).expect("unreachable"); // space exists since the last item was just removed.
+                crate::jsc_hooks::timer_all().update(
+                    OwnedTimer::node(&raw const store.weak_ref_sweep_timer),
+                    &Timespec {
+                        sec: item.expire + 1,
+                        nsec: 0,
+                    },
+                );
+                return;
+            }
+        }
+
+        store
+            .weak_ref_sweep_timer
+            .state
+            .set(EventLoopTimerState::CANCELLED);
+    }
+
+    /// This is used in exactly one place: remapping errors.
+    /// In that function, an arena allows reusing memory between different source maps.
+    pub(crate) fn get_parsed_source_map(&self, script_id: Key) -> Option<GetResult<'_>> {
+        let index = self.entries.get_index(&script_id)?; // source map was collected.
+        let entry = &self.entries.values()[index];
+
+        let script_id_decoded = SourceId(script_id.get());
+        let vlq_bytes = entry.render_mappings(script_id_decoded.kind());
+        // PERF: `render_mappings` returns `Vec<u8>` (global alloc); could
+        // use an arena.
+
+        match source_map::mapping::parse(
+            &vlq_bytes,
+            None,
+            i32::try_from(entry.paths.len()).expect("int cast"),
+            Default::default(),
+        ) {
+            Err(fail) => {
+                bun_core::debug_warn!("Failed to re-parse source map: {}", fail.err.message());
+                None
+            }
+            Ok(mut psm) => Some(GetResult {
+                mappings: core::mem::take(&mut psm.mappings),
+                file_paths: &entry.paths,
+                entry_files: &entry.files,
+            }),
+        }
+    }
+}

@@ -1,0 +1,352 @@
+//! Resolver output and bookkeeping types: `Result`, `MatchResult`, `LoadResult`,
+//! `PathPair`, `DebugLogs`, and friends. These are the
+//! value types the [`crate::Resolver`] state machine produces and threads
+//! through `resolve_without_remapping` / `load_as_file_or_directory`.
+
+use core::ops::{Deref, DerefMut};
+use std::io::Write as _;
+
+use ::bun_ast::import_record as ast;
+use bun_alloc as allocators;
+use bun_core::MutableString;
+use bun_sys::Fd as FD;
+
+use crate::dir_info::DirInfo;
+use crate::options;
+use crate::package_json::PackageJSON;
+
+// NOTE: `Path` in the body is the `'static`-interned variant (paths borrow
+// DirnameStore/FilenameStore). Alias here so the bare-`Path` use sites resolve
+// without a per-site lifetime annotation.
+type Path = crate::fs::Path<'static>;
+
+pub struct PathPair<'r> {
+    pub primary: crate::fs::Path<'r>,
+    pub secondary: Option<crate::fs::Path<'r>>,
+}
+
+impl Default for PathPair<'_> {
+    fn default() -> Self {
+        Self {
+            primary: Path::empty(),
+            secondary: None,
+        }
+    }
+}
+
+impl<'r> PathPair<'r> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut crate::fs::Path<'r>> {
+        core::iter::once(&mut self.primary)
+            .chain(&mut self.secondary)
+            .filter(|path| !path.is_disabled)
+    }
+}
+
+// Re-export of `bun_ast::SideEffects`.
+// `Loader.sideEffects()` returns
+// the SAME type stored in `Result.primary_side_effects_data`. Re-export so
+// `result.primary_side_effects_data = loader.side_effects()` type-checks.
+use bun_ast::SideEffects;
+
+pub struct Result<'r> {
+    pub path_pair: PathPair<'r>,
+
+    pub jsx: options::jsx::Pragma,
+    pub ts_config: bun_options_types::tsconfig::TSConfig,
+
+    pub package_json: Option<&'static PackageJSON>,
+
+    // If present, any ES6 imports to this file can be considered to have no side
+    // effects. This means they should be removed if unused.
+    pub primary_side_effects_data: SideEffects,
+
+    // This is the "type" field from "package.json"
+    pub module_type: options::ModuleType,
+
+    pub dirname_fd: FD,
+    pub file_fd: FD,
+    pub import_kind: ast::ImportKind,
+
+    /// Pack boolean flags to reduce padding overhead.
+    /// Previously 6 separate bool fields caused ~42+ bytes of padding waste.
+    pub flags: ResultFlags,
+
+    pub plugin_data: Option<PluginData>,
+}
+
+/// Where BundlerPlugin.ts keeps a `pluginData` that a callback returned.
+#[derive(Clone, Copy)]
+pub struct PluginData(pub u32);
+
+impl Default for Result<'_> {
+    fn default() -> Self {
+        Self {
+            path_pair: PathPair::default(),
+            jsx: options::jsx::Pragma::default(),
+            ts_config: Default::default(),
+            package_json: None,
+            primary_side_effects_data: SideEffects::HasSideEffects,
+            module_type: options::ModuleType::Unknown,
+            dirname_fd: FD::INVALID,
+            file_fd: FD::INVALID,
+            import_kind: ast::ImportKind::Stmt,
+            flags: ResultFlags::default(),
+            plugin_data: None,
+        }
+    }
+}
+
+bitflags::bitflags! {
+    #[derive(Default, Clone, Copy)]
+    pub struct ResultFlags: u8 {
+        // Bits 0..=1 encode [`ExternalKind`]; write via `set_external_kind`.
+        const IS_EXTERNAL = 1 << 0;
+        const REWRITE_IMPORT_PATH = 1 << 1;
+        const IS_STANDALONE_MODULE = 1 << 2;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExternalKind {
+    #[default]
+    NotExternal,
+    External,
+    /// External, and the import specifier should be rewritten to the resolved path.
+    ExternalRewritePath,
+}
+
+impl ResultFlags {
+    #[inline]
+    pub fn is_external(self) -> bool {
+        self.contains(Self::IS_EXTERNAL)
+    }
+    #[inline]
+    pub fn external_kind(self) -> ExternalKind {
+        debug_assert!(
+            !self.contains(Self::REWRITE_IMPORT_PATH) || self.contains(Self::IS_EXTERNAL)
+        );
+        if !self.contains(Self::IS_EXTERNAL) {
+            ExternalKind::NotExternal
+        } else if self.contains(Self::REWRITE_IMPORT_PATH) {
+            ExternalKind::ExternalRewritePath
+        } else {
+            ExternalKind::External
+        }
+    }
+    #[inline]
+    pub(crate) fn set_external_kind(&mut self, kind: ExternalKind) {
+        self.set(
+            Self::IS_EXTERNAL,
+            !matches!(kind, ExternalKind::NotExternal),
+        );
+        self.set(
+            Self::REWRITE_IMPORT_PATH,
+            matches!(kind, ExternalKind::ExternalRewritePath),
+        );
+    }
+    #[inline]
+    pub(crate) fn is_standalone_module(self) -> bool {
+        self.contains(Self::IS_STANDALONE_MODULE)
+    }
+}
+
+#[expect(clippy::large_enum_variant, reason = "`Success` is the common case")]
+pub enum ResultUnion<'r> {
+    Success(Result<'r>),
+    Failure(crate::Error),
+    NotFound,
+}
+
+impl<'r> Result<'r> {
+    pub(crate) fn external(path: &'r [u8]) -> ResultUnion<'r> {
+        let mut result = Result::default();
+        result.path_pair.primary = crate::fs::Path::init(path);
+        result.flags = ResultFlags::IS_EXTERNAL;
+        ResultUnion::Success(result)
+    }
+
+    pub fn path(&mut self) -> Option<&mut crate::fs::Path<'r>> {
+        if !self.path_pair.primary.is_disabled {
+            return Some(&mut self.path_pair.primary);
+        }
+
+        if let Some(second) = self.path_pair.secondary.as_mut() {
+            if !second.is_disabled {
+                return Some(second);
+            }
+        }
+
+        None
+    }
+
+    pub fn path_const(&self) -> Option<&crate::fs::Path<'r>> {
+        if !self.path_pair.primary.is_disabled {
+            return Some(&self.path_pair.primary);
+        }
+
+        if let Some(second) = self.path_pair.secondary.as_ref() {
+            if !second.is_disabled {
+                return Some(second);
+            }
+        }
+
+        None
+    }
+}
+
+pub struct DirEntryResolveQueueItem {
+    pub(crate) result: allocators::OnceResult<DirInfo>,
+    /// The directory is the first `path_len` bytes of the input path.
+    pub(crate) path_len: usize,
+    /// Empty, or a `DirEntry::dir` or `DirInfo::abs_path` from the dirname store.
+    pub(crate) safe_path: &'static [u8],
+    pub(crate) fd: FD,
+}
+
+pub struct DebugLogs {
+    pub(crate) what: Vec<u8>,
+    pub(crate) indent: MutableString,
+    pub(crate) notes: Vec<bun_ast::Data>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FlushMode {
+    Fail,
+    Success,
+}
+
+impl DebugLogs {
+    pub fn init() -> DebugLogs {
+        let mutable = MutableString::init(0);
+        DebugLogs {
+            what: Vec::new(),
+            indent: mutable,
+            notes: Vec::new(),
+        }
+    }
+
+    // deinit → Drop (only frees `notes`)
+
+    #[cold]
+    fn increase_indent(&mut self) {
+        self.indent.append(b" ");
+    }
+
+    #[cold]
+    fn decrease_indent(&mut self) {
+        let new_len = self.indent.list.len() - 1;
+        self.indent.list.truncate(new_len);
+    }
+
+    #[cold]
+    pub(crate) fn add_note(&mut self, text: Vec<u8>) {
+        let len = self.indent.len();
+        let final_text = if len > 0 {
+            let mut __text = Vec::with_capacity(text.len() + len);
+            __text.extend_from_slice(self.indent.list.as_slice());
+            __text.extend_from_slice(&text);
+            // d.notes.allocator.free(_text) — drop(text) is implicit
+            __text
+        } else {
+            text
+        };
+
+        self.notes
+            .push(bun_ast::range_data(None, bun_ast::Range::NONE, final_text));
+    }
+
+    #[cold]
+    pub(crate) fn add_note_fmt(&mut self, args: core::fmt::Arguments<'_>) {
+        let mut buf = Vec::new();
+        write!(&mut buf, "{}", args).expect("unreachable");
+        self.add_note(buf);
+    }
+}
+
+pub(crate) trait HasDebugLogs {
+    fn debug_logs(&mut self) -> Option<&mut DebugLogs>;
+}
+
+/// `&mut T`, whose debug logs are indented until this drops.
+#[must_use]
+pub(crate) struct Indented<'a, T: HasDebugLogs>(&'a mut T);
+
+impl<'a, T: HasDebugLogs> Indented<'a, T> {
+    pub(crate) fn new(target: &'a mut T) -> Self {
+        if let Some(debug) = target.debug_logs() {
+            debug.increase_indent();
+        }
+        Self(target)
+    }
+}
+
+impl<T: HasDebugLogs> Deref for Indented<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
+
+impl<T: HasDebugLogs> DerefMut for Indented<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0
+    }
+}
+
+impl<T: HasDebugLogs> Drop for Indented<'_, T> {
+    fn drop(&mut self) {
+        if let Some(debug) = self.0.debug_logs() {
+            debug.decrease_indent();
+        }
+    }
+}
+
+pub struct MatchResult {
+    pub(crate) path_pair: PathPair<'static>,
+    pub(crate) dirname_fd: FD,
+    pub(crate) file_fd: FD,
+    pub(crate) package_json: Option<&'static PackageJSON>,
+    pub(crate) external_kind: ExternalKind,
+    /// The "browser" map of its package led to it.
+    pub(crate) is_remapped: bool,
+}
+
+impl Default for MatchResult {
+    fn default() -> Self {
+        Self {
+            path_pair: PathPair::default(),
+            dirname_fd: FD::INVALID,
+            file_fd: FD::INVALID,
+            package_json: None,
+            external_kind: ExternalKind::NotExternal,
+            is_remapped: false,
+        }
+    }
+}
+
+/// Discriminant-only return for the resolver call chain. The `MatchResult`
+/// payload (~300 bytes) is written through an `out: &mut MatchResult` parameter
+/// instead of being moved by value through every nested level. **`out` is only
+/// valid to read when the returned status is `Success`**; on `NotFound` /
+/// `Failure` it may hold partially-written state from an earlier
+/// attempt and must be ignored.
+pub enum MatchStatus {
+    NotFound,
+    Success,
+    Failure(crate::Error),
+}
+
+impl MatchStatus {
+    #[inline]
+    pub(crate) fn is_success(&self) -> bool {
+        matches!(self, MatchStatus::Success)
+    }
+}
+
+pub struct LoadResult {
+    /// Interned in `DirnameStore`/`FilenameStore` (process-lifetime singletons),
+    /// so the `'static` borrow is genuine.
+    pub(crate) path: &'static [u8],
+    pub(crate) dirname_fd: FD,
+    pub(crate) file_fd: FD,
+}

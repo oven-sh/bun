@@ -1,0 +1,1279 @@
+use core::mem::size_of;
+
+use bstr::BStr;
+
+use bun_core::bytes_at;
+use bun_core::strings;
+use bun_http_types::ETag::{Header, Headers};
+use bun_http_types::HttpScheme;
+use bun_http_types::Method::Method;
+use bun_ptr::{RefCount, RefPtr};
+
+use super::acl::ACL;
+use super::storage_class::StorageClass;
+
+bun_core::declare_scope!(AWS, visible);
+
+use bun_core::fmt::buf_print;
+
+/// Format into a fresh `Vec<u8>` and return it.
+macro_rules! alloc_print {
+    ($($arg:tt)*) => {
+        format!($($arg)*).into_bytes()
+    };
+}
+
+use bun_core::fmt::hex_lower as HexLower;
+
+// ──────────────────────────────────────────────────────────────────────────
+// MultiPartUploadOptions
+// Moved from bun_runtime::webcore::s3::multipart_options.
+// Pure config (no JSC deps), so it lives here at the signing tier; runtime
+// re-exports it.
+// ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug)]
+pub struct MultiPartUploadOptions {
+    /// more than 255 doesn't make sense — http thread cannot handle more than that
+    pub queue_size: u8,
+    /// In the AWS S3 client SDK this is set in bytes but the min is still 5 MiB.
+    /// ```js
+    /// var params = {Bucket: 'bucket', Key: 'key', Body: stream};
+    /// var options = {partSize: 10 * 1024 * 1024, queueSize: 1};
+    /// s3.upload(params, options, function(err, data) {
+    ///   console.log(err, data);
+    /// });
+    /// ```
+    /// See <https://docs.aws.amazon.com/AWSJavaScriptSDK/latest/AWS/S3.html#upload-property>.
+    /// The value is in MiB; min is 5 and max 5120 (but we limit to 4 GiB aka 4096).
+    pub part_size: u64,
+    /// default is 3, max 255
+    pub retry: u8,
+}
+
+impl MultiPartUploadOptions {
+    pub(crate) const ONE_MIB: usize = 1_048_576;
+    /// we limit to 5 GiB
+    pub const MAX_SINGLE_UPLOAD_SIZE: usize = 5120 * Self::ONE_MIB;
+    pub const MIN_SINGLE_UPLOAD_SIZE: usize = 5 * Self::ONE_MIB;
+    pub const DEFAULT_PART_SIZE: usize = Self::MIN_SINGLE_UPLOAD_SIZE;
+    /// dont make sense more than this because we use fetch; anything greater will be 64
+    pub(crate) const MAX_QUEUE_SIZE: u8 = 64;
+}
+
+impl Default for MultiPartUploadOptions {
+    fn default() -> Self {
+        Self {
+            queue_size: 5,
+            part_size: Self::DEFAULT_PART_SIZE as u64,
+            retry: 3,
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// AWSSignatureCache — storage moved DOWN from `bun_jsc::rare_data`.
+//
+// The cache is process-global. Hosting it here as a `static` makes the
+// layering honest — `bun_s3_signing` reads its own data, no upward hook.
+// ──────────────────────────────────────────────────────────────────────────
+
+use bun_collections::StringArrayHashMap;
+use bun_core::Mutex;
+
+/// Memoised SigV4 derived signing key, keyed by `(numeric_day,
+/// sha256(region, service, secret))`. The lock owns the data — the mutex
+/// wraps both `cache` and `date`.
+#[derive(Default)]
+struct AWSSignatureCache(Mutex<AWSSignatureCacheInner>);
+
+#[derive(Default)]
+struct AWSSignatureCacheInner {
+    cache: StringArrayHashMap<[u8; DIGESTED_HMAC_256_LEN]>,
+    date: u64,
+}
+
+impl AWSSignatureCache {
+    /// Returns the cached 32-byte derived signing key for `key` if it was set
+    /// for `numeric_day`.
+    ///
+    /// Returns the 32-byte *value* by copy; the only consumer (`sign` below)
+    /// wants the digest, and a fixed-size copy avoids handing out a guard.
+    pub(crate) fn get(&self, numeric_day: u64, key: &[u8]) -> Option<[u8; DIGESTED_HMAC_256_LEN]> {
+        let inner = self.0.lock();
+        if inner.date == 0 || inner.date != numeric_day {
+            return None;
+        }
+        inner.cache.get(key).copied()
+    }
+
+    pub(crate) fn set(&self, numeric_day: u64, key: &[u8], value: [u8; DIGESTED_HMAC_256_LEN]) {
+        let mut inner = self.0.lock();
+        if inner.date == 0 {
+            inner.cache = StringArrayHashMap::new();
+        } else if inner.date != numeric_day {
+            // day changed so we clean the old cache; StringArrayHashMap with
+            // owned Box<[u8]> keys drops them on clear.
+            inner.cache.clear();
+        }
+        inner.date = numeric_day;
+        inner.cache.put(key, value);
+    }
+}
+
+// Drop: `StringArrayHashMap` drops its owned `Box<[u8]>` keys automatically.
+
+/// Process-global instance.
+/// `StringArrayHashMap::new` is not `const`, so lazy-init the inner on first
+/// use; the outer `Mutex` itself is const-constructible.
+static AWS_SIGNATURE_CACHE: std::sync::LazyLock<AWSSignatureCache> =
+    std::sync::LazyLock::new(AWSSignatureCache::default);
+
+#[inline]
+fn aws_cache_get(day: u64, key: &[u8]) -> Option<[u8; DIGESTED_HMAC_256_LEN]> {
+    AWS_SIGNATURE_CACHE.get(day, key)
+}
+
+#[inline]
+fn aws_cache_set(day: u64, key: &[u8], digest: [u8; DIGESTED_HMAC_256_LEN]) {
+    AWS_SIGNATURE_CACHE.set(day, key, digest)
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// S3Credentials
+// ──────────────────────────────────────────────────────────────────────────
+
+#[derive(bun_ptr::RefCounted)]
+pub struct S3Credentials {
+    ref_count: RefCount<S3Credentials>,
+    pub access_key_id: Box<[u8]>,
+    pub secret_access_key: Box<[u8]>,
+    pub region: Box<[u8]>,
+    pub endpoint: Box<[u8]>,
+    pub bucket: Box<[u8]>,
+    pub session_token: Box<[u8]>,
+    pub(crate) storage_class: Option<StorageClass>,
+    /// Important for MinIO support.
+    pub scheme: HttpScheme,
+    /// indicates if the endpoint is a virtual hosted style bucket
+    pub virtual_hosted_style: bool,
+    /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
+    endpoint_has_no_host: bool,
+}
+
+// `S3Credentials` owns its bytes via
+// `Box<[u8]>`, so a manual `Clone` deep-copies them and resets `ref_count` — the
+// intrusive count only applies to heap (`RefPtr`) instances; a fresh value
+// must start at 1.
+impl Clone for S3Credentials {
+    fn clone(&self) -> Self {
+        Self {
+            ref_count: RefCount::init(),
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            region: self.region.clone(),
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            session_token: self.session_token.clone(),
+            storage_class: self.storage_class,
+            scheme: self.scheme,
+            virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
+        }
+    }
+}
+
+impl Default for S3Credentials {
+    fn default() -> Self {
+        Self {
+            ref_count: RefCount::init(),
+            access_key_id: Box::default(),
+            secret_access_key: Box::default(),
+            region: Box::default(),
+            endpoint: Box::default(),
+            bucket: Box::default(),
+            session_token: Box::default(),
+            storage_class: None,
+            scheme: HttpScheme::Https,
+            virtual_hosted_style: false,
+            endpoint_has_no_host: false,
+        }
+    }
+}
+
+impl S3Credentials {
+    /// Construct a value (refcount = 1) from owned field data. Exists so
+    /// higher-tier callers (e.g. `bun_runtime`) can build the refcounted
+    /// signing credentials from the lower-tier `bun_dotenv::S3Credentials`
+    /// POD mirror without naming the private `ref_count` field.
+    pub fn new_value(
+        access_key_id: Box<[u8]>,
+        secret_access_key: Box<[u8]>,
+        region: Box<[u8]>,
+        endpoint: Box<[u8]>,
+        bucket: Box<[u8]>,
+        session_token: Box<[u8]>,
+        scheme: HttpScheme,
+        endpoint_has_no_host: bool,
+    ) -> Self {
+        Self {
+            ref_count: RefCount::init(),
+            access_key_id,
+            secret_access_key,
+            region,
+            endpoint,
+            bucket,
+            session_token,
+            storage_class: None,
+            scheme,
+            virtual_hosted_style: false,
+            endpoint_has_no_host,
+        }
+    }
+
+    /// The environment gave an endpoint without a host and no `endpoint` option replaced it, so nothing can be signed.
+    pub fn endpoint_is_refused(&self) -> bool {
+        self.endpoint.is_empty() && self.endpoint_has_no_host
+    }
+
+    pub fn estimated_size(&self) -> usize {
+        size_of::<S3Credentials>()
+            + self.access_key_id.len()
+            + self.region.len()
+            + self.secret_access_key.len()
+            + self.endpoint.len()
+            + self.bucket.len()
+    }
+
+    pub fn dupe(&self) -> RefPtr<S3Credentials> {
+        RefPtr::new(S3Credentials {
+            ref_count: RefCount::init(),
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            region: self.region.clone(),
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            session_token: self.session_token.clone(),
+            storage_class: None,
+            scheme: self.scheme,
+            virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
+        })
+    }
+
+    pub fn sign_request<const ALLOW_EMPTY_PATH: bool>(
+        &self,
+        sign_options: &SignOptions<'_>,
+        sign_query_option: Option<SignQueryOptions>,
+    ) -> Result<SignResult, SignError> {
+        self.sign(sign_options, sign_query_option, ALLOW_EMPTY_PATH)
+    }
+
+    fn sign(
+        &self,
+        sign_options: &SignOptions<'_>,
+        sign_query_option: Option<SignQueryOptions>,
+        allow_empty_path: bool,
+    ) -> Result<SignResult, SignError> {
+        let method = sign_options.method;
+        let request_path = sign_options.path;
+        let content_hash = sign_options.content_hash;
+        let mut content_md5: Option<Box<[u8]>> = None;
+
+        if let Some(content_md5_val) = sign_options.content_md5 {
+            let len = bun_base64::encode_len(content_md5_val);
+            let mut content_md5_as_base64 = vec![0u8; len];
+            let n = bun_base64::encode(&mut content_md5_as_base64, content_md5_val);
+            content_md5_as_base64.truncate(n);
+            content_md5 = Some(content_md5_as_base64.into_boxed_slice());
+        }
+
+        let search_params = sign_options.search_params;
+
+        let mut content_disposition = sign_options.content_disposition;
+        if matches!(content_disposition, Some(s) if s.is_empty()) {
+            content_disposition = None;
+        }
+        let mut content_type = sign_options.content_type;
+        if matches!(content_type, Some(s) if s.is_empty()) {
+            content_type = None;
+        }
+        let mut content_encoding = sign_options.content_encoding;
+        if matches!(content_encoding, Some(s) if s.is_empty()) {
+            content_encoding = None;
+        }
+        let session_token: Option<&[u8]> = if self.session_token.is_empty() {
+            None
+        } else {
+            Some(&self.session_token)
+        };
+
+        let acl: Option<&'static [u8]> = sign_options.acl.map(|a| a.to_string());
+        let storage_class: Option<&'static [u8]> =
+            sign_options.storage_class.map(|s| s.to_string());
+
+        if self.access_key_id.is_empty() || self.secret_access_key.is_empty() {
+            return Err(SignError::MissingCredentials);
+        }
+        let sign_query = sign_query_option.is_some();
+        let expires = sign_query_option.map(|o| o.expires).unwrap_or(0);
+        let method_name: &'static str = match method {
+            Method::GET => "GET",
+            Method::POST => "POST",
+            Method::PUT => "PUT",
+            Method::DELETE => "DELETE",
+            Method::HEAD => "HEAD",
+            _ => return Err(SignError::InvalidMethod),
+        };
+
+        let region: &[u8] = if !self.region.is_empty() {
+            &self.region
+        } else {
+            guess_region(&self.endpoint)
+        };
+        let mut full_path = request_path;
+        // handle \\ on bucket name
+        if let [b'/' | b'\\', rest @ ..] = full_path {
+            full_path = rest;
+        }
+
+        let mut path: &[u8] = full_path;
+        let mut bucket: &[u8] = &self.bucket;
+
+        if !self.virtual_hosted_style {
+            if bucket.is_empty() {
+                // guess bucket using path
+                if let Some(end) = strings::index_of(full_path, b"/") {
+                    bucket = &full_path[..end];
+                    path = &full_path[end + 1..];
+                } else if let Some(backslash_index) = strings::index_of(full_path, b"\\") {
+                    bucket = &full_path[..backslash_index];
+                    path = &full_path[backslash_index + 1..];
+                } else {
+                    return Err(SignError::InvalidPath);
+                }
+            }
+        }
+
+        // A trailing `/` is part of the key: `dir/` is a folder marker. Other outer separators are not.
+        let path = strings::trim_right(strings::trim_left(path, b"/\\"), b"\\");
+        let bucket = normalize_name(bucket);
+
+        // if we allow path.len == 0 it will list the bucket for now we disallow
+        if !allow_empty_path && path.is_empty() {
+            return Err(SignError::InvalidPath);
+        }
+
+        // 1024 max key size and 63 max bucket name
+        let mut normalized_path_buffer = [0u8; 1024 + 63 + 2];
+        let mut path_buffer = [0u8; 1024];
+        let mut bucket_buffer = [0u8; 63];
+        let bucket = encode_uri_component::<false>(bucket, &mut bucket_buffer)
+            .map_err(|_| SignError::InvalidPath)?;
+        let path = encode_uri_component::<false>(path, &mut path_buffer)
+            .map_err(|_| SignError::InvalidPath)?;
+        // Default to https. Only use http if they explicit pass "http://" as the endpoint.
+        let protocol = self.scheme.as_str();
+
+        // detect service name and host from region or endpoint
+        let mut endpoint_owned: Option<Vec<u8>> = None;
+        let mut extra_path: &[u8] = b"";
+        let host: Box<[u8]> = 'brk_host: {
+            if !self.endpoint.is_empty() {
+                if self.endpoint.len() >= 2048 {
+                    return Err(SignError::InvalidEndpoint);
+                }
+                let mut host: &[u8] = &self.endpoint;
+                if let Some(index) = strings::index_of(&self.endpoint, b"/") {
+                    host = &self.endpoint[..index];
+                    extra_path = &self.endpoint[index..];
+                }
+                // only the host part is needed here
+                break 'brk_host Box::<[u8]>::from(host);
+            } else {
+                if self.endpoint_is_refused() {
+                    return Err(SignError::EndpointHasNoHost);
+                }
+                if !is_valid_host_component(region) {
+                    return Err(SignError::InvalidEndpoint);
+                }
+                if self.virtual_hosted_style {
+                    // virtual hosted style requires a bucket name if an endpoint is not provided
+                    if bucket.is_empty() {
+                        return Err(SignError::InvalidEndpoint);
+                    }
+                    // The bucket is interpolated into the host; a `/` (or `\`,
+                    // which encode_uri_component normalizes to `/`) would let a
+                    // crafted bucket redirect the signed request to another host.
+                    if strings::contains_char(bucket, b'/') {
+                        return Err(SignError::InvalidEndpoint);
+                    }
+                    // default to https://<BUCKET_NAME>.s3.<REGION>.amazonaws.com/
+                    let v = alloc_print!(
+                        "{}.s3.{}.amazonaws.com",
+                        BStr::new(bucket),
+                        BStr::new(region)
+                    );
+                    endpoint_owned = Some(v.clone());
+                    break 'brk_host v.into_boxed_slice();
+                }
+                let v = alloc_print!("s3.{}.amazonaws.com", BStr::new(region));
+                endpoint_owned = Some(v.clone());
+                break 'brk_host v.into_boxed_slice();
+            }
+        };
+        let _ = endpoint_owned; // not read after this point.
+        // `host` (Box<[u8]>) drops on `?`.
+
+        let normalized_path: &[u8] = 'brk: {
+            if self.virtual_hosted_style {
+                break 'brk buf_print(
+                    &mut normalized_path_buffer,
+                    format_args!("{}/{}", BStr::new(extra_path), BStr::new(path)),
+                )
+                .map_err(|_| SignError::InvalidPath)?;
+            } else {
+                break 'brk buf_print(
+                    &mut normalized_path_buffer,
+                    format_args!(
+                        "{}/{}/{}",
+                        BStr::new(extra_path),
+                        BStr::new(bucket),
+                        BStr::new(path)
+                    ),
+                )
+                .map_err(|_| SignError::InvalidPath)?;
+            }
+        };
+
+        let date_result = get_amz_date();
+        let amz_date: Box<[u8]> = date_result.date;
+        // `amz_date` (Box<[u8]>) drops on `?`.
+
+        let amz_day = &amz_date[0..8];
+        let request_payer = sign_options.request_payer;
+        let header_key = SignedHeadersKey {
+            content_disposition: content_disposition.is_some(),
+            content_encoding: content_encoding.is_some(),
+            content_md5: content_md5.is_some(),
+            acl: acl.is_some(),
+            request_payer,
+            session_token: session_token.is_some(),
+            storage_class: storage_class.is_some(),
+        };
+        let mut signed_headers_buf = [0u8; 256];
+        let signed_headers: &[u8] = if sign_query {
+            b"host"
+        } else {
+            SignedHeaders::get(header_key, &mut signed_headers_buf)
+        };
+
+        let service_name: &str = "s3";
+
+        let aws_content_hash: &[u8] = content_hash.unwrap_or(b"UNSIGNED-PAYLOAD");
+        let mut tmp_buffer = [0u8; 4096];
+
+        let mut authorization: Box<[u8]> = 'brk: {
+            // we hash the hash so we need 2 buffers
+            let mut hmac_sig_service = [0u8; bun_sha_hmac::hmac::EVP_MAX_MD_SIZE];
+            let mut hmac_sig_service2 = [0u8; bun_sha_hmac::hmac::EVP_MAX_MD_SIZE];
+
+            let sig_date_region_service_req: [u8; DIGESTED_HMAC_256_LEN] = 'brk_sign: {
+                let mut cache_key = [0u8; bun_sha_hmac::sha::hashers::SHA256::DIGEST];
+                {
+                    let mut hasher = bun_sha_hmac::sha::hashers::SHA256::init();
+                    hasher.update(region);
+                    hasher.update(b"\0");
+                    hasher.update(service_name.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(&self.secret_access_key);
+                    hasher.r#final(&mut cache_key);
+                }
+                // was `bun_jsc::VirtualMachine::get*().rare_data().aws_cache()`.
+                // Storage moved DOWN — `AWS_SIGNATURE_CACHE` is a process static here.
+                if let Some(cached) = aws_cache_get(date_result.numeric_day, &cache_key) {
+                    break 'brk_sign cached;
+                }
+                // not cached yet lets generate a new one
+                let aws4_key = buf_print(
+                    &mut tmp_buffer,
+                    format_args!("AWS4{}", BStr::new(&self.secret_access_key)),
+                )
+                .map_err(|_| SignError::NoSpaceLeft)?;
+                let sig_date = bun_sha_hmac::generate(
+                    aws4_key,
+                    amz_day,
+                    bun_sha_hmac::Algorithm::Sha256,
+                    &mut hmac_sig_service,
+                )
+                .ok_or(SignError::FailedToGenerateSignature)?;
+                let sig_date_region = bun_sha_hmac::generate(
+                    sig_date,
+                    region,
+                    bun_sha_hmac::Algorithm::Sha256,
+                    &mut hmac_sig_service2,
+                )
+                .ok_or(SignError::FailedToGenerateSignature)?;
+                let sig_date_region_service = bun_sha_hmac::generate(
+                    sig_date_region,
+                    service_name.as_bytes(),
+                    bun_sha_hmac::Algorithm::Sha256,
+                    &mut hmac_sig_service,
+                )
+                .ok_or(SignError::FailedToGenerateSignature)?;
+                let _result = bun_sha_hmac::generate(
+                    sig_date_region_service,
+                    b"aws4_request",
+                    bun_sha_hmac::Algorithm::Sha256,
+                    &mut hmac_sig_service2,
+                )
+                .ok_or(SignError::FailedToGenerateSignature)?;
+
+                let digest: [u8; DIGESTED_HMAC_256_LEN] = bytes_at(&hmac_sig_service2, 0);
+                aws_cache_set(date_result.numeric_day, &cache_key, digest);
+                break 'brk_sign digest;
+            };
+
+            if sign_query {
+                let mut token_encoded_buffer = [0u8; 2048]; // token is normaly like 600-700 but can be up to 2k
+                let mut encoded_session_token: Option<&[u8]> = None;
+                if let Some(token) = session_token {
+                    encoded_session_token = Some(
+                        encode_uri_component::<true>(token, &mut token_encoded_buffer)
+                            .map_err(|_| SignError::InvalidSessionToken)?,
+                    );
+                }
+
+                // MD5 as base64 (which is required for AWS SigV4) is always 44, when encoded its always 46 (44 + ==)
+                let mut content_md5_encoded_buffer = [0u8; 128];
+                let mut encoded_content_md5: Option<&[u8]> = None;
+                if let Some(content_md5_value) = content_md5.as_deref() {
+                    encoded_content_md5 = Some(
+                        encode_uri_component::<true>(
+                            content_md5_value,
+                            &mut content_md5_encoded_buffer,
+                        )
+                        .map_err(|_| SignError::FailedToGenerateSignature)?,
+                    );
+                }
+
+                // Encode response override parameters for presigned URLs
+                let mut content_disposition_encoded_buffer = [0u8; 512];
+                let mut encoded_content_disposition: Option<&[u8]> = None;
+                if let Some(cd) = content_disposition {
+                    encoded_content_disposition = Some(
+                        encode_uri_component::<true>(cd, &mut content_disposition_encoded_buffer)
+                            .map_err(|_| SignError::FailedToGenerateSignature)?,
+                    );
+                }
+
+                let mut content_type_encoded_buffer = [0u8; 256];
+                let mut encoded_content_type: Option<&[u8]> = None;
+                if let Some(ct) = content_type {
+                    encoded_content_type = Some(
+                        encode_uri_component::<true>(ct, &mut content_type_encoded_buffer)
+                            .map_err(|_| SignError::FailedToGenerateSignature)?,
+                    );
+                }
+
+                // Build query parameters in alphabetical order for AWS Signature V4 canonical request
+                let canonical: &[u8] = 'brk_canonical: {
+                    let mut query_parts: Vec<Vec<u8>> = Vec::with_capacity(13);
+
+                    // Add parameters in alphabetical order: Content-MD5, X-Amz-Acl, X-Amz-Algorithm, X-Amz-Credential, X-Amz-Date, X-Amz-Expires, X-Amz-Security-Token, X-Amz-SignedHeaders, response-content-disposition, response-content-type, x-amz-request-payer, x-amz-storage-class
+
+                    if let Some(v) = encoded_content_md5 {
+                        query_parts.push(alloc_print!("Content-MD5={}", BStr::new(v)));
+                    }
+                    if let Some(v) = acl {
+                        query_parts.push(alloc_print!("X-Amz-Acl={}", BStr::new(v)));
+                    }
+                    query_parts.push(alloc_print!("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+                    query_parts.push(alloc_print!(
+                        "X-Amz-Credential={}%2F{}%2F{}%2F{}%2Faws4_request",
+                        BStr::new(&self.access_key_id),
+                        BStr::new(amz_day),
+                        BStr::new(region),
+                        service_name
+                    ));
+                    query_parts.push(alloc_print!("X-Amz-Date={}", BStr::new(&amz_date)));
+                    query_parts.push(alloc_print!("X-Amz-Expires={}", expires));
+                    if let Some(token) = encoded_session_token {
+                        query_parts.push(alloc_print!("X-Amz-Security-Token={}", BStr::new(token)));
+                    }
+                    query_parts.push(alloc_print!("X-Amz-SignedHeaders=host"));
+                    if let Some(cd) = encoded_content_disposition {
+                        query_parts.push(alloc_print!(
+                            "response-content-disposition={}",
+                            BStr::new(cd)
+                        ));
+                    }
+                    if let Some(ct) = encoded_content_type {
+                        query_parts.push(alloc_print!("response-content-type={}", BStr::new(ct)));
+                    }
+                    if request_payer {
+                        query_parts.push(alloc_print!("x-amz-request-payer=requester"));
+                    }
+                    if let Some(v) = storage_class {
+                        query_parts.push(alloc_print!("x-amz-storage-class={}", BStr::new(v)));
+                    }
+
+                    // Join query parameters with &
+                    let mut query_string: Vec<u8> = Vec::new();
+                    for (i, part) in query_parts.iter().enumerate() {
+                        if i > 0 {
+                            query_string.push(b'&');
+                        }
+                        query_string.extend_from_slice(part);
+                    }
+
+                    break 'brk_canonical buf_print(
+                        &mut tmp_buffer,
+                        format_args!(
+                            "{}\n{}\n{}\nhost:{}\n\nhost\n{}",
+                            method_name,
+                            BStr::new(normalized_path),
+                            BStr::new(&query_string),
+                            BStr::new(&host),
+                            BStr::new(aws_content_hash)
+                        ),
+                    )
+                    .map_err(|_| SignError::NoSpaceLeft)?;
+                };
+                let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
+                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
+
+                let sign_value = buf_print(
+                    &mut tmp_buffer,
+                    format_args!(
+                        "AWS4-HMAC-SHA256\n{}\n{}/{}/{}/aws4_request\n{}",
+                        BStr::new(&amz_date),
+                        BStr::new(amz_day),
+                        BStr::new(region),
+                        service_name,
+                        HexLower(&sha_digest)
+                    ),
+                )
+                .map_err(|_| SignError::NoSpaceLeft)?;
+
+                let signature = bun_sha_hmac::generate(
+                    &sig_date_region_service_req,
+                    sign_value,
+                    bun_sha_hmac::Algorithm::Sha256,
+                    &mut hmac_sig_service,
+                )
+                .ok_or(SignError::FailedToGenerateSignature)?;
+
+                // Build final URL with query parameters in alphabetical order to match canonical request
+                let mut url_query_parts: Vec<Vec<u8>> = Vec::with_capacity(14);
+
+                // Add parameters in alphabetical order: Content-MD5, X-Amz-Acl, X-Amz-Algorithm, X-Amz-Credential, X-Amz-Date, X-Amz-Expires, X-Amz-Security-Token, X-Amz-Signature, X-Amz-SignedHeaders, response-content-disposition, response-content-type, x-amz-request-payer, x-amz-storage-class
+
+                if let Some(v) = encoded_content_md5 {
+                    url_query_parts.push(alloc_print!("Content-MD5={}", BStr::new(v)));
+                }
+                if let Some(v) = acl {
+                    url_query_parts.push(alloc_print!("X-Amz-Acl={}", BStr::new(v)));
+                }
+                url_query_parts.push(alloc_print!("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+                url_query_parts.push(alloc_print!(
+                    "X-Amz-Credential={}%2F{}%2F{}%2F{}%2Faws4_request",
+                    BStr::new(&self.access_key_id),
+                    BStr::new(amz_day),
+                    BStr::new(region),
+                    service_name
+                ));
+                url_query_parts.push(alloc_print!("X-Amz-Date={}", BStr::new(&amz_date)));
+                url_query_parts.push(alloc_print!("X-Amz-Expires={}", expires));
+                if let Some(token) = encoded_session_token {
+                    url_query_parts.push(alloc_print!("X-Amz-Security-Token={}", BStr::new(token)));
+                }
+                url_query_parts.push(alloc_print!(
+                    "X-Amz-Signature={}",
+                    HexLower(&signature[0..DIGESTED_HMAC_256_LEN])
+                ));
+                url_query_parts.push(alloc_print!("X-Amz-SignedHeaders=host"));
+                if let Some(cd) = encoded_content_disposition {
+                    url_query_parts.push(alloc_print!(
+                        "response-content-disposition={}",
+                        BStr::new(cd)
+                    ));
+                }
+                if let Some(ct) = encoded_content_type {
+                    url_query_parts.push(alloc_print!("response-content-type={}", BStr::new(ct)));
+                }
+                if request_payer {
+                    url_query_parts.push(alloc_print!("x-amz-request-payer=requester"));
+                }
+                if let Some(v) = storage_class {
+                    url_query_parts.push(alloc_print!("x-amz-storage-class={}", BStr::new(v)));
+                }
+
+                // Join URL query parameters with &
+                let mut url_query_string: Vec<u8> = Vec::new();
+                for (i, part) in url_query_parts.iter().enumerate() {
+                    if i > 0 {
+                        url_query_string.push(b'&');
+                    }
+                    url_query_string.extend_from_slice(part);
+                }
+
+                break 'brk alloc_print!(
+                    "{}://{}{}?{}",
+                    protocol,
+                    BStr::new(&host),
+                    BStr::new(normalized_path),
+                    BStr::new(&url_query_string)
+                )
+                .into_boxed_slice();
+            } else {
+                let canonical = CanonicalRequest::format(
+                    &mut tmp_buffer,
+                    request_payer,
+                    method_name.as_bytes(),
+                    normalized_path,
+                    search_params.map(|p| &p[1..]).unwrap_or(b""),
+                    content_disposition,
+                    content_encoding,
+                    content_md5.as_deref(),
+                    &host,
+                    acl,
+                    aws_content_hash,
+                    &amz_date,
+                    session_token,
+                    storage_class,
+                    signed_headers,
+                )
+                .map_err(|_| SignError::NoSpaceLeft)?;
+                let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
+                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
+
+                let sign_value = buf_print(
+                    &mut tmp_buffer,
+                    format_args!(
+                        "AWS4-HMAC-SHA256\n{}\n{}/{}/{}/aws4_request\n{}",
+                        BStr::new(&amz_date),
+                        BStr::new(amz_day),
+                        BStr::new(region),
+                        service_name,
+                        HexLower(&sha_digest)
+                    ),
+                )
+                .map_err(|_| SignError::NoSpaceLeft)?;
+
+                let signature = bun_sha_hmac::generate(
+                    &sig_date_region_service_req,
+                    sign_value,
+                    bun_sha_hmac::Algorithm::Sha256,
+                    &mut hmac_sig_service,
+                )
+                .ok_or(SignError::FailedToGenerateSignature)?;
+
+                break 'brk alloc_print!(
+                    "AWS4-HMAC-SHA256 Credential={}/{}/{}/{}/aws4_request, SignedHeaders={}, Signature={}",
+                    BStr::new(&self.access_key_id),
+                    BStr::new(amz_day),
+                    BStr::new(region),
+                    service_name,
+                    BStr::new(signed_headers),
+                    HexLower(&signature[0..DIGESTED_HMAC_256_LEN])
+                )
+                .into_boxed_slice();
+            }
+        };
+        // `authorization` (Box<[u8]>) drops on `?`.
+
+        if sign_query {
+            return Ok(SignResult {
+                url: authorization,
+                headers: Headers::default(),
+            });
+        }
+
+        if contains_newline_or_nul(aws_content_hash)
+            || search_params.is_some_and(contains_newline_or_nul)
+            || acl.is_some_and(contains_newline_or_nul)
+            || storage_class.is_some_and(contains_newline_or_nul)
+            || content_md5.as_deref().is_some_and(contains_newline_or_nul)
+            || content_disposition.is_some_and(contains_newline_or_nul)
+            || content_encoding.is_some_and(contains_newline_or_nul)
+            || session_token.is_some_and(contains_newline_or_nul)
+            || contains_newline_or_nul(region)
+            || contains_newline_or_nul(&self.access_key_id)
+            || contains_newline_or_nul(&host)
+        {
+            return Err(SignError::InvalidHeaderValue);
+        }
+
+        let url = alloc_print!(
+            "{}://{}{}{}",
+            protocol,
+            BStr::new(&host),
+            BStr::new(normalized_path),
+            BStr::new(search_params.unwrap_or(b""))
+        )
+        .into_boxed_slice();
+
+        let headers = [
+            Some(Header::new(b"x-amz-content-sha256", aws_content_hash)),
+            Some(Header::new(b"x-amz-date", &amz_date)),
+            Some(Header::new(b"Host", &host)),
+            Some(Header::new(b"Authorization", &authorization)),
+            acl.map(|value| Header::new(b"x-amz-acl", value)),
+            session_token.map(|value| Header::new(b"x-amz-security-token", value)),
+            storage_class.map(|value| Header::new(b"x-amz-storage-class", value)),
+            content_disposition.map(|value| Header::new(b"content-disposition", value)),
+            content_encoding.map(|value| Header::new(b"content-encoding", value)),
+            content_md5
+                .as_deref()
+                .map(|value| Header::new(b"content-md5", value)),
+            request_payer.then_some(Header::new(b"x-amz-request-payer", b"requester")),
+        ];
+        let headers = Headers::copy_of(headers.iter().copied().flatten());
+        bun_core::secure_zero(&mut authorization);
+
+        Ok(SignResult { url, headers })
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// DateResult / getAMZDate
+// ──────────────────────────────────────────────────────────────────────────
+
+struct DateResult {
+    /// numeric representation of year, month and day (excluding time components)
+    numeric_day: u64,
+    date: Box<[u8]>,
+}
+
+fn get_amz_date() -> DateResult {
+    // We can also use Date.now() but would be slower and would add jsc dependency
+    // the code below is the same as new Date(Date.now()).toISOString()
+    // Date.now() ISO string via JS removed; uses libc gmtime_r
+
+    // Create UTC timestamp.
+    let secs: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (year, month, day, hours, minutes, seconds, day_seconds) = epoch_to_utc_components(secs);
+
+    DateResult {
+        numeric_day: secs - day_seconds,
+        date: alloc_print!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            year,
+            month,
+            day,
+            hours,
+            minutes,
+            seconds
+        )
+        .into_boxed_slice(),
+    }
+}
+
+// Gregorian Y/M/D from Unix-epoch seconds, using Howard Hinnant's
+// `civil_from_days` algorithm (public domain).
+fn epoch_to_utc_components(secs: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
+    // returns (year, month(1-based), day(1-based), hours, minutes, seconds, seconds_into_day)
+    let day_seconds = secs % 86_400;
+    let hours = day_seconds / 3600;
+    let minutes = (day_seconds % 3600) / 60;
+    let seconds = day_seconds % 60;
+
+    // civil_from_days (days since 1970-01-01, non-negative for u64 secs)
+    let z: u64 = secs / 86_400 + 719_468; // shift to 0000-03-01 era origin
+    let era: u64 = z / 146_097;
+    let doe: u64 = z - era * 146_097; // [0, 146096]
+    let yoe: u64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y: u64 = yoe + era * 400;
+    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp: u64 = (5 * doy + 2) / 153; // [0, 11]
+    let day: u64 = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month: u64 = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year: u64 = y + u64::from(month <= 2);
+
+    (year, month, day, hours, minutes, seconds, day_seconds)
+}
+
+const DIGESTED_HMAC_256_LEN: usize = 32;
+
+// ──────────────────────────────────────────────────────────────────────────
+// SignResult
+// ──────────────────────────────────────────────────────────────────────────
+
+pub struct SignResult {
+    pub url: Box<[u8]>,
+    headers: Headers,
+}
+
+impl SignResult {
+    /// The signed headers, then `range` or else `content_type`.
+    pub fn headers(&self, range: Option<&[u8]>, content_type: Option<&[u8]>) -> Headers {
+        let unsigned = match (range, content_type) {
+            (Some(range), _) => Some(Header::new(b"range", range)),
+            (None, Some(value @ [_, ..])) => Some(Header::new(b"Content-Type", value)),
+            _ => None,
+        };
+        Headers::copy_of(self.headers.iter().chain(unsigned))
+    }
+}
+
+impl Drop for SignResult {
+    fn drop(&mut self) {
+        // Zero-before-free for secrets.
+        bun_core::secure_zero(&mut self.url);
+        bun_core::secure_zero(&mut self.headers.buf);
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Options structs
+// ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+pub struct SignQueryOptions {
+    pub expires: usize,
+}
+
+// transient param-pack struct; lifetime added because every field is a caller-owned
+// borrow. PORTING.md discourages struct lifetimes, but raw pointers here would be strictly worse.
+#[derive(Clone, Copy)]
+pub struct SignOptions<'a> {
+    pub path: &'a [u8],
+    pub method: Method,
+    pub content_hash: Option<&'a [u8]>,
+    pub content_md5: Option<&'a [u8]>,
+    pub search_params: Option<&'a [u8]>,
+    pub content_disposition: Option<&'a [u8]>,
+    pub content_type: Option<&'a [u8]>,
+    pub content_encoding: Option<&'a [u8]>,
+    pub acl: Option<ACL>,
+    pub storage_class: Option<StorageClass>,
+    pub request_payer: bool,
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// guessBucket / guessRegion
+// ──────────────────────────────────────────────────────────────────────────
+
+/// This is not used for signing but for console.log output, is just nice to have
+pub fn guess_bucket(endpoint: &[u8]) -> Option<&[u8]> {
+    // check if is amazonaws.com
+    if strings::index_of(endpoint, b".amazonaws.com").is_some() {
+        // check if is .s3. virtual host style
+        if let Some(end) = strings::index_of(endpoint, b".s3.") {
+            // its https://bucket-name.s3.region-code.amazonaws.com/key-name
+            let Some(start) = strings::index_of(endpoint, b"/") else {
+                return Some(&endpoint[0..end]);
+            };
+            return Some(
+                endpoint
+                    .get(start + 1..end)
+                    .unwrap_or_else(|| &endpoint[0..end]),
+            );
+        }
+    } else if let Some(r2_start) = strings::index_of(endpoint, b".r2.cloudflarestorage.com") {
+        // check if is <BUCKET>.<ACCOUNT_ID>.r2.cloudflarestorage.com
+        let end = strings::index_of(endpoint, b".")?; // actually unreachable
+        if end > 0 && r2_start == end {
+            // its https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+            return None;
+        }
+        // ok its virtual host style
+        let Some(start) = strings::index_of(endpoint, b"/") else {
+            return Some(&endpoint[0..end]);
+        };
+        return Some(
+            endpoint
+                .get(start + 1..end)
+                .unwrap_or_else(|| &endpoint[0..end]),
+        );
+    }
+    None
+}
+
+pub fn guess_region(endpoint: &[u8]) -> &[u8] {
+    if !endpoint.is_empty() {
+        if strings::ends_with(endpoint, b".r2.cloudflarestorage.com") {
+            return b"auto";
+        }
+        if let Some(end) = strings::index_of(endpoint, b".amazonaws.com") {
+            if let Some(start) = strings::index_of(endpoint, b"s3.") {
+                return endpoint.get(start + 3..end).unwrap_or(b"us-east-1");
+            }
+        }
+        // endpoint is informed but is not s3 so auto detect
+        return b"auto";
+    }
+
+    // no endpoint so we default to us-east-1 because s3.us-east-1.amazonaws.com is the default endpoint
+    b"us-east-1"
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// URI encoding helpers
+// ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
+pub enum EncodeError {
+    #[error("BufferTooSmall")]
+    BufferTooSmall,
+}
+
+pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
+    input: &[u8],
+    buffer: &'b mut [u8],
+) -> Result<&'b [u8], EncodeError> {
+    // returns a borrow into `buffer`; caller must not reuse buffer while result is live.
+    let mut written: usize = 0;
+
+    for &c in input {
+        match c {
+            // RFC 3986 Unreserved Characters (do not encode)
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                if written >= buffer.len() {
+                    return Err(EncodeError::BufferTooSmall);
+                }
+                buffer[written] = c;
+                written += 1;
+            }
+            // All other characters need to be percent-encoded
+            _ => {
+                if !ENCODE_SLASH && (c == b'/' || c == b'\\') {
+                    if written >= buffer.len() {
+                        return Err(EncodeError::BufferTooSmall);
+                    }
+                    buffer[written] = if c == b'\\' { b'/' } else { c };
+                    written += 1;
+                    continue;
+                }
+                if written + 3 > buffer.len() {
+                    return Err(EncodeError::BufferTooSmall);
+                }
+                buffer[written] = b'%';
+                buffer[written + 1] = bun_core::fmt::hex_char_upper(c >> 4);
+                buffer[written + 2] = bun_core::fmt::hex_char_upper(c);
+                written += 3;
+            }
+        }
+    }
+
+    // `written <= buffer.len()` by construction; safe sub-slice of the owning buffer.
+    Ok(&buffer[..written])
+}
+
+fn normalize_name(name: &[u8]) -> &[u8] {
+    if name.is_empty() {
+        return name;
+    }
+    strings::trim(name, b"/\\")
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Errors
+// ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
+pub enum SignError {
+    #[error("MissingCredentials")]
+    MissingCredentials,
+    #[error("InvalidMethod")]
+    InvalidMethod,
+    #[error("InvalidPath")]
+    InvalidPath,
+    #[error("InvalidEndpoint")]
+    InvalidEndpoint,
+    #[error("EndpointHasNoHost")]
+    EndpointHasNoHost,
+    #[error("InvalidSessionToken")]
+    InvalidSessionToken,
+    #[error("InvalidHeaderValue")]
+    InvalidHeaderValue,
+    #[error("FailedToGenerateSignature")]
+    FailedToGenerateSignature,
+    #[error("NoSpaceLeft")]
+    NoSpaceLeft,
+}
+
+impl<'a> Default for SignOptions<'a> {
+    fn default() -> Self {
+        Self {
+            path: b"",
+            method: Method::GET,
+            content_hash: None,
+            content_md5: None,
+            search_params: None,
+            content_disposition: None,
+            content_type: None,
+            content_encoding: None,
+            acl: None,
+            storage_class: None,
+            request_payer: false,
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// S3CredentialsWithOptions
+// ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+pub struct S3CredentialsWithOptions {
+    pub credentials: S3Credentials,
+    pub options: MultiPartUploadOptions,
+    pub acl: Option<ACL>,
+    pub storage_class: Option<StorageClass>,
+    pub content_disposition: Option<bun_core::Utf8Bytes<'static>>,
+    pub content_type: Option<bun_core::Utf8Bytes<'static>>,
+    pub content_encoding: Option<bun_core::Utf8Bytes<'static>>,
+    /// indicates if requester pays for the request (for requester pays buckets)
+    pub request_payer: bool,
+    /// indicates if the credentials have changed
+    pub changed_credentials: bool,
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// SignedHeaders
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Headers must be in alphabetical order per AWS Signature V4 spec.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SignedHeadersKey {
+    pub content_disposition: bool,
+    pub content_encoding: bool,
+    pub content_md5: bool,
+    pub acl: bool,
+    pub request_payer: bool,
+    pub session_token: bool,
+    pub storage_class: bool,
+}
+
+struct SignedHeaders;
+
+impl SignedHeaders {
+    // Built at runtime into a caller buffer.
+    // Could switch to a build.rs-generated static table if profiling shows this matters.
+    fn get(key: SignedHeadersKey, buf: &mut [u8; 256]) -> &[u8] {
+        let mut n = 0usize;
+        macro_rules! push {
+            ($s:expr) => {{
+                let s: &[u8] = $s;
+                buf[n..n + s.len()].copy_from_slice(s);
+                n += s.len();
+            }};
+        }
+        if key.content_disposition {
+            push!(b"content-disposition;");
+        }
+        if key.content_encoding {
+            push!(b"content-encoding;");
+        }
+        if key.content_md5 {
+            push!(b"content-md5;");
+        }
+        push!(b"host;");
+        if key.acl {
+            push!(b"x-amz-acl;");
+        }
+        push!(b"x-amz-content-sha256;x-amz-date");
+        if key.request_payer {
+            push!(b";x-amz-request-payer");
+        }
+        if key.session_token {
+            push!(b";x-amz-security-token");
+        }
+        if key.storage_class {
+            push!(b";x-amz-storage-class");
+        }
+        &buf[..n]
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// CanonicalRequest
+// ──────────────────────────────────────────────────────────────────────────
+
+struct CanonicalRequest;
+
+impl CanonicalRequest {
+    // Builds the canonical request at runtime with conditional writes; profile if hot.
+    fn format<'b>(
+        buf: &'b mut [u8],
+        request_payer: bool,
+        method: &[u8],
+        path: &[u8],
+        query: &[u8],
+        content_disposition: Option<&[u8]>,
+        content_encoding: Option<&[u8]>,
+        content_md5: Option<&[u8]>,
+        host: &[u8],
+        acl: Option<&[u8]>,
+        hash: &[u8],
+        date: &[u8],
+        session_token: Option<&[u8]>,
+        storage_class: Option<&[u8]>,
+        signed_headers: &[u8],
+    ) -> Result<&'b [u8], core::fmt::Error> {
+        let mut c = bun_core::fmt::SliceCursor::new(buf);
+        macro_rules! w {
+            ($($arg:tt)*) => { core::fmt::Write::write_fmt(&mut c, format_args!($($arg)*))? };
+        }
+        // method, path, query
+        w!(
+            "{}\n{}\n{}\n",
+            BStr::new(method),
+            BStr::new(path),
+            BStr::new(query)
+        );
+        if let Some(value) = content_disposition {
+            w!("content-disposition:{}\n", BStr::new(value));
+        }
+        if let Some(value) = content_encoding {
+            w!("content-encoding:{}\n", BStr::new(value));
+        }
+        if let Some(value) = content_md5 {
+            w!("content-md5:{}\n", BStr::new(value));
+        }
+        w!("host:{}\n", BStr::new(host));
+        if let Some(value) = acl {
+            w!("x-amz-acl:{}\n", BStr::new(value));
+        }
+        w!(
+            "x-amz-content-sha256:{}\nx-amz-date:{}\n",
+            BStr::new(hash),
+            BStr::new(date)
+        );
+        if request_payer {
+            w!("x-amz-request-payer:requester\n");
+        }
+        if let Some(value) = session_token {
+            w!("x-amz-security-token:{}\n", BStr::new(value));
+        }
+        if let Some(value) = storage_class {
+            w!("x-amz-storage-class:{}\n", BStr::new(value));
+        }
+        // signed_headers, hash
+        w!("\n{}\n{}", BStr::new(signed_headers), BStr::new(hash));
+
+        let len = c.at;
+        Ok(&c.buf[..len])
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Helpers
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Returns true if the given slice contains CR, LF or NUL, which a header value cannot hold.
+fn contains_newline_or_nul(value: &[u8]) -> bool {
+    strings::index_of_any(value, b"\r\n\0").is_some()
+}
+
+fn is_valid_host_component(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.' || c == b'_')
+}

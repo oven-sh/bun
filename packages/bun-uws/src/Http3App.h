@@ -1,0 +1,62 @@
+#ifndef UWS_H3APP_H
+#define UWS_H3APP_H
+
+#include "App.h"
+#include "Http3Context.h"
+
+namespace uWS {
+
+/* TemplatedApp-shaped front for HTTP/3. Route registration and listen()
+ * mirror SSLApp so the C ABI in libuwsockets_h3.cpp can stay 1:1 with the
+ * existing uws_app_* surface. */
+struct H3App {
+    Http3Context::Ptr http3Context;
+
+    static H3App *create(us_bun_socket_context_options_t options, unsigned idleTimeoutSecs, uint64_t maxRequestBodySize) {
+        auto ctx = Http3Context::create(Loop::get(), options, idleTimeoutSecs, maxRequestBodySize);
+        if (!ctx) return nullptr;
+        return new H3App{std::move(ctx)};
+    }
+
+#define H3_METHOD(name, verb)                                                            \
+    H3App &&name(std::string_view pattern,                                               \
+                 MoveOnlyFunction<void(Http3Response *, Http3Request *)> &&handler) {    \
+        http3Context->onHttp(verb, pattern, std::move(handler));                         \
+        return std::move(*this);                                                         \
+    }
+    H3_METHOD(get, "get")
+    H3_METHOD(post, "post")
+    H3_METHOD(put, "put")
+    H3_METHOD(del, "delete")
+    H3_METHOD(patch, "patch")
+    H3_METHOD(head, "head")
+    H3_METHOD(options, "options")
+    H3_METHOD(connect, "connect")
+    H3_METHOD(trace, "trace")
+    H3_METHOD(any, "*")
+#undef H3_METHOD
+
+    /* A nullptr host listens on every address. See us_socket_group_listen for the out-params. */
+    us_quic_udp_t *listen(const char *host, int port, int options, int *error, int *dnsError) {
+        return http3Context->listen(host, port, options, error, dnsError);
+    }
+
+    void clearRoutes() {
+        http3Context->getContextData()->router = decltype(http3Context->getContextData()->router){};
+    }
+    /* GOAWAY + drain. The engine itself is torn down in the destructor. */
+    void close() { http3Context->shutdown(); }
+    /* See us_quic_socket_context_on_released. */
+    void onReleased(void (*cb)(void *), void *user) {
+        http3Context->getContextData()->onReleased = cb;
+        http3Context->getContextData()->onReleasedUser = user;
+    }
+    bool isReleased() { return us_quic_socket_context_is_released((us_quic_socket_context_t *) http3Context.get()) != 0; }
+    bool addServerNameWithOptions(const char *hostname, us_bun_socket_context_options_t options) {
+        return http3Context->addServerName(hostname, options);
+    }
+};
+
+}
+
+#endif

@@ -1,0 +1,248 @@
+{
+  "src/event_loop/ConcurrentTask.rs": {
+    "unsafe impl Sync": [
+      "Shared"
+    ]
+  },
+  "src/jsc/CppTask.rs": {
+    "WorkPool::schedule*": 1,
+    "owned_task!": [
+      "ConcurrentCppTask"
+    ]
+  },
+  "src/jsc/Debugger.rs": {
+    "thread spawn": 1
+  },
+  "src/jsc/JSArrayBuffer.rs": {
+    "unsafe impl Send": [
+      "ArrayBufferContents"
+    ],
+    "unsafe impl Sync": [
+      "ArrayBufferContents"
+    ]
+  },
+  "src/jsc/JSSecrets.rs": {
+    "unsafe impl Send": [
+      "SecretsOptions"
+    ]
+  },
+  "src/jsc/NodeCompileCache.rs": {
+    "thread spawn": 1
+  },
+  "src/jsc/ProcessEnv.rs": {
+    "unsafe impl Send": [
+      "SharedEnvStore"
+    ]
+  },
+  "src/jsc/RuntimeTranspilerStore.rs": {
+    "WorkPool::schedule*": 1
+  },
+  "src/jsc/WebAssembly.rs": {
+    "unsafe impl Send": [
+      "SharedWasmMemory",
+      "WasmModule"
+    ],
+    "unsafe impl Sync": [
+      "SharedWasmMemory",
+      "WasmModule"
+    ]
+  },
+  "src/jsc/compiled_program.rs": {
+    "unsafe impl Send": [
+      "ReservedPages"
+    ]
+  },
+  "src/jsc/hot_reloader.rs": {
+    "thread spawn": 1
+  },
+  "src/jsc/thread_isolated.rs": {
+    "unsafe impl Send": [
+      "ThreadIsolated<T>"
+    ]
+  },
+  "src/jsc/web_worker.rs": {
+    "thread spawn": 1
+  },
+  "src/jsc/webcore/BroadcastChannel.rs": {
+    "VmBound<": [
+      "Cell"
+    ]
+  },
+  "src/jsc/webcore/message_pipe.rs": {
+    "VmBound<": [
+      "Weak"
+    ]
+  },
+  "src/jsc/webcore_types.rs": {
+    "unsafe impl Send": [
+      "Store"
+    ],
+    "unsafe impl Sync": [
+      "Store"
+    ]
+  },
+  "src/runtime/api/JSTranspiler.rs": {
+    "unsafe impl Send": [
+      "TransformTask"
+    ]
+  },
+  "src/runtime/api/bun/Terminal.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/api/bundle_thread.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/cli/check_command.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/cli/content_mapper_process.rs": {
+    "thread spawn": 1,
+    "unsafe impl Send": [
+      "LoopToWake"
+    ]
+  },
+  "src/runtime/cli/fuzzilli_compile_loop.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/cli/lint_js.rs": {
+    "thread spawn": 2,
+    "unsafe impl Send": [
+      "Posted",
+      "RemoteCall",
+      "Shared"
+    ]
+  },
+  "src/runtime/cli/open.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/cli/pm_diff_command.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/cli/publish_command.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/cli/run_compiled.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/cli/test/ShardsByReach.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/dns_jsc/dns.rs": {
+    "WorkPool::schedule*": 1,
+    "unsafe impl Send": [
+      "DNSRequestOwner",
+      "ResultEntry"
+    ],
+    "unsafe impl Sync": [
+      "ResultEntry"
+    ]
+  },
+  "src/runtime/image/Image.rs": {
+    "unsafe impl Send": [
+      "PipelineTask"
+    ]
+  },
+  "src/runtime/napi/napi_body.rs": {
+    "VmBound<": [
+      "TsfnJsSide"
+    ],
+    "WorkPool::schedule*": 1,
+    "intrusive_work_task!": [
+      "AsyncWorkOffThread"
+    ],
+    "unsafe impl Send": [
+      "AddonData"
+    ],
+    "unsafe impl Sync": [
+      "AddonData"
+    ]
+  },
+  "src/runtime/napi/uv.rs": {
+    "WorkPool::schedule*": 1,
+    "unsafe impl Send": [
+      "WorkRef"
+    ]
+  },
+  "src/runtime/node/fs_events.rs": {
+    "thread spawn": 1,
+    "unsafe impl Send": [
+      "CoreFoundation",
+      "StartedStream"
+    ],
+    "unsafe impl Sync": [
+      "CoreFoundation"
+    ]
+  },
+  "src/runtime/node/memory_pressure.rs": {
+    "thread spawn": 1
+  },
+  "src/runtime/node/node_crypto_binding.rs": {
+    "unsafe impl Send": [
+      "OwnedCtx"
+    ]
+  },
+  "src/runtime/node/node_fs.rs": {
+    "WorkPool::schedule*": 3,
+    "intrusive_work_task!": [
+      "NewAsyncCpTask",
+      "ReaddirSubtask"
+    ],
+    "owned_task!": [
+      "CpSingleTask",
+      "CpSingleTask"
+    ]
+  },
+  "src/runtime/node/node_fs_stat_watcher.rs": {
+    "WorkPool::schedule*": 2,
+    "owned_task!": [
+      "InitialStatTask"
+    ]
+  },
+  "src/runtime/node/path_watcher.rs": {
+    "thread spawn": 2,
+    "unsafe impl Send": [
+      "PathWatcher"
+    ]
+  },
+  "src/runtime/read_ahead.rs": {
+    "thread spawn": 1,
+    "unsafe impl Send": [
+      "Template"
+    ]
+  },
+  "src/runtime/shell/builtin/cp.rs": {
+    "WorkPool::schedule*": 1,
+    "intrusive_work_task!": [
+      "ShellCpTask"
+    ]
+  },
+  "src/runtime/shell/builtin/rm.rs": {
+    "WorkPool::schedule*": 1
+  },
+  "src/runtime/shell/interpreter.rs": {
+    "WorkPool::schedule*": 1,
+    "intrusive_work_task!": [
+      "PoolTask"
+    ],
+    "unsafe impl Send": [
+      "ShellTask"
+    ]
+  },
+  "src/runtime/webcore/blob/fd_job.rs": {
+    "unsafe impl Waiter": [
+      "Parked"
+    ]
+  },
+  "src/runtime/webcore/blob/windows/blocking.rs": {
+    "blocking::spawn": 1
+  },
+  "src/runtime/webcore/fetch/FetchTasklet.rs": {
+    "HTTPThread::schedule": 1
+  },
+  "src/runtime/webcore/s3/download_stream.rs": {
+    "HTTPThread::schedule": 1
+  },
+  "src/runtime/webcore/s3/simple_request.rs": {
+    "HTTPThread::schedule": 1
+  }
+}

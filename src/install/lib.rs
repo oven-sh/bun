@@ -1,0 +1,1017 @@
+#![allow(nonstandard_style)]
+#![feature(adt_const_params)]
+#![feature(arbitrary_self_types)]
+#![feature(core_io_borrowed_buf)]
+#![cfg_attr(windows, feature(core_io))]
+
+// ──────────────────────────────────────────────────────────────────────────
+// Crate aliases — Phase-A drafts use the porting-doc crate names; map them
+// to the real workspace crates here so module bodies stay diff-minimal.
+// ──────────────────────────────────────────────────────────────────────────
+// Self-alias so Phase-A drafts written against `bun_install::…` resolve
+// without rewriting every `use` (e.g. yarn.rs, extract_tarball.rs,
+// lifecycle_script_runner.rs).
+extern crate bun_sha_hmac as bun_sha;
+extern crate self as bun_install;
+// `bun_output::declare_scope!` / `scoped_log!` — the macros live at
+// `bun_core` crate root (#[macro_export]); alias the crate so the
+// `bun_output::` path resolves.
+extern crate bun_analytics as analytics;
+extern crate bun_core as bun_output;
+
+/// `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
+pub(crate) mod bun_schema {
+    pub(crate) use bun_options_types::schema::api;
+}
+
+/// `bun_json` → JSON parser lives in `bun_parsers::json`; AST nodes
+/// (`Expr`, `ExprData`, `E*` variants) live in `bun_ast::js_ast`.
+pub(crate) mod bun_json {
+    pub(crate) use bun_ast::{Expr, ExprData, e as E};
+    pub(crate) use bun_parsers::json::*;
+}
+
+/// `bun.fs` namespace — resolver-tier `FileSystem` / `DirEntry` / `Entry`.
+/// `bun_install` depends on `bun_resolver` directly (no cycle), so re-export
+/// the real types instead of routing through any lower-tier shim.
+pub(crate) mod bun_fs {
+    pub(crate) use bun_resolver::fs::*;
+}
+
+pub(crate) mod bun_progress {
+    pub(crate) use bun_core::Progress::{NodeId, Progress};
+}
+
+use core::cell::Cell;
+
+pub enum LinkedSignatures {}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Module declarations — explicit #[path] attrs for PascalCase files.
+// ──────────────────────────────────────────────────────────────────────────
+
+pub mod error;
+pub use error::{Error, Result};
+
+pub mod npm;
+#[path = "PackageManifestMap.rs"]
+pub mod package_manifest_map;
+pub mod resolution;
+// Legacy alias kept while callers migrate from the stub/real split.
+pub use resolution as resolution_real;
+pub mod auto_installer;
+#[path = "ConfigVersion.rs"]
+pub mod config_version;
+pub mod dependency;
+pub mod hosted_git_info;
+pub mod integrity;
+mod padding_checker;
+pub mod postinstall_optimizer;
+
+/// `ExternalSlice<T>` and `VersionedURLType<I>` live in `bun_install_types`
+/// so `bun_resolver` can name them without a `bun_install` dep. Re-exported
+/// here under the original `crate::external_slice` / `crate::versioned_url`
+/// paths.
+pub mod external_slice {
+    pub use bun_install_types::resolver_hooks::{
+        ExternalPackageNameHashList, ExternalSlice, ExternalStringList, ExternalStringMap,
+        VersionSlice,
+    };
+}
+pub mod versioned_url {
+    pub use bun_install_types::resolver_hooks::{VersionedURL, VersionedURLType};
+}
+
+pub mod extract_tarball;
+#[path = "lockfile.rs"]
+pub mod lockfile_real;
+#[path = "NetworkTask.rs"]
+pub mod network_task;
+#[path = "PackageManager.rs"]
+pub mod package_manager_real;
+#[path = "PackageManagerTask.rs"]
+pub mod package_manager_task;
+#[path = "TarballStream.rs"]
+pub mod tarball_stream;
+pub use lockfile_real::{DEFAULT_TRUSTED_DEPENDENCIES_LIST, default_trusted_dependencies};
+pub mod audit_fix;
+#[path = "bin.rs"]
+pub mod bin_real;
+pub mod cache_pack;
+pub(crate) mod cache_publish;
+pub mod dedupe;
+pub mod git_runner;
+pub mod hoisted_install;
+pub mod isolated_install;
+pub mod lifecycle_script_runner;
+pub mod migration;
+#[path = "PackageInstall.rs"]
+pub mod package_install;
+#[path = "PackageInstaller.rs"]
+pub mod package_installer;
+pub mod patch_install;
+pub mod pnpm;
+pub mod prune;
+#[path = "repository.rs"]
+pub mod repository_real;
+pub(crate) mod retry_timer;
+pub mod update_scope;
+pub mod update_transitive;
+pub mod yarn;
+pub mod yarn_berry;
+
+/// `repository` — re-export of the file-backed `repository_real` module
+/// (src/install/repository.rs). The earlier inline stub duplicated the
+/// `Repository` struct and stubbed `download`/`checkout`/`try_https` with
+/// `Err("RepositoryNotPorted")` / a partial rewrite table; the real module
+/// lives in the same crate with no dep cycle, so re-export it directly.
+pub use repository_real as repository;
+
+/// `bin` — re-export of the file-backed `bin_real` module (src/install/bin.rs).
+pub use bin_real as bin;
+
+/// `lockfile` — re-export of the file-backed `lockfile_real` module
+/// (src/install/lockfile.rs). The earlier inline stub defined a parallel
+/// `Lockfile` struct with column-vec `PackageList` and ~25 no-op/stub methods
+/// (`load_from_dir` returning unpopulated `Ok`, `save_to_disk` building a
+/// buffer and never writing it, `generate_meta_hash` returning `[0;32]`,
+/// `filter` clearing trees without rebuilding, `get_package_id` ignoring the
+/// resolution, …). Stub and real are in the same crate; unify on the real
+/// type so every caller — `PackageManager`, `migration`, `pnpm`/`yarn`,
+/// `PackageInstaller`, `isolated_install` — agrees on a single `Lockfile`.
+pub mod lockfile {
+    pub use crate::lockfile_real::*;
+    // Back-compat aliases for names the inline stub spelled differently.
+    pub use crate::Origin;
+    pub use crate::lockfile_real::LockfileFormat as Format;
+    pub use crate::lockfile_real::package_index::Entry as PackageIndexEntry;
+    /// `MultiArrayList<Package>.append` row type — the real `PackageList`
+    /// (`package::List<u64>`) takes a `Package` value, so alias the row type
+    /// for callers (e.g. `migration.rs`) that spell it `PackageListEntry`.
+    pub(crate) type PackageListEntry = crate::lockfile_real::Package;
+    pub mod package {
+        pub use crate::lockfile_real::package::meta::{HasInstallScript, Meta};
+        pub use crate::lockfile_real::package::*;
+        pub mod scripts {
+            pub use crate::lockfile_real::package::scripts::*;
+        }
+    }
+    pub use package::{HasInstallScript, Meta};
+    pub mod tree {
+        pub use crate::lockfile_real::tree::*;
+    }
+}
+
+/// `UpdateRequest` — mounted directly (sibling of `package_manager_real`) so
+/// `bunx_command` / `outdated_command` can name `bun_install::update_request`.
+pub use package_manager_real::update_request;
+pub use update_request::UpdateRequest;
+
+/// `package_manager` — re-export of the file-backed `package_manager_real`
+/// module (src/install/PackageManager.rs). The earlier inline stub defined a
+/// parallel `PackageManager` struct with ~1600 lines of no-op/partial method
+/// bodies; both live in the same crate, so unify by re-exporting and add the
+/// few accessor types the inline module owned outright.
+pub mod package_manager {
+    pub use crate::package_manager_real::package_manager_options::LogLevel;
+    pub use crate::package_manager_real::*;
+    pub use crate::update_request;
+
+    /// `PackageManager.Options` namespace alias — `LogLevel` plus the
+    /// free-function helpers callers spell as `Options::open_global_dir`.
+    #[allow(non_snake_case)]
+    pub mod Options {
+        pub use crate::package_manager_real::package_manager_options::*;
+        // `open_global_dir` lives in PackageManagerOptions.rs; re-export so
+        // `Options::open_global_dir` resolves.
+        pub use crate::package_manager_real::package_manager_options::open_global_dir;
+    }
+
+    /// Re-export the file-backed workspace package.json cache.
+    pub use crate::package_manager_real::workspace_package_json_cache;
+    pub use crate::package_manager_real::workspace_selection;
+    pub use workspace_package_json_cache::{
+        GetJSONOptions as GetJsonOptions, GetResult as GetJsonResult,
+        MapEntry as WorkspacePackageJsonCacheEntry, WorkspacePackageJSONCache,
+    };
+
+    /// `CommandLineArguments.AuditLevel` (subset surfaced for
+    /// `bun_runtime::cli::audit_command`). Re-exported alongside the full
+    /// `command_line_arguments` module from `package_manager_real`.
+    pub mod audit {
+        pub use crate::package_manager_real::command_line_arguments::AuditLevel;
+    }
+
+    /// Re-export the file-backed security-scanner module so callers naming
+    /// `bun_install::package_manager::security_scanner` reach the real
+    /// `perform_security_scan_for_all` / `print_security_advisories` /
+    /// `SecurityScanResults` / `SecurityAdvisory`.
+    pub use crate::package_manager_real::security_scanner;
+}
+
+/// `crate::install::…` shim — Phase-A drafts (bin.rs, repository.rs,
+/// migration.rs, resolvers/folder_resolver.rs) were written against a
+/// `bun_install::install` submodule path. The crate root *is* that module
+/// now, so re-export everything under both names.
+pub(crate) mod install {
+    pub(crate) use crate::*;
+}
+
+/// `.bunx` shim encoder consumed by
+/// `bin::Linker` (Windows only at runtime, but the encoder types are
+/// referenced unconditionally so the module must exist on all targets).
+// Crate-level because `#[path]` inside an inline `mod {}` resolves against a
+// synthetic `windows_shim/` directory that doesn't exist on disk.
+#[cfg(windows)]
+#[path = "windows-shim/BinLinkingShim.rs"]
+pub mod _bin_linking_shim;
+// `bun_shim_impl` is a *freestanding Windows PE* (no CRT, raw NT syscalls)
+// that also compiles as a library `mod` (Windows-only) so
+// `run_command.rs` can call `try_startup_from_bun_js` / `FromBunRunContext`
+// directly — the standalone PE entrypoint is gated behind
+// `feature = "shim_standalone"` inside the file, and there is no
+// `#[global_allocator]` in the library configuration.
+#[cfg(windows)]
+#[path = "windows-shim/bun_shim_impl.rs"]
+pub mod _bun_shim_impl;
+pub mod windows_shim {
+    #[cfg(windows)]
+    use crate::_bin_linking_shim as bin_linking_shim;
+    #[cfg(windows)]
+    pub use crate::_bun_shim_impl as bun_shim_impl;
+    #[cfg(windows)]
+    pub(crate) use bin_linking_shim::{
+        BinLinkingShim, BinPathKind, Shebang, embedded_executable_data,
+    };
+}
+
+#[path = "resolvers/folder_resolver.rs"]
+pub mod _folder_resolver;
+pub mod resolvers {
+    pub mod folder_resolver {
+        pub use crate::_folder_resolver::*;
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Re-exports — every type that previously had an inline ZST/stub shadow now
+// re-exports the real definition from its file-backed sibling module.
+// ──────────────────────────────────────────────────────────────────────────
+
+pub use npm as Npm;
+pub use resolution::Resolution;
+// D024: PnpmMatcher canonical lives in `bun_install_types::NodeLinker`; the
+// local PnpmMatcher.rs duplicate (4-arg `from_expr`, dead) was deleted.
+pub use bun_install_types::NodeLinker::PnpmMatcher;
+
+pub use bun_collections::identity_context::ArrayIdentityContext;
+pub use bun_collections::identity_context::IdentityContext;
+
+pub use external::ExternalPackageNameHashList;
+pub use external::ExternalSlice;
+pub use external::ExternalStringList;
+pub use external::ExternalStringMap;
+pub use external::VersionSlice;
+pub use external_slice as external;
+
+pub use dependency::Behavior;
+pub use dependency::{Dependency, DependencyExt, TagExt, VersionExt};
+pub use integrity::Integrity;
+
+pub use bin::Bin;
+pub use lockfile_real::bun_lock as TextLockfile;
+
+pub use dependency::Tag as DependencyVersionTag;
+pub use extract_tarball::ExtractTarball;
+pub use lockfile::{LoadResult, LoadStep, Lockfile, PatchedDep};
+pub use package_manager::Options::LogLevel;
+pub use package_manager::{
+    GetJsonOptions, GetJsonResult, WorkspaceFilter, WorkspacePackageJsonCacheEntry,
+};
+pub use repository::{Repository, RepositoryExt};
+pub use resolution::Kind as ResolutionKind;
+pub use resolution::Tag as ResolutionTag;
+
+// Real types — previously shadowed by inline ZST stubs in this file.
+pub use isolated_install::Store;
+pub use lifecycle_script_runner::LifecycleScriptSubprocess;
+pub use network_task::NetworkTask;
+pub(crate) use package_install::PackageInstall;
+pub use package_manager_real::security_scanner::SecurityScanSubprocess;
+pub use package_manager_task::Task;
+pub use package_manifest_map::PackageManifestMap;
+pub use patch_install::PatchTask;
+pub use tarball_stream::TarballStream;
+
+// PackageManager + its associated types — re-exported from the file-backed
+// `package_manager_real` so `crate::PackageManager` and
+// `package_manager_real::PackageManager` are the SAME type.
+pub use package_manager_real::{
+    AsyncNetworkTaskQueue, CommandLineArguments, PackageManager, PatchTaskQueue, RootPackageId,
+    Subcommand,
+};
+
+// ──────────────────────────────────────────────────────────────────────────
+// Back-compat type aliases — `*Stub` names that other files still reference
+// during the port now resolve to the real types. Once every call site is
+// migrated these aliases drop.
+// ──────────────────────────────────────────────────────────────────────────
+pub type PackageManagerDoStub = package_manager_real::package_manager_options::Do;
+pub use package_manager_real::package_manager_options::{Access, AuthType};
+
+// ──────────────────────────────────────────────────────────────────────────
+// Only the `Shell` enum (variant detection) is consumed here — the embedded
+// completion script bodies stay in bun_cli (they pull in embedded script assets).
+// ──────────────────────────────────────────────────────────────────────────
+#[allow(non_snake_case)]
+pub mod ShellCompletions {
+    #[repr(u8)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub enum Shell {
+        #[default]
+        Unknown,
+        Bash,
+        Zsh,
+        Fish,
+        Pwsh,
+    }
+
+    impl Shell {
+        pub fn from_env(shell: &[u8]) -> Shell {
+            use bun_core::strings;
+            let basename = bun_paths::basename(shell);
+            if strings::eql_comptime(basename, b"bash") {
+                Shell::Bash
+            } else if strings::eql_comptime(basename, b"zsh") {
+                Shell::Zsh
+            } else if strings::eql_comptime(basename, b"fish") {
+                Shell::Fish
+            } else if strings::eql_comptime(basename, b"pwsh")
+                || strings::eql_comptime(basename, b"powershell")
+            {
+                Shell::Pwsh
+            } else {
+                Shell::Unknown
+            }
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Only the helpers the package manager needs: shell discovery, fake `node`
+// shim creation, and env bootstrap for lifecycle scripts. The interactive
+// `bun run` entrypoint stays in bun_cli.
+// ──────────────────────────────────────────────────────────────────────────
+pub struct RunCommand;
+
+/// A copy of a file under a name of its own. The name goes when this is dropped, and links to the copy stay.
+#[cfg(windows)]
+struct TemporaryCopy {
+    nt_path: bun_paths::OSPath,
+}
+
+#[cfg(windows)]
+impl TemporaryCopy {
+    fn make(file: &bun_core::WStr, dir: &[u16]) -> Option<TemporaryCopy> {
+        let mut path = bun_paths::OSPath::from(dir);
+        path.push(format!("{:x}.tmp", bun_core::fast_random()).as_bytes());
+        let long_path = bun_sys::long_path(&path, bun_sys::Tag::copyfile).ok()?;
+        let nt_path = bun_sys::nt_path(&path, bun_sys::Tag::copyfile).ok()?;
+        bun_sys::windows::CopyFileW(file, &long_path, true).ok()?;
+        Some(TemporaryCopy { nt_path })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TemporaryCopy {
+    fn drop(&mut self) {
+        let _ = bun_sys::windows::DeleteFileBun(
+            &self.nt_path,
+            bun_sys::windows::DeleteFileOptions::default(),
+        );
+    }
+}
+
+/// Canonical `PRETEND_TO_BE_NODE` flag.
+/// Set once during single-threaded startup by `Command::which()`
+/// in `bun_runtime::cli` when argv[0] basename == "node"; read by both the
+/// runtime CLI and the install-tier `RunCommand` helpers below. Lives in
+/// `bun_install` (not `bun_runtime`) so both crates can address the SAME
+/// static without a dep-cycle — `bun_runtime::cli` re-exports it.
+pub static PRETEND_TO_BE_NODE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(windows))]
+use bun_core::ZStr;
+
+impl RunCommand {
+    #[cfg(not(windows))]
+    const SHELLS_TO_SEARCH: &'static [&'static [u8]] = &[b"bash", b"sh", b"zsh"];
+
+    /// `/tmp/bun-node-<uid>-<sha>` (or debug variant): `/tmp` is everybody's, this is one user's.
+    ///
+    /// NOTE: the SHA alone does not uniquely identify a binary — two local
+    /// builds at the same commit share this dir. `create_fake_temporary_node_executable`
+    /// therefore re-points a stale link on EEXIST instead of trusting it.
+    #[cfg(not(windows))]
+    pub fn bun_node_dir() -> &'static ZStr {
+        const TMP: &str = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else if cfg!(target_os = "android") {
+            "/data/local/tmp"
+        } else {
+            "/tmp"
+        };
+        const SUFFIX: &str = if bun_core::env::IS_DEBUG {
+            "-debug"
+        } else if bun_core::env::GIT_SHA_SHORT.is_empty() {
+            ""
+        } else {
+            const_format::concatcp!("-", bun_core::env::GIT_SHA_SHORT)
+        };
+        static DIR: std::sync::OnceLock<bun_core::ZBox> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            bun_core::ZBox::from_bytes(format!("{TMP}/bun-node-{}{SUFFIX}", bun_sys::c::getuid()))
+        })
+    }
+
+    /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches. Beside it other users may not
+    /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with links to a copy of
+    /// bun.exe.
+    #[cfg(windows)]
+    pub fn windows_node_shim_dir() -> Option<&'static bun_paths::OSPath> {
+        static DIR: std::sync::OnceLock<Option<bun_paths::OSPath>> = std::sync::OnceLock::new();
+        DIR.get_or_init(Self::choose_windows_node_shim_dir).as_ref()
+    }
+
+    #[cfg(windows)]
+    fn choose_windows_node_shim_dir() -> Option<bun_paths::OSPath> {
+        use bun_sys::windows as win;
+
+        const TEMP_DIR_NAME: &str = if bun_core::env::IS_DEBUG {
+            "bun-node-debug"
+        } else if bun_core::env::GIT_SHA_SHORT.is_empty() {
+            "bun-node"
+        } else {
+            const_format::concatcp!("bun-node-", bun_core::env::GIT_SHA_SHORT)
+        };
+        const BESIDE_EXE_DIR_NAME: &str = "bun-node";
+
+        // The case of a drive letter varies.
+        fn drive(path: &[u16]) -> Option<u16> {
+            match path {
+                [letter, colon, ..] if *colon == b':' as u16 => Some(*letter | 0x20),
+                _ => None,
+            }
+        }
+
+        let image_path = win::exe_path_w().as_slice();
+        let is_on_drive_of_exe =
+            |folder: &[u16]| drive(folder).is_some_and(|it| Some(it) == drive(image_path));
+        let mut temp_buf = bun_paths::w_path_buffer_pool::get();
+        let is_temp_on_drive_of_exe = win::GetTempPathW(&mut temp_buf[..])
+            .is_ok_and(|len| is_on_drive_of_exe(&temp_buf[..len]));
+        let choose_temp_dir =
+            || bun_paths::OSPath::from(bun_resolver::fs::RealFS::platform_temp_dir());
+        let temp_dir = is_temp_on_drive_of_exe
+            .then(choose_temp_dir)
+            .filter(|temp_dir| is_on_drive_of_exe(temp_dir))
+            .or_else(|| {
+                let exe = bun_core::strings::to_utf8_alloc(image_path);
+                (!win::private_folder::is_folder_as_closed_as(&exe)).then(choose_temp_dir)
+            });
+        let (parent, name) = if let Some(temp_dir) = &temp_dir {
+            (&temp_dir[..], TEMP_DIR_NAME)
+        } else {
+            let exe_dir = bun_paths::dirname(image_path)?;
+            // In a nested `bun run` the process is the `bun.exe` link, which is in the directory.
+            let is_in_dir = bun_paths::basename(exe_dir) == bun_core::w!("bun-node");
+            (exe_dir, if is_in_dir { "" } else { BESIDE_EXE_DIR_NAME })
+        };
+
+        let mut dir = bun_paths::OSPath::from(parent);
+        dir.push(name.as_bytes());
+        Some(dir)
+    }
+
+    #[cfg(not(windows))]
+    fn find_shell_impl(path: &[u8], cwd: &[u8]) -> Option<bun_paths::Path> {
+        for shell in Self::SHELLS_TO_SEARCH {
+            if let Some(found) = bun_which::which(path, cwd, shell) {
+                return Some(found);
+            }
+        }
+
+        const HARDCODED_POPULAR_ONES: &[&ZStr] = &[
+            bun_core::zstr!("/bin/bash"),
+            bun_core::zstr!("/usr/bin/bash"),
+            bun_core::zstr!("/usr/local/bin/bash"), // don't think this is a real one
+            bun_core::zstr!("/bin/sh"),
+            bun_core::zstr!("/usr/bin/sh"), // don't think this is a real one
+            bun_core::zstr!("/usr/bin/zsh"),
+            bun_core::zstr!("/usr/local/bin/zsh"),
+            bun_core::zstr!("/system/bin/sh"), // Android
+        ];
+        let mut shells = HARDCODED_POPULAR_ONES.iter().copied();
+        let found = shells.find(|&shell| bun_sys::is_executable_file_path(shell))?;
+        Some(bun_paths::Path::from(found))
+    }
+
+    /// Find the "best" shell to use. Cached to only run once.
+    /// Returns a slice into a process-lifetime static buffer (includes trailing NUL).
+    #[cfg(not(windows))]
+    pub(crate) fn find_shell(path: &[u8], cwd: &[u8]) -> Option<&'static [u8]> {
+        // PORTING.md §Concurrency: `bun.once` + static buf → OnceLock. Store the
+        // result bytes (including NUL) directly in the OnceLock so the borrow is
+        // trivially `'static` — avoids the Mutex+data_ptr dance from the draft.
+        static ONCE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+
+        ONCE.get_or_init(|| {
+            let path = lifecycle_script_runner::strip_bin_dirs(path);
+            let found = Self::find_shell_impl(&path, cwd)?;
+            // Includes trailing NUL so the caller may treat it as `[:0]const u8`.
+            Some(found.as_bytes_with_nul().to_vec())
+        })
+        .as_deref()
+    }
+
+    /// Symlinks/hardlinks the running bun binary as
+    /// `node` + `bun` inside a temp dir and prepends that dir to `path`.
+    ///
+    /// `#[cold]`: only reached on the `bun run <script>` / lifecycle-script
+    /// slow path, never on plain `bun foo.js` startup. Forcing it into
+    /// `.text.unlikely.*` keeps it out of the hot fault-around windows that
+    /// the startup/dot benches page in (belt-and-suspenders alongside
+    /// `startup.order` regen — survives mangling-hash drift).
+    #[cold]
+    pub fn create_fake_temporary_node_executable(
+        path: &mut Vec<u8>,
+        optional_bun_path: &mut &[u8],
+    ) -> Result<(), crate::Error> {
+        // If we are already running as "node", the path should exist
+        if PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        #[cfg(not(windows))]
+        {
+            let argv0: &ZStr = bun_core::argv().get(0).unwrap_or(bun_core::zstr!("bun"));
+            let dir = Self::bun_node_dir();
+
+            // PREFER `self_exe_path()` OVER `argv[0]`: on a nested `--bun`, the
+            // OUTER bun prepends `BUN_NODE_DIR` to `PATH` and the INNER bun is
+            // execve'd with `argv[0] = <BUN_NODE_DIR>/bun` — exactly the shim
+            // we're about to (re)write. Using that as the symlink target
+            // produces `<BUN_NODE_DIR>/bun -> <BUN_NODE_DIR>/bun` (self-loop),
+            // and the next `/usr/bin/env node` bails with ELOOP "Too many
+            // levels of symbolic links" (#30711). `self_exe_path()` readlinks
+            // `/proc/self/exe` (Linux) / canonicalizes `_NSGetExecutablePath`
+            // (macOS), so it always resolves to the REAL bun regardless of
+            // how the process was invoked. It's memoized via `Once`, so the
+            // cost is paid once per process.
+            //
+            // Ask the OS for the real absolute path first. Fall back to an
+            // absolute `argv[0]` only if that fails — never trust a bare
+            // `argv[0]` as the target here, because on nested `--bun` the
+            // inner process's `argv[0]` IS `<BUN_NODE_DIR>/bun`.
+            let argv0_z: &ZStr = match bun_core::self_exe_path() {
+                Ok(self_path) if !self_path.as_bytes().is_empty() => {
+                    *optional_bun_path = self_path.as_bytes();
+                    self_path
+                }
+                result => {
+                    let argv0_bytes = argv0.as_bytes();
+                    if argv0_bytes.starts_with(dir.as_bytes()) {
+                        // `self_exe_path()` failed and `argv[0]` is the shim
+                        // under `BUN_NODE_DIR` (nested `--bun`). Using it as
+                        // the target would recreate the #30711 self-loop; the
+                        // OUTER bun already planted working shims and PATH, so
+                        // leave them untouched.
+                        return Ok(());
+                    }
+                    if argv0_bytes.first() == Some(&b'/') {
+                        *optional_bun_path = argv0_bytes;
+                        argv0
+                    } else {
+                        // No usable target — propagate the OS error when we
+                        // have one, otherwise leave PATH unmodified.
+                        return match result {
+                            Err(e) => Err(e.into()),
+                            Ok(_) => Ok(()),
+                        };
+                    }
+                }
+            };
+
+            let links = [&b"/node"[..], b"/bun"]
+                .map(|name| bun_core::ZBox::from_vec([dir.as_bytes(), name].concat()));
+
+            // Don't trust attacker-created entries in a shared temp dir
+            // (`BUN_NODE_DIR` lives under e.g. `/tmp`). Create it `0700`; if it
+            // already exists, refuse to use it unless it's a directory we own
+            // with no group/other write bits.
+            match bun_sys::mkdir(dir, 0o700) {
+                Ok(()) => {}
+                Err(e) if e.get_errno() == bun_sys::E::EEXIST => match bun_sys::lstat(dir) {
+                    Ok(st)
+                        if bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode)
+                            == bun_sys::FileKind::Directory
+                            && st.st_uid == bun_sys::c::getuid()
+                            && (st.st_mode as bun_sys::Mode) & 0o022 == 0 => {}
+                    _ => return Ok(()),
+                },
+                Err(_) => return Ok(()),
+            }
+
+            for dest in &links {
+                let mut replaced = false;
+                loop {
+                    match bun_sys::symlink(argv0_z, dest) {
+                        Ok(()) => break,
+                        Err(e) if e.get_errno() == bun_sys::E::EEXIST => {
+                            // The dir is keyed only on the uid and GIT_SHA_SHORT, so two
+                            // different binaries built at the same commit (e.g.
+                            // side-by-side local builds being benchmarked)
+                            // collide here. Blindly reusing the existing link
+                            // would make every `--bun` child of the SECOND
+                            // binary silently exec the FIRST. Verify the target
+                            // before reusing; replace it once if stale.
+                            // Never remove a matching link: concurrent runs' scripts exec it.
+                            let mut buf = bun_paths::path_buffer_pool::get();
+                            let matches = bun_sys::readlink(dest, &mut buf)
+                                .map(|n| &buf[..n] == argv0_z.as_bytes())
+                                .unwrap_or(false);
+                            if matches || replaced {
+                                break;
+                            }
+                            let _ = bun_sys::unlink(dest);
+                            replaced = true;
+                        }
+                        Err(_) => return Ok(()),
+                    }
+                }
+            }
+
+            if path
+                .last()
+                .is_some_and(|&last| last != bun_paths::DELIMITER)
+            {
+                path.push(bun_paths::DELIMITER);
+            }
+
+            // The reason for the extra delim is because we are going to append the system PATH
+            // later on. this is done by the caller, and explains why we are adding bun_node_dir
+            // to the end of the path slice rather than the start.
+            path.extend_from_slice(dir.as_bytes());
+            path.push(bun_paths::DELIMITER);
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        {
+            use bun_core::strings;
+            use bun_sys::windows as win;
+
+            // Non-fatal: PATH stays as it is.
+            let Some(dir) = Self::windows_node_shim_dir() else {
+                return Ok(());
+            };
+            let Ok(nt_dir) = bun_sys::nt_path(dir, bun_sys::Tag::link) else {
+                return Ok(());
+            };
+
+            let image_path = win::exe_path_w();
+            // A hard link has no target to read back, so compare file identity instead.
+            let image_stat = bun_sys::File::openat_os_path(
+                bun_sys::Fd::cwd(),
+                image_path,
+                bun_sys::O::RDONLY,
+                0,
+            )
+            .and_then(|image| image.stat())
+            .ok();
+            // As in the POSIX EEXIST branch: a rebuilt bun is a different file.
+            let leads_to_image = |link_path: &bun_paths::OSPath, image: &bun_sys::Stat| {
+                bun_sys::openat_windows(
+                    bun_sys::Fd::cwd(),
+                    link_path,
+                    bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
+                    0,
+                )
+                .map(bun_sys::File::from_fd)
+                .and_then(|link| link.stat())
+                .is_ok_and(|link| {
+                    let is_same = link.st_dev == image.st_dev && link.st_ino == image.st_ino;
+                    // A copy has the size and the time of the original.
+                    let of_content =
+                        |it: &bun_sys::Stat| (it.st_size, it.st_mtime, it.st_mtime_nsec);
+                    is_same || of_content(&link) == of_content(image)
+                })
+            };
+            let is_in_lasting_temp_dir = || {
+                bun_resolver::fs::RealFS::lasting_platform_temp_dir().is_some_and(|temp_dir| {
+                    dir.dirname() == Some(&bun_paths::OSPath::from(temp_dir)[..])
+                })
+            };
+            // On another volume than bun.exe, or if this user may not write to bun.exe, the two are links to a copy of it.
+            let mut copy: Option<TemporaryCopy> = None;
+            let mut tried_to_copy = false;
+
+            for name in [strings::w!("node.exe"), strings::w!("bun.exe")] {
+                let link_path = bun_paths::OSPath::from_parts(&[&nt_dir, name]);
+                let mut made_dir = false;
+                let mut replaced = false;
+                loop {
+                    let target: &bun_core::WStr = match &copy {
+                        Some(copy) => &copy.nt_path,
+                        None => image_path,
+                    };
+                    let Err(err) = win::CreateHardLinkW(&link_path, target) else {
+                        break;
+                    };
+                    match err {
+                        win::Win32Error::ALREADY_EXISTS => {
+                            let keep = image_stat
+                                .as_ref()
+                                .is_none_or(|image| leads_to_image(&link_path, image));
+                            if keep || replaced {
+                                break;
+                            }
+                            let _ =
+                                win::DeleteFileBun(&link_path, win::DeleteFileOptions::default());
+                            replaced = true;
+                        }
+                        _ if !made_dir => {
+                            let _ = bun_sys::mkdir_w(&nt_dir);
+                            made_dir = true;
+                        }
+                        win::Win32Error::NOT_SAME_DEVICE | win::Win32Error::ACCESS_DENIED
+                            if !tried_to_copy && is_in_lasting_temp_dir() =>
+                        {
+                            if (image_stat.as_ref())
+                                .is_some_and(|image| leads_to_image(&link_path, image))
+                            {
+                                break;
+                            }
+                            copy = TemporaryCopy::make(image_path, dir);
+                            tried_to_copy = true;
+                        }
+                        _ => {
+                            bun_core::run_once! {{
+                                bun_core::warn!(
+                                    "failed to create <b>node<r> alias in {}, scripts that run <b>node<r> will not find it",
+                                    bun_core::fmt::fmt_os_path(dir, Default::default()),
+                                );
+                            }}
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            if path
+                .last()
+                .is_some_and(|&last| last != bun_paths::DELIMITER)
+            {
+                path.push(bun_paths::DELIMITER);
+            }
+
+            // The reason for the extra delim is because we are going to append the system PATH
+            // later on. this is done by the caller, and explains why we are adding bun_node_dir
+            // to the end of the path slice rather than the start.
+            strings::to_utf8_append_to_list(path, dir);
+            path.push(bun_paths::DELIMITER);
+            let _ = optional_bun_path;
+            Ok(())
+        }
+    }
+
+    /// Sets the variables that both `bun run` and lifecycle scripts have in their environment.
+    pub fn seed_script_env(env_loader: &mut bun_dotenv::Loader) {
+        use bun_core::Global;
+
+        // Propagate --no-orphans / [run] noOrphans to the script's env so any
+        // Bun process the script spawns enables its own watchdog. The env
+        // loader snapshots `environ` before flag parsing runs, so the
+        // `setenv()` in `enable()` isn't reflected here.
+        if bun_io::parent_death_watchdog::is_enabled() {
+            env_loader.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
+        }
+
+        // we have no way of knowing what version they're expecting without
+        // running the node executable; running the node executable is too
+        // slow, so we will just hardcode it to LTS
+        env_loader.map.put_default(
+            b"npm_config_user_agent",
+            // the use of npm/? is copying yarn
+            // e.g.
+            // > "yarn/1.22.4 npm/? node/v12.16.3 darwin x64",
+            const_format::concatcp!(
+                "bun/",
+                Global::package_json_version,
+                " npm/? node/v",
+                bun_core::env::REPORTED_NODEJS_VERSION,
+                " ",
+                Global::os_name,
+                " ",
+                Global::arch_name,
+            )
+            .as_bytes(),
+        );
+
+        if env_loader.get(b"npm_execpath").is_none() {
+            // we don't care if this fails
+            if let Ok(self_exe) = bun_core::self_exe_path() {
+                env_loader
+                    .map
+                    .put_default(b"npm_execpath", self_exe.as_bytes());
+            }
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+
+const BUN_HASH_TAG: &[u8] = b".bun-tag-";
+
+/// Length of `u64::MAX` formatted as lowercase hex (`ffffffffffffffff`).
+const MAX_HEX_HASH_LEN: usize = 16;
+
+const MAX_BUNTAG_HASH_BUF_LEN: usize = MAX_HEX_HASH_LEN + BUN_HASH_TAG.len() + 1;
+pub(crate) type BuntagHashBuf = [u8; MAX_BUNTAG_HASH_BUF_LEN];
+
+pub(crate) fn buntaghashbuf_make(buf: &mut BuntagHashBuf, patch_hash: u64) -> &mut [u8] {
+    buf[0..BUN_HASH_TAG.len()].copy_from_slice(BUN_HASH_TAG);
+    let mut tmp = [0u8; 16];
+    let digits = bun_core::fmt::u64_hex_var_lower(&mut tmp, patch_hash);
+    buf[BUN_HASH_TAG.len()..BUN_HASH_TAG.len() + digits.len()].copy_from_slice(digits);
+    let digits_len = digits.len();
+    buf[BUN_HASH_TAG.len() + digits_len] = 0;
+    &mut buf[..BUN_HASH_TAG.len() + digits_len]
+}
+
+// these bytes are skipped
+// so we just make it repeat bun bun bun bun bun bun bun bun bun
+pub(crate) static ALIGNMENT_BYTES_TO_REPEAT_BUFFER: [u8; 144] = [0u8; 144];
+
+#[inline(never)]
+pub(crate) fn initialize_store() {
+    bun_ast::initialize_store_or_reset();
+}
+
+/// The default store we use pre-allocates around 16 MB of memory per thread
+/// That adds up in multi-threaded scenarios.
+/// ASTMemoryAllocator uses a smaller fixed buffer allocator
+pub(crate) fn initialize_mini_store() {
+    use bun_ptr::{AliasableBox, CellExt as _};
+    use core::mem::ManuallyDrop;
+
+    type MiniStore = AliasableBox<bun_ast::ASTMemoryAllocator<'static>>;
+    thread_local! {
+        /// The allocator is never popped, so it must not be dropped at thread exit.
+        static INSTANCE: ManuallyDrop<Cell<Option<MiniStore>>> =
+            const { ManuallyDrop::new(Cell::new(None)) };
+    }
+
+    INSTANCE.with(|instance| {
+        let mut memory_store = instance
+            .take()
+            .unwrap_or_else(|| MiniStore::new(Default::default()));
+        // The `AstAlloc` state stays installed, so this resets it in place when it recycles the heap.
+        memory_store.reset_retain_with_limit(8 * 1024 * 1024);
+        memory_store.push();
+        instance.put_back(Some(memory_store));
+    });
+}
+
+// They live in `bun_install_types::resolver_hooks`, which `bun_resolver` shares.
+pub use bun_install_types::{
+    DependencyID, OptionalDependencyID, OptionalPackageID, PackageID, PackageNameHash,
+    TruncatedPackageNameHash,
+};
+
+/// An index into a list that has no id type. It is never zero inside, so an `Option` of it takes
+/// four bytes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Position(core::num::NonZero<u32>);
+
+impl Position {
+    #[inline(always)]
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(core::num::NonZero::<u32>::MIN.saturating_add(index as u32))
+    }
+    #[inline(always)]
+    pub(crate) const fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
+pub(crate) const bun_hash_tag: &[u8] = BUN_HASH_TAG;
+
+pub(crate) type PackageNameAndVersionHash = u64;
+
+pub(crate) struct Aligner;
+
+impl Aligner {
+    fn write<T, W: bun_io::Write>(writer: &mut W, pos: u64) -> bun_io::Result<usize> {
+        let to_write = Self::skip_amount::<T>(pos as usize);
+
+        let remainder: &[u8] = &ALIGNMENT_BYTES_TO_REPEAT_BUFFER
+            [0..to_write.min(ALIGNMENT_BYTES_TO_REPEAT_BUFFER.len())];
+        writer.write_all(remainder)?;
+
+        Ok(to_write)
+    }
+
+    /// Runtime-alignment variant of [`Aligner::write`] for call sites that
+    /// compute `align_of::<T>()` at the caller (callers without a nameable
+    /// `T` pass the alignment as a value).
+    fn write_with_align<W: bun_io::Write>(
+        align: usize,
+        writer: &mut W,
+        pos: u64,
+    ) -> bun_io::Result<usize> {
+        let to_write = Self::skip_amount_with_align(align, pos as usize);
+
+        let remainder: &[u8] = &ALIGNMENT_BYTES_TO_REPEAT_BUFFER
+            [0..to_write.min(ALIGNMENT_BYTES_TO_REPEAT_BUFFER.len())];
+        writer.write_all(remainder)?;
+
+        Ok(to_write)
+    }
+
+    #[inline]
+    fn skip_amount<T>(pos: usize) -> usize {
+        Self::skip_amount_with_align(core::mem::align_of::<T>(), pos)
+    }
+
+    #[inline]
+    fn skip_amount_with_align(align: usize, pos: usize) -> usize {
+        pos.next_multiple_of(align) - pos
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum Origin {
+    #[default]
+    Local = 0,
+    Npm = 1,
+    Tarball = 2,
+}
+
+// MOVE_DOWN: `Features` and `PreinstallState` now live in
+// `bun_install_types::resolver_hooks` so `Behavior::is_enabled` (also moved
+// down) can name a single shared `Features` without a `bun_install` upward
+// edge. Re-exported here for existing `crate::Features` callers.
+pub use bun_install_types::resolver_hooks::{Features, PreinstallState};
+
+#[derive(Default)]
+pub struct ExtractDataJson {
+    pub(crate) path: Box<[u8]>,
+    pub(crate) buf: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct ExtractData {
+    pub(crate) url: Box<[u8]>,
+    pub(crate) resolved: Box<[u8]>,
+    pub(crate) json: Option<ExtractDataJson>,
+    /// Integrity hash computed from the raw tarball bytes.
+    /// Used for HTTPS/local tarball dependencies where the hash
+    /// is not available from a registry manifest.
+    pub(crate) integrity: Integrity,
+}
+
+/// `path` is an owned, growable buffer. An earlier draft modelled it as a
+/// borrowed `*const [u8]` raw slice with `Copy` semantics, which broke
+/// ownership: callers push into this buffer; the raw-ptr version cannot grow
+/// and aliases caller memory with no lifetime. Own the buffer.
+#[derive(Clone, Default)]
+pub struct DependencyInstallContext {
+    pub(crate) tree_id: lockfile::tree::Id,
+    pub(crate) path: Vec<u8>,
+    pub(crate) dependency_id: DependencyID,
+}
+
+#[derive(Clone)]
+pub enum TaskCallbackContext {
+    Dependency(DependencyID),
+    DependencyInstallContext(DependencyInstallContext),
+    IsolatedPackageInstallContext(isolated_install::EntryId),
+    RootDependency(DependencyID),
+    RootRequestId(PackageID),
+    /// Install phase, parked on a git clone. `dependency_id` may resolve to another package.
+    GitCheckout {
+        dependency_id: DependencyID,
+        package_id: PackageID,
+    },
+}
+
+// One per waiter in `task_queue`.
+const _: () = assert!(core::mem::size_of::<TaskCallbackContext>() == 32);
+
+// We can't know all the packages we need until we've downloaded all the packages
+// The easy way would be:
+// 1. Download all packages, parsing their dependencies and enqueuing all dependencies for resolution
+// 2.

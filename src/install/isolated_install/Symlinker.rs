@@ -1,0 +1,186 @@
+use bun_core::{ZStr, strings};
+use bun_paths::Path;
+use bun_sys::{self, Errno, Fd, FdDirExt, FdExt};
+
+/// Which path the link stores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkForm {
+    /// `target`
+    Relative,
+    /// Windows only: `fallback_junction_target`. `LinkedNodeModules::resolve` explains why.
+    Absolute,
+}
+
+pub(crate) struct Symlinker<'a> {
+    pub(crate) dest: &'a ZStr,
+    pub(crate) target: &'a ZStr,
+    /// The directories of `dest` after `dest[..real_len]` may be links that came with the project.
+    pub(crate) real_len: usize,
+    /// When greater than `real_len`, `dest[..node_modules_len]` is a workspace's `node_modules`. If
+    /// that folder is a symlink, `ensure_symlink` fails with `ELOOP` before writing anything.
+    pub(crate) node_modules_len: usize,
+    /// True if `dest` is inside a symlinked `node_modules` (see `LinkedNodeModules`). A file or
+    /// directory that is already at `dest` is then kept, and linking fails.
+    pub(crate) is_behind_link: bool,
+    pub(crate) form: LinkForm,
+    #[cfg(windows)]
+    pub(crate) fallback_junction_target: &'a ZStr,
+}
+
+impl Symlinker<'_> {
+    /// True if it looked at a directory, which may be gone now.
+    fn remove_planted_parents(&mut self) -> bun_sys::Result<bool> {
+        let parent = bun_paths::dirname(self.dest);
+        let Some(parent) = parent.filter(|dir| dir.len() > self.real_len) else {
+            return Ok(false);
+        };
+        if self.real_len < self.node_modules_len {
+            let node_modules = Path::from(&self.dest[..self.node_modules_len]);
+            if crate::prune::LinkedNodeModules::is_at(&node_modules) == Some(true) {
+                return Err(bun_sys::Error::from_code(Errno::ELOOP, bun_sys::Tag::lstat));
+            }
+            self.real_len = self.node_modules_len;
+        }
+        crate::prune::remove_planted_links(parent, self.real_len)?;
+        self.real_len = parent.len();
+        Ok(true)
+    }
+
+    pub(crate) fn symlink(&self) -> bun_sys::Result<()> {
+        #[cfg(windows)]
+        {
+            let fallback = self.fallback_junction_target;
+            if self.form == LinkForm::Absolute {
+                return bun_sys::symlink_or_junction(self.dest, fallback, None);
+            }
+            return bun_sys::symlink_or_junction(self.dest, self.target, Some(fallback));
+        }
+        #[cfg(not(windows))]
+        {
+            return bun_sys::symlink(self.target, self.dest);
+        }
+    }
+
+    // Ok(true) when a link was written.
+    pub(crate) fn ensure_symlink(&mut self, strategy: Strategy) -> bun_sys::Result<bool> {
+        self.ensure(strategy, true)
+    }
+
+    /// If `may_retry` is set and `symlink` fails with `EEXIST` right after `readlink` found nothing
+    /// at `dest`, this runs once more to check what appeared there.
+    fn ensure(&mut self, strategy: Strategy, may_retry: bool) -> bun_sys::Result<bool> {
+        match strategy {
+            Strategy::ExpectMissing => {
+                self.remove_planted_parents()?;
+                let Err(symlink_err1) = self.symlink() else {
+                    return Ok(true);
+                };
+                match symlink_err1.get_errno() {
+                    Errno::ENOENT => {
+                        let Some(dest_parent) = bun_paths::dirname(self.dest) else {
+                            return Err(symlink_err1);
+                        };
+                        let _ = Fd::cwd().make_path(dest_parent);
+                    }
+                    Errno::EEXIST if !self.is_behind_link => {
+                        let _ = Fd::cwd().delete_tree(self.dest);
+                    }
+                    _ => return Err(symlink_err1),
+                }
+                self.symlink().map(|()| true)
+            }
+            Strategy::ExpectExisting => {
+                let mut current_link_buf = bun_paths::path_buffer_pool::get();
+                let current_link_len = match bun_sys::readlink(self.dest, &mut current_link_buf) {
+                    Ok(len) => len,
+                    Err(readlink_err) => {
+                        if self.remove_planted_parents()? {
+                            return self.ensure(strategy, may_retry);
+                        }
+                        return match readlink_err.get_errno() {
+                            Errno::ENOENT => {
+                                let mut linked = self.symlink();
+                                if linked
+                                    .as_ref()
+                                    .is_err_and(|err| err.get_errno() == Errno::ENOENT)
+                                    && let Some(dest_parent) = bun_paths::dirname(self.dest)
+                                {
+                                    let _ = Fd::cwd().make_path(dest_parent);
+                                    linked = self.symlink();
+                                }
+                                match linked {
+                                    // Another install made it since the readlink.
+                                    Err(err) if may_retry && err.get_errno() == Errno::EEXIST => {
+                                        self.ensure(strategy, false)
+                                    }
+                                    linked => linked.map(|()| true),
+                                }
+                            }
+                            // Keep the copy that `bun patch <pkg>` made, or a mount point (EBUSY).
+                            _ => {
+                                let Ok(package_json) =
+                                    Path::from_parts(&[self.dest, b"package.json"]).check_len()
+                                else {
+                                    return Err(bun_sys::Error::from_code(
+                                        Errno::ENAMETOOLONG,
+                                        bun_sys::Tag::access,
+                                    ));
+                                };
+                                if bun_sys::exists_z(&package_json) {
+                                    return Ok(false);
+                                }
+                                if !self.is_behind_link {
+                                    if bun_sys::rmdir(self.dest)
+                                        .is_err_and(|err| err.get_errno() == Errno::EBUSY)
+                                    {
+                                        return Ok(false);
+                                    }
+                                    let _ = Fd::cwd().delete_tree(self.dest);
+                                }
+                                return self.symlink().map(|()| true);
+                            }
+                        };
+                    }
+                };
+                let mut current_link: &[u8] = &current_link_buf[..current_link_len];
+
+                // A junction's target has a trailing slash.
+                current_link = bun_paths::without_trailing_sep(current_link);
+
+                let is_current = |target: &[u8]| {
+                    strings::eql_long(current_link, bun_paths::without_trailing_sep(target))
+                };
+
+                if self.form == LinkForm::Relative && is_current(self.target) {
+                    return Ok(false);
+                }
+
+                #[cfg(windows)]
+                {
+                    if is_current(self.fallback_junction_target) {
+                        return Ok(false);
+                    }
+                }
+
+                if self.remove_planted_parents()? {
+                    return self.ensure(strategy, may_retry);
+                }
+
+                // The wrong package. On Windows a directory link, dangling or not, needs rmdir.
+                if cfg!(not(windows))
+                    || bun_sys::rmdir(self.dest).is_err_and(|err| err.get_errno() == Errno::EPERM)
+                {
+                    let _ = bun_sys::unlink(self.dest);
+                }
+
+                return self.symlink().map(|()| true);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Strategy {
+    ExpectExisting,
+    ExpectMissing,
+}

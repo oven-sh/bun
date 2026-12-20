@@ -1,0 +1,1364 @@
+//! Shared install↔resolver type surface.
+//!
+//! MOVE_DOWN from `bun_install` so `bun_resolver` can spell these types
+//! without an upward dep edge (resolver→install would cycle through
+//! install→resolver). The behaviourful `PackageManager` itself stays in
+//! `bun_install`; the resolver talks to it through the [`AutoInstaller`]
+//! trait below, which `bun_install::PackageManager` implements
+//! (`bun_install::auto_installer`).
+//!
+//! Every value type here is the SINGLE canonical definition — `bun_install`
+//! re-exports them (`pub use bun_install_types::…`); there is exactly one
+//! nominal type per name.
+
+use core::cmp::Ordering;
+use core::marker::PhantomData;
+
+use bun_core::strings;
+use bun_semver::version::VersionInt;
+use bun_semver::{
+    self as semver, ExternalString, String as SemverString, Version as SemverVersion,
+};
+
+/// Whether the install fails without a package.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Requirement {
+    /// A failure is not an error.
+    #[default]
+    Optional,
+    /// A failure is an error.
+    Required,
+}
+
+// ─── Identity ─────────────────────────────────────────────────────────────
+
+bun_collections::define_id! {
+    /// A row of `Lockfile::packages`.
+    pub struct PackageID;
+}
+bun_collections::define_id! {
+    /// A row of `Buffers::dependencies` and of `Buffers::resolutions`.
+    pub struct DependencyID;
+}
+bun_collections::define_optional_id! {
+    /// What a dependency resolved to.
+    pub struct OptionalPackageID(PackageID);
+}
+bun_collections::define_optional_id! {
+    pub struct OptionalDependencyID(DependencyID);
+}
+impl PackageID {
+    pub const ROOT: Self = Self::new(0);
+}
+pub type PackageNameHash = u64;
+pub type TruncatedPackageNameHash = u32;
+
+// ─── ExternalSlice ────────────────────────────────────────────────────────
+// An `(off, len)` index pair into a
+// flat backing buffer (lockfile string-bytes / dependencies / resolutions).
+// Generic over element type; storage is two u32s with a phantom marker.
+
+#[repr(C)]
+pub struct ExternalSlice<T> {
+    pub off: u32,
+    pub len: u32,
+    _marker: PhantomData<T>,
+}
+
+// SAFETY: two `u32`s, whatever `T` is.
+unsafe impl<T> bun_core::Zeroable for ExternalSlice<T> {}
+// SAFETY: two `u32`s, whatever `T` is.
+unsafe impl<T: 'static> bun_core::NoUninit for ExternalSlice<T> {}
+// SAFETY: two `u32`s, whatever `T` is.
+unsafe impl<T: 'static> bun_core::AnyBitPattern for ExternalSlice<T> {}
+
+// Manual impls: the `(off, len)` pair is unconditionally
+// copyable/comparable regardless of `Type`. `#[derive]` would add spurious
+// `T: Copy/Clone/Default/PartialEq` bounds via `PhantomData<T>`, breaking
+// by-value `self` methods for non-`Copy` element types (e.g. `Dependency`).
+impl<T> Copy for ExternalSlice<T> {}
+impl<T> Clone for ExternalSlice<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Default for ExternalSlice<T> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            off: 0,
+            len: 0,
+            _marker: PhantomData,
+        }
+    }
+}
+impl<T> PartialEq for ExternalSlice<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.off == other.off && self.len == other.len
+    }
+}
+impl<T> Eq for ExternalSlice<T> {}
+impl<T> core::fmt::Debug for ExternalSlice<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExternalSlice")
+            .field("off", &self.off)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl<T> ExternalSlice<T> {
+    #[inline]
+    pub const fn new(off: u32, len: u32) -> Self {
+        Self {
+            off,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
+    pub const INVALID: Self = Self {
+        off: u32::MAX,
+        len: u32::MAX,
+        _marker: PhantomData,
+    };
+
+    #[inline]
+    pub fn is_invalid(self) -> bool {
+        self.off == u32::MAX && self.len == u32::MAX
+    }
+
+    /// Checks an offset and length that were read from a file. Call it before calling `get`.
+    #[inline]
+    pub fn is_within(self, in_: &[T]) -> bool {
+        self.off as usize + self.len as usize <= in_.len()
+    }
+
+    #[inline]
+    pub fn get(self, in_: &[T]) -> &[T] {
+        // Compute the sum in usize so
+        // the release-mode clamp applies instead of a debug u32-overflow panic.
+        let end = in_.len().min(self.off as usize + self.len as usize);
+        debug_assert!(self.off as usize + self.len as usize <= in_.len());
+        &in_[self.off as usize..end]
+    }
+
+    #[inline]
+    pub fn mut_(self, in_: &mut [T]) -> &mut [T] {
+        let end = in_.len().min(self.off as usize + self.len as usize);
+        debug_assert!(self.off as usize + self.len as usize <= in_.len());
+        &mut in_[self.off as usize..end]
+    }
+
+    #[inline]
+    pub fn begin(self) -> u32 {
+        self.off
+    }
+
+    #[inline]
+    pub fn end(self) -> u32 {
+        self.off + self.len
+    }
+
+    pub fn init(buf: &[T], in_: &[T]) -> Self {
+        // if cfg!(debug_assertions) {
+        //     debug_assert!(buf.as_ptr() as usize <= in_.as_ptr() as usize);
+        //     debug_assert!((in_.as_ptr() as usize + in_.len()) <= (buf.as_ptr() as usize + buf.len()));
+        // }
+        Self {
+            off: ((in_.as_ptr() as usize - buf.as_ptr() as usize) / core::mem::size_of::<T>())
+                as u32,
+            len: in_.len() as u32,
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// What a table with one row for each [`DependencyID`] holds.
+pub trait DependencyColumn {}
+impl DependencyColumn for Dependency {}
+impl DependencyColumn for OptionalPackageID {}
+
+impl<T: DependencyColumn> ExternalSlice<T> {
+    #[inline]
+    pub fn contains(self, id: DependencyID) -> bool {
+        id.get() >= self.off && (id.get() as u64) < self.len as u64 + self.off as u64
+    }
+
+    #[inline]
+    pub fn ids(self) -> impl DoubleEndedIterator<Item = DependencyID> + ExactSizeIterator + Clone {
+        (self.begin()..self.end()).map(DependencyID::new)
+    }
+
+    /// This slice's rows of another table, with their ids.
+    #[inline]
+    pub fn rows_of<U>(
+        self,
+        table: &bun_collections::IdSlice<DependencyID, U>,
+    ) -> impl Iterator<Item = (DependencyID, &U)> {
+        (self.ids()).zip(&table.raw()[self.begin() as usize..self.end() as usize])
+    }
+
+    /// The id of the row at `index` in this slice.
+    #[inline]
+    pub fn at(self, index: usize) -> DependencyID {
+        DependencyID::new(self.off + index as u32)
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct ExternalStringMap {
+    pub name: ExternalStringList,
+    pub value: ExternalStringList,
+}
+
+pub type ExternalStringList = ExternalSlice<ExternalString>;
+pub type ExternalPackageNameHashList = ExternalSlice<PackageNameHash>;
+pub type VersionSlice = ExternalSlice<SemverVersion>;
+pub type DependencySlice = ExternalSlice<Dependency>;
+pub type ResolutionSlice = ExternalSlice<OptionalPackageID>;
+
+// ─── Dependency / Behavior ────────────────────────────────────────────────
+
+pub mod behavior {
+    bitflags::bitflags! {
+        /// Bit 0 and
+        /// bit 7 are reserved so the on-disk
+        /// lockfile encoding stays byte-compatible.
+        #[repr(transparent)]
+        #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct Behavior: u8 {
+            const PROD      = 1 << 1;
+            const OPTIONAL  = 1 << 2;
+            const DEV       = 1 << 3;
+            const PEER      = 1 << 4;
+            const WORKSPACE = 1 << 5;
+            /// Is not set for transitive bundled dependencies
+            const BUNDLED   = 1 << 6;
+        }
+    }
+}
+pub use behavior::Behavior;
+
+impl Behavior {
+    /// (name, getter) table over the named flag bits (skipping the reserved
+    /// bit-0 and bit-7 padding bits). Used by debug JSON serialization in
+    /// place of field reflection.
+    pub const NAMED_FLAGS: &'static [(&'static str, fn(&Behavior) -> bool)] = &[
+        ("prod", |b| b.contains(Behavior::PROD)),
+        ("optional", |b| b.contains(Behavior::OPTIONAL)),
+        ("dev", |b| b.contains(Behavior::DEV)),
+        ("peer", |b| b.contains(Behavior::PEER)),
+        ("workspace", |b| b.contains(Behavior::WORKSPACE)),
+        ("bundled", |b| b.contains(Behavior::BUNDLED)),
+    ];
+
+    #[inline]
+    pub fn is_prod(self) -> bool {
+        self.contains(Self::PROD)
+    }
+    /// Peer-optionals are reported separately.
+    #[inline]
+    pub fn is_optional(self) -> bool {
+        self.contains(Self::OPTIONAL) && !self.contains(Self::PEER)
+    }
+    #[inline]
+    pub fn is_optional_peer(self) -> bool {
+        self.contains(Self::OPTIONAL) && self.contains(Self::PEER)
+    }
+    #[inline]
+    pub fn is_dev(self) -> bool {
+        self.contains(Self::DEV)
+    }
+    #[inline]
+    pub fn is_peer(self) -> bool {
+        self.contains(Self::PEER)
+    }
+    #[inline]
+    pub fn is_workspace(self) -> bool {
+        self.contains(Self::WORKSPACE)
+    }
+    #[inline]
+    pub fn is_bundled(self) -> bool {
+        self.contains(Self::BUNDLED)
+    }
+    #[inline]
+    pub fn includes(self, rhs: Self) -> bool {
+        self.intersects(rhs)
+    }
+    #[inline]
+    pub fn is_required(self) -> bool {
+        !self.is_optional()
+    }
+    #[inline]
+    pub fn requirement(self) -> Requirement {
+        if self.is_optional() {
+            Requirement::Optional
+        } else {
+            Requirement::Required
+        }
+    }
+
+    #[inline]
+    pub fn add(self, kind: Behavior) -> Behavior {
+        self | kind
+    }
+
+    /// Named `with` so it doesn't collide with `bitflags::Flags::set`.
+    #[inline]
+    pub fn with(self, kind: Behavior, value: bool) -> Behavior {
+        let mut new = self;
+        new.set(kind, value);
+        new
+    }
+
+    /// Toggles the OPTIONAL bit in place.
+    #[inline]
+    pub fn set_optional(&mut self, value: bool) {
+        self.set(Behavior::OPTIONAL, value);
+    }
+
+    pub fn is_enabled(self, features: Features) -> bool {
+        self.is_prod()
+            || (features.optional_dependencies && self.is_optional())
+            || (features.dev_dependencies && self.is_dev())
+            || (features.peer_dependencies && self.is_peer())
+            || (features.workspaces && self.is_workspace())
+    }
+
+    /// False when the installers filter the dependency, and with it everything below.
+    #[inline]
+    pub fn is_placed(self, features: Features) -> bool {
+        !self.is_bundled() && self.is_enabled(features)
+    }
+
+    pub fn cmp(self, rhs: Self) -> core::cmp::Ordering {
+        use core::cmp::Ordering::*;
+        if self == rhs {
+            return Equal;
+        }
+        // ensure workspaces are placed at the beginning
+        if self.is_workspace() != rhs.is_workspace() {
+            return if self.is_workspace() { Less } else { Greater };
+        }
+        if self.is_dev() != rhs.is_dev() {
+            return if self.is_dev() { Less } else { Greater };
+        }
+        if self.is_optional() != rhs.is_optional() {
+            return if self.is_optional() { Less } else { Greater };
+        }
+        if self.is_prod() != rhs.is_prod() {
+            return if self.is_prod() { Less } else { Greater };
+        }
+        if self.is_peer() != rhs.is_peer() {
+            return if self.is_peer() { Less } else { Greater };
+        }
+        Equal
+    }
+}
+
+const _: () = assert!(Behavior::PROD.bits() == (1 << 1));
+const _: () = assert!(Behavior::OPTIONAL.bits() == (1 << 2));
+const _: () = assert!(Behavior::DEV.bits() == (1 << 3));
+const _: () = assert!(Behavior::PEER.bits() == (1 << 4));
+const _: () = assert!(Behavior::WORKSPACE.bits() == (1 << 5));
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")] // "npm"/"dist_tag"/"github"/...
+#[repr(u8)]
+pub enum DependencyVersionTag {
+    #[default]
+    Uninitialized = 0,
+    /// Semver range
+    Npm = 1,
+    /// NPM dist tag, e.g. "latest"
+    DistTag = 2,
+    /// URI to a .tgz or .tar.gz
+    Tarball = 3,
+    /// Local folder
+    Folder = 4,
+    /// link:path
+    Symlink = 5,
+    /// Local path specified under `workspaces`
+    Workspace = 6,
+    /// Git Repository (via `git` CLI)
+    Git = 7,
+    /// GitHub Repository (via REST API)
+    Github = 8,
+    Catalog = 9,
+}
+
+#[derive(Clone, Copy)]
+pub enum URI {
+    Local(SemverString),
+    Remote(SemverString),
+}
+
+impl URI {
+    pub(crate) fn eql(lhs: URI, rhs: URI, lhs_buf: &[u8], rhs_buf: &[u8]) -> bool {
+        match (lhs, rhs) {
+            (URI::Local(l), URI::Local(r)) | (URI::Remote(l), URI::Remote(r)) => {
+                strings::eql_long(l.slice(lhs_buf), r.slice(rhs_buf))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct NpmInfo {
+    pub name: SemverString,
+    pub version: semver::query::Group,
+    pub is_alias: bool,
+}
+
+impl NpmInfo {
+    pub fn eql(&self, that: &NpmInfo, this_buf: &[u8], that_buf: &[u8]) -> bool {
+        self.name.eql(that.name, this_buf, that_buf) && self.version.eql(&that.version)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TagInfo {
+    pub name: SemverString,
+    pub tag: SemverString,
+}
+
+#[derive(Clone, Copy)]
+pub struct TarballInfo {
+    pub uri: URI,
+    pub package_name: SemverString,
+}
+
+impl TarballInfo {
+    pub fn eql(&self, that: &TarballInfo, this_buf: &[u8], that_buf: &[u8]) -> bool {
+        URI::eql(self.uri, that.uri, this_buf, that_buf)
+    }
+}
+
+/// In the order of [`DependencyVersionTag`].
+#[derive(Default, Clone, bun_core::EnumTag)]
+#[enum_tag(existing = DependencyVersionTag)]
+#[repr(u8)]
+pub enum DependencyVersionValue {
+    #[default]
+    Uninitialized,
+    Npm(NpmInfo),
+    DistTag(TagInfo),
+    Tarball(TarballInfo),
+    Folder(SemverString),
+    /// Equivalent to npm link
+    Symlink(SemverString),
+    Workspace(SemverString),
+    Git(Repository),
+    Github(Repository),
+    /// dep version without 'catalog:' protocol — empty string == default catalog
+    Catalog(SemverString),
+}
+
+#[derive(Default, Clone)]
+pub struct DependencyVersion {
+    pub literal: SemverString,
+    pub value: DependencyVersionValue,
+}
+
+impl DependencyVersion {
+    #[inline]
+    pub fn tag(&self) -> DependencyVersionTag {
+        self.value.tag()
+    }
+
+    #[inline]
+    pub fn try_npm(&self) -> Option<&NpmInfo> {
+        match &self.value {
+            DependencyVersionValue::Npm(npm) => Some(npm),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_npm_alias(&self) -> bool {
+        self.try_npm().is_some_and(|npm| npm.is_alias)
+    }
+
+    /// Returns false for non-npm tags.
+    #[inline]
+    pub fn is_exact_npm(&self) -> bool {
+        self.try_npm().is_some_and(|n| n.version.is_exact())
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Dependency {
+    pub name_hash: PackageNameHash,
+    pub name: SemverString,
+    pub version: DependencyVersion,
+    pub behavior: Behavior,
+}
+
+impl Dependency {
+    /// Sorting order for dependencies is:
+    /// 1. [`workspaces`, `devDependencies`, `optionalDependencies`, `dependencies`, `peerDependencies`]
+    /// 2. name ASC
+    /// "name" must be ASC so that later, when we rebuild the lockfile, we
+    /// insert it back in reverse order without an extra sorting pass.
+    ///
+    /// Lives here so the lockfile
+    /// stringifier (`bun.lock.rs`) can sort `&[Dependency]` without an upward
+    /// `bun_install` edge or an extension trait.
+    pub fn cmp(string_buf: &[u8], lhs: &Dependency, rhs: &Dependency) -> Ordering {
+        let behavior = lhs.behavior.cmp(rhs.behavior);
+        if behavior != Ordering::Equal {
+            return behavior;
+        }
+        lhs.name.slice(string_buf).cmp(rhs.name.slice(string_buf))
+    }
+}
+
+// ─── npm::{Negatable, OperatingSystem, Libc, Architecture} ────────────────
+// MOVE_DOWN from `bun_install::npm` so both
+// `bun_resolver` (package.json `os`/`cpu` arrays) and `bun_install` (manifest
+// parsing, lockfile serialization) name the SAME bit-layout. The bit positions
+// are load-bearing — they round-trip through `bun.lock` and the npm manifest
+// cache; the bit values start at `1 << 1` (bit 0 is never set).
+
+/// Common shape of [`OperatingSystem`]/[`Architecture`]/[`Libc`].
+pub trait NegatableEnum: Copy + Eq {
+    type Int: 'static
+        + Copy
+        + Eq
+        + core::ops::BitOr<Output = Self::Int>
+        + core::ops::BitAnd<Output = Self::Int>
+        + core::ops::Not<Output = Self::Int>
+        + Default;
+    const NONE: Self;
+    const ALL: Self;
+    const ALL_VALUE: Self::Int;
+    /// Length-gated exact match.
+    fn lookup_name(key: &[u8]) -> Option<Self::Int>;
+    fn name_map_kvs() -> &'static [(&'static [u8], Self::Int)];
+    fn has(self, other: Self::Int) -> bool;
+    fn to_raw(self) -> Self::Int;
+    fn from_raw(n: Self::Int) -> Self;
+}
+
+/// Accumulates an `os`/`cpu`/`libc`
+/// allowlist+blocklist from package.json string arrays, then collapses to a
+/// single bitset via [`combine`](Self::combine).
+#[derive(Clone, Copy)]
+pub struct Negatable<T: NegatableEnum> {
+    pub(crate) added: T,
+    pub(crate) removed: T,
+    pub had_wildcard: bool,
+    pub had_unrecognized_values: bool,
+}
+
+impl<T: NegatableEnum> Default for Negatable<T> {
+    fn default() -> Self {
+        Self {
+            added: T::NONE,
+            removed: T::NONE,
+            had_wildcard: false,
+            had_unrecognized_values: false,
+        }
+    }
+}
+
+impl<T: NegatableEnum> Negatable<T> {
+    // https://github.com/pnpm/pnpm/blob/1f228b0aeec2ef9a2c8577df1d17186ac83790f9/config/package-is-installable/src/checkPlatform.ts#L56-L86
+    // https://github.com/npm/cli/blob/fefd509992a05c2dfddbe7bc46931c42f1da69d7/node_modules/npm-install-checks/lib/index.js#L2-L96
+    pub fn combine(self) -> T {
+        let added = if self.had_wildcard {
+            T::ALL_VALUE
+        } else {
+            self.added.to_raw()
+        };
+        let removed = self.removed.to_raw();
+        let zero = T::Int::default();
+
+        // If none were added or removed, all are allowed
+        if added == zero && removed == zero {
+            if self.had_unrecognized_values {
+                return T::NONE;
+            }
+            // []
+            return T::ALL;
+        }
+
+        // If none were added, but some were removed, return the inverse of the removed
+        if added == zero && removed != zero {
+            // ["!linux", "!darwin"]
+            return T::from_raw(T::ALL_VALUE & !removed);
+        }
+
+        if removed == zero {
+            // ["linux", "darwin"]
+            return T::from_raw(added);
+        }
+
+        // - ["linux", "!darwin"]
+        T::from_raw(added & !removed)
+    }
+
+    pub fn apply(&mut self, str: &[u8]) {
+        if str.is_empty() {
+            return;
+        }
+
+        if str == b"any" {
+            self.had_wildcard = true;
+            return;
+        }
+
+        if str == b"none" {
+            self.had_unrecognized_values = true;
+            return;
+        }
+
+        let is_not = str[0] == b'!';
+        let offset: usize = is_not as usize;
+
+        let Some(field) = T::lookup_name(&str[offset..]) else {
+            if !is_not {
+                self.had_unrecognized_values = true;
+            }
+            return;
+        };
+
+        // Applying a recognised token resets `had_wildcard` /
+        // `had_unrecognized_values` to their defaults, so `["any","linux"]`
+        // collapses to LINUX (wildcard cleared).
+        if is_not {
+            *self = Self {
+                added: self.added,
+                removed: T::from_raw(self.removed.to_raw() | field),
+                ..Default::default()
+            };
+        } else {
+            *self = Self {
+                added: T::from_raw(self.added.to_raw() | field),
+                removed: self.removed,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// writes to a one line json array with a trailing comma and space, or writes a string
+    pub fn to_json(field: T, writer: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        if field == T::NONE {
+            // [] means everything, so unrecognized value
+            return writer.write_str(r#""none""#);
+        }
+
+        let kvs = T::name_map_kvs();
+        let mut removed: u8 = 0;
+        for kv in kvs {
+            if !field.has(kv.1) {
+                removed += 1;
+            }
+        }
+        let included = kvs.len() - usize::from(removed);
+        let print_included = usize::from(removed) > kvs.len() - usize::from(removed);
+
+        let one = (print_included && included == 1) || (!print_included && removed == 1);
+
+        if !one {
+            writer.write_str("[ ")?;
+        }
+
+        for kv in kvs {
+            let has = field.has(kv.1);
+            if has && print_included {
+                write!(writer, r#""{}""#, bstr::BStr::new(kv.0))?;
+                if one {
+                    return Ok(());
+                }
+                writer.write_str(", ")?;
+            } else if !has && !print_included {
+                write!(writer, r#""!{}""#, bstr::BStr::new(kv.0))?;
+                if one {
+                    return Ok(());
+                }
+                writer.write_str(", ")?;
+            }
+        }
+
+        writer.write_char(']')
+    }
+}
+
+/// Provided as a blanket ext so each enum doesn't repeat the constructor.
+pub trait NegatableExt: NegatableEnum {
+    #[inline]
+    fn negatable(self) -> Negatable<Self> {
+        Negatable {
+            added: self,
+            removed: Self::NONE,
+            had_wildcard: false,
+            had_unrecognized_values: false,
+        }
+    }
+}
+impl<T: NegatableEnum> NegatableExt for T {}
+
+// ─── negatable_names! ─────────────────────────────────────────────────────
+// Single source of truth for the name↔bit table of a `NegatableEnum` newtype.
+//
+// A hand-maintained `NAME_MAP_KVS` const + a separate lookup table per type
+// would be two parallel tables with an add-a-variant-forget-the-other drift
+// hazard.
+//
+// This macro keeps the single-source property: caller supplies ONE
+// `b"name" => BIT` list (already in `(key.len asc, bytewise asc)` order — that
+// order is LOAD-BEARING: `Negatable::to_json` iterates it to serialize bun.lock
+// `"os"/"cpu"/"libc"` arrays, whose byte order is part of the lockfile
+// output format).
+// The macro then expands BOTH the inherent `NAME_MAP_KVS` const (kept inherent
+// so non-trait callers like `lockfile_json_stringify_for_debugging` still
+// path-qualify it) AND the full `NegatableEnum` impl, whose `lookup_name`
+// delegates to a `comptime_string_map!` built from the same list (length
+// dispatch + constant-length word compares).
+macro_rules! negatable_names {
+    ($ty:ident : $int:ty, $map:ident => [ $( $key:literal => $bit:ident ),+ $(,)? ]) => {
+        bun_core::comptime_string_map! {
+            static $map: $int = { $( $key => <$ty>::$bit ),+ };
+        }
+        impl $ty {
+            pub const NAME_MAP_KVS: &'static [(&'static [u8], $int)] =
+                &[ $( ($key, <$ty>::$bit) ),+ ];
+        }
+        impl NegatableEnum for $ty {
+            type Int = $int;
+            const NONE: Self = <$ty>::NONE;
+            const ALL: Self = <$ty>::ALL;
+            const ALL_VALUE: $int = <$ty>::ALL_VALUE;
+            #[inline]
+            fn lookup_name(key: &[u8]) -> Option<$int> {
+                $map.get(key).copied()
+            }
+            #[inline] fn name_map_kvs() -> &'static [(&'static [u8], $int)] { <$ty>::NAME_MAP_KVS }
+            #[inline] fn has(self, other: $int) -> bool { <$ty>::has(self, other) }
+            #[inline] fn to_raw(self) -> $int { self.0 }
+            #[inline] fn from_raw(n: $int) -> Self { Self(n) }
+        }
+    };
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+
+/// https://nodejs.org/api/os.html#osplatform
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct OperatingSystem(pub u16);
+
+impl OperatingSystem {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self(Self::ALL_VALUE);
+
+    pub(crate) const AIX: u16 = 1 << 1;
+    pub(crate) const DARWIN: u16 = 1 << 2;
+    pub(crate) const FREEBSD: u16 = 1 << 3;
+    pub(crate) const LINUX: u16 = 1 << 4;
+    pub(crate) const OPENBSD: u16 = 1 << 5;
+    pub(crate) const SUNOS: u16 = 1 << 6;
+    pub const WIN32: u16 = 1 << 7;
+    pub(crate) const ANDROID: u16 = 1 << 8;
+
+    pub const ALL_VALUE: u16 = Self::AIX
+        | Self::DARWIN
+        | Self::FREEBSD
+        | Self::LINUX
+        | Self::OPENBSD
+        | Self::SUNOS
+        | Self::WIN32
+        | Self::ANDROID;
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    pub const CURRENT: Self = Self(Self::LINUX);
+    #[cfg(target_os = "android")]
+    pub const CURRENT: Self = Self(Self::ANDROID);
+    #[cfg(target_os = "macos")]
+    pub const CURRENT: Self = Self(Self::DARWIN);
+    #[cfg(windows)]
+    pub const CURRENT: Self = Self(Self::WIN32);
+    #[cfg(target_os = "freebsd")]
+    pub const CURRENT: Self = Self(Self::FREEBSD);
+
+    // NB: NODE not NPM — package.json `os` field uses process.platform values
+    // ("win32").
+
+    #[inline]
+    pub fn is_match(self, target: Self) -> bool {
+        (self.0 & target.0) != 0
+    }
+    #[inline]
+    pub fn has(self, other: u16) -> bool {
+        (self.0 & other) != 0
+    }
+    #[inline]
+    pub fn negatable(self) -> Negatable<Self> {
+        NegatableExt::negatable(self)
+    }
+}
+
+negatable_names! { OperatingSystem: u16, OPERATING_SYSTEM_NAMES => [
+    b"aix" => AIX, b"linux" => LINUX, b"sunos" => SUNOS, b"win32" => WIN32,
+    b"darwin" => DARWIN, b"android" => ANDROID, b"freebsd" => FREEBSD, b"openbsd" => OPENBSD,
+] }
+
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Unlike `os`/`cpu`, zero is "not declared": such a package installs on every libc.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Libc(pub u8);
+
+impl Libc {
+    pub const NONE: Self = Self(0);
+    pub(crate) const ALL: Self = Self(Self::ALL_VALUE);
+
+    pub(crate) const GLIBC: u8 = 1 << 1;
+    pub(crate) const MUSL: u8 = 1 << 2;
+
+    pub(crate) const ALL_VALUE: u8 = Self::GLIBC | Self::MUSL;
+
+    /// The musl build is a separate binary, so the build target is the host libc.
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    pub const CURRENT: Self = Self(Self::MUSL);
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    pub const CURRENT: Self = Self(Self::GLIBC);
+    #[cfg(not(target_os = "linux"))]
+    pub const CURRENT: Self = Self::ALL;
+
+    /// `self` is the package's declaration, `target` the libc being installed for.
+    #[inline]
+    pub fn is_match(self, target: Self) -> bool {
+        self.0 == 0 || (self.0 & target.0) != 0
+    }
+
+    /// `self` is the target libc (`--libc`), which filters only optional dependencies.
+    #[inline]
+    pub fn for_dependency(self, behavior: Behavior) -> Self {
+        if behavior.is_optional() {
+            self
+        } else {
+            Self::ALL
+        }
+    }
+    #[inline]
+    pub(crate) fn has(self, other: u8) -> bool {
+        (self.0 & other) != 0
+    }
+    /// `"glibc"` / `"musl"` when the package is restricted to exactly one.
+    pub fn single_name(self) -> Option<&'static [u8]> {
+        Self::NAME_MAP_KVS
+            .iter()
+            .find(|(_, bit)| *bit == self.0)
+            .map(|(name, _)| *name)
+    }
+}
+
+negatable_names! { Libc: u8, LIBC_NAMES => [ b"musl" => MUSL, b"glibc" => GLIBC ] }
+
+// ──────────────────────────────────────────────────────────────────────────
+
+/// https://docs.npmjs.com/cli/v8/configuring-npm/package-json#cpu
+/// https://nodejs.org/api/os.html#osarch
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Architecture(pub u16);
+
+impl Architecture {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self(Self::ALL_VALUE);
+
+    pub(crate) const ARM: u16 = 1 << 1;
+    pub(crate) const ARM64: u16 = 1 << 2;
+    pub(crate) const IA32: u16 = 1 << 3;
+    pub(crate) const MIPS: u16 = 1 << 4;
+    pub(crate) const MIPSEL: u16 = 1 << 5;
+    pub(crate) const PPC: u16 = 1 << 6;
+    pub(crate) const PPC64: u16 = 1 << 7;
+    pub(crate) const S390: u16 = 1 << 8;
+    pub(crate) const S390X: u16 = 1 << 9;
+    pub(crate) const X32: u16 = 1 << 10;
+    pub(crate) const X64: u16 = 1 << 11;
+
+    pub const ALL_VALUE: u16 = Self::ARM
+        | Self::ARM64
+        | Self::IA32
+        | Self::MIPS
+        | Self::MIPSEL
+        | Self::PPC
+        | Self::PPC64
+        | Self::S390
+        | Self::S390X
+        | Self::X32
+        | Self::X64;
+
+    #[cfg(target_arch = "aarch64")]
+    pub const CURRENT: Self = Self(Self::ARM64);
+    #[cfg(target_arch = "x86_64")]
+    pub const CURRENT: Self = Self(Self::X64);
+
+    #[inline]
+    pub fn is_match(self, target: Self) -> bool {
+        (self.0 & target.0) != 0
+    }
+    #[inline]
+    pub fn has(self, other: u16) -> bool {
+        (self.0 & other) != 0
+    }
+    #[inline]
+    pub fn negatable(self) -> Negatable<Self> {
+        NegatableExt::negatable(self)
+    }
+}
+
+negatable_names! { Architecture: u16, ARCHITECTURE_NAMES => [
+    b"arm" => ARM, b"ppc" => PPC, b"x32" => X32, b"x64" => X64,
+    b"ia32" => IA32, b"mips" => MIPS, b"s390" => S390,
+    b"arm64" => ARM64, b"ppc64" => PPC64, b"s390x" => S390X, b"mipsel" => MIPSEL,
+] }
+
+// ─── Repository (data) ────────────────────────────────────────────────────
+// MOVE_DOWN from `bun_install::repository` — the on-disk lockfile shape
+// (`extern struct` of five `Semver.String` handles). Install-tier behaviour
+// (git CLI exec, parse, fmt, download/checkout) stays in
+// `bun_install::repository::RepositoryExt`; only data + buffer-relative
+// comparators live here so [`ResolutionValue`] / [`DependencyVersionValue`]
+// name a real type instead of an opaque blob.
+
+#[repr(C)]
+#[derive(Copy, Default)]
+pub struct Repository {
+    pub owner: SemverString,
+    pub repo: SemverString,
+    pub committish: SemverString,
+    pub resolved: SemverString,
+    pub package_name: SemverString,
+}
+
+// Manual `Clone` so the inherent buffer-relative `clone(&self, buf, builder)`
+// below does not collide with a derived `clone(&self)` at method-resolution
+// time for the 2-arg call sites in `bun_install::resolution`.
+impl Clone for Repository {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl Repository {
+    pub fn order(&self, rhs: &Repository, lhs_buf: &[u8], rhs_buf: &[u8]) -> Ordering {
+        let owner_order = self.owner.order(rhs.owner, lhs_buf, rhs_buf);
+        if owner_order != Ordering::Equal {
+            return owner_order;
+        }
+        let repo_order = self.repo.order(rhs.repo, lhs_buf, rhs_buf);
+        if repo_order != Ordering::Equal {
+            return repo_order;
+        }
+        let committish_order = self.committish.order(rhs.committish, lhs_buf, rhs_buf);
+        if committish_order != Ordering::Equal {
+            return committish_order;
+        }
+        // Unconditional so the order stays transitive; an empty `resolved` is
+        // an ordinary value here, not a wildcard like in `eql`.
+        self.resolved.order(rhs.resolved, lhs_buf, rhs_buf)
+    }
+
+    /// Re-interns each field
+    /// into `builder`. Named `clone` so existing `repo.clone(buf, builder)`
+    /// call sites resolve; bitwise copy goes through `Copy`/`*repo`.
+    pub fn clone<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) -> Repository {
+        Repository {
+            owner: builder.append::<SemverString>(self.owner.slice(buf)),
+            repo: builder.append::<SemverString>(self.repo.slice(buf)),
+            committish: builder.append::<SemverString>(self.committish.slice(buf)),
+            resolved: builder.append::<SemverString>(self.resolved.slice(buf)),
+            package_name: builder.append::<SemverString>(self.package_name.slice(buf)),
+        }
+    }
+
+    pub fn eql(&self, rhs: &Repository, lhs_buf: &[u8], rhs_buf: &[u8]) -> bool {
+        if !self.owner.eql(rhs.owner, lhs_buf, rhs_buf) {
+            return false;
+        }
+        if !self.repo.eql(rhs.repo, lhs_buf, rhs_buf) {
+            return false;
+        }
+        if self.resolved.is_empty() || rhs.resolved.is_empty() {
+            return self.committish.eql(rhs.committish, lhs_buf, rhs_buf);
+        }
+        self.resolved.eql(rhs.resolved, lhs_buf, rhs_buf)
+    }
+}
+
+// ─── VersionedURL ─────────────────────────────────────────────────────────
+// Lives here so `bun_install::resolution::Value`
+// can name the `npm` arm's payload without an upward edge.
+
+pub type VersionedURL = VersionedURLType<u64>;
+
+#[repr(C)]
+pub struct VersionedURLType<SemverInt: bun_semver::version::VersionInt> {
+    pub url: SemverString,
+    pub version: bun_semver::VersionType<SemverInt>,
+}
+
+// Manual `Copy`/`Clone` so the inherent buffer-relative `clone(&self, buf,
+// builder)` below does not collide with a derived `clone(&self)` at
+// method-resolution time, and to avoid the spurious `SemverInt: Copy` bound
+// `#[derive]` would add (it is `Copy` via `VersionInt`, but the derive macro
+// can't see through the trait bound).
+impl<SemverInt: bun_semver::version::VersionInt> Copy for VersionedURLType<SemverInt> {}
+impl<SemverInt: bun_semver::version::VersionInt> Clone for VersionedURLType<SemverInt> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<SemverInt: bun_semver::version::VersionInt> Default for VersionedURLType<SemverInt> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            url: SemverString::default(),
+            version: bun_semver::VersionType::default(),
+        }
+    }
+}
+
+impl<SemverInt: bun_semver::version::VersionInt> VersionedURLType<SemverInt> {
+    #[inline]
+    pub fn eql(&self, other: &Self) -> bool {
+        self.version.eql(other.version)
+    }
+
+    #[inline]
+    pub fn order(&self, other: &Self, lhs_buf: &[u8], rhs_buf: &[u8]) -> core::cmp::Ordering {
+        self.version.order(other.version, lhs_buf, rhs_buf)
+    }
+
+    pub fn clone<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) -> Self {
+        Self {
+            version: self.version.append(buf, builder),
+            url: builder.append::<SemverString>(self.url.slice(buf)),
+        }
+    }
+}
+
+impl VersionedURLType<u32> {
+    #[inline]
+    pub fn migrate(self) -> VersionedURLType<u64> {
+        VersionedURLType {
+            url: self.url,
+            version: self.version.migrate(),
+        }
+    }
+}
+
+// ─── Resolution ───────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ResolutionTag {
+    #[default]
+    Uninitialized = 0,
+    Root = 1,
+    Npm = 2,
+    Folder = 4,
+    LocalTarball = 8,
+    Github = 16,
+    Git = 32,
+    Symlink = 64,
+    Workspace = 72,
+    RemoteTarball = 80,
+    SingleFileModule = 100,
+}
+
+/// Every
+/// payload is `()`, a `Semver.String` handle, a [`Repository`], or a
+/// [`VersionedURLType`] — all lower-tier `bun_semver` data, so the real union
+/// lives here (not an opaque `[u64; N]`). `bun_install::resolution` re-exports
+/// this and wraps it with constructors/formatters.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union ResolutionValue<I: VersionInt> {
+    pub uninitialized: (),
+    pub root: (),
+    pub npm: VersionedURLType<I>,
+    pub folder: SemverString,
+    pub local_tarball: SemverString,
+    pub github: Repository,
+    pub git: Repository,
+    pub symlink: SemverString,
+    pub workspace: SemverString,
+    pub remote_tarball: SemverString,
+    pub single_file_module: SemverString,
+}
+
+/// Layout is `{ tag: u8, _pad: [7]u8, value: Value }` so the on-disk lockfile
+/// encoding stays byte-compatible.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Resolution {
+    pub tag: ResolutionTag,
+    pub _padding: [u8; 7],
+    pub value: ResolutionValue<u64>,
+}
+
+// ─── PreinstallState / Features / misc ────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PreinstallState {
+    Unknown = 0,
+    Done,
+    Extract,
+    Extracting,
+    CalcPatchHash,
+    CalcingPatchHash,
+    ApplyPatch,
+    ApplyingPatch,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Features {
+    pub dependencies: bool,
+    pub dev_dependencies: bool,
+    pub optional_dependencies: bool,
+    pub peer_dependencies: bool,
+    pub trusted_dependencies: bool,
+    pub workspaces: bool,
+    pub patched_dependencies: bool,
+    pub check_for_duplicate_dependencies: bool,
+    /// The members' versions are not known to this parse, so a `workspace:` range counts as satisfied.
+    pub unchecked_workspace_ranges: bool,
+}
+impl Default for Features {
+    fn default() -> Self {
+        Self {
+            dependencies: true,
+            dev_dependencies: false,
+            optional_dependencies: false,
+            peer_dependencies: true,
+            trusted_dependencies: false,
+            workspaces: false,
+            patched_dependencies: false,
+            check_for_duplicate_dependencies: false,
+            unchecked_workspace_ranges: false,
+        }
+    }
+}
+
+impl Features {
+    #[inline]
+    pub const fn main() -> Self {
+        Self::MAIN
+    }
+
+    const fn base() -> Self {
+        Self {
+            dependencies: true,
+            dev_dependencies: false,
+            optional_dependencies: false,
+            peer_dependencies: true,
+            trusted_dependencies: false,
+            workspaces: false,
+            patched_dependencies: false,
+            check_for_duplicate_dependencies: false,
+            unchecked_workspace_ranges: false,
+        }
+    }
+
+    pub(crate) const MAIN: Self = Self {
+        check_for_duplicate_dependencies: true,
+        dev_dependencies: true,
+        optional_dependencies: true,
+        trusted_dependencies: true,
+        patched_dependencies: true,
+        workspaces: true,
+        ..Self::base()
+    };
+
+    pub const FOLDER: Self = Self {
+        dev_dependencies: true,
+        optional_dependencies: true,
+        ..Self::base()
+    };
+
+    pub const WORKSPACE: Self = Self {
+        dev_dependencies: true,
+        optional_dependencies: true,
+        trusted_dependencies: true,
+        ..Self::base()
+    };
+
+    pub const LINK: Self = Self {
+        dependencies: false,
+        peer_dependencies: false,
+        ..Self::base()
+    };
+
+    pub const NPM: Self = Self {
+        optional_dependencies: true,
+        ..Self::base()
+    };
+}
+
+// ─── DependencyGroup (lockfile::Package::DependencyGroup) ─────────────────
+//
+// Callers that iterate sections build their OWN ordered slice from the
+// variants below — there is intentionally no single `ALL` array because
+// iteration order is load-bearing and diverges per caller (PackageJSONEditor
+// precedence ≠ migration.rs scan order ≠ `bun pack` edit order).
+
+/// A section of package.json, ordered the way `bun update --interactive` lists them.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyGroup {
+    #[default]
+    Dependencies,
+    Dev,
+    Peer,
+    Optional,
+    Workspaces,
+}
+impl DependencyGroup {
+    /// The four dependency sections, in the order `bun add` looks for an existing entry.
+    pub const FOUR: [Self; 4] = [Self::Dependencies, Self::Dev, Self::Optional, Self::Peer];
+
+    /// The key in package.json.
+    #[inline]
+    pub const fn prop(self) -> &'static [u8] {
+        match self {
+            Self::Dependencies => b"dependencies",
+            Self::Dev => b"devDependencies",
+            Self::Peer => b"peerDependencies",
+            Self::Optional => b"optionalDependencies",
+            Self::Workspaces => b"workspaces",
+        }
+    }
+
+    #[inline]
+    pub const fn behavior(self) -> Behavior {
+        match self {
+            Self::Dependencies => Behavior::PROD,
+            Self::Dev => Behavior::DEV,
+            Self::Peer => Behavior::PEER,
+            Self::Optional => Behavior::OPTIONAL,
+            Self::Workspaces => Behavior::WORKSPACE,
+        }
+    }
+
+    /// Reverse map a [`Behavior`] back to the package.json section. Tests
+    /// dev → optional → peer → prod; falls through to `Dependencies` for
+    /// PROD/WORKSPACE/BUNDLED/empty.
+    #[inline]
+    pub fn for_behavior(b: Behavior) -> Self {
+        if b.is_dev() {
+            Self::Dev
+        } else if b.is_optional() {
+            Self::Optional
+        } else if b.is_peer() {
+            Self::Peer
+        } else {
+            Self::Dependencies
+        }
+    }
+}
+
+// ─── EnqueueResult ────────────────────────────────────────────────────────
+
+pub enum EnqueueResult {
+    Resolution {
+        package_id: PackageID,
+        resolution: Resolution,
+    },
+    NotFound,
+    Failure(bun_core::Error),
+}
+
+// ─── AutoInstaller trait ──────────────────────────────────────────────────
+
+/// Everything `bun_resolver`'s auto-install path needs from
+/// `bun_install::PackageManager` + its `Lockfile`. `bun_install` implements
+/// this for `PackageManager` (see `bun_install::auto_installer`); the
+/// resolver holds `Option<NonNull<dyn AutoInstaller>>` and only enters the
+/// auto-install path when it is set.
+///
+/// No method has a default body — this is a pure capability interface, not a
+/// stub. Calling through an unset `Option` is statically prevented by
+/// `Resolver::use_package_manager()`.
+pub trait AutoInstaller {
+    // ── Lockfile reads ────────────────────────────────────────────────────
+    fn lockfile_package_dependencies(&self, id: PackageID) -> DependencySlice;
+    fn lockfile_package_resolutions(&self, id: PackageID) -> ResolutionSlice;
+    fn lockfile_package_resolution(&self, id: PackageID) -> Resolution;
+    fn lockfile_dependencies_buf(&self) -> &[Dependency];
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID];
+    fn lockfile_string_bytes(&self) -> &[u8];
+    /// `version_buf` holds the strings `version` was parsed against.
+    fn lockfile_resolve(
+        &self,
+        name: &[u8],
+        version: &DependencyVersion,
+        version_buf: &[u8],
+    ) -> Option<PackageID>;
+
+    // ── PackageManager ops ────────────────────────────────────────────────
+    /// Returns the folder that `bun install` would link `name` to: a workspace, or the target of
+    /// `file:` or `link:`. `package_json_dir` is `None` unless the package.json is the project's.
+    fn project_folder(
+        &mut self,
+        name: &[u8],
+        version: &DependencyVersion,
+        version_buf: &[u8],
+        package_json_dir: Option<&[u8]>,
+    ) -> Option<bun_paths::Path>;
+    /// Returns the package's folder in the cache. An npm package that is not cached yet is
+    /// downloaded first, and the call blocks until that finishes.
+    fn path_for_resolution(
+        &mut self,
+        package_id: PackageID,
+        resolution: &Resolution,
+    ) -> core::result::Result<bun_paths::Path, bun_core::Error>;
+    fn get_preinstall_state(&self, package_id: PackageID) -> PreinstallState;
+    /// `package_json_dir` means the same as in `project_folder`. The path of a `file:` tarball is
+    /// relative to it.
+    fn enqueue_dependency_to_root(
+        &mut self,
+        name: &[u8],
+        version: &DependencyVersion,
+        version_buf: &[u8],
+        package_json_dir: Option<&[u8]>,
+        behavior: Behavior,
+    ) -> EnqueueResult;
+
+    // ── Dependency parsing ─────────────────────────────────────────────────
+    // `&mut self`: the manager records an `npm:` alias.
+    fn parse_dependency(
+        &mut self,
+        name: SemverString,
+        name_hash: Option<u64>,
+        version: &[u8],
+        sliced: &bun_semver::SlicedString,
+        log: Option<&bun_ast::Log>,
+    ) -> Option<DependencyVersion>;
+    /// A package's own `version`: records nothing.
+    fn parse_dependency_with_tag(
+        &self,
+        name: SemverString,
+        name_hash: u64,
+        version: &[u8],
+        tag: DependencyVersionTag,
+        sliced: &bun_semver::SlicedString,
+        log: Option<&bun_ast::Log>,
+    ) -> Option<DependencyVersion>;
+    /// Pure string
+    /// classification, but the table lives in `bun_install`.
+    fn infer_dependency_tag(&self, dependency: &[u8]) -> DependencyVersionTag;
+}

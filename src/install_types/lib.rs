@@ -1,0 +1,15 @@
+#![allow(non_snake_case)]
+#![warn(unused_must_use)]
+pub mod NodeLinker;
+pub mod resolver_hooks;
+
+pub use resolver_hooks::{
+    Architecture, AutoInstaller, Behavior, Dependency, DependencyGroup, DependencyID,
+    DependencySlice, DependencyVersion, DependencyVersionTag, DependencyVersionValue,
+    EnqueueResult, ExternalPackageNameHashList, ExternalSlice, ExternalStringList,
+    ExternalStringMap, Features, Libc, Negatable, NegatableEnum, NegatableExt, NpmInfo,
+    OperatingSystem, OptionalDependencyID, OptionalPackageID, PackageID, PackageNameHash,
+    PreinstallState, Repository, Resolution, ResolutionSlice, ResolutionTag, ResolutionValue,
+    TagInfo, TarballInfo, TruncatedPackageNameHash, URI, VersionSlice, VersionedURL,
+    VersionedURLType,
+};

@@ -1,0 +1,294 @@
+use core::cell::Cell;
+
+use bun_alloc::AllocError;
+use bun_core::strings;
+use bun_jsc::{JSGlobalObject, JSUint8Array, JSValue, JsResult};
+use bun_simdutf_sys::simdutf;
+
+use crate::webcore::sink::ReadableSinkController;
+
+bun_output::declare_scope!(TextEncoderStreamEncoder, visible);
+
+/// Held by `JSTextEncoderStream` as a raw `void*` and driven via the
+/// `extern "C"` fns below; no JS wrapper class. `scratch` is moved out via
+/// `.take()` before any call that could re-enter.
+#[derive(Default)]
+pub(crate) struct TextEncoderStreamEncoder {
+    pending_lead_surrogate: Cell<Option<u16>>,
+    /// Reusable output buffer for the native-sink path so a
+    /// `ByteStream → TextEncoderStream → JSSink` chain allocates nothing per
+    /// chunk. Borrowed only after user-JS coercion has run.
+    scratch: core::cell::RefCell<Vec<u8>>,
+}
+
+impl TextEncoderStreamEncoder {
+    fn encode_latin1(&self, global: &JSGlobalObject, input: &[u8]) -> JsResult<JSValue> {
+        if input.is_empty() {
+            return JSUint8Array::create_empty(global);
+        }
+        let mut buffer = Vec::new();
+        if self.encode_latin1_into(input, &mut buffer).is_err() {
+            return Err(global.throw_out_of_memory());
+        }
+        JSUint8Array::from_bytes(global, buffer.into())
+    }
+
+    fn encode_latin1_into(&self, input: &[u8], buffer: &mut Vec<u8>) -> Result<(), AllocError> {
+        bun_output::scoped_log!(
+            TextEncoderStreamEncoder,
+            "encodeLatin1: \"{}\"",
+            bstr::BStr::new(input)
+        );
+        if input.is_empty() {
+            return Ok(());
+        }
+
+        let prepend_replacement_len: usize = if self.pending_lead_surrogate.take().is_some() {
+            // no latin1 surrogate pairs
+            3
+        } else {
+            0
+        };
+        // Sized for ASCII, so that only the bytes after the ASCII prefix need a length pass.
+        buffer
+            .try_reserve(input.len() + prepend_replacement_len)
+            .map_err(|_| AllocError)?;
+        if prepend_replacement_len > 0 {
+            buffer.extend_from_slice(&[0xef, 0xbf, 0xbd]);
+        }
+
+        let ascii_len = bun_core::vec::append_with(buffer, usize::MAX, |spare| {
+            strings::copy_ascii_prefix(spare, input)
+        });
+        if ascii_len < input.len() {
+            let measured = simdutf::WithUtf8Len::latin1(&input[ascii_len..]);
+            buffer
+                .try_reserve(measured.utf8_len())
+                .map_err(|_| AllocError)?;
+            bun_core::vec::append_with(buffer, usize::MAX, |spare| {
+                simdutf::convert::latin1::to::utf8(measured, spare)
+            });
+        }
+        Ok(())
+    }
+
+    fn encode_utf16(&self, global: &JSGlobalObject, input: &[u16]) -> JsResult<JSValue> {
+        if input.is_empty() {
+            return JSUint8Array::create_empty(global);
+        }
+        let mut buf = Vec::new();
+        if self.encode_utf16_into(input, &mut buf).is_err() {
+            return Err(global.throw_out_of_memory());
+        }
+        if buf.is_empty() {
+            return JSUint8Array::create_empty(global);
+        }
+        JSUint8Array::from_bytes(global, buf.into())
+    }
+
+    fn encode_utf16_into(&self, input: &[u16], buf: &mut Vec<u8>) -> Result<(), AllocError> {
+        bun_output::scoped_log!(
+            TextEncoderStreamEncoder,
+            "encodeUTF16: \"{}\"",
+            bun_core::fmt::utf16(input)
+        );
+        if input.is_empty() {
+            return Ok(());
+        }
+
+        #[derive(Clone, Copy)]
+        struct Prepend {
+            bytes: [u8; 4],
+            len: u8,
+        }
+
+        impl Prepend {
+            const REPLACEMENT: Prepend = Prepend {
+                bytes: [0xef, 0xbf, 0xbd, 0],
+                len: 3,
+            };
+
+            fn from_sequence(seq: [u8; 4], length: u8) -> Prepend {
+                Prepend {
+                    bytes: seq,
+                    len: length,
+                }
+            }
+        }
+
+        let mut remain = input;
+
+        let prepend: Option<Prepend> = 'prepend: {
+            if let Some(lead) = self.pending_lead_surrogate.take() {
+                let maybe_trail = remain[0];
+                if strings::u16_is_trail(maybe_trail) {
+                    let converted = strings::utf16_codepoint_with_fffd(&[lead, maybe_trail]);
+                    // shouldn't fail because `u16_is_trail` is true and `pending_lead_surrogate` is always
+                    // a valid lead.
+                    debug_assert!(!converted.failed());
+
+                    let sequence = strings::wtf8_sequence(converted.code_point);
+
+                    remain = &remain[1..];
+                    if remain.is_empty() {
+                        let width = converted.utf8_width() as usize;
+                        buf.try_reserve(width).map_err(|_| AllocError)?;
+                        buf.extend_from_slice(&sequence[0..width]);
+                        return Ok(());
+                    }
+
+                    break 'prepend Some(Prepend::from_sequence(sequence, converted.utf8_width()));
+                }
+
+                break 'prepend Some(Prepend::REPLACEMENT);
+            }
+            break 'prepend None;
+        };
+
+        let measured = simdutf::WithUtf8Len::utf16(remain);
+
+        buf.try_reserve(
+            measured.utf8_len()
+                + match prepend {
+                    Some(pre) => pre.len as usize,
+                    None => 0,
+                },
+        )
+        .map_err(|_| AllocError)?;
+
+        if let Some(pre) = &prepend {
+            buf.extend_from_slice(&pre.bytes[0..pre.len as usize]);
+        }
+
+        let result = bun_core::vec::append_with(buf, usize::MAX, |spare| {
+            simdutf::convert::utf16::to::utf8::with_errors::le(measured, spare)
+        });
+
+        if result.status != simdutf::Status::SUCCESS {
+            // Slow path: there was invalid UTF-16, so we need to convert it without simdutf.
+            let lead_surrogate = strings::to_utf8_list_with_type_bun::<true>(buf, remain)?;
+            if let Some(pending_lead) = lead_surrogate {
+                self.pending_lead_surrogate.set(Some(pending_lead));
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_body(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        if self.pending_lead_surrogate.get().is_none() {
+            JSUint8Array::create_empty(global)
+        } else {
+            JSUint8Array::from_bytes_copy(global, &[0xef, 0xbf, 0xbd])
+        }
+    }
+}
+
+// ─── extern "C" surface (JSTextEncoderStream.cpp) ─────────────────────────
+// The TextEncoderStream cell owns its encoder directly as a `void*` (no JS
+// wrapper cell, no prototype lookup) and drives it through these.
+// `runNativeArm` (C++) defers a release that user JS triggers during a call until the call has returned.
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextEncoderStreamEncoder__createForStream() -> Box<TextEncoderStreamEncoder>
+{
+    Box::default()
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextEncoderStreamEncoder__destroyForStream(
+    this: Option<Box<TextEncoderStreamEncoder>>,
+) {
+    drop(this);
+}
+
+/// The TextEncoderStream transform step: WebIDL `USVString` conversion of
+/// `chunk` (user JS — may throw), then encode. Returns a fresh `Uint8Array`
+/// on success, or `JSValue::zero` with the exception pending on `global`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextEncoderStreamEncoder__encodeForStream(
+    this: &TextEncoderStreamEncoder,
+    global: &JSGlobalObject,
+    chunk: JSValue,
+) -> JSValue {
+    let Ok(str) = chunk.to_js_string_view(global) else {
+        return JSValue::ZERO;
+    };
+    let encoded = if str.is_utf16() {
+        this.encode_utf16(global, str.utf16())
+    } else {
+        this.encode_latin1(global, str.latin1())
+    };
+    bun_jsc::to_js_host_fn_result(global, encoded)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextEncoderStreamEncoder__flushForStream(
+    this: &TextEncoderStreamEncoder,
+    global: &JSGlobalObject,
+) -> JSValue {
+    bun_jsc::to_js_host_fn_result(global, this.flush_body(global))
+}
+
+/// Cap on the reusable scratch buffer so a single huge chunk doesn't pin
+/// that much memory for the life of the encoder.
+const SCRATCH_CAP: usize = 64 * 1024;
+
+/// Native-sink transform step: encodes `chunk` into the encoder's reusable
+/// scratch buffer and writes it straight to the sink, so a
+/// `ByteStream → TextEncoderStream → JSSink` chain allocates no
+/// `JSUint8Array` per chunk. Returns the sink's `write_bytes` result (see
+/// nativeSinkWriteIsBackpressure for the backpressure-signal shapes),
+/// `undefined` for an empty output, or `JSValue::zero` with the exception
+/// pending on `global`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextEncoderStreamEncoder__encodeIntoSink(
+    this: &TextEncoderStreamEncoder,
+    global: &JSGlobalObject,
+    chunk: JSValue,
+    controller: &ReadableSinkController,
+) -> JSValue {
+    let Ok(str) = chunk.to_js_string_view(global) else {
+        return JSValue::ZERO;
+    };
+    // Move the Vec out of the RefCell for the duration of the sink write so a
+    // (theoretical) re-entrant encode-into-sink call cannot BorrowMut-panic.
+    let mut buf = this.scratch.take();
+    buf.clear();
+    let encoded = if str.is_utf16() {
+        this.encode_utf16_into(str.utf16(), &mut buf)
+    } else {
+        this.encode_latin1_into(str.latin1(), &mut buf)
+    };
+    if encoded.is_err() {
+        return global.throw_out_of_memory_value();
+    }
+    if buf.is_empty() {
+        this.scratch.replace(buf);
+        return JSValue::UNDEFINED;
+    }
+    // The sink copies what it needs.
+    let Some(wrote) = controller.write_transformed(global, &buf) else {
+        this.scratch.replace(buf);
+        return JSValue::UNDEFINED;
+    };
+    if buf.capacity() <= SCRATCH_CAP {
+        this.scratch.replace(buf);
+    }
+    wrote
+}
+
+/// Native-sink flush step; see `TextEncoderStreamEncoder__encodeIntoSink` for the return contract.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextEncoderStreamEncoder__flushIntoSink(
+    this: &TextEncoderStreamEncoder,
+    global: &JSGlobalObject,
+    controller: &ReadableSinkController,
+) -> JSValue {
+    if this.pending_lead_surrogate.get().is_none() {
+        return JSValue::UNDEFINED;
+    }
+    const REPLACEMENT: [u8; 3] = [0xef, 0xbf, 0xbd];
+    controller
+        .write_transformed(global, &REPLACEMENT)
+        .unwrap_or(JSValue::UNDEFINED)
+}

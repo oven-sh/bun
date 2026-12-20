@@ -1,0 +1,63 @@
+---
+title: Stream a file as an HTTP Response
+sidebarTitle: Stream file response
+mode: center
+---
+
+[`Bun.file()`](/runtime/file-io#reading-files-bun-file) accepts a path and returns a lazily-loaded `BunFile` instance, which you can pass directly to the `new Response` constructor.
+
+```ts server.ts icon="/icons/typescript.svg"
+const path = "/path/to/file.txt";
+const file = Bun.file(path);
+const resp = new Response(file);
+```
+
+---
+
+Bun determines the `Content-Type` from the file extension and sets it on the `Response`.
+
+```ts server.ts icon="/icons/typescript.svg"
+new Response(Bun.file("./package.json")).headers.get("Content-Type");
+// => application/json;charset=utf-8
+
+new Response(Bun.file("./test.txt")).headers.get("Content-Type");
+// => text/plain;charset=utf-8
+
+new Response(Bun.file("./index.tsx")).headers.get("Content-Type");
+// => text/javascript;charset=utf-8
+
+new Response(Bun.file("./img.png")).headers.get("Content-Type");
+// => image/png
+```
+
+---
+
+Putting it all together with [`Bun.serve()`](/runtime/http/server).
+
+The client chooses the request path, and `new URL(req.url).pathname` starts with `/`. Passing it straight to `Bun.file()` would serve any file the process can read. Resolve it against a fixed directory and reject anything outside that directory.
+
+```ts server.ts icon="/icons/typescript.svg"
+import path from "node:path";
+
+const root = path.resolve("./public");
+
+// static file server
+Bun.serve({
+  async fetch(req) {
+    const filePath = path.join(root, decodeURIComponent(new URL(req.url).pathname));
+    if (!filePath.startsWith(root + path.sep)) return new Response("Forbidden", { status: 403 });
+
+    const file = Bun.file(filePath);
+    if (!(await file.exists())) return new Response("Not Found", { status: 404 });
+    return new Response(file);
+  },
+});
+```
+
+The check compares paths, so a symbolic link inside `public` is still followed to wherever it points. Don't keep links to private files there.
+
+To serve a whole directory without writing this yourself, use a [directory route](/runtime/http/routing#directory-routes).
+
+---
+
+See [`Bun.write()`](/runtime/file-io#writing-files-bun-write).

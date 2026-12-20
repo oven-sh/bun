@@ -1,0 +1,1121 @@
+use core::ffi::c_ulong;
+
+use crate::Error;
+use bun_collections::{StringArrayHashMap, StringHashMap};
+use bun_core::output as bun_output;
+use bun_core::printer as js_printer;
+use bun_core::{ZStr, strings};
+use bun_js_parser::{self as js_parser, lexer as js_lexer};
+use bun_lint::utils::text::natural_compare;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_sys::{self};
+
+use super::bun_test::{BunTest, EntryId, Flavor, ScopeId, TestScheduleEntry};
+use super::diff_format::DiffFormatter;
+use super::execution::Result as TestResult;
+use super::expect::Expect;
+use super::expect::get_state::full_test_name;
+use super::jest::{File as TestFile, FileId};
+use bun_collections::index_sort;
+use bun_ptr::CellExt as _;
+use bun_paths::Path;
+
+bun_core::declare_scope!(inline_snapshot, visible);
+
+/// Which tool wrote the snapshot file, going by its header line. Bun keeps writing the file in that format.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Format {
+    Bun,
+    Jest,
+    Vitest,
+}
+
+impl Format {
+    fn of_file(contents: &[u8]) -> Format {
+        let first_line = &contents[..strings::index_of_char_usize(contents, b'\n').unwrap_or(contents.len())];
+        if first_line.starts_with(b"// Vitest Snapshot v") {
+            Format::Vitest
+        } else if first_line.starts_with(b"// Jest Snapshot v") && !strings::contains(first_line, b"//bun.sh/") {
+            Format::Jest
+        } else {
+            Format::Bun
+        }
+    }
+
+    fn header(self) -> &'static [u8] {
+        match self {
+            Format::Bun => b"// Bun Snapshot v1, https://bun.sh/docs/test/snapshots\n",
+            Format::Jest => b"// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing\n",
+            Format::Vitest => b"// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n",
+        }
+    }
+
+    fn name_separator(self) -> &'static [u8] {
+        if self == Format::Vitest { b" > " } else { b" " }
+    }
+
+    fn hint_separator(self) -> &'static [u8] {
+        if self == Format::Vitest { b" > " } else { b": " }
+    }
+
+    pub(crate) fn is_pretty_format(self) -> bool {
+        self != Format::Bun
+    }
+
+    pub(crate) fn matches(self, saved: &[u8], received: &[u8]) -> bool {
+        match self {
+            Format::Vitest => saved.trim_ascii() == received.trim_ascii(),
+            Format::Bun | Format::Jest => saved == received,
+        }
+    }
+}
+
+struct Entry {
+    value: Box<[u8]>,
+    checked: bool,
+    /// Its test was skipped or failed, so `remove_obsolete` keeps it even if unchecked.
+    stays: bool,
+}
+
+pub(crate) enum Outcome {
+    Passed,
+    Written,
+    /// Not counted yet: the caller bumps `passed` or `failed`.
+    Mismatch { saved: Box<[u8]> },
+}
+
+pub(crate) enum FileOutcome {
+    Passed,
+    Written,
+    Mismatch { saved: Box<[u8]> },
+    IsSnapshotFile,
+    NotAllowedInCI,
+    NoTest(Error),
+    Failed(bun_sys::Error),
+}
+
+pub(crate) struct Snapshots {
+    pub(crate) update_snapshots: bool,
+    pub(crate) total: usize,
+    pub(crate) added: usize,
+    pub(crate) passed: usize,
+    pub(crate) failed: usize,
+
+    /// The file's text. Kept only for Bun's format, where new entries are appended to it.
+    file_buf: Vec<u8>,
+    values: StringArrayHashMap<Entry>,
+    counts: StringHashMap<usize>,
+    _current_file: Option<File>,
+    /// Directory whose `__snapshots__/` was last created (or found existing).
+    snapshot_dir_path: Option<&'static [u8]>,
+    inline_snapshots_to_write: IndexMap<FileId, InlineSnapshotsOfFile>,
+    pub(crate) last_error_snapshot_name: Option<Box<[u8]>>,
+}
+
+// Re-export the TSV-mandated container name so the field type matches verbatim.
+pub(crate) use bun_collections::ArrayHashMap as IndexMap;
+
+impl Snapshots {
+    pub(crate) fn init(update_snapshots: bool) -> Snapshots {
+        Snapshots {
+            update_snapshots,
+            total: 0,
+            added: 0,
+            passed: 0,
+            failed: 0,
+            file_buf: Vec::new(),
+            values: StringArrayHashMap::new(),
+            counts: StringHashMap::new(),
+            _current_file: None,
+            snapshot_dir_path: None,
+            inline_snapshots_to_write: IndexMap::new(),
+            last_error_snapshot_name: None,
+        }
+    }
+}
+
+// hoisted out of `impl Snapshots` — inherent associated types are unstable.
+
+struct InlineSnapshotsOfFile {
+    path: &'static [u8],
+    snapshots: Vec<InlineSnapshotToWrite>,
+}
+
+pub(crate) struct InlineSnapshotToWrite {
+    pub(crate) line: c_ulong,
+    pub(crate) col: c_ulong,
+    /// owned (was: owned by Snapshots.allocator)
+    pub value: Box<[u8]>,
+    pub(crate) has_matchers: bool,
+    pub(crate) is_added: bool,
+    /// static lifetime
+    pub(crate) kind: &'static [u8],
+    pub(crate) indent: Option<InlineIndent<Box<[u8]>>>,
+    pub(crate) flavor: Flavor,
+}
+
+/// How an inline snapshot is indented in the test file.
+pub(crate) struct InlineIndent<Bytes> {
+    pub(crate) start: Bytes,
+    /// In front of the closing backtick.
+    pub(crate) end: Bytes,
+}
+
+impl InlineSnapshotToWrite {
+    fn less_than_fn(a: &InlineSnapshotToWrite, b: &InlineSnapshotToWrite) -> bool {
+        if a.line < b.line {
+            return true;
+        }
+        if a.line > b.line {
+            return false;
+        }
+        if a.col < b.col {
+            return true;
+        }
+        false
+    }
+}
+
+struct ReportedLog<'a> {
+    log: bun_ast::Log,
+    success: &'a core::cell::Cell<bool>,
+}
+
+impl core::ops::Deref for ReportedLog<'_> {
+    type Target = bun_ast::Log;
+    fn deref(&self) -> &bun_ast::Log {
+        &self.log
+    }
+}
+
+impl Drop for ReportedLog<'_> {
+    #[optimize(size)]
+    fn drop(&mut self) {
+        if self.log.has_errors() {
+            let _ = self.log.print(bun_output::error_writer());
+            self.success.set(false);
+        }
+    }
+}
+
+pub(crate) struct File {
+    test_file: TestFile,
+    format: Format,
+    file: Option<bun_sys::File>,
+    dirty: bool,
+    /// Older versions of Bun appended entries in their own format to Jest's and Vitest's files.
+    /// Jest and Vitest keep their files sorted, so a file whose keys are in order has none.
+    may_hold_entries_of_bun: bool,
+}
+
+#[optimize(size)]
+fn snapshot_file_path(test_file: TestFile) -> Path {
+    let mut path = Path::from(test_file.path);
+    path.set_basename(b"__snapshots__");
+    path.push(bun_paths::basename(test_file.path));
+    path.extend_from_slice(b".snap");
+    path
+}
+
+/// jest-snapshot's `printBacktickString`.
+#[optimize(size)]
+fn write_backtick_string(out: &mut Vec<u8>, text: &[u8]) {
+    out.push(b'`');
+    let mut rest = text;
+    while let Some(i) = strings::index_of_any(rest, b"`\\$") {
+        out.extend_from_slice(&rest[..i]);
+        if rest[i] != b'$' || rest.get(i + 1) == Some(&b'{') {
+            out.push(b'\\');
+        }
+        out.push(rest[i]);
+        rest = &rest[i + 1..];
+    }
+    out.extend_from_slice(rest);
+    out.push(b'`');
+}
+
+impl Snapshots {
+    /// Reset per-run snapshot counters to 0. Keys stay owned by the map until
+    /// `writeSnapshotFile` tears them down on file switch.
+    pub(crate) fn reset_counts(&mut self) {
+        for v in self.counts.values_mut() {
+            *v = 0;
+        }
+    }
+
+    pub(crate) fn undo_counts(&mut self, names: &[Box<[u8]>]) {
+        for name in names {
+            if let Some(count) = self.counts.get_mut(&**name) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn add_count(&mut self, expect: &Expect, format: Format, hint: &[u8]) -> Result<(Vec<u8>, usize), Error> {
+        self.total += 1;
+        let snapshot_name = Self::name_of(expect, format, hint)?;
+        let count = self.counts.entry_ref(&snapshot_name).or_default();
+        *count += 1;
+        let count = *count;
+        if let Some(parent) = expect.parent.as_ref()
+            && let Some(buntest) = parent.bun_test()
+            && let Some(sequence) = parent.phase.sequence(&buntest)
+            && (sequence.remaining_retry_count.get() > 0 || sequence.remaining_repeat_count.get() > 0)
+        {
+            sequence.counted_snapshots.with_taken(|names| names.push(snapshot_name.as_slice().into()));
+        }
+        Ok((snapshot_name, count))
+    }
+
+    #[optimize(size)]
+    fn name_of(expect: &Expect, format: Format, hint: &[u8]) -> Result<Vec<u8>, Error> {
+        let parent = expect.parent.as_ref().ok_or(Error::NoTest)?;
+        let buntest = parent.bun_test().ok_or(Error::TestNotActive)?;
+        let active = parent.phase.entry(&buntest).ok_or(Error::SnapshotInConcurrentGroup)?;
+        let test = parent.phase.sequence(&buntest).and_then(|sequence| sequence.test_entry);
+        let entry = buntest.entry_of(test.filter(|_| format != Format::Bun).unwrap_or(active));
+        let mut name = full_test_name(&buntest, entry, format.name_separator(), format == Format::Jest);
+        // Jest: `name && hint ? name + ": " + hint : name`
+        if !hint.is_empty() && !(format == Format::Jest && name.is_empty()) {
+            name.extend_from_slice(format.hint_separator());
+            name.extend_from_slice(hint);
+        }
+        Ok(Self::escape_line_breaks(format, name))
+    }
+
+    /// Jest's keys spell a line break as `\r` or `\n`.
+    fn escape_line_breaks(format: Format, name: Vec<u8>) -> Vec<u8> {
+        if format != Format::Jest || strings::index_of_any(&name, b"\r\n").is_none() {
+            return name;
+        }
+        name.iter().fold(Vec::with_capacity(name.len() + 8), |mut escaped, byte| {
+            match byte {
+                b'\r' => escaped.extend_from_slice(b"\\r"),
+                b'\n' => escaped.extend_from_slice(b"\\n"),
+                _ => escaped.push(*byte),
+            }
+            escaped
+        })
+    }
+
+    /// Loads the running test's snapshot file if it isn't the current one. Never creates it.
+    #[optimize(size)]
+    pub(crate) fn format_of(&mut self, expect: &Expect) -> Result<Format, Error> {
+        let buntest = expect.bun_test().ok_or(Error::SnapshotFailed)?;
+        let test_file = buntest.file;
+        if let Some(file) = self._current_file.as_ref().filter(|file| file.test_file.id == test_file.id) {
+            return Ok(file.format);
+        }
+        self.write_snapshot_file()?;
+
+        let path: &[u8] = &snapshot_file_path(test_file);
+        let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
+            Ok(contents) => contents,
+            Err(err) if err.get_errno() == bun_sys::Errno::ENOENT => Vec::new(),
+            Err(_) => return Err(Error::FailedToOpenSnapshotFile),
+        };
+        let format = if !contents.is_empty() {
+            Format::of_file(&contents)
+        } else if expect.is_in_vitest_test(&buntest) {
+            Format::Vitest
+        } else {
+            Format::Bun
+        };
+
+        if contents.is_empty() || (self.update_snapshots && format == Format::Bun) {
+            self.file_buf.extend_from_slice(format.header());
+        } else {
+            self.file_buf = contents;
+            if self.parse_file(path).is_err() {
+                self.file_buf = Vec::new();
+                self.values.clear();
+                return Err(Error::ParseError);
+            }
+        }
+        if format != Format::Bun {
+            self.file_buf = Vec::new();
+        }
+        let may_hold_entries_of_bun = format == Format::Bun || !self.keys_are_sorted();
+        self._current_file = Some(File { test_file, format, file: None, dirty: false, may_hold_entries_of_bun });
+        Ok(format)
+    }
+
+    fn keys_are_sorted(&self) -> bool {
+        self.values.keys().is_sorted_by(|a, b| natural_compare(a, b).is_le())
+    }
+
+    pub(crate) fn may_hold_entries_of_bun(&self) -> bool {
+        self._current_file.as_ref().is_some_and(|file| file.may_hold_entries_of_bun)
+    }
+
+    pub(crate) fn match_or_write(
+        &mut self,
+        expect: &Expect,
+        received: &[u8],
+        hint: &[u8],
+    ) -> Result<Outcome, Error> {
+        let format = self.format_of(expect)?;
+        if format == Format::Bun {
+            self.open_to_append()?;
+        }
+
+        let (mut key, counter) = self.add_count(expect, format, hint)?;
+        let mut counter_string_buf = [0u8; 32];
+        let counter = bun_core::fmt::int_as_bytes(&mut counter_string_buf, counter);
+        key.push(b' ');
+        key.extend_from_slice(counter);
+
+        // `--update-snapshots` doesn't read a file in Bun's format, so an entry that's already there is from this run.
+        let mut written_by_earlier_attempt: Option<Box<[u8]>> = None;
+        let mut key_in_file = None;
+        if self.values.contains(&key) {
+            key_in_file = Some(key.clone());
+        } else if format != Format::Bun && self.may_hold_entries_of_bun() {
+            let mut key_of_bun = Self::name_of(expect, Format::Bun, hint)?;
+            key_of_bun.push(b' ');
+            key_of_bun.extend_from_slice(counter);
+            key_in_file = Some(key_of_bun).filter(|key| self.values.contains(key));
+        }
+
+        if let Some(key_in_file) = key_in_file
+            && let Some(entry) = self.values.get_mut(&key_in_file)
+        {
+            entry.checked = true;
+            let is_to_be_renamed = self.update_snapshots && key_in_file != key;
+            if format.matches(&entry.value, received) && !is_to_be_renamed {
+                self.passed += 1;
+                return Ok(Outcome::Passed);
+            }
+            if !self.update_snapshots {
+                return Ok(Outcome::Mismatch { saved: entry.value.clone() });
+            }
+            if is_to_be_renamed {
+                self.values.swap_remove(&key_in_file);
+            } else if format == Format::Bun {
+                written_by_earlier_attempt = Some(entry.value.clone());
+            }
+        } else if bun_core::ci_info::is_ci() && !self.update_snapshots {
+            self.last_error_snapshot_name = Some(key.into_boxed_slice());
+            return Err(Error::SnapshotCreationNotAllowedInCI);
+        }
+
+        if format == Format::Bun {
+            let escape = |text| {
+                strings::format_escapes(text, strings::QuoteEscapeFormatFlags { quote_char: b'`', ..Default::default() })
+            };
+            let text_of = |value| format!("\nexports[`{}`] = `{}`;\n", escape(&key), escape(value)).into_bytes();
+            let earlier = written_by_earlier_attempt.as_deref().map(text_of);
+            match earlier.and_then(|text| Some((strings::last_index_of(&self.file_buf, &text)?, text.len()))) {
+                Some((at, len)) => drop(self.file_buf.splice(at..at + len, text_of(received))),
+                None => self.file_buf.extend_from_slice(&text_of(received)),
+            }
+        } else if self._current_file.as_ref().is_some_and(|file| !file.dirty) {
+            // `write_sorted` writes the file after the tests. If it can't be written, the test that adds to it fails.
+            self.open_to_append()?;
+            if let Some(file) = self._current_file.as_mut() {
+                file.dirty = true;
+                file.file = None;
+            }
+        }
+        if written_by_earlier_attempt.is_none() {
+            self.added += 1;
+        }
+        self.values.insert(&key, Entry { value: Box::<[u8]>::from(received), checked: true, stays: false });
+        Ok(Outcome::Written)
+    }
+
+    fn parse_file(&mut self, snapshot_file_path: &[u8]) -> Result<(), Error> {
+        let vm = VirtualMachine::get();
+        let mut opts =
+            js_parser::ParserOptions::init(vm.transpiler.get().options.jsx.clone(), bun_ast::Loader::Js);
+        opts.features.no_macros = true;
+        // Thread a per-call arena — js_parser is bump-allocated.
+        let arena = bun_alloc::Arena::new();
+        let temp_log = bun_ast::Log::init();
+
+        let source = bun_ast::Source::init_path_string(snapshot_file_path, self.file_buf.as_slice());
+
+        let parser = js_parser::Parser::init(
+            opts,
+            &temp_log,
+            &source,
+            &vm.transpiler.get().options.define,
+            &arena,
+        )?;
+
+        let parse_result = parser.parse()?;
+        let mut ast = match parse_result {
+            bun_js_parser::Result::Ast(ast) => ast,
+            _ => return Err(crate::Error::ParseError),
+        };
+
+        if ast.exports_ref.is_empty() {
+            return Ok(());
+        }
+        let exports_ref = ast.exports_ref;
+
+        // TODO: when common js transform changes, keep this updated or add flag to support this version
+
+        for part in ast.parts.as_mut_slice() {
+            // `part.stmts` is an arena-owned `StoreSlice<Stmt>`; arena outlives this
+            // loop and `ast` is owned here, so unique access is upheld.
+            for stmt in part.stmts.slice_mut() {
+                match &mut stmt.data {
+                    bun_ast::StmtData::SExpr(expr) => {
+                        if let bun_ast::ExprData::EBinary(e_binary) = &mut expr.value.data {
+                            // deref `StoreRef` once to a plain `&mut E::Binary`
+                            // so the borrow checker can see `.left`/`.right` as disjoint
+                            // field projections (custom `DerefMut` blocks split-borrows
+                            // otherwise).
+                            let e_binary = &mut **e_binary;
+                            if e_binary.op == bun_ast::Op::Code::BinAssign {
+                                let (left, right) = (&mut e_binary.left, &mut e_binary.right);
+                                if let bun_ast::ExprData::EIndex(e_index) = &mut left.data {
+                                    // split-borrow `index`/`target` so we can take
+                                    // `&mut` on `index` (EString::slice needs &mut) while reading
+                                    // `target` immutably.
+                                    let target_is_exports = matches!(
+                                        &e_index.target.data,
+                                        bun_ast::ExprData::EIdentifier(target) if target.ref_.eql(exports_ref)
+                                    );
+                                    if target_is_exports {
+                                        if let bun_ast::ExprData::EString(index) =
+                                            &mut e_index.index.data
+                                        {
+                                            if let bun_ast::ExprData::EString(value_string) =
+                                                &mut right.data
+                                            {
+                                                let key = index.slice(&arena);
+                                                let value = value_string.slice(&arena);
+                                                self.values.insert(
+                                                    key,
+                                                    Entry { value: Box::<[u8]>::from(value), checked: false, stays: false },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let _ = &mut ast;
+        Ok(())
+    }
+
+    /// With `--update-snapshots`, drops the entries no test asked for. Entries of skipped or failed tests stay.
+    pub(crate) fn remove_obsolete(&mut self, buntest: &BunTest) {
+        let Some(file) = self._current_file.as_mut().filter(|file| file.test_file.id == buntest.file.id) else { return };
+        if !self.update_snapshots || file.format == Format::Bun || self.values.values().iter().all(|entry| entry.checked) {
+            return;
+        }
+        let done: Vec<EntryId> = buntest
+            .execution
+            .sequences()
+            .iter()
+            .filter(|sequence| matches!(sequence.result.get(), TestResult::Pass | TestResult::Todo))
+            .filter_map(|sequence| sequence.test_entry.map(|entry| buntest.sequence_entry(entry).entry))
+            .collect();
+        Self::keep_entries_of_tests(&mut self.values, file.format, buntest, done);
+        file.dirty = true;
+        self.values.retain(|_, entry| entry.checked || entry.stays);
+    }
+
+    /// Sets `stays` on the entries of every test of `buntest` that isn't in `except`.
+    fn keep_entries_of_tests(
+        values: &mut StringArrayHashMap<Entry>,
+        format: Format,
+        buntest: &BunTest,
+        mut except: Vec<EntryId>,
+    ) {
+        index_sort::sort_slice_unstable_by(&mut except, |a, b| a.cmp(b));
+        let mut names: StringArrayHashMap<()> = StringArrayHashMap::new();
+        let mut scopes = vec![ScopeId::ROOT];
+        while let Some(scope) = scopes.pop() {
+            buntest.scope(scope).entries.with_taken(|entries| {
+                for &entry in entries.iter() {
+                    match entry {
+                        TestScheduleEntry::Describe(describe) => scopes.push(describe),
+                        TestScheduleEntry::TestCallback(test) => {
+                            if except.binary_search(&test).is_err() {
+                                let name =
+                                    full_test_name(buntest, buntest.entry(test), format.name_separator(), format == Format::Jest);
+                                names.insert(&Self::escape_line_breaks(format, name), ());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let separator = format.hint_separator();
+        for i in 0..values.len() {
+            // Keys look like `<test name>[<separator><hint>] <count>`.
+            let key = &values.keys()[i];
+            let Some(end) = strings::last_index_of_char(key, b' ') else { continue };
+            if end + 1 == key.len() || !key[end + 1..].iter().all(u8::is_ascii_digit) {
+                continue;
+            }
+            let name = &key[..end];
+            let mut is_of_a_test = names.contains_key(name);
+            let mut from = 0;
+            while let Some(at) = strings::index_of(&name[from..], separator).filter(|_| !is_of_a_test) {
+                is_of_a_test = names.contains_key(&name[..from + at]);
+                from += at + 1;
+            }
+            values.values_mut()[i].stays = is_of_a_test;
+        }
+    }
+
+    #[cold]
+    pub(crate) fn match_or_write_file(
+        &mut self,
+        expect: &Expect,
+        path: &[u8],
+        received: &[u8],
+        hint: &[u8],
+    ) -> FileOutcome {
+        let format = match self.format_of(expect) {
+            Ok(format) => format,
+            Err(err) => return FileOutcome::NoTest(err),
+        };
+        let Some(test_file) = self._current_file.as_ref().map(|file| file.test_file) else {
+            return FileOutcome::NoTest(Error::NoTest);
+        };
+
+        // A test is shared with other machines, and so is what it appends to `__dirname` or to a directory above.
+        let test_dir = bun_paths::dirname_or_root(test_file.path);
+        let converted = match bun_paths::ancestors(test_dir).find(|dir| path.starts_with(dir)) {
+            Some(dir) => [dir, &strings::replace_char(&path[dir.len()..], b'\\', bun_paths::SEP)].concat().into(),
+            None => bun_paths::from_portable(path),
+        };
+        let mut resolved = Path::resolve(&[test_dir, &converted]);
+        resolved.copy_trailing_sep_from(path);
+        let path: &[u8] = &resolved;
+        if path == snapshot_file_path(test_file).as_bytes() {
+            return FileOutcome::IsSnapshotFile;
+        }
+
+        let saved = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
+            Ok(saved) => Some(saved),
+            Err(err) if err.get_errno() == bun_sys::Errno::ENOENT => None,
+            Err(err) => return FileOutcome::Failed(err.with_path(path)),
+        };
+        // Vitest counts a file snapshot among the test's snapshots too.
+        if let Err(err) = self.add_count(expect, format, hint) {
+            return FileOutcome::NoTest(err);
+        }
+        match saved {
+            Some(mut saved) => {
+                if strings::contains(&saved, b"\r\n") && !strings::contains(received, b"\r\n") {
+                    saved = saved.iter().enumerate().filter(|(i, byte)| **byte != b'\r' || saved.get(i + 1) != Some(&b'\n')).map(|(_, byte)| *byte).collect();
+                }
+                if saved == received {
+                    self.passed += 1;
+                    return FileOutcome::Passed;
+                }
+                if !self.update_snapshots {
+                    self.failed += 1;
+                    return FileOutcome::Mismatch { saved: saved.into_boxed_slice() };
+                }
+            }
+            None if bun_core::ci_info::is_ci() && !self.update_snapshots => return FileOutcome::NotAllowedInCI,
+            None => {}
+        }
+
+        let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
+        match bun_sys::File::make_open(path, flags, 0o644).and_then(|file| file.write_all(received)) {
+            Ok(()) => {
+                self.added += 1;
+                FileOutcome::Written
+            }
+            Err(err) => FileOutcome::Failed(err.with_path(path)),
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn write_snapshot_file(&mut self) -> Result<(), Error> {
+        if let Some(file) = self._current_file.take() {
+            let result = if file.dirty { self.write_sorted(&file) } else { Ok(()) };
+            if let Some(file) = file.file {
+                file.write_all(&self.file_buf)
+                    .and_then(|()| bun_sys::ftruncate(file.handle, self.file_buf.len() as i64))
+                    .map_err(|_| crate::Error::FailedToWriteSnapshotFile)?;
+            }
+            self.file_buf.clear();
+            self.file_buf.shrink_to_fit();
+
+            self.values.clear();
+
+            self.counts.clear();
+            result?;
+        }
+        Ok(())
+    }
+
+    /// jest-snapshot's `saveSnapshotFile`.
+    #[cold]
+    #[optimize(size)]
+    fn write_sorted(&self, file: &File) -> Result<(), Error> {
+        let path: &ZStr = &snapshot_file_path(file.test_file);
+        if self.values.is_empty() {
+            return match bun_sys::unlink(path) {
+                Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(Error::FailedToWriteSnapshotFile),
+                _ => Ok(()),
+            };
+        }
+
+        let keys = self.values.keys();
+        // Insertion sort: `natural_compare` may not be a total order, and `sort_by` can panic on one that isn't.
+        let mut order: Vec<usize> = Vec::with_capacity(keys.len());
+        // Unchecked entries may be an older Bun's. Stay unsorted so the next run still sets `may_hold_entries_of_bun`.
+        let stays_as_it_is = file.may_hold_entries_of_bun && self.values.values().iter().any(|entry| !entry.checked);
+        for (i, key) in keys.iter().enumerate() {
+            let at = if stays_as_it_is { i } else { order.partition_point(|other| natural_compare(&keys[*other], key).is_le()) };
+            order.insert(at, i);
+        }
+
+        let mut contents = file.format.header().to_vec();
+        for i in order {
+            contents.extend_from_slice(b"\nexports[");
+            write_backtick_string(&mut contents, &self.values.keys()[i]);
+            contents.extend_from_slice(b"] = ");
+            write_backtick_string(&mut contents, &self.values.values()[i].value);
+            contents.extend_from_slice(b";\n");
+        }
+        bun_sys::File::make_open(path.as_bytes(), bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC, 0o644)
+            .and_then(|file| file.write_all(&contents))
+            .map_err(|_| Error::FailedToWriteSnapshotFile)
+    }
+
+    pub(crate) fn add_inline_snapshot_to_write(
+        &mut self,
+        test_file: TestFile,
+        value: InlineSnapshotToWrite,
+    ) {
+        self.inline_snapshots_to_write
+            .entry(test_file.id)
+            .or_insert_with(|| InlineSnapshotsOfFile { path: test_file.path, snapshots: Vec::new() })
+            .snapshots
+            .push(value);
+    }
+
+    #[optimize(size)]
+    pub(crate) fn write_inline_snapshots(&mut self) -> Result<bool, Error> {
+        let success = core::cell::Cell::new(true);
+        let vm = VirtualMachine::get();
+
+        // The arena is reset() inside the loop, bulk-freeing per-iteration scratch.
+        let mut arena = bun_alloc::Arena::new();
+
+        for InlineSnapshotsOfFile { path: test_file_path, snapshots: ils_info } in self.inline_snapshots_to_write.values_mut() {
+            arena.reset();
+
+            let log = ReportedLog { log: bun_ast::Log::init(), success: &success };
+
+            // 1. sort ils_info by row, col
+            index_sort::sort_slice_by(ils_info, |a, b| {
+                if InlineSnapshotToWrite::less_than_fn(a, b) {
+                    core::cmp::Ordering::Less
+                } else if InlineSnapshotToWrite::less_than_fn(b, a) {
+                    core::cmp::Ordering::Greater
+                } else {
+                    core::cmp::Ordering::Equal
+                }
+            });
+
+            // 2. load file text
+            let test_filename: Box<[u8]> = {
+                let mut v = test_file_path.to_vec();
+                v.push(0);
+                v.into_boxed_slice()
+            };
+            let test_filename_z = ZStr::from_slice_with_nul(&test_filename[..]);
+
+            let fd = match bun_sys::open(test_filename_z, bun_sys::O::RDWR, 0o644) {
+                bun_sys::Result::Ok(r) => r,
+                bun_sys::Result::Err(e) => {
+                    log.add_error_fmt(
+                        &bun_ast::Source::init_empty_file(test_filename_z.as_bytes()),
+                        bun_ast::Loc { start: 0 },
+                        format_args!(
+                            "Failed to update inline snapshot: Failed to open file: {}",
+                            bstr::BStr::new(e.name()),
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let file = bun_sys::File::from_fd(fd);
+
+            let file_text: Vec<u8> = file.read_to_end().map_err(Error::from)?;
+
+            let source =
+                bun_ast::Source::init_path_string(test_filename_z.as_bytes(), file_text.as_slice());
+
+            let mut result_text: Vec<u8> = Vec::new();
+
+            // 3. start looping, finding bytes from line/col
+
+            let mut uncommitted_segment_end: usize = 0;
+            let mut last_byte: usize = 0;
+            let mut last_line: c_ulong = 1;
+            let mut last_col: c_ulong = 1;
+            let mut last_value: &[u8] = b"";
+            'ils: for ils in ils_info.iter() {
+                if ils.line == last_line && ils.col == last_col {
+                    if !strings::eql(&ils.value, last_value) {
+                        log.add_error_fmt(
+                            &source,
+                            bun_ast::usize2loc(uncommitted_segment_end),
+                            format_args!(
+                                "Failed to update inline snapshot: Multiple inline snapshots on the same line must all have the same value:\n{}",
+                                DiffFormatter::from_strings(&ils.value, last_value, false),
+                            ),
+                        );
+                    }
+                    continue;
+                }
+
+                bun_core::scoped_log!(inline_snapshot, "Finding byte for {}/{}", ils.line, ils.col);
+                // c_ulong is u32 on Windows (LLP64); widen explicitly.
+                #[allow(clippy::useless_conversion)]
+                let Some(byte_offset_add) = bun_ast::Source::line_col_to_byte_offset(
+                    &file_text[last_byte..],
+                    u64::from(last_line),
+                    u64::from(last_col),
+                    u64::from(ils.line),
+                    u64::from(ils.col),
+                ) else {
+                    bun_core::scoped_log!(inline_snapshot, "-> Could not find byte");
+                    log.add_error_fmt(
+                        &source,
+                        bun_ast::usize2loc(uncommitted_segment_end),
+                        format_args!(
+                            "Failed to update inline snapshot: Ln {}, Col {} not found",
+                            ils.line, ils.col
+                        ),
+                    );
+                    continue;
+                };
+
+                // found
+                last_byte += byte_offset_add;
+                last_line = ils.line;
+                last_col = ils.col;
+                last_value = &ils.value;
+
+                let mut next_start = last_byte;
+                bun_core::scoped_log!(inline_snapshot, "-> Found byte {}", next_start);
+
+                let (final_start, final_end, needs_pre_comma): (i32, i32, bool) = 'blk: {
+                    let fn_name = ils.kind;
+                    if !strings::starts_with(&file_text[next_start..], fn_name) {
+                        log.add_error_fmt(
+                            &source,
+                            bun_ast::usize2loc(next_start),
+                            format_args!(
+                                "Failed to update inline snapshot: Could not find '{}' here",
+                                bstr::BStr::new(fn_name)
+                            ),
+                        );
+                        continue 'ils;
+                    }
+                    next_start += fn_name.len();
+
+                    let mut lexer = js_lexer::Lexer::init_without_reading(&log, &source, &arena);
+                    if next_start > 0 {
+                        // equivalent to lexer.consumeRemainderBytes(next_start)
+                        lexer.current += next_start - (lexer.current - lexer.end);
+                        lexer.step();
+                    }
+                    lexer.next()?;
+                    // `ParserOptions` isn't `Clone`; rebuild per-iteration.
+                    let opts = js_parser::ParserOptions::init(
+                        vm.transpiler.get().options.jsx.clone(),
+                        bun_ast::Loader::Js,
+                    );
+                    let mut parser = js_parser::TSXParser::init(
+                        &arena,
+                        &source,
+                        &vm.transpiler.get().options.define,
+                        lexer,
+                        opts,
+                    );
+
+                    parser.lexer.expect(js_lexer::T::TOpenParen)?;
+                    let after_open_paren_loc = parser.lexer.loc().start;
+                    if parser.lexer.token == js_lexer::T::TCloseParen {
+                        // zero args
+                        if ils.has_matchers {
+                            log.add_error_fmt(
+                                &source,
+                                parser.lexer.loc(),
+                                format_args!("Failed to update inline snapshot: Snapshot has matchers and yet has no arguments"),
+                            );
+                            continue 'ils;
+                        }
+                        let close_paren_loc = parser.lexer.loc().start;
+                        parser.lexer.expect(js_lexer::T::TCloseParen)?;
+                        break 'blk (after_open_paren_loc, close_paren_loc, false);
+                    }
+                    if parser.lexer.token == js_lexer::T::TDotDotDot {
+                        log.add_error_fmt(
+                            &source,
+                            parser.lexer.loc(),
+                            format_args!("Failed to update inline snapshot: Spread is not allowed"),
+                        );
+                        continue 'ils;
+                    }
+
+                    let before_expr_loc = parser.lexer.loc().start;
+                    let expr_1 = parser.parse_expr(js_parser::Level::Comma)?;
+                    let after_expr_loc = parser.lexer.loc().start;
+
+                    let mut is_one_arg = false;
+                    if parser.lexer.token == js_lexer::T::TComma {
+                        parser.lexer.expect(js_lexer::T::TComma)?;
+                        if parser.lexer.token == js_lexer::T::TCloseParen {
+                            is_one_arg = true;
+                        }
+                    } else {
+                        is_one_arg = true;
+                    }
+                    let after_comma_loc = parser.lexer.loc().start;
+
+                    if is_one_arg {
+                        parser.lexer.expect(js_lexer::T::TCloseParen)?;
+                        if ils.has_matchers {
+                            break 'blk (after_expr_loc, after_comma_loc, true);
+                        } else {
+                            if !matches!(expr_1.data, bun_ast::ExprData::EString(_)) {
+                                log.add_error_fmt(
+                                    &source,
+                                    expr_1.loc,
+                                    format_args!("Failed to update inline snapshot: Argument must be a string literal"),
+                                );
+                                continue 'ils;
+                            }
+                            break 'blk (before_expr_loc, after_expr_loc, false);
+                        }
+                    }
+
+                    if parser.lexer.token == js_lexer::T::TDotDotDot {
+                        log.add_error_fmt(
+                            &source,
+                            parser.lexer.loc(),
+                            format_args!("Failed to update inline snapshot: Spread is not allowed"),
+                        );
+                        continue 'ils;
+                    }
+
+                    let before_expr_2_loc = parser.lexer.loc().start;
+                    let expr_2 = parser.parse_expr(js_parser::Level::Comma)?;
+                    let after_expr_2_loc = parser.lexer.loc().start;
+
+                    if !ils.has_matchers {
+                        log.add_error_fmt(
+                            &source,
+                            parser.lexer.loc(),
+                            format_args!("Failed to update inline snapshot: Snapshot does not have matchers and yet has two arguments"),
+                        );
+                        continue 'ils;
+                    }
+                    if !matches!(expr_2.data, bun_ast::ExprData::EString(_)) {
+                        log.add_error_fmt(
+                            &source,
+                            expr_2.loc,
+                            format_args!("Failed to update inline snapshot: Argument must be a string literal"),
+                        );
+                        continue 'ils;
+                    }
+
+                    if parser.lexer.token == js_lexer::T::TComma {
+                        parser.lexer.expect(js_lexer::T::TComma)?;
+                    }
+                    if parser.lexer.token != js_lexer::T::TCloseParen {
+                        log.add_error_fmt(
+                            &source,
+                            parser.lexer.loc(),
+                            format_args!("Failed to update inline snapshot: Snapshot expects at most two arguments"),
+                        );
+                        continue 'ils;
+                    }
+                    parser.lexer.expect(js_lexer::T::TCloseParen)?;
+
+                    break 'blk (before_expr_2_loc, after_expr_2_loc, false);
+                };
+                let final_start_usize = usize::try_from(final_start).unwrap_or(0);
+                let final_end_usize = usize::try_from(final_end).unwrap_or(0);
+                bun_core::scoped_log!(
+                    inline_snapshot,
+                    "  -> Found update range {}-{}",
+                    final_start_usize,
+                    final_end_usize
+                );
+
+                if final_end_usize < final_start_usize
+                    || final_start_usize < uncommitted_segment_end
+                {
+                    log.add_error_fmt(
+                        &source,
+                        bun_ast::Loc { start: final_start },
+                        format_args!("Failed to update inline snapshot: Did not advance."),
+                    );
+                    continue;
+                }
+
+                result_text
+                    .extend_from_slice(&file_text[uncommitted_segment_end..final_start_usize]);
+                uncommitted_segment_end = final_end_usize;
+
+                // preserve existing indentation level, otherwise indent the same as the start position plus two spaces
+                let mut needs_more_spaces = false;
+                let (start_indent, end_indent): (&[u8], &[u8]) = match &ils.indent {
+                    Some(indent) => (&indent.start, &indent.end),
+                    None => {
+                        let source_until_final_start = &source.contents[..final_start_usize];
+                        let line_start =
+                            match strings::last_index_of_char(source_until_final_start, b'\n') {
+                                Some(newline_loc) => newline_loc + 1,
+                                None => 0,
+                            };
+                        let tail = &source_until_final_start[line_start..];
+                        let indent_count = tail
+                            .iter()
+                            .position(|&c| c != b' ' && c != b'\t')
+                            .unwrap_or(tail.len());
+                        needs_more_spaces = true;
+                        (&tail[..indent_count], &tail[..indent_count])
+                    }
+                };
+
+                let mut re_indented_string: Vec<u8> = Vec::new();
+                let re_indented: &[u8] = if let Some(mut re_indented_source) = ils.value.strip_prefix(b"\n") {
+                    // append starting newline
+                    re_indented_string.extend_from_slice(b"\n");
+                    while let Some(&first) = re_indented_source.first() {
+                        let next_newline =
+                            match strings::index_of_char_usize(re_indented_source, b'\n') {
+                                Some(a) => a + 1,
+                                None => re_indented_source.len(),
+                            };
+                        let segment = &re_indented_source[..next_newline];
+                        // A zero length line has no indent.
+                        if first != b'\n' {
+                            re_indented_string.extend_from_slice(start_indent);
+                            if needs_more_spaces {
+                                let by_tab =
+                                    ils.flavor == Flavor::Vitest && strings::contains_char(start_indent, b'\t');
+                                re_indented_string.extend_from_slice(if by_tab { b"\t" } else { b"  " });
+                            }
+                        }
+                        re_indented_string.extend_from_slice(segment);
+                        re_indented_source = &re_indented_source[next_newline..];
+                    }
+                    // indent before backtick
+                    re_indented_string.extend_from_slice(end_indent);
+                    &re_indented_string
+                } else {
+                    &ils.value
+                };
+
+                if needs_pre_comma {
+                    result_text.extend_from_slice(b", ");
+                }
+                result_text.extend_from_slice(b"`");
+                js_printer::write_pre_quoted_string(
+                    re_indented,
+                    &mut result_text,
+                    js_printer::StringSyntax::Js { quote_char: b'`' },
+                    false,
+                    strings::Encoding::Utf8,
+                )?;
+                result_text.extend_from_slice(b"`");
+
+                if ils.is_added {
+                    self.added += 1;
+                }
+            }
+
+            // commit the last segment
+            result_text.extend_from_slice(&file_text[uncommitted_segment_end..]);
+
+            if log.has_errors() {
+                // skip writing the file if there were errors — `log` guard prints on drop.
+                continue;
+            }
+
+            // 4. write out result_text to the file
+            if let Err(e) = file.seek_to(0) {
+                log.add_error_fmt(
+                    &source,
+                    bun_ast::Loc { start: 0 },
+                    format_args!(
+                        "Failed to update inline snapshot: Seek file error: {}",
+                        bstr::BStr::new(e.name()),
+                    ),
+                );
+                continue;
+            }
+
+            if let Err(e) = file.write_all(&result_text) {
+                log.add_error_fmt(
+                    &source,
+                    bun_ast::Loc { start: 0 },
+                    format_args!(
+                        "Failed to update inline snapshot: Write file error: {}",
+                        bstr::BStr::new(e.name()),
+                    ),
+                );
+                continue;
+            }
+            if result_text.len() < file_text.len() {
+                if bun_sys::ftruncate(file.handle, result_text.len() as i64).is_err() {
+                    panic!("Failed to update inline snapshot: File was left in an invalid state");
+                }
+            }
+        }
+        Ok(success.get())
+    }
+
+    fn open_to_append(&mut self) -> Result<(), Error> {
+        self.try_open_to_append().map_err(|err| {
+            // `bun_sys::Tag` is a newtype-struct with assoc consts (lowercase),
+            // not an enum — match arms require structural-eq; use if-chain instead.
+            if err.syscall == bun_sys::Tag::mkdir {
+                Error::FailedToMakeSnapshotDirectory
+            } else if err.syscall == bun_sys::Tag::open {
+                Error::FailedToOpenSnapshotFile
+            } else {
+                Error::SnapshotFailed
+            }
+        })
+    }
+
+    fn try_open_to_append(&mut self) -> bun_sys::Result<()> {
+        let Some(current) = self._current_file.as_mut().filter(|file| file.file.is_none()) else {
+            return Ok(());
+        };
+        let path = snapshot_file_path(current.test_file);
+        let dir_path = bun_paths::dirname_or_root(current.test_file.path);
+
+        if !self.snapshot_dir_path.is_some_and(|cached| strings::eql_long(dir_path, cached)) {
+            match bun_sys::mkdir(&Path::from(bun_paths::dirname_or_root(&path)), 0o777) {
+                Err(err) if err.get_errno() != bun_sys::Errno::EEXIST => return Err(err),
+                _ => self.snapshot_dir_path = Some(dir_path),
+            }
+        }
+
+        // Not O_TRUNC: a run that exits before `write_snapshot_file` must leave the old contents.
+        let flags: i32 = bun_sys::O::CREAT | bun_sys::O::RDWR;
+        let fd = bun_sys::open(&path, flags, 0o644)?;
+        current.file = Some(bun_sys::File::from_fd(fd));
+        Ok(())
+    }
+}

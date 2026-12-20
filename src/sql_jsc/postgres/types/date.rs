@@ -1,0 +1,97 @@
+use crate::jsc::{JSGlobalObject, JSValue};
+use bun_sql::postgres::postgres_types::Tag;
+
+// Postgres stores timestamp and timestampz as microseconds since 2000-01-01
+// This is a signed 64-bit integer.
+const POSTGRES_EPOCH_DATE: i64 = 946_684_800_000;
+
+const US_PER_MS: i64 = 1000;
+
+pub(crate) fn from_binary(bytes: [u8; 8]) -> f64 {
+    let microseconds = i64::from_be_bytes(bytes);
+    // Postgres src/include/datatype/timestamp.h: DT_NOEND / DT_NOBEGIN are the
+    // i64 endpoints. Return ±Infinity so the JS side can surface the value as a
+    // Number (see SQLClient.cpp toJS Date case); without this the arithmetic
+    // below yields ~9.224e15 ms, past JS Date's ±8.64e15 range, and timeClip
+    // collapses both signs to NaN.
+    if microseconds == i64::MAX {
+        return f64::INFINITY;
+    }
+    if microseconds == i64::MIN {
+        return f64::NEG_INFINITY;
+    }
+    (microseconds.div_euclid(US_PER_MS) + POSTGRES_EPOCH_DATE) as f64
+}
+
+/// `'infinity'` / `'-infinity'` as Postgres emits them for date / timestamp /
+/// timestamptz in text format. Returns `Some(±f64::INFINITY)` for those two
+/// spellings (case-insensitive), `None` otherwise.
+pub(crate) fn parse_infinity(bytes: &[u8]) -> Option<f64> {
+    if bun_core::strings::eql_case_insensitive_ascii(bytes, b"infinity", true) {
+        return Some(f64::INFINITY);
+    }
+    if bun_core::strings::eql_case_insensitive_ascii(bytes, b"-infinity", true) {
+        return Some(f64::NEG_INFINITY);
+    }
+    None
+}
+
+/// Text without a `±HH[:MM[:SS]]` offset is UTC, as the binary format is.
+pub(crate) fn timestamptz_text_to_ms_utc(
+    global_object: &JSGlobalObject,
+    bytes: &[u8],
+) -> Option<f64> {
+    let (parsed, offset_seconds) = crate::shared::datetime_text::parse_postgres_timestamptz(bytes)?;
+    let wall_clock_as_utc = components_to_ms_utc(global_object, &parsed)?;
+    Some(wall_clock_as_utc - f64::from(offset_seconds) * 1000.0)
+}
+
+fn components_to_ms_utc(
+    global_object: &JSGlobalObject,
+    parsed: &crate::shared::datetime_text::DateTimeText,
+) -> Option<f64> {
+    global_object
+        .gregorian_date_time_to_ms_utc(
+            parsed.year,
+            i32::from(parsed.month),
+            i32::from(parsed.day),
+            i32::from(parsed.hour),
+            i32::from(parsed.minute),
+            i32::from(parsed.second),
+            (parsed.microsecond / 1000) as i32,
+        )
+        .ok()
+}
+
+pub(crate) fn to_binary(date: JSValue) -> Option<i64> {
+    let unix_ms = date.get_unix_timestamp();
+    if unix_ms.is_nan() {
+        return None;
+    }
+    Some((unix_ms as i64 - POSTGRES_EPOCH_DATE) * US_PER_MS)
+}
+
+pub(crate) fn write_text(
+    out: &mut Vec<u8>,
+    global_object: &JSGlobalObject,
+    date: JSValue,
+    tag: Tag,
+) {
+    let mut buf = [0u8; 64];
+    let Some(len) = date.to_iso_string(global_object, &mut buf).map(<[u8]>::len) else {
+        return out.extend_from_slice(b"Invalid Date");
+    };
+    let iso = &mut buf[..len];
+    if tag.is_json() {
+        out.push(b'"');
+        out.extend_from_slice(iso);
+        return out.push(b'"');
+    }
+    // Their input functions reject the `T`.
+    if matches!(tag, Tag::time | Tag::timetz) {
+        if let Some(t) = bun_core::strings::index_of_char_usize(iso, b'T') {
+            iso[t] = b' ';
+        }
+    }
+    out.extend_from_slice(iso);
+}

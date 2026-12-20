@@ -1,0 +1,176 @@
+#include "root.h"
+#include "BunInjectedScriptHost.h"
+
+#include "GeneratedResolveMessage.h"
+
+#include "GeneratedDOMException.h"
+#include "GeneratedEventTarget.h"
+#include "GeneratedWorker.h"
+#include <JavaScriptCore/ObjectConstructor.h>
+
+#include "GeneratedFetchHeaders.h"
+#include "GeneratedDOMURL.h"
+#include "GeneratedFormData.h"
+#include <JavaScriptCore/JSCallbackObject.h>
+#include "GeneratedCookie.h"
+
+namespace Bun {
+
+using namespace JSC;
+using namespace WebCore;
+
+JSValue BunInjectedScriptHost::subtype(JSGlobalObject* exec, JSValue value)
+{
+    VM& vm = exec->vm();
+
+    if (
+        value.inherits<Bindgen::Generated::JSDOMException>() || value.inherits<Bindgen::Generated::JSResolveMessage>() || value.inherits<Bindgen::Generated::JSBuildMessage>())
+        return jsNontrivialString(vm, "error"_s);
+
+    return jsUndefined();
+}
+
+static JSObject* constructInternalProperty(VM& vm, JSGlobalObject* exec, const String& name, JSValue value)
+{
+    auto* object = constructEmptyObject(exec);
+    object->putDirect(vm, vm.propertyNames->name, jsString(vm, name));
+    Bun::putDirectNamed(vm, object, "value"_s, value);
+    return object;
+}
+
+static JSObject* constructInternalProperty(VM& vm, JSGlobalObject* exec, const Identifier& name, JSValue value)
+{
+    auto* object = constructEmptyObject(exec);
+    object->putDirect(vm, vm.propertyNames->name, JSC::identifierToJSValue(vm, name));
+    Bun::putDirectNamed(vm, object, "value"_s, value);
+    return object;
+}
+
+static JSValue constructDataProperties(VM& vm, JSGlobalObject* exec, JSArray* array, JSValue value)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (!value.isObject())
+        return value;
+
+    auto* object = asObject(value);
+    PropertyNameArrayBuilder propertyNames(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    // Own names: the snapshot has the program's Object.prototype, whose enumerable names are not its entries.
+    object->methodTable()->getOwnPropertyNames(object, exec, propertyNames, DontEnumPropertiesMode::Exclude);
+    RETURN_IF_EXCEPTION(scope, {});
+    unsigned i = 0;
+
+    for (auto& propertyName : propertyNames) {
+        // Not getDirect(): it is empty for an index-like name such as the header "0", which is in indexed storage.
+        JSValue propertyValue = object->get(exec, propertyName);
+        RETURN_IF_EXCEPTION(scope, {});
+
+        array->putDirectIndex(exec, i++, constructInternalProperty(vm, exec, propertyName, propertyValue));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+
+    RELEASE_AND_RETURN(scope, array);
+}
+
+JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exec, JSC::JSValue value)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (auto* worker = dynamicDowncast<Bindgen::Generated::JSWorker>(value)) {
+        unsigned index = 0;
+        auto* array = constructEmptyArray(exec, nullptr);
+        RETURN_IF_EXCEPTION(scope, {});
+
+        if (JSValue name = worker->name(exec); name.isString()) {
+            array->putDirectIndex(exec, index++, constructInternalProperty(vm, exec, "name"_s, name));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+
+        array->putDirectIndex(exec, index++, constructInternalProperty(vm, exec, "terminated"_s, jsBoolean(worker->wasTerminated())));
+        RETURN_IF_EXCEPTION(scope, {});
+
+        JSValue listeners = Bindgen::Generated::JSEventTarget::listenersForInspector(exec, value);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (listeners.isObject())
+            array->putDirectIndex(exec, index++, constructInternalProperty(vm, exec, "listeners"_s, listeners));
+
+        RETURN_IF_EXCEPTION(scope, {});
+        return array;
+    }
+
+    if (value.isCell()) {
+        JSC::JSCell* cell = value.asCell();
+        JSC::JSType type = cell->type();
+
+        if (type == JSDOMWrapperType) {
+            if (auto* headers = dynamicDowncast<Bun::Bindgen::Generated::JSHeaders>(value)) {
+                auto* array = constructEmptyArray(exec, nullptr);
+                RETURN_IF_EXCEPTION(scope, {});
+                JSValue internalProperties = headers->toJSON(exec);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
+                RETURN_IF_EXCEPTION(scope, {});
+                return array;
+            }
+
+            if (auto* formData = dynamicDowncast<Bun::Bindgen::Generated::JSFormData>(value)) {
+                auto* array = constructEmptyArray(exec, nullptr);
+                RETURN_IF_EXCEPTION(scope, {});
+                JSValue internalProperties = formData->toJSON(exec);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
+                RETURN_IF_EXCEPTION(scope, {});
+                return array;
+            }
+
+        } else if (type == JSAsJSONType) {
+            if (auto* params = dynamicDowncast<Bun::Bindgen::Generated::JSURLSearchParams>(value)) {
+                auto* array = constructEmptyArray(exec, nullptr);
+                RETURN_IF_EXCEPTION(scope, {});
+                JSValue internalProperties = params->toJSON(exec);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
+                RETURN_IF_EXCEPTION(scope, {});
+                return array;
+            }
+
+            if (auto* cookie = dynamicDowncast<Bun::Bindgen::Generated::JSCookie>(value)) {
+                auto* array = constructEmptyArray(exec, nullptr);
+                RETURN_IF_EXCEPTION(scope, {});
+                JSValue internalProperties = cookie->toJSON(exec);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
+                RETURN_IF_EXCEPTION(scope, {});
+                return array;
+            }
+
+            if (auto* cookieMap = dynamicDowncast<Bun::Bindgen::Generated::JSCookieMap>(value)) {
+                auto* array = constructEmptyArray(exec, nullptr);
+                RETURN_IF_EXCEPTION(scope, {});
+                JSValue internalProperties = cookieMap->toJSON(exec);
+                RETURN_IF_EXCEPTION(scope, {});
+                constructDataProperties(vm, exec, array, internalProperties);
+                RETURN_IF_EXCEPTION(scope, {});
+                return array;
+            }
+        }
+    }
+
+    JSValue listeners = Bindgen::Generated::JSEventTarget::listenersForInspector(exec, value);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!listeners.isUndefined()) {
+        auto* array = constructEmptyArray(exec, nullptr);
+        RETURN_IF_EXCEPTION(scope, {});
+
+        if (listeners.isObject()) {
+            array->putDirectIndex(exec, 0, constructInternalProperty(vm, exec, "listeners"_s, listeners));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+
+        return array;
+    }
+
+    return {};
+}
+
+}

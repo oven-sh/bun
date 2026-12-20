@@ -1,0 +1,238 @@
+// HTTP/3 C ABI. Mirrors the uws_* surface in libuwsockets.cpp 1:1
+// (same parameter shapes, same callback signatures) so the caller can
+// pattern-match NewApp/NewResponse without protocol-specific branches.
+// Kept in its own TU so HTTP/1.1 and HTTP/3 stay file-level separable.
+
+// clang-format off
+#include "_libusockets.h"
+#include "quic.h"
+
+#include <bun-uws/src/Http3App.h>
+#include <bun-uws/src/Http3Response.h>
+#include <bun-uws/src/Http3Request.h>
+#include <string_view>
+#include <string.h>
+// clang-format on
+
+using uWS::H3App;
+using uWS::Http3Request;
+using uWS::Http3Response;
+using uWS::Http3ResponseData;
+
+static inline std::string_view sv(const us_iovec_t* bytes) { return { (const char*)bytes->iov_base, bytes->iov_len }; }
+
+extern "C" {
+
+// Same treatment as libuwsockets.cpp: every function below is a thin C-ABI
+// wrapper around a uWS template method — force ThinLTO to inline the wrapper
+// into its (Rust) callers.
+#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
+
+typedef struct uws_h3_app_s uws_h3_app_t;
+typedef struct uws_h3_res_s uws_h3_res_t;
+typedef struct uws_h3_req_s uws_h3_req_t;
+
+typedef void (*uws_h3_method_handler)(uws_h3_res_t*, uws_h3_req_t*, void*);
+
+/* ───── app ───── */
+
+uws_h3_app_t* uws_h3_create_app(struct us_bun_socket_context_options_t options, unsigned int idle_timeout_s, uint64_t max_request_body_size)
+{
+    return (uws_h3_app_t*)H3App::create(options, idle_timeout_s, max_request_body_size);
+}
+
+void uws_h3_app_destroy(uws_h3_app_t* app) { delete (H3App*)app; }
+void uws_h3_app_close(uws_h3_app_t* app) { ((H3App*)app)->close(); }
+void uws_h3_app_on_released(uws_h3_app_t* app, void (*cb)(void*), void* user) { ((H3App*)app)->onReleased(cb, user); }
+bool uws_h3_app_is_released(uws_h3_app_t* app) { return ((H3App*)app)->isReleased(); }
+void uws_h3_app_clear_routes(uws_h3_app_t* app) { ((H3App*)app)->clearRoutes(); }
+
+bool uws_h3_app_add_server_name(uws_h3_app_t* app, const char* hostname,
+    struct us_bun_socket_context_options_t options)
+{
+    return ((H3App*)app)->addServerNameWithOptions(hostname, options);
+}
+
+us_quic_udp_t* uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port, int32_t options,
+    int* error, int* dns_error)
+{
+    return ((H3App*)app)->listen(host && host[0] ? host : nullptr, port, options, error, dns_error);
+}
+
+int uws_h3_listen_socket_port(us_quic_udp_t* ls) { return us_quic_listen_socket_port(ls); }
+int uws_h3_listen_socket_local_address(us_quic_udp_t* ls, char (&buf)[16])
+{
+    return us_quic_listen_socket_local_address(ls, buf, sizeof(buf));
+}
+void uws_h3_listen_socket_close(us_quic_udp_t* ls) { us_quic_listen_socket_close(ls); }
+
+/* ───── response ───── */
+
+int uws_h3_res_state(uws_h3_res_t* res) { return ((Http3Response*)res)->getHttpResponseData()->state; }
+
+void uws_h3_res_end(uws_h3_res_t* res, const us_iovec_t* data, bool close_connection)
+{
+    Http3Response* r = (Http3Response*)res;
+    r->clearOnWritableAndAborted();
+    r->end(sv(data), close_connection);
+}
+
+void uws_h3_res_end_stream(uws_h3_res_t* res, bool close_connection)
+{
+    Http3Response* r = (Http3Response*)res;
+    r->clearOnWritableAndAborted();
+    r->sendTerminatingChunk(close_connection);
+}
+
+/* RESET_STREAM, not FIN: a FIN would make a truncated body look complete. */
+void uws_h3_res_force_close(uws_h3_res_t* res)
+{
+    ((Http3Response*)res)->clearOnWritableAndAborted();
+    us_quic_stream_reset((us_quic_stream_t*)res, US_QUIC_H3_INTERNAL_ERROR);
+}
+
+bool uws_h3_res_try_end(uws_h3_res_t* res, const us_iovec_t* bytes, size_t total_len, bool close)
+{
+    return ((Http3Response*)res)->tryEnd(sv(bytes), total_len, close).first;
+}
+
+bool uws_h3_res_accept_request_body(uws_h3_res_t* res) { return ((Http3Response*)res)->acceptRequestBody(); }
+
+void uws_h3_res_end_without_body(uws_h3_res_t* res)
+{
+    Http3Response* r = (Http3Response*)res;
+    r->clearOnWritableAndAborted();
+    r->endWithoutBody();
+}
+
+void uws_h3_res_pause(uws_h3_res_t* res) { ((Http3Response*)res)->pause(); }
+void uws_h3_res_resume(uws_h3_res_t* res) { ((Http3Response*)res)->resume(); }
+
+void uws_h3_res_write_status(uws_h3_res_t* res, const us_iovec_t* status)
+{
+    ((Http3Response*)res)->writeStatus(sv(status));
+}
+
+void uws_h3_res_write_header(uws_h3_res_t* res, const us_iovec_t* key, const us_iovec_t* value)
+{
+    ((Http3Response*)res)->writeHeader(sv(key), sv(value));
+}
+
+void uws_h3_res_write_header_int(uws_h3_res_t* res, const us_iovec_t* key, uint64_t value)
+{
+    ((Http3Response*)res)->writeHeader(sv(key), value);
+}
+
+void uws_h3_res_flush_headers(uws_h3_res_t* res, bool) { ((Http3Response*)res)->flushHeaders(); }
+
+bool uws_h3_res_write(uws_h3_res_t* res, const us_iovec_t* data, size_t* written)
+{
+    return ((Http3Response*)res)->write(sv(data), written);
+}
+
+bool uws_h3_res_has_responded(uws_h3_res_t* res) { return ((Http3Response*)res)->hasResponded(); }
+size_t uws_h3_res_get_buffered_amount(uws_h3_res_t* res) { return ((Http3Response*)res)->getBufferedAmount(); }
+
+void uws_h3_res_reset_timeout(uws_h3_res_t*) {}
+void uws_h3_res_timeout(uws_h3_res_t*, uint8_t) {}
+void uws_h3_res_end_sendfile(uws_h3_res_t* res, uint64_t, bool close)
+{
+    /* sendfile path falls back to plain end-of-stream over QUIC. */
+    ((Http3Response*)res)->sendTerminatingChunk(close);
+}
+
+void uws_h3_res_on_writable(uws_h3_res_t* res, bool (*h)(uws_h3_res_t*, uint64_t, void*), void* opt)
+{
+    ((Http3Response*)res)->onWritable(opt, (Http3ResponseData::OnWritableCallback)h);
+}
+void uws_h3_res_clear_on_writable(uws_h3_res_t* res) { ((Http3Response*)res)->clearOnWritable(); }
+void uws_h3_res_on_aborted(uws_h3_res_t* res, void (*h)(uws_h3_res_t*, void*), void* opt)
+{
+    if (h)
+        ((Http3Response*)res)->onAborted(opt, (Http3ResponseData::OnAbortedCallback)h);
+    else
+        ((Http3Response*)res)->clearOnAborted();
+}
+void uws_h3_res_on_timeout(uws_h3_res_t* res, void (*h)(uws_h3_res_t*, void*), void* opt)
+{
+    if (h)
+        ((Http3Response*)res)->onTimeout(opt, (Http3ResponseData::OnTimeoutCallback)h);
+    else
+        ((Http3Response*)res)->clearOnTimeout();
+}
+void uws_h3_res_on_data(uws_h3_res_t* res, void (*h)(uws_h3_res_t*, const char*, size_t, bool, void*), void* opt)
+{
+    ((Http3Response*)res)->onData(opt, (Http3ResponseData::OnDataCallback)h);
+}
+
+void uws_h3_res_cork(uws_h3_res_t* res, void* ctx, void (*corker)(void*))
+{
+    ((Http3Response*)res)->cork([ctx, corker]() { corker(ctx); });
+}
+
+int uws_h3_res_get_remote_address_info(uws_h3_res_t* res, char (&ip)[16], uint16_t* port)
+{
+    us_quic_socket_t* qs = us_quic_stream_socket((us_quic_stream_t*)res);
+    if (!qs) return 0;
+    int len, wide_port, ipv6;
+    us_quic_socket_remote_address(qs, ip, &len, &wide_port, &ipv6);
+    *port = wide_port;
+    return len;
+}
+
+/* ───── request ───── */
+
+void uws_h3_req_set_yield(uws_h3_req_t* req, bool y) { ((Http3Request*)req)->setYield(y); }
+
+/* The FFI contract requires a non-null pointer; a default-
+ * constructed string_view has data() == nullptr, so normalise empties. */
+static inline void ffi_sv(std::string_view v, us_iovec_t* dest)
+{
+    *dest = { (void*)(v.empty() ? "" : v.data()), v.length() };
+}
+
+void uws_h3_req_get_url(uws_h3_req_t* req, us_iovec_t* dest)
+{
+    ffi_sv(((Http3Request*)req)->getFullUrl(), dest);
+}
+
+void uws_h3_req_get_method(uws_h3_req_t* req, us_iovec_t* dest)
+{
+    ffi_sv(((Http3Request*)req)->getMethod(), dest);
+}
+
+uint64_t uws_h3_req_get_content_length(uws_h3_req_t* req) { return ((Http3Request*)req)->getContentLength(); }
+
+void uws_h3_req_get_header(uws_h3_req_t* req, const us_iovec_t* lower, us_iovec_t* dest)
+{
+    ffi_sv(((Http3Request*)req)->getHeader(sv(lower)), dest);
+}
+
+#pragma clang attribute pop
+
+struct uws_h3_header_list_t {
+    const us_quic_header_t* ptr;
+    size_t len;
+};
+
+uws_h3_header_list_t uws_h3_req_get_headers(uws_h3_req_t* req)
+{
+    auto headers = ((Http3Request*)req)->getHeaders();
+    return { headers.data(), headers.size() };
+}
+
+void uws_h3_req_get_parameter(uws_h3_req_t* req, unsigned short index, us_iovec_t* dest)
+{
+    ffi_sv(((Http3Request*)req)->getParameter(index), dest);
+}
+
+/* Not always_inline, so that the switch in uws_add_route is not duplicated in every caller. */
+void uws_h3_app_route(uws_h3_app_t* app, uws_route_kind_t kind, const us_iovec_t* pattern, uws_h3_method_handler handler, void* user_data)
+{
+    uWS::MoveOnlyFunction<void(Http3Response*, Http3Request*)> route = [handler, user_data](auto* res, auto* req) {
+        handler((uws_h3_res_t*)res, (uws_h3_req_t*)req, user_data);
+    };
+    uws_add_route((H3App*)app, kind, sv(pattern), std::move(route));
+}
+
+} // extern "C"

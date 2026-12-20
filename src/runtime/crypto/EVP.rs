@@ -1,0 +1,248 @@
+use core::ffi::{CStr, c_uint};
+
+use bun_alloc::AllocError;
+use bun_boringssl_sys as boringssl;
+
+pub(crate) struct EVP {
+    ctx: boringssl::EVP_MD_CTX,
+    md: &'static boringssl::EVP_MD,
+    algorithm: Algorithm,
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// The `Algorithm` enum + `md()` live in
+// `bun_sha_hmac::evp` so lower-tier crates (`bun_csrf`, `bun_sha_hmac::hmac`)
+// can name it without depending upward on bun_runtime. Re-export the canonical
+// enum here; the higher-tier extras (`lookup`, `tag_cstr`) live below as an
+// extension trait / free fns on the re-exported type.
+// ──────────────────────────────────────────────────────────────────────────
+pub(crate) use bun_sha_hmac::evp::Algorithm;
+
+/// Higher-tier helpers on the lowered `Algorithm` enum (orphan rules prevent an
+/// inherent `impl` on a foreign type, so callers `use evp::AlgorithmExt as _;`).
+pub(crate) trait AlgorithmExt: Copy + Sized {
+    /// NUL-terminated tag name. Needed for `EVP_get_digestbyname` which reads
+    /// a C string.
+    fn tag_cstr(self) -> &'static CStr;
+}
+
+impl AlgorithmExt for Algorithm {
+    fn tag_cstr(self) -> &'static CStr {
+        match self {
+            Algorithm::Blake2b256 => c"blake2b256",
+            Algorithm::Blake2b512 => c"blake2b512",
+            Algorithm::Blake2s256 => c"blake2s256",
+            Algorithm::Md4 => c"md4",
+            Algorithm::Md5 => c"md5",
+            Algorithm::Ripemd160 => c"ripemd160",
+            Algorithm::Sha1 => c"sha1",
+            Algorithm::Sha224 => c"sha224",
+            Algorithm::Sha256 => c"sha256",
+            Algorithm::Sha384 => c"sha384",
+            Algorithm::Sha512 => c"sha512",
+            Algorithm::Sha512_224 => c"sha512-224",
+            Algorithm::Sha512_256 => c"sha512-256",
+            Algorithm::Sha3_224 => c"sha3-224",
+            Algorithm::Sha3_256 => c"sha3-256",
+            Algorithm::Sha3_384 => c"sha3-384",
+            Algorithm::Sha3_512 => c"sha3-512",
+            Algorithm::Shake128 => c"shake128",
+            Algorithm::Shake256 => c"shake256",
+        }
+    }
+}
+
+/// Stable iteration order over every `Algorithm` variant.
+pub(crate) const ALL: [Algorithm; 19] = [
+    Algorithm::Blake2b256,
+    Algorithm::Blake2b512,
+    Algorithm::Blake2s256,
+    Algorithm::Md4,
+    Algorithm::Md5,
+    Algorithm::Ripemd160,
+    Algorithm::Sha1,
+    Algorithm::Sha224,
+    Algorithm::Sha256,
+    Algorithm::Sha384,
+    Algorithm::Sha512,
+    Algorithm::Sha512_224,
+    Algorithm::Sha512_256,
+    Algorithm::Sha3_224,
+    Algorithm::Sha3_256,
+    Algorithm::Sha3_384,
+    Algorithm::Sha3_512,
+    Algorithm::Shake128,
+    Algorithm::Shake256,
+];
+
+/// Algorithm names joined as `"'a', 'b', … 'y' or 'z'"` (declaration order),
+/// for "must be one of" error messages.
+pub(crate) const ALGORITHM_ONE_OF: &str = "'blake2b256', 'blake2b512', 'blake2s256', 'md4', 'md5', \
+'ripemd160', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'sha512-224', 'sha512-256', \
+'sha3-224', 'sha3-256', 'sha3-384', 'sha3-512', 'shake128' or 'shake256'";
+
+bun_core::comptime_string_map! {
+    /// Case-sensitive name → `Algorithm`. Keys must stay lowercase so
+    /// `lookup_ignore_case` can use the ASCII-case-insensitive probe.
+    static ALGORITHM_MAP: Algorithm = {
+        b"md4" => Algorithm::Md4,
+        b"md5" => Algorithm::Md5,
+        b"sha1" => Algorithm::Sha1,
+        b"sha-1" => Algorithm::Sha1,
+        b"sha128" => Algorithm::Sha1,
+        b"sha224" => Algorithm::Sha224,
+        b"sha256" => Algorithm::Sha256,
+        b"sha384" => Algorithm::Sha384,
+        b"sha512" => Algorithm::Sha512,
+        b"rmd160" => Algorithm::Ripemd160,
+        b"sha-224" => Algorithm::Sha224,
+        b"sha-256" => Algorithm::Sha256,
+        b"sha-384" => Algorithm::Sha384,
+        b"sha-512" => Algorithm::Sha512,
+        b"sha3-224" => Algorithm::Sha3_224,
+        b"sha3-256" => Algorithm::Sha3_256,
+        b"sha3-384" => Algorithm::Sha3_384,
+        b"sha3-512" => Algorithm::Sha3_512,
+        b"shake128" => Algorithm::Shake128,
+        b"shake256" => Algorithm::Shake256,
+        b"shake-128" => Algorithm::Shake128,
+        b"shake-256" => Algorithm::Shake256,
+        b"ripemd160" => Algorithm::Ripemd160,
+        b"blake2b256" => Algorithm::Blake2b256,
+        b"blake2b512" => Algorithm::Blake2b512,
+        b"blake2s256" => Algorithm::Blake2s256,
+        b"sha-512224" => Algorithm::Sha512_224,
+        b"sha512-224" => Algorithm::Sha512_224,
+        b"sha-512256" => Algorithm::Sha512_256,
+        b"sha512-256" => Algorithm::Sha512_256,
+        b"blake2b-512" => Algorithm::Blake2b512,
+        b"blake2s-256" => Algorithm::Blake2s256,
+        b"sha-512/224" => Algorithm::Sha512_224,
+        b"sha-512_224" => Algorithm::Sha512_224,
+        b"sha-512/256" => Algorithm::Sha512_256,
+        b"sha-512_256" => Algorithm::Sha512_256,
+    };
+}
+
+/// ASCII-case-insensitive name → `Algorithm`.
+pub(crate) fn lookup_ignore_case(bytes: &[u8]) -> Option<Algorithm> {
+    ALGORITHM_MAP.get_ascii_case_insensitive(bytes).copied()
+}
+
+impl EVP {
+    pub(crate) fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    pub(crate) fn init(algorithm: Algorithm, md: &'static boringssl::EVP_MD) -> EVP {
+        bun_boringssl::load();
+
+        let mut ctx: boringssl::EVP_MD_CTX = bun_core::ffi::zeroed();
+        let _ = boringssl::EVP_DigestInit(&mut ctx, md);
+        EVP { ctx, md, algorithm }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        // SAFETY: FFI into BoringSSL; ERR_clear_error has no preconditions. self.ctx was
+        // initialized in init() and remains valid for the lifetime of EVP; self.md is a
+        // static singleton. BoringSSL never reads the `ENGINE`.
+        unsafe {
+            boringssl::ERR_clear_error();
+            let _ = boringssl::EVP_DigestInit_ex(&raw mut self.ctx, self.md, core::ptr::null_mut());
+        }
+    }
+
+    pub(crate) fn hash(&mut self, input: &[u8], output: &mut Digest) -> Option<u32> {
+        boringssl::ERR_clear_error();
+        let mut outsize: c_uint = 0;
+        // SAFETY: `input` is valid for its length, and every digest fits in a `Digest`.
+        // BoringSSL never reads the `ENGINE`.
+        if unsafe {
+            boringssl::EVP_Digest(
+                input.as_ptr().cast(),
+                input.len(),
+                output.as_mut_ptr(),
+                &raw mut outsize,
+                self.md,
+                core::ptr::null_mut(),
+            )
+        } != 1
+        {
+            return None;
+        }
+
+        Some(outsize)
+    }
+
+    pub(crate) fn r#final<'a>(&mut self, output: &'a mut [u8]) -> &'a mut [u8] {
+        boringssl::ERR_clear_error();
+        let output = &mut output[..self.size() as usize];
+        // SAFETY: self.ctx is initialized with self.md, so this writes `size()` bytes.
+        if unsafe {
+            boringssl::EVP_DigestFinal_ex(
+                &raw mut self.ctx,
+                output.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+        } != 1
+        {
+            return &mut output[..0];
+        }
+
+        self.reset();
+
+        output
+    }
+
+    pub(crate) fn update(&mut self, input: &[u8]) {
+        // SAFETY: FFI into BoringSSL; ERR_clear_error has no preconditions. self.ctx is
+        // initialized; input.as_ptr() is valid for input.len() bytes.
+        unsafe {
+            boringssl::ERR_clear_error();
+            let _ =
+                boringssl::EVP_DigestUpdate(&raw mut self.ctx, input.as_ptr().cast(), input.len());
+        }
+    }
+
+    pub(crate) fn size(&self) -> u16 {
+        boringssl::EVP_MD_size(self.md) as u16
+    }
+
+    pub(crate) fn copy(&self) -> Result<EVP, AllocError> {
+        boringssl::ERR_clear_error();
+        let mut new = EVP::init(self.algorithm, self.md);
+        // SAFETY: FFI into BoringSSL; both new.ctx and self.ctx are initialized EVP_MD_CTX
+        // values (new.ctx via EVP::init above, self.ctx via the invariant on EVP).
+        if unsafe { boringssl::EVP_MD_CTX_copy_ex(&raw mut new.ctx, &raw const self.ctx) } == 0 {
+            return Err(AllocError);
+        }
+        Ok(new)
+    }
+
+    pub(crate) fn by_name(name: &[u8]) -> Option<EVP> {
+        if let Some(algorithm) = lookup_ignore_case(name) {
+            if let Some(md) = algorithm.md() {
+                return Some(EVP::init(algorithm, md));
+            }
+
+            if let Some(md) = boringssl::EVP_get_digestbyname(algorithm.tag_cstr().into()) {
+                return Some(EVP::init(algorithm, md));
+            }
+        }
+
+        None
+    }
+}
+
+impl Drop for EVP {
+    fn drop(&mut self) {
+        // https://github.com/oven-sh/bun/issues/3250
+        // SAFETY: FFI into BoringSSL; self.ctx is valid for the lifetime of EVP and
+        // EVP_MD_CTX_cleanup is safe to call on any initialized ctx (idempotent).
+        unsafe {
+            let _ = boringssl::EVP_MD_CTX_cleanup(&raw mut self.ctx);
+        }
+    }
+}
+
+pub(crate) type Digest = [u8; boringssl::EVP_MAX_MD_SIZE as usize];

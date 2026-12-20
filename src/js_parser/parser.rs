@@ -1,0 +1,1882 @@
+//! ** IMPORTANT **
+//! ** When making changes to the JavaScript Parser that impact runtime behavior or fix bugs **
+//! ** you must also increment the `expected_version` in RuntimeTranspilerCache **
+//! ** IMPORTANT **
+
+use bun_ast::ImportRecord;
+use bun_collections::{ArrayHashMap, HashMap, StringArrayHashMap, StringHashMap};
+// `bun_wyhash::Wyhash` (wyhash final-4) — used by `hash_for_runtime_transpiler`
+// and `ReactRefresh.HookContext`. NOT interchangeable with `bun_wyhash::Wyhash11`.
+use bun_wyhash::Wyhash;
+
+pub use bun_paths::fs;
+
+/// How a function or class is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Declaration,
+    Expression,
+}
+
+/// `bun_options_types` is missing several items P.rs/Parser.rs reference
+/// (`JSX`, `ServerComponents`, `ModuleType`, etc.); provide a local
+/// `options` mod that re-exports the real crate plus stand-ins.
+pub mod options {
+    pub use bun_options_types::*;
+    use std::borrow::Cow;
+    // `Loader`/`Target`/`ImportKind`/`SideEffects` are now canonical in `bun_ast`;
+    // re-exported here so the `options::Loader`/`options::Target` spelling used
+    // throughout `P.rs`/`Parser.rs` keeps resolving without per-site churn.
+    pub(crate) use bun_ast::Loader;
+    pub use bun_options_types::bundle_enums::ModuleType;
+    // D042: canonical `JSX::{Pragma, Runtime, ImportSource, Defaults, ...}`
+    // lives in `bun_options_types::jsx`. The glob above already brings in
+    // `jsx`/`JSX`; explicit re-export keeps the path stable for callers.
+    /// Same enum surface as `Runtime.Features.ServerComponentsMode`.
+    /// Aliased so call sites that
+    /// spell it as either `options::ServerComponents` (P.rs) or
+    /// `RuntimeFeatures.server_components` resolve to one type.
+    pub(crate) use crate::parser::Runtime::ServerComponentsMode as ServerComponents;
+    pub use JSX::Runtime as JSXRuntime;
+    pub use bun_options_types::jsx as JSX;
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub enum Format {
+        #[default]
+        Esm,
+        Iife,
+        Cjs,
+        InternalBakeDev,
+    }
+    impl Format {
+        #[inline]
+        pub(crate) const fn is_esm(self) -> bool {
+            matches!(self, Format::Esm)
+        }
+    }
+    /// Canonical home is here (the parser is the consumer
+    /// — `P::should_allow_unresolved_dynamic_specifier`). `bun_bundler::options`
+    /// re-exports this so `BundleOptions.allow_unresolved` and
+    /// `Parser.Options.allow_unresolved` are the SAME nominal type and
+    /// `ParseTask::run_with_source_code` can hand `&transpiler.options.allow_unresolved`
+    /// straight through.
+    /// Glob matcher for the `Patterns` arm. `bun_js_parser` cannot depend on
+    /// `bun_glob` (sibling-tier per REFACTOR_BUN_AST.md); the bundler supplies
+    /// `|pattern, shape| bun_glob::r#match(pattern, shape).matches()` when
+    /// constructing `Patterns`. Function pointer (not closure) since no state
+    /// is captured.
+    pub(crate) type AllowUnresolvedMatcher = fn(pattern: &[u8], shape: &[u8]) -> bool;
+
+    #[derive(Debug, Clone, Default)]
+    pub enum AllowUnresolved {
+        /// Default. Skip all checks — current behavior.
+        #[default]
+        All,
+        /// Always error on dynamic specifiers.
+        None,
+        /// Glob patterns; at least one must match the extracted shape.
+        Patterns(Box<[Box<[u8]>]>, AllowUnresolvedMatcher),
+    }
+    impl AllowUnresolved {
+        // Taken by address from `Options::init` (`&options::AllowUnresolved::DEFAULT`); rvalue
+        // static promotion gives the borrow `'static` lifetime.
+        pub const DEFAULT: AllowUnresolved = AllowUnresolved::All;
+
+        /// Normalize from raw CLI/JS input.
+        /// [] → .none, contains "*" → .all, else → .patterns
+        /// `matcher` supplies the glob predicate (typically `bun_glob::r#match`).
+        pub fn from_strings(
+            strs: Box<[Box<[u8]>]>,
+            matcher: AllowUnresolvedMatcher,
+        ) -> AllowUnresolved {
+            if strs.is_empty() {
+                return AllowUnresolved::None;
+            }
+            for s in strs.iter() {
+                if &**s == b"*" {
+                    return AllowUnresolved::All;
+                }
+            }
+            AllowUnresolved::Patterns(strs, matcher)
+        }
+
+        /// shape is the extracted template representation (may be "").
+        pub(crate) fn allows(&self, shape: &[u8]) -> bool {
+            match self {
+                AllowUnresolved::All => true,
+                AllowUnresolved::None => false,
+                AllowUnresolved::Patterns(pats, matcher) => {
+                    for p in pats.iter() {
+                        if matcher(p, shape) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+            }
+        }
+    }
+    /// Port of `bake.Framework` (src/runtime/bake/mod.rs:129) — TYPE_ONLY
+    /// parser-side mirror. The full struct lives in `bun_runtime::bake` (a
+    /// higher tier we cannot depend on here); the parser only consumes the
+    /// two nested option fields below (see `Parser._parse`),
+    /// so `file_system_router_types`/`built_in_modules`
+    /// are intentionally elided.
+    ///
+    /// String fields are `Cow<'static, [u8]>` to match `bake/mod.rs`
+    /// (they are user-configured via `fromJS`, rewritten by
+    /// `Framework.resolve`, and freed on teardown). The parser only *borrows* them
+    /// for `'a` (parse lifetime), not `'static`, so `&'static [u8]` would
+    /// wrongly restrict callers to literal defaults — see PORTING.md
+    /// §Forbidden re: `&'static [T]` for arena-freed data.
+    #[derive(Clone, Default)]
+    pub struct Framework {
+        pub server_components: Option<FrameworkServerComponents>,
+        pub react_fast_refresh: Option<ReactFastRefresh>,
+    }
+    /// Mirror of `bake.Framework.ServerComponents` (bake/mod.rs:69). Named
+    /// `FrameworkServerComponents` here because `options::ServerComponents`
+    /// is already the `Runtime.Features.ServerComponentsMode` enum alias
+    /// (see re-export above).
+    #[derive(Clone)]
+    pub struct FrameworkServerComponents {
+        pub separate_ssr_graph: bool,
+        /// REQUIRED — no default; `fromJS` throws
+        /// if `serverRuntimeImportSource` is absent.
+        pub server_runtime_import: Cow<'static, [u8]>,
+        pub server_register_client_reference: Cow<'static, [u8]>,
+        pub server_register_server_reference: Cow<'static, [u8]>,
+        pub client_register_server_reference: Cow<'static, [u8]>,
+    }
+    /// Port of `bake.Framework.ReactFastRefresh` (bake/mod.rs:101).
+    #[derive(Clone)]
+    pub struct ReactFastRefresh {
+        pub import_source: Cow<'static, [u8]>,
+    }
+}
+pub use crate::parse::parse_entry::{Options as ParserOptions, Parser};
+pub use crate::renamer;
+pub use crate::scan::scan_side_effects::SideEffects;
+
+pub(crate) use bun_ast::base::Ref;
+
+// `runtime.rs` (full port) is path-gated in lib.rs as `runtime_full`. Until
+// its bun_core/bun_schema deps are wired, the *real* type surface — the parts
+// `P`/`visitStmt`/`visitExpr` actually consume — lives here so dependents can
+// drop their bool-placeholder guards.
+#[allow(non_snake_case)]
+pub mod Runtime {
+    use bun_collections::StringSet;
+    use bun_core::strings;
+    use bun_wyhash::Wyhash;
+
+    // ─────────────────────────── Runtime.Features ───────────────────────────
+
+    pub struct Features {
+        /// Enable the React Fast Refresh transform. What this does exactly
+        /// is documented in js_parser, search for `const ReactRefresh`
+        pub react_fast_refresh: bool,
+        /// Run the React Compiler (auto-memoization) over the parsed AST
+        /// before the visit pass.
+        pub react_compiler: ReactCompilerMode,
+        /// Test-only: have the React Compiler read leading `// @key value`
+        /// fixture pragmas from the source. Set by the fixture runner.
+        pub react_compiler_parse_test_pragmas: bool,
+        /// `hot_module_reloading` is specific to if we are using bun.bake.DevServer.
+        /// It can be enabled on the command line with --format=internal_bake_dev
+        ///
+        /// Standalone usage of this flag / usage of this flag
+        /// without '--format' set is an unsupported use case.
+        pub hot_module_reloading: bool,
+        /// Control how the parser handles server components and server functions.
+        pub server_components: ServerComponentsMode,
+
+        pub is_macro_runtime: bool,
+        pub top_level_await: bool,
+        pub auto_import_jsx: bool,
+        pub allow_runtime: bool,
+        pub inlining: bool,
+
+        /// `bun build --no-bundle --tree-shaking=true`
+        pub remove_unused_parts: bool,
+
+        pub test_role: TestRunRole,
+        /// Inject the globals from "vitest" instead of "bun:test".
+        pub vitest_globals: bool,
+        /// Bitset indexed like `Jest::GLOBALS`, set for the ones a script put on `globalThis` itself.
+        pub own_test_globals: u32,
+
+        pub no_macros: bool,
+
+        pub commonjs_named_exports: bool,
+
+        /// Also on for `bun run`, so by itself it must leave code recognizable.
+        pub minify_syntax: bool,
+        /// Rewrites branches, loops and calls. Opt-in, because some libraries read `fn.toString()`. Needs `minify_syntax`.
+        pub minify_restructure: bool,
+        /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
+        pub is_library: bool,
+        pub minify_identifiers: bool,
+        /// Preserve function/class names during minification (CLI: --keep-names)
+        pub minify_keep_names: bool,
+        pub minify_whitespace: bool,
+        pub dead_code_elimination: bool,
+
+        pub set_breakpoint_on_first_line: bool,
+
+        pub trim_unused_imports: bool,
+
+        /// Allow runtime usage of require(), converting `require` into `__require`
+        pub auto_polyfill_require: bool,
+
+        /// Scan for '// @bun' at the top of this file, halting a parse if it is
+        /// seen. This is used in `bun run` after a `bun build --target=bun`,
+        /// and you know the contents is already correct.
+        ///
+        /// This comment must never be used manually.
+        pub dont_bundle_twice: bool,
+
+        /// Only hashed: `js_printer::Options::code_coverage` changes the source map that is cached.
+        pub code_coverage: bool,
+
+        /// This is a list of packages which even when require() is used, we will
+        /// instead convert to ESM import statements.
+        ///
+        /// This is not normally a safe transformation.
+        ///
+        /// So we have a list of packages which we know are safe to do this with.
+        pub unwrap_commonjs_packages: &'static [&'static [u8]],
+
+        pub commonjs_at_runtime: bool,
+        /// See `defer_requires::LOADS`.
+        pub lists_loads: bool,
+        /// See `defer_requires.rs`. Needs `lists_loads`.
+        pub defers_requires: bool,
+        pub unwrap_commonjs_to_esm: bool,
+
+        pub emit_decorator_metadata: bool,
+        pub standard_decorators: bool,
+
+        /// If true and if the source is transpiled as cjs, don't wrap the module.
+        /// This is used for `--print` entry points so we can get the result.
+        pub remove_cjs_module_wrapper: bool,
+
+        // TODO: make this a bitset of all unsupported features
+        pub lower_using: bool,
+
+        /// Only the bundler sets this: `__importSource` is in its runtime alone.
+        pub lower_import_source: bool,
+
+        /// The printer escapes everything that is not ASCII.
+        pub ascii_only: bool,
+
+        /// The output goes into a `<script>`, and the printer cannot escape `</script` in a tagged
+        /// template. Not for every browser build: `fn.toString()` would depend on a helper.
+        pub inline_script: bool,
+
+        /// Feature flags for dead-code elimination via `import { feature } from "bun:bundle"`
+        /// When `feature("FLAG_NAME")` is called, it returns true if FLAG_NAME is in this set.
+        ///
+        /// `None` ≡ the empty static set (contributes nothing to the hash).
+        /// Owned `Box` (not `&'static`) — freed on `BundleOptions` teardown.
+        /// Leaking to satisfy a `&'static` would be an unbounded leak
+        /// in watch/dev-server mode.
+        pub bundler_feature_flags: Option<Box<StringSet>>,
+
+        /// `Define::user_hash` of this parse's define table (runtime transpiler cache key).
+        pub define_hash: Option<u64>,
+
+        /// REPL mode: transforms code for interactive evaluation
+        /// - Wraps lone object literals `{...}` in parentheses
+        /// - Hoists variable declarations for REPL persistence
+        /// - Wraps last expression in { value: expr } for result capture
+        /// - Assigns functions to context for persistence
+        pub repl_mode: bool,
+    }
+
+    impl Default for Features {
+        fn default() -> Self {
+            Self {
+                react_fast_refresh: false,
+                react_compiler: ReactCompilerMode::Disabled,
+                react_compiler_parse_test_pragmas: false,
+                hot_module_reloading: false,
+                server_components: ServerComponentsMode::None,
+                is_macro_runtime: false,
+                top_level_await: false,
+                auto_import_jsx: false,
+                allow_runtime: true,
+                inlining: false,
+                remove_unused_parts: false,
+                test_role: TestRunRole::None,
+                vitest_globals: false,
+                own_test_globals: 0,
+                no_macros: false,
+                commonjs_named_exports: true,
+                minify_syntax: false,
+                minify_restructure: false,
+                is_library: false,
+                minify_identifiers: false,
+                minify_keep_names: false,
+                minify_whitespace: false,
+                dead_code_elimination: true,
+                set_breakpoint_on_first_line: false,
+                trim_unused_imports: false,
+                auto_polyfill_require: false,
+                dont_bundle_twice: false,
+                code_coverage: false,
+                unwrap_commonjs_packages: &[],
+                commonjs_at_runtime: false,
+                lists_loads: false,
+                defers_requires: false,
+                unwrap_commonjs_to_esm: false,
+                emit_decorator_metadata: false,
+                standard_decorators: false,
+                remove_cjs_module_wrapper: false,
+                lower_using: true,
+                lower_import_source: false,
+                ascii_only: false,
+                inline_script: false,
+                bundler_feature_flags: None,
+                define_hash: None,
+                repl_mode: false,
+            }
+        }
+    }
+
+    impl Features {
+        /// Initialize bundler feature flags for dead-code elimination via `import { feature } from "bun:bundle"`.
+        /// Returns an owned `Box<StringSet>`, or `None` if no flags are provided.
+        /// Keys are kept sorted so iteration order is deterministic (for RuntimeTranspilerCache hashing).
+        pub fn init_bundler_feature_flags(feature_flags: &[&[u8]]) -> Option<Box<StringSet>> {
+            // Empty path returns `None` (≡ static empty). Owned `Box` per
+            // PORTING.md §Forbidden — never leak.
+            if feature_flags.is_empty() {
+                return None;
+            }
+            // `StringSet` preserves insertion order and has no in-place key sort,
+            // so sort the inputs first; the resulting `keys()` iteration order
+            // is then byte-lexicographic.
+            let mut sorted: Vec<&[u8]> = feature_flags.to_vec();
+            bun_collections::index_sort::sort_slice_unstable_by(&mut sorted, |a, b| a.cmp(b));
+            let mut set = StringSet::new();
+            for flag in sorted {
+                set.insert(flag);
+            }
+            Some(Box::new(set))
+        }
+
+        // The hashed field list is maintained by hand — keep it in sync with
+        // the feature fields that affect transpiled output.
+        //
+        // Takes `Wyhash` (NOT `Wyhash11`).
+        pub(crate) fn hash_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
+            let bools: [bool; 19] = [
+                self.top_level_await,
+                self.auto_import_jsx,
+                self.allow_runtime,
+                self.inlining,
+                self.commonjs_named_exports,
+                self.minify_syntax,
+                self.minify_identifiers,
+                self.minify_keep_names,
+                self.dead_code_elimination,
+                self.set_breakpoint_on_first_line,
+                self.trim_unused_imports,
+                self.dont_bundle_twice,
+                self.code_coverage,
+                self.commonjs_at_runtime,
+                self.emit_decorator_metadata,
+                self.standard_decorators,
+                self.lower_using,
+                self.repl_mode,
+                self.ascii_only,
+                // `hash_test_features_for_runtime_transpiler` hashes `test_role.injects_globals()` and `vitest_globals`.
+            ];
+
+            // `[bool; N]` is N bytes of 0x00/0x01.
+            hasher.update(bun_core::slice_as_bytes(&bools));
+            hasher.update(&[self.react_compiler as u8]);
+
+            // `P::runs_imports_in_turn` depends on both, even when `P::uses_test_api` is false. Other files hash nothing extra.
+            if self.test_role == TestRunRole::EntryPoint {
+                hasher.update(&[b'e', u8::from(self.vitest_globals)]);
+            }
+
+            if self.lists_loads {
+                hasher.update(&[b'l', u8::from(self.defers_requires)]);
+            }
+
+            // Hash --feature flags. These directly affect transpiled output via
+            // feature("NAME") replacement in visit_expr.rs. When empty, we add
+            // nothing to the hash so existing cache entries remain valid.
+            // Keys are sorted in init_bundler_feature_flags so flag order on the CLI doesn't matter.
+            if let Some(flags) = self.bundler_feature_flags.as_deref() {
+                for flag in flags.keys() {
+                    hasher.update(flag);
+                    hasher.update(b"\x00");
+                }
+            }
+
+            // Define pairs and `--drop` entries. `None` adds nothing, like an empty flag set.
+            if let Some(define_hash) = self.define_hash {
+                hasher.update(b"define");
+                hasher.update(&define_hash.to_le_bytes());
+            }
+        }
+
+        /// Only part of the cache key for a file with `P::uses_test_api`.
+        pub(crate) fn hash_test_features_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
+            hasher.update(&[
+                u8::from(self.test_role.injects_globals()),
+                u8::from(self.vitest_globals),
+            ]);
+            hasher.update(&self.own_test_globals.to_le_bytes());
+        }
+
+        pub(crate) fn should_unwrap_require(&self, package_name: &[u8]) -> bool {
+            !package_name.is_empty()
+                && strings::index_equal_any(self.unwrap_commonjs_packages, package_name).is_some()
+        }
+    }
+
+    // Data-shaped Runtime types are canonical in `bun_ast::runtime` so the
+    // printer (and any non-parser caller) sees one definition. Re-exported
+    // here so `parser::Runtime::{Imports, ReplaceableExport, ...}` and
+    // `bun_ast::runtime::{...}` are the same nominal types.
+    pub(crate) use bun_ast::runtime::{
+        Imports, ReactCompilerMode, ReplaceableExport, ServerComponentsMode, TestRunRole,
+    };
+}
+pub type RuntimeFeatures = Runtime::Features;
+pub(crate) type RuntimeImports = Runtime::Imports;
+
+pub use crate::p::P;
+
+// NOTE(b0): `pub use bun_js_printer as js_printer;` removed — js_printer is same-tier mutual
+// (js_printer depends on js_parser). Downstream callers import bun_js_printer directly.
+
+pub use bun_ast as js_ast;
+pub use js_ast::{
+    B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Stmt,
+    StmtNodeIndex, StmtNodeList, Symbol,
+};
+
+pub use js_ast::Op;
+pub use js_ast::Op::Level;
+
+pub use crate::lexer as js_lexer;
+pub use js_lexer::T;
+
+use crate::defines::Define;
+
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) struct ExprListLoc {
+    pub(crate) list: ExprNodeList,
+    pub(crate) loc: bun_ast::Loc,
+}
+
+pub(crate) const LOC_MODULE_SCOPE: bun_ast::Loc = bun_ast::Loc { start: -100 };
+
+pub struct DeferredImportNamespace {
+    pub(crate) namespace: LocRef,
+    pub(crate) import_record_id: u32,
+    /// `visit_span[0]` of the scope the namespace binding lives in. Used by
+    /// `imports_to_convert_from_dynamic_import` to bail when a direct
+    /// `eval()` can observe the binding by name. Unused by
+    /// `imports_to_convert_from_require`.
+    pub(crate) scope: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SkipTypeParameterResult {
+    DidNotSkipAnything,
+    CouldBeTypeCast,
+    DefinitelyTypeParameters,
+}
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Default)]
+    pub struct TypeParameterFlag: u8 {
+        /// TypeScript 4.7
+        const ALLOW_IN_OUT_VARIANCE_ANNOTATIONS = 1 << 0;
+        /// TypeScript 5.0
+        const ALLOW_CONST_MODIFIER = 1 << 1;
+        /// Allow "<>" without any type parameters
+        const ALLOW_EMPTY_TYPE_PARAMETERS = 1 << 2;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+pub enum JSXImport {
+    #[strum(serialize = "jsx")]
+    Jsx,
+    #[strum(serialize = "jsxDEV")]
+    JsxDEV,
+    #[strum(serialize = "jsxs")]
+    Jsxs,
+    #[strum(serialize = "Fragment")]
+    Fragment,
+    #[strum(serialize = "createElement")]
+    CreateElement,
+}
+
+impl JSXImport {
+    /// The import-clause name as it appears in source.
+    #[inline]
+    pub(crate) fn tag_name(self) -> &'static [u8] {
+        let s: &'static str = self.into();
+        s.as_bytes()
+    }
+}
+
+#[derive(Default)]
+pub struct JSXImportSymbols {
+    pub(crate) jsx: Option<LocRef>,
+    pub(crate) jsx_dev: Option<LocRef>,
+    pub(crate) jsxs: Option<LocRef>,
+    pub(crate) fragment: Option<LocRef>,
+    pub(crate) create_element: Option<LocRef>,
+}
+
+impl JSXImportSymbols {
+    pub(crate) fn get(&self, name: &[u8]) -> Option<Ref> {
+        if name == b"jsx" {
+            return self.jsx.map(|jsx| jsx.ref_);
+        }
+        if name == b"jsxDEV" {
+            return self.jsx_dev.map(|jsx| jsx.ref_);
+        }
+        if name == b"jsxs" {
+            return self.jsxs.map(|jsxs| jsxs.ref_);
+        }
+        if name == b"Fragment" {
+            return self.fragment.map(|f| f.ref_);
+        }
+        if name == b"createElement" {
+            return self.create_element.map(|c| c.ref_);
+        }
+        None
+    }
+
+    pub(crate) fn get_with_tag(&self, tag: JSXImport) -> Option<Ref> {
+        match tag {
+            JSXImport::Jsx => self.jsx.map(|jsx| jsx.ref_),
+            JSXImport::JsxDEV => self.jsx_dev.map(|jsx| jsx.ref_),
+            JSXImport::Jsxs => self.jsxs.map(|jsxs| jsxs.ref_),
+            JSXImport::Fragment => self.fragment.map(|f| f.ref_),
+            JSXImport::CreateElement => self.create_element.map(|c| c.ref_),
+        }
+    }
+
+    pub(crate) fn tag_of(&self, ref_: Ref) -> Option<JSXImport> {
+        [
+            JSXImport::Jsx,
+            JSXImport::JsxDEV,
+            JSXImport::Jsxs,
+            JSXImport::Fragment,
+            JSXImport::CreateElement,
+        ]
+        .into_iter()
+        .find(|&tag| self.get_with_tag(tag) == Some(ref_))
+    }
+
+    pub(crate) fn set(&mut self, tag: JSXImport, loc_ref: LocRef) {
+        match tag {
+            JSXImport::Jsx => self.jsx = Some(loc_ref),
+            JSXImport::JsxDEV => self.jsx_dev = Some(loc_ref),
+            JSXImport::Jsxs => self.jsxs = Some(loc_ref),
+            JSXImport::Fragment => self.fragment = Some(loc_ref),
+            JSXImport::CreateElement => self.create_element = Some(loc_ref),
+        }
+    }
+
+    pub(crate) fn runtime_import_names<'b>(
+        &self,
+        buf: &'b mut [&'static [u8]; 3],
+    ) -> &'b [&'static [u8]] {
+        let mut i: usize = 0;
+        if self.jsx_dev.is_some() {
+            debug_assert!(self.jsx.is_none()); // we should never end up with this in the same file
+            buf[0] = b"jsxDEV";
+            i += 1;
+        }
+
+        if self.jsx.is_some() {
+            debug_assert!(self.jsx_dev.is_none()); // we should never end up with this in the same file
+            buf[0] = b"jsx";
+            i += 1;
+        }
+
+        if self.jsxs.is_some() {
+            buf[i] = b"jsxs";
+            i += 1;
+        }
+
+        if self.fragment.is_some() {
+            buf[i] = b"Fragment";
+            i += 1;
+        }
+
+        &buf[0..i]
+    }
+
+    pub(crate) fn source_import_names(&self) -> &'static [&'static [u8]] {
+        if self.create_element.is_some() {
+            &[b"createElement"]
+        } else {
+            &[]
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ChaiImports(pub(crate) Vec<(&'static [u8], Ref)>);
+
+impl ChaiImports {
+    pub(crate) fn name(alias: &[u8]) -> Option<&'static [u8]> {
+        [b"assert".as_slice(), b"should"]
+            .into_iter()
+            .find(|&name| name == alias)
+    }
+}
+
+pub(crate) const ARGUMENTS_STR: &[u8] = b"arguments";
+
+// Dear reader,
+// There are some things you should know about this file to make it easier for humans to read
+// "P" is the internal parts of the parser
+// "p.e" allocates a new Expr
+// "p.b" allocates a new Binding
+// "p.s" allocates a new Stmt
+// We do it this way so if we want to refactor how these are allocated in the future, we only have to modify one function to change it everywhere
+// Everything in JavaScript is either an Expression, a Binding, or a Statement.
+//   Expression:  foo(1)
+//    Statement:  let a = 1;
+//      Binding:  a
+// While the names for Expr, Binding, and Stmt are directly copied from esbuild, those were likely inspired by Go's parser.
+// which is another example of a very fast parser.
+
+// kept as a static reference
+pub(crate) const EXPORTS_STRING_NAME: &[u8] = b"exports";
+
+#[derive(Clone, Copy)]
+pub struct MacroRefData<'a> {
+    pub(crate) import_record_id: u32,
+    /// if name is None the macro is imported as a namespace import
+    /// import * as macros from "./macros.js" with {type: "macro"};
+    pub(crate) name: Option<&'a [u8]>,
+}
+
+type MacroRefs<'a> = ArrayHashMap<Ref, MacroRefData<'a>>;
+
+/// If we are currently in a hoisted child of the module scope, relocate these
+/// declarations to the top level and return an equivalent assignment statement.
+/// Make sure to check that the declaration kind is "var" before calling this.
+/// And make sure to check that the returned statement is not the zero value.
+///
+/// This is done to make some transformations non-destructive
+/// Without relocating vars to the top level, simplifying this:
+/// if (false) var foo = 1;
+/// to nothing is unsafe
+/// Because "foo" was defined. And now it's not.
+#[derive(Default)]
+pub struct RelocateVars {
+    pub(crate) stmt: Option<Stmt>,
+    pub(crate) ok: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelocateVarsMode {
+    Normal,
+    ForInOrForOf,
+}
+
+#[derive(Default)]
+pub struct VisitArgsOpts<'a> {
+    pub(crate) body: &'a [Stmt],
+    pub(crate) has_rest_arg: bool,
+    /// This is true if the function is an arrow function or a method
+    pub(crate) is_unique_formal_parameters: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct VisitDeclOpts {
+    pub(crate) could_be_const_value: bool,
+    pub(crate) could_be_macro: bool,
+}
+
+/// What takes the value of an `import()` or `require()` call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Consumer {
+    Await,
+    /// A `.then()` / `.catch()` chain that has a handler for errors.
+    CatchChain,
+    /// `const a = require("a")`
+    Declaration,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+pub struct TransposeState {
+    pub(crate) consumer: Consumer,
+    pub(crate) was_aliased_require: bool,
+    pub(crate) loc: bun_ast::Loc,
+    pub(crate) import_options: Expr,
+    pub(crate) import_phase: bun_ast::ImportPhase,
+}
+
+impl Default for TransposeState {
+    fn default() -> Self {
+        Self {
+            consumer: Consumer::Other,
+            was_aliased_require: false,
+            loc: bun_ast::Loc::EMPTY,
+            import_options: Expr::EMPTY,
+            import_phase: bun_ast::ImportPhase::Evaluation,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsyncPrefixExpression {
+    None = 0,
+    IsYield = 1,
+    IsAsync = 2,
+    IsAwait = 3,
+}
+
+impl AsyncPrefixExpression {
+    /// Hot path: called once for *every* identifier-prefix expression in
+    /// `pfx_t_identifier`, i.e. once per non-keyword identifier token in the
+    /// source. The previous `phf::phf_map!` lookup was the dominant caller of
+    /// `phf_shared::hash` (SipHash) in the three.js bundle profile (~1.3%
+    /// self time, mis-attributed to `bun_resolver` after ICF folded the
+    /// duplicate `hash<[u8]>` bodies). All three keywords are exactly 5 ASCII
+    /// bytes and start with 'a'/'y', so a length gate plus one fixed-array
+    /// match rejects the overwhelming majority of identifiers in a single
+    /// branch with no hashing.
+    #[inline]
+    pub(crate) fn find(ident: &[u8]) -> AsyncPrefixExpression {
+        let Ok(arr) = <&[u8; 5]>::try_from(ident) else {
+            return AsyncPrefixExpression::None;
+        };
+        match arr {
+            b"async" => AsyncPrefixExpression::IsAsync,
+            b"await" => AsyncPrefixExpression::IsAwait,
+            b"yield" => AsyncPrefixExpression::IsYield,
+            _ => AsyncPrefixExpression::None,
+        }
+    }
+}
+
+pub(crate) fn statement_cares_about_scope(stmt: &Stmt) -> bool {
+    use js_ast::StmtData::*;
+    match stmt.data {
+        SBlock(_) | SEmpty(_) | SDebugger(_) | SExpr(_) | SIf(_) | SFor(_) | SForIn(_)
+        | SForOf(_) | SDoWhile(_) | SWhile(_) | SWith(_) | STry(_) | SSwitch(_) | SReturn(_)
+        | SThrow(_) | SBreak(_) | SContinue(_) | SLabel(_) => false,
+
+        SLocal(ref local) => local.kind != js_ast::LocalKind::KVar,
+        // With `keep_directives` the string that starts a block is one. Outside the block it could become
+        // the directive of a function.
+        SDirective(_) => true,
+        _ => true,
+    }
+}
+
+/// What the parent expression does with "x".
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsedAs {
+    Value,
+    /// "x()"
+    CallTarget,
+    /// "x``"
+    TemplateTag,
+    /// "delete x"
+    DeleteTarget,
+    /// "x = a", "[x] = a", "for (x of a)"
+    AssignTarget,
+    /// "x += a", "x++"
+    UpdateTarget,
+    /// "x.a", "x[a]", but not "delete x.a"
+    Object,
+    /// "const a = x"
+    Initializer,
+    /// "const { a } = x"
+    DestructuredInitializer,
+    /// "Object.keys(x)"
+    ObjectKeysArgument,
+}
+
+impl UsedAs {
+    #[inline]
+    pub(crate) const fn is_assigned(self) -> bool {
+        matches!(self, Self::AssignTarget | Self::UpdateTarget)
+    }
+
+    #[inline]
+    pub(crate) const fn is_assigned_or_deleted(self) -> bool {
+        self.is_assigned() || matches!(self, Self::DeleteTarget)
+    }
+
+    /// Both pass `this`.
+    #[inline]
+    pub(crate) const fn is_callee(self) -> bool {
+        matches!(self, Self::CallTarget | Self::TemplateTag)
+    }
+
+    /// The parent only reads, calls or assigns a property of this.
+    #[inline]
+    pub(crate) const fn is_object(self) -> bool {
+        matches!(self, Self::Object | Self::DestructuredInitializer)
+    }
+
+    #[inline]
+    pub(crate) const fn is_initializer(self) -> bool {
+        matches!(self, Self::Initializer | Self::DestructuredInitializer)
+    }
+
+    /// The use of "x" when this is the use of "[x]" or "{ a: x }".
+    #[inline]
+    pub(crate) const fn of_item(self) -> Self {
+        if self.is_assigned() {
+            self
+        } else {
+            Self::Value
+        }
+    }
+}
+
+impl From<js_ast::AssignTarget> for UsedAs {
+    #[inline]
+    fn from(target: js_ast::AssignTarget) -> Self {
+        match target {
+            js_ast::AssignTarget::None => Self::Value,
+            js_ast::AssignTarget::Replace => Self::AssignTarget,
+            js_ast::AssignTarget::Update => Self::UpdateTarget,
+        }
+    }
+}
+
+/// Which calls of "x" are removed. Set by `--drop`, and by the methods of `import.meta.hot` when HMR is off.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DroppedCalls {
+    #[default]
+    None,
+    /// "x()", "x.a()", "x.a.b()" and "x[a]()"
+    All,
+    /// "x()", "x.call()" and "x.apply()"
+    Own,
+}
+
+impl DroppedCalls {
+    #[inline]
+    pub(crate) fn of_property(self, name: &[u8]) -> Self {
+        match (self, name) {
+            (Self::All, _) | (Self::Own, b"call" | b"apply") => self,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn of_computed_property(self, key: &Expr) -> Self {
+        match (self, key.data) {
+            // A name that is not ASCII
+            (Self::All, js_ast::ExprData::EString(_)) => self,
+            (Self::All, _) => Self::Own,
+            _ => Self::None,
+        }
+    }
+}
+
+/// What a define replaced, where that matters to the parent.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Substituted {
+    #[default]
+    None,
+    PropertyAccess,
+    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
+    NameWithPath,
+}
+
+/// What a visited expression tells its parent.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExprOut {
+    pub(crate) dropped_calls: DroppedCalls,
+    pub(crate) substituted: Substituted,
+}
+
+/// This function exists to tie all of these checks together in one place
+/// This can sometimes show up on benchmarks as a small thing.
+#[inline]
+pub(crate) fn is_eval_or_arguments(name: &[u8]) -> bool {
+    name == b"eval" || name == b"arguments"
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PrependTempRefsOpts {
+    pub(crate) kind: StmtsKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum StmtsKind {
+    #[default]
+    None,
+    LoopBody,
+    SwitchStmt,
+    FnBody,
+}
+
+#[derive(Default)]
+pub struct ExprBindingTuple {
+    pub(crate) expr: Option<ExprNodeIndex>,
+    pub(crate) binding: Option<Binding>,
+}
+
+pub struct ThenCatchChain {
+    pub(crate) next_target: js_ast::ExprData,
+    pub(crate) has_multiple_args: bool,
+    pub(crate) has_catch: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct ParsedPath<'a> {
+    pub(crate) loc: bun_ast::Loc,
+    pub(crate) text: &'a [u8],
+    pub(crate) is_macro: bool,
+    pub(crate) import_tag: bun_ast::ImportRecordTag,
+    pub(crate) attributes: bun_ast::ImportAttributes<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StrictModeFeature {
+    DeleteBareName,
+    EvalOrArguments,
+    LegacyOctalEscape,
+    ReservedWord,
+    WithStatement,
+}
+
+#[derive(Clone, Copy)]
+pub struct InvalidLoc {
+    pub(crate) loc: bun_ast::Loc,
+    pub(crate) kind: InvalidLocTag,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum InvalidLocTag {
+    Spread,
+    Parentheses,
+    Getter,
+    Setter,
+    Method,
+    #[default]
+    Unknown,
+}
+
+impl InvalidLoc {
+    #[cold]
+    pub(crate) fn add_error(self, log: &bun_ast::Log, source: &bun_ast::Source) {
+        let text: &'static [u8] = match self.kind {
+            InvalidLocTag::Spread => b"Unexpected trailing comma after rest element",
+            InvalidLocTag::Parentheses => b"Unexpected parentheses in binding pattern",
+            InvalidLocTag::Getter => b"Unexpected getter in binding pattern",
+            InvalidLocTag::Setter => b"Unexpected setter in binding pattern",
+            InvalidLocTag::Method => b"Unexpected method in binding pattern",
+            InvalidLocTag::Unknown => b"Invalid binding pattern",
+        };
+        log.add_error(Some(source), self.loc, text);
+    }
+}
+
+pub(crate) type LocList<'bump> = bun_alloc::ArenaVec<'bump, InvalidLoc>;
+pub(crate) type StmtList<'bump> = bun_alloc::ArenaVec<'bump, Stmt>;
+
+/// This hash table is used every time we parse function args
+/// Rather than allocating a new hash table each time, we can just reuse the previous allocation
+pub struct StringVoidMap {
+    map: StringHashMap<()>,
+}
+
+impl StringVoidMap {
+    /// Returns true if the map already contained the given key.
+    pub(crate) fn get_or_put_contains(&mut self, key: &[u8]) -> bool {
+        // StringHashMap copies keys into owned heap allocations on insert,
+        // so the pooled map outliving any one source is fine.
+        let entry = self.map.get_or_put(key);
+        entry.found_existing
+    }
+
+    fn reset(&mut self) {
+        // We must reset or the hash table will contain invalid pointers
+        self.map.clear();
+    }
+
+    /// Returns an RAII guard that derefs to `&mut StringVoidMap` and is
+    /// returned to the pool on `Drop`.
+    #[inline]
+    pub(crate) fn get() -> bun_collections::pool::PoolGuard<StringVoidMap> {
+        StringVoidMapPool::get()
+    }
+}
+
+impl bun_collections::pool::ObjectPoolType for StringVoidMap {
+    fn init() -> Self {
+        StringVoidMap {
+            map: StringHashMap::default(),
+        }
+    }
+    #[inline]
+    fn reset(&mut self) {
+        StringVoidMap::reset(self)
+    }
+}
+
+bun_collections::object_pool!(pub StringVoidMapPool: StringVoidMap, threadsafe, 32);
+
+pub(crate) type StringBoolMap = StringHashMap<bool>;
+pub(crate) type RefMap = HashMap<Ref, ()>;
+pub(crate) type RefRefMap = HashMap<Ref, Ref>;
+
+/// Symbols of this file, for a set that every identifier is looked up in.
+#[derive(Default)]
+pub(crate) struct SymbolSet(Vec<bool>);
+
+impl SymbolSet {
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, ref_: Ref) {
+        let index = ref_.inner_index() as usize;
+        if index >= self.0.len() {
+            self.0.resize(index + 1, false);
+        }
+        self.0[index] = true;
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, ref_: Ref) -> bool {
+        self.0.get(ref_.inner_index() as usize) == Some(&true) && ref_.is_symbol()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ParenExprOpts {
+    pub(crate) is_async: bool,
+    pub(crate) force_arrow_fn: bool,
+    pub(crate) is_after_question_and_before_colon: bool,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AwaitOrYield {
+    #[default]
+    AllowIdent = 0,
+    AllowExpr = 1,
+    ForbidAll = 2,
+}
+
+/// This is function-specific information used during parsing. It is saved and
+/// restored on the call stack around code that parses nested functions and
+/// arrow expressions.
+#[derive(Clone)]
+pub struct FnOrArrowDataParse {
+    pub(crate) needs_async_loc: bun_ast::Loc,
+    pub(crate) allow_await: AwaitOrYield,
+    pub(crate) allow_yield: AwaitOrYield,
+    pub(crate) allow_super_call: bool,
+    pub(crate) allow_super_property: bool,
+    pub(crate) is_top_level: bool,
+    /// The top level of a `cjs` or `iife` bundle's input, where a script can name a variable `await`.
+    pub(crate) await_is_undecided: bool,
+    pub(crate) is_field_initializer: bool,
+    pub(crate) is_constructor: bool,
+    pub(crate) is_typescript_declare: bool,
+
+    pub(crate) has_argument_decorators: bool,
+    pub(crate) has_decorators: bool,
+
+    pub(crate) is_return_disallowed: bool,
+    pub(crate) is_this_disallowed: bool,
+
+    pub(crate) arrow_arg_errors: DeferredArrowArgErrors,
+    pub(crate) track_arrow_arg_errors: bool,
+
+    /// In TypeScript, forward declarations of functions have no bodies
+    pub(crate) allow_missing_body_for_type_script: bool,
+
+    /// Allow TypeScript decorators in function arguments
+    pub(crate) allow_ts_decorators: bool,
+}
+
+impl Default for FnOrArrowDataParse {
+    fn default() -> Self {
+        Self {
+            needs_async_loc: bun_ast::Loc::EMPTY,
+            allow_await: AwaitOrYield::AllowIdent,
+            allow_yield: AwaitOrYield::AllowIdent,
+            allow_super_call: false,
+            allow_super_property: false,
+            is_top_level: false,
+            await_is_undecided: false,
+            is_field_initializer: false,
+            is_constructor: false,
+            is_typescript_declare: false,
+            has_argument_decorators: false,
+            has_decorators: false,
+            is_return_disallowed: false,
+            is_this_disallowed: false,
+            arrow_arg_errors: DeferredArrowArgErrors::default(),
+            track_arrow_arg_errors: false,
+            allow_missing_body_for_type_script: false,
+            allow_ts_decorators: false,
+        }
+    }
+}
+
+/// This is function-specific information used during visiting. It is saved and
+/// restored on the call stack around code that parses nested functions and
+/// arrow expressions.
+#[derive(Clone, Copy, Default)]
+pub struct FnOrArrowDataVisit {
+    pub(crate) is_generator_or_async_fn: bool,
+    pub(crate) is_inside_loop: bool,
+    pub(crate) is_in_loop_head: bool,
+    /// Since the start of the last loop head.
+    pub(crate) has_await_or_yield: bool,
+    pub(crate) is_inside_switch: bool,
+    pub(crate) is_async_generator: bool,
+    /// Since the start of the innermost "try" statement.
+    pub(crate) has_return: bool,
+    pub(crate) is_outside_fn_or_arrow: bool,
+    pub(crate) has_block_function_named_arguments: bool,
+
+    /// This is used to silence unresolvable imports due to "require" calls inside
+    /// a try/catch statement. The assumption is that the try/catch statement is
+    /// there to handle the case where the reference to "require" crashes. Counts
+    /// both the try body and the catch body.
+    pub(crate) try_body_count: i32,
+}
+
+/// This is function-specific information used during visiting. It is saved and
+/// restored on the call stack around code that parses nested functions (but not
+/// nested arrow functions).
+#[derive(Default)]
+pub struct FnOnlyDataVisit {
+    /// If false, the value for "this" is the top-level module scope "this" value.
+    /// That means it's "undefined" for ECMAScript modules and "exports" for
+    /// CommonJS modules. We track this information so that we can substitute the
+    /// correct value for these top-level "this" references at compile time instead
+    /// of passing the "this" expression through to the output and leaving the
+    /// interpretation up to the run-time behavior of the generated code.
+    ///
+    /// If true, the value for "this" is nested inside something (either a function
+    /// or a class declaration). That means the top-level module scope "this" value
+    /// has been shadowed and is now inaccessible.
+    pub(crate) is_this_nested: bool,
+    pub(crate) is_this_possibly_uninitialized: bool,
+}
+
+/// Due to ES6 destructuring patterns, there are many cases where it's
+/// impossible to distinguish between an array or object literal and a
+/// destructuring assignment until we hit the "=" operator later on.
+/// This object defers errors about being in one state or the other
+/// until we discover which state we're in.
+#[derive(Clone, Copy, Default)]
+pub struct DeferredErrors {
+    /// These are errors for expressions
+    pub(crate) invalid_expr_default_value: Option<bun_ast::Range>,
+    pub(crate) invalid_expr_after_question: Option<bun_ast::Range>,
+
+    /// This is an error for arrow functions
+    pub(crate) invalid_parens: Option<bun_ast::Loc>,
+}
+
+impl DeferredErrors {
+    pub(crate) fn merge_into(&self, to: &mut DeferredErrors) {
+        to.invalid_expr_default_value = self
+            .invalid_expr_default_value
+            .or(to.invalid_expr_default_value);
+        to.invalid_expr_after_question = self
+            .invalid_expr_after_question
+            .or(to.invalid_expr_after_question);
+        to.invalid_parens = self.invalid_parens.or(to.invalid_parens);
+    }
+}
+
+pub(crate) struct ImportClause<'a> {
+    /// Arena-owned. `&mut` (not `&`) so callers can hand it to AST nodes
+    /// (`S::Import.items: StoreSlice<ClauseItem>`).
+    pub(crate) items: &'a mut [js_ast::ClauseItem],
+    pub(crate) is_single_line: bool,
+    pub(crate) had_type_only_imports: bool,
+}
+
+/// Where a list of type arguments is, which decides how its `>` is read.
+#[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(crate) enum TypeArgumentsIn {
+    Type,
+    JsxElement,
+    /// TypeScript's `parseTypeArgumentsInExpression`.
+    Expression,
+}
+
+/// What a property belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// An object literal.
+    Object,
+    Class {
+        side: ClassSide,
+        is_ts_abstract: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassSide {
+    Instance,
+    Static,
+}
+
+pub struct PropertyOpts {
+    pub(crate) declare_range: bun_ast::Range,
+    pub(crate) is_async: bool,
+    pub(crate) is_generator: bool,
+    pub(crate) placement: Placement,
+
+    // Class-related options
+    pub(crate) class_has_extends: bool,
+    pub(crate) allow_ts_decorators: bool,
+    pub(crate) ts_decorators: js_ast::StoreSlice<Expr>,
+    pub(crate) has_argument_decorators: bool,
+    pub(crate) has_class_decorators: bool,
+}
+
+impl Default for PropertyOpts {
+    fn default() -> Self {
+        Self {
+            declare_range: bun_ast::Range::NONE,
+            is_async: false,
+            is_generator: false,
+            placement: Placement::Object,
+            class_has_extends: false,
+            allow_ts_decorators: false,
+            ts_decorators: js_ast::StoreSlice::EMPTY,
+            has_argument_decorators: false,
+            has_class_decorators: false,
+        }
+    }
+}
+
+impl PropertyOpts {
+    #[inline]
+    pub(crate) fn is_class(&self) -> bool {
+        self.placement != Placement::Object
+    }
+
+    #[inline]
+    pub(crate) fn is_static(&self) -> bool {
+        matches!(
+            self.placement,
+            Placement::Class {
+                side: ClassSide::Static,
+                ..
+            }
+        )
+    }
+}
+
+pub struct ScanPassResult<'a> {
+    pub import_records: Vec<ImportRecord<'a>>,
+    pub(crate) named_imports: bun_ast::ast_result::NamedImports,
+    pub(crate) used_symbols: ParsePassSymbolUsageMap,
+}
+
+#[derive(Clone, Copy)]
+pub struct ParsePassSymbolUse {
+    pub(crate) used: bool,
+    pub(crate) import_record_index: u32,
+}
+
+pub(crate) type ParsePassSymbolUsageMap = StringArrayHashMap<ParsePassSymbolUse>;
+
+impl<'a> ScanPassResult<'a> {
+    pub fn init() -> ScanPassResult<'a> {
+        ScanPassResult {
+            import_records: Vec::new(),
+            named_imports: Default::default(),
+            used_symbols: ParsePassSymbolUsageMap::default(),
+        }
+    }
+
+    /// Empties it, keeping capacity. Being empty it borrows nothing, so any lifetime fits.
+    pub fn recycle<'b>(mut self) -> ScanPassResult<'b> {
+        self.named_imports.clear_retaining_capacity();
+        self.import_records.clear();
+        self.used_symbols.clear_retaining_capacity();
+        ScanPassResult {
+            // std collects this in place. Were it to stop, only the capacity would be lost.
+            import_records: self
+                .import_records
+                .into_iter()
+                .map(|_| unreachable!())
+                .collect(),
+            named_imports: self.named_imports,
+            used_symbols: self.used_symbols,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct FoundLabel {
+    pub(crate) r#ref: Ref,
+    pub(crate) is_loop: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct FindSymbolResult {
+    pub(crate) r#ref: Ref,
+    pub(crate) declare_loc: Option<bun_ast::Loc>,
+    pub(crate) is_inside_with_scope: bool,
+}
+
+pub(crate) struct ExportClauseResult<'a> {
+    /// Arena-owned. `&mut` (not `&`) so callers can hand it to AST nodes
+    /// (`S::Export{From,Clause}.items: StoreSlice<ClauseItem>`).
+    pub(crate) clauses: &'a mut [js_ast::ClauseItem],
+    pub(crate) is_single_line: bool,
+    pub(crate) had_type_only_exports: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct DeferredTsDecorators<'a> {
+    pub(crate) values: &'a [js_ast::Expr],
+
+    /// If this turns out to be a "declare class" statement, we need to undo the
+    /// scopes that were potentially pushed while parsing the decorator arguments.
+    pub(crate) scope_index: usize,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum LexicalDecl {
+    #[default]
+    Forbid = 0,
+    AllowAll = 1,
+    AllowFnInsideIf = 2,
+    AllowFnInsideLabel = 3,
+}
+
+#[derive(Default)]
+pub struct ParseClassOptions<'a> {
+    pub(crate) ts_decorators: &'a [Expr],
+    pub(crate) allow_ts_decorators: bool,
+    pub(crate) is_type_script_declare: bool,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatementScope {
+    /// Any nested block/function body. ESM import/export are disallowed here.
+    #[default]
+    Nested,
+    /// Top-level module statement list.
+    Module,
+    /// Inside a TypeScript `namespace`/`module` block.
+    Namespace,
+}
+
+impl StatementScope {
+    #[inline]
+    pub(crate) fn is_module(self) -> bool {
+        matches!(self, Self::Module)
+    }
+    #[inline]
+    pub(crate) fn is_namespace(self) -> bool {
+        matches!(self, Self::Namespace)
+    }
+}
+
+/// What comes before a statement.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Export {
+    #[default]
+    None,
+    /// `export`
+    Named,
+    /// `export default`
+    Default,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct ParseStatementOptions<'a> {
+    pub(crate) ts_decorators: Option<DeferredTsDecorators<'a>>,
+    pub(crate) lexical_decl: LexicalDecl,
+    pub(crate) scope: StatementScope,
+    pub(crate) export: Export,
+    pub(crate) is_using_statement: bool,
+    pub(crate) is_typescript_declare: bool,
+    pub(crate) is_for_loop_init: bool,
+    /// The statement list is a module, function or namespace body, so it can start with a
+    /// directive prologue. `parse_stmts_up_to` reads it and does not pass it on.
+    pub(crate) allow_directive_prologue: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<ParseStatementOptions>() == 32);
+
+impl<'a> ParseStatementOptions<'a> {
+    pub(crate) fn has_decorators(&self) -> bool {
+        let Some(decs) = &self.ts_decorators else {
+            return false;
+        };
+        !decs.values.is_empty()
+    }
+
+    /// The statement exports the names it declares.
+    #[inline]
+    pub(crate) fn is_export(&self) -> bool {
+        self.export == Export::Named
+    }
+
+    #[inline]
+    pub(crate) fn is_name_optional(&self) -> bool {
+        self.export == Export::Default
+    }
+
+    #[inline]
+    pub(crate) fn allows_esm_import_export(&self) -> bool {
+        match self.scope {
+            StatementScope::Module => true,
+            StatementScope::Namespace => self.is_typescript_declare,
+            StatementScope::Nested => false,
+        }
+    }
+}
+
+// Only const-able AST node singletons live here. Callers needing the rest
+// (missing nodes, empty statements, the HMR helper exprs) construct them
+// directly — they are cheap value types, so a shared-singleton optimization
+// isn't worth `static mut`/`LazyLock` plumbing.
+pub(crate) mod prefill {
+    use super::*;
+
+    pub(crate) mod value {
+        use super::*;
+        pub(crate) const ZERO: E::Number = E::Number::new(0.0);
+    }
+
+    pub(crate) mod string {
+        use super::*;
+        pub(crate) const CHILDREN: E::String = E::String::from_static(b"children");
+    }
+
+    pub(crate) mod data {
+        use super::*;
+        pub(crate) const THIS: js_ast::ExprData = js_ast::ExprData::EThis(E::This {});
+        pub(crate) const ZERO: js_ast::ExprData = js_ast::ExprData::ENumber(value::ZERO);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum JSXTransformType {
+    #[default]
+    None,
+    React,
+}
+
+impl JSXTransformType {
+    /// Was the `JsxT::ENABLED` associated const back when JSX was a
+    /// `<J: JsxT>` type parameter. The parser is no longer monomorphized on
+    /// JSX (it only affects a handful of expr arms — see the `bun .` startup
+    /// note in `p.rs`), so this is now a plain runtime predicate.
+    #[inline]
+    pub(crate) const fn is_enabled(self) -> bool {
+        matches!(self, JSXTransformType::React)
+    }
+
+    /// Derive the transform mode from parser options.
+    #[inline]
+    pub(crate) const fn from_parse_flag(parse: bool) -> JSXTransformType {
+        if parse {
+            JSXTransformType::React
+        } else {
+            JSXTransformType::None
+        }
+    }
+}
+
+pub type ImportItemForNamespaceMap = StringArrayHashMap<LocRef>;
+
+pub struct MacroState<'a> {
+    pub(crate) refs: MacroRefs<'a>,
+}
+
+impl<'a> MacroState<'a> {
+    pub(crate) fn init() -> MacroState<'a> {
+        MacroState {
+            refs: MacroRefs::default(),
+        }
+    }
+}
+
+pub struct Jest {
+    /// Indexed like `Jest::GLOBALS`. `Ref::NONE` unless the file uses the name without binding it.
+    pub(crate) refs: [Ref; Jest::GLOBALS.len()],
+}
+
+impl Jest {
+    /// The order sets both the emitted import clause order and the `own_test_globals` bit index.
+    pub const GLOBALS: &'static [&'static str] = &[
+        "test",
+        "it",
+        "describe",
+        "expect",
+        "expectTypeOf",
+        "beforeAll",
+        "beforeEach",
+        "afterEach",
+        "afterAll",
+        "jest",
+        "vi",
+        "xit",
+        "xtest",
+        "xdescribe",
+        "onTestFinished",
+        "suite",
+        "vitest",
+        "onTestFailed",
+        "assertType",
+        "aroundEach",
+        "aroundAll",
+    ];
+
+    #[cold]
+    #[optimize(size)]
+    pub(crate) fn did_declare_unbound(&mut self, name: &[u8], symbol: Ref) {
+        if let Some(global) = Self::GLOBALS
+            .iter()
+            .position(|global| global.as_bytes() == name)
+        {
+            self.refs[global] = symbol;
+        }
+    }
+
+    pub fn is_of_bun_only(global: &str) -> bool {
+        matches!(global, "jest" | "xit" | "xtest" | "xdescribe")
+    }
+
+    pub fn is_of_vitest_only(global: &str) -> bool {
+        matches!(global, "suite" | "vitest" | "onTestFailed" | "assertType")
+    }
+}
+
+impl Default for Jest {
+    fn default() -> Self {
+        Self {
+            refs: [Ref::NONE; Jest::GLOBALS.len()],
+        }
+    }
+}
+
+// Named parser aliases live in `ast/Parser.rs` (where the JsxT ZSTs are
+// in scope). Re-export here.
+pub use crate::parse::parse_entry::{JavaScriptParser, TSXParser};
+
+/// The "await" and "yield" expressions are never allowed in argument lists but
+/// may or may not be allowed otherwise depending on the details of the enclosing
+/// function or module. This needs to be handled when parsing an arrow function
+/// argument list because we don't know if these expressions are not allowed until
+/// we reach the "=>" token (or discover the absence of one).
+///
+/// Specifically, for await:
+///
+///   // This is ok
+///   async function foo() { (x = await y) }
+///
+///   // This is an error
+///   async function foo() { (x = await y) => {} }
+///
+/// And for yield:
+///
+///   // This is ok
+///   function* foo() { (x = yield y) }
+///
+///   // This is an error
+///   function* foo() { (x = yield y) => {} }
+#[derive(Clone, Copy)]
+pub struct DeferredArrowArgErrors {
+    pub(crate) invalid_expr_await: bun_ast::Range,
+    pub(crate) invalid_expr_yield: bun_ast::Range,
+}
+
+impl Default for DeferredArrowArgErrors {
+    fn default() -> Self {
+        Self {
+            invalid_expr_await: bun_ast::Range::NONE,
+            invalid_expr_yield: bun_ast::Range::NONE,
+        }
+    }
+}
+
+pub fn new_lazy_export_ast<'bump>(
+    bump: &'bump bun_alloc::Arena,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
+    log_to_copy_into: &bun_ast::Log,
+    expr: Expr,
+    source: &'bump bun_ast::Source<'bump>,
+    helper_call: &'static [u8],
+) -> Option<js_ast::Ast<'bump>> {
+    new_lazy_export_ast_impl(
+        bump,
+        define,
+        opts,
+        log_to_copy_into,
+        expr,
+        source,
+        helper_call,
+        js_ast::symbol::List::new_in(bump),
+    )
+}
+
+pub fn new_lazy_export_ast_impl<'bump>(
+    bump: &'bump bun_alloc::Arena,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
+    log_to_copy_into: &bun_ast::Log,
+    expr: Expr,
+    source: &'bump bun_ast::Source<'bump>,
+    helper_call: &'static [u8],
+    symbols: js_ast::symbol::List<'bump>,
+) -> Option<js_ast::Ast<'bump>> {
+    let temp_log = bun_ast::Log::init();
+    let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
+    let range = lexer.range();
+    let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
+        expr,
+        helper_call,
+        symbols,
+    );
+    let mut ast = match result {
+        Ok(ast) => ast,
+        Err(err) => {
+            if temp_log.errors.get() == 0 {
+                log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
+            }
+            temp_log.append_to(log_to_copy_into);
+            return None;
+        }
+    };
+
+    temp_log.append_to(log_to_copy_into);
+    ast.has_lazy_export = true;
+    Some(*ast)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum WrapMode {
+    #[default]
+    None,
+    BunCommonjs,
+}
+
+/// "Fast Refresh" is React's solution for hot-module-reloading in the context of the UI framework
+/// user guide: https://reactnative.dev/docs/fast-refresh (applies to react-dom and native)
+///
+/// This depends on performing a couple extra transformations at bundle time, as well as
+/// including the `react-refresh` NPM package, which is able to do the heavy lifting,
+/// integrating with `react` and `react-dom`.
+///
+/// Prior implementations:
+///  [1]: https://github.com/facebook/react/blob/main/packages/react-refresh/src/ReactFreshBabelPlugin.js
+///  [2]: https://github.com/swc-project/swc/blob/main/crates/swc_ecma_transforms_react/src/refresh/mod.rs
+///
+/// Additional reading:
+///  [3] https://github.com/facebook/react/issues/16604#issuecomment-528663101
+///  [4] https://github.com/facebook/react/blob/master/packages/react-refresh/src/__tests__/ReactFreshIntegration-test.js
+///
+/// Instead of a plugin which visits the tree separately, Bun's implementation of fast refresh
+/// happens in tandem with the visit pass. The responsibilities of the transform are as follows:
+///
+/// 1. For all Components (which is defined as any top-level function/function variable, that is
+///    named with a capital letter; see `isComponentishName`), register them to the runtime using
+///    `$RefreshReg$(ComponentFunction, "Component");`. Implemented in `p.handleReactRefreshRegister`
+///    HOC components are also registered, but only through a special case for `export default`
+///
+/// 2. For all functions which call a Hook (a hook is an identifier matching /^use[A-Z]/):
+///     a. Outside of the function, create a signature function `const _s = $RefreshSig$();`
+///     b. At the start of the function, call `_s()`
+///     c. Record all of the hooks called, the variables they are assigned to, and
+///        arguments depending on which hook has been used. `useState` and `useReducer`,
+///        for example, are special-cased.
+///     d. Directly after the function, call `_s(hook, "<hash>", forceReset)`
+///         - If a user-defined hook is called, the alterate form is used:
+///           `_s(hook, "<hash>", forceReset, () => [useCustom1, useCustom2])`
+///
+/// The upstream transforms do not declare `$RefreshReg$` or `$RefreshSig$`. A typical
+/// implementation might look like this, prepending this data to the module start:
+///
+/// ```js
+/// import * as Refresh from 'react-refresh/runtime';
+/// const $RefreshReg$ = (type, id) => Refresh.register(type, "<file id here>" + id);
+/// const $RefreshSig$ = Refresh.createSignatureFunctionForTransform;
+/// ```
+///
+/// Since Bun is a transpiler *and* bundler, we take a slightly different approach. Aside
+/// from including the link to the refresh runtime, our notation of $RefreshReg$ is just
+/// pointing at `Refresh.register`, which means when we call it, the second argument has
+/// to be a string containing the filepath, not just the component name.
+pub struct ReactRefresh {
+    /// Set if this JSX/TSX file uses the refresh runtime. If so,
+    /// we must insert an import statement to it.
+    pub(crate) register_used: bool,
+    pub(crate) signature_used: bool,
+
+    /// $RefreshReg$ is called on all top-level variables that are
+    /// components, as well as HOCs found in the `export default` clause.
+    pub(crate) register_ref: Ref,
+
+    /// $RefreshSig$ is called to create a signature function, which is
+    /// used by the refresh runtime to perform smart hook tracking.
+    pub(crate) create_signature_ref: Ref,
+
+    /// If a comment with '@refresh reset' is seen, we will forward a
+    /// force refresh to the refresh runtime. This lets you reset the
+    /// state of hooks on an update on a per-component basis.
+    // TODO: this is never set
+    pub(crate) force_reset: bool,
+
+    /// The last hook that was scanned. This is used when visiting
+    /// `.s_local`, as we must hash the variable destructure if the
+    /// hook's result is assigned directly to a local.
+    // ARENA: identity-compared against Store-allocated AST node.
+    pub(crate) last_hook_seen: Option<js_ast::StoreRef<E::Call>>,
+
+    /// The hook calls of the function being visited.
+    ///
+    /// The context is initialized when the first hook .e_call is
+    /// visited, where the '_s' symbol is reserved. Additional hook calls
+    /// append to the `hasher` and `user_hooks` as needed.
+    ///
+    /// When a function is done visiting, the context is checked,
+    /// and then it will insert `var _s = ...`, add the `_s()` call at
+    /// the start of the function, and then add the call to `_s(func, ...)`.
+    pub(crate) hook_calls: HookCalls,
+
+    /// This is the most recently generated `_s` call. This is used to compare
+    /// against seen calls to plain identifiers when in "export default" and in
+    /// "const Component =" to know if an expression had been wrapped in a hook
+    /// signature function.
+    pub(crate) latest_signature_ref: Ref,
+}
+
+impl Default for ReactRefresh {
+    fn default() -> Self {
+        Self {
+            register_used: false,
+            signature_used: false,
+            register_ref: Ref::NONE,
+            create_signature_ref: Ref::NONE,
+            force_reset: false,
+            last_hook_seen: None,
+            hook_calls: HookCalls::Ignored,
+            latest_signature_ref: Ref::NONE,
+        }
+    }
+}
+
+pub(crate) enum HookCalls {
+    /// Outside a function, or in a method, which takes no signature.
+    Ignored,
+    NoneSeen,
+    Seen(Box<HookContext>),
+}
+
+pub struct HookContext {
+    pub(crate) hasher: Wyhash,
+    pub(crate) signature_cb: Ref,
+    pub(crate) user_hooks: ArrayHashMap<Ref, Expr>,
+}
+
+impl ReactRefresh {
+    pub(crate) fn replace_hook_calls(&mut self, hook_calls: HookCalls) -> HookCalls {
+        core::mem::replace(&mut self.hook_calls, hook_calls)
+    }
+
+    /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L42
+    pub(crate) fn is_componentish_name(id: &[u8]) -> bool {
+        id.first().is_some_and(u8::is_ascii_uppercase)
+    }
+
+    /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L408
+    pub(crate) fn is_hook_name(id: &[u8]) -> bool {
+        matches!(id, [b'u', b's', b'e', b'A'..=b'Z', ..])
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString)]
+#[allow(non_camel_case_types)]
+pub(crate) enum BuiltInHook {
+    useState,
+    useReducer,
+    useEffect,
+    useLayoutEffect,
+    useMemo,
+    useCallback,
+    useRef,
+    useContext,
+    useImperativeHandle,
+    useDebugValue,
+    useId,
+    useDeferredValue,
+    useTransition,
+    useInsertionEffect,
+    useSyncExternalStore,
+    useFormStatus,
+    useFormState,
+    useActionState,
+    useOptimistic,
+}
+
+// PERF: all 19 keys share the `b"use"` prefix, so a perfect hash spends most
+// of its work mixing identical leading bytes. The length dispatch yields a
+// unique bucket for 13 of the 15 occupied lengths; the two collisions
+// (len 10 → 2 keys, len 13 → 4 keys) resolve via the constant-length compare
+// tree.
+bun_core::comptime_string_map! {
+    static BUILT_IN_HOOK_MAP: BuiltInHook = {
+        b"useId" => BuiltInHook::useId,
+        b"useRef" => BuiltInHook::useRef,
+        b"useMemo" => BuiltInHook::useMemo,
+        b"useState" => BuiltInHook::useState,
+        b"useEffect" => BuiltInHook::useEffect,
+        b"useReducer" => BuiltInHook::useReducer,
+        b"useContext" => BuiltInHook::useContext,
+        b"useCallback" => BuiltInHook::useCallback,
+        b"useFormState" => BuiltInHook::useFormState,
+        b"useDebugValue" => BuiltInHook::useDebugValue,
+        b"useTransition" => BuiltInHook::useTransition,
+        b"useFormStatus" => BuiltInHook::useFormStatus,
+        b"useOptimistic" => BuiltInHook::useOptimistic,
+        b"useActionState" => BuiltInHook::useActionState,
+        b"useLayoutEffect" => BuiltInHook::useLayoutEffect,
+        b"useDeferredValue" => BuiltInHook::useDeferredValue,
+        b"useInsertionEffect" => BuiltInHook::useInsertionEffect,
+        b"useImperativeHandle" => BuiltInHook::useImperativeHandle,
+        b"useSyncExternalStore" => BuiltInHook::useSyncExternalStore,
+    };
+}
+
+impl BuiltInHook {
+    #[inline]
+    pub(crate) fn from_bytes(id: &[u8]) -> Option<Self> {
+        BUILT_IN_HOOK_MAP.get(id).copied()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ParseBindingOptions {
+    /// This will prevent parsing of destructuring patterns, as using statement
+    /// is only allowed to be `using name, name2, name3`, nothing special.
+    pub(crate) is_using_statement: bool,
+}

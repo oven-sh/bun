@@ -1,0 +1,1528 @@
+#![forbid(unsafe_code)]
+#![warn(unused_must_use)]
+
+pub mod error;
+pub use error::{Error, Result};
+
+// This is a Next.js-compatible file-system router.
+// It uses the filesystem to infer entry points.
+// Despite being Next.js-compatible, it's not tied to Next.js.
+// It does not handle the framework parts of rendering pages.
+// All it does is resolve URL paths to the appropriate entry point and parse URL params/query.
+use core::cmp::Ordering;
+use std::borrow::Cow;
+
+use bun_collections::{ArrayHashMap, StringHashMap};
+use bun_core::UnwrapOrOom as _;
+use bun_core::{StringPointer, strings};
+use bun_paths::{self, MAX_PATH_BYTES, Path, SEP, SEP_STR};
+
+use bun_http_types::URLPath::URLPath;
+
+// ──────────────────────────────────────────────────────────────────────────
+// Cross-crate name aliases. These are pure re-exports of real lower-tier types
+// (no shadow structs); kept as a private module so the aliased paths
+// (`bun_ast::Log`, `Fs::Entry`) read naturally.
+// ──────────────────────────────────────────────────────────────────────────
+// Wyhash with seed 0. NOT Wyhash11 (different algo).
+#[inline]
+fn wyhash(input: &[u8]) -> u64 {
+    bun_wyhash::hash(input)
+}
+
+// `bun.fs` namespace — `bun_router` depends on `bun_resolver` directly, so
+// name the real `FileSystem` / `Entry` / `DirEntry` / `DirnameStore` types.
+use bun_resolver::DirInfo;
+use bun_resolver::DirInfoRef;
+use bun_resolver::fs as Fs;
+use bun_resolver::fs::FileSystem;
+
+use bun_collections::index_sort;
+use bun_ptr::Interned;
+
+// ──────────────────────────────────────────────────────────────────────────
+// cross-tier decoupling
+// ──────────────────────────────────────────────────────────────────────────
+
+// Defined here so T4 router is self-contained; `bun_bundler::options` re-exports
+// this (`pub use bun_router::RouteConfig`) so the original path keeps resolving.
+#[derive(Debug, Clone, Default)]
+pub struct RouteConfig {
+    pub dir: Box<[u8]>,
+
+    // TODO: do we need a separate list for data-only extensions?
+    // e.g. /foo.json just to get the data for the route, without rendering the html
+    // I think it's fine to hardcode as .json for now, but if I personally were writing a framework
+    // I would consider using a custom binary format to minimize request size
+    // maybe like CBOR
+    pub extensions: Box<[Box<[u8]>]>,
+}
+
+// `hash_const` is byte-identical to the runtime `bun_wyhash::hash` (seed 0);
+// `tests::hash_const_matches_runtime` in `bun_wyhash` guards drift.
+const INDEX_ROUTE_HASH: u32 =
+    bun_wyhash::hash_const(0, b"$$/index-route$$-!(@*@#&*%-901823098123") as u32;
+
+pub use bun_url::route_param;
+pub use route_param::Param;
+
+pub struct Router {
+    pub routes: Routes,
+    pub(crate) loaded_routes: bool,
+    pub config: RouteConfig,
+}
+
+impl Router {
+    pub fn init(config: RouteConfig) -> Router {
+        Router {
+            routes: Routes {
+                static_: StringHashMap::new(),
+                ..Routes::default()
+            },
+            loaded_routes: false,
+            config,
+        }
+    }
+
+    pub fn get_entry_points(&self) -> &[&'static [u8]] {
+        self.routes.list.items_filepath()
+    }
+
+    pub fn get_names(&self) -> &[&'static [u8]] {
+        self.routes.list.items_name()
+    }
+
+    // This loads routes recursively, in depth-first order.
+    // it does not currently handle duplicate exact route matches. that's undefined behavior, for now.
+    pub fn load_routes<R: ResolverLike>(
+        &mut self,
+        log: &bun_ast::Log,
+        root_dir_info: &DirInfo,
+        resolver: &mut R,
+        base_dir: &[u8],
+    ) {
+        if self.loaded_routes {
+            return;
+        }
+        self.routes =
+            RouteLoader::load_all(self.config.clone(), log, resolver, root_dir_info, base_dir);
+        self.loaded_routes = true;
+    }
+}
+
+pub const BANNED_DIRS: [&[u8]; 1] = [b"node_modules"];
+
+#[derive(Default)]
+struct RouteIndexList {
+    route: Vec<Route>,
+    name: Vec<&'static [u8]>,
+    filepath: Vec<&'static [u8]>,
+}
+
+impl RouteIndexList {
+    pub(crate) fn set_capacity(&mut self, cap: usize) {
+        self.route.reserve_exact(cap);
+        self.name.reserve_exact(cap);
+        self.filepath.reserve_exact(cap);
+    }
+    fn push(&mut self, route: Route) {
+        self.route.push(route);
+        self.name.push(route.name);
+        self.filepath.push(route.abs_path.as_bytes());
+    }
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.route.len()
+    }
+    #[inline]
+    pub(crate) fn items_route(&self) -> &[Route] {
+        &self.route
+    }
+    #[inline]
+    pub(crate) fn items_name(&self) -> &[&'static [u8]] {
+        &self.name
+    }
+    #[inline]
+    pub(crate) fn items_filepath(&self) -> &[&'static [u8]] {
+        &self.filepath
+    }
+}
+
+pub struct Routes {
+    pub(crate) list: RouteIndexList,
+    /// Index into `list`'s columns where dynamic routes begin (sorted after
+    /// static). Stored as an offset+len instead of materialized slices to avoid
+    /// a self-referential struct; we re-slice on each `match_dynamic` call.
+    pub(crate) dynamic_start: Option<usize>,
+    pub(crate) dynamic_len: usize,
+
+    /// completely static children of indefinite depth
+    /// `"blog/posts"`
+    /// `"dashboard"`
+    /// `"profiles"`
+    /// this is a fast path?
+    pub(crate) static_: StringHashMap<Route>,
+
+    /// Corresponds to "index.js" on the filesystem.
+    pub(crate) index: Option<Route>,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            list: RouteIndexList::default(),
+            dynamic_start: None,
+            dynamic_len: 0,
+            static_: StringHashMap::new(),
+            index: None,
+        }
+    }
+}
+
+impl Routes {
+    pub fn match_page_with_allocator<'p>(
+        &self,
+        url_path: &URLPath<'p>,
+        params: &mut route_param::List,
+    ) -> Option<Match<'p>> {
+        // Trim trailing slash
+        let mut path = url_path.path;
+        let mut redirect = false;
+
+        // Normalize trailing slash
+        // "/foo/bar/index/" => "/foo/bar/index"
+        if let [rest @ .., b'/'] = path {
+            path = rest;
+            redirect = true;
+        }
+
+        // Normal case: "/foo/bar/index" => "/foo/bar"
+        // Pathological: "/foo/bar/index/index/index/index/index/index" => "/foo/bar"
+        // Extremely pathological: "/index/index/index/index/index/index/index" => "index"
+        while let Some(rest) = path.strip_suffix(b"/index") {
+            path = rest;
+            redirect = true;
+        }
+
+        if path == b"index" {
+            path = b"";
+            redirect = true;
+        }
+
+        // one final time, trim trailing slash
+        while let [rest @ .., b'/'] = path {
+            path = rest;
+            redirect = true;
+        }
+
+        if path == b"." {
+            path = b"";
+            redirect = false;
+        }
+        let _ = redirect;
+
+        if path.is_empty() {
+            if let Some(index) = &self.index {
+                return Some(Match {
+                    name: index.name,
+                    pathname: url_path.pathname,
+                    file_path: index.abs_path.as_bytes(),
+                    query_string: url_path.query_string,
+                });
+            }
+
+            return None;
+        }
+
+        if let Some(route) = self.match_(path, params) {
+            return Some(Match {
+                name: route.name,
+                pathname: url_path.pathname,
+                file_path: route.abs_path.as_bytes(),
+                query_string: url_path.query_string,
+            });
+        }
+
+        None
+    }
+
+    fn match_dynamic(&self, path: &[u8], params: &mut route_param::List) -> Option<&Route> {
+        // its cleaned, so now we search the big list of strings
+        let start = self.dynamic_start?;
+        let end = start + self.dynamic_len;
+        for route in &self.list.items_route()[start..end] {
+            if Pattern::match_::<true>(path, &route.name[1..], &route.match_name, params) {
+                return Some(route);
+            }
+            // A failed match can leave params behind.
+            params.clear();
+        }
+
+        None
+    }
+
+    fn match_(&self, pathname_: &[u8], params: &mut route_param::List) -> Option<&Route> {
+        let pathname = strings::trim_left(pathname_, b"/");
+
+        if pathname.is_empty() {
+            return self.index.as_ref();
+        }
+
+        self.static_
+            .get(pathname)
+            .or_else(|| self.match_dynamic(pathname, params))
+    }
+}
+
+struct RouteLoader<'a> {
+    // allocator dropped — global mimalloc
+    fs: &'static FileSystem,
+    config: RouteConfig,
+    route_dirname_len: u16,
+
+    dedupe_dynamic: ArrayHashMap<u32, &'static [u8]>,
+    log: &'a bun_ast::Log,
+    index: Option<Route>,
+    static_list: StringHashMap<Route>,
+    all_routes: Vec<Route>,
+}
+
+impl<'a> RouteLoader<'a> {
+    fn append_route(&mut self, route: Route) {
+        use bun_collections::hash_map::Entry;
+
+        // /index.js
+        if route.full_hash == INDEX_ROUTE_HASH {
+            self.all_routes.push(route);
+            self.index = Some(route);
+            return;
+        }
+
+        // static route
+        if route.param_count == 0 {
+            if let Some(existing) = self.static_list.get(route.match_name.as_bytes()) {
+                let source = bun_ast::Source::init_empty_file(route.abs_path.as_bytes());
+                self.log.add_error_fmt(
+                    Some(&source),
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "Route \"{}\" is already defined by {}",
+                        bstr::BStr::new(route.name),
+                        bstr::BStr::new(existing.abs_path.as_bytes()),
+                    ),
+                );
+                return;
+            }
+
+            // Handle static routes with uppercase characters by ensuring exact case still matches
+            // Longer-term:
+            // - We should have an option for controlling this behavior
+            // - We should have an option for allowing case-sensitive matching
+            // - But the default should be case-insensitive matching
+            // This hack is below the engineering quality bar I'm happy with.
+            // It will cause unexpected behavior.
+            if route.has_uppercase {
+                if let Some(existing) = self.static_list.get(&route.name[1..]) {
+                    let source = bun_ast::Source::init_empty_file(route.abs_path.as_bytes());
+                    self.log.add_error_fmt(
+                        Some(&source),
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "Route \"{}\" is already defined by {}",
+                            bstr::BStr::new(route.name),
+                            bstr::BStr::new(existing.abs_path.as_bytes()),
+                        ),
+                    );
+
+                    return;
+                }
+
+                self.static_list
+                    .put_assume_capacity(&route.name[1..], route);
+            }
+
+            self.static_list
+                .put_assume_capacity(route.match_name.as_bytes(), route);
+            self.all_routes.push(route);
+
+            return;
+        }
+
+        {
+            match self.dedupe_dynamic.entry(route.full_hash) {
+                Entry::Occupied(e) => {
+                    let source = bun_ast::Source::init_empty_file(route.abs_path.as_bytes());
+                    self.log.add_error_fmt(
+                        Some(&source),
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "Route \"{}\" is already defined by {}",
+                            bstr::BStr::new(route.name),
+                            bstr::BStr::new(*e.get()),
+                        ),
+                    );
+                    return;
+                }
+                Entry::Vacant(v) => {
+                    v.insert(route.abs_path.as_bytes());
+                }
+            }
+        }
+
+        self.all_routes.push(route);
+    }
+
+    fn load_all<R: ResolverLike>(
+        config: RouteConfig,
+        log: &'a bun_ast::Log,
+        resolver: &mut R,
+        root_dir_info: &DirInfo,
+        base_dir: &[u8],
+    ) -> Routes {
+        let mut route_dirname_len: u16 = 0;
+
+        // Call bun_paths directly to avoid the higher-tier bun_resolver dep.
+        let relative_dir = bun_paths::Path::relative(base_dir, &config.dir);
+        if !relative_dir.starts_with(b"..") {
+            route_dirname_len =
+                (relative_dir.len() + usize::from(config.dir[config.dir.len() - 1] != SEP)) as u16;
+        }
+
+        let mut this = RouteLoader {
+            log,
+            fs: resolver.fs(),
+            config,
+            static_list: StringHashMap::new(),
+            dedupe_dynamic: ArrayHashMap::new(),
+            all_routes: Vec::new(),
+            index: None,
+            route_dirname_len,
+        };
+        this.load(resolver, root_dir_info, base_dir);
+        if this.all_routes.is_empty() {
+            return Routes {
+                static_: this.static_list,
+                ..Routes::default()
+            };
+        }
+
+        index_sort::sort_slice_unstable_by(&mut this.all_routes, sorter::sort_by_name_cmp);
+
+        let mut route_list = RouteIndexList::default();
+        route_list.set_capacity(this.all_routes.len());
+
+        let mut dynamic_start: Option<usize> = None;
+        let mut index_id: Option<usize> = None;
+
+        for (i, &route) in this.all_routes.iter().enumerate() {
+            if (route.kind as u8) > (pattern::Tag::Static as u8) && dynamic_start.is_none() {
+                dynamic_start = Some(i);
+            }
+
+            if route.full_hash == INDEX_ROUTE_HASH {
+                index_id = Some(i);
+            }
+
+            route_list.push(route);
+        }
+
+        let mut dynamic_len: usize = 0;
+        if let Some(dynamic_i) = dynamic_start {
+            dynamic_len = route_list.len() - dynamic_i;
+            if let Some(index_i) = index_id {
+                if index_i > dynamic_i {
+                    // Due to the sorting order, the index route can be the last route.
+                    // We don't want to attempt to match the index route or different stuff will break.
+                    dynamic_len -= 1;
+                }
+            }
+        }
+
+        Routes {
+            list: route_list,
+            dynamic_start,
+            dynamic_len,
+            static_: this.static_list,
+            index: this.index,
+        }
+    }
+
+    fn load<R: ResolverLike>(
+        &mut self,
+        resolver: &mut R,
+        root_dir_info: &DirInfo,
+        base_dir: &[u8],
+    ) {
+        let fs = self.fs;
+
+        // Snapshot the cached `DirEntry`'s entries under the `entries` lock:
+        // another thread (e.g. the bundler's resolver) rewrites this map in place
+        // under that lock, so iterating it live would walk freed buckets.
+        let entries: Vec<&Fs::Entry> = {
+            let mut entries_map = fs.fs.entries.lock();
+            match root_dir_info.get_cached_entries(&mut entries_map) {
+                Some(entries) => entries.data.values().copied().collect(),
+                None => return,
+            }
+        };
+        // NOTE: the guard is dropped before this loop on purpose — the
+        // `read_dir_info_ignore_error` recursion below re-acquires the `entries` lock.
+        'outer: for entry in entries {
+            if entry.base()[0] == b'.' {
+                continue 'outer;
+            }
+
+            match entry.kind(&fs.fs, false) {
+                Fs::EntryKind::Dir => {
+                    for banned_dir in BANNED_DIRS.iter() {
+                        if entry.base() == *banned_dir {
+                            continue 'outer;
+                        }
+                    }
+
+                    let dir_info = entry
+                        .build_abs_path()
+                        .and_then(|path| resolver.read_dir_info_ignore_error(&path));
+                    if let Some(dir_info) = dir_info {
+                        self.load(resolver, dir_info, base_dir);
+                    }
+                }
+
+                Fs::EntryKind::File => {
+                    let extname = bun_paths::extension(entry.base());
+                    // exclude "." or ""
+                    if extname.len() < 2 {
+                        continue;
+                    }
+
+                    for _extname in self.config.extensions.iter() {
+                        if &extname[1..] == _extname.as_ref() {
+                            // `entry.dir()` is `base_dir` or a subdirectory of it, cached
+                            // with or without a trailing slash depending on which resolver
+                            // spelled it first (`base_dir` always has one). Both spellings
+                            // trim to the same `public_dir`.
+                            let entry_dir = entry.dir();
+                            debug_assert!(entry_dir.len() + 1 >= base_dir.len());
+                            if entry_dir.len() >= base_dir.len() {
+                                debug_assert!(bun_paths::is_sep(entry_dir[base_dir.len() - 1]));
+                            }
+
+                            // SAFETY: entry.dir is at least base_dir.len()-1 bytes; verified above in debug
+                            let public_dir = &entry_dir[base_dir.len() - 1..entry_dir.len()];
+
+                            let route = Route::parse(
+                                entry.base(),
+                                extname,
+                                entry,
+                                self.log,
+                                public_dir,
+                                self.route_dirname_len,
+                            );
+                            if let Some(route) = route {
+                                self.append_route(route);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                Fs::EntryKind::Dangling => {}
+            }
+        }
+    }
+}
+
+// Packed `{ offset: u16, len: u16 }` pair stored in a u32.
+#[repr(transparent)]
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub struct TinyPtr(u32);
+
+impl TinyPtr {
+    fn between(start: u16, end: u16) -> Self {
+        let mut ptr = Self::default();
+        ptr.set_offset(start);
+        ptr.set_len(end - start);
+        ptr
+    }
+    #[inline]
+    pub(crate) const fn offset(self) -> u16 {
+        self.0 as u16
+    }
+    #[inline]
+    pub(crate) const fn len(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+    #[inline]
+    pub(crate) fn set_offset(&mut self, offset: u16) {
+        self.0 = (self.0 & 0xFFFF_0000) | (offset as u32);
+    }
+    #[inline]
+    pub(crate) fn set_len(&mut self, len: u16) {
+        self.0 = (self.0 & 0x0000_FFFF) | ((len as u32) << 16);
+    }
+}
+
+impl From<TinyPtr> for StringPointer {
+    fn from(ptr: TinyPtr) -> Self {
+        StringPointer {
+            offset: ptr.offset().into(),
+            length: ptr.len().into(),
+        }
+    }
+}
+
+// On Windows we need to normalize this path to have forward slashes.
+// The normalized path is interned into `DirnameStore` (process-lifetime arena), so
+// `abs_path` is uniformly an `Interned` over `'static` bytes on every
+// platform — keeping `RouteIndexList.filepath: &'static [u8]` sound.
+pub type AbsPath = Interned;
+
+#[derive(Clone, Copy)]
+pub struct Route {
+    /// Public display name for the route.
+    /// "/", "/index" is "/"
+    /// "/foo/index.js" becomes "/foo"
+    /// case-sensitive, has leading slash
+    pub(crate) name: &'static [u8],
+
+    /// Name used for matching.
+    /// - Omits leading slash
+    /// - Lowercased
+    /// This is [inconsistent with Next.js](https://github.com/vercel/next.js/issues/21498)
+    pub(crate) match_name: Interned,
+
+    pub(crate) full_hash: u32,
+    pub(crate) param_count: u16,
+
+    pub(crate) abs_path: AbsPath,
+
+    pub(crate) kind: pattern::Tag,
+
+    pub(crate) has_uppercase: bool,
+}
+
+// TODO(b1): inherent assoc types unstable; module-level alias instead.
+
+impl Route {
+    pub(crate) const INDEX_ROUTE_NAME: &'static [u8] = b"/";
+
+    pub(crate) fn parse(
+        base_: &[u8],
+        extname: &[u8],
+        entry: &Fs::Entry,
+        log: &bun_ast::Log,
+        public_dir_: &[u8],
+        routes_dirname_len: u16,
+    ) -> Option<Route> {
+        let base = &base_[0..base_.len() - extname.len()];
+
+        let dir = bun_paths::without_trailing_sep(entry.dir());
+        if dir.len() + 1 + base_.len() >= MAX_PATH_BYTES {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Could not open the route {}{}{}: the path is too long (ENAMETOOLONG)",
+                    bstr::BStr::new(dir),
+                    SEP_STR,
+                    bstr::BStr::new(base_)
+                ),
+            );
+            return None;
+        }
+
+        let public_dir =
+            bun_paths::without_leading_sep(bun_paths::without_trailing_sep(public_dir_));
+
+        // this is a path like
+        // "/pages/index.js"
+        // "/pages/foo/index.ts"
+        // "/pages/foo/bar.tsx"
+        // the name we actually store will often be this one
+        let public_path: &[u8] = &match base.is_empty() {
+            true => Path::from(public_dir),
+            false => Path::from_parts(&[b"/", public_dir, base_]).into_portable(),
+        };
+
+        let mut name = &public_path[0..public_path.len() - extname.len()];
+
+        while name.len() > 1 && name[name.len() - 1] == b'/' {
+            name = &name[0..name.len() - 1];
+        }
+
+        name = &name[routes_dirname_len as usize..];
+
+        if let Some(rest) = name.strip_suffix(b"/index") {
+            name = rest;
+        }
+
+        name = strings::trim_right(name, b"/");
+
+        let mut validation_result = pattern::ValidationResult::default();
+        let is_index = name.is_empty();
+
+        let mut has_uppercase = false;
+        let (name, match_name): (&'static [u8], &'static [u8]) = if !name.is_empty() {
+            validation_result = Pattern::validate(&name[1..], log)?;
+
+            let mut name_i: usize = 0;
+            while !has_uppercase && name_i < public_path.len() {
+                has_uppercase = public_path[name_i] >= b'A' && public_path[name_i] <= b'Z';
+                name_i += 1;
+            }
+
+            let name_offset = name.as_ptr() as usize - public_path.as_ptr() as usize;
+            let name_len = name.len();
+
+            let dirname_store = FileSystem::get().dirname_store();
+            let public_path: &'static [u8] = dirname_store.append(public_path).unwrap_or_oom();
+            let name: &'static [u8] = &public_path[name_offset..][0..name_len];
+            let match_name: &'static [u8] = if has_uppercase {
+                dirname_store.append_lower_case(&name[1..]).unwrap_or_oom()
+            } else {
+                &name[1..]
+            };
+
+            debug_assert!(match_name[0] != b'/');
+            debug_assert!(name[0] == b'/');
+            (name, match_name)
+        } else {
+            (Route::INDEX_ROUTE_NAME, Route::INDEX_ROUTE_NAME)
+        };
+
+        // The closure runs under the per-entry mutex, like every other write to a cached `Entry`.
+        let mut fd_path_buf = bun_paths::path_buffer_pool::get();
+        let entry_abs_path = entry.abs_path_or_try_fill(|| {
+            let abs_path = entry.build_abs_path()?;
+            let opened;
+            let fd = if let Some(cached) = entry.fd().unwrap_valid() {
+                cached
+            } else {
+                match bun_sys::open_file_absolute_z(&abs_path, bun_sys::OpenFlags::READ_ONLY) {
+                    Ok(file) => opened = file,
+                    Err(err) => {
+                        log.add_error_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!(
+                                "Could not open the route {}: {}",
+                                bstr::BStr::new(abs_path.as_bytes()),
+                                bun_core::coreutils_error_map::Described(err.name()),
+                            ),
+                        );
+                        return None;
+                    }
+                }
+                FileSystem::set_max_fd(opened.handle().native());
+                opened.handle()
+            };
+
+            match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
+                Ok(p) => Some(&p[..]),
+                Err(err) => {
+                    log.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "Could not resolve the route {}: {}",
+                            bstr::BStr::new(abs_path.as_bytes()),
+                            bun_core::coreutils_error_map::Described(err.name()),
+                        ),
+                    );
+                    None
+                }
+            }
+        })?;
+        let abs_path = match bun_paths::to_portable(entry_abs_path.as_bytes()) {
+            Cow::Borrowed(path) => path,
+            Cow::Owned(path) => (FileSystem::get().dirname_store())
+                .append(&path)
+                .unwrap_or_oom(),
+        };
+        let abs_path: AbsPath = Interned::from_static(abs_path);
+
+        #[cfg(all(debug_assertions, windows))]
+        {
+            debug_assert!(!strings::index_of_char(name, b'\\').is_some());
+            debug_assert!(!strings::index_of_char(match_name, b'\\').is_some());
+            debug_assert!(!strings::index_of_char(abs_path.as_bytes(), b'\\').is_some());
+            debug_assert!(!strings::index_of_char(entry.base(), b'\\').is_some());
+        }
+
+        Some(Route {
+            name,
+            match_name: Interned::from_static(match_name),
+            full_hash: if is_index {
+                INDEX_ROUTE_HASH
+            } else {
+                wyhash(name) as u32
+            },
+            param_count: validation_result.param_count,
+            kind: validation_result.kind,
+            abs_path,
+            has_uppercase,
+        })
+    }
+}
+
+pub(crate) mod sorter {
+    use super::*;
+
+    const fn build_sort_table() -> [u8; 256] {
+        let mut table = [0u8; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            table[i] = i as u8;
+            i += 1;
+        }
+        // move dynamic routes to the bottom
+        table[b'[' as usize] = 252;
+        table[b']' as usize] = 253;
+        // of each segment
+        table[b'/' as usize] = 254;
+        table
+    }
+
+    static SORT_TABLE: [u8; 256] = build_sort_table();
+
+    pub(crate) fn sort_by_name_string(lhs: &[u8], rhs: &[u8]) -> bool {
+        let n = lhs.len().min(rhs.len());
+        for (lhs_i, rhs_i) in lhs[0..n].iter().zip(&rhs[0..n]) {
+            match SORT_TABLE[*lhs_i as usize].cmp(&SORT_TABLE[*rhs_i as usize]) {
+                Ordering::Equal => continue,
+                Ordering::Less => return true,
+                Ordering::Greater => return false,
+            }
+        }
+        lhs.len().cmp(&rhs.len()) == Ordering::Less
+    }
+
+    pub(crate) fn sort_by_name(a: &Route, b: &Route) -> bool {
+        let a_name = a.match_name.as_bytes();
+        let b_name = b.match_name.as_bytes();
+
+        // route order determines route match order
+        // - static routes go first because we match those first
+        // - dynamic, catch-all, and optional catch all routes are sorted lexicographically, except "[", "]" appear last so that deepest routes are tested first
+        // - catch-all & optional catch-all appear at the end because we want to test those at the end.
+        match (a.kind as u8).cmp(&(b.kind as u8)) {
+            Ordering::Equal => match a.kind {
+                // static + dynamic are sorted alphabetically
+                pattern::Tag::Static | pattern::Tag::Dynamic => sort_by_name_string(a_name, b_name),
+                // catch all and optional catch all must appear below dynamic
+                pattern::Tag::CatchAll | pattern::Tag::OptionalCatchAll => {
+                    match a.param_count.cmp(&b.param_count) {
+                        Ordering::Equal => sort_by_name_string(a_name, b_name),
+                        Ordering::Less => false,
+                        Ordering::Greater => true,
+                    }
+                }
+            },
+            Ordering::Less => true,
+            Ordering::Greater => false,
+        }
+    }
+
+    /// Adapter for slice::sort_by which expects an Ordering.
+    pub(crate) fn sort_by_name_cmp(a: &Route, b: &Route) -> Ordering {
+        if sort_by_name(a, b) {
+            Ordering::Less
+        } else if sort_by_name(b, a) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+}
+
+pub struct Match<'a> {
+    /// raw url path from the request
+    pub pathname: &'a [u8],
+    /// absolute filesystem path to the entry point
+    pub file_path: &'static [u8],
+    /// route name, like `"posts/[id]"`
+    pub name: &'static [u8],
+    pub query_string: &'a [u8],
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Traits abstracting over the router's collaborators
+// (Resolver, Server, RequestContext).
+// TODO(refactor): colocate these with the canonical types in
+// bun_resolver / bun_runtime.
+// ──────────────────────────────────────────────────────────────────────────
+
+pub trait ResolverLike {
+    // `bun_resolver::fs::FileSystem` is a process-global singleton, so `'static`
+    // here is faithful and avoids threading the resolver borrow into RouteLoader<'a>.
+    fn fs(&self) -> &'static FileSystem;
+    fn read_dir_info_ignore_error(&mut self, path: &[u8]) -> Option<DirInfoRef>;
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Pattern
+// ──────────────────────────────────────────────────────────────────────────
+
+pub mod pattern {
+    use super::*;
+
+    type RoutePathInt = u16;
+
+    #[derive(Clone, Copy)]
+    pub struct Pattern {
+        pub(crate) value: Value,
+        pub(crate) len: RoutePathInt,
+    }
+
+    impl Pattern {
+        /// Match a filesystem route pattern to a URL path.
+        pub(crate) fn match_<const ALLOW_OPTIONAL_CATCH_ALL: bool>(
+            // `path` must be lowercased and have no leading slash
+            path: &[u8],
+            // case-sensitive, must not have a leading slash
+            name: &[u8],
+            // case-insensitive, must not have a leading slash
+            match_name: &[u8],
+            params: &mut route_param::List,
+        ) -> bool {
+            // `rest` is a suffix of `path`. The value is the first `len` bytes of `rest`.
+            let param = |ptr: TinyPtr, rest: &[u8], len: usize| Param {
+                name: ptr.into(),
+                value: StringPointer {
+                    offset: (path.len() - rest.len()) as u32,
+                    length: len as u32,
+                },
+            };
+            let mut offset: RoutePathInt = 0;
+            let mut path_ = path;
+            while (offset as usize) < name.len() {
+                let mut pattern = Pattern::init(match_name, offset).expect("unreachable");
+                offset = pattern.len;
+
+                match pattern.value {
+                    Value::Static(text) => {
+                        let text = &match_name[text.offset().into()..][..text.len().into()];
+                        let segment = &path_
+                            [0..strings::index_of_char_usize(path_, b'/').unwrap_or(path_.len())];
+                        // An empty pattern matches no segment.
+                        if text.is_empty() || text != segment {
+                            params.clear(); // shrinkRetainingCapacity(0)
+                            return false;
+                        }
+
+                        path_ = if segment.len() < path_.len() {
+                            &path_[segment.len() + 1..]
+                        } else {
+                            b""
+                        };
+
+                        if path_.is_empty() && pattern.is_end(name) {
+                            return true;
+                        }
+                    }
+                    Value::Dynamic(dynamic) => {
+                        if let Some(i) = strings::index_of_char_usize(path_, b'/') {
+                            params.push(param(dynamic, path_, i));
+                            path_ = &path_[i + 1..];
+
+                            if pattern.is_end(name) {
+                                params.clear(); // shrinkRetainingCapacity(0)
+                                return false;
+                            }
+
+                            continue;
+                        } else if pattern.is_end(name) {
+                            params.push(param(dynamic, path_, path_.len()));
+                            return true;
+                        } else if ALLOW_OPTIONAL_CATCH_ALL {
+                            pattern = Pattern::init(match_name, offset).expect("unreachable");
+
+                            if matches!(pattern.value, Value::OptionalCatchAll(_)) {
+                                params.push(param(dynamic, path_, path_.len()));
+                                path_ = b"";
+                                let _ = path_;
+                                return true;
+                            }
+
+                            params.clear(); // shrinkRetainingCapacity(0)
+                            return false;
+                        }
+
+                        if !ALLOW_OPTIONAL_CATCH_ALL {
+                            return true;
+                        }
+                    }
+                    Value::CatchAll(dynamic) => {
+                        if !path_.is_empty() {
+                            params.push(param(dynamic, path_, path_.len()));
+                            return true;
+                        }
+
+                        return false;
+                    }
+                    Value::OptionalCatchAll(dynamic) => {
+                        if ALLOW_OPTIONAL_CATCH_ALL {
+                            if !path_.is_empty() {
+                                params.push(param(dynamic, path_, path_.len()));
+                            }
+
+                            return true;
+                        }
+
+                        return false;
+                    }
+                }
+            }
+
+            false
+        }
+
+        /// Validate a Route pattern, returning the number of route parameters.
+        /// `None` means invalid. Error messages are logged.
+        /// That way, we can provide a list of all invalid routes rather than failing the first time.
+        pub(crate) fn validate(input: &[u8], log: &bun_ast::Log) -> Option<ValidationResult> {
+            if strings::CodepointIterator::needs_utf8_decoding(input) {
+                let source = bun_ast::Source::init_empty_file(input);
+                log.add_error_fmt(
+                    Some(&source),
+                    bun_ast::Loc::EMPTY,
+                    format_args!("Route name must be plaintext"),
+                );
+                return None;
+            }
+
+            let mut count: u16 = 0;
+            let mut offset: RoutePathInt = 0;
+            debug_assert!(!input.is_empty());
+            let mut kind = Tag::Static;
+            let end = (input.len() - 1) as u32;
+            while (offset as u32) < end {
+                let pattern = match Pattern::init(input, offset) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let source = bun_ast::Source::init_empty_file(input);
+                        match err {
+                            PatternParseError::CatchAllMustBeAtTheEnd => {
+                                log.add_error_fmt(
+                                    Some(&source),
+                                    bun_ast::Loc::EMPTY,
+                                    format_args!("Catch-all route must be at the end of the path"),
+                                );
+                            }
+                            PatternParseError::InvalidCatchAllRoute => {
+                                log.add_error_fmt(
+                                    Some(&source),
+                                    bun_ast::Loc::EMPTY,
+                                    format_args!(
+                                        "Invalid catch-all route, e.g. should be [...param]"
+                                    ),
+                                );
+                            }
+                            PatternParseError::InvalidOptionalCatchAllRoute => {
+                                log.add_error_fmt(
+                                    Some(&source),
+                                    bun_ast::Loc::EMPTY,
+                                    format_args!(
+                                        "Invalid optional catch-all route, e.g. should be [[...param]]"
+                                    ),
+                                );
+                            }
+                            PatternParseError::InvalidRoutePattern => {
+                                log.add_error_fmt(
+                                    Some(&source),
+                                    bun_ast::Loc::EMPTY,
+                                    format_args!("Invalid dynamic route"),
+                                );
+                            }
+                            PatternParseError::MissingParamName => {
+                                log.add_error_fmt(
+                                    Some(&source),
+                                    bun_ast::Loc::EMPTY,
+                                    format_args!("Route is missing a parameter name, e.g. [param]"),
+                                );
+                            }
+                            PatternParseError::PatternMissingClosingBracket => {
+                                log.add_error_fmt(
+                                    Some(&source),
+                                    bun_ast::Loc::EMPTY,
+                                    format_args!("Route is missing a closing bracket \"]\""),
+                                );
+                            }
+                        }
+                        return None;
+                    }
+                };
+                offset = pattern.len;
+                let tag = pattern.value.tag();
+                if (tag as u8) > (kind as u8) {
+                    kind = tag;
+                }
+                count += u16::from((tag as u8) > (Tag::Static as u8));
+            }
+
+            Some(ValidationResult {
+                param_count: count,
+                kind,
+            })
+        }
+
+        pub(crate) fn is_end(self, input: &[u8]) -> bool {
+            self.len as usize >= input.len() - 1
+        }
+
+        pub(crate) fn init(
+            input: &[u8],
+            offset_: RoutePathInt,
+        ) -> Result<Pattern, PatternParseError> {
+            let mut offset: RoutePathInt = offset_;
+
+            while input.len() > offset as usize && input[offset as usize] == b'/' {
+                offset += 1;
+            }
+
+            if input.is_empty() || input.len() <= offset as usize {
+                return Ok(Pattern {
+                    value: Value::Static(TinyPtr::default()),
+                    len: input.len().min(offset as usize) as RoutePathInt,
+                });
+            }
+
+            let mut i: RoutePathInt = offset;
+
+            let end: RoutePathInt = u16::try_from(input.len() - 1).expect("route path fits in u16");
+
+            if offset == end {
+                return Ok(Pattern {
+                    len: offset,
+                    value: Value::Static(TinyPtr::default()),
+                });
+            }
+
+            while i <= end {
+                match input[i as usize] {
+                    b'/' => {
+                        return Ok(Pattern {
+                            len: (i + 1).min(end),
+                            value: Value::Static(TinyPtr::between(offset, i)),
+                        });
+                    }
+                    b'[' => {
+                        if i > offset {
+                            return Ok(Pattern {
+                                len: i,
+                                value: Value::Static(TinyPtr::between(offset, i)),
+                            });
+                        }
+
+                        enum Kind {
+                            Dynamic,
+                            CatchAll,
+                            OptionalCatchAll,
+                        }
+                        let mut kind = Kind::Dynamic;
+
+                        let mut param = TinyPtr::default();
+
+                        i += 1;
+
+                        param.set_offset(i);
+
+                        if i >= end {
+                            return Err(PatternParseError::InvalidRoutePattern);
+                        }
+
+                        match input[i as usize] {
+                            b'/' | b']' => return Err(PatternParseError::MissingParamName),
+                            b'[' => {
+                                kind = Kind::OptionalCatchAll;
+
+                                if end < i + 4 {
+                                    return Err(PatternParseError::InvalidOptionalCatchAllRoute);
+                                }
+
+                                i += 1;
+
+                                if !input[i as usize..].starts_with(b"...") {
+                                    return Err(PatternParseError::InvalidOptionalCatchAllRoute);
+                                }
+                                i += 3;
+                                param.set_offset(i);
+                            }
+                            b'.' => {
+                                kind = Kind::CatchAll;
+                                i += 1;
+
+                                if end < i + 2 {
+                                    return Err(PatternParseError::InvalidCatchAllRoute);
+                                }
+
+                                if !input[i as usize..].starts_with(b"..") {
+                                    return Err(PatternParseError::InvalidCatchAllRoute);
+                                }
+                                i += 2;
+
+                                param.set_offset(i);
+                            }
+                            _ => {}
+                        }
+
+                        i += 1;
+                        while i <= end && input[i as usize] != b']' {
+                            if input[i as usize] == b'/' {
+                                return Err(PatternParseError::InvalidRoutePattern);
+                            }
+                            i += 1;
+                        }
+
+                        if i > end {
+                            return Err(PatternParseError::PatternMissingClosingBracket);
+                        }
+
+                        param.set_len(i - param.offset());
+
+                        i += 1;
+
+                        if matches!(kind, Kind::OptionalCatchAll) {
+                            if i > end || input[i as usize] != b']' {
+                                return Err(PatternParseError::PatternMissingClosingBracket);
+                            }
+                            i += 1;
+                        }
+
+                        if !matches!(kind, Kind::Dynamic) && i <= end {
+                            return Err(PatternParseError::CatchAllMustBeAtTheEnd);
+                        }
+
+                        return Ok(Pattern {
+                            len: (i + 1).min(end),
+                            value: match kind {
+                                Kind::Dynamic => Value::Dynamic(param),
+                                Kind::CatchAll => Value::CatchAll(param),
+                                Kind::OptionalCatchAll => Value::OptionalCatchAll(param),
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            Ok(Pattern {
+                len: i,
+                value: Value::Static(TinyPtr::between(offset, i)),
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct ValidationResult {
+        pub(crate) param_count: u16,
+        pub(crate) kind: Tag,
+    }
+
+    #[derive(strum::IntoStaticStr, Debug, Clone, Copy)]
+    pub enum PatternParseError {
+        CatchAllMustBeAtTheEnd,
+        InvalidCatchAllRoute,
+        InvalidOptionalCatchAllRoute,
+        InvalidRoutePattern,
+        MissingParamName,
+        PatternMissingClosingBracket,
+    }
+    bun_core::impl_tag_error!(PatternParseError);
+
+    #[repr(u8)]
+    #[derive(Clone, Copy, PartialEq, Eq, Default, strum::IntoStaticStr)]
+    pub enum Tag {
+        #[default]
+        Static = 0,
+        Dynamic = 1,
+        CatchAll = 2,
+        OptionalCatchAll = 3,
+    }
+
+    #[derive(Clone, Copy, bun_core::EnumTag)]
+    #[enum_tag(existing = Tag)]
+    pub enum Value {
+        Static(TinyPtr),
+        Dynamic(TinyPtr),
+        CatchAll(TinyPtr),
+        OptionalCatchAll(TinyPtr),
+    }
+}
+
+pub(crate) use pattern::Pattern;
+
+// ──────────────────────────────────────────────────────────────────────────
+// Tests
+// ──────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(ptr: StringPointer, bytes: &[u8]) -> &[u8] {
+        &bytes[ptr.offset as usize..][..ptr.length as usize]
+    }
+
+    #[test]
+    fn pattern_match() {
+        struct Entry {
+            name: &'static [u8],
+            value: &'static [u8],
+        }
+
+        let regular_list: &[(&[u8], &[u8], &[Entry])] = &[
+            (b"404", b"404", &[]),
+            (
+                b"[teamSlug]",
+                b"value",
+                &[Entry {
+                    name: b"teamSlug",
+                    value: b"value",
+                }],
+            ),
+            (
+                b"hi/hello/[teamSlug]",
+                b"hi/hello/123",
+                &[Entry {
+                    name: b"teamSlug",
+                    value: b"123",
+                }],
+            ),
+            (
+                b"hi/[teamSlug]/hello",
+                b"hi/123/hello",
+                &[Entry {
+                    name: b"teamSlug",
+                    value: b"123",
+                }],
+            ),
+            (
+                b"[teamSlug]/hi/hello",
+                b"123/hi/hello",
+                &[Entry {
+                    name: b"teamSlug",
+                    value: b"123",
+                }],
+            ),
+            (
+                b"[teamSlug]/[project]",
+                b"team/bacon",
+                &[
+                    Entry {
+                        name: b"teamSlug",
+                        value: b"team",
+                    },
+                    Entry {
+                        name: b"project",
+                        value: b"bacon",
+                    },
+                ],
+            ),
+            (
+                b"lemon/[teamSlug]/[project]",
+                b"lemon/team/bacon",
+                &[
+                    Entry {
+                        name: b"teamSlug",
+                        value: b"team",
+                    },
+                    Entry {
+                        name: b"project",
+                        value: b"bacon",
+                    },
+                ],
+            ),
+            (
+                b"[teamSlug]/[project]/lemon",
+                b"team/bacon/lemon",
+                &[
+                    Entry {
+                        name: b"teamSlug",
+                        value: b"team",
+                    },
+                    Entry {
+                        name: b"project",
+                        value: b"bacon",
+                    },
+                ],
+            ),
+            (
+                b"[teamSlug]/lemon/[project]",
+                b"team/lemon/lemon",
+                &[
+                    Entry {
+                        name: b"teamSlug",
+                        value: b"team",
+                    },
+                    Entry {
+                        name: b"project",
+                        value: b"lemon",
+                    },
+                ],
+            ),
+            (
+                b"[teamSlug]/lemon/[...project]",
+                b"team/lemon/lemon-bacon-cheese/wow/brocollini",
+                &[
+                    Entry {
+                        name: b"teamSlug",
+                        value: b"team",
+                    },
+                    Entry {
+                        name: b"project",
+                        value: b"lemon-bacon-cheese/wow/brocollini",
+                    },
+                ],
+            ),
+            (
+                b"[teamSlug]/lemon/[project]/[[...slug]]",
+                b"team/lemon/lemon/slugggg",
+                &[
+                    Entry {
+                        name: b"teamSlug",
+                        value: b"team",
+                    },
+                    Entry {
+                        name: b"project",
+                        value: b"lemon",
+                    },
+                    Entry {
+                        name: b"slug",
+                        value: b"slugggg",
+                    },
+                ],
+            ),
+        ];
+
+        let optional_catch_all: &[(&[u8], &[u8], &[Entry])] = &[
+            (b"404", b"404", &[]),
+            (b"404/[[...slug]]", b"404", &[]),
+            (b"404a/[[...slug]]", b"404a", &[]),
+            (
+                b"[teamSlug]/lemon/[project]/[[...slug]]",
+                b"team/lemon/lemon/slugggg",
+                &[
+                    Entry {
+                        name: b"teamSlug",
+                        value: b"team",
+                    },
+                    Entry {
+                        name: b"project",
+                        value: b"lemon",
+                    },
+                    Entry {
+                        name: b"slug",
+                        value: b"slugggg",
+                    },
+                ],
+            ),
+        ];
+
+        fn run(list: &[(&[u8], &[u8], &[Entry])]) -> usize {
+            let mut parameters = route_param::List::default();
+            let mut failures: usize = 0;
+            for (pattern, pathname, entries) in list.iter() {
+                parameters.clear();
+
+                'fail: {
+                    if !Pattern::match_::<true>(pathname, pattern, pattern, &mut parameters) {
+                        eprintln!(
+                            "Expected pattern \"{}\" to match \"{}\"",
+                            bstr::BStr::new(pattern),
+                            bstr::BStr::new(pathname)
+                        );
+                        failures += 1;
+                        break 'fail;
+                    }
+
+                    if !entries.is_empty() {
+                        for (i, p) in parameters.iter().enumerate() {
+                            let (name, value) = (at(p.name, pattern), at(p.value, pathname));
+                            if name != entries[i].name {
+                                failures += 1;
+                                eprintln!(
+                                    "{} -- Expected name \"{}\" but received \"{}\" for path {}",
+                                    bstr::BStr::new(pattern),
+                                    bstr::BStr::new(entries[i].name),
+                                    bstr::BStr::new(name),
+                                    bstr::BStr::new(pathname)
+                                );
+                                break 'fail;
+                            }
+                            if value != entries[i].value {
+                                failures += 1;
+                                eprintln!(
+                                    "{} -- Expected value \"{}\" but received \"{}\" for path {}",
+                                    bstr::BStr::new(pattern),
+                                    bstr::BStr::new(entries[i].value),
+                                    bstr::BStr::new(value),
+                                    bstr::BStr::new(pathname)
+                                );
+                                break 'fail;
+                            }
+                        }
+                    }
+
+                    if parameters.len() != entries.len() {
+                        eprintln!(
+                            "Expected parameter count for \"{}\" to match \"{}\"",
+                            bstr::BStr::new(pattern),
+                            bstr::BStr::new(pathname)
+                        );
+                        failures += 1;
+                        break 'fail;
+                    }
+                }
+            }
+            failures
+        }
+
+        assert!(run(regular_list) == 0);
+        assert!(run(optional_catch_all) == 0);
+    }
+
+    // The route-loader integration tests ("Github
+    // API Route Loader", "Sample Route Loader", "Routes Basic", "Dynamic
+    // Routes") are not implemented: they assert through `ctx.matched_route`, which
+    // `Router::match_` does not yet populate (the JavaScriptHandler enqueue
+    // path is still commented out), and they consume fixture route lists that
+    // live in the test-runner harness crate.
+
+    #[test]
+    fn pattern() {
+        let pattern = b"[dynamic]/static/[dynamic2]/static2/[...catch_all]";
+
+        let dynamic = Pattern::init(pattern, 0).unwrap();
+        assert_eq!(<&str>::from(dynamic.value.tag()), "Dynamic");
+        let static_ = Pattern::init(pattern, dynamic.len).unwrap();
+        assert_eq!(<&str>::from(static_.value.tag()), "Static");
+        let dynamic2 = Pattern::init(pattern, static_.len).unwrap();
+        assert_eq!(<&str>::from(dynamic2.value.tag()), "Dynamic");
+        let static2 = Pattern::init(pattern, dynamic2.len).unwrap();
+        assert_eq!(<&str>::from(static2.value.tag()), "Static");
+        let catch_all = Pattern::init(pattern, static2.len).unwrap();
+        assert_eq!(<&str>::from(catch_all.value.tag()), "CatchAll");
+
+        match dynamic.value {
+            pattern::Value::Dynamic(p) => assert_eq!(at(p.into(), pattern), b"dynamic"),
+            _ => panic!(),
+        }
+        match static_.value {
+            pattern::Value::Static(s) => assert_eq!(at(s.into(), pattern), b"static"),
+            _ => panic!(),
+        }
+        match dynamic2.value {
+            pattern::Value::Dynamic(p) => assert_eq!(at(p.into(), pattern), b"dynamic2"),
+            _ => panic!(),
+        }
+        match static2.value {
+            pattern::Value::Static(s) => assert_eq!(at(s.into(), pattern), b"static2"),
+            _ => panic!(),
+        }
+        match catch_all.value {
+            pattern::Value::CatchAll(p) => assert_eq!(at(p.into(), pattern), b"catch_all"),
+            _ => panic!(),
+        }
+    }
+}

@@ -1,0 +1,1589 @@
+//! `crate::dispatch` — the §Dispatch hot-path payoff.
+//!
+//! Per `docs/PORTING.md` §Dispatch, low-tier crates store
+//! `Task = { tag: TaskTag, payload: one word }` and never name a variant type. This
+//! crate (highest tier) owns **every** variant type, so the actual `match`
+//! loop lives here, and LLVM inlines the per-arm direct calls.
+//!
+//! Three dispatchers are defined:
+//!   1. [`run_task`] — `bun_event_loop::Task` (~96 variants).
+//!   2. [`__bun_run_io`] — `bun_io::Owner`.
+//!
+//! Low-tier crates declare these with `declare_linked!`; this crate defines them.
+//!
+//! **Adding a variant** (do all four):
+//!   1. tag constant in `bun_event_loop::task_tag` (or a `bun_io::PollTag`);
+//!   2. `impl bun_event_loop::BoxedTask for YourType` if it is queued as a `Box`, otherwise `Taskable`;
+//!   3. a `run_task` arm and a `release_task_unrun` arm here, both through `in_features!` if only code of removable features (`src/trim/features`) queues it;
+//!   4. bump the `task_tag::COUNT` assertion below.
+
+use std::rc::Rc;
+
+use bun_event_loop::AnyTaskWithExtraContext::MiniTask as _;
+use bun_event_loop::{Task, Taskable, task_tag};
+use bun_ptr::RefPtr;
+
+#[cfg(not(windows))]
+use bun_io::posix_event_loop::Flags as PollFlag;
+use bun_io::{IoEvent, Owner, PollTag};
+
+use bun_core::Timespec;
+use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as EventLoopTimerTag};
+
+use bun_jsc::event_loop::{EventLoop, QueuedImmediate, Stopped};
+use bun_jsc::task::report_error_or_terminate;
+use bun_jsc::virtual_machine::{
+    DeadContextStopAgain, GraphContextStopAgain, GraphContextStopAndFree, VirtualMachine,
+};
+use bun_jsc::{JSGlobalObject, JsResult};
+
+/// Runs `$body` in a function of its own, which records itself as a part of each feature listed.
+macro_rules! in_features {
+    (
+        [$($feature:ident),+ $(,)?],
+        ($($parameter:ident: $Parameter:ty = $argument:expr),* $(,)?)
+        $(-> $Result:ty)?
+        $body:block
+    ) => {{
+        #[inline(never)]
+        fn handle($($parameter: $Parameter),*) $(-> $Result)? {
+            $(bun_removable_features::removable_definition!($feature, handle);)+
+            $body
+        }
+        handle($($argument),*)
+    }};
+}
+
+/// What `$task` owns, in the arm of its tag.
+macro_rules! payload {
+    ($task:ident, $Name:ty) => {
+        // SAFETY: §Dispatch — the tag identifies the type, and the task left its queue once.
+        unsafe { $task.into_payload::<$Name>() }
+    };
+}
+
+/// [`in_features!`] for an arm that needs only the payload, as `$payload`.
+macro_rules! task_arm {
+    (
+        $task:ident,
+        $features:tt,
+        // `$payload` repeats so that `mut name` matches.
+        |$($payload:ident)+: $Name:ty| $(-> $Result:ty)? $body:block
+    ) => {
+        in_features!(
+            $features,
+            (payload: <$Name as Taskable>::Payload = payload!($task, $Name))
+            $(-> $Result)?
+            {
+                let $($payload)+ = payload;
+                $body
+            }
+        )
+    };
+}
+
+// ── per-variant payload types ────────────────────────────────────────────────
+// (high-tier owns them all; grouped by source module)
+
+use crate::shell::builtins::{
+    cp::ShellCpTask,
+    ls::ShellLsTask,
+    mkdir::ShellMkdirTask,
+    mv::{ShellMvBatchedTask, ShellMvCheckTargetTask},
+    rm::ShellRmTask,
+    touch::ShellTouchTask,
+    yes::YesTask as ShellYesTask,
+};
+use crate::shell::dispatch_tasks::{ShellCondExprStatTask, ShellGlobTask, ShellRmDirTask};
+use crate::shell::interpreter::PoolTask;
+use crate::shell::io_reader::IOReader as ShellIoReader;
+use crate::shell::io_writer::IOWriter as ShellIoWriter;
+use crate::shell::states::r#async::ShellAsyncTask;
+use crate::shell::subproc::{PipeReader as ShellPipeReader, ShellSubprocess};
+
+use crate::socket::DeferredWriteCompletion;
+use crate::webcore::fetch::fetch_tasklet::FetchTasklet;
+use crate::webcore::file_reader::{FileReader, Source as FileReaderSource};
+use crate::webcore::file_sink::FileSink;
+use crate::webcore::readable_stream::NativeRef;
+use crate::webcore::s3::download_stream::S3HttpDownloadStreamingTask;
+use crate::webcore::s3::multipart::WriterCollected as S3UploadWriterCollected;
+use crate::webcore::s3::simple_request::{RefusedRequest as S3RefusedRequest, S3HttpSimpleTask};
+use crate::webcore::streams::{PendingRead as StreamPending, StreamResult};
+
+use crate::api::bun_subprocess::Subprocess;
+use crate::api::bun_subprocess::subprocess_pipe_reader::PipeReader as SubprocessPipeReader;
+use crate::api::bun_terminal_body::Terminal;
+use crate::api::cron::CronJob;
+use crate::api::cron_os::OsJob;
+use crate::api::js_bundle_completion_task::{JSBundleCompletionTask, StuckBuildsProbe};
+use crate::api::native_promise_context::DeferredDerefTask as NativePromiseContextDeferredDerefTask;
+
+use crate::napi::{FinishedAsyncWork, NapiFinalizerTask, ThreadSafeFunction, TsfnRefRequest};
+
+use crate::webcore::websocket::WebSocketTask;
+use bun_js_parser_jsc::Macro::Invocation as MacroInvocation;
+use bun_jsc::PosixSignalTask;
+use bun_jsc::RuntimeTranspilerStore;
+use bun_jsc::WorkerRoomTimer;
+use bun_jsc::cpp_task::CppTask;
+use bun_jsc::hot_reloader;
+use bun_jsc::job::FinishedJob;
+use bun_jsc::jsc_scheduler::JSCDeferredWorkTask;
+use bun_jsc::webcore::{
+    AbortStepsTask, BroadcastTask, CloseEventTask, DomContextTask, PerformanceTask, PipeTask,
+    ToParentTask, ToWorkerTask,
+};
+
+use crate::bake::dev_server::DevServer;
+use crate::bake::dev_server::PendingReloadEvent as BakePendingReloadEvent;
+use crate::bake::dev_server::source_map_store::SourceMapStore;
+
+use crate::node::memory_pressure::MemoryPressureTask;
+use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
+use crate::node::node_fs_watcher::FSWatchTask;
+
+use crate::dns_jsc::Resolver as DNSResolver;
+use crate::server::{FileResponseStream, HTTPSServer, HTTPServer, ServerAllConnectionsClosedTask};
+
+use crate::cli::content_mapper_process::Child as ContentMapperChild;
+use crate::cli::test::parallel::worker::Worker as TestParallelWorker;
+use crate::cli::{filter_run, multi_run};
+use bun_install::git_runner::GitSubprocess;
+use bun_install::{LifecycleScriptSubprocess, SecurityScanSubprocess};
+
+#[cfg(not(windows))]
+use crate::api::bun_process::Process;
+#[cfg(unix)]
+use crate::api::bun_process::waiter_thread_posix::ResultTask as ProcessWaiterThreadTask;
+
+use bun_bundler::DeferredBatchTask::DeferredBatch;
+type BundleV2ParseTaskResult = bun_bundler::parse_task::Result<'static>;
+
+use crate::socket::fd_pipe::FdPipe;
+use crate::socket::upgraded_duplex::{UpgradedDuplex, UpgradedDuplexFree};
+#[cfg(windows)]
+use crate::socket::windows_named_pipe::WindowsNamedPipe;
+
+use crate::valkey_jsc::js_valkey::JSValkeyClient as Valkey;
+use bun_sql_jsc::mysql::js_my_sql_connection::JSMySQLConnection as MySQLConnection;
+use bun_sql_jsc::postgres::PostgresSQLConnection;
+use bun_sql_jsc::shared::connection_timers::TimedConnection as _;
+
+use crate::test_runner::bun_test::{BunTest, clone_active_strong};
+use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor, ImmediateObject};
+use bun_jsc::AbortSignalTimeout;
+use bun_jsc::garbage_collection_controller::GarbageCollectionController;
+
+// ════════════════════════════════════════════════════════════════════════════
+// Task dispatch
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Per-arm result for [`run_task`]: `Continue` means proceed to drain
+/// microtasks and the next item; `EarlyReturn` is the HotReloadTask special
+/// case — microtasks must NOT drain.
+pub(crate) enum RunTaskResult {
+    Continue,
+    EarlyReturn,
+}
+
+/// Dispatch a single `Task` to its variant's `run`-style entry point.
+///
+/// Every arm hands back what the task's JS left pending as `Err` and never
+/// reports it itself: the surrounding drain loop ([`tick_queue_with_count`])
+/// folds each task's result in one place, then flushes microtasks.
+// PERF(startup/dot): `#[inline(never)]` is deliberate. `#[inline]` here
+// bloated `tick_queue_with_count` to ~14 KB of `.text` interleaved with cold
+// shell/bake code, blowing the iTLB fault-around window for `bun <file>`.
+// Keeping `run_task` out-of-line lets `tick_queue_with_count` stay a tight
+// drain-loop wrapper (front-clustered via `src/startup.order`), and the cold
+// Shell* cluster is further hoisted into [`run_task_cold`] so this hot dispatcher stays off its pages.
+#[inline(never)]
+pub(crate) fn run_task(
+    task: Task,
+    el: &EventLoop,
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+) -> JsResult<RunTaskResult> {
+    // NB: `TaskTag` is `#[derive(PartialEq, Eq)]` over `u8` → structural-match
+    // eligible, so const patterns work directly.
+    match task.tag() {
+        // ── erased-callback tasks (low-tier types — real) ────────────────
+        task_tag::AnyTaskJob => payload!(task, FinishedJob).complete(global)?,
+        task_tag::SendQueueDeferred => task_arm!(task, [Ipc], |queue: crate::ipc::SendQueue| {
+            queue.run_deferred();
+        }),
+        task_tag::H2HeldInput => task_arm!(
+            task,
+            [Sockets],
+            |parser: crate::api::H2FrameParser| -> JsResult<()> {
+                crate::api::H2FrameParser::run_held_input_task(parser)
+            }
+        )?,
+        task_tag::BundleV2PluginResolve => in_features!(
+            [Bundler],
+            (
+                resolve: Box<bun_bundler::bundle_v2::api::JSBundler::Resolve<'static>> =
+                    payload!(task, bun_bundler::bundle_v2::api::JSBundler::Resolve),
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                // `bun_bundler` is JSC-free; the C++ hop it calls answers the request itself when the plugin throws, but can return early with an exception pending (argument conversion), so check the scope here.
+                bun_jsc::call_check_slow(global, || resolve.run_on_js_thread())?;
+                Ok(())
+            }
+        )?,
+        task_tag::BundleV2PluginLoad => in_features!(
+            [Bundler],
+            (
+                load: Box<bun_bundler::bundle_v2::api::JSBundler::Load<'static>> =
+                    payload!(task, bun_bundler::bundle_v2::api::JSBundler::Load),
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                // As `BundleV2PluginResolve`.
+                bun_jsc::call_check_slow(global, || load.run_on_js_thread())?;
+                Ok(())
+            }
+        )?,
+        task_tag::JSBundleCompletionTask => task_arm!(
+            task,
+            [Bundler],
+            |build: JSBundleCompletionTask| -> JsResult<()> { build.on_complete() }
+        )?,
+        task_tag::StuckBuildsProbe => task_arm!(task, [Bundler], |probe: StuckBuildsProbe| {
+            probe.run(VirtualMachine::get());
+        }),
+        task_tag::FetchTaskletPromiseSettle => task_arm!(
+            task,
+            [Fetch],
+            |holder: crate::webcore::fetch::fetch_tasklet::FetchTaskletPromiseSettle|
+            -> JsResult<()> {
+                holder.run()
+            }
+        )?,
+        task_tag::UpgradedDuplex => {
+            task_arm!(task, [Sockets], |engine: UpgradedDuplex| {
+                engine.start_tls();
+            })
+        }
+        task_tag::UpgradedDuplexFree => {
+            task_arm!(task, [Sockets], |engine: UpgradedDuplexFree| {
+                drop(engine);
+            })
+        }
+        task_tag::FdPipe => task_arm!(task, [Sockets], |pipe: FdPipe| {
+            FdPipe::close_and_free(pipe);
+        }),
+        #[cfg(windows)]
+        task_tag::WindowsNamedPipe => {
+            drop(payload!(task, WindowsNamedPipe));
+        }
+        task_tag::ValkeyDeferredClose => {
+            task_arm!(
+                task,
+                [Valkey],
+                |close: crate::valkey_jsc::js_valkey::ValkeyDeferredClose| {
+                    close.run();
+                }
+            )
+        }
+        task_tag::StatWatcherTimerUpdate => task_arm!(
+            task,
+            [NodeFs],
+            |update: crate::node::node_fs_stat_watcher::StatWatcherTimerUpdate| {
+                update.run();
+            }
+        ),
+        task_tag::AsyncCpTask => in_features!(
+            [NodeFs],
+            (
+                copy: Box<crate::node::fs::AsyncCpTask> =
+                    payload!(task, crate::node::fs::AsyncCpTask),
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                copy.run_from_js_thread(global)
+            }
+        )?,
+        // With no result the linker folds this arm with the mini loop's callback, and `--trim` keeps the shell.
+        task_tag::ShellAsyncCpTask => task_arm!(
+            task,
+            [Shell],
+            |copy: crate::node::fs::ShellAsyncCpTask| -> JsResult<()> {
+                copy.run_from_main_thread();
+                Ok(())
+            }
+        )?,
+        task_tag::StatWatcherHop => task_arm!(
+            task,
+            [NodeFs],
+            |watcher: crate::node::node_fs_stat_watcher::StatWatcher| -> JsResult<()> {
+                watcher.run_hop()?;
+                Ok(())
+            }
+        )?,
+        task_tag::BundleV2PluginResolveAnswered => task_arm!(
+            task,
+            [Bundler],
+            |answered: bun_bundler::bundle_v2::api::JSBundler::ResolveAnswered| { answered.run() }
+        ),
+        task_tag::BundleV2PluginLoadAnswered => task_arm!(
+            task,
+            [Bundler],
+            |answered: bun_bundler::bundle_v2::api::JSBundler::LoadAnswered| { answered.run() }
+        ),
+        task_tag::BundleV2PluginLoadDeferred => {
+            payload!(task, bun_bundler::bundle_v2::api::JSBundler::LoadDeferred).run();
+        }
+        task_tag::BundleV2ParseTaskResult => {
+            task_arm!(task, [Bundler], |result: BundleV2ParseTaskResult| {
+                // SAFETY: posted to the bundle's thread, which uses no borrow of it across a tick.
+                unsafe { bun_bundler::parse_task::on_complete(result) };
+            })
+        }
+        task_tag::FetchTaskletDelivered => task_arm!(
+            task,
+            [Fetch],
+            |tasklet: crate::webcore::fetch::FetchTaskletDelivered| {
+                crate::webcore::fetch::FetchTaskletDelivered::run(&tasklet);
+            }
+        ),
+        task_tag::FetchTaskletRequestDrain => task_arm!(
+            task,
+            [Fetch],
+            |tasklet: crate::webcore::fetch::FetchTaskletRequestDrain| {
+                FetchTasklet::resume_request_data_stream(&tasklet);
+            }
+        ),
+        task_tag::FetchTaskletTrace => task_arm!(
+            task,
+            [Fetch],
+            |tasklet: crate::webcore::fetch::FetchTaskletTrace| -> JsResult<()> {
+                FetchTasklet::on_trace_events(&tasklet)
+            }
+        )?,
+        task_tag::HTMLRewriterBackgroundPull => task_arm!(
+            task,
+            [HtmlRewriter],
+            |pipe: crate::api::html_rewriter::RewriterPipeBackgroundPull| {
+                pipe.run_background_pull();
+            }
+        ),
+        task_tag::RunTestsTask => task_arm!(
+            task,
+            [Test],
+            |run: crate::test_runner::bun_test::RunTestsTask| -> JsResult<()> { run.call() }
+        )?,
+        task_tag::DnsAnswers => {
+            task_arm!(task, [Dns], |answers: crate::dns_jsc::DeferredAnswers| {
+                answers.run()
+            })
+        }
+        task_tag::HandledPromise => {
+            payload!(task, bun_jsc::virtual_machine_exports::HandledPromiseTask).run();
+        }
+        task_tag::GraphContextStopAgain => {
+            GraphContextStopAgain::run(vm, payload!(task, GraphContextStopAgain));
+        }
+        task_tag::DeadContextStopAgain => DeadContextStopAgain::run(vm),
+        task_tag::DomContext => payload!(task, DomContextTask).run(global)?,
+        task_tag::AbortSteps => payload!(task, AbortStepsTask).run(global)?,
+        task_tag::GraphContextStopAndFree => {
+            let context = payload!(task, GraphContextStopAndFree);
+            // SAFETY: no borrow of a released context outlasts a tick.
+            unsafe { context.run(vm) };
+        }
+        // A server that speaks TLS was given TLS options, which is what retains `TlsSockets`.
+        task_tag::HTTPServerDeinit => task_arm!(task, [Serve], |server: HTTPServer| {
+            drop(server);
+        }),
+        task_tag::HTTPSServerDeinit => task_arm!(task, [TlsSockets], |server: HTTPSServer| {
+            drop(server);
+        }),
+        #[cfg(windows)]
+        task_tag::ChromePipeEvent => task_arm!(
+            task,
+            [WebView],
+            |event: crate::webview::chrome_process::QueuedEvent| -> JsResult<()> {
+                event.deliver();
+                Ok(())
+            }
+        )?,
+        task_tag::CppTask => payload!(task, CppTask).run(global)?,
+        task_tag::WebSocket => task_arm!(task, [WebSocket], |it: WebSocketTask| -> JsResult<()> {
+            it.run(VirtualMachine::get().global())
+        })?,
+        task_tag::BroadcastMessage => task_arm!(
+            task,
+            [MessageChannel],
+            |it: BroadcastTask| -> JsResult<()> { it.run(VirtualMachine::get().global()) }
+        )?,
+        task_tag::MessagePipe => {
+            task_arm!(task, [MessageChannel], |it: PipeTask| -> JsResult<()> {
+                it.run(VirtualMachine::get().global())
+            })?
+        }
+        task_tag::MessagePortCloseEvent => task_arm!(
+            task,
+            [MessageChannel],
+            |it: CloseEventTask| -> JsResult<()> { it.run(VirtualMachine::get().global()) }
+        )?,
+        task_tag::PerformanceObservers => task_arm!(
+            task,
+            [PerformanceTimeline],
+            |it: PerformanceTask| -> JsResult<()> { it.run(VirtualMachine::get().global()) }
+        )?,
+        task_tag::ParentToWorker => {
+            task_arm!(task, [Worker], |it: ToWorkerTask| -> JsResult<()> {
+                it.run(VirtualMachine::get().global())
+            })?
+        }
+        task_tag::WorkerToParent => {
+            task_arm!(task, [Worker], |it: ToParentTask| -> JsResult<()> {
+                it.run(VirtualMachine::get().global())
+            })?
+        }
+
+        // ── shell interpreter (cold — hoisted to `run_task_cold`) ────────
+        task_tag::ShellAsync
+        | task_tag::ShellCondExprStatTask
+        | task_tag::ShellCpTask
+        | task_tag::ShellTouchTask
+        | task_tag::ShellMkdirTask
+        | task_tag::ShellLsTask
+        | task_tag::ShellMvBatchedTask
+        | task_tag::ShellMvCheckTargetTask
+        | task_tag::ShellRmTask
+        | task_tag::ShellRmDirTask
+        | task_tag::ShellGlobTask
+        | task_tag::ShellYesTask => run_task_cold(task),
+
+        // ── fetch / S3 ───────────────────────────────────────────────────
+        task_tag::FetchTasklet => {
+            task_arm!(task, [Fetch], |js_ref: FetchTasklet| -> JsResult<()> {
+                FetchTasklet::on_progress_update(js_ref)
+            })?
+        }
+        task_tag::FetchTaskletDeinit => task_arm!(
+            task,
+            [Fetch],
+            |tasklet: crate::webcore::fetch::FetchTaskletDeinitHop| {
+                drop(tasklet);
+            }
+        ),
+        task_tag::S3HttpSimpleTask => task_arm!(
+            task,
+            [S3Client],
+            |request: S3HttpSimpleTask| -> JsResult<()> {
+                request.on_response()?;
+                Ok(())
+            }
+        )?,
+        task_tag::S3HttpDownloadStreamingTask => {
+            task_arm!(task, [S3Client], |download: S3HttpDownloadStreamingTask| {
+                download.on_response();
+            })
+        }
+        task_tag::S3RefusedRequest => task_arm!(
+            task,
+            [S3Client],
+            |refused: S3RefusedRequest| -> JsResult<()> { refused.run() }
+        )?,
+        task_tag::S3UploadWriterCollected => task_arm!(
+            task,
+            [S3Client],
+            |upload: S3UploadWriterCollected| -> JsResult<()> {
+                S3UploadWriterCollected::run(&upload)?;
+                Ok(())
+            }
+        )?,
+
+        // ── napi ─────────────────────────────────────────────────────────
+        task_tag::NapiAsyncWork => in_features!(
+            [NativeAddons],
+            (
+                work: FinishedAsyncWork = payload!(task, FinishedAsyncWork),
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                work.run_from_js(global)
+            }
+        )?,
+        task_tag::ThreadSafeFunction => in_features!(
+            [NativeAddons],
+            (
+                function: std::sync::Arc<ThreadSafeFunction> = payload!(task, ThreadSafeFunction),
+                el: &EventLoop = el,
+                vm: &VirtualMachine = vm,
+            ) {
+                ThreadSafeFunction::on_dispatch(function, el, vm);
+            }
+        ),
+        task_tag::ThreadSafeFunctionRefRequest => {
+            task_arm!(task, [NativeAddons], |request: TsfnRefRequest| {
+                request.run()
+            })
+        }
+        task_tag::NapiFinalizerTask => task_arm!(
+            task,
+            [NativeAddons],
+            |napi_task: NapiFinalizerTask| -> JsResult<()> { napi_task.finalizer.run() }
+        )?,
+        task_tag::UvLoopDispatch => {
+            in_features!([NativeAddons], (vm: &VirtualMachine = vm) {
+                crate::jsc_hooks::runtime_state_of(vm).uv_loop.dispatch(vm);
+            });
+        }
+        task_tag::UvHandleClose => {
+            in_features!([NativeAddons], (global: &JSGlobalObject = global) -> JsResult<()> {
+                crate::napi::uv::UvHandle::run_close(global)
+            })?;
+        }
+        task_tag::UvWorkDone => {
+            use crate::napi::uv::WorkRef;
+            in_features!(
+                [NativeAddons],
+                (
+                    uv_work: WorkRef = payload!(task, WorkRef),
+                    vm: &VirtualMachine = vm,
+                ) -> JsResult<()> {
+                    uv_work.run_done(vm)
+                }
+            )?;
+        }
+
+        // ── JSC scheduler / module loader ────────────────────────────────
+        task_tag::JSCDeferredWorkTask => {
+            bun_jsc::mark_binding();
+            payload!(task, JSCDeferredWorkTask).run(global)?;
+        }
+        task_tag::RuntimeTranspilerStore => in_features!(
+            [RuntimeTranspiler],
+            (
+                el: &EventLoop = el,
+                global: &JSGlobalObject = global,
+                vm: &VirtualMachine = vm,
+            ) {
+                vm.transpiler_store.run_from_js_thread(el, global, vm);
+            }
+        ),
+        task_tag::MacroInvocation => task_arm!(task, [Macros], |invocation: MacroInvocation| {
+            invocation.run(VirtualMachine::get())
+        }),
+
+        // ── hot-reload (early-returns from the drain loop) ───────────────
+        task_tag::HotReloadTask => {
+            drop(payload!(task, hot_reloader::HotReloadTask));
+            in_features!([HotReload], (vm: &VirtualMachine = vm) {
+                hot_reloader::HotReloadTask::run(vm);
+            });
+            return Ok(RunTaskResult::EarlyReturn);
+        }
+        // ── bake dev-server ──────────────────────────────────────────────
+        task_tag::BakePendingReloadEvent => {
+            task_arm!(task, [Bundler], |event: BakePendingReloadEvent| {
+                // SAFETY: this is the dev server's thread, and no borrow of it outlasts a tick.
+                unsafe { event.run() };
+            })
+        }
+        task_tag::FSWatchTask => {
+            task_arm!(task, [NodeFs], |mut watch: FSWatchTask| -> JsResult<()> {
+                watch.run()
+            })?
+        }
+
+        // ── process / signals ────────────────────────────────────────────
+        task_tag::ProcessWaiterThreadTask => {
+            #[cfg(not(windows))]
+            task_arm!(task, [ChildProcess], |result: ProcessWaiterThreadTask<
+                Process,
+            >| {
+                result.run_from_js_thread();
+            });
+            #[cfg(windows)]
+            unreachable!("posix-only");
+        }
+        task_tag::PosixSignalTask => {
+            PosixSignalTask::run_from_js_thread(payload!(task, PosixSignalTask), global);
+        }
+        task_tag::MemoryPressureTask => {
+            crate::node::memory_pressure::emit(global, payload!(task, MemoryPressureTask));
+        }
+        // One feature for each kind of context a `NativePromiseContext` cell holds.
+        task_tag::NativePromiseContextDeferredDerefTask => task_arm!(
+            task,
+            [Serve, HtmlRewriter, S3Client],
+            |deref: NativePromiseContextDeferredDerefTask| {
+                deref.run_from_js_thread();
+            }
+        ),
+
+        // ── server / bundler / streams ───────────────────────────────────
+        task_tag::ServerAllConnectionsClosedTask => task_arm!(
+            task,
+            [Serve],
+            |mut closed: ServerAllConnectionsClosedTask| -> JsResult<()> {
+                closed.run_from_js_thread()
+            }
+        )?,
+        task_tag::BundleV2DeferredBatchTask => in_features!(
+            [Bundler],
+            (
+                batch: DeferredBatch = payload!(task, DeferredBatch),
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                // `bun_bundler` is JSC-free so the exception-scope check is hoisted to this dispatch arm; without it, `JSBundlerPlugin__drainDeferred`'s THROW_SCOPE is left unchecked and trips JSC exception validation at the next `drainMicrotasks` scope.
+                bun_jsc::call_check_slow(global, || batch.run_on_js_thread())?;
+                Ok(())
+            }
+        )?,
+        // A child's stdin pipe is a `FileSink` too, whether or not the program looks at it.
+        task_tag::FlushPendingFileSinkTask => {
+            task_arm!(task, [FileSink, Spawn, Shell], |sink: FileSink| {
+                sink.run_pending_if_armed();
+            })
+        }
+        task_tag::StreamPending => task_arm!(task, [WebStreams], |pending: StreamPending| {
+            (*pending).run(StreamResult::Done);
+        }),
+        task_tag::TCPSocketWriteCompletion => {
+            task_arm!(task, [Sockets], |completion: DeferredWriteCompletion<
+                false,
+            >| {
+                completion.run();
+            })
+        }
+        task_tag::TLSSocketWriteCompletion => {
+            task_arm!(task, [Sockets], |completion: DeferredWriteCompletion<
+                true,
+            >| {
+                completion.run();
+            })
+        }
+
+        _ => {
+            // A value outside `task_tag::COUNT` is a producer bug, but it's
+            // treated as a recoverable crash, not UB.
+            panic!("Unexpected Task tag: {}", task.tag().0);
+        }
+    }
+    Ok(RunTaskResult::Continue)
+}
+
+/// Cold-path arms hoisted out of [`run_task`].
+///
+/// Shell* tags are never seen during `bun <file>` startup, and `--trim` removes the cluster with the shell.
+///
+/// Returns `()` — none of the cold arms can fail or early-return; the caller
+/// falls through to `Ok(RunTaskResult::Continue)`.
+#[cold]
+#[inline(never)]
+fn run_task_cold(task: Task) {
+    bun_removable_features::removable_definition!(Shell, run_task_cold);
+    macro_rules! shell_dispatch {
+        ($ty:ty) => {
+            payload!(task, $ty).run_from_main_thread()
+        };
+    }
+
+    match task.tag() {
+        // ── shell interpreter ────────────────────────────────────────────
+        task_tag::ShellAsync => shell_dispatch!(ShellAsyncTask),
+        task_tag::ShellCondExprStatTask => shell_dispatch!(PoolTask<ShellCondExprStatTask>),
+        task_tag::ShellCpTask => shell_dispatch!(ShellCpTask),
+        task_tag::ShellTouchTask => shell_dispatch!(PoolTask<ShellTouchTask>),
+        task_tag::ShellMkdirTask => shell_dispatch!(PoolTask<ShellMkdirTask>),
+        task_tag::ShellLsTask => shell_dispatch!(PoolTask<ShellLsTask>),
+        task_tag::ShellMvBatchedTask => shell_dispatch!(PoolTask<ShellMvBatchedTask>),
+        task_tag::ShellMvCheckTargetTask => shell_dispatch!(PoolTask<ShellMvCheckTargetTask>),
+        task_tag::ShellRmTask => shell_dispatch!(ShellRmTask),
+        task_tag::ShellRmDirTask => shell_dispatch!(ShellRmDirTask),
+        task_tag::ShellGlobTask => shell_dispatch!(PoolTask<ShellGlobTask>),
+        task_tag::ShellYesTask => shell_dispatch!(ShellYesTask),
+
+        // Any tag the hot path mis-routed: producer bug.
+        _ => panic!("Unexpected Task tag: {}", task.tag().0),
+    }
+}
+
+/// Compile-time guard that the arm counts in `run_task` and
+/// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
+/// adding a variant — and give it an arm in both.
+const _: () = assert!(
+    task_tag::COUNT == 85,
+    "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
+);
+
+// ────────────────────────────────────────────────────────────────────────────
+// `tick_queue_with_count` — the full drain loop.
+// ────────────────────────────────────────────────────────────────────────────
+
+pub(crate) fn tick_queue_with_count(
+    el: &EventLoop,
+    vm: &VirtualMachine,
+    counter: &mut u32,
+) -> Result<(), Stopped> {
+    let global = el.global_ref();
+    let global_vm = global.vm();
+
+    while let Some(task) = el.next_task() {
+        // Incremented before dispatch so the count includes every task,
+        // including the one that takes the HotReloadTask early return.
+        *counter += 1;
+        // A task continues what the script of some context started: it runs inside that context
+        // (what it opens next, and the script it calls, are that context's), and once that context
+        // has stopped it is released unrun. Not live either: the context of a file
+        // `bun test --isolate` has since retired (the swap was that file's exit), and any context
+        // once the VM was asked to stop (a parent's terminate() while the worker still ticks).
+        let _context = match task.context() {
+            bun_event_loop::ContextId::NONE => None,
+            context => {
+                let vm = global.bun_vm();
+                let entered = vm.enter_context(context);
+                if !(vm.script_allowed() && vm.is_context_live(context)) {
+                    // SAFETY: this runs on the JS thread, and `task` was just dequeued. Teardown drains the VM's queues
+                    // before it destroys the JSC heap, and a spawnSync loop only ticks during a call from script.
+                    unsafe { __bun_release_task_unrun(task) };
+                    if global.has_exception() {
+                        report_error_or_terminate(global, bun_jsc::JsError::Thrown)?;
+                    }
+                    continue;
+                }
+                Some(entered)
+            }
+        };
+        match run_task(task, el, vm, global) {
+            Ok(RunTaskResult::Continue) => {}
+            Ok(RunTaskResult::EarlyReturn) => {
+                // Caller is `while tickWithCount(ctx) > 0` — must keep
+                // draining after a hot-reload task, so report exactly one
+                // task processed. Do NOT set 0 here.
+                *counter = 1;
+                return Ok(());
+            }
+            // The one fold for every queued task: report what it left as
+            // uncaught, or stand the loop down if it is the VM's termination.
+            Err(err) => report_error_or_terminate(global, err)?,
+        }
+        el.drain_microtasks_with_global(global, global_vm)?;
+    }
+    Ok(())
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Poll and pipe dispatch
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Hot-path dispatcher for polls and completions. `bun_io` declares it with `declare_linked!` and
+/// calls this directly (link-time resolved) so it never names `Subprocess` /
+/// `FileSink` / `DNSResolver` / etc.
+///
+/// # Safety
+/// `owner.ptr()` is the live value that the arm of `owner.tag()` casts it to.
+#[bun_core::define_linked(bun_io)]
+unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
+    /// Runs `$body` through [`in_features!`] with `$this = $cast(owner.ptr().cast::<$Ty>())`.
+    macro_rules! io_arm {
+        ($features:tt, $cast:expr, $Ty:ty, |$this:ident, $kind:pat, $event:ident| $body:expr) => {
+            in_features!($features, (owner: Owner = owner, $event: IoEvent = event) {
+                // SAFETY: the contract of `__bun_run_io`.
+                let $this = unsafe { $cast(owner.ptr().cast::<$Ty>()) };
+                let $kind = owner.kind();
+                $body
+            })
+        };
+    }
+
+    match owner.tag() {
+        #[cfg(not(windows))]
+        PollTag::Process => {
+            in_features!([ChildProcess], (proc: *mut Process = owner.ptr().cast::<Process>()) {
+                let mut rusage = bun_spawn::process::rusage_zeroed();
+                // SAFETY: a process frees its poll before it is freed, and `wait_posix` releases no ref.
+                unsafe {
+                    if let Some(exit) = (*proc).wait_posix(false, &mut rusage) {
+                        exit.dispatch(&rusage);
+                    } else if let Some(exit) = RefPtr::init_ref(proc).rewatch_or_reap(&mut rusage) {
+                        exit.dispatch(&rusage);
+                    }
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        PollTag::MemoryPressure => {
+            crate::node::memory_pressure::on_poll(event.flags, event.size_or_offset);
+        }
+        #[cfg(target_os = "macos")]
+        PollTag::ParentDeathWatchdog => bun_io::parent_death_watchdog::on_parent_exit(),
+
+        #[cfg(not(windows))]
+        PollTag::DnsResolver => in_features!(
+            [Dns],
+            (
+                resolver: *mut DNSResolver = owner.ptr().cast::<DNSResolver>(),
+                socket: usize = bun_dns::os::socket_id(event.fd),
+                events: bun_dns_client::Events = bun_dns_client::Events {
+                    readable: !event.flags.is_disjoint(PollFlag::Readable | PollFlag::Eof | PollFlag::Hup),
+                    writable: event.flags.contains(PollFlag::Writable),
+                    failed: event.flags.contains(PollFlag::Eof),
+                },
+            ) {
+                // SAFETY: tag set with this pointee type at `OwnedFilePoll::new`.
+                let resolver = unsafe { RefPtr::init_ref(resolver) };
+                resolver.on_dns_poll(socket, events);
+            }
+        ),
+        #[cfg(target_os = "macos")]
+        PollTag::GetAddrInfoRequest => {
+            crate::dns_jsc::dns_sd::SharedConnection::on_readable();
+        }
+        #[cfg(not(windows))]
+        PollTag::FdPipe => {
+            in_features!([Sockets], (pipe: *mut FdPipe = owner.ptr().cast()) {
+                // SAFETY: fn contract.
+                unsafe { (*pipe).on_poll() }
+            })
+        }
+
+        // A ref is held across the handler, which may release every other one.
+        PollTag::FileReader => {
+            // SAFETY: fn contract.
+            let this = unsafe { RefPtr::init_ref(owner.ptr().cast::<FileReaderSource>()) };
+            FileReader::read(&NativeRef::new(this), Some(event));
+        }
+        PollTag::FileResponseStream => io_arm!(
+            [Serve],
+            RefPtr::init_ref,
+            FileResponseStream,
+            |this, _, event| this.read(Some(event))
+        ),
+        PollTag::TerminalReader => {
+            io_arm!([Terminal], RefPtr::init_ref, Terminal, |this, _, event| {
+                this.read(Some(event))
+            })
+        }
+        PollTag::TerminalWriter => {
+            io_arm!([Terminal], RefPtr::init_ref, Terminal, |this, _, event| {
+                this.on_writer_io(event)
+            })
+        }
+        // A child's stdin pipe is a `FileSink` too, whether or not the program looks at it.
+        #[cfg(not(windows))]
+        PollTag::FileSink => io_arm!(
+            [FileSink, Spawn, Shell],
+            RefPtr::init_ref,
+            FileSink,
+            |this, _, event| this.on_writer_io(event)
+        ),
+        // Also the writes of a stream that `Bun.write()` writes to a pipe.
+        #[cfg(windows)]
+        PollTag::FileSink => io_arm!(
+            [FileSink, Bodies, Spawn, Shell],
+            RefPtr::init_ref,
+            FileSink,
+            |this, _, event| this.on_writer_io(event)
+        ),
+        #[cfg(windows)]
+        PollTag::WindowsNamedPipe => io_arm!(
+            [Sockets],
+            <*mut _>::as_ref_unchecked,
+            WindowsNamedPipe,
+            |this, _, event| this.on_io(event)
+        ),
+        #[cfg(windows)]
+        PollTag::IpcChannel => io_arm!(
+            [Ipc],
+            <*mut _>::as_ref_unchecked,
+            crate::ipc::SendQueue,
+            |this, _, event| this.on_io(event)
+        ),
+        #[cfg(windows)]
+        PollTag::TestParallelChannel => io_arm!(
+            [TestCommand],
+            <*mut _>::as_ref_unchecked,
+            crate::cli::test::parallel::channel::Channel,
+            |this, _, event| this.on_io(event)
+        ),
+        #[cfg(windows)]
+        PollTag::ChromePipes => io_arm!(
+            [WebView],
+            <*mut _>::as_ref_unchecked,
+            crate::webview::chrome_process::WindowsPipes,
+            |this, _, event| this.on_io(event)
+        ),
+        PollTag::ShellIoReader => {
+            io_arm!([Shell], clone_rc, ShellIoReader, |this, _, event| {
+                this.on_io(event)
+            })
+        }
+        PollTag::ShellPipeReader => {
+            io_arm!([Shell], clone_rc, ShellPipeReader, |this, _, event| {
+                this.on_io(event)
+            })
+        }
+        #[cfg(not(windows))]
+        PollTag::ShellIoWriter => {
+            io_arm!([Shell], clone_rc, ShellIoWriter, |this, _, event| {
+                this.on_io(event)
+            })
+        }
+        // Every write completes here, also those of `bun run` and `bun exec`.
+        #[cfg(windows)]
+        PollTag::ShellIoWriter => {
+            io_arm!([Shell, Tools], clone_rc, ShellIoWriter, |this, _, event| {
+                this.on_io(event)
+            })
+        }
+
+        // No JS runs under these.
+        PollTag::FilterRunHandle => io_arm!(
+            [Tools],
+            <*mut _>::as_mut_unchecked,
+            filter_run::ProcessHandle<'_>,
+            |this, kind, event| this.read(kind, Some(event))
+        ),
+        PollTag::MultiRunPipeReader => io_arm!(
+            [Tools],
+            <*mut _>::as_mut_unchecked,
+            multi_run::PipeReader<'_>,
+            |this, _, event| this.read(Some(event))
+        ),
+        PollTag::TestParallelWorker => io_arm!(
+            [TestCommand],
+            <*mut _>::as_mut_unchecked,
+            TestParallelWorker,
+            |this, kind, event| this.on_io(kind, event)
+        ),
+        PollTag::SecurityScanReader => io_arm!(
+            [Install],
+            <*mut _>::as_mut_unchecked,
+            SecurityScanSubprocess<'_>,
+            |this, _, event| this.on_io(event)
+        ),
+        PollTag::SecurityScanWriter => io_arm!(
+            [Install],
+            <*mut _>::as_mut_unchecked,
+            SecurityScanSubprocess<'_>,
+            |this, _, event| this.on_writer_io(event)
+        ),
+        PollTag::ContentMapperReader => io_arm!(
+            [Check],
+            <*mut _>::as_ref_unchecked,
+            ContentMapperChild,
+            |this, _, event| this.on_io(event)
+        ),
+        PollTag::ContentMapperWriter => io_arm!(
+            [Check],
+            <*mut _>::as_ref_unchecked,
+            ContentMapperChild,
+            |this, _, event| this.on_writer_io(event)
+        ),
+        PollTag::SubprocessStdinWriter => io_arm!(
+            [Spawn],
+            <*mut _>::as_ref_unchecked,
+            Subprocess,
+            |this, _, event| this.on_stdin_io(event)
+        ),
+
+        // Only `Bun.$` redirects stdin from a buffer. `this` is not used once `on_stdin_writer_close` runs, which may free it.
+        PollTag::ShellStdinWriter => io_arm!(
+            [Shell],
+            <*mut _>::as_mut_unchecked,
+            ShellSubprocess,
+            |this, _, event| if let Some(cmd) = this.on_stdin_io(event) {
+                cmd.on_stdin_writer_close();
+            }
+        ),
+
+        // These free themselves once they have read to the end.
+        PollTag::InstallGit => io_arm!(
+            [Install],
+            RefPtr::init_ref,
+            GitSubprocess,
+            |this, kind, event| this.on_io(kind, event)
+        ),
+        PollTag::SubprocessPipeReader => io_arm!(
+            [Spawn],
+            <*mut _>::as_ref_unchecked,
+            SubprocessPipeReader,
+            |this, _, event| if let Some((this, result)) = this.on_io(event) {
+                this.on_read_result(result);
+            }
+        ),
+        PollTag::LifecycleScript => {
+            in_features!([Install], (owner: Owner = owner, event: IoEvent = event) {
+                // SAFETY: the contract of `__bun_run_io`.
+                unsafe { LifecycleScriptSubprocess::on_io(owner.ptr().cast(), owner.kind(), event) };
+            })
+        }
+        PollTag::Cron => io_arm!([Cron], RefPtr::init_ref, OsJob, |this, _, event| {
+            this.on_io(event)
+        }),
+
+        PollTag::Null => debug_assert!(false, "a poll with no owner fired"),
+    }
+}
+
+/// # Safety
+/// `ptr` is `Rc::as_ptr` of a live `Rc`.
+unsafe fn clone_rc<T>(ptr: *mut T) -> Rc<T> {
+    // SAFETY: fn contract.
+    unsafe {
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// `bun_jsc::event_loop` extern impls (link-time)
+// ════════════════════════════════════════════════════════════════════════════
+
+#[bun_core::define_linked(bun_jsc)]
+fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool {
+    ImmediateObject::run(ImmediateObject::from_queue(task), vm)
+}
+
+#[bun_core::define_linked(bun_jsc)]
+fn __bun_cancel_pending_immediate(task: QueuedImmediate) {
+    ImmediateObject::from_queue(task).release_unrun();
+}
+
+/// `__bun_run_wtf_timer` body — cast the low-tier erased `*mut ()` to the real
+/// `crate::timer::WTFTimer` and fire it.
+///
+/// # Safety
+/// `timer` was published by `WTFTimer::update` into `imminent_gc_timer` and
+/// remains live until consumed; `vm` owns it.
+#[bun_core::define_linked(bun_jsc)]
+unsafe fn __bun_run_wtf_timer(timer: *mut (), vm: &VirtualMachine) {
+    // SAFETY: per fn contract — the only producer (`WTFTimer::update`) stores a
+    // `*mut crate::timer::WTFTimer`, so the cast is the identity.
+    let real = timer.cast::<crate::timer::WTFTimer>();
+    // SAFETY: per fn contract.
+    unsafe { crate::timer::WTFTimer::run(real, vm) }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// EventLoopTimer dispatch
+// ════════════════════════════════════════════════════════════════════════════
+
+/// The tag→`container_of` match that runs the callback of an [`EventLoopTimer`].
+///
+/// Reached from [`crate::timer::All::drain_timers`] (every due heap timer) and
+/// [`crate::timer::All::get_timeout`] (WTFTimer side-effect).
+///
+/// Each arm is the owner's timer entry with its result surfaced: an owner
+/// returns the exception it left pending and never reports it; the drain loop
+/// (`All::drain_timers`) folds every timer's result in one place. Owners whose
+/// entry cannot enter JS return `()` (`timer_arm!` makes that `Ok(())`).
+///
+/// # Safety
+/// `t` points at a live [`EventLoopTimer`] just popped from `All.timers`;
+/// `now` is the snapshot taken by `All::next`. The handler may free the container — do not touch
+/// `t` after the per-arm call returns.
+pub(crate) unsafe fn fire_timer(
+    t: *mut EventLoopTimer,
+    now: &Timespec,
+    vm: &VirtualMachine,
+) -> bun_event_loop::JsResult<()> {
+    use crate::timer::{TimeoutObject, WTFTimer};
+
+    /// Recover the embedding container from `t` (the popped timer slot).
+    macro_rules! owner {
+        ($ty:ty, $field:ident) => {{
+            // SAFETY: §Dispatch — `t.tag` was set together with the container
+            // at construction; tag uniquely identifies the embedding type and
+            // `$field` is the `EventLoopTimer` slot `t` points into.
+            unsafe { bun_core::from_field_ptr!($ty, $field, t) }
+        }};
+    }
+    // SAFETY: per fn contract — `t` is live for the dispatch read.
+    let tag = unsafe { (*t).tag };
+
+    /// One match-arm body: recover the container as RAW `*mut $Ty` (never
+    /// `&mut` — the handler may free it or re-enter), bind `now`/`vm`, and run
+    /// `$body` under one `unsafe` covering the per-fn-contract dereferences.
+    // An owner that cannot enter JS: its `()` return is `Ok(())` here.
+    macro_rules! timer_arm {
+        ($Ty:ty, $field:ident, |$c:ident, $now:ident, $vm:ident| $body:expr) => {{
+            let $c: *mut $Ty = owner!($Ty, $field);
+            let ($now, $vm) = (now, vm);
+            // SAFETY: per fn contract; container derived from a live `$Ty`.
+            let () = unsafe { $body };
+            Ok(())
+        }};
+    }
+    // The same through `in_features!`.
+    macro_rules! feature_timer_arm {
+        ($features:tt, $Ty:ty, $field:ident, |$c:ident, $now:ident, $vm:ident| $body:expr) => {
+            in_features!(
+                $features,
+                (
+                    $c: *mut $Ty = owner!($Ty, $field),
+                    $now: &Timespec = now,
+                    $vm: &VirtualMachine = vm,
+                ) -> JsResult<()> {
+                    // SAFETY: per fn contract; container derived from a live `$Ty`.
+                    let () = unsafe { $body };
+                    Ok(())
+                }
+            )
+        };
+    }
+    let fired: JsResult<()> = match tag {
+        // `Bun__JSTimeout__call` reports the callback's exception itself.
+        EventLoopTimerTag::TimeoutObject => {
+            // SAFETY: per fn contract.
+            unsafe { TimeoutObject::fire(t, vm, None) };
+            Ok(())
+        }
+        EventLoopTimerTag::ImmediateObject => {
+            // SAFETY: per fn contract.
+            unsafe { ImmediateObject::fire(t, vm, None) };
+            Ok(())
+        }
+        EventLoopTimerTag::WTFTimer => {
+            timer_arm!(WTFTimer, event_loop_timer, |c, _now, _vm| WTFTimer::fire(c))
+        }
+        EventLoopTimerTag::AbortSignalTimeout => {
+            feature_timer_arm!(
+                [AbortSignal],
+                AbortSignalTimeout,
+                event_loop_timer,
+                |c, _now, vm| AbortSignalTimeout::run(c, vm)
+            )
+        }
+        EventLoopTimerTag::WorkerWaitsForRoom => {
+            feature_timer_arm!(
+                [WorkerConstructor],
+                WorkerRoomTimer,
+                timer,
+                |c, _now, vm| WorkerRoomTimer::run(c, vm)
+            )
+        }
+        EventLoopTimerTag::GcRepeating => {
+            timer_arm!(
+                GarbageCollectionController,
+                gc_repeating_timer,
+                |c, _now, vm| (*c).on_gc_repeating_timer(vm)
+            )
+        }
+        EventLoopTimerTag::FakeTimersTick => {
+            in_features!([Test], (vm: &VirtualMachine = vm) -> JsResult<()> {
+                crate::timer::FakeTimers::on_tick_timer(vm.global())
+            })
+        }
+        EventLoopTimerTag::DateHeaderTimer => {
+            timer_arm!(DateHeaderTimer, event_loop_timer, |c, _now, vm| (*c)
+                .run(vm))
+        }
+        EventLoopTimerTag::EventLoopDelayMonitor => {
+            feature_timer_arm!(
+                [Histogram],
+                EventLoopDelayMonitor,
+                event_loop_timer,
+                |c, now, vm| (*c).on_fire(now, vm)
+            )
+        }
+        EventLoopTimerTag::StatWatcherScheduler => {
+            feature_timer_arm!(
+                [NodeFs],
+                StatWatcherScheduler,
+                event_loop_timer,
+                |c, _now, _vm| RefPtr::init_ref(c).timer_callback()
+            )
+        }
+        EventLoopTimerTag::DnsSdConnection => {
+            #[cfg(target_os = "macos")]
+            {
+                crate::dns_jsc::dns_sd::SharedConnection::on_early_out();
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if cfg!(debug_assertions) {
+                    unreachable!("DnsSdConnection timer on non-macOS");
+                }
+                Ok(())
+            }
+        }
+        EventLoopTimerTag::DNSResolver => {
+            feature_timer_arm!([Dns], DNSResolver, event_loop_timer, |c, _now, vm| {
+                if let Some(resolver) = (*c).timer_ref.take() {
+                    resolver.check_timeouts(vm)
+                }
+            })
+        }
+        EventLoopTimerTag::WindowsNamedPipe => {
+            #[cfg(windows)]
+            {
+                let container = owner!(WindowsNamedPipe, event_loop_timer);
+                // SAFETY: per fn contract.
+                unsafe { (*container).on_timeout() };
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                if cfg!(debug_assertions) {
+                    unreachable!("WindowsNamedPipe timer on non-Windows");
+                }
+                Ok(())
+            }
+        }
+        EventLoopTimerTag::PostgresSQLConnectionTimeout => {
+            in_features!([Sql], (t: *mut EventLoopTimer = t) -> JsResult<()> {
+                // SAFETY: §Dispatch — tag set together with the container at
+                // construction; `t` is the connection's `timer` field.
+                let container = unsafe { PostgresSQLConnection::from_timer_ptr(t) };
+                // SAFETY: per fn contract.
+                unsafe { RefPtr::init_ref(container) }.on_connection_timeout();
+                Ok(())
+            })
+        }
+        EventLoopTimerTag::PostgresSQLConnectionMaxLifetime => {
+            in_features!([Sql], (t: *mut EventLoopTimer = t) -> JsResult<()> {
+                // SAFETY: §Dispatch — `t` is the connection's `max_lifetime_timer`.
+                let container = unsafe { PostgresSQLConnection::from_max_lifetime_timer_ptr(t) };
+                // SAFETY: per fn contract.
+                unsafe { RefPtr::init_ref(container) }.on_max_lifetime_timeout();
+                Ok(())
+            })
+        }
+        EventLoopTimerTag::MySQLConnectionTimeout => {
+            in_features!([Sql], (t: *mut EventLoopTimer = t) -> JsResult<()> {
+                // SAFETY: §Dispatch — `t` is the connection's `timer` field.
+                let container = unsafe { MySQLConnection::from_timer_ptr(t) };
+                // SAFETY: per fn contract.
+                unsafe { RefPtr::init_ref(container) }.on_connection_timeout();
+                Ok(())
+            })
+        }
+        EventLoopTimerTag::MySQLConnectionMaxLifetime => {
+            in_features!([Sql], (t: *mut EventLoopTimer = t) -> JsResult<()> {
+                // SAFETY: §Dispatch — `t` is the connection's `max_lifetime_timer`.
+                let container = unsafe { MySQLConnection::from_max_lifetime_timer_ptr(t) };
+                // SAFETY: per fn contract.
+                unsafe { RefPtr::init_ref(container) }.on_max_lifetime_timeout();
+                Ok(())
+            })
+        }
+        EventLoopTimerTag::ValkeyConnectionTimeout => in_features!(
+            [Valkey],
+            (container: *mut Valkey = owner!(Valkey, timer)) -> JsResult<()> {
+                // SAFETY: per fn contract.
+                unsafe { (*container).timer.take_fire_ref() }
+                    .map_or(Ok(()), Valkey::on_connection_timeout)
+            }
+        ),
+        EventLoopTimerTag::ValkeyConnectionReconnect => in_features!(
+            [Valkey],
+            (container: *mut Valkey = owner!(Valkey, reconnect_timer)) -> JsResult<()> {
+                // SAFETY: per fn contract.
+                if let Some(hold) = unsafe { (*container).reconnect_timer.take_fire_ref() } {
+                    hold.client.reconnect(hold.object());
+                }
+                Ok(())
+            }
+        ),
+        EventLoopTimerTag::SubprocessTimeout => {
+            feature_timer_arm!([Spawn], Subprocess, event_loop_timer, |c, _now, _vm| {
+                (*c).timeout_callback()
+            })
+        }
+        EventLoopTimerTag::DevServerSweepSourceMaps => in_features!(
+            [Bundler],
+            (t: *mut EventLoopTimer = t, now: &Timespec = now) -> JsResult<()> {
+                // `sweep_weak_refs` takes the raw `*EventLoopTimer` and recovers
+                // the store inside.
+                SourceMapStore::sweep_weak_refs(t, now);
+                Ok(())
+            }
+        ),
+        EventLoopTimerTag::DevServerMemoryVisualizerTick => in_features!(
+            [Bundler],
+            (t: *mut EventLoopTimer = t) -> JsResult<()> {
+                DevServer::emit_memory_visualizer_message_timer(t);
+                Ok(())
+            }
+        ),
+        EventLoopTimerTag::BunTest => in_features!(
+            [Test],
+            (t: *mut EventLoopTimer = t, now: &Timespec = now) -> JsResult<()> {
+                if let Some(file) = clone_active_strong()
+                    && core::ptr::eq(&raw const *file.timer, t)
+                {
+                    BunTest::bun_test_timeout_callback(&file, now, VirtualMachine::get());
+                } else {
+                    // SAFETY: `t` was just popped, and a timer leaves the heap before it is dropped.
+                    let timer = unsafe { &*t };
+                    timer.next.set(Timespec::EPOCH);
+                    timer.state.set(crate::timer::EventLoopTimerState::PENDING);
+                }
+                Ok(())
+            }
+        ),
+        EventLoopTimerTag::CronJob => in_features!(
+            [Cron],
+            (c: *mut CronJob = owner!(CronJob, event_loop_timer)) -> JsResult<()> {
+                // SAFETY: an armed job roots its JS wrapper, which owns `c`, and this call runs no script.
+                if let Some(root) = unsafe { (*c).timer_fired() } {
+                    CronJob::tick(&root, VirtualMachine::get());
+                }
+                Ok(())
+            }
+        ),
+        EventLoopTimerTag::ViWait => in_features!(
+            [Test],
+            (
+                c: *mut crate::test_runner::vi_wait::ViWait =
+                    owner!(crate::test_runner::vi_wait::ViWait, timer),
+                now: &Timespec = now,
+                vm: &VirtualMachine = vm,
+            ) -> JsResult<()> {
+                // SAFETY: an armed wait roots its JS wrapper, which owns `c`.
+                unsafe { (*c).on_timer_fire(now, vm) }
+            }
+        ),
+        EventLoopTimerTag::UvTimer => {
+            use crate::napi::uv::UvTimerNode;
+            in_features!(
+                [NativeAddons],
+                (
+                    c: *mut UvTimerNode = owner!(UvTimerNode, event_loop_timer),
+                    vm: &VirtualMachine = vm,
+                ) -> JsResult<()> {
+                    // SAFETY: per fn contract, `c` is a started `uv_timer_t`'s node.
+                    unsafe { UvTimerNode::on_fire(c, vm) }
+                }
+            )
+        }
+    };
+    fired
+}
+
+/// The fold for a foreign dispatcher's landing frame — a uSockets / uWS /
+/// lsquic / pipe-reader callback that returns `void`, so what its JS left
+/// pending has nowhere to go but here: reported as uncaught (or, for the VM's
+/// termination, left for the loop to stand down on), on the JS thread this
+/// dispatch runs on, rather than left pending for whatever enters JS next.
+#[inline]
+pub(crate) fn fold(result: JsResult<()>) {
+    #[cold]
+    #[inline(never)]
+    fn report(err: bun_jsc::JsError) {
+        let global = VirtualMachine::get().global();
+        let _ = report_error_or_terminate(global, err);
+    }
+    if let Err(err) = result {
+        report(err);
+    }
+}
+
+/// `__bun_tick_queue_with_count` body — declared with `declare_linked!` in
+/// `bun_jsc::event_loop`. `el` is the queue to drain; for
+/// `SpawnSyncEventLoop.tickTasksOnly`
+/// this is the isolated loop, **not** `vm.event_loop()`.
+#[bun_core::define_linked(bun_jsc)]
+fn __bun_tick_queue_with_count(
+    el: &EventLoop,
+    vm: &VirtualMachine,
+    counter: &mut u32,
+) -> Result<(), Stopped> {
+    tick_queue_with_count(el, vm, counter)
+}
+
+// (former duplicate `__bun_run_tasks` removed r6 — `bun_jsc::task::run_tasks`
+// had no callers; `__bun_tick_queue_with_count` above is the sole entry point.)
+
+/// `__bun_release_task_unrun` — declared with `declare_linked!` in
+/// `bun_jsc::event_loop`. A queued task that will never be dispatched (its VM
+/// is tearing down: script is forbidden and the loop no longer ticks) is freed
+/// through its type's `release_unrun`.
+/// One arm per tag, no fallthrough: a tag cannot exist without its type
+/// having decided how it is released.
+///
+/// SAFETY: called on the JS thread while the JSC heap is live. `task` was just dequeued, or the queue rejected it.
+#[bun_core::define_linked(bun_jsc)]
+unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
+    macro_rules! release {
+        ($ty:ty) => {
+            <$ty as Taskable>::release_unrun(payload!(task, $ty))
+        };
+    }
+    /// [`release!`] through [`in_features!`], with the features of the tag's arm in [`run_task`].
+    macro_rules! release_in {
+        ($features:tt, $ty:ty) => {
+            task_arm!(task, $features, |payload: $ty| {
+                <$ty as Taskable>::release_unrun(payload)
+            })
+        };
+    }
+    match task.tag() {
+        task_tag::AnyTaskJob => release!(FinishedJob),
+        task_tag::BakePendingReloadEvent => release_in!([Bundler], BakePendingReloadEvent),
+        task_tag::BundleV2DeferredBatchTask => release_in!([Bundler], DeferredBatch),
+        task_tag::BundleV2PluginResolve => {
+            release_in!(
+                [Bundler],
+                bun_bundler::bundle_v2::api::JSBundler::Resolve<'static>
+            )
+        }
+        task_tag::BundleV2PluginLoad => {
+            release_in!(
+                [Bundler],
+                bun_bundler::bundle_v2::api::JSBundler::Load<'static>
+            )
+        }
+        task_tag::ShellYesTask => release_in!([Shell], ShellYesTask),
+        task_tag::CppTask => release!(CppTask),
+        task_tag::WebSocket => release_in!([WebSocket], WebSocketTask),
+        task_tag::BroadcastMessage => release_in!([MessageChannel], BroadcastTask),
+        task_tag::MessagePipe => release_in!([MessageChannel], PipeTask),
+        task_tag::MessagePortCloseEvent => release_in!([MessageChannel], CloseEventTask),
+        task_tag::PerformanceObservers => release_in!([PerformanceTimeline], PerformanceTask),
+        task_tag::ParentToWorker => release_in!([Worker], ToWorkerTask),
+        task_tag::WorkerToParent => release_in!([Worker], ToParentTask),
+        task_tag::UpgradedDuplex => release_in!([Sockets], UpgradedDuplex),
+        task_tag::UpgradedDuplexFree => release_in!([Sockets], UpgradedDuplexFree),
+        task_tag::FdPipe => release_in!([Sockets], FdPipe),
+        task_tag::FetchTasklet => release_in!([Fetch], FetchTasklet),
+        task_tag::FetchTaskletDeinit => {
+            release_in!([Fetch], crate::webcore::fetch::FetchTaskletDeinitHop)
+        }
+        task_tag::FetchTaskletPromiseSettle => {
+            release_in!(
+                [Fetch],
+                crate::webcore::fetch::fetch_tasklet::FetchTaskletPromiseSettle
+            )
+        }
+        task_tag::FSWatchTask => release_in!([NodeFs], FSWatchTask),
+        task_tag::HotReloadTask => release_in!([HotReload], hot_reloader::HotReloadTask),
+        task_tag::JSBundleCompletionTask => release_in!([Bundler], JSBundleCompletionTask),
+        task_tag::StuckBuildsProbe => release_in!([Bundler], StuckBuildsProbe),
+        task_tag::JSCDeferredWorkTask => release!(JSCDeferredWorkTask),
+        task_tag::MacroInvocation => release_in!([Macros], MacroInvocation),
+        task_tag::BundleV2PluginResolveAnswered => {
+            release_in!(
+                [Bundler],
+                bun_bundler::bundle_v2::api::JSBundler::ResolveAnswered
+            )
+        }
+        task_tag::BundleV2PluginLoadAnswered => {
+            release_in!(
+                [Bundler],
+                bun_bundler::bundle_v2::api::JSBundler::LoadAnswered
+            )
+        }
+        task_tag::BundleV2PluginLoadDeferred => {
+            release_in!(
+                [Bundler],
+                bun_bundler::bundle_v2::api::JSBundler::LoadDeferred
+            )
+        }
+        task_tag::BundleV2ParseTaskResult => release_in!([Bundler], BundleV2ParseTaskResult),
+        task_tag::FetchTaskletDelivered => {
+            release_in!([Fetch], crate::webcore::fetch::FetchTaskletDelivered)
+        }
+        task_tag::FetchTaskletRequestDrain => {
+            release_in!([Fetch], crate::webcore::fetch::FetchTaskletRequestDrain)
+        }
+        task_tag::FetchTaskletTrace => {
+            release_in!([Fetch], crate::webcore::fetch::FetchTaskletTrace)
+        }
+        task_tag::HTMLRewriterBackgroundPull => {
+            release_in!(
+                [HtmlRewriter],
+                crate::api::html_rewriter::RewriterPipeBackgroundPull
+            )
+        }
+        task_tag::RunTestsTask => release_in!([Test], crate::test_runner::bun_test::RunTestsTask),
+        task_tag::DnsAnswers => release_in!([Dns], crate::dns_jsc::DeferredAnswers),
+        task_tag::HandledPromise => release!(bun_jsc::virtual_machine_exports::HandledPromiseTask),
+        task_tag::GraphContextStopAgain => release!(GraphContextStopAgain),
+        task_tag::DeadContextStopAgain => release!(DeadContextStopAgain),
+        task_tag::DomContext => release!(DomContextTask),
+        task_tag::AbortSteps => release!(AbortStepsTask),
+        task_tag::GraphContextStopAndFree => release!(GraphContextStopAndFree),
+        task_tag::HTTPServerDeinit => release_in!([Serve], HTTPServer),
+        task_tag::HTTPSServerDeinit => release_in!([TlsSockets], HTTPSServer),
+        task_tag::NapiAsyncWork => release_in!([NativeAddons], FinishedAsyncWork),
+        task_tag::NapiFinalizerTask => release_in!([NativeAddons], NapiFinalizerTask),
+        task_tag::NativePromiseContextDeferredDerefTask => {
+            release_in!(
+                [Serve, HtmlRewriter, S3Client],
+                NativePromiseContextDeferredDerefTask
+            )
+        }
+        task_tag::PosixSignalTask => release!(PosixSignalTask),
+        task_tag::MemoryPressureTask => release!(MemoryPressureTask),
+        task_tag::ProcessWaiterThreadTask => {
+            #[cfg(not(windows))]
+            release_in!([ChildProcess], ProcessWaiterThreadTask<Process>);
+            #[cfg(windows)]
+            unreachable!("posix-only tag");
+        }
+        task_tag::FlushPendingFileSinkTask => release_in!([FileSink, Spawn, Shell], FileSink),
+        task_tag::RuntimeTranspilerStore => {
+            release_in!([RuntimeTranspiler], RuntimeTranspilerStore)
+        }
+        task_tag::S3HttpDownloadStreamingTask => {
+            release_in!([S3Client], S3HttpDownloadStreamingTask)
+        }
+        task_tag::S3HttpSimpleTask => release_in!([S3Client], S3HttpSimpleTask),
+        task_tag::S3RefusedRequest => release_in!([S3Client], S3RefusedRequest),
+        task_tag::S3UploadWriterCollected => release_in!([S3Client], S3UploadWriterCollected),
+        task_tag::H2HeldInput => release_in!([Sockets], crate::api::H2FrameParser),
+        task_tag::SendQueueDeferred => release_in!([Ipc], crate::ipc::SendQueue),
+        task_tag::ServerAllConnectionsClosedTask => {
+            release_in!([Serve], ServerAllConnectionsClosedTask)
+        }
+        task_tag::ShellAsync => release_in!([Shell], ShellAsyncTask),
+        task_tag::ShellCondExprStatTask => release_in!([Shell], PoolTask<ShellCondExprStatTask>),
+        task_tag::ShellCpTask => release_in!([Shell], ShellCpTask),
+        task_tag::ShellGlobTask => release_in!([Shell], PoolTask<ShellGlobTask>),
+        task_tag::ShellLsTask => release_in!([Shell], PoolTask<ShellLsTask>),
+        task_tag::ShellMkdirTask => release_in!([Shell], PoolTask<ShellMkdirTask>),
+        task_tag::ShellMvBatchedTask => release_in!([Shell], PoolTask<ShellMvBatchedTask>),
+        task_tag::ShellMvCheckTargetTask => release_in!([Shell], PoolTask<ShellMvCheckTargetTask>),
+        task_tag::ShellRmDirTask => release_in!([Shell], ShellRmDirTask),
+        task_tag::ShellRmTask => release_in!([Shell], ShellRmTask),
+        task_tag::ShellTouchTask => release_in!([Shell], PoolTask<ShellTouchTask>),
+        task_tag::StatWatcherTimerUpdate => {
+            release_in!(
+                [NodeFs],
+                crate::node::node_fs_stat_watcher::StatWatcherTimerUpdate
+            )
+        }
+        task_tag::StatWatcherHop => {
+            release_in!([NodeFs], crate::node::node_fs_stat_watcher::StatWatcher)
+        }
+        task_tag::AsyncCpTask => release_in!([NodeFs], crate::node::fs::AsyncCpTask),
+        task_tag::ShellAsyncCpTask => release_in!([Shell], crate::node::fs::ShellAsyncCpTask),
+        task_tag::StreamPending => release_in!([WebStreams], StreamPending),
+        task_tag::TCPSocketWriteCompletion => {
+            release_in!([Sockets], DeferredWriteCompletion<false>)
+        }
+        task_tag::TLSSocketWriteCompletion => release_in!([Sockets], DeferredWriteCompletion<true>),
+        task_tag::ThreadSafeFunction => release_in!([NativeAddons], ThreadSafeFunction),
+        task_tag::ThreadSafeFunctionRefRequest => release_in!([NativeAddons], TsfnRefRequest),
+        task_tag::UvLoopDispatch => release_in!([NativeAddons], crate::napi::uv::UvLoop),
+        task_tag::UvHandleClose => release_in!([NativeAddons], crate::napi::uv::UvHandle),
+        task_tag::UvWorkDone => release_in!([NativeAddons], crate::napi::uv::WorkRef),
+        task_tag::ValkeyDeferredClose => {
+            release_in!([Valkey], crate::valkey_jsc::js_valkey::ValkeyDeferredClose)
+        }
+        // ── Windows-only producers ───────────────────────────────────────
+        task_tag::WindowsNamedPipe => {
+            #[cfg(windows)]
+            release!(WindowsNamedPipe);
+            #[cfg(not(windows))]
+            unreachable!("windows-only tag");
+        }
+        task_tag::ChromePipeEvent => {
+            #[cfg(windows)]
+            release_in!([WebView], crate::webview::chrome_process::QueuedEvent);
+            #[cfg(not(windows))]
+            unreachable!("windows-only tag");
+        }
+        // Every tag has an arm above (`task_tag::COUNT` is asserted); a value
+        // outside the range is a producer bug.
+        _ => unreachable!("task tag out of range: {}", task.tag().0),
+    }
+}

@@ -1,0 +1,460 @@
+use std::io::Write as _;
+
+use bun_alloc::Arena;
+use bun_core::String as BunString;
+use bun_core::output::{ColorDepth, Source as OutputSource};
+use bun_css::values::color::RGBA;
+use bun_jsc::bindgen::{self, JsHeap, JsScope, to_js};
+use bun_jsc::{JSGlobalObject, JSType, JSValue};
+
+use crate::JsResult;
+use crate::generated_bindgen::color_js::{
+    ColorChannels, ColorInput, ColorOutput, ColorOutputChannels, OutputColorFormat,
+};
+
+/// CSS spec says to clamp values to their valid range so we'll respect that here
+fn clamp_to_u8(value: f64) -> u8 {
+    value as u8
+}
+
+fn color_int_from_js(
+    global: &JSGlobalObject,
+    input: JSValue,
+    property: &'static str,
+) -> JsResult<u8> {
+    let Some(number) = input.get_number() else {
+        return Err(global.throw_invalid_argument_type("color", property, "integer"));
+    };
+    Ok(clamp_to_u8(number))
+}
+
+/// `list` is an array, a typed array or an `ArrayBuffer`.
+fn rgba_from_list(global: &JSGlobalObject, list: JSValue) -> JsResult<RGBA> {
+    let length = list.get_length(global)?;
+    if !matches!(length, 3 | 4) {
+        return Err(global.throw(format_args!("Expected array length 3 or 4")));
+    }
+    Ok(RGBA {
+        red: color_int_from_js(global, list.get_index(global, 0)?, "[0]")?,
+        green: color_int_from_js(global, list.get_index(global, 1)?, "[1]")?,
+        blue: color_int_from_js(global, list.get_index(global, 2)?, "[2]")?,
+        alpha: if length == 4 {
+            color_int_from_js(global, list.get_index(global, 3)?, "[3]")?
+        } else {
+            255
+        },
+    })
+}
+
+fn rgba_from_channels(channels: &ColorChannels) -> RGBA {
+    RGBA {
+        red: clamp_to_u8(channels.r),
+        green: clamp_to_u8(channels.g),
+        blue: clamp_to_u8(channels.b),
+        alpha: channels.a.map_or(255, |a| clamp_to_u8(a * 255.0)),
+    }
+}
+
+// https://github.com/tmux/tmux/blob/dae2868d1227b95fd076fb4a5efa6256c7245943/colour.c#L44-L55
+pub(crate) mod ansi256 {
+    use std::io::Write as _;
+
+    use bun_core::LosslessFrom;
+
+    const Q2C: [u32; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
+
+    fn sqdist(r_: u32, g_: u32, b_: u32, r: u32, g: u32, b: u32) -> u32 {
+        (r_.wrapping_sub(r))
+            .wrapping_mul(r_.wrapping_sub(r))
+            .wrapping_add((g_.wrapping_sub(g)).wrapping_mul(g_.wrapping_sub(g)))
+            .wrapping_add((b_.wrapping_sub(b)).wrapping_mul(b_.wrapping_sub(b)))
+    }
+
+    fn to_6_cube(v: u32) -> u32 {
+        if v < 48 {
+            return 0;
+        }
+        if v < 114 {
+            return 1;
+        }
+        (v - 35) / 40
+    }
+
+    fn get(r: u32, g: u32, b: u32) -> u32 {
+        let qr = to_6_cube(r);
+        let cr = Q2C[usize::lossless_from(qr)];
+        let qg = to_6_cube(g);
+        let cg = Q2C[usize::lossless_from(qg)];
+        let qb = to_6_cube(b);
+        let cb = Q2C[usize::lossless_from(qb)];
+
+        if cr == r && cg == g && cb == b {
+            return 16u32
+                .wrapping_add(36u32.wrapping_mul(qr))
+                .wrapping_add(6u32.wrapping_mul(qg))
+                .wrapping_add(qb);
+        }
+
+        let grey_avg = (r.wrapping_add(g).wrapping_add(b)) / 3;
+        let grey_idx = if grey_avg > 238 {
+            23
+        } else {
+            // tmux does this in signed int, where (2 - 3) / 10 truncates to 0.
+            // Wrapping on u32 would send the palette index into the hundreds of
+            // millions for any average below 3.
+            grey_avg.saturating_sub(3) / 10
+        };
+        let grey = 8u32.wrapping_add(10u32.wrapping_mul(grey_idx));
+
+        let d = sqdist(cr, cg, cb, r, g, b);
+        if sqdist(grey, grey, grey, r, g, b) < d {
+            232u32.wrapping_add(grey_idx)
+        } else {
+            16u32
+                .wrapping_add(36u32.wrapping_mul(qr))
+                .wrapping_add(6u32.wrapping_mul(qg))
+                .wrapping_add(qb)
+        }
+    }
+
+    const TABLE_256: [u8; 256] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 4, 4, 4, 12, 12, 2, 6, 4, 4, 12,
+        12, 2, 2, 6, 4, 12, 12, 2, 2, 2, 6, 12, 12, 10, 10, 10, 10, 14, 12, 10, 10, 10, 10, 10, 14,
+        1, 5, 4, 4, 12, 12, 3, 8, 4, 4, 12, 12, 2, 2, 6, 4, 12, 12, 2, 2, 2, 6, 12, 12, 10, 10, 10,
+        10, 14, 12, 10, 10, 10, 10, 10, 14, 1, 1, 5, 4, 12, 12, 1, 1, 5, 4, 12, 12, 3, 3, 8, 4, 12,
+        12, 2, 2, 2, 6, 12, 12, 10, 10, 10, 10, 14, 12, 10, 10, 10, 10, 10, 14, 1, 1, 1, 5, 12, 12,
+        1, 1, 1, 5, 12, 12, 1, 1, 1, 5, 12, 12, 3, 3, 3, 7, 12, 12, 10, 10, 10, 10, 14, 12, 10, 10,
+        10, 10, 10, 14, 9, 9, 9, 9, 13, 12, 9, 9, 9, 9, 13, 12, 9, 9, 9, 9, 13, 12, 9, 9, 9, 9, 13,
+        12, 11, 11, 11, 11, 7, 12, 10, 10, 10, 10, 10, 14, 9, 9, 9, 9, 9, 13, 9, 9, 9, 9, 9, 13, 9,
+        9, 9, 9, 9, 13, 9, 9, 9, 9, 9, 13, 9, 9, 9, 9, 9, 13, 11, 11, 11, 11, 11, 15, 0, 0, 0, 0,
+        0, 0, 8, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 15, 15, 15, 15, 15, 15,
+    ];
+
+    pub(crate) fn get16(r: u32, g: u32, b: u32) -> u8 {
+        let val = get(r, g, b);
+        TABLE_256[(val & 0xff) as usize]
+    }
+
+    pub(crate) type Buffer = [u8; 24];
+
+    /// Takes the channels directly so the pure escape-sequence builder
+    /// doesn't depend on `bun_css::values::color`.
+    pub(crate) fn from(red: u8, green: u8, blue: u8, buf: &mut Buffer) -> &[u8] {
+        let val = get(red as u32, green as u32, blue as u32);
+        // 0x1b is the escape character
+        buf[0] = 0x1b;
+        buf[1] = b'[';
+        buf[2] = b'3';
+        buf[3] = b'8';
+        buf[4] = b';';
+        buf[5] = b'5';
+        buf[6] = b';';
+        let extra_len = {
+            let mut cursor = &mut buf[7..];
+            let before = cursor.len();
+            write!(cursor, "{}m", val).expect("unreachable");
+            before - cursor.len()
+        };
+        &buf[0..7 + extra_len]
+    }
+}
+
+/// A missing color component (CSS Color 4's `none`, or the hue of an achromatic
+/// color) is stored as NaN, and behaves as zero outside of interpolation. Printing
+/// it as `NaN` would produce a string no CSS parser accepts.
+fn zero_if_none(component: f32) -> f32 {
+    if component.is_nan() { 0.0 } else { component }
+}
+
+fn channel_list<'a, const N: usize>(
+    heap: &JsHeap<'a>,
+    channels: [u8; N],
+) -> bindgen::Result<'a, Option<ColorOutput<'a>>> {
+    Ok(Some(ColorOutput::List(
+        heap.create_array(channels, to_js::u8)?,
+    )))
+}
+
+pub(crate) fn color<'a>(
+    cx: &mut JsScope<'a>,
+    input: ColorInput<'a>,
+    output_format: OutputColorFormat,
+) -> bindgen::Result<'a, Option<ColorOutput<'a>>> {
+    use bun_ast::symbol::Map as SymbolMap;
+    use bun_css as css;
+    use bun_css::CssColor;
+    use bun_css::values::color::{Colorspace as _, HSL, LAB, SRGB};
+
+    let parsed_color: Option<CssColor> = match input {
+        ColorInput::Missing => {
+            return Err(cx
+                .global()
+                .throw_invalid_argument_type("color", "input", "string, number, or object")
+                .into());
+        }
+        ColorInput::Number(number) => {
+            // The color is the low 32 bits, LSB-first: blue, green, red,
+            // alpha (one byte each).
+            let int: u32 = (number as i64) as u32;
+            let blue = (int & 0xff) as u8;
+            let green = ((int >> 8) & 0xff) as u8;
+            let red = ((int >> 16) & 0xff) as u8;
+            // A 24-bit 0xRRGGBB number has no alpha byte and means an opaque
+            // color; only values wider than 24 bits carry alpha in the top byte.
+            let alpha = if int > 0x00ff_ffff {
+                (int >> 24) as u8
+            } else {
+                255
+            };
+
+            Some(CssColor::Rgba(RGBA {
+                alpha,
+                red,
+                green,
+                blue,
+            }))
+        }
+        ColorInput::List(list) => Some(CssColor::Rgba(rgba_from_list(cx.global(), list.to_js())?)),
+        ColorInput::Buffer(buffer) => {
+            let (global, buffer) = (cx.global(), buffer.to_js());
+            Some(CssColor::Rgba(if buffer.js_type() == JSType::DataView {
+                rgba_from_channels(&ColorChannels::from_js(global, buffer)?)
+            } else {
+                rgba_from_list(global, buffer)?
+            }))
+        }
+        ColorInput::Channels(channels) => Some(CssColor::Rgba(rgba_from_channels(&channels))),
+        ColorInput::Text(text) => {
+            // MimallocArena::new() calls mi_heap_new(), so defer creation to the
+            // paths that actually allocate.
+            let arena = Arena::new();
+            let mut parser_input = css::ParserInput::new(text, &arena);
+            let mut parser = css::Parser::new(
+                &mut parser_input,
+                None,
+                css::css_parser::ParserOpts::CLIP_COLORS,
+                None,
+            );
+            CssColor::parse(&mut parser).ok()
+        }
+    };
+    let heap = &cx.heap;
+
+    match parsed_color {
+        None => Ok(None),
+        Some(result) => {
+            let format: OutputColorFormat = if output_format == OutputColorFormat::Ansi {
+                match OutputSource::color_depth() {
+                    // No color terminal, therefore return an empty string
+                    ColorDepth::None => return Ok(Some(ColorOutput::Text(BunString::EMPTY))),
+                    ColorDepth::C16 => OutputColorFormat::Ansi16,
+                    ColorDepth::C16m => OutputColorFormat::Ansi16m,
+                    ColorDepth::C256 => OutputColorFormat::Ansi256,
+                }
+            } else {
+                output_format
+            };
+
+            'formatted: {
+                let str: BunString = 'color: {
+                    match format {
+                        // resolved above.
+                        OutputColorFormat::Ansi => unreachable!(),
+
+                        // Use the CSS printer.
+                        OutputColorFormat::Css => break 'formatted,
+
+                        tag @ (OutputColorFormat::Number
+                        | OutputColorFormat::Rgb
+                        | OutputColorFormat::Rgba
+                        | OutputColorFormat::Hex
+                        | OutputColorFormat::HexUpper
+                        | OutputColorFormat::Ansi16
+                        | OutputColorFormat::Ansi16m
+                        | OutputColorFormat::Ansi256
+                        | OutputColorFormat::RgbaObject
+                        | OutputColorFormat::RgbObject
+                        | OutputColorFormat::RgbaArray
+                        | OutputColorFormat::RgbArray) => {
+                            // `currentColor`, a system color and `light-dark()` have no channels.
+                            let Some(srgba) = SRGB::try_from_css_color(&result) else {
+                                return Ok(None);
+                            };
+                            let rgba = srgba.into_rgba();
+                            match tag {
+                                OutputColorFormat::RgbaObject => {
+                                    return Ok(Some(ColorOutput::Channels(ColorOutputChannels {
+                                        r: rgba.red,
+                                        g: rgba.green,
+                                        b: rgba.blue,
+                                        a: Some(rgba.alpha_f32() as f64),
+                                    })));
+                                }
+                                OutputColorFormat::RgbObject => {
+                                    return Ok(Some(ColorOutput::Channels(ColorOutputChannels {
+                                        r: rgba.red,
+                                        g: rgba.green,
+                                        b: rgba.blue,
+                                        a: None,
+                                    })));
+                                }
+                                OutputColorFormat::RgbArray => {
+                                    return channel_list(heap, [rgba.red, rgba.green, rgba.blue]);
+                                }
+                                OutputColorFormat::RgbaArray => {
+                                    return channel_list(
+                                        heap,
+                                        [rgba.red, rgba.green, rgba.blue, rgba.alpha],
+                                    );
+                                }
+                                OutputColorFormat::Number => {
+                                    let mut int: u32 = 0;
+                                    int |= (rgba.red as u32) << 16;
+                                    int |= (rgba.green as u32) << 8;
+                                    int |= rgba.blue as u32;
+                                    return Ok(Some(ColorOutput::Number(int)));
+                                }
+                                OutputColorFormat::Hex => {
+                                    break 'color BunString::create_format(format_args!(
+                                        "#{:02x}{:02x}{:02x}",
+                                        rgba.red, rgba.green, rgba.blue
+                                    ));
+                                }
+                                OutputColorFormat::HexUpper => {
+                                    break 'color BunString::create_format(format_args!(
+                                        "#{:02X}{:02X}{:02X}",
+                                        rgba.red, rgba.green, rgba.blue
+                                    ));
+                                }
+                                OutputColorFormat::Rgb => {
+                                    break 'color BunString::create_format(format_args!(
+                                        "rgb({}, {}, {})",
+                                        rgba.red, rgba.green, rgba.blue
+                                    ));
+                                }
+                                OutputColorFormat::Rgba => {
+                                    break 'color BunString::create_format(format_args!(
+                                        "rgba({}, {}, {}, {})",
+                                        rgba.red,
+                                        rgba.green,
+                                        rgba.blue,
+                                        rgba.alpha_f32()
+                                    ));
+                                }
+                                OutputColorFormat::Ansi16 => {
+                                    let index = ansi256::get16(
+                                        rgba.red as u32,
+                                        rgba.green as u32,
+                                        rgba.blue as u32,
+                                    );
+                                    // 16-color SGR: 30..=37 for the first eight, 90..=97
+                                    // for their bright variants. The 38;5;{index} form
+                                    // only a 256-color terminal reads is ansi-256's job.
+                                    let sgr = if index < 8 { 30 + index } else { 82 + index };
+                                    let mut buf = [0u8; 8];
+                                    buf[0..2].copy_from_slice(b"\x1b[");
+                                    let extra_len = {
+                                        let mut cursor = &mut buf[2..];
+                                        let before = cursor.len();
+                                        write!(cursor, "{}m", sgr).expect("unreachable");
+                                        before - cursor.len()
+                                    };
+                                    break 'color BunString::clone_latin1(&buf[0..2 + extra_len]);
+                                }
+                                OutputColorFormat::Ansi16m => {
+                                    // true color ansi
+                                    let mut buf = [0u8; 48];
+                                    // 0x1b is the escape character
+                                    buf[0] = 0x1b;
+                                    buf[1] = b'[';
+                                    buf[2] = b'3';
+                                    buf[3] = b'8';
+                                    buf[4] = b';';
+                                    buf[5] = b'2';
+                                    buf[6] = b';';
+                                    let additional_len = {
+                                        let mut cursor = &mut buf[7..];
+                                        let before = cursor.len();
+                                        write!(
+                                            cursor,
+                                            "{};{};{}m",
+                                            rgba.red, rgba.green, rgba.blue
+                                        )
+                                        .expect("unreachable");
+                                        before - cursor.len()
+                                    };
+
+                                    break 'color BunString::clone_latin1(
+                                        &buf[0..7 + additional_len],
+                                    );
+                                }
+                                OutputColorFormat::Ansi256 => {
+                                    // ANSI escape sequence
+                                    let mut buf: ansi256::Buffer = [0u8; 24];
+                                    let val =
+                                        ansi256::from(rgba.red, rgba.green, rgba.blue, &mut buf);
+                                    break 'color BunString::clone_latin1(val);
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+
+                        OutputColorFormat::Hsl => {
+                            let Some(hsl) = HSL::try_from_css_color(&result) else {
+                                return Ok(None);
+                            };
+
+                            // Saturation and lightness are stored as 0..1 but hsl()
+                            // takes percentages. A missing component (an achromatic
+                            // hue, or `none`) is a zero value in a concrete color.
+                            break 'color BunString::create_format(format_args!(
+                                "hsl({}, {}%, {}%)",
+                                zero_if_none(hsl.h),
+                                zero_if_none(hsl.s) * 100.0,
+                                zero_if_none(hsl.l) * 100.0
+                            ));
+                        }
+                        OutputColorFormat::Lab => {
+                            let Some(lab) = LAB::try_from_css_color(&result) else {
+                                return Ok(None);
+                            };
+
+                            // lab() is space-separated and takes lightness as a
+                            // percentage, matching what the CSS printer emits.
+                            break 'color BunString::create_format(format_args!(
+                                "lab({}% {} {})",
+                                zero_if_none(lab.l) * 100.0,
+                                zero_if_none(lab.a),
+                                zero_if_none(lab.b)
+                            ));
+                        }
+                    }
+                };
+
+                return Ok(Some(ColorOutput::Text(str)));
+            }
+
+            // Fallback to CSS string output
+            let arena = Arena::new();
+            let mut dest: Vec<u8> = Vec::new();
+
+            let symbols = SymbolMap::init_list(Default::default());
+            let mut printer = css::Printer::new(
+                &arena,
+                bun_alloc::ArenaVec::<u8>::new_in(&arena),
+                &mut dest,
+                &css::PrinterOptions::default(),
+                None,
+                None,
+                &symbols,
+            );
+
+            if let Err(err) = result.to_css(&mut printer) {
+                return Err(heap.error(format_args!("color() internal error: {}", err.name())));
+            }
+            drop(printer);
+
+            return Ok(Some(ColorOutput::Css(dest)));
+        }
+    }
+}

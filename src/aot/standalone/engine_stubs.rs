@@ -1,0 +1,60 @@
+use core::ffi::c_void;
+
+#[repr(C)]
+struct Bytes {
+    pointer: *const u8,
+    length: usize,
+}
+
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn Bun__AOT__hasCompiler() -> bool {
+    false
+}
+
+macro_rules! functions_of_no_engine {
+    ($(fn $name:ident($($argument:ty),*) $(-> $result:ty)?;)*) => {$(
+        #[unsafe(no_mangle)]
+        #[linkage = "weak"]
+        extern "C" fn $name($(_: $argument),*) $(-> $result)? {
+            panic!("{}: this program has no engine", stringify!($name))
+        }
+    )*};
+}
+
+functions_of_no_engine! {
+    fn Bun__AOT__initializeOptions(*mut c_void);
+    fn Bun__AOT__applyOptionWord(*mut c_void, Bytes, *mut u8, usize) -> usize;
+    fn Bun__AOT__compile(
+        Bytes,
+        *const c_void,
+        extern "C" fn(*mut c_void),
+        extern "C" fn(*mut c_void),
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        extern "C" fn(*mut c_void, u32) -> usize,
+        unsafe extern "C" fn(*mut c_void, u32, *mut u8),
+        extern "C" fn(*mut c_void, u32) -> *const u8,
+        extern "C" fn(*mut c_void),
+        *mut c_void,
+        Bytes
+    ) -> *mut c_void;
+    fn Bun__AOT__resultSection(*const c_void, u32) -> Bytes;
+    fn Bun__AOT__freeResult(*mut c_void);
+    fn Bun__AOT__imageAlignment() -> usize;
+    fn Bun__AOT__relocateImage(*mut u8, usize, u64);
+    fn Bun__AOT__readStoredStrings(
+        *const u8,
+        usize,
+        u8,
+        *mut c_void,
+        extern "C" fn(*mut c_void, Bytes, Bytes)
+    ) -> u32;
+    fn Bun__AOT__describeDifferenceOfRuntime(*const u8, usize, *mut u8, usize) -> usize;
+    fn Bun__AOT__describeRegExpSyntaxError(Bytes, Bytes) -> Bytes;
+    fn Bun__AOT__classifyRegExpLiteral(Bytes, Bytes) -> u32;
+    fn Bun__AOT__describeRegExpConstructionError(Bytes, Bytes) -> Bytes;
+    fn Bun__WTFStringHashLatin1(*const u8, usize) -> u32;
+    fn Bun__WTFStringHashUTF16(*const u16, usize) -> u32;
+}

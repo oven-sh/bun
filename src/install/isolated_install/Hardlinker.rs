@@ -1,0 +1,136 @@
+use bun_paths::{OSPath, OSPathSlice};
+#[cfg(not(windows))]
+use bun_sys::FdDirExt;
+use bun_sys::walker_skippable::Walker;
+use bun_sys::{self as sys, EntryKind, Fd, FdExt};
+
+pub(crate) struct Hardlinker {
+    pub(crate) src: OSPath,
+    pub(crate) dest: OSPath,
+    pub(crate) walker: Walker,
+}
+
+impl Hardlinker {
+    pub(crate) fn init(
+        folder_dir: Fd,
+        src: OSPath,
+        dest: OSPath,
+        skip_dirnames: &[&OSPathSlice],
+    ) -> Hardlinker {
+        Hardlinker {
+            src,
+            dest,
+            walker: {
+                let mut w = bun_sys::walker_skippable::walk(
+                    folder_dir,
+                    // bun.default_allocator dropped — global mimalloc
+                    &[],
+                    skip_dirnames,
+                );
+                w.resolve_unknown_entry_types = true;
+                w
+            },
+        }
+    }
+
+    pub(crate) fn link(&mut self) -> sys::Result<()> {
+        if crate::PackageManager::verbose_install() {
+            bun_core::pretty_errorln!(
+                "Hardlinking {} to {}",
+                bun_core::fmt::fmt_os_path(&self.src, Default::default()),
+                bun_core::fmt::fmt_os_path(&self.dest, Default::default()),
+            );
+            bun_core::output::flush();
+        }
+
+        #[cfg(windows)]
+        {
+            // `dest` is absolute for an entry of the global virtual store.
+            let mut nt_dest = OSPath::from_top_level_dir();
+            nt_dest.resolve_in_place(&[&self.dest]);
+            nt_dest.make_nt_path();
+
+            while let Some(entry) = self.walker.next()? {
+                let dest = self.dest.push_scoped(entry.path);
+
+                match entry.kind {
+                    EntryKind::Directory => {
+                        sys::make_path::make_path(&sys::Dir::cwd(), &dest)?;
+                    }
+                    EntryKind::File => {
+                        let src = self.src.push_scoped(entry.path);
+                        let destfile_path = nt_dest.push_scoped(entry.path);
+
+                        let Err(link_err1) = sys::link_w(&src, &destfile_path) else {
+                            continue;
+                        };
+                        let print_retry = |reason: &str| {
+                            if crate::PackageManager::verbose_install() {
+                                bun_core::pretty_errorln!(
+                                    "Hardlinking {} to a path that {}: {}",
+                                    bun_core::fmt::fmt_os_path(&src, Default::default()),
+                                    reason,
+                                    bun_core::fmt::EscapeControlChars(bun_core::fmt::fmt_os_path(
+                                        &destfile_path,
+                                        Default::default()
+                                    )),
+                                );
+                            }
+                        };
+                        match link_err1.get_errno() {
+                            sys::E::EEXIST => {
+                                print_retry("already exists");
+                                let _ = Fd::cwd().delete_tree(&bun_paths::Path::from(&dest));
+                            }
+                            sys::E::ENOENT => {
+                                print_retry("doesn't exist");
+                                let Some(dest_parent) = dest.dirname() else {
+                                    return Err(link_err1);
+                                };
+                                let _ = sys::make_path::make_path(&sys::Dir::cwd(), dest_parent);
+                            }
+                            _ => return Err(link_err1),
+                        }
+                        sys::link_w(&src, &destfile_path)?;
+                    }
+                    _ => {}
+                }
+            }
+
+            return Ok(());
+        }
+
+        #[cfg(not(windows))]
+        {
+            while let Some(entry) = self.walker.next()? {
+                let dest = self.dest.push_scoped(entry.path);
+
+                match entry.kind {
+                    EntryKind::Directory => Fd::cwd().make_path(&dest)?,
+                    EntryKind::File => {
+                        let (dir, name) = (entry.dir, entry.basename);
+                        let Err(link_err1) = sys::linkat(dir, name, Fd::cwd(), &dest) else {
+                            continue;
+                        };
+                        match link_err1.get_errno() {
+                            sys::E::EEXIST => {
+                                let _ = Fd::cwd().delete_tree(&dest);
+                            }
+                            sys::E::ENOENT => {
+                                let Some(dest_parent) = dest.dirname() else {
+                                    return Err(link_err1);
+                                };
+                                let _ = Fd::cwd().make_path(dest_parent);
+                            }
+                            _ => return Err(link_err1),
+                        }
+                        sys::linkat(dir, name, Fd::cwd(), &dest)?;
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(())
+        }
+    }
+}

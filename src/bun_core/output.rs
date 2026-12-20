@@ -1,0 +1,2453 @@
+//! Terminal/console output: printf-style entry points whose format string is
+//! rewritten at compile time (`prettyFmt`, newline appending, tag prefixing).
+//! These collapse into:
+//!   * a non-generic `print_to(dest, core::fmt::Arguments)` plumbing layer, and
+//!   * thin `macro_rules!` wrappers (`pretty!`, `pretty_errorln!`, `note!`, …) that perform
+//!     the compile-time format-string rewrite via `pretty_fmt!`.
+//!
+//! `pretty_fmt!` itself (the `<red>…<r>` → ANSI substitution) is necessarily a proc-macro.
+
+use core::cell::Cell;
+use core::fmt;
+// `#[macro_export]` macros land at crate root; re-import so order-of-definition
+// inside this module doesn't matter for the early call sites.
+use crate::{pretty, pretty_error};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+use crate::Global;
+use crate::env_var;
+// MOVE_DOWN: bun_core::strings → bun_core (move-in pass).
+use crate::strings;
+// MOVE_DOWN: bun_sys::Fd / bun_sys::fd → bun_core (move-in pass).
+use crate::{AtomicFd, Fd};
+// MOVE_DOWN: bun_threading::Mutex → bun_core (move-in pass).
+use crate::Mutex;
+// MOVE_DOWN: io::Writer → bun_core (move-in pass) — re-exported as crate::io::Writer.
+use crate::io;
+
+/// Opaque file handle. Replaces `bun_sys::File` in this crate.
+/// repr matches `bun_sys::File` (transparent over a single Fd).
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct File(pub Fd);
+
+impl File {
+    #[inline]
+    pub(crate) const fn fd(self) -> Fd {
+        self.0
+    }
+    #[inline]
+    pub(crate) fn handle(self) -> Fd {
+        self.0
+    }
+    #[inline]
+    pub fn stderr() -> Self {
+        File(Fd::stderr())
+    }
+    /// Write all bytes (best-effort: errors are swallowed). Progress.rs uses this.
+    #[inline]
+    pub(crate) fn write_all(self, bytes: &[u8]) {
+        let _ = crate::__bun_sys_write_all_to_stdio(self.0, bytes);
+    }
+    #[inline]
+    pub fn write(self, bytes: &[u8]) -> usize {
+        self.write_all(bytes);
+        bytes.len()
+    }
+    pub fn write_fmt(self, args: core::fmt::Arguments<'_>) {
+        struct Adapter(File);
+        impl core::fmt::Write for Adapter {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                self.0.write_all(s.as_bytes());
+                Ok(())
+            }
+        }
+        let _ = core::fmt::write(&mut Adapter(self), args);
+    }
+}
+impl From<Fd> for File {
+    #[inline]
+    fn from(fd: Fd) -> Self {
+        Self(fd)
+    }
+}
+
+/// `bun.argv` — process argv as borrowed byte slices. Owned by the process.
+pub fn argv() -> impl Iterator<Item = &'static [u8]> {
+    // Delegates to the canonical `bun_core::argv()` which reads the raw
+    // `(argc,argv)` captured by `init_argv` in `main` (musl-safe) and falls
+    // back to `std::env::args_os()` for tests/tools.
+    crate::util::argv().into_iter()
+}
+
+/// `bun.Output.Source.Stdio.restore` — restore terminal to cooked mode on exit.
+/// Thin alias over [`crate::output::stdio::restore`] (the real impl, also in
+/// this crate).
+pub mod source {
+    pub mod stdio {
+        #[inline]
+        pub fn restore() {
+            crate::output::stdio::restore();
+        }
+    }
+}
+
+use crate::env as Environment;
+
+// ──────────────────────────────────────────────────────────────────────────
+// Thread-local source + global stream handles
+// ──────────────────────────────────────────────────────────────────────────
+
+// These are threadlocal so we don't have stdout/stderr writing on top of each other
+#[thread_local]
+static SOURCE: Source = Source::new();
+thread_local! {
+    static SOURCE_SET: Cell<bool> = const { Cell::new(false) };
+}
+
+// These are not threadlocal so we avoid opening stdout/stderr for every thread
+// Guarded by STDOUT_STREAM_SET (write-once at startup before threads).
+static STDERR_STREAM: AtomicFd = AtomicFd::new(Fd::INVALID.0);
+static STDOUT_STREAM: AtomicFd = AtomicFd::new(Fd::INVALID.0);
+static STDOUT_STREAM_SET: AtomicBool = AtomicBool::new(false);
+
+// Track which stdio descriptors are TTYs (0=stdin, 1=stdout, 2=stderr).
+// `[AtomicI32; 3]` has identical layout to `[i32; 3]` (`AtomicI32` is
+// `#[repr(C, align(4))]`), so the `#[no_mangle]` symbol is bit-compatible with
+// the C declaration `int32_t bun_stdio_tty[3]`. Using atomics instead of
+// `RacyCell` makes Rust-side reads/writes fully safe (cell-get reduction).
+#[unsafe(no_mangle)]
+static bun_stdio_tty: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+
+/// Read `bun_stdio_tty[idx]`. Written once at startup (in `Source::set_init` /
+/// `bun_initialize_process`) before reader threads spawn, so `Relaxed` suffices.
+#[inline]
+fn stdio_tty_flag(idx: usize) -> bool {
+    bun_stdio_tty[idx].load(Ordering::Relaxed) != 0
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Source
+// ──────────────────────────────────────────────────────────────────────────
+
+/// `Source.StreamType` — `File` on native, a fixed-buffer stream on WASM.
+#[cfg(not(target_arch = "wasm32"))]
+pub type StreamType = File;
+#[cfg(target_arch = "wasm32")]
+pub type StreamType = io::FixedBufferStream; // wasm32 is not built yet; FixedBufferStream is unported.
+
+pub struct Source {
+    buffered_stream: io::WriterStorage<4096>,
+    buffered_error_stream: io::WriterStorage<4096>,
+
+    stream: io::WriterStorage<0>,
+    error_stream: io::WriterStorage<0>,
+}
+
+impl Source {
+    /// The thread's slot before `init`: what is written is dropped instead of going to fd 0.
+    const fn new() -> Self {
+        Self {
+            buffered_stream: io::WriterStorage::new(Fd::INVALID),
+            buffered_error_stream: io::WriterStorage::new(Fd::INVALID),
+            stream: io::WriterStorage::new(Fd::INVALID),
+            error_stream: io::WriterStorage::new(Fd::INVALID),
+        }
+    }
+
+    #[inline]
+    fn get() -> &'static Source {
+        // SAFETY: a `#[thread_local]` is never dropped and lasts as long as its thread, which the
+        // reference cannot leave: `Source` is not `Sync`.
+        unsafe { &*core::ptr::from_ref(&SOURCE) }
+    }
+
+    fn init(stream: StreamType, err_stream: StreamType) {
+        if crate::env::IS_DEBUG && bun_alloc::USE_MIMALLOC && !SOURCE_SET.get() {
+            bun_alloc::mimalloc::Opt::ShowErrors.set(1);
+        }
+        SOURCE_SET.set(true);
+
+        let source = Source::get();
+        source.buffered_stream.reset(stream.fd());
+        source.buffered_error_stream.reset(err_stream.fd());
+        source.stream.reset(stream.fd());
+        source.error_stream.reset(err_stream.fd());
+    }
+
+    pub fn configure_thread() {
+        if SOURCE_SET.get() {
+            return;
+        }
+        debug_assert!(STDOUT_STREAM_SET.load(Ordering::Relaxed));
+        Source::init(
+            File(Fd(STDOUT_STREAM.load(Ordering::Relaxed))),
+            File(Fd(STDERR_STREAM.load(Ordering::Relaxed))),
+        );
+        crate::StackCheck::configure_thread();
+    }
+
+    pub fn configure_named_thread(name: &crate::ZStr) {
+        Global::set_thread_name(name);
+        Self::configure_thread();
+    }
+
+    /// Like [`configure_thread`] but **skips** the JSC `StackCheck` FFI call
+    /// (`Bun__StackCheck__initialize` → `WTF::StackBounds::currentThreadStackBoundsInternal`).
+    ///
+    /// Use on pure-Rust worker threads (ThreadPool workers, HTTP client,
+    /// watchers) that never execute JavaScript. On the `bun install` cold path
+    /// the WTF/JSC `.text` pages backing those C++ symbols sit ~6 pages across
+    /// three otherwise-untouched 64 KB blocks; faulting them in from every
+    /// worker is pure overhead when no JS will ever run on that thread.
+    ///
+    /// Threads that *may* run JS (web workers, debugger, the main VM thread)
+    /// must keep using [`configure_thread`] / [`configure_named_thread`].
+    pub fn configure_thread_no_js() {
+        if SOURCE_SET.get() {
+            return;
+        }
+        debug_assert!(STDOUT_STREAM_SET.load(Ordering::Relaxed));
+        Source::init(
+            File(Fd(STDOUT_STREAM.load(Ordering::Relaxed))),
+            File(Fd(STDERR_STREAM.load(Ordering::Relaxed))),
+        );
+        // Intentionally NOT calling `crate::StackCheck::configure_thread()`.
+    }
+
+    /// Named variant of [`configure_thread_no_js`].
+    pub fn configure_named_thread_no_js(name: &crate::ZStr) {
+        Global::set_thread_name(name);
+        Self::configure_thread_no_js();
+    }
+
+    pub(crate) fn is_no_color() -> bool {
+        // Parsed bool, default false. NO_COLOR=0 → false.
+        env_var::NO_COLOR.get().unwrap_or(false)
+    }
+
+    pub(crate) fn get_force_color_depth() -> Option<ColorDepth> {
+        let force_color = env_var::FORCE_COLOR.get()?;
+        // Supported by Node.js, if set will ignore NO_COLOR.
+        // - "0" to indicate no color support
+        // - "1", "true", or "" to indicate 16-color support
+        // - "2" to indicate 256-color support
+        // - "3" to indicate 16 million-color support
+        Some(match force_color {
+            0 => ColorDepth::None,
+            1 => ColorDepth::C16,
+            2 => ColorDepth::C256,
+            _ => ColorDepth::C16m,
+        })
+    }
+
+    pub(crate) fn is_force_color() -> bool {
+        Self::get_force_color_depth().unwrap_or(ColorDepth::None) != ColorDepth::None
+    }
+
+    pub fn color_depth() -> ColorDepth {
+        *LAZY_COLOR_DEPTH.get_or_init(compute_color_depth)
+    }
+
+    pub(crate) fn set_init(stdout: StreamType, stderr: StreamType) {
+        Source::init(stdout, stderr);
+
+        SOURCE_SET.set(true);
+        if !STDOUT_STREAM_SET.load(Ordering::Relaxed) {
+            STDOUT_STREAM_SET.store(true, Ordering::Relaxed);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let is_stdout_tty = stdio_tty_flag(1);
+                if is_stdout_tty {
+                    let _ = STDOUT_DESCRIPTOR_TYPE.set(OutputStreamDescriptor::Terminal);
+                }
+
+                let is_stderr_tty = stdio_tty_flag(2);
+                if is_stderr_tty {
+                    let _ = STDERR_DESCRIPTOR_TYPE.set(OutputStreamDescriptor::Terminal);
+                }
+
+                // FORCE_COLOR and NO_COLOR override both streams; otherwise each stream uses its own isatty result.
+                let mut enable_color: Option<bool> = None;
+                if Self::is_force_color() {
+                    enable_color = Some(true);
+                } else if Self::is_no_color() {
+                    enable_color = Some(false);
+                }
+
+                ENABLE_ANSI_COLORS_STDOUT
+                    .store(enable_color.unwrap_or(is_stdout_tty), Ordering::Relaxed);
+                ENABLE_ANSI_COLORS_STDERR
+                    .store(enable_color.unwrap_or(is_stderr_tty), Ordering::Relaxed);
+            }
+
+            STDOUT_STREAM.store(stdout.0.0, Ordering::Relaxed);
+            STDERR_STREAM.store(stderr.0.0, Ordering::Relaxed);
+        }
+    }
+}
+
+// ── Source::WindowsStdio ──────────────────────────────────────────────────
+
+#[cfg(windows)]
+pub mod windows_stdio {
+    use super::*;
+    // MOVE_DOWN: bun_sys::windows → crate::windows_sys (T0 leaf shim).
+    use crate::windows_sys as w;
+    use crate::windows_sys::kernel32 as c;
+    use c::{GetConsoleMode, SetConsoleMode};
+
+    /// At program start, we snapshot the console modes of standard in, out, and err
+    /// so that we can restore them at program exit if they change. Restoration is
+    /// best-effort, and may not be applied if the process is killed abruptly.
+    ///
+    /// Write-once at startup → `Once`, not `RacyCell`: `init()` builds the
+    /// snapshot locally and `.set()`s it; `restore()` reads via `.get()`. Both
+    /// sides are fully safe (cell-get reduction).
+    static CONSOLE_MODE: crate::Once<[Option<u32>; 3]> = crate::Once::new();
+    static CONSOLE_CODEPAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static CONSOLE_OUTPUT_CODEPAGE: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__restoreWindowsStdio() {
+        restore();
+    }
+
+    pub fn restore_stdin_mode() {
+        if let Some([Some(mode), ..]) = CONSOLE_MODE.get() {
+            let _ = SetConsoleMode(Fd::stdin().native(), *mode);
+        }
+    }
+
+    pub(crate) fn restore() {
+        let pp = crate::fd::windows_process_parameters();
+        let handles = [pp.hStdInput, pp.hStdOutput, pp.hStdError];
+        let modes = CONSOLE_MODE.get().copied().unwrap_or([None; 3]);
+        for (mode, handle) in modes.iter().zip(handles.iter()) {
+            if let Some(m) = *mode {
+                let _ = SetConsoleMode(*handle, m);
+            }
+        }
+
+        let out_cp = CONSOLE_OUTPUT_CODEPAGE.load(Ordering::Relaxed);
+        let in_cp = CONSOLE_CODEPAGE.load(Ordering::Relaxed);
+        if out_cp != 0 {
+            let _ = c::SetConsoleOutputCP(out_cp);
+        }
+        if in_cp != 0 {
+            let _ = c::SetConsoleCP(in_cp);
+        }
+    }
+
+    pub(crate) fn init() {
+        let stdin = w::GetStdHandle(w::STD_INPUT_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
+        let stdout = w::GetStdHandle(w::STD_OUTPUT_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
+        let stderr = w::GetStdHandle(w::STD_ERROR_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
+
+        // MOVE_DOWN: bun_sys::fd → bun_core (move-in pass).
+        use crate::fd as fd_internals;
+        let invalid = w::INVALID_HANDLE_VALUE;
+        // Single-threaded startup; these statics are write-once caches.
+        let _ = fd_internals::WINDOWS_CACHED_STDERR.set(if stderr != invalid {
+            Fd::from_system(stderr)
+        } else {
+            Fd::INVALID
+        });
+        let _ = fd_internals::WINDOWS_CACHED_STDOUT.set(if stdout != invalid {
+            Fd::from_system(stdout)
+        } else {
+            Fd::INVALID
+        });
+        let _ = fd_internals::WINDOWS_CACHED_STDIN.set(if stdin != invalid {
+            Fd::from_system(stdin)
+        } else {
+            Fd::INVALID
+        });
+
+        // SAFETY: BUFFERED_STDIN is a static initialized at startup before use.
+        unsafe {
+            (*BUFFERED_STDIN.get()).fd = Fd::stdin();
+        }
+
+        // https://learn.microsoft.com/en-us/windows/console/setconsoleoutputcp
+        const CP_UTF8: u32 = 65001;
+        CONSOLE_OUTPUT_CODEPAGE.store(c::GetConsoleOutputCP(), Ordering::Relaxed);
+        let _ = c::SetConsoleOutputCP(CP_UTF8);
+
+        CONSOLE_CODEPAGE.store(c::GetConsoleCP(), Ordering::Relaxed);
+        let _ = c::SetConsoleCP(CP_UTF8);
+
+        let mut mode: w::DWORD = 0;
+        // Build the snapshot locally, then publish via `Once::set` — no
+        // long-lived `&mut` into a shared static (cell-get reduction).
+        let mut console_mode: [Option<u32>; 3] = [None; 3];
+        if GetConsoleMode(stdin, &mut mode) != 0 {
+            console_mode[0] = Some(mode);
+            bun_stdio_tty[0].store(1, Ordering::Relaxed);
+            // There are no flags to set on standard in, but just in case something
+            // later modifies the mode, we can still reset it at the end of program run
+            //
+            // In the past, Bun would set ENABLE_VIRTUAL_TERMINAL_INPUT, which was not
+            // intentionally set for any purpose, and instead only caused problems.
+        }
+
+        if GetConsoleMode(stdout, &mut mode) != 0 {
+            console_mode[1] = Some(mode);
+            bun_stdio_tty[1].store(1, Ordering::Relaxed);
+            let _ = SetConsoleMode(
+                stdout,
+                w::ENABLE_PROCESSED_OUTPUT
+                    | w::ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                    | w::ENABLE_WRAP_AT_EOL_OUTPUT
+                    | mode,
+            );
+        }
+
+        if GetConsoleMode(stderr, &mut mode) != 0 {
+            console_mode[2] = Some(mode);
+            bun_stdio_tty[2].store(1, Ordering::Relaxed);
+            let _ = SetConsoleMode(
+                stderr,
+                w::ENABLE_PROCESSED_OUTPUT
+                    | w::ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                    | w::ENABLE_WRAP_AT_EOL_OUTPUT
+                    | mode,
+            );
+        }
+        let _ = CONSOLE_MODE.set(console_mode);
+    }
+}
+
+// ── Source::Stdio ─────────────────────────────────────────────────────────
+
+pub mod stdio {
+    use super::*;
+
+    unsafe extern "C" {
+        // Written once by C at process startup before threads; Rust only reads.
+        // `[AtomicI32; 3]` has identical layout to C's `int32_t[3]` (`AtomicI32`
+        // is `#[repr(C, align(4))]`) and, unlike a plain non-`mut` extern static,
+        // does not assert immutability to the optimizer. `safe static` (Rust
+        // 2024 `unsafe extern`) discharges the link-time existence proof here so
+        // readers need no `unsafe` (cell-get reduction).
+        pub(crate) safe static bun_is_stdio_null: [AtomicI32; 3];
+        /// No preconditions; one-shot stdio fixup at process startup.
+        pub(crate) safe fn bun_initialize_process();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub(crate) safe fn bun_remember_inherited_file_descriptors();
+        /// No preconditions; restores TTY state on the standard streams.
+        #[cfg(not(windows))]
+        pub(crate) safe fn bun_restore_stdio();
+    }
+
+    /// Read `bun_is_stdio_null[idx]`. Written once by C
+    /// (`bun_initialize_process`) at startup before threads, so `Relaxed`
+    /// suffices.
+    #[inline]
+    fn stdio_null_flag(idx: usize) -> bool {
+        bun_is_stdio_null[idx].load(Ordering::Relaxed) == 1
+    }
+
+    pub fn is_stderr_null() -> bool {
+        stdio_null_flag(2)
+    }
+    pub fn is_stdout_null() -> bool {
+        stdio_null_flag(1)
+    }
+    pub fn is_stdin_null() -> bool {
+        stdio_null_flag(0)
+    }
+
+    /// With one of these flags `bun run` and `bun test` compile the program and then replace this process with one that runs it (`exec_self`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn compiles_in_place(arg: &[u8]) -> bool {
+        matches!(arg, b"--aot" | b"--debug-aot")
+    }
+
+    pub fn init() {
+        // `bun_initialize_process` marks every inherited descriptor close-on-exec, as Bun's own are.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if super::argv().any(compiles_in_place) {
+            bun_remember_inherited_file_descriptors();
+        }
+        bun_initialize_process();
+
+        #[cfg(windows)]
+        super::windows_stdio::init();
+
+        let stdout = File::from(Fd::stdout());
+        let stderr = File::from(Fd::stderr());
+
+        Source::set_init(stdout, stderr);
+
+        // `ENABLE_LOGS` gates every reader, but initialize under
+        // `debug_assertions` too so `SCOPED_FD` is never observed
+        // zeroed if a `#[cfg(debug_assertions)]` path reaches it in
+        // release-asan/release-assertions. Cheap (one static write).
+        if cfg!(debug_assertions) || Environment::ENABLE_LOGS {
+            init_scoped_debug_writer_at_startup();
+        }
+    }
+
+    pub(crate) fn restore() {
+        #[cfg(windows)]
+        {
+            super::windows_stdio::restore();
+        }
+        #[cfg(not(windows))]
+        {
+            bun_restore_stdio();
+        }
+    }
+}
+
+// ── ColorDepth ────────────────────────────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ColorDepth {
+    None,
+    C16,
+    C256,
+    C16m,
+}
+
+static LAZY_COLOR_DEPTH: crate::Once<ColorDepth> = crate::Once::new();
+
+fn compute_color_depth() -> ColorDepth {
+    if let Some(depth) = Source::get_force_color_depth() {
+        return depth;
+    }
+
+    if Source::is_no_color() {
+        return ColorDepth::None;
+    }
+
+    let term = env_var::TERM.get().unwrap_or(b"");
+    if term == b"dumb" {
+        return ColorDepth::None;
+    }
+
+    // tmux supports 24-bit color since 2.2 (2016); Node also reports 16m here.
+    if env_var::TMUX.get().is_some() {
+        return ColorDepth::C16m;
+    }
+
+    if env_var::CI.get().is_some() {
+        return ColorDepth::C16;
+    }
+
+    if let Some(term_program) = env_var::TERM_PROGRAM.get() {
+        const USE_16M: [&[u8]; 5] = [
+            b"ghostty",
+            b"MacTerm",
+            b"WezTerm",
+            b"HyperTerm",
+            b"iTerm.app",
+        ];
+        for program in USE_16M {
+            if term_program == program {
+                return ColorDepth::C16m;
+            }
+        }
+    }
+
+    let mut has_color_term_set = false;
+
+    if let Some(color_term) = env_var::COLORTERM.get() {
+        if color_term == b"truecolor" || color_term == b"24bit" {
+            return ColorDepth::C16m;
+        }
+        has_color_term_set = true;
+    }
+
+    if !term.is_empty() {
+        if term.starts_with(b"xterm-256") {
+            return ColorDepth::C256;
+        }
+        const PAIRS: [(&[u8], ColorDepth); 17] = [
+            (b"st", ColorDepth::C16),
+            (b"hurd", ColorDepth::C16),
+            (b"eterm", ColorDepth::C16),
+            (b"gnome", ColorDepth::C16),
+            (b"kterm", ColorDepth::C16),
+            (b"mosh", ColorDepth::C16m),
+            (b"putty", ColorDepth::C16),
+            (b"cons25", ColorDepth::C16),
+            (b"cygwin", ColorDepth::C16),
+            (b"dtterm", ColorDepth::C16),
+            (b"mlterm", ColorDepth::C16),
+            (b"console", ColorDepth::C16),
+            (b"jfbterm", ColorDepth::C16),
+            (b"konsole", ColorDepth::C16),
+            (b"terminator", ColorDepth::C16m),
+            (b"xterm-ghostty", ColorDepth::C16m),
+            (b"rxvt-unicode-24bit", ColorDepth::C16m),
+        ];
+        for (name, depth) in PAIRS {
+            if term == name {
+                return depth;
+            }
+        }
+
+        if strings::includes(term, b"con")
+            || strings::includes(term, b"ansi")
+            || strings::includes(term, b"rxvt")
+            || strings::includes(term, b"color")
+            || strings::includes(term, b"linux")
+            || strings::includes(term, b"vt100")
+            || strings::includes(term, b"xterm")
+            || strings::includes(term, b"screen")
+        {
+            return ColorDepth::C16;
+        }
+    }
+
+    if has_color_term_set {
+        return ColorDepth::C16;
+    }
+
+    ColorDepth::None
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Module-level state
+// ──────────────────────────────────────────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OutputStreamDescriptor {
+    Unknown,
+    // File,
+    // Pipe,
+    Terminal,
+}
+
+pub static ENABLE_ANSI_COLORS_STDERR: AtomicBool = AtomicBool::new(Environment::IS_NATIVE);
+pub static ENABLE_ANSI_COLORS_STDOUT: AtomicBool = AtomicBool::new(Environment::IS_NATIVE);
+static ENABLE_BUFFERING: AtomicBool = AtomicBool::new(Environment::IS_NATIVE);
+static IS_VERBOSE: AtomicBool = AtomicBool::new(false);
+pub static IS_GITHUB_ACTION: AtomicBool = AtomicBool::new(false);
+
+static STDERR_DESCRIPTOR_TYPE: crate::Once<OutputStreamDescriptor> = crate::Once::new();
+static STDOUT_DESCRIPTOR_TYPE: crate::Once<OutputStreamDescriptor> = crate::Once::new();
+
+/// Downstream alias. Several call sites
+/// refer to it as `Output::DescriptorType` for brevity.
+pub type DescriptorType = OutputStreamDescriptor;
+
+/// Safe getter for the stderr descriptor type.
+#[inline]
+pub fn stderr_descriptor_type() -> OutputStreamDescriptor {
+    STDERR_DESCRIPTOR_TYPE
+        .get()
+        .copied()
+        .unwrap_or(OutputStreamDescriptor::Unknown)
+}
+/// Safe getter for the stdout descriptor type.
+#[inline]
+pub fn stdout_descriptor_type() -> OutputStreamDescriptor {
+    STDOUT_DESCRIPTOR_TYPE
+        .get()
+        .copied()
+        .unwrap_or(OutputStreamDescriptor::Unknown)
+}
+
+#[inline]
+pub fn is_stdout_tty() -> bool {
+    stdio_tty_flag(1)
+}
+#[inline]
+pub fn is_stdin_tty() -> bool {
+    stdio_tty_flag(0)
+}
+#[inline]
+pub fn is_stderr_tty() -> bool {
+    stdio_tty_flag(2)
+}
+
+pub fn is_github_action() -> bool {
+    if env_var::GITHUB_ACTIONS.get().unwrap_or(false) {
+        // Do not print github annotations for AI agents because that wastes the context window.
+        return !is_ai_agent();
+    }
+    false
+}
+
+pub fn is_ai_agent() -> bool {
+    static VALUE: AtomicBool = AtomicBool::new(false);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+
+    fn evaluate() -> bool {
+        if let Some(env) = env_var::AGENT.get() {
+            return env == b"1";
+        }
+        if is_verbose() {
+            return false;
+        }
+        // Claude Code.
+        if env_var::CLAUDECODE.get().unwrap_or(false) {
+            return true;
+        }
+        // Replit.
+        if env_var::REPL_ID.get().unwrap_or(false) {
+            return true;
+        }
+        // Other agents we'd like to detect, but which do not appear to set
+        // any identifying environment variables: Gemini, Codex, Cursor
+        // Background Agents. Add checks here if they ever grow one.
+        false
+    }
+
+    ONCE.call_once(|| VALUE.store(evaluate(), Ordering::Relaxed));
+    VALUE.load(Ordering::Relaxed)
+}
+
+pub fn set_is_verbose(verbose: bool) {
+    IS_VERBOSE.store(verbose, Ordering::Relaxed);
+}
+
+pub fn is_verbose() -> bool {
+    // Set by Github Actions when a workflow is run using debug mode.
+    IS_VERBOSE.load(Ordering::Relaxed) || env_var::RUNNER_DEBUG.get().unwrap_or(false)
+}
+
+pub fn enable_buffering() {
+    if Environment::IS_NATIVE {
+        ENABLE_BUFFERING.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct EnableBufferingScope {
+    prev_buffering: bool,
+}
+
+impl EnableBufferingScope {
+    pub(crate) fn init() -> EnableBufferingScope {
+        let prev_buffering = ENABLE_BUFFERING.load(Ordering::Relaxed);
+        ENABLE_BUFFERING.store(true, Ordering::Relaxed);
+        EnableBufferingScope { prev_buffering }
+    }
+}
+
+impl Drop for EnableBufferingScope {
+    /// Does not call Output.flush().
+    fn drop(&mut self) {
+        ENABLE_BUFFERING.store(self.prev_buffering, Ordering::Relaxed);
+    }
+}
+
+pub fn enable_buffering_scope() -> EnableBufferingScope {
+    EnableBufferingScope::init()
+}
+
+pub fn disable_buffering() {
+    flush();
+    if Environment::IS_NATIVE {
+        ENABLE_BUFFERING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// RAII: `disable_buffering()` now, `enable_buffering()` on drop. Used
+/// around child-process exec where the child writes directly to inherited
+/// stdio and Bun's buffer must not interleave.
+#[must_use = "dropping immediately re-enables buffering; bind to `let _scope = ...`"]
+pub struct DisableBufferingScope(());
+
+impl DisableBufferingScope {
+    pub(crate) fn init() -> DisableBufferingScope {
+        disable_buffering();
+        DisableBufferingScope(())
+    }
+}
+
+impl Drop for DisableBufferingScope {
+    fn drop(&mut self) {
+        enable_buffering();
+    }
+}
+
+pub fn disable_buffering_scope() -> DisableBufferingScope {
+    DisableBufferingScope::init()
+}
+
+#[cold]
+pub fn panic(args: fmt::Arguments<'_>) -> ! {
+    // Callers use `panic!(pretty_fmt!(...))`
+    // directly; this fn is kept for non-macro callers and writes the
+    // (already-formatted) args. Callers that want coloring wrap the fmt in
+    // `pretty_fmt!(.., enable_ansi_colors_stderr)` themselves.
+    core::panic!("{args}");
+}
+
+pub fn raw_error_writer() -> StreamType {
+    debug_assert!(SOURCE_SET.get());
+    File(Source::get().error_stream.fd())
+}
+
+// Possible perf follow-up: migrate callers of these unbuffered accessors to
+// the buffered writer.
+pub fn error_writer() -> &'static io::Writer {
+    debug_assert!(SOURCE_SET.get());
+    &Source::get().error_stream
+}
+
+pub fn error_writer_buffered() -> &'static io::Writer {
+    debug_assert!(SOURCE_SET.get());
+    &Source::get().buffered_error_stream
+}
+
+pub fn raw_writer() -> StreamType {
+    debug_assert!(SOURCE_SET.get());
+    File(Source::get().stream.fd())
+}
+
+pub fn writer() -> &'static io::Writer {
+    debug_assert!(SOURCE_SET.get());
+    &Source::get().stream
+}
+
+pub fn writer_buffered() -> &'static io::Writer {
+    debug_assert!(SOURCE_SET.get());
+    &Source::get().buffered_stream
+}
+
+pub fn reset_terminal() {
+    let stderr = ENABLE_ANSI_COLORS_STDERR.load(Ordering::Relaxed);
+    let stdout = ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed);
+    if !stderr && !stdout {
+        return;
+    }
+    let writer = if stderr { error_writer() } else { writer() };
+    writer.write_all(b"\x1B[2J\x1B[3J\x1B[H");
+}
+
+pub fn reset_terminal_all() {
+    // Reached from `reload_process`, which any thread may call. A thread that
+    // never ran `Source::configure_thread` has no file descriptors to write to.
+    if !SOURCE_SET.get() {
+        return;
+    }
+    if ENABLE_ANSI_COLORS_STDERR.load(Ordering::Relaxed) {
+        error_writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
+    }
+    if ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed) {
+        writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
+    }
+}
+
+/// Write buffered stdout & stderr to the terminal.
+/// Must be called before the process exits or the buffered output will be lost.
+/// Bun automatically calls this function in Global.exit().
+#[inline(never)]
+pub fn flush() {
+    if Environment::IS_NATIVE && SOURCE_SET.get() {
+        writer_buffered().flush();
+        error_writer_buffered().flush();
+    }
+}
+
+/// RAII guard that calls [`flush`] on `Drop`.
+///
+/// Hold one of these across a scope with early returns to guarantee buffered
+/// stdout/stderr is drained on every exit path.
+#[must_use = "FlushGuard flushes on Drop; binding to `_` drops it immediately"]
+pub struct FlushGuard(());
+
+impl Drop for FlushGuard {
+    #[inline]
+    fn drop(&mut self) {
+        flush();
+    }
+}
+
+/// Returns a guard that flushes buffered stdout & stderr when it goes out of
+/// scope.
+#[inline]
+pub fn flush_guard() -> FlushGuard {
+    FlushGuard(())
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// ElapsedFormatter
+// ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+pub struct ElapsedFormatter {
+    pub colors: bool,
+    pub duration_ns: u64,
+}
+
+impl fmt::Display for ElapsedFormatter {
+    fn fmt(&self, w: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::time::NS_PER_MS;
+        const FAST: u64 = NS_PER_MS * 10;
+        const SLOW: u64 = NS_PER_MS * 8_000;
+        let ms = self.duration_ns as f64 / NS_PER_MS as f64;
+        match self.duration_ns {
+            0..=FAST => {
+                if self.colors {
+                    write!(w, pretty_fmt!("<r><d>[{:>.2}ms<r><d>]<r>", true), ms)
+                } else {
+                    write!(w, pretty_fmt!("<r><d>[{:>.2}ms<r><d>]<r>", false), ms)
+                }
+            }
+            SLOW..=u64::MAX => {
+                if self.colors {
+                    write!(
+                        w,
+                        pretty_fmt!("<r><d>[<r><yellow>{:>.2}ms<r><d>]<r>", true),
+                        ms
+                    )
+                } else {
+                    write!(
+                        w,
+                        pretty_fmt!("<r><d>[<r><yellow>{:>.2}ms<r><d>]<r>", false),
+                        ms
+                    )
+                }
+            }
+            _ => {
+                if self.colors {
+                    write!(w, pretty_fmt!("<r><d>[<b>{:>.2}ms<r><d>]<r>", true), ms)
+                } else {
+                    write!(w, pretty_fmt!("<r><d>[<b>{:>.2}ms<r><d>]<r>", false), ms)
+                }
+            }
+        }
+    }
+}
+
+// The `pretty_fmt!` rewrite must happen at the macro call site, so the
+// public entry points (`print_elapsed`/`print_elapsed_stdout` below) inline the
+// match and call `pretty_error!`/`pretty!` directly — those macros emit both the
+// colored and stripped variants and let `pretty_to` pick at runtime. An
+// intermediate `fmt::Arguments`-taking helper had no way to defer the
+// color/no-color choice without leaking raw `\x1b[` escapes when colors are
+// disabled, so it was removed.
+
+// `print_elapsed_to` intentionally removed — see the note above. The colored
+// template can't be deferred through an `fmt::Arguments`-taking printer without
+// either leaking raw escapes or stripping color, so callers must use
+// `print_elapsed` / `print_elapsed_stdout` (or `ElapsedFormatter` directly).
+
+/// What [`print_elapsed`] prints, for a caller that formats into a buffer.
+pub struct Elapsed {
+    pub colors: bool,
+    pub ms: f64,
+}
+
+impl fmt::Display for Elapsed {
+    fn fmt(&self, w: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (colors, ms) = (self.colors, self.ms);
+        match ms.round() as i64 {
+            0..=1500 => crate::write_pretty!(w, colors, "<r><d>[<b>{:>.2}ms<r><d>]<r>", ms),
+            _ => crate::write_pretty!(w, colors, "<r><d>[<b>{:>.2}s<r><d>]<r>", ms / 1000.0),
+        }
+    }
+}
+
+pub fn print_elapsed(elapsed: f64) {
+    match elapsed.round() as i64 {
+        0..=1500 => pretty_error!("<r><d>[<b>{:>.2}ms<r><d>]<r>", elapsed),
+        _ => pretty_error!("<r><d>[<b>{:>.2}s<r><d>]<r>", elapsed / 1000.0),
+    }
+}
+
+pub(crate) fn print_elapsed_stdout(elapsed: f64) {
+    match elapsed.round() as i64 {
+        0..=1500 => pretty!("<r><d>[<b>{:>.2}ms<r><d>]<r>", elapsed),
+        _ => pretty!("<r><d>[<b>{:>.2}s<r><d>]<r>", elapsed / 1000.0),
+    }
+}
+
+pub fn print_elapsed_stdout_trim(elapsed: f64) {
+    match elapsed.round() as i64 {
+        0..=1500 => pretty!("<r><d>[<b>{:>}ms<r><d>]<r>", elapsed),
+        _ => pretty!("<r><d>[<b>{:>}s<r><d>]<r>", elapsed / 1000.0),
+    }
+}
+
+pub fn print_start_end(start: i128, end: i128) {
+    let elapsed = ((end - start) as i64) / crate::time::NS_PER_MS as i64;
+    print_elapsed(elapsed as f64);
+}
+
+pub fn print_start_end_stdout(start: i128, end: i128) {
+    let elapsed = ((end - start) as i64) / crate::time::NS_PER_MS as i64;
+    print_elapsed_stdout(elapsed as f64);
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Print routing
+//
+// `print_to` is inline and ends in `write_bytes` or `write_args`.
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Pick the active writer for `dest`, honoring `enable_buffering`.
+fn dest_writer(dest: Destination) -> &'static io::Writer {
+    match (dest, ENABLE_BUFFERING.load(Ordering::Relaxed)) {
+        (Destination::Stdout, true) => writer_buffered(),
+        (Destination::Stdout, false) => writer(),
+        (Destination::Stderr, true) => error_writer_buffered(),
+        (Destination::Stderr, false) => error_writer(),
+    }
+}
+
+/// Single shared write path for pre-formatted bytes.
+#[inline(never)]
+fn write_bytes(dest: Destination, bytes: &[u8]) {
+    dest_writer(dest).write_all(bytes);
+}
+
+/// Single shared write path for what is still to be formatted.
+#[inline(never)]
+fn write_args(dest: Destination, args: fmt::Arguments<'_>) {
+    dest_writer(dest).print(args);
+}
+
+#[inline]
+pub fn print_to(dest: Destination, args: fmt::Arguments<'_>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // wasm32 is not built yet; output is dropped.
+        let _ = (dest, args);
+        return;
+    }
+    // PERF: `fmt::Arguments::as_str()` returns Some only when there are no
+    // interpolations, giving a single `write_bytes(dest, str)` fast path per
+    // such call site.
+    if let Some(s) = args.as_str() {
+        return write_bytes(dest, s.as_bytes());
+    }
+    // There's not much we can do if this errors. Especially if it's something like BrokenPipe.
+    write_args(dest, args);
+}
+
+/// Print to stdout, but only in debug builds.
+/// Text automatically buffers
+#[macro_export]
+macro_rules! debug {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {
+        if $crate::env::IS_DEBUG {
+            $crate::pretty_errorln!(concat!("<d>DEBUG:<r> ", $fmt) $(, $arg)*);
+            $crate::output::flush();
+        }
+    };
+}
+
+#[inline]
+pub fn print(args: fmt::Arguments<'_>) {
+    print_to(Destination::Stdout, args);
+}
+
+/// Bytes to stdout exactly as given (no UTF-8 replacement), through the same writer `print` uses.
+pub fn print_bytes(bytes: &[u8]) {
+    write_bytes(Destination::Stdout, bytes);
+}
+
+/// `bun.Output.println(fmt, args)` — `print()` with a trailing newline.
+#[inline]
+pub fn println(args: fmt::Arguments<'_>) {
+    print_to(Destination::Stdout, args);
+    write_bytes(Destination::Stdout, b"\n");
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Scoped debug logging
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Default visibility of a [`ScopedLogger`]: whether it emits without
+/// `BUN_DEBUG_${TAG}=1` set.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Visibility {
+    /// Hide logs for this scope by default.
+    Hidden,
+    /// Show logs for this scope by default.
+    Visible,
+}
+
+/// Runtime state for one scoped logger. One static instance per `declare_scope!`.
+pub struct ScopedLogger {
+    // As-declared (`stringify!`) casing; lowered for display via `_LowerTag`,
+    // and env/flag matching is case-insensitive.
+    pub tagname: &'static str,
+    really_disable: AtomicBool,
+    is_visible_once: std::sync::Once,
+}
+
+impl ScopedLogger {
+    pub const fn new(tagname: &'static str, visibility: Visibility) -> Self {
+        Self {
+            tagname,
+            really_disable: AtomicBool::new(matches!(visibility, Visibility::Hidden)),
+            is_visible_once: std::sync::Once::new(),
+        }
+    }
+
+    fn evaluate_is_visible(&self) {
+        // BUN_DEBUG_<tagname> — tag length is uncapped, so size the buffer
+        // from the tag instead of a fixed `[u8; 64]`.
+        let tag = self.tagname.as_bytes();
+        let prefix = b"BUN_DEBUG_";
+        let key_len = prefix.len() + tag.len();
+        let mut env_key = vec![0u8; key_len + 1]; // +1 NUL
+        env_key[..prefix.len()].copy_from_slice(prefix);
+        env_key[prefix.len()..key_len].copy_from_slice(tag);
+        let key = crate::ZStr::from_slice_with_nul(&env_key);
+
+        if let Some(val) = crate::getenv_z_any_case(key) {
+            self.really_disable.store(val == b"0", Ordering::Relaxed);
+        } else if let Some(val) = env_var::BUN_DEBUG_ALL.get() {
+            self.really_disable.store(!val, Ordering::Relaxed);
+        } else if let Some(val) = env_var::BUN_DEBUG_QUIET_LOGS.get() {
+            self.really_disable.store(
+                self.really_disable.load(Ordering::Relaxed) || val,
+                Ordering::Relaxed,
+            );
+        } else {
+            // --debug-<tagname> / --debug-all
+            let pfx = b"--debug-";
+            let mut flag = vec![0u8; pfx.len() + tag.len()];
+            flag[..pfx.len()].copy_from_slice(pfx);
+            flag[pfx.len()..].copy_from_slice(tag);
+            let flag_slice = flag.as_slice();
+            for arg in argv() {
+                if strings::eql_case_insensitive_ascii(arg, flag_slice, true)
+                    || strings::eql_case_insensitive_ascii(arg, b"--debug-all", true)
+                {
+                    self.really_disable.store(false, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        if !Environment::ENABLE_LOGS {
+            return false;
+        }
+        self.is_visible_once
+            .call_once(|| self.evaluate_is_visible());
+        !self.really_disable.load(Ordering::Relaxed)
+    }
+
+    /// Debug-only logs which should not appear in release mode
+    /// To enable a specific log at runtime, set the environment variable
+    ///   BUN_DEBUG_${TAG} to 1
+    /// For example, to enable the "foo" log, set the environment variable
+    ///   BUN_DEBUG_foo=1
+    /// To enable all logs, set the environment variable
+    ///   BUN_DEBUG_ALL=1
+    // The line buffer is 4 KB of stack; keep that frame out of the callers.
+    #[inline(never)]
+    pub fn log(&self, args: fmt::Arguments<'_>) {
+        if !Environment::ENABLE_LOGS {
+            return;
+        }
+        if !SOURCE_SET.get() {
+            return;
+        }
+        if scoped_debug_writer::DISABLE_INSIDE_LOG.get() > 0 {
+            return;
+        }
+        // MOVE_DOWN: bun_crash_handler::is_panicking → bun_core (move-in pass).
+        if crate::is_panicking() {
+            return;
+        }
+
+        let _guard = scoped_debug_writer::DisableGuard::new();
+
+        if !self.is_visible() {
+            return;
+        }
+
+        // Format the whole line first, then hand it to the fd in one write,
+        // so lines from other scopes and threads cannot land inside it.
+        // `LineBuffer` never fails; an `Err` here is a `Display` impl that
+        // gave up, and the line keeps what it produced.
+        let mut line = scoped_debug_writer::LineBuffer::new();
+        let _ = fmt::Write::write_fmt(&mut line, args);
+
+        let fd = scoped_fd();
+        let _lock = scoped_debug_writer::WRITE_LOCK.lock();
+        if crate::__bun_sys_write_all_to_stdio(fd, line.as_bytes()).is_err() {
+            // Write failure → disable scope.
+            self.really_disable.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Declare a scoped logger. Expands to a `static SCOPE: ScopedLogger`.
+///
+/// ```ignore
+/// declare_scope!(EventLoop, hidden);
+/// scoped_log!(EventLoop, "tick {}", n);
+/// ```
+#[macro_export]
+macro_rules! declare_scope {
+    ($name:ident, hidden) => {
+        // `unreachable_pub`: the generated static must stay `pub` for callers
+        // in downstream crates; allow it at every expansion site.
+        #[allow(non_upper_case_globals, unreachable_pub)]
+        pub static $name: $crate::output::ScopedLogger = $crate::output::ScopedLogger::new(
+            // Matching is case-insensitive and display lowering happens via
+            // `_LowerTag`.
+            stringify!($name),
+            $crate::output::Visibility::Hidden,
+        );
+    };
+    ($name:ident, visible) => {
+        #[allow(non_upper_case_globals, unreachable_pub)]
+        pub static $name: $crate::output::ScopedLogger = $crate::output::ScopedLogger::new(
+            stringify!($name),
+            $crate::output::Visibility::Visible,
+        );
+    };
+}
+
+/// `bun.Output.scoped(.X, vis)("fmt", .{args})` → `scoped_log!(X, "fmt", args...)`
+///
+/// MUST gate arg evaluation: expands to a dead branch in release builds.
+#[macro_export]
+macro_rules! scoped_log {
+    ($scope:path, $fmt:expr $(, $arg:expr)* $(,)?) => {
+        // Gate on `env::IS_DEBUG` (== `Environment::ENABLE_LOGS`) so release
+        // builds dead-strip the body. Do NOT gate on a Cargo feature — there
+        // is no `debug_logs` feature and §Forbidden bans silent no-ops.
+        if $crate::env::IS_DEBUG && $scope.is_visible() {
+            const __NL: &str = $crate::output::_needs_nl($crate::pretty_fmt!($fmt, false));
+            // Branch on ANSI *before* `format_args!` so each `$arg` evaluates
+            // exactly once.
+            // Prefix `[tag]` is built at runtime from `$scope.tagname` lowercased.
+            if $crate::output::_scoped_use_ansi() {
+                $scope.log(::core::format_args!(
+                    concat!(
+                        "\x1b[0m\x1b[2m[{}]\x1b[0m ",
+                        $crate::pretty_fmt!($fmt, true),
+                        "{}",
+                    ),
+                    $crate::output::_LowerTag($scope.tagname), $($arg,)* __NL
+                ));
+            } else {
+                $scope.log(::core::format_args!(
+                    concat!(
+                        "[{}] ",
+                        $crate::pretty_fmt!($fmt, false),
+                        "{}",
+                    ),
+                    $crate::output::_LowerTag($scope.tagname), $($arg,)* __NL
+                ));
+            }
+        }
+    };
+}
+
+/// Declare a scoped logger static **and** a local forwarding macro in one shot.
+/// Replaces the per-file `declare_scope!(X, vis); macro_rules! log { … }` boilerplate.
+///
+/// ```ignore
+/// bun_core::define_scoped_log!(log, EventLoop, hidden);
+/// log!("tick {}", n);
+/// ```
+///
+/// The two-arg form skips `declare_scope!` and just forwards to an existing
+/// `ScopedLogger` static (by path) — for hand-declared statics
+/// or scopes that live in another module.
+//
+// Nested-macro `$` escaping uses the "`$` token smuggle" so caller crates do
+// NOT need `#![feature(macro_metavar_expr)]`: the public arms forward a
+// literal `$` token to a `(@inner …, $d:tt)` arm, which then writes `$d`
+// where the inner macro wants `$`.
+#[macro_export]
+macro_rules! define_scoped_log {
+    ($mac:ident, $scope:ident, $vis:tt) => {
+        $crate::declare_scope!($scope, $vis);
+        $crate::define_scoped_log!(@inner $mac, $scope, $);
+    };
+    ($mac:ident, $scope:path) => {
+        $crate::define_scoped_log!(@inner $mac, $scope, $);
+    };
+    (@inner $mac:ident, $scope:path, $d:tt) => {
+        #[allow(unused_macros)]
+        macro_rules! $mac {
+            ($d($d arg:tt)*) => { $crate::scoped_log!($scope, $d($d arg)*) };
+        }
+    };
+}
+
+/// `Display` adapter that lowercases an ASCII tag on the fly. Used by
+/// `scoped_log!` so the printed `[tag]` prefix is lowercased without needing a
+/// compile-time lowercasing proc-macro.
+#[doc(hidden)]
+pub struct _LowerTag(pub &'static str);
+impl fmt::Display for _LowerTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self.0.chars() {
+            fmt::Write::write_char(f, c.to_ascii_lowercase())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn up(n: usize) {
+    print(format_args!("\x1B[{}A", n));
+}
+pub fn clear_to_end() {
+    print(format_args!("\x1B[0J"));
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// prettyFmt — compile-time `<tag>` → ANSI substitution
+// ──────────────────────────────────────────────────────────────────────────
+
+// Valid "colors":
+// <black>
+// <blue>
+// <cyan>
+// <green>
+// <bggreen>
+// <magenta>
+// <red>
+// <bgred>
+// <white>
+// <yellow>
+// <b> - bold
+// <d> - dim
+// </r> - reset
+// <r> - reset
+
+pub use ansi::{BOLD, DIM, RESET};
+pub use bun_output_tags::{ansi, ansi_b};
+
+/// Compile-time `<tag>` → ANSI escape rewriter.
+///
+/// This must be a proc-macro because it consumes a string literal and emits
+/// a new string literal usable as a `format_args!` template.
+///
+/// `pretty_fmt!("<red>{s}<r>", true)`  → `"\x1b[31m{}\x1b[0m"`
+/// `pretty_fmt!("<red>{s}<r>", false)` → `"{}"`
+pub use bun_core_macros::pretty_fmt;
+
+/// The colored or the plain expansion of [`pretty_fmt!`], as a `&'static str`. `stdout`, `stderr` or a `bool` says which.
+#[macro_export]
+macro_rules! pretty_str {
+    (stdout, $fmt:expr $(,)?) => {
+        $crate::pretty_str!($crate::output::enable_ansi_colors_stdout(), $fmt)
+    };
+    (stderr, $fmt:expr $(,)?) => {
+        $crate::pretty_str!($crate::output::enable_ansi_colors_stderr(), $fmt)
+    };
+    ($colors:expr, $fmt:expr $(,)?) => {
+        if $colors {
+            $crate::pretty_fmt!($fmt, true)
+        } else {
+            $crate::pretty_fmt!($fmt, false)
+        }
+    };
+}
+
+// ── FmtTuple ──────────────────────────────────────────────────────────────
+// `impl FmtTuple` lets call sites pass `()`, `(a,)`, `(a, b)`, … or a
+// pre-built `fmt::Arguments<'_>` (treated as a single positional).
+
+/// Positional-argument bundle for runtime template substitution.
+pub trait FmtTuple {
+    /// Write the `idx`-th positional into `f`. Returns `false` if `idx` is out
+    /// of range.
+    fn write_nth(&self, idx: usize, f: &mut dyn fmt::Write) -> Result<bool, fmt::Error>;
+    fn len(&self) -> usize;
+}
+impl FmtTuple for () {
+    #[inline]
+    fn write_nth(&self, _: usize, _: &mut dyn fmt::Write) -> Result<bool, fmt::Error> {
+        Ok(false)
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        0
+    }
+}
+impl FmtTuple for fmt::Arguments<'_> {
+    #[inline]
+    fn write_nth(&self, idx: usize, f: &mut dyn fmt::Write) -> Result<bool, fmt::Error> {
+        if idx == 0 {
+            f.write_fmt(*self)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        1
+    }
+}
+impl<T: fmt::Display, const N: usize> FmtTuple for &[T; N] {
+    fn write_nth(&self, idx: usize, f: &mut dyn fmt::Write) -> Result<bool, fmt::Error> {
+        match self.get(idx) {
+            Some(v) => {
+                write!(f, "{}", v)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        N
+    }
+}
+macro_rules! impl_fmt_tuple {
+    ($($idx:tt $T:ident),+) => {
+        impl<$($T: fmt::Display),+> FmtTuple for ($($T,)+) {
+            fn write_nth(&self, idx: usize, f: &mut dyn fmt::Write) -> Result<bool, fmt::Error> {
+                match idx { $( $idx => { write!(f, "{}", self.$idx)?; Ok(true) } )+ _ => Ok(false) }
+            }
+            #[inline] fn len(&self) -> usize { [$($idx),+].len() }
+        }
+    };
+}
+impl_fmt_tuple!(0 A);
+impl_fmt_tuple!(0 A, 1 B);
+impl_fmt_tuple!(0 A, 1 B, 2 C);
+impl_fmt_tuple!(0 A, 1 B, 2 C, 3 D);
+impl_fmt_tuple!(0 A, 1 B, 2 C, 3 D, 4 E);
+impl_fmt_tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F);
+impl_fmt_tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G);
+impl_fmt_tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H);
+
+/// Substitute `{}` / `{s}` / `{d}` / `{any}` / `{f}` placeholders in `template`
+/// with successive entries from `args`. `{{` / `}}` are emitted as literal
+/// braces. The spec inside any other `{...}` is ignored.
+fn substitute_template(template: &str, args: &dyn FmtTuple, f: &mut dyn fmt::Write) -> fmt::Result {
+    let t = template.as_bytes();
+    let mut i = 0usize;
+    let mut argi = 0usize;
+    while i < t.len() {
+        let b = t[i];
+        if b == b'{' {
+            if i + 1 < t.len() && t[i + 1] == b'{' {
+                f.write_str("{")?;
+                i += 2;
+                continue;
+            }
+            // Find closing '}'.
+            let mut j = i + 1;
+            while j < t.len() && t[j] != b'}' {
+                j += 1;
+            }
+            if j < t.len() {
+                // Only the template colors a message, so control characters in a value are escaped.
+                let mut value = crate::fmt::EscapeControlCharsWriter(&mut *f, true);
+                let filled = args.write_nth(argi, &mut value)?;
+                debug_assert!(
+                    filled,
+                    "template has more placeholders than the {} arg(s) passed with it (a format_args! counts as one; pass a tuple): {:?}",
+                    args.len(),
+                    bstr::BStr::new(t),
+                );
+                if filled {
+                    argi += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+        } else if b == b'}' && i + 1 < t.len() && t[i + 1] == b'}' {
+            f.write_str("}")?;
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < t.len() && t[j] != b'{' && t[j] != b'}' {
+            j += 1;
+        }
+        f.write_str(&template[i..j])?;
+        i = j;
+    }
+    Ok(())
+}
+
+/// `Display` adapter pairing a runtime template with a [`FmtTuple`].
+struct TemplateDisplay<'a> {
+    template: &'a str,
+    args: &'a dyn FmtTuple,
+}
+impl fmt::Display for TemplateDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        substitute_template(self.template, self.args, f)
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn enable_color_for(dest: Destination) -> bool {
+    match dest {
+        Destination::Stdout => ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed),
+        Destination::Stderr => ENABLE_ANSI_COLORS_STDERR.load(Ordering::Relaxed),
+    }
+}
+
+/// Returns `"\n"` if `fmt` does not already end in a newline, else `""`, so the
+/// `*ln!` macros never emit a double newline when the caller's template already
+/// ends in one.
+#[doc(hidden)]
+#[inline]
+pub const fn _needs_nl(fmt: &str) -> &'static str {
+    let b = fmt.as_bytes();
+    if b.is_empty() || b[b.len() - 1] != b'\n' {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+/// Exposed for the `scoped_log!` macro so it can pick the colored / plain
+/// branch *before* building `format_args!` (single arg evaluation).
+#[doc(hidden)]
+#[inline]
+pub fn _scoped_use_ansi() -> bool {
+    ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed)
+        && SOURCE_SET.get()
+        && Fd(scoped_debug_writer::SCOPED_FD.load(Ordering::Relaxed)) == raw_writer().handle()
+}
+
+/// Internal: bind each `$arg` exactly once into a `match` tuple, then dispatch
+/// on the per-destination color flag and call `print_to` with the appropriate
+/// `pretty_fmt!`-expanded template.
+///
+/// The recursive `@go` arm zips each user arg with a name from `pool` so the
+/// emitted `match (&a, &b, ..)` pattern can rebind them as plain idents — both
+/// `format_args!` branches then borrow the *same* evaluated values, so a
+/// side-effecting `$arg` runs exactly once and the expression text is not
+/// duplicated into each branch.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pretty_dispatch {
+    // peel: pair next arg with next pool name
+    (@go $dest:expr, $fmt:expr, $tail:tt;
+        bound = [$(($n:ident $v:expr))*];
+        args  = [$a:expr, $($rest:expr,)*];
+        pool  = [$name:ident $($pool:ident)*]
+    ) => {
+        $crate::__pretty_dispatch!(@go $dest, $fmt, $tail;
+            bound = [$(($n $v))* ($name $a)];
+            args  = [$($rest,)*];
+            pool  = [$($pool)*]
+        )
+    };
+    // base — no `\n` tail (`pretty!` / `pretty_error!`)
+    (@go $dest:expr, $fmt:expr, [];
+        bound = [$(($n:ident $v:expr))*];
+        args  = [];
+        pool  = [$($pool:ident)*]
+    ) => {
+        match ($dest, $( &($v), )*) {
+            (__d, $($n,)*) => {
+                if $crate::output::enable_color_for(__d) {
+                    $crate::output::print_to(
+                        __d,
+                        ::core::format_args!($crate::pretty_fmt!($fmt, true) $(, $n)*),
+                    )
+                } else {
+                    $crate::output::print_to(
+                        __d,
+                        ::core::format_args!($crate::pretty_fmt!($fmt, false) $(, $n)*),
+                    )
+                }
+            }
+        }
+    };
+    // base — with conditional `\n` tail (`prettyln!` / `pretty_errorln!`)
+    (@go $dest:expr, $fmt:expr, [$nl:ident];
+        bound = [$(($n:ident $v:expr))*];
+        args  = [];
+        pool  = [$($pool:ident)*]
+    ) => {
+        match ($dest, $( &($v), )*) {
+            (__d, $($n,)*) => {
+                if $crate::output::enable_color_for(__d) {
+                    $crate::output::print_to(
+                        __d,
+                        ::core::format_args!(
+                            ::core::concat!($crate::pretty_fmt!($fmt, true), "{}"),
+                            $($n,)* $nl
+                        ),
+                    )
+                } else {
+                    $crate::output::print_to(
+                        __d,
+                        ::core::format_args!(
+                            ::core::concat!($crate::pretty_fmt!($fmt, false), "{}"),
+                            $($n,)* $nl
+                        ),
+                    )
+                }
+            }
+        }
+    };
+}
+
+/// Entry shim: seed `__pretty_dispatch!` with a fixed name pool (32 slots
+/// covers every `Output.pretty*` call site in the tree) so the recursive zip
+/// can rebind each user arg to a plain ident.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pretty_dispatch_start {
+    ($dest:expr, $fmt:expr, $tail:tt; [$($arg:expr,)*]) => {
+        $crate::__pretty_dispatch!(@go $dest, $fmt, $tail;
+            bound = [];
+            args  = [$($arg,)*];
+            pool  = [__p0 __p1 __p2 __p3 __p4 __p5 __p6 __p7
+                     __p8 __p9 __p10 __p11 __p12 __p13 __p14 __p15
+                     __p16 __p17 __p18 __p19 __p20 __p21 __p22 __p23
+                     __p24 __p25 __p26 __p27 __p28 __p29 __p30 __p31]
+        )
+    };
+}
+
+#[macro_export]
+macro_rules! pretty {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {
+        $crate::__pretty_dispatch_start!(
+            $crate::output::Destination::Stdout, $fmt, []; [$($arg,)*]
+        )
+    };
+}
+
+/// Like Output.println, except it will automatically strip ansi color codes if
+/// the terminal doesn't support them.
+#[macro_export]
+macro_rules! prettyln {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {{
+        // Only append `\n` when the *processed* template doesn't already end in
+        // one — `pretty_fmt!` flattens `concat!`/`stringify!` so wrapper macros
+        // (`note!`, `warn!`, …) that prefix the user template still see the
+        // user's trailing newline and don't emit a second one.
+        const __NL: &str = $crate::output::_needs_nl($crate::pretty_fmt!($fmt, false));
+        $crate::__pretty_dispatch_start!(
+            $crate::output::Destination::Stdout, $fmt, [__NL]; [$($arg,)*]
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! print_errorln {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {{
+        // `:expr` (not `:literal`) so `concat!(..)` templates compile.
+        const __NL: &str = $crate::output::_needs_nl($fmt);
+        $crate::output::print_to(
+            $crate::output::Destination::Stderr,
+            ::core::format_args!(concat!($fmt, "{}"), $($arg,)* __NL),
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! pretty_error {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {
+        $crate::__pretty_dispatch_start!(
+            $crate::output::Destination::Stderr, $fmt, []; [$($arg,)*]
+        )
+    };
+}
+
+/// Print to stderr with ansi color codes automatically stripped out if the
+/// terminal doesn't support them. Text is buffered
+#[macro_export]
+macro_rules! pretty_errorln {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {{
+        const __NL: &str = $crate::output::_needs_nl($crate::pretty_fmt!($fmt, false));
+        $crate::__pretty_dispatch_start!(
+            $crate::output::Destination::Stderr, $fmt, [__NL]; [$($arg,)*]
+        )
+    }};
+}
+
+/// `write!` an `Output.prettyFmt`-style template to an arbitrary `fmt::Write`
+/// sink, branching on a (possibly const-generic) color flag so each branch gets
+/// the proc-macro-expanded literal template.
+///
+/// For `writeFormat`-style impls that take an `enable_ansi_colors: bool`.
+/// The `pretty_fmt!` proc-macro requires a `true`/`false` *literal*, so the
+/// const-generic is dispatched here; only one arm executes at runtime, so each
+/// `$arg` evaluates exactly once.
+#[macro_export]
+macro_rules! write_pretty {
+    ($w:expr, $colors:expr, $fmt:expr $(, $arg:expr)* $(,)?) => {
+        if $colors {
+            ::core::write!($w, $crate::pretty_fmt!($fmt, true) $(, $arg)*)
+        } else {
+            ::core::write!($w, $crate::pretty_fmt!($fmt, false) $(, $arg)*)
+        }
+    };
+}
+
+// ── printCommand ──────────────────────────────────────────────────────────
+
+/// Argument shape accepted by `command`/`commandOut`.
+#[derive(Clone, Copy)]
+pub enum CommandArgv<'a> {
+    List(&'a [&'a [u8]]),
+    Single(&'a [u8]),
+}
+
+fn print_command(argv: CommandArgv<'_>, destination: Destination) {
+    use crate::fmt::escape_control_chars_multiline as shown;
+    macro_rules! pretty_d {
+        ($f:literal $(, $a:expr)*) => {
+            match destination {
+                Destination::Stdout => pretty!($f $(, $a)*),
+                Destination::Stderr => pretty_error!($f $(, $a)*),
+            }
+        };
+    }
+    let printf = |args: fmt::Arguments<'_>| print_to(destination, args);
+
+    match argv {
+        CommandArgv::List(argv) => {
+            pretty_d!("<r><d><magenta>$<r> <d><b>");
+            printf(format_args!("{}", shown(argv[0])));
+            if argv.len() > 1 {
+                for arg in &argv[1..] {
+                    printf(format_args!(" {}", shown(arg)));
+                }
+            }
+            pretty_d!("<r>\n");
+        }
+        CommandArgv::Single(argv) => {
+            pretty_d!("<r><d><magenta>$<r> <d><b>{}<r>\n", shown(argv));
+        }
+    }
+    flush();
+}
+
+pub fn command_out(argv: CommandArgv<'_>) {
+    print_command(argv, Destination::Stdout);
+}
+
+pub fn command(argv: CommandArgv<'_>) {
+    print_command(argv, Destination::Stderr);
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Destination {
+    Stderr,
+    Stdout,
+}
+
+/// `Output.printError` — function form. No `<tag>` rewrite; takes anything
+/// `Display` (so both `format_args!(..)` and bare `&str` call sites compile)
+/// and writes it to stderr without a trailing newline.
+#[inline]
+pub fn print_error(args: impl core::fmt::Display) {
+    print_to(Destination::Stderr, format_args!("{args}"));
+}
+
+/// Function form (the `print_errorln!` macro at crate
+/// root is the compile-time-string variant). Takes anything `Display` so both
+/// `format_args!(..)` and bare `&str` call sites compile; appends `\n`.
+///
+/// NOTE: unlike the macro, this fn form cannot
+/// inspect the template and therefore *always* appends `\n`. Callers
+/// must NOT pass a template that already ends in `\n` or output will contain a
+/// doubled newline. Prefer the `print_errorln!` macro where possible.
+#[inline]
+pub fn print_errorln(args: impl core::fmt::Display) {
+    print_to(Destination::Stderr, format_args!("{args}\n"));
+}
+
+/// `Output.enable_ansi_colors_stdout` — safe relaxed-load wrapper over the
+/// startup-initialized atomic.
+#[inline]
+pub fn enable_ansi_colors_stdout() -> bool {
+    ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed)
+}
+/// `Output.enable_ansi_colors_stderr`.
+#[inline]
+pub fn enable_ansi_colors_stderr() -> bool {
+    ENABLE_ANSI_COLORS_STDERR.load(Ordering::Relaxed)
+}
+
+// ── DebugTimer ────────────────────────────────────────────────────────────
+
+pub struct DebugTimer {
+    #[cfg(debug_assertions)]
+    pub(crate) timer: std::time::Instant,
+}
+
+impl DebugTimer {
+    #[inline]
+    pub fn start() -> DebugTimer {
+        #[cfg(debug_assertions)]
+        {
+            DebugTimer {
+                timer: std::time::Instant::now(),
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            DebugTimer {}
+        }
+    }
+}
+
+impl fmt::Display for DebugTimer {
+    fn fmt(&self, w: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(debug_assertions)]
+        {
+            let ns = self.timer.elapsed().as_nanos() as f64;
+            write!(w, "{:.3}ms", ns / 1_000_000.0)?;
+        }
+        let _ = w;
+        Ok(())
+    }
+}
+
+/// Print a blue note message to stderr
+#[macro_export]
+macro_rules! note {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {
+        // `pretty_errorln!` accepts `:expr` and the `pretty_fmt!` proc-macro
+        // flattens nested `concat!`, so the prefix is folded into the template
+        // at compile time even when `$fmt` is itself a `concat!(..)`.
+        $crate::pretty_errorln!(concat!("<blue>note<r><d>:<r> ", $fmt) $(, $arg)*)
+    };
+}
+
+/// Print a yellow warning message to stderr and flush it.
+#[macro_export]
+macro_rules! warn {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {{
+        $crate::pretty_errorln!(concat!("<yellow>warn<r><d>:<r> ", $fmt) $(, $arg)*);
+        $crate::output::flush();
+    }};
+}
+
+/// Print a yellow warning message, only in debug mode
+#[macro_export]
+macro_rules! debug_warn {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {
+        if $crate::env::IS_DEBUG {
+            $crate::pretty_errorln!(concat!("<yellow>debug warn<r><d>:<r> ", $fmt) $(, $arg)*);
+            $crate::output::flush();
+        }
+    };
+}
+
+/// Print a red error message. The first argument takes an `error_name` value, which can
+/// be an error, a string, or an enum. The error name is converted to a string and displayed
+/// in place of "error:", making it useful to print things like "EACCES: Couldn't open package.json"
+///
+/// Accepts anything
+/// implementing `ErrName` (impl'd for `&[u8]`, `&str`, `bun_core::Error`, `bun_sys::Error`,
+/// and any `#[derive(strum::IntoStaticStr)]` enum).
+///
+/// `fmt` is not searched for `<tag>` markup. Pass `pretty_str!(stderr, "..")` for color.
+//
+// By-value `error_name` is intentional: callers pass `"EACCES"` / `b"tag"` /
+// `bun_core::Error` (Copy) and `bun_sys::Error` (non-Copy, consumed). Taking
+// `&impl ErrName` would force `&"literal"` at every site.
+#[allow(clippy::needless_pass_by_value)] // by-value for call-site ergonomics; see above
+#[inline]
+pub fn err(error_name: impl ErrName, fmt: &str, args: impl FmtTuple) {
+    err_erased(&error_name, fmt, &args);
+}
+
+/// The type-independent body of [`err`], so its several format sites are not
+/// re-instantiated for every `(ErrName, FmtTuple)` pair.
+#[inline(never)]
+fn err_erased(error_name: &dyn ErrName, fmt: &str, args: &dyn FmtTuple) {
+    // Rendered into a `{}` arg: strip a trailing \n, pretty_errorln! adds exactly one.
+    let template = fmt.strip_suffix('\n').unwrap_or(fmt);
+    let body = &TemplateDisplay { template, args };
+
+    if let Some(e) = error_name.as_sys_err_info() {
+        // MOVE_DOWN: bun_sys::coreutils_error_map → bun_core (move-in pass).
+        if let Some(label) = crate::coreutils_error_map::get(e.errno) {
+            pretty_errorln!(
+                "<r><red>{}<r><d>:<r> {}: {} <d>({})<r>",
+                bstr::BStr::new(e.tag_name),
+                bstr::BStr::new(label),
+                body,
+                e.syscall,
+            );
+        } else {
+            pretty_errorln!(
+                "<r><red>{}<r><d>:<r> {} <d>({})<r>",
+                bstr::BStr::new(e.tag_name),
+                body,
+                e.syscall,
+            );
+        }
+        return;
+    }
+
+    pretty_errorln!(
+        "<red>{}<r><d>:<r> {}",
+        bstr::BStr::new(error_name.name()),
+        body
+    );
+}
+
+/// `Output.err(.TAG, fmt, args)` with a bare string tag — e.g.
+/// `Output::err_tag("EACCES", format_args!(...))`. Thin sugar over `err` for
+/// call sites that already hold a fully-formatted body (not a positional
+/// `{}` template).
+#[inline]
+pub fn err_tag(tag: &str, body: core::fmt::Arguments<'_>) {
+    pretty_errorln!("<red>{}<r><d>:<r> {}", tag, body);
+}
+
+/// `Output.errGeneric` — function form. `<red>error<r>:` prefix to stderr with
+/// a template + positional args, as in [`err`].
+#[allow(clippy::needless_pass_by_value)] // by-value for call-site ergonomics, as `err`
+#[inline]
+pub fn err_generic(fmt: &str, args: impl FmtTuple) {
+    err_generic_erased(fmt, &args);
+}
+
+#[inline(never)]
+fn err_generic_erased(fmt: &str, args: &dyn FmtTuple) {
+    let template = fmt.strip_suffix('\n').unwrap_or(fmt);
+    pretty_errorln!(
+        "<r><red>error<r><d>:<r> {}",
+        TemplateDisplay { template, args },
+    );
+}
+
+/// What `err()` needs from a `bun_sys::Error` without naming the type.
+/// Populated by bun_sys's `ErrName` impl (move-in pass).
+#[derive(Clone, Copy)]
+pub struct SysErrInfo {
+    pub tag_name: &'static [u8],
+    pub errno: i32,
+    pub syscall: &'static str,
+}
+
+/// Trait abstracting the error-name shapes accepted by `err()`.
+///
+/// `as_sys_err_info()` replaces the former `as_sys_error() -> Option<&bun_sys::Error>`:
+/// bun_core (T0) can't name `bun_sys::Error` (T1). bun_sys impls `ErrName` for
+/// its own error type (move-in pass) and returns the projected info here.
+pub trait ErrName {
+    fn name(&self) -> &[u8];
+    fn as_sys_err_info(&self) -> Option<SysErrInfo> {
+        None
+    }
+}
+impl ErrName for &str {
+    fn name(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+impl ErrName for &[u8] {
+    fn name(&self) -> &[u8] {
+        self
+    }
+}
+impl ErrName for crate::CrateError {
+    fn name(&self) -> &[u8] {
+        (*self).name().as_bytes()
+    }
+}
+// Higher-tier impls live with their types (orphan rule allows it):
+// `bun_sys::Error` (src/sys/Error.rs) and `SystemErrno` (src/errno/lib.rs).
+// A blanket impl for `T: Into<&'static str>` (strum enums) is coherence-blocked;
+// each enum impls `ErrName` explicitly instead.
+
+// ── ScopedDebugWriter ─────────────────────────────────────────────────────
+
+pub mod scoped_debug_writer {
+    use super::*;
+
+    /// Written once in `stdio::init`, before other threads start, so `Relaxed` suffices.
+    pub(crate) static SCOPED_FD: AtomicFd = AtomicFd::new(0);
+
+    /// Every scope writes to the same fd. Held across the `write(2)` loop of
+    /// one line so a short write cannot let another thread's line in.
+    pub(crate) static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        pub(crate) static DISABLE_INSIDE_LOG: Cell<isize> = const { Cell::new(0) };
+    }
+
+    /// One fully formatted log line. Fits most lines on the stack and spills
+    /// the whole line to the heap when it grows past that, so the caller can
+    /// always write it in one piece.
+    pub(crate) struct LineBuffer {
+        stack: [u8; 4096],
+        len: usize,
+        heap: Vec<u8>,
+    }
+
+    impl LineBuffer {
+        pub(crate) fn new() -> Self {
+            Self {
+                stack: [0; 4096],
+                len: 0,
+                heap: Vec::new(),
+            }
+        }
+
+        pub(crate) fn as_bytes(&self) -> &[u8] {
+            if self.heap.is_empty() {
+                &self.stack[..self.len]
+            } else {
+                &self.heap
+            }
+        }
+    }
+
+    impl fmt::Write for LineBuffer {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            if self.heap.is_empty() {
+                if let Some(dst) = self.stack.get_mut(self.len..self.len + bytes.len()) {
+                    dst.copy_from_slice(bytes);
+                    self.len += bytes.len();
+                    return Ok(());
+                }
+                self.heap.reserve(self.len + bytes.len());
+                self.heap.extend_from_slice(&self.stack[..self.len]);
+            }
+            self.heap.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    /// RAII guard that suppresses scoped logging for the lifetime of the guard.
+    #[must_use]
+    pub(crate) struct DisableGuard(());
+
+    impl DisableGuard {
+        #[inline]
+        pub(crate) fn new() -> Self {
+            DISABLE_INSIDE_LOG.set(DISABLE_INSIDE_LOG.get() + 1);
+            Self(())
+        }
+    }
+
+    impl Drop for DisableGuard {
+        #[inline]
+        fn drop(&mut self) {
+            DISABLE_INSIDE_LOG.set(DISABLE_INSIDE_LOG.get() - 1);
+        }
+    }
+}
+
+pub fn disable_scoped_debug_writer() {
+    scoped_debug_writer::DISABLE_INSIDE_LOG.set(scoped_debug_writer::DISABLE_INSIDE_LOG.get() + 1);
+}
+
+fn init_scoped_debug_writer_at_startup() {
+    debug_assert!(SOURCE_SET.get());
+
+    if let Some(path) = env_var::BUN_DEBUG.get() {
+        if !path.is_empty() && path != b"0" && path != b"false" {
+            let pid = crate::ffi::getpid().to_string();
+            let path_fmt = strings::replace_owned(path, b"{pid}", pid.as_bytes());
+
+            let fd: Fd = match crate::__bun_sys_create_file(Fd::cwd(), &path_fmt) {
+                Ok(fd) => fd,
+                Err(open_err) => panic(format_args!(
+                    "Failed to open file for debug output: {} ({})",
+                    bstr::BStr::new(open_err.name()),
+                    bstr::BStr::new(path),
+                )),
+            };
+            scoped_debug_writer::SCOPED_FD.store(fd.0, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    scoped_debug_writer::SCOPED_FD.store(Source::get().stream.fd().0, Ordering::Relaxed);
+}
+
+fn scoped_fd() -> Fd {
+    // All callers are already gated on `Environment::ENABLE_LOGS`; this is a
+    // Debug-build self-check (release-asan/release-assertions enable
+    // `debug_assertions` with `ENABLE_LOGS == false`, so keying on
+    // `debug_assertions` would turn it into a guaranteed abort there).
+    #[cfg(bun_debug)]
+    if !Environment::ENABLE_LOGS {
+        unreachable!("scoped_fd() should only be called in debug mode");
+    }
+    Fd(scoped_debug_writer::SCOPED_FD.load(Ordering::Relaxed))
+}
+
+/// Print a red error message with "error: " as the prefix. For custom prefixes see `err()`
+#[macro_export]
+macro_rules! err_generic {
+    ($fmt:expr $(, $arg:expr)* $(,)?) => {
+        // `pretty_errorln!` accepts `:expr` and `pretty_fmt!` flattens `concat!`,
+        // so the prefix is folded into the template at compile time.
+        $crate::pretty_errorln!(concat!("<r><red>error<r><d>:<r> ", $fmt) $(, $arg)*)
+    };
+}
+
+/// Print a red error message with "error: " as the prefix and a formatted message.
+#[inline]
+pub fn err_fmt(formatter: impl fmt::Display) {
+    err_generic!("{}", formatter);
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Stdin readers (CYCLEBREAK §Dispatch cold path)
+//
+// The concrete `File.Reader` lives in bun_sys; bun_core routes
+// the underlying `read(2)` through `__bun_sys_read` so the
+// `prompt`/`init`/`publish` callers can read stdin without naming bun_sys.
+// ──────────────────────────────────────────────────────────────────────────
+
+static BUFFERED_STDIN: crate::RacyCell<BufferedStdin> = crate::RacyCell::new(BufferedStdin {
+    fd: {
+        #[cfg(windows)]
+        {
+            Fd::INVALID // set in WindowsStdio.init
+        }
+        #[cfg(not(windows))]
+        {
+            Fd::stdin()
+        }
+    },
+    buf: [0; 4096],
+    start: 0,
+    end: 0,
+});
+
+/// `bun.deprecated.BufferedReader(4096, File.Reader)` over the process stdin.
+/// Layout is local to bun_core; bun_sys never casts into this (it only fills
+/// `.fd` during Windows startup).
+#[repr(C)]
+pub struct BufferedStdin {
+    pub(crate) fd: Fd,
+    pub(crate) buf: [u8; 4096],
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+impl BufferedStdin {
+    /// Fill `dest` from the buffer, refilling from
+    /// the underlying fd until `dest` is full or EOF. Returns `Ok(0)` on EOF.
+    ///
+    /// Matches std `BufferedReader.read` fill-to-completion semantics
+    /// (loops on the underlying fd), not POSIX partial-read.
+    pub fn read(&mut self, dest: &mut [u8]) -> crate::CrateResult<usize> {
+        let mut written: usize = 0;
+        loop {
+            let current = &self.buf[self.start..self.end];
+            if !current.is_empty() {
+                let n = current.len().min(dest.len() - written);
+                dest[written..written + n].copy_from_slice(&current[..n]);
+                self.start += n;
+                written += n;
+                if written == dest.len() {
+                    return Ok(written);
+                }
+            }
+            let remaining = dest.len() - written;
+            if remaining >= self.buf.len() {
+                // Large dest tail: bypass the buffer.
+                let n = crate::__bun_sys_read(self.fd, &mut dest[written..])?;
+                if n == 0 {
+                    return Ok(written);
+                }
+                written += n;
+                if written == dest.len() {
+                    return Ok(written);
+                }
+                continue;
+            }
+            self.end = crate::__bun_sys_read(self.fd, &mut self.buf)?;
+            self.start = 0;
+            if self.end == 0 {
+                return Ok(written);
+            }
+        }
+    }
+
+    /// Read one byte — `Err` on I/O error *or* EOF (`EndOfStream`).
+    pub fn read_byte(&mut self) -> crate::CrateResult<u8> {
+        if self.start < self.end {
+            let b = self.buf[self.start];
+            self.start += 1;
+            return Ok(b);
+        }
+        let mut one = [0u8; 1];
+        match self.read(&mut one)? {
+            0 => Err(crate::CrateError::EndOfStream),
+            _ => Ok(one[0]),
+        }
+    }
+
+    /// Appends bytes (not
+    /// including `delimiter`) into `out`; errors with `StreamTooLong`
+    /// semantics if `out.len()` would exceed `max_size`.
+    pub(crate) fn read_until_delimiter_array_list(
+        &mut self,
+        out: &mut Vec<u8>,
+        delimiter: u8,
+        max_size: usize,
+    ) -> crate::CrateResult<()> {
+        out.clear();
+        loop {
+            if out.len() >= max_size {
+                return Err(crate::CrateError::StreamTooLong);
+            }
+            let b = self.read_byte()?;
+            if b == delimiter {
+                return Ok(());
+            }
+            out.push(b);
+        }
+    }
+}
+
+/// Unbuffered stdin byte reader.
+/// Each `take_byte` is a 1-byte blocking read on the process stdin.
+pub struct StdinReader {
+    fd: Fd,
+}
+
+impl StdinReader {
+    /// Read one byte — `Err` on I/O error *or* EOF.
+    #[inline]
+    pub fn take_byte(&mut self) -> crate::CrateResult<u8> {
+        let mut one = [0u8; 1];
+        match crate::__bun_sys_read(self.fd, &mut one)? {
+            0 => Err(crate::CrateError::EndOfStream),
+            _ => Ok(one[0]),
+        }
+    }
+}
+
+/// Fresh, unbuffered stdin
+/// reader. Used by `alert()`/`confirm()` which read a handful of bytes.
+#[inline]
+pub fn stdin_reader() -> StdinReader {
+    StdinReader { fd: Fd::stdin() }
+}
+
+/// `bun.Output.buffered_stdin` — raw pointer to the process-global 4 KiB
+/// buffered stdin. Used by `prompt()`/`bun init`/`bun publish` line reads.
+///
+/// Returns `*mut` (not `&'static mut`) to avoid handing out two live aliasing
+/// `&mut` to the same static (PORTING.md §Forbidden); callers materialise the
+/// `&mut` at the use site.
+///
+/// SAFETY: the static is single-threaded by construction (only ever touched
+/// from the main JS/CLI thread while blocked on user input).
+#[inline]
+pub fn buffered_stdin() -> *mut BufferedStdin {
+    BUFFERED_STDIN.get()
+}
+
+/// `bun.Output.buffered_stdin.reader()` — same accessor as [`buffered_stdin`].
+#[inline]
+pub fn buffered_stdin_reader() -> *mut BufferedStdin {
+    buffered_stdin()
+}
+
+/// Convenience for `bun.Output.buffered_stdin.reader().readUntilDelimiterArrayList`.
+#[inline]
+pub fn buffered_stdin_read_until_delimiter(
+    out: &mut Vec<u8>,
+    delimiter: u8,
+    max_size: usize,
+) -> crate::CrateResult<()> {
+    // SAFETY: single-threaded static; only live `&mut` for this call's duration.
+    unsafe { (*buffered_stdin()).read_until_delimiter_array_list(out, delimiter, max_size) }
+}
+
+/// https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036
+pub const SYNCHRONIZED_START: &str = "\x1b[?2026h";
+
+/// https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036
+pub const SYNCHRONIZED_END: &str = "\x1b[?2026l";
+
+/// https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036
+pub fn synchronized() -> Synchronized {
+    #[cfg(unix)]
+    {
+        print(format_args!("{}", SYNCHRONIZED_START));
+    }
+    Synchronized(())
+}
+
+#[must_use]
+pub struct Synchronized(());
+
+impl Drop for Synchronized {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            print(format_args!("{}", SYNCHRONIZED_END));
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_macro_tests {
+    //! Compile-shape regression tests for the `pretty*!`/`note!`/`warn!`/
+    //! `debug!` wrapper macros. These don't drive a live `Source` (no I/O);
+    //! they assert that the macros *expand* for the expected call shapes
+    //! and that the `*ln!` newline guard const-evaluates correctly.
+    use super::_needs_nl;
+    use bun_core_macros::pretty_fmt;
+
+    /// `note!`/`warn!`/`debug!` must accept a `concat!(..)` template. The
+    /// `:literal` matcher rejected this; `:expr` + proc-macro `concat!`
+    /// flattening makes it compile.
+    #[test]
+    fn prefix_wrappers_accept_concat() {
+        if false {
+            crate::note!(concat!("from ", "two parts {}"), 1);
+            crate::warn!(concat!("w ", "{}"), 2);
+            crate::debug!(concat!("d ", "{}"), 3);
+            crate::debug_warn!(concat!("dw"));
+            crate::err_generic!(concat!("e ", "{}"), 4);
+            // …and still accept plain literals.
+            crate::note!("plain {}", 1);
+            crate::warn!("plain");
+        }
+    }
+
+    /// `pretty!`/`pretty_error!`/`prettyln!`/`pretty_errorln!` bind each arg
+    /// once into a `match` tuple; a side-effecting block arg must therefore be
+    /// usable, and a moved non-`Copy` value must remain usable afterwards
+    /// (the macro takes `&($arg)`, never moves).
+    #[test]
+    fn pretty_binds_args_once() {
+        if false {
+            let mut n = 0i32;
+            crate::pretty!("{}", {
+                n += 1;
+                n
+            });
+
+            let s = String::from("x");
+            crate::pretty_errorln!("{} {}", s, s.len());
+            // `s` was borrowed, not moved, by the match-tuple binding.
+            drop(s);
+
+            crate::prettyln!("{} {} {}", 1, "two", 3.0);
+            crate::pretty_error!("<r>{}", 0);
+        }
+    }
+
+    /// `*ln!` macros must not append a second `\n` when the template already
+    /// ends in one. The guard runs on the *processed* template (`pretty_fmt!`
+    /// flattens `concat!`), so a wrapper-prefixed template that ends in `\n`
+    /// still suppresses the extra newline.
+    #[test]
+    fn ln_macros_suppress_double_newline() {
+        // Direct templates.
+        const A: &str = _needs_nl(pretty_fmt!("hello\n", false));
+        assert_eq!(A, "");
+        const B: &str = _needs_nl(pretty_fmt!("hello", false));
+        assert_eq!(B, "\n");
+        // `note!("hi\n")` → `pretty_errorln!(concat!("<blue>note<r><d>:<r> ", "hi\n"))`
+        const C: &str = _needs_nl(pretty_fmt!(concat!("<blue>note<r><d>:<r> ", "hi\n"), false));
+        assert_eq!(C, "", "note!(\"hi\\n\") would double-newline");
+        // Trailing reset tag does not defeat the guard (the stripped template
+        // is what's checked).
+        const D: &str = _needs_nl(pretty_fmt!("done<r>\n", false));
+        assert_eq!(D, "");
+    }
+}
+
+#[cfg(test)]
+mod pretty_fmt_tests {
+    //! Guards against `pretty_fmt!` leaking raw `<r>`/`<b>` markup into help text.
+    use super::{RESET, TemplateDisplay};
+    use bun_core_macros::pretty_fmt;
+
+    #[test]
+    fn reset_tag_emits_ansi_or_nothing() {
+        assert_eq!(pretty_fmt!("<r>", true), RESET);
+        assert_eq!(pretty_fmt!("<r>", false), "");
+        assert_eq!(pretty_fmt!("</b>", true), RESET);
+        assert_eq!(pretty_fmt!("</b>", false), "");
+    }
+
+    #[test]
+    fn color_tags_emit_ansi() {
+        assert_eq!(pretty_fmt!("<red>x<r>", true), "\x1b[31mx\x1b[0m");
+        assert_eq!(pretty_fmt!("<red>x<r>", false), "x");
+        assert_eq!(
+            pretty_fmt!("<b><green>bun<r>", true),
+            "\x1b[1m\x1b[32mbun\x1b[0m"
+        );
+        assert_eq!(pretty_fmt!("<b><green>bun<r>", false), "bun");
+    }
+
+    #[test]
+    fn escaped_angle_brackets_survive() {
+        // `\<folder\>` must round-trip to literal `<folder>` and never be
+        // mistaken for a tag.
+        assert_eq!(pretty_fmt!("\\<folder\\>", true), "<folder>");
+        assert_eq!(pretty_fmt!("\\<folder\\>", false), "<folder>");
+    }
+
+    #[test]
+    fn format_specs_with_angle_brackets_pass_through() {
+        // `{:<16}` / `{:>.2}` contain `<`/`>` *inside* a format spec — the
+        // brace scanner must shield them from the tag parser.
+        assert_eq!(pretty_fmt!("<d>{:<16}<r>", true), "\x1b[2m{:<16}\x1b[0m");
+        assert_eq!(pretty_fmt!("<d>{:<16}<r>", false), "{:<16}");
+        assert_eq!(pretty_fmt!("<b>{:>.2}ms<r>", false), "{:>.2}ms");
+    }
+
+    #[test]
+    fn zig_spec_rewrites() {
+        assert_eq!(pretty_fmt!("{s}", true), "{}");
+        assert_eq!(pretty_fmt!("{d}", true), "{}");
+        assert_eq!(pretty_fmt!("{any}", true), "{:?}");
+        assert_eq!(pretty_fmt!("{?}", true), "{:?}");
+    }
+
+    #[test]
+    fn concat_and_stringify_inputs() {
+        assert_eq!(
+            pretty_fmt!(concat!("<r><d>[", stringify!(http), "]<r> "), true),
+            "\x1b[0m\x1b[2m[http]\x1b[0m ",
+        );
+    }
+
+    #[test]
+    fn a_template_preserves_multibyte_utf8() {
+        let render = |colors: bool| {
+            let template = crate::pretty_str!(colors, "<cyan>↑<r> {s} →<r> {s}");
+            TemplateDisplay {
+                template,
+                args: &("a", "<b>"),
+            }
+            .to_string()
+        };
+        assert_eq!(render(false), "↑ a → <b>");
+        assert_eq!(render(true), "\x1b[36m↑\x1b[0m a →\x1b[0m <b>");
+    }
+
+    #[test]
+    fn no_raw_tags_leak_into_help_header() {
+        // First line of `bun --help` — must contain no `<r>` / `<b>` literals.
+        const ON: &str = pretty_fmt!(
+            "<r><b><magenta>Bun<r> is a fast JavaScript runtime, package manager, bundler, and test runner. <d>({s})<r>\n",
+            true
+        );
+        const OFF: &str = pretty_fmt!(
+            "<r><b><magenta>Bun<r> is a fast JavaScript runtime, package manager, bundler, and test runner. <d>({s})<r>\n",
+            false
+        );
+        assert!(!ON.contains("<r>"), "raw <r> leaked: {ON:?}");
+        assert!(!ON.contains("<b>"), "raw <b> leaked: {ON:?}");
+        assert!(ON.contains("\x1b["), "no ANSI emitted: {ON:?}");
+        assert_eq!(
+            OFF,
+            "Bun is a fast JavaScript runtime, package manager, bundler, and test runner. ({})\n",
+        );
+    }
+}

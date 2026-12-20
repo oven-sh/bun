@@ -1,0 +1,16 @@
+[package]
+name = "bun_alloc"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+bun_dispatch.workspace = true
+bun_malloc.workspace = true
+bun_wyhash.workspace = true

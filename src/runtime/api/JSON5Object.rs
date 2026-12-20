@@ -1,0 +1,389 @@
+use bun_collections::HashMap;
+use bun_core::StackCheck;
+use bun_core::String as BunString;
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, wtf};
+use bun_parsers::json5;
+
+pub(crate) fn stringify<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    replacer: JsLocal<'a>,
+    space: JsLocal<'a>,
+) -> JsResult<JSValue> {
+    let global = cx.global();
+    let (value, replacer, space_value) = (value.to_js(), replacer.to_js(), space.to_js());
+
+    if value.is_undefined() || value.is_symbol() || value.is_function() {
+        return Ok(JSValue::UNDEFINED);
+    }
+
+    if !replacer.is_undefined_or_null() {
+        return Err(global.throw(format_args!(
+            "JSON5.stringify does not support the replacer argument"
+        )));
+    }
+
+    let mut stringifier = Stringifier::init(global, space_value)?;
+
+    if let Err(err) = stringifier.stringify_value(global, value) {
+        return match err {
+            StringifyError::Js(js_err) => Err(js_err),
+            StringifyError::StackOverflow => Err(global.throw_stack_overflow()),
+        };
+    }
+
+    stringifier.builder.to_string(global)
+}
+
+pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
+    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
+    // defined and not set. What throws returns without reading `input` again.
+    let global = unsafe { heap.global() };
+    super::with_text_format_source(global, input, b"input.json5", |bump, log, source| {
+        let root =
+            match json5::JSON5Parser::parse(source, log, bump) {
+                Ok(r) => r,
+                Err(json5::ExternalError::OutOfMemory) => return Err(JsError::OutOfMemory),
+                Err(json5::ExternalError::StackOverflow) => {
+                    return Err(global.throw_stack_overflow());
+                }
+                Err(json5::ExternalError::SyntaxError) => {
+                    if !log.msgs.is_empty() {
+                        let first_msg = &log.msgs.get_mut()[0];
+                        return Err(global.throw_value(global.create_syntax_error_instance(
+                            format_args!(
+                                "JSON5 Parse error: {}",
+                                bstr::BStr::new(&first_msg.data.text),
+                            ),
+                        )));
+                    }
+                    return Err(global.throw_value(global.create_syntax_error_instance(
+                        format_args!("JSON5 Parse error: Unable to parse JSON5 string",),
+                    )));
+                }
+            };
+
+        super::expr_to_js(root, global)
+    })
+}
+
+struct Stringifier {
+    stack_check: StackCheck,
+    builder: wtf::StringBuilder,
+    indent: usize,
+    space: Space,
+    // NOTE: `JSValue` keys live on the heap here, but every entry is also
+    // live on the native stack via the `stringify_value` recursion chain, so the
+    // conservative GC scan keeps them alive.
+    visiting: HashMap<JSValue, ()>,
+}
+
+#[derive(Debug)]
+enum StringifyError {
+    Js(JsError),
+    StackOverflow,
+}
+
+impl From<JsError> for StringifyError {
+    fn from(e: JsError) -> Self {
+        StringifyError::Js(e)
+    }
+}
+
+type StringifyResult<T> = Result<T, StringifyError>;
+
+/// `JSON.stringify`'s `space`.
+pub(super) enum Space {
+    Minified,
+    Number(u32),
+    /// +1 WTF ref owned for the lifetime of the `Stringifier`.
+    Str(bun_core::String),
+}
+
+impl Space {
+    #[inline(always)]
+    pub(super) fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
+        let space = space_value.unwrap_boxed_primitive(global)?;
+        if let Some(num_f) = space.get_number() {
+            // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).
+            // toInt32() wraps large values and Infinity to 0, which is wrong.
+            if num_f.is_nan() || num_f < 1.0 {
+                // handles NaN, -Infinity, 0, negatives
+                return Ok(Space::Minified);
+            }
+            return Ok(Space::Number(if num_f > 10.0 { 10 } else { num_f as u32 }));
+        }
+        if space.is_string() {
+            let str = space.to_bun_string(global)?;
+            if str.length() == 0 {
+                return Ok(Space::Minified);
+            }
+            return Ok(Space::Str(str));
+        }
+        Ok(Space::Minified)
+    }
+}
+
+impl Stringifier {
+    fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Stringifier> {
+        Ok(Stringifier {
+            stack_check: StackCheck::init(),
+            builder: wtf::StringBuilder::init(),
+            indent: 0,
+            space: Space::init(global, space_value)?,
+            visiting: HashMap::default(),
+        })
+    }
+
+    fn stringify_value(&mut self, global: &JSGlobalObject, value: JSValue) -> StringifyResult<()> {
+        if !self.stack_check.is_safe_to_recurse() {
+            return Err(StringifyError::StackOverflow);
+        }
+
+        let unwrapped = value.unwrap_boxed_primitive(global)?;
+
+        if unwrapped.is_null() {
+            self.builder.append_latin1(b"null");
+            return Ok(());
+        }
+
+        if let Some(num) = unwrapped.get_number() {
+            if let Some(int) = unwrapped.get_int32() {
+                self.builder.append_int(int);
+                return Ok(());
+            }
+            if num.is_infinite() && num.is_sign_negative() {
+                self.builder.append_latin1(b"-Infinity");
+            } else if num.is_infinite() {
+                self.builder.append_latin1(b"Infinity");
+            } else if num.is_nan() {
+                self.builder.append_latin1(b"NaN");
+            } else {
+                self.builder.append_double(num);
+            }
+            return Ok(());
+        }
+
+        if unwrapped.is_big_int() {
+            return Err(global
+                .throw(format_args!("JSON5.stringify cannot serialize BigInt"))
+                .into());
+        }
+
+        if let Some(boolean) = unwrapped.get_boolean() {
+            self.builder
+                .append_latin1(if boolean { b"true" } else { b"false" });
+            return Ok(());
+        }
+
+        if unwrapped.is_string() {
+            let str = unwrapped.to_bun_string(global)?;
+            self.append_quoted_string(&str);
+            return Ok(());
+        }
+
+        // Object or array — check for circular references.
+        if self.visiting.insert(unwrapped, ()).is_some() {
+            return Err(global
+                .throw(format_args!("Converting circular structure to JSON5"))
+                .into());
+        }
+        // NOTE: a scopeguard here would hold `&mut self.visiting` across the recursive
+        // `&mut self` calls below, so remove manually after the call instead.
+        let result = if unwrapped.is_array() {
+            self.stringify_array(global, unwrapped)
+        } else {
+            self.stringify_object(global, unwrapped)
+        };
+
+        self.visiting.remove(&unwrapped);
+        result
+    }
+
+    fn stringify_array(&mut self, global: &JSGlobalObject, value: JSValue) -> StringifyResult<()> {
+        let mut iter = value.array_iterator(global)?;
+
+        if iter.len == 0 {
+            self.builder.append_latin1(b"[]");
+            return Ok(());
+        }
+
+        self.builder.append_lchar(b'[');
+
+        match self.space {
+            Space::Minified => {
+                let mut first = true;
+                while let Some(item) = iter.next()? {
+                    if !first {
+                        self.builder.append_lchar(b',');
+                    }
+                    first = false;
+                    if item.is_undefined() || item.is_symbol() || item.is_function() {
+                        self.builder.append_latin1(b"null");
+                    } else {
+                        self.stringify_value(global, item)?;
+                    }
+                }
+            }
+            Space::Number(_) | Space::Str(_) => {
+                self.indent += 1;
+                let mut first = true;
+                while let Some(item) = iter.next()? {
+                    if !first {
+                        self.builder.append_lchar(b',');
+                    }
+                    first = false;
+                    self.newline();
+                    if item.is_undefined() || item.is_symbol() || item.is_function() {
+                        self.builder.append_latin1(b"null");
+                    } else {
+                        self.stringify_value(global, item)?;
+                    }
+                }
+                // Trailing comma
+                self.builder.append_lchar(b',');
+                self.indent -= 1;
+                self.newline();
+            }
+        }
+
+        self.builder.append_lchar(b']');
+        Ok(())
+    }
+
+    fn stringify_object(&mut self, global: &JSGlobalObject, value: JSValue) -> StringifyResult<()> {
+        let iter = jsc::JSPropertyIterator::init(
+            global,
+            value.to_object(global)?,
+            jsc::JSPropertyIteratorOptions {
+                skip_empty_name: false,
+                include_value: true,
+                ..Default::default()
+            },
+        )?;
+
+        if iter.len == 0 {
+            self.builder.append_latin1(b"{}");
+            return Ok(());
+        }
+
+        self.builder.append_lchar(b'{');
+
+        match self.space {
+            Space::Minified => {
+                let mut first = true;
+                while let Some((prop_name, value)) = iter.next()? {
+                    if value.is_undefined() || value.is_symbol() || value.is_function() {
+                        continue;
+                    }
+                    if !first {
+                        self.builder.append_lchar(b',');
+                    }
+                    first = false;
+                    self.append_key(&prop_name);
+                    self.builder.append_lchar(b':');
+                    self.stringify_value(global, value)?;
+                }
+            }
+            Space::Number(_) | Space::Str(_) => {
+                self.indent += 1;
+                let mut first = true;
+                while let Some((prop_name, value)) = iter.next()? {
+                    if value.is_undefined() || value.is_symbol() || value.is_function() {
+                        continue;
+                    }
+                    if !first {
+                        self.builder.append_lchar(b',');
+                    }
+                    first = false;
+                    self.newline();
+                    self.append_key(&prop_name);
+                    self.builder.append_latin1(b": ");
+                    self.stringify_value(global, value)?;
+                }
+                self.indent -= 1;
+                if !first {
+                    // Trailing comma
+                    self.builder.append_lchar(b',');
+                    self.newline();
+                }
+            }
+        }
+
+        self.builder.append_lchar(b'}');
+        Ok(())
+    }
+
+    fn append_key(&mut self, name: &BunString) {
+        let is_identifier = 'is_identifier: {
+            if name.length() == 0 {
+                break 'is_identifier false;
+            }
+            if !json5::identifier::is_identifier_start(u32::from(name.char_at(0))) {
+                break 'is_identifier false;
+            }
+            for i in 1..name.length() {
+                if !json5::identifier::is_identifier_part(u32::from(name.char_at(i))) {
+                    break 'is_identifier false;
+                }
+            }
+            true
+        };
+
+        if is_identifier {
+            self.builder.append_string(name);
+        } else {
+            self.append_quoted_string(name);
+        }
+    }
+
+    fn append_quoted_string(&mut self, str: &BunString) {
+        self.builder.append_lchar(b'\'');
+        for i in 0..str.length() {
+            let c = str.char_at(i);
+            match c {
+                0x00 => self.builder.append_latin1(b"\\0"),
+                0x08 => self.builder.append_latin1(b"\\b"),
+                0x09 => self.builder.append_latin1(b"\\t"),
+                0x0a => self.builder.append_latin1(b"\\n"),
+                0x0b => self.builder.append_latin1(b"\\v"),
+                0x0c => self.builder.append_latin1(b"\\f"),
+                0x0d => self.builder.append_latin1(b"\\r"),
+                0x27 => self.builder.append_latin1(b"\\'"), // single quote
+                0x5c => self.builder.append_latin1(b"\\\\"), // backslash
+                0x2028 => self.builder.append_latin1(b"\\u2028"),
+                0x2029 => self.builder.append_latin1(b"\\u2029"),
+                0x01..=0x07 | 0x0e..=0x1f | 0x7f => {
+                    // Other control chars → \xHH
+                    self.builder.append_latin1(b"\\x");
+                    self.builder
+                        .append_lchar(bun_core::fmt::hex_char_lower((c >> 4) as u8));
+                    self.builder
+                        .append_lchar(bun_core::fmt::hex_char_lower(c as u8));
+                }
+                _ => self.builder.append_uchar(c),
+            }
+        }
+        self.builder.append_lchar(b'\'');
+    }
+
+    fn newline(&mut self) {
+        match &self.space {
+            Space::Minified => {}
+            Space::Number(space_num) => {
+                self.builder.append_lchar(b'\n');
+                for _ in 0..(self.indent * (*space_num as usize)) {
+                    self.builder.append_lchar(b' ');
+                }
+            }
+            Space::Str(space_str) => {
+                self.builder.append_lchar(b'\n');
+                let clamped = space_str.trunc(10);
+                for _ in 0..self.indent {
+                    self.builder.append_string(&clamped);
+                }
+            }
+        }
+    }
+}

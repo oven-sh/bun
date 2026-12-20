@@ -1,0 +1,211 @@
+---
+title: "bun update"
+description: "Update dependencies to the newest versions their ranges allow"
+---
+
+import Update from "/snippets/cli/update.mdx";
+
+<Note>To upgrade your Bun CLI version, see [`bun upgrade`](/installation#upgrading).</Note>
+
+`bun update` (alias `bun up`) updates every dependency, direct and transitive, to the newest version allowed by the ranges that request it. It then rewrites `package.json` and `bun.lock`. To ignore your declared ranges, use [`--latest`](#--latest).
+
+```sh terminal icon="terminal"
+bun update
+```
+
+To update specific packages, pass their names. Names can be glob patterns, and `!` excludes:
+
+```sh terminal icon="terminal"
+bun update zod
+bun update jquery@3            # move the package.json entry to the newest 3.x
+bun update '@types/*'
+bun update '@babel/*' '!@babel/core'
+```
+
+`bun update <package>` updates `<package>` everywhere it appears in `bun.lock` and leaves everything else alone. This works for transitive dependencies too — `bun update caniuse-lite` picks up a nested fix without adding it to your `package.json`. A name that isn't in `bun.lock` is an error.
+
+Updated packages appear in the install summary as `↑ name old → new`, with `(v3.0.0 available)` when a newer major is out of range. Use `--dry-run` to preview.
+
+### How `package.json` is rewritten
+
+- `^1.1.0` → `^1.2.0`, `~1.1.0` → `~1.1.5`: Bun keeps the operator. With [`install.exact`](/runtime/bunfig#install-exact) or `--exact`, it writes an exact version instead.
+- Exact versions, tags such as `"latest"` and `"next"`, and other ranges (`*`, `1.x`, `>=1.0.0`) stay as written, and only `bun.lock` moves. `--latest` rewrites them.
+- For a `catalog:` dependency, Bun updates the catalog entry in the root `package.json`.
+- A `peerDependencies` range, and a catalog entry that a `catalog:` peer uses, never become an exact version. `bun update --latest` without names rewrites a peer range that already allows the latest version as a plain `bun update` would, so `>=1.0.0` stays as written.
+- `--no-save` updates `node_modules` only, and leaves `package.json` and `bun.lock` as they are.
+
+### What is held back
+
+- Bun never widens a range: a package that depends on `foo@^1.0.0` never gets `foo@2.x`.
+- Bun doesn't add a version that another one covers. When two of your dependencies declare `foo@^1` and `foo@*`, both use one `1.x` copy.
+- A package that an [`overrides`](/pm/overrides) rule sets keeps the version the rule picks, even with `--latest`.
+- A version in `patchedDependencies` stays while its range allows, reported as `kept name@version (patched, v1.2.3 available)`. `--latest` and [`bun audit fix`](/pm/cli/audit#bun-audit-fix) move it; re-create the patch with [`bun patch`](/pm/cli/patch) afterwards.
+- A transitive dependency that shares the copy of one of your own entries moves with that entry, unless its own range rejects the version the entry moves to. With `@types/node: ~20` in your `package.json`, the `@types/node: *` that `@types/ws` declares keeps using your `~20` copy.
+- If a registry request fails for a transitive package, that package keeps its version and Bun prints a warning. For a direct dependency, it's an error.
+
+## `--interactive`
+
+Use the `--interactive` flag to choose which packages to update:
+
+```sh terminal icon="terminal"
+bun update --interactive
+bun update -i
+```
+
+`--interactive` opens a terminal interface listing every outdated direct dependency. Bun updates the packages you select as if you had run `bun update <name> ...`; everything else keeps its locked version.
+
+### Interactive Interface
+
+The interface displays packages grouped by dependency type:
+
+```txt
+? Select packages to update - Space to toggle, Enter to confirm, a to select all, n to select none, i to invert, l to toggle latest
+
+  dependencies                Current  Target   Latest
+    □ react                   17.0.2   18.2.0   18.3.1
+    □ lodash                  4.17.20  4.17.21  4.17.21
+
+  devDependencies             Current  Target   Latest
+    □ typescript              4.8.0    5.0.0    5.3.3
+    □ @types/node             16.11.7  18.0.0   20.11.5
+
+  optionalDependencies        Current  Target   Latest
+    □ some-optional-package   1.0.0    1.1.0    1.2.0
+```
+
+**Sections:**
+
+- Packages are grouped under section headers: `dependencies`, `devDependencies`, `peerDependencies`, `optionalDependencies`
+- Each section shows column headers aligned with the package data
+
+**Columns:**
+
+- **Package**: Package name (may have a suffix such as ` dev`, ` peer`, or ` optional`)
+- **Current**: Currently installed version
+- **Target**: Version that would be installed (respects semver constraints)
+- **Latest**: Latest available version
+
+### Keyboard Controls
+
+**Selection:**
+
+- **Space**: Toggle package selection
+- **Enter**: Confirm selections and update
+- **a/A**: Select all packages
+- **n/N**: Select none
+- **i/I**: Invert selection
+
+**Navigation:**
+
+- **↑/↓ Arrow keys** or **j/k**: Move cursor
+- **l/L**: Toggle between target and latest version for current package
+
+**Exit:**
+
+- **Ctrl+C** or **Ctrl+D**: Cancel without updating
+
+### Visual Indicators
+
+- **■** Selected packages (will be updated)
+- **□** Unselected packages
+- **❯** Current cursor position
+- **Colors**: Red (major), yellow (minor), green (patch) version changes
+- **Underlined**: Currently selected update target
+
+### Package Grouping
+
+Packages are organized in sections by dependency type:
+
+- **dependencies** - Regular runtime dependencies
+- **devDependencies** - Development dependencies
+- **peerDependencies** - Peer dependencies
+- **optionalDependencies** - Optional dependencies
+
+Within each section, individual packages may have a suffix (` dev`, ` peer`, ` optional`).
+
+## `--recursive` and `--filter`
+
+In a monorepo, `bun update` only rewrites the `package.json` of the workspace you run it in. From the root, it still updates the transitive dependencies of every workspace in `bun.lock`.
+
+- `--recursive` (`-r`) updates every workspace's `package.json`.
+- `--filter <pattern>` (`-F`) updates only the matching workspaces, using the [filter syntax](/pm/filter). As with `bun install --filter`, Bun links only the selected workspaces afterwards.
+
+Both combine with package names, `--latest`, `--dry-run`, and `--interactive` (which adds a "Workspace" column).
+
+```sh terminal icon="terminal"
+bun update --recursive
+bun update --filter './packages/*'
+bun update -i -r
+bun update zod -r
+bun update zod --filter '...^ui'
+```
+
+## `--dev`, `--prod`, `--no-optional`
+
+Restrict which `package.json` entries Bun updates:
+
+- `--dev` (`-D`) updates `devDependencies` only.
+- `--prod` (`-P`) updates `dependencies` and `optionalDependencies` only.
+- `--no-optional` skips `optionalDependencies`.
+
+They combine with names, patterns, `--latest`, and `--interactive`.
+
+These flags only select what to update — `bun update --prod` still installs `devDependencies`.
+
+```sh terminal icon="terminal"
+bun update --dev
+bun update --prod --latest
+bun update -D '@types/*'
+bun update -i --prod
+```
+
+## `--depth 0`
+
+By default, `bun update` also moves transitive dependencies to the newest version their dependents' ranges allow. `--depth 0` updates only the `package.json` entries of the workspace you run it in and keeps every transitive dependency at the version recorded in `bun.lock`, like `pnpm update --depth 0`. A transitive dependency still moves when the updated direct dependency declares a range that its locked version no longer satisfies.
+
+It combines with names, patterns, `--dev`, `--prod`, `--no-optional`, `--latest`, `--recursive`, and `--filter`. Only `0` is accepted as a depth.
+
+```sh terminal icon="terminal"
+bun update --depth 0
+bun update --depth 0 --latest
+bun update --depth 0 -r
+```
+
+## `--global`
+
+`bun update -g` updates packages installed with `bun add -g`:
+
+```sh terminal icon="terminal"
+bun update -g
+bun update -g typescript
+```
+
+## `--latest`
+
+By default, `bun update` updates each dependency to the latest version that satisfies the version range in your `package.json`.
+
+To update direct dependencies to the latest version regardless of the declared range, use `--latest` (`-L`). Bun rewrites the `package.json` entry to a range of the same style on the new version. Transitive dependencies still respect the ranges their dependents declare. Bun does not downgrade a dependency that is already ahead of `latest` (e.g. a prerelease).
+
+```sh terminal icon="terminal"
+bun update --latest
+bun update -L
+```
+
+In interactive mode, press **l** to toggle a package between its target version (respecting semver) and the latest version.
+
+For example, with the following `package.json`:
+
+```json package.json icon="file-json"
+{
+  "dependencies": {
+    "react": "^17.0.2"
+  }
+}
+```
+
+- `bun update` would update to a version that matches `17.x`.
+- `bun update --latest` would update to a version that matches `18.x` or later.
+
+---
+
+<Update />

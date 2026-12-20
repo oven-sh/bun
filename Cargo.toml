@@ -1,0 +1,596 @@
+[workspace]
+resolver = "2"
+members = [
+  "src/opaque",
+  "src/pod",
+  "src/analytics",
+  "src/base64",
+  "src/bundler",
+  "src/collections",
+  "src/css",
+  "src/errno",
+  "src/glob",
+  "src/global_allocator",
+  "src/http",
+  "src/install",
+  "src/install/windows-shim",
+  "src/parsers",
+  "src/io",
+  "src/iocp",
+  "src/archive",
+  "src/md",
+  "src/paths",
+  "src/resolver",
+  "src/safety",
+  "src/aot",
+  "src/aot/builtins",
+  "src/aot/interface",
+  "src/sema",
+  "src/sema/baselines",
+  "src/sema/driver",
+  "src/sema/parser",
+  "src/sema/standalone",
+  "src/lint",
+  "src/lint/eslint",
+  "src/lint/typescript",
+  "src/lint/plugins",
+  "src/lint/oxlint",
+  "src/lint/unicorn",
+  "src/lint/react",
+  "src/lint/jest",
+  "src/lint/json",
+  "src/lint/markdown",
+  "src/lint/graph",
+  "src/lint/react_compiler",
+  "src/lint/driver",
+  "src/lint/conformance",
+  "src/format",
+  "src/format/conformance",
+  "src/semver",
+  "src/sourcemap",
+  "src/sql",
+  "src/sys",
+  "src/tar",
+  "src/threading",
+  "src/valkey",
+  "src/watcher",
+  "src/zip",
+  "src/clap",
+  "src/clap_macros",
+  "src/crash_handler",
+  "src/cron",
+  "src/csrf",
+  "src/css_jsc",
+  "src/dns",
+  "src/dns/client",
+  "src/dotenv",
+  "src/event_loop",
+  "src/executable",
+  "src/exe_format",
+  "src/sort",
+  "src/trim",
+  "src/trim/removable_features",
+  "src/highway",
+  "src/histogram",
+  "src/hpack",
+  "src/http1",
+  "src/http_jsc",
+  "src/http_types",
+  "src/icu",
+  "src/icu_data",
+  "src/icu_macros",
+  "src/ini",
+  "src/install_jsc",
+  "src/install_types",
+  "src/js_parser",
+  "src/js_parser_jsc",
+  "src/js_printer",
+  "src/deflate",
+  "src/ast",
+  "src/ast_jsc",
+  "src/png",
+  "src/jpeg",
+  "src/webp",
+  "src/websocket",
+  "src/s3_signing",
+  "src/sql_jsc",
+  "src/zlib",
+  "src/patch",
+  "src/platform",
+  "src/sha_hmac",
+  "src/sys_jsc",
+  "src/dispatch",
+  "src/brotli",
+  "src/bundler_jsc",
+  "src/perf",
+  "src/resolve_builtins",
+  "src/sourcemap_jsc",
+  "src/url",
+  "src/windows_sys",
+  "src/jsc",
+  "src/jsc_macros",
+  "src/ptr",
+  "src/boringssl",
+  "src/bun_alloc",
+  "src/malloc",
+  "src/semver_jsc",
+  "src/standalone_graph",
+  "src/uws",
+  "src/wyhash",
+  "src/yarr",
+  "src/node_path",
+  "src/test_schedule",
+  "src/text_diff",
+  "src/hash",
+  "src/boringssl_sys",
+  "src/bun_core",
+  "src/bun_core_macros",
+  "src/bun_output_tags",
+  "src/patch_jsc",
+  "src/router",
+  "src/shell_parser",
+  "src/tcc_sys",
+  "src/uws_sys",
+  "src/lsquic_sys",
+  "src/zstd",
+  "src/zstd/decoder",
+  "src/zstd/encoder",
+  "src/options_types",
+  "src/output",
+  "src/runtime",
+  "src/simdutf_sys",
+  "src/which",
+  "src/react_compiler",
+  "src/spawn",
+  "src/spawn_sys",
+  "src/bunfig",
+  "src/builtin_sources",
+]
+# `vendor/lolhtml` (the `lol_html` crate) is a non-member path dependency,
+# fetched into `vendor/` by `scripts/build/deps/lolhtml.ts` before cargo runs.
+# Keeping it out of `members` means its `[profile]` section is ignored and its
+# heavy dev-dependencies (criterion, html5ever) never enter `Cargo.lock`.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+
+# ─── Release optimization ───────────────────────────────────────────────────
+# Zig's release build is one compilation unit with whole-program optimization.
+# Cargo's defaults (lto=false, codegen-units=16) leave us at ~105 crates × 16
+# CGUs ≈ 1680 separately-optimized units with NO cross-crate inlining beyond
+# `#[inline]`-annotated leaf fns. Here each crate is one unit
+# (`codegen-units = 1`) of ThinLTO bitcode, and bun's link runs the LTO over
+# all of them (`scripts/build/rust.ts` adds `-C linker-plugin-lto`), together
+# with the C/C++ where that is LTO too. rustc runs no LTO of its own: it links
+# nothing of bun, so `lto = "off"`, which also leaves each crate's bitcode
+# with the summary a ThinLTO link imports through.
+#
+# `panic = "abort"` — the `std::panic` hook in `bun_crash_handler` aborts,
+# so `catch_unwind` is unreachable for Rust panics regardless, and no landing
+# pads means smaller `.pdata`/`.xdata`.
+#
+[profile.release]
+lto = "off"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "none"
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+# Split DWARF: debuginfo goes into `.dwo` files alongside each `.o` instead of
+# being packed into the rlibs. Per-crate codegen writes less to disk, and `gdb`/`lldb` still resolve full debuginfo via
+# the skeleton CUs (`DW_AT_dwo_name`) pointing into `<target>/deps/*.dwo`.
+# No effect on the compiled code. Windows uses PDB so this is a no-op there
+# (rustc ignores it); Darwin's `"unpacked"` is the `.o`-is-the-debuginfo mode
+# `dsymutil` already expects.
+split-debuginfo = "unpacked"
+
+# Everything allocates. Its assertions stay on.
+[profile.dev.package.bun_malloc]
+opt-level = 2
+
+# Release with debuginfo retained for `perf record` / flamegraphs. Same opt
+# level as release; binary is large but profilable.
+[profile.release-profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
+
+# `bun-shim-impl.exe` — the Windows .bin/ launcher PE that gets
+# `include_bytes!`'d into bun.exe and copied next to every package binary by
+# `bun install`. Zig built it freestanding ReleaseFast (no libc,
+# single-threaded, ~13 KiB). The Rust port matches that with
+# `#![no_std]`/`#![no_main]` + a custom `/ENTRY:` (no CRT), and the build
+# script supplies `-Zbuild-std=core,compiler_builtins` with
+# `panic_immediate_abort` so panic-with-args compiles to a bare trap (no
+# `core::fmt::Arguments` materialised). `panic = "abort"` + `lto` +
+# `codegen-units = 1` let LLVM see the whole program; `opt-level = "z"`
+# favours size; `strip = "symbols"` discards the .pdb-equivalent. Always
+# release regardless of bun's own profile: a debug bun should still write
+# release shims.
+[profile.shim]
+inherits = "release"
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+# Pin these so the shim PE is byte-identical across bun's own profiles.
+# rust.ts sets CARGO_PROFILE_RELEASE_{LTO,DEBUG_ASSERTIONS} for the main
+# bun_runtime build and the shim build shares that env; without explicit values
+# here the env overrides on `release` would be inherited.
+debug-assertions = false
+overflow-checks = false
+
+[workspace.lints.rust]
+# Every rustc warning is an error. Individual lints below can override this
+# back to "warn" (their priority 0 beats the group's -1) where a warning level
+# is intentional.
+warnings = { level = "deny", priority = -1 }
+# `bun_asan` / `bun_debug` / `socket_fault_injection` are set via RUSTFLAGS
+# (`--cfg=...` + `--check-cfg=cfg(...)`) by scripts/build/rust.ts; register
+# them here so a plain `cargo build` / `cargo check` (without those flags)
+# doesn't warn.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bun_asan)', 'cfg(bun_debug)', 'cfg(bun_fuzzilli)', 'cfg(bun_hardened)', 'cfg(bun_locked_environment)', 'cfg(bun_hardened_malloc)', 'cfg(bun_bti)', 'cfg(bun_refuses_execute_only_start)', 'cfg(bun_starts_without_mdwe)', 'cfg(bun_system_icu)', 'cfg(socket_fault_injection)', 'cfg(bun_disallow_code_generation_from_strings)', 'cfg(bun_sema_mimalloc)', 'cfg(mordant)'] }
+# link.exe unconditionally prints "Creating library X.dll.lib and object
+# X.dll.exp" to stdout when linking each proc-macro DLL on Windows hosts;
+# there is no linker flag to suppress it. The lint already exempts itself
+# from `-D warnings`, so this only silences the noise.
+linker_messages = "allow"
+dead_code = "deny"
+# Every crate in this workspace is an internal implementation detail of one
+# binary, so `pub` is a claim that *another crate* imports the item. If it
+# doesn't, write `pub(crate)` — that keeps the item under `dead_code` analysis
+# instead of being exempted as an external API root. Macro-generated items that
+# must stay `pub` carry `#[allow(unreachable_pub)]` at the expansion site.
+unreachable_pub = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unused_mut = "deny"
+unused_assignments = "deny"
+unused_macros = "deny"
+unreachable_code = "deny"
+unreachable_patterns = "deny"
+
+[workspace.lints.clippy]
+# == provenance-safe pointer casts ==
+# Prefer `.cast::<T>()` / `.cast_const()` / `.cast_mut()` / `ptr::from_ref` /
+# `ptr::from_mut` over `as *const T` / `as *mut T`. The method forms cannot
+# accidentally change mutability or perform a ref→raw coercion in one step,
+# and they preserve provenance under Strict Provenance.
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+
+# == soundness / leak prevention ==
+undocumented_unsafe_blocks = "deny"
+not_unsafe_ptr_arg_deref = "deny"
+mem_forget = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+as_ptr_cast_mut = "deny"
+drop_non_drop = "deny"
+uninit_vec = "deny"
+
+# == performance ==
+redundant_clone = "deny"
+unnecessary_to_owned = "deny"
+needless_collect = "deny"
+or_fun_call = "deny"
+assigning_clones = "deny"
+implicit_clone = "deny"
+iter_overeager_cloned = "deny"
+map_clone = "deny"
+trivially_copy_pass_by_ref = "deny"
+large_types_passed_by_value = "deny"
+large_enum_variant = "deny"
+large_unopt_stack_frames = "deny"
+vec_init_then_push = "deny"
+format_collect = "deny"
+manual_memcpy = "deny"
+needless_pass_by_value = "deny"
+
+# == clarity / api hygiene ==
+unnecessary_unwrap = "deny"
+derive_partial_eq_without_eq = "deny"
+derivable_impls = "deny"
+clone_on_ref_ptr = "deny"
+if_same_then_else = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+clone_on_copy = "deny"
+useless_conversion = "deny"
+# vec_box / boxed_local: legit patterns are `#[expect]`-suppressed at the site
+# with a one-line "why the box is load-bearing" comment (intrusive-list address
+# stability, a task's reclaim point). Anything new must justify itself.
+vec_box = "deny"
+boxed_local = "deny"
+arc_with_non_send_sync = "deny"
+manual_swap = "deny"
+mem_replace_option_with_none = "deny"
+redundant_locals = "deny"
+manual_c_str_literals = "deny"
+precedence = "deny"
+implicit_saturating_sub = "deny"
+ptr_eq = "deny"
+
+# == disallowed-* (configured in clippy.toml) ==
+disallowed_methods = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+
+# == explicitly allowed (Zig-port style; intentional) ==
+collapsible_if = "allow"
+collapsible_else_if = "allow"
+collapsible_match = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+len_zero = "allow"
+len_without_is_empty = "allow"
+needless_return = "allow"
+module_inception = "allow"
+missing_safety_doc = "allow"
+let_unit_value = "allow"
+needless_update = "allow"
+explicit_auto_deref = "allow"
+doc_lazy_continuation = "allow"
+doc_overindented_list_items = "allow"
+enum_variant_names = "allow"
+upper_case_acronyms = "allow"
+wrong_self_convention = "allow"
+should_implement_trait = "allow"
+new_without_default = "allow"
+self_named_constructors = "allow"  # Zig-port `Type::init()` constructor convention
+single_match = "allow"
+manual_range_contains = "allow"
+needless_lifetimes = "allow"
+needless_range_loop = "allow"
+while_let_loop = "allow"
+while_let_on_iterator = "allow"
+blocks_in_conditions = "allow"
+diverging_sub_expression = "allow"
+declare_interior_mutable_const = "allow"
+empty_line_after_doc_comments = "allow"
+empty_docs = "allow"
+excessive_precision = "allow"
+unreadable_literal = "allow"
+approx_constant = "allow"
+result_unit_err = "allow"
+only_used_in_recursion = "allow"
+# `as u32` etc. is identity on some libc targets, required widen on others
+unnecessary_cast = "allow"
+new_ret_no_self = "allow"
+map_identity = "allow"
+# `v = Vec::new()` is how a buffer over its retention cap is freed; `clear()` keeps it
+new_instead_of_clear = "allow"
+
+[workspace.dependencies]
+rust-argon2 = { path = "vendor/rust-argon2" }
+bcrypt = "0.19"
+getrandom = "0.4"
+strum = { version = "0.26", features = ["derive"] }
+# hashbrown's `A` is bounded on `allocator-api2`'s trait, which that crate's `nightly` feature makes a re-export of
+# `core::alloc::Allocator`. hashbrown's own `nightly` feature does not compile ("cannot specialize on trait `Copy`").
+hashbrown = { version = "0.15", default-features = false, features = ["inline-more", "allocator-api2"] }
+allocator-api2 = { version = "0.2", default-features = false, features = ["alloc", "nightly"] }
+bstr = { version = "1", default-features = false, features = ["alloc"] }
+scopeguard = "1"
+const_format = "0.2"
+enum-map = "2"
+enumset = "1"
+libc = "0.2"
+bitflags = "2"
+thiserror = "2"
+# `rustc-hash`, except that hashing bytes is a call.
+rustc-hash = { package = "bun_hash", path = "src/hash" }
+smallvec = "1"
+itoa = "1"
+encoding_rs = "0.8.35"
+# Vendored, not crates.io — see the `exclude = ["vendor"]` note above.
+lol_html = { path = "vendor/lolhtml" }
+bun_opaque = { path = "src/opaque" }
+bun_pod = { path = "src/pod" }
+bun_analytics = { path = "src/analytics" }
+bun_base64 = { path = "src/base64" }
+bun_bundler = { path = "src/bundler" }
+bun_collections = { path = "src/collections" }
+bun_css = { path = "src/css" }
+bun_errno = { path = "src/errno" }
+bun_glob = { path = "src/glob" }
+bun_http = { path = "src/http" }
+bun_install = { path = "src/install" }
+bun_parsers = { path = "src/parsers" }
+bun_io = { path = "src/io" }
+bun_iocp = { path = "src/iocp" }
+bun_archive = { path = "src/archive" }
+bun_md = { path = "src/md" }
+bun_paths = { path = "src/paths" }
+bun_resolver = { path = "src/resolver" }
+bun_safety = { path = "src/safety" }
+bun_aot = { path = "src/aot" }
+bun_aot_builtins = { path = "src/aot/builtins" }
+bun_aot_interface = { path = "src/aot/interface" }
+bun_builtin_sources = { path = "src/builtin_sources" }
+bun_sema = { path = "src/sema" }
+bun_sema_baselines = { path = "src/sema/baselines" }
+bun_sema_driver = { path = "src/sema/driver" }
+bun_sema_parser = { path = "src/sema/parser" }
+bun_lint = { path = "src/lint" }
+bun_lint_eslint = { path = "src/lint/eslint" }
+bun_lint_typescript = { path = "src/lint/typescript" }
+bun_lint_plugins = { path = "src/lint/plugins" }
+bun_lint_oxlint = { path = "src/lint/oxlint" }
+bun_lint_unicorn = { path = "src/lint/unicorn" }
+bun_lint_react = { path = "src/lint/react" }
+bun_lint_jest = { path = "src/lint/jest" }
+bun_lint_json = { path = "src/lint/json" }
+bun_lint_markdown = { path = "src/lint/markdown" }
+bun_lint_graph = { path = "src/lint/graph" }
+bun_lint_react_compiler = { path = "src/lint/react_compiler" }
+bun_format = { path = "src/format" }
+bun_format_conformance = { path = "src/format/conformance" }
+bun_lint_driver = { path = "src/lint/driver" }
+bun_lint_conformance = { path = "src/lint/conformance" }
+bun_semver = { path = "src/semver" }
+bun_sourcemap = { path = "src/sourcemap" }
+bun_sql = { path = "src/sql" }
+bun_sys = { path = "src/sys" }
+bun_tar = { path = "src/tar" }
+bun_threading = { path = "src/threading" }
+bun_valkey = { path = "src/valkey" }
+bun_watcher = { path = "src/watcher" }
+bun_zip = { path = "src/zip" }
+bun_clap = { path = "src/clap" }
+bun_clap_macros = { path = "src/clap_macros" }
+bun_crash_handler = { path = "src/crash_handler" }
+bun_cron = { path = "src/cron" }
+bun_csrf = { path = "src/csrf" }
+bun_css_jsc = { path = "src/css_jsc" }
+bun_dns = { path = "src/dns" }
+bun_dns_client = { path = "src/dns/client" }
+bun_dotenv = { path = "src/dotenv" }
+bun_event_loop = { path = "src/event_loop" }
+bun_exe_format = { path = "src/exe_format" }
+bun_sort = { path = "src/sort" }
+bun_trim = { path = "src/trim" }
+bun_removable_features = { path = "src/trim/removable_features" }
+bun_highway = { path = "src/highway" }
+bun_histogram = { path = "src/histogram" }
+bun_hpack = { path = "src/hpack" }
+bun_http1 = { path = "src/http1" }
+bun_http_jsc = { path = "src/http_jsc" }
+bun_http_types = { path = "src/http_types" }
+bun_ini = { path = "src/ini" }
+bun_install_jsc = { path = "src/install_jsc" }
+bun_install_types = { path = "src/install_types" }
+bun_js_parser = { path = "src/js_parser" }
+bun_js_parser_jsc = { path = "src/js_parser_jsc" }
+bun_js_printer = { path = "src/js_printer" }
+bun_deflate = { path = "src/deflate" }
+bun_ast = { path = "src/ast" }
+bun_ast_jsc = { path = "src/ast_jsc" }
+bun_png = { path = "src/png" }
+bun_jpeg = { path = "src/jpeg" }
+bun_s3_signing = { path = "src/s3_signing" }
+bun_sql_jsc = { path = "src/sql_jsc" }
+bun_zlib = { path = "src/zlib" }
+bun_patch = { path = "src/patch" }
+bun_platform = { path = "src/platform" }
+bun_sha_hmac = { path = "src/sha_hmac" }
+bun_sys_jsc = { path = "src/sys_jsc" }
+bun_dispatch = { path = "src/dispatch" }
+bun_brotli = { path = "src/brotli" }
+bun_bundler_jsc = { path = "src/bundler_jsc" }
+bun_perf = { path = "src/perf" }
+bun_resolve_builtins = { path = "src/resolve_builtins" }
+bun_sourcemap_jsc = { path = "src/sourcemap_jsc" }
+bun_url = { path = "src/url" }
+bun_windows_sys = { path = "src/windows_sys" }
+bun_jsc = { path = "src/jsc" }
+bun_jsc_macros = { path = "src/jsc_macros" }
+bun_ptr = { path = "src/ptr" }
+bun_boringssl = { path = "src/boringssl" }
+bun_alloc = { path = "src/bun_alloc" }
+bun_malloc = { path = "src/malloc" }
+bun_semver_jsc = { path = "src/semver_jsc" }
+bun_standalone_graph = { path = "src/standalone_graph" }
+bun_uws = { path = "src/uws" }
+bun_wyhash = { path = "src/wyhash" }
+bun_yarr = { path = "src/yarr" }
+bun_node_path = { path = "src/node_path" }
+bun_test_schedule = { path = "src/test_schedule" }
+bun_text_diff = { path = "src/text_diff" }
+bun_hash = { path = "src/hash" }
+bun_boringssl_sys = { path = "src/boringssl_sys" }
+bun_core = { path = "src/bun_core" }
+bun_core_macros = { path = "src/bun_core_macros" }
+bun_output_tags = { path = "src/bun_output_tags" }
+bun_patch_jsc = { path = "src/patch_jsc" }
+bun_router = { path = "src/router" }
+bun_shell_parser = { path = "src/shell_parser" }
+bun_spawn = { path = "src/spawn" }
+bun_spawn_sys = { path = "src/spawn_sys" }
+bun_tcc_sys = { path = "src/tcc_sys" }
+bun_uws_sys = { path = "src/uws_sys" }
+bun_lsquic_sys = { path = "src/lsquic_sys" }
+bun_global_allocator = { path = "src/global_allocator" }
+bun_icu = { path = "src/icu" }
+bun_icu_data = { path = "src/icu_data" }
+bun_icu_macros = { path = "src/icu_macros" }
+bun_zstd = { path = "src/zstd" }
+bun_zstd_decoder = { path = "src/zstd/decoder" }
+bun_zstd_encoder = { path = "src/zstd/encoder" }
+bun_options_types = { path = "src/options_types" }
+bun_bunfig = { path = "src/bunfig" }
+bun_output = { path = "src/output" }
+bun_simdutf_sys = { path = "src/simdutf_sys" }
+bun_webp = { path = "src/webp" }
+bun_websocket = { path = "src/websocket" }
+bun_which = { path = "src/which" }
+
+# Loops over every byte of an image: unoptimized, a debug build takes seconds per megapixel. Assertions and overflow
+# checks stay on. scripts/build/flags.ts does the same for highway_png.cpp, highway_jpeg.cpp and highway_webp_*.cpp.
+[profile.dev.package.bun_png]
+opt-level = 3
+[profile.dev.package.bun_jpeg]
+opt-level = 3
+
+[profile.dev.package.bun_webp]
+opt-level = 3
+
+# Loops over every byte that is compressed or decompressed.
+[profile.dev.package.bun_deflate]
+opt-level = 3
+[profile.dev.package.bun_zstd_decoder]
+opt-level = 3
+[profile.dev.package.bun_zstd_encoder]
+opt-level = 3
+
+# Unoptimized, the default quality takes seconds for a few kilobytes.
+[profile.dev.package.bun_brotli]
+opt-level = 3
+
+# Runs for every byte that a WebSocket server receives.
+[profile.dev.package.bun_websocket]
+opt-level = 3
+
+# Runs for every line of a response head and every chunk of a body.
+[profile.dev.package.bun_http1]
+opt-level = 3
+
+# Runs for every field of an HTTP/2 header block.
+[profile.dev.package.bun_hpack]
+opt-level = 3
+
+# Runs for every byte that is compressed or decompressed.
+[profile.dev.package.bun_zlib]
+opt-level = 3
+[profile.dev.package.bun_zip]
+opt-level = 3
+
+# Runs under all of `Intl`, `Date` and `Temporal`, and for every character that is normalized, compared or changes case.
+[profile.dev.package.bun_icu]
+opt-level = 3
+
+# It stands in for vector code that every test program runs over each byte it parses.
+[profile.dev.package.bun_sema_standalone]
+opt-level = 3
+
+[profile.release.package.bun_react_compiler]
+opt-level = "s"
+
+# The runners behind `--run-typescript-tests`, `--run-prettier-tests` and `--run-eslint-tests`. Only canary and debug
+# builds have them, and the time goes into what they test, which keeps its own level.
+[profile.release.package.bun_sema_baselines]
+opt-level = "z"
+
+[profile.release.package.bun_format_conformance]
+opt-level = "z"
+
+[profile.release.package.bun_lint_conformance]
+opt-level = "z"

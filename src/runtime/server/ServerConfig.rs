@@ -1,0 +1,1411 @@
+use core::sync::atomic::Ordering;
+use std::io::Write as _;
+
+use bun_core::{LosslessFrom, ZBox};
+
+use bun_collections::StringHashMap;
+use bun_core::strings;
+use bun_ptr::{AnyRefCounted, RefPtr};
+use bun_uws::TlsRole;
+use bun_uws_sys as uws;
+use bun_uws_sys::router::Routes;
+use bun_wyhash::Wyhash;
+
+use bun_http_types::Method as http_method;
+use bun_jsc::virtual_machine::{HotReload, isBunTest};
+use bun_removable_features::{Feature, is_removed};
+use bun_url::{HttpScheme, URL};
+pub(crate) use http_method::{Method, Optional as MethodOptional};
+
+use super::server_body::ServerInitContext;
+use super::web_socket_server_context::WebSocketServerContext;
+use super::{AnyRoute, AnyServer};
+use crate::generated_bindgen::server::{NodeHTTPServeOptions, ServeSwitches};
+use crate::server::jsc::{JSGlobalObject, JSPropertyIterator, JSValue, JsResult, Strong};
+use bun_core::fmt as bun_fmt;
+pub(crate) use bun_options_types::schema::api::AllowedHosts;
+
+use crate::api::bun_secure_context::SecureContext;
+use crate::socket::ssl_config::ParsedTls;
+pub(crate) use crate::socket::ssl_config::SSLConfig;
+use bun_collections::index_sort;
+
+/// Where a server's `SSL_CTX`s come from.
+pub(crate) enum ServerTls {
+    Off,
+    /// The `tls` option. `server_names` are the entries of a `tls` array after the first, each with a `serverName`.
+    Options {
+        default: Box<SSLConfig>,
+        server_names: Vec<SSLConfig>,
+    },
+    /// The context a node:http server built in its constructor.
+    Context(bun_boringssl_sys::OwnedSslCtx),
+}
+
+impl ServerTls {
+    pub(crate) fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    fn scheme(&self) -> HttpScheme {
+        match self {
+            Self::Off => HttpScheme::Http,
+            Self::Options { .. } | Self::Context(_) => HttpScheme::Https,
+        }
+    }
+}
+
+pub(crate) struct ServerConfig {
+    pub(crate) address: Address,
+    pub(crate) idle_timeout: u8, // TODO: should we match websocket default idleTimeout of 120?
+    pub(crate) has_idle_timeout: bool,
+    // TODO: use webkit URL parser instead of bun's
+    // NOTE: only the owned buffer is stored; callers parse on
+    // demand via [`ServerConfig::base_url`] so the borrow lifetime is tied to
+    // `&self` instead of erased to `'static`.
+    pub(crate) base_uri: Box<[u8]>,
+
+    pub(crate) tls: ServerTls,
+    pub(crate) max_request_body_size: usize,
+    pub(crate) development: DevelopmentOption,
+    pub(crate) broadcast_console_log_from_browser_to_server_for_bake: bool,
+    /// `development.allowedHosts`, else `[serve.static] allowedHosts` from bunfig.
+    /// `None` if the config has no list and does not ask for the dev server: a reload keeps the hosts.
+    pub(crate) allowed_hosts: Option<AllowedHosts>,
+
+    /// Enable automatic workspace folders for Chrome DevTools
+    /// https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md
+    /// https://github.com/ChromeDevTools/vite-plugin-devtools-json/blob/76080b04422b36230d4b7a674b90d6df296cbff5/src/index.ts#L60-L77
+    ///
+    /// If HMR is not enabled, then this field is ignored.
+    pub(crate) enable_chrome_devtools_automatic_workspace_folders: bool,
+
+    /// Raw shadow of the wrapper's `onError`/`onRequest`/`onNodeHTTPRequest`
+    /// WriteBarrier slots. The wrapper JSCell is the GC root; these are
+    /// `JSValue::ZERO` when unset and copied for hot-path dispatch reads.
+    pub(crate) on_error: JSValue,
+    pub(crate) on_request: JSValue,
+    pub(crate) on_node_http_request: JSValue,
+    /// Created with `onNodeHTTPRequest`; unlike the handler above, `reload()` never clears this.
+    pub(crate) is_node_http_server: bool,
+
+    pub(crate) websocket: Option<WebSocketServerContext>,
+
+    pub(crate) reuse_port: bool,
+    /// node:http only. Listen on this already-bound descriptor instead of binding `address`.
+    pub(crate) listen_fd: Option<i32>,
+    pub(crate) id: Box<[u8]>,
+    pub(crate) allow_hot: bool,
+    pub(crate) ipv6_only: bool,
+    pub(crate) http3: bool,
+    pub(crate) http2: bool,
+    pub(crate) http1: bool,
+
+    pub(crate) had_routes_object: bool,
+
+    pub(crate) static_routes: Vec<StaticRouteEntry>,
+    pub(crate) negative_routes: Vec<ZBox>,
+    pub(crate) user_routes_to_build: Vec<UserRouteBuilder>,
+
+    pub(crate) bake: Option<crate::bake::UserOptions>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            address: Address::default(),
+            idle_timeout: 10,
+            has_idle_timeout: false,
+            base_uri: Box::default(),
+            tls: ServerTls::Off,
+            max_request_body_size: 1024 * 1024 * 128,
+            development: DevelopmentOption::Production,
+            broadcast_console_log_from_browser_to_server_for_bake: false,
+            allowed_hosts: None,
+            enable_chrome_devtools_automatic_workspace_folders: true,
+            on_error: JSValue::ZERO,
+            on_request: JSValue::ZERO,
+            on_node_http_request: JSValue::ZERO,
+            is_node_http_server: false,
+            websocket: None,
+            reuse_port: false,
+            listen_fd: None,
+            id: Box::default(),
+            allow_hot: true,
+            ipv6_only: false,
+            http3: false,
+            http2: false,
+            http1: true,
+            had_routes_object: false,
+            static_routes: Vec::new(),
+            negative_routes: Vec::new(),
+            user_routes_to_build: Vec::new(),
+            bake: None,
+        }
+    }
+}
+
+pub(crate) enum Address {
+    Tcp {
+        port: u16,
+        hostname: Option<ZBox>,
+    },
+    /// Leading NUL is valid (Linux abstract sockets).
+    Unix(ZBox),
+}
+
+impl Default for Address {
+    fn default() -> Self {
+        Address::Tcp {
+            port: 0,
+            hostname: None,
+        }
+    }
+}
+
+impl Address {
+    #[inline]
+    pub(crate) fn is_unix(&self) -> bool {
+        match self {
+            Address::Unix(_) => true,
+            Address::Tcp { .. } => false,
+        }
+    }
+}
+
+// ZBox frees on Drop; resetting is `*self = Address::default()`.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DevelopmentOption {
+    Development,
+    Production,
+    DevelopmentWithoutHmr,
+}
+
+impl DevelopmentOption {
+    pub(crate) fn is_hmr_enabled(self) -> bool {
+        self == DevelopmentOption::Development
+    }
+
+    pub(crate) fn is_development(self) -> bool {
+        self == DevelopmentOption::Development || self == DevelopmentOption::DevelopmentWithoutHmr
+    }
+}
+
+/// `development.allowedHosts`: `true`, or an array of hostnames.
+fn allowed_hosts_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<AllowedHosts> {
+    const EXPECTED: &str =
+        "Bun.serve() expects 'development.allowedHosts' to be an array of hostnames or true";
+    if value == JSValue::TRUE {
+        return Ok(AllowedHosts::Any);
+    }
+    if !value.is_array() {
+        return Err(global.throw_invalid_arguments(format_args!("{EXPECTED}")));
+    }
+    let mut iter = value.array_iterator(global)?;
+    let mut hosts: Vec<Box<[u8]>> = Vec::new();
+    while let Some(item) = iter.next()? {
+        if !item.is_string() {
+            return Err(global.throw_invalid_arguments(format_args!("{EXPECTED}")));
+        }
+        let host = item.to_utf8(global)?;
+        if !AllowedHosts::is_valid_entry(&host) {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "Bun.serve() expects each entry of 'development.allowedHosts' to be a hostname \
+                 without a scheme, port, or path (a leading \".\" allows subdomains, and a name that isn't ASCII needs its \"xn--\" form), got {}",
+                bun_fmt::quote(&host),
+            )));
+        }
+        hosts.push(Box::<[u8]>::from(&*host));
+    }
+    Ok(AllowedHosts::List(hosts))
+}
+
+impl ServerConfig {
+    pub(crate) fn is_development(&self) -> bool {
+        self.development.is_development()
+    }
+
+    pub(crate) fn memory_cost(&self) -> usize {
+        // ignore size_of::<ServerConfig>(), assume already included.
+        let mut cost: usize = 0;
+        for entry in self.static_routes.iter() {
+            cost += entry.memory_cost();
+        }
+        cost += self.id.len();
+        cost += self.base_uri.len();
+        for route in self.negative_routes.iter() {
+            cost += route.as_bytes().len();
+        }
+
+        cost
+    }
+
+    /// `base_uri` is formatted before the listener binds, so `bound_port` replaces a port of `0`.
+    pub(crate) fn base_url_string_for_joining(&self, bound_port: Option<u16>) -> Box<[u8]> {
+        let base = bun_core::trim(&self.base_uri, b"/");
+        let port = URL::parse(base).port;
+        if let Some(bound_port) = bound_port
+            && port == b"0"
+            && let Some([start, len]) = bun_alloc::range_of_slice_in_buffer(port, base)
+        {
+            let (start, len) = (start as usize, len as usize);
+            let mut buf: Vec<u8> = Vec::with_capacity(base.len() + 4);
+            buf.extend_from_slice(&base[..start]);
+            let _ = write!(&mut buf, "{bound_port}");
+            buf.extend_from_slice(&base[start + len..]);
+            return buf.into_boxed_slice();
+        }
+        Box::from(base)
+    }
+}
+
+// We need to be able to apply the route to multiple Apps even when there is only one RouteList.
+pub(crate) struct RouteDeclaration {
+    pub path: ZBox,
+    pub method: RouteMethod,
+}
+
+pub(crate) enum RouteMethod {
+    Any,
+    Specific(Method),
+}
+
+impl RouteMethod {
+    /// `None` for [`RouteMethod::Any`]: the method is not known until it is
+    /// read off the request.
+    pub(crate) fn specific(&self) -> Option<Method> {
+        match self {
+            RouteMethod::Any => None,
+            RouteMethod::Specific(method) => Some(*method),
+        }
+    }
+}
+
+impl Default for RouteDeclaration {
+    fn default() -> Self {
+        Self {
+            path: ZBox::default(),
+            method: RouteMethod::Any,
+        }
+    }
+}
+
+// TODO: rename to StaticRoute.Entry
+pub(crate) struct StaticRouteEntry {
+    pub path: Box<[u8]>,
+    pub(crate) route: AnyRoute,
+    pub method: MethodOptional,
+}
+
+impl StaticRouteEntry {
+    fn memory_cost(&self) -> usize {
+        self.path.len() + self.route.memory_cost()
+    }
+}
+
+impl ServerConfig {
+    /// Keeps the last route of each method and path, in a deterministic order.
+    pub(crate) fn normalize_static_routes_list(&mut self) {
+        fn hash(route: &StaticRouteEntry) -> u64 {
+            let mut hasher = Wyhash::init(0);
+            match &route.method {
+                MethodOptional::Any => hasher.update(b"ANY"),
+                MethodOptional::Method(set) => {
+                    for method in set.iter() {
+                        hasher.update(method.as_str().as_bytes());
+                    }
+                }
+            }
+            hasher.update(&route.path);
+            hasher.final_()
+        }
+
+        let mut static_routes_dedupe_list: Vec<u64> = Vec::with_capacity(self.static_routes.len());
+
+        // Iterate through the list of static routes backwards
+        // Later ones added override earlier ones
+        let list = &mut self.static_routes;
+        if !list.is_empty() {
+            let mut index = list.len() - 1;
+            loop {
+                let route = &list[index];
+                let h = hash(route);
+                if static_routes_dedupe_list.contains(&h) {
+                    let _item = list.remove(index);
+                    // _item drops here (deinit)
+                } else {
+                    static_routes_dedupe_list.push(h);
+                }
+
+                if index == 0 {
+                    break;
+                }
+                index -= 1;
+            }
+        }
+
+        // sort the cloned static routes by name for determinism
+        // (descending by path: `order(b, a)`).
+        index_sort::sort_slice_by(list, |a, b| strings::order(&b.path, &a.path));
+    }
+
+    pub(crate) fn append_static_route(
+        &mut self,
+        path: &[u8],
+        route: AnyRoute,
+        method: MethodOptional,
+    ) {
+        self.static_routes.push(StaticRouteEntry {
+            path: Box::<[u8]>::from(path),
+            route,
+            method,
+        });
+    }
+}
+
+pub(crate) fn apply_static_route<'r, T: StaticRouteLike, R: Routes<'r>>(
+    server: AnyServer,
+    router: R,
+    entry: &'r RefPtr<T>,
+    path: &[u8],
+    method: http_method::Optional,
+    path_has_user_head_route: bool,
+) where
+    for<'a> &'a R::Request: Into<uws::AnyRequest<'a>>,
+    for<'a> R::Response<'a>: Into<uws::AnyResponse<'a>>,
+{
+    entry.set_server(server);
+
+    // Only answer HEAD from an entry that serves GET (HEAD must mirror GET,
+    // RFC 9110 section 9.3.2) or HEAD itself, and never displace an explicit HEAD
+    // handler route: uWS keeps the last registration for the same method and path.
+    if !path_has_user_head_route && serves_head(&method) {
+        router.route_ref(Some(Method::HEAD), path, entry, |entry, req, resp| {
+            entry.on_head_request(req.into(), resp.into())
+        });
+    }
+    let on_request = |entry: RefPtr<T>, req: &R::Request, resp: R::Response<'_>| {
+        entry.on_request(req.into(), resp.into())
+    };
+    match method {
+        http_method::Optional::Any => {
+            router.route_ref(None, path, entry, on_request);
+        }
+        http_method::Optional::Method(m) => {
+            let mut iter = m.iter();
+            while let Some(method_) = iter.next() {
+                router.route_ref(Some(method_), path, entry, on_request);
+            }
+        }
+    }
+}
+
+/// Whether a static route registered for `method` should also answer HEAD.
+fn serves_head(method: &http_method::Optional) -> bool {
+    match method {
+        http_method::Optional::Any => true,
+        http_method::Optional::Method(set) => {
+            set.contains(Method::GET) || set.contains(Method::HEAD)
+        }
+    }
+}
+
+/// Per-route trait that `apply_static_route` monomorphizes over
+/// (`StaticRoute`/`FileRoute`/`DirectoryRoute`/`HTMLBundle.Route`). The route
+/// is the uWS route userdata; the route table holds a ref on it for as long as
+/// it is registered.
+pub(crate) trait StaticRouteLike: AnyRefCounted + 'static {
+    fn set_server(&self, server: AnyServer);
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse);
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse);
+}
+
+impl StaticRouteLike for super::StaticRoute {
+    fn set_server(&self, server: AnyServer) {
+        self.server.set(Some(server));
+    }
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
+    }
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
+    }
+}
+
+impl StaticRouteLike for super::FileRoute {
+    fn set_server(&self, server: AnyServer) {
+        self.set_server(Some(server));
+    }
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
+    }
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
+    }
+}
+
+impl StaticRouteLike for super::DirectoryRoute {
+    fn set_server(&self, server: AnyServer) {
+        self.set_server(Some(server));
+    }
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
+    }
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
+    }
+}
+
+impl StaticRouteLike for super::html_bundle::Route {
+    fn set_server(&self, server: AnyServer) {
+        self.server.set(Some(server));
+    }
+    fn on_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_request(self, req, resp)
+    }
+    fn on_head_request(self: RefPtr<Self>, req: uws::AnyRequest, resp: uws::AnyResponse) {
+        Self::on_head_request(self, req, resp)
+    }
+}
+
+impl ServerConfig {
+    pub(crate) fn compute_id(&self) -> Vec<u8> {
+        let mut arraylist: Vec<u8> = Vec::new();
+
+        let _ = arraylist.write_all(b"[http]-");
+        if let Some(fd) = self.listen_fd {
+            let _ = write!(&mut arraylist, "fd:{fd}");
+            return arraylist;
+        }
+        match &self.address {
+            Address::Tcp { port, hostname } => {
+                if let Some(host) = hostname {
+                    let _ = write!(
+                        &mut arraylist,
+                        "tcp:{}:{}",
+                        bstr::BStr::new(host.as_bytes()),
+                        port
+                    );
+                } else {
+                    let _ = write!(&mut arraylist, "tcp:localhost:{}", port);
+                }
+            }
+            Address::Unix(addr) => {
+                let _ = write!(&mut arraylist, "unix:{}", bstr::BStr::new(addr.as_bytes()));
+            }
+        }
+
+        arraylist
+    }
+
+    pub(crate) fn get_usockets_options(&self) -> i32 {
+        // Unlike Node.js, we set exclusive port in case reuse port is not set
+        let mut out: i32 = if self.reuse_port {
+            bun_uws_sys::LIBUS_LISTEN_REUSE_PORT | bun_uws_sys::LIBUS_LISTEN_REUSE_ADDR
+        } else {
+            bun_uws_sys::LIBUS_LISTEN_EXCLUSIVE_PORT
+        };
+
+        if self.ipv6_only {
+            out |= bun_uws_sys::LIBUS_SOCKET_IPV6_ONLY;
+        }
+
+        out
+    }
+}
+
+// ─── from_js + JS-side parsing ───────────────────────────────────────────────
+
+fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
+    // Already validated by the caller
+    debug_assert!(!path.is_empty() && path[0] == b'/');
+
+    // For now, we don't support params that start with a number.
+    // Mostly because it makes the params object more complicated to implement and it's easier to cut scope this way for now.
+    let mut duped_route_names: StringHashMap<()> = StringHashMap::new();
+    for segment in strings::split(&path[1..], b"/") {
+        // uWS::HttpRouter only captures a segment that starts with ':'.
+        let Some(route_name) = segment.strip_prefix(b":") else {
+            continue;
+        };
+        if route_name.first().is_some_and(u8::is_ascii_digit) {
+            return Err(global.throw_todo(
+                b"Route parameter names cannot start with a number.\n\n\
+                  If you run into this, please file an issue and we will add support for it.",
+            ));
+        }
+
+        if duped_route_names.fetch_put(route_name, ()).is_some() {
+            return Err(global.throw_todo(
+                b"Support for duplicate route parameter names is not yet implemented.\n\n\
+                  If you run into this, please file an issue and we will add support for it.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns true if JavaScript set `process.env.NODE_ENV` or `BUN_ENV` to "production". `env_loader()` only has the values from startup.
+fn process_env_is_production(global: &JSGlobalObject) -> JsResult<bool> {
+    let Some(process_env) = global.process_env_if_created() else {
+        return Ok(false);
+    };
+    for key in ["NODE_ENV", "BUN_ENV"] {
+        if let Some(value) = process_env.get(global, key)?
+            && value.is_string()
+            && value.to_js_string_view(global)?.eq_ascii(b"production")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The mode of a server that has no `development` option.
+fn default_development(global: &JSGlobalObject) -> JsResult<DevelopmentOption> {
+    let vm = global.bun_vm();
+    // A test gets the same server with `--watch` and without.
+    if vm.hot_reload.get() == HotReload::None
+        || isBunTest.load(Ordering::Relaxed)
+        || vm.env_loader().get(b"NODE_ENV") == Some(b"production")
+        || vm.transpiler.is_production()
+        || process_env_is_production(global)?
+    {
+        return Ok(DevelopmentOption::Production);
+    }
+    Ok(match vm.transpiler.transform_options().serve_hmr {
+        Some(false) => DevelopmentOption::DevelopmentWithoutHmr,
+        _ => DevelopmentOption::Development,
+    })
+}
+
+fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<JSValue>> {
+    for key in ["routes", "static"] {
+        if let Some(routes) = arg.get(global, key)? {
+            // https://github.com/oven-sh/bun/issues/17568
+            if routes.is_array() {
+                return Ok(None);
+            }
+            return Ok(Some(routes));
+        }
+    }
+    Ok(None)
+}
+
+/// `protocol://hostname[:port]/pathname`, without the protocol's default port.
+fn format_base_uri(scheme: HttpScheme, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
+    let (protocol, default_port) = (scheme.as_str(), scheme.default_port());
+    let (open, close) = if bun_core::ip_address::is_ipv6_address(hostname) && hostname[0] != b'[' {
+        ("[", "]")
+    } else {
+        ("", "")
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    let _ = write!(
+        &mut buf,
+        "{protocol}://{open}{}{close}",
+        bstr::BStr::new(hostname)
+    );
+    if port != default_port {
+        let _ = write!(&mut buf, ":{port}");
+    }
+    let _ = write!(&mut buf, "/{}", bstr::BStr::new(pathname));
+    buf.into_boxed_slice()
+}
+
+impl ServerConfig {
+    /// Returns the DevServer options for HTML and framework router routes.
+    fn dev_server_options(
+        vm: &bun_jsc::virtual_machine::VirtualMachine,
+        framework: crate::bake::Framework,
+        bundler_options: crate::bake::SplitBundlerOptions,
+    ) -> crate::bake::UserOptions {
+        use bun_options_types::schema::api::DotEnvBehavior;
+
+        let mut user_options = crate::bake::UserOptions {
+            arena: bun_alloc::Arena::new(),
+            root: bun_core::ZBox::from_bytes(bun_paths::fs::FileSystem::instance().top_level_dir()),
+            framework,
+            bundler_options,
+        };
+
+        let o = vm.transpiler.transform_options();
+
+        match o.serve_env_behavior {
+            DotEnvBehavior::prefix => {
+                user_options
+                    .bundler_options
+                    .client
+                    .env_prefix
+                    .clone_from(&o.serve_env_prefix);
+                user_options.bundler_options.client.env = DotEnvBehavior::prefix;
+            }
+            DotEnvBehavior::load_all => {
+                user_options.bundler_options.client.env = DotEnvBehavior::load_all;
+            }
+            DotEnvBehavior::disable => {
+                user_options.bundler_options.client.env = DotEnvBehavior::disable;
+            }
+            _ => {}
+        }
+
+        if let Some(define) = &o.serve_define {
+            user_options.bundler_options.client.define = define.clone();
+            user_options.bundler_options.server.define = define.clone();
+            user_options.bundler_options.ssr.define = define.clone();
+        }
+
+        user_options
+    }
+
+    /// A reload can't change the server's mode, so an HTML route gets DevServer options even if `new_config` has `development: false`.
+    pub(crate) fn take_dev_server_options_from(
+        &mut self,
+        new_config: &mut ServerConfig,
+        global: &JSGlobalObject,
+    ) -> bool {
+        let has_html_route = new_config
+            .static_routes
+            .iter()
+            .any(|entry| matches!(entry.route, AnyRoute::Html(_)));
+        if !has_html_route {
+            return false;
+        }
+        self.bake = new_config.bake.take();
+        if self.bake.is_none() {
+            let framework = global
+                .bun_vm()
+                .transpiler
+                .with_mut(|t| crate::bake::Framework::auto(&mut t.resolver, Vec::new()));
+            self.bake = Some(Self::dev_server_options(
+                global.bun_vm(),
+                framework,
+                crate::bake::SplitBundlerOptions::default(),
+            ));
+        }
+        true
+    }
+
+    pub(crate) fn drop_dev_server_options(&mut self) {
+        self.bake = None;
+    }
+
+    pub(crate) fn from_js(
+        global: &JSGlobalObject,
+        arg: JSValue,
+        opts: FromJSOptions,
+    ) -> JsResult<ServerConfig> {
+        let vm = global.bun_vm();
+        let env = vm.env_loader();
+        // `bun bake` sets this for its own `Bun.serve()`, with a framework or for the `.tsx` pages
+        // of the default one. Taken first: it is for this one call, even when an option throws.
+        let bake_pages = vm.bake_pages.take();
+
+        let mut args = ServerConfig {
+            development: match opts.previous_development {
+                Some(development) => development,
+                None => default_development(global)?,
+            },
+
+            // If this is a node:cluster child, let's default to SO_REUSEPORT.
+            // That way you don't have to remember to set reusePort: true in Bun.serve() when using node:cluster.
+            reuse_port: env.get(b"NODE_UNIQUE_ID").is_some(),
+            ..ServerConfig::default()
+        };
+        let mut hostname: Option<ZBox> = None;
+        let mut unix: Option<ZBox> = None;
+
+        // Set tcp port from env / options
+        let mut port: u16 = 'brk: {
+            const PORT_ENV: [&[u8]; 3] = [b"BUN_PORT", b"PORT", b"NODE_PORT"];
+
+            for port_env in PORT_ENV {
+                if let Some(port) = env.get(port_env) {
+                    if let Ok(_port) = bun_core::strings::parse_int::<u16>(port, 10) {
+                        break 'brk _port;
+                    }
+                }
+            }
+
+            if let Some(port) = vm.transpiler.transform_options().port {
+                break 'brk port;
+            }
+
+            3000
+        };
+
+        if let Some(origin) = &vm.transpiler.transform_options().origin {
+            args.base_uri = Box::<[u8]>::from(origin.as_ref());
+        }
+
+        // NOTE: SSLConfig drops automatically when `args` drops on error path.
+
+        if !arg.is_object() {
+            return Err(global.throw_invalid_arguments(format_args!("Bun.serve expects an object")));
+        }
+
+        // "development" impacts other settings like bake.
+        let development = arg.get(global, "development")?;
+        if let Some(dev) = development {
+            if dev.is_object() {
+                if let Some(hmr) = dev.get_boolean_strict(global, "hmr")? {
+                    args.development = if !hmr {
+                        DevelopmentOption::DevelopmentWithoutHmr
+                    } else {
+                        DevelopmentOption::Development
+                    };
+                } else {
+                    args.development = DevelopmentOption::Development;
+                }
+
+                if let Some(console) = dev.get_boolean_strict(global, "console")? {
+                    args.broadcast_console_log_from_browser_to_server_for_bake = console;
+                }
+
+                if let Some(v) =
+                    dev.get_boolean_strict(global, "chromeDevToolsAutomaticWorkspaceFolders")?
+                {
+                    args.enable_chrome_devtools_automatic_workspace_folders = v;
+                }
+
+                if let Some(v) = dev.get(global, "allowedHosts")? {
+                    if !v.is_undefined_or_null() {
+                        args.allowed_hosts = Some(allowed_hosts_from_js(global, v)?);
+                    }
+                }
+            } else {
+                args.development = if dev.to_boolean() {
+                    DevelopmentOption::Development
+                } else {
+                    DevelopmentOption::Production
+                };
+            }
+        }
+
+        if let Some(static_) = get_routes_object(global, arg)? {
+            let Some(static_obj) = static_.get_object() else {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "Bun.serve() expects 'routes' to be an object shaped like:\n\n\
+                     \x20 {{\n\
+                     \x20   \"/path\": {{\n\
+                     \x20     GET: (req) => new Response(\"Hello\"),\n\
+                     \x20     POST: (req) => new Response(\"Hello\"),\n\
+                     \x20   }},\n\
+                     \x20   \"/path2/:param\": new Response(\"Hello\"),\n\
+                     \x20   \"/path3/:param1/:param2\": (req) => new Response(\"Hello\")\n\
+                     \x20 }}\n\n\
+                     Learn more at https://bun.com/docs/api/http",
+                )));
+            };
+            args.had_routes_object = true;
+
+            let iter = JSPropertyIterator::init(
+                global,
+                static_obj,
+                bun_jsc::JSPropertyIteratorOptions {
+                    skip_empty_name: true,
+                    include_value: true,
+                    ..Default::default()
+                },
+            )?;
+            // iter drops at scope end
+
+            let mut init_ctx_ = ServerInitContext {
+                dedupe_html_bundle_map: Default::default(),
+                framework_router_list: Vec::new(),
+                user_routes: &mut args.static_routes,
+                global,
+                may_start_development_server: opts.previous_development.is_none(),
+            };
+            let init_ctx = &mut init_ctx_;
+
+            // Vec<StaticRouteEntry> drops elements (which deref route)
+            // automatically on error.
+
+            while let Some((key, value)) = iter.next()? {
+                // NOTE: `to_owned_slice_returning_all_ascii` not yet on
+                // `bun_core::String`; split into `to_owned_slice()` + `is_all_ascii`.
+                let path_vec = key.to_owned_slice();
+                let is_ascii = strings::is_all_ascii(&path_vec);
+                let path: Box<[u8]> = path_vec.into_boxed_slice();
+                // The path Box drops on error.
+
+                if value.is_undefined() {
+                    continue;
+                }
+
+                if path.first() != Some(&b'/') {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "Invalid route {}. Path must start with '/'",
+                        bun_fmt::quote(&path),
+                    )));
+                }
+
+                if !is_ascii {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "Invalid route {}. Please encode all non-ASCII characters in the path.",
+                        bun_fmt::quote(&path),
+                    )));
+                }
+
+                if value == JSValue::FALSE {
+                    // Appends a sentinel NUL without rejecting interior NULs
+                    // (which already passed `is_all_ascii`).
+                    let duped = ZBox::from_bytes(&*path);
+                    args.negative_routes.push(duped);
+                    continue;
+                }
+
+                if value.is_callable() {
+                    validate_route_name(global, &path)?;
+                    args.user_routes_to_build.push(UserRouteBuilder {
+                        route: RouteDeclaration {
+                            path: ZBox::from_bytes(&*path),
+                            method: RouteMethod::Any,
+                        },
+                        callback: Strong::create(
+                            value.with_async_context_if_needed(global),
+                            global,
+                        ),
+                    });
+                    continue;
+                } else if value.is_object() {
+                    const METHODS: [Method; 9] = [
+                        Method::CONNECT,
+                        Method::DELETE,
+                        Method::GET,
+                        Method::HEAD,
+                        Method::OPTIONS,
+                        Method::PATCH,
+                        Method::POST,
+                        Method::PUT,
+                        Method::TRACE,
+                    ];
+                    let mut found = false;
+                    // HEAD must behave like GET without a body (RFC 9110 section 9.3.2),
+                    // so a route object with a GET handler and no HEAD entry also answers HEAD.
+                    let mut derived_head_route: Option<UserRouteBuilder> = None;
+                    let mut has_head_route = false;
+                    for method in METHODS {
+                        let method_name = bun_core::String::static_(method.as_str());
+                        if let Some(function) = value.get_own(global, &method_name)? {
+                            if !found {
+                                validate_route_name(global, &path)?;
+                            }
+                            found = true;
+
+                            if function.is_callable() {
+                                let callback = function.with_async_context_if_needed(global);
+                                args.user_routes_to_build.push(UserRouteBuilder {
+                                    route: RouteDeclaration {
+                                        path: ZBox::from_bytes(&*path),
+                                        method: RouteMethod::Specific(method),
+                                    },
+                                    callback: Strong::create(callback, global),
+                                });
+                                match method {
+                                    Method::GET => {
+                                        derived_head_route = Some(UserRouteBuilder {
+                                            route: RouteDeclaration {
+                                                path: ZBox::from_bytes(&*path),
+                                                method: RouteMethod::Specific(Method::HEAD),
+                                            },
+                                            callback: Strong::create(callback, global),
+                                        });
+                                    }
+                                    Method::HEAD => has_head_route = true,
+                                    _ => {}
+                                }
+                            } else if let Some(html_route) =
+                                AnyRoute::from_js(global, &path, function, &mut *init_ctx)?
+                            {
+                                let mut method_set = http_method::Set::empty();
+                                method_set.insert(method);
+
+                                init_ctx.user_routes.push(StaticRouteEntry {
+                                    path: Box::<[u8]>::from(&*path),
+                                    route: html_route,
+                                    method: http_method::Optional::Method(method_set),
+                                });
+                                if method == Method::HEAD {
+                                    has_head_route = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(builder) = derived_head_route {
+                        if !has_head_route {
+                            args.user_routes_to_build.push(builder);
+                        }
+                    }
+
+                    if found {
+                        continue;
+                    }
+                }
+
+                let Some(route) = AnyRoute::from_js(global, &path, value, &mut *init_ctx)? else {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "'routes' expects a Record<string, Response | HTMLBundle | {{[method: string]: (req: BunRequest) => Response|Promise<Response>}}>\n\n\
+                         To bundle frontend apps on-demand with Bun.serve(), import HTML files.\n\n\
+                         Example:\n\n\
+                         ```js\n\
+                         import {{ serve }} from \"bun\";\n\
+                         import app from \"./app.html\";\n\n\
+                         serve({{\n\
+                         \x20 routes: {{\n\
+                         \x20   \"/index.json\": Response.json({{ message: \"Hello World\" }}),\n\
+                         \x20   \"/app\": app,\n\
+                         \x20   \"/path/:param\": (req) => {{\n\
+                         \x20     const param = req.params.param;\n\
+                         \x20     return Response.json({{ message: `Hello ${{param}}` }});\n\
+                         \x20   }},\n\
+                         \x20   \"/path\": {{\n\
+                         \x20     GET(req) {{\n\
+                         \x20       return Response.json({{ message: \"Hello World\" }});\n\
+                         \x20     }},\n\
+                         \x20     POST(req) {{\n\
+                         \x20       return Response.json({{ message: \"Hello World\" }});\n\
+                         \x20     }},\n\
+                         \x20   }},\n\
+                         \x20 }},\n\n\
+                         \x20 fetch(request) {{\n\
+                         \x20   return new Response(\"fallback response\");\n\
+                         \x20 }},\n\
+                         }});\n\
+                         ```\n\n\
+                         See https://bun.com/docs/api/http for more information.",
+                    )));
+                };
+                init_ctx.user_routes.push(StaticRouteEntry {
+                    path,
+                    route,
+                    method: http_method::Optional::Any,
+                });
+            }
+
+            if bake_pages && !init_ctx.framework_router_list.is_empty() {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "\"bun bake\" does not support a route with \"dir\" and \"style\". Add a framework to bake.config.ts instead."
+                )));
+            }
+
+            // When HTML bundles are provided, ensure DevServer options are ready
+            // The presence of these options causes Bun.serve to initialize things.
+            if (!init_ctx.dedupe_html_bundle_map.is_empty()
+                || !init_ctx.framework_router_list.is_empty()
+                || bake_pages)
+                && (!is_removed(Feature::Bundler) || !args.development.is_hmr_enabled())
+            {
+                if args.development.is_hmr_enabled() {
+                    let mut bundler_options = crate::bake::SplitBundlerOptions::default();
+                    let bake_framework = vm.bake_framework.get();
+                    let transpiler = &vm.transpiler;
+                    let framework = match bake_framework {
+                        Some(object) if bake_pages => {
+                            crate::bake::Framework::from_js(object, global, &mut bundler_options)?
+                        }
+                        _ if bake_pages => transpiler
+                            .with_mut(|t| crate::bake::Framework::bake_pages(&mut t.resolver)),
+                        _ => transpiler.with_mut(|t| {
+                            crate::bake::Framework::auto(
+                                &mut t.resolver,
+                                core::mem::take(&mut init_ctx.framework_router_list),
+                            )
+                        }),
+                    };
+
+                    args.bake = Some(Self::dev_server_options(vm, framework, bundler_options));
+                } else {
+                    if !init_ctx.framework_router_list.is_empty() {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "FrameworkRouter is currently only supported when `development: true`",
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(value) = arg.get(global, "idleTimeout")? {
+            if !value.is_undefined_or_null() {
+                if !value.is_any_int() {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "Bun.serve expects idleTimeout to be an integer",
+                    )));
+                }
+                args.has_idle_timeout = true;
+
+                let Ok(idle_timeout) = u8::try_from(value.to_int64().max(0)) else {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "Bun.serve expects idleTimeout to be 255 or less",
+                    )));
+                };
+
+                args.idle_timeout = idle_timeout;
+            }
+        }
+
+        let websocket_object = if let Some(v) = arg.get_truthy(global, "webSocket")? {
+            Some(v)
+        } else {
+            arg.get_truthy(global, "websocket")?
+        };
+        if let Some(websocket_object) = websocket_object {
+            if !websocket_object.is_object() {
+                return Err(global
+                    .throw_invalid_arguments(format_args!("Expected websocket to be an object")));
+            }
+
+            args.websocket = Some(super::web_socket_server_context::on_create(
+                global,
+                websocket_object,
+            )?);
+        }
+
+        if let Some(port_) = arg.get_truthy(global, "port")? {
+            let number = port_.to_number(global)?;
+            if !number.is_finite() || number.fract() != 0.0 {
+                return Err(global.throw_range_error(
+                    number,
+                    bun_fmt::OutOfRangeOptions {
+                        field_name: b"options.port",
+                        msg: b"an integer",
+                        ..Default::default()
+                    },
+                ));
+            }
+            if !(0.0..=65535.0).contains(&number) {
+                return Err(global.throw_range_error(
+                    number,
+                    bun_fmt::OutOfRangeOptions {
+                        min: 0,
+                        max: 65535,
+                        field_name: b"options.port",
+                        ..Default::default()
+                    },
+                ));
+            }
+            port = number as u16;
+        }
+
+        if let Some(base_uri) = arg.get_truthy(global, "baseURI")? {
+            let utf8 = base_uri.to_utf8(global)?;
+
+            if !utf8.slice().is_empty() {
+                args.base_uri = Box::<[u8]>::from(utf8.slice());
+            }
+        }
+
+        let host = if let Some(h) = arg.get_stringish(global, "hostname")? {
+            Some(h)
+        } else {
+            arg.get_stringish(global, "host")?
+        };
+        if let Some(host) = host {
+            let host_str = host.to_utf8();
+
+            if !host_str.slice().is_empty() {
+                // Does not reject interior
+                // NUL; the C `bind()` consumer will simply truncate at it.
+                hostname = Some(ZBox::from_bytes(host_str.slice()));
+            }
+        }
+
+        if let Some(unix_value) = arg.get_stringish(global, "unix")? {
+            let unix_str = unix_value.to_utf8();
+            if !unix_str.slice().is_empty() {
+                if hostname.is_some() {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "Cannot specify both hostname and unix",
+                    )));
+                }
+
+                unix = Some(ZBox::from_bytes(unix_str.slice()));
+            }
+        }
+
+        if let Some(id) = arg.get(global, "id")? {
+            if id.is_undefined_or_null() {
+                args.allow_hot = false;
+            } else {
+                let id_str = id.to_utf8(global)?;
+                if !id_str.slice().is_empty() {
+                    args.id = Box::<[u8]>::from(id_str.slice());
+                } else {
+                    args.allow_hot = false;
+                }
+            }
+        }
+
+        if opts.allow_bake_config {
+            'brk: {
+                if let Some(bake_args_js) = arg.get_truthy(global, "app")? {
+                    if !bun_core::FeatureFlags::bake() {
+                        break 'brk;
+                    }
+                    if is_removed(Feature::Bundler) {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "app: the bundler and the dev server were removed by --trim because your code never calls Bun.build or imports an HTML file"
+                        )));
+                    }
+                    // The compiler counts on this option only where the object that is passed was written with it.
+                    if bun_jsc::compiled_program::compiled_program().is_some_and(|program| {
+                        !bun_jsc::compiled_program::admits_unknown_javascript(program)
+                    }) {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "app: this executable only runs code that was compiled into it, and the build didn't see your code pass this option. Write it in the object that Bun.serve() is called with"
+                        )));
+                    }
+                    if args.bake.is_some() {
+                        // "app" is likely to be removed in favor of the HTML loader.
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "'app' + HTML loader not supported.",
+                        )));
+                    }
+
+                    if args.development == DevelopmentOption::Production {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "`app` is currently only supported when `development: true`. For production, use `bun build --app`",
+                        )));
+                    }
+
+                    args.bake = Some(crate::bake::UserOptions::from_js(bake_args_js, global)?);
+                }
+            }
+        }
+
+        // An explicit list always applies. A reload cannot turn the dev server off, so one that asks
+        // for that must not fall back to bunfig's list, which can be wider.
+        if args.development.is_hmr_enabled()
+            && (development.is_some() || opts.previous_development.is_none())
+        {
+            let bunfig = vm.transpiler.transform_options();
+            args.allowed_hosts
+                .get_or_insert_with(|| bunfig.serve_allowed_hosts.clone());
+        }
+
+        let switches = ServeSwitches::from_js(global, arg)?;
+        args.reuse_port = switches.reuse_port.unwrap_or(args.reuse_port);
+        args.ipv6_only = switches.ipv6_only;
+        args.http3 = switches.http3;
+        args.http2 = switches.http2;
+        args.http1 = switches.http1;
+
+        if let Some(max_request_body_size) = arg.get_truthy(global, "maxRequestBodySize")? {
+            if max_request_body_size.is_number() {
+                args.max_request_body_size =
+                    usize::lossless_from(max_request_body_size.to_int64().max(0).unsigned_abs());
+            }
+        }
+
+        if let Some(on_error) = arg.get_truthy(global, "error")? {
+            if !on_error.is_callable() {
+                return Err(
+                    global.throw_invalid_arguments(format_args!("Expected error to be a function"))
+                );
+            }
+            // Raw value — async-context wrapping is deferred to the slot-write
+            // site (`serve_with!` / `apply_reload`) so the wrapped fn is
+            // rooted by the wrapper's WriteBarrier slot the moment it exists.
+            args.on_error = on_error;
+        }
+
+        if let Some(on_request_) = arg.get_truthy(global, "onNodeHTTPRequest")? {
+            if !on_request_.is_callable() {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "Expected onNodeHTTPRequest to be a function",
+                )));
+            }
+            args.on_node_http_request = on_request_;
+            args.is_node_http_server = true;
+
+            args.listen_fd = NodeHTTPServeOptions::from_js(global, arg)?.fd;
+        }
+
+        if let Some(on_request_) = arg.get_truthy(global, "fetch")? {
+            if !on_request_.is_callable() {
+                return Err(global
+                    .throw_invalid_arguments(format_args!("Expected fetch() to be a function")));
+            }
+            args.on_request = on_request_;
+        } else if args.bake.is_none()
+            && !args.is_node_http_server
+            && (args.static_routes.len() + args.user_routes_to_build.len()) == 0
+            && !opts.previous_fetch
+            && !(opts.previous_routes && !args.had_routes_object)
+        {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "Bun.serve() needs either:\n\n\
+                 \x20 - A routes object:\n\
+                 \x20    routes: {{\n\
+                 \x20      \"/path\": {{\n\
+                 \x20        GET: (req) => new Response(\"Hello\")\n\
+                 \x20      }}\n\
+                 \x20    }}\n\n\
+                 \x20 - Or a fetch handler:\n\
+                 \x20    fetch: (req) => {{\n\
+                 \x20      return new Response(\"Hello\")\n\
+                 \x20    }}\n\n\
+                 Learn more at https://bun.com/docs/api/http",
+            )));
+        }
+
+        let from_options = |default: SSLConfig| ServerTls::Options {
+            default: Box::new(default),
+            server_names: Vec::new(),
+        };
+        if let Some(tls) = arg
+            .get_truthy(global, "tls")?
+            .filter(|tls| !tls.is_falsey())
+        {
+            if tls.js_type().is_array() {
+                let mut value_iter = tls.array_iterator(global)?;
+                while let Some(item) = value_iter.next()? {
+                    let Some(ssl_config) =
+                        ParsedTls::from_js(vm, global, item, TlsRole::Server)?.or_none()
+                    else {
+                        // Backwards-compatibility; we ignored empty tls objects.
+                        continue;
+                    };
+                    let ServerTls::Options { server_names, .. } = &mut args.tls else {
+                        args.tls = from_options(ssl_config);
+                        continue;
+                    };
+                    if ssl_config.server_name_bytes().unwrap_or(b"").is_empty() {
+                        return Err(global.throw_invalid_arguments(format_args!(
+                            "SNI tls object must have a serverName",
+                        )));
+                    }
+                    server_names.push(ssl_config);
+                }
+            } else if args.is_node_http_server
+                && let Some(ctx) = SecureContext::ctx_from_options(global, tls)?
+            {
+                // Only node:http passes a `secureContext`, so no other server reads the key.
+                args.tls = ServerTls::Context(ctx);
+            } else if let Some(ssl_config) =
+                ParsedTls::from_js(vm, global, tls, TlsRole::Server)?.or_none()
+            {
+                args.tls = from_options(ssl_config);
+            }
+        }
+
+        // @compatibility Bun v0.x - v0.2.1
+        // this used to be top-level, now it's "tls" object
+        if !args.tls.is_on() {
+            if let Some(ssl_config) =
+                ParsedTls::from_js(vm, global, arg, TlsRole::Server)?.or_none()
+            {
+                args.tls = from_options(ssl_config);
+            }
+        }
+
+        // QUIC builds its own contexts from the options.
+        if args.http3 && !matches!(args.tls, ServerTls::Options { .. }) {
+            return Err(
+                global.throw_invalid_arguments(format_args!("HTTP/3 requires 'tls' to be set"))
+            );
+        }
+        if !args.http1 && !args.http2 && !args.http3 {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "Cannot disable http1 without enabling http2 or http3"
+            )));
+        }
+        args.address = match unix {
+            Some(path) => Address::Unix(path),
+            None => Address::Tcp { port, hostname },
+        };
+
+        if !args.http1 && !args.http2 && args.address.is_unix() {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "Cannot disable http1 with a unix socket — HTTP/3 over AF_UNIX is not supported",
+            )));
+        }
+
+        // ---- base_uri / base_url normalization ----
+        if !args.base_uri.is_empty() {
+            let base_url = URL::parse(&args.base_uri);
+            if base_url.hostname.is_empty() {
+                args.base_uri = Box::default();
+                return Err(
+                    global.throw_invalid_arguments(format_args!("baseURI must have a hostname"))
+                );
+            }
+
+            if !strings::is_all_ascii(&args.base_uri) {
+                args.base_uri = Box::default();
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "Unicode baseURI must already be encoded for now.\nnew URL(baseURI).toString() should do the trick.",
+                )));
+            }
+
+            if base_url.protocol.is_empty() {
+                let pathname = strings::trim_leading_char(base_url.pathname, b'/');
+                args.base_uri =
+                    format_base_uri(args.tls.scheme(), base_url.hostname, port, pathname);
+            }
+        } else {
+            let hostname: &[u8] = match &args.address {
+                Address::Tcp {
+                    hostname: Some(hostname),
+                    ..
+                } => hostname.as_bytes(),
+                Address::Tcp { hostname: None, .. } | Address::Unix(_) => b"0.0.0.0",
+            };
+            args.base_uri = format_base_uri(args.tls.scheme(), hostname, port, b"");
+
+            if !strings::is_all_ascii(hostname) {
+                args.base_uri = Box::default();
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "Unicode hostnames must already be encoded for now.\nnew URL(input).hostname should do the trick.",
+                )));
+            }
+        }
+
+        // I don't think there's a case where this can happen
+        // but let's check anyway, just in case
+        let base_url = URL::parse(&args.base_uri);
+        if base_url.hostname.is_empty() {
+            args.base_uri = Box::default();
+            return Err(
+                global.throw_invalid_arguments(format_args!("baseURI must have a hostname"))
+            );
+        }
+
+        if !base_url.username.is_empty() || !base_url.password.is_empty() {
+            args.base_uri = Box::default();
+            return Err(global.throw_invalid_arguments(format_args!(
+                "baseURI can't have a username or password",
+            )));
+        }
+
+        // NOTE: deferred assertion from top of fn
+        if !args.development.is_hmr_enabled() {
+            debug_assert!(args.bake.is_none());
+        }
+
+        Ok(args)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FromJSOptions {
+    pub(crate) allow_bake_config: bool,
+    /// What the running server keeps answering with when a `reload()` config
+    /// names no handler, as `apply_reload` applies it: `fetch` stays
+    /// unless the new config replaces it, and callback routes stay as long as
+    /// the new config has no `routes` object at all (`routes: {}` replaces
+    /// them). Static routes and the node:http handler are replaced on every
+    /// reload, so they count for nothing here. Both are false for `Bun.serve()`.
+    pub(crate) previous_fetch: bool,
+    pub(crate) previous_routes: bool,
+    /// The mode of the running server, for a `reload()` config without `development`. `None` for `Bun.serve()`.
+    pub(crate) previous_development: Option<DevelopmentOption>,
+}
+
+pub(crate) struct UserRouteBuilder {
+    pub(crate) route: RouteDeclaration,
+    pub callback: Strong, // jsc.Strong.Optional
+}

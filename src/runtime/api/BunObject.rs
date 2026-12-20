@@ -1,0 +1,2024 @@
+//! `globalThis.Bun` — top-level host functions and lazy-property getters.
+
+/// Append the public path of `to` relative to `dir` to `out`, prefixed by
+/// `origin` (and `asset_prefix` when `origin` is absolute). Called by both the
+/// bundler dev-server and `Bun.FileSystemRouter`'s `scriptSrc` getter.
+///
+/// The output is raw path bytes. POSIX paths are arbitrary byte sequences;
+/// `bun_string_jsc::create_utf8_for_js` replaces invalid UTF-8 with U+FFFD.
+pub(crate) fn get_public_path_with_asset_prefix(
+    to: &[u8],
+    dir: &[u8],
+    origin: &bun_url::URL,
+    asset_prefix: &[u8],
+    out: &mut Vec<u8>,
+) {
+    use bun_core::strings;
+    use bun_paths::Path;
+
+    let relative;
+    let below_dir = to.strip_prefix(dir).filter(|_| !dir.is_empty());
+    let relative_path: &[u8] = if let Some(below_dir) = below_dir {
+        bun_paths::without_trailing_sep(below_dir)
+    } else {
+        relative = Path::relative(dir, to).into_portable();
+        &relative
+    };
+    if !origin.is_absolute() {
+        out.extend_from_slice(strings::trim_left(relative_path, b"/"));
+        return;
+    }
+    let is_on_another_volume = below_dir.is_none() && bun_paths::is_absolute(relative_path);
+    if is_on_another_volume
+        || strings::has_prefix(relative_path, b"..")
+        || strings::has_prefix(relative_path, b"./")
+    {
+        let resolved;
+        let abs_path: &[u8] = if bun_paths::is_absolute(to) {
+            to
+        } else {
+            resolved = Path::resolve(&[VirtualMachine::get().top_level_dir(), to]);
+            &resolved
+        };
+        out.reserve(origin.origin.len() + b"/abs:".len() + abs_path.len());
+        out.extend_from_slice(origin.origin);
+        out.extend_from_slice(b"/abs:");
+        out.extend_from_slice(abs_path);
+        return;
+    }
+    // Upper bound of what `join_write` emits: `origin`, "/", and a normalized
+    // path at most two separators longer than `asset_prefix` + `relative_path`.
+    out.reserve(origin.origin.len() + asset_prefix.len() + relative_path.len() + 3);
+    origin
+        .join_write(out, asset_prefix, relative_path)
+        .expect("infallible: in-memory write");
+}
+
+use bun_jsc::HostReturn as _;
+use std::io::Write as _;
+
+use bun_core::Output;
+use bun_jsc::{
+    self as jsc, ArrayBuffer, ConsoleObject, ErrorCode, JSArray, JSFunction, JSGlobalObject,
+    JSObject, JSPromise, JSString, JSValue, JsResult,
+};
+// `bun_jsc::VirtualMachine` is the *module* re-export; the struct lives one level deeper.
+use crate::cli::open::Editor;
+use crate::node::node_zlib_binding::{OutputScratch, QUICK_OUTPUT_LEN, SpareCodecMemory};
+use bun_core::{EncodedSlice, String as BunString, StringView, strings};
+use bun_jsc::virtual_machine::{ErrorOrigin, ResolveMode, VirtualMachine};
+use bun_paths::MAX_PATH_BYTES;
+use bun_shell_parser::braces as Braces;
+use bun_sys::{self as sys, Fd};
+use bun_zlib::{GZIP_ID, Inflater, deflate, inflate};
+
+use crate::node;
+use bun_collections::index_sort;
+use bun_jsc::EncodedSliceJsc as _;
+use bun_jsc::{StringJsc as _, bun_string_jsc};
+
+use crate::generated_bindgen::bun_object::{
+    BracesOptions, Bun__BunObject__inspect, Bun__BunObject__table, EditorOptions, InspectOptions,
+    InspectOptionsOrDepth, MMapOptions, WhichOptions, ZlibCompressionOptions,
+    ZlibDecompressionOptions, ZstdCompressionOptions,
+};
+use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal, JsScope, PinnedBytes};
+
+/// How to add a new property to the Bun global (a function goes in `BunObject.bind.ts`)
+///
+/// - Add a property to `export_lazy_prop_callbacks!` below
+/// - Update "@begin bunObjectTable" in BunObject.cpp
+///     - Getters use a generated wrapper function `BunObject_lazyPropCb_wrap_<name>`
+/// - Update "BunObject+exports.h"
+/// - Run `bun run build`
+pub(crate) mod bun_object {
+    use super::*;
+
+    /// Adapter so `export_lazy_prop_callbacks!` accepts targets returning either
+    /// a bare `JSValue` (most getters) or a `JsResult<JSValue>` (e.g.
+    /// `get_embedded_files`, which can OOM allocating the result array).
+    trait IntoLazyPropResult {
+        fn into_lazy_prop_result(self) -> JsResult<JSValue>;
+    }
+    impl IntoLazyPropResult for JSValue {
+        #[inline]
+        fn into_lazy_prop_result(self) -> JsResult<JSValue> {
+            Ok(self)
+        }
+    }
+    impl IntoLazyPropResult for JsResult<JSValue> {
+        #[inline]
+        fn into_lazy_prop_result(self) -> JsResult<JSValue> {
+            self
+        }
+    }
+
+    macro_rules! export_lazy_prop_callbacks {
+        ($( $sym:ident => $target:path ),* $(,)?) => {
+            $(
+                // C++ declares the extern as `SYSV_ABI`
+                // (`BunObject+exports.h`); on Windows-x64 that's RDI/RSI,
+                // not RCX/RDX, so `extern "C"` reads garbage for both args.
+                bun_jsc::jsc_host_abi! {
+                    #[unsafe(no_mangle)]
+                    pub unsafe fn $sym(this: &JSGlobalObject, object: &JSObject) -> JSValue {
+                        bun_jsc::to_js_host_call(this, || {
+                            IntoLazyPropResult::into_lazy_prop_result($target(this, object))
+                        })
+                    }
+                }
+            )*
+        };
+    }
+
+    // --- Lazy property callbacks ---
+    export_lazy_prop_callbacks! {
+        BunObject_lazyPropCb_FFI => crate::ffi::ffi_object_draft::getter,
+        BunObject_lazyPropCb_argv => super::get_argv,
+        BunObject_lazyPropCb_cron => super::get_cron_object,
+        BunObject_lazyPropCb_cwd => super::get_cwd,
+        BunObject_lazyPropCb_embeddedFiles => super::get_embedded_files,
+        BunObject_lazyPropCb_enableANSIColors => super::enable_ansi_colors,
+        BunObject_lazyPropCb_isStandaloneExecutable => super::get_is_standalone_executable,
+        BunObject_lazyPropCb_inspect => super::get_inspect,
+        BunObject_lazyPropCb_origin => super::get_origin,
+        BunObject_lazyPropCb_s3 => super::get_s3_default_client,
+        BunObject_lazyPropCb_valkey => super::get_valkey_default_client,
+    }
+    // --- Lazy property callbacks ---
+
+    // --- Getters ---
+    // --- Getters ---
+
+    // --- Setters ---
+    // --- Setters ---
+
+    // The export names
+    // are spelled out verbatim in the `export_*!` macro invocations above.
+
+    // type LazyPropertyCallback = extern "C" fn(*mut JSGlobalObject, *mut JSObject) -> JSValue
+    // (the `callconv(jsc.conv)` ABI is emitted by the macro above;
+    // see PORTING.md §FFI — cannot write `extern jsc_conv!()` in Rust.)
+
+    // --- LazyProperty initializers ---
+    // (BunObject__createBunStdin / Stderr / Stdout exported at file scope below.)
+    // --- LazyProperty initializers ---
+
+    // --- Getters / Setters ---
+    // `BunObject_getter_main` / `BunObject_setter_main` thunks are emitted by
+    // `generate-host-exports.ts` from the `// HOST_EXPORT` markers on
+    // `super::{get_main, set_main}` below (SYSV_ABI on win-x64 — matches the
+    // `extern "C" SYSV_ABI` decl in BunObject.cpp:1103).
+    // --- Getters / Setters ---
+}
+
+fn get_cron_object(global_this: &JSGlobalObject, obj: &JSObject) -> JSValue {
+    crate::api::cron::get_cron_object(global_this, obj)
+}
+
+pub(crate) fn shell_escape<'a>(
+    heap: &JsHeap<'a>,
+    input: &BunString,
+) -> bindgen::Result<'a, BunString> {
+    if !bun_shell_parser::needs_escape_bunstr(input) {
+        return Ok(input.clone());
+    }
+
+    let mut outbuf: Vec<u8> = Vec::new();
+    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf) {
+        return Err(heap.error(format_args!(
+            "String has invalid utf-16: {}",
+            bstr::BStr::new(input.byte_slice()),
+        )));
+    }
+    Ok(BunString::clone_utf8(&outbuf))
+}
+
+/// `Bun.gc(force)`: heap size after the collection.
+pub(crate) fn gc_from_js(cx: &mut JsScope<'_>, force: bool) -> usize {
+    cx.global().bun_vm().garbage_collect_from_js(force)
+}
+
+pub(crate) fn braces(
+    cx: &mut JsScope<'_>,
+    brace_str: &BunString,
+    opts: &BracesOptions,
+) -> JsResult<JSValue> {
+    let global = cx.global();
+    let brace_utf8 = brace_str.to_utf8();
+    let brace_slice = brace_utf8.slice();
+
+    let mut arena = bun_alloc::Arena::new();
+    let _ = &mut arena;
+
+    let mut lexer_output = Braces::tokenize(brace_slice);
+
+    let expansion_count = Braces::calculate_expanded_amount(&lexer_output.tokens[..]);
+
+    if opts.tokenize {
+        // NOTE: the `Braces::Token` enum has no `serde::Serialize`; emit
+        // the JSON shape (`[{"<tag>": <payload>|{}} , …]`) by hand so the
+        // debug-only `Bun.braces(str, {tokenize:true})` round-trips.
+        let str = Braces::tokens_to_json(&lexer_output.tokens[..]);
+        let bun_str = StringView::from_bytes(&str);
+        return bun_str.to_js(global);
+    }
+    if opts.parse {
+        let mut parser = Braces::Parser::init(&lexer_output.tokens[..], &arena);
+        let ast_node = match parser.parse() {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(global.throw_error(crate::Error::from(err), "failed to parse braces"));
+            }
+        };
+        // NOTE: see `tokenize` arm — manual JSON encoder for the AST.
+        let str = Braces::ast_to_json(&ast_node);
+        let bun_str = StringView::from_bytes(&str);
+        return bun_str.to_js(global);
+    }
+
+    if expansion_count == 0 {
+        return bun_string_jsc::to_js_array(global, core::slice::from_ref(brace_str));
+    }
+
+    // Hard cap before preallocation: `calculate_expanded_amount` saturates to
+    // `u32::MAX`, so a tiny nested input can otherwise request a huge `Vec`.
+    const MAX_BRACE_EXPANSIONS: u32 = 65536;
+    if expansion_count > MAX_BRACE_EXPANSIONS {
+        return Err(global.throw(format_args!(
+            "Too many brace expansions ({} > {})",
+            expansion_count, MAX_BRACE_EXPANSIONS
+        )));
+    }
+
+    // Non-AST crate: result containers use plain Vec (arena is only for Braces::* internals).
+    let expansion_count = expansion_count as usize;
+    let mut expanded_strings: Vec<Vec<u8>> = Vec::with_capacity(expansion_count);
+    for _ in 0..expansion_count {
+        expanded_strings.push(Vec::new());
+    }
+
+    match Braces::expand(
+        &arena,
+        &mut lexer_output.tokens[..],
+        &mut expanded_strings,
+        lexer_output.contains_nested,
+    ) {
+        Ok(()) => {}
+        Err(Braces::ParserError::UnexpectedToken) => {
+            return Err(global.throw(format_args!("Unexpected token while expanding braces")));
+        }
+        Err(Braces::ParserError::TooManyBraces) => {
+            return Err(global.throw(format_args!("Too many braces in brace expansion")));
+        }
+    }
+
+    let mut out_strings: Vec<StringView<'_>> = Vec::with_capacity(expansion_count);
+    for i in 0..expansion_count {
+        out_strings.push(StringView::from_bytes(&expanded_strings[i][..]));
+    }
+
+    bun_string_jsc::to_js_array(global, StringView::as_strings(&out_strings))
+}
+
+pub(crate) fn which<'a>(
+    heap: &JsHeap<'a>,
+    command: &'a [u8],
+    options: &WhichOptions<'a>,
+) -> bindgen::Result<'a, Option<JsLocal<'a, JSString>>> {
+    if command.len() >= MAX_PATH_BYTES {
+        return Err(heap.error(format_args!("bin path is too long")));
+    }
+
+    let vm = VirtualMachine::get();
+    let path = options
+        .path
+        .unwrap_or_else(|| vm.env_loader().get(b"PATH").unwrap_or(b""));
+    let cwd = options.cwd.unwrap_or_else(|| vm.top_level_dir());
+
+    bun_which::which(path, cwd, command)
+        .map(|bin_path| heap.create_utf8_string(&bin_path))
+        .transpose()
+}
+
+fn apply_inspect_options(
+    format_options: &mut ConsoleObject::FormatOptions,
+    global_this: &JSGlobalObject,
+    options: &InspectOptions,
+) -> JsResult<()> {
+    if let Some(depth) = options.depth {
+        format_options.set_depth(global_this, depth)?;
+    }
+    if let Some(colors) = options.colors {
+        format_options.enable_colors = colors;
+    }
+    if let Some(sorted) = options.sorted {
+        format_options.ordered_properties = sorted;
+    }
+    if let Some(compact) = options.compact {
+        format_options.single_line = compact;
+    }
+    Ok(())
+}
+
+/// `Bun.inspect.table(tabularData, options)`
+pub(crate) fn table<'a>(
+    cx: &mut JsScope<'a>,
+    tabular_data: Option<JsLocal<'a, JSObject>>,
+    options: Option<&InspectOptions>,
+) -> JsResult<Vec<u8>> {
+    print_table(cx, tabular_data, JSValue::UNDEFINED, options)
+}
+
+/// `Bun.inspect.table(tabularData, properties, options)`
+pub(crate) fn table_with_properties<'a>(
+    cx: &mut JsScope<'a>,
+    tabular_data: Option<JsLocal<'a, JSObject>>,
+    properties: JsLocal<'a, JSArray>,
+    options: Option<&InspectOptions>,
+) -> JsResult<Vec<u8>> {
+    print_table(cx, tabular_data, properties.to_js(), options)
+}
+
+fn print_table(
+    cx: &mut JsScope<'_>,
+    tabular_data: Option<JsLocal<'_, JSObject>>,
+    properties: JSValue,
+    options: Option<&InspectOptions>,
+) -> JsResult<Vec<u8>> {
+    let global_this = cx.global();
+    let Some(value) = tabular_data else {
+        return Ok(Vec::new());
+    };
+    let value = value.to_js();
+
+    let mut format_options = ConsoleObject::FormatOptions {
+        enable_colors: false,
+        add_newline: false,
+        flush: false,
+        max_depth: 5,
+        quote_strings: true,
+        ordered_properties: false,
+        single_line: true,
+        ..Default::default()
+    };
+    if let Some(options) = options {
+        apply_inspect_options(&mut format_options, global_this, options)?;
+    }
+
+    // very stable memory address
+    let mut array: Vec<u8> = Vec::new();
+
+    let mut table_printer = ConsoleObject::TablePrinter::init(
+        global_this,
+        ConsoleObject::MessageLevel::Log,
+        value,
+        properties,
+    )?;
+    table_printer.set_start_depth(format_options.max_depth);
+    table_printer.value_formatter.ordered_properties = format_options.ordered_properties;
+    table_printer.value_formatter.single_line = format_options.single_line;
+
+    if format_options.enable_colors {
+        table_printer.print_table::<true>(&mut array)?;
+    } else {
+        table_printer.print_table::<false>(&mut array)?;
+    }
+    // print_table() swallows JS throws from nested formatting and returns Ok; see ConsoleObject::Formatter::format
+    if global_this.has_exception() {
+        return Err(jsc::JsError::Thrown);
+    }
+
+    // writer.flush(): Vec<u8> writer is unbuffered; nothing to flush.
+
+    Ok(array)
+}
+
+pub(crate) fn inspect<'a>(
+    cx: &mut JsScope<'a>,
+    arg: Option<JsLocal<'a>>,
+    options: InspectOptionsOrDepth<'a>,
+    colors: Option<bool>,
+) -> JsResult<Vec<u8>> {
+    let global_this = cx.global();
+    let Some(value) = arg else {
+        return Ok(Vec::new());
+    };
+    let value = value.to_js();
+
+    let mut format_options = ConsoleObject::FormatOptions {
+        enable_colors: false,
+        add_newline: false,
+        flush: false,
+        max_depth: 8,
+        quote_strings: true,
+        ordered_properties: false,
+        ..Default::default()
+    };
+    match options {
+        InspectOptionsOrDepth::Options(options) => {
+            apply_inspect_options(&mut format_options, global_this, &options)?;
+        }
+        InspectOptionsOrDepth::Depth(depth) => {
+            format_options.set_depth(global_this, depth)?;
+            format_options.enable_colors = colors.unwrap_or(false);
+        }
+        InspectOptionsOrDepth::Ignored(_) => format_options.enable_colors = colors.unwrap_or(false),
+    }
+
+    // very stable memory address
+    let mut array: Vec<u8> = Vec::new();
+    // we buffer this because it'll almost always be < 4096
+    // when it's under 4096, we want to avoid the dynamic allocation
+    ConsoleObject::format2(
+        ConsoleObject::MessageLevel::Debug,
+        global_this,
+        core::slice::from_ref(&value),
+        &mut array,
+        format_options,
+    )?;
+    // format2() swallows JS throws from nested formatting and returns Ok; see ConsoleObject::Formatter::format
+    if global_this.has_exception() {
+        return Err(jsc::JsError::Thrown);
+    }
+    // writer.flush(): Vec<u8> is unbuffered.
+
+    Ok(array)
+}
+
+// HOST_EXPORT(Bun__inspect_singleline, c)
+pub(crate) fn bun_inspect_singleline(global_this: &JSGlobalObject, value: JSValue) -> BunString {
+    ConsoleObject::inspect_single_line(global_this, value)
+        .map_or(BunString::EMPTY, |text| BunString::clone_utf8(&text))
+}
+
+fn get_inspect(global_object: &JSGlobalObject, _: &JSObject) -> JSValue {
+    let fun = JSFunction::create(
+        global_object,
+        "inspect",
+        Bun__BunObject__inspect,
+        2,
+        Default::default(),
+    );
+    fun.put(
+        global_object,
+        b"custom",
+        JSValue::symbol_for(global_object, b"nodejs.util.inspect.custom"),
+    );
+    fun.put(
+        global_object,
+        b"table",
+        JSFunction::create(
+            global_object,
+            "table",
+            Bun__BunObject__table,
+            3,
+            Default::default(),
+        ),
+    );
+    fun
+}
+
+pub(crate) fn register_macro<'a>(
+    heap: &JsHeap<'a>,
+    id: f64,
+    callback: JsLocal<'a>,
+) -> bindgen::Result<'a, ()> {
+    let id = id as i32;
+    if id == -1 || id == 0 {
+        return Err(heap.error_with_code(
+            ErrorCode::INVALID_ARG_TYPE,
+            format_args!("Internal error registering macros: invalid id"),
+        ));
+    }
+
+    if callback.as_callable().is_none() {
+        return Err(heap.error(format_args!("Macro must be a function")));
+    }
+    let vm = VirtualMachine::get();
+    let callback = jsc::Strong::create(callback.to_js(), vm.global());
+    vm.macros.with_mut(|macros| macros.insert(id, callback));
+
+    Ok(())
+}
+
+fn get_cwd(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+    EncodedSlice::from_bytes(bun_resolver::fs::FileSystem::get().top_level_dir()).to_js(global_this)
+}
+
+fn get_origin(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+    EncodedSlice::from_bytes(VirtualMachine::get().origin.origin).to_js(global_this)
+}
+
+fn enable_ansi_colors(_global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+    JSValue::from(Output::enable_ansi_colors_stdout() || Output::enable_ansi_colors_stderr())
+}
+
+// callconv(jsc.conv) — `SYSV_ABI` on win-x64 (BunObject.cpp:1103). Returns
+// plain `JSValue` so the generated thunk is a bare deref+call (no
+// `ExceptionValidationScope`).
+// HOST_EXPORT(BunObject_getter_main, jsc)
+pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
+    let vm = global_this.bun_vm();
+    // If JS has set it to a custom value, use that one
+    if let Some(overridden_main) = vm.overridden_main.get() {
+        return overridden_main;
+    }
+    // No entry module (`bun bake`): an empty string, as `Bun.main` is always a string.
+    let Some(main) = vm.main() else {
+        return EncodedSlice::from_bytes(b"").to_js(global_this);
+    };
+
+    // Attempt to use the resolved filesystem path
+    // This makes `eval('require.main === module')` work when the main module is a symlink.
+    // This behavior differs slightly from Node. Node sets the `id` to `.` when the main module is a symlink.
+    'use_resolved_path: {
+        if vm.main_resolved_path.get().is_empty() {
+            // If it's from eval, don't try to resolve it.
+            if strings::ends_with(main, b"[eval]") {
+                break 'use_resolved_path;
+            }
+            if strings::ends_with(main, b"[stdin]") {
+                break 'use_resolved_path;
+            }
+
+            let Ok(file) = sys::File::openat(
+                if cfg!(windows) {
+                    Fd::INVALID
+                } else {
+                    Fd::cwd()
+                },
+                main,
+                // Open with the minimum permissions necessary for resolving the file path.
+                if cfg!(any(target_os = "linux", target_os = "android")) {
+                    sys::O::PATH
+                } else {
+                    sys::O::RDONLY
+                },
+                0,
+            ) else {
+                break 'use_resolved_path;
+            };
+
+            let fd = file.fd();
+            #[cfg(windows)]
+            {
+                let mut wpath = bun_paths::w_path_buffer_pool::get();
+                let Ok(fdpath) = bun_sys::get_fd_path_w(fd, &mut wpath) else {
+                    break 'use_resolved_path;
+                };
+                vm.main_resolved_path.set(BunString::clone_utf16(fdpath));
+            }
+            #[cfg(not(windows))]
+            {
+                let mut path = bun_paths::path_buffer_pool::get();
+                let Ok(fdpath) = bun_sys::get_fd_path(fd, &mut path) else {
+                    break 'use_resolved_path;
+                };
+
+                // Bun.main === otherId will be compared many times, so let's try to create an atom string if we can.
+                if let Some(atom) = BunString::try_create_atom(fdpath) {
+                    vm.main_resolved_path.set(atom);
+                } else {
+                    vm.main_resolved_path.set(BunString::clone_utf8(fdpath));
+                }
+            }
+        }
+
+        return vm
+            .main_resolved_path
+            .get()
+            .to_js(global_this)
+            .or_pending_exception();
+    }
+
+    EncodedSlice::from_bytes(main).to_js(global_this)
+}
+
+// HOST_EXPORT(BunObject_setter_main, jsc)
+pub(crate) fn set_main(global_this: &JSGlobalObject, new_value: JSValue) -> bool {
+    global_this
+        .bun_vm()
+        .overridden_main
+        .set(global_this, new_value);
+    true
+}
+
+fn get_argv(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {
+    node::process::get_argv(global_this)
+}
+
+// NOTE (layering): `RareData.editor_context` in `bun_jsc` is an opaque ZST
+// stub — the real `EditorContext` lives in this crate (`cli::open`) and depends
+// on `bun_dotenv` / `bun_spawn`, so it can't move down without dragging those
+// into `bun_jsc`'s graph. Semantically it is
+// per-JS-thread state (one VM per thread), so a `thread_local` here is
+// equivalent and breaks the cycle without type erasure.
+thread_local! {
+    static EDITOR_CONTEXT: core::cell::RefCell<crate::cli::open::EditorContext> =
+        const { core::cell::RefCell::new(crate::cli::open::EditorContext {
+            editor: None,
+            name: Vec::new(),
+            path: Vec::new(),
+        }) };
+}
+
+pub(crate) fn open_in_editor<'a>(
+    heap: &JsHeap<'a>,
+    path: &'a [u8],
+    options: &EditorOptions<'a>,
+) -> bindgen::Result<'a, ()> {
+    let vm = VirtualMachine::get();
+    let editor_name = options.editor.filter(|name| !name.is_empty());
+
+    EDITOR_CONTEXT.with(|cell| {
+        let edit = &mut *cell.borrow_mut();
+        let env = vm.env_loader();
+        let mut editor_choice: Option<Editor> = None;
+
+        if let Some(name) = editor_name {
+            if !strings::eql_long(&edit.name, name) {
+                let prev = core::mem::take(edit);
+                edit.name = name.to_vec();
+                edit.detect_editor(env);
+                editor_choice = edit.found();
+                if editor_choice.is_none() {
+                    *edit = prev;
+                    return Err(heap.error(format_args!(
+                        "Could not find editor \"{}\"",
+                        bstr::BStr::new(name),
+                    )));
+                }
+            }
+        }
+
+        let editor = match editor_choice.or_else(|| edit.found()) {
+            Some(e) => e,
+            None => {
+                edit.auto_detect_editor(env);
+                match edit.found() {
+                    Some(e) => e,
+                    None => {
+                        return Err(heap.error(format_args!("Failed to auto-detect editor")));
+                    }
+                }
+            }
+        };
+
+        if path.is_empty() {
+            return Err(heap.error(format_args!("No file path specified")));
+        }
+
+        if let Err(err) = editor.open(&edit.path, path, options.line, options.column) {
+            return Err(heap.error(format_args!("Failed to open the editor: {}", err.name())));
+        }
+
+        Ok(())
+    })
+}
+
+pub(crate) fn sleep_sync<'a>(heap: &JsHeap<'a>, milliseconds: f64) -> bindgen::Result<'a, ()> {
+    // Beyond `i32::MAX` it is `i32::MAX`.
+    let milliseconds = milliseconds as i32;
+    let Ok(duration) = u64::try_from(milliseconds) else {
+        return Err(heap.error_with_code(
+            ErrorCode::INVALID_ARG_TYPE,
+            format_args!("argument to sleepSync must not be negative, got {milliseconds}"),
+        ));
+    };
+
+    // mimalloc's scavenger sweeps this thread's heaps while it sleeps, as it does across the event loop's poll.
+    // SAFETY: nothing allocates or frees on this thread until `mi_on_thread_idle_end` below.
+    let handed_off = unsafe { bun_alloc::mimalloc::mi_on_thread_idle_start() };
+    std::thread::sleep(core::time::Duration::from_millis(duration));
+    if handed_off {
+        bun_alloc::mimalloc::mi_on_thread_idle_end();
+    }
+    Ok(())
+}
+
+// HOST_EXPORT(Bun__gc, c)
+pub(crate) fn gc(vm: &VirtualMachine, sync: bool) -> usize {
+    vm.garbage_collect_from_js(sync)
+}
+
+pub(crate) fn shrink(cx: &mut JsScope<'_>) {
+    cx.global().vm().shrink_footprint();
+    SpareCodecMemory::free();
+}
+
+enum Resolved {
+    Found(BunString),
+    /// The resolver's `ResolveMessage` for a specifier it could not resolve; not thrown yet.
+    NotFound(JSValue),
+}
+
+fn do_resolve_with_args<const IS_FILE_PATH: bool>(
+    ctx: &JSGlobalObject,
+    specifier: &BunString,
+    from: &BunString,
+    mode: ResolveMode,
+) -> JsResult<BunString> {
+    match resolve_with_args::<IS_FILE_PATH>(ctx, specifier, from, mode)? {
+        Resolved::Found(value)
+            if matches!(mode, ResolveMode::RequireResolve | ResolveMode::EsmResolve)
+                && bun_standalone_graph::Graph::get_ref()
+                    .is_some_and(|graph| graph.compiled_program.is_some()) =>
+        {
+            Ok(find_source_path_of_compiled_file(specifier, &value, mode).unwrap_or(value))
+        }
+        Resolved::Found(value) => Ok(value),
+        Resolved::NotFound(err) => Err(ctx.throw_value(err)),
+    }
+}
+
+/// A path in the executable is its own answer.
+fn find_source_path_of_compiled_file(
+    specifier: &BunString,
+    resolved: &BunString,
+    mode: ResolveMode,
+) -> Option<BunString> {
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    let program = graph.compiled_program.as_ref()?;
+    program.root_on_build_machine()?;
+    let written = specifier.to_utf8();
+    if mode == ResolveMode::EsmResolve && !bun_paths::is_absolute(written.slice()) {
+        return None;
+    }
+    if bun_standalone_graph::is_bun_standalone_file_path(written.slice()) {
+        return None;
+    }
+    let path = resolved.to_utf8();
+    let public_root =
+        bun_standalone_graph::StandaloneModuleGraph::BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX
+            .as_bytes();
+    let source_path = program.source_path_of_public(public_root, path.slice())?;
+    Some(BunString::clone_utf8(&source_path))
+}
+
+fn resolve_with_args<const IS_FILE_PATH: bool>(
+    ctx: &JSGlobalObject,
+    specifier: &BunString,
+    from: &BunString,
+    mode: ResolveMode,
+) -> JsResult<Resolved> {
+    let mut query_string = BunString::EMPTY;
+
+    let decoded_specifier;
+    let specifier_for_resolve = if specifier.starts_with_ascii(b"file://") {
+        decoded_specifier = bun_url::path_from_file_url(specifier);
+        &decoded_specifier
+    } else {
+        specifier
+    };
+
+    let result_value = match VirtualMachine::resolve_maybe_needs_trailing_slash::<IS_FILE_PATH>(
+        ctx,
+        specifier_for_resolve,
+        from,
+        Some(&mut query_string),
+        mode,
+    )? {
+        Ok(path) => path,
+        Err(err) if err.is::<jsc::ResolveMessage>() => {
+            return Ok(Resolved::NotFound(err));
+        }
+        // e.g. an onResolve plugin returned an invalid result
+        Err(err) => return Err(ctx.throw_value(err)),
+    };
+
+    if !query_string.is_empty() {
+        let mut arraylist: Vec<u8> = Vec::with_capacity(1024);
+        // Vec<u8> writes are infallible.
+        let _ = write!(&mut arraylist, "{}{}", result_value, query_string);
+
+        return Ok(Resolved::Found(BunString::clone_utf8(&arraylist)));
+    }
+
+    Ok(Resolved::Found(result_value))
+}
+
+pub(crate) fn resolve_sync(
+    cx: &mut JsScope<'_>,
+    module_id: Option<BunString>,
+    parent: Option<BunString>,
+    esm: bool,
+) -> JsResult<BunString> {
+    let global_this = cx.global();
+    let Some(module_id) = module_id else {
+        return Err(global_this.throw_invalid_arguments(format_args!("moduleId must be a string")));
+    };
+    let Some(parent) = parent else {
+        return Err(global_this.throw_invalid_arguments(format_args!("parent must be a string")));
+    };
+    let mode = if esm {
+        ResolveMode::EsmResolve
+    } else {
+        ResolveMode::Require
+    };
+    do_resolve_with_args::<false>(global_this, &module_id, &parent, mode)
+}
+
+pub(crate) fn resolve(
+    cx: &mut JsScope<'_>,
+    module_id: Option<BunString>,
+    parent: Option<BunString>,
+    esm: bool,
+) -> JsResult<JSValue> {
+    let resolved = resolve_sync(cx, module_id, parent, esm)?;
+    let global_object = cx.global();
+    Ok(JSPromise::resolved_promise_value(
+        global_object,
+        resolved.into_js(global_object)?,
+    ))
+}
+
+// HOST_EXPORT(Bun__resolveSync, c)
+pub(crate) fn bun_resolve_sync(
+    global: &JSGlobalObject,
+    specifier: JSValue,
+    source: JSValue,
+    is_esm: bool,
+    is_user_require_resolve: bool,
+) -> JSValue {
+    let Ok(specifier_str) = specifier.to_bun_string(global) else {
+        return JSValue::ZERO;
+    };
+
+    if specifier_str.length() == 0 {
+        let _ = global
+            .err(
+                jsc::ErrCode::INVALID_ARG_VALUE,
+                format_args!("The argument 'id' must be a non-empty string. Received ''"),
+            )
+            .throw();
+        return JSValue::ZERO;
+    }
+
+    let Ok(source_str) = source.to_bun_string(global) else {
+        return JSValue::ZERO;
+    };
+
+    jsc::to_js_host_call(global, || {
+        do_resolve_with_args::<true>(
+            global,
+            &specifier_str,
+            &source_str,
+            ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
+        )?
+        .into_js(global)
+    })
+}
+
+// HOST_EXPORT(Bun__resolveSyncWithPaths, c)
+/// # Safety
+/// `paths_ptr` must be null or point to `paths_len` initialized `BunString`s
+/// that remain valid for the duration of this call.
+// FFI entry point exported via HOST_EXPORT and called only from C++
+// (ImportMetaObject.cpp / NodeModuleModule.cpp), which upholds the contract
+// above.
+pub(crate) fn bun_resolve_sync_with_paths(
+    global: &JSGlobalObject,
+    specifier: JSValue,
+    source: JSValue,
+    is_esm: bool,
+    is_user_require_resolve: bool,
+    paths_ptr: *const BunString,
+    paths_len: usize,
+) -> JSValue {
+    let paths: &[BunString] = if paths_len == 0 {
+        &[]
+    } else {
+        // SAFETY: C++ caller guarantees `paths_ptr` points to `paths_len`
+        // initialized `BunString`s that outlive this call; `paths_len > 0` here.
+        unsafe { core::slice::from_raw_parts(paths_ptr, paths_len) }
+    };
+
+    let Ok(specifier_str) = specifier.to_bun_string(global) else {
+        return JSValue::ZERO;
+    };
+
+    if specifier_str.length() == 0 {
+        let _ = global
+            .err(
+                jsc::ErrCode::INVALID_ARG_VALUE,
+                format_args!("The argument 'id' must be a non-empty string. Received ''"),
+            )
+            .throw();
+        return JSValue::ZERO;
+    }
+
+    let Ok(source_str) = source.to_bun_string(global) else {
+        return JSValue::ZERO;
+    };
+
+    if bun_removable_features::is_removed(bun_removable_features::Feature::FileResolution) {
+        let removed = bun_removable_features::Feature::FileResolution;
+        let _ = crate::removed_feature::throw_for_removed_feature(global, removed);
+        return JSValue::ZERO;
+    }
+    bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        resolve_with_paths,
+        global,
+        &specifier_str,
+        &source_str,
+        paths,
+        ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
+    )
+}
+
+#[inline(never)]
+fn resolve_with_paths(
+    global: &JSGlobalObject,
+    specifier: &BunString,
+    source: &BunString,
+    paths: &[BunString],
+    mode: ResolveMode,
+) -> JSValue {
+    let transpiler = &global.bun_vm().transpiler;
+    debug_assert!(transpiler.get().resolver.custom_dir_paths.is_none());
+    // SAFETY: `paths` borrows C++-owned BunStrings valid for the duration of
+    // this synchronous resolve call; lifetime is erased for the resolver slot.
+    let paths = unsafe { bun_ptr::detach_lifetime(paths) };
+    transpiler.with_mut(|t| t.resolver.custom_dir_paths = Some(paths));
+    scopeguard::defer! {
+        transpiler.with_mut(|t| t.resolver.custom_dir_paths = None);
+    }
+
+    jsc::to_js_host_call(global, || {
+        do_resolve_with_args::<true>(global, specifier, source, mode)?.into_js(global)
+    })
+}
+
+/// Resolves `specifier` relative to `source`. A specifier the resolver cannot resolve (the
+/// `ResolveMessage` case, e.g. "Cannot find module") yields `undefined` instead of throwing;
+/// everything else — an `onResolve` plugin throwing or returning an invalid result, a specifier
+/// that is not a string — is thrown.
+// HOST_EXPORT(Bun__resolveSyncWithSourceIfExists, c)
+pub(crate) fn bun_resolve_sync_with_source_if_exists(
+    global: &JSGlobalObject,
+    specifier: JSValue,
+    source: &BunString,
+    is_esm: bool,
+) -> JSValue {
+    let Ok(specifier_str) = specifier.to_bun_string(global) else {
+        return JSValue::ZERO;
+    };
+    jsc::to_js_host_call(global, || {
+        match resolve_with_args::<true>(
+            global,
+            &specifier_str,
+            source,
+            ResolveMode::from_ffi_bools(is_esm, false),
+        )? {
+            Resolved::Found(value) => value.into_js(global),
+            Resolved::NotFound(_) => Ok(JSValue::UNDEFINED),
+        }
+    })
+}
+
+pub(crate) fn index_of_line(buffer: &[u8], offset: f64) -> f64 {
+    // The cast saturates: NaN and a negative offset are 0.
+    let offset = offset as usize;
+    // 0x0A never appears inside a multi-byte UTF-8 sequence.
+    match buffer
+        .get(offset..)
+        .and_then(|rest| bun_highway::index_of_char_shared(rest, b'\n'))
+    {
+        Some(i) => (offset + i) as f64,
+        None => -1.0,
+    }
+}
+
+pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
+    let global_object = cx.global();
+    // The server is the calling script's.
+    let context = global_object.bun_vm().context_of_caller();
+    let mut config = crate::server::ServerConfig::from_js(
+        global_object,
+        options.to_js(),
+        crate::server::server_config::FromJSOptions {
+            allow_bake_config: bun_core::FeatureFlags::bake(),
+            previous_fetch: false,
+            previous_routes: false,
+            previous_development: None,
+        },
+    )?;
+
+    // `init()` below `mem::take`s `config` into a heap-boxed `NewServer`, so
+    // past that point the raw-`JSValue` handler shadows have no GC root until
+    // `wrap_handler_slot` writes them into the wrapper's WriteBarrier slots.
+    // For a data-property options object the user's `{ fetch: fn }` on this
+    // stack still retains them, but a Proxy- or accessor-backed options
+    // object returns a fresh fn that nothing else holds. `compute_id`,
+    // `listen()`'s `set_routes`, and the wrapper allocation can
+    // all trigger a GC in that window, so gcProtect each handler for its
+    // duration. `Protected`'s `Drop` unprotects on every exit path (including
+    // a thrown `listen()` and the hot-reload early return).
+    let _handler_pins: [bun_jsc::js_value::Protected; 10] =
+        crate::server::protect_handler_shadows(&config);
+
+    let vm = global_object.bun_vm();
+
+    // NOTE (layering): `HotMap` is a tagged union over the four
+    // `NewServer` monomorphizations + sockets. `bun_jsc::rare_data::HotMapEntry`
+    // is the erased `(tag: u8, ptr: *mut ())` lowering of that union; the tag
+    // values for servers are pinned here to match `crate::server::AnyServerTag`
+    // (= the runtime-side discriminant) so a HotMap entry produced by `serve`
+    // is round-trippable through `serve` again on hot-reload.
+    use crate::server::{AnyServer, AnyServerTag};
+    use bun_jsc::rare_data::{HotKey, HotMapEntry};
+
+    if config.allow_hot {
+        if let Some(hot) = vm.hot_map() {
+            if config.id.is_empty() {
+                config.id = config.compute_id().into();
+            }
+
+            if let Some(entry) = hot.get_entry(&HotKey::Server(config.id.clone())) {
+                macro_rules! reload {
+                    ($T:ty) => {{
+                        // SAFETY: tag was matched; ptr was inserted as `*mut $T` below.
+                        let server: &$T = unsafe { &*entry.ptr.cast::<$T>() };
+                        server.apply_reload(&mut config, global_object)?;
+                        // Its handlers are the calling script's now, and so is the server: it goes
+                        // with that script's context, not with the one that first listened.
+                        server.abort_handle.leave();
+                        server.context.set(context.id());
+                        // SAFETY: heap-allocated; leaves its context in `stop_listening` / `drop`.
+                        unsafe { bun_jsc::AbortHandle::arm_owner(entry.ptr.cast::<$T>(), context) };
+                        return Ok(server.js_value.get_or_undefined());
+                    }};
+                }
+                match entry.tag {
+                    t if t == AnyServerTag::HTTPServer as u8 => reload!(crate::api::HTTPServer),
+                    t if t == AnyServerTag::HTTPSServer as u8 => {
+                        return bun_removable_features::removable_body!(TlsSockets, Abort, {
+                            reload!(crate::api::HTTPSServer)
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    macro_rules! serve_with {
+        ($ServerType:ty, $js:ident, $tag:expr) => {{
+            let server = <$ServerType>::init(&mut config, global_object)?;
+            if global_object.has_exception() {
+                return Ok(JSValue::ZERO);
+            }
+            let Some((server, route_list_object)) = <$ServerType>::listen(server) else {
+                return Ok(JSValue::ZERO);
+            };
+            let server = crate::generated_bindgen::server::$js::wrap(server, global_object);
+            let server_ref: &$ServerType = &server;
+            let obj = server.to_js();
+            if route_list_object != JSValue::ZERO {
+                <$ServerType>::js_gc_route_list_set(obj, global_object, route_list_object);
+            }
+            // Mirror the handler callbacks into the wrapper's WriteBarrier
+            // slots — the wrapper is the sole GC root for these; `ServerConfig`
+            // / `Handler` only hold raw `JSValue` shadows for hot-path dispatch.
+            // The async-context wrap is applied here (not in `from_js`) so the
+            // freshly-allocated wrapper fn is rooted by the slot immediately.
+            server_ref.config.with_mut(|config| {
+                crate::server::wrap_handler_slot(
+                    &mut config.on_request,
+                    obj,
+                    global_object,
+                    <$ServerType>::js_gc_on_request_set,
+                );
+                crate::server::wrap_handler_slot(
+                    &mut config.on_error,
+                    obj,
+                    global_object,
+                    <$ServerType>::js_gc_on_error_set,
+                );
+                crate::server::wrap_handler_slot(
+                    &mut config.on_node_http_request,
+                    obj,
+                    global_object,
+                    <$ServerType>::js_gc_on_node_http_request_set,
+                );
+            });
+            // Skip the 7-slot write when there's no websocket config: the
+            // slots default ZERO so `write_ws_handler_slots`'s clear path
+            // would be 7 wasted FFI calls.
+            if server_ref.config.get().websocket.is_some() {
+                server_ref.write_ws_handler_slots(obj, global_object);
+            }
+            server.set_js_ref_strong(global_object);
+            // Slots are rooted; release the scoped gcProtects and run the
+            // "server just started" GC nudge split out of `listen()`.
+            drop(_handler_pins);
+            server_ref.gc_hint_after_listen();
+
+            server_ref.context.set(context.id());
+            // SAFETY: `server` is heap-allocated and leaves its context in
+            // `stop_listening` / `drop`.
+            unsafe { bun_jsc::AbortHandle::arm_owner(server.as_ptr(), context) };
+
+            // `init` moved `config` into the server (`mem::take`), so the
+            // local `config` is defaulted from here on — read `allow_hot`
+            // and `id` from the server's own config or the registration is
+            // keyed on the wrong (empty) id.
+            if server_ref.config.get().allow_hot {
+                if let Some(hot) = vm.hot_map() {
+                    hot.insert_raw(
+                        HotKey::Server(server_ref.config.get().id.clone()),
+                        HotMapEntry {
+                            tag: $tag as u8,
+                            ptr: server.as_ptr().cast::<()>(),
+                        },
+                    );
+                }
+            }
+
+            if let Some(debugger) = vm.debugger.get() {
+                let any = AnyServer::from(server.as_ptr().cast_const());
+                crate::server::http_server_agent::notify_server_started(
+                    &debugger.http_server_agent,
+                    any,
+                );
+                bun_core::handle_oom(
+                    crate::server::http_server_agent::notify_server_routes_updated(
+                        &debugger.http_server_agent,
+                        any,
+                    ),
+                );
+            }
+
+            Ok(obj)
+        }};
+    }
+
+    // Monomorphized over tls, expanded here.
+    match config.tls.is_on() {
+        true => bun_removable_features::removable_body!(TlsSockets, Abort, {
+            serve_with!(
+                crate::api::HTTPSServer,
+                js_HTTPSServer,
+                AnyServerTag::HTTPSServer
+            )
+        }),
+        false => serve_with!(
+            crate::api::HTTPServer,
+            js_HTTPServer,
+            AnyServerTag::HTTPServer
+        ),
+    }
+}
+
+pub(crate) fn alloc_unsafe<'a>(
+    heap: &JsHeap<'a>,
+    size: u32,
+) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+    heap.create_uninitialized_uint8_array(size as usize)
+}
+
+pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> JsResult<JSValue> {
+    let global_this = cx.global();
+
+    #[cfg(windows)]
+    {
+        let _ = (path, options);
+        return Err(global_this.throw_todo(b"mmapFile is not supported on Windows"));
+    }
+
+    #[cfg(not(windows))]
+    {
+        if path.len() > MAX_PATH_BYTES {
+            return Err(global_this.throw_invalid_arguments(format_args!("Path too long")));
+        }
+        node::types::Valid::path_null_bytes(path, global_this)?;
+        let cwd = bun_core::working_directory_in_executable()
+            .unwrap_or_else(|| bun_paths::fs::FileSystem::instance().top_level_dir());
+        let mut joined = bun_paths::Path::resolve(&[cwd, path]);
+        joined.copy_trailing_sep_from(path);
+        if joined.len() >= MAX_PATH_BYTES {
+            return Err(global_this.throw_invalid_arguments(format_args!("Path too long")));
+        }
+        let joined: &bun_core::ZStr = &joined;
+        let graph = bun_standalone_graph::Graph::get_ref()
+            .filter(|_| bun_standalone_graph::is_bun_standalone_file_path(joined));
+        let embedded = graph.and_then(|graph| graph.find_data(joined));
+        if graph.is_some_and(|graph| graph.find_dir(joined)) {
+            use bun_jsc::SysErrorJsc as _;
+            let err = sys::Error::from_code(bun_sys::E::EISDIR, sys::Tag::open).with_path(joined);
+            return Err(global_this.throw_value(err.to_js(global_this)));
+        }
+
+        let written = bun_standalone_graph::find_written_file(joined)
+            .map(|path| bun_core::ZBox::from_vec(path.into_vec()));
+        let buf_z = written.as_deref().unwrap_or(joined);
+
+        // Conforming applications must specify either MAP_PRIVATE or MAP_SHARED.
+        let flags = if options.shared {
+            libc::MAP_SHARED
+        } else {
+            libc::MAP_PRIVATE
+        };
+        #[cfg(target_os = "linux")]
+        let flags = if options.sync {
+            libc::MAP_SHARED_VALIDATE | libc::MAP_SYNC
+        } else {
+            flags
+        };
+
+        let non_negative = |value: f64, name: &str| {
+            usize::try_from(value as i64).map_err(|_| {
+                global_this
+                    .throw_invalid_arguments(format_args!("{name} must be a non-negative integer"))
+            })
+        };
+        let map_size = options
+            .size
+            .map(|size| non_negative(size, "size"))
+            .transpose()?;
+        let offset = non_negative(options.offset, "offset")?;
+
+        // An embedded file is read-only: the caller gets bytes of its own, as from a private mapping.
+        if let Some(file) = embedded {
+            let rest = file.utf8_contents().get(offset..).unwrap_or_default();
+            let view = &rest[..map_size.map_or(rest.len(), |size| size.min(rest.len()))];
+            if view.is_empty() {
+                use bun_jsc::SysErrorJsc as _;
+                let err = sys::Error::from_code(bun_sys::E::EINVAL, sys::Tag::mmap);
+                return Err(global_this.throw_value(err.to_js(global_this)));
+            }
+            return jsc::ArrayBuffer::create_uint8_array(global_this, view);
+        }
+
+        let map = match bun_sys::mmap_file(buf_z, flags, map_size, offset) {
+            Ok(map) => map.into_raw(),
+            Err(err) => {
+                use bun_jsc::SysErrorJsc as _;
+                let err = node::fs::error_for_caller([None, None], err);
+                return Err(global_this.throw_value(err.to_js(global_this)));
+            }
+        };
+
+        // SAFETY: the pages move to JSC, and only the deallocator unmaps them.
+        unsafe {
+            jsc::array_buffer::make_typed_array_with_bytes_no_copy(
+                global_this,
+                jsc::TypedArrayType::TypeUint8,
+                map.as_ptr().cast(),
+                map.len(),
+                Some(sys::Mmap::unmap_raw),
+                core::ptr::without_provenance_mut(map.len()),
+            )
+        }
+    }
+}
+
+fn get_s3_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {
+    if bun_removable_features::is_removed(bun_removable_features::Feature::S3Client) {
+        let constructor =
+            crate::generated_bindgen::s3_client::js_S3Client::get_constructor(global_this);
+        return Ok(crate::removed_feature::stand_in_for_removed_instance(
+            global_this,
+            constructor,
+        ));
+    }
+    create_s3_default_client(global_this)
+}
+
+#[inline(never)] // --trim cuts S3 at this call.
+fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
+    // NOTE (layering): `RareData::s3_default_client` body lives in
+    // `bun_jsc::rare_data::_accessor_body` and names `bun_runtime::s3` types.
+    // That can't compile in `bun_jsc`, so port the body here where the S3
+    // types are in scope and store the cached value through the public
+    // `RareData.s3_default_client: Strong` field.
+    use crate::webcore::s3_client::S3Client;
+    let vm = global_this.bun_vm();
+    let rare = vm.rare_data();
+    if let Some(v) = rare.s3_default_client.get() {
+        return Ok(v);
+    }
+    // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
+    // T2 POD mirror; lift it into the refcounted `bun_s3_signing::S3Credentials`
+    // here at the high-tier call site (dotenv ≤T2 may not name s3_signing T5).
+    let env_creds =
+        crate::webcore::fetch::s3_credentials_from_env(vm.env_loader().get_s3_credentials());
+    let aws_options = match crate::webcore::s3::credentials_jsc::get_credentials_with_options(
+        &env_creds,
+        Default::default(),
+        None,
+        None,
+        None,
+        false,
+        global_this,
+    ) {
+        Ok(v) => v,
+        Err(jsc::JsError::OutOfMemory) => bun_core::out_of_memory(),
+        // Invalid S3 options in the environment throw from the `Bun.s3` getter.
+        Err(err) => return Err(err),
+    };
+    let client = S3Client {
+        credentials: aws_options.credentials.dupe(),
+        options: aws_options.options,
+        acl: aws_options.acl,
+        storage_class: aws_options.storage_class,
+        request_payer: aws_options.request_payer,
+    };
+    let js_client = <S3Client as bun_jsc::JsClass>::to_js(client, global_this);
+    js_client.ensure_still_alive();
+    rare.s3_default_client.set(global_this, js_client);
+    Ok(js_client)
+}
+
+fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+    use crate::valkey_jsc::JSValkeyClient;
+
+    if bun_removable_features::is_removed(bun_removable_features::Feature::Valkey) {
+        let constructor = crate::valkey_jsc::js_valkey::js::get_constructor(global_this);
+        return crate::removed_feature::stand_in_for_removed_instance(global_this, constructor);
+    }
+
+    // `Bun.redis` is the realm's: not owned (and closed at dispose()) by whichever
+    // Bun.ModuleGraph reads the property first.
+    let vm = global_this.bun_vm();
+    let valkey = match JSValkeyClient::create_no_js_no_pubsub(
+        &global_this.js_thread(vm.root_context()),
+        JSValue::UNDEFINED,
+        JSValue::UNDEFINED,
+    ) {
+        Ok((p, _)) => p,
+        Err(jsc::JsError::Thrown) => return JSValue::ZERO,
+        Err(err) => {
+            let _ =
+                global_this.throw_error(crate::Error::from(err), "Failed to create Redis client");
+            return JSValue::ZERO;
+        }
+    };
+
+    crate::valkey_jsc::js_valkey::js::to_js(valkey, global_this)
+}
+
+pub(crate) fn is_standalone_executable(global: &JSGlobalObject) -> bool {
+    // `bun run --aot` and `bun test --aot` hold a compiled program and are no executable that was shipped.
+    global.bun_vm().standalone_module_graph.is_some()
+        && !crate::cli::run_compiled::runs_compiled_code()
+}
+
+fn get_is_standalone_executable(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+    JSValue::js_boolean(is_standalone_executable(global_this))
+}
+
+fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {
+    use crate::webcore::blob::BlobExt as _;
+    use bun_standalone_graph::{File as GraphFile, Graph as StandaloneModuleGraph};
+    let Some(graph) =
+        StandaloneModuleGraph::get_ref().filter(|_| !bun_jsc::compiled_program::runs_in_place())
+    else {
+        return JSValue::create_empty_array(global_this, 0);
+    };
+
+    let unsorted_files = graph.files.values();
+    let mut sort_indices: Vec<u32> = Vec::with_capacity(unsorted_files.len());
+    for (index, file) in unsorted_files.iter().enumerate() {
+        // Some % of people using `bun build --compile` want to obscure the source code
+        // We don't really do that right now, but exposing the output source
+        // code here as an easily accessible Blob is even worse for them.
+        // So let's omit any source code files from the list.
+        if !file.appears_in_embedded_files_array() || graph.is_file_for_file_system_alone(file) {
+            continue;
+        }
+        sort_indices.push(index as u32);
+    }
+
+    let array = JSValue::create_empty_array(global_this, sort_indices.len())?;
+    index_sort::sort_indices(&mut sort_indices, &mut |a, b| {
+        if GraphFile::less_than_by_index(unsorted_files, a, b) {
+            core::cmp::Ordering::Less
+        } else if GraphFile::less_than_by_index(unsorted_files, b, a) {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
+    });
+    for (i, index) in sort_indices.iter().enumerate() {
+        let file: &GraphFile = &unsorted_files[*index as usize];
+        // `file_blob` keeps the embedded path (minus the `/$bunfs/root/` prefix)
+        // as the blob name, preserving any subdirectory from the asset template.
+        let blob = crate::api::standalone_graph_jsc::file_blob(file);
+        array.put_index(global_this, i as u32, blob.into_js(global_this))?;
+    }
+
+    Ok(array)
+}
+
+/// EnvironmentVariables is runtime defined.
+/// Also, you can't iterate over process.env normally since it only exists at build-time otherwise
+// This is aliased to Bun.env
+pub(crate) mod environment_variables {
+    use super::*;
+    use bun_core::ffi::FfiSlice;
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__getEnvCount(global_object: &JSGlobalObject) -> usize {
+        global_object.bun_vm().env_loader().map.map.count()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__getEnvKeyAt(global_object: &JSGlobalObject, i: usize) -> FfiSlice<'_> {
+        FfiSlice::new(&global_object.bun_vm().env_loader().map.map.keys()[i])
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__getEnvValueAt<'a>(
+        global_object: &'a JSGlobalObject,
+        i: usize,
+        value: &mut core::mem::MaybeUninit<EncodedSlice<'a>>,
+    ) {
+        let env = global_object.bun_vm().env_loader();
+        value.write(EncodedSlice::from_bytes(&env.map.map.values()[i].value));
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__getEnvValue<'a>(
+        global_object: &'a JSGlobalObject,
+        name: &EncodedSlice<'_>,
+        value: &mut core::mem::MaybeUninit<EncodedSlice<'a>>,
+    ) -> bool {
+        if let Some(val) = get_env_value(global_object, *name) {
+            value.write(val);
+            return true;
+        }
+
+        false
+    }
+
+    /// Sync a process.env write back to the native env map so that native
+    /// consumers (e.g. fetch's proxy resolution via env.getHttpProxyFor)
+    /// observe the updated value. Used by process.env's write and delete paths for proxy-related
+    /// env vars (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY and lowercase variants).
+    /// A `Dead` value removes the variable.
+    ///
+    /// Values are ref-counted in RareData.proxy_env_storage so that
+    /// worker_threads share the parent's strings (refcount bumped at spawn)
+    /// rather than cloning. A worker only allocates its own value if it
+    /// writes to that var. Parent deref'ing on overwrite won't free the
+    /// bytes while a worker still holds a ref.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__setEnvValue(
+        global_object: &JSGlobalObject,
+        name: &BunString,
+        value: &BunString,
+    ) {
+        let vm = global_object.bun_vm();
+        let name_slice = name.to_utf8();
+
+        // Synchronize the slot swap + env.map.put against a concurrently
+        // spawning worker's cloneFrom + env.map.cloneWithAllocator. Without
+        // this, the worker could clone the slot `Arc` between our drop
+        // (refcount → 0 → free) and the `None` write below.
+        let mut slots = vm.proxy_env_storage.lock();
+
+        let Some(slot) = slots.slot(name_slice.slice()) else {
+            return;
+        };
+
+        // Deref our previous value. If a worker still holds a ref, the
+        // bytes stay alive; if not, they're freed now.
+        *slot.ptr = None;
+
+        // SAFETY: until this returns, nothing reaches the loader but through `env_map`.
+        let env_map = unsafe { &mut vm.transpiler.env_mut().map };
+
+        // `delete process.env.X`
+        if value.tag() == bun_core::Tag::Dead {
+            env_map.remove(slot.key);
+            return;
+        }
+
+        if value.is_empty() {
+            // Store a static empty string rather than removing, so that
+            // process.env.X reads back as "" (Node.js semantics) instead
+            // of undefined. isNoProxy treats empty strings the same as
+            // absent — no bypass.
+            env_map.put(slot.key, b"");
+            return;
+        }
+
+        let value_slice = value.to_utf8();
+        let new_val = bun_jsc::rare_data::RefCountedEnvValue::create(value_slice.slice());
+        let stored = slot.ptr.insert(new_val);
+        // slot.key is a static-lifetime string literal (the struct field name).
+        // NOTE: `Map::put` boxes its own copy — the Arc wrapper now
+        // only backs `proxy_env_storage` for worker `cloneFrom`; ordering is
+        // kept for spec parity.
+        env_map.put(slot.key, &stored.bytes);
+    }
+
+    fn get_env_value<'a>(
+        global_object: &'a JSGlobalObject,
+        name: EncodedSlice<'_>,
+    ) -> Option<EncodedSlice<'a>> {
+        // SAFETY: bun_vm() returns the live thread-local VM.
+        let vm = global_object.bun_vm();
+        let utf8 = name.to_utf8();
+        let value = vm.env_loader().get(utf8.slice())?;
+        Some(EncodedSlice::from_bytes(value))
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
+    let vm = jsc::virtual_machine::VirtualMachine::get();
+    let _ = vm.uncaught_exception(global_object, err, ErrorOrigin::UncaughtException);
+}
+
+#[allow(non_snake_case)]
+pub(crate) mod JSZlib {
+    use super::*;
+    use bun_zlib::one_shot::{Error, Level, compress_to_vec};
+
+    type BufferResult<'a> = bindgen::Result<'a, JsLocal<'a, BufferSource>>;
+
+    enum Library {
+        Zlib,
+        Libdeflate,
+    }
+
+    impl Library {
+        fn from_option<'a>(heap: &JsHeap<'a>, name: Option<&[u8]>) -> bindgen::Result<'a, Self> {
+            match name {
+                None | Some(b"" | b"zlib") => Ok(Library::Zlib),
+                Some(b"libdeflate") => Ok(Library::Libdeflate),
+                Some(_) => Err(heap.invalid_arguments(format_args!(
+                    "Expected library to be one of 'zlib' or 'libdeflate'"
+                ))),
+            }
+        }
+    }
+
+    fn finish<'a>(heap: &JsHeap<'a>, out: OutputScratch) -> BufferResult<'a> {
+        out.finish(
+            |out| heap.create_uint8_array(out),
+            |out| heap.create_uint8_array_from_box(out),
+        )
+    }
+
+    const ZLIB_ERROR: &str = "Zlib returned an error";
+
+    fn zlib_error<'a>(heap: &JsHeap<'a>, err: bun_zlib::Error) -> bindgen::Error<'a> {
+        let message = match err {
+            bun_zlib::Error::Alloc(err) => return err.into(),
+            bun_zlib::Error::InvalidParameter => "Zlib error: Invalid argument",
+            bun_zlib::Error::Damaged(damage) => damage.message(),
+            _ => ZLIB_ERROR,
+        };
+        heap.error(format_args!("{message}"))
+    }
+
+    fn too_large_error<'a>(heap: &JsHeap<'a>) -> bindgen::Error<'a> {
+        heap.error_with_code(
+            jsc::ErrorCode::BUFFER_TOO_LARGE,
+            format_args!(
+                "Cannot create a Buffer larger than {} bytes",
+                ArrayBuffer::MAX_SIZE
+            ),
+        )
+    }
+
+    pub(crate) fn gzip_sync<'a>(
+        heap: &JsHeap<'a>,
+        data: &[u8],
+        options: &ZlibCompressionOptions<'a>,
+    ) -> BufferResult<'a> {
+        gzip_or_deflate_sync(heap, data, options, deflate::Container::Gzip)
+    }
+
+    pub(crate) fn inflate_sync<'a>(
+        heap: &JsHeap<'a>,
+        data: &[u8],
+        options: &ZlibDecompressionOptions<'a>,
+    ) -> BufferResult<'a> {
+        gunzip_or_inflate_sync(heap, data, options, inflate::Container::Raw)
+    }
+
+    pub(crate) fn deflate_sync<'a>(
+        heap: &JsHeap<'a>,
+        data: &[u8],
+        options: &ZlibCompressionOptions<'a>,
+    ) -> BufferResult<'a> {
+        gzip_or_deflate_sync(heap, data, options, deflate::Container::Raw)
+    }
+
+    pub(crate) fn gunzip_sync<'a>(
+        heap: &JsHeap<'a>,
+        data: &[u8],
+        options: &ZlibDecompressionOptions<'a>,
+    ) -> BufferResult<'a> {
+        gunzip_or_inflate_sync(heap, data, options, inflate::Container::Gzip)
+    }
+
+    fn gunzip_or_inflate_sync<'a>(
+        heap: &JsHeap<'a>,
+        compressed: &[u8],
+        options: &ZlibDecompressionOptions<'a>,
+        container: inflate::Container,
+    ) -> BufferResult<'a> {
+        let window_bits = match Library::from_option(heap, options.library)? {
+            Library::Zlib => options.window_bits,
+            Library::Libdeflate => None,
+        };
+
+        let mut out = OutputScratch::for_decoder(compressed);
+        let max_output = ArrayBuffer::MAX_SIZE;
+        let ends_with_size = container == inflate::Container::Gzip;
+        let status = inflate::reserve_for(compressed, ends_with_size, &mut out.0, max_output)
+            .and_then(|()| match window_bits {
+                Some(bits) => Inflater::from_zlib_window_bits(bits as i32),
+                None => Ok(Inflater::new(container)),
+            })
+            .and_then(|mut inflater| {
+                let mut rest = compressed;
+                loop {
+                    let room = max_output - out.0.len();
+                    let status = inflater.inflate_to_vec(&mut rest, &mut out.0, room)?;
+                    if status != inflate::Status::StreamEnd
+                        || inflater.container() != inflate::Container::Gzip
+                        || !rest.starts_with(&GZIP_ID)
+                    {
+                        break Ok(status);
+                    }
+                    inflater.reset();
+                }
+            })
+            .map_err(|err| zlib_error(heap, err))?;
+        match status {
+            inflate::Status::StreamEnd => finish(heap, out),
+            inflate::Status::NeedsOutput => Err(too_large_error(heap)),
+            _ => Err(heap.error(format_args!("{ZLIB_ERROR}"))),
+        }
+    }
+
+    fn gzip_or_deflate_sync<'a>(
+        heap: &JsHeap<'a>,
+        data: &[u8],
+        options: &ZlibCompressionOptions<'a>,
+        container: deflate::Container,
+    ) -> BufferResult<'a> {
+        let level = options.level.map_or(6, |level| level as i32);
+
+        match Library::from_option(heap, options.library)? {
+            Library::Zlib => {
+                let mut out = OutputScratch::for_encoder();
+                let mut compress = || {
+                    let options = deflate::Options {
+                        level: level.try_into()?,
+                        strategy: options.strategy.try_into()?,
+                        memory_level: options.mem_level as u8,
+                        ..Default::default()
+                    };
+                    deflate::compress(data, &mut out.0, container, options)
+                };
+                compress().map_err(|err| zlib_error(heap, err))?;
+                finish(heap, out)
+            }
+            Library::Libdeflate => {
+                let Some(level) = Level::new(level) else {
+                    return Err(heap.invalid_arguments(format_args!(
+                        "Compression level must be between 0 and {} for libdeflate",
+                        Level::MAX,
+                    )));
+                };
+                match compress_to_vec(data, container, level) {
+                    Ok(list) => heap.create_uint8_array_from_box(list.into_boxed_slice()),
+                    Err(Error::Alloc(err)) => Err(err.into()),
+                    Err(err) => Err(heap.error(format_args!("libdeflate error: {err}"))),
+                }
+            }
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+pub(crate) mod JSZstd {
+    use super::*;
+    use bun_jsc::bindgen::IntoError as _;
+
+    fn level_of<'a>(
+        heap: &JsHeap<'a>,
+        options: &ZstdCompressionOptions,
+    ) -> bindgen::Result<'a, i32> {
+        let level = (options.level).map_or(bun_zstd::DEFAULT_LEVEL, |level| level as i32);
+        if !(1..=22).contains(&level) {
+            return Err(
+                heap.invalid_arguments(format_args!("Compression level must be between 1 and 22"))
+            );
+        }
+        Ok(level)
+    }
+
+    /// Error of a `Bun.zstd*` call: thrown by the sync functions, rejected by [`ZstdJob`].
+    pub(crate) enum Failure {
+        /// The output, whose size the input decides, or zstd's own state for it could not be allocated.
+        OutOfMemory,
+        /// An `ERR_ZSTD` with the message of the error.
+        Compression(bun_zstd::Error),
+        /// An `ERR_ZSTD` naming the error.
+        Decompression(bun_zstd::ZstdError),
+    }
+
+    /// The message of the `ERR_ZSTD`.
+    impl core::fmt::Display for Failure {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Failure::OutOfMemory => f.write_str("Out of memory"),
+                Failure::Compression(err) => write!(f, "{err}"),
+                Failure::Decompression(err) => write!(f, "Decompression failed: {err}"),
+            }
+        }
+    }
+
+    impl<'a> bindgen::IntoError<'a> for Failure {
+        #[cold]
+        fn into_error(self, heap: &JsHeap<'a>) -> bindgen::Error<'a> {
+            match self {
+                Failure::OutOfMemory => bun_alloc::AllocError.into(),
+                failure => heap.error_with_code(jsc::ErrorCode::ZSTD, format_args!("{failure}")),
+            }
+        }
+    }
+
+    impl Failure {
+        fn to_js(self, global_this: &JSGlobalObject) -> JSValue {
+            match self {
+                Failure::OutOfMemory => global_this.create_out_of_memory_error(),
+                failure => global_this
+                    .err(jsc::ErrorCode::ZSTD, format_args!("{failure}"))
+                    .to_js(),
+            }
+        }
+    }
+
+    impl From<bun_zstd::ZstdError> for Failure {
+        fn from(err: bun_zstd::ZstdError) -> Self {
+            match err {
+                bun_zstd::ZstdError::OutOfMemory => Failure::OutOfMemory,
+                err => Failure::Decompression(err),
+            }
+        }
+    }
+
+    /// Boxed (trimmed to the bytes produced) so an empty result owns no memory, as `create_buffer_from_box` requires.
+    fn compress_to_box(
+        spare: &mut bun_zstd::Spare,
+        input: &[u8],
+        level: i32,
+    ) -> Result<Box<[u8]>, Failure> {
+        let mut output = Vec::new();
+        compress_to(spare, &mut output, input, level)?;
+        Ok(output.into_boxed_slice())
+    }
+
+    fn compress_to(
+        spare: &mut bun_zstd::Spare,
+        output: &mut Vec<u8>,
+        input: &[u8],
+        level: i32,
+    ) -> Result<(), Failure> {
+        bun_zstd::compress_append_with(spare, output, input, level).map_err(|err| match err {
+            bun_zstd::Error::MemoryAllocation => Failure::OutOfMemory,
+            err => Failure::Compression(err),
+        })
+    }
+
+    fn decompress_to_box(
+        spare: &mut bun_zstd::SpareTables,
+        input: &[u8],
+    ) -> Result<Box<[u8]>, Failure> {
+        bun_zstd::decompress_alloc_with(spare, input)
+            .map(Vec::into_boxed_slice)
+            .map_err(Failure::from)
+    }
+
+    pub(crate) fn compress_sync<'a>(
+        heap: &JsHeap<'a>,
+        data: &[u8],
+        options: &ZstdCompressionOptions,
+    ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+        let level = level_of(heap, options)?;
+        let mut out = OutputScratch::for_encoder();
+        SpareCodecMemory::with(|it| compress_to(&mut it.zstd_encoder, &mut out.0, data, level))
+            .map_err(|failure| failure.into_error(heap))?;
+        out.finish(
+            |out| heap.create_buffer(out),
+            |out| heap.create_buffer_from_box(out),
+        )
+    }
+
+    pub(crate) fn decompress_sync<'a>(
+        heap: &JsHeap<'a>,
+        data: &[u8],
+    ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+        let output = SpareCodecMemory::with(|it| decompress_to_box(&mut it.zstd_decoder, data))
+            .map_err(|failure| failure.into_error(heap))?;
+        heap.create_buffer_from_box(output)
+    }
+
+    // --- Async versions ---
+
+    #[derive(Copy, Clone)]
+    pub(crate) enum ZstdOp {
+        Compress { level: i32 },
+        Decompress,
+    }
+
+    /// `Bun.zstdCompress` / `Bun.zstdDecompress` off the JS thread.
+    pub(crate) struct ZstdJob {
+        pub buffer: PinnedBytes,
+        pub op: ZstdOp,
+        pub result: Option<Result<Box<[u8]>, Failure>>,
+    }
+
+    impl ZstdJob {
+        /// It takes less than getting to another thread and back.
+        fn is_short(&self) -> bool {
+            self.buffer.len() <= 4096
+                && match self.op {
+                    ZstdOp::Compress { level } => level <= 4,
+                    ZstdOp::Decompress => bun_zstd::declared_len(&self.buffer)
+                        .is_some_and(|len| len <= QUICK_OUTPUT_LEN as u64),
+                }
+        }
+
+        fn work(&mut self, spare: &mut SpareCodecMemory) {
+            self.result.get_or_insert_with(|| match self.op {
+                ZstdOp::Compress { level } => {
+                    compress_to_box(&mut spare.zstd_encoder, &self.buffer, level)
+                }
+                ZstdOp::Decompress => decompress_to_box(&mut spare.zstd_decoder, &self.buffer),
+            });
+        }
+    }
+
+    impl jsc::JobContext for ZstdJob {
+        type OffThread = Self;
+        type Js = jsc::JSPromiseStrong;
+
+        fn run(
+            this: &mut Self,
+            done: bun_jsc::Completion<Self>,
+        ) -> Option<bun_jsc::Completion<Self>> {
+            this.work(&mut SpareCodecMemory::default());
+            Some(done)
+        }
+
+        fn then(
+            this: Self,
+            mut promise: jsc::JSPromiseStrong,
+            cx: &jsc::JsThread<'_>,
+        ) -> JsResult<()> {
+            let global_this = cx.global();
+            let promise = promise.swap();
+
+            match this.result.unwrap_or_else(|| Ok(Box::default())) {
+                Ok(output) => promise.settle(
+                    global_this,
+                    JSValue::create_buffer_from_box(global_this, output),
+                ),
+                Err(failure) => {
+                    promise.reject_with_async_stack(global_this, Ok(failure.to_js(global_this)))
+                }
+            }
+        }
+    }
+
+    fn schedule<'a>(cx: &mut JsScope<'a>, buffer: PinnedBytes, op: ZstdOp) -> JSValue {
+        let promise = jsc::JSPromiseStrong::init(cx.global());
+        let promise_value = promise.value();
+        let mut job = ZstdJob {
+            buffer,
+            op,
+            result: None,
+        };
+        if job.is_short() {
+            SpareCodecMemory::with(|spare| job.work(spare));
+            jsc::Job::<ZstdJob>::run_inline(&cx.js_thread(), job, promise);
+        } else {
+            jsc::Job::<ZstdJob>::schedule(&cx.js_thread(), job, promise);
+        }
+        promise_value
+    }
+
+    pub(crate) fn compress<'a>(
+        cx: &mut JsScope<'a>,
+        data: PinnedBytes,
+        options: &ZstdCompressionOptions,
+    ) -> bindgen::Result<'a, JSValue> {
+        let level = level_of(&cx.heap, options)?;
+        Ok(schedule(cx, data, ZstdOp::Compress { level }))
+    }
+
+    pub(crate) fn decompress(cx: &mut JsScope<'_>, data: PinnedBytes) -> JSValue {
+        schedule(cx, data, ZstdOp::Decompress)
+    }
+}
+
+// NOTE: symbols are linked via the `#[unsafe(no_mangle)]` exports above.
+// Referenced: bun_jsc::btjs::dump_btjs_trace.
+
+// LazyProperty initializers for stdin/stderr/stdout
+mod stdio_stores {
+    use super::*;
+    use crate::webcore::blob::store::{Data, File as FileStore};
+    use crate::webcore::blob::{Blob, BlobExt as _, Store};
+    use bun_ptr::RefPtr;
+
+    thread_local! {
+        static STDIN: core::cell::RefCell<Option<RefPtr<Store>>> = const { core::cell::RefCell::new(None) };
+        static STDOUT: core::cell::RefCell<Option<RefPtr<Store>>> = const { core::cell::RefCell::new(None) };
+        static STDERR: core::cell::RefCell<Option<RefPtr<Store>>> = const { core::cell::RefCell::new(None) };
+    }
+
+    fn build_store(fd_number: i32, is_atty: bool) -> RefPtr<Store> {
+        let fd = bun_sys::Fd::from_crt(fd_number);
+        let mode: bun_sys::Mode = match bun_sys::fstat(fd) {
+            Ok(stat) => stat.st_mode as bun_sys::Mode,
+            Err(_) => 0,
+        };
+        RefPtr::new(Store::new(
+            Data::File(FileStore::init_stdio(fd, is_atty, mode)),
+            bun_http_types::MimeType::NONE,
+        ))
+    }
+
+    fn make_blob(
+        global_this: &JSGlobalObject,
+        slot: &'static std::thread::LocalKey<core::cell::RefCell<Option<RefPtr<Store>>>>,
+        fd_number: i32,
+        is_atty: bool,
+        feature: &'static core::sync::atomic::AtomicUsize,
+    ) -> JSValue {
+        feature.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let store = slot.with(|cell| {
+            let mut s = cell.borrow_mut();
+            // store.ref() — extra +1 for the new Blob.
+            s.get_or_insert_with(|| build_store(fd_number, is_atty))
+                .clone()
+        });
+        Blob::init_with_store(store).into_js(global_this)
+    }
+
+    pub(super) fn stdin(global_this: &JSGlobalObject) -> JSValue {
+        let is_atty = bun_sys::isatty(bun_sys::Fd::from_crt(0));
+        make_blob(
+            global_this,
+            &STDIN,
+            0,
+            is_atty,
+            &bun_core::analytics::Features::BUN_STDIN,
+        )
+    }
+    pub(super) fn stdout(global_this: &JSGlobalObject) -> JSValue {
+        let is_atty = matches!(
+            bun_core::output::stdout_descriptor_type(),
+            bun_core::output::OutputStreamDescriptor::Terminal
+        );
+        make_blob(
+            global_this,
+            &STDOUT,
+            1,
+            is_atty,
+            &bun_core::analytics::Features::BUN_STDOUT,
+        )
+    }
+    pub(super) fn stderr(global_this: &JSGlobalObject) -> JSValue {
+        let is_atty = matches!(
+            bun_core::output::stderr_descriptor_type(),
+            bun_core::output::OutputStreamDescriptor::Terminal
+        );
+        make_blob(
+            global_this,
+            &STDERR,
+            2,
+            is_atty,
+            &bun_core::analytics::Features::BUN_STDERR,
+        )
+    }
+}
+
+// HOST_EXPORT(BunObject__createBunStdin)
+pub(crate) fn create_bun_stdin(global_this: &JSGlobalObject) -> JSValue {
+    stdio_stores::stdin(global_this)
+}
+
+// HOST_EXPORT(BunObject__createBunStderr)
+pub(crate) fn create_bun_stderr(global_this: &JSGlobalObject) -> JSValue {
+    stdio_stores::stderr(global_this)
+}
+
+// HOST_EXPORT(BunObject__createBunStdout)
+pub(crate) fn create_bun_stdout(global_this: &JSGlobalObject) -> JSValue {
+    stdio_stores::stdout(global_this)
+}

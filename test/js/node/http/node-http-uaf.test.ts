@@ -1,0 +1,265 @@
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, isMacOS, tempDir } from "harness";
+import { once } from "node:events";
+import http from "node:http";
+import net, { type AddressInfo } from "node:net";
+import { join } from "path";
+
+const slow = isASAN || isDebug;
+
+async function runFixture(fixture: string, env: Record<string, string | undefined> = {}) {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), join(import.meta.dir, fixture)],
+    env: { ...bunEnv, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // A fixture prints one JSON line when it completes. After a crash, keep the
+  // raw text so the failing assertion shows it.
+  let result: unknown = stdout;
+  try {
+    result = JSON.parse(stdout);
+  } catch {}
+  return { result, stderr, exitCode };
+}
+
+// All children run at once. Each takes 3 to 8 s on a loaded 16-core debug+ASAN
+// box and under a second on release. The 20 s ceiling is for windows-aarch64.
+const fixtureTimeout = slow ? 60_000 : 20_000;
+
+// The fixture reproduces #18485 two ways. Ten rounds read the body, close the
+// client, wait for the server to see the close, then write. Then the report's
+// load pattern: REQUESTS POSTs, 100 at a time, each aborted after 1 to 6 ms.
+// bun 1.2.6 (8ebd5d53d, before the fix) crashes on the first round every time,
+// and the load alone crashes it around request 300 at both counts below.
+// Every request is a new connection, so a much bigger burst can exhaust the
+// ephemeral ports on macOS and fail the next listen(0).
+test.concurrent(
+  "a response written after the client aborted does not touch the freed socket (#18485)",
+  async () => {
+    const requests = slow ? 500 : 1000;
+    const { result, stderr, exitCode } = await runFixture("node-http-uaf-fixture.ts", {
+      ROUNDS: "10",
+      REQUESTS: String(requests),
+    });
+    expect({ result, stderr, exitCode }).toEqual({
+      result: {
+        rounds: Array.from({ length: 10 }, () => "wrote after close"),
+        tally: {
+          requests,
+          handled: expect.any(Number),
+          responded: expect.any(Number),
+          aborted: expect.any(Number),
+          // Errors other than AbortError, counted by name.
+          failed: {},
+        },
+      },
+      stderr: "",
+      exitCode: 0,
+    });
+    // `handled` isn't asserted: on a slow machine every abort can land before
+    // the server accepts the connection.
+    const { tally } = result as { tally: { responded: number; aborted: number } };
+    expect({ settled: tally.responded + tally.aborted, aborted: tally.aborted > 0 }).toEqual({
+      settled: requests,
+      aborted: true,
+    });
+  },
+  fixtureTimeout,
+);
+
+// Calibrated against bun 1.2.6 (before the fix): 200 rounds of ten uploads
+// crashed it 10/10, 40 to 100 rounds 8/10. On macOS each upload over TCP holds
+// one of the machine's 16,384 ephemeral ports for 30 seconds; over a Unix socket
+// they hold none, and bun 1.2.6 crashes there as well.
+test.concurrent(
+  "destroying a response while its body is still uploading does not crash (#18564)",
+  async () => {
+    using dir = tempDir("node-http-uaf", {});
+    const { result, stderr, exitCode } = await runFixture("node-http-uaf-fixture-2.ts", {
+      ROUNDS: "200",
+      SOCKET_PATH: isMacOS ? join(String(dir), "socket") : undefined,
+    });
+    expect({ result, stderr, exitCode }).toEqual({
+      result: { requests: 2000, responded: expect.any(Number), failed: expect.any(Number) },
+      stderr: "",
+      exitCode: 0,
+    });
+    const { responded, failed } = result as { responded: number; failed: number };
+    expect(responded + failed).toBe(2000);
+  },
+  fixtureTimeout,
+);
+
+// A termination request (worker.terminate(), a node:vm timeout) that landed on
+// the native writeHead of a response used to be taken in a stretch of native
+// code that had no exception scope. JSC's exception-check validator reports
+// that as "Unchecked JS exception ... NodeHTTPServer__writeHead" and aborts.
+// The validator only exists in debug and ASAN builds; release has nothing to
+// observe. The fixture steers node:vm deadlines onto that call. Against the
+// unfixed build, all 20 calibration runs (five at a time on a 16-core
+// debug+ASAN box) aborted, between attempt 350 and 1060. Two children of 1500
+// attempts each cover that window in half the wall time of one with 3000.
+test.concurrent.skipIf(!slow)(
+  "a termination request landing on the native writeHead passes the exception-check validator",
+  async () => {
+    const runs = await Promise.all(
+      [1, 2].map(() =>
+        runFixture("node-http-writehead-termination-fixture.ts", {
+          BUN_JSC_validateExceptionChecks: "1",
+          ATTEMPTS: "1500",
+        }),
+      ),
+    );
+    const counts = {
+      early: expect.any(Number),
+      inCall: expect.any(Number),
+      late: expect.any(Number),
+      cutAfterHead: expect.any(Number),
+    };
+    for (const { result: summary, stderr, exitCode } of runs as { result: any; stderr: string; exitCode: number }[]) {
+      // On a failure stdout stays empty and stderr carries the validator's report.
+      expect({ summary, stderr, exitCode }).toEqual({
+        summary: {
+          attempts: expect.any(Number),
+          timeout: expect.any(Number),
+          paths: [
+            { name: "end", ...counts },
+            { name: "flushHeaders", ...counts },
+          ],
+        },
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(summary.attempts).toBeGreaterThan(100);
+      // The deadlines did land inside both calls (about 45% of them do here),
+      // and on the end() path some were taken right after the native writeHead
+      // had put the head out. The fixture goes on until it has seen each.
+      const [end, flushHeaders] = summary.paths;
+      expect({
+        end: end.inCall > 0,
+        flushHeaders: flushHeaders.inCall > 0,
+        cutAfterHead: end.cutAfterHead > 0,
+      }).toEqual({
+        end: true,
+        flushHeaders: true,
+        cutAfterHead: true,
+      });
+    }
+  },
+  60_000,
+);
+
+// The handler writes 8 MiB at a time until the socket pushes back (Windows
+// loopback accepts a whole 8 MiB send), then puts a non-callable in the
+// onwritable slot while uWS still has a writable handler registered. The drain
+// has to skip the slot and deliver the whole body. The child prints one line
+// per value, so a crash shows which value caused it.
+test.concurrent("drain skips an onwritable slot set to undefined, null, 0 or false", async () => {
+  const src = /* js */ `
+    import http from "node:http";
+    import { once } from "node:events";
+
+    const chunk = Buffer.alloc(8 * 1024 * 1024, "a");
+    for (const slot of [undefined, null, 0, false]) {
+      let written = 0;
+      let hadBackpressure;
+      const server = http.createServer(async (req, res) => {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        const sym = Object.getOwnPropertySymbols(res).find(s => s.description === "handle");
+        const handle = res[sym];
+        while (handle.bufferedAmount === 0 && written < 32 * chunk.length) {
+          res.write(chunk);
+          written += chunk.length;
+        }
+        hadBackpressure = handle.bufferedAmount > 0;
+        handle.onwritable = slot;
+        while (handle.bufferedAmount > 0) await new Promise(r => setImmediate(r));
+        res.end();
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+
+      const response = await fetch("http://127.0.0.1:" + server.address().port + "/", { headers: { connection: "close" } });
+      const body = await response.bytes();
+      console.log(JSON.stringify({ slot: String(slot), status: response.status, hadBackpressure, written, received: body.length }));
+      server.close();
+    }
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", src],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const lines = stdout
+    .split("\n")
+    .filter(Boolean)
+    .map(line => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return line;
+      }
+    });
+  expect({ lines, stderr, exitCode }).toEqual({
+    lines: ["undefined", "null", "0", "false"].map(slot => ({
+      slot,
+      status: 200,
+      hadBackpressure: true,
+      written: expect.any(Number),
+      received: expect.any(Number),
+    })),
+    stderr: "",
+    exitCode: 0,
+  });
+  // Every byte the handler wrote, before and after the pushback, arrived.
+  expect(lines.map(line => line.received)).toEqual(lines.map(line => line.written));
+});
+
+test.concurrent("'connection' and 'clientError' callbacks survive GC", async () => {
+  // The server's native struct stores these two node:http callbacks on the JS
+  // wrapper (GC-visited WriteBarrier slots), not in Strong handles. Force GC
+  // between registration and dispatch to prove the wrapper roots them.
+  let gotConnection = 0;
+  let gotClientError = 0;
+  const server = http.createServer((req, res) => res.end());
+  server.on("connection", () => void gotConnection++);
+  server.on("clientError", (err, sock) => {
+    gotClientError++;
+    sock.destroy();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    Bun.gc(true);
+
+    const sock = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+    sock.on("error", () => {});
+    await once(sock, "connect");
+    Bun.gc(true);
+    sock.write("!!!garbage!!!\r\n\r\n");
+    await once(sock, "close");
+
+    expect({ gotConnection, gotClientError }).toEqual({ gotConnection: 1, gotClientError: 1 });
+  } finally {
+    server.close();
+  }
+});
+
+test.concurrent(
+  "'request' and 'clientError' still dispatch on a connection that outlives server.close() and a GC",
+  async () => {
+    // The fixture also runs under `node --expose-gc` and prints the same result.
+    const { result, stderr, exitCode } = await runFixture("node-http-server-close-gc-fixture.mjs");
+    expect({ result, stderr, exitCode }).toEqual({
+      result: Array.from({ length: 3 }, () => ({
+        statuses: ["HTTP/1.1 200 OK", "HTTP/1.1 200 OK"],
+        clientErrors: ["HPE_INVALID_HEADER_TOKEN"],
+      })),
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  fixtureTimeout,
+);

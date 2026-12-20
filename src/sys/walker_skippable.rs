@@ -1,0 +1,236 @@
+use core::ops::Range;
+
+use crate::{self as sys, Dir, Fd, FdExt, dir_iterator};
+use bun_core::slice_as_bytes;
+use bun_paths::{OSPath, OSPathSlice, OSPathSliceZ};
+use bun_wyhash::Wyhash11;
+
+#[inline]
+fn hash_with_seed(seed: u64, bytes: &[u8]) -> u64 {
+    Wyhash11::hash(seed, bytes)
+}
+
+type WrappedIterator = dir_iterator::WrappedIterator;
+
+pub struct Walker {
+    stack: Vec<StackItem>,
+    _root: Root,
+    name_buffer: OSPath,
+    // `skip_filenames`/`skip_dirnames` are index ranges into `skip_all` rather
+    // than sub-slices: self-referential slices are not expressible without raw
+    // pointers.
+    skip_filenames: Range<usize>,
+    skip_dirnames: Range<usize>,
+    skip_all: Box<[u64]>,
+    seed: u64,
+    pub resolve_unknown_entry_types: bool,
+}
+
+/// The directory a walk starts from. The walker never closes a borrowed
+/// root (callers share one across several walks); an owned one closes with
+/// the walker.
+enum Root {
+    Borrowed(Fd),
+    Owned(Dir),
+}
+
+impl Root {
+    fn fd(&self) -> Fd {
+        match self {
+            Root::Borrowed(fd) => *fd,
+            Root::Owned(dir) => dir.fd(),
+        }
+    }
+}
+
+pub struct WalkerEntry<'a> {
+    /// The containing directory. This can be used to operate directly on `basename`
+    /// rather than `path`, avoiding `error.NameTooLong` for deeply nested paths.
+    /// The directory remains open until `next` is called or the walker is dropped.
+    pub dir: Fd,
+    pub basename: &'a OSPathSliceZ,
+    pub path: &'a OSPathSliceZ,
+    pub kind: sys::EntryKind,
+}
+
+struct StackItem {
+    iter: WrappedIterator,
+    /// 0 for the root alone, which [`Root`] looks after.
+    dirname_len: usize,
+}
+
+impl Drop for StackItem {
+    fn drop(&mut self) {
+        if self.dirname_len != 0 {
+            self.iter.dir().close();
+        }
+    }
+}
+
+impl Walker {
+    /// After each call to this function, and on drop, the memory returned
+    /// from this function becomes invalid. A copy must be made in order to keep
+    /// a reference to the path.
+    pub fn next(&mut self) -> sys::Result<Option<WalkerEntry<'_>>> {
+        while !self.stack.is_empty() {
+            // Use an index instead of holding `&mut` to the top item: it would
+            // be invalidated by appending to `self.stack` below.
+            let top_idx = self.stack.len() - 1;
+            let dirname_len = self.stack[top_idx].dirname_len;
+            let dir_fd = self.stack[top_idx].iter.dir();
+            match self.stack[top_idx].iter.next() {
+                Err(err) => return Err(err),
+                Ok(res) => {
+                    if let Some(base) = res {
+                        // Some filesystems (NFS, FUSE, bind mounts) don't provide
+                        // d_type and return DT_UNKNOWN. Optionally resolve via
+                        // fstatat so callers get accurate types for recursion.
+                        // This only affects POSIX; Windows always provides types.
+                        #[cfg(not(windows))]
+                        let kind: sys::EntryKind = if self.resolve_unknown_entry_types
+                            && matches!(
+                                base.kind(),
+                                sys::EntryKind::Unknown | sys::EntryKind::SymLink
+                            ) {
+                            match sys::lstatat(dir_fd, base.name.as_zstr()) {
+                                Ok(stat_buf) => sys::kind_from_mode(stat_buf.st_mode as sys::Mode),
+                                Err(_) => continue, // skip entries we can't stat
+                            }
+                        } else {
+                            base.kind()
+                        };
+                        #[cfg(windows)]
+                        let kind: sys::EntryKind = base.kind();
+
+                        match kind {
+                            sys::EntryKind::Directory => {
+                                let skip = &self.skip_all[self.skip_dirnames.clone()];
+                                if skip.contains(
+                                    // avoid hashing if there will be 0 results
+                                    &(if !skip.is_empty() {
+                                        hash_with_seed(self.seed, slice_as_bytes(base.name.slice()))
+                                    } else {
+                                        0
+                                    }),
+                                ) {
+                                    continue;
+                                }
+                            }
+                            sys::EntryKind::File => {
+                                let skip = &self.skip_all[self.skip_filenames.clone()];
+                                if skip.contains(
+                                    // avoid hashing if there will be 0 results
+                                    &(if !skip.is_empty() {
+                                        hash_with_seed(self.seed, slice_as_bytes(base.name.slice()))
+                                    } else {
+                                        0
+                                    }),
+                                ) {
+                                    continue;
+                                }
+                            }
+
+                            // we don't know what it is for a symlink
+                            sys::EntryKind::SymLink => {
+                                let skip = &self.skip_all[..];
+                                if skip.contains(
+                                    // avoid hashing if there will be 0 results
+                                    &(if !skip.is_empty() {
+                                        hash_with_seed(self.seed, slice_as_bytes(base.name.slice()))
+                                    } else {
+                                        0
+                                    }),
+                                ) {
+                                    continue;
+                                }
+                            }
+
+                            _ => {}
+                        }
+
+                        self.name_buffer.truncate(dirname_len);
+                        self.name_buffer.push(base.name.slice());
+
+                        let mut dir = dir_fd;
+                        if kind == sys::EntryKind::Directory {
+                            dir = sys::open_dir_for_iteration_os_path(dir_fd, base.name.slice())?;
+                            self.stack.push(StackItem {
+                                iter: dir_iterator::iterate(dir),
+                                dirname_len: self.name_buffer.len(),
+                            });
+                        }
+                        let path: &OSPathSliceZ = &self.name_buffer;
+                        return Ok(Some(WalkerEntry {
+                            dir,
+                            basename: path.substring(dirname_len + usize::from(dirname_len != 0)),
+                            path,
+                            kind,
+                        }));
+                    } else {
+                        self.stack.truncate(top_idx);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Recursively iterates over a directory.
+/// `self` must have been opened with `OpenDirOptions{.iterate = true}`.
+/// The order of returned file system entries is undefined.
+/// Walk `self_`, which the caller keeps open for the walker's lifetime.
+pub fn walk(self_: Fd, skip_filenames: &[&OSPathSlice], skip_dirnames: &[&OSPathSlice]) -> Walker {
+    walk_root(Root::Borrowed(self_), skip_filenames, skip_dirnames)
+}
+
+/// Walk `dir`, which the walker takes over and closes when it is dropped.
+pub fn walk_owned(
+    dir: Dir,
+    skip_filenames: &[&OSPathSlice],
+    skip_dirnames: &[&OSPathSlice],
+) -> Walker {
+    walk_root(Root::Owned(dir), skip_filenames, skip_dirnames)
+}
+
+fn walk_root(
+    root: Root,
+    skip_filenames: &[&OSPathSlice],
+    skip_dirnames: &[&OSPathSlice],
+) -> Walker {
+    let name_buffer = OSPath::new();
+
+    // An item holds the buffer of its iterator, so moving one is slow.
+    let mut stack: Vec<StackItem> = Vec::with_capacity(4);
+
+    let mut skip_names = vec![0u64; skip_filenames.len() + skip_dirnames.len()].into_boxed_slice();
+    let seed = (skip_filenames.len() + skip_dirnames.len()) as u64;
+    let mut skip_name_i: usize = 0;
+
+    for name in skip_filenames {
+        skip_names[skip_name_i] = hash_with_seed(seed, slice_as_bytes(name));
+        skip_name_i += 1;
+    }
+    let skip_filenames_ = 0..skip_name_i;
+    let skip_dirnames_ = skip_name_i..skip_names.len();
+
+    for (i, name) in skip_dirnames.iter().enumerate() {
+        skip_names[skip_name_i + i] = hash_with_seed(seed, slice_as_bytes(name));
+    }
+
+    stack.push(StackItem {
+        iter: dir_iterator::iterate(root.fd()),
+        dirname_len: 0,
+    });
+
+    Walker {
+        _root: root,
+        stack,
+        name_buffer,
+        skip_all: skip_names,
+        seed,
+        skip_filenames: skip_filenames_,
+        skip_dirnames: skip_dirnames_,
+        resolve_unknown_entry_types: false,
+    }
+}

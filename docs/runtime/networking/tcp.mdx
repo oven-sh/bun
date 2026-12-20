@@ -1,0 +1,238 @@
+---
+title: TCP
+description: Use Bun's native TCP API to implement performance-sensitive systems like database clients, game servers, or anything that needs to communicate over TCP (instead of HTTP)
+---
+
+Bun's TCP API is low-level, intended for library authors and advanced use cases.
+
+## Start a server (`Bun.listen()`)
+
+Start a TCP server with `Bun.listen`:
+
+```ts server.ts icon="/icons/typescript.svg"
+Bun.listen({
+  hostname: "localhost",
+  port: 8080,
+  socket: {
+    data(socket, data) {}, // message received from client
+    open(socket) {}, // socket opened
+    close(socket, error) {}, // socket closed
+    drain(socket) {}, // socket ready for more data
+    error(socket, error) {}, // error handler
+  },
+});
+```
+
+<Accordion title="An API designed for speed">
+
+In Bun, you declare one set of handlers per server instead of assigning callbacks to each socket, as with Node.js `EventEmitters` or the web-standard `WebSocket` API.
+
+```ts server.ts icon="/icons/typescript.svg"
+Bun.listen({
+  hostname: "localhost",
+  port: 8080,
+  socket: {
+    open(socket) {},
+    data(socket, data) {},
+    drain(socket) {},
+    close(socket, error) {},
+    error(socket, error) {},
+  },
+});
+```
+
+For performance-sensitive servers, assigning listeners to each socket can cause significant garbage collector pressure and increase memory usage. By contrast, Bun only allocates one handler function for each event and shares it among all sockets. This is a small optimization, but it adds up.
+
+</Accordion>
+
+Attach contextual data to a socket in the `open` handler.
+
+```ts server.ts icon="/icons/typescript.svg"
+type SocketData = { sessionId: string };
+
+Bun.listen<SocketData>({
+  hostname: "localhost",
+  port: 8080,
+  socket: {
+    data(socket, data) {
+      socket.write(`${socket.data.sessionId}: ack`); // [!code ++]
+    },
+    open(socket) {
+      socket.data = { sessionId: "abcd" }; // [!code ++]
+    },
+  },
+});
+```
+
+To enable TLS, pass a `tls` object containing `key` and `cert` fields.
+
+```ts server.ts icon="/icons/typescript.svg"
+Bun.listen({
+  hostname: "localhost",
+  port: 8080,
+  socket: {
+    data(socket, data) {},
+  },
+  tls: {
+    // can be string, BunFile, TypedArray, Buffer, or array thereof
+    key: Bun.file("./key.pem"), // [!code ++]
+    cert: Bun.file("./cert.pem"), // [!code ++]
+  },
+});
+```
+
+The `key` and `cert` fields expect the _contents_ of your TLS key and certificate. This can be a string, `BunFile`, `TypedArray`, `Buffer`, or an array of these.
+
+```ts server.ts icon="/icons/typescript.svg"
+Bun.listen({
+  // ...
+  tls: {
+    key: Bun.file("./key.pem"), // BunFile
+    key: fs.readFileSync("./key.pem"), // Buffer
+    key: fs.readFileSync("./key.pem", "utf8"), // string
+    key: [Bun.file("./key1.pem"), Bun.file("./key2.pem")], // array of above
+  },
+});
+```
+
+`Bun.listen` returns a server that conforms to the `TCPSocketListener` interface.
+
+```ts server.ts icon="/icons/typescript.svg"
+const server = Bun.listen({/* config*/});
+
+// stop listening
+// parameter determines whether active connections are closed
+server.stop(true);
+
+// let Bun process exit even if server is still listening
+server.unref();
+```
+
+---
+
+## Create a connection (`Bun.connect()`)
+
+Use `Bun.connect` to connect to a TCP server. Specify the server with `hostname` and `port`. TCP clients can define the same set of handlers as `Bun.listen`, plus a few client-specific handlers.
+
+```ts server.ts icon="/icons/typescript.svg"
+// The client
+const socket = await Bun.connect({
+  hostname: "localhost",
+  port: 8080,
+
+  socket: {
+    data(socket, data) {},
+    open(socket) {},
+    close(socket, error) {},
+    drain(socket) {},
+    error(socket, error) {},
+
+    // client-specific handlers
+    connectError(socket, error) {}, // connection failed
+    end(socket) {}, // connection closed by server
+    timeout(socket) {}, // connection timed out
+  },
+});
+```
+
+To require TLS, specify `tls: true` or a `tls` options object. An object that sets no option, such as `{}`, is the same as `tls: true`.
+
+```ts
+// The client
+const socket = await Bun.connect({
+  // ... config
+  tls: true, // [!code ++]
+});
+```
+
+---
+
+## Hot reloading
+
+You can hot reload both TCP servers and sockets with new handlers.
+
+<CodeGroup>
+
+```ts server.ts icon="/icons/typescript.svg"
+const server = Bun.listen({/* config */});
+
+// reloads handlers for all active server-side sockets
+server.reload({
+  socket: {
+    data() {
+      // new 'data' handler
+    },
+  },
+});
+```
+
+```ts client.ts icon="/icons/typescript.svg"
+const socket = await Bun.connect({/* config */});
+
+socket.reload({
+  data() {
+    // new 'data' handler
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## Buffering
+
+`socket.write()` does not buffer data. It returns the number of bytes the socket accepted, and you send the rest from the `drain` handler. `socket.end(data)` accepts the whole chunk: Bun queues what the socket didn't accept, sends it once the socket is writable again, and then waits up to 10 seconds for the peer to close its side before it closes the socket. If the queued data can't be sent, `close(socket, error)` gets the error: `EPIPE` or `ECONNRESET` when the peer is gone, `ETIMEDOUT` when the peer reads nothing for the socket's timeout (`socket.timeout(seconds)`, 120 seconds by default on a socket that `Bun.listen` accepted), `ECANCELED` when you call `socket.close()`, `socket.terminate()` or `server.stop(true)` first, `ENOMEM` when there is no memory for the queue (`end(data)` then returns `-1`). In the last three cases Bun resets the connection, so the peer can tell that data is missing.
+
+`socket.close()` and `socket.end()` deliver what `write()` accepted. If the peer has sent data that you haven't read, the `close` handler runs right away, and Bun keeps the connection open for up to 10 seconds until the peer closes its side. `socket.terminate()` closes it immediately.
+
+Performance-sensitive code should buffer writes itself. For example, this:
+
+```ts
+socket.write("h");
+socket.write("e");
+socket.write("l");
+socket.write("l");
+socket.write("o");
+```
+
+...performs significantly worse than this:
+
+```ts
+socket.write("hello");
+```
+
+To buffer writes, use Bun's `ArrayBufferSink` with the `{stream: true}` option:
+
+```ts server.ts icon="/icons/typescript.svg"
+import { ArrayBufferSink } from "bun";
+
+const sink = new ArrayBufferSink();
+sink.start({
+  stream: true, // [!code ++]
+  asUint8Array: true,
+  highWaterMark: 1024,
+});
+
+sink.write("h");
+sink.write("e");
+sink.write("l");
+sink.write("l");
+sink.write("o");
+
+queueMicrotask(() => {
+  const data = sink.flush() as Uint8Array;
+  const wrote = socket.write(data);
+  if (wrote < data.byteLength) {
+    // put it back in the sink if the socket is full
+    sink.write(data.subarray(wrote));
+  }
+});
+```
+
+<Note>
+**Corking**
+
+Support for corking is planned. In the meantime, you must manage backpressure manually with the `drain` handler.
+
+</Note>

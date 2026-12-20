@@ -1,0 +1,39 @@
+//! Minimal Win32 ABI surface for `bun_core`'s `#[cfg(windows)]` paths.
+//!
+//! `bun_core` is tier-0 and may not depend on `bun_sys` (cycle). Shared Win32
+//! POD typedefs/structs, kernel32 externs, and `peb()` are
+//! re-exported from the tier-0 leaf `bun_windows_sys` (which has zero `bun_*`
+//! deps, so no cycle); only the `bun_core`-specific console consts live here. All declarations are zero-cost FFI
+//! (`extern "system"` = `__stdcall`, which on x64 is the same as `extern "C"`).
+#![cfg(windows)]
+#![allow(non_snake_case)]
+
+pub use bun_windows_sys::{
+    CONSOLE_SCREEN_BUFFER_INFO, COORD, DWORD, HANDLE, INVALID_HANDLE_VALUE, SHORT, TRUE,
+};
+
+pub const STD_INPUT_HANDLE: DWORD = (-10i32) as DWORD;
+pub const STD_OUTPUT_HANDLE: DWORD = (-11i32) as DWORD;
+pub const STD_ERROR_HANDLE: DWORD = (-12i32) as DWORD;
+
+// Console mode flags (consoleapi.h).
+pub(crate) const ENABLE_PROCESSED_OUTPUT: DWORD = 0x0001;
+pub(crate) const ENABLE_WRAP_AT_EOL_OUTPUT: DWORD = 0x0002;
+pub(crate) const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 0x0004;
+
+/// Wrapper that returns `None` on `INVALID_HANDLE_VALUE` or a null handle.
+#[inline]
+pub fn GetStdHandle(std_handle: DWORD) -> Option<HANDLE> {
+    let h = kernel32::GetStdHandle(std_handle);
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+pub use bun_windows_sys::peb;
+
+// kernel32 externs are owned by the tier-0 leaf `bun_windows_sys`; re-export
+// so existing `crate::windows_sys::kernel32::*` callers resolve.
+pub use bun_windows_sys::kernel32;

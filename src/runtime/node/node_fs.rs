@@ -1,0 +1,8955 @@
+// This file contains the underlying implementation for sync & async functions
+// for interacting with the filesystem from JavaScript.
+// The top-level functions assume the arguments are already validated
+
+use bun_core::strings;
+use core::ffi::{c_int, c_uint};
+#[cfg(not(windows))]
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::webcore::{self, BlobSizeType};
+use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
+use bun_core::{String as BunString, Utf8WithString, ZBox, ZStr};
+use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
+use bun_io::JsKeepAlive;
+use bun_jsc::AbortSignal;
+use bun_jsc::debugger::AsyncTaskTracker;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::{ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, StringJsc as _};
+use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
+use bun_standalone_graph::compiled_program::SourcePathKind;
+use bun_sys::FdExt as _;
+use bun_sys::{self as sys, E, Fd as FD, Maybe, Mode, SystemErrno};
+use bun_threading::UnboundedQueue;
+use bun_threading::work_pool::{IntrusiveWorkTask as _, Task as WorkPoolTask, WorkPool};
+
+// ──────────────────────────────────────────────────────────────────────────
+// `Maybe(T)` shim — `crate::node::Maybe` is the same `Result<T, Error>` alias
+// as `bun_sys::Maybe<T>`, so this is just the file-local extension trait
+// surface that lets `Maybe::<T>::errno_sys_p` / `.get_errno()` resolve.
+// ──────────────────────────────────────────────────────────────────────────
+#[cfg(not(any(windows, target_os = "freebsd")))]
+pub(crate) trait MaybeSysResultExt<R>: Sized {
+    fn get_errno(&self) -> E;
+    fn errno_sys_p<Rc: sys::GetErrno>(
+        rc: Rc,
+        syscall: sys::Tag,
+        path: impl AsRef<[u8]>,
+    ) -> Option<Self>;
+}
+#[cfg(not(any(windows, target_os = "freebsd")))]
+impl<R> MaybeSysResultExt<R> for Maybe<R> {
+    #[inline]
+    fn get_errno(&self) -> E {
+        match self {
+            Ok(_) => E::SUCCESS,
+            Err(e) => e.get_errno(),
+        }
+    }
+    #[inline]
+    fn errno_sys_p<Rc: sys::GetErrno>(
+        rc: Rc,
+        syscall: sys::Tag,
+        path: impl AsRef<[u8]>,
+    ) -> Option<Self> {
+        match sys::get_errno(rc) {
+            E::SUCCESS => None,
+            e => Some(Err(sys::Error {
+                errno: (e as u16),
+                syscall,
+                path: path.as_ref().into(),
+                ..Default::default()
+            })),
+        }
+    }
+}
+
+use bun_event_loop::ConcurrentTask;
+
+/// The largest size. `BlobSizeType::MAX` is `u64::MAX`, which wraps to `-1` under `as i64` and breaks bounds checks.
+const BLOB_SIZE_MAX: u64 = (1u64 << 52) - 1;
+
+use bun_jsc::PendingAbortSignal;
+
+// Wired to the real sibling modules under `super::` (rather than a
+// `bun_jsc::node` re-export shim) so this file compiles standalone.
+use super::stat::{Stats, StatsKind};
+use super::time_like::TimeLike;
+use super::types::{
+    ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
+    PathLike, PathLikeExt as _, PathOrFdExt as _, RelativePaths, StringObjects, StringOrBuffer,
+    ThreadIsolated, ThreadIsolatedArg, VectorArrayBuffer, find_path_meant,
+};
+// Re-exported publicly: `crate::node::fs::PathOrFileDescriptor` is the
+// canonical path used by `cli/build_command.rs` et al., and `node_fs::Flavor`
+// by every caller that runs an operation directly (`read_file(.., Flavor::Sync)`).
+pub(crate) use super::types::{Flavor, PathOrFileDescriptor};
+
+/// Local alias for the many `node::foo` call sites below, routing to `super::*`.
+mod node {
+    pub(super) use super::super::statfs::StatFS;
+    pub(super) use super::super::time_like::from_js as time_like_from_js;
+
+    /// Thin alias to `super::types::mode_from_js` so the dozens of call
+    /// sites in `args::*::from_js` keep spelling `node::mode_from_js`.
+    #[inline]
+    pub(super) fn mode_from_js(
+        ctx: &bun_jsc::JSGlobalObject,
+        value: bun_jsc::JSValue,
+    ) -> bun_jsc::JsResult<Option<bun_sys::Mode>> {
+        super::super::types::mode_from_js(ctx, value)
+    }
+}
+
+// `validators::*` — `super::util::validators` is a `pub use` of a
+// crate-private module, which trips E0365 if we `pub use` it again. Import it
+// privately at file scope instead and call as `validators::foo` directly.
+use super::util::validators;
+
+// Trait imports for inherent-looking method calls on upstream types:
+//   - `bun_sys::FdExt`       → `Fd::close()`
+//   - `bun_sys_jsc::ErrorJsc`→ `bun_sys::Error::to_js_with_async_stack()`
+use bun_sys_jsc::ErrorJsc as _;
+
+#[cfg(unix)]
+const LARGE_FILE_BYTES: usize = 64 << 20;
+
+/// Appends up to `len` bytes from `position`, read on several threads. Returns how many.
+#[cfg(unix)]
+fn read_large_file(fd: FD, buf: &mut Vec<u8>, len: usize, position: u64) -> Maybe<usize> {
+    const MIN_BYTES_PER_THREAD: usize = 16 << 20;
+    let threads = usize::from(bun_core::get_thread_count())
+        .min(len / MIN_BYTES_PER_THREAD)
+        .clamp(1, 8);
+    let part_len = len.div_ceil(threads).next_multiple_of(1 << 16);
+    let mut counts: Vec<Maybe<usize>> = (0..len.div_ceil(part_len)).map(|_| Ok(0)).collect();
+    let parts = buf.spare_capacity_mut()[..len].chunks_mut(part_len);
+    let parts = parts.zip(&mut counts).enumerate();
+    bun_core::for_each_in_parallel(parts, |(index, (part, count))| {
+        let position = position + (index * part_len) as u64;
+        *count = sys::File::borrow(&fd).pread_all_buf(BorrowedBuf::from(part).unfilled(), position);
+    });
+    let mut total = 0;
+    for (index, count) in counts.into_iter().enumerate() {
+        let count = count?;
+        total += count;
+        if count < part_len.min(len - index * part_len) {
+            break;
+        }
+    }
+    // SAFETY: `total` counts the bytes read, up to and including the first short part.
+    unsafe { bun_core::vec::commit_spare(buf, total) };
+    Ok(total)
+}
+
+/// `WorkPoolTask` (aka `bun_threading::thread_pool::Task`) does not derive
+/// `Default` (its `callback` field has no sensible default). Build one with
+/// the intrusive `node` zeroed and the supplied callback.
+#[inline]
+fn work_pool_task(callback: unsafe fn(*mut WorkPoolTask)) -> WorkPoolTask {
+    WorkPoolTask {
+        node: bun_threading::thread_pool::Node::default(),
+        callback,
+    }
+}
+
+pub(crate) use super::node_fs_constant as constants;
+// The `Watcher` / `StatWatcher` sibling modules are declared in
+// `node.rs`; re-export them under the names the `args::Watch` / `watch()`
+// bodies below expect.
+pub(crate) use super::node_fs_stat_watcher as StatWatcher;
+pub(crate) use super::node_fs_watcher as Watcher;
+
+/// `jsc.JSPromise.Strong` — re-exported under its Rust crate name:
+/// `bun_jsc::js_promise::Strong` / the `JSPromiseStrong` alias.
+use bun_jsc::JSPromiseStrong;
+
+use bun_sys::dir_iterator as DirIterator;
+
+#[cfg(windows)]
+use bun_sys::windows;
+
+// Kernel limit on iovec count for a single readv(2)/writev(2). libuv's
+// `uv__getiovmax()` prefers compile-time `IOV_MAX`; Linux headers spell it
+// `UIO_MAXIOV`. Windows has no limit.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const IOV_MAX: usize = libc::UIO_MAXIOV as usize;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const IOV_MAX: usize = libc::IOV_MAX as usize;
+#[cfg(windows)]
+const IOV_MAX: usize = core::ffi::c_uint::MAX as usize;
+
+// ──────────────────────────────────────────────────────────────────────────
+// Local cross-crate shims
+//
+// These wrap symbols whose canonical home moved under the Rust crate split so
+// the hundreds of call sites below don't
+// have to be rewritten per-line. Each is a thin forwarder.
+// ──────────────────────────────────────────────────────────────────────────
+
+/// In UTF-8, without the prefix that Windows needs for a long path.
+fn path_to_show<C: paths::PathUnit>(path: &[C]) -> Path {
+    let mut path = Path::from(path);
+    path.strip_nt_prefix();
+    path
+}
+
+#[inline]
+fn standalone_module_graph() -> Option<&'static bun_standalone_graph::Graph> {
+    bun_standalone_graph::Graph::get_ref()
+}
+
+fn compiled_program_graph() -> Option<&'static bun_standalone_graph::Graph> {
+    standalone_module_graph().filter(|graph| graph.compiled_program.is_some())
+}
+
+/// The graph, for a path under its own root: it is asked in front of the disk.
+#[inline]
+fn graph_before_disk(path: &[u8]) -> Option<&'static bun_standalone_graph::Graph> {
+    standalone_module_graph().filter(|_| bun_standalone_graph::is_bun_standalone_file_path(path))
+}
+
+/// The graph, for any other path.
+fn graph_after_disk(path: &[u8]) -> Option<&'static bun_standalone_graph::Graph> {
+    compiled_program_graph().filter(|_| !bun_standalone_graph::is_bun_standalone_file_path(path))
+}
+
+/// For a removal by the program, which may remove files of its own, also half of a folder.
+pub(crate) fn note_found_on_disk() {
+    if let Some(graph) = compiled_program_graph() {
+        graph.note_found_on_disk();
+    }
+}
+
+pub(crate) fn note_process_start() {
+    if let Some(graph) = compiled_program_graph() {
+        graph.note_process_start();
+    }
+}
+
+/// The program has removed `path` from the disk or renamed it, so the copy in the executable is not what it finds there any more.
+fn forget_in_executable(path: &[u8]) {
+    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+        graph.forget_source_path(path);
+    }
+}
+
+/// `force` has passed over `path`, which the disk does not have.
+fn forget_unasked_files(path: &[u8]) {
+    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+        graph.forget_unasked_files(path);
+    }
+}
+
+/// The program has renamed `old` to `new`. Two names of one file are both left as they are.
+fn forget_renamed_file(old: &[u8], new: &[u8]) {
+    if compiled_program_graph().is_none() || sys::exists(old) {
+        return;
+    }
+    forget_in_executable(old);
+    note_written_file(new);
+}
+
+const FLAGS_OF_WRITES: i32 =
+    sys::O::WRONLY | sys::O::RDWR | sys::O::CREAT | sys::O::TRUNC | sys::O::APPEND;
+
+/// The program has written `path` on the disk. Under the root of the executable the file is the same.
+fn note_written_file(path: &[u8]) {
+    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+        graph.note_written_file(path);
+    }
+}
+
+/// As `forget_in_executable`, for an operand of the shell's `rm`, which is relative to the shell's working directory. `rm -f` may have passed over it.
+pub(crate) fn forget_shell_operand(cwd: &[u8], operand: &[u8], was_on_disk: bool) {
+    let path = resolve_shell_operand(cwd, operand);
+    match was_on_disk {
+        true => forget_in_executable(&path),
+        false => forget_unasked_files(&path),
+    }
+}
+
+/// The executable holds read-only data.
+fn change_in_executable(path: &[u8], syscall: sys::Tag) -> Option<sys::Error> {
+    let graph = graph_before_disk(path)?;
+    let errno = if graph.contains_file(path) || graph.find_dir(path) {
+        E::EROFS
+    } else {
+        E::ENOENT
+    };
+    Some(sys::Error::from_code(errno, syscall).with_path(path))
+}
+
+/// The same for what would make `path`: `if_there` if it is there already, ENOENT if the folder for it is not.
+pub(crate) fn creation_in_executable(
+    path: &[u8],
+    syscall: sys::Tag,
+    if_there: E,
+) -> Option<sys::Error> {
+    let graph = graph_before_disk(path)?;
+    let errno = if graph.contains_file(path) || graph.find_dir(path) {
+        if_there
+    } else if graph.find_dir(bun_paths::dirname(path).unwrap_or(b"/")) {
+        E::EROFS
+    } else {
+        E::ENOENT
+    };
+    Some(sys::Error::from_code(errno, syscall).with_path(path))
+}
+
+/// What the program finds in the executable in the folder `path`, if the disk has that and not the sources. It can't be moved or removed with the folder.
+fn holds_more_than_disk(path: &[u8]) -> bool {
+    let path = bun_paths::without_trailing_sep(path);
+    graph_after_disk(path).is_some_and(|graph| {
+        graph.may_answer_for(path)
+            && is_on_disk_at(FD::cwd(), path)
+            && !graph.list_beside_disk(path, false).is_empty()
+    })
+}
+
+/// Whether a rename over `path` is refused: the executable has a folder there, or more of it than the disk has.
+fn refuses_rename_over(path: &[u8]) -> bool {
+    holds_more_than_disk(path) || is_embedded_folder(path)
+}
+
+/// Whether `path` is a folder of the executable that is not on disk.
+fn is_embedded_folder(path: &[u8]) -> bool {
+    graph_after_disk(path).is_some_and(|graph| graph.may_answer_for(path) && graph.find_dir(path))
+}
+
+/// The same refusal as `rename()`'s for `mv` in the shell, whose operands are relative to its working directory.
+pub(crate) fn refuse_move(from: (FD, &[u8]), to: (FD, &[u8])) -> Option<sys::Error> {
+    compiled_program_graph()?;
+    let resolve = |(folder, name): (FD, &[u8])| {
+        if bun_paths::is_absolute(name) {
+            return Some(name.to_vec());
+        }
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        let folder = sys::get_fd_path(folder, &mut buffer).ok()?;
+        Some([&*folder, b"/", name].concat())
+    };
+    let (old, new) = (resolve(from)?, resolve(to)?);
+    let error = |errno: E| sys::Error::from_code(errno, sys::Tag::rename).with_path(from.1);
+    if holds_more_than_disk(&old) {
+        return Some(error(E::EROFS));
+    }
+    (sys::exists(&old) && refuses_rename_over(&new)).then(|| error(E::ENOTEMPTY))
+}
+
+/// Whether the disk has `name`, for a program that may find in the executable what it does not have.
+pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
+    compiled_program_graph().is_none()
+        || sys::lstatat(cwd, &bun_core::ZBox::from_bytes(name)).is_ok()
+}
+
+/// `Bun.write()` would make the folder of an embedded file that the disk does not have. The program is refused instead.
+pub(crate) fn refuse_embedded_write(path: &[u8]) -> Option<sys::Error> {
+    let truncates = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
+    refuse_open_for_write(path, truncates).or_else(|| {
+        let is_refused = !has_folder_on_disk(path)
+            && (is_embedded_source_file(path) || is_embedded_folder(path));
+        is_refused.then(|| sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path))
+    })
+}
+
+/// The program writes `path`, which the disk has now. What it has open of an embedded file reads there if that is written whole.
+pub(crate) fn note_opened_for_write(path: &[u8], is_whole: bool) {
+    note_written_file(path);
+    #[cfg(not(windows))]
+    if is_whole
+        && bun_standalone_graph::has_descriptors()
+        && let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path))
+    {
+        graph.move_descriptors_to_disk(path, VirtualMachine::is_loaded());
+    }
+    #[cfg(windows)]
+    let _ = is_whole;
+}
+
+/// As `note_opened_for_write`, for a file or a folder that was copied. macOS clones a folder whole.
+fn note_copied(path: &[u8]) {
+    note_opened_for_write(path, true);
+    #[cfg(target_os = "macos")]
+    if let Some(graph) = compiled_program_graph() {
+        for file in graph.find_files_on_disk_below(path) {
+            note_opened_for_write(&file, true);
+        }
+    }
+}
+
+/// As `read()`, of what may be open of an embedded file.
+pub(crate) fn read_descriptor(fd: FD, buffer: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+    #[cfg(not(windows))]
+    return bun_standalone_graph::read_descriptor(fd, || sys::read_buf(fd, buffer));
+    #[cfg(windows)]
+    sys::read_buf(fd, buffer)
+}
+
+/// As `pread()`, of what may be open of an embedded file.
+#[cfg(not(windows))]
+pub(crate) fn pread_descriptor(
+    fd: FD,
+    buffer: BorrowedCursor<'_, u8>,
+    position: i64,
+) -> Maybe<usize> {
+    bun_standalone_graph::read_descriptor(fd, || sys::pread_buf(fd, buffer, position))
+}
+
+/// In front of each call of `node:fs` and behind each that a thread of the pool has made.
+#[inline]
+pub(crate) fn move_waiting_descriptors() {
+    #[cfg(not(windows))]
+    if bun_standalone_graph::has_waiting_descriptors()
+        && let Some(graph) = compiled_program_graph()
+    {
+        graph.move_waiting_descriptors();
+    }
+}
+
+/// EEXIST for what would make `path`, where the executable holds a file that is not on the disk. A folder that it holds may be made there: whoever writes into it needs it.
+fn creation_over_embedded_file(path: &[u8], syscall: sys::Tag) -> Option<sys::Error> {
+    let graph = graph_after_disk(path).filter(|graph| graph.may_answer_for(path))?;
+    let error = || sys::Error::from_code(E::EEXIST, syscall).with_path(path);
+    (has_folder_on_disk(path) && graph.contains_file(path)).then(error)
+}
+
+/// The same for a folder, which can't lie below such a file either: ENOTDIR.
+fn folder_creation_error(path: &[u8]) -> Option<sys::Error> {
+    if let Some(error) = creation_over_embedded_file(path, sys::Tag::mkdir) {
+        return Some(error);
+    }
+    let graph = graph_after_disk(path)?;
+    (bun_paths::ancestors(path).skip(1))
+        .any(|parent| graph.may_answer_for(parent) && graph.contains_file(parent))
+        .then(|| sys::Error::from_code(E::ENOTDIR, sys::Tag::mkdir).with_path(path))
+}
+
+fn has_folder_on_disk(path: &[u8]) -> bool {
+    bun_paths::dirname(path).is_none_or(sys::exists)
+}
+
+/// Called by every open that writes. The executable is read-only. An open that must create a file of the executable fails with EEXIST, and one of a folder with EISDIR.
+pub(crate) fn refuse_open_for_write(path: &[u8], flags: i32) -> Option<sys::Error> {
+    if flags & FLAGS_OF_WRITES == 0 {
+        return None;
+    }
+    if let Some(error) = creation_in_executable(path, sys::Tag::open, E::EROFS) {
+        return Some(error);
+    }
+    let graph = graph_after_disk(path).filter(|graph| graph.may_answer_for(path))?;
+    let exclusive = sys::O::CREAT | sys::O::EXCL;
+    if flags & exclusive == exclusive {
+        return creation_over_embedded_file(path, sys::Tag::open);
+    }
+    let is_folder = has_folder_on_disk(path) && graph.find_dir(path);
+    is_folder.then(|| sys::Error::from_code(E::EISDIR, sys::Tag::open).with_path(path))
+}
+
+/// Whether the executable holds a file at `path` that the disk does not have.
+pub(crate) fn is_embedded_source_file(path: &[u8]) -> bool {
+    graph_after_disk(path)
+        .is_some_and(|graph| graph.may_answer_for(path) && graph.contains_file(path))
+}
+
+/// `refuse_open_for_write` for the file of a shell redirect, which is relative to the shell's working directory.
+pub(crate) fn refuse_shell_redirect(cwd: &[u8], file: &[u8], flags: i32) -> Maybe<()> {
+    match refuse_open_for_write(&resolve_shell_operand(cwd, file), flags) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// `note_opened_for_write` for the file of a shell redirect.
+pub(crate) fn note_shell_redirect(cwd: &[u8], file: &[u8], flags: i32) {
+    if flags & FLAGS_OF_WRITES != 0 {
+        let path = resolve_shell_operand(cwd, file);
+        note_opened_for_write(&path, flags & sys::O::TRUNC != 0);
+    }
+}
+
+/// The shell's `rm -f` passes over what the disk lacks. A folder that the program finds in the executable is there: EISDIR.
+pub(crate) fn find_embedded_shell_folder(cwd: &[u8], operand: &[u8]) -> Option<sys::Error> {
+    let path = resolve_shell_operand(cwd, operand);
+    let graph = graph_after_disk(&path).filter(|graph| graph.may_answer_for(&path))?;
+    let error = || sys::Error::from_code(E::EISDIR, sys::Tag::unlink).with_path(operand);
+    graph.find_dir(&path).then(error)
+}
+
+/// An operand of a command of the shell is relative to the shell's working directory.
+fn resolve_shell_operand(cwd: &[u8], operand: &[u8]) -> Vec<u8> {
+    match bun_paths::is_absolute(operand) {
+        true => operand.to_vec(),
+        false => [cwd, b"/", operand].concat(),
+    }
+}
+
+/// Behind an open of the shell for reading that failed with `error`: as `open()`, what the program finds in the executable.
+pub(crate) fn open_embedded_shell_operand(
+    cwd: &[u8],
+    operand: &[u8],
+    flags: i32,
+    error: sys::Error,
+) -> Maybe<FD> {
+    if !is_missing_error(&error) || flags & (sys::O::WRONLY | sys::O::RDWR) != 0 {
+        return Err(error);
+    }
+    open_embedded_path(flags, &resolve_shell_operand(cwd, operand)).unwrap_or(Err(error))
+}
+
+/// What the program finds in the executable at an operand that the disk lacks.
+pub(crate) fn stat_embedded_shell_operand(cwd: &[u8], operand: &[u8]) -> Option<sys::Stat> {
+    let path = resolve_shell_operand(cwd, operand);
+    if let Some(path) = bun_standalone_graph::find_written_file(&path) {
+        return sys::stat(&bun_core::ZBox::from_vec(path.into_vec())).ok();
+    }
+    let graph = graph_after_disk(&path).filter(|graph| graph.may_answer_for(&path))?;
+    graph.stat(&path)
+}
+
+/// As behind `rename()`, for `source`, which the disk had and the shell's `mv` has moved to `target`, unless it is still there.
+pub(crate) fn note_moved_shell_operand(cwd: &[u8], source: &[u8], target: &[u8]) {
+    let source = resolve_shell_operand(cwd, source);
+    if !is_on_disk_at(FD::cwd(), &source) {
+        forget_in_executable(&source);
+        note_written_file(&resolve_shell_operand(cwd, target));
+    }
+}
+
+fn is_in_executable(path: &[u8]) -> bool {
+    graph_before_disk(path).is_some_and(|graph| graph.contains_file(path) || graph.find_dir(path))
+}
+
+/// The disk does not have `path`, and the executable does.
+fn is_source_path_in_executable(path: &[u8]) -> bool {
+    graph_after_disk(path).is_some_and(|graph| {
+        graph.may_answer_for(path) && (graph.contains_file(path) || graph.find_dir(path))
+    })
+}
+
+/// The executable holds `path`, which is absolute, as a file or a folder.
+pub(crate) fn is_held_by_executable(path: &[u8]) -> bool {
+    is_in_executable(path) || is_source_path_in_executable(path)
+}
+
+/// What the executable holds lies on the file system that holds the executable.
+fn path_for_statfs<'a>(args: &'a args::StatFS<'_>, buf: &'a mut Path) -> &'a ZStr {
+    let path = &args.path;
+    let holder = match bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get() {
+        Some(file) => Ok(file.path.as_zstr()),
+        None => bun_core::self_exe_path(),
+    };
+    match holder {
+        Ok(executable)
+            if is_in_executable(path.slice()) || is_source_path_in_executable(path.slice()) =>
+        {
+            executable
+        }
+        _ => (args.path_with_drive.as_deref()).unwrap_or_else(|| path.slice_z(buf)),
+    }
+}
+
+fn lies_below_embedded_file(path: &[u8]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let fallback_graph = || graph_after_disk(path).filter(|graph| graph.may_answer_for(path));
+    let Some(graph) = graph_before_disk(path).or_else(fallback_graph) else {
+        return false;
+    };
+    // `a.txt/` names a folder.
+    let named = bun_paths::without_trailing_sep(path);
+    if named.len() < path.len() && graph.contains_file(named) {
+        return true;
+    }
+    (bun_paths::ancestors(path).skip(1)).any(|parent| graph.contains_file(parent))
+}
+
+/// Whether the disk has failed because it does not have the path. It can also have a file at the path of the folder that the executable was built in.
+fn is_missing_error(err: &sys::Error) -> bool {
+    matches!(err.get_errno(), E::ENOENT | E::ENOTDIR)
+}
+
+/// Whether the disk has a file at the path of a folder around `path` that the executable was built in or holds.
+fn is_below_replaced_folder(path: &[u8]) -> bool {
+    let Some(graph) = graph_after_disk(path) else {
+        return false;
+    };
+    let mut around = bun_paths::ancestors(bun_paths::without_trailing_sep(path)).skip(1);
+    let Some(on_disk) = around.find(|it| !it.is_empty() && sys::exists(it)) else {
+        return false;
+    };
+    let folder = bun_core::ZBox::from_vec(on_disk.to_vec());
+    if matches!(sys::directory_exists_at(FD::cwd(), &folder), Ok(true)) {
+        return false;
+    }
+    let program = graph.compiled_program.as_ref();
+    let root = program.and_then(|program| program.root_on_build_machine());
+    let below = root.and_then(|root| root.strip_prefix(on_disk));
+    matches!(below, Some([] | [b'/', ..])) || graph.find_dir(on_disk)
+}
+
+/// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
+pub(crate) fn report_as_missing(err: &mut sys::Error, path: &[u8]) {
+    if cfg!(not(windows))
+        && err.get_errno() == E::ENOTDIR
+        && embedded_file_of_compiled_program(path).is_none()
+        && !(err.syscall == sys::Tag::scandir && is_file_of_compiled_program(path))
+        && is_below_replaced_folder(path)
+    {
+        err.errno = E::ENOENT as _;
+    }
+}
+
+/// An error names each path as the caller wrote it, and nothing lies below a file: ENOTDIR, which Windows reports as ENOENT.
+pub(crate) fn error_for_caller(
+    paths: [Option<&PathLike<'_>>; 2],
+    mut err: sys::Error,
+) -> sys::Error {
+    if standalone_module_graph().is_none() {
+        return err;
+    }
+    if cfg!(not(windows))
+        && err.get_errno() == E::ENOENT
+        && (lies_below_embedded_file(&err.path) || lies_below_embedded_file(&err.dest))
+    {
+        err.errno = E::ENOTDIR as _;
+    } else if err.get_errno() == E::ENOTDIR && err.syscall != sys::Tag::mkdir {
+        let path = err.path.clone();
+        report_as_missing(&mut err, &path);
+    }
+    for path in paths.into_iter().flatten() {
+        let PathLike::Joined(path) = path else {
+            continue;
+        };
+        for shown in [&mut err.path, &mut err.dest] {
+            // Some calls on Windows hand the system the path behind `\\?\`.
+            let joined = paths::without_nt_prefix(shown);
+            if let Some(below) = joined.strip_prefix(path.joined.as_slice())
+                && below.first().is_none_or(|&first| bun_paths::is_sep(first))
+            {
+                *shown = [path.written.as_slice(), below].concat().into_boxed_slice();
+            }
+        }
+    }
+    err
+}
+
+/// Out of line where `statx` handles nearly every call, so that `NodeFS::fstat` is still inlined into its callers.
+#[cfg_attr(any(target_os = "linux", target_os = "android"), cold, inline(never))]
+fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
+    #[cfg(not(windows))]
+    if bun_standalone_graph::has_descriptors() {
+        return fstat_with_descriptors(args);
+    }
+    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind))
+}
+
+#[cfg(not(windows))]
+#[cold]
+#[inline(never)]
+fn fstat_with_descriptors(args: &args::Fstat) -> Maybe<ret::Fstat> {
+    match compiled_program_graph() {
+        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.stats_kind)),
+        None => sys::fstat(args.fd)
+            .map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind)),
+    }
+}
+
+fn stats_of(result: &sys::Stat, kind: StatsKind) -> StatOrNotFound {
+    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), kind)))
+}
+
+/// `Graph::may_answer_for`: asked once in front of the lookups behind the disk, each of which normalizes the path again.
+fn graph_may_answer_for(path: &[u8]) -> bool {
+    standalone_module_graph().is_some_and(|graph| graph.may_answer_for(path))
+}
+
+/// The disk has failed `stat` or `lstat` with `err`; `path` is what the system call was given.
+#[allow(clippy::needless_pass_by_value)] // handed on as the answer
+fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
+    let written = args.path.slice();
+    report_as_missing(&mut err, path);
+    if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
+        if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
+            return Ok(stats_of(&result, args.stats_kind));
+        }
+        if err.get_errno() == E::ENOENT
+            && let Some(stats) = source_path_stats(written, args.stats_kind)
+        {
+            return Ok(stats);
+        }
+    }
+    // `throwIfNoEntry` does not apply to ENOTDIR, which `error_for_caller` reports.
+    let is_absent = || cfg!(windows) || !lies_below_embedded_file(written);
+    if err.get_errno() == E::ENOENT && !args.throw_if_no_entry && is_absent() {
+        return Ok(StatOrNotFound::NotFound);
+    }
+    Err(err.with_path(written))
+}
+
+/// `access` of what `graph` holds at `path`; `None` if it holds nothing there.
+fn access_in_graph(
+    graph: &bun_standalone_graph::Graph,
+    path: &[u8],
+    mode: c_int,
+) -> Option<Maybe<ret::Access>> {
+    let is_dir = graph.find_dir(path);
+    if !is_dir && !graph.contains_file(path) {
+        return None;
+    }
+    if (mode & sys::posix::W_OK) != 0 || ((mode & sys::posix::X_OK) != 0 && !is_dir) {
+        return Some(Err(
+            sys::Error::from_code(E::EACCES, sys::Tag::access).with_path(path)
+        ));
+    }
+    Some(Ok(Null))
+}
+
+/// A writable copy of `contents`.
+fn embedded_file_bytes(graph: &bun_standalone_graph::Graph, contents: &[u8]) -> OwnedBytes {
+    if graph.compiled_program.is_some()
+        && contents.len() >= sys::private_copy::MIN_MAPPED_BYTES
+        && let Some(copy) = sys::private_copy::map(contents)
+    {
+        return OwnedBytes::Mapped(copy);
+    }
+    OwnedBytes::Heap(contents.into())
+}
+
+/// `readFile` of what `graph` holds at `path`; `None` if it holds nothing there.
+fn read_file_in_graph(
+    graph: &bun_standalone_graph::Graph,
+    path: &[u8],
+    encoding: Encoding,
+    string_type: ReadFileStringType,
+) -> Option<Maybe<ret::ReadFileWithOptions>> {
+    if let Some(file) = graph.find_data(path) {
+        let contents: &[u8] = file.utf8_contents();
+        return Some(if encoding == Encoding::Buffer {
+            Ok(ret::ReadFileWithOptions::Bytes(embedded_file_bytes(
+                graph, contents,
+            )))
+        } else if string_type == ReadFileStringType::Default {
+            Ok(ret::ReadFileWithOptions::String(
+                contents.to_vec().into_boxed_slice(),
+            ))
+        } else {
+            Ok(ret::ReadFileWithOptions::null_terminated(contents))
+        });
+    }
+    if graph.find_dir(path) {
+        return Some(Err(sys::Error::from_code(E::EISDIR, sys::Tag::read)));
+    }
+    None
+}
+
+pub(crate) enum EmbeddedFile {
+    Bytes(StringOrBytes),
+    /// The program means a file on disk that the system finds only under this path.
+    OnDisk(Box<[u8]>),
+}
+
+/// What the program means by `path`, where the system finds no file or cannot reach it: as for `readFile`, the path can start at a folder of the
+/// executable. The folder of the build can also be on the machine without being readable to this user.
+pub(crate) fn find_embedded_file(path: &[u8]) -> Option<EmbeddedFile> {
+    if standalone_module_graph().is_none() || strings::contains_char(path, 0) {
+        return None;
+    }
+    let meant = find_path_meant(path, RelativePaths::StartAtWorkingDirectory);
+    let path = meant.as_ref().map_or(path, PathLike::slice);
+    let graph = match graph_before_disk(path) {
+        Some(graph) => graph,
+        None if sys::stat(&bun_core::ZBox::from_bytes(path)).is_ok() => {
+            return meant.is_some().then(|| EmbeddedFile::OnDisk(path.into()));
+        }
+        None => graph_after_disk(path)?,
+    };
+    let file = graph.find_data(path)?;
+    let bytes = embedded_file_bytes(graph, file.utf8_contents());
+    Some(EmbeddedFile::Bytes(StringOrBytes::Bytes(bytes)))
+}
+
+fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
+    compiled_program_graph()?.find_data(path)
+}
+
+fn is_file_of_compiled_program(path: &[u8]) -> bool {
+    compiled_program_graph()
+        .is_some_and(|graph| graph.find_data(path).is_some() || graph.is_source_file(path))
+}
+
+fn is_embedded_in_compiled_program(path: &[u8]) -> bool {
+    compiled_program_graph().is_some_and(|graph| graph.contains_file(path) || graph.find_dir(path))
+}
+
+/// For a path that the disk does not have: `Graph::source_path_kind`.
+fn is_source_path(path: &[u8]) -> bool {
+    standalone_module_graph().is_some_and(|graph| graph.source_path_kind(path).is_some())
+}
+
+fn source_path_stats(path: &[u8], kind: StatsKind) -> Option<StatOrNotFound> {
+    let result = standalone_module_graph()?.source_path_stat(path)?;
+    Some(stats_of(&result, kind))
+}
+
+/// A read-only descriptor of an unnamed file that holds `contents`.
+fn create_unnamed_file(contents: &[u8]) -> Maybe<FD> {
+    fn fill_and_reopen(writable: &sys::File, contents: &[u8], path: &ZStr) -> Maybe<FD> {
+        writable.write_all(contents)?;
+        sys::open(path, sys::O::RDONLY | sys::O::CLOEXEC, 0)
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if sys::can_use_memfd()
+        && let Ok(writable) =
+            sys::memfd_create(c"bun-embedded-file".into(), sys::MemfdFlags::NonExecutable)
+    {
+        let path =
+            bun_core::ZBox::from_vec(format!("/proc/self/fd/{}", writable.native()).into_bytes());
+        if let Ok(fd) = fill_and_reopen(&sys::File::from_fd(writable), contents, &path) {
+            return Ok(fd);
+        }
+    }
+    let mut name_buffer = [0u8; 64];
+    let name = paths::fs::FileSystem::tmpname(
+        b"bun-embedded-file",
+        &mut name_buffer,
+        bun_core::fast_random(),
+    )
+    .expect("64 bytes hold a temporary name");
+    let path = Path::from_parts(&[bun_resolver::fs::RealFS::tmpdir_path(), name]);
+    let flags = sys::O::WRONLY | sys::O::CREAT | sys::O::EXCL;
+    let named = sys::Tmpfile::open(FD::cwd(), path, flags, 0o600)?;
+    fill_and_reopen(&named.file, contents, named.name())
+}
+
+/// `open()` of an embedded path that is not on disk.
+#[cold]
+fn open_embedded_path(flags: i32, path: &[u8]) -> Option<Maybe<FD>> {
+    if let Some(path) = bun_standalone_graph::find_written_file(path) {
+        return Some(sys::open(
+            &bun_core::ZBox::from_vec(path.into_vec()),
+            flags,
+            0,
+        ));
+    }
+    let graph = compiled_program_graph()?;
+    if let Some(file) = graph.find_data(path) {
+        let opened = open_embedded_file(file.utf8_contents(), flags, path);
+        #[cfg(not(windows))]
+        let opened = opened.inspect(|&fd| graph.add_descriptor(fd, file.name));
+        return Some(opened);
+    }
+    #[cfg(not(windows))]
+    if let Ok(name) = graph.dir_key(path) {
+        let opened = open_embedded_folder(flags, path);
+        return Some(opened.inspect(|&fd| graph.add_descriptor(fd, name)));
+    }
+    None
+}
+
+/// An embedded file has no descriptor, so its bytes are copied into an unnamed file.
+fn open_embedded_file(contents: &[u8], flags: i32, path: &[u8]) -> Maybe<FD> {
+    if flags & (sys::O::WRONLY | sys::O::RDWR | sys::O::TRUNC | sys::O::APPEND) != 0 {
+        return Err(sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path));
+    }
+    #[cfg(not(windows))]
+    if flags & sys::O::DIRECTORY != 0 {
+        return Err(sys::Error::from_code(E::ENOTDIR, sys::Tag::open).with_path(path));
+    }
+    create_unnamed_file(contents).map_err(|err| err.with_path(path))
+}
+
+/// Opens an unnamed empty folder. Listings use the path, not the descriptor.
+#[cfg(not(windows))]
+fn open_embedded_folder(flags: i32, path: &[u8]) -> Maybe<FD> {
+    if flags & (sys::O::WRONLY | sys::O::RDWR) != 0 {
+        return Err(sys::Error::from_code(E::EISDIR, sys::Tag::open).with_path(path));
+    }
+    let mut name_buffer = [0u8; 64];
+    let name = paths::fs::FileSystem::tmpname(
+        b"bun-embedded-folder",
+        &mut name_buffer,
+        bun_core::fast_random(),
+    )
+    .expect("64 bytes hold a temporary name");
+    let folder = Path::from_parts(&[bun_resolver::fs::RealFS::tmpdir_path(), name]);
+    let open = |folder: &ZStr| {
+        let flags = sys::O::RDONLY | sys::O::DIRECTORY | sys::O::CLOEXEC;
+        sys::open(folder, flags, 0)
+    };
+    let opened = match sys::mkdir(&folder, 0o700) {
+        Ok(()) => {
+            let opened = open(&folder);
+            let _ = sys::rmdir(&folder);
+            opened
+        }
+        // A container often has no folder that can be written.
+        Err(err) => open(PERMANENT_FOLDER).map_err(|_| err),
+    };
+    opened.map_err(|err| err.with_path_and_syscall(path, sys::Tag::open))
+}
+
+/// A folder that is there without a disk. Nobody makes, removes or changes anything through a descriptor of it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const PERMANENT_FOLDER: &ZStr = bun_core::zstr!("/proc/self/fdinfo");
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+const PERMANENT_FOLDER: &ZStr = bun_core::zstr!("/var/empty");
+
+/// Local shim for `Maybe(void)::aborted` (node.rs:302). `bun_sys::Maybe` is
+/// `core::result::Result`, which has no `aborted()` constructor; inline the
+/// sentinel error directly.
+#[inline]
+fn abort_err() -> sys::Error {
+    sys::Error {
+        errno: E::EINTR as _,
+        syscall: sys::Tag::access,
+        ..Default::default()
+    }
+}
+
+/// `with_path()` for a `PathOrFileDescriptor`.
+/// On `Fd`, records the fd; otherwise attach the path
+/// slice when available (matches the read/write callers in this file, which
+/// only reach this with `Path`).
+#[inline]
+fn with_path_like(err: sys::Error, p: &PathOrFileDescriptor) -> sys::Error {
+    match p {
+        PathOrFileDescriptor::Path(p) => err.with_path(p.slice()),
+        PathOrFileDescriptor::Fd(fd) => sys::Error { fd: *fd, ..err },
+    }
+}
+
+use super::stat::PosixStat;
+
+/// Node `fs.rm` mapping helper — maps an error-set *name* string back to a
+/// `crate::Error` variant so the callers' `map_anyerror_to_errno*` tables (which
+/// match on `err.name()`) keep round-tripping.
+#[inline]
+fn err_from_static(name: &'static str) -> crate::Error {
+    match name {
+        "FileNotFound" => crate::Error::FileNotFound,
+        "AccessDenied" => crate::Error::AccessDenied,
+        "PermissionDenied" => crate::Error::PermissionDenied,
+        "SymLinkLoop" => crate::Error::SymLinkLoop,
+        "NameTooLong" => crate::Error::NameTooLong,
+        "SystemResources" => crate::Error::SystemResources,
+        "ReadOnlyFileSystem" => crate::Error::ReadOnlyFileSystem,
+        "FileSystem" => crate::Error::FileSystem,
+        "FileBusy" => crate::Error::FileBusy,
+        "NotDir" => crate::Error::NotDir,
+        "IsDir" => crate::Error::IsDir,
+        "DirNotEmpty" => crate::Error::DirNotEmpty,
+        "SystemFdQuotaExceeded" => crate::Error::SystemFdQuotaExceeded,
+        "ProcessFdQuotaExceeded" => crate::Error::ProcessFdQuotaExceeded,
+        "BadPathName" => crate::Error::BadPathName,
+        "FileTooBig" => crate::Error::FileTooBig,
+        "NoDevice" => crate::Error::NoDevice,
+        _ => crate::Error::Unexpected,
+    }
+}
+
+/// `preallocate_supported` / `preallocate_length` — these consts have
+/// no equivalent in `bun_sys` (only `preallocate_file()` exists there), so
+/// define them locally so the write-file fast path keeps its 2 MiB guard.
+const PREALLOCATE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android"));
+const PREALLOCATE_LENGTH: usize = 2048 * 1024;
+
+/// `CLONE_NOFOLLOW` from `<sys/clonefile.h>` — not re-exported by `bun_sys::c`
+/// (or the `libc` crate), so define it locally. `clonefile(2)` then clones a
+/// symbolic-link `src` itself rather than the file it points to.
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW: u32 = 0x0001;
+
+#[cfg(not(windows))]
+#[inline]
+fn mkdir_os_path(path: &OSPathSliceZ, mode: Mode) -> Maybe<()> {
+    sys::mkdir(path, mode)
+}
+#[cfg(windows)]
+#[inline]
+fn mkdir_os_path(path: &OSPathSliceZ, mode: Mode) -> Maybe<()> {
+    let _ = mode;
+    sys::mkdir_w(path)
+}
+
+/// Check whether a directory exists at `(fd, path)` — dispatches on path element width. On
+/// Windows `OSPathSliceZ` is already `&WStr`, so forward to the wide overload
+/// instead of narrowing to UTF-8 and re-widening. POSIX is a forwarder.
+#[inline]
+fn directory_exists_at_os_path(dir: FD, path: &OSPathSliceZ) -> Maybe<bool> {
+    #[cfg(not(windows))]
+    {
+        sys::directory_exists_at(dir, path)
+    }
+    #[cfg(windows)]
+    {
+        sys::directory_exists_at_w(dir, path.as_slice())
+    }
+}
+
+type ReadPosition = i64;
+
+pub(crate) const DEFAULT_PERMISSION: Mode = 0o666;
+
+/// Tracks subdirectories a recursive `cp` walk has seen but not yet entered. A walk
+/// reuses one src/dest buffer pair for the whole tree, so each entry stores its
+/// parent's lengths in those buffers plus the name to append. Entries pop in LIFO
+/// order, so the parent's prefix is still in the buffers when an entry is popped.
+#[derive(Default)]
+struct CpPendingDirs {
+    names: Vec<OSPathChar>,
+    dirs: Vec<CpPendingDir>,
+}
+
+struct CpPendingDir {
+    parent_src_len: usize,
+    parent_dest_len: usize,
+    name_start: usize,
+}
+
+impl CpPendingDirs {
+    fn push(&mut self, src: &[OSPathChar], dest: &[OSPathChar], name: &[OSPathChar]) {
+        self.dirs.push(CpPendingDir {
+            parent_src_len: src.len(),
+            parent_dest_len: dest.len(),
+            name_start: self.names.len(),
+        });
+        self.names.extend_from_slice(name);
+    }
+
+    /// Returns false if none are pending.
+    fn pop_into(&mut self, src: &mut OSPath, dest: &mut OSPath) -> bool {
+        let Some(dir) = self.dirs.pop() else {
+            return false;
+        };
+        let name = &self.names[dir.name_start..];
+        src.truncate(dir.parent_src_len);
+        dest.truncate(dir.parent_dest_len);
+        src.push(name);
+        dest.push(name);
+        self.names.truncate(dir.name_start);
+        true
+    }
+}
+
+/// `a/` for `a/b`. Unlike `a`, it can only be a directory.
+fn up_to_last_sep(path: &[OSPathChar]) -> &[OSPathChar] {
+    let sep = path.iter().rposition(|&unit| paths::is_sep(unit));
+    &path[..sep.map_or(0, |sep| sep + 1)]
+}
+
+#[cold]
+fn cp_name_too_long(path: &[u8]) -> sys::Error {
+    sys::Error::from_code(E::ENAMETOOLONG, sys::Tag::copyfile).with_path(&path_to_show(path))
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Async task type aliases
+// ──────────────────────────────────────────────────────────────────────────
+// AsyncFSTask / NewAsyncCpTask / AsyncReaddirRecursiveTask are
+// the thread-pool wrappers that back every `fs.promises.*` call (and the shell
+// `cp` builtin).
+mod _async_tasks {
+    use super::*;
+    use crate::shell::builtins::cp::ShellCpTask;
+    use bun_jsc::job::{OwnedJob, Running};
+    use bun_threading::work_pool::OwnedTask;
+    use core::convert::Infallible;
+
+    pub(crate) mod async_ {
+        use super::*;
+
+        pub(crate) type Access =
+            AsyncFSTask<ret::Access, args::Access<'static>, { NodeFSFunctionEnum::Access }>;
+        pub(crate) type AppendFile = AsyncFSTask<
+            ret::AppendFile,
+            args::AppendFile<'static>,
+            { NodeFSFunctionEnum::AppendFile },
+        >;
+        pub(crate) type Chmod =
+            AsyncFSTask<ret::Chmod, args::Chmod<'static>, { NodeFSFunctionEnum::Chmod }>;
+        pub(crate) type Chown =
+            AsyncFSTask<ret::Chown, args::Chown<'static>, { NodeFSFunctionEnum::Chown }>;
+        pub(crate) type Close = AsyncFSTask<ret::Close, args::Close, { NodeFSFunctionEnum::Close }>;
+        pub(crate) type CopyFile =
+            AsyncFSTask<ret::CopyFile, args::CopyFile<'static>, { NodeFSFunctionEnum::CopyFile }>;
+        pub(crate) type Exists =
+            AsyncFSTask<ret::Exists, args::Exists<'static>, { NodeFSFunctionEnum::Exists }>;
+        pub(crate) type Fchmod =
+            AsyncFSTask<ret::Fchmod, args::FChmod, { NodeFSFunctionEnum::Fchmod }>;
+        pub(crate) type Fchown =
+            AsyncFSTask<ret::Fchown, args::Fchown, { NodeFSFunctionEnum::Fchown }>;
+        pub(crate) type Fdatasync =
+            AsyncFSTask<ret::Fdatasync, args::FdataSync, { NodeFSFunctionEnum::Fdatasync }>;
+        pub(crate) type Fstat = AsyncFSTask<ret::Fstat, args::Fstat, { NodeFSFunctionEnum::Fstat }>;
+        pub(crate) type Fsync = AsyncFSTask<ret::Fsync, args::Fsync, { NodeFSFunctionEnum::Fsync }>;
+        pub(crate) type Ftruncate =
+            AsyncFSTask<ret::Ftruncate, args::FTruncate, { NodeFSFunctionEnum::Ftruncate }>;
+        pub(crate) type Futimes =
+            AsyncFSTask<ret::Futimes, args::Futimes, { NodeFSFunctionEnum::Futimes }>;
+        pub(crate) type Lchmod =
+            AsyncFSTask<ret::Lchmod, args::LCHmod<'static>, { NodeFSFunctionEnum::Lchmod }>;
+        pub(crate) type Lchown =
+            AsyncFSTask<ret::Lchown, args::LChown<'static>, { NodeFSFunctionEnum::Lchown }>;
+        pub(crate) type Link =
+            AsyncFSTask<ret::Link, args::Link<'static>, { NodeFSFunctionEnum::Link }>;
+        pub(crate) type Lstat =
+            AsyncFSTask<ret::Stat, args::Stat<'static>, { NodeFSFunctionEnum::Lstat }>;
+        pub(crate) type Lutimes =
+            AsyncFSTask<ret::Lutimes, args::Lutimes<'static>, { NodeFSFunctionEnum::Lutimes }>;
+        pub(crate) type Mkdir =
+            AsyncFSTask<ret::Mkdir, args::Mkdir<'static>, { NodeFSFunctionEnum::Mkdir }>;
+        pub(crate) type Mkdtemp =
+            AsyncFSTask<ret::Mkdtemp, args::MkdirTemp<'static>, { NodeFSFunctionEnum::Mkdtemp }>;
+        pub(crate) type Open =
+            AsyncFSTask<ret::Open, args::Open<'static>, { NodeFSFunctionEnum::Open }>;
+        pub(crate) type Read = AsyncFSTask<ret::Read, args::Read, { NodeFSFunctionEnum::Read }>;
+        pub(crate) type Readdir =
+            AsyncFSTask<ret::Readdir, args::Readdir<'static>, { NodeFSFunctionEnum::Readdir }>;
+        pub(crate) type ReadFile =
+            AsyncFSTask<ret::ReadFile, args::ReadFile<'static>, { NodeFSFunctionEnum::ReadFile }>;
+        pub(crate) type Readlink =
+            AsyncFSTask<ret::Readlink, args::Readlink<'static>, { NodeFSFunctionEnum::Readlink }>;
+        pub(crate) type Readv = AsyncFSTask<ret::Readv, args::Readv, { NodeFSFunctionEnum::Readv }>;
+        pub(crate) type Realpath =
+            AsyncFSTask<ret::Realpath, args::Realpath<'static>, { NodeFSFunctionEnum::Realpath }>;
+        pub(crate) type RealpathNonNative = AsyncFSTask<
+            ret::Realpath,
+            args::Realpath<'static>,
+            { NodeFSFunctionEnum::RealpathNonNative },
+        >;
+        pub(crate) type Rename =
+            AsyncFSTask<ret::Rename, args::Rename<'static>, { NodeFSFunctionEnum::Rename }>;
+        pub(crate) type Rm = AsyncFSTask<ret::Rm, args::Rm<'static>, { NodeFSFunctionEnum::Rm }>;
+        pub(crate) type Rmdir =
+            AsyncFSTask<ret::Rmdir, args::RmDir<'static>, { NodeFSFunctionEnum::Rmdir }>;
+        pub(crate) type Stat =
+            AsyncFSTask<ret::Stat, args::Stat<'static>, { NodeFSFunctionEnum::Stat }>;
+        pub(crate) type Symlink =
+            AsyncFSTask<ret::Symlink, args::Symlink<'static>, { NodeFSFunctionEnum::Symlink }>;
+        pub(crate) type Truncate =
+            AsyncFSTask<ret::Truncate, args::Truncate<'static>, { NodeFSFunctionEnum::Truncate }>;
+        pub(crate) type Unlink =
+            AsyncFSTask<ret::Unlink, args::Unlink<'static>, { NodeFSFunctionEnum::Unlink }>;
+        pub(crate) type Utimes =
+            AsyncFSTask<ret::Utimes, args::Utimes<'static>, { NodeFSFunctionEnum::Utimes }>;
+        pub(crate) type Write =
+            AsyncFSTask<ret::Write, args::Write<'static>, { NodeFSFunctionEnum::Write }>;
+        pub(crate) type WriteFile = AsyncFSTask<
+            ret::WriteFile,
+            args::WriteFile<'static>,
+            { NodeFSFunctionEnum::WriteFile },
+        >;
+        pub(crate) type Writev =
+            AsyncFSTask<ret::Writev, args::Writev, { NodeFSFunctionEnum::Writev }>;
+        pub(crate) type Statfs =
+            AsyncFSTask<ret::StatFS, args::StatFS<'static>, { NodeFSFunctionEnum::Statfs }>;
+
+        const _: () = assert!(ReadFile::HAVE_ABORT_SIGNAL);
+        const _: () = assert!(WriteFile::HAVE_ABORT_SIGNAL);
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // NewAsyncFSTask — runs a NodeFS method on the thread pool.
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /// One `fs.*` operation's parsed arguments.
+    pub(crate) trait FsArgument: Sized + ThreadIsolatedArg {
+        const HAVE_ABORT_SIGNAL: bool = false;
+        /// `Arguments.fromJS(ctx, &slice)` — parse this argument set from a JS
+        /// call frame. Every `args::*` struct already exposes an inherent
+        /// `from_js`; the trait forwards to it so the generic `Bindings` in
+        /// `node_fs_binding.rs` can call it without per-type macro arms.
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self>;
+        /// [`from_js`](Self::from_js) for a work-pool job: paths and data parse
+        /// thread-isolated / pinned and rooted under `will_be_async`.
+        fn from_js_async(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<ThreadIsolated<Self>> {
+            arguments.call = bun_jsc::CallKind::Async {
+                deferred_error: None,
+            };
+            let args = Self::from_js(ctx, arguments)?;
+            // SAFETY: parsed with `will_be_async`.
+            Ok(unsafe { ThreadIsolated::new(args) })
+        }
+        fn signal(&self) -> Option<&AbortSignal> {
+            None
+        }
+        /// Runs on the JS thread before the result reaches JS. See [`PinnedArrayBuffer::write_back`].
+        fn write_back(&mut self, _bytes_read: u64) {}
+        fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
+            [None, None]
+        }
+        /// The descriptor that the call can keep busy indefinitely.
+        #[cfg(windows)]
+        fn blocking_fd(&self) -> Option<FD> {
+            None
+        }
+    }
+
+    fn path_of<'a>(file: &'a PathOrFileDescriptor<'static>) -> Option<&'a PathLike<'static>> {
+        match file {
+            PathOrFileDescriptor::Path(path) => Some(path),
+            PathOrFileDescriptor::Fd(_) => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn fd_of(file: &PathOrFileDescriptor<'static>) -> Option<FD> {
+        match file {
+            PathOrFileDescriptor::Path(_) => None,
+            PathOrFileDescriptor::Fd(fd) => Some(*fd),
+        }
+    }
+
+    /// Forward [`FsArgument`] to the inherent `from_js` each `args::*` struct
+    /// already defines.
+    macro_rules! impl_fs_argument {
+    ( $( $ty:ty $( => |$args:ident| [$first:expr, $second:expr] )? $( = $fd:ident )? ),+ $(,)? ) => {
+        $(
+        // SAFETY: `from_js_async` parses paths and data thread-isolated / pinned
+        // and rooted; the remaining fields are plain data.
+        unsafe impl ThreadIsolatedArg for $ty {}
+        impl FsArgument for $ty {
+            #[inline] fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> { <$ty>::from_js(ctx, arguments) }
+            $( fn paths(&self) -> [Option<&PathLike<'static>>; 2] { let $args = self; [$first, $second] } )?
+            $( #[cfg(windows)] fn blocking_fd(&self) -> Option<FD> { Some(self.$fd) } )?
+        } )+
+    };
+}
+    impl_fs_argument!(
+        args::Rename<'static> => |args| [Some(&args.old_path), Some(&args.new_path)],
+        args::Truncate<'static> => |args| [path_of(&args.path), None],
+        args::Chown<'static> => |args| [Some(&args.path), None],
+        args::Lutimes<'static> => |args| [Some(&args.path), None],
+        args::Chmod<'static> => |args| [Some(&args.path), None],
+        args::StatFS<'static> => |args| [Some(&args.path), None],
+        args::Stat<'static> => |args| [Some(&args.path), None],
+        args::Link<'static> => |args| [Some(&args.old_path), Some(&args.new_path)],
+        args::Symlink<'static> => |args| [Some(&args.new_path), None],
+        args::Readlink<'static> => |args| [Some(&args.path), None],
+        args::Realpath<'static> => |args| [Some(&args.path), None],
+        args::Unlink<'static> => |args| [Some(&args.path), None],
+        args::Rm<'static> => |args| [Some(&args.0.path), None],
+        args::RmDir<'static> => |args| [Some(&args.path), None],
+        args::Mkdir<'static> => |args| [Some(&args.path), None],
+        args::MkdirTemp<'static> => |args| [Some(&args.prefix), None],
+        args::Readdir<'static> => |args| [Some(&args.path), None],
+        args::Open<'static> => |args| [Some(&args.path), None],
+        args::Exists<'static> => |args| [args.path.as_ref(), None],
+        args::Access<'static> => |args| [Some(&args.path), None],
+        args::CopyFile<'static> => |args| [Some(&args.src), Some(&args.dest)],
+        args::Cp<'static> => |args| [Some(&args.src), Some(&args.dest)],
+    );
+    impl_fs_argument!(
+        args::Writev = fd,
+        args::Write<'static> = fd,
+        args::FTruncate,
+        args::Fchown,
+        args::FChmod,
+        args::Fstat,
+        args::Futimes,
+        args::FdataSync = fd,
+        args::Fsync = fd,
+        args::Close,
+    );
+    // SAFETY: same as `impl_fs_argument!`.
+    unsafe impl ThreadIsolatedArg for args::Read {}
+    impl FsArgument for args::Read {
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::Read::from_js(ctx, arguments)
+        }
+        #[inline]
+        fn write_back(&mut self, bytes_read: u64) {
+            if let args::ReadBuffer::PinnedBuffer(buffer) = &mut self.buffer {
+                buffer.write_back(bytes_read as usize);
+            }
+        }
+        #[cfg(windows)]
+        fn blocking_fd(&self) -> Option<FD> {
+            Some(self.fd)
+        }
+    }
+    // SAFETY: same as `impl_fs_argument!`.
+    unsafe impl ThreadIsolatedArg for args::Readv {}
+    impl FsArgument for args::Readv {
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::Readv::from_js(ctx, arguments)
+        }
+        #[inline]
+        fn write_back(&mut self, bytes_read: u64) {
+            self.buffers.write_back(bytes_read as usize);
+        }
+        #[cfg(windows)]
+        fn blocking_fd(&self) -> Option<FD> {
+            Some(self.fd)
+        }
+    }
+    // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
+    // `const _ = assert!(…::HAVE_ABORT_SIGNAL)` invariants in `async_` hold and
+    // `signal()` exposes it to `AsyncFSTask::run_from_js_thread`.
+    // SAFETY: as for `impl_fs_argument!`; the pool only asks the `AbortSignal` for `aborted()`, and the job is dropped on the JS thread.
+    unsafe impl ThreadIsolatedArg for args::ReadFile<'static> {}
+    // SAFETY: see above.
+    unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}
+    // SAFETY: see above.
+    unsafe impl ThreadIsolatedArg for args::AppendFile<'static> {}
+    impl FsArgument for args::ReadFile<'static> {
+        const HAVE_ABORT_SIGNAL: bool = true;
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::ReadFile::from_js(ctx, arguments)
+        }
+        #[inline]
+        fn signal(&self) -> Option<&AbortSignal> {
+            self.signal.as_deref()
+        }
+        fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
+            [path_of(&self.path), None]
+        }
+        #[cfg(windows)]
+        fn blocking_fd(&self) -> Option<FD> {
+            fd_of(&self.path)
+        }
+    }
+    impl FsArgument for args::WriteFile<'static> {
+        const HAVE_ABORT_SIGNAL: bool = true;
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::WriteFile::from_js(ctx, arguments)
+        }
+        #[inline]
+        fn signal(&self) -> Option<&AbortSignal> {
+            self.signal.as_deref()
+        }
+        fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
+            [path_of(&self.file), None]
+        }
+        #[cfg(windows)]
+        fn blocking_fd(&self) -> Option<FD> {
+            fd_of(&self.file)
+        }
+    }
+    impl FsArgument for args::AppendFile<'static> {
+        const HAVE_ABORT_SIGNAL: bool = true;
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::WriteFile::from_js_with_default_flag(ctx, arguments, FileSystemFlags::A)
+                .map(args::AppendFile)
+        }
+        #[inline]
+        fn signal(&self) -> Option<&AbortSignal> {
+            self.0.signal.as_deref()
+        }
+        fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
+            [path_of(&self.0.file), None]
+        }
+        #[cfg(windows)]
+        fn blocking_fd(&self) -> Option<FD> {
+            fd_of(&self.0.file)
+        }
+    }
+
+    /// Converts the result of an fs operation to a `JSValue`.
+    pub(crate) trait FsReturn {
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue>;
+        /// Returns how many bytes the job wrote into the caller's buffer.
+        #[inline]
+        fn bytes_read(&self) -> u64 {
+            0
+        }
+    }
+    impl FsReturn for JSValue {
+        #[inline]
+        fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(self)
+        }
+    }
+    impl FsReturn for () {
+        #[inline]
+        fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(JSValue::UNDEFINED)
+        }
+    }
+    impl FsReturn for bool {
+        #[inline]
+        fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(JSValue::js_boolean(self))
+        }
+    }
+    impl FsReturn for Null {
+        #[inline]
+        fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(JSValue::NULL)
+        }
+    }
+    impl FsReturn for Stats {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            self.to_js_newly_created(global)
+        }
+    }
+    impl FsReturn for sys::File {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(crate::node::types::FdJsc::to_js(self.into_raw(), global))
+        }
+    }
+    impl FsReturn for StringOrBytes {
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            match self {
+                Self::String(string) => bun_jsc::Utf8WithStringJsc::into_js(string, global),
+                Self::Bytes(OwnedBytes::Heap(bytes)) => {
+                    JSValue::create_buffer_from_box(global, bytes)
+                }
+                Self::Bytes(OwnedBytes::Mapped(copy)) => {
+                    JSValue::create_buffer_from_private_copy(global, copy)
+                }
+            }
+        }
+    }
+    impl FsReturn for ret::ReadFileSync {
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            match self {
+                Self::JsBuffer(buffer) => Ok(buffer),
+                Self::Owned(result) => result.fs_to_js(global),
+            }
+        }
+    }
+    impl FsReturn for StringOrUndefined {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            self.into_js(global)
+        }
+    }
+    impl FsReturn for ret::Read {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(self.to_js(global))
+        }
+        #[inline]
+        fn bytes_read(&self) -> u64 {
+            self.bytes_read
+        }
+    }
+    impl FsReturn for ret::Write {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            Ok(self.to_js(global))
+        }
+    }
+    impl FsReturn for node::StatFS {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            self.to_js_newly_created(global)
+        }
+    }
+    impl FsReturn for ret::Readdir {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            self.to_js(global)
+        }
+    }
+    impl FsReturn for StatOrNotFound {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            self.to_js_newly_created(global)
+        }
+    }
+
+    /// One `fs.promises.*` operation on the work pool. The arguments' JS-backed
+    /// buffers are pinned and rooted (`ThreadIsolated`) and read under the job's ticket.
+    pub(crate) struct AsyncFSTask<R, A, const F: NodeFSFunctionEnum> {
+        pub(crate) result: Maybe<R>,
+        pub args: ThreadIsolated<A>,
+    }
+
+    /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
+    pub(crate) enum FsCompletion {
+        Promise(JSPromiseStrong),
+        Callback(bun_jsc::Strong),
+    }
+
+    impl FsCompletion {
+        pub(crate) fn new(global: &JSGlobalObject, callback: Option<JSValue>) -> Self {
+            match callback {
+                Some(callback) => Self::Callback(bun_jsc::Strong::create(
+                    callback.with_async_context_if_needed(global),
+                    global,
+                )),
+                None => Self::Promise(JSPromiseStrong::init(global)),
+            }
+        }
+
+        /// What the binding returns to its JS caller.
+        pub(crate) fn value(&self) -> JSValue {
+            match self {
+                Self::Promise(promise) => promise.value(),
+                Self::Callback(_) => JSValue::UNDEFINED,
+            }
+        }
+
+        pub(crate) fn ensure_still_alive(&self) {
+            match self {
+                Self::Promise(promise) => promise.value().ensure_still_alive(),
+                Self::Callback(callback) => callback.get().ensure_still_alive(),
+            }
+        }
+
+        pub(crate) fn error_to_js(
+            &self,
+            global: &JSGlobalObject,
+            err: &sys::Error,
+        ) -> JsResult<JSValue> {
+            match self {
+                Self::Promise(promise) => err.to_js_with_async_stack(global, promise.get()),
+                Self::Callback(_) => err.to_js(global),
+            }
+        }
+
+        pub(crate) fn resolve(&self, global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
+            match self {
+                Self::Promise(promise) => promise.get().resolve(global, value),
+                Self::Callback(callback) => {
+                    Self::call(global, callback.get(), &[JSValue::NULL, value]);
+                    Ok(())
+                }
+            }
+        }
+
+        /// `Err` is the exception a failed conversion left pending, as for `JSPromise::reject`.
+        pub(crate) fn reject(
+            &self,
+            global: &JSGlobalObject,
+            value: JsResult<JSValue>,
+        ) -> JsResult<()> {
+            match self {
+                Self::Promise(promise) => promise.get().reject(global, value),
+                // The error value is built exactly as `JSPromise::reject` builds it.
+                Self::Callback(callback) => {
+                    let error = match value {
+                        Ok(error) => error,
+                        Err(bun_jsc::JsError::OutOfMemory) => global.create_out_of_memory_error(),
+                        Err(bun_jsc::JsError::Terminated) => {
+                            return Err(bun_jsc::JsError::Terminated);
+                        }
+                        Err(bun_jsc::JsError::Thrown) => {
+                            let exception = global.take_exception(bun_jsc::JsError::Thrown);
+                            if exception.is_termination_exception() {
+                                return Err(bun_jsc::top_exception_scope::thrown(global));
+                            }
+                            exception.to_error().unwrap_or(exception)
+                        }
+                    };
+                    Self::call(global, callback.get(), &[error]);
+                    Ok(())
+                }
+            }
+        }
+
+        /// Reports a converted result. `success` says that `converted` holds the value of the operation, not its error.
+        pub(crate) fn settle(
+            &self,
+            global: &JSGlobalObject,
+            converted: JsResult<JSValue>,
+            success: bool,
+        ) -> JsResult<()> {
+            match converted {
+                Ok(value) if success => self.resolve(global, value),
+                error => self.reject(global, error),
+            }
+        }
+
+        fn call(global: &JSGlobalObject, callback: JSValue, arguments: &[JSValue]) {
+            global.bun_vm().event_loop().run_callback(
+                bun_event_loop::ContextId::NONE,
+                callback,
+                global,
+                JSValue::UNDEFINED,
+                arguments,
+            );
+        }
+    }
+
+    thread_local! {
+        /// Were it freed, mimalloc would give its page back when the thread sleeps and set up another at the next call.
+        static POOL_PATH_BUF: core::cell::Cell<Path> = core::cell::Cell::default();
+    }
+
+    /// The JS-thread half of an async fs operation.
+    pub(crate) struct AsyncFSJs {
+        pub(crate) completion: FsCompletion,
+        pub(crate) tracker: AsyncTaskTracker,
+    }
+
+    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+        OwnedJob for AsyncFSTask<R, A, F>
+    where
+        Op<{ F }>: NodeFSDispatch<R, A>,
+    {
+        type OffThread = Self;
+        type Js = AsyncFSJs;
+        type Shared = ();
+        type Resume = Infallible;
+        const OUTLIVES_SCRIPT: bool = false;
+        const SHOULD_RUN_DURING_TEARDOWN: bool =
+            cfg!(windows) && (Self::IS_WRITE || matches!(F, NodeFSFunctionEnum::Close));
+
+        fn run(mut job: Running<Self>) {
+            let this = job.off();
+            let mut node_fs = NodeFS {
+                sync_error_buf: POOL_PATH_BUF.take(),
+                vm: None,
+            };
+            this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
+            // The buffer never shrinks, so one that grew for a path too long to open is not kept.
+            if let Ok(path) = node_fs.sync_error_buf.check_len() {
+                POOL_PATH_BUF.set(path);
+            }
+            job.finish();
+        }
+
+        fn resume(_: Running<Self>, with: Infallible) {
+            match with {}
+        }
+
+        fn then(this: Self, js: AsyncFSJs, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
+            let Self {
+                result, mut args, ..
+            } = this;
+            let global_object = cx.global();
+            let _dispatch = js.tracker.dispatch(global_object);
+
+            move_waiting_descriptors();
+            if let Ok(result) = &result {
+                args.write_back(result.bytes_read());
+            }
+            let success = result.is_ok();
+            let completion = &js.completion;
+            let converted = match result {
+                Err(err) => completion.error_to_js(global_object, &err),
+                Ok(res) => FsReturn::fs_to_js(res, global_object),
+            };
+            completion.ensure_still_alive();
+
+            let aborted = if Self::HAVE_ABORT_SIGNAL && converted.is_ok() {
+                args.signal()
+                    .and_then(|signal| signal.node_abort_error_if_aborted(global_object))
+            } else {
+                None
+            };
+
+            // The arguments pin their buffers. A callback runs inside `resolve`/`reject`, and a pinned buffer cannot be transferred.
+            drop(args);
+
+            match aborted {
+                Some(abort_error) => completion.reject(global_object, Ok(abort_error)),
+                None => completion.settle(global_object, converted, success),
+            }
+        }
+    }
+
+    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+        AsyncFSTask<R, A, F>
+    where
+        Op<{ F }>: NodeFSDispatch<R, A>,
+    {
+        /// NewAsyncFSTask supports cancelable operations via AbortSignal,
+        /// so long as a "signal" field exists. The task wrapper will ensure
+        /// a promise rejection happens if signaled, but if `function` is
+        /// already called, no guarantees are made. It is recommended for
+        /// the functions to check .signal.aborted() for early returns.
+        pub(crate) const HAVE_ABORT_SIGNAL: bool = A::HAVE_ABORT_SIGNAL;
+
+        const IS_WRITE: bool = {
+            use NodeFSFunctionEnum::{AppendFile, Write, WriteFile, Writev};
+            matches!(F, AppendFile | Write | WriteFile | Writev)
+        };
+
+        /// `callback`: the `node:fs` callback to call with the result. `None` returns a promise.
+        pub(crate) fn schedule(
+            cx: &bun_jsc::JsThread<'_>,
+            args: ThreadIsolated<A>,
+            vm: &VirtualMachine,
+            callback: Option<JSValue>,
+        ) -> JSValue {
+            let tracker = AsyncTaskTracker::init(vm);
+            tracker.did_schedule(cx.global());
+            let completion = FsCompletion::new(cx.global(), callback);
+            let value = completion.value();
+            #[cfg(windows)]
+            if let Some(fd) = args.blocking_fd() {
+                windows::mark_concurrent_reader(fd);
+            }
+            bun_jsc::Job::<Self>::schedule(
+                cx,
+                Self {
+                    args,
+                    // Sentinel — overwritten by `run` before any read. `Maybe<R>`
+                    // may be niche-optimised; never construct an all-zero `Result`.
+                    result: Err(sys::Error::default()),
+                },
+                AsyncFSJs {
+                    completion,
+                    tracker,
+                },
+            );
+            value
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // AsyncCpTask
+    // ──────────────────────────────────────────────────────────────────────────
+
+    pub(crate) type AsyncCpTask = NewAsyncCpTask<CpPromise>;
+    pub(crate) type ShellAsyncCpTask = NewAsyncCpTask<Box<ShellCpTask>>;
+
+    /// Receives the result of a copy.
+    pub(crate) trait CpOwner: Sized + 'static {
+        /// May be called from any thread (the subtasks).
+        fn on_copy(&self, src: &[OSPathChar], dest: &[OSPathChar]);
+        /// Called on the thread of the last subtask.
+        fn post(task: Box<NewAsyncCpTask<Self>>);
+    }
+
+    /// `fs.cp` / `fs.promises.cp`.
+    pub(crate) struct CpPromise {
+        promise: JSPromiseStrong,
+        /// Moved out by `post`: the loop may free the task once it is queued.
+        ticket: Option<bun_jsc::Ticket>,
+        _keep_alive: JsKeepAlive,
+        tracker: AsyncTaskTracker,
+        /// The context whose script asked.
+        context: bun_event_loop::ContextId,
+    }
+
+    impl CpOwner for CpPromise {
+        fn on_copy(&self, _: &[OSPathChar], _: &[OSPathChar]) {}
+
+        fn post(mut task: Box<AsyncCpTask>) {
+            let ticket = (task.owner.ticket.take()).expect("fs.cp in flight holds its ticket");
+            ticket.post(ConcurrentTask::ConcurrentTask::create_boxed(task));
+        }
+    }
+
+    #[derive(bun_ptr::ThreadSafeRefCounted)]
+    #[ref_count(destroy_box = Self::post_completion)]
+    pub(crate) struct NewAsyncCpTask<O: CpOwner> {
+        pub(crate) owner: O,
+        pub args: ThreadIsolated<args::Cp<'static>>,
+        pub task: WorkPoolTask,
+        /// Written from any workpool thread (first `finish_concurrently` caller wins via
+        /// `has_result` CAS); read in `run_from_js_thread` or `run_from_main_thread`. Wrapped in
+        /// `Cell` so concurrent subtasks can hold `&Self` and `.set()` without aliased
+        /// `&mut`. Cross-thread soundness is provided by the `has_result` CAS (single
+        /// writer) + the `ref_count` decrement (happens-before for the JS-thread
+        /// read), not by `Cell` itself — `Cell` is `repr(transparent)` over
+        /// `UnsafeCell` and `set()` is exactly the prior `*ptr = val` open-coded.
+        pub(crate) result: core::cell::Cell<Maybe<ret::Cp>>,
+        pub(crate) has_result: AtomicBool,
+        /// What this has written where the executable holds something, for the
+        /// completion to note. A copy that fails has written some of it.
+        written: bun_threading::Guarded<Vec<Box<[u8]>>>,
+        /// One ref for the directory scan and one per `CpSingleTask`. Dropping the last ref posts the completion.
+        ref_count: bun_ptr::ThreadSafeRefCount<Self>,
+    }
+
+    bun_threading::intrusive_work_task!([O: CpOwner] NewAsyncCpTask<O>, task);
+
+    /// This task is used by `AsyncCpTask/fs.promises.cp` to copy a single file.
+    /// When clonefile cannot be used, this task is started once per file.
+    pub(crate) struct CpSingleTask<O: CpOwner> {
+        /// Single owned allocation laid out as `<src>\0<dest>\0`. Ownership is
+        /// encoded directly as `Box<[OSPathChar]>` and
+        /// the two NUL-terminated views are reconstructed via `src()` / `dest()`.
+        path_buf: Box<[OSPathChar]>,
+        src_len: usize,
+        dest_len: usize,
+        /// Declared after `path_buf`, so the paths are freed before the refcount is decremented.
+        cp_task: bun_ptr::RefPtr<NewAsyncCpTask<O>>,
+        pub task: WorkPoolTask,
+    }
+
+    bun_threading::owned_task!(CpSingleTask<CpPromise>, task);
+    bun_threading::owned_task!(CpSingleTask<Box<ShellCpTask>>, task);
+
+    fn are_paths_of_copy(path_buf: &[OSPathChar], src_len: usize, dest_len: usize) -> bool {
+        path_buf.len() == src_len + 1 + dest_len + 1
+            && path_buf[src_len] == 0
+            && path_buf[src_len + 1 + dest_len] == 0
+    }
+
+    impl<O: CpOwner> CpSingleTask<O> {
+        /// `path_buf` layout: `[src @ ..src_len][0][dest @ ..dest_len][0]`.
+        pub(crate) fn create(
+            cp_task: bun_ptr::RefPtr<NewAsyncCpTask<O>>,
+            path_buf: Box<[OSPathChar]>,
+            src_len: usize,
+            dest_len: usize,
+        ) where
+            Self: OwnedTask,
+        {
+            debug_assert!(are_paths_of_copy(&path_buf, src_len, dest_len));
+            WorkPool::schedule_new(CpSingleTask {
+                cp_task,
+                path_buf,
+                src_len,
+                dest_len,
+                task: WorkPoolTask::default(),
+            });
+        }
+
+        #[inline]
+        fn src(&self) -> &OSPathSliceZ {
+            // The caller of `create()` wrote the NUL.
+            OSPathSliceZ::from_buf(&self.path_buf, self.src_len)
+        }
+        #[inline]
+        fn dest(&self) -> &OSPathSliceZ {
+            // The caller of `create()` wrote the NUL.
+            OSPathSliceZ::from_buf(&self.path_buf[self.src_len + 1..], self.dest_len)
+        }
+
+        fn run_owned(self: Box<Self>) {
+            let parent = &self.cp_task;
+
+            // TODO: error strings on node_fs will die
+            let mut node_fs = NodeFS::default();
+
+            let args = &parent.args;
+            let result = node_fs.copy_single_file_sync(
+                self.src(),
+                self.dest(),
+                constants::Copyfile::from_raw(if args.flags.error_on_exist || !args.flags.force {
+                    constants::COPYFILE_EXCL
+                } else {
+                    0i32
+                }),
+                None,
+                &parent.args,
+            );
+
+            'brk: {
+                match result {
+                    Err(ref err) => {
+                        if err.errno == E::EEXIST as _ && !args.flags.error_on_exist {
+                            break 'brk;
+                        }
+                        parent.finish_concurrently(result);
+                    }
+                    Ok(_) => {
+                        parent.record_written(self.dest());
+                        parent.owner.on_copy(self.src(), self.dest());
+                    }
+                }
+            }
+            drop(self);
+        }
+    }
+
+    impl bun_event_loop::BoxedTask for AsyncCpTask {
+        const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::AsyncCpTask;
+        /// A finished fs.cp whose completion will not run: the drop releases
+        /// its promise handle, protected arguments and keep-alive.
+        fn release_unrun(self: Box<Self>) {}
+        fn context(&self) -> bun_event_loop::ContextId {
+            self.owner.context
+        }
+    }
+
+    impl bun_event_loop::BoxedTask for ShellAsyncCpTask {
+        const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellAsyncCpTask;
+        fn release_unrun(self: Box<Self>) {}
+        fn context(&self) -> bun_event_loop::ContextId {
+            self.owner.context()
+        }
+    }
+
+    impl<O: CpOwner> NewAsyncCpTask<O> {
+        /// May be called from any thread (the subtasks).
+        fn record_written(&self, dest: &OSPathSliceZ) {
+            let Some(graph) = compiled_program_graph() else {
+                return;
+            };
+            let path = bun_standalone_graph::normalize_source_path(&path_to_show(dest));
+            if let Some(path) = path.filter(|it| graph.may_answer_for(it)) {
+                self.written.lock().push(path);
+            }
+        }
+
+        /// As `record_written`, for each file of a folder that was not there.
+        #[cfg(target_os = "macos")]
+        fn record_written_folder(&self, dest: &OSPathSliceZ) {
+            if let Some(graph) = compiled_program_graph() {
+                let files = graph.find_files_on_disk_below(dest.as_bytes());
+                self.written.lock().extend(files);
+            }
+        }
+
+        pub(crate) fn schedule_new(owner: O, cp_args: ThreadIsolated<args::Cp<'static>>)
+        where
+            CpSingleTask<O>: OwnedTask,
+        {
+            let task = bun_ptr::RefPtr::new(Self {
+                owner,
+                args: cp_args,
+                has_result: AtomicBool::new(false),
+                written: bun_threading::Guarded::new(Vec::new()),
+                // Sentinel — overwritten by `finish_concurrently` (gated by the
+                // `has_result` CAS) before any read on the JS thread.
+                result: core::cell::Cell::new(Ok(())),
+                task: work_pool_task(Self::work_pool_callback),
+                ref_count: bun_ptr::ThreadSafeRefCount::init(),
+            });
+
+            // SAFETY: the ref leaked by `into_raw` keeps `task` alive until `work_pool_callback` adopts that ref.
+            unsafe { WorkPool::schedule(&raw mut (*task.into_raw()).task) };
+        }
+
+        unsafe fn work_pool_callback(task: *mut WorkPoolTask)
+        where
+            CpSingleTask<O>: OwnedTask,
+        {
+            // SAFETY: `schedule_new` scheduled this `task` field and leaked a ref, which is adopted here.
+            let this = unsafe { bun_ptr::RefPtr::from_raw(Self::from_task_ptr(task)) };
+            Self::cp_async(&mut NodeFS::default(), &this);
+        }
+
+        /// May be called from any thread (the subtasks).
+        /// Records the result (first caller wins).
+        fn finish_concurrently(&self, result: Maybe<ret::Cp>) {
+            if self
+                .has_result
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            // The CAS above guarantees exactly one thread reaches this write; the
+            // `ref_count` decrement publishes it to the
+            // JS-thread reader. (`sys::Error::path` is already `Box<[u8]>`, so
+            // move-assign suffices.)
+            self.result.set(result);
+        }
+
+        fn post_completion(this: bun_ptr::AliasableBox<Self>) {
+            let this = this.into_box();
+            // All subtasks have finished. If none reported an error, the copy succeeded.
+            if !this.has_result.load(Ordering::Relaxed) {
+                this.has_result.store(true, Ordering::Relaxed);
+                this.result.set(Ok(()));
+            }
+            O::post(this);
+        }
+
+        fn note_written(&mut self) {
+            for path in self.written.get_mut().drain(..) {
+                note_opened_for_write(&path, true);
+            }
+        }
+    }
+
+    impl MiniTask for ShellAsyncCpTask {
+        fn run_from_main_thread(mut self: Box<Self>) {
+            self.note_written();
+            let result = core::mem::replace(self.result.get_mut(), Ok(()));
+            let src = core::mem::take(&mut self.args.src);
+            let dest = core::mem::take(&mut self.args.dest);
+            self.owner.on_finish(src, dest, result);
+        }
+    }
+
+    impl AsyncCpTask {
+        pub(crate) fn create(
+            cx: &bun_jsc::JsThread<'_>,
+            cp_args: ThreadIsolated<args::Cp<'static>>,
+            vm: &VirtualMachine,
+        ) -> JSValue {
+            let tracker = AsyncTaskTracker::init(vm);
+            tracker.did_schedule(cx.global());
+            let promise = JSPromiseStrong::init(cx.global());
+            let value = promise.value();
+            let owner = CpPromise {
+                promise,
+                ticket: Some(vm.ticket()),
+                _keep_alive: JsKeepAlive::active(),
+                tracker,
+                context: cx.context().id(),
+            };
+            Self::schedule_new(owner, cp_args);
+            value
+        }
+
+        pub(crate) fn run_from_js_thread(
+            mut self: Box<Self>,
+            global_object: &JSGlobalObject,
+        ) -> JsResult<()> {
+            self.note_written();
+            let success = (*self.result.get_mut()).is_ok();
+            let promise_value = self.owner.promise.value();
+            let promise = promise_value.as_promise().unwrap();
+            let result = match core::mem::replace(self.result.get_mut(), Ok(())) {
+                Err(err) => match err.to_js_with_async_stack(global_object, promise) {
+                    Ok(v) => v,
+                    Err(e) => return promise.reject(global_object, Err(e)),
+                },
+                Ok(res) => match FsReturn::fs_to_js(res, global_object) {
+                    Ok(v) => v,
+                    Err(e) => return promise.reject(global_object, Err(e)),
+                },
+            };
+            promise_value.ensure_still_alive();
+
+            let _dispatch = self.owner.tracker.dispatch(global_object);
+
+            drop(self);
+            if success {
+                promise.resolve(global_object, result)?;
+            } else {
+                promise.reject(global_object, Ok(result))?;
+            }
+            Ok(())
+        }
+    }
+
+    impl<O: CpOwner> NewAsyncCpTask<O>
+    where
+        CpSingleTask<O>: OwnedTask,
+    {
+        /// Directory scanning + clonefile will block this thread, then each individual file copy (what the sync version
+        /// calls "copy_single_file_sync") will be dispatched as a separate task.
+        fn cp_async(nodefs: &mut NodeFS, this: &bun_ptr::RefPtr<Self>) {
+            let args = &this.args;
+            if let Some(error) =
+                creation_in_executable(args.dest.slice(), sys::Tag::copyfile, E::EROFS)
+            {
+                this.finish_concurrently(Err(error));
+                return;
+            }
+            let Ok(mut src_path) = args.src.os_path() else {
+                return this.finish_concurrently(Err(cp_name_too_long(args.src.slice())));
+            };
+            let Ok(mut dest_path) = args.dest.os_path() else {
+                return this.finish_concurrently(Err(cp_name_too_long(args.dest.slice())));
+            };
+            let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (&src_path, &dest_path);
+
+            #[cfg(windows)]
+            {
+                let Ok(attributes) = windows::GetFileAttributesW(src) else {
+                    let err = sys::Error {
+                        errno: SystemErrno::ENOENT as _,
+                        syscall: sys::Tag::copyfile,
+                        ..Default::default()
+                    };
+                    let copied = nodefs.copy_embedded_source_at(src, &err, args);
+                    if copied.is_ok() {
+                        this.record_written(dest);
+                        this.owner.on_copy(src, dest);
+                    }
+                    this.finish_concurrently(copied);
+                    return;
+                };
+                let file_or_symlink = (attributes & bun_sys::c::FILE_ATTRIBUTE_DIRECTORY) == 0
+                    || (attributes & bun_sys::c::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                if file_or_symlink {
+                    let r = nodefs.copy_single_file_sync(
+                        src,
+                        dest,
+                        constants::Copyfile::from_raw(
+                            if args.flags.error_on_exist || !args.flags.force {
+                                constants::COPYFILE_EXCL
+                            } else {
+                                0i32
+                            },
+                        ),
+                        Some(attributes),
+                        &this.args,
+                    );
+                    if let Err(e) = &r {
+                        if e.errno == E::EEXIST as _ && !args.flags.error_on_exist {
+                            this.finish_concurrently(Ok(()));
+                            return;
+                        }
+                    }
+                    if r.is_ok() {
+                        this.record_written(dest);
+                    }
+                    this.owner.on_copy(src, dest);
+                    this.finish_concurrently(r);
+                    return;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let stat_ = match sys::lstat(src) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        let copied = nodefs.copy_embedded_source_at(src, &err, args);
+                        if copied.is_ok() {
+                            this.record_written(dest);
+                            this.owner.on_copy(src, dest);
+                        }
+                        this.finish_concurrently(copied);
+                        return;
+                    }
+                };
+
+                if !sys::S::ISDIR(stat_.st_mode as _) {
+                    // This is the only file, there is no point in dispatching subtasks
+                    let r = nodefs.copy_single_file_sync(
+                        src,
+                        dest,
+                        constants::Copyfile::from_raw(
+                            if args.flags.error_on_exist || !args.flags.force {
+                                constants::COPYFILE_EXCL
+                            } else {
+                                0i32
+                            },
+                        ),
+                        Some(&stat_),
+                        &this.args,
+                    );
+                    if let Err(e) = &r {
+                        if e.errno == E::EEXIST as _ && !args.flags.error_on_exist {
+                            this.finish_concurrently(Ok(()));
+                            return;
+                        }
+                    }
+                    if r.is_ok() {
+                        this.record_written(dest);
+                    }
+                    this.owner.on_copy(src, dest);
+                    this.finish_concurrently(r);
+                    return;
+                }
+            }
+            if !args.flags.recursive {
+                this.finish_concurrently(Err(sys::Error {
+                    errno: E::EISDIR as _,
+                    syscall: sys::Tag::copyfile,
+                    path: path_to_show(src).as_bytes().into(),
+                    ..Default::default()
+                }));
+                return;
+            }
+
+            if let Err(err) = Self::cp_async_directory(nodefs, this, &mut src_path, &mut dest_path)
+            {
+                this.finish_concurrently(Err(err));
+            }
+        }
+
+        /// Walks the tree with a work list, because recursing once per level
+        /// overflows the pool thread's stack on a deep tree.
+        fn cp_async_directory(
+            nodefs: &mut NodeFS,
+            this: &bun_ptr::RefPtr<Self>,
+            src: &mut OSPath,
+            dest: &mut OSPath,
+        ) -> Maybe<()> {
+            let mut pending = CpPendingDirs::default();
+            loop {
+                Self::cp_async_one_directory(nodefs, this, src, dest, &mut pending)?;
+                if !pending.pop_into(src, dest) {
+                    return Ok(());
+                }
+            }
+        }
+
+        /// Creates `dest`, dispatches a `CpSingleTask` for each non-directory entry
+        /// in `src`, and queues its subdirectories on `pending`.
+        fn cp_async_one_directory(
+            nodefs: &mut NodeFS,
+            this: &bun_ptr::RefPtr<Self>,
+            src_path: &mut OSPath,
+            dest_path: &mut OSPath,
+            pending: &mut CpPendingDirs,
+        ) -> Maybe<()> {
+            let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (src_path, dest_path);
+
+            #[cfg(target_os = "macos")]
+            {
+                // CLONE_NOFOLLOW: `src` was classified as a directory via lstat, so
+                // mirror the O_NOFOLLOW directory open below instead of dereferencing.
+                if let Some(err) = Maybe::<ret::Cp>::errno_sys_p(
+                    bun_sys::c::clonefile_rc(src, dest, CLONE_NOFOLLOW),
+                    sys::Tag::clonefile,
+                    src.as_bytes(),
+                ) {
+                    match err.get_errno() {
+                        E::EACCES | E::ENAMETOOLONG | E::EROFS | E::EPERM | E::EINVAL => {
+                            // `errno_sys_p`
+                            // already boxed `src.as_bytes()` into `err.path`, so just forward.
+                            return err;
+                        }
+                        // Other errors may be due to clonefile() not being supported
+                        // We'll fall back to other implementations
+                        _ => {}
+                    }
+                } else {
+                    this.record_written_folder(dest);
+                    return Ok(());
+                }
+            }
+
+            let open_flags = sys::O::DIRECTORY | sys::O::RDONLY | sys::O::NOFOLLOW;
+            let dir = sys::openat_os_path(FD::cwd(), src, open_flags, 0)
+                .map(sys::File::from_fd)
+                .map_err(|err| err.with_path(&path_to_show(src)))?;
+            let fd = dir.fd();
+
+            #[cfg(windows)]
+            let normdest: &OSPathSliceZ = &sys::normalize_path_windows_opts(
+                FD::INVALID,
+                dest.as_slice(),
+                // No NT prefix — `normdest` feeds
+                // `mkdirRecursiveOSPath` / `CopyFileW` which expect Win32 paths,
+                // not `\??\` NT object paths.
+                sys::NormalizePathWindowsOpts {
+                    add_nt_prefix: false,
+                },
+            )?;
+            #[cfg(not(windows))]
+            let normdest: &OSPathSliceZ = dest;
+
+            nodefs.mkdir_recursive_os_path(normdest, args::Mkdir::DEFAULT_MODE, false)?;
+            this.owner.on_copy(src, normdest);
+
+            let mut iterator = DirIterator::iterate(fd);
+            loop {
+                let current = match iterator.next() {
+                    Err(err) => return Err(err.with_path(&path_to_show(src_path))),
+                    Ok(Some(e)) => e,
+                    Ok(None) => break,
+                };
+                let cname = current.name.slice();
+                if current.kind() == crate::node::dirent::Kind::Directory {
+                    pending.push(src_path, dest_path, cname);
+                    continue;
+                }
+                let (src, dest) = (src_path.push_scoped(cname), dest_path.push_scoped(cname));
+                let paths = [&src[..], &[0], &dest[..], &[0]].concat();
+                CpSingleTask::create(this.clone(), paths.into(), src.len(), dest.len());
+            }
+
+            Ok(())
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // AsyncReaddirRecursiveTask
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /// `readdir(.., { recursive: true })`: a scan fanned out over pool subtasks
+    /// that share this state (it is the job's off-thread part, so its address
+    /// is stable while any subtask runs).
+    pub(crate) struct AsyncReaddirRecursiveTask {
+        pub(crate) tag: ret::ReaddirTag,
+        pub(crate) encoding: Encoding,
+        pub(crate) subtask_count: AtomicUsize,
+
+        /// Set once `pending_err` is. From then on `enqueue` schedules nothing
+        /// and a subtask that starts skips its directory, so the scan settles as
+        /// soon as the subtasks already in flight return instead of draining the
+        /// whole frontier. Two directory symlinks back to the same tree make
+        /// that frontier 2^41 paths deep before the kernel reports ELOOP.
+        pub(crate) has_error: AtomicBool,
+
+        /// When joining the result list, we use this to preallocate the joined array.
+        pub(crate) result_list_count: AtomicUsize,
+
+        /// A lockless queue of result lists.
+        ///
+        /// Using a lockless queue instead of mutex + joining the lists as we go was a meaningful performance improvement
+        pub(crate) result_list_queue: UnboundedQueue<Box<ResultListEntry>>,
+
+        /// `ReaddirState::root_dir`, for the subtasks to open files with.
+        pub(crate) root_fd: FD,
+
+        /// This is used when joining the file paths for error messages.
+        pub(crate) root_path: ZBox,
+
+        state: bun_threading::Guarded<ReaddirState>,
+    }
+
+    struct ReaddirState {
+        /// Finished by whichever subtask ends the scan.
+        done: Option<bun_jsc::Completion<AsyncReaddirRecursiveTask>>,
+        /// Opened before the first subtask and closed by the last.
+        root_dir: Option<sys::File>,
+        pending_err: Option<sys::Error>,
+        result_list: ResultListEntryValue,
+    }
+
+    impl bun_jsc::JobContext for AsyncReaddirRecursiveTask {
+        type OffThread = Self;
+        type Js = AsyncFSJs;
+
+        fn run(
+            this: &mut Self,
+            done: bun_jsc::Completion<Self>,
+        ) -> Option<bun_jsc::Completion<Self>> {
+            match NodeFS::readdir_open(FD::cwd(), &this.root_path) {
+                Ok(fd) => this.root_fd = fd,
+                Err(err) => {
+                    this.state.get_mut().pending_err =
+                        Some(err.with_path(this.root_path.as_bytes()));
+                    return Some(done);
+                }
+            }
+            let state = this.state.get_mut();
+            state.done = Some(done);
+            state.root_dir = Some(sys::File::from_fd(this.root_fd));
+            this.perform_work(None);
+            (this.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| this.finish_scan())
+        }
+
+        fn then(
+            mut this: Self,
+            js: AsyncFSJs,
+            cx: &bun_jsc::JsThread<'_>,
+        ) -> bun_jsc::JsResult<()> {
+            let global_object = cx.global();
+            let state = this.state.get_mut();
+            let success = state.pending_err.is_none();
+            let completion = &js.completion;
+            let converted = if let Some(err) = &state.pending_err {
+                completion.error_to_js(global_object, err)
+            } else {
+                let res = match core::mem::replace(
+                    &mut state.result_list,
+                    ResultListEntryValue::Files(Vec::new()),
+                ) {
+                    ResultListEntryValue::WithFileTypes(v) => {
+                        ret::Readdir::WithFileTypes(v.into_boxed_slice())
+                    }
+                    ResultListEntryValue::Buffers(v) => ret::Readdir::Buffers(v.into_boxed_slice()),
+                    ResultListEntryValue::Files(v) => ret::Readdir::Files(v.into_boxed_slice()),
+                };
+                res.to_js(global_object)
+            };
+            completion.ensure_still_alive();
+            let _dispatch = js.tracker.dispatch(global_object);
+            drop(this);
+            completion.settle(global_object, converted, success)
+        }
+    }
+
+    pub(crate) enum ResultListEntryValue {
+        WithFileTypes(Vec<Dirent>),
+        Buffers(Vec<Box<[u8]>>),
+        Files(Vec<BunString>),
+    }
+
+    pub(crate) struct ResultListEntry {
+        pub(crate) next: bun_threading::Link<ResultListEntry>, // INTRUSIVE: UnboundedQueue link
+        pub value: ResultListEntryValue,
+    }
+
+    bun_core::intrusive_field!(ResultListEntry, next: bun_threading::Link<Self>);
+
+    pub(super) struct ReaddirSubtask {
+        pub readdir_task: bun_ptr::ParentRef<AsyncReaddirRecursiveTask>,
+        pub basename: ZBox,
+        pub task: WorkPoolTask,
+    }
+
+    bun_threading::intrusive_work_task!(ReaddirSubtask, task);
+
+    impl OwnedTask for ReaddirSubtask {
+        fn run(self: Box<Self>) {
+            let scan = self.readdir_task;
+            scan.perform_work(Some(&self.basename));
+            // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
+            if scan.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                scan.finish_scan().finish();
+            }
+        }
+    }
+
+    impl AsyncReaddirRecursiveTask {
+        pub(crate) fn enqueue(&self, basename: &ZStr) {
+            if self.has_error.load(Ordering::Relaxed) {
+                return;
+            }
+            // The fetch_add is load-bearing (refcounts the in-flight subtask). It
+            // MUST run in release builds; only the `> 0` invariant check is debug-only.
+            let prev = self.subtask_count.fetch_add(1, Ordering::Relaxed);
+            debug_assert!(prev > 0);
+            WorkPool::schedule_new(ReaddirSubtask {
+                // `self` lives in its heap `Job`, and the `subtask_count` just bumped keeps it alive.
+                readdir_task: bun_ptr::ParentRef::new(self),
+                basename: basename.to_zbox(),
+                task: WorkPoolTask::default(),
+            });
+        }
+
+        /// `callback`: as for [`AsyncFSTask::create`].
+        pub(crate) fn create(
+            cx: &bun_jsc::JsThread<'_>,
+            args: &args::Readdir<'_>,
+            vm: &VirtualMachine,
+            callback: Option<JSValue>,
+        ) -> JSValue {
+            let tag = args.tag();
+            let encoding = args.encoding;
+            let result_list = match tag {
+                ret::ReaddirTag::Files => ResultListEntryValue::Files(Vec::new()),
+                ret::ReaddirTag::WithFileTypes => ResultListEntryValue::WithFileTypes(Vec::new()),
+                ret::ReaddirTag::Buffers => ResultListEntryValue::Buffers(Vec::new()),
+            };
+            let root_path = ZBox::from_bytes(args.path.slice());
+            let tracker = AsyncTaskTracker::init(vm);
+            tracker.did_schedule(cx.global());
+            let completion = FsCompletion::new(cx.global(), callback);
+            let value = completion.value();
+            bun_jsc::Job::<Self>::schedule(
+                cx,
+                AsyncReaddirRecursiveTask {
+                    tag,
+                    encoding,
+                    subtask_count: AtomicUsize::new(1),
+                    has_error: AtomicBool::new(false),
+                    root_path,
+                    result_list_count: AtomicUsize::new(0),
+                    result_list_queue: UnboundedQueue::default(),
+                    root_fd: FD::INVALID,
+                    state: bun_threading::Guarded::new(ReaddirState {
+                        done: None,
+                        root_dir: None,
+                        pending_err: None,
+                        result_list,
+                    }),
+                },
+                AsyncFSJs {
+                    completion,
+                    tracker,
+                },
+            );
+            value
+        }
+
+        fn perform_work(&self, subdir: Option<&ZStr>) {
+            if self.has_error.load(Ordering::Relaxed) {
+                return;
+            }
+            macro_rules! impl_tag {
+                ($T:ty, $variant:ident) => {{
+                    // A bare `Vec::new()` here
+                    // grew through every power-of-two size class on the
+                    // heap; under mimalloc-debug each fresh-page realloc runs
+                    // `mi_mem_is_zero` over the whole arena page, which dominated
+                    // the recursive-readdir perf profile (~15% self-time).
+                    // Pre-reserve the same 8 KiB budget so we take a single
+                    // size-class allocation per subtask.
+                    let mut entries: Vec<$T> =
+                        Vec::with_capacity(8192usize / core::mem::size_of::<$T>());
+                    let res = NodeFS::readdir_with_entries_recursive_async::<$T>(
+                        self,
+                        subdir,
+                        &mut entries,
+                    );
+                    match res {
+                        Err(err) => {
+                            {
+                                let mut state = self.state.lock();
+                                if state.pending_err.is_none() {
+                                    let err_path: &[u8] = if !err.path.is_empty() {
+                                        &err.path[..]
+                                    } else {
+                                        self.root_path.as_bytes()
+                                    };
+                                    state.pending_err = Some(err.with_path(err_path));
+                                }
+                            }
+                            self.has_error.store(true, Ordering::Relaxed);
+                        }
+                        Ok(()) => {
+                            self.write_results::<$T>(&mut entries);
+                        }
+                    }
+                }};
+            }
+            match self.tag {
+                ret::ReaddirTag::Files => impl_tag!(BunString, Files),
+                ret::ReaddirTag::WithFileTypes => impl_tag!(Dirent, WithFileTypes),
+                ret::ReaddirTag::Buffers => impl_tag!(Box<[u8]>, Buffers),
+            }
+        }
+
+        fn write_results<T: IntoResultListEntry>(&self, result: &mut Vec<T>) {
+            if !result.is_empty() {
+                // `result` is already a heap `Vec`, so cloning would be a redundant
+                // alloc+memcpy; just take ownership and trim the over-reservation
+                // from `perform_work` so the queued entry holds exact capacity.
+                let mut clone: Vec<T> = core::mem::take(result);
+                clone.shrink_to_fit();
+                self.result_list_count
+                    .fetch_add(clone.len(), Ordering::Relaxed);
+                // `IntoResultListEntry::into_variant` (trait dispatch on `T`).
+                self.result_list_queue.push(Box::new(ResultListEntry {
+                    next: bun_threading::Link::new(),
+                    value: ResultListEntryValue::from_vec(clone),
+                }));
+            }
+        }
+
+        /// For the subtask that takes `subtask_count` to zero.
+        fn finish_scan(&self) -> bun_jsc::Completion<Self> {
+            let mut state = self.state.lock();
+            state.root_dir = None;
+            let success = state.pending_err.is_none();
+            if success {
+                let count = self.result_list_count.load(Ordering::Relaxed);
+                state.result_list.reserve_exact(count);
+            }
+            for mut entry in self.result_list_queue.pop_batch() {
+                if success {
+                    state.result_list.append_from(&mut entry.value);
+                }
+            }
+            state.done.take().expect("scan finished twice")
+        }
+    }
+
+    /// Maps a readdir element type to its `ResultListEntryValue` variant.
+    ///
+    /// Rust can't switch on a generic `T` inside `write_results`, so the
+    /// per-type `ResultListEntryValue` wrapping lives on this trait.
+    pub(crate) trait IntoResultListEntry: Sized {
+        fn into_variant(v: Vec<Self>) -> ResultListEntryValue;
+    }
+    impl IntoResultListEntry for Dirent {
+        fn into_variant(v: Vec<Self>) -> ResultListEntryValue {
+            ResultListEntryValue::WithFileTypes(v)
+        }
+    }
+    impl IntoResultListEntry for Box<[u8]> {
+        fn into_variant(v: Vec<Self>) -> ResultListEntryValue {
+            ResultListEntryValue::Buffers(v)
+        }
+    }
+    impl IntoResultListEntry for BunString {
+        fn into_variant(v: Vec<Self>) -> ResultListEntryValue {
+            ResultListEntryValue::Files(v)
+        }
+    }
+
+    impl ResultListEntryValue {
+        fn from_vec<T: IntoResultListEntry>(v: Vec<T>) -> Self {
+            T::into_variant(v)
+        }
+        fn reserve_exact(&mut self, n: usize) {
+            match self {
+                Self::WithFileTypes(v) => v.reserve_exact(n),
+                Self::Buffers(v) => v.reserve_exact(n),
+                Self::Files(v) => v.reserve_exact(n),
+            }
+        }
+        fn append_from(&mut self, other: &mut Self) {
+            match (self, other) {
+                (Self::WithFileTypes(a), Self::WithFileTypes(b)) => a.append(b),
+                (Self::Buffers(a), Self::Buffers(b)) => a.append(b),
+                (Self::Files(a), Self::Files(b)) => a.append(b),
+                _ => debug_assert!(false, "ResultListEntryValue tag mismatch"),
+            }
+        }
+    }
+} // mod _async_tasks
+pub(crate) use _async_tasks::{
+    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsReturn, ShellAsyncCpTask, async_,
+};
+
+// ──────────────────────────────────────────────────────────────────────────
+// Arguments
+// ──────────────────────────────────────────────────────────────────────────
+// TODO: to improve performance for all of these, the tagged unions for each
+// type could become untagged unions with the tag passed as a const generic to
+// the functions performing the syscalls. This would reduce stack size, at the
+// cost of instruction cache misses.
+pub(crate) mod args {
+    use super::*;
+
+    pub(crate) struct Rename<'a> {
+        pub(crate) old_path: PathLike<'a>,
+        pub(crate) new_path: PathLike<'a>,
+    }
+    impl Rename<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let old_path = PathLike::from_js(ctx, arguments)?.ok_or_else(|| {
+                ctx.throw_invalid_argument_type_value(
+                    b"oldPath",
+                    b"string or an instance of Buffer or URL",
+                    arguments.next().unwrap_or(JSValue::UNDEFINED),
+                )
+            })?;
+            // `Drop for PathLike` runs on early return.
+            let new_path = PathLike::from_js(ctx, arguments)?.ok_or_else(|| {
+                ctx.throw_invalid_argument_type_value(
+                    b"newPath",
+                    b"string or an instance of Buffer or URL",
+                    arguments.next().unwrap_or(JSValue::UNDEFINED),
+                )
+            })?;
+            Ok(Rename { old_path, new_path })
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Truncate<'a> {
+        /// Passing a file descriptor is deprecated and may result in an error being thrown in the future.
+        pub path: PathOrFileDescriptor<'a>,
+        pub(crate) len: u64, // u63
+        pub(crate) flags: i32,
+    }
+    impl Truncate<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathOrFileDescriptor::from_js(ctx, arguments)?.ok_or_else(|| {
+                ctx.throw_invalid_arguments(format_args!("path must be a string or TypedArray"))
+            })?;
+            // Node treats an explicit `undefined` len the same as a missing one: 0.
+            let len_value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
+            let len: u64 = if len_value.is_undefined() {
+                0
+            } else {
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    bun_jsc::MIN_SAFE_INTEGER..=bun_jsc::MAX_SAFE_INTEGER,
+                )?
+                .max(0) as u64
+            };
+            Ok(Truncate {
+                path,
+                len,
+                flags: 0,
+            })
+        }
+    }
+
+    /// Shared layout for `fs.writev` / `fs.readv` arguments.
+    pub(crate) struct FdVectorIo<const READ: bool> {
+        pub(crate) fd: FD,
+        pub(crate) buffers: VectorArrayBuffer,
+        pub(crate) position: Option<u64>, // u52
+    }
+    impl<const READ: bool> FdVectorIo<READ> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            let buffers = VectorArrayBuffer::from_js(
+                ctx,
+                arguments.next_eat().ok_or_else(|| {
+                    ctx.throw_invalid_arguments(format_args!("Expected an ArrayBufferView[]"))
+                })?,
+                // The iovec pointers outlive this call on the async path; root
+                // each element and pin its backing store until completion.
+                arguments.will_be_async(),
+                READ,
+            )?;
+            let position: Option<u64> = arguments
+                .next_eat()
+                .and_then(i52::offset_from_js)
+                .and_then(|p| u64::try_from(p).ok());
+            Ok(Self {
+                fd,
+                buffers,
+                position,
+            })
+        }
+    }
+    pub(crate) type Writev = FdVectorIo<false>;
+    pub(crate) type Readv = FdVectorIo<true>;
+
+    pub(crate) struct FTruncate {
+        pub(crate) fd: FD,
+        pub(crate) len: Option<BlobSizeType>,
+    }
+    impl FTruncate {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<FTruncate> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            // Node treats an explicit `undefined` len the same as a missing one: 0.
+            let len_value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
+            let len: BlobSizeType = if len_value.is_undefined() {
+                0
+            } else {
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    i52::MIN..=BLOB_SIZE_MAX as i64,
+                )?
+                .max(0)
+                .unsigned_abs()
+            };
+            Ok(FTruncate { fd, len: Some(len) })
+        }
+    }
+
+    pub(crate) struct Chown<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) uid: u32,
+        pub(crate) gid: u32,
+    }
+    impl Chown<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // `Drop for PathLike` covers every
+            // error return below (including `validate_integer`).
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let uid: u32 = 'brk: {
+                let Some(uid_value) = arguments.next() else {
+                    return Err(ctx.throw_invalid_arguments(format_args!("uid is required")));
+                };
+                arguments.eat();
+                break 'brk validators::validate_integer(
+                    ctx,
+                    uid_value,
+                    "uid",
+                    -1..=u32::MAX as i64,
+                )? as u32;
+            };
+            let gid: u32 = 'brk: {
+                let Some(gid_value) = arguments.next() else {
+                    return Err(ctx.throw_invalid_arguments(format_args!("gid is required")));
+                };
+                arguments.eat();
+                break 'brk validators::validate_integer(
+                    ctx,
+                    gid_value,
+                    "gid",
+                    -1..=u32::MAX as i64,
+                )? as u32;
+            };
+            Ok(Chown { path, uid, gid })
+        }
+    }
+
+    pub(crate) struct Fchown {
+        pub(crate) fd: FD,
+        pub(crate) uid: u32,
+        pub(crate) gid: u32,
+    }
+    impl Fchown {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Fchown> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            let uid: u32 = 'brk: {
+                let Some(uid_value) = arguments.next() else {
+                    return Err(ctx.throw_invalid_arguments(format_args!("uid is required")));
+                };
+                arguments.eat();
+                break 'brk validators::validate_integer(
+                    ctx,
+                    uid_value,
+                    "uid",
+                    -1..=u32::MAX as i64,
+                )? as u32;
+            };
+            let gid: u32 = 'brk: {
+                let Some(gid_value) = arguments.next() else {
+                    return Err(ctx.throw_invalid_arguments(format_args!("gid is required")));
+                };
+                arguments.eat();
+                break 'brk validators::validate_integer(
+                    ctx,
+                    gid_value,
+                    "gid",
+                    -1..=u32::MAX as i64,
+                )? as u32;
+            };
+            Ok(Fchown { fd, uid, gid })
+        }
+    }
+
+    pub(crate) type LChown<'a> = Chown<'a>;
+
+    pub(crate) struct Lutimes<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) atime: TimeLike,
+        pub(crate) mtime: TimeLike,
+    }
+    impl Lutimes<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // `Drop for PathLike` covers the
+            // `time_like_from_js` throws below.
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let atime = node::time_like_from_js(
+                ctx,
+                arguments.next().ok_or_else(|| {
+                    ctx.throw_invalid_arguments(format_args!("atime is required"))
+                })?,
+            )?
+            .ok_or_else(|| {
+                ctx.throw_invalid_arguments(format_args!("atime must be a number or a Date"))
+            })?;
+            arguments.eat();
+            let mtime = node::time_like_from_js(
+                ctx,
+                arguments.next().ok_or_else(|| {
+                    ctx.throw_invalid_arguments(format_args!("mtime is required"))
+                })?,
+            )?
+            .ok_or_else(|| {
+                ctx.throw_invalid_arguments(format_args!("mtime must be a number or a Date"))
+            })?;
+            arguments.eat();
+            Ok(Lutimes { path, atime, mtime })
+        }
+    }
+
+    pub(crate) struct Chmod<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) mode: Mode,
+    }
+    impl Chmod<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // `Drop for PathLike` covers the
+            // `mode_from_js` throw below.
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let mode_arg = arguments.next().unwrap_or(JSValue::UNDEFINED);
+            let mode: Mode = match node::mode_from_js(ctx, mode_arg)? {
+                Some(m) => m,
+                None => {
+                    return Err(validators::throw_err_invalid_arg_type(
+                        ctx,
+                        format_args!("mode"),
+                        "number",
+                        mode_arg,
+                    ));
+                }
+            };
+            arguments.eat();
+            Ok(Chmod { path, mode })
+        }
+    }
+
+    pub(crate) struct FChmod {
+        pub(crate) fd: FD,
+        pub(crate) mode: Mode,
+    }
+    impl FChmod {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<FChmod> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            let mode_arg = arguments.next().unwrap_or(JSValue::UNDEFINED);
+            let mode: Mode = node::mode_from_js(ctx, mode_arg)?.ok_or_else(|| {
+                validators::throw_err_invalid_arg_type(
+                    ctx,
+                    format_args!("mode"),
+                    "number",
+                    mode_arg,
+                )
+            })?;
+            arguments.eat();
+            Ok(FChmod { fd, mode })
+        }
+    }
+
+    pub(crate) type LCHmod<'a> = Chmod<'a>;
+
+    /// `\a` names the drive that is current at the call.
+    fn add_current_drive(path: &PathLike<'_>, arguments: &ArgumentsSlice) -> Option<Path> {
+        let is_rooted = bun_paths::has_leading_sep(path.slice());
+        (cfg!(windows) && arguments.will_be_async() && is_rooted).then(|| {
+            let mut path = Path::from(path.slice());
+            path.add_current_drive();
+            path
+        })
+    }
+
+    pub(crate) struct StatFS<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) path_with_drive: Option<Path>,
+        pub(crate) stats_kind: StatsKind,
+    }
+    impl StatFS<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // `Drop for PathLike` covers the
+            // error returns below.
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let stats_kind = 'brk: {
+                if let Some(next_val) = arguments.next() {
+                    if next_val.is_object() {
+                        if next_val.is_callable() {
+                            break 'brk StatsKind::Small;
+                        }
+                        arguments.eat();
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
+                    }
+                }
+                StatsKind::Small
+            };
+            Ok(StatFS {
+                path_with_drive: add_current_drive(&path, arguments),
+                path,
+                stats_kind,
+            })
+        }
+    }
+
+    pub(crate) struct Stat<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) stats_kind: StatsKind,
+        pub(crate) throw_if_no_entry: bool,
+    }
+    impl Stat<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // `Drop for PathLike` covers the error returns below.
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let mut throw_if_no_entry = true;
+            let stats_kind = 'brk: {
+                if let Some(next_val) = arguments.next() {
+                    if next_val.is_object() {
+                        if next_val.is_callable() {
+                            break 'brk StatsKind::Small;
+                        }
+                        arguments.eat();
+                        if let Some(v) = next_val.get_boolean_strict(ctx, "throwIfNoEntry")? {
+                            throw_if_no_entry = v;
+                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
+                    }
+                }
+                StatsKind::Small
+            };
+            Ok(Stat {
+                path,
+                stats_kind,
+                throw_if_no_entry,
+            })
+        }
+
+        /// `fs.stat(path)` of Rust-owned bytes, for a work-pool job.
+        pub(crate) fn owned(path: Vec<u8>) -> ThreadIsolated<Self> {
+            Self::owned_copy_of(&PathLike::owned(path))
+        }
+
+        pub(crate) fn owned_copy_of(path: &PathLike<'_>) -> ThreadIsolated<Self> {
+            // SAFETY: owned path only.
+            unsafe {
+                ThreadIsolated::new(Stat {
+                    path: path.owned_copy(),
+                    stats_kind: StatsKind::Small,
+                    throw_if_no_entry: true,
+                })
+            }
+        }
+    }
+
+    pub(crate) struct Fstat {
+        pub(crate) fd: FD,
+        pub(crate) stats_kind: StatsKind,
+    }
+    impl Fstat {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Fstat> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            let stats_kind = 'brk: {
+                if let Some(next_val) = arguments.next() {
+                    if next_val.is_object() {
+                        if next_val.is_callable() {
+                            break 'brk StatsKind::Small;
+                        }
+                        arguments.eat();
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
+                    }
+                }
+                StatsKind::Small
+            };
+            Ok(Fstat { fd, stats_kind })
+        }
+
+        /// `fs.fstat(fd)`, for a work-pool job.
+        pub(crate) fn for_fd(fd: FD) -> ThreadIsolated<Self> {
+            let stats_kind = StatsKind::Small;
+            // SAFETY: no JS-backed fields.
+            unsafe { ThreadIsolated::new(Fstat { fd, stats_kind }) }
+        }
+    }
+
+    pub(crate) type Lstat<'a> = Stat<'a>;
+
+    pub(crate) struct Link<'a> {
+        pub(crate) old_path: PathLike<'a>,
+        pub(crate) new_path: PathLike<'a>,
+    }
+    impl Link<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let old_path = PathLike::from_js_required(ctx, arguments, "oldPath")?;
+            // `Drop for PathLike` runs on early return.
+            let new_path = PathLike::from_js_required(ctx, arguments, "newPath")?;
+            Ok(Link { old_path, new_path })
+        }
+    }
+
+    #[derive(Copy, Clone)]
+    pub(crate) enum SymlinkLinkType {
+        Unspecified,
+        File,
+        Dir,
+        Junction,
+    }
+
+    pub(crate) struct Symlink<'a> {
+        /// Where the symbolic link is targetting.
+        pub(crate) target_path: PathLike<'a>,
+        /// The path to create the symbolic link at.
+        pub(crate) new_path: PathLike<'a>,
+        /// Windows has multiple link types. By default, only junctions can be created by non-admin.
+        #[cfg(windows)]
+        pub(crate) link_type: SymlinkLinkType,
+    }
+    impl Symlink<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // `Drop for PathLike` covers the error returns below.
+            let old_path = PathLike::from_js_as_written(ctx, arguments, "target")?;
+            let new_path = PathLike::from_js_required(ctx, arguments, "path")?;
+            // The type argument is only available on Windows and
+            // ignored on other platforms. It can be set to 'dir',
+            // 'file', or 'junction'. If the type argument is not set,
+            // Node.js will autodetect target type and use 'file' or
+            // 'dir'. If the target does not exist, 'file' will be used.
+            // Windows junction points require the destination path to
+            // be absolute. When using 'junction', the target argument
+            // will automatically be normalized to absolute path.
+            let link_type: SymlinkLinkType = 'link_type: {
+                if let Some(next_val) = arguments.next() {
+                    if next_val.is_undefined_or_null() {
+                        break 'link_type SymlinkLinkType::Unspecified;
+                    }
+                    if next_val.is_string() {
+                        arguments.eat();
+                        let str = next_val.to_bun_string(ctx)?;
+                        if str.eq_ascii(b"dir") {
+                            break 'link_type SymlinkLinkType::Dir;
+                        }
+                        if str.eq_ascii(b"file") {
+                            break 'link_type SymlinkLinkType::File;
+                        }
+                        if str.eq_ascii(b"junction") {
+                            break 'link_type SymlinkLinkType::Junction;
+                        }
+                        return Err(ctx.err(bun_jsc::ErrorCode::ERR_INVALID_ARG_VALUE, format_args!("Symlink type must be one of \"dir\", \"file\", or \"junction\". Received \"{}\"", str)).throw());
+                    }
+                    // not a string. fallthrough to auto detect.
+                    return Err(ctx
+                        .err(
+                            bun_jsc::ErrorCode::ERR_INVALID_ARG_VALUE,
+                            format_args!(
+                                "Symlink type must be one of \"dir\", \"file\", or \"junction\"."
+                            ),
+                        )
+                        .throw());
+                }
+                SymlinkLinkType::Unspecified
+            };
+            #[cfg(not(windows))]
+            let _ = link_type;
+            Ok(Symlink {
+                target_path: old_path,
+                new_path,
+                #[cfg(windows)]
+                link_type,
+            })
+        }
+    }
+
+    pub(crate) struct Readlink<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) encoding: Encoding,
+    }
+    impl Readlink<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let encoding = parse_encoding_arg(ctx, arguments, Encoding::Utf8)?;
+            Ok(Readlink { path, encoding })
+        }
+    }
+
+    pub(crate) struct Realpath<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) encoding: Encoding,
+    }
+    impl Realpath<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let encoding = parse_encoding_arg(ctx, arguments, Encoding::Utf8)?;
+            Ok(Realpath { path, encoding })
+        }
+    }
+
+    fn get_encoding(
+        object: JSValue,
+        global_object: &JSGlobalObject,
+        default: Encoding,
+    ) -> JsResult<Encoding> {
+        if let Some(value) = object.fast_get(global_object, bun_jsc::BuiltinName::Encoding)? {
+            return Encoding::assert(value, global_object, default);
+        }
+        Ok(default)
+    }
+
+    /// Consume the next positional argument as a Node.js fs `encoding` option.
+    /// Accepts either an encoding string (`"utf8"`, `"buffer"`, ...) or an options
+    /// object with an `.encoding` property. Any other value (including `undefined`
+    /// / `null` / numbers / functions) is silently ignored and `default` is returned.
+    /// Shared by `Readlink`/`Realpath`/`MkdirTemp::from_js`.
+    fn parse_encoding_arg(
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+        default: Encoding,
+    ) -> JsResult<Encoding> {
+        let mut encoding = default;
+        if let Some(val) = arguments.next() {
+            arguments.eat();
+            match val.js_type() {
+                bun_jsc::JSType::String
+                | bun_jsc::JSType::StringObject
+                | bun_jsc::JSType::DerivedStringObject => {
+                    encoding = Encoding::assert(val, ctx, encoding)?;
+                }
+                _ => {
+                    if val.is_object() {
+                        encoding = get_encoding(val, ctx, encoding)?;
+                    }
+                }
+            }
+        }
+        Ok(encoding)
+    }
+
+    pub(crate) struct Unlink<'a> {
+        pub path: PathLike<'a>,
+    }
+    impl Unlink<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            Ok(Unlink { path })
+        }
+
+        /// `fs.unlink(path)` of Rust-owned bytes, for a work-pool job.
+        pub(crate) fn owned(path: Vec<u8>) -> ThreadIsolated<Self> {
+            // SAFETY: owned path only.
+            unsafe {
+                ThreadIsolated::new(Unlink {
+                    path: PathLike::owned(path),
+                })
+            }
+        }
+    }
+
+    /// `fs.rm` shares `RmDir`'s option set but validates it the way node's
+    /// `validateRmOptions` does: an own `recursive`/`force` key holding
+    /// `undefined` overwrites the default and is rejected, where `fs.rmdir`
+    /// silently keeps the default for it.
+    pub(crate) struct Rm<'a>(pub(crate) RmDir<'a>);
+    impl<'a> std::ops::Deref for Rm<'a> {
+        type Target = RmDir<'a>;
+        fn deref(&self) -> &RmDir<'a> {
+            &self.0
+        }
+    }
+    impl Rm<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            Ok(Rm(RmDir::from_js_impl(ctx, arguments, true)?))
+        }
+    }
+
+    pub(crate) struct RmDir<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) force: bool,
+        pub(crate) max_retries: u32,
+        pub(crate) recursive: bool,
+        pub(crate) retry_delay: c_uint,
+    }
+    impl RmDir<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            Self::from_js_impl(ctx, arguments, false)
+        }
+        /// `strict_booleans` selects node's `validateRmOptions` behavior (used by
+        /// `fs.rm`): a present-but-`undefined` `recursive`/`force` is a type
+        /// error. `fs.rmdir` treats `undefined` as absent.
+        fn from_js_impl(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+            strict_booleans: bool,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let mut recursive = false;
+            let mut force = false;
+            let mut max_retries: u32 = 0;
+            let mut retry_delay: c_uint = 100;
+            if let Some(val) = arguments.next() {
+                arguments.eat();
+                if val.is_object() {
+                    let get_option = |name: &'static str| -> JsResult<Option<JSValue>> {
+                        if strict_booleans {
+                            let key = bun_core::StringView::borrow_utf8(name.as_bytes());
+                            val.get_own(ctx, &key)
+                        } else {
+                            val.get(ctx, name)
+                        }
+                    };
+                    if let Some(boolean) = get_option("recursive")? {
+                        if boolean.is_boolean() {
+                            recursive = boolean.to_boolean();
+                        } else {
+                            return Err(ctx.throw_invalid_arguments(format_args!(
+                                "The \"options.recursive\" property must be of type boolean."
+                            )));
+                        }
+                    }
+                    if let Some(boolean) = get_option("force")? {
+                        if boolean.is_boolean() {
+                            force = boolean.to_boolean();
+                        } else {
+                            return Err(ctx.throw_invalid_arguments(format_args!(
+                                "The \"options.force\" property must be of type boolean."
+                            )));
+                        }
+                    }
+                    if let Some(delay) = get_option("retryDelay")? {
+                        retry_delay = c_uint::try_from(validators::validate_integer(
+                            ctx,
+                            delay,
+                            "options.retryDelay",
+                            0..=c_uint::MAX as i64,
+                        )?)
+                        .expect("infallible: validated range");
+                    }
+                    if let Some(retries) = get_option("maxRetries")? {
+                        max_retries = u32::try_from(validators::validate_integer(
+                            ctx,
+                            retries,
+                            "options.maxRetries",
+                            0..=u32::MAX as i64,
+                        )?)
+                        .expect("infallible: validated range");
+                    }
+                } else if !val.is_undefined() {
+                    return Err(ctx.throw_invalid_arguments(format_args!(
+                        "The \"options\" argument must be of type object."
+                    )));
+                }
+            }
+            Ok(RmDir {
+                path,
+                recursive,
+                force,
+                max_retries,
+                retry_delay,
+            })
+        }
+    }
+
+    /// https://github.com/nodejs/node/blob/master/lib/fs.js#L1285
+    pub(crate) struct Mkdir<'a> {
+        pub path: PathLike<'a>,
+        /// Indicates whether parent folders should be created.
+        /// If a folder was created, the path to the first created folder will be returned.
+        /// @default false
+        pub(crate) recursive: bool,
+        /// A file mode. If a string is passed, it is parsed as an octal integer. If not specified
+        pub(crate) mode: Mode,
+        /// If set to true, the return value is never set to a string
+        pub(crate) always_return_none: bool,
+    }
+    impl Mkdir<'_> {
+        pub(crate) const DEFAULT_MODE: Mode = 0o777;
+    }
+    impl Default for Mkdir<'_> {
+        fn default() -> Self {
+            Self {
+                path: PathLike::default(),
+                recursive: false,
+                mode: Self::DEFAULT_MODE,
+                always_return_none: false,
+            }
+        }
+    }
+    impl Mkdir<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let mut recursive = false;
+            let mut mode: Mode = 0o777;
+            if let Some(val) = arguments.next() {
+                arguments.eat();
+                if val.is_object() {
+                    if let Some(b) = val.get_boolean_strict(ctx, "recursive")? {
+                        recursive = b;
+                    }
+                    if let Some(mode_) = val.get(ctx, "mode")? {
+                        mode = node::mode_from_js(ctx, mode_)?.unwrap_or(mode);
+                    }
+                }
+                // Node branches on `typeof options === 'object'`, so a `String`
+                // wrapper is an options bag (the block above), never a positional
+                // mode; the string-like `is_string()` would route it through both.
+                if val.is_number() || val.is_string_literal() {
+                    mode = node::mode_from_js(ctx, val)?.unwrap_or(mode);
+                }
+            }
+            Ok(Mkdir {
+                path,
+                recursive,
+                mode,
+                always_return_none: false,
+            })
+        }
+    }
+
+    pub(crate) struct MkdirTemp<'a> {
+        pub(crate) prefix: PathLike<'a>,
+        pub(crate) encoding: Encoding,
+    }
+    impl MkdirTemp<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let prefix = PathLike::from_js(ctx, arguments)?.ok_or_else(|| {
+                ctx.throw_invalid_argument_type_value(
+                    b"prefix",
+                    b"string, Buffer, or URL",
+                    arguments.next().unwrap_or(JSValue::UNDEFINED),
+                )
+            })?;
+            let encoding = parse_encoding_arg(ctx, arguments, Encoding::Utf8)?;
+            Ok(MkdirTemp { prefix, encoding })
+        }
+    }
+
+    pub(crate) struct Readdir<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) encoding: Encoding,
+        pub(crate) with_file_types: bool,
+        pub(crate) recursive: bool,
+    }
+    impl Readdir<'_> {
+        pub(crate) fn tag(&self) -> ret::ReaddirTag {
+            match self.encoding {
+                Encoding::Buffer => ret::ReaddirTag::Buffers,
+                _ => {
+                    if self.with_file_types {
+                        ret::ReaddirTag::WithFileTypes
+                    } else {
+                        ret::ReaddirTag::Files
+                    }
+                }
+            }
+        }
+    }
+    impl Readdir<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let mut encoding = Encoding::Utf8;
+            let mut with_file_types = false;
+            let mut recursive = false;
+            if let Some(val) = arguments.next() {
+                arguments.eat();
+                match val.js_type() {
+                    bun_jsc::JSType::String
+                    | bun_jsc::JSType::StringObject
+                    | bun_jsc::JSType::DerivedStringObject => {
+                        encoding = Encoding::assert(val, ctx, encoding)?;
+                    }
+                    _ => {
+                        if val.is_object() {
+                            encoding = get_encoding(val, ctx, encoding)?;
+                            if let Some(r) = val.get_boolean_strict(ctx, "recursive")? {
+                                recursive = r;
+                            }
+                            if let Some(w) = val.get_boolean_strict(ctx, "withFileTypes")? {
+                                with_file_types = w;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Readdir {
+                path,
+                encoding,
+                with_file_types,
+                recursive,
+            })
+        }
+    }
+
+    pub(crate) struct Close {
+        pub(crate) fd: FD,
+    }
+    impl Close {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Close> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            Ok(Close { fd })
+        }
+    }
+
+    pub(crate) struct Open<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) path_with_drive: Option<Path>,
+        pub(crate) flags: FileSystemFlags,
+        pub(crate) mode: Mode,
+    }
+    impl Open<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let mut flags = FileSystemFlags::R;
+            let mut mode: Mode = DEFAULT_PERMISSION;
+            if let Some(val) = arguments.next() {
+                arguments.eat();
+                if !val.is_empty() {
+                    if !val.is_undefined_or_null() {
+                        // Node has no options-object form here: the second argument is
+                        // always the flags, so `{}` is an invalid flags value.
+                        flags = FileSystemFlags::from_js(ctx, val)?.unwrap_or(flags);
+                    }
+                    if let Some(next) = arguments.next_eat() {
+                        mode = node::mode_from_js(ctx, next)?.unwrap_or(mode);
+                    }
+                }
+            }
+            Ok(Open {
+                path_with_drive: add_current_drive(&path, arguments),
+                path,
+                flags,
+                mode,
+            })
+        }
+    }
+
+    /// Change the file system timestamps of the object referenced by `path`.
+    ///
+    /// The `atime` and `mtime` arguments follow these rules:
+    ///
+    /// * Values can be either numbers representing Unix epoch time in seconds,`Date`s, or a numeric string like `'123456789.0'`.
+    /// * If the value can not be converted to a number, or is `NaN`, `Infinity` or`-Infinity`, an `Error` will be thrown.
+    /// @since v0.4.2
+    pub(crate) type Utimes<'a> = Lutimes<'a>;
+
+    pub(crate) struct Futimes {
+        pub(crate) fd: FD,
+        pub(crate) atime: TimeLike,
+        pub(crate) mtime: TimeLike,
+    }
+    impl Futimes {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Futimes> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            let atime = node::time_like_from_js(
+                ctx,
+                arguments.next().ok_or_else(|| {
+                    ctx.throw_invalid_arguments(format_args!("atime is required"))
+                })?,
+            )?
+            .ok_or_else(|| {
+                ctx.throw_invalid_arguments(format_args!("atime must be a number or a Date"))
+            })?;
+            arguments.eat();
+            let mtime = node::time_like_from_js(
+                ctx,
+                arguments.next().ok_or_else(|| {
+                    ctx.throw_invalid_arguments(format_args!("mtime is required"))
+                })?,
+            )?
+            .ok_or_else(|| {
+                ctx.throw_invalid_arguments(format_args!("mtime must be a number or a Date"))
+            })?;
+            arguments.eat();
+            Ok(Futimes { fd, atime, mtime })
+        }
+    }
+
+    /// Write `buffer` to the file specified by `fd`. If `buffer` is a normal object, it
+    /// must have an own `toString` function property.
+    ///
+    /// `offset` determines the part of the buffer to be written, and `length` is
+    /// an integer specifying the number of bytes to write.
+    ///
+    /// `position` refers to the offset from the beginning of the file where this data
+    /// should be written. If `typeof position !== 'number'`, the data will be written
+    /// at the current position. See [`pwrite(2)`](http://man7.org/linux/man-pages/man2/pwrite.2.html).
+    ///
+    /// The callback will be given three arguments `(err, bytesWritten, buffer)` where`bytesWritten` specifies how many _bytes_ were written from `buffer`.
+    ///
+    /// If this method is invoked as its `util.promisify()` ed version, it returns
+    /// a promise for an `Object` with `bytesWritten` and `buffer` properties.
+    ///
+    /// It is unsafe to use `fs.write()` multiple times on the same file without waiting
+    /// for the callback. For this scenario, {@link createWriteStream} is
+    /// recommended.
+    ///
+    /// On Linux, positional writes don't work when the file is opened in append mode.
+    /// The kernel ignores the position argument and always appends the data to
+    /// the end of the file.
+    /// @since v0.0.2
+    pub(crate) struct Write<'a> {
+        pub(crate) fd: FD,
+        pub(crate) buffer: StringOrBuffer<'a>,
+        // pub buffer_val: JSValue,
+        pub offset: u64,
+        pub(crate) length: u64,
+        pub(crate) position: Option<ReadPosition>,
+        pub(crate) encoding: Encoding,
+    }
+    impl Default for Write<'_> {
+        fn default() -> Self {
+            Self {
+                fd: FD::INVALID,
+                buffer: StringOrBuffer::default(),
+                offset: 0,
+                length: u64::MAX,
+                position: None,
+                encoding: Encoding::Buffer,
+            }
+        }
+    }
+    impl Write<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            let buffer_value = arguments.next();
+            let bv = buffer_value
+                .ok_or_else(|| ctx.throw_invalid_arguments(format_args!("data is required")))?;
+            let flavor = if arguments.will_be_async() {
+                Flavor::Async
+            } else {
+                Flavor::Sync
+            };
+            let buffer = if flavor == Flavor::Async && bv.js_type().is_array_buffer_like() {
+                // Bytes that can be freed while pinned are copied below, once `offset` and `length` say which ones.
+                StringOrBuffer::PinnedBuffer(
+                    PinnedArrayBuffer::root(ctx, bv).ok_or_else(|| ctx.throw_out_of_memory())?,
+                )
+            } else {
+                StringOrBuffer::from_js_maybe_async(ctx, bv, flavor, StringObjects::Allow)?
+                    .ok_or_else(|| {
+                        ctx.throw_invalid_argument_type_value(
+                            b"buffer",
+                            b"string or TypedArray",
+                            bv,
+                        )
+                    })?
+            };
+            if bv.is_string() && !bv.is_string_literal() {
+                return Err(ctx.throw_invalid_argument_type_value(
+                    b"buffer",
+                    b"string or TypedArray",
+                    bv,
+                ));
+            }
+            let encoding = match buffer {
+                StringOrBuffer::Buffer(_) | StringOrBuffer::PinnedBuffer(_) => Encoding::Buffer,
+                _ => Encoding::Utf8,
+            };
+            // `Drop for StringOrBuffer`
+            // on `args.buffer` releases the slice on any `?`-propagated JsError.
+            let mut args = Write {
+                fd,
+                buffer,
+                encoding,
+                ..Default::default()
+            };
+            arguments.eat();
+            'parse: {
+                let Some(mut current) = arguments.next() else {
+                    break 'parse;
+                };
+                match &args.buffer {
+                    // fs.write(fd, buffer[, offset[, length[, position]]], callback)
+                    StringOrBuffer::Buffer(_) | StringOrBuffer::PinnedBuffer(_) => {
+                        if current.is_undefined_or_null() || current.is_function() {
+                            break 'parse;
+                        }
+                        args.offset = u64::try_from(validators::validate_integer(
+                            ctx,
+                            current,
+                            "offset",
+                            0..=9007199254740991,
+                        )?)
+                        .expect("infallible: validated range");
+                        arguments.eat();
+                        // Node bounds `offset` by the buffer whether or not a
+                        // `length` follows (`length` defaults to the rest).
+                        let buf_len = args.buffer.slice().len();
+                        let max_offset = buf_len as i64;
+                        if args.offset as i64 > max_offset {
+                            return Err(ctx.throw_range_error(
+                                args.offset as f64,
+                                bun_jsc::RangeErrorOptions {
+                                    field_name: b"offset",
+                                    max: max_offset,
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                        let Some(next) = arguments.next() else {
+                            break 'parse;
+                        };
+                        current = next;
+                        if !(current.is_number() || current.is_big_int()) {
+                            break 'parse;
+                        }
+                        let length = current.to_int64();
+                        let max_len = ((buf_len as u64 - args.offset) as i64).min(i32::MAX as i64);
+                        args.length = match u64::try_from(length) {
+                            Ok(valid) if length <= max_len => valid,
+                            _ => {
+                                return Err(ctx.throw_range_error(
+                                    length as f64,
+                                    bun_jsc::RangeErrorOptions {
+                                        field_name: b"length",
+                                        min: 0,
+                                        max: max_len,
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        };
+                        arguments.eat();
+                        let Some(next) = arguments.next() else {
+                            break 'parse;
+                        };
+                        current = next;
+                        if !(current.is_number() || current.is_big_int()) {
+                            break 'parse;
+                        }
+                        if let Some(position @ 0..) = i52::offset_from_js(current) {
+                            args.position = Some(position);
+                        }
+                        arguments.eat();
+                    }
+                    // fs.write(fd, string[, position[, encoding]], callback)
+                    _ => {
+                        if let Some(position @ 0..) = i52::offset_from_js(current) {
+                            args.position = Some(position);
+                        }
+                        // Node consumes the position slot whatever its type
+                        // (null, undefined, a non-number); the encoding is
+                        // strictly the next argument.
+                        arguments.eat();
+                        let Some(next) = arguments.next() else {
+                            break 'parse;
+                        };
+                        current = next;
+                        if current.is_string() {
+                            args.encoding = Encoding::assert(current, ctx, args.encoding)?;
+                            arguments.eat();
+                            // `bv` was converted to UTF-8 before the encoding
+                            // argument was parsed; re-encode it now. Node
+                            // treats the "buffer" encoding name as UTF-8 here.
+                            if !matches!(args.encoding, Encoding::Utf8 | Encoding::Buffer) {
+                                if let Some(encoded) =
+                                    StringOrBuffer::from_js_with_encoding_maybe_async(
+                                        ctx,
+                                        bv,
+                                        args.encoding,
+                                        flavor,
+                                        StringObjects::Allow,
+                                    )?
+                                {
+                                    args.buffer = encoded;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let StringOrBuffer::PinnedBuffer(pinned) = &mut args.buffer {
+                pinned.narrow(args.offset as usize, args.length as usize);
+                args.offset = 0;
+                if !pinned.copy_if_freeable_while_pinned(ctx) {
+                    return Err(ctx.throw_out_of_memory());
+                }
+            }
+            Ok(args)
+        }
+    }
+
+    /// `fs.read`'s target: borrowed for a sync call, pinned and rooted for an async one.
+    pub(crate) enum ReadBuffer {
+        Buffer(ArrayBuffer),
+        PinnedBuffer(PinnedArrayBuffer),
+    }
+    impl core::ops::Deref for ReadBuffer {
+        type Target = ArrayBuffer;
+        #[inline]
+        fn deref(&self) -> &ArrayBuffer {
+            match self {
+                Self::Buffer(buffer) => buffer,
+                Self::PinnedBuffer(buffer) => buffer,
+            }
+        }
+    }
+
+    pub(crate) struct Read {
+        pub(crate) fd: FD,
+        pub(crate) buffer: ReadBuffer,
+        pub offset: u64,
+        pub(crate) length: u64,
+        pub(crate) position: Option<ReadPosition>,
+    }
+    impl Read {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Read> {
+            // About half of the normalization has already been done. The second half is done in the native code.
+            // fs_binding.read(fd, buffer, offset, length, position)
+
+            // fd = getValidatedFd(fd);
+            let fd = FD::from_js_required(ctx, arguments)?;
+
+            //  validateBuffer(buffer);
+            let buffer_value = arguments.next_eat().ok_or_else(||
+                // theoretically impossible, argument has been passed already
+                ctx.throw_invalid_arguments(format_args!("buffer is required")))?;
+            if !buffer_value.js_type().is_array_buffer_like() {
+                return Err(ctx.throw_invalid_argument_type_value2(
+                    b"buffer",
+                    b"an instance of Buffer, TypedArray, or DataView",
+                    buffer_value,
+                ));
+            }
+
+            let offset_value = arguments.next_eat().unwrap_or(JSValue::NULL);
+            // if (offset == null) {
+            //   offset = 0;
+            // } else {
+            //   validateInteger(offset, 'offset', 0);
+            // }
+            let mut offset: u64 = if offset_value.is_undefined_or_null() {
+                0
+            } else {
+                u64::try_from(validators::validate_integer(
+                    ctx,
+                    offset_value,
+                    "offset",
+                    0..=bun_jsc::MAX_SAFE_INTEGER,
+                )?)
+                .expect("infallible: validated range")
+            };
+
+            // length |= 0;
+            let length_float: f64 = if let Some(arg) = arguments.next_eat() {
+                arg.to_number(ctx)?
+            } else {
+                0.0
+            };
+            // `to_number` can run JS that detaches the buffer, so the view is read after it.
+            let mut buffer = if arguments.will_be_async() {
+                ReadBuffer::PinnedBuffer(
+                    PinnedArrayBuffer::root(ctx, buffer_value)
+                        .ok_or_else(|| ctx.throw_out_of_memory())?,
+                )
+            } else {
+                ReadBuffer::Buffer(buffer_value.as_array_buffer(ctx).ok_or_else(|| {
+                    ctx.throw_invalid_argument_type_value2(
+                        b"buffer",
+                        b"an instance of Buffer, TypedArray, or DataView",
+                        buffer_value,
+                    )
+                })?)
+            };
+
+            //   if (length === 0) {
+            //     return process.nextTick(function tick() {
+            //       callback(null, 0, buffer);
+            //     });
+            //   }
+            if length_float == 0.0 {
+                return Ok(Read {
+                    fd,
+                    buffer,
+                    length: 0,
+                    offset: 0,
+                    position: None,
+                });
+            }
+
+            let buf_len = buffer.slice().len();
+            if buf_len == 0 {
+                return Err(validators::throw_err_invalid_arg_value(
+                    ctx,
+                    format_args!("The argument 'buffer' is empty and cannot be written."),
+                ));
+            }
+            // validateOffsetLengthRead(offset, length, buffer.byteLength);
+            if length_float % 1.0 != 0.0 {
+                return Err(ctx.throw_range_error(
+                    length_float,
+                    bun_jsc::RangeErrorOptions {
+                        field_name: b"length",
+                        msg: b"an integer",
+                        ..Default::default()
+                    },
+                ));
+            }
+            let length_int: i64 = length_float as i64;
+            // Negative `length_int` must fall through to the `< 0` arm
+            // below. Guard the `as usize` cast so it doesn't wrap-to-huge here.
+            if length_int > 0 && length_int as usize > buf_len {
+                return Err(ctx.throw_range_error(
+                    length_float,
+                    bun_jsc::RangeErrorOptions {
+                        field_name: b"length",
+                        max: buf_len as i64,
+                        ..Default::default()
+                    },
+                ));
+            }
+            if offset.saturating_add_signed(length_int) > buf_len as u64 {
+                return Err(ctx.throw_range_error(
+                    length_float,
+                    bun_jsc::RangeErrorOptions {
+                        field_name: b"length",
+                        max: (buf_len as u64).saturating_sub(offset) as i64,
+                        ..Default::default()
+                    },
+                ));
+            }
+            if length_int < 0 {
+                return Err(ctx.throw_range_error(
+                    length_float,
+                    bun_jsc::RangeErrorOptions {
+                        field_name: b"length",
+                        min: 0,
+                        ..Default::default()
+                    },
+                ));
+            }
+            let length: u64 = length_int as u64;
+
+            // if (position == null) {
+            //   position = -1;
+            // } else {
+            //   validatePosition(position, 'position', length);
+            // }
+            let position_value = arguments.next_eat().unwrap_or(JSValue::NULL);
+            let position_int: i64 = if position_value.is_undefined_or_null() {
+                -1
+            } else if position_value.is_number() {
+                validators::validate_integer(
+                    ctx,
+                    position_value,
+                    "position",
+                    -1..=bun_jsc::MAX_SAFE_INTEGER,
+                )?
+            } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
+                // const maxPosition = 2n ** 63n - 1n - BigInt(length)
+                let max_position = i64::MAX - length_int;
+                if position.order(-1i64) == core::cmp::Ordering::Less
+                    || position.order(max_position) == core::cmp::Ordering::Greater
+                {
+                    let position_bytes = position.to_string(ctx)?.to_owned_slice();
+                    return Err(ctx.throw_range_error(
+                        &position_bytes[..],
+                        bun_jsc::RangeErrorOptions {
+                            field_name: b"position",
+                            min: -1,
+                            max: max_position,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                position.to_int64()
+            } else {
+                return Err(ctx.throw_invalid_argument_type_value(
+                    b"position",
+                    b"number or bigint",
+                    position_value,
+                ));
+            };
+
+            // Bun needs `null` to tell the native function if to use pread or read
+            let position: Option<ReadPosition> = if position_int >= 0 {
+                Some(position_int)
+            } else {
+                None
+            };
+
+            if let ReadBuffer::PinnedBuffer(pinned) = &mut buffer
+                && pinned.write_to_scratch_if_wasm(offset as usize, length as usize)
+            {
+                offset = 0;
+            }
+
+            Ok(Read {
+                fd,
+                buffer,
+                offset,
+                length,
+                position,
+            })
+        }
+    }
+
+    /// Asynchronously reads the entire contents of a file.
+    /// @param path A path to a file. If a URL is provided, it must use the `file:` protocol.
+    /// If a file descriptor is provided, the underlying file will _not_ be closed automatically.
+    /// @param options Either the encoding for the result, or an object that contains the encoding and an optional flag.
+    /// If a flag is not provided, it defaults to `'r'`.
+    pub(crate) struct ReadFile<'a> {
+        pub path: PathOrFileDescriptor<'a>,
+        pub(crate) encoding: Encoding,
+        pub offset: BlobSizeType,
+        pub(crate) max_size: Option<BlobSizeType>,
+        pub(crate) limit_size_for_javascript: bool,
+        pub(crate) flag: FileSystemFlags,
+        pub(crate) signal: Option<PendingAbortSignal>,
+    }
+    impl Default for ReadFile<'_> {
+        fn default() -> Self {
+            Self {
+                path: PathOrFileDescriptor::default(),
+                encoding: Encoding::Utf8,
+                offset: 0,
+                max_size: None,
+                limit_size_for_javascript: false,
+                flag: FileSystemFlags::R,
+                signal: None,
+            }
+        }
+    }
+    impl ReadFile<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            // `Drop` on `path` covers every
+            // `?`-propagated JsError below.
+            let path = PathOrFileDescriptor::from_js(ctx, arguments)?.ok_or_else(|| {
+                ctx.throw_invalid_arguments(format_args!(
+                    "path must be a string or a file descriptor"
+                ))
+            })?;
+            let mut encoding = Encoding::Buffer;
+            let mut flag = FileSystemFlags::R;
+            let mut abort_signal = None;
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                if arg.is_string() {
+                    encoding = Encoding::assert(arg, ctx, encoding)?;
+                } else if arg.is_object() {
+                    encoding = get_encoding(arg, ctx, encoding)?;
+                    if let Some(flag_) = arg.get_truthy(ctx, "flag")? {
+                        flag = FileSystemFlags::from_js(ctx, flag_)?.unwrap_or(flag);
+                    }
+                    if let Some(value) = arg.get_truthy(ctx, "signal")? {
+                        if let Some(signal) = AbortSignal::ref_from_js(value) {
+                            abort_signal = Some(PendingAbortSignal::new(signal));
+                        } else {
+                            return Err(ctx.throw_invalid_argument_type_value(
+                                b"signal",
+                                b"AbortSignal",
+                                value,
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(ReadFile {
+                path,
+                encoding,
+                flag,
+                limit_size_for_javascript: true,
+                signal: abort_signal,
+                ..Default::default()
+            })
+        }
+    }
+    impl ReadFile<'_> {
+        pub(crate) fn aborted(&self) -> bool {
+            if let Some(signal) = &self.signal {
+                return signal.aborted();
+            }
+            false
+        }
+    }
+
+    pub(crate) struct WriteFile<'a> {
+        pub(crate) flag: FileSystemFlags,
+        pub(crate) mode: Mode,
+        pub(crate) file: PathOrFileDescriptor<'a>,
+        pub flush: bool,
+        /// Encoded at the time of construction.
+        pub(crate) data: StringOrBuffer<'a>,
+        pub(crate) dirfd: FD,
+        pub(crate) signal: Option<PendingAbortSignal>,
+    }
+    impl WriteFile<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            Self::from_js_with_default_flag(ctx, arguments, FileSystemFlags::W)
+        }
+        pub(crate) fn from_js_with_default_flag(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+            default_flag: FileSystemFlags,
+        ) -> JsResult<Self> {
+            // `Drop` on `path` covers every
+            // `?`-propagated JsError below.
+            let path = PathOrFileDescriptor::from_js(ctx, arguments)?.ok_or_else(|| {
+                ctx.throw_invalid_arguments(format_args!(
+                    "path must be a string or a file descriptor"
+                ))
+            })?;
+            let data_value = arguments
+                .next_eat()
+                .ok_or_else(|| ctx.throw_invalid_arguments(format_args!("data is required")))?;
+            let mut encoding = Encoding::Buffer;
+            let mut flag = default_flag;
+            let mut mode: Mode = DEFAULT_PERMISSION;
+            let mut abort_signal = None;
+            let mut flush = false;
+            if data_value.is_string() {
+                encoding = Encoding::Utf8;
+            }
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                if arg.is_string() {
+                    encoding = Encoding::assert(arg, ctx, encoding)?;
+                } else if arg.is_object() {
+                    encoding = get_encoding(arg, ctx, encoding)?;
+                    if let Some(flag_) = arg.get_truthy(ctx, "flag")? {
+                        flag = FileSystemFlags::from_js(ctx, flag_)?.unwrap_or(flag);
+                    }
+                    if let Some(mode_) = arg.get_truthy(ctx, "mode")? {
+                        mode = node::mode_from_js(ctx, mode_)?.unwrap_or(mode);
+                    }
+                    if let Some(value) = arg.get_truthy(ctx, "signal")? {
+                        if let Some(signal) = AbortSignal::ref_from_js(value) {
+                            abort_signal = Some(PendingAbortSignal::new(signal));
+                        } else {
+                            return Err(ctx.throw_invalid_argument_type_value(
+                                b"signal",
+                                b"AbortSignal",
+                                value,
+                            ));
+                        }
+                    }
+                    if let Some(flush_) = arg.get(ctx, "flush")? {
+                        if flush_.is_boolean() || flush_.is_undefined_or_null() {
+                            flush = flush_ == JSValue::TRUE;
+                        } else {
+                            return Err(
+                                ctx.throw_invalid_argument_type_value(b"flush", b"boolean", flush_)
+                            );
+                        }
+                    }
+                }
+            }
+            let flavor = if arguments.will_be_async() {
+                Flavor::Async
+            } else {
+                Flavor::Sync
+            };
+            // String objects not allowed (typeof new String("hi") === "object")
+            // https://github.com/nodejs/node/blob/6f946c95b9da75c70e868637de8161bc8d048379/lib/internal/fs/utils.js#L916
+            let data = StringOrBuffer::from_js_with_encoding_maybe_async(ctx, data_value, encoding, flavor, StringObjects::Reject)?
+                .ok_or_else(|| validators::throw_err_invalid_arg_type_with_message(ctx, format_args!("The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView")))?;
+            Ok(WriteFile {
+                file: path,
+                flag,
+                mode,
+                data,
+                dirfd: FD::cwd(),
+                signal: abort_signal,
+                flush,
+            })
+        }
+    }
+    impl WriteFile<'_> {
+        pub(crate) fn aborted(&self) -> bool {
+            if let Some(signal) = &self.signal {
+                return signal.aborted();
+            }
+            false
+        }
+    }
+
+    /// Same fields as `WriteFile`; distinct type so `FsArgument::from_js` can
+    /// default `flag` to `a` (Node: `if (!options.flag) options.flag = 'a'`)
+    /// while still honoring an explicit `flag` the caller passed.
+    pub(crate) struct AppendFile<'a>(pub(crate) WriteFile<'a>);
+
+    pub(crate) struct Exists<'a> {
+        pub path: Option<PathLike<'a>>,
+    }
+    impl Exists<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            Ok(Exists {
+                path: PathLike::from_js(ctx, arguments)?,
+            })
+        }
+    }
+
+    pub(crate) struct Access<'a> {
+        pub path: PathLike<'a>,
+        pub(crate) mode: FileSystemFlags,
+    }
+    impl Access<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let path = PathLike::from_js_required(ctx, arguments, "path")?;
+            let mut mode = FileSystemFlags::R;
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                mode = FileSystemFlags::from_js_number_only(ctx, arg, FileSystemFlagsKind::Access)?;
+            }
+            Ok(Access { path, mode })
+        }
+    }
+
+    pub(crate) struct FdataSync {
+        pub(crate) fd: FD,
+    }
+    impl FdataSync {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<FdataSync> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            Ok(FdataSync { fd })
+        }
+    }
+
+    pub(crate) struct CopyFile<'a> {
+        pub(crate) src: PathLike<'a>,
+        pub(crate) dest: PathLike<'a>,
+        pub(crate) mode: constants::Copyfile,
+    }
+    impl CopyFile<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let src = PathLike::from_js_required(ctx, arguments, "src")?;
+            // `Drop for PathLike` runs on early return.
+            let dest = PathLike::from_js_required(ctx, arguments, "dest")?;
+            let mut mode = constants::Copyfile::from_raw(0);
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                mode = constants::Copyfile::from_raw(
+                    FileSystemFlags::from_js_number_only(ctx, arg, FileSystemFlagsKind::CopyFile)?
+                        .as_int(),
+                );
+            }
+            Ok(CopyFile { src, dest, mode })
+        }
+    }
+
+    #[derive(Copy, Clone, Default)]
+    pub(crate) struct CpFlags {
+        pub(crate) recursive: bool,
+        pub(crate) error_on_exist: bool,
+        pub(crate) force: bool,
+    }
+
+    pub(crate) struct Cp<'a> {
+        pub(crate) src: PathLike<'a>,
+        pub(crate) dest: PathLike<'a>,
+        pub(crate) flags: CpFlags,
+    }
+    impl Cp<'static> {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let src = PathLike::from_js_required(ctx, arguments, "src")?;
+            // `Drop for PathLike` runs on early return.
+            let dest = PathLike::from_js_required(ctx, arguments, "dest")?;
+            let mut recursive = false;
+            let mut error_on_exist = false;
+            let mut force = true;
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                recursive = arg.to_boolean();
+            }
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                error_on_exist = arg.to_boolean();
+            }
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                force = arg.to_boolean();
+            }
+            if let Some(arg) = arguments.next() {
+                arguments.eat();
+                if arg.is_number() {
+                    arg.coerce::<i32>(ctx)?;
+                }
+            }
+            Ok(Cp {
+                src,
+                dest,
+                flags: CpFlags {
+                    recursive,
+                    error_on_exist,
+                    force,
+                },
+            })
+        }
+
+        /// `fs.cp(src, dest)` of Rust-owned bytes, for a work-pool job.
+        pub(crate) fn owned(src: Vec<u8>, dest: Vec<u8>, flags: CpFlags) -> ThreadIsolated<Self> {
+            // SAFETY: owned paths only.
+            unsafe {
+                ThreadIsolated::new(Cp {
+                    src: PathLike::owned(src),
+                    dest: PathLike::owned(dest),
+                    flags,
+                })
+            }
+        }
+    }
+
+    pub(crate) type Watch<'a> = super::Watcher::Arguments<'a>;
+
+    pub(crate) struct Fsync {
+        pub(crate) fd: FD,
+    }
+    impl Fsync {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Fsync> {
+            let fd = FD::from_js_required(ctx, arguments)?;
+            Ok(Fsync { fd })
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Return types
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) enum StatOrNotFound {
+    Stats(Box<Stats>),
+    NotFound,
+}
+impl StatOrNotFound {
+    pub(crate) fn to_js_newly_created(&self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+        match self {
+            StatOrNotFound::Stats(s) => s.to_js_newly_created(global_object),
+            StatOrNotFound::NotFound => Ok(JSValue::UNDEFINED),
+        }
+    }
+}
+
+pub(crate) enum StringOrUndefined {
+    String(BunString),
+    None,
+}
+impl StringOrUndefined {
+    fn into_js(self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+        match self {
+            StringOrUndefined::String(s) => s.into_js(global_object),
+            StringOrUndefined::None => Ok(JSValue::UNDEFINED),
+        }
+    }
+}
+
+pub(crate) enum OwnedBytes {
+    Heap(Box<[u8]>),
+    Mapped(sys::private_copy::PrivateCopy),
+}
+
+pub(crate) enum StringOrBytes {
+    String(Utf8WithString),
+    Bytes(OwnedBytes),
+}
+
+impl StringOrBytes {
+    pub(crate) fn slice(&self) -> &[u8] {
+        match self {
+            Self::String(string) => string.slice(),
+            Self::Bytes(OwnedBytes::Heap(bytes)) => bytes,
+            Self::Bytes(OwnedBytes::Mapped(copy)) => copy.as_slice(),
+        }
+    }
+}
+
+/// For use in `Return`'s definitions to act as `void` while returning `null` to JavaScript
+pub(crate) struct Null;
+
+pub(crate) mod ret {
+    use super::*;
+
+    pub(crate) type Access = Null;
+    pub(crate) type AppendFile = ();
+    pub(crate) type Close = ();
+    pub(crate) type CopyFile = ();
+    pub(crate) type Cp = ();
+    pub(crate) type Exists = bool;
+    pub(crate) type Fchmod = ();
+    pub(crate) type Chmod = ();
+    pub(crate) type Fchown = ();
+    pub(crate) type Fdatasync = ();
+    pub(crate) type Fstat = Stats;
+    pub(crate) type Rm = ();
+    pub(crate) type Fsync = ();
+    pub(crate) type Ftruncate = ();
+    pub(crate) type Futimes = ();
+    pub(crate) type Lchmod = ();
+    pub(crate) type Lchown = ();
+    pub(crate) type Link = ();
+    pub(crate) type Lstat = StatOrNotFound;
+    pub(crate) type Mkdir = StringOrUndefined;
+    pub(crate) type Mkdtemp = StringOrBytes;
+    pub(crate) type Open = sys::File;
+    pub(crate) type WriteFile = ();
+    pub(crate) type Readv = Read;
+    pub(crate) type StatFS = node::StatFS;
+
+    pub(crate) struct Read {
+        pub(crate) bytes_read: u64, /* u52 */
+    }
+    impl Read {
+        pub(crate) fn to_js(&self, _: &JSGlobalObject) -> JSValue {
+            JSValue::js_number_from_uint64(self.bytes_read)
+        }
+    }
+
+    pub(crate) struct Write {
+        pub(crate) bytes_written: u64, /* u52 */
+    }
+    impl Write {
+        // Excited for the issue that's like "cannot read file bigger than 2 GB"
+        pub(crate) fn to_js(&self, _: &JSGlobalObject) -> JSValue {
+            JSValue::js_number_from_uint64(self.bytes_written)
+        }
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub(crate) enum ReaddirTag {
+        WithFileTypes,
+        Buffers,
+        Files,
+    }
+
+    pub(crate) enum Readdir {
+        WithFileTypes(Box<[Dirent]>),
+        Buffers(Box<[Box<[u8]>]>),
+        Files(Box<[BunString]>),
+    }
+    impl Readdir {
+        pub(crate) fn to_js(self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+            match self {
+                Readdir::WithFileTypes(items) => {
+                    let array = JSValue::create_empty_array(global_object, items.len())?;
+                    let mut previous_jsstring: *mut bun_jsc::JSString = core::ptr::null_mut();
+                    for (i, item) in items.into_vec().into_iter().enumerate() {
+                        let res = item.into_js(global_object, Some(&mut previous_jsstring))?;
+                        array.put_index(global_object, i as u32, res)?;
+                    }
+                    Ok(array)
+                }
+                Readdir::Buffers(items) => {
+                    // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not `Uint8Array[]`.
+                    let array = JSValue::create_empty_array(global_object, items.len())?;
+                    for (i, item) in items.into_iter().enumerate() {
+                        let res = JSValue::create_buffer_from_box(global_object, item)?;
+                        array.put_index(global_object, i as u32, res)?;
+                    }
+                    Ok(array)
+                }
+                Readdir::Files(items) => {
+                    // Converted to a JS array, then every element is
+                    // deref'd and the slice freed (handled by the `FromAny
+                    // for Box<[bun_core::String]>` impl).
+                    JSValue::from_any(global_object, items)
+                }
+            }
+        }
+    }
+
+    pub(crate) type ReadFile = StringOrBytes;
+
+    pub(crate) enum ReadFileSync {
+        JsBuffer(JSValue),
+        Owned(ReadFile),
+    }
+
+    pub(crate) enum ReadFileWithOptions {
+        String(Box<[u8]>),
+        TranscodedString(BunString),
+        Bytes(OwnedBytes),
+        JsBuffer(JSValue),
+        /// `None` if the file is empty.
+        NullTerminated(Option<bun_core::SensitiveCString>),
+    }
+
+    impl ReadFileWithOptions {
+        pub(super) fn null_terminated(bytes: &[u8]) -> Self {
+            Self::NullTerminated(
+                (!bytes.is_empty()).then(|| bun_core::SensitiveCString::new(bytes)),
+            )
+        }
+
+        pub(super) fn into_read_file(self, args: &args::ReadFile) -> Maybe<ReadFile> {
+            let str = match self {
+                Self::Bytes(bytes) => return Ok(StringOrBytes::Bytes(bytes)),
+                Self::TranscodedString(str) => str,
+                Self::String(s) if s.is_empty() => BunString::EMPTY,
+                Self::String(s) => {
+                    webcore::encoding::to_bun_string_from_owned_slice(s.into_vec(), args.encoding)
+                }
+                Self::JsBuffer(_) | Self::NullTerminated(_) => unreachable!(),
+            };
+            if str.is_dead() {
+                let err = sys::Error::from_code(E::ENOMEM, sys::Tag::read);
+                return Err(with_path_like(err, &args.path));
+            }
+            Ok(StringOrBytes::String(Utf8WithString::js_only(str)))
+        }
+    }
+
+    pub(crate) type Readlink = StringOrBytes;
+    pub(crate) type Realpath = StringOrBytes;
+    pub(crate) type Rename = ();
+    pub(crate) type Rmdir = ();
+    pub(crate) type Stat = StatOrNotFound;
+    pub(crate) type Symlink = ();
+    pub(crate) type Truncate = ();
+    pub(crate) type Unlink = ();
+    pub(crate) type Watch = JSValue;
+    pub(crate) type Utimes = ();
+    pub(crate) type Chown = ();
+    pub(crate) type Lutimes = ();
+    pub(crate) type Writev = Write;
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// NodeFS — Bun's implementation of the Node.js "fs" module
+// https://nodejs.org/api/fs.html
+// https://github.com/DefinitelyTyped/DefinitelyTyped/blob/master/types/node/fs.d.ts
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) struct NodeFS {
+    /// Scratch for a temporary file path that might appear in a returned error message.
+    pub(crate) sync_error_buf: Path,
+    pub(crate) vm: Option<&'static VirtualMachine>,
+}
+
+impl Default for NodeFS {
+    fn default() -> Self {
+        Self {
+            sync_error_buf: Path::new(),
+            vm: None,
+        }
+    }
+}
+
+/// Encode a path returned by the OS (`mkdtemp`/`readlink`/`realpath`) using the
+/// caller's `encoding` option, matching Node.js: `"buffer"` yields a `Buffer`
+/// of the raw bytes, any other encoding is `Buffer.from(bytes).toString(enc)`.
+fn encode_path_result(bytes: &[u8], encoding: Encoding) -> StringOrBytes {
+    match encoding {
+        Encoding::Buffer => StringOrBytes::Bytes(OwnedBytes::Heap(bytes.into())),
+        Encoding::Utf8 => {
+            StringOrBytes::String(Utf8WithString::js_only(BunString::clone_utf8(bytes)))
+        }
+        enc => StringOrBytes::String(Utf8WithString::js_only(webcore::encoding::to_bun_string(
+            bytes, enc,
+        ))),
+    }
+}
+
+impl NodeFS {
+    pub(crate) fn access(&mut self, args: &args::Access, _: Flavor) -> Maybe<ret::Access> {
+        let p = args.path.slice();
+        let mode = args.mode.as_int();
+        if let Some(result) = graph_before_disk(p).and_then(|graph| access_in_graph(graph, p, mode))
+        {
+            return result;
+        }
+        // The `bun_sys::access` Windows
+        // arm takes `&ZStr` and performs the kernel32 widening internally
+        // (sys/lib.rs `windows_impl::access`), so feed it the UTF-8 path on
+        // every platform.
+        let path: &ZStr = if args.path.slice().is_empty() {
+            ZStr::EMPTY
+        } else {
+            args.path.slice_z(&mut self.sync_error_buf)
+        };
+        match sys::access(path, args.mode.as_int()) {
+            Ok(_) => Ok(Null),
+            Err(err) => {
+                if !graph_may_answer_for(p) {
+                    return Err(err.with_path(p));
+                }
+                if let Some(result) =
+                    graph_after_disk(p).and_then(|graph| access_in_graph(graph, p, mode))
+                {
+                    return result;
+                }
+                if is_missing_error(&err) && (mode & sys::posix::W_OK) == 0 && is_source_path(p) {
+                    return Ok(Null);
+                }
+                Err(err.with_path(p))
+            }
+        }
+    }
+
+    pub(crate) fn append_file(
+        &mut self,
+        args: &args::AppendFile,
+        _: Flavor,
+    ) -> Maybe<ret::AppendFile> {
+        let args = &args.0;
+        let mut data = args.data.slice();
+        match &args.file {
+            PathOrFileDescriptor::Fd(fd) => {
+                while !data.is_empty() {
+                    let written = sys::write(*fd, data)?;
+                    data = &data[written..];
+                }
+                Ok(())
+            }
+            PathOrFileDescriptor::Path(path) => {
+                if let Some(error) = refuse_open_for_write(path.slice(), args.flag.as_int()) {
+                    return Err(error);
+                }
+                let opened = path.slice_z(&mut self.sync_error_buf);
+                let file = sys::File::from_fd(sys::open(opened, args.flag.as_int(), args.mode)?);
+                note_opened_for_write(path.slice(), args.flag.as_int() & sys::O::TRUNC != 0);
+                while !data.is_empty() {
+                    let written = sys::write(file.fd(), data)?;
+                    data = &data[written..];
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn close(&mut self, args: &args::Close, _: Flavor) -> Maybe<ret::Close> {
+        // Explicit `fs.close`/`fs.closeSync` must close the descriptor the user
+        // asked for, including stdio (0/1/2), and surface EBADF like Node does.
+        // The stdio guard only applies to Bun's own internal closes.
+        #[cfg(not(windows))]
+        bun_standalone_graph::forget_descriptor(args.fd);
+        if let Some(err) = args.fd.close_allowing_standard_io(None) {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    // since we use a 64 KB stack buffer, we should not let this function get inlined
+    #[inline(never)]
+    #[cfg(not(windows))]
+    pub(crate) fn copy_file_using_read_write_loop(
+        src: &ZStr,
+        dest: &ZStr,
+        src_fd: FD,
+        dest_fd: FD,
+        stat_size: usize,
+        wrote: &mut u64,
+    ) -> Maybe<ret::CopyFile> {
+        // Kernel-side fast paths have already bailed; double the readahead
+        // window for the sequential read()s below. Best-effort.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        {
+            let _ = sys::c::posix_fadvise(src_fd.native(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+
+        const STACK_BUF_LEN: usize = 64 * 1024;
+        let mut stack_buf = [const { MaybeUninit::uninit() }; STACK_BUF_LEN];
+        let mut heap_buf: Vec<u8> = Vec::new();
+        // Don't allocate more than 8 MB at a time
+        let buf = if stat_size > STACK_BUF_LEN * 16
+            && (heap_buf.try_reserve_exact(stat_size.min(8 * 1024 * 1024))).is_ok()
+        {
+            heap_buf.spare_capacity_mut()
+        } else {
+            &mut stack_buf[..]
+        };
+
+        let mut remain = stat_size as u64;
+        // VERIFY-FIX(round1): the
+        // `if remain == 0` check below was wrong: `break 'toplevel` after
+        // `remain` had already saturated to 0 would still enter the else. Track
+        // an explicit `broke` flag instead.
+        let mut broke = false;
+        'toplevel: while remain > 0 {
+            let read_len = (buf.len() as u64).min(remain) as usize;
+            let mut read = BorrowedBuf::from(&mut buf[..read_len]);
+            let amt = match sys::read_buf(src_fd, read.unfilled()) {
+                Ok(result) => result,
+                Err(err) => {
+                    return Err(if !src.is_empty() {
+                        err.with_path(src)
+                    } else {
+                        err
+                    });
+                }
+            };
+            // 0 == EOF
+            if amt == 0 {
+                broke = true;
+                break 'toplevel;
+            }
+            *wrote += amt as u64;
+            remain = remain.saturating_sub(amt as u64);
+
+            let mut slice = read.filled();
+            while !slice.is_empty() {
+                let written = match sys::write(dest_fd, slice) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        return Err(if !dest.is_empty() {
+                            err.with_path(dest)
+                        } else {
+                            err
+                        });
+                    }
+                };
+                if written == 0 {
+                    broke = true;
+                    break 'toplevel;
+                }
+                slice = &slice[written..];
+            }
+        }
+        if !broke {
+            'outer: loop {
+                let mut read = BorrowedBuf::from(&mut *buf);
+                let amt = match sys::read_buf(src_fd, read.unfilled()) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        return Err(if !src.is_empty() {
+                            err.with_path(src)
+                        } else {
+                            err
+                        });
+                    }
+                };
+                // we don't know the size
+                // so we just go forever until we get an EOF
+                if amt == 0 {
+                    break;
+                }
+                *wrote += amt as u64;
+
+                let mut slice = read.filled();
+                while !slice.is_empty() {
+                    let written = match sys::write(dest_fd, slice) {
+                        Ok(result) => result,
+                        Err(err) => {
+                            return Err(if !dest.is_empty() {
+                                err.with_path(dest)
+                            } else {
+                                err
+                            });
+                        }
+                    };
+                    slice = &slice[written..];
+                    if written == 0 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    // copy_file_range() is frequently not supported across devices, such as tmpfs.
+    // This is relevant for `bun install`
+    // However, sendfile() is supported across devices.
+    // Only on Linux. There are constraints though. It cannot be used if the file type does not support
+    #[inline(never)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn copy_file_using_sendfile_on_linux_with_read_write_fallback(
+        src: &ZStr,
+        dest: &ZStr,
+        src_fd: FD,
+        dest_fd: FD,
+        stat_size: usize,
+        wrote: &mut u64,
+    ) -> Maybe<ret::CopyFile> {
+        loop {
+            let amt = match sys::sendfile(src_fd, dest_fd, i32::MAX as usize - 1) {
+                Err(_) => {
+                    return Self::copy_file_using_read_write_loop(
+                        src, dest, src_fd, dest_fd, stat_size, wrote,
+                    );
+                }
+                Ok(amount) => amount,
+            };
+            *wrote += amt as u64;
+            if amt == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_file(&mut self, args: &args::CopyFile, _: Flavor) -> Maybe<ret::CopyFile> {
+        if let Some(error) = creation_in_executable(args.dest.slice(), sys::Tag::copyfile, E::EROFS)
+        {
+            return Err(error);
+        }
+        if args.mode.shouldnt_overwrite()
+            && let Some(error) = creation_over_embedded_file(args.dest.slice(), sys::Tag::copyfile)
+        {
+            return Err(error);
+        }
+        let copied = match self.copy_file_inner(args) {
+            Ok(_) => Ok(()),
+            Err(err)
+                if is_missing_error(&err)
+                    && embedded_file_of_compiled_program(args.src.slice()).is_some() =>
+            {
+                Self::copy_embedded_file(&args.src, &args.dest, args.mode.shouldnt_overwrite())
+            }
+            Err(err) => Err(sys::Error {
+                errno: err.errno,
+                syscall: sys::Tag::copyfile,
+                path: args.src.slice().into(),
+                dest: args.dest.slice().into(),
+                ..Default::default()
+            }),
+        };
+        copied.inspect(|()| note_opened_for_write(args.dest.slice(), true))
+    }
+
+    fn copy_embedded_file(
+        src: &PathLike<'_>,
+        dest: &PathLike<'_>,
+        is_exclusive: bool,
+    ) -> Maybe<ret::CopyFile> {
+        let copied = (|| {
+            let file = embedded_file_of_compiled_program(src.slice())
+                .ok_or_else(|| sys::Error::from_code(E::ENOENT, sys::Tag::copyfile))?;
+            let mut dest_buf = Path::new();
+            let overwrite_flag = if is_exclusive {
+                sys::O::EXCL
+            } else {
+                sys::O::TRUNC
+            };
+            let fd = sys::open(
+                dest.slice_z(&mut dest_buf),
+                sys::O::WRONLY | sys::O::CREAT | overwrite_flag,
+                0o644,
+            )?;
+            sys::File::from_fd(fd).write_all(file.utf8_contents())
+        })();
+        copied.map_err(|err: sys::Error| sys::Error {
+            errno: err.errno,
+            syscall: sys::Tag::copyfile,
+            path: src.slice().into(),
+            dest: dest.slice().into(),
+            ..Default::default()
+        })
+    }
+
+    /// A device has no size, so its copy is an empty file, as in libuv.
+    #[cfg(unix)]
+    fn copy_device(
+        dest: &ZStr,
+        mode: Mode,
+        copy_mode: constants::Copyfile,
+    ) -> Maybe<ret::CopyFile> {
+        if copy_mode.is_force_clone() {
+            return Err(sys::Error::from_code(E::ENOTSUP, sys::Tag::copyfile));
+        }
+        let exclusive = if copy_mode.shouldnt_overwrite() {
+            sys::O::EXCL
+        } else {
+            0
+        };
+        let dest = sys::open(dest, sys::O::CREAT | sys::O::WRONLY | exclusive, mode)?;
+        let dest = sys::File::from_fd(dest);
+        sys::ftruncate(dest.fd(), 0)?;
+        let _ = sys::fchmod(dest.fd(), mode);
+        Ok(())
+    }
+
+    /// https://github.com/libuv/libuv/pull/2233
+    /// https://github.com/pnpm/pnpm/issues/2761
+    /// https://github.com/libuv/libuv/pull/2578
+    /// https://github.com/nodejs/node/issues/34624
+    fn copy_file_inner(&mut self, args: &args::CopyFile) -> Maybe<ret::CopyFile> {
+        // TODO: do we need to fchown?
+        #[cfg(target_os = "macos")]
+        {
+            let mut src_buf = Path::new();
+            let mut dest_buf = Path::new();
+            let src = args.src.slice_z(&mut src_buf);
+            let dest = args.dest.slice_z(&mut dest_buf);
+
+            if args.mode.is_force_clone() {
+                // https://www.manpagez.com/man/2/clonefile/
+                return Maybe::<ret::CopyFile>::errno_sys_p(
+                    bun_sys::c::clonefile_rc(src, dest, 0),
+                    sys::Tag::copyfile,
+                    src,
+                )
+                .unwrap_or(Ok(()));
+            } else {
+                let stat_ = match sys::stat(src) {
+                    Ok(result) => result,
+                    Err(err) => return Err(err.with_path(src)),
+                };
+
+                if is_device(stat_.st_mode as Mode) {
+                    // A device that can't be read has no copy. A serial port must not block, nor a tty become ours.
+                    let flags = sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY;
+                    drop(sys::File::from_fd(sys::open(src, flags, 0)?));
+                    return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+                }
+                if !sys::S::ISREG(stat_.st_mode as u32) {
+                    return Err(sys::Error {
+                        errno: SystemErrno::ENOTSUP as _,
+                        syscall: sys::Tag::copyfile,
+                        ..Default::default()
+                    });
+                }
+
+                // 64 KB is about the break-even point for clonefile() to be worth it
+                // at least, on an M1 with an NVME SSD.
+                if stat_.st_size > 128 * 1024 {
+                    if !args.mode.shouldnt_overwrite() {
+                        // clonefile() will fail if it already exists
+                        let _ = sys::unlink(dest);
+                    }
+                    if Maybe::<ret::CopyFile>::errno_sys_p(
+                        bun_sys::c::clonefile_rc(src, dest, 0),
+                        sys::Tag::copyfile,
+                        src,
+                    )
+                    .is_none()
+                    {
+                        let _ = sys::chmod(dest, stat_.st_mode as u32);
+                        return Ok(());
+                    }
+                } else {
+                    let src_file = match sys::open(src, sys::O::RDONLY, 0o644) {
+                        Ok(result) => sys::File::from_fd(result),
+                        Err(err) => return Err(err.with_path(args.src.slice())),
+                    };
+                    let src_fd = src_file.fd();
+
+                    let mut flags: i32 = sys::O::CREAT | sys::O::WRONLY;
+                    if args.mode.shouldnt_overwrite() {
+                        flags |= sys::O::EXCL;
+                    }
+
+                    let dest_file = match sys::open(dest, flags, stat_.st_mode as Mode) {
+                        Ok(result) => sys::File::from_fd(result),
+                        Err(err) => return Err(err.with_path(args.dest.slice())),
+                    };
+                    let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+
+                    return Self::copy_file_using_read_write_loop(
+                        src,
+                        dest,
+                        src_fd,
+                        out.file.fd(),
+                        stat_.st_size.max(0) as usize,
+                        &mut out.wrote,
+                    );
+                }
+            }
+
+            // we fallback to copyfile() when the file is > 128 KB and clonefile fails
+            // clonefile() isn't supported on all devices
+            // nor is it supported across devices
+            let mut mode: u32 = bun_sys::c::COPYFILE_ACL | bun_sys::c::COPYFILE_DATA;
+            if args.mode.shouldnt_overwrite() {
+                mode |= bun_sys::c::COPYFILE_EXCL;
+            }
+            return Maybe::<ret::CopyFile>::errno_sys_p(
+                bun_sys::c::copyfile_rc(src, dest, mode),
+                sys::Tag::copyfile,
+                src,
+            )
+            .unwrap_or(Ok(()));
+        }
+
+        #[cfg(target_os = "freebsd")]
+        {
+            let mut src_buf = Path::new();
+            let mut dest_buf = Path::new();
+            let src = args.src.slice_z(&mut src_buf);
+            let dest = args.dest.slice_z(&mut dest_buf);
+
+            if args.mode.is_force_clone() {
+                return Err(sys::Error {
+                    errno: SystemErrno::EOPNOTSUPP as _,
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+
+            let src_file = match sys::open(src, sys::O::RDONLY, 0) {
+                Ok(result) => sys::File::from_fd(result),
+                Err(err) => return Err(err.with_path(args.src.slice())),
+            };
+            let src_fd = src_file.fd();
+
+            let stat_ = match sys::fstat(src_fd) {
+                Ok(result) => result,
+                Err(err) => return Err(err),
+            };
+            if is_device(stat_.st_mode as Mode) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
+            if !sys::S::ISREG(stat_.st_mode as u32) {
+                return Err(sys::Error {
+                    errno: SystemErrno::EOPNOTSUPP as _,
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+
+            let mut flags: i32 = sys::O::CREAT | sys::O::WRONLY;
+            if args.mode.shouldnt_overwrite() {
+                flags |= sys::O::EXCL;
+            }
+            let dest_file = sys::File::from_fd(sys::open(dest, flags, stat_.st_mode as Mode)?);
+            let dest_fd = dest_file.fd();
+
+            // Don't O_TRUNC at open: if src and dest resolve to the same
+            // inode, that would zero the file before the first read. Match
+            // Node by checking inodes after both are open and refusing.
+            if let Ok(dst_stat) = sys::fstat(dest_fd) {
+                if stat_.st_ino == dst_stat.st_ino && stat_.st_dev == dst_stat.st_dev {
+                    return Err(sys::Error {
+                        errno: SystemErrno::EINVAL as _,
+                        syscall: sys::Tag::copyfile,
+                        path: args.src.slice().into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            let _ = sys::ftruncate(dest_fd, 0);
+
+            // FreeBSD 13+ has copy_file_range(2). Try the kernel-side copy
+            // first; fall back to read/write on cross-device or unsupported
+            // fd types.
+            'cfr: loop {
+                // No offsets so the kernel advances the file's seek position, keeping the
+                // read/write fallback (which uses the seek position) coherent if we ever
+                // break mid-loop.
+                let rc: isize = sys::freebsd::copy_file_range(
+                    src_fd.native(),
+                    None,
+                    dest_fd.native(),
+                    None,
+                    (i32::MAX - 1) as usize,
+                    0,
+                );
+                match sys::get_errno(rc) {
+                    E::SUCCESS => {
+                        if rc == 0 {
+                            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+                            return Ok(());
+                        }
+                    }
+                    E::EINTR => continue,
+                    E::EXDEV | E::EINVAL | E::EOPNOTSUPP | E::EBADF => break 'cfr,
+                    e => {
+                        let _ = sys::unlink(dest);
+                        return Err(sys::Error {
+                            errno: e as _,
+                            syscall: sys::Tag::copyfile,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            let mut wrote: u64 = 0;
+            if let Err(err) = Self::copy_file_using_read_write_loop(
+                src,
+                dest,
+                src_fd,
+                dest_fd,
+                stat_.st_size.max(0) as usize,
+                &mut wrote,
+            ) {
+                let _ = sys::unlink(dest);
+                return Err(err);
+            }
+            let _ = sys::fchmod(dest_fd, stat_.st_mode as Mode);
+            return Ok(());
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut src_buf = Path::new();
+            let mut dest_buf = Path::new();
+            let src = args.src.slice_z(&mut src_buf);
+            let dest = args.dest.slice_z(&mut dest_buf);
+
+            let src_file = sys::File::from_fd(sys::open(src, sys::O::RDONLY, 0o644)?);
+            let src_fd = src_file.fd();
+
+            let stat_ = sys::fstat(src_fd)?;
+
+            if is_device(stat_.st_mode as Mode) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
+            if !sys::S::ISREG(stat_.st_mode as u32) {
+                return Err(sys::Error {
+                    errno: SystemErrno::ENOTSUP as _,
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+
+            let mut flags: i32 = sys::O::CREAT | sys::O::WRONLY;
+            if args.mode.shouldnt_overwrite() {
+                flags |= sys::O::EXCL;
+            }
+
+            let dest_file = sys::File::from_fd(sys::open(dest, flags, stat_.st_mode as Mode)?);
+            let dest_fd = dest_file.fd();
+
+            let mut size: usize = stat_.st_size.max(0) as usize;
+
+            // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
+            if args.mode.is_force_clone() {
+                if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
+                    sys::linux::ioctl_ficlone(dest_fd, src_fd),
+                    sys::Tag::ioctl_ficlone,
+                    dest,
+                ) {
+                    drop(dest_file);
+                    // This is racey, but it's the best we can do
+                    let _ = sys::unlink(dest);
+                    return err;
+                }
+                let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
+                return Ok(());
+            }
+
+            // If we know it's a regular file and ioctl_ficlone is available, attempt to use it.
+            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+                let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
+                if rc == 0 {
+                    let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
+                    return Ok(());
+                }
+                // If this fails for any reason, we say it's disabled
+                // We don't want to add the system call overhead of running this function on a lot of files that don't support it
+                sys::copy_file::disable_ioctl_ficlone();
+            }
+
+            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+
+            let mut offsets = sys::linux::CopyOffsets::default();
+
+            if !sys::copy_file::can_use_copy_file_range_syscall() {
+                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
+                    src,
+                    dest,
+                    src_fd,
+                    dest_fd,
+                    size,
+                    &mut out.wrote,
+                );
+            }
+
+            if size == 0 {
+                // copy until EOF
+                loop {
+                    // Linux Kernel 5.3 or later
+                    // Not supported in gVisor
+                    let written = sys::linux::copy_file_range(
+                        src_fd.native(),
+                        dest_fd.native(),
+                        Some(&mut offsets),
+                        sys::page_size(),
+                        0,
+                    );
+                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
+                        written,
+                        sys::Tag::copy_file_range,
+                        dest,
+                    ) {
+                        match err.get_errno() {
+                            E::EINTR => continue,
+                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
+                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
+                                    sys::copy_file::disable_copy_file_range_syscall();
+                                }
+                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
+                            }
+                            _ => return err,
+                        }
+                    }
+                    // wrote zero bytes means EOF
+                    if written == 0 {
+                        break;
+                    }
+                    out.wrote = out.wrote.saturating_add(written as u64);
+                }
+            } else {
+                while size > 0 {
+                    let written = sys::linux::copy_file_range(
+                        src_fd.native(),
+                        dest_fd.native(),
+                        Some(&mut offsets),
+                        size,
+                        0,
+                    );
+                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
+                        written,
+                        sys::Tag::copy_file_range,
+                        dest,
+                    ) {
+                        match err.get_errno() {
+                            E::EINTR => continue,
+                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
+                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
+                                    sys::copy_file::disable_copy_file_range_syscall();
+                                }
+                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
+                            }
+                            _ => return err,
+                        }
+                    }
+                    if written == 0 {
+                        break;
+                    }
+                    out.wrote = out.wrote.saturating_add(written as u64);
+                    size = size.saturating_sub(written as usize);
+                }
+            }
+
+            return Ok(());
+        }
+
+        #[cfg(windows)]
+        {
+            let src = sys::long_path(args.src.slice(), sys::Tag::copyfile)?;
+            let dest = sys::long_path(args.dest.slice(), sys::Tag::copyfile)?;
+            if let Err(err) = windows::CopyFileW(&src, &dest, args.mode.shouldnt_overwrite()) {
+                return Self::should_ignore_ebusy(
+                    &args.src,
+                    &args.dest,
+                    Err(sys::Error::from_win32(err, sys::Tag::copyfile)),
+                );
+            }
+            return Ok(());
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "android",
+            windows
+        )))]
+        compile_error!("unsupported platform for copy_file_inner");
+    }
+
+    pub(crate) fn exists(&mut self, args: &args::Exists, _: Flavor) -> Maybe<ret::Exists> {
+        // NOTE: exists cannot return an error
+        let Some(path) = &args.path else {
+            return Ok(false);
+        };
+
+        let holds_path = |graph: &bun_standalone_graph::Graph| {
+            graph.contains_file(path.slice()) || graph.find_dir(path.slice())
+        };
+        if graph_before_disk(path.slice()).is_some_and(holds_path) {
+            return Ok(true);
+        }
+
+        let os_path = path.os_path_kernel32(sys::Tag::access);
+        Ok(os_path.is_ok_and(|it| sys::exists_os_path(&it, false))
+            || (graph_may_answer_for(path.slice())
+                && (graph_after_disk(path.slice()).is_some_and(holds_path)
+                    || is_source_path(path.slice()))))
+    }
+
+    pub(crate) fn chown(&mut self, args: &args::Chown, _: Flavor) -> Maybe<ret::Chown> {
+        if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::chown) {
+            return Err(error);
+        }
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        sys::chown(path, args.uid, args.gid)
+    }
+
+    pub(crate) fn chmod(&mut self, args: &args::Chmod, _: Flavor) -> Maybe<ret::Chmod> {
+        if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::chmod) {
+            return Err(error);
+        }
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        sys::chmod(path, args.mode).map_err(|err| err.with_path(args.path.slice()))
+    }
+
+    pub(crate) fn fchmod(&mut self, args: &args::FChmod, _: Flavor) -> Maybe<ret::Fchmod> {
+        sys::fchmod(args.fd, args.mode)
+    }
+
+    pub(crate) fn fchown(&mut self, args: &args::Fchown, _: Flavor) -> Maybe<ret::Fchown> {
+        sys::fchown(args.fd, args.uid, args.gid)
+    }
+
+    pub(crate) fn fdatasync(&mut self, args: &args::FdataSync, _: Flavor) -> Maybe<ret::Fdatasync> {
+        sys::fdatasync(args.fd)
+    }
+
+    #[inline]
+    pub(crate) fn fstat(&mut self, args: &args::Fstat, _: Flavor) -> Maybe<ret::Fstat> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if sys::IS_FSTATX_DIRECT.load(Ordering::Relaxed) {
+            return match sys::fstatx(args.fd, sys::STATX_MASK_FOR_STATS) {
+                Ok(result) => Ok(Stats::init(&result, args.stats_kind)),
+                Err(err) => Err(err),
+            };
+        }
+        fstat_without_statx(args)
+    }
+
+    pub(crate) fn fsync(&mut self, args: &args::Fsync, _: Flavor) -> Maybe<ret::Fsync> {
+        sys::fsync(args.fd)
+    }
+
+    pub(crate) fn ftruncate(&mut self, args: &args::FTruncate, _: Flavor) -> Maybe<ret::Ftruncate> {
+        sys::ftruncate(args.fd, args.len.unwrap_or(0) as i64)
+    }
+
+    pub(crate) fn futimes(&mut self, args: &args::Futimes, _: Flavor) -> Maybe<ret::Futimes> {
+        match sys::futimens(args.fd, args.atime, args.mtime) {
+            // `err.syscall` must be node's operation name, not `futimens(2)`.
+            Err(mut err) => {
+                err.syscall = sys::Tag::futime;
+                Err(err)
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn lchmod(&mut self, args: &args::LCHmod, _: Flavor) -> Maybe<ret::Lchmod> {
+        #[cfg(windows)]
+        {
+            let _ = args;
+            return Err(sys::Error::todo());
+        }
+        #[cfg(target_os = "android")]
+        {
+            // bionic has no lchmod(); symlink modes are meaningless on Linux
+            // anyway. Match glibc's stub behaviour.
+            return Err(sys::Error {
+                errno: E::EOPNOTSUPP as _,
+                syscall: sys::Tag::lchmod,
+                path: args.path.slice().into(),
+                ..Default::default()
+            });
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
+        {
+            let path = args.path.slice_z(&mut self.sync_error_buf);
+            match sys::lchmod(path, args.mode) {
+                Err(err) => Err(err.with_path(args.path.slice())),
+                Ok(_) => Ok(()),
+            }
+        }
+    }
+
+    pub(crate) fn lchown(&mut self, args: &args::LChown, _: Flavor) -> Maybe<ret::Lchown> {
+        if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::lchown) {
+            return Err(error);
+        }
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        match sys::lchown(path, args.uid, args.gid) {
+            Err(err) => Err(err.with_path(args.path.slice())),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn link(&mut self, args: &args::Link, _: Flavor) -> Maybe<ret::Link> {
+        if let Some(error) =
+            creation_in_executable(args.new_path.slice(), sys::Tag::link, E::EEXIST)
+                .or_else(|| creation_over_embedded_file(args.new_path.slice(), sys::Tag::link))
+        {
+            return Err(error);
+        }
+        // A link does not lead from one file system to another.
+        let old = args.old_path.slice();
+        if is_in_executable(old) || is_source_path_in_executable(old) {
+            return Err(sys::Error::from_code(E::EXDEV, sys::Tag::link)
+                .with_path_dest(args.old_path.slice(), args.new_path.slice()));
+        }
+        let mut to_buf = Path::new();
+        let from = args.old_path.slice_z(&mut self.sync_error_buf);
+        let to = args.new_path.slice_z(&mut to_buf);
+        sys::link(from, to)
+            .map_err(|err| err.with_path_dest(args.old_path.slice(), args.new_path.slice()))
+    }
+
+    pub(crate) fn lstat(&mut self, args: &args::Lstat, _: Flavor) -> Maybe<ret::Lstat> {
+        self.stat_path(args, FollowSymlink::No)
+    }
+
+    pub(crate) fn mkdir(&mut self, args: &args::Mkdir, _: Flavor) -> Maybe<ret::Mkdir> {
+        if let Some(graph) = graph_before_disk(args.path.slice()) {
+            let path = args.path.slice();
+            if args.recursive && graph.find_dir(path) {
+                return Ok(StringOrUndefined::None);
+            }
+            // `mkdir -p` makes the folders above too, so the first one that is missing is what the system refuses.
+            let errno = if graph.contains_file(path) || graph.find_dir(path) {
+                E::EEXIST
+            } else {
+                E::EROFS
+            };
+            let error = match args.recursive {
+                true => Some(sys::Error::from_code(errno, sys::Tag::mkdir).with_path(path)),
+                false => creation_in_executable(path, sys::Tag::mkdir, E::EEXIST),
+            };
+            return Err(error.expect("the path is under the root of the executable"));
+        }
+        if args.path.slice().is_empty() {
+            return Err(sys::Error {
+                errno: E::ENOENT as _,
+                syscall: sys::Tag::mkdir,
+                path: b"".as_slice().into(),
+                ..Default::default()
+            });
+        }
+        if args.recursive {
+            self.mkdir_recursive(args)
+        } else {
+            self.mkdir_non_recursive(args)
+        }
+    }
+
+    // Node doesn't absolute the path so we don't have to either
+    pub(crate) fn mkdir_non_recursive(&mut self, args: &args::Mkdir) -> Maybe<ret::Mkdir> {
+        if let Some(error) = folder_creation_error(args.path.slice()) {
+            return Err(error);
+        }
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        match sys::mkdir(path, args.mode) {
+            Ok(_) => Ok(StringOrUndefined::None),
+            Err(err) => Err(err.with_path(args.path.slice())),
+        }
+    }
+
+    pub(crate) fn mkdir_recursive(&mut self, args: &args::Mkdir) -> Maybe<ret::Mkdir> {
+        self.mkdir_recursive_impl::<()>(args, &mut ())
+    }
+
+    pub(crate) fn mkdir_recursive_impl<Ctx: MkdirCtx>(
+        &mut self,
+        args: &args::Mkdir,
+        ctx: &mut Ctx,
+    ) -> Maybe<ret::Mkdir> {
+        if let Some(error) = folder_creation_error(args.path.slice()) {
+            return Err(error);
+        }
+        let path: &OSPathSliceZ = &args.path.os_path_kernel32(sys::Tag::mkdir)?;
+        if args.always_return_none {
+            self.mkdir_recursive_os_path_impl::<Ctx, false>(ctx, path, args.mode)
+        } else {
+            self.mkdir_recursive_os_path_impl::<Ctx, true>(ctx, path, args.mode)
+        }
+    }
+
+    pub(crate) fn mkdir_recursive_os_path(
+        &mut self,
+        path: &OSPathSliceZ,
+        mode: Mode,
+        return_path: bool,
+    ) -> Maybe<ret::Mkdir> {
+        if return_path {
+            self.mkdir_recursive_os_path_impl::<(), true>(&mut (), path, mode)
+        } else {
+            self.mkdir_recursive_os_path_impl::<(), false>(&mut (), path, mode)
+        }
+    }
+
+    fn mkdir_found_existing(&mut self, path: &OSPathSliceZ, err: &sys::Error) -> Maybe<ret::Mkdir> {
+        // if is a directory, OK. otherwise failure
+        if matches!(directory_exists_at_os_path(FD::INVALID, path), Ok(true)) {
+            return Ok(StringOrUndefined::None);
+        }
+        Err(sys::Error {
+            errno: err.errno,
+            syscall: sys::Tag::mkdir,
+            path: path_to_show(path).as_bytes().into(),
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn mkdir_recursive_os_path_impl<Ctx: MkdirCtx, const RETURN_PATH: bool>(
+        &mut self,
+        ctx: &mut Ctx,
+        path: &OSPathSliceZ,
+        mode: Mode,
+    ) -> Maybe<ret::Mkdir> {
+        // First, attempt to create the desired directory
+        // If that fails, then walk back up the path until we have a match
+        match mkdir_os_path(path, mode) {
+            Err(err) => match err.get_errno() {
+                // `mkpath_np` in macOS also checks for `EISDIR`.
+                // it is unclear if macOS lies about if the existing item is
+                // a directory or not, so it is checked.
+                E::EISDIR | E::EEXIST => {
+                    return self.mkdir_found_existing(path, &err);
+                }
+                // continue
+                E::ENOENT => {
+                    if path.is_empty() {
+                        return Err(err);
+                    }
+                }
+                _ => return Err(err.with_path(&path_to_show(path))),
+            },
+            Ok(_) => {
+                ctx.on_create_dir(path);
+                if !RETURN_PATH {
+                    return Ok(StringOrUndefined::None);
+                }
+                return Ok(StringOrUndefined::String(BunString::create_from_os_path(
+                    &path[..],
+                )));
+            }
+        }
+
+        let mut parent = OSPath::new();
+        let is_sep_at = |&at: &usize| paths::is_sep(path[at]);
+        let after_root = paths::root(&path[..]).len().max(1);
+
+        // iterate backwards until creating the directory works successfully
+        let mut first_match = 0;
+        for end in (after_root..path.len()).rev().filter(is_sep_at) {
+            parent.set(&path[..end]);
+            match mkdir_os_path(&parent, mode) {
+                Ok(()) => ctx.on_create_dir(&parent),
+                Err(err) => match err.get_errno() {
+                    E::ENOENT => continue,
+                    // On Windows, this may happen if trying to mkdir replacing a file
+                    E::EEXIST
+                        if cfg!(windows)
+                            && matches!(
+                                directory_exists_at_os_path(FD::INVALID, &parent),
+                                Ok(false)
+                            ) =>
+                    {
+                        let err = sys::Error::from_code(E::ENOTDIR, sys::Tag::mkdir);
+                        return Err(err.with_path(&path_to_show(path)));
+                    }
+                    // Handle race condition
+                    E::EEXIST => {}
+                    _ => return Err(err.with_path(&path_to_show(&parent))),
+                },
+            }
+            first_match = end;
+            break;
+        }
+
+        // after we find one that works, we go forward _after_ the first working directory
+        for end in (after_root.max(first_match + 1)..path.len()).filter(is_sep_at) {
+            parent.set(&path[..end]);
+            match mkdir_os_path(&parent, mode) {
+                Ok(()) => ctx.on_create_dir(&parent),
+                Err(err) if err.get_errno() == E::EEXIST => {}
+                Err(err) => return Err(err.with_path(&path_to_show(path))),
+            }
+        }
+
+        if let Err(err) = mkdir_os_path(path, mode)
+            && err.get_errno() != E::EEXIST
+        {
+            return Err(err.with_path(&path_to_show(path)));
+        }
+
+        ctx.on_create_dir(path);
+        if !RETURN_PATH {
+            return Ok(StringOrUndefined::None);
+        }
+        Ok(StringOrUndefined::String(BunString::create_from_os_path(
+            &path[..first_match],
+        )))
+    }
+
+    pub(crate) fn mkdtemp(
+        &mut self,
+        args: &args::MkdirTemp,
+        flavor: Flavor,
+    ) -> Maybe<ret::Mkdtemp> {
+        if let Some(error) =
+            creation_in_executable(args.prefix.slice(), sys::Tag::mkdtemp, E::EROFS)
+        {
+            return Err(error);
+        }
+        let prefix_slice = args.prefix.slice();
+        // Node rejects an empty prefix with EINVAL (its snprintf builds a
+        // five-X template here); otherwise we'd create a random dir in cwd.
+        if prefix_slice.is_empty() {
+            return Err(sys::Error {
+                errno: SystemErrno::EINVAL as _,
+                syscall: sys::Tag::mkdtemp,
+                path: [b'X'; 5].into(),
+                ..Default::default()
+            });
+        }
+        let template = || [prefix_slice, b"XXXXXX\0"].concat();
+
+        let mut name = template();
+        #[cfg(windows)]
+        let result = windows::mkdtemp(&mut name, bun_boringssl_sys::rand_bytes);
+        #[cfg(not(windows))]
+        let result = sys::mkdtemp(&mut name);
+        match result {
+            Ok(name) => Ok(encode_path_result(name, args.encoding)),
+            // As Node, whose async forms name what libc tried.
+            Err(err) if flavor == Flavor::Sync || cfg!(windows) => {
+                Err(err.with_path(ZStr::from_slice_with_nul(&template()).as_bytes()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn open(&mut self, args: &args::Open, _: Flavor) -> Maybe<ret::Open> {
+        let is_write = args.flags.as_int() & FLAGS_OF_WRITES != 0;
+        let named = &args.path;
+        if let Some(error) = refuse_open_for_write(named.slice(), args.flags.as_int()) {
+            return Err(error);
+        }
+        let path = if cfg!(windows) && named.slice() == b"/dev/null" {
+            bun_core::zstr!("\\\\.\\NUL")
+        } else if let Some(path) = &args.path_with_drive {
+            path
+        } else {
+            named.slice_z(&mut self.sync_error_buf)
+        };
+        match sys::open(path, args.flags.as_int(), args.mode) {
+            Err(err) if is_missing_error(&err) && compiled_program_graph().is_some() => {
+                open_embedded_path(args.flags.as_int(), path.as_bytes())
+                    .unwrap_or_else(|| Err(err.with_path(args.path.slice())))
+            }
+            Err(err) => Err(err.with_path(args.path.slice())),
+            Ok(fd) => {
+                if is_write {
+                    let is_whole = args.flags.as_int() & sys::O::TRUNC != 0;
+                    note_opened_for_write(named.slice(), is_whole);
+                }
+                Ok(fd)
+            }
+        }
+        .map(sys::File::from_fd)
+    }
+
+    fn read_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
+        debug_assert!(args.position.is_none());
+        // `ArrayBuffer` is a `Copy` descriptor over JSC-owned heap bytes; copy the
+        // descriptor locally and use the existing safe `byte_slice_mut` accessor
+        // instead of rebuilding a `&mut [u8]` from a `&[u8]` borrow by hand.
+        let mut view = *args.buffer;
+        let mut buf = view.byte_slice_mut();
+        let off = (args.offset as usize).min(buf.len());
+        buf = &mut buf[off..];
+        let l = (args.length as usize).min(buf.len());
+        buf = &mut buf[..l];
+        match read_descriptor(args.fd, BorrowedBuf::from(buf).unfilled()) {
+            Err(err) => Err(err),
+            Ok(amt) => Ok(ret::Read {
+                bytes_read: amt as u64,
+            }),
+        }
+    }
+
+    fn pread_inner(&mut self, args: &args::Read, position: i64) -> Maybe<ret::Read> {
+        // See `read_inner` — copy the `ArrayBuffer` descriptor and use its safe accessor.
+        let mut view = *args.buffer;
+        let mut buf = view.byte_slice_mut();
+        let off = (args.offset as usize).min(buf.len());
+        buf = &mut buf[off..];
+        let l = (args.length as usize).min(buf.len());
+        buf = &mut buf[..l];
+        match sys::pread(args.fd, buf, position) {
+            Err(err) => Err(sys::Error {
+                errno: err.errno,
+                fd: args.fd,
+                syscall: sys::Tag::read,
+                ..Default::default()
+            }),
+            Ok(amt) => Ok(ret::Read {
+                bytes_read: amt as u64,
+            }),
+        }
+    }
+
+    pub(crate) fn read(&mut self, args: &args::Read, _: Flavor) -> Maybe<ret::Read> {
+        let len1 = args.buffer.slice().len();
+        let len2 = args.length;
+        if len1 == 0 || len2 == 0 {
+            return Ok(ret::Read { bytes_read: 0 });
+        }
+        if let Some(position) = args.position {
+            self.pread_inner(args, position)
+        } else {
+            self.read_inner(args)
+        }
+    }
+
+    pub(crate) fn readv(&mut self, args: &args::Readv, _: Flavor) -> Maybe<ret::Readv> {
+        if args.buffers.writable().is_empty() {
+            return Ok(ret::Readv { bytes_read: 0 });
+        }
+        if let Some(position) = args.position {
+            self.preadv_inner(args, position)
+        } else {
+            self.readv_inner(args)
+        }
+    }
+
+    pub(crate) fn writev(&mut self, args: &args::Writev, _: Flavor) -> Maybe<ret::Writev> {
+        if args.buffers.readable().is_empty() {
+            return Ok(ret::Writev { bytes_written: 0 });
+        }
+        if let Some(position) = args.position {
+            self.pwritev_inner(args, position)
+        } else {
+            self.writev_inner(args)
+        }
+    }
+
+    pub(crate) fn write(&mut self, args: &args::Write, _: Flavor) -> Maybe<ret::Write> {
+        if let Some(position) = args.position {
+            self.pwrite_inner(args, position)
+        } else {
+            self.write_inner(args)
+        }
+    }
+
+    fn write_inner(&mut self, args: &args::Write) -> Maybe<ret::Write> {
+        let mut buf = args.buffer.slice();
+        let off = (args.offset as usize).min(buf.len());
+        buf = &buf[off..];
+        let l = (args.length as usize).min(buf.len());
+        buf = &buf[..l];
+        match sys::write(args.fd, buf) {
+            Err(err) => Err(err),
+            Ok(amt) => Ok(ret::Write {
+                bytes_written: amt as u64,
+            }),
+        }
+    }
+
+    fn pwrite_inner(&mut self, args: &args::Write, position: i64) -> Maybe<ret::Write> {
+        let mut buf = args.buffer.slice();
+        let off = (args.offset as usize).min(buf.len());
+        buf = &buf[off..];
+        let l = (args.length as usize).min(buf.len());
+        buf = &buf[..l];
+        match sys::pwrite(args.fd, buf, position) {
+            Err(err) => Err(sys::Error {
+                errno: err.errno,
+                fd: args.fd,
+                syscall: sys::Tag::write,
+                ..Default::default()
+            }),
+            Ok(amt) => Ok(ret::Write {
+                bytes_written: amt as u64,
+            }),
+        }
+    }
+
+    fn preadv_inner(&mut self, args: &args::Readv, position: u64) -> Maybe<ret::Readv> {
+        let bufs = args.buffers.writable();
+        // libuv `uv__fs_read`: cap `nbufs` at IOV_MAX and issue one syscall.
+        let bufs = &bufs[..bufs.len().min(IOV_MAX)];
+        match sys::preadv(args.fd, bufs, position as i64) {
+            Err(err) => Err(err),
+            Ok(amt) => Ok(ret::Readv {
+                bytes_read: amt as u64,
+            }),
+        }
+    }
+
+    fn readv_inner(&mut self, args: &args::Readv) -> Maybe<ret::Readv> {
+        let bufs = args.buffers.writable();
+        // libuv `uv__fs_read`: cap `nbufs` at IOV_MAX and issue one syscall.
+        let bufs = &bufs[..bufs.len().min(IOV_MAX)];
+        #[cfg(not(windows))]
+        let read = bun_standalone_graph::read_descriptor(args.fd, || sys::readv(args.fd, bufs));
+        #[cfg(windows)]
+        let read = sys::readv(args.fd, bufs);
+        match read {
+            Err(err) => Err(err),
+            Ok(amt) => Ok(ret::Readv {
+                bytes_read: amt as u64,
+            }),
+        }
+    }
+
+    fn pwritev_inner(&mut self, args: &args::Writev, position: u64) -> Maybe<ret::Write> {
+        let mut position = position as i64;
+        // libuv `uv__fs_write_all`: loop IOV_MAX-sized batches until every
+        // buffer is written; an error after the first batch returns the
+        // accumulated total instead of the error.
+        let mut remaining = args.buffers.readable();
+        let mut total: u64 = 0;
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(IOV_MAX);
+            let chunk = &remaining[..chunk_len];
+            match sys::pwritev(args.fd, chunk, position) {
+                Err(err) if total == 0 => return Err(err),
+                Err(_) => break,
+                Ok(0) => break,
+                Ok(amt) => {
+                    total += amt as u64;
+                    position = position.wrapping_add(amt as i64);
+                    let chunk_capacity: usize = chunk.iter().map(sys::IoVec::size).sum();
+                    if amt < chunk_capacity {
+                        break;
+                    }
+                    remaining = &remaining[chunk_len..];
+                }
+            }
+        }
+        Ok(ret::Write {
+            bytes_written: total,
+        })
+    }
+
+    fn writev_inner(&mut self, args: &args::Writev) -> Maybe<ret::Write> {
+        // libuv `uv__fs_write_all`: loop IOV_MAX-sized batches until every
+        // buffer is written; an error after the first batch returns the
+        // accumulated total instead of the error.
+        let mut remaining = args.buffers.readable();
+        let mut total: u64 = 0;
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(IOV_MAX);
+            let chunk = &remaining[..chunk_len];
+            match sys::writev(args.fd, chunk) {
+                Err(err) if total == 0 => return Err(err),
+                Err(_) => break,
+                Ok(0) => break,
+                Ok(amt) => {
+                    total += amt as u64;
+                    let chunk_capacity: usize = chunk.iter().map(sys::IoVec::size).sum();
+                    if amt < chunk_capacity {
+                        break;
+                    }
+                    remaining = &remaining[chunk_len..];
+                }
+            }
+        }
+        Ok(ret::Write {
+            bytes_written: total,
+        })
+    }
+
+    pub(crate) fn readdir(&mut self, args: &args::Readdir, flavor: Flavor) -> Maybe<ret::Readdir> {
+        if flavor != Flavor::Sync && args.recursive {
+            debug_assert!(
+                standalone_module_graph()
+                    .is_some_and(|graph| graph.owns_directory(args.path.slice())),
+                "async recursive readdir must go through AsyncReaddirRecursiveTask"
+            );
+        }
+        let maybe = match args.tag() {
+            ret::ReaddirTag::Buffers => Self::readdir_inner::<Box<[u8]>>(
+                &mut self.sync_error_buf,
+                args,
+                args.recursive,
+                flavor,
+            ),
+            ret::ReaddirTag::WithFileTypes => Self::readdir_inner::<Dirent>(
+                &mut self.sync_error_buf,
+                args,
+                args.recursive,
+                flavor,
+            ),
+            ret::ReaddirTag::Files => Self::readdir_inner::<BunString>(
+                &mut self.sync_error_buf,
+                args,
+                args.recursive,
+                flavor,
+            ),
+        };
+        match maybe {
+            Err(err) => Err(sys::Error {
+                syscall: sys::Tag::scandir,
+                errno: match err.get_errno() {
+                    E::ENOENT if is_file_of_compiled_program(args.path.slice()) => E::ENOTDIR as _,
+                    _ => err.errno,
+                },
+                path: args.path.slice().into(),
+                ..Default::default()
+            }),
+            Ok(result) => Ok(result),
+        }
+    }
+
+    fn readdir_with_entries<T: ReaddirEntry>(
+        args: &args::Readdir,
+        fd: FD,
+        basename: &ZStr,
+        entries: &mut Vec<T>,
+    ) -> Maybe<()> {
+        // On Windows, String and Dirent results are made from the UTF-16 names.
+        #[cfg(windows)]
+        if T::IS_U16 {
+            return Self::readdir_with_entries_u16::<T>(args, fd, basename, entries);
+        }
+
+        let mut dirent_path = BunString::DEAD;
+
+        let mut iterator = DirIterator::iterate(fd);
+        loop {
+            let current = match iterator.next() {
+                Err(err) => return Err(err.with_path(args.path.slice())),
+                Ok(None) => break,
+                Ok(Some(ent)) => ent,
+            };
+
+            if T::IS_DIRENT && dirent_path.is_empty() {
+                dirent_path = webcore::encoding::to_bun_string(
+                    match &args.path {
+                        PathLike::Joined(path) => &path.written,
+                        _ => basename,
+                    },
+                    args.encoding,
+                );
+            }
+
+            let utf8_name = current.name.slice_u8();
+            // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
+            // fall back to lstat to determine the real file kind.
+            let kind = if T::IS_DIRENT && current.kind() == sys::FileKind::Unknown {
+                match sys::lstatat(fd, current.name.as_zstr()) {
+                    Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
+                    Err(_) => current.kind(),
+                }
+            } else {
+                current.kind()
+            };
+            T::append_entry(entries, utf8_name, &dirent_path, kind, args.encoding);
+        }
+
+        Ok(())
+    }
+
+    /// Windows UTF-16 arm of `readdir_with_entries`.
+    /// Only reachable when `T::IS_U16` (String/Dirent); Buffer is `IS_U16 = false`.
+    #[cfg(windows)]
+    fn readdir_with_entries_u16<T: ReaddirEntry>(
+        args: &args::Readdir,
+        fd: FD,
+        basename: &ZStr,
+        entries: &mut Vec<T>,
+    ) -> Maybe<()> {
+        let mut dirent_path = BunString::DEAD;
+
+        let mut iterator = DirIterator::iterate(fd);
+
+        loop {
+            let current = match iterator.next() {
+                Err(err) => return Err(err.with_path(args.path.slice())),
+                Ok(None) => break,
+                Ok(Some(ent)) => ent,
+            };
+
+            if T::IS_DIRENT && dirent_path.is_empty() {
+                dirent_path =
+                    webcore::encoding::to_bun_string(&path_to_show(basename), args.encoding);
+            }
+
+            let utf16_name = current.name.slice();
+            // The u16 Dirent arm uses `current.kind()`
+            // directly — no lstatat fallback (NTFS never returns DT_UNKNOWN).
+            T::append_entry_w(
+                entries,
+                utf16_name,
+                &dirent_path,
+                current.kind(),
+                args.encoding,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Gone or not enterable since the parent listed it. Reading a gone directory gives ENOENT too.
+    fn readdir_skips_subdir(errno: E) -> bool {
+        matches!(errno, E::ENOENT | E::ENOTDIR | E::EPERM)
+    }
+
+    /// `subdir` is the path below the root of the directory that failed, unless that is the root itself.
+    fn readdir_error(root: &[u8], subdir: Option<&ZStr>, err: &sys::Error) -> sys::Error {
+        match subdir {
+            None => err.with_path(root),
+            Some(subdir) => err.with_path(&Path::join(&[root, subdir])),
+        }
+    }
+
+    fn readdir_open(atfd: FD, path: &ZStr) -> Maybe<FD> {
+        #[cfg(not(windows))]
+        return sys::openat(atfd, path, sys::O::DIRECTORY | sys::O::RDONLY, 0);
+        // the plain Windows open wrapper does not pass iterable=true
+        #[cfg(windows)]
+        sys::open_dir_at_windows_a(
+            atfd,
+            path.as_bytes(),
+            sys::WindowsOpenDirOptions {
+                no_follow: true,
+                iterable: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn readdir_with_entries_recursive_async<T: ReaddirEntry>(
+        async_task: &AsyncReaddirRecursiveTask,
+        subdir: Option<&ZStr>,
+        entries: &mut Vec<T>,
+    ) -> Maybe<()> {
+        let root_basename = async_task.root_path.as_bytes();
+        let opened;
+        let dir: &sys::File = match subdir {
+            None => sys::File::borrow(&async_task.root_fd),
+            Some(basename) => match Self::readdir_open(async_task.root_fd, basename) {
+                Err(err) if Self::readdir_skips_subdir(err.get_errno()) => return Ok(()),
+                Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
+                Ok(fd) => {
+                    opened = sys::File::from_fd(fd);
+                    &opened
+                }
+            },
+        };
+
+        let mut iterator = DirIterator::iterate(dir.fd());
+        let below_root = subdir.map_or(&b""[..], ZStr::as_bytes);
+        let mut dirent_path = BunString::EMPTY;
+        let mut entry_path = Path::from(below_root);
+
+        loop {
+            let current = match iterator.next() {
+                Ok(Some(ent)) => ent,
+                Ok(None) => break,
+                Err(err) if subdir.is_some() && Self::readdir_skips_subdir(err.get_errno()) => {
+                    break;
+                }
+                Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
+            };
+            let utf8_name = current.name.slice_u8();
+
+            let name_to_copy_z: &ZStr = &entry_path.push_scoped(utf8_name);
+            let name_to_copy = name_to_copy_z.as_bytes();
+
+            // Track effective kind - may be resolved from .unknown via stat
+            let mut effective_kind = current.kind();
+
+            'enqueue: {
+                match current.kind() {
+                    // a symlink might be a directory or might not be
+                    // if it's not a directory, the task will fail at that point.
+                    sys::FileKind::SymLink |
+                    // we know for sure it's a directory
+                    sys::FileKind::Directory => {
+                        // if the name is too long, we can't enqueue it regardless
+                        // the operating system would just return ENAMETOOLONG
+                        //
+                        // Technically, we could work around that due to the
+                        // usage of openat, but then we risk leaving too many
+                        // file descriptors open.
+                        if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
+                        async_task.enqueue(name_to_copy_z);
+                    }
+                    // Some filesystems (e.g., Docker bind mounts, FUSE, NFS) return
+                    // DT_UNKNOWN for d_type. Use lstatat to determine the actual type.
+                    sys::FileKind::Unknown => {
+                        if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
+                        // Lazy stat to determine the actual kind (lstatat to not follow symlinks)
+                        match sys::lstatat(dir, current.name.as_zstr()) {
+                            Ok(st) => {
+                                let real_kind = sys::kind_from_mode(st.st_mode as Mode);
+                                effective_kind = real_kind;
+                                if matches!(real_kind, sys::FileKind::Directory | sys::FileKind::SymLink) {
+                                    async_task.enqueue(name_to_copy_z);
+                                }
+                            }
+                            Err(_) => {} // Skip entries we can't stat
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if T::IS_DIRENT && dirent_path.is_empty() {
+                let joined = Path::join(&[root_basename, name_to_copy]);
+                dirent_path = BunString::clone_utf8(paths::dirname_or_root(&joined));
+            }
+            // async path: uses raw `BunString::clone_utf8` — do not apply encoding.
+            T::append_entry_recursive(
+                entries,
+                utf8_name,
+                name_to_copy,
+                &dirent_path,
+                effective_kind,
+                async_task.encoding,
+                false,
+            );
+        }
+
+        Ok(())
+    }
+
+    fn readdir_with_entries_recursive_sync<T: ReaddirEntry>(
+        args: &args::Readdir,
+        root_basename: &ZStr,
+        entries: &mut Vec<T>,
+    ) -> Maybe<()> {
+        use std::collections::VecDeque;
+        // PERF: VecDeque<Vec<u8>> heap-allocates from the
+        // first push. Revisit with `smallvec`/arena once profiled.
+        let mut stack: VecDeque<Vec<u8>> = VecDeque::new();
+        // Sentinel: an empty item means "root" (handled below).
+        stack.push_back(Vec::new()); // empty == root marker (handled below)
+        let mut first_is_root = true;
+
+        let flags = sys::O::DIRECTORY | sys::O::RDONLY;
+        // all other paths are relative to the root directory, so it stays open until the end
+        let root = sys::openat(FD::cwd(), root_basename, flags, 0)
+            .map(sys::File::from_fd)
+            .map_err(|err| err.with_path(args.path.slice()))?;
+
+        let mut entry_path = Path::new();
+
+        while let Some(item) = stack.pop_front() {
+            let is_root = first_is_root && item.is_empty();
+            first_is_root = false;
+            // Without the NUL appended at the push site.
+            entry_path.set(&item[..item.len().saturating_sub(1)]);
+
+            let subdir = if is_root {
+                None
+            } else {
+                // item was stored with trailing NUL (see push site).
+                match sys::openat(root.fd(), ZStr::from_slice_with_nul(&item), flags, 0) {
+                    Ok(fd) => Some(sys::File::from_fd(fd)),
+                    Err(err) if Self::readdir_skips_subdir(err.get_errno()) => continue,
+                    // TODO: propagate file path (removed previously because it leaked the path)
+                    Err(err) => return Err(err),
+                }
+            };
+            let fd = subdir.as_ref().unwrap_or(&root).fd();
+
+            let mut iterator = DirIterator::iterate(fd);
+            let mut dirent_path = BunString::DEAD;
+
+            loop {
+                let current = match iterator.next() {
+                    Ok(Some(ent)) => ent,
+                    Ok(None) => break,
+                    Err(err) if !is_root && Self::readdir_skips_subdir(err.get_errno()) => break,
+                    Err(err) => {
+                        return Err(err.with_path(args.path.slice()));
+                    }
+                };
+                let utf8_name = current.name.slice_u8();
+
+                let name_to_copy: &[u8] = &entry_path.push_scoped(utf8_name);
+
+                // Track effective kind - may be resolved from .unknown via stat
+                let mut effective_kind = current.kind();
+
+                'enqueue: {
+                    match current.kind() {
+                        // a symlink might be a directory or might not be
+                        // if it's not a directory, the task will fail at that point.
+                        sys::FileKind::SymLink |
+                        // we know for sure it's a directory
+                        sys::FileKind::Directory => {
+                            if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
+                            // Store with trailing NUL so the next iteration can
+                            // hand it to `openat` as a `&ZStr`.
+                            let mut owned = Vec::with_capacity(name_to_copy.len() + 1);
+                            owned.extend_from_slice(name_to_copy);
+                            owned.push(0);
+                            stack.push_back(owned);
+                        }
+                        // Some filesystems (e.g., Docker bind mounts, FUSE, NFS) return
+                        // DT_UNKNOWN for d_type. Use lstatat to determine the actual type.
+                        sys::FileKind::Unknown => {
+                            if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES { break 'enqueue; }
+                            match sys::lstatat(fd, current.name.as_zstr()) {
+                                Ok(st) => {
+                                    let real_kind = sys::kind_from_mode(st.st_mode as Mode);
+                                    effective_kind = real_kind;
+                                    if matches!(real_kind, sys::FileKind::Directory | sys::FileKind::SymLink) {
+                                        let mut owned = Vec::with_capacity(name_to_copy.len() + 1);
+                                        owned.extend_from_slice(name_to_copy);
+                                        owned.push(0);
+                                        stack.push_back(owned);
+                                    }
+                                }
+                                Err(_) => {} // Skip entries we can't stat
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if T::IS_DIRENT && dirent_path.is_empty() {
+                    let joined = Path::join(&[root_basename.as_bytes(), name_to_copy]);
+                    dirent_path = webcore::encoding::to_bun_string(
+                        &path_to_show(paths::dirname_or_root(&joined)),
+                        args.encoding,
+                    );
+                }
+                // sync path: uses `webcore::encoding::to_bun_string(.., args.encoding)`.
+                T::append_entry_recursive(
+                    entries,
+                    utf8_name,
+                    name_to_copy,
+                    &dirent_path,
+                    effective_kind,
+                    args.encoding,
+                    true,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn should_throw_out_of_memory_early_for_javascript(
+        encoding: Encoding,
+        size: usize,
+        syscall: sys::Tag,
+    ) -> Option<sys::Error> {
+        // Strings & typed arrays max out at 4.7 GB.
+        // But, it's **string length**
+        // So you can load an 8 GB hex string, for example, it should be fine.
+        let adjusted_size = match encoding {
+            Encoding::Utf16le | Encoding::Ucs2 | Encoding::Utf8 => (size / 4).saturating_sub(1),
+            Encoding::Hex => (size / 2).saturating_sub(1),
+            Encoding::Base64 | Encoding::Base64url => (size / 3).saturating_sub(1),
+            Encoding::Ascii | Encoding::Latin1 | Encoding::Buffer => size,
+        };
+        if adjusted_size > bun_jsc::virtual_machine::synthetic_allocation_limit()
+            // If they do not have enough memory to open the file and they're on Linux, let's throw an error instead of dealing with the OOM killer.
+            || (cfg!(any(target_os = "linux", target_os = "android")) && size as u64 >= bun_core::get_total_memory_size() as u64)
+        {
+            return Some(sys::Error::from_code(E::ENOMEM, syscall));
+        }
+        None
+    }
+
+    fn readdir_inner<T: ReaddirEntry>(
+        buf: &mut Path,
+        args: &args::Readdir,
+        recursive: bool,
+        flavor: Flavor,
+    ) -> Maybe<ret::Readdir> {
+        let path = args.path.slice_z(buf);
+
+        if let Some(graph) = standalone_module_graph() {
+            if graph.owns_directory(path.as_bytes()) {
+                return Self::readdir_standalone::<T>(
+                    graph,
+                    path.as_bytes(),
+                    args,
+                    recursive,
+                    flavor,
+                );
+            }
+        }
+
+        // The program may have made the folder on the disk since the executable was asked for it.
+        if recursive {
+            let mut entries: Vec<T> = Vec::new();
+            Self::readdir_with_entries_recursive_sync::<T>(args, path, &mut entries)?;
+            return Ok(T::into_readdir(entries));
+        }
+
+        #[cfg(not(windows))]
+        let flags = sys::O::DIRECTORY | sys::O::RDONLY;
+        #[cfg(not(windows))]
+        let open_res = sys::open(path, flags, 0);
+        #[cfg(windows)]
+        let open_res = sys::open_dir_at_windows_a(
+            FD::cwd(),
+            path.as_bytes(),
+            sys::WindowsOpenDirOptions {
+                iterable: true,
+                ..Default::default()
+            },
+        );
+        let dir = match open_res {
+            Err(err) => return Err(err.with_path(args.path.slice())),
+            Ok(fd_) => sys::File::from_fd(fd_),
+        };
+
+        let mut entries: Vec<T> = Vec::new();
+        Self::readdir_with_entries::<T>(args, dir.fd(), path, &mut entries)?;
+        Ok(T::into_readdir(entries))
+    }
+
+    /// Caller has already checked `is_bun_standalone_file_path(path)`.
+    fn readdir_standalone<T: ReaddirEntry>(
+        graph: &bun_standalone_graph::Graph,
+        path: &[u8],
+        args: &args::Readdir,
+        recursive: bool,
+        flavor: Flavor,
+    ) -> Maybe<ret::Readdir> {
+        let Some(list) = graph.readdir(path, recursive) else {
+            let code = if graph.contains_file(path) || graph.is_source_file(path) {
+                E::ENOTDIR
+            } else {
+                E::ENOENT
+            };
+            return Err(sys::Error::from_code(code, sys::Tag::scandir).with_path(args.path.slice()));
+        };
+
+        let mut entries: Vec<T> = Vec::with_capacity(list.len());
+        Self::append_embedded_entries(list, args, recursive, flavor, &mut entries);
+        Ok(T::into_readdir(entries))
+    }
+
+    fn append_embedded_entries<T: ReaddirEntry>(
+        list: Vec<(Box<[u8]>, SourcePathKind)>,
+        args: &args::Readdir,
+        recursive: bool,
+        flavor: Flavor,
+        entries: &mut Vec<T>,
+    ) {
+        let input_path = args.path.as_written();
+        let root_path = if T::IS_DIRENT {
+            BunString::clone_utf8(input_path)
+        } else {
+            BunString::EMPTY
+        };
+        let mut joined = Path::from(input_path);
+        for (mut name, kind) in list {
+            let kind = sys::FileKind::from(kind);
+            if recursive {
+                paths::to_native_in_place(&mut name);
+                let (base, parent) = (paths::basename(&name), paths::dirname_or_root(&name));
+                let joined_path;
+                let dirent_path = if T::IS_DIRENT && !parent.is_empty() {
+                    joined_path = BunString::clone_utf8(&joined.push_scoped(parent));
+                    &joined_path
+                } else {
+                    &root_path
+                };
+                T::append_entry_recursive(
+                    entries,
+                    base,
+                    &name,
+                    dirent_path,
+                    kind,
+                    args.encoding,
+                    flavor == Flavor::Sync,
+                );
+            } else {
+                T::append_entry(entries, &name, &root_path, kind, args.encoding);
+            }
+        }
+    }
+
+    /// Never creates a JS value, whatever the flavor.
+    pub(crate) fn read_file(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<ret::ReadFile> {
+        self.read_file_with_options(args, Flavor::Async, ReadFileStringType::Default)?
+            .into_read_file(args)
+    }
+
+    fn read_file_sync(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<ret::ReadFileSync> {
+        match self.read_file_with_options(args, Flavor::Sync, ReadFileStringType::Default)? {
+            ret::ReadFileWithOptions::JsBuffer(buffer) => Ok(ret::ReadFileSync::JsBuffer(buffer)),
+            read => read.into_read_file(args).map(ret::ReadFileSync::Owned),
+        }
+    }
+
+    pub(crate) fn read_file_with_options(
+        &mut self,
+        args: &args::ReadFile,
+        flavor: Flavor,
+        string_type: ReadFileStringType,
+    ) -> Maybe<ret::ReadFileWithOptions> {
+        let opened;
+        let file: &sys::File = match &args.path {
+            PathOrFileDescriptor::Path(p) => {
+                let path = p.slice_z(&mut self.sync_error_buf);
+                let read_in = |graph: &bun_standalone_graph::Graph| {
+                    read_file_in_graph(graph, path.as_bytes(), args.encoding, string_type)
+                };
+
+                // A flag that creates the file would put on the disk what only the graph has.
+                let graph_in_front = if (args.flag.as_int() & sys::O::CREAT) != 0 {
+                    standalone_module_graph()
+                } else {
+                    graph_before_disk(path.as_bytes())
+                };
+                if let Some(result) = graph_in_front.and_then(read_in) {
+                    return result;
+                }
+
+                match sys::open(
+                    path,
+                    args.flag.as_int() | sys::O::NOCTTY,
+                    DEFAULT_PERMISSION,
+                ) {
+                    Err(err) => {
+                        if let Some(result) = graph_after_disk(path.as_bytes()).and_then(read_in) {
+                            return result;
+                        }
+                        return Err(err.with_path(p.slice()));
+                    }
+                    Ok(fd) => {
+                        opened = sys::File::from_fd(fd);
+                        &opened
+                    }
+                }
+            }
+            PathOrFileDescriptor::Fd(fd) => sys::File::borrow(fd),
+        };
+
+        if args.aborted() {
+            return Err(abort_err());
+        }
+
+        // Only used in DOMFormData
+        if args.offset > 0 {
+            let _ = file.seek_to(args.offset as u64);
+        }
+
+        let mut did_succeed = false;
+
+        // --- Optimization: attempt to read up to 256 KB before calling stat()
+        // If we manage to read the entire file, we don't need to call stat() at all.
+        // This will make it slightly slower to read e.g. 512 KB files, but usually the OS won't return a full 512 KB in one read anyway.
+        //
+        // The sync case claims the per-VM pipe-read scratch when it is free;
+        // otherwise (async, no VM, or a read further up the stack holds it)
+        // a heap buffer stands in.
+        let shared_scratch = match self.vm {
+            Some(vm) if flavor == Flavor::Sync => Some(&*vm.rare_data().pipe_read_scratch),
+            _ => None,
+        };
+        let mut scratch = shared_scratch.and_then(|shared| shared.claim());
+        let shared_scratch = shared_scratch.filter(|_| scratch.is_some());
+        let mut heap_buffer: Vec<u8> = Vec::new();
+        let pre_stat_max = args.max_size.map_or(usize::MAX, |v| v as usize);
+        let pre_stat_buf = match &mut scratch {
+            Some(scratch) => scratch.empty_buffer(),
+            None => {
+                let _ = heap_buffer.try_reserve_exact(256 * 1024);
+                &mut heap_buffer
+            }
+        };
+        let spare = pre_stat_buf.spare_capacity_mut();
+        let len = spare.len().min(pre_stat_max);
+        let mut pre_stat_buf = BorrowedBuf::from(&mut spare[..len]);
+        while pre_stat_buf.len() < pre_stat_buf.capacity() {
+            let read = read_descriptor(file.fd(), pre_stat_buf.unfilled());
+            if let Some(shared) = shared_scratch {
+                shared.note_filled(pre_stat_buf.len());
+            }
+            if read? == 0 {
+                did_succeed = true;
+                break;
+            }
+        }
+        let temporary_read_buffer_before_stat_call = pre_stat_buf.filled();
+
+        if did_succeed {
+            return match args.encoding {
+                Encoding::Buffer => {
+                    if flavor == Flavor::Sync && string_type == ReadFileStringType::Default {
+                        if let Some(vm) = self.vm {
+                            // Attempt to create the buffer in JSC's heap.
+                            // This avoids creating a WastefulTypedArray.
+                            let global = vm.global();
+                            let Ok(array_buffer) = bun_jsc::ArrayBuffer::create_buffer(
+                                global,
+                                temporary_read_buffer_before_stat_call,
+                            ) else {
+                                // OOM / a termination request: that JS exception
+                                // is pending and wins — the binding's `throw_value`
+                                // yields to it and drops this errno.
+                                return Err(with_path_like(
+                                    sys::Error::from_code(E::ENOMEM, sys::Tag::read),
+                                    &args.path,
+                                ));
+                            };
+                            return Ok(ret::ReadFileWithOptions::JsBuffer(array_buffer));
+                        }
+                    }
+                    Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
+                        temporary_read_buffer_before_stat_call.into(),
+                    )))
+                }
+                _ => {
+                    if string_type == ReadFileStringType::Default {
+                        Ok(ret::ReadFileWithOptions::TranscodedString(
+                            webcore::encoding::to_bun_string(
+                                temporary_read_buffer_before_stat_call,
+                                args.encoding,
+                            ),
+                        ))
+                    } else {
+                        let contents = ret::ReadFileWithOptions::null_terminated(
+                            temporary_read_buffer_before_stat_call,
+                        );
+                        bun_core::secure_zero(pre_stat_buf.filled_mut());
+                        Ok(contents)
+                    }
+                }
+            };
+        }
+        // ----------------------------
+
+        if args.aborted() {
+            return Err(abort_err());
+        }
+
+        let stat_ = sys::fstat(file.fd())?;
+
+        // For certain files, the size might be 0 but the file might still have contents.
+        // https://github.com/oven-sh/bun/issues/1220
+        let max_size: u64 = args.max_size.map(|v| v as u64).unwrap_or(BLOB_SIZE_MAX);
+        // `st_size` says nothing about a pipe, a device or a procfs file. Read those to EOF or to the end of the caller's slice.
+        let size_unknown = !sys::S::ISREG(stat_.st_mode as u32) || stat_.st_size == 0;
+        let has_max_size = max_size != BLOB_SIZE_MAX && !size_unknown;
+        let limit_size_for_javascript =
+            args.limit_size_for_javascript || (args.max_size.is_some() && size_unknown);
+
+        let size: u64 = (stat_.st_size as i64)
+            .min(max_size as i64) // Only used in DOMFormData
+            .max(temporary_read_buffer_before_stat_call.len() as i64)
+            .max(0) as u64;
+
+        if args.limit_size_for_javascript &&
+            // assume that anything more than 40 bits is not trustworthy.
+            size < (1u64 << 40)
+        {
+            if let Some(err) = Self::should_throw_out_of_memory_early_for_javascript(
+                args.encoding,
+                size as usize,
+                sys::Tag::read,
+            ) {
+                return Err(with_path_like(err, &args.path));
+            }
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        let initial_cap = (temporary_read_buffer_before_stat_call.len() as u64)
+            .max(size)
+            .saturating_add(16)
+            .min(max_size)
+            .min(1024 * 1024 * 1024 * 8) as usize;
+        if buf.try_reserve_exact(initial_cap).is_err() {
+            return Err(with_path_like(
+                sys::Error::from_code(E::ENOMEM, sys::Tag::read),
+                &args.path,
+            ));
+        }
+        if !temporary_read_buffer_before_stat_call.is_empty() {
+            buf.extend_from_slice(temporary_read_buffer_before_stat_call);
+        }
+
+        #[cfg(unix)]
+        if matches!(args.path, PathOrFileDescriptor::Path(_)) && sys::S::ISREG(stat_.st_mode as u32)
+        {
+            let end = (stat_.st_size as u64).min(max_size) as usize;
+            let len = end.min(buf.capacity()).saturating_sub(buf.len());
+            if len >= LARGE_FILE_BYTES {
+                let position = args.offset as u64 + buf.len() as u64;
+                let count = read_large_file(file.fd(), &mut buf, len, position)?;
+                file.seek_to(position + count as u64)?;
+            }
+        }
+
+        loop {
+            if args.aborted() {
+                return Err(abort_err());
+            }
+            // With no room left this reads nothing, which ends the loop.
+            let max = (max_size as usize).saturating_sub(buf.len());
+            let amt = append_with(&mut buf, max, |spare| read_descriptor(file.fd(), spare))?;
+            let total = buf.len();
+
+            if limit_size_for_javascript {
+                if let Some(err) = Self::should_throw_out_of_memory_early_for_javascript(
+                    args.encoding,
+                    total,
+                    sys::Tag::read,
+                ) {
+                    return Err(with_path_like(err, &args.path));
+                }
+            }
+
+            // There are cases where stat()'s size is wrong or out of date
+            if (total as u64) > size && amt != 0 && !has_max_size {
+                if buf.try_reserve(8192).is_err() {
+                    return Err(with_path_like(
+                        sys::Error::from_code(E::ENOMEM, sys::Tag::read),
+                        &args.path,
+                    ));
+                }
+                continue;
+            }
+
+            if amt == 0 {
+                break;
+            }
+        }
+
+        if buf.is_empty() {
+            drop(buf);
+            return match args.encoding {
+                Encoding::Buffer => Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
+                    Box::default(),
+                ))),
+                _ => {
+                    if string_type == ReadFileStringType::Default {
+                        Ok(ret::ReadFileWithOptions::String(Box::<[u8]>::default()))
+                    } else {
+                        Ok(ret::ReadFileWithOptions::NullTerminated(None))
+                    }
+                }
+            };
+        }
+
+        match args.encoding {
+            Encoding::Buffer => Ok(ret::ReadFileWithOptions::Bytes(OwnedBytes::Heap(
+                buf.into_boxed_slice(),
+            ))),
+            _ => {
+                if string_type == ReadFileStringType::Default {
+                    Ok(ret::ReadFileWithOptions::String(buf.into_boxed_slice()))
+                } else {
+                    let contents = ret::ReadFileWithOptions::null_terminated(&buf);
+                    bun_core::secure_zero(pre_stat_buf.filled_mut());
+                    bun_core::secure_zero(&mut buf);
+                    Ok(contents)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_file_with_path_buffer(
+        pathbuf: &mut Path,
+        args: &args::WriteFile,
+    ) -> Maybe<ret::WriteFile> {
+        let opened;
+        let file: &sys::File = match &args.file {
+            PathOrFileDescriptor::Path(p) => {
+                if let Some(error) = refuse_open_for_write(p.slice(), args.flag.as_int()) {
+                    return Err(error);
+                }
+                let path = p.slice_z(pathbuf);
+                // O_TRUNC is dropped on purpose: keeping the existing blocks
+                // allocated makes rewriting a large file cheaper, and the resize
+                // below sets the final size. O_APPEND writes at EOF, so it keeps it.
+                let mut flags = args.flag.as_int();
+                if (flags & sys::O::APPEND) == 0 {
+                    flags &= !sys::O::TRUNC;
+                }
+                match sys::openat(args.dirfd, path, flags, args.mode) {
+                    Err(err) => return Err(err.with_path(p.slice())),
+                    Ok(fd) => {
+                        opened = sys::File::from_fd(fd);
+                        note_opened_for_write(p.slice(), flags & sys::O::APPEND == 0);
+                        &opened
+                    }
+                }
+            }
+            PathOrFileDescriptor::Fd(fd) => sys::File::borrow(fd),
+        };
+
+        if args.aborted() {
+            return Err(abort_err());
+        }
+
+        let mut buf = args.data.slice();
+        let mut written: usize = 0;
+
+        // Attempt to pre-allocate large files
+        // Worthwhile after 6 MB at least on ext4 linux
+        if PREALLOCATE_SUPPORTED && buf.len() >= PREALLOCATE_LENGTH {
+            'preallocate: {
+                let is_path = matches!(args.file, PathOrFileDescriptor::Path(_));
+                // Preallocating grows the file, so skip it when the kernel picks
+                // the write offset at write() time: an O_APPEND write would land
+                // after the grown end, leaving a hole where the data belongs.
+                let appends = if is_path {
+                    (args.flag.as_int() & sys::O::APPEND) != 0
+                } else {
+                    // `flag` is the option, not how the caller opened this fd.
+                    match sys::get_fcntl_flags(file.fd()) {
+                        Ok(open_flags) => (open_flags as c_int & sys::O::APPEND) != 0,
+                        Err(_) => break 'preallocate,
+                    }
+                };
+                if appends {
+                    break 'preallocate;
+                }
+                let offset: usize = if is_path {
+                    0
+                } else {
+                    match sys::lseek(file.fd(), 0, libc::SEEK_CUR) {
+                        Err(_) => break 'preallocate,
+                        Ok(pos) => usize::try_from(pos).expect("int cast"),
+                    }
+                };
+                let _ = sys::preallocate_file(
+                    file.fd().native(),
+                    i64::try_from(offset).expect("int cast"),
+                    i64::try_from(buf.len()).expect("int cast"),
+                );
+            }
+        }
+
+        // A write error is held back rather than returned, so the resize below
+        // still runs: a partial write must not leave the old tail sitting behind
+        // the bytes that did land.
+        let mut write_err: Option<sys::Error> = None;
+        while !buf.is_empty() {
+            match sys::write(file.fd(), buf) {
+                Err(err) => {
+                    write_err = Some(err);
+                    break;
+                }
+                Ok(amt) => {
+                    buf = &buf[amt..];
+                    written += amt;
+                    if amt == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // https://github.com/oven-sh/bun/issues/2931
+        // https://github.com/oven-sh/bun/issues/10222
+        // Resize only when the flags asked to truncate (the open above dropped
+        // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
+        // descriptor it was handed.
+        if (args.flag.as_int() & sys::O::TRUNC) != 0
+            && matches!(args.file, PathOrFileDescriptor::Path(_))
+        {
+            // If this errors, we silently ignore it.
+            // Not all files are seekable (and thus, not all files can be truncated).
+            let _ = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
+        }
+
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+
+        if args.flush {
+            let _ = sys::fsync(file.fd());
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn write_file(
+        &mut self,
+        args: &args::WriteFile,
+        _: Flavor,
+    ) -> Maybe<ret::WriteFile> {
+        Self::write_file_with_path_buffer(&mut self.sync_error_buf, args)
+    }
+
+    pub(crate) fn readlink(&mut self, args: &args::Readlink, _: Flavor) -> Maybe<ret::Readlink> {
+        let mut outbuf = bun_paths::path_buffer_pool::get();
+        let inbuf = &mut self.sync_error_buf;
+        let path = args.path.slice_z(inbuf);
+        let link_len = match sys::readlink(path, &mut outbuf[..]) {
+            // An executable holds files and folders, no links.
+            Err(err)
+                if err.get_errno() == E::ENOENT
+                    && graph_before_disk(path.as_bytes())
+                        .is_some_and(|graph| graph.stat(path.as_bytes()).is_some()) =>
+            {
+                return Err(sys::Error::from_code(E::EINVAL, sys::Tag::readlink)
+                    .with_path(args.path.slice()));
+            }
+            Err(err) => return Err(err.with_path(args.path.slice())),
+            Ok(result) => result,
+        };
+        let link_path: &[u8] = &outbuf[..link_len];
+        if args.encoding == Encoding::Utf8 {
+            if let PathLike::String(s) = &args.path {
+                if strings::eql_long(s.slice(), link_path) {
+                    return Ok(StringOrBytes::String(s.clone()));
+                }
+            }
+        }
+        Ok(encode_path_result(link_path, args.encoding))
+    }
+
+    pub(crate) fn realpath_non_native(
+        &mut self,
+        args: &args::Realpath,
+        _: Flavor,
+    ) -> Maybe<ret::Realpath> {
+        match self.realpath_inner(args, RealpathVariant::Emulated) {
+            Ok(res) => Ok(res),
+            Err(err) => Err(sys::Error {
+                errno: err.errno,
+                syscall: sys::Tag::lstat,
+                path: args.path.slice().into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub(crate) fn realpath(&mut self, args: &args::Realpath, _: Flavor) -> Maybe<ret::Realpath> {
+        match self.realpath_inner(args, RealpathVariant::Native) {
+            Ok(res) => Ok(res),
+            Err(err) => Err(sys::Error {
+                errno: err.errno,
+                syscall: sys::Tag::realpath,
+                path: args.path.slice().into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    // For `fs.realpath`, Node.js uses `lstat`, exposing the native system call under
+    // `fs.realpath.native`. In Bun, the system call is the default, but the error
+    // code must be changed to make it seem like it is using lstat (tests expect this),
+    // and the path goes through `path.resolve` first, as it does in Node.js.
+    pub(crate) fn realpath_inner(
+        &mut self,
+        args: &args::Realpath,
+        variant: RealpathVariant,
+    ) -> Maybe<ret::Realpath> {
+        #[cfg(windows)]
+        {
+            let mut outbuf = bun_paths::path_buffer_pool::get();
+            let path = args.path.slice_z(&mut self.sync_error_buf);
+            let buf = match sys::realpath(path, &mut outbuf) {
+                Ok(buf) => buf,
+                Err(err)
+                    if err.get_errno() == E::ENOENT
+                        && (is_source_path(args.path.slice())
+                            || is_embedded_in_compiled_program(args.path.slice())) =>
+                {
+                    return Ok(encode_path_result(args.path.slice(), args.encoding));
+                }
+                Err(err) => return Err(err.with_path(args.path.slice())),
+            };
+            let _ = variant;
+            if args.encoding == Encoding::Utf8 {
+                if let PathLike::String(s) = &args.path {
+                    if strings::eql_long(s.slice(), buf) {
+                        return Ok(StringOrBytes::String(s.clone()));
+                    }
+                }
+            }
+            return Ok(encode_path_result(buf, args.encoding));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let mut outbuf = bun_paths::path_buffer_pool::get();
+            let inbuf = &mut self.sync_error_buf;
+
+            let path = match variant {
+                RealpathVariant::Native => args.path.slice_z(inbuf),
+                RealpathVariant::Emulated => {
+                    let parts = [args.path.slice()];
+                    let len = bun_node_path::resolve_buf_len(bun_node_path::Style::Posix, &parts);
+                    let mut bufs = vec![0u8; 2 * len];
+                    let (buf, buf2) = bufs.split_at_mut(len);
+                    let resolved = bun_node_path::resolve_posix_t(&parts, buf, buf2);
+                    inbuf.set(resolved);
+                    inbuf
+                }
+            };
+
+            let is_only_in_the_executable = |err: &sys::Error| {
+                is_missing_error(err)
+                    && (is_source_path(path.as_bytes())
+                        || is_embedded_in_compiled_program(path.as_bytes()))
+            };
+
+            #[cfg(target_os = "macos")]
+            let buf = match sys::get_full_path(path, &mut outbuf) {
+                Err(err) if is_only_in_the_executable(&err) => {
+                    return Ok(encode_path_result(path.as_bytes(), args.encoding));
+                }
+                Err(err) => return Err(err),
+                Ok(buf_) => buf_,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let buf = {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let flags = sys::O::PATH; // O_PATH is faster
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                let flags = sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY;
+
+                let file = match sys::open(path, flags, 0) {
+                    Err(err) if is_only_in_the_executable(&err) => {
+                        return Ok(encode_path_result(path.as_bytes(), args.encoding));
+                    }
+                    Err(err) => return Err(err.with_path(path)),
+                    Ok(fd) => sys::File::from_fd(fd),
+                };
+                let fd = file.fd();
+
+                let buf = match sys::get_fd_path(fd, &mut outbuf) {
+                    Err(err) => return Err(err.with_path(path)),
+                    Ok(buf_) => buf_,
+                };
+
+                // Linux appends " (deleted)" to the path of a file that has been unlinked. A name can end like that too.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0 {
+                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::realpath));
+                }
+                buf
+            };
+
+            if args.encoding == Encoding::Utf8 {
+                if let PathLike::String(s) = &args.path {
+                    if strings::eql_long(s.slice(), buf) {
+                        return Ok(StringOrBytes::String(s.clone()));
+                    }
+                }
+            }
+            Ok(encode_path_result(buf, args.encoding))
+        }
+    }
+
+    pub(crate) fn rename(&mut self, args: &args::Rename, flavor: Flavor) -> Maybe<ret::Rename> {
+        let result = self.rename_on_disk(args, flavor);
+        if result.is_ok() {
+            forget_renamed_file(args.old_path.slice(), args.new_path.slice());
+        }
+        result
+    }
+
+    fn rename_on_disk(&mut self, args: &args::Rename, _: Flavor) -> Maybe<ret::Rename> {
+        let (old, new) = (args.old_path.slice(), args.new_path.slice());
+        let mut to_buf = Path::new();
+        let to = args.new_path.slice_z(&mut to_buf);
+        if let Some(error) = change_in_executable(args.old_path.slice(), sys::Tag::rename)
+            .or_else(|| creation_in_executable(args.new_path.slice(), sys::Tag::rename, E::EROFS))
+        {
+            return Err(error.with_path_dest(args.old_path.slice(), args.new_path.slice()));
+        }
+        let refused =
+            |errno: E| Err(sys::Error::from_code(errno, sys::Tag::rename).with_path_dest(old, new));
+        if holds_more_than_disk(old) {
+            return refused(E::EROFS);
+        }
+        if refuses_rename_over(new) && sys::exists(old) {
+            return refused(E::ENOTEMPTY);
+        }
+        let from = args.old_path.slice_z(&mut self.sync_error_buf);
+        sys::rename(from, to).map_err(|err| err.with_path_dest(old, new))
+    }
+
+    pub(crate) fn rmdir(&mut self, args: &args::RmDir, flavor: Flavor) -> Maybe<ret::Rmdir> {
+        if !args.recursive && holds_more_than_disk(args.path.slice()) {
+            let error = sys::Error::from_code(E::ENOTEMPTY, sys::Tag::rmdir);
+            return Err(error.with_path(args.path.slice()));
+        }
+        let was_there = !args.recursive || is_on_disk_at(FD::cwd(), args.path.slice());
+        let result = self.rmdir_on_disk(args, flavor);
+        if result.is_ok() && was_there {
+            forget_in_executable(args.path.slice());
+        }
+        result
+    }
+
+    fn rmdir_on_disk(&mut self, args: &args::RmDir, _: Flavor) -> Maybe<ret::Rmdir> {
+        if let Some(mut error) = change_in_executable(args.path.slice(), sys::Tag::rmdir) {
+            let graph = compiled_program_graph().filter(|_| !args.recursive);
+            let entries = graph.and_then(|graph| graph.readdir(args.path.slice(), false));
+            if entries.is_some_and(|it| !it.is_empty()) {
+                error.errno = E::ENOTEMPTY as _;
+            }
+            return Err(error);
+        }
+        if args.recursive {
+            note_found_on_disk();
+            let path = args.path.slice_z(&mut self.sync_error_buf);
+            if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::Directory) {
+                let mut errno: E = map_anyerror_to_errno(&err);
+                if cfg!(windows) && errno == E::ENOTDIR {
+                    errno = E::ENOENT;
+                }
+                return Err(sys::Error::from_code(errno, sys::Tag::rmdir));
+            }
+            return Ok(());
+        }
+        sys::posix::rmdir(args.path.slice_z(&mut self.sync_error_buf))
+            .map_err(|err| err.with_path(args.path.slice()))
+    }
+
+    pub(crate) fn rm(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
+        let path = args.path.slice();
+        let was_there = !args.force || is_on_disk_at(FD::cwd(), path);
+        let result = self.rm_on_disk(args, flavor);
+        match (&result, was_there) {
+            (Ok(()), true) => forget_in_executable(args.path.slice()),
+            (Ok(()), false) => forget_unasked_files(args.path.slice()),
+            (Err(_), _) => {}
+        }
+        result
+    }
+
+    fn rm_on_disk(&mut self, args: &args::Rm, _: Flavor) -> Maybe<ret::Rm> {
+        if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::rm) {
+            return match args.force && error.get_errno() == E::ENOENT {
+                true => Ok(()),
+                false => Err(error),
+            };
+        }
+        // We cannot use removefileat() on macOS because it does not handle write-protected files as expected.
+        if args.recursive {
+            note_found_on_disk();
+            let path = args.path.slice_z(&mut self.sync_error_buf);
+            if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::File) {
+                if matches!(err, crate::Error::FileNotFound) {
+                    if args.force {
+                        return Ok(());
+                    }
+                    // Node reaches a missing path through the lstat() that
+                    // validateRmOptions performs before removing anything, so the
+                    // ENOENT it reports is tagged `lstat`, not `rm`.
+                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::lstat)
+                        .with_path(args.path.slice()));
+                }
+                return Err(sys::Error::from_code(
+                    map_anyerror_to_errno_rm_tree(&err),
+                    sys::Tag::rm,
+                )
+                .with_path(args.path.slice()));
+            }
+            return Ok(());
+        }
+
+        let dest = args.path.slice_z(&mut self.sync_error_buf);
+        if let Err(err1) = sys::unlink(dest) {
+            let e1 = err1.get_errno();
+            if e1 == E::ENOENT {
+                if args.force {
+                    return Ok(());
+                }
+                // See the recursive branch: node's ENOENT for rm comes from the
+                // lstat() in validateRmOptions.
+                return Err(
+                    sys::Error::from_code(E::ENOENT, sys::Tag::lstat).with_path(args.path.slice())
+                );
+            }
+            return Err(sys::Error::from_code(map_rm_errno_narrow(e1), sys::Tag::rm)
+                .with_path(args.path.slice()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn statfs(&mut self, args: &args::StatFS, _: Flavor) -> Maybe<ret::StatFS> {
+        match sys::statfs(path_for_statfs(args, &mut self.sync_error_buf)) {
+            Ok(result) => Ok(ret::StatFS::init(&result, args.stats_kind)),
+            Err(err) => Err(err.with_path(args.path.slice())),
+        }
+    }
+
+    pub(crate) fn stat(&mut self, args: &args::Stat, _: Flavor) -> Maybe<ret::Stat> {
+        self.stat_path(args, FollowSymlink::Yes)
+    }
+
+    #[inline(always)]
+    fn stat_path(&mut self, args: &args::Stat, follow: FollowSymlink) -> Maybe<StatOrNotFound> {
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        if let Some(graph) = graph_before_disk(path.as_bytes()) {
+            if let Some(result) = graph.stat(path.as_bytes()) {
+                return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
+                    &PosixStat::init(&result),
+                    args.stats_kind,
+                ))));
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
+            let result = match follow {
+                FollowSymlink::Yes => sys::statx(path, sys::STATX_MASK_FOR_STATS),
+                FollowSymlink::No => sys::lstatx(path, sys::STATX_MASK_FOR_STATS),
+            };
+            return match result {
+                Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
+                    &result,
+                    args.stats_kind,
+                )))),
+                Err(err) => stat_failure(err, path.as_bytes(), args),
+            };
+        }
+        let result = match follow {
+            FollowSymlink::Yes => sys::stat(path),
+            FollowSymlink::No => sys::lstat(path),
+        };
+        match result {
+            Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
+                &PosixStat::init(&result),
+                args.stats_kind,
+            )))),
+            Err(err) => stat_failure(err, path.as_bytes(), args),
+        }
+    }
+
+    pub(crate) fn symlink(&mut self, args: &args::Symlink, _: Flavor) -> Maybe<ret::Symlink> {
+        if let Some(error) =
+            creation_in_executable(args.new_path.slice(), sys::Tag::symlink, E::EEXIST)
+        {
+            return Err(error);
+        }
+        if let Some(error) = creation_over_embedded_file(args.new_path.slice(), sys::Tag::symlink) {
+            return Err(error);
+        }
+        let mut to_buf = Path::new();
+        #[cfg(windows)]
+        {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum ResolvedLinkType {
+                File,
+                Dir,
+                Junction,
+            }
+
+            let target_path = args.target_path.slice();
+            let new_path = args.new_path.slice();
+            let absolute_target = || {
+                let mut cwd_buf = bun_paths::path_buffer_pool::get();
+                let cwd = sys::getcwd_z(&mut cwd_buf);
+                let cwd = cwd.expect("failed to resolve current working directory");
+                Path::resolve(&[cwd, paths::dirname_or_root(new_path), target_path])
+            };
+
+            // Stat target if unspecified.
+            let resolved_link_type: ResolvedLinkType = match args.link_type {
+                args::SymlinkLinkType::File => ResolvedLinkType::File,
+                args::SymlinkLinkType::Dir => ResolvedLinkType::Dir,
+                args::SymlinkLinkType::Junction => ResolvedLinkType::Junction,
+                args::SymlinkLinkType::Unspecified => {
+                    match sys::directory_exists_at(FD::INVALID, &absolute_target()) {
+                        Ok(true) => ResolvedLinkType::Dir,
+                        Ok(false) | Err(_) => ResolvedLinkType::File,
+                    }
+                }
+            };
+            // preprocessSymlinkDestination
+            // - junctions: make absolute with long path prefix
+            // - absolute paths: add long path prefix
+            // - all: no forward slashes
+            let mut target;
+            let processed_target: &ZStr = if resolved_link_type == ResolvedLinkType::Junction {
+                target = absolute_target();
+                target.make_long_path();
+                if target_path.ends_with(b"\\") {
+                    target.push_trailing_sep();
+                }
+                &target
+            } else if paths::is_absolute(target_path) {
+                // This normalizes slashes and adds the long path prefix
+                args.target_path.slice_z(&mut self.sync_error_buf)
+            } else {
+                target = Path::from(target_path);
+                paths::to_native_in_place(target.as_mut_slice());
+                &target
+            };
+            let create_link = match resolved_link_type {
+                ResolvedLinkType::File => sys::symlink,
+                ResolvedLinkType::Dir => windows::symlink_dir,
+                ResolvedLinkType::Junction => windows::create_junction,
+            };
+            return create_link(processed_target, args.new_path.slice_z(&mut to_buf)).map_err(
+                |err| err.with_path_dest(args.target_path.slice(), args.new_path.slice()),
+            );
+        }
+        #[cfg(not(windows))]
+        match sys::symlink(
+            args.target_path.slice_z(&mut self.sync_error_buf),
+            args.new_path.slice_z(&mut to_buf),
+        ) {
+            Ok(result) => Ok(result),
+            Err(err) => Err(err.with_path_dest(args.target_path.slice(), args.new_path.slice())),
+        }
+    }
+
+    fn truncate_inner(&mut self, path: &PathLike, len: u64, flags: i32) -> Maybe<ret::Truncate> {
+        if let Some(error) = change_in_executable(path.slice(), sys::Tag::truncate) {
+            return Err(error);
+        }
+        // Mask `len` to a `u63` envelope so the `i64` cast is always in range,
+        // rather than `try_from().unwrap()`-panicking
+        // on a hostile `> i64::MAX` value.
+        let len_i64 = (len & ((1u64 << 63) - 1)) as i64;
+        #[cfg(windows)]
+        {
+            let file = sys::open(
+                path.slice_z(&mut self.sync_error_buf),
+                sys::O::WRONLY | flags,
+                0o644,
+            );
+            let fd = file.map_err(|e| sys::Error {
+                errno: e.errno,
+                path: path.slice().into(),
+                syscall: sys::Tag::truncate,
+                ..Default::default()
+            })?;
+            let file = sys::File::from_fd(fd);
+            return match sys::ftruncate(file.fd(), len_i64) {
+                Ok(r) => Ok(r),
+                Err(err) => Err(err.with_path_and_syscall(path.slice(), sys::Tag::truncate)),
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = flags;
+            sys::truncate(path.slice_z(&mut self.sync_error_buf), len_i64)
+                .map_err(|err| err.with_path(path.slice()))
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, args: &args::Truncate, _: Flavor) -> Maybe<ret::Truncate> {
+        match &args.path {
+            // Mask off the top bit so the i64 cast can't panic.
+            PathOrFileDescriptor::Fd(fd) => {
+                sys::ftruncate(*fd, (args.len & ((1u64 << 63) - 1)) as i64)
+            }
+            PathOrFileDescriptor::Path(p) => {
+                if let Some(error) = change_in_executable(p.slice(), sys::Tag::truncate) {
+                    return Err(error);
+                }
+                let truncated = self.truncate_inner(p, args.len, args.flags);
+                truncated.inspect(|()| note_written_file(p.slice()))
+            }
+        }
+    }
+
+    pub(crate) fn unlink(&mut self, args: &args::Unlink, flavor: Flavor) -> Maybe<ret::Unlink> {
+        let result = self.unlink_on_disk(args, flavor);
+        if result.is_ok() {
+            forget_in_executable(args.path.slice());
+        }
+        result
+    }
+
+    fn unlink_on_disk(&mut self, args: &args::Unlink, _: Flavor) -> Maybe<ret::Unlink> {
+        if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::unlink) {
+            return Err(error);
+        }
+        sys::unlink(args.path.slice_z(&mut self.sync_error_buf))
+            .map_err(|err| err.with_path(args.path.slice()))
+    }
+
+    pub(crate) fn utimes(&mut self, args: &args::Utimes, _: Flavor) -> Maybe<ret::Utimes> {
+        if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::utime) {
+            return Err(error);
+        }
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        match sys::utimens(path, args.atime, args.mtime) {
+            // `err.syscall` must be node's operation name, not `utimensat(2)`.
+            Err(err) => Err(err.with_path_and_syscall(args.path.slice(), sys::Tag::utime)),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn lutimes(&mut self, args: &args::Lutimes, _: Flavor) -> Maybe<ret::Lutimes> {
+        if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::lutime) {
+            return Err(error);
+        }
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        match sys::lutimens(path, args.atime, args.mtime) {
+            // `err.syscall` must be node's operation name, not `utimensat(2)`.
+            Err(err) => Err(err.with_path_and_syscall(args.path.slice(), sys::Tag::lutime)),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn watch(&mut self, args: args::Watch<'_>, _: Flavor) -> Maybe<ret::Watch> {
+        args.create_fs_watcher()
+    }
+
+    /// This function is `cpSync`, but only if you pass `{ recursive: ..., force: ..., errorOnExist: ..., mode: ... }'
+    /// The other options like `filter` use a JS fallback, see `src/js/internal/fs/cp.ts`
+    pub(crate) fn cp(&mut self, args: &args::Cp, _: Flavor) -> Maybe<ret::Cp> {
+        if let Some(error) = creation_in_executable(args.dest.slice(), sys::Tag::copyfile, E::EROFS)
+        {
+            return Err(error);
+        }
+        let os_path = |path: &PathLike| path.os_path().map_err(|_| cp_name_too_long(path.slice()));
+        let copied = self.cp_sync_inner(&mut os_path(&args.src)?, &mut os_path(&args.dest)?, args);
+        let copied = copied.or_else(|err| Self::copy_embedded_source(err, args));
+        copied.inspect(|()| note_copied(args.dest.slice()))
+    }
+
+    /// The disk has failed with `err`. Copies the file that the program finds in the executable at `args.src`.
+    fn copy_embedded_source(err: sys::Error, args: &args::Cp) -> Maybe<ret::Cp> {
+        if !is_missing_error(&err) || embedded_file_of_compiled_program(args.src.slice()).is_none()
+        {
+            return Err(err);
+        }
+        let is_exclusive = args.flags.error_on_exist || !args.flags.force;
+        match Self::copy_embedded_file(&args.src, &args.dest, is_exclusive) {
+            Err(err) if err.get_errno() == E::EEXIST && !args.flags.error_on_exist => Ok(()),
+            copied => copied,
+        }
+    }
+
+    fn copy_embedded_source_at(
+        &mut self,
+        src: &OSPathSliceZ,
+        err: &sys::Error,
+        args: &args::Cp,
+    ) -> Maybe<ret::Cp> {
+        let err = err.with_path(&path_to_show(src));
+        Self::copy_embedded_source(err, args)
+    }
+
+    fn cp_sync_inner(
+        &mut self,
+        src_path: &mut OSPath,
+        dest_path: &mut OSPath,
+        args: &args::Cp,
+    ) -> Maybe<ret::Cp> {
+        let cp_flags = &args.flags;
+        let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (src_path, dest_path);
+
+        #[cfg(windows)]
+        {
+            let Ok(attributes) = windows::GetFileAttributesW(src) else {
+                return Err(sys::Error {
+                    errno: SystemErrno::ENOENT as _,
+                    syscall: sys::Tag::copyfile,
+                    path: path_to_show(src).as_bytes().into(),
+                    ..Default::default()
+                });
+            };
+            if attributes & sys::c::FILE_ATTRIBUTE_DIRECTORY == 0
+                || attributes & sys::c::FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                let r = self.copy_single_file_sync(
+                    src,
+                    dest,
+                    constants::Copyfile::from_raw(if cp_flags.error_on_exist || !cp_flags.force {
+                        constants::COPYFILE_EXCL
+                    } else {
+                        0i32
+                    }),
+                    Some(attributes),
+                    args,
+                );
+                if let Err(ref e) = r {
+                    if e.errno == E::EEXIST as _ && !cp_flags.error_on_exist {
+                        return Ok(());
+                    }
+                }
+                return r;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let stat_ = sys::lstat(src).map_err(|err| err.with_path(src))?;
+            if !sys::S::ISDIR(stat_.st_mode as _) {
+                let r = self.copy_single_file_sync(
+                    src,
+                    dest,
+                    constants::Copyfile::from_raw(if cp_flags.error_on_exist || !cp_flags.force {
+                        constants::COPYFILE_EXCL
+                    } else {
+                        0i32
+                    }),
+                    Some(&stat_),
+                    args,
+                );
+                if let Err(ref e) = r {
+                    if e.errno == E::EEXIST as _ && !cp_flags.error_on_exist {
+                        return Ok(());
+                    }
+                }
+                return r;
+            }
+        }
+
+        if !cp_flags.recursive {
+            return Err(sys::Error {
+                errno: E::EISDIR as _,
+                syscall: sys::Tag::copyfile,
+                path: path_to_show(src).as_bytes().into(),
+                ..Default::default()
+            });
+        }
+
+        // Recursing once per level overflows the stack on a deep tree.
+        let mut pending = CpPendingDirs::default();
+        loop {
+            self.cp_sync_one_directory(src_path, dest_path, args, &mut pending)?;
+            if !pending.pop_into(src_path, dest_path) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Creates `dest`, copies every non-directory entry in `src` into it, and
+    /// queues the subdirectories on `pending`.
+    fn cp_sync_one_directory(
+        &mut self,
+        src_path: &mut OSPath,
+        dest_path: &mut OSPath,
+        args: &args::Cp,
+        pending: &mut CpPendingDirs,
+    ) -> Maybe<ret::Cp> {
+        let cp_flags = &args.flags;
+        let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (src_path, dest_path);
+
+        #[cfg(target_os = "macos")]
+        'try_with_clonefile: {
+            // CLONE_NOFOLLOW: `src` was classified as a directory via lstat, so
+            // mirror the O_NOFOLLOW directory open below instead of dereferencing.
+            if let Some(err) = Maybe::<ret::Cp>::errno_sys_p(
+                bun_sys::c::clonefile_rc(src, dest, CLONE_NOFOLLOW),
+                sys::Tag::clonefile,
+                src.as_bytes(),
+            ) {
+                match err.get_errno() {
+                    E::ENAMETOOLONG | E::EROFS | E::EINVAL | E::EACCES | E::EPERM => {
+                        if matches!(err.get_errno(), E::EACCES | E::EPERM) && args.flags.force {
+                            break 'try_with_clonefile;
+                        }
+                        // `errno_sys_p` already boxed
+                        // `src.as_bytes()` into the inner `Error::path`, so just propagate.
+                        return err;
+                    }
+                    // Other errors may be due to clonefile() not being supported
+                    // We'll fall back to other implementations
+                    _ => {}
+                }
+            } else {
+                return Ok(());
+            }
+        }
+
+        let dir = match sys::openat_os_path(
+            FD::cwd(),
+            src,
+            sys::O::DIRECTORY | sys::O::RDONLY | sys::O::NOFOLLOW,
+            0,
+        ) {
+            Err(err) => return Err(err.with_path(&path_to_show(src))),
+            Ok(fd_) => sys::File::from_fd(fd_),
+        };
+        let fd = dir.fd();
+
+        match self.mkdir_recursive_os_path(dest, args::Mkdir::DEFAULT_MODE, false) {
+            Err(err) => return Err(err),
+            Ok(_) => {}
+        }
+
+        let mut iterator = DirIterator::iterate(fd);
+
+        loop {
+            let current = match iterator.next() {
+                Err(err) => return Err(err.with_path(&path_to_show(src_path))),
+                Ok(None) => break,
+                Ok(Some(ent)) => ent,
+            };
+            let name_slice = current.name.slice();
+            if current.kind() == sys::FileKind::Directory {
+                pending.push(src_path, dest_path, name_slice);
+                continue;
+            }
+            if let Err(err) = self.copy_single_file_sync(
+                &src_path.push_scoped(name_slice),
+                &dest_path.push_scoped(name_slice),
+                constants::Copyfile::from_raw(if cp_flags.error_on_exist || !cp_flags.force {
+                    constants::COPYFILE_EXCL
+                } else {
+                    0i32
+                }),
+                None,
+                args,
+            ) && (err.get_errno() != E::EEXIST || cp_flags.error_on_exist)
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// On Windows, copying a file onto itself will return EBUSY, which is an
+    /// unintuitive and cryptic error to return to the user for an operation
+    /// that should seemingly be a no-op.
+    ///
+    /// So we check if the source and destination are the same file, and if they
+    /// are, we return success.
+    #[cfg(windows)]
+    fn should_ignore_ebusy(
+        src: &PathLike,
+        dest: &PathLike,
+        result: Maybe<ret::CopyFile>,
+    ) -> Maybe<ret::CopyFile> {
+        let Err(ref e) = result else { return result };
+        if e.get_errno() != E::EBUSY {
+            return result;
+        }
+        let mut buf = Path::new();
+        let Ok(statbuf) = sys::stat(src.slice_z(&mut buf)) else {
+            return result;
+        };
+        let Ok(new_statbuf) = sys::stat(dest.slice_z(&mut buf)) else {
+            return result;
+        };
+        if statbuf.is_same_file(&new_statbuf) {
+            return Ok(());
+        }
+        result
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    fn cp_symlink(&mut self, src: &ZStr, dest: &ZStr) -> Maybe<ret::CopyFile> {
+        let mut target_buf = bun_paths::path_buffer_pool::get();
+        let link_len = match sys::readlink(src, &mut target_buf[..]) {
+            Ok(result) => result,
+            Err(err) => {
+                return Err(err.with_path(src.as_bytes()));
+            }
+        };
+        let link_target = ZStr::nul_terminate(&mut target_buf, link_len);
+        if paths::is_absolute(link_target.as_bytes()) {
+            return sys::symlink(link_target, dest);
+        }
+        let mut cwd_buf = bun_paths::path_buffer_pool::get();
+        let src_dir = paths::dirname_or_root(src.as_bytes());
+        let Ok(cwd_len) = sys::getcwd(&mut cwd_buf[..]) else {
+            // If we can't resolve cwd, preserve the link target as-is rather
+            // than pointing the copied link back at the source path.
+            return sys::symlink(link_target, dest);
+        };
+        let cwd = &cwd_buf[..cwd_len];
+        let mut resolved = Path::resolve(&[cwd, src_dir, link_target]);
+        resolved.copy_trailing_sep_from(link_target);
+        sys::symlink(&resolved, dest)
+    }
+
+    /// This is `copyFile`, but it copies symlinks as-is
+    pub(crate) fn copy_single_file_sync(
+        &mut self,
+        src: &OSPathSliceZ,
+        dest: &OSPathSliceZ,
+        mode: constants::Copyfile,
+        // Stat on posix, file attributes on windows
+        #[cfg(windows)] reuse_stat: Option<windows::DWORD>,
+        #[cfg(not(windows))] reuse_stat: Option<&sys::Stat>,
+        args: &args::Cp,
+    ) -> Maybe<ret::CopyFile> {
+        let _ = args; // only the Windows branch consults `args` (shouldIgnoreEbusy)
+
+        // TODO: do we need to fchown?
+        #[cfg(target_os = "macos")]
+        {
+            if mode.is_force_clone() {
+                // https://www.manpagez.com/man/2/clonefile/
+                return Maybe::<ret::CopyFile>::errno_sys_p(
+                    bun_sys::c::clonefile_rc(src, dest, 0),
+                    sys::Tag::clonefile,
+                    src.as_bytes(),
+                )
+                .unwrap_or(Ok(()));
+            }
+            let stat_ = match reuse_stat {
+                Some(s) => *s,
+                None => match sys::lstat(src) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        return Err(err.with_path(src.as_bytes()));
+                    }
+                },
+            };
+
+            if !sys::S::ISREG(stat_.st_mode as u32) {
+                if sys::S::ISLNK(stat_.st_mode as u32) {
+                    let mut mode_: u32 = bun_sys::c::COPYFILE_ACL
+                        | bun_sys::c::COPYFILE_DATA
+                        | bun_sys::c::COPYFILE_NOFOLLOW_SRC;
+                    if mode.shouldnt_overwrite() {
+                        mode_ |= bun_sys::c::COPYFILE_EXCL;
+                    }
+                    return Maybe::<ret::CopyFile>::errno_sys_p(
+                        bun_sys::c::copyfile_rc(src, dest, mode_),
+                        sys::Tag::copyfile,
+                        src.as_bytes(),
+                    )
+                    .unwrap_or(Ok(()));
+                }
+                return Err(sys::Error {
+                    errno: SystemErrno::ENOTSUP as _,
+                    path: src.as_bytes().into(),
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+
+            // 64 KB is about the break-even point for clonefile() to be worth it
+            // at least, on an M1 with an NVME SSD.
+            if stat_.st_size > 128 * 1024 {
+                if !mode.shouldnt_overwrite() {
+                    // clonefile() will fail if it already exists
+                    let _ = sys::unlink(dest);
+                }
+                if Maybe::<ret::CopyFile>::errno_sys_p(
+                    bun_sys::c::clonefile_rc(src, dest, 0),
+                    sys::Tag::clonefile,
+                    src.as_bytes(),
+                )
+                .is_none()
+                {
+                    let _ = sys::chmod(dest, stat_.st_mode as u32);
+                    return Ok(());
+                }
+            } else {
+                let src_file = match sys::open(src, sys::O::RDONLY, 0o644) {
+                    Ok(result) => sys::File::from_fd(result),
+                    Err(err) => {
+                        return Err(err.with_path(src.as_bytes()));
+                    }
+                };
+                let src_fd = src_file.fd();
+
+                let mut flags: i32 = sys::O::CREAT | sys::O::WRONLY;
+                if mode.shouldnt_overwrite() {
+                    flags |= sys::O::EXCL;
+                }
+
+                let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
+                let dest_fd = dest_file.fd();
+                let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+
+                return Self::copy_file_using_read_write_loop(
+                    src,
+                    dest,
+                    src_fd,
+                    dest_fd,
+                    stat_.st_size.max(0) as usize,
+                    &mut out.wrote,
+                );
+            }
+
+            // we fallback to copyfile() when the file is > 128 KB and clonefile fails
+            // clonefile() isn't supported on all devices
+            // nor is it supported across devices
+            let mut mode_: u32 = bun_sys::c::COPYFILE_ACL
+                | bun_sys::c::COPYFILE_DATA
+                | bun_sys::c::COPYFILE_NOFOLLOW_SRC;
+            if mode.shouldnt_overwrite() {
+                mode_ |= bun_sys::c::COPYFILE_EXCL;
+            }
+
+            let first_try = Maybe::<ret::CopyFile>::errno_sys_p(
+                bun_sys::c::copyfile_rc(src, dest, mode_),
+                sys::Tag::copyfile,
+                src.as_bytes(),
+            );
+            match first_try {
+                None => return Ok(()),
+                Some(err) if err.get_errno() == E::ENOENT => {
+                    let _ = sys::Dir::cwd().make_path(paths::dirname_or_root(dest.as_bytes()));
+                    return Maybe::<ret::CopyFile>::errno_sys_p(
+                        bun_sys::c::copyfile_rc(src, dest, mode_),
+                        sys::Tag::copyfile,
+                        src.as_bytes(),
+                    )
+                    .unwrap_or(Ok(()));
+                }
+                Some(err) => return err,
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let _ = reuse_stat;
+            // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
+            if mode.is_force_clone() {
+                return Err(sys::Error::todo());
+            }
+
+            let src_file = match sys::open(src, sys::O::RDONLY | sys::O::NOFOLLOW, 0o644) {
+                Ok(result) => sys::File::from_fd(result),
+                Err(err) => {
+                    if err.get_errno() == E::ELOOP {
+                        // ELOOP is returned when you open a symlink with NOFOLLOW.
+                        // as in, it does not actually let you open it.
+                        return self.cp_symlink(src, dest);
+                    }
+                    return Err(err);
+                }
+            };
+            let src_fd = src_file.fd();
+
+            let stat_ = match sys::fstat(src_fd) {
+                Ok(result) => result,
+                Err(err) => return Err(err.with_fd(src_fd)),
+            };
+
+            if !sys::S::ISREG(stat_.st_mode as u32) {
+                return Err(sys::Error {
+                    errno: SystemErrno::ENOTSUP as _,
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+
+            let mut flags: i32 = sys::O::CREAT | sys::O::WRONLY;
+            if mode.shouldnt_overwrite() {
+                flags |= sys::O::EXCL;
+            }
+
+            let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
+            let dest_fd = dest_file.fd();
+
+            let mut size: usize = stat_.st_size.max(0) as usize;
+
+            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+                let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
+                if rc == 0 {
+                    let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
+                    return Ok(());
+                }
+                sys::copy_file::disable_ioctl_ficlone();
+            }
+
+            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+
+            let mut offsets = sys::linux::CopyOffsets::default();
+
+            if !sys::copy_file::can_use_copy_file_range_syscall() {
+                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
+                    src,
+                    dest,
+                    src_fd,
+                    dest_fd,
+                    size,
+                    &mut out.wrote,
+                );
+            }
+
+            if size == 0 {
+                // copy until EOF
+                loop {
+                    // Linux Kernel 5.3 or later
+                    // Not supported in gVisor
+                    let written = sys::linux::copy_file_range(
+                        src_fd.native(),
+                        dest_fd.native(),
+                        Some(&mut offsets),
+                        sys::page_size(),
+                        0,
+                    );
+                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
+                        written,
+                        sys::Tag::copy_file_range,
+                        dest.as_bytes(),
+                    ) {
+                        match err.get_errno() {
+                            // EINVAL: eCryptfs and other filesystems may not support copy_file_range
+                            // XDEV: cross-device copy not supported
+                            // NOSYS: syscall not available
+                            // OPNOTSUPP: filesystem doesn't support this operation
+                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
+                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
+                                    sys::copy_file::disable_copy_file_range_syscall();
+                                }
+                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
+                            }
+                            _ => return err,
+                        }
+                    }
+                    // wrote zero bytes means EOF
+                    if written == 0 {
+                        break;
+                    }
+                    out.wrote = out.wrote.saturating_add(written as u64);
+                }
+            } else {
+                while size > 0 {
+                    // Linux Kernel 5.3 or later
+                    // Not supported in gVisor
+                    let written = sys::linux::copy_file_range(
+                        src_fd.native(),
+                        dest_fd.native(),
+                        Some(&mut offsets),
+                        size,
+                        0,
+                    );
+                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
+                        written,
+                        sys::Tag::copy_file_range,
+                        dest.as_bytes(),
+                    ) {
+                        match err.get_errno() {
+                            // EINVAL: eCryptfs and other filesystems may not support copy_file_range
+                            // XDEV: cross-device copy not supported
+                            // NOSYS: syscall not available
+                            // OPNOTSUPP: filesystem doesn't support this operation
+                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
+                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
+                                    sys::copy_file::disable_copy_file_range_syscall();
+                                }
+                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
+                            }
+                            _ => return err,
+                        }
+                    }
+                    // wrote zero bytes means EOF
+                    if written == 0 {
+                        break;
+                    }
+                    out.wrote = out.wrote.saturating_add(written as u64);
+                    size = size.saturating_sub(written as usize);
+                }
+            }
+
+            return Ok(());
+        }
+
+        #[cfg(target_os = "freebsd")]
+        {
+            let _ = reuse_stat;
+            if mode.is_force_clone() {
+                return Err(sys::Error {
+                    errno: SystemErrno::EOPNOTSUPP as _,
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+
+            let src_file = match sys::open(src, sys::O::RDONLY | sys::O::NOFOLLOW, 0o644) {
+                Ok(result) => sys::File::from_fd(result),
+                Err(err) => {
+                    // O_NOFOLLOW on a symlink → recreate the link. FreeBSD's
+                    // open(2) returns EMLINK for this case, though POSIX
+                    // specifies ELOOP; accept either.
+                    if matches!(err.get_errno(), E::EMLINK | E::ELOOP) {
+                        return self.cp_symlink(src, dest);
+                    }
+                    return Err(err);
+                }
+            };
+            let src_fd = src_file.fd();
+
+            let stat_ = match sys::fstat(src_fd) {
+                Ok(result) => result,
+                Err(err) => return Err(err.with_fd(src_fd)),
+            };
+            if !sys::S::ISREG(stat_.st_mode as u32) {
+                return Err(sys::Error {
+                    errno: SystemErrno::EOPNOTSUPP as _,
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+
+            let mut flags: i32 = sys::O::CREAT | sys::O::WRONLY;
+            if mode.shouldnt_overwrite() {
+                flags |= sys::O::EXCL;
+            }
+
+            let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
+            let dest_fd = dest_file.fd();
+
+            // No O_TRUNC at open: if src and dest resolve to the same inode,
+            // that would zero the file before the first read.
+            if let Ok(dst_stat) = sys::fstat(dest_fd) {
+                if stat_.st_ino == dst_stat.st_ino && stat_.st_dev == dst_stat.st_dev {
+                    return Err(sys::Error {
+                        errno: SystemErrno::EINVAL as _,
+                        syscall: sys::Tag::copyfile,
+                        path: src.as_bytes().into(),
+                        ..Default::default()
+                    });
+                }
+            }
+
+            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+
+            let size: usize = stat_.st_size.max(0) as usize;
+
+            // FreeBSD 13+ has copy_file_range(2).
+            let mut off_in: i64 = 0;
+            let mut off_out: i64 = 0;
+            'cfr: loop {
+                let want = if size == 0 {
+                    (i32::MAX - 1) as usize
+                } else {
+                    size.saturating_sub(out.wrote as usize)
+                };
+                let rc: isize = sys::freebsd::copy_file_range(
+                    src_fd.native(),
+                    Some(&mut off_in),
+                    dest_fd.native(),
+                    Some(&mut off_out),
+                    want,
+                    0,
+                );
+                match sys::get_errno(rc) {
+                    E::SUCCESS => {
+                        if rc == 0 {
+                            return Ok(());
+                        }
+                        out.wrote = out.wrote.saturating_add(rc as u64);
+                        if size != 0 && out.wrote >= size as u64 {
+                            return Ok(());
+                        }
+                    }
+                    E::EINTR => continue,
+                    E::EXDEV | E::EINVAL | E::EOPNOTSUPP | E::ENOSYS | E::EBADF => break 'cfr,
+                    e => {
+                        return Err(sys::Error {
+                            errno: e as _,
+                            syscall: sys::Tag::copyfile,
+                            path: dest.as_bytes().into(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            return Self::copy_file_using_read_write_loop(
+                src,
+                dest,
+                src_fd,
+                dest_fd,
+                size,
+                &mut out.wrote,
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            if mode.is_force_clone() {
+                // Windows has no copy-on-write `clonefile` equivalent surfaced
+                // here; `COPYFILE_FICLONE_FORCE` must fail rather than silently
+                // fall back to a non-CoW `CopyFileW`, per
+                // Node.js' documented FICLONE_FORCE contract and matching the
+                // Linux/FreeBSD arms above. Return a concrete ENOSYS rather
+                // than `sys::Error::todo()` so debug builds do not panic.
+                return Err(sys::Error {
+                    errno: SystemErrno::ENOSYS as _,
+                    syscall: sys::Tag::copyfile,
+                    ..Default::default()
+                });
+            }
+            let stat_ = match reuse_stat {
+                Some(a) => a,
+                None => windows::GetFileAttributesW(src).map_err(|err| {
+                    sys::Error::from_win32(err, sys::Tag::copyfile).with_path(&path_to_show(src))
+                })?,
+            };
+            if stat_ & sys::c::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                let mut result = windows::CopyFileW(src, dest, mode.shouldnt_overwrite());
+                if result == Err(windows::Win32Error::PATH_NOT_FOUND) {
+                    let _ = sys::make_path::make_path(&sys::Dir::cwd(), up_to_last_sep(dest));
+                    result = windows::CopyFileW(src, dest, mode.shouldnt_overwrite());
+                }
+                if let Err(err) = result {
+                    return Self::should_ignore_ebusy(
+                        &args.src,
+                        &args.dest,
+                        Err(sys::Error::from_win32(err, sys::Tag::copyfile)
+                            .with_path(&path_to_show(dest))),
+                    );
+                }
+                return Ok(());
+            } else {
+                let file =
+                    sys::File::from_fd(sys::openat_windows(FD::INVALID, src, sys::O::RDONLY, 0)?);
+                let mut wbuf = paths::w_path_buffer_pool::get();
+                let len = windows::GetFinalPathNameByHandleW(file.fd().native(), &mut wbuf[..], 0)
+                    .map_err(|err| {
+                        sys::Error::from_win32(err, sys::Tag::copyfile)
+                            .with_path(&path_to_show(src))
+                    })?;
+                let mut target = sys::win32_path(&wbuf[..len], sys::Tag::copyfile)?;
+                // `\\server\share\a`, as in libuv's `fs__realpath_handle`.
+                let is_unc = strings::has_prefix_comptime_utf16(&target, b"\\\\?\\UNC\\");
+                if is_unc {
+                    target.strip_nt_prefix();
+                }
+                let target: &OSPathSliceZ = &target;
+                let is_dir = stat_ & windows::FILE_ATTRIBUTE_DIRECTORY != 0;
+                // `symlink_w`/`symlink_or_junction` (not raw `CreateSymbolicLinkW`)
+                // so unprivileged creation is requested. UNC targets skip the junction
+                // fallback: a junction cannot target a network share.
+                let link_result = if is_dir && !is_unc {
+                    sys::symlink_or_junction(&path_to_show(dest), &path_to_show(target), None)
+                } else {
+                    sys::symlink_w(
+                        dest,
+                        target,
+                        sys::WindowsSymlinkOptions { directory: is_dir },
+                    )
+                };
+                if let Err(err) = link_result {
+                    return Err(err.with_path(&path_to_show(dest)));
+                }
+                return Ok(());
+            }
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            windows
+        )))]
+        {
+            let _ = (src, dest, mode, reuse_stat);
+            Err(sys::Error::todo())
+        }
+    }
+
+    /// Shared `dest_fd:` block from the mac/linux/freebsd branches of
+    /// `copy_single_file_sync`.
+    /// Tries `open(dest, flags, mode)`; on ENOENT creates the
+    /// parent directory and retries once. Any other error is annotated with `dest`.
+    #[cfg(not(windows))]
+    fn cp_open_dest_with_mkdir(&mut self, dest: &ZStr, flags: i32, mode: Mode) -> Maybe<sys::File> {
+        match sys::open(dest, flags, mode) {
+            Ok(result) => Ok(sys::File::from_fd(result)),
+            Err(err) => {
+                if err.get_errno() == E::ENOENT {
+                    // Create the parent directory if it doesn't exist
+                    let mkdir_result = self.mkdir_recursive(&args::Mkdir {
+                        path: PathLike::borrowed(up_to_last_sep(dest)),
+                        recursive: true,
+                        ..Default::default()
+                    });
+                    mkdir_result?;
+                    if let Ok(result) = sys::open(dest, flags, mode) {
+                        return Ok(sys::File::from_fd(result));
+                    }
+                }
+                Err(err.with_path(dest.as_bytes()))
+            }
+        }
+    }
+
+    /// Const-generic dispatch from `NodeFSFunctionEnum` to the matching
+    /// `NodeFS::<method>`.
+    ///
+    /// The `(R, A, F)` triple is bound by [`NodeFSDispatch`] impls (one per
+    /// `NodeFSFunctionEnum` variant, two for `ReadFile`); the `where Op<{F}>: NodeFSDispatch<R, A>`
+    /// bound proves `R == ret::*` / `A == args::*` for this `F` so no identity
+    /// cast is needed.
+    #[inline]
+    pub(crate) fn dispatch<R, A: FsArgument, const F: NodeFSFunctionEnum>(
+        &mut self,
+        args: &A,
+        flavor: Flavor,
+    ) -> Maybe<R>
+    where
+        Op<{ F }>: NodeFSDispatch<R, A>,
+    {
+        <Op<{ F }> as NodeFSDispatch<R, A>>::run(self, args, flavor)
+            .map_err(|err| error_for_caller(args.paths(), err))
+    }
+}
+
+/// Type-level marker for [`NodeFSDispatch`] — one ZST per `NodeFSFunctionEnum`
+/// variant. Exists so the `(R, A) ↔ F` binding can be proved by a `where`
+/// bound instead of pointer-cast identity casts.
+pub(crate) struct Op<const F: NodeFSFunctionEnum>;
+
+/// Per-`F` binding from `(R, A)` to its `NodeFS` method. Every
+/// `AsyncFSTask<R, A, {F}>` instantiation in
+/// `async_::*` has exactly one impl, so the `where Op<{F}>: NodeFSDispatch<R, A>`
+/// bound is always satisfied at every monomorphised call site.
+pub(crate) trait NodeFSDispatch<R, A> {
+    fn run(fs: &mut NodeFS, args: &A, flavor: Flavor) -> Maybe<R>;
+}
+
+macro_rules! node_fs_ops {
+    ($(
+        $Variant:ident => $method:ident, $Args:ty, $Ret:ty
+    );+ $(;)?) => {
+        $(
+            impl NodeFSDispatch<$Ret, $Args> for Op<{ NodeFSFunctionEnum::$Variant }> {
+                #[inline]
+                fn run(fs: &mut NodeFS, args: &$Args, flavor: Flavor) -> Maybe<$Ret> {
+                    fs.$method(args, flavor)
+                }
+            }
+        )+
+    };
+}
+
+node_fs_ops! {
+    Access => access, args::Access<'static>, ret::Access;
+    AppendFile => append_file, args::AppendFile<'static>, ret::AppendFile;
+    Chmod => chmod, args::Chmod<'static>, ret::Chmod;
+    Chown => chown, args::Chown<'static>, ret::Chown;
+    Close => close, args::Close, ret::Close;
+    CopyFile => copy_file, args::CopyFile<'static>, ret::CopyFile;
+    Exists => exists, args::Exists<'static>, ret::Exists;
+    Fchmod => fchmod, args::FChmod, ret::Fchmod;
+    Fchown => fchown, args::Fchown, ret::Fchown;
+    Fdatasync => fdatasync, args::FdataSync, ret::Fdatasync;
+    Fstat => fstat, args::Fstat, ret::Fstat;
+    Fsync => fsync, args::Fsync, ret::Fsync;
+    Ftruncate => ftruncate, args::FTruncate, ret::Ftruncate;
+    Futimes => futimes, args::Futimes, ret::Futimes;
+    Lchmod => lchmod, args::LCHmod<'static>, ret::Lchmod;
+    Lchown => lchown, args::LChown<'static>, ret::Lchown;
+    Link => link, args::Link<'static>, ret::Link;
+    Lstat => lstat, args::Lstat<'static>, ret::Lstat;
+    Lutimes => lutimes, args::Lutimes<'static>, ret::Lutimes;
+    Mkdir => mkdir, args::Mkdir<'static>, ret::Mkdir;
+    Mkdtemp => mkdtemp, args::MkdirTemp<'static>, ret::Mkdtemp;
+    Open => open, args::Open<'static>, ret::Open;
+    Read => read, args::Read, ret::Read;
+    Readdir => readdir, args::Readdir<'static>, ret::Readdir;
+    ReadFile => read_file, args::ReadFile<'static>, ret::ReadFile;
+    ReadFile => read_file_sync, args::ReadFile<'static>, ret::ReadFileSync;
+    Readlink => readlink, args::Readlink<'static>, ret::Readlink;
+    Readv => readv, args::Readv, ret::Readv;
+    Realpath => realpath, args::Realpath<'static>, ret::Realpath;
+    RealpathNonNative => realpath_non_native, args::Realpath<'static>, ret::Realpath;
+    Rename => rename, args::Rename<'static>, ret::Rename;
+    Rm => rm, args::Rm<'static>, ret::Rm;
+    Rmdir => rmdir, args::RmDir<'static>, ret::Rmdir;
+    Stat => stat, args::Stat<'static>, ret::Stat;
+    Statfs => statfs, args::StatFS<'static>, ret::StatFS;
+    Symlink => symlink, args::Symlink<'static>, ret::Symlink;
+    Truncate => truncate, args::Truncate<'static>, ret::Truncate;
+    Unlink => unlink, args::Unlink<'static>, ret::Unlink;
+    Utimes => utimes, args::Utimes<'static>, ret::Utimes;
+    Write => write, args::Write<'static>, ret::Write;
+    WriteFile => write_file, args::WriteFile<'static>, ret::WriteFile;
+    Writev => writev, args::Writev, ret::Writev;
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum RealpathVariant {
+    Native,
+    Emulated,
+}
+
+#[derive(Copy, Clone)]
+enum FollowSymlink {
+    Yes,
+    No,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ReadFileStringType {
+    Default,
+    NullTerminated,
+}
+
+/// Trait for `mkdirRecursiveImpl` Ctx parameter (`void` does nothing).
+pub(crate) trait MkdirCtx {
+    fn on_create_dir(&mut self, _path: &OSPathSliceZ) {}
+}
+impl MkdirCtx for () {}
+
+/// Trait abstracting over the three readdir entry types.
+///
+/// Rust can't switch on a generic `T` at runtime, so the per-type append
+/// logic (Dirent / Buffer / String) lives on this trait. `IS_DIRENT` tells
+/// the caller whether it must compute/maintain `dirent_path`.
+pub(crate) trait ReaddirEntry: Sized {
+    /// `ExpectedType == jsc.Node.Dirent` — whether the caller needs to track
+    /// a cached `dirent_path` BunString.
+    const IS_DIRENT: bool;
+    /// Windows: entry names arrive as UTF-16 (`append_entry_w`).
+    #[cfg(windows)]
+    const IS_U16: bool;
+    /// Windows-only: append from a UTF-16 directory entry name.
+    /// Non-recursive readdir. Only ever invoked when
+    /// `IS_U16` is true — `Buffer`'s impl is a `@compileError`-equivalent
+    /// `unreachable!()`.
+    #[cfg(windows)]
+    fn append_entry_w(
+        entries: &mut Vec<Self>,
+        utf16_name: &[u16],
+        dirent_path: &BunString,
+        kind: sys::FileKind,
+        encoding: Encoding,
+    );
+    fn into_readdir(v: Vec<Self>) -> ret::Readdir;
+    /// Non-recursive readdir: append one entry given the bare entry name.
+    /// `dirent_path` is the basename's directory (encoded once per dir).
+    fn append_entry(
+        entries: &mut Vec<Self>,
+        utf8_name: &[u8],
+        dirent_path: &BunString,
+        kind: sys::FileKind,
+        encoding: Encoding,
+    );
+    /// Recursive readdir: `utf8_name` is the bare entry name, `name_to_copy`
+    /// is the path *relative to the recursion root* (what Node returns).
+    /// `apply_encoding` distinguishes the sync path (which honours
+    /// `args.encoding` via `webcore::encoding::to_bun_string`) from
+    /// the async path (which uses raw
+    /// `BunString::clone_utf8` and ignores the requested encoding).
+    fn append_entry_recursive(
+        entries: &mut Vec<Self>,
+        utf8_name: &[u8],
+        name_to_copy: &[u8],
+        dirent_path: &BunString,
+        kind: sys::FileKind,
+        encoding: Encoding,
+        apply_encoding: bool,
+    );
+}
+impl ReaddirEntry for BunString {
+    const IS_DIRENT: bool = false;
+    #[cfg(windows)]
+    const IS_U16: bool = true;
+    fn into_readdir(v: Vec<Self>) -> ret::Readdir {
+        ret::Readdir::Files(v.into_boxed_slice())
+    }
+    fn append_entry(
+        entries: &mut Vec<Self>,
+        utf8_name: &[u8],
+        _dirent_path: &BunString,
+        _kind: sys::FileKind,
+        encoding: Encoding,
+    ) {
+        entries.push(webcore::encoding::to_bun_string(utf8_name, encoding));
+    }
+    #[cfg(windows)]
+    fn append_entry_w(
+        entries: &mut Vec<Self>,
+        utf16_name: &[u16],
+        _dirent_path: &BunString,
+        _kind: sys::FileKind,
+        encoding: Encoding,
+    ) {
+        match encoding {
+            Encoding::Buffer => unreachable!(),
+            // in node.js, libuv converts to utf8 before node.js converts those bytes into other stuff
+            // all encodings besides hex, base64, and base64url are mis-interpreting filesystem bytes.
+            Encoding::Utf8 => entries.push(BunString::clone_utf16(utf16_name)),
+            enc => entries.push(webcore::encoding::to_bun_string(
+                &Path::from(utf16_name),
+                enc,
+            )),
+        }
+    }
+    fn append_entry_recursive(
+        entries: &mut Vec<Self>,
+        _utf8_name: &[u8],
+        name_to_copy: &[u8],
+        _dirent_path: &BunString,
+        _kind: sys::FileKind,
+        encoding: Encoding,
+        apply_encoding: bool,
+    ) {
+        entries.push(if apply_encoding {
+            webcore::encoding::to_bun_string(name_to_copy, encoding)
+        } else {
+            BunString::clone_utf8(name_to_copy)
+        });
+    }
+}
+impl ReaddirEntry for Dirent {
+    const IS_DIRENT: bool = true;
+    #[cfg(windows)]
+    const IS_U16: bool = true;
+    fn into_readdir(v: Vec<Self>) -> ret::Readdir {
+        ret::Readdir::WithFileTypes(v.into_boxed_slice())
+    }
+    fn append_entry(
+        entries: &mut Vec<Self>,
+        utf8_name: &[u8],
+        dirent_path: &BunString,
+        kind: sys::FileKind,
+        encoding: Encoding,
+    ) {
+        entries.push(Dirent {
+            name: webcore::encoding::to_bun_string(utf8_name, encoding),
+            path: dirent_path.clone(),
+            kind,
+        });
+    }
+    #[cfg(windows)]
+    fn append_entry_w(
+        entries: &mut Vec<Self>,
+        utf16_name: &[u16],
+        dirent_path: &BunString,
+        kind: sys::FileKind,
+        _encoding: Encoding,
+    ) {
+        // Windows Dirent always clones the raw UTF-16
+        // name (no re-encoding) and skips the lstatat() DT_UNKNOWN fallback.
+        entries.push(Dirent {
+            name: BunString::clone_utf16(utf16_name),
+            path: dirent_path.clone(),
+            kind,
+        });
+    }
+    fn append_entry_recursive(
+        entries: &mut Vec<Self>,
+        utf8_name: &[u8],
+        _name_to_copy: &[u8],
+        dirent_path: &BunString,
+        kind: sys::FileKind,
+        encoding: Encoding,
+        apply_encoding: bool,
+    ) {
+        entries.push(Dirent {
+            name: if apply_encoding {
+                webcore::encoding::to_bun_string(utf8_name, encoding)
+            } else {
+                BunString::clone_utf8(utf8_name)
+            },
+            path: dirent_path.clone(),
+            kind,
+        });
+    }
+}
+impl ReaddirEntry for Box<[u8]> {
+    const IS_DIRENT: bool = false;
+    #[cfg(windows)]
+    const IS_U16: bool = false;
+    fn into_readdir(v: Vec<Self>) -> ret::Readdir {
+        ret::Readdir::Buffers(v.into_boxed_slice())
+    }
+    fn append_entry(
+        entries: &mut Vec<Self>,
+        utf8_name: &[u8],
+        _dirent_path: &BunString,
+        _kind: sys::FileKind,
+        _encoding: Encoding,
+    ) {
+        entries.push(utf8_name.into());
+    }
+    #[cfg(windows)]
+    fn append_entry_w(_: &mut Vec<Self>, _: &[u16], _: &BunString, _: sys::FileKind, _: Encoding) {
+        // The call site is gated on `T::IS_U16`.
+        unreachable!()
+    }
+    fn append_entry_recursive(
+        entries: &mut Vec<Self>,
+        _utf8_name: &[u8],
+        name_to_copy: &[u8],
+        _dirent_path: &BunString,
+        _kind: sys::FileKind,
+        _encoding: Encoding,
+        _apply_encoding: bool,
+    ) {
+        entries.push(name_to_copy.into());
+    }
+}
+
+// There are three distinct error→errno tables: rmdir-recursive,
+// rm-recursive, and rm non-recursive unlink/rmdir. An earlier draft
+// collapsed them into one, which silently mapped AccessDenied→EPERM for `rm`
+// (Node returns EACCES there) and widened the narrow table. Split back out
+// per call site.
+fn map_anyerror_to_errno(err: &crate::Error) -> E {
+    match err.name() {
+        "AccessDenied" => E::EPERM,
+        "PermissionDenied" => E::EPERM,
+        "FileTooBig" => E::EFBIG,
+        "SymLinkLoop" => E::ELOOP,
+        "ProcessFdQuotaExceeded" => E::ENFILE,
+        "NameTooLong" => E::ENAMETOOLONG,
+        "SystemFdQuotaExceeded" => E::EMFILE,
+        "SystemResources" => E::ENOMEM,
+        "ReadOnlyFileSystem" => E::EROFS,
+        "FileSystem" => E::EIO,
+        "FileBusy" | "DeviceBusy" => E::EBUSY,
+        "NotDir" => E::ENOTDIR,
+        "InvalidUtf8" | "InvalidWtf8" | "BadPathName" => E::EINVAL,
+        "FileNotFound" => E::ENOENT,
+        "IsDir" => E::EISDIR,
+        _ => E::EFAULT,
+    }
+}
+
+// `rm` recursive (zig_delete_tree) — same shape as the rmdir table above except
+// AccessDenied maps to EACCES, not EPERM.
+fn map_anyerror_to_errno_rm_tree(err: &crate::Error) -> E {
+    match err.name() {
+        "AccessDenied" => E::EACCES,
+        "PermissionDenied" => E::EPERM,
+        "DirNotEmpty" => E::ENOTEMPTY,
+        "FileTooBig" => E::EFBIG,
+        "SymLinkLoop" => E::ELOOP,
+        "ProcessFdQuotaExceeded" => E::ENFILE,
+        "NameTooLong" => E::ENAMETOOLONG,
+        "SystemFdQuotaExceeded" => E::EMFILE,
+        "SystemResources" => E::ENOMEM,
+        "ReadOnlyFileSystem" => E::EROFS,
+        "FileSystem" => E::EIO,
+        "FileBusy" | "DeviceBusy" => E::EBUSY,
+        "NotDir" => E::ENOTDIR,
+        "InvalidUtf8" | "InvalidWtf8" | "BadPathName" => E::EINVAL,
+        "FileNotFound" => E::ENOENT,
+        "IsDir" => E::EISDIR,
+        _ => E::EFAULT,
+    }
+}
+
+// `rm` non-recursive unlink/rmdir fallback — narrower table; anything not
+// listed here falls through to EFAULT.
+//
+// `bun_sys::unlink`/`rmdir` yield a raw errno. Notably raw EPERM —
+// like EISDIR/ENOTDIR/ENOTEMPTY — intentionally falls through to EFAULT here.
+fn map_rm_errno_narrow(e: E) -> E {
+    match e {
+        E::EACCES => E::EACCES,
+        E::ELOOP | E::ENAMETOOLONG | E::ENOMEM | E::EROFS | E::EBUSY | E::ENOENT => e,
+        _ => E::EFAULT,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__mkdirp(
+    global_this: &JSGlobalObject,
+    path: bun_core::CStrRef<'_>,
+) -> bool {
+    let args = args::Mkdir {
+        path: PathLike::borrowed(path.to_cstr().to_bytes()),
+        recursive: true,
+        ..Default::default()
+    };
+    crate::jsc_hooks::with_node_fs(global_this.bun_vm(), |fs| fs.mkdir_recursive(&args)).is_ok()
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// zig_delete_tree — recursive delete-tree. Returns `FileNotFound`
+// instead of ignoring it, which is required to match the behavior of Node.js's
+// `fs.rm` { recursive: true, force: false }.
+// ──────────────────────────────────────────────────────────────────────────
+
+// Implemented on top of
+// `bun_sys` primitives (`openat` + `unlinkat`) and *errno* values, mapping the
+// errno back to the error-set name strings the callers'
+// `map_anyerror_to_errno*` tables expect. The structure: 16-slot stack,
+// treat_as_dir flip-flop, close-then-deleteDir, retry-on-DirNotEmpty.
+
+#[inline]
+fn dt_err(errno: E) -> crate::Error {
+    // Reverse of the `map_anyerror_to_errno*` tables above — round-trip through
+    // the error-set name so existing callers don't have to change.
+    err_from_static(match errno {
+        E::ENOENT => "FileNotFound",
+        E::EACCES => "AccessDenied",
+        E::EPERM => "PermissionDenied",
+        E::ELOOP => "SymLinkLoop",
+        E::ENAMETOOLONG => "NameTooLong",
+        E::ENOMEM => "SystemResources",
+        E::EROFS => "ReadOnlyFileSystem",
+        E::EIO => "FileSystem",
+        E::EBUSY => "FileBusy",
+        E::ENOTDIR => "NotDir",
+        E::EISDIR => "IsDir",
+        E::ENOTEMPTY => "DirNotEmpty",
+        E::EMFILE => "SystemFdQuotaExceeded",
+        E::ENFILE => "ProcessFdQuotaExceeded",
+        E::EINVAL => "BadPathName",
+        E::EFBIG => "FileTooBig",
+        E::ENODEV => "NoDevice",
+        _ => "Unexpected",
+    })
+}
+
+#[inline]
+fn dt_open_dir(parent: &sys::Dir, name: &ZStr) -> Result<sys::Dir, E> {
+    match sys::openat(
+        parent.fd,
+        name,
+        sys::O::DIRECTORY | sys::O::RDONLY | sys::O::NOFOLLOW,
+        0,
+    ) {
+        Ok(fd) => Ok(sys::Dir::from_fd(fd)),
+        Err(e) => Err(e.get_errno()),
+    }
+}
+
+#[inline]
+fn dt_delete_file(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
+    match sys::unlinkat(parent.fd, name) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let errno = e.get_errno();
+            // Non-Linux POSIX (macOS/BSD) returns
+            // a *permission* error (EPERM, occasionally EACCES) from `unlinkat(2)`
+            // without `AT_REMOVEDIR` when the target is a directory — Linux returns
+            // EISDIR directly. Stat to disambiguate so the recursive-rm dir fallback
+            // (`Err(EISDIR) => treat_as_dir`) fires; a genuine permission error
+            // (immutable file, unwritable parent dir, …) still propagates.
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+            ))]
+            if matches!(errno, E::EPERM | E::EACCES) {
+                // No-follow stat — don't follow symlinks, to match unlinkat.
+                if let Ok(st) = sys::lstatat(parent.fd, name) {
+                    if sys::S::ISDIR(st.st_mode as u32) {
+                        return Err(E::EISDIR);
+                    }
+                }
+            }
+            Err(errno)
+        }
+    }
+}
+
+#[inline]
+fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
+    sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
+}
+
+#[cfg(unix)]
+fn is_device(mode: Mode) -> bool {
+    sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
+}
+
+/// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.
+#[cfg(unix)]
+struct CopyDest {
+    file: sys::File,
+    mode: Mode,
+    wrote: u64,
+}
+
+#[cfg(unix)]
+impl CopyDest {
+    fn new(file: sys::File, mode: Mode) -> Self {
+        Self {
+            file,
+            mode,
+            wrote: 0,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CopyDest {
+    fn drop(&mut self) {
+        let _ = sys::ftruncate(self.file.fd(), (self.wrote & ((1u64 << 63) - 1)) as i64);
+        let _ = sys::fchmod(self.file.fd(), self.mode);
+    }
+}
+
+struct DeleteTreeStackItem {
+    name: ZBox,
+    /// Non-owning alias of either `self_` (first item) or the previous stack
+    /// frame's `iter.dir()`. Ownership of the descriptor stays with the
+    /// owner; this is just the raw fd for `Dir::borrow` at call sites.
+    parent_dir: FD,
+    iter: DirIterator::OwnedIterator,
+    has_missing_entry: bool,
+    /// A file system can keep listing an entry that it does not find.
+    had_missing_entry: bool,
+}
+
+pub(crate) fn zig_delete_tree(
+    self_: &sys::Dir,
+    sub_path: &ZStr,
+    kind_hint: sys::FileKind,
+) -> crate::Result<()> {
+    let initial_iterable_dir =
+        match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+
+    // PERF: a Vec
+    // pre-reserved to 16 caps the depth the same way a fixed array would,
+    // with the bonus that the iterator buffers (8 KB each)
+    // live on the heap instead of the stack.
+    let mut stack: Vec<DeleteTreeStackItem> = Vec::with_capacity(16);
+
+    stack.push(DeleteTreeStackItem {
+        name: sub_path.to_zbox(),
+        parent_dir: self_.fd,
+        iter: DirIterator::iterate_owned(initial_iterable_dir),
+        has_missing_entry: false,
+        had_missing_entry: false,
+    });
+
+    'process_stack: while !stack.is_empty() {
+        let top_idx = stack.len() - 1;
+        let top_fd = stack[top_idx].iter.dir();
+        let has_room = stack.len() < stack.capacity();
+        loop {
+            let entry = match stack[top_idx].iter.next() {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(err) if err.get_errno() == E::ENOENT => break,
+                Err(err) => return Err(dt_err(err.get_errno())),
+            };
+            let entry_name = entry.name.as_zstr();
+            let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
+            // Windows refuses to open a directory whose deletion is pending.
+            let is_deleted = || {
+                cfg!(windows)
+                    && matches!(
+                        dt_delete_dir(sys::Dir::borrow(&top_fd), entry_name),
+                        Ok(()) | Err(E::ENOENT)
+                    )
+            };
+            let is_missing = 'handle_entry: loop {
+                if treat_as_dir {
+                    if has_room {
+                        match dt_open_dir(sys::Dir::borrow(&top_fd), entry_name) {
+                            Ok(iterable_dir) => {
+                                let name = entry_name.to_zbox();
+                                stack.push(DeleteTreeStackItem {
+                                    name,
+                                    parent_dir: top_fd,
+                                    iter: DirIterator::iterate_owned(iterable_dir),
+                                    has_missing_entry: false,
+                                    had_missing_entry: false,
+                                });
+                                continue 'process_stack;
+                            }
+                            Err(E::ENOENT) => break 'handle_entry true,
+                            Err(E::EPERM) if is_deleted() => break 'handle_entry true,
+                            Err(E::ENOTDIR) => {
+                                treat_as_dir = false;
+                                continue 'handle_entry;
+                            }
+                            #[cfg(target_os = "macos")]
+                            Err(e @ (E::EACCES | E::EPERM)) => {
+                                // Same as the pop-delete site below: node's rimraf
+                                // retries rmdir on the directory whose child could
+                                // not be opened and reports its ENOTEMPTY on macOS.
+                                let ancestor = &stack[top_idx];
+                                if matches!(
+                                    dt_delete_dir(
+                                        sys::Dir::borrow(&ancestor.parent_dir),
+                                        &ancestor.name
+                                    ),
+                                    Err(E::ENOTEMPTY | E::EEXIST)
+                                ) {
+                                    return Err(dt_err(E::ENOTEMPTY));
+                                }
+                                return Err(dt_err(e));
+                            }
+                            Err(e) => return Err(dt_err(e)),
+                        }
+                    } else {
+                        match zig_delete_tree_min_stack_size_with_kind_hint(
+                            sys::Dir::borrow(&top_fd),
+                            entry_name,
+                            entry.kind(),
+                        ) {
+                            Ok(()) => break 'handle_entry false,
+                            Err(crate::Error::FileNotFound) => break 'handle_entry true,
+                            Err(crate::Error::PermissionDenied) if is_deleted() => {
+                                break 'handle_entry true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                } else {
+                    match dt_delete_file(sys::Dir::borrow(&top_fd), entry_name) {
+                        Ok(()) => break 'handle_entry false,
+                        Err(E::ENOENT) => break 'handle_entry true,
+                        Err(E::EISDIR) => {
+                            treat_as_dir = true;
+                            continue 'handle_entry;
+                        }
+                        #[cfg(target_os = "macos")]
+                        Err(e @ E::EACCES) => {
+                            // Same ancestor-rmdir retry as the directory sites:
+                            // node reports the containing directory's ENOTEMPTY on
+                            // macOS when a file child cannot be unlinked. EPERM is
+                            // NOT converted -- on macOS it can mean "target is a
+                            // directory" and must keep flowing to the caller.
+                            let ancestor = &stack[top_idx];
+                            if matches!(
+                                dt_delete_dir(
+                                    sys::Dir::borrow(&ancestor.parent_dir),
+                                    &ancestor.name
+                                ),
+                                Err(E::ENOTEMPTY | E::EEXIST)
+                            ) {
+                                return Err(dt_err(E::ENOTEMPTY));
+                            }
+                            return Err(dt_err(e));
+                        }
+                        // "EPERM because it's a directory" is OS-dependent
+                        // (Linux returns EISDIR; macOS returns EPERM). We only
+                        // get errno, so forward EPERM as PermissionDenied —
+                        // caller maps it.
+                        Err(e) => return Err(dt_err(e)),
+                    }
+                }
+            };
+            stack[top_idx].has_missing_entry |= is_missing;
+        }
+
+        // On Windows, we can't delete until the dir's handle has been closed, so
+        // close it before we try to delete.
+        let top = stack.pop().unwrap();
+        drop(top.iter);
+
+        let parent_dir = top.parent_dir;
+        let name: &ZStr = &top.name;
+
+        let mut need_to_retry = false;
+        match dt_delete_dir(sys::Dir::borrow(&parent_dir), name) {
+            Ok(()) => {}
+            Err(E::ENOENT) => {}
+            Err(E::ENOTEMPTY) => need_to_retry = true,
+            // Some OSes report EEXIST instead of ENOTEMPTY for a non-empty
+            // directory; treat it the same.
+            Err(E::EEXIST) => need_to_retry = true,
+            #[cfg(target_os = "macos")]
+            Err(e @ (E::EACCES | E::EPERM)) => {
+                // Node's rimraf keeps going after a child deletion is denied and
+                // retries rmdir on the ancestor, so on macOS the error it reports
+                // for a read-only-but-searchable directory is the ancestor's
+                // ENOTEMPTY, not the child's EACCES. (On Linux node surfaces the
+                // child's EACCES, which the plain return below produces.)
+                if let Some(ancestor) = stack.last() {
+                    if matches!(
+                        dt_delete_dir(sys::Dir::borrow(&ancestor.parent_dir), &ancestor.name),
+                        Err(E::ENOTEMPTY | E::EEXIST)
+                    ) {
+                        return Err(dt_err(E::ENOTEMPTY));
+                    }
+                }
+                return Err(dt_err(e));
+            }
+            Err(e) => return Err(dt_err(e)),
+        }
+
+        if need_to_retry {
+            if top.has_missing_entry && top.had_missing_entry {
+                return Err(dt_err(E::ENOTEMPTY));
+            }
+            // Since we closed the handle that the previous iterator used, we
+            // need to re-open the dir and re-create the iterator.
+            let mut treat_as_dir = true;
+            let iterable_dir = 'handle_entry: loop {
+                if treat_as_dir {
+                    match dt_open_dir(sys::Dir::borrow(&parent_dir), name) {
+                        Ok(d) => break 'handle_entry d,
+                        Err(E::ENOTDIR) => {
+                            treat_as_dir = false;
+                            continue 'handle_entry;
+                        }
+                        Err(E::ENOENT) => {
+                            // That's fine, we were trying to remove this directory anyway.
+                            continue 'process_stack;
+                        }
+                        Err(e) => return Err(dt_err(e)),
+                    }
+                } else {
+                    match dt_delete_file(sys::Dir::borrow(&parent_dir), name) {
+                        Ok(()) => continue 'process_stack,
+                        Err(E::ENOENT) => continue 'process_stack,
+                        Err(E::EISDIR) => {
+                            treat_as_dir = true;
+                            continue 'handle_entry;
+                        }
+                        Err(E::ENOTDIR) => {
+                            #[cfg(debug_assertions)]
+                            unreachable!();
+                            // "Unexpected" → caller's fallthrough arm = EFAULT.
+                            #[cfg(not(debug_assertions))]
+                            return Err(err_from_static("Unexpected"));
+                        }
+                        Err(e) => return Err(dt_err(e)),
+                    }
+                }
+            };
+            // We know there is room on the stack since we are just re-adding
+            // the StackItem that we previously popped.
+            stack.push(DeleteTreeStackItem {
+                name: top.name,
+                parent_dir,
+                iter: DirIterator::iterate_owned(iterable_dir),
+                has_missing_entry: false,
+                had_missing_entry: top.has_missing_entry,
+            });
+            continue 'process_stack;
+        }
+    }
+    Ok(())
+}
+
+fn zig_delete_tree_open_initial_subpath(
+    self_: &sys::Dir,
+    sub_path: &ZStr,
+    kind_hint: sys::FileKind,
+) -> crate::Result<Option<sys::Dir>> {
+    // Treat as a file by default
+    let mut treat_as_dir = kind_hint == sys::FileKind::Directory;
+    loop {
+        if treat_as_dir {
+            return match dt_open_dir(self_, sub_path) {
+                Ok(d) => Ok(Some(d)),
+                // NotDir/FileNotFound surface here (no fall-through to
+                // deleteFile) — deliberate, so `FileNotFound` propagates
+                // (see the zig_delete_tree banner above).
+                Err(e) => Err(dt_err(e)),
+            };
+        } else {
+            match dt_delete_file(self_, sub_path) {
+                Ok(()) => return Ok(None),
+                Err(E::EISDIR) => {
+                    treat_as_dir = true;
+                    continue;
+                }
+                Err(e) => return Err(dt_err(e)),
+            }
+        }
+    }
+}
+
+fn zig_delete_tree_min_stack_size_with_kind_hint(
+    self_: &sys::Dir,
+    sub_path: &ZStr,
+    kind_hint: sys::FileKind,
+) -> crate::Result<()> {
+    'start_over: loop {
+        let mut dir = match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let mut cleanup_dir_parent: Option<sys::Dir> = None;
+
+        // The name of `dir` in `cleanup_dir_parent`.
+        let mut dir_name = Path::new();
+
+        // Here we must avoid recursion, in order to provide O(1) memory guarantee of this function.
+        // Go through each entry and if it is not a directory, delete it. If it is a directory,
+        // open it, and close the original directory. Repeat. Then start the entire operation over.
+        let result: crate::Result<()> = 'scan_dir: loop {
+            let mut dir_it = DirIterator::iterate(dir.fd);
+            'dir_it: loop {
+                let entry = match dir_it.next() {
+                    Ok(Some(e)) => e,
+                    Ok(None) => break 'dir_it,
+                    Err(err) if err.get_errno() == E::ENOENT => break 'dir_it,
+                    Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
+                };
+                let entry_name = entry.name.as_zstr();
+                let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
+                'handle_entry: loop {
+                    if treat_as_dir {
+                        match dt_open_dir(&dir, entry_name) {
+                            Ok(new_dir) => {
+                                cleanup_dir_parent = Some(dir);
+                                dir = new_dir;
+                                dir_name.set(entry_name.as_bytes());
+                                continue 'scan_dir;
+                            }
+                            Err(E::ENOTDIR) => {
+                                treat_as_dir = false;
+                                continue 'handle_entry;
+                            }
+                            Err(E::ENOENT) => {
+                                // That's fine, we were trying to remove this directory anyway.
+                                continue 'dir_it;
+                            }
+                            Err(e) => break 'scan_dir Err(dt_err(e)),
+                        }
+                    } else {
+                        match dt_delete_file(&dir, entry_name) {
+                            Ok(()) => continue 'dir_it,
+                            Err(E::ENOENT) => continue 'dir_it,
+                            Err(E::EISDIR) => {
+                                treat_as_dir = true;
+                                continue 'handle_entry;
+                            }
+                            Err(E::ENOTDIR) => {
+                                #[cfg(debug_assertions)]
+                                unreachable!();
+                                // "Unexpected" → caller's fallthrough arm = EFAULT.
+                                #[cfg(not(debug_assertions))]
+                                break 'scan_dir Err(err_from_static("Unexpected"));
+                            }
+                            Err(e) => break 'scan_dir Err(dt_err(e)),
+                        }
+                    }
+                }
+            }
+            // Reached the end of the directory entries, which means we successfully deleted all of them.
+            // Now to remove the directory itself.
+            drop(dir);
+
+            if let Some(d) = cleanup_dir_parent {
+                match dt_delete_dir(&d, &dir_name) {
+                    Ok(()) | Err(E::ENOENT) | Err(E::ENOTEMPTY) | Err(E::EEXIST) => {
+                        // These two things can happen due to file system race conditions.
+                        continue 'start_over;
+                    }
+                    Err(e) => {
+                        return Err(dt_err(e));
+                    }
+                }
+            } else {
+                match dt_delete_dir(self_, sub_path) {
+                    Ok(()) | Err(E::ENOENT) => return Ok(()),
+                    Err(E::ENOTEMPTY) | Err(E::EEXIST) => continue 'start_over,
+                    Err(e) => return Err(dt_err(e)),
+                }
+            }
+        };
+        return result;
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// NodeFSFunctionEnum — one variant per NodeFS method
+// ──────────────────────────────────────────────────────────────────────────
+#[derive(Copy, Clone, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(crate) enum NodeFSFunctionEnum {
+    Access,
+    AppendFile,
+    Chmod,
+    Chown,
+    Close,
+    CopyFile,
+    Exists,
+    Fchmod,
+    Fchown,
+    Fdatasync,
+    Fstat,
+    Fsync,
+    Ftruncate,
+    Futimes,
+    Lchmod,
+    Lchown,
+    Link,
+    Lstat,
+    Lutimes,
+    Mkdir,
+    Mkdtemp,
+    Open,
+    Read,
+    Readdir,
+    ReadFile,
+    Readlink,
+    Readv,
+    Realpath,
+    RealpathNonNative,
+    Rename,
+    Rm,
+    Rmdir,
+    Stat,
+    Statfs,
+    Symlink,
+    Truncate,
+    Unlink,
+    Utimes,
+    Write,
+    WriteFile,
+    Writev,
+}
+
+/// `i52` — 52-bit integer used for `ReadPosition` coercion bounds.
+#[allow(non_camel_case_types)]
+struct i52;
+impl i52 {
+    const MIN: i64 = -(1i64 << 51);
+    /// Node's `GetOffset`: only a safe JS integer selects positional I/O.
+    #[inline]
+    fn offset_from_js(v: JSValue) -> Option<i64> {
+        let n = v.get_number()?;
+        (n.is_finite() && n.trunc() == n && n.abs() <= bun_jsc::MAX_SAFE_INTEGER as f64)
+            .then_some(n as i64)
+    }
+}

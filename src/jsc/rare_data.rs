@@ -1,0 +1,1004 @@
+use core::cell::{Cell, OnceCell};
+use core::ffi::c_void;
+use core::marker::PhantomData;
+use core::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use crate::JsCell;
+use crate::bindgen::JsHeap;
+use crate::spawn_sync_event_loop::SpawnSyncEventLoop;
+use crate::strong::Optional as Strong;
+use crate::virtual_machine::VirtualMachine;
+use crate::webcore_types::store::{Data, File, Store};
+use bun_boringssl::c as boring;
+use bun_core::strings;
+use bun_core::{Mutex, Output};
+use bun_hash::FxHashMap;
+use bun_paths::MAX_PATH_BYTES;
+use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
+use bun_sys::{self as syscall, Fd, Mode, Stdio};
+use bun_uws::{self as uws, InitializedGroup, SocketGroup};
+
+use super::uuid::UUID;
+
+// ──────────────────────────────────────────────────────────────────────────
+// Layering note (§Dispatch / cycle-break).
+//
+// `RareData` is a bag of lazy-init optional subsystems whose concrete types
+// live in higher-tier crates (`bun_runtime`, `bun_http_jsc`, `bun_sql_jsc`).
+// Per docs/PORTING.md §Dispatch the low tier stores **erased** pointers; the
+// high tier owns the typed accessors:
+//
+//   - `mysql_context` / `postgresql_context` / `ssl_ctx_cache` / `editor_context`
+//     → moved to `bun_runtime::jsc_hooks::RuntimeState` (already there).
+//   - the `bun test --isolate` watcher/server registries → each owner embeds
+//     a `bun_jsc::AbortHandle` armed in its `ScriptExecutionContext`.
+//   - `valkey_context` was a stateless ZST with empty `deinit`; dropped.
+//   - `s3_default_client` / `default_client_ssl_ctx` / typed HotMap get/insert
+//     → bodies live in `bun_runtime` (they call high-tier ctors); RareData
+//     keeps only the storage slots.
+// ──────────────────────────────────────────────────────────────────────────
+
+// ──────────────────────────────────────────────────────────────────────────
+// HotMap
+//
+// Low-tier storage: `(tag, ptr)` per docs/PORTING.md §Dispatch (hot path). The
+// concrete payload list (HTTPServer, HTTPSServer, TCPSocket, …) and the typed
+// `get<T>` / `insert<T>` accessors live in `bun_runtime::api::server` — naming
+// those types here would invert the crate DAG. `bun_runtime` matches on `tag`
+// and casts `ptr` itself.
+// ──────────────────────────────────────────────────────────────────────────
+
+/// What the next `--hot` run finds a server by.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum HotKey {
+    /// The `id` of a `Bun.serve()`.
+    Server(Box<[u8]>),
+    /// The address of a `Bun.listen()`.
+    Host(Box<[u8]>, u16),
+    Unix(Box<[u8]>),
+}
+
+pub struct HotMap {
+    _map: JsCell<FxHashMap<HotKey, HotMapEntry>>,
+    _not_send: PhantomData<*mut ()>,
+}
+
+/// Erased `(tag, ptr)` payload — concrete variant list lives in `bun_runtime`.
+#[derive(Copy, Clone)]
+pub struct HotMapEntry {
+    pub tag: u8,
+    pub ptr: *mut (),
+}
+
+impl HotMap {
+    pub(crate) fn init() -> HotMap {
+        HotMap {
+            _map: JsCell::new(FxHashMap::default()),
+            _not_send: PhantomData,
+        }
+    }
+
+    pub fn get_entry(&self, key: &HotKey) -> Option<HotMapEntry> {
+        self._map.get().get(key).copied()
+    }
+
+    /// Untyped insert — typed `insert<T>` lives in `bun_runtime` where the
+    /// `TaggedPointerUnion` payload list is named.
+    pub fn insert_raw(&self, key: HotKey, entry: HotMapEntry) {
+        let previous = self._map.with_mut(|map| map.insert(key, entry));
+        assert!(previous.is_none(), "HotMap already contains key");
+    }
+
+    pub fn remove(&self, key: &HotKey) {
+        self._map.with_mut(|map| map.remove(key));
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// EntropyCache
+// ──────────────────────────────────────────────────────────────────────────
+
+pub struct EntropyCache {
+    pub(crate) cache: [u8; Self::SIZE],
+    pub(crate) index: usize,
+}
+impl Default for EntropyCache {
+    fn default() -> Self {
+        Self {
+            cache: [0u8; Self::SIZE],
+            index: 0,
+        }
+    }
+}
+impl EntropyCache {
+    pub(crate) const BUFFERED_UUIDS_COUNT: usize = 16;
+    pub(crate) const SIZE: usize = Self::BUFFERED_UUIDS_COUNT * 128;
+
+    pub(crate) fn fill(&mut self) {
+        bun_boringssl::rand_bytes(&mut self.cache);
+        self.index = 0;
+    }
+    fn copy_to(&mut self, out: &mut [u8]) {
+        if self.index + out.len() > self.cache.len() {
+            self.fill();
+        }
+        let taken = &mut self.cache[self.index..self.index + out.len()];
+        out.copy_from_slice(taken);
+        bun_alloc::secure_zero(taken);
+        self.index += out.len();
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// CleanupHook
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) type CleanupHookFunction = unsafe extern "C" fn(*mut c_void);
+
+#[derive(Clone, Copy)]
+pub(crate) struct CleanupHook {
+    pub(crate) ctx: *mut c_void,
+    pub(crate) func: CleanupHookFunction,
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// RareData
+// ──────────────────────────────────────────────────────────────────────────
+
+pub struct RareData {
+    /// Indexed by `Stdio`.
+    stdio: [OnceCell<StdioStore>; 3],
+
+    entropy_cache: JsCell<Option<Box<EntropyCache>>>,
+
+    hot_map: OnceCell<HotMap>,
+
+    // TODO: make this per JSGlobalObject instead of global
+    // This does not handle ShadowRealm correctly!
+    pub(crate) cleanup_hooks: JsCell<Vec<CleanupHook>>,
+    /// Joins `cleanup_hooks` once `VirtualMachine::teardown` has everything back from other threads.
+    pub(crate) cleanup_hooks_after_teardown_wait: Cell<Vec<CleanupHook>>,
+
+    #[cfg(not(windows))]
+    pub(crate) file_polls: OnceCell<Box<FilePollStore>>,
+
+    /// Embedded socket groups for kinds that aren't tied to a Listener / server.
+    /// Lazily linked into the loop on first socket; never separately allocated.
+    pub(crate) spawn_ipc_group: SocketGroup,
+    /// `bun test --parallel` IPC channel (worker ↔ coordinator). Survives the
+    /// per-file isolation swap so the worker keeps its link to the coordinator.
+    pub(crate) test_parallel_ipc_group: SocketGroup,
+    #[cfg(windows)]
+    pub has_test_coordinator_pipe: core::cell::Cell<bool>,
+    /// The client sockets of the VM's own contexts.
+    pub(crate) socket_groups: SocketGroups,
+
+    /// `ssl_ctx_cache.getOrCreate(&.{})` — i.e. the default-trust-store client
+    /// CTX. Cached separately so the hot `tls:true` / `wss://` path skips even the
+    /// SHA-256 + map lookup. Ref owned here. Lazy-init body lives in
+    /// `bun_runtime` (it calls `SSLContextCache::get_or_create_digest`).
+    /// Held until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
+    pub default_client_ssl_ctx: Cell<Option<boring::OwnedSslCtx>>,
+    /// The config of a `fetch` without TLS options, kept so each request doesn't copy and hash the default CA list.
+    pub http_client_tls_defaults: JsCell<Option<bun_http::ssl_config::SharedPtr>>,
+    pub(crate) tls_defaults_version: Cell<u64>,
+
+    /// Watch-mode restart needs to RST every listen socket so the new process
+    /// can rebind without `EADDRINUSE`. Written on the JS thread; drained on
+    /// the watcher thread — hence the mutex (PORTING.md §Concurrency: lock
+    /// owns the data, no sidecar `Mutex<()>`).
+    pub(crate) listening_sockets_for_watch_mode: Mutex<Vec<Fd>>,
+
+    pub pipe_read_scratch: Box<bun_event_loop::PipeReadScratch>,
+
+    /// `node:http2` outbound header block scratch; see [`Self::take_h2_header_scratch`].
+    h2_header_scratch: Cell<Option<H2HeaderScratch>>,
+    /// Output scratch for one JS-thread `CompressionStream` step; see [`Self::take_compression_scratch`].
+    compression_scratch: Cell<Option<Vec<u8>>>,
+    /// Inflated payload of one `new WebSocket()` client message; see [`Self::take_websocket_inflate_scratch`].
+    websocket_inflate_scratch: Cell<Option<Vec<u8>>>,
+
+    // There is intentionally no `aws_signature_cache` field — storage lives in
+    // `bun_s3_signing::credentials::AWS_SIGNATURE_CACHE` (process static; it
+    // was always reached via the main-thread VM, so it was a singleton in
+    // practice). Hosting it in the consumer crate removes the upward
+    // `s3_signing → jsc` hook.
+    pub s3_default_client: Strong,
+    /// Per-VM, like Node's quic `BindingData` (node/src/quic/bindingdata.h).
+    pub node_quic_callbacks: Strong,
+    default_csrf_secret: OnceCell<[u8; 16]>,
+
+    /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
+    pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
+
+    /// PEM blocks given to `tls.setDefaultCACertificates`, for clients built natively.
+    pub(crate) tls_default_ca: JsCell<Option<Box<[Box<[u8]>]>>>,
+
+    // proxy_env_storage moved to VirtualMachine — see comment there on why
+    // lazy RareData creation raced with worker spawn.
+    spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
+
+    pub path_buf: JsCell<PathBuf>,
+    pub(crate) last_ropes: LastRopes,
+    pub(crate) last_base_url: crate::webcore::dom_url::LastBaseURL,
+    /// What the last `node:http` request had for the headers that a client sends again with each one.
+    pub node_http_header_values: [Cell<Option<bun_core::WTFString>>; 12],
+}
+
+#[cfg(not(windows))]
+pub(crate) type FilePollStore = bun_io::file_poll::Store;
+
+impl RareData {
+    pub(crate) fn new() -> Self {
+        Self {
+            stdio: Default::default(),
+            entropy_cache: JsCell::new(None),
+            hot_map: OnceCell::new(),
+            cleanup_hooks: JsCell::new(Vec::new()),
+            cleanup_hooks_after_teardown_wait: Cell::new(Vec::new()),
+            #[cfg(not(windows))]
+            file_polls: OnceCell::new(),
+            spawn_ipc_group: SocketGroup::default(),
+            test_parallel_ipc_group: SocketGroup::default(),
+            #[cfg(windows)]
+            has_test_coordinator_pipe: Default::default(),
+            socket_groups: SocketGroups::new(),
+            default_client_ssl_ctx: Cell::new(None),
+            http_client_tls_defaults: JsCell::new(None),
+            tls_defaults_version: Cell::new(0),
+            listening_sockets_for_watch_mode: Mutex::new(Vec::new()),
+            pipe_read_scratch: Box::new(bun_event_loop::PipeReadScratch::new()),
+            h2_header_scratch: Cell::new(None),
+            compression_scratch: Cell::new(None),
+            websocket_inflate_scratch: Cell::new(None),
+            s3_default_client: Strong::empty(),
+            node_quic_callbacks: Strong::empty(),
+            default_csrf_secret: OnceCell::new(),
+            tls_default_ciphers: JsCell::new(None),
+            tls_default_ca: JsCell::new(None),
+            spawn_sync_event_loop_: OnceCell::new(),
+            path_buf: JsCell::default(),
+            last_ropes: LastRopes::default(),
+            last_base_url: Default::default(),
+            node_http_header_values: Default::default(),
+        }
+    }
+}
+
+/// Some of the strings that [`Self::remember`] was called for. Keeps none of them alive.
+pub(crate) struct LastRopes([Cell<(usize, u32)>; 64]);
+
+impl Default for LastRopes {
+    fn default() -> Self {
+        Self([const { Cell::new((0, 0)) }; 64])
+    }
+}
+
+impl LastRopes {
+    /// Whether `string` was remembered. False if a string with the same place took over, or after a collection.
+    pub(crate) fn remember(&self, string: &crate::JSString) -> bool {
+        let key = string.address_and_version();
+        // A rope takes 32 bytes.
+        self.0[key.0 / 32 % self.0.len()].replace(key) == key
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// PathBuf
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Reusable heap buffer for path.resolve, path.relative, and path.toNamespacedPath.
+/// Three tiers, lazily allocated on first use. Safe because JS is single-threaded.
+#[derive(Default)]
+pub struct PathBuf {
+    pub(crate) small: Option<Box<[u8; 2 * MAX_PATH_BYTES]>>,
+    pub(crate) medium: Option<Box<[u8; 8 * MAX_PATH_BYTES]>>,
+    /// As long as the longest use so far: what is behind that is neither zeroed nor resident.
+    pub(crate) large: Vec<u8>,
+}
+
+impl PathBuf {
+    const S: usize = MAX_PATH_BYTES;
+
+    /// Returns the smallest lazily-allocated tier buffer that fits `min_len`, which may be no longer than that.
+    pub fn get(&mut self, min_len: usize) -> &mut [u8] {
+        if min_len <= 2 * Self::S {
+            &mut **self
+                .small
+                .get_or_insert_with(bun_core::boxed_zeroed::<[u8; 2 * MAX_PATH_BYTES]>)
+        } else if min_len <= 8 * Self::S {
+            &mut **self
+                .medium
+                .get_or_insert_with(bun_core::boxed_zeroed::<[u8; 8 * MAX_PATH_BYTES]>)
+        } else {
+            if self.large.len() < min_len {
+                let spare = (32 * Self::S).saturating_sub(self.large.len());
+                self.large.reserve_exact(spare);
+                self.large.resize(min_len, 0);
+            }
+            &mut self.large
+        }
+    }
+}
+
+/// One outbound `node:http2` header block: the staged fields and their HPACK encoding.
+#[derive(Default)]
+pub struct H2HeaderScratch {
+    pub block: bun_http_types::h2::header_block::HeaderFields,
+    pub encoded: Vec<u8>,
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// ProxyEnvStorage
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Serialises `Bun__setEnvValue`'s slot swap + `env.map.put` against a worker's
+/// `clone_from` + `env.map.cloneWithAllocator`. Closes two races: (1) worker
+/// reading a slot `Arc` concurrently with the parent dropping it to refcount 0;
+/// (2) the env map being iterated during clone while the parent's `put()`
+/// rehashes it. Callers hold the guard across the paired env-map op — the
+/// mutex doubles as the env-map serialisation point even though it owns only
+/// the slots.
+///
+/// PORTING.md §Concurrency: lock owns the data — no sidecar `Mutex<()>` field.
+#[derive(Default)]
+pub struct ProxyEnvStorage(Mutex<ProxyEnvSlots>);
+
+impl ProxyEnvStorage {
+    #[inline]
+    pub fn lock(&self) -> bun_core::MutexGuard<'_, ProxyEnvSlots> {
+        self.0.lock()
+    }
+}
+
+/// Uppercase first: on Windows the case-insensitive compare in `slot` matches
+/// the uppercase entry for either input case.
+const PROXY_ENV_KEYS: [&[u8]; 8] = [
+    b"HTTP_PROXY",
+    b"http_proxy",
+    b"HTTPS_PROXY",
+    b"https_proxy",
+    b"ALL_PROXY",
+    b"all_proxy",
+    b"NO_PROXY",
+    b"no_proxy",
+];
+
+/// One value per `PROXY_ENV_KEYS` entry.
+#[derive(Default)]
+pub struct ProxyEnvSlots([Option<Arc<RefCountedEnvValue>>; PROXY_ENV_KEYS.len()]);
+
+pub struct Slot<'a> {
+    /// Static-lifetime name (e.g. "NO_PROXY") — safe to use as
+    /// the env map key without duping.
+    pub key: &'static [u8],
+    pub ptr: &'a mut Option<Arc<RefCountedEnvValue>>,
+}
+
+impl ProxyEnvSlots {
+    pub fn slot(&mut self, name: &[u8]) -> Option<Slot<'_>> {
+        // On Windows the env.map is case-insensitive (CaseInsensitiveASCII-
+        // StringArrayHashMap) — map.put("HTTP_PROXY", ...) and
+        // map.put("http_proxy", ...) write the same entry. If we tracked
+        // refs in separate case-variant slots, one slot's value would leak
+        // and syncInto would replay the stale one into the worker's map.
+        // Canonicalize both cases to the uppercase slot on Windows; the
+        // lowercase slots stay null. Posix keeps both — its map and its
+        // getHttpProxy lookup are case-sensitive.
+        let eql: fn(&[u8], &[u8]) -> bool = if cfg!(windows) {
+            strings::eql_case_insensitive_ascii_check_length
+        } else {
+            strings::eql
+        };
+        let index = PROXY_ENV_KEYS.iter().position(|key| eql(name, key))?;
+        Some(Slot {
+            key: PROXY_ENV_KEYS[index],
+            ptr: &mut self.0[index],
+        })
+    }
+
+    /// Bump refcounts on all non-null values so a worker can share the
+    /// parent's strings. Caller passes the parent's locked guard — the `Arc`
+    /// load + clone is not atomic with respect to `Bun__setEnvValue`'s drop.
+    pub(crate) fn clone_from(&mut self, parent: &ProxyEnvSlots) {
+        self.0.clone_from(&parent.0);
+    }
+
+    /// Overwrite proxy-var entries in an env map with this storage's reffed
+    /// bytes. Used after map.cloneWithAllocator in the worker so the cloned
+    /// map and the reffed storage agree — defense-in-depth in case the map
+    /// clone captured a snapshot the storage doesn't hold a ref on (e.g. an
+    /// initial-environ value later overwritten by the setter).
+    pub(crate) fn sync_into(&self, map: &mut bun_dotenv::Map) {
+        for (key, value) in PROXY_ENV_KEYS.iter().zip(&self.0) {
+            if let Some(value) = value {
+                map.put(key, &value.bytes);
+            }
+        }
+    }
+
+    /// Undo every `Bun__setEnvValue` since `snapshot` was captured: drop the
+    /// slot refs and put the captured values back into `map`. Caller holds
+    /// the `ProxyEnvStorage` lock, like the setter.
+    pub(crate) fn restore(&mut self, map: &mut bun_dotenv::Map, snapshot: &ProxyEnvSnapshot) {
+        self.0 = Default::default();
+        for (key, value) in &snapshot.entries {
+            match value {
+                Some(value) => map.put(key, value),
+                None => map.remove(key),
+            }
+        }
+    }
+}
+
+/// The proxy keys as the env map held them when the test runner started.
+/// `process.env` writes to these keys go through `Bun__setEnvValue` into the
+/// per-VM env map, which seeds every later global's `process.env`, so
+/// `--isolate` restores them from this between files.
+pub struct ProxyEnvSnapshot {
+    entries: [(&'static [u8], Option<Box<[u8]>>); PROXY_ENV_KEYS.len()],
+}
+
+impl ProxyEnvSnapshot {
+    pub fn capture(map: &bun_dotenv::Map) -> Self {
+        Self {
+            entries: PROXY_ENV_KEYS.map(|key| (key, map.get(key).map(Box::from))),
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// RefCountedEnvValue
+// ──────────────────────────────────────────────────────────────────────────
+
+/// A ref-counted heap-allocated byte slice. The env map stores borrowed
+/// `.bytes` slices; as long as any VM holds a ref, the bytes stay valid.
+///
+/// Holders are `Arc<RefCountedEnvValue>` (per LIFETIMES.tsv): the refcount
+/// lives in the `Arc` header, so ref/deref are `Arc::clone`/`drop`.
+pub struct RefCountedEnvValue {
+    pub bytes: Box<[u8]>,
+}
+
+impl RefCountedEnvValue {
+    pub fn create(value: &[u8]) -> Arc<RefCountedEnvValue> {
+        Arc::new(RefCountedEnvValue {
+            bytes: Box::<[u8]>::from(value),
+        })
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// RareData methods — simple accessors / lazy-init
+// ──────────────────────────────────────────────────────────────────────────
+
+/// The socket groups, embedded and lazily linked into the loop on first
+/// socket, for client sockets that aren't tied to a Listener / server: one set
+/// per [`ScriptExecutionContext`](crate::ScriptExecutionContext) that owns
+/// sockets (the VM's own contexts share `RareData`'s), so a context that stops
+/// closes exactly what its script connected.
+pub struct SocketGroups {
+    /// `Bun.connect` client sockets — one group per context (not per connection).
+    bun_connect_group_tcp: SocketGroup,
+    bun_connect_group_tls: SocketGroup,
+    /// SQL drivers — TCP and TLS share one group each. STARTTLS adopts
+    /// from the `_tcp` group into `_tls` without reallocating a context.
+    postgres_group: SocketGroup,
+    postgres_tls_group: SocketGroup,
+    mysql_group_: SocketGroup,
+    mysql_tls_group: SocketGroup,
+    valkey_group_: SocketGroup,
+    valkey_tls_group: SocketGroup,
+    /// `new WebSocket(...)` client. Upgrade phase (HTTP handshake) and connected
+    /// phase (frame I/O) live in separate kinds so the handshake handler doesn't
+    /// have to runtime-branch on state.
+    ws_upgrade_group_: SocketGroup,
+    ws_upgrade_tls_group: SocketGroup,
+    ws_client_group_: SocketGroup,
+    ws_client_tls_group: SocketGroup,
+}
+
+impl SocketGroups {
+    /// How many groups a set has: the length of [`each`](Self::each)'s array, which does not
+    /// compile with any other.
+    const COUNT: usize = 12;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            bun_connect_group_tcp: SocketGroup::default(),
+            bun_connect_group_tls: SocketGroup::default(),
+            postgres_group: SocketGroup::default(),
+            postgres_tls_group: SocketGroup::default(),
+            mysql_group_: SocketGroup::default(),
+            mysql_tls_group: SocketGroup::default(),
+            valkey_group_: SocketGroup::default(),
+            valkey_tls_group: SocketGroup::default(),
+            ws_upgrade_group_: SocketGroup::default(),
+            ws_upgrade_tls_group: SocketGroup::default(),
+            ws_client_group_: SocketGroup::default(),
+            ws_client_tls_group: SocketGroup::default(),
+        }
+    }
+
+    fn each(&self) -> [&SocketGroup; Self::COUNT] {
+        [
+            &self.bun_connect_group_tcp,
+            &self.bun_connect_group_tls,
+            &self.postgres_group,
+            &self.postgres_tls_group,
+            &self.mysql_group_,
+            &self.mysql_tls_group,
+            &self.valkey_group_,
+            &self.valkey_tls_group,
+            &self.ws_upgrade_group_,
+            &self.ws_upgrade_tls_group,
+            &self.ws_client_group_,
+            &self.ws_client_tls_group,
+        ]
+    }
+
+    /// The set that the group of `socket` is one of: where it moves to when it
+    /// changes kind (STARTTLS, WebSocket upgrade → client), so it stays with
+    /// the context that connected it.
+    ///
+    /// # Safety
+    /// `socket` is in a group of some `SocketGroups`.
+    pub unsafe fn of<'a>(socket: &uws::us_socket_t) -> &'a SocketGroups {
+        // SAFETY: fn contract — `lazy` set the owner to the embedding set,
+        // which is boxed (in `RareData` or on its own) and outlives its sockets.
+        unsafe { &*socket.group_owner::<SocketGroups>() }
+    }
+
+    #[inline]
+    fn lazy(
+        &self,
+        group: fn(&Self) -> &SocketGroup,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
+        let owner = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
+        lazy_group(group(self), loop_, None, owner)
+    }
+
+    /// One shared group per (context, ssl) for every `Bun.connect` / `tls.connect`
+    /// client socket. Replaces the old per-connection `us_socket_context_t`
+    /// allocation that was the root of the SSL_CTX-per-connect leak.
+    pub fn bun_connect_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
+        if SSL {
+            self.lazy(|s| &s.bun_connect_group_tls, loop_)
+        } else {
+            self.lazy(|s| &s.bun_connect_group_tcp, loop_)
+        }
+    }
+    pub fn postgres_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
+        if SSL {
+            self.lazy(|s| &s.postgres_tls_group, loop_)
+        } else {
+            self.lazy(|s| &s.postgres_group, loop_)
+        }
+    }
+    pub fn mysql_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+        if SSL {
+            self.lazy(|s| &s.mysql_tls_group, loop_)
+        } else {
+            self.lazy(|s| &s.mysql_group_, loop_)
+        }
+    }
+    pub fn valkey_group<const SSL: bool>(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+        if SSL {
+            self.lazy(|s| &s.valkey_tls_group, loop_)
+        } else {
+            self.lazy(|s| &s.valkey_group_, loop_)
+        }
+    }
+    pub fn ws_upgrade_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
+        if SSL {
+            self.lazy(|s| &s.ws_upgrade_tls_group, loop_)
+        } else {
+            self.lazy(|s| &s.ws_upgrade_group_, loop_)
+        }
+    }
+    pub fn ws_client_group<const SSL: bool>(
+        &self,
+        loop_: &'static uws::Loop,
+    ) -> InitializedGroup<'_> {
+        if SSL {
+            self.lazy(|s| &s.ws_client_tls_group, loop_)
+        } else {
+            self.lazy(|s| &s.ws_client_group_, loop_)
+        }
+    }
+
+    /// No socket is open, connecting or listening in any of these groups.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.each().into_iter().all(SocketGroup::is_empty)
+    }
+
+    /// Close every socket in these groups (JS thread), for a context that has stopped: nothing
+    /// connects for it any more, so one pass leaves them empty.
+    pub(crate) fn close_all(&self, reason: crate::StopReason) {
+        for group in self.each() {
+            match reason {
+                crate::StopReason::VmTeardown => group.close_all_as_thread_ends(),
+                crate::StopReason::Disposed => group.close_all(),
+            }
+        }
+    }
+}
+
+#[inline]
+fn lazy_group<'a>(
+    g: &'a SocketGroup,
+    loop_: &'static uws::Loop,
+    vt: Option<&'static uws::socket_group::VTable>,
+    owner: *mut c_void,
+) -> InitializedGroup<'a> {
+    // SAFETY: a field of a boxed `RareData` or `SocketGroups`, which is only freed once its groups are empty.
+    (g.initialized()).unwrap_or_else(|| unsafe { g.init(loop_, vt, owner) })
+}
+
+impl RareData {
+    pub(crate) fn release_js_handles(&self) {
+        self.s3_default_client.clear();
+        self.node_quic_callbacks.clear();
+        self.last_base_url.clear();
+        (self.node_http_header_values.iter()).for_each(|it| it.set(None));
+    }
+
+    // ── lazy-init: hot_map ─────────────────────────────────────────────────
+    pub(crate) fn hot_map(&self) -> &HotMap {
+        self.hot_map.get_or_init(HotMap::init)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn file_polls(&self) -> &FilePollStore {
+        self.file_polls
+            .get_or_init(|| Box::new(FilePollStore::init()))
+    }
+
+    // ── lazy-init: entropy ─────────────────────────────────────────────────
+    pub fn entropy<const N: usize>(&self) -> [u8; N] {
+        let mut bytes = [0; N];
+        self.fill_with_entropy(&mut bytes);
+        bytes
+    }
+    /// Random bytes: up to an eighth of the cache comes from it, more from BoringSSL directly.
+    pub fn fill_with_entropy(&self, out: &mut [u8]) {
+        if out.len() > EntropyCache::SIZE / 8 {
+            return bun_boringssl::rand_bytes(out);
+        }
+        self.entropy_cache.with_mut(|cache| {
+            let cache = cache.get_or_insert_with(|| {
+                let mut c = Box::new(EntropyCache::default());
+                c.fill();
+                c
+            });
+            cache.copy_to(out);
+        });
+    }
+    pub fn next_uuid(&self) -> UUID {
+        UUID::init_with(&self.entropy())
+    }
+
+    // ── lazy-init: misc heap slots ────────────────────────────────────────
+
+    /// Taken by value: a header value's `toString` can re-enter, and the nested caller then finds the slot empty and makes its own.
+    pub fn take_h2_header_scratch(&self) -> H2HeaderScratch {
+        self.h2_header_scratch.take().unwrap_or_default()
+    }
+
+    /// Returns a taken scratch. Keeps the first one returned and drops oversized ones.
+    pub fn put_back_h2_header_scratch(&self, mut scratch: H2HeaderScratch) {
+        const KEEP: usize = 64 * 1024;
+        if self.h2_header_scratch.is_none()
+            && scratch.block.capacity() <= KEEP
+            && scratch.encoded.capacity() <= KEEP
+        {
+            scratch.block.clear();
+            scratch.encoded.clear();
+            self.h2_header_scratch.set(Some(scratch));
+        }
+    }
+
+    /// Empty `Vec` with whatever capacity the last step left behind.
+    pub fn take_compression_scratch(&self) -> Vec<u8> {
+        self.compression_scratch.take().unwrap_or_default()
+    }
+
+    /// Hand a taken buffer back; the slot keeps the first one returned and lets an oversized one go.
+    pub fn put_back_compression_scratch(&self, mut buffer: Vec<u8>) {
+        const KEEP: usize = 256 * 1024;
+        if self.compression_scratch.is_none() && buffer.capacity() <= KEEP {
+            buffer.clear();
+            self.compression_scratch.set(Some(buffer));
+        }
+    }
+
+    /// Empty `Vec` with whatever capacity the last WebSocket client inflate left behind. By value,
+    /// like [`Self::take_h2_header_scratch`]: delivering the payload runs JS, which can reach
+    /// this path again before the buffer comes back.
+    pub fn take_websocket_inflate_scratch(&self) -> Vec<u8> {
+        self.websocket_inflate_scratch.take().unwrap_or_default()
+    }
+
+    /// Hand a taken buffer back; the slot keeps the first one returned and lets an oversized one go.
+    pub fn put_back_websocket_inflate_scratch(&self, mut buffer: Vec<u8>) {
+        const KEEP: usize = 256 * 1024;
+        if self.websocket_inflate_scratch.is_none() && buffer.capacity() <= KEEP {
+            buffer.clear();
+            self.websocket_inflate_scratch.set(Some(buffer));
+        }
+    }
+
+    pub fn default_csrf_secret(&self) -> &[u8] {
+        self.default_csrf_secret.get_or_init(|| {
+            let mut secret = [0u8; 16];
+            bun_boringssl::rand_bytes(&mut secret);
+            secret
+        })
+    }
+
+    pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {
+        self.tls_default_ciphers.get().as_deref()
+    }
+
+    pub(crate) fn set_tls_default_ciphers(&self, ciphers: &[u8]) {
+        self.tls_default_ciphers.set(Some(ciphers.into()));
+        self.drop_client_tls_defaults();
+    }
+
+    pub(crate) fn tls_default_ca(&self) -> Option<&[Box<[u8]>]> {
+        self.tls_default_ca.get().as_deref()
+    }
+
+    /// An empty list trusts nothing, as in Node.
+    pub(crate) fn set_tls_default_ca(&self, certs: Box<[Box<[u8]>]>) {
+        self.tls_default_ca.set(Some(certs));
+        self.drop_client_tls_defaults();
+    }
+
+    /// Both were built from the previous defaults. Open connections hold their own reference.
+    pub(crate) fn drop_client_tls_defaults(&self) {
+        self.default_client_ssl_ctx.set(None);
+        self.http_client_tls_defaults.set(None);
+        self.tls_defaults_version.update(|version| version + 1);
+    }
+
+    /// # Safety
+    /// `func` takes `ctx`, once, when the VM exits.
+    pub unsafe fn push_cleanup_hook(&self, ctx: *mut c_void, func: CleanupHookFunction) {
+        self.cleanup_hooks
+            .with_mut(|hooks| hooks.push(CleanupHook { ctx, func }));
+    }
+
+    /// # Safety
+    /// As [`Self::push_cleanup_hook`].
+    pub unsafe fn push_cleanup_hook_after_teardown_wait(
+        &self,
+        ctx: *mut c_void,
+        func: CleanupHookFunction,
+    ) {
+        self.cleanup_hooks_after_teardown_wait
+            .extend_from_slice(&[CleanupHook { ctx, func }]);
+    }
+
+    /// `None` if the loop cannot be created; nothing is cached, so a later call retries.
+    pub fn spawn_sync_event_loop(&self, vm: &VirtualMachine) -> Option<&SpawnSyncEventLoop> {
+        if self.spawn_sync_event_loop_.get().is_none() {
+            // SAFETY: `self` keeps it, and is dropped with the VM.
+            let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
+            let _ = self.spawn_sync_event_loop_.set(el);
+        }
+        self.spawn_sync_event_loop_.get().map(|el| &**el)
+    }
+
+    // ── watch-mode listen sockets ─────────────────────────────────────────
+    pub(crate) fn add_listening_socket_for_watch_mode(&self, socket: Fd) {
+        self.listening_sockets_for_watch_mode.lock().push(socket);
+    }
+
+    pub(crate) fn remove_listening_socket_for_watch_mode(&self, socket: Fd) {
+        let mut sockets = self.listening_sockets_for_watch_mode.lock();
+        if let Some(i) = sockets.iter().position(|s| *s == socket) {
+            sockets.swap_remove(i);
+        }
+    }
+
+    // ── socket groups: lazy init ──────────────────────────────────────────
+    pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
+        lazy_group(&self.spawn_ipc_group, loop_, None, core::ptr::null_mut())
+    }
+    pub fn test_parallel_ipc_group(
+        &self,
+        loop_: &'static uws::Loop,
+        vt: &'static uws::socket_group::VTable,
+    ) -> InitializedGroup<'_> {
+        let group = &self.test_parallel_ipc_group;
+        lazy_group(group, loop_, Some(vt), core::ptr::null_mut())
+    }
+
+    // ── close_all_socket_groups ───────────────────────────────────────────
+    /// Drain every embedded socket group. Runs in teardown's stop phase (script
+    /// already forbidden) and must run BEFORE JSC teardown: native close paths
+    /// release Strong handles and touch heap-owned state. RareData.deinit() runs
+    /// after `WebWorker__teardownJSCVM`, so doing the closeAll there would touch
+    /// freed JSC heap.
+    pub(crate) fn close_all_socket_groups(
+        vm: &VirtualMachine,
+    ) -> crate::virtual_machine::SweepResult {
+        // A native close path can cascade (closing one socket completes or
+        // fails another, whose own close lands in a group already drained), so
+        // loop until every group is observed empty in the same pass — bounded.
+        // Walk the loop's linked-group list rather than just our 14 embedded
+        // fields: Listener/uWS-App groups own their own SocketGroup, and accepted
+        // sockets land *there*, not in RareData. Iterating only the embedded
+        // fields missed those, leaking one 88-byte us_socket_t per still-open
+        // accepted connection at process.exit() (the LSAN cluster on #29932
+        // build 49245).
+        let mut rounds: u8 = 0;
+        while rounds < 8 {
+            if !vm.uws_loop().close_all_groups() {
+                break;
+            }
+            rounds += 1;
+        }
+        let result = if rounds > 0 {
+            crate::virtual_machine::SweepResult::Stopped
+        } else {
+            crate::virtual_machine::SweepResult::Idle
+        };
+        // us_socket_close pushes to loop->data.closed_head; loop_post() normally
+        // frees it on the next tick. We're past the last tick, so drain it now —
+        // every us_socket_t is libc-allocated and otherwise becomes an LSAN leak
+        // (the only pointer into it lives in mimalloc-backed RareData, which LSAN
+        // can't trace once we unregister the root region).
+        // SAFETY: teardown holds no socket, and does not return to an event that called `process.exit()`.
+        unsafe { uws::us_internal_free_closed_sockets(vm.uws_loop()) };
+        result
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// stderr / stdout / stdin
+// ──────────────────────────────────────────────────────────────────────────
+
+struct StdioStore {
+    store: RefPtr<Store>,
+    /// `st_mode` when the store was created.
+    mode: Mode,
+}
+
+impl RareData {
+    fn stdio(&self, stdio: Stdio) -> &StdioStore {
+        use bun_analytics::features;
+        let feature = match stdio {
+            Stdio::StdIn => &features::bun_stdin,
+            Stdio::StdOut => &features::bun_stdout,
+            Stdio::StdErr => &features::bun_stderr,
+        };
+        feature.fetch_add(1, Ordering::Relaxed);
+        self.stdio[stdio as usize].get_or_init(|| {
+            let fd = Fd::from_crt(stdio as i32);
+            let mode: Mode = match syscall::fstat(fd) {
+                Ok(stat) => stat.st_mode as Mode,
+                Err(_) => 0,
+            };
+            let terminal = Output::OutputStreamDescriptor::Terminal;
+            let is_atty = match stdio {
+                // On Windows an invalid stdin handle must short-circuit to false.
+                Stdio::StdIn => fd.unwrap_valid().map(syscall::isatty).unwrap_or(false),
+                Stdio::StdOut => Output::stdout_descriptor_type() == terminal,
+                Stdio::StdErr => Output::stderr_descriptor_type() == terminal,
+            };
+            let store = RefPtr::new(Store::new(
+                Data::File(File::init_stdio(fd, is_atty, mode)),
+                bun_http_types::MimeType::NONE,
+            ));
+            StdioStore { store, mode }
+        })
+    }
+
+    pub fn stdio_store(&self, stdio: Stdio) -> &RefPtr<Store> {
+        &self.stdio(stdio).store
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// StdinFdType / Bun__Process__getStdinFdType
+// ──────────────────────────────────────────────────────────────────────────
+
+#[repr(i32)]
+enum StdinFdType {
+    File = 0,
+    Pipe = 1,
+    Socket = 2,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__Process__getStdinFdType(vm: &VirtualMachine, fd: i32) -> StdinFdType {
+    let stdio = Stdio::from_int(fd).expect("a stdio fd");
+    let mode = vm.rare_data().stdio(stdio).mode;
+    // `kind_from_mode` uses hard-coded u32 octal masks so it works on
+    // Windows where libc::S_IFSOCK is undefined and on macOS where the libc
+    // constants are u16.
+    match bun_sys::kind_from_mode(mode) {
+        bun_sys::FileKind::NamedPipe => StdinFdType::Pipe,
+        bun_sys::FileKind::UnixDomainSocket => StdinFdType::Socket,
+        _ => StdinFdType::File,
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// `rare_data.bind.ts` and `node_tls_binding.bind.ts`
+// ──────────────────────────────────────────────────────────────────────────
+
+pub(crate) fn set_tls_default_ciphers(heap: &JsHeap<'_>, ciphers: &[u8]) {
+    // SAFETY: only the VM is taken from it.
+    let global_this = unsafe { heap.global() };
+    global_this
+        .bun_vm()
+        .rare_data()
+        .set_tls_default_ciphers(ciphers);
+}
+
+pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
+    // SAFETY: only the VM is taken from it.
+    let global_this = unsafe { heap.global() };
+    let rare = global_this.bun_vm().rare_data();
+    match rare.tls_default_ciphers() {
+        Some(c) => c,
+        None => uws::get_default_ciphers().as_bytes(),
+    }
+}
+
+pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
+    VirtualMachine::get().tls_default_ca()
+}
+
+pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
+    VirtualMachine::get().rare_data().set_tls_default_ca(
+        certs
+            .into_iter()
+            .map(|cert| cert.into_vec().into())
+            .collect(),
+    );
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Drop
+// ──────────────────────────────────────────────────────────────────────────
+
+impl Drop for RareData {
+    fn drop(&mut self) {
+        // Paired with `VirtualMachine::init_rare_data`.
+        bun_core::asan::unregister_root_region(
+            core::ptr::from_ref(self).cast(),
+            core::mem::size_of::<Self>(),
+        );
+        self.default_client_ssl_ctx.set(None);
+        // After the default-ctx free so the tombstone callback still finds a live
+        // map; ssl_ctx_cache itself lives in `RuntimeState` and is dropped there.
+    }
+}
+
+impl RareData {
+    /// Detach every embedded socket group from the thread's uSockets loop
+    /// (asserting each is empty). A thread teardown calls this before it frees
+    /// that loop.
+    pub(crate) fn detach_socket_groups_from_loop(&self) {
+        let ipc = [&self.spawn_ipc_group, &self.test_parallel_ipc_group];
+        for group in self.socket_groups.each().into_iter().chain(ipc) {
+            // SAFETY: closeAllSocketGroups() ran before JSC teardown, and the loop no longer ticks.
+            unsafe { group.detach_from_loop() };
+        }
+    }
+}

@@ -1,0 +1,57 @@
+//! JSC bridges for `StandaloneModuleGraph.File`. The graph itself stays in
+//! `standalone_graph/` (used by the bundler with no JS in the loop); only the
+//! accessor that needs `webcore::Blob` lives here.
+
+use core::ptr::NonNull;
+
+use bun_core::{self as bstring, strings};
+use bun_http::MimeType;
+use bun_ptr::RefPtr;
+
+use crate::webcore::Blob;
+use crate::webcore::blob::store::{Bytes, Data, Store};
+use bun_standalone_graph::File;
+
+/// The process-wide template of an embedded file's `Blob`: store, content
+/// type and a shared `name`.
+fn template_blob(
+    file: &'static File,
+) -> NonNull<bun_standalone_graph::StandaloneModuleGraph::Blob> {
+    *file.cached_blob.get_or_init(|| {
+        let mut bytes = Bytes::init_static(file.utf8_contents());
+        bytes.stored_name = file.name.to_vec().into_boxed_slice();
+        let mut store = Store::new(Data::Bytes(bytes), MimeType::NONE);
+        let blob = Blob::default();
+        if let Some(mime) = MimeType::by_extension_no_default(strings::trim_leading_char(
+            bun_paths::extension(file.name),
+            b'.',
+        )) {
+            blob.content_type
+                .set(crate::webcore::blob::BlobContentType::from_mime(&mime));
+            blob.content_type_was_set.set(true);
+            store.mime_type = mime;
+        }
+        let store = RefPtr::new(store);
+        blob.size.set(store.size());
+        // Never released, so JS is never given these read-only bytes to write to.
+        blob.store.set(Some(store));
+        let name = match bun_standalone_graph::Graph::get_ref() {
+            Some(graph) => graph.display_name_of(file),
+            None => file.display_name().into(),
+        };
+        if !name.is_empty() {
+            let mut name = bstring::String::clone_utf8(&name);
+            name.make_thread_shareable();
+            blob.name.set(name);
+        }
+        // `cached_blob` is typed against the lower crate's opaque `Blob`
+        // (it cannot name `webcore::Blob` without a dep cycle).
+        bun_core::heap::alloc_nn(blob).cast()
+    })
+}
+
+pub(crate) fn file_blob(file: &'static File) -> Blob {
+    // SAFETY: `template_blob` returns a `Blob` that is never freed or written.
+    // `dupe` only increments atomic refcounts.
+    unsafe { template_blob(file).cast::<Blob>().as_ref() }.dupe()
+}

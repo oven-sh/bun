@@ -1,0 +1,11 @@
+use crate::shell::builtin::{Arg, Builtin, IoKind};
+use crate::shell::interpreter::{Interpreter, NodeId};
+use crate::shell::yield_::Yield;
+
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    if !args.is_empty() {
+        return Builtin::fail(interp, cmd, format_args!("too many arguments\n"));
+    }
+    let out = [Builtin::shell(interp, cmd).cwd(), b"\n"].concat();
+    Builtin::finish(interp, cmd, IoKind::Stdout, &out, 0)
+}

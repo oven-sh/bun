@@ -1,0 +1,41 @@
+[package]
+name = "bun_js_parser"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bun_sort.workspace = true
+thiserror.workspace = true
+strum.workspace = true
+bstr.workspace = true
+smallvec.workspace = true
+enumset.workspace = true
+bitflags.workspace = true
+bun_base64.workspace = true
+bun_alloc.workspace = true
+bun_core.workspace = true
+bun_collections.workspace = true
+bun_crash_handler.workspace = true
+bun_glob.workspace = true
+bun_highway.workspace = true
+bun_ast.workspace = true
+bun_sys.workspace = true
+bun_react_compiler = { path = "../react_compiler" }
+bun_options_types.workspace = true
+bun_paths.workspace = true
+bun_url.workspace = true
+bun_wyhash.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+regex = "1"
+
+[[bench]]
+name = "string_map_vs_hashmap"
+harness = false

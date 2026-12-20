@@ -1,0 +1,1303 @@
+use crate::mal_prelude::*;
+use core::fmt;
+use core::num::NonZeroU32;
+use core::sync::atomic::Ordering;
+use std::borrow::Cow;
+
+use bun_alloc::AllocError;
+use bun_ast::ImportKind;
+use bun_ast::{Ref, Stmt};
+use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
+use bun_core::Output;
+// Note: `bun.ast.Index` is mirrored as both `crate::Index`
+// (`bun_ast::Index`) and `bun_ast::Index` via a
+// TYPE_ONLY split. `CssImportOrderKind::SourceIndex` carries the js_parser
+// flavor because its sole producer (`findImportedFilesInCSSOrder`) constructs
+// it from parser-side indices; all consumers only call `.get()`.
+use bun_ast::Index;
+use bun_core::{string_joiner::StringJoiner, strings};
+use bun_paths::Path;
+use bun_sourcemap as source_map;
+
+use crate::analyze_transpiled_module;
+use crate::bun_css;
+use crate::bun_fs;
+
+use crate::BundleV2;
+use crate::HTMLImportManifest;
+#[cfg(debug_assertions)]
+use crate::LinkerContext;
+use crate::options::{self, Loader};
+use crate::{
+    AdditionalFile, CompileResult, LinkerGraph, PartRange, PathTemplate, cheap_prefix_normalizer,
+};
+
+use crate::IndexInt;
+
+pub struct ChunkImport {
+    pub(crate) chunk_index: u32,
+    pub(crate) import_kind: ImportKind,
+}
+
+// `'a` is the bundler arena.
+pub struct Chunk<'a> {
+    /// This is a random string and is used to represent the output path of this
+    /// chunk before the final output path has been computed. See OutputPiece
+    /// for more info on this technique.
+    pub(crate) unique_key: &'a [u8],
+    /// Like `unique_key`, but replaced with `id()` rather than the chunk's path.
+    pub(crate) id_key: &'a [u8],
+
+    pub(crate) files_with_parts_in_chunk: ArrayHashMap<IndexInt, ()>,
+
+    /// We must not keep pointers to this type until all chunks have been allocated.
+    pub(crate) entry_bits: AutoBitSet,
+
+    /// Owned as a `Box<[u8]>` so dropping the chunk slice frees it.
+    pub(crate) final_rel_path: Box<[u8]>,
+    /// The path template used to generate `final_rel_path`
+    pub(crate) template: PathTemplate,
+
+    /// For code splitting
+    pub(crate) cross_chunk_imports: Vec<ChunkImport>,
+
+    pub content: Content<'a>,
+
+    pub entry_point: EntryPoint,
+
+    /// Byte length of the output emitted for this chunk: what `code()` returned plus
+    /// the source map comment. The metafile reports it as `outputs[..].bytes`.
+    pub(crate) final_output_size: usize,
+
+    /// Pack boolean flags to reduce padding overhead.
+    pub(crate) flags: Flags,
+}
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Default)]
+    pub struct Flags: u8 {
+        const IS_EXECUTABLE = 1 << 0;
+        const HAS_HTML_CHUNK = 1 << 1;
+        const IS_BROWSER_CHUNK_FROM_SERVER_BUILD = 1 << 2;
+    }
+}
+
+impl Default for Content<'_> {
+    fn default() -> Self {
+        Content::Javascript(JavaScriptChunk::default())
+    }
+}
+
+impl Default for Chunk<'_> {
+    fn default() -> Self {
+        Chunk {
+            unique_key: b"",
+            id_key: b"",
+            files_with_parts_in_chunk: ArrayHashMap::new(),
+            entry_bits: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
+            final_rel_path: Box::default(),
+            template: PathTemplate::default(),
+            cross_chunk_imports: Vec::new(),
+            content: Content::default(),
+            entry_point: EntryPoint::default(),
+            final_output_size: 0,
+            flags: Flags::default(),
+        }
+    }
+}
+
+impl<'a> Chunk<'a> {
+    #[inline]
+    pub(crate) fn is_entry_point(&self) -> bool {
+        self.entry_point.is_entry_point()
+    }
+
+    /// Whether `source_index` is the entry point of this chunk. Without code
+    /// splitting, the files of other entry points can print in this chunk too.
+    #[inline]
+    pub(crate) fn is_entry_point_file(&self, source_index: u32) -> bool {
+        self.entry_point.is_entry_point() && self.entry_point.source_index() == source_index
+    }
+
+    /// Stable short name for this chunk in generated code: its final content hash, as `[hash]` prints it.
+    pub(crate) fn id(&self) -> bun_core::fmt::ContentHash {
+        let hash = self.template.placeholder.hash;
+        hash.expect("infallible: set before any output refers to a chunk")
+    }
+
+    /// The chunks reachable from chunk `start` through cross-chunk imports of the given kinds, `start` first.
+    pub(crate) fn reachable_chunks(
+        chunks: &[Chunk],
+        start: u32,
+        kinds: &[ImportKind],
+    ) -> Result<Vec<u32>, AllocError> {
+        let mut seen = AutoBitSet::init_empty(chunks.len())?;
+        let mut order = vec![start];
+        seen.set(start as usize);
+        let mut i = 0;
+        while i < order.len() {
+            for import in chunks[order[i] as usize].cross_chunk_imports.iter() {
+                if kinds.contains(&import.import_kind) && !seen.is_set(import.chunk_index as usize)
+                {
+                    seen.set(import.chunk_index as usize);
+                    order.push(import.chunk_index);
+                }
+            }
+            i += 1;
+        }
+        Ok(order)
+    }
+
+    /// Returns the HTML closing tag that must be escaped when this chunk's content
+    /// is inlined into a standalone HTML file (e.g. "/script" for JS, "/style" for CSS).
+    pub(crate) fn closing_tag_for_content(&self) -> &'static [u8] {
+        match self.content {
+            Content::Javascript(_) => b"/script",
+            Content::Css(_) => b"/style",
+            Content::Html => unreachable!(),
+        }
+    }
+
+    /// This chunk's `content` as the text of an element of a standalone HTML file.
+    fn escape_for_html<'c>(&self, content: &'c [u8]) -> std::borrow::Cow<'c, [u8]> {
+        let mut text = strings::escape_closing_tag(content, self.closing_tag_for_content());
+        // After "<!--" and "<script", no "</script>" ends the element until there is a "-->".
+        if matches!(self.content, Content::Javascript(_))
+            && strings::last_index_of(content, b"<!--") > strings::last_index_of(content, b"-->")
+        {
+            text.to_mut().extend_from_slice(b"\n//-->");
+        }
+        text
+    }
+
+    pub(crate) fn get_js_chunk_for_html<'c>(
+        &self,
+        chunks: &'c [Chunk<'a>],
+    ) -> Option<&'c Chunk<'a>> {
+        self.get_js_chunk_index_for_html(chunks).map(|i| &chunks[i])
+    }
+
+    pub(crate) fn get_js_chunk_index_for_html(&self, chunks: &[Chunk]) -> Option<usize> {
+        // Non-entry chunks created under code splitting carry a default
+        // entry_point_id of 0, so the id alone is ambiguous; require
+        // is_entry_point to find the actual entry chunk.
+        let entry_point_id = self.entry_point.entry_point_id();
+        chunks.iter().position(|other| {
+            matches!(other.content, Content::Javascript(_))
+                && other.entry_point.is_entry_point()
+                && other.entry_point.entry_point_id() == entry_point_id
+        })
+    }
+
+    pub(crate) fn get_css_chunk_for_html<'c>(
+        &self,
+        chunks: &'c [Chunk<'a>],
+    ) -> Option<&'c Chunk<'a>> {
+        // Look up the CSS chunk via the JS chunk's css_chunks indices.
+        // This correctly handles deduplicated CSS chunks that are shared
+        // across multiple HTML entry points (see issue #23668).
+        let entry_point_id = self.entry_point.entry_point_id();
+        for other in chunks.iter() {
+            if let Content::Javascript(js) = &other.content {
+                if other.entry_point.is_entry_point()
+                    && other.entry_point.entry_point_id() == entry_point_id
+                {
+                    if let Some(&css_idx) = js.css_chunks.first() {
+                        return Some(&chunks[css_idx as usize]);
+                    }
+                    break;
+                }
+            }
+        }
+        // Fallback: match by entry_point_id for cases without a JS chunk.
+        for other in chunks.iter() {
+            if matches!(other.content, Content::Css(_))
+                && other.entry_point.is_entry_point()
+                && other.entry_point.entry_point_id() == entry_point_id
+            {
+                return Some(other);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn entry_bits(&self) -> &AutoBitSet {
+        &self.entry_bits
+    }
+}
+
+/// What renaming, printing and post-processing produce for one chunk.
+#[derive(Default)]
+pub struct ChunkOutput<'r, 'a> {
+    /// The printer reads it through `LinkerContext::renamer`.
+    pub(crate) renamer: bun_renamer::ChunkRenamer<'a>,
+    /// `(source_index, module-scope child)` still to name, grouped by file. `None` is the module scope.
+    pub(crate) nested_scopes_to_rename: Vec<(u32, Option<u32>)>,
+    pub compile_results: &'r [CompileResult],
+    pub intermediate_output: IntermediateOutput<'r>,
+    pub(crate) source_map: source_map::SourceMapPieces,
+    /// The contents of the `.LEGAL.txt` file.
+    pub(crate) external_legal_comments: Box<[u8]>,
+    pub(crate) isolated_hash: u64,
+    /// Unserialized ModuleInfo for deferred serialization (after chunk paths are resolved)
+    pub(crate) module_info: Option<Box<analyze_transpiled_module::ModuleInfo>>,
+}
+
+/// The compile results of each chunk. `results` is in chunk order.
+pub(crate) fn split_compile_results<'r>(
+    chunks: &[Chunk],
+    mut results: &'r mut [CompileResult],
+) -> impl Iterator<Item = &'r mut [CompileResult]> {
+    (chunks.iter()).map_while(move |it| results.split_off_mut(..it.content.compile_result_count()))
+}
+
+/// TODO: rewrite this
+/// This implementation is just slow.
+/// Can we make the JSPrinter itself track this without increasing
+/// complexity a lot?
+#[derive(Default)]
+pub enum IntermediateOutput<'r> {
+    /// If the chunk has references to other chunks, then "pieces" contains
+    /// the contents of the chunk. Another joiner will have to be
+    /// constructed later when merging the pieces together.
+    ///
+    /// See OutputPiece's documentation comment for more details.
+    Pieces(OutputPieces),
+
+    /// If the chunk doesn't have any references to other chunks, then
+    /// `joiner` contains the contents of the chunk. This is more efficient
+    /// because it avoids doing a join operation twice.
+    Joiner(StringJoiner<'r>),
+
+    #[default]
+    Empty,
+}
+
+pub struct OutputPieces {
+    pieces: Vec<OutputPiece>,
+    buffer: Box<[u8]>,
+}
+
+impl OutputPieces {
+    #[inline]
+    pub(crate) fn new(pieces: Vec<OutputPiece>, buffer: Box<[u8]>) -> Self {
+        OutputPieces { pieces, buffer }
+    }
+
+    #[inline]
+    pub(crate) fn slice(&self) -> &[OutputPiece] {
+        &self.pieces
+    }
+
+    pub(crate) fn data(&self, piece: &OutputPiece) -> &[u8] {
+        &self.buffer[piece.range.clone()]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.pieces.len()
+    }
+}
+
+pub struct CodeResult {
+    pub buffer: Box<[u8]>,
+    pub(crate) shifts: Vec<source_map::SourceMapShifts>,
+}
+
+/// What the paths `code()` writes over a chunk's references to other outputs
+/// are relative to. A public path makes them outdir-relative either way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReferencePathStyle {
+    /// The directory of the chunk being emitted, as in esbuild.
+    ImporterRelative,
+    /// The outdir, wherever the emitting chunk lands (`bun build --compile`).
+    OutdirRelative,
+}
+
+impl ReferencePathStyle {
+    /// An executable loads every chunk from one virtual root, except for the
+    /// browser chunks a server build emits for its HTML imports: those are
+    /// served over HTTP.
+    pub(crate) fn for_chunk(chunk: &Chunk, compile: bool) -> ReferencePathStyle {
+        if compile
+            && !chunk
+                .flags
+                .contains(Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD)
+        {
+            ReferencePathStyle::OutdirRelative
+        } else {
+            ReferencePathStyle::ImporterRelative
+        }
+    }
+}
+
+/// Whether `code()` records how far each path it writes moves the text after it
+/// (`CodeResult::shifts`, which the chunk's source map is corrected with).
+/// Only wanted for a chunk that gets a map.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceMapShiftTracking {
+    Disabled,
+    Enabled,
+}
+
+impl SourceMapShiftTracking {
+    pub(crate) fn for_source_map(source_map: options::SourceMapOption) -> SourceMapShiftTracking {
+        if source_map == options::SourceMapOption::None {
+            SourceMapShiftTracking::Disabled
+        } else {
+            SourceMapShiftTracking::Enabled
+        }
+    }
+}
+
+// A token for the callers' `Option<&DynAlloc>`: `alloc_buf` uses the global allocator regardless.
+type DynAlloc = ();
+
+/// Until `DynAlloc` is a real trait object, route
+/// through the global arena; mimalloc handles large allocations via mmap
+/// already. Returns an empty `Vec` with `n` bytes of capacity for the caller to fill.
+#[inline]
+fn alloc_buf(_arena: DynAlloc, n: usize) -> Result<Vec<u8>, AllocError> {
+    let mut v: Vec<u8> = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| AllocError)?;
+    Ok(v)
+}
+
+/// Extract the `OutputFile` index from a trailing `AdditionalFile` entry
+/// (the bundler always pushes `.output_file = …` for asset additional-files,
+/// see bundle_v2.rs).
+#[inline]
+fn additional_output_file_index(f: &AdditionalFile) -> usize {
+    match *f {
+        AdditionalFile::OutputFile(i) => i as usize,
+        AdditionalFile::SourceIndex(_) => {
+            unreachable!("asset additional_files entry must be .output_file")
+        }
+    }
+}
+
+impl ChunkOutput<'_, '_> {
+    pub(crate) fn allocator_for_size(_size: usize) -> &'static DynAlloc {
+        // mimalloc serves large allocations via mmap already, so the global
+        // allocator suffices (see `alloc_buf`).
+        &()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn code<'d>(
+        &mut self,
+        allocator_to_use: Option<&DynAlloc>,
+        bundle: &BundleV2<'_>,
+        linker_graph: &LinkerGraph<'_>,
+        import_prefix: &[u8],
+        chunk: &Chunk,
+        chunks: &[Chunk],
+        // Accept both `&mut usize` and
+        // `Option<&mut usize>` so call sites spelled either way compile.
+        display_size: impl Into<Option<&'d mut usize>>,
+        reference_path_style: ReferencePathStyle,
+        shift_tracking: SourceMapShiftTracking,
+    ) -> Result<CodeResult, AllocError> {
+        let display_size: Option<&mut usize> = display_size.into();
+        self.code_with_source_map_shifts(
+            allocator_to_use,
+            bundle,
+            linker_graph,
+            import_prefix,
+            chunk,
+            chunks,
+            display_size,
+            reference_path_style,
+            shift_tracking,
+            None,
+        )
+    }
+
+    /// Like `code()` but with standalone HTML support.
+    /// When `standalone_chunk_contents` is provided, chunk piece references are
+    /// resolved to inline code content instead of file paths. Asset references
+    /// are resolved to data: URIs from url_for_css.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn code_standalone<'d>(
+        &mut self,
+        allocator_to_use: Option<&DynAlloc>,
+        bundle: &BundleV2<'_>,
+        linker_graph: &LinkerGraph<'_>,
+        import_prefix: &[u8],
+        chunk: &Chunk,
+        chunks: &[Chunk],
+        // Accept both `&mut usize` and
+        // `Option<&mut usize>` so call sites spelled either way compile.
+        display_size: impl Into<Option<&'d mut usize>>,
+        reference_path_style: ReferencePathStyle,
+        shift_tracking: SourceMapShiftTracking,
+        standalone_chunk_contents: &[Option<Box<[u8]>>],
+    ) -> Result<CodeResult, AllocError> {
+        let display_size: Option<&mut usize> = display_size.into();
+        self.code_with_source_map_shifts(
+            allocator_to_use,
+            bundle,
+            linker_graph,
+            import_prefix,
+            chunk,
+            chunks,
+            display_size,
+            reference_path_style,
+            shift_tracking,
+            Some(standalone_chunk_contents),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn code_with_source_map_shifts(
+        &mut self,
+        allocator_to_use: Option<&DynAlloc>,
+        bundle: &BundleV2<'_>,
+        linker_graph: &LinkerGraph<'_>,
+        import_prefix: &[u8],
+        chunk: &Chunk,
+        chunks: &[Chunk],
+        display_size: Option<&mut usize>,
+        reference_path_style: ReferencePathStyle,
+        shift_tracking: SourceMapShiftTracking,
+        standalone_chunk_contents: Option<&[Option<Box<[u8]>>]>,
+    ) -> Result<CodeResult, AllocError> {
+        let enable_source_map_shifts = matches!(shift_tracking, SourceMapShiftTracking::Enabled);
+        // `Graph.input_files` SoA accessors live in `Graph::InputFileColumns`;
+        // `LinkerGraph.files` SoA (`items_entry_point_chunk_index`) lands with
+        // the LinkerGraph work. `bun_paths` / `bun_core::fmt::count` /
+        // `bun_alloc::alloc_slice` surfaces are tracked upstream.
+        let graph = &bundle.graph;
+        let additional_files = graph.input_files.items_additional_files();
+        let unique_key_for_additional_files =
+            graph.input_files.items_unique_key_for_additional_file();
+        match &mut self.intermediate_output {
+            IntermediateOutput::Pieces(pieces) => {
+                let entry_point_chunks_for_scb = linker_graph.files.items_entry_point_chunk_index();
+
+                let mut shift = source_map::SourceMapShifts {
+                    after: Default::default(),
+                    before: Default::default(),
+                };
+                let mut shifts: Vec<source_map::SourceMapShifts> = if enable_source_map_shifts {
+                    Vec::with_capacity(pieces.len() as usize + 1)
+                } else {
+                    Vec::new()
+                };
+
+                if enable_source_map_shifts {
+                    shifts.push(shift);
+                }
+
+                let mut count: usize = 0;
+                let mut manifests = std::collections::VecDeque::new();
+                let chunk_dir =
+                    chunk.as_referenced(bun_paths::dirname_or_root(&chunk.final_rel_path));
+                let mut from_chunk_dir: &[u8] = &chunk_dir;
+                if from_chunk_dir == b"." {
+                    from_chunk_dir = b"";
+                }
+
+                // esbuild's `pathBetweenChunks`: with a public path configured, every
+                // reference is `publicPath + outdir-relative path`. Importer-relative
+                // paths would escape the prefix from chunks in subdirectories.
+                let use_outdir_relative_path = from_chunk_dir.is_empty()
+                    || reference_path_style == ReferencePathStyle::OutdirRelative
+                    || !import_prefix.is_empty();
+                let reference_to = |file_path: &[u8], query: Query| {
+                    let file_path: &[u8] = &chunk.as_referenced(file_path);
+                    if query.kind() == QueryKind::ModuleSource {
+                        return bundle.reference_to_copy(
+                            linker_graph.ast.items_target()[query.index() as usize],
+                            import_prefix,
+                            from_chunk_dir,
+                            file_path,
+                        );
+                    }
+                    let path = if use_outdir_relative_path {
+                        Path::from(file_path)
+                    } else {
+                        Path::relative(from_chunk_dir, file_path)
+                    };
+                    let path = chunk.escape_reference(path.into_portable(), linker_graph);
+                    (import_prefix, path)
+                };
+
+                let urls_for_css: &[&[u8]] = if standalone_chunk_contents.is_some() {
+                    linker_graph.ast.items_url_for_css()
+                } else {
+                    &[]
+                };
+
+                for piece in pieces.slice() {
+                    count += piece.range.len();
+
+                    match piece.query.kind() {
+                        QueryKind::ChunkId => {
+                            count += chunks[piece.query.index() as usize].id().len()
+                        }
+                        QueryKind::Chunk
+                        | QueryKind::Asset
+                        | QueryKind::ModuleSource
+                        | QueryKind::Scb
+                        | QueryKind::HtmlImport => {
+                            let index = piece.query.index() as usize;
+
+                            // In standalone mode, inline chunk content and asset data URIs
+                            if let Some(scc) = standalone_chunk_contents {
+                                match piece.query.kind() {
+                                    QueryKind::Chunk => {
+                                        if let Some(content) = scc[index].as_deref() {
+                                            // Account for escaping </script or </style inside inline content.
+                                            count += chunks[index].escape_for_html(content).len();
+                                            continue;
+                                        }
+                                    }
+                                    QueryKind::Asset => {
+                                        // Use data: URI from url_for_css if available
+                                        if index < urls_for_css.len()
+                                            && !urls_for_css[index].is_empty()
+                                        {
+                                            count += urls_for_css[index].len();
+                                            continue;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            let file_path: &[u8] = match piece.query.kind() {
+                                QueryKind::Asset | QueryKind::ModuleSource => {
+                                    let Some(file) = additional_files[index].slice().last() else {
+                                        Output::panic(format_args!(
+                                            "Internal error: missing asset file"
+                                        ));
+                                    };
+                                    let output_file = additional_output_file_index(file);
+
+                                    &linker_graph.additional_output_files[output_file].dest_path
+                                }
+                                QueryKind::Chunk => &chunks[index].final_rel_path,
+                                QueryKind::Scb => {
+                                    &chunks[entry_point_chunks_for_scb[index]
+                                        .load(Ordering::Relaxed)
+                                        as usize]
+                                        .final_rel_path
+                                }
+
+                                QueryKind::HtmlImport => {
+                                    let mut manifest = Vec::new();
+                                    HTMLImportManifest::write_escaped_json(
+                                        piece.query.index(),
+                                        bundle,
+                                        linker_graph,
+                                        chunks,
+                                        &mut manifest,
+                                    )
+                                    .map_err(|_| AllocError)?;
+                                    count += manifest.len();
+                                    manifests.push_back(manifest);
+                                    continue;
+                                }
+                                QueryKind::None | QueryKind::ChunkId => unreachable!(),
+                            };
+
+                            let (prefix, reference) = reference_to(file_path, piece.query);
+                            let cheap_normalizer = cheap_prefix_normalizer(prefix, &reference);
+                            count += cheap_normalizer[0].len() + cheap_normalizer[1].len();
+                        }
+                        QueryKind::None => {}
+                    }
+                }
+
+                if let Some(amt) = display_size {
+                    *amt = count;
+                }
+
+                let arena = allocator_to_use.unwrap_or_else(|| Self::allocator_for_size(count));
+                let mut total_buf = alloc_buf(*arena, count)?;
+
+                for piece in pieces.slice() {
+                    let data = pieces.data(piece);
+
+                    if enable_source_map_shifts {
+                        let mut data_offset = source_map::LineColumnOffset::default();
+                        data_offset.advance(data);
+                        shift.before.add(data_offset);
+                        shift.after.add(data_offset);
+                    }
+
+                    total_buf.extend_from_slice(data);
+
+                    match piece.query.kind() {
+                        QueryKind::ChunkId => {
+                            let id = chunks[piece.query.index() as usize].id();
+                            let (bytes, len) = (id.bytes(), id.len());
+                            total_buf.extend_from_slice(&bytes[..len]);
+                            if enable_source_map_shifts {
+                                shift.before.advance(chunk.unique_key);
+                                shift.after.advance(&bytes[..len]);
+                                shifts.push(shift);
+                            }
+                        }
+                        QueryKind::Asset
+                        | QueryKind::Chunk
+                        | QueryKind::ModuleSource
+                        | QueryKind::Scb
+                        | QueryKind::HtmlImport => {
+                            let index = piece.query.index() as usize;
+
+                            // In standalone mode, inline chunk content and asset data URIs
+                            if let Some(scc) = standalone_chunk_contents {
+                                let inline_content: Option<&[u8]> = match piece.query.kind() {
+                                    QueryKind::Chunk => scc[index].as_deref(),
+                                    QueryKind::Asset => {
+                                        if index < urls_for_css.len()
+                                            && !urls_for_css[index].is_empty()
+                                        {
+                                            Some(urls_for_css[index])
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(content) = inline_content {
+                                    if enable_source_map_shifts {
+                                        match piece.query.kind() {
+                                            QueryKind::Chunk => {
+                                                shift.before.advance(chunks[index].unique_key)
+                                            }
+                                            QueryKind::Asset => shift
+                                                .before
+                                                .advance(&unique_key_for_additional_files[index]),
+                                            _ => {}
+                                        }
+                                        shift.after.advance(content);
+                                        shifts.push(shift);
+                                    }
+                                    // For chunk content, escape closing tags (</script, </style)
+                                    // that would prematurely terminate the inline tag.
+                                    if piece.query.kind() == QueryKind::Chunk {
+                                        total_buf.extend_from_slice(
+                                            &chunks[index].escape_for_html(content),
+                                        );
+                                    } else {
+                                        total_buf.extend_from_slice(content);
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            let file_path: &[u8] = match piece.query.kind() {
+                                QueryKind::Asset | QueryKind::ModuleSource => 'brk: {
+                                    let files = &additional_files[index];
+                                    debug_assert!(files.len() > 0);
+
+                                    let output_file =
+                                        additional_output_file_index(files.slice().last().unwrap());
+
+                                    if enable_source_map_shifts {
+                                        shift
+                                            .before
+                                            .advance(&unique_key_for_additional_files[index]);
+                                    }
+
+                                    break 'brk &linker_graph.additional_output_files[output_file]
+                                        .dest_path;
+                                }
+                                QueryKind::Chunk => 'brk: {
+                                    let piece_chunk = &chunks[index];
+
+                                    if enable_source_map_shifts {
+                                        shift.before.advance(piece_chunk.unique_key);
+                                    }
+
+                                    break 'brk &piece_chunk.final_rel_path;
+                                }
+                                QueryKind::Scb => 'brk: {
+                                    let piece_chunk = &chunks[entry_point_chunks_for_scb[index]
+                                        .load(Ordering::Relaxed)
+                                        as usize];
+
+                                    if enable_source_map_shifts {
+                                        shift.before.advance(piece_chunk.unique_key);
+                                    }
+
+                                    break 'brk &piece_chunk.final_rel_path;
+                                }
+
+                                QueryKind::HtmlImport => {
+                                    let manifest = manifests.pop_front().unwrap_or_default();
+                                    total_buf.extend_from_slice(&manifest);
+
+                                    if enable_source_map_shifts {
+                                        // The placeholder was an HtmlImport unique key, which has
+                                        // the same UNIQUE_KEY_LEN as this chunk's own key.
+                                        shift.before.advance(chunk.unique_key);
+                                        shift.after.advance(&manifest);
+                                        shifts.push(shift);
+                                    }
+                                    continue;
+                                }
+                                _ => unreachable!(),
+                            };
+
+                            let (prefix, reference) = reference_to(file_path, piece.query);
+                            let cheap_normalizer = cheap_prefix_normalizer(prefix, &reference);
+
+                            if !cheap_normalizer[0].is_empty() {
+                                total_buf.extend_from_slice(cheap_normalizer[0]);
+                                if enable_source_map_shifts {
+                                    shift.after.advance(cheap_normalizer[0]);
+                                }
+                            }
+
+                            if !cheap_normalizer[1].is_empty() {
+                                total_buf.extend_from_slice(cheap_normalizer[1]);
+                                if enable_source_map_shifts {
+                                    shift.after.advance(cheap_normalizer[1]);
+                                }
+                            }
+
+                            if enable_source_map_shifts {
+                                shifts.push(shift);
+                            }
+                        }
+                        QueryKind::None => {}
+                    }
+                }
+
+                debug_assert!(total_buf.len() == count);
+
+                Ok(CodeResult {
+                    buffer: total_buf.into_boxed_slice(),
+                    shifts: if enable_source_map_shifts {
+                        shifts
+                    } else {
+                        Vec::new()
+                    },
+                })
+            }
+            IntermediateOutput::Joiner(joiner) => {
+                if let Some(amt) = display_size {
+                    *amt = joiner.len;
+                }
+
+                Ok(CodeResult {
+                    buffer: joiner.done(),
+                    shifts: Vec::new(),
+                })
+            }
+            IntermediateOutput::Empty => Ok(CodeResult {
+                buffer: Box::default(),
+                shifts: Vec::new(),
+            }),
+        }
+    }
+}
+
+/// An issue with asset files and server component boundaries is they
+/// contain references to output paths, but those paths are not known until
+/// very late in the bundle. The solution is to have a magic word in the
+/// bundle text (BundleV2.unique_key, a random u64; impossible to guess).
+/// When a file wants a path to an emitted chunk, it emits the unique key
+/// in hex followed by the kind of path it wants:
+///
+/// ```text
+/// `74f92237f4a85a6aA00000009` --> `./some-asset.png`
+///  ^--------------^|^------- .query.index
+///  unique_key      .query.kind
+/// ```
+///
+/// An output piece is the concatenation of source code text and an output
+/// path, in that order. An array of pieces makes up an entire file.
+pub(crate) struct OutputPiece {
+    /// In `OutputPieces::buffer`.
+    pub range: core::ops::Range<usize>,
+    pub query: Query,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Query {
+    index: u32,
+    kind: QueryKind,
+}
+
+impl Query {
+    pub(crate) const NONE: Query = Query::new(0, QueryKind::None);
+
+    pub(crate) const fn new(index: u32, kind: QueryKind) -> Query {
+        Query { index, kind }
+    }
+
+    #[inline]
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
+
+    #[inline]
+    pub(crate) fn kind(self) -> QueryKind {
+        self.kind
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QueryKind {
+    /// The last piece in an array uses this to indicate it is just data
+    None = 0,
+    /// Given a source index, print the asset's output
+    Asset = 1,
+    /// Given a chunk index, print the chunk's output path
+    Chunk = 2,
+    /// Given a server component boundary index, print the chunk's output path
+    Scb = 3,
+    /// Given an HTML import index, print the manifest
+    HtmlImport = 4,
+    /// Given a chunk index, print the chunk's content hash as `[hash]` prints it
+    ChunkId = 5,
+    /// Given the source index of a WebAssembly file, print what the chunk imports or fetches its copy by
+    ModuleSource = 6,
+}
+
+impl QueryKind {
+    /// Single-ASCII-letter tag used in the [`UniqueKey`] wire format.
+    /// `None` has no on-the-wire encoding.
+    #[inline]
+    pub(crate) const fn letter(self) -> u8 {
+        match self {
+            QueryKind::Asset => b'A',
+            QueryKind::Chunk => b'C',
+            QueryKind::Scb => b'S',
+            QueryKind::HtmlImport => b'H',
+            QueryKind::ChunkId => b'I',
+            QueryKind::ModuleSource => b'M',
+            QueryKind::None => unreachable!(),
+        }
+    }
+
+    /// Inverse of [`letter`]; used by the output-piece scanner.
+    #[inline]
+    pub(crate) const fn from_letter(b: u8) -> Option<Self> {
+        match b {
+            b'A' => Some(QueryKind::Asset),
+            b'C' => Some(QueryKind::Chunk),
+            b'S' => Some(QueryKind::Scb),
+            b'H' => Some(QueryKind::HtmlImport),
+            b'I' => Some(QueryKind::ChunkId),
+            b'M' => Some(QueryKind::ModuleSource),
+            _ => None,
+        }
+    }
+}
+
+/// Length of the lowercase-hex `unique_key` prefix (16 nibbles of a `u64`).
+pub(crate) const UNIQUE_KEY_PREFIX_LEN: usize = 16;
+/// Total byte length of a [`UniqueKey`] on the wire: `hex16 + KIND + idx08`.
+pub(crate) const UNIQUE_KEY_LEN: usize = UNIQUE_KEY_PREFIX_LEN + 1 + 8;
+
+/// 25-byte unique-key wire format `{hex16(prefix)}{KIND}{index:08}` shared by
+/// every emitter (ParseTask file/napi/sqlite loaders, server-component
+/// boundaries, HTML-import manifest, chunk IDs) and consumed by exactly one
+/// scanner (`LinkerContext::break_output_into_pieces`).
+#[derive(Clone, Copy)]
+pub(crate) struct UniqueKey {
+    pub prefix: u64,
+    pub kind: QueryKind,
+    pub index: u32,
+}
+
+impl fmt::Display for UniqueKey {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}{}{:08}",
+            bun_core::fmt::hex_int_lower::<16>(self.prefix),
+            self.kind.letter() as char,
+            self.index,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryPoint {
+    source_index: u32,
+    entry_point_id: EntryPointId,
+    is_entry_point: bool,
+}
+
+pub(crate) type EntryPointId = u32;
+
+impl EntryPoint {
+    /// The chunk that entry point `entry_point_id` itself produces.
+    pub(crate) fn entry_point(source_index: u32, entry_point_id: EntryPointId) -> Self {
+        EntryPoint {
+            source_index,
+            entry_point_id,
+            is_entry_point: true,
+        }
+    }
+
+    /// A chunk generated on behalf of `entry_point_id` (code-split, dev-server
+    /// CSS/HTML) that is not itself an entry point.
+    pub(crate) fn non_entry_point(source_index: u32, entry_point_id: EntryPointId) -> Self {
+        EntryPoint {
+            source_index,
+            entry_point_id,
+            is_entry_point: false,
+        }
+    }
+
+    #[inline]
+    pub fn source_index(self) -> u32 {
+        self.source_index
+    }
+
+    #[inline]
+    pub fn entry_point_id(self) -> u32 {
+        self.entry_point_id
+    }
+
+    #[inline]
+    pub(crate) fn is_entry_point(self) -> bool {
+        self.is_entry_point
+    }
+
+    #[inline]
+    pub fn set_entry_point_id(&mut self, v: EntryPointId) {
+        self.entry_point_id = v;
+    }
+}
+
+#[derive(Default)]
+pub struct JavaScriptChunk {
+    pub(crate) files_in_chunk_order: Box<[IndexInt]>,
+    pub parts_in_chunk_in_order: Box<[PartRange]>,
+
+    // for code splitting
+    /// The other chunks with top-level side effects that the walk ordering
+    /// this chunk reaches, in the order it finishes their first file with
+    /// side effects: the order the unbundled modules would run them in.
+    /// `compute_cross_chunk_dependencies` sorts this chunk's `import`
+    /// statements by it.
+    pub(crate) reached_chunks_in_order: Box<[u32]>,
+    /// Bindings declared in this chunk that another chunk imports; named by `cross_chunk_names`.
+    pub(crate) exports_to_other_chunks: ArrayHashMap<Ref, ()>,
+    pub(crate) imports_from_other_chunks: ImportsFromOtherChunks,
+    pub(crate) cross_chunk_prefix_stmts: Vec<Stmt>,
+    pub(crate) cross_chunk_suffix_stmts: Vec<Stmt>,
+
+    /// Indexes to CSS chunks. Currently this will only ever be zero or one
+    /// items long, but smarter css chunking will allow multiple js entry points
+    /// share a css file, or have an entry point contain multiple css files.
+    ///
+    /// Mutated while sorting chunks in `computeChunks`
+    pub(crate) css_chunks: Box<[u32]>,
+
+    /// Serialized ModuleInfo for ESM bytecode (--compile --bytecode --format=esm)
+    pub(crate) module_info_bytes: Option<Box<[u8]>>,
+}
+
+pub struct CssChunk<'a> {
+    pub(crate) imports_in_chunk_in_order: Vec<CssImportOrder<'a>>,
+}
+
+/// Borrows from `Graph::css_asts`.
+pub(crate) type CssAstRef<'a> = bun_ptr::BackRef<bun_css::BundlerStyleSheet<'a>>;
+
+/// The conditions of an `@import` rule, found through the stylesheet that owns them.
+#[derive(Copy, Clone)]
+pub(crate) struct ImportConditionsRef<'a> {
+    pub(crate) sheet: CssAstRef<'a>,
+    /// Index into the top-level rules of `sheet`.
+    pub(crate) rule_index: u32,
+    /// Each visit of a bare `layer` import is a layer of its own.
+    pub(crate) anonymous_layer_id: Option<NonZeroU32>,
+}
+
+impl<'a> core::ops::Deref for ImportConditionsRef<'a> {
+    type Target = bun_css::ImportConditions<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.sheet.rules.v[self.rule_index as usize] {
+            bun_css::css_parser::BundlerCssRule::Import(rule) => &rule.conditions,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl ImportConditionsRef<'_> {
+    pub(crate) fn is_same_layer(&self, other: &Self) -> bool {
+        self.anonymous_layer_id == other.anonymous_layer_id
+            && bun_css::ImportConditions::layers_eql(self, other)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct CssImportOrder<'a> {
+    pub(crate) conditions: &'a [ImportConditionsRef<'a>],
+
+    pub(crate) kind: CssImportOrderKind<'a>,
+}
+
+#[derive(Copy, Clone, strum::IntoStaticStr)]
+pub enum CssImportOrderKind<'a> {
+    /// Represents earlier imports that have been made redundant by later ones (see `isConditionalImportRedundant`)
+    /// We don't want to redundantly print the rules of these redundant imports
+    /// BUT, the imports may include layers.
+    /// We'll just print layer name declarations so that the original ordering is preserved.
+    #[strum(serialize = "layers")]
+    Layers(Layers<'a>),
+    #[strum(serialize = "external_path")]
+    ExternalPath(bun_fs::Path<'a>),
+    #[strum(serialize = "source_index")]
+    SourceIndex(Index),
+}
+
+#[derive(Copy, Clone)]
+pub enum Layers<'a> {
+    None,
+    PreImport(CssAstRef<'a>),
+    PostImport(CssAstRef<'a>),
+}
+
+impl<'a> Layers<'a> {
+    #[inline]
+    pub(crate) fn names(&self) -> &[bun_css::LayerName<'a>] {
+        match self {
+            Layers::None => &[],
+            Layers::PreImport(sheet) => &sheet.layers_pre_import,
+            Layers::PostImport(sheet) => &sheet.layer_names,
+        }
+    }
+}
+
+impl<'a> CssImportOrder<'a> {
+    pub(crate) fn hash<H: bun_core::Hasher + ?Sized>(&self, hasher: &mut H) {
+        // Not an identity: it leaves out the conditions. `css_chunk_key` compares on a hit.
+
+        // core::mem::Discriminant is opaque/pointer-sized; hash an explicit u8 tag instead.
+        let tag: u8 = match &self.kind {
+            CssImportOrderKind::Layers(_) => 0,
+            CssImportOrderKind::ExternalPath(_) => 1,
+            CssImportOrderKind::SourceIndex(_) => 2,
+        };
+        bun_core::write_any_to_hasher(hasher, tag);
+        match &self.kind {
+            CssImportOrderKind::Layers(layers) => {
+                for layer in layers.names() {
+                    for (i, layer_name) in layer.v.slice().iter().enumerate() {
+                        let is_last = i == layers.names().len() - 1;
+                        if is_last {
+                            hasher.update(layer_name);
+                        } else {
+                            hasher.update(layer_name);
+                            hasher.update(b".");
+                        }
+                    }
+                }
+                hasher.update(b"\x00");
+            }
+            CssImportOrderKind::ExternalPath(path) => hasher.update(path.text),
+            CssImportOrderKind::SourceIndex(idx) => {
+                bun_core::write_any_to_hasher(hasher, idx.get())
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn fmt<'r>(&'r self, ctx: &'r LinkerContext<'_, 'a>) -> CssImportOrderDebug<'r, 'a> {
+        CssImportOrderDebug { inner: self, ctx }
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) struct CssImportOrderDebug<'r, 'a> {
+    inner: &'r CssImportOrder<'a>,
+    ctx: &'r LinkerContext<'r, 'a>,
+}
+
+#[cfg(debug_assertions)]
+impl fmt::Display for CssImportOrderDebug<'_, '_> {
+    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(writer, "{} = ", <&'static str>::from(&self.inner.kind))?;
+        match &self.inner.kind {
+            CssImportOrderKind::Layers(layers) => {
+                write!(writer, "[")?;
+                let l = layers.names();
+                for (i, layer) in l.iter().enumerate() {
+                    if i > 0 {
+                        write!(writer, ", ")?;
+                    }
+                    write!(writer, "\"{}\"", layer)?;
+                }
+
+                write!(writer, "]")?;
+            }
+            CssImportOrderKind::ExternalPath(path) => {
+                write!(writer, "\"{}\"", bstr::BStr::new(&path.pretty))?;
+            }
+            CssImportOrderKind::SourceIndex(source_index) => {
+                let source =
+                    &self.ctx.parse_graph().input_files.items_source()[source_index.get() as usize];
+                write!(
+                    writer,
+                    "{} ({})",
+                    source_index.get(),
+                    bstr::BStr::new(&source.path.text)
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) type ImportsFromOtherChunks = ArrayHashMap<IndexInt, CrossChunkImportItemList>;
+
+#[derive(Default, Clone)]
+pub struct CrossChunkImportItem {
+    pub(crate) r#ref: Ref,
+}
+pub type CrossChunkImportItemList = Vec<CrossChunkImportItem>;
+
+impl Chunk<'_> {
+    /// `Bun.serve` has `/` for `\` in the route of an output.
+    fn as_referenced<'a>(&self, output: &'a [u8]) -> Cow<'a, [u8]> {
+        match (self.flags).contains(Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD) {
+            true => {
+                let mut route = strings::replace_char(output, b'\\', b'/');
+                if let Cow::Owned(converted) = &mut route {
+                    converted.dedup_by(|next, last| (*next, *last) == (b'/', b'/'));
+                }
+                route
+            }
+            false => Cow::Borrowed(output),
+        }
+    }
+
+    /// `path` is printed as a JavaScript or JSON string, or as a URL, which is what a browser makes of a string too.
+    fn escape_reference(&self, path: Path, graph: &LinkerGraph<'_>) -> Path {
+        if !strings::contains_char(&path, b'\\') {
+            return path;
+        }
+        let is_url = !self.content.is_javascript()
+            || graph.ast.items_target()[self.entry_point.source_index() as usize]
+                == bun_ast::Target::Browser;
+        let backslash: &[u8] = if is_url { b"%5C" } else { b"\\u005C" };
+        Path::from(&strings::replace_owned(&path, b"\\", backslash))
+    }
+
+    /// Fills `order` with the indices of `imports_from_other_chunks`, in the order to import them.
+    /// `evaluation_rank[other]` is the position of `other` in the importing
+    /// chunk's `reached_chunks_in_order` (`u32::MAX` when the walk did not
+    /// reach it). ESM hoists every `import` above the chunk's own code, so
+    /// this order is the only part of the source evaluation order the
+    /// statements can keep.
+    pub(crate) fn sort_cross_chunk_imports(
+        order: &mut Vec<u32>,
+        chunks: &[Self],
+        imports_from_other_chunks: &mut ImportsFromOtherChunks,
+        stable_source_indices: &[u32],
+        evaluation_rank: &[u32],
+    ) {
+        for i in 0..imports_from_other_chunks.count() {
+            debug_assert!({
+                let chunk_index = imports_from_other_chunks.keys()[i];
+                let exports_to_other_chunks = &chunks[chunk_index as usize]
+                    .content
+                    .javascript()
+                    .exports_to_other_chunks;
+                imports_from_other_chunks.values()[i]
+                    .iter()
+                    .all(|item| exports_to_other_chunks.contains(&item.r#ref))
+            });
+            let import_items = &mut imports_from_other_chunks.values_mut()[i];
+            // Deterministic order; the names are only known after renaming.
+            index_sort::sort_slice_by(import_items.slice_mut(), |a, b| {
+                (
+                    stable_source_indices[a.r#ref.source_index() as usize],
+                    a.r#ref.inner_index(),
+                )
+                    .cmp(&(
+                        stable_source_indices[b.r#ref.source_index() as usize],
+                        b.r#ref.inner_index(),
+                    ))
+            });
+        }
+
+        let chunk_indices = imports_from_other_chunks.keys();
+        order.clear();
+        order.extend(0..chunk_indices.len() as u32);
+        index_sort::sort_indices(order, &mut |a, b| {
+            let (a, b) = (chunk_indices[a as usize], chunk_indices[b as usize]);
+            (evaluation_rank[a as usize], a).cmp(&(evaluation_rank[b as usize], b))
+        });
+    }
+}
+
+// `Chunk` is bump-arena-allocated (no Drop on free); boxing the large arm
+// would leak. The CSS/JS chunk size diff is acceptable.
+#[allow(clippy::large_enum_variant)]
+pub enum Content<'a> {
+    Javascript(JavaScriptChunk),
+    Css(CssChunk<'a>),
+    Html,
+}
+
+impl<'a> Content<'a> {
+    #[inline]
+    pub(crate) fn is_javascript(&self) -> bool {
+        matches!(self, Content::Javascript(_))
+    }
+    bun_core::enum_unwrap!(pub Content, Javascript => fn javascript / javascript_mut -> JavaScriptChunk);
+
+    pub(crate) fn compile_result_count(&self) -> usize {
+        match self {
+            Content::Javascript(js) => js.parts_in_chunk_in_order.len(),
+            Content::Css(css) => css.imports_in_chunk_in_order.len(),
+            Content::Html => 1,
+        }
+    }
+
+    pub(crate) fn sourcemap(
+        &self,
+        options: &crate::linker_context_mod::LinkerOptions,
+    ) -> options::SourceMapOption {
+        match self {
+            Content::Javascript(_) => options.source_maps,
+            Content::Css(_) => options.css_source_maps,
+            Content::Html => options::SourceMapOption::None,
+        }
+    }
+
+    pub(crate) fn loader(&self) -> Loader {
+        match self {
+            Content::Javascript(_) => Loader::Js,
+            Content::Css(_) => Loader::Css,
+            Content::Html => Loader::Html,
+        }
+    }
+
+    pub(crate) fn ext(&self) -> &'static [u8] {
+        match self {
+            Content::Javascript(_) => b"js",
+            Content::Css(_) => b"css",
+            Content::Html => b"html",
+        }
+    }
+}
+
+pub mod bun_renamer {
+    pub use bun_js_printer::renamer::*;
+
+    #[derive(Default)]
+    pub enum ChunkRenamer<'a> {
+        #[default]
+        None,
+        Number(Box<bun_js_printer::renamer::NumberRenamer<'a>>),
+        Minify(Box<bun_js_printer::renamer::MinifyRenamer>),
+    }
+}

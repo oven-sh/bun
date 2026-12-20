@@ -1,0 +1,55 @@
+use bun_core::LosslessFrom;
+
+use crate::postgres::AnyPostgresError;
+use crate::postgres::protocol::new_reader::NewReader;
+
+// The opaque context is forwarded by value to the callback each iteration,
+// so require `C: Copy`.
+pub fn decode<C: Copy>(
+    context: C,
+    reader: &NewReader<'_>,
+    mut for_each: impl FnMut(C, u32, Option<&[u8]>) -> Result<bool, AnyPostgresError>,
+) -> Result<(), AnyPostgresError> {
+    // The Int32 message length bounds every read below; a field count or cell
+    // length that overruns it is a malformed DataRow (libpq: "insufficient
+    // data left in message"), not a ShortRead to wait on.
+    let mut remaining_bytes = reader.length()?.saturating_sub(4);
+
+    if remaining_bytes < 2 {
+        return Err(AnyPostgresError::InvalidMessage);
+    }
+    let remaining_fields = u32::from(reader.short()?);
+    remaining_bytes -= 2;
+
+    for index in 0..remaining_fields {
+        if remaining_bytes < 4 {
+            return Err(AnyPostgresError::InvalidMessage);
+        }
+        let byte_length = reader.int4()?;
+        remaining_bytes -= 4;
+        let more = match byte_length {
+            0 => for_each(context, index, Some(b"")),
+            NULL_INT4 => for_each(context, index, None),
+            _ => {
+                if byte_length > remaining_bytes {
+                    return Err(AnyPostgresError::InvalidMessage);
+                }
+                remaining_bytes -= byte_length;
+                let bytes = reader.bytes(usize::lossless_from(byte_length))?;
+                for_each(context, index, Some(bytes))
+            }
+        };
+        match more {
+            Ok(true) => {}
+            Ok(false) => break,
+            // The rest of the row is skipped first, so the caller can fail this row alone.
+            Err(err) => {
+                reader.skip(usize::lossless_from(remaining_bytes));
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+const NULL_INT4: u32 = 4294967295;

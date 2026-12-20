@@ -1,0 +1,24 @@
+[package]
+name = "bun_dns"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+strum.workspace = true
+libc.workspace = true
+bun_core.workspace = true
+bun_dns_client.workspace = true
+bun_errno.workspace = true
+bun_sys.workspace = true
+bun_wyhash.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+bun_collections.workspace = true
+bun_paths.workspace = true
+bun_windows_sys.workspace = true

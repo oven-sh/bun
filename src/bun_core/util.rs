@@ -1,0 +1,4978 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Low-tier primitives hoisted into bun_core.
+// Forward-referenced as `crate::X` by Global.rs / output.rs / fmt.rs / env.rs.
+// ════════════════════════════════════════════════════════════════════════════
+
+// ─── ZStr / WStr / zstr! (from bun_str) ───────────────────────────────────
+// NUL-terminated byte / u16 strings. Rust models the
+// borrowed forms as DSTs over the byte/u16 slice (NUL not counted in len).
+
+/// Borrowed NUL-terminated byte string — bytes are valid UTF-8-ish, len excludes the NUL.
+#[repr(transparent)]
+pub struct ZStr([u8]);
+
+impl ZStr {
+    pub const EMPTY: &'static ZStr = Self::from_slice_with_nul(b"\0");
+
+    /// SAFETY: `ptr[len] == 0` and `ptr[..len]` is readable for `'a`.
+    #[inline]
+    pub const unsafe fn from_raw<'a>(ptr: *const u8, len: usize) -> &'a ZStr {
+        // SAFETY: caller upholds `ptr[..len]` readable for `'a`; `ZStr` is
+        // `repr(transparent)` over `[u8]` so the fat-pointer cast preserves layout.
+        unsafe {
+            &*(std::ptr::from_ref::<[u8]>(core::slice::from_raw_parts(ptr, len)) as *const ZStr)
+        }
+    }
+    /// Writes the NUL at `buf[len]` and borrows `buf[..len]`. Panics unless `len < buf.len()`.
+    #[inline]
+    pub fn nul_terminate(buf: &mut [u8], len: usize) -> &ZStr {
+        buf[len] = 0;
+        Self::from_buf(buf, len)
+    }
+    /// Borrows `buf[..len]`. Panics unless `buf[len]` is a NUL.
+    #[inline]
+    pub const fn from_buf(buf: &[u8], len: usize) -> &ZStr {
+        assert!(len < buf.len() && buf[len] == 0);
+        // SAFETY: `buf[len]` is in bounds and a NUL, and `buf` is borrowed as long as the result.
+        unsafe { Self::from_raw(buf.as_ptr(), len) }
+    }
+    /// Borrows `buf` without its last byte. Panics unless that byte is a NUL.
+    #[inline]
+    pub const fn from_slice_with_nul(buf: &[u8]) -> &ZStr {
+        // An empty `buf` wraps to `usize::MAX`, which `from_buf` refuses.
+        Self::from_buf(buf, buf.len().wrapping_sub(1))
+    }
+    /// Borrows `buf` up to its first NUL. `None` if it has none.
+    #[inline]
+    pub fn from_slice_until_nul(buf: &[u8]) -> Option<&ZStr> {
+        let len = crate::strings::index_of_char_usize(buf, 0)?;
+        // SAFETY: the search found a NUL at `buf[len]`, and `buf` is borrowed as long as the result.
+        Some(unsafe { Self::from_raw(buf.as_ptr(), len) })
+    }
+    /// Panics if `start_index > self.len()`.
+    #[inline]
+    pub fn substring(&self, start_index: usize) -> &ZStr {
+        let rest = &self.0[start_index..];
+        // SAFETY: `rest` ends where `self` ends, so the NUL of `self` follows it.
+        unsafe { Self::from_raw(rest.as_ptr(), rest.len()) }
+    }
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline]
+    pub const fn as_ptr(&self) -> *const core::ffi::c_char {
+        self.0.as_ptr().cast()
+    }
+    /// Includes the trailing NUL.
+    #[inline]
+    pub fn as_bytes_with_nul(&self) -> &[u8] {
+        // SAFETY: invariant — byte at `len` is NUL and owned by the same allocation.
+        unsafe { core::slice::from_raw_parts(self.0.as_ptr(), self.0.len() + 1) }
+    }
+    #[inline]
+    pub fn to_zbox(&self) -> ZBox {
+        ZBox(self.as_bytes_with_nul().into())
+    }
+    /// Borrow a `&CStr` as `&ZStr` — both are NUL-terminated, len excludes NUL.
+    #[inline]
+    pub fn from_cstr(s: &core::ffi::CStr) -> &ZStr {
+        // SAFETY: `CStr` guarantees `bytes[count] == 0` and the whole range is
+        // readable for the borrow lifetime — exactly the ZStr invariant.
+        unsafe { Self::from_raw(s.as_ptr().cast::<u8>(), s.count_bytes()) }
+    }
+    /// Borrow a NUL-terminated FFI C string as `&ZStr`, or `EMPTY` if `p` is
+    /// null. Single audited funnel for the `strlen`-then-`from_raw` shape that
+    /// previously appeared as ad-hoc local helpers in uSockets /
+    /// HTTPCertError. Returns `&'a ZStr` so the *caller* picks the lifetime.
+    ///
+    /// # Safety
+    /// If `p` is non-null it must point to a valid NUL-terminated byte sequence
+    /// readable for `'a`. Null is explicitly allowed (→ `ZStr::EMPTY`).
+    #[inline]
+    pub unsafe fn from_c_ptr<'a>(p: *const core::ffi::c_char) -> &'a ZStr {
+        if p.is_null() {
+            return Self::EMPTY;
+        }
+        // SAFETY: caller contract — `p` is non-null, NUL-terminated, valid for `'a`.
+        let len = unsafe { libc::strlen(p) };
+        // SAFETY: `p[len] == 0` (strlen postcondition) and `p[..len]` readable.
+        unsafe { Self::from_raw(p.cast::<u8>(), len) }
+    }
+}
+
+/// Owned, heap-allocated, NUL-terminated byte string. `.len()` / `Deref`
+/// **exclude** the trailing NUL. This is the owned counterpart of `&ZStr`.
+#[derive(Clone)]
+pub struct ZBox(Box<[u8]>); // invariant: last byte == 0
+impl Default for ZBox {
+    /// An empty NUL-terminated string.
+    #[inline]
+    fn default() -> Self {
+        ZBox(Box::new([0u8; 1]))
+    }
+}
+impl ZBox {
+    /// `v` must end with `0`.
+    #[inline]
+    pub fn from_vec_with_nul(mut v: Vec<u8>) -> ZBox {
+        if v.last() != Some(&0) {
+            v.push(0);
+        }
+        ZBox(v.into_boxed_slice())
+    }
+    /// Copy `bytes` into a new NUL-terminated allocation.
+    #[inline(never)]
+    pub fn from_bytes(bytes: impl AsRef<[u8]>) -> ZBox {
+        let bytes = bytes.as_ref();
+        let mut v = Vec::with_capacity(bytes.len() + 1);
+        v.extend_from_slice(bytes);
+        v.push(0);
+        ZBox(v.into_boxed_slice())
+    }
+    /// Take ownership of `v` and append a trailing NUL.
+    #[inline]
+    pub fn from_vec(mut v: Vec<u8>) -> ZBox {
+        // Grow by exactly one so `into_boxed_slice` doesn't have to shrink again.
+        v.reserve_exact(1);
+        v.push(0);
+        ZBox(v.into_boxed_slice())
+    }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len() - 1
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0[..self.len()]
+    }
+    #[inline]
+    pub fn as_ptr(&self) -> *const core::ffi::c_char {
+        self.0.as_ptr().cast()
+    }
+    #[inline]
+    pub fn as_zstr(&self) -> &ZStr {
+        // SAFETY: invariant — `self.0[len] == 0`.
+        unsafe { ZStr::from_raw(self.0.as_ptr(), self.len()) }
+    }
+    /// Unwrap to the raw `Box<[u8]>` storage (trailing NUL at index `len()-1`).
+    /// For call sites that must store sentinel and non-sentinel payloads in the
+    /// same `Box<[u8]>` shape (e.g. GlobWalker's `MatchedPath`).
+    #[inline]
+    pub fn into_boxed_slice_with_nul(self) -> Box<[u8]> {
+        self.0
+    }
+}
+impl core::ops::Deref for ZBox {
+    type Target = ZStr;
+    #[inline]
+    fn deref(&self) -> &ZStr {
+        self.as_zstr()
+    }
+}
+impl core::ops::Deref for ZStr {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// What only a compiler, a test or somebody who debugs Bun sets: it writes a file, prints addresses or brings in other code.
+/// An executable compiled ahead of time does not start where the environment sets one.
+#[cfg(bun_locked_environment)]
+pub fn is_never_read(key: &[u8]) -> bool {
+    const WORDS: [&[u8]; 22] = [
+        b"BUN_BE_BUN",
+        b"BUN_BYTECODE_DIGEST_OUT",
+        b"BUN_BYTECODE_ORDER_NAMES_OUT",
+        b"BUN_BYTECODE_ORDER_OUT",
+        b"BUN_CRASH_REPORT_URL",
+        b"BUN_DESTRUCT_VM_ON_EXIT",
+        b"BUN_DUMP_STATE_ON_CRASH",
+        b"BUN_DUMP_SYMBOLS",
+        b"BUN_FEATURE_FLAG_DUMP_CODE",
+        b"BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING",
+        b"BUN_INSPECT",
+        b"BUN_INSPECT_CONNECT_TO",
+        b"BUN_INSPECT_PRELOAD",
+        b"BUN_INSTRUMENTS",
+        b"BUN_OPTIONS",
+        b"BUN_POSTGRES_SOCKET_MONITOR",
+        b"BUN_POSTGRES_SOCKET_MONITOR_READER",
+        b"BUN_TCC_OPTIONS",
+        b"BUN_THREADPOOL_STATS",
+        b"BUN_TRACE",
+        b"BUN_WATCHER_TRACE",
+        b"MI_VERBOSE",
+    ];
+    key.starts_with(b"BUN_AOT_") || key.starts_with(b"BUN_DEBUG") || WORDS.contains(&key)
+}
+
+/// `bun.getenvZ` — read an environment variable. Returns the value as borrowed
+/// process-static bytes (env block lives for the process). On POSIX wraps
+/// `libc::getenv`; on Windows scans `environ` case-insensitively.
+pub fn getenv_z(key: &ZStr) -> Option<&'static [u8]> {
+    #[cfg(bun_locked_environment)]
+    if is_never_read(key.as_bytes()) {
+        return None;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = key;
+        return None;
+    }
+    #[cfg(unix)]
+    unsafe {
+        // SAFETY: key is NUL-terminated by ZStr invariant; getenv reads until NUL.
+        let p = libc::getenv(key.as_ptr());
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: getenv returns a pointer into the process env block, valid for
+        // process lifetime (modulo setenv races).
+        let len = libc::strlen(p);
+        return Some(core::slice::from_raw_parts(p.cast::<u8>(), len));
+    }
+    #[cfg(windows)]
+    {
+        // Windows env names are case-insensitive. Walk the WTF-8 env block
+        // populated at startup by `bun_sys::windows::env::convert_env_to_wtf8`.
+        // The block is `Box::leak`'d for process lifetime so
+        // `'static` borrows here are sound.
+        getenv_z_any_case(key)
+    }
+}
+
+/// Read the C `environ` global (`*const *const c_char`, NUL-terminated array of
+/// NUL-terminated `KEY=VALUE` entries). Single decl for all POSIX call sites.
+/// `#[inline]` and allocation-free so it stays async-signal-safe for the
+/// post-fork crash-handler child path.
+#[cfg(unix)]
+#[inline]
+pub fn c_environ() -> *const *const core::ffi::c_char {
+    // `AtomicPtr<T>` is `#[repr(C)]` over `*mut T`, so this has the same
+    // layout as libc's `char **environ`; a Relaxed word load is sound under
+    // concurrent `setenv` and compiles to the same single load as a plain
+    // `static` read.
+    unsafe extern "C" {
+        // `safe static` (Rust 2024 `unsafe extern`) discharges the link-time
+        // existence proof; `AtomicPtr::load` itself is already safe.
+        safe static environ: core::sync::atomic::AtomicPtr<*const core::ffi::c_char>;
+    }
+    environ.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `bun.getenvZAnyCase` — case-insensitive env lookup (used on POSIX for
+/// CI-detection vars where casing varies across providers).
+pub fn getenv_z_any_case(key: &ZStr) -> Option<&'static [u8]> {
+    #[cfg(bun_locked_environment)]
+    if is_never_read(key.as_bytes()) {
+        return None;
+    }
+    #[cfg(unix)]
+    unsafe {
+        // SAFETY: `environ` is the C env block; entries are NUL-terminated `KEY=VALUE`.
+        let mut p = c_environ();
+        while !(*p).is_null() {
+            let line = core::slice::from_raw_parts((*p).cast::<u8>(), libc::strlen(*p));
+            let key_end = crate::strings::index_of_char_usize(line, b'=').unwrap_or(line.len());
+            if crate::strings::eql_case_insensitive_ascii_check_length(
+                &line[..key_end],
+                key.as_bytes(),
+            ) {
+                return Some(&line[(key_end + 1).min(line.len())..]);
+            }
+            p = p.add(1);
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        // Walk `os::environ()` — WTF-8 `KEY=VALUE` C strings populated at
+        // startup by `convert_env_to_wtf8`. Same scan as the unix arm above
+        // but the block is owned by us (Box::leak'd) instead of libc.
+        for entry in crate::os::environ().unterminated().iter().flatten() {
+            let line = entry.to_cstr().to_bytes();
+            let key_end = crate::strings::index_of_char_usize(line, b'=').unwrap_or(line.len());
+            if crate::strings::eql_case_insensitive_ascii_check_length(
+                &line[..key_end],
+                key.as_bytes(),
+            ) {
+                return Some(&line[(key_end + 1).min(line.len())..]);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = key;
+        None
+    }
+}
+
+/// Borrowed NUL-terminated u16 string (Windows wide string); len excludes the NUL.
+#[repr(transparent)]
+pub struct WStr([u16]);
+
+impl WStr {
+    pub const EMPTY: &'static WStr = Self::from_slice_with_nul(&[0]);
+    /// SAFETY: `ptr[len] == 0` and `ptr[..len]` is readable for `'a`.
+    #[inline]
+    pub const unsafe fn from_raw<'a>(ptr: *const u16, len: usize) -> &'a WStr {
+        // SAFETY: caller upholds `ptr[..len]` readable for `'a`; `WStr` is
+        // `repr(transparent)` over `[u16]` so the fat-pointer cast preserves layout.
+        unsafe {
+            &*(std::ptr::from_ref::<[u16]>(core::slice::from_raw_parts(ptr, len)) as *const WStr)
+        }
+    }
+    /// Borrow `buf[..len]` as a `&WStr`, where `buf[len] == 0`. Safe-surface
+    /// form of [`from_raw`] for the dominant call shape: a stack `WPathBuffer`
+    /// filled to `len` with a NUL written at `buf[len]`. Panics unless `buf[len]` is a NUL.
+    #[inline]
+    pub fn from_buf(buf: &[u16], len: usize) -> &WStr {
+        assert!(buf[len] == 0);
+        // SAFETY: `buf[len]` is in bounds and a NUL.
+        unsafe { Self::from_raw(buf.as_ptr(), len) }
+    }
+    /// Borrow `buf[..buf.len()-1]` as a `&WStr`. Panics unless the last unit is a NUL.
+    #[inline]
+    pub const fn from_slice_with_nul(buf: &[u16]) -> &WStr {
+        assert!(matches!(buf.last(), Some(0)));
+        // SAFETY: `buf` is not empty, and its last unit is a NUL.
+        unsafe { Self::from_raw(buf.as_ptr(), buf.len() - 1) }
+    }
+    #[inline]
+    pub const fn as_slice(&self) -> &[u16] {
+        &self.0
+    }
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    pub const fn as_ptr(&self) -> *const u16 {
+        self.0.as_ptr()
+    }
+    /// Mirrors [`ZStr::substring`].
+    #[inline]
+    pub fn substring(&self, start_index: usize) -> &WStr {
+        let rest = &self.0[start_index..];
+        // SAFETY: `rest` ends where `self` ends, so the NUL of `self` follows it.
+        unsafe { Self::from_raw(rest.as_ptr(), rest.len()) }
+    }
+}
+impl core::ops::Deref for WStr {
+    type Target = [u16];
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        &self.0
+    }
+}
+impl AsRef<[u16]> for WStr {
+    #[inline]
+    fn as_ref(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+/// A `&'a WStr` that is one pointer wide.
+#[cfg(windows)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct WStrRef<'a>(core::ptr::NonNull<u16>, core::marker::PhantomData<&'a WStr>);
+#[cfg(windows)]
+impl WStrRef<'_> {
+    #[inline]
+    pub fn as_ptr(self) -> *const u16 {
+        self.0.as_ptr()
+    }
+}
+#[cfg(windows)]
+impl<'a> From<&'a WStr> for WStrRef<'a> {
+    #[inline]
+    fn from(string: &'a WStr) -> Self {
+        Self(
+            core::ptr::NonNull::from(string).cast(),
+            core::marker::PhantomData,
+        )
+    }
+}
+
+/// `wstr!("lit")` → `&'static WStr`. Compile-time
+/// ASCII→UTF-16LE widening for Windows path / API literals.
+///
+/// Restricted to ASCII (`debug_assert` in the const evaluator) — every call
+/// site is a hard-coded path component (`"node_modules"`, `".git"`, etc.).
+#[macro_export]
+macro_rules! wstr {
+    ($lit:literal) => {{
+        const __BYTES: &[u8] = $lit.as_bytes();
+        const __N: usize = __BYTES.len();
+        const __W: [u16; __N + 1] = {
+            let mut out = [0u16; __N + 1];
+            let mut i = 0;
+            while i < __N {
+                debug_assert!(__BYTES[i].is_ascii(), "wstr!() literal must be ASCII");
+                out[i] = __BYTES[i] as u16;
+                i += 1;
+            }
+            out
+        };
+        const { $crate::WStr::from_slice_with_nul(&__W) }
+    }};
+}
+
+/// `zstr!("lit")` → `&'static ZStr`.
+#[macro_export]
+macro_rules! zstr {
+    ($s:literal) => {{
+        const __Z: &$crate::ZStr =
+            $crate::ZStr::from_slice_with_nul(::core::concat!($s, "\0").as_bytes());
+        __Z
+    }};
+}
+
+/// The path of the null device, as a literal that `concat!` accepts. Use it for paths handed to a
+/// child process, because most Windows programs treat `/dev/null` as an ordinary path.
+#[cfg(not(windows))]
+#[macro_export]
+macro_rules! null_device {
+    () => {
+        "/dev/null"
+    };
+}
+#[cfg(windows)]
+#[macro_export]
+macro_rules! null_device {
+    () => {
+        "NUL"
+    };
+}
+
+// ─── Mutex / RwLock (poison-free std::sync wrappers) ──────────────────────
+//
+// LAYERING: `bun_core` sits *below* `bun_threading` in the crate graph, so it
+// cannot use the futex-backed `Guarded<T>` defined there. The
+// handful of low-tier call sites (this crate, `bun_ptr`, `bun_alloc`) instead
+// get thin newtype wrappers around `std::sync` that strip the poisoning API —
+// Bun aborts on panic, so a poisoned lock is unreachable in practice and the
+// `LockResult` ceremony is pure noise. Higher-tier crates should use
+// `bun_threading::Guarded` directly.
+//
+// API parity with the previous `parking_lot` aliases: `const fn new(T)`,
+// `.lock()` → guard (no `Result`), `Default`.
+
+/// Poison-free `std::sync::Mutex<T>` wrapper. See module note above for why
+/// this is not `bun_threading::Guarded<T>`.
+pub struct Mutex<T>(std::sync::Mutex<T>);
+
+/// Guard returned by [`Mutex::lock`]. Re-exported so
+/// callers can name it in return types (e.g. `rare_data::ProxyEnvStorage::lock`).
+pub type MutexGuard<'a, T> = std::sync::MutexGuard<'a, T>;
+
+impl<T> Mutex<T> {
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    #[inline]
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        // Poisoning is unreachable (Bun aborts on panic); recover the guard if
+        // it ever happens rather than propagating a `Result`.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<T: Default> Default for Mutex<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+/// Poison-free `std::sync::RwLock<T>` wrapper. See module note on [`Mutex`].
+pub struct RwLock<T>(std::sync::RwLock<T>);
+
+pub type RwLockReadGuard<'a, T> = std::sync::RwLockReadGuard<'a, T>;
+pub type RwLockWriteGuard<'a, T> = std::sync::RwLockWriteGuard<'a, T>;
+
+impl<T> RwLock<T> {
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self(std::sync::RwLock::new(value))
+    }
+
+    #[inline]
+    pub fn read(&self) -> RwLockReadGuard<'_, T> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[inline]
+    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<T: Default> Default for RwLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+// ─── Path primitives (from bun_paths) ─────────────────────────────────────
+pub const MAX_PATH_BYTES: usize = if cfg!(target_arch = "wasm32") {
+    1024
+} else if cfg!(windows) {
+    // Windows PATH_MAX_WIDE (32767) * 3 + 1 (UTF-8 worst-case from UTF-16).
+    32767 * 3 + 1
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
+    4096 // Linux libc::PATH_MAX
+} else {
+    // macOS / iOS / FreeBSD / OpenBSD / NetBSD / DragonFly / Solaris PATH_MAX
+    1024
+};
+pub const PATH_MAX_WIDE: usize = 32767;
+
+#[cfg(windows)]
+pub type OSPathChar = u16;
+#[cfg(not(windows))]
+pub type OSPathChar = u8;
+
+pub type OSPathSlice<'a> = &'a [OSPathChar];
+
+pub use bun_alloc::SEP;
+
+/// `[u8; MAX_PATH_BYTES]` scratch buffer for path syscalls.
+///
+/// Canonical definition; `bun_paths::PathBuffer` re-exports this so the two
+/// crates share ONE nominal type and callers can pass a `bun_paths` buffer to
+/// `bun_core::getcwd` without a pointer cast.
+///
+/// Scratch instances come from `bun_paths::path_buffer_pool::get()`. `ZEROED`
+/// is for long-lived struct fields: on Windows it is a 98 KB memset.
+#[repr(transparent)]
+pub struct PathBuffer(pub [u8; MAX_PATH_BYTES]);
+impl PathBuffer {
+    pub const ZEROED: Self = Self([0; MAX_PATH_BYTES]);
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl core::ops::Deref for PathBuffer {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for PathBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+/// `[u16; PATH_MAX_WIDE]` wide path buffer. Same newtype shape as [`PathBuffer`].
+/// Scratch instances come from `bun_paths::w_path_buffer_pool::get()`.
+#[repr(transparent)]
+pub struct WPathBuffer(pub [u16; PATH_MAX_WIDE]);
+impl WPathBuffer {
+    pub const ZEROED: Self = Self([0; PATH_MAX_WIDE]);
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u16] {
+        &mut self.0
+    }
+}
+impl core::ops::Deref for WPathBuffer {
+    type Target = [u16];
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        &self.0
+    }
+}
+impl core::ops::DerefMut for WPathBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u16] {
+        &mut self.0
+    }
+}
+
+// ─── Fd + fd module (from bun_sys::fd) ────────────────────────────────────
+// TYPE_ONLY: bun_core needs only the handle wrapper + stdin/out/err/cwd ctors.
+// Full method set (close, make_crt_owned, …) stays in bun_sys which re-exports
+// `pub use bun_core::Fd as FD;` and adds inherent impls there.
+
+// Backing int: c_int on posix, u64 on Windows.
+#[cfg(not(windows))]
+type FdBacking = i32;
+#[cfg(windows)]
+type FdBacking = u64;
+
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
+
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Fd(pub FdBacking);
+
+// Packed u64 { value: u63, kind: u1 } — fields are LSB-first, so
+// `value` is bits 0..63, `kind` is bit 63. (System=0, Crt=1)
+#[cfg(windows)]
+const FD_KIND_BIT: u64 = 1u64 << 63;
+#[cfg(windows)]
+const FD_VALUE_MASK: u64 = FD_KIND_BIT - 1;
+
+impl Fd {
+    /// posix: minInt(c_int); windows: minInt(u63) = 0, kind=0 → all-zero u64.
+    #[cfg(not(windows))]
+    pub const INVALID: Fd = Fd(i32::MIN);
+    #[cfg(windows)]
+    pub const INVALID: Fd = Fd(0);
+
+    /// Function form of [`Fd::INVALID`]
+    /// for call sites that read better as a constructor (`Fd::invalid()`).
+    #[inline]
+    pub const fn invalid() -> Fd {
+        Fd::INVALID
+    }
+
+    #[inline]
+    pub const fn from_native(v: FdBacking) -> Fd {
+        Fd(v)
+    }
+    /// A CRT file descriptor, which is the number exposed to JavaScript.
+    #[inline]
+    pub const fn from_crt(v: i32) -> Fd {
+        #[cfg(windows)]
+        // kind=Crt (bit 63 = 1); store sign-extended into low 63.
+        {
+            Fd(FD_KIND_BIT | ((v as i64 as u64) & FD_VALUE_MASK))
+        }
+        #[cfg(not(windows))]
+        {
+            Fd(v)
+        }
+    }
+    #[cfg(windows)]
+    #[inline]
+    pub fn from_system(h: *mut core::ffi::c_void) -> Fd {
+        // kind=.system (bit 63 = 0); WindowsHandleNumber is u63.
+        debug_assert!((h as u64) <= FD_VALUE_MASK);
+        Fd((h as u64) & FD_VALUE_MASK)
+    }
+    /// Native OS file descriptor (`fd_t`). On POSIX this is just the backing
+    /// `c_int`. On Windows, when `kind == Crt`, calls `_get_osfhandle` to
+    /// obtain the underlying HANDLE — so the returned value may not be safely
+    /// closed via libc; use `FdExt::close()` instead.
+    #[cfg(not(windows))]
+    #[inline]
+    pub const fn native(self) -> FdNative {
+        self.0
+    }
+    #[cfg(windows)]
+    #[inline]
+    pub fn native(self) -> FdNative {
+        match self.decode_windows() {
+            DecodeWindows::Windows(handle) => handle,
+            DecodeWindows::Crt(file_number) => fd::_get_osfhandle(file_number),
+        }
+    }
+    /// The inverse of `from_crt`. Panics on a Windows `HANDLE`; convert it with `make_crt_owned()` first.
+    #[cfg(not(windows))]
+    #[inline]
+    pub const fn crt(self) -> i32 {
+        self.0
+    }
+    #[cfg(windows)]
+    pub fn crt(self) -> i32 {
+        match self.decode_windows() {
+            DecodeWindows::Crt(v) => v,
+            DecodeWindows::Windows(_) => panic!("{self} is not a descriptor of the C runtime"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[inline]
+    pub const fn stdin() -> Fd {
+        Fd(0)
+    }
+    #[cfg(not(windows))]
+    #[inline]
+    pub const fn stdout() -> Fd {
+        Fd(1)
+    }
+    #[cfg(not(windows))]
+    #[inline]
+    pub const fn stderr() -> Fd {
+        Fd(2)
+    }
+    #[cfg(not(windows))]
+    #[inline]
+    pub fn cwd() -> Fd {
+        Fd(libc::AT_FDCWD)
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    pub fn stdin() -> Fd {
+        fd::WINDOWS_CACHED_STDIN
+            .get()
+            .copied()
+            .unwrap_or(Fd::INVALID)
+    }
+    #[cfg(windows)]
+    #[inline]
+    pub fn stdout() -> Fd {
+        fd::WINDOWS_CACHED_STDOUT
+            .get()
+            .copied()
+            .unwrap_or(Fd::INVALID)
+    }
+    #[cfg(windows)]
+    #[inline]
+    pub fn stderr() -> Fd {
+        fd::WINDOWS_CACHED_STDERR
+            .get()
+            .copied()
+            .unwrap_or(Fd::INVALID)
+    }
+    /// The Windows `AT_FDCWD`; [`Fd::decode_windows`] maps it to the PEB's
+    /// current directory handle. Handles fit in 32 bits, bit 63 is the kind tag
+    /// and `INVALID_HANDLE_VALUE` masks to all of bits 0..63, so bit 62 alone
+    /// is out of band.
+    #[cfg(windows)]
+    const WINDOWS_CWD: u64 = 1 << 62;
+
+    #[cfg(windows)]
+    #[inline]
+    pub fn cwd() -> Fd {
+        Fd(Self::WINDOWS_CWD)
+    }
+
+    // ── Kind tag (Windows: bit 63 = Crt/System) ───────────────────────────
+    #[cfg(not(windows))]
+    #[inline]
+    pub const fn kind(self) -> FdKind {
+        FdKind::System
+    }
+    #[cfg(windows)]
+    #[inline]
+    pub const fn kind(self) -> FdKind {
+        if self.0 & FD_KIND_BIT == 0 {
+            FdKind::System
+        } else {
+            FdKind::Crt
+        }
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    const fn value_as_system(self) -> u64 {
+        self.0 & FD_VALUE_MASK
+    }
+
+    /// Perform different logic for each kind of windows file descriptor.
+    #[cfg(windows)]
+    #[inline]
+    pub fn decode_windows(self) -> DecodeWindows {
+        match self.kind() {
+            FdKind::System => {
+                // A stored value of 0 decodes to INVALID_HANDLE_VALUE.
+                let h = match self.value_as_system() {
+                    0 => usize::MAX as *mut core::ffi::c_void,
+                    Self::WINDOWS_CWD => fd::windows_current_directory_handle(),
+                    n => n as usize as *mut core::ffi::c_void,
+                };
+                DecodeWindows::Windows(h)
+            }
+            // Direct extract — do NOT recurse into self.crt() (which calls decode_windows).
+            FdKind::Crt => DecodeWindows::Crt((self.0 & FD_VALUE_MASK) as u32 as i32),
+        }
+    }
+
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        #[cfg(not(windows))]
+        {
+            self.0 != Fd::INVALID.0
+        }
+        #[cfg(windows)]
+        {
+            match self.kind() {
+                FdKind::System => self.value_as_system() != 0, // INVALID_VALUE = minInt(u63) = 0
+                FdKind::Crt => true,
+            }
+        }
+    }
+    #[inline]
+    pub fn unwrap_valid(self) -> Option<Fd> {
+        if self.is_valid() { Some(self) } else { None }
+    }
+
+    pub fn stdio_tag(self) -> Option<Stdio> {
+        #[cfg(not(windows))]
+        {
+            match self.0 {
+                0 => Some(Stdio::StdIn),
+                1 => Some(Stdio::StdOut),
+                2 => Some(Stdio::StdErr),
+                _ => None,
+            }
+        }
+        #[cfg(windows)]
+        {
+            match self.decode_windows() {
+                DecodeWindows::Windows(handle) => {
+                    let p = fd::windows_process_parameters();
+                    if handle == p.hStdInput {
+                        Some(Stdio::StdIn)
+                    } else if handle == p.hStdOutput {
+                        Some(Stdio::StdOut)
+                    } else if handle == p.hStdError {
+                        Some(Stdio::StdErr)
+                    } else {
+                        None
+                    }
+                }
+                DecodeWindows::Crt(n) => match n {
+                    0 => Some(Stdio::StdIn),
+                    1 => Some(Stdio::StdOut),
+                    2 => Some(Stdio::StdErr),
+                    _ => None,
+                },
+            }
+        }
+    }
+}
+
+/// Native file-descriptor type — `c_int` on POSIX, `HANDLE` on Windows.
+#[cfg(not(windows))]
+pub type FdNative = i32;
+#[cfg(windows)]
+pub type FdNative = *mut core::ffi::c_void;
+
+/// Fd kind — tag in bit 63 on Windows; single-variant on POSIX.
+#[cfg(not(windows))]
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum FdKind {
+    System = 0,
+}
+#[cfg(windows)]
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum FdKind {
+    System = 0,
+    Crt = 1,
+}
+
+#[cfg(windows)]
+pub enum DecodeWindows {
+    Windows(*mut core::ffi::c_void),
+    Crt(i32),
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
+pub enum Stdio {
+    StdIn = 0,
+    StdOut = 1,
+    StdErr = 2,
+}
+impl Stdio {
+    #[inline]
+    pub fn fd(self) -> Fd {
+        match self {
+            Stdio::StdIn => Fd::stdin(),
+            Stdio::StdOut => Fd::stdout(),
+            Stdio::StdErr => Fd::stderr(),
+        }
+    }
+    #[inline]
+    pub fn from_int(v: i32) -> Option<Stdio> {
+        match v {
+            0 => Some(Stdio::StdIn),
+            1 => Some(Stdio::StdOut),
+            2 => Some(Stdio::StdErr),
+            _ => None,
+        }
+    }
+}
+
+/// Best-effort fd → path. Returns bytes written (>0), 0 on misc failure,
+/// -1 on EBADF/ENOENT (caller may render `[BADF]`). Body is libc-only
+/// (`readlink("/proc/self/fd/N")` on Linux, `fcntl(F_GETPATH)` on macOS,
+/// `fcntl(F_KINFO)` on FreeBSD), so it lives at T0 — moved down from
+/// `bun_sys::fd` per PORTING.md (no cross-crate extern).
+#[cfg(all(not(windows), debug_assertions))]
+fn fd_path_raw(fd: Fd, buf: &mut [u8]) -> isize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut proc = [0u8; 32];
+        use std::io::Write as _;
+        let mut c = std::io::Cursor::new(&mut proc[..]);
+        let _ = write!(c, "/proc/self/fd/{}\0", fd.0);
+        // SAFETY: proc is NUL-terminated above; `readlink` writes at most `buf.len()` bytes.
+        let n = unsafe { libc::readlink(proc.as_ptr().cast(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return if e == libc::ENOENT || e == libc::EBADF {
+                -1
+            } else {
+                0
+            };
+        }
+        return n;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let buf = &mut buf[..libc::MAXPATHLEN as usize];
+        // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes.
+        let rc = unsafe { libc::fcntl(fd.0, libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return if e == libc::ENOENT || e == libc::EBADF {
+                -1
+            } else {
+                0
+            };
+        }
+        return crate::slice_to_nul(buf).len() as isize;
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let mut kif: libc::kinfo_file = crate::ffi::zeroed();
+        kif.kf_structsize = core::mem::size_of::<libc::kinfo_file>() as libc::c_int;
+        // SAFETY: F_KINFO writes one `kinfo_file`.
+        let rc = unsafe { libc::fcntl(fd.0, libc::F_KINFO, &raw mut kif) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return if e == libc::ENOENT || e == libc::EBADF {
+                -1
+            } else {
+                0
+            };
+        }
+        let path = crate::ffi::c_field_bytes(&kif.kf_path);
+        let n = path.len().min(buf.len());
+        buf[..n].copy_from_slice(&path[..n]);
+        return n as isize;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (fd, buf);
+        0
+    }
+}
+
+impl core::fmt::Display for Fd {
+    fn fmt(&self, w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let fd = *self;
+        if !fd.is_valid() {
+            return w.write_str("[invalid_fd]");
+        }
+        #[cfg(not(windows))]
+        {
+            write!(w, "{}", fd.0)?;
+            #[cfg(debug_assertions)]
+            if fd.0 >= 3 {
+                let mut buf = [0u8; 1024];
+                let n = fd_path_raw(fd, &mut buf);
+                if n > 0 {
+                    write!(w, "[{}]", bstr::BStr::new(&buf[..n as usize]))?;
+                } else if n == -1 {
+                    w.write_str("[BADF]")?;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            if fd == Fd::cwd() {
+                return w.write_str("[cwd]");
+            }
+            match fd.decode_windows() {
+                DecodeWindows::Windows(handle) => write!(w, "{}[handle]", handle.addr()),
+                DecodeWindows::Crt(n) => write!(w, "{}[crt]", n),
+            }
+        }
+    }
+}
+
+/// Fd module-level statics + Windows CRT/PEB FFI shims.
+pub mod fd {
+    #[cfg(windows)]
+    use super::Fd;
+    #[cfg(windows)]
+    use core::ffi::{c_int, c_void};
+
+    // Written once in windows_stdio::init() during single-threaded startup
+    // (S015: write-once → `Once`; readers fall back to `Fd::INVALID`).
+    #[cfg(windows)]
+    pub(crate) static WINDOWS_CACHED_STDIN: crate::Once<Fd> = crate::Once::new();
+    #[cfg(windows)]
+    pub(crate) static WINDOWS_CACHED_STDOUT: crate::Once<Fd> = crate::Once::new();
+    #[cfg(windows)]
+    pub(crate) static WINDOWS_CACHED_STDERR: crate::Once<Fd> = crate::Once::new();
+
+    #[cfg(windows)]
+    unsafe extern "C" {
+        /// `INVALID_HANDLE_VALUE` if `fd` is not open, -2 if it is a standard stream without a handle.
+        pub(crate) safe fn _get_osfhandle(fd: c_int) -> *mut c_void;
+    }
+    /// PEB ProcessParameters subset for stdio/cwd handle lookup.
+    /// Full struct lives in `bun_windows_sys::PEB`; only the handle fields are
+    /// read here, so a minimal view is exposed via accessor fns.
+    #[cfg(windows)]
+    #[repr(C)]
+    pub(crate) struct ProcessParametersStdio {
+        pub(crate) hStdInput: *mut c_void,
+        pub(crate) hStdOutput: *mut c_void,
+        pub(crate) hStdError: *mut c_void,
+    }
+    #[cfg(windows)]
+    pub(crate) fn windows_process_parameters() -> ProcessParametersStdio {
+        // PEB → ProcessParameters → {hStdInput,hStdOutput,hStdError}. Snapshot
+        // the three handles by value (raw-pointer reads — no `&` formed over
+        // OS-mutable memory) so the call site is safe.
+        // SAFETY: PEB and ProcessParameters are process-lifetime; the three
+        // handle fields are at fixed asserted offsets (`windows_sys`). Reading
+        // a `*mut c_void` is `Copy` and atomic on x64.
+        unsafe {
+            let pp = (*crate::windows_sys::peb()).ProcessParameters;
+            ProcessParametersStdio {
+                hStdInput: (*pp).hStdInput as *mut c_void,
+                hStdOutput: (*pp).hStdOutput as *mut c_void,
+                hStdError: (*pp).hStdError as *mut c_void,
+            }
+        }
+    }
+    #[cfg(windows)]
+    pub(crate) fn windows_current_directory_handle() -> *mut c_void {
+        // Reads `peb().ProcessParameters.CurrentDirectory.Handle`. Offset 0x48 on
+        // x64, asserted in `bun_core::windows_sys`. The OS updates this handle
+        // on `SetCurrentDirectoryW`, so re-read on every call rather than
+        // caching.
+        // SAFETY: PEB and ProcessParameters are process-lifetime; raw-pointer
+        // read because the OS mutates the struct out-of-band (see `peb()` doc).
+        unsafe {
+            let pp = (*crate::windows_sys::peb()).ProcessParameters;
+            (*pp).CurrentDirectory.Handle
+        }
+    }
+}
+
+// ─── FileKind / Mode / kind_from_mode (from bun_sys) ──────────────────────
+// Pure S_IFMT arithmetic, no syscalls.
+pub type Mode = u32; // POSIX `mode_t`
+
+/// `stat` mode-flag constants and predicates.
+///
+/// Values are POSIX-standard octal — frozen since 1988 and identical across
+/// linux/darwin/freebsd. Typed against the cross-platform `Mode` (= `u32`)
+/// rather than each platform's native `mode_t`, so `Mode`-typed expressions
+/// like `S::IRUSR | S::IWUSR` and `(st_mode as u32) & S::IFMT` compile
+/// uniformly; the libc-boundary cast to native `mode_t` happens in `bun_sys`.
+///
+/// Canonical home for the per-OS `bun_errno::posix::S` re-exports (errno
+/// depends on bun_core, not vice-versa).
+#[allow(non_snake_case)]
+pub mod S {
+    use super::Mode;
+
+    pub const IFMT: Mode = 0o170000;
+    pub const IFSOCK: Mode = 0o140000;
+    pub const IFLNK: Mode = 0o120000;
+    pub const IFREG: Mode = 0o100000;
+    pub const IFBLK: Mode = 0o060000;
+    pub const IFDIR: Mode = 0o040000;
+    pub const IFCHR: Mode = 0o020000;
+    pub const IFIFO: Mode = 0o010000;
+
+    pub const ISUID: Mode = 0o4000;
+    pub const ISGID: Mode = 0o2000;
+    pub const ISVTX: Mode = 0o1000;
+    pub const IRUSR: Mode = 0o0400;
+    pub const IWUSR: Mode = 0o0200;
+    pub const IXUSR: Mode = 0o0100;
+    pub const IRGRP: Mode = 0o0040;
+    pub const IWGRP: Mode = 0o0020;
+    pub const IXGRP: Mode = 0o0010;
+    pub const IROTH: Mode = 0o0004;
+    pub const IWOTH: Mode = 0o0002;
+    pub const IXOTH: Mode = 0o0001;
+
+    #[inline]
+    pub const fn ISREG(m: Mode) -> bool {
+        m & IFMT == IFREG
+    }
+    #[inline]
+    pub const fn ISDIR(m: Mode) -> bool {
+        m & IFMT == IFDIR
+    }
+    #[inline]
+    pub const fn ISCHR(m: Mode) -> bool {
+        m & IFMT == IFCHR
+    }
+    #[inline]
+    pub const fn ISBLK(m: Mode) -> bool {
+        m & IFMT == IFBLK
+    }
+    #[inline]
+    pub const fn ISFIFO(m: Mode) -> bool {
+        m & IFMT == IFIFO
+    }
+    #[inline]
+    pub const fn ISLNK(m: Mode) -> bool {
+        m & IFMT == IFLNK
+    }
+    #[inline]
+    pub const fn ISSOCK(m: Mode) -> bool {
+        m & IFMT == IFSOCK
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileKind {
+    BlockDevice,
+    CharacterDevice,
+    Directory,
+    NamedPipe,
+    SymLink,
+    File,
+    UnixDomainSocket,
+    Whiteout,
+    Door,
+    EventPort,
+    Unknown,
+}
+
+#[inline]
+pub fn kind_from_mode(mode: Mode) -> FileKind {
+    match mode & S::IFMT {
+        S::IFBLK => FileKind::BlockDevice,
+        S::IFCHR => FileKind::CharacterDevice,
+        S::IFDIR => FileKind::Directory,
+        S::IFIFO => FileKind::NamedPipe,
+        S::IFLNK => FileKind::SymLink,
+        S::IFREG => FileKind::File,
+        S::IFSOCK => FileKind::UnixDomainSocket,
+        _ => FileKind::Unknown,
+    }
+}
+
+// ─── io::Writer (from bun_io) ─────────────────────────────────────────────
+pub mod io {
+    use core::cell::Cell;
+
+    use crate::Fd;
+
+    /// Best-effort writer. Takes `&self` because a `Display` impl can print re-entrantly.
+    pub struct Writer<Buf: ?Sized = [Cell<u8>]> {
+        fd: Cell<Fd>,
+        /// How much of `buf` is waiting to be written.
+        pos: Cell<usize>,
+        buf: Buf,
+    }
+
+    /// The storage of a [`Writer`] that buffers up to `N` bytes.
+    pub type WriterStorage<const N: usize> = Writer<[Cell<u8>; N]>;
+
+    impl<const N: usize> WriterStorage<N> {
+        pub const fn new(fd: Fd) -> Self {
+            Self {
+                fd: Cell::new(fd),
+                pos: Cell::new(0),
+                buf: [const { Cell::new(0) }; N],
+            }
+        }
+
+        pub(crate) fn fd(&self) -> Fd {
+            self.fd.get()
+        }
+
+        pub(crate) fn reset(&self, fd: Fd) {
+            self.fd.set(fd);
+            self.pos.set(0);
+        }
+    }
+
+    impl Writer {
+        pub fn write_all(&self, bytes: &[u8]) {
+            let mut spare = &self.buf[self.pos.get()..];
+            if bytes.len() > spare.len() {
+                self.flush();
+                // Large writes bypass the buffer so the next small write still coalesces.
+                if bytes.len() >= self.buf.len() {
+                    let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
+                    return;
+                }
+                spare = &self.buf;
+            }
+            for (slot, &byte) in spare.iter().zip(bytes) {
+                slot.set(byte);
+            }
+            self.pos.set(self.pos.get() + bytes.len());
+        }
+        pub fn flush(&self) {
+            let pos = self.pos.get();
+            if pos > 0 {
+                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
+                // does not print, so nothing writes to `buf` while this is live.
+                let buffered =
+                    unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), pos) };
+                let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
+                self.pos.set(0);
+            }
+        }
+        /// Alias for `print` so `write!(w, ...)` works.
+        #[inline]
+        pub fn write_fmt(&self, args: core::fmt::Arguments<'_>) {
+            self.print(args)
+        }
+        #[inline]
+        pub fn print(&self, args: core::fmt::Arguments<'_>) {
+            let _ = fmt::Write::write_fmt(&mut &*self, args);
+        }
+    }
+
+    impl fmt::Write for &Writer {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            Writer::write_all(self, s.as_bytes());
+            Ok(())
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // trait Write — canonical byte-level write sink.
+    // Lives in `bun_core` (not `bun_io`) so leaf crates
+    // below `bun_io` in the dep graph — `bun_string`, `bun_collections`,
+    // `bun_url` — can implement it without an upward dep. `bun_io` re-exports
+    // this verbatim as `bun_io::Write`.
+    // ════════════════════════════════════════════════════════════════════════
+    use core::fmt;
+
+    /// Byte-level write sink.
+    ///
+    /// Only [`write_all`](Write::write_all) is required; every other method has
+    /// a default in terms of it. Object-safe: `&mut dyn Write` works. Generic
+    /// helpers that would break object safety carry `where Self: Sized`.
+    pub trait Write {
+        /// Write the entire buffer.
+        fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()>;
+
+        /// Flush any internal buffer to the underlying sink.
+        /// Unbuffered sinks leave the default no-op.
+        #[inline]
+        fn flush(&mut self) -> crate::CrateResult<()> {
+            Ok(())
+        }
+
+        /// Total bytes written to this sink so far.
+        ///
+        /// Only implemented for in-memory / counting sinks; the default panics.
+        #[inline]
+        fn written_len(&self) -> usize {
+            panic!("io::Write::written_len: writer does not track bytes written");
+        }
+
+        // ── provided helpers ────────────────────────────────────────────────
+
+        /// Write a single byte.
+        #[inline]
+        fn write_byte(&mut self, byte: u8) -> crate::CrateResult<()> {
+            self.write_all(core::slice::from_ref(&byte))
+        }
+
+        /// Convenience for UTF-8 string slices.
+        #[inline]
+        fn write_str(&mut self, s: &str) -> crate::CrateResult<()> {
+            self.write_all(s.as_bytes())
+        }
+
+        /// Write `n` copies of `byte`.
+        fn splat_byte_all(&mut self, byte: u8, n: usize) -> crate::CrateResult<()> {
+            let chunk = [byte; 256];
+            let mut remain = n;
+            while remain > 0 {
+                let take = remain.min(chunk.len());
+                self.write_all(&chunk[..take])?;
+                remain -= take;
+            }
+            Ok(())
+        }
+
+        /// Formatted write. Enables `write!(w, ...)`.
+        fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> crate::CrateResult<()> {
+            struct Bridge<'a, W: ?Sized> {
+                sink: &'a mut W,
+                err: Option<crate::CrateError>,
+            }
+            impl<W: Write + ?Sized> fmt::Write for Bridge<'_, W> {
+                #[inline]
+                fn write_str(&mut self, s: &str) -> fmt::Result {
+                    match self.sink.write_all(s.as_bytes()) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            self.err = Some(e);
+                            Err(fmt::Error)
+                        }
+                    }
+                }
+            }
+            let mut bridge = Bridge {
+                sink: self,
+                err: None,
+            };
+            match fmt::write(&mut bridge, args) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(bridge.err.unwrap_or(crate::CrateError::FmtError)),
+            }
+        }
+
+        /// Alias for [`write_fmt`](Write::write_fmt).
+        #[inline]
+        fn print(&mut self, args: fmt::Arguments<'_>) -> crate::CrateResult<()> {
+            self.write_fmt(args)
+        }
+
+        /// Write an integer in little-endian byte order.
+        #[inline]
+        fn write_int_le<I: IntLe>(&mut self, val: I) -> crate::CrateResult<()>
+        where
+            Self: Sized,
+        {
+            self.write_all(val.to_le_bytes().as_ref())
+        }
+    }
+
+    // ── blanket / std impls ─────────────────────────────────────────────────
+
+    /// Forward through `&mut W` so `&mut dyn Write` / `&mut impl Write` nest.
+    impl<W: Write + ?Sized> Write for &mut W {
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
+            (**self).write_all(buf)
+        }
+        #[inline]
+        fn flush(&mut self) -> crate::CrateResult<()> {
+            (**self).flush()
+        }
+        #[inline]
+        fn write_byte(&mut self, byte: u8) -> crate::CrateResult<()> {
+            (**self).write_byte(byte)
+        }
+        #[inline]
+        fn splat_byte_all(&mut self, byte: u8, n: usize) -> crate::CrateResult<()> {
+            (**self).splat_byte_all(byte, n)
+        }
+        #[inline]
+        fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> crate::CrateResult<()> {
+            (**self).write_fmt(args)
+        }
+        #[inline]
+        fn written_len(&self) -> usize {
+            (**self).written_len()
+        }
+    }
+
+    impl<W: Write + ?Sized> Write for Box<W> {
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
+            (**self).write_all(buf)
+        }
+        #[inline]
+        fn flush(&mut self) -> crate::CrateResult<()> {
+            (**self).flush()
+        }
+        #[inline]
+        fn written_len(&self) -> usize {
+            (**self).written_len()
+        }
+    }
+
+    /// In-memory growable sink.
+    impl<A: core::alloc::Allocator> Write for Vec<u8, A> {
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
+            self.extend_from_slice(buf);
+            Ok(())
+        }
+        #[inline]
+        fn written_len(&self) -> usize {
+            self.len()
+        }
+    }
+
+    impl<'a> Write for bun_alloc::ArenaVec<'a, u8> {
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
+            self.extend_from_slice(buf);
+            Ok(())
+        }
+        #[inline]
+        fn written_len(&self) -> usize {
+            self.len()
+        }
+    }
+
+    /// So printers taking `W: io::Write` accept process stdout/stderr sinks.
+    impl Write for &Writer {
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
+            Writer::write_all(self, buf);
+            Ok(())
+        }
+        #[inline]
+        fn flush(&mut self) -> crate::CrateResult<()> {
+            Writer::flush(self);
+            Ok(())
+        }
+    }
+
+    // ── IntLe — little-endian integer encoding helper ───────────────────────
+
+    /// Integers that can be written little-endian via [`Write::write_int_le`].
+    pub trait IntLe: Copy {
+        type Bytes: AsRef<[u8]> + AsMut<[u8]> + Default;
+        fn to_le_bytes(self) -> Self::Bytes;
+        fn from_le_bytes(bytes: Self::Bytes) -> Self;
+    }
+
+    macro_rules! impl_int_le {
+        ($($t:ty),* $(,)?) => {$(
+            impl IntLe for $t {
+                type Bytes = [u8; core::mem::size_of::<$t>()];
+                #[inline]
+                fn to_le_bytes(self) -> Self::Bytes { <$t>::to_le_bytes(self) }
+                #[inline]
+                fn from_le_bytes(bytes: Self::Bytes) -> Self { <$t>::from_le_bytes(bytes) }
+            }
+        )*};
+    }
+    impl_int_le!(
+        u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+    );
+}
+
+// ─── Version (from bun_semver, TYPE_ONLY for env.rs::VERSION const) ───────
+// Only the scalar fields env.rs reads (major/minor/patch). Full Version with
+// tag/pre/build stays in bun_semver.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl Version {
+    /// Parse leading `"MAJOR.MINOR.PATCH"` from a byte slice. Per field:
+    /// accumulate ASCII digits (wrapping on overflow), stop at the first
+    /// non-digit, then advance past a single `'.'` to the next field; missing
+    /// or empty fields default to 0. Tolerates trailing junk (e.g. uname's
+    /// `"5.10.16-microsoft-standard"` → {5,10,16}). `const fn` so it can
+    /// populate `static`/`const` initializers.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) const fn parse_dotted(bytes: &[u8]) -> Self {
+        let mut nums = [0u32; 3];
+        let mut idx = 0usize;
+        let mut i = 0usize;
+        while idx < 3 {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                nums[idx] = nums[idx]
+                    .wrapping_mul(10)
+                    .wrapping_add((bytes[i] - b'0') as u32);
+                i += 1;
+            }
+            if i == start {
+                break;
+            }
+            idx += 1;
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        Self {
+            major: nums[0],
+            minor: nums[1],
+            patch: nums[2],
+        }
+    }
+}
+
+// ─── RacyCell ─────────────────────────────────────────────────────────────
+/// Stable equivalent of `core::cell::SyncUnsafeCell<T>` (nightly-only as of
+/// 1.79). A `static`-safe interior-mutability cell with **no** synchronization.
+///
+/// This exists to replace `static mut` (banned per docs/PORTING.md §Global
+/// mutable state). Unlike `static mut`, taking `&RACY` does not assert
+/// uniqueness; callers stay in raw-ptr land via `.get()` and only deref for
+/// the duration of a single statement.
+///
+/// **Invariant the caller upholds:** all access is either single-threaded
+/// (e.g. HTTP-thread-only buffers, main-thread-only CLI state) or externally
+/// synchronized. For anything actually shared across threads, use
+/// `Atomic*` / `OnceLock` / `Mutex` instead — `RacyCell` is the last resort
+/// for scratch buffers and FFI-shaped globals with proven thread-affinity.
+#[repr(transparent)]
+pub struct RacyCell<T: ?Sized>(core::cell::Cell<T>);
+// SAFETY: by construction, callers promise external synchronization or
+// single-thread access. Unlike std's nightly `SyncUnsafeCell` (which gates
+// `Sync` on `T: Sync`), this impl is intentionally unconditional: many
+// payloads ported from `static mut` are `!Sync` only by auto-trait inference
+// (raw pointers, `MaybeUninit<T>` over FFI handles) yet are sound to share
+// because all access is single-threaded or externally synchronized — the
+// exact contract `static mut` already imposed. **Do not** wrap *payloads*
+// whose `!Sync` is load-bearing (`Cell<U>`, `Rc<U>`, `RefCell<U>`); use
+// `thread_local!` or a real lock for those. (The inner storage here is
+// `Cell<T>` purely so the body of `write` is safe code — the cross-thread
+// hazard is fully accounted for by this `unsafe impl Sync`.)
+unsafe impl<T: ?Sized> Sync for RacyCell<T> {}
+
+impl<T> RacyCell<T> {
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self(core::cell::Cell::new(value))
+    }
+    /// Raw pointer to the contained value. Never produces a reference; callers
+    /// deref per-access (`unsafe { *X.get() }` / `unsafe { (*X.get()).field }`).
+    #[inline]
+    pub const fn get(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+    /// Convenience: overwrite the value.
+    ///
+    /// # Safety
+    /// Caller guarantees no concurrent reader/writer on another thread.
+    #[cfg(windows)]
+    #[inline]
+    pub unsafe fn write(&self, value: T) {
+        self.0.set(value)
+    }
+}
+
+// ─── ThreadLock (from bun_safety) ─────────────────────────────────────────
+// Debug-only re-entrancy guard. Release builds compile to a ZST.
+//
+// `locked_at` is `Cell` so `lock()`/`lock_or_assert()` can take `&self`
+// (callers like `RefCount::assert_single_threaded` only have `&self`). The
+// whole point of ThreadLock is asserting single-threaded access, so the
+// unsynchronized write to `locked_at` is fine — if two
+// threads race here, the `owning_thread.swap` panic fires first.
+pub struct ThreadLock {
+    #[cfg(debug_assertions)]
+    owning_thread: core::sync::atomic::AtomicU64,
+    #[cfg(debug_assertions)]
+    locked_at: core::cell::Cell<crate::StoredTrace>,
+}
+// SAFETY: `locked_at` is only written after `owning_thread.swap` proves the
+// current thread is the unique acquirer; concurrent access panics first. The
+// `Cell` is `!Sync` but the AcqRel `swap` on `owning_thread` is the lock that
+// serializes its non-atomic load/store across threads.
+unsafe impl Sync for ThreadLock {}
+#[cfg(debug_assertions)]
+const INVALID_THREAD_ID: u64 = 0;
+impl ThreadLock {
+    pub const fn init_unlocked() -> Self {
+        Self {
+            #[cfg(debug_assertions)]
+            owning_thread: core::sync::atomic::AtomicU64::new(INVALID_THREAD_ID),
+            #[cfg(debug_assertions)]
+            locked_at: core::cell::Cell::new(crate::StoredTrace::EMPTY),
+        }
+    }
+    #[inline]
+    pub fn init_locked() -> Self {
+        let s = Self::init_unlocked();
+        s.lock();
+        s
+    }
+    /// Same as [`Self::init_locked`]; kept under the legacy name.
+    #[inline]
+    pub fn init_locked_if_non_comptime() -> Self {
+        Self::init_locked()
+    }
+    /// RAII spelling of `lock()` + `defer unlock()`. Returns a guard that
+    /// `unlock()`s on `Drop`. The guard stores a raw pointer (not a borrow)
+    /// so the caller's surrounding `&mut self` on the owning struct stays
+    /// usable for the rest of the scope — `ThreadLock` is a debug-only
+    /// ownership assertion, not a real mutex.
+    #[inline]
+    pub fn guard(&self) -> ThreadLockGuard {
+        self.lock();
+        ThreadLockGuard(core::ptr::from_ref::<Self>(self))
+    }
+    /// Acquire if unlocked, else assert this thread holds it.
+    #[inline]
+    pub fn lock_or_assert(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let held = self
+                .owning_thread
+                .load(core::sync::atomic::Ordering::Acquire);
+            if held == INVALID_THREAD_ID {
+                self.lock();
+            } else {
+                self.assert_locked();
+            }
+        }
+    }
+    #[inline]
+    pub fn lock(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let cur = thread_id();
+            let prev = self
+                .owning_thread
+                .swap(cur, core::sync::atomic::Ordering::AcqRel);
+            if prev != INVALID_THREAD_ID {
+                // Prior holder wrote `locked_at` after its `swap`; our AcqRel
+                // swap observes it. Debug-only diagnostic on the panic path.
+                let stored = self.locked_at.get();
+                crate::dump_stack_trace(
+                    stored.trace(),
+                    crate::DumpStackTraceOptions {
+                        frame_count: 10,
+                        stop_at_jsc_llint: true,
+                        ..Default::default()
+                    },
+                );
+                panic!("ThreadLock: thread {cur} tried to lock, already held by {prev}");
+            }
+            // swap above proved we are the unique acquirer (prev was INVALID);
+            // no other thread can be in this branch concurrently.
+            self.locked_at.set(crate::StoredTrace::capture(None));
+        }
+    }
+    #[inline]
+    pub fn unlock(&self) {
+        #[cfg(debug_assertions)]
+        {
+            self.assert_locked(); // assert current thread holds it before reset.
+            self.owning_thread
+                .store(INVALID_THREAD_ID, core::sync::atomic::Ordering::Release);
+            // assert_locked above proved we are the unique holder.
+            self.locked_at.set(crate::StoredTrace::EMPTY);
+        }
+    }
+    #[inline]
+    pub fn assert_locked(&self) {
+        #[cfg(debug_assertions)]
+        {
+            // Spec uses `bun.assertf` (always-on under ci_assert). Body is
+            // already cfg-gated, so plain `assert!` — `debug_assert!` would be
+            // redundant gating.
+            let held = self
+                .owning_thread
+                .load(core::sync::atomic::Ordering::Acquire);
+            assert!(held != INVALID_THREAD_ID, "`ThreadLock` is not locked");
+            let current = thread_id();
+            assert!(
+                held == current,
+                "`ThreadLock` is locked by thread {held}, not thread {current}",
+            );
+        }
+    }
+}
+
+/// RAII guard returned by [`ThreadLock::guard`]. Calls `unlock()` on drop.
+///
+/// Stores a raw `*const ThreadLock` (not a borrow) so holding the guard does
+/// not freeze the borrow of the struct that owns the lock — every call site is
+/// `self.field.guard()` inside a `&mut self` method that needs the rest of
+/// `self` mutably for the scope.
+#[must_use = "dropping immediately unlocks the ThreadLock"]
+pub struct ThreadLockGuard(*const ThreadLock);
+
+impl Drop for ThreadLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was `&ThreadLock` at `ThreadLock::guard()` and the
+        // lock is a field of a struct the caller holds for the entire guard
+        // scope; the pointee outlives the guard. `unlock` takes `&self`.
+        unsafe { (*self.0).unlock() }
+    }
+}
+
+/// OS thread id for debug-only ownership assertions (`ThreadLock`,
+/// `ThreadCell`). `pub(crate)` so `atomic_cell` can reuse it; `#[doc(hidden)]`
+/// because it is not part of `bun_core`'s public surface.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[inline]
+pub(crate) fn debug_thread_id() -> u64 {
+    crate::thread_id::current() as u64
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn thread_id() -> u64 {
+    crate::thread_id::current() as u64
+}
+
+// ─── StackCheck ────────────────────────────────────────────────────────────
+// Thin FFI wrapper; configure_thread() is all output.rs needs.
+#[derive(Clone, Copy)]
+pub struct StackCheck {
+    cached_stack_end: usize,
+}
+unsafe extern "C" {
+    /// No preconditions; initializes thread-local stack bookkeeping.
+    safe fn Bun__StackCheck__initialize();
+    /// No preconditions; returns the cached stack-bound pointer for this thread.
+    safe fn Bun__StackCheck__getMaxStack() -> *mut core::ffi::c_void;
+    /// Bun C++ shim over `QueryPerformanceCounter` (c-bindings.cpp). Infallible
+    /// on Windows XP+; out-params are `&mut i64` so pointer validity is typed.
+    #[cfg(windows)]
+    safe fn clock_gettime_monotonic(sec: &mut i64, nsec: &mut i64);
+}
+impl Default for StackCheck {
+    /// `cached_stack_end` defaults to `0`, so
+    /// `is_safe_to_recurse()` always reports true until `init`/`update`.
+    #[inline]
+    fn default() -> Self {
+        Self {
+            cached_stack_end: 0,
+        }
+    }
+}
+impl StackCheck {
+    #[inline]
+    pub fn configure_thread() {
+        Bun__StackCheck__initialize()
+    }
+    #[inline]
+    pub fn init() -> Self {
+        Self {
+            cached_stack_end: Bun__StackCheck__getMaxStack() as usize,
+        }
+    }
+    #[inline]
+    pub fn update(&mut self) {
+        self.cached_stack_end = Bun__StackCheck__getMaxStack() as usize;
+    }
+    /// Stack reserved for the work a frame does before the next check. One
+    /// `WTF::StringBuilder` growth reallocates through libpas, a ~35 frame
+    /// path that measures ~160 KB under a sanitizer and a few KB without one.
+    pub const THRESHOLD: usize = if cfg!(windows) {
+        256 * 1024
+    } else {
+        128 * 1024
+    } + if cfg!(bun_asan) { 384 * 1024 } else { 0 };
+
+    /// Is there enough stack space to safely recurse?
+    #[inline]
+    pub fn is_safe_to_recurse(self) -> bool {
+        // Saturating sub: if probe < end (already past limit),
+        // result saturates to 0 → "not safe". wrapping_sub would yield a huge
+        // positive and incorrectly return true.
+        let remaining = Self::frame_address().saturating_sub(self.cached_stack_end);
+        remaining > Self::THRESHOLD
+    }
+
+    /// How many bytes of stack this thread has left before `is_safe_to_recurse` says no.
+    #[inline]
+    pub fn remaining(self) -> usize {
+        Self::frame_address()
+            .saturating_sub(self.cached_stack_end)
+            .saturating_sub(Self::THRESHOLD)
+    }
+
+    /// The same check, which says no after at most `bytes` more of stack
+    /// than are in use here. For what builds a tree that other code walks
+    /// afterwards: that code needs stack for each level too, its frames can
+    /// be larger, and a derived `Drop` cannot ask.
+    #[inline]
+    pub fn with_at_most(self, bytes: usize) -> Self {
+        let end = Self::frame_address()
+            .saturating_sub(Self::THRESHOLD)
+            .saturating_sub(bytes);
+        Self {
+            cached_stack_end: self.cached_stack_end.max(end),
+        }
+    }
+
+    /// Like [`is_safe_to_recurse`] but reserves `extra` bytes of additional
+    /// headroom on top of the platform threshold. Use when the code after the
+    /// check makes a deep call (e.g. into the transpiler) before reaching the
+    /// next check — on Windows a single stack `PathBuffer` is ~96 KB, so a
+    /// chain of two or three exceeds the default 256 KB headroom.
+    #[inline]
+    pub fn is_safe_to_recurse_with_extra(self, extra: usize) -> bool {
+        let remaining = Self::frame_address().saturating_sub(self.cached_stack_end);
+        remaining > Self::THRESHOLD.saturating_add(extra)
+    }
+
+    /// Approximate the current stack position. Reads the stack-pointer
+    /// register so the result is on the real machine stack — taking the
+    /// address of a local lands on ASAN's heap-backed fake stack when
+    /// use-after-return detection is on, which makes the comparison against
+    /// `cached_stack_end` useless.
+    ///
+    /// Reading the frame pointer (rbp/x29) would not work either:
+    /// Rust release builds omit frame pointers, leaving rbp/x29 as a
+    /// general-purpose register with arbitrary contents — reading it there
+    /// makes `is_safe_to_recurse()` spuriously fail at depth 0. The stack
+    /// pointer is always valid and is what we actually want to measure.
+    #[inline(always)]
+    fn frame_address() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let sp: usize;
+            // SAFETY: reading rsp is side-effect-free.
+            unsafe {
+                core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags))
+            };
+            sp
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let sp: usize;
+            // SAFETY: reading sp is side-effect-free.
+            unsafe {
+                core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags))
+            };
+            sp
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let probe = 0u8;
+            core::ptr::from_ref::<u8>(&probe) as usize
+        }
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Small helpers that downstream crates need.
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Bumped each rebuild/rescan to invalidate stale cache entries.
+pub type Generation = u16;
+
+// ── Ordinal ───────────────────────────────────────────────────────────────
+// ABI-equivalent of WTF::OrdinalNumber:
+// a zero-based index where -1 means "invalid". Represented as a transparent
+// newtype rather than a Rust enum so the full `c_int` range round-trips across
+// FFI without UB.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Ordinal(pub core::ffi::c_int);
+
+impl Ordinal {
+    pub const INVALID: Self = Self(-1);
+    pub const START: Self = Self(0);
+
+    #[inline]
+    pub const fn from_zero_based(int: core::ffi::c_int) -> Self {
+        debug_assert!(int >= 0);
+        Self(int)
+    }
+    /// `None` if `int` is negative.
+    #[inline]
+    pub const fn try_from_zero_based(int: core::ffi::c_int) -> Option<Self> {
+        if int >= 0 { Some(Self(int)) } else { None }
+    }
+    /// `None` if `int` is zero or negative.
+    #[inline]
+    pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
+        if int > 0 { Some(Self(int - 1)) } else { None }
+    }
+    #[inline]
+    pub const fn zero_based(self) -> core::ffi::c_int {
+        self.0
+    }
+    #[inline]
+    pub const fn one_based(self) -> core::ffi::c_int {
+        self.0 + 1
+    }
+    /// Add two ordinal numbers together. Both are converted to zero-based before addition.
+    #[inline]
+    pub const fn add(self, b: Self) -> Self {
+        Self::from_zero_based(self.0 + b.0)
+    }
+    /// Add a scalar value to an ordinal number.
+    #[inline]
+    pub const fn add_scalar(self, inc: core::ffi::c_int) -> Self {
+        Self::from_zero_based(self.0 + inc)
+    }
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 >= 0
+    }
+}
+impl Default for Ordinal {
+    #[inline]
+    fn default() -> Self {
+        Self::INVALID
+    }
+}
+
+// ── Once ──────────────────────────────────────────────────────────────────
+// One-shot initialization cell. Callers use `Once<T>` with the init fn
+// supplied at `.call(f)` / `.get_or_init(f)` time.
+//
+// Open-coded double-checked-init (AtomicU8 + UnsafeCell<MaybeUninit<T>>) rather
+// than `std::sync::OnceLock`. The previous `OnceLock` backing produced 157
+// `OnceLock::initialize` + 30 `LazyLock` monomorphizations (~36.7 KB) whose
+// shared callee `std::sys::sync::once::futex::Once::call` lives in libstd's
+// own CGU — every hot-path `get_or_init` paid a cross-CGU call + futex-aware
+// state machine even when the value was already initialised. Here post-init
+// reads are one Acquire load + cmp inlined into the caller. Pattern proven at
+// `bun_alloc/lib.rs::bss_heap_init`'s accessor macro.
+//
+// Contention: startup is single-threaded for every current call site; the
+// rare cross-thread race spins on `yield_now()` (no futex). No poisoning —
+// a panic mid-init resets to UNINIT so the next call retries.
+const ONCE_UNINIT: u8 = 0;
+const ONCE_BUSY: u8 = 1;
+const ONCE_DONE: u8 = 2;
+
+pub struct Once<T> {
+    state: core::sync::atomic::AtomicU8,
+    cell: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+// SAFETY: `T` is published behind a Release store / Acquire load pair; once
+// DONE the cell is immutable and only `&T` is handed out, so the bounds match
+// `std::sync::OnceLock` (`T: Send` because init may happen on a different
+// thread than the reader; `T: Sync` because `&T` crosses threads).
+unsafe impl<T: Send + Sync> Sync for Once<T> {}
+impl<T: core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for Once<T> {}
+
+/// Cold contended path shared by every `Once<T>` instantiation. Taking
+/// `&AtomicU8` (not `&self`) keeps this **non-generic** so exactly one copy
+/// lands in `bun_core`'s CGU regardless of how many `T`s the crate uses.
+/// Returns `true` if the caller won the claim and must initialise + publish;
+/// `false` if another thread finished first (cell is now DONE).
+#[cold]
+#[inline(never)]
+fn once_claim_slow(state: &core::sync::atomic::AtomicU8) -> bool {
+    use core::sync::atomic::Ordering::Acquire;
+    loop {
+        match state.compare_exchange_weak(ONCE_UNINIT, ONCE_BUSY, Acquire, Acquire) {
+            Ok(_) => return true,
+            Err(ONCE_DONE) => return false,
+            // BUSY (or spurious weak failure) — another thread is mid-init.
+            // Startup is single-threaded in practice; spin-yield instead of
+            // pulling in libstd's futex machinery.
+            Err(_) => std::thread::yield_now(),
+        }
+    }
+}
+
+impl<T> Once<T> {
+    pub const fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(ONCE_UNINIT),
+            cell: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+    /// Run `f` exactly once; subsequent calls return the cached payload.
+    #[inline(always)]
+    pub fn call(&self, f: impl FnOnce() -> T) -> T
+    where
+        T: Copy,
+    {
+        *self.get_or_init(f)
+    }
+    /// Fast path: already initialised?
+    #[inline(always)]
+    pub fn get(&self) -> Option<&T> {
+        if self.state.load(core::sync::atomic::Ordering::Acquire) == ONCE_DONE {
+            // SAFETY: DONE is only stored after `cell` has been fully written;
+            // the Acquire load synchronises with that Release store. The cell
+            // is never mutated again for the process lifetime.
+            Some(unsafe { (*self.cell.get()).assume_init_ref() })
+        } else {
+            None
+        }
+    }
+
+    /// `OnceLock::get_or_init` equivalent. Hot path is the inlined DONE check;
+    /// the init closure runs at most once.
+    #[inline(always)]
+    pub fn get_or_init(&self, f: impl FnOnce() -> T) -> &T {
+        if let Some(v) = self.get() {
+            return v;
+        }
+        self.init_slow(f)
+    }
+
+    // `#[inline(never)]`, not `#[cold]`: the very first call to every `Once`
+    // *always* lands here during single-threaded startup, so this is not a
+    // rare branch — `#[cold]` would only relocate every monomorphisation into
+    // `.text.unlikely`, scattering init code away from the startup.order
+    // cluster. We only want it outlined so the DONE fast path in
+    // `get_or_init` stays a load+branch.
+    #[inline(never)]
+    fn init_slow(&self, f: impl FnOnce() -> T) -> &T {
+        if once_claim_slow(&self.state) {
+            // Reset to UNINIT if `f` unwinds so a later retry isn't deadlocked
+            // on a permanently-BUSY slot (no poisoning).
+            struct Reset<'a>(&'a core::sync::atomic::AtomicU8);
+            impl Drop for Reset<'_> {
+                #[inline]
+                fn drop(&mut self) {
+                    self.0
+                        .store(ONCE_UNINIT, core::sync::atomic::Ordering::Release);
+                }
+            }
+            let guard = Reset(&self.state);
+            let v = f();
+            // SAFETY: we hold BUSY exclusively (CAS won); no other thread can
+            // be reading or writing `cell` until we publish DONE below.
+            unsafe { (*self.cell.get()).write(v) };
+            let _ = core::mem::ManuallyDrop::new(guard);
+            self.state
+                .store(ONCE_DONE, core::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: either we just stored DONE, or `once_claim_slow` observed
+        // DONE from another thread (Acquire in the CAS failure path).
+        unsafe { (*self.cell.get()).assume_init_ref() }
+    }
+
+    /// `OnceLock::set` equivalent: store `value` if uninitialised, else hand it
+    /// back. Never blocks — if another thread is mid-init (BUSY) this returns
+    /// `Err(value)` rather than waiting, which is fine for the write-once
+    /// startup statics that use it (`START_TIME`, `STD*_DESCRIPTOR_TYPE`, …).
+    #[inline]
+    pub(crate) fn set(&self, value: T) -> Result<(), T> {
+        use core::sync::atomic::Ordering::{Acquire, Release};
+        if self
+            .state
+            .compare_exchange(ONCE_UNINIT, ONCE_BUSY, Acquire, Acquire)
+            .is_ok()
+        {
+            // SAFETY: we hold BUSY exclusively; see `init_slow`.
+            unsafe { (*self.cell.get()).write(value) };
+            self.state.store(ONCE_DONE, Release);
+            Ok(())
+        } else {
+            Err(value)
+        }
+    }
+}
+
+impl<T> Drop for Once<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if *self.state.get_mut() == ONCE_DONE {
+            // SAFETY: DONE ⇒ cell holds a valid `T`; we have `&mut self`.
+            unsafe { self.cell.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+impl<T> Default for Once<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Void-result sibling of [`Once`]: declares a hidden `static std::sync::Once`
+/// and runs `$body` exactly once for the process lifetime. Replaces the
+/// hand-rolled `static AtomicBool; if X.swap(true){return}` one-shot guards
+/// (D006). Acquire/Release per `std::sync::Once`; poisons on panic — second
+/// call after a mid-init panic will panic instead of silently returning.
+///
+/// Do **not** use when the guard must be reset on failure (e.g. retry-on-error)
+/// or when both first/subsequent arms run real code — keep the `AtomicBool`.
+#[macro_export]
+macro_rules! run_once {
+    ($body:block) => {{
+        static __ONCE: ::std::sync::Once = ::std::sync::Once::new();
+        __ONCE.call_once(|| $body);
+    }};
+}
+
+// ── Pollable / is_readable / is_writable ──────────────────────────────────
+// Named `Pollable` to match the original draft callers (io/PipeReader.rs).
+// D050 dedup: this is the single canonical copy; `bun::`/`bun_sys::` re-export.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pollable {
+    Ready,
+    NotReady,
+    Hup,
+}
+
+impl Pollable {
+    /// Lowercase tag name for the `[sys]` debug log.
+    #[inline]
+    #[cfg(not(windows))]
+    pub(crate) const fn tag_name(self) -> &'static str {
+        match self {
+            Pollable::Ready => "ready",
+            Pollable::NotReady => "not_ready",
+            Pollable::Hup => "hup",
+        }
+    }
+}
+
+// bun_core sits below bun_sys, so we re-declare the scope locally instead of
+// pulling `bun_sys::syslog!` (tier inversion). Same `[sys]` tag at runtime.
+crate::declare_scope!(SYS, visible);
+
+/// One `poll(2)` call — libc-convention return.
+#[cfg(not(windows))]
+pub fn poll_once(fds: &mut [libc::pollfd], timeout_ms: core::ffi::c_int) -> core::ffi::c_int {
+    // SAFETY: the kernel reads and writes `fds.len()` entries.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) }
+}
+
+/// `label` names `event` in the debug log.
+#[cfg(not(windows))]
+#[inline(always)]
+fn poll_without_blocking(fd: Fd, event: core::ffi::c_short, label: &str) -> Pollable {
+    debug_assert!(fd.is_valid());
+    let mut polls = [libc::pollfd {
+        fd: fd.native(),
+        events: event | libc::POLLERR | libc::POLLHUP,
+        revents: 0,
+    }];
+    let n = poll_once(&mut polls, 0);
+    let result = n > 0;
+    let rc = if result && (polls[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+        Pollable::Hup
+    } else if result {
+        Pollable::Ready
+    } else {
+        Pollable::NotReady
+    };
+    crate::scoped_log!(
+        SYS,
+        "poll({}, .{}): {} ({}{})",
+        fd,
+        label,
+        result,
+        rc.tag_name(),
+        if polls[0].revents & libc::POLLERR != 0 {
+            " ERR "
+        } else {
+            ""
+        },
+    );
+    rc
+}
+
+/// Non-blocking poll for readability. POSIX-only.
+#[cfg(not(windows))]
+pub fn is_readable(fd: Fd) -> Pollable {
+    poll_without_blocking(fd, libc::POLLIN, "readable")
+}
+#[cfg(windows)]
+pub fn is_readable(_fd: Fd) -> Pollable {
+    // No callers reach this on Windows.
+    panic!("TODO on Windows");
+}
+
+/// Non-blocking `poll(fd, POLLOUT)`; reports writability.
+#[cfg(not(windows))]
+pub fn is_writable(fd: Fd) -> Pollable {
+    poll_without_blocking(fd, libc::POLLOUT, "writable")
+}
+
+// ── os_entropy ────────────────────────────────────────────────────────────
+// Raw OS entropy source: getrandom(2) on Linux, getentropy on Darwin/BSD,
+// RtlGenRandom on Windows. bun_core sits below boringssl_sys in the crate
+// graph so it cannot reach `RAND_bytes`; this seeds `fast_random()`'s
+// thread-local PRNG once per thread. Prefer `bun_boringssl_sys::rand_bytes`
+// (userspace DRBG, no syscall per call) unless the bytes are asked for in
+// batches.
+/// Returns whether the system filled `bytes`.
+#[must_use]
+pub fn os_entropy(bytes: &mut [u8]) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut filled = 0usize;
+        while filled < bytes.len() {
+            // SAFETY: writes at most len-filled bytes into the slice.
+            let rc = unsafe {
+                libc::getrandom(
+                    bytes.as_mut_ptr().add(filled).cast(),
+                    bytes.len() - filled,
+                    0,
+                )
+            };
+            if rc <= 0 {
+                if rc < 0 && crate::ffi::errno() == libc::EINTR {
+                    continue;
+                }
+                // Linux before 3.17 returns ENOSYS, and a seccomp filter can return EPERM.
+                use std::io::Read;
+                // It stays open: there may be no descriptor left the next time.
+                static URANDOM: Once<std::fs::File> = Once::new();
+                let file = URANDOM.get().or_else(|| {
+                    let file = std::fs::File::open("/dev/urandom").ok()?;
+                    Some(URANDOM.get_or_init(|| file))
+                });
+                return file.is_some_and(|mut f| f.read_exact(&mut bytes[filled..]).is_ok());
+            }
+            filled += rc as usize;
+        }
+        true
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        // getentropy caps at 256 bytes per call.
+        bytes.chunks_mut(256).all(|chunk| {
+            // SAFETY: chunk is a valid writable slice ≤ 256 bytes.
+            unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) == 0 }
+        })
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            // advapi32!SystemFunction036 a.k.a. RtlGenRandom — what BoringSSL uses on Windows.
+            #[link_name = "SystemFunction036"]
+            fn RtlGenRandom(buf: *mut u8, len: u32) -> u8;
+        }
+        bytes.chunks_mut(u32::MAX as usize).all(|chunk| {
+            // SAFETY: chunk fits in u32; RtlGenRandom writes exactly that many bytes.
+            unsafe { RtlGenRandom(chunk.as_mut_ptr(), chunk.len() as u32) != 0 }
+        })
+    }
+}
+
+// ── self_exe_path ─────────────────────────────────────────────────────────
+// Memoized into a process-lifetime
+// static buffer; thread-safe via `Once`. Returns a `&'static ZStr`.
+pub fn self_exe_path() -> crate::CrateResult<&'static ZStr> {
+    static CELL: Once<crate::CrateResult<ZBox>> = Once::new();
+    let r = CELL.get_or_init(|| {
+        let path = std::env::current_exe().map_err(|_| crate::CrateError::Unexpected)?;
+        // Symlink resolution: Rust's
+        // `current_exe()` already resolves on Linux (`readlink /proc/self/exe`),
+        // but on Darwin it returns the raw `_NSGetExecutablePath` result and on
+        // Windows it returns the raw `GetModuleFileNameW` result — neither
+        // realpaths, so a symlinked argv0 (Darwin) or an un-normalized
+        // `C:\a\.\b\bun.exe` load path (Windows) leaks through to
+        // `process.execPath` / `process.argv[0]`. Realpath
+        // (GetFinalPathNameByHandle on Windows) here so parent and
+        // child agree on argv[0] regardless of how the binary was invoked
+        // (test/js/node/process/process-args.test.js,
+        //  test/js/node/test/parallel/test-process-execpath.js).
+        #[cfg(any(target_vendor = "apple", windows))]
+        let path = path.canonicalize().unwrap_or(path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Ok(ZBox::from_vec_with_nul(path.into_os_string().into_vec()))
+        }
+        #[cfg(windows)]
+        {
+            // Store the WTF-8 form. `into_string()` rejects unpaired
+            // surrogates; fall back to the lossy form (Windows exe paths are valid
+            // Unicode in practice).
+            let mut s = path
+                .into_os_string()
+                .into_string()
+                .unwrap_or_else(|os| os.to_string_lossy().into_owned());
+            // `canonicalize()` on Windows returns a verbatim `\\?\` path; strip
+            // that back to a plain DOS path before WTF-8 encoding (Node's
+            // `process.execPath` is never verbatim-prefixed).
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                s = format!(r"\\{}", rest);
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                s = rest.to_owned();
+            }
+            Ok(ZBox::from_vec_with_nul(s.into_bytes()))
+        }
+    });
+    match r {
+        Ok(z) => Ok(z.as_zstr()),
+        Err(e) => Err(*e),
+    }
+}
+
+// ── get_thread_count ──────────────────────────────────────────────────────
+// Clamped to [2, 1024]; honours
+// UV_THREADPOOL_SIZE / GOMAXPROCS overrides.
+pub fn get_thread_count() -> u16 {
+    static CELL: Once<u16> = Once::new();
+    *CELL.get_or_init(|| {
+        const MAX: u16 = 1024;
+        const MIN: u16 = 2;
+        let from_env = || -> Option<u16> {
+            for key in [
+                crate::zstr!("UV_THREADPOOL_SIZE"),
+                crate::zstr!("GOMAXPROCS"),
+            ] {
+                if let Some(v) = getenv_z(key) {
+                    if let Ok(n) = crate::fmt::parse_int::<u16>(v.trim_ascii(), 10) {
+                        if n >= MIN {
+                            return Some(n.min(MAX));
+                        }
+                    }
+                }
+                // Windows: `getenv_z` is currently a no-op (no narrow C
+                // environ to borrow from); honour the override via
+                // `std::env::var` so behaviour matches
+                // on all platforms. POSIX keeps the borrow path above.
+                #[cfg(windows)]
+                if let Ok(s) = std::env::var(
+                    // SAFETY: keys above are ASCII literals.
+                    unsafe { core::str::from_utf8_unchecked(key.as_bytes()) },
+                ) {
+                    if let Ok(n) = s.trim().parse::<u16>() {
+                        if n >= MIN {
+                            return Some(n.min(MAX));
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let raw = from_env().unwrap_or_else(|| {
+            // `WTF::numberOfProcessorCores()`: on Linux Bun's fork takes the
+            // minimum of _SC_NPROCESSORS_ONLN, the sched_getaffinity mask and
+            // the cgroup cpu quota (uv_get_constrained_cpu), so this is the
+            // same number as navigator.hardwareConcurrency. `jsc` is above
+            // `bun_core` in the crate DAG; the symbol comes from wtf-bindings.cpp.
+            unsafe extern "C" {
+                safe fn WTF__numberOfProcessorCores() -> core::ffi::c_int;
+            }
+            WTF__numberOfProcessorCores().max(1) as u16
+        });
+        raw.clamp(MIN, MAX)
+    })
+}
+
+pub fn append_in_parallel(mut to: crate::vec::BorrowedCursor<'_, u8>, from: &[u8]) {
+    const MIN_BYTES_PER_THREAD: usize = 16 << 20;
+    let threads = usize::from(get_thread_count())
+        .min(from.len() / MIN_BYTES_PER_THREAD)
+        .min(16);
+    if threads < 2 {
+        return to.append(from);
+    }
+    let share = from.len().div_ceil(threads).next_multiple_of(1 << 16);
+    // SAFETY: each of the first `from.len()` bytes is in one part, and each part is written.
+    unsafe {
+        let parts = to.as_mut()[..from.len()].chunks_mut(share);
+        for_each_in_parallel(parts.zip(from.chunks(share)), |(to, from)| {
+            to.write_copy_of_slice(from);
+        });
+        to.advance(from.len());
+    }
+}
+
+/// Calls `work` once with each of `items`, on this thread and on one more for each item after the first.
+/// Every thread takes the next item until none is left, so the items of a thread that the system does not start go to the others.
+pub fn for_each_in_parallel<T: Send>(
+    items: impl ExactSizeIterator<Item = T> + Send,
+    work: impl Fn(T) + Sync,
+) {
+    let more_threads = items.len().saturating_sub(1);
+    let items = Mutex::new(items);
+    let work_through_items = || {
+        loop {
+            let item = items.lock().next();
+            let Some(item) = item else { break };
+            work(item);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..more_threads {
+            let thread = std::thread::Builder::new();
+            if thread.spawn_scoped(scope, work_through_items).is_err() {
+                break;
+            }
+        }
+        work_through_items();
+    });
+}
+
+// ── time ──────────────────────────────────────────────────────────────────
+// Time-unit constants plus `{nano,milli,}timestamp()`. Callers `as`-cast at the
+// use-site (`NS_PER_S as i128`, `MS_PER_S as f64`, …). Every value fits in
+// `u64` (and the ≤per-second constants in `i32`), so all such casts —
+// including to `f64` — are lossless.
+pub mod time {
+    // ns
+    pub const NS_PER_US: u64 = 1_000;
+    pub const NS_PER_MS: u64 = 1_000_000;
+    pub const NS_PER_S: u64 = 1_000_000_000;
+    pub const NS_PER_MIN: u64 = 60 * NS_PER_S;
+    pub const NS_PER_HOUR: u64 = 60 * NS_PER_MIN;
+    pub const NS_PER_DAY: u64 = 24 * NS_PER_HOUR;
+    pub const NS_PER_WEEK: u64 = 7 * NS_PER_DAY;
+    // us
+    pub const US_PER_MS: u64 = 1_000;
+    pub const US_PER_S: u64 = 1_000_000;
+    // ms
+    pub const MS_PER_S: u64 = 1_000;
+    pub const MS_PER_DAY: u64 = 86_400_000;
+    // s
+    pub const S_PER_DAY: u32 = 86_400;
+
+    /// Howard Hinnant's `civil_from_days`: (year, month from 1, day from 1) of a number of days since 1970-01-01.
+    pub fn civil_from_days(z: i64) -> (i32, u8, u8) {
+        let z = z + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u32; // [0, 146096]
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+        let mp = (5 * doy + 2) / 153; // [0, 11]
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u8; // [1, 31]
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8; // [1, 12]
+        ((y + (m <= 2) as i64) as i32, m, d)
+    }
+
+    /// Wall-clock nanoseconds since the Unix epoch.
+    #[inline]
+    pub fn nano_timestamp() -> i128 {
+        #[cfg(unix)]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            crate::ffi::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+            (ts.tv_sec as i128) * NS_PER_S as i128 + (ts.tv_nsec as i128)
+        }
+        #[cfg(not(unix))]
+        {
+            // SystemTime is backed by GetSystemTimePreciseAsFileTime on Windows.
+            match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            }
+        }
+    }
+    /// Wall-clock milliseconds since the Unix epoch.
+    #[inline]
+    pub fn milli_timestamp() -> i64 {
+        (nano_timestamp() / NS_PER_MS as i128) as i64
+    }
+    /// Wall-clock milliseconds since the Unix epoch, or the fake-timers mocked
+    /// wall clock when active. See [`super::mock_time`].
+    #[inline]
+    pub fn milli_timestamp_allow_mocked_time() -> f64 {
+        super::mock_time::wall_ms().unwrap_or_else(|| milli_timestamp() as f64)
+    }
+    /// Wall-clock seconds since the Unix epoch.
+    #[inline]
+    pub fn timestamp() -> i64 {
+        (nano_timestamp() / NS_PER_S as i128) as i64
+    }
+}
+
+// ── runtime_embed_file ────────────────────────────────────────────────────
+// A per-call-site `static once` cache cannot be manufactured
+// from a plain fn without leaking, so the canonical form is the
+// `runtime_embed_file!` macro below (per-site `OnceLock<String>` — sanctioned
+// by PORTING.md §Forbidden, "true process-lifetime singleton").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmbedKind {
+    Codegen,
+    Src,
+}
+
+#[doc(hidden)]
+pub fn __runtime_embed_load(kind: EmbedKind, sub: &'static str) -> String {
+    // `core::str::from_utf8`, not simdutf (`strings::str_utf8`): a `const fn` cannot call FFI.
+    const fn utf8(b: &'static [u8]) -> &'static str {
+        match ::core::str::from_utf8(b) {
+            Ok(s) => s,
+            Err(_) => panic!("build_options path is not UTF-8"),
+        }
+    }
+    const CODEGEN_PATH: &str = utf8(crate::build_options::CODEGEN_PATH);
+    const BASE_PATH: &str = utf8(crate::build_options::BASE_PATH);
+    let mut p = match kind {
+        EmbedKind::Codegen => ::std::path::PathBuf::from(CODEGEN_PATH),
+        EmbedKind::Src => {
+            let mut b = ::std::path::PathBuf::from(BASE_PATH);
+            b.push("src");
+            b
+        }
+    };
+    p.push(sub);
+    ::std::fs::read_to_string(&p).unwrap_or_else(|e| {
+        panic!(
+            "Failed to load '{}': {e}\n\nTo improve iteration speed, some files are not embedded but loaded at runtime, at the cost of making the binary non-portable. To fix this, build with codegen_embed.",
+            p.display(),
+        )
+    })
+}
+
+/// Per-call-site embedded file.
+/// `$root` must be one of the bare idents `Codegen` / `Src` and `$sub_path` a
+/// string literal.
+///
+/// The `cfg(bun_codegen_embed)` split lives **inside** the macro so call
+/// sites never repeat the `#[cfg]`/`#[cfg(not)]` pair (which is error-prone
+/// — a missed pair leaves a release binary that panics with "Failed to load
+/// '<build-machine-path>/…'"). Under the cfg, the file is `include_str!`-ed
+/// at compile time; otherwise it's read once at runtime into a per-site
+/// `OnceLock<String>` for fast iteration.
+///
+/// `Src` paths are relative to `<repo>/src/`; `Codegen` paths are relative
+/// to `BUN_CODEGEN_DIR`. The embed arm resolves both via the *call-site
+/// crate's* `CARGO_MANIFEST_DIR` / `BUN_CODEGEN_DIR` (every workspace crate
+/// lives at `src/<crate>/`, so `../../src/` is the repo `src/`;
+/// `BUN_CODEGEN_DIR` is exported to every rustc by `scripts/build/rust.ts`
+/// whenever `bun_codegen_embed` is set).
+#[macro_export]
+macro_rules! runtime_embed_file {
+    (Codegen, $sub:literal) => { $crate::__runtime_embed_impl!(@codegen $sub) };
+    (Src,     $sub:literal) => { $crate::__runtime_embed_impl!(@src     $sub) };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __runtime_embed_impl {
+    (@codegen $sub:literal) => {{
+        // `bun_codegen_embed` is set via RUSTFLAGS by scripts/build/rust.ts;
+        // plain `cargo check` doesn't pass `--check-cfg` for it.
+        #[allow(unexpected_cfgs)]
+        let __s: &'static str = {
+            #[cfg(bun_codegen_embed)]
+            { ::core::include_str!(::core::concat!(::core::env!("BUN_CODEGEN_DIR"), "/", $sub)) }
+            #[cfg(not(bun_codegen_embed))]
+            { $crate::__runtime_embed_impl!(@load $crate::EmbedKind::Codegen, $sub) }
+        };
+        __s
+    }};
+    (@src $sub:literal) => {{
+        #[allow(unexpected_cfgs)]
+        let __s: &'static str = {
+            #[cfg(bun_codegen_embed)]
+            {
+                // Every workspace crate's manifest is at `<repo>/src/<crate>/`,
+                // so `../../src/` is `<repo>/src/` regardless of call site.
+                ::core::include_str!(::core::concat!(
+                    ::core::env!("CARGO_MANIFEST_DIR"), "/../../src/", $sub
+                ))
+            }
+            #[cfg(not(bun_codegen_embed))]
+            { $crate::__runtime_embed_impl!(@load $crate::EmbedKind::Src, $sub) }
+        };
+        __s
+    }};
+    (@load $kind:expr, $sub:literal) => {{
+        static __CELL: $crate::Once<String> = $crate::Once::new();
+        __CELL.get_or_init(|| $crate::__runtime_embed_load($kind, $sub)).as_str()
+    }};
+}
+
+// ── StringBuilder ─────────────────────────────────────────────────────────
+// Count-then-allocate-then-append arena
+// for building a single contiguous buffer. Allocator param dropped per
+// PORTING.md §Allocators (always `bun.default_allocator`).
+//
+// Returned sub-slices borrow `*self`. To let spans outlive the builder
+// without self-referential lifetimes, callers stash `(offset, len)` via
+// `StringPointer` (see install/hosted_git_info.rs).
+//
+// Canonical `StringBuilder` lives in `bun_core::StringBuilder`
+// (src/string/StringBuilder.rs). Cannot re-export here (`bun_string` depends
+// on `bun_core` → cycle); callers import `bun_core::StringBuilder` directly.
+// `StringPointer` stays here as the layered #[repr(C)] ABI type re-exported by
+// `bun_string` et al.
+
+/// `bun.schema.api.StringPointer` — `(offset, length)` span into an external
+/// buffer. Canonical definition; re-exported by `bun_string`, `bun_http_types`,
+/// and `bun_url` (formerly each had a structurally-identical copy). Layout MUST
+/// match `extern struct { offset: u32, length: u32 }` — on-disk formats (lockfile, npm manifest cache) read it directly.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct StringPointer {
+    pub offset: u32,
+    pub length: u32,
+}
+impl_any_bit_pattern!(StringPointer);
+
+// ── ZStr trait sugar (downstream ergonomics) ──────────────────────────────
+impl AsRef<ZStr> for ZStr {
+    #[inline]
+    fn as_ref(&self) -> &ZStr {
+        self
+    }
+}
+impl AsRef<[u8]> for ZStr {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl PartialEq<[u8]> for ZStr {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        &self.0 == other
+    }
+}
+impl<const N: usize> PartialEq<&[u8; N]> for ZStr {
+    #[inline]
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        &self.0 == *other
+    }
+}
+
+// ── Hasher trait ───────────────────────────────────────────────────────────
+// Used by `bun_core::write_any_to_hasher` and bundler/css hashing.
+// *Not* `core::hash::Hasher` because Bun's
+// hashers (Wyhash, XxHash64, sha1) expose `.update(&[u8])` + `.final()`.
+pub trait Hasher {
+    fn update(&mut self, bytes: &[u8]);
+}
+// Blanket: anything that already is a `core::hash::Hasher` also satisfies
+// Bun's Hasher (its `.write` IS the byte-feed).
+impl<H: core::hash::Hasher> Hasher for H {
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        self.write(bytes)
+    }
+}
+
+// ─── plain-old-data casts ─────────────────────────────────────────────────────
+pub use bun_pod::{
+    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_at, bytes_of, bytes_of_mut, cast_slice,
+    cast_slice_mut, impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix,
+    slice_as_bytes, slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
+};
+
+// ─── extern_union_accessors! ──────────────────────────────────────────────────
+// Wraps each bare-union field read in a tag-asserted `unsafe` accessor so call
+// sites stay safe.
+//
+// Emits, per arm, `$vis fn $field(&self) -> &$Ty` and optionally
+// `$vis fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
+// `debug_assert!(self.$tag_field == $TagTy::$Variant)`.
+//
+// Projection uses `addr_of!`/`addr_of_mut!` so no intermediate `&Union` is
+// formed (defensive against partially-initialized padding).
+//
+// Syntax:
+//   extern_union_accessors! {
+//       tag: <tag_field> as <TagTy>, value: <union_field>;
+//       Variant => pub accessor: Ty;                       // ro, accessor==union field
+//       Variant => pub accessor: Ty, pub mut accessor_mut; // ro+rw
+//   }
+#[macro_export]
+macro_rules! extern_union_accessors {
+    (
+        tag: $tag_field:ident as $TagTy:ident, value: $value_field:ident;
+        $($arms:tt)*
+    ) => {
+        $crate::extern_union_accessors!(@arms [$tag_field, $TagTy, $value_field] $($arms)*);
+    };
+
+    // arm: ro only
+    (@arms [$tf:ident, $TT:ident, $vf:ident]
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty;
+        $($rest:tt)*
+    ) => {
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
+        $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
+    };
+    // arm: ro + rw
+    (@arms [$tf:ident, $TT:ident, $vf:ident]
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty, $vis_mut:vis mut $field_mut:ident;
+        $($rest:tt)*
+    ) => {
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
+        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $vis_mut $field_mut, $Ty);
+        $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
+    };
+    (@arms [$tf:ident, $TT:ident, $vf:ident]) => {};
+
+    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $vis:vis $field:ident, $Ty:ty) => {
+        #[inline]
+        $vis fn $field(&self) -> &$Ty {
+            debug_assert!(self.$tf == $TT::$Variant);
+            // SAFETY: tag-guarded; `addr_of!` projects without forming an
+            // intermediate `&Union`.
+            unsafe { &*::core::ptr::addr_of!(self.$vf.$field) }
+        }
+    };
+    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $vis:vis $field_mut:ident, $Ty:ty) => {
+        #[inline]
+        $vis fn $field_mut(&mut self) -> &mut $Ty {
+            debug_assert!(self.$tf == $TT::$Variant);
+            // SAFETY: tag-guarded; `&mut self` exclusive over union storage.
+            unsafe { &mut *::core::ptr::addr_of_mut!(self.$vf.$field) }
+        }
+    };
+}
+
+/// Feed a value's bytes to a hasher.
+#[inline]
+pub fn write_any_to_hasher<H: Hasher + ?Sized, T: NoUninit>(hasher: &mut H, thing: T) {
+    hasher.update(bytes_of(&thing));
+}
+
+// ── GenericIndex ──────────────────────────────────────────────────────────
+// Nominally-typed index newtype; the phantom
+// marker keeps indexes for different containers distinct.
+// `MAX` is reserved as the "none" sentinel for `Optional`.
+//
+// NOTE on const-ness: hand-rolled monomorphic sites used `const fn init/get`.
+// The generic impl cannot be `const fn` on stable (trait-bound `I::NULL_VALUE`
+// comparison is not const-evaluable). Audited: zero call sites use `init`/`get`
+// in const context, so dropping `const` is a no-op.
+#[repr(transparent)]
+pub struct GenericIndex<I, M = ()>(I, core::marker::PhantomData<M>);
+
+impl<I: Copy, M> Clone for GenericIndex<I, M> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<I: Copy, M> Copy for GenericIndex<I, M> {}
+impl<I: PartialEq, M> PartialEq for GenericIndex<I, M> {
+    #[inline]
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl<I: Eq, M> Eq for GenericIndex<I, M> {}
+impl<I: core::hash::Hash, M> core::hash::Hash for GenericIndex<I, M> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+}
+impl<I: core::fmt::Display, M> core::fmt::Display for GenericIndex<I, M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl<I: core::fmt::Debug, M> core::fmt::Debug for GenericIndex<I, M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+/// `Default` = index 0 (matches the hand-rolled `#[derive(Default)]` newtypes
+/// this replaced). NOT the `Optional::none` sentinel.
+impl<I: Default, M> Default for GenericIndex<I, M> {
+    #[inline]
+    fn default() -> Self {
+        Self(I::default(), core::marker::PhantomData)
+    }
+}
+
+impl<I: GenericIndexInt, M> GenericIndex<I, M> {
+    /// Prefer over a raw cast — asserts `int != MAX` (would alias `.none`).
+    #[inline]
+    pub fn init(int: I) -> Self {
+        debug_assert!(
+            int != I::NULL_VALUE,
+            "GenericIndex::init: maxInt is reserved for Optional::none"
+        );
+        Self(int, core::marker::PhantomData)
+    }
+    #[inline]
+    pub fn get(self) -> I {
+        debug_assert!(
+            self.0 != I::NULL_VALUE,
+            "GenericIndex::get: corrupted (== none sentinel)"
+        );
+        self.0
+    }
+    /// `get()` widened to `usize` for slice indexing — covers the common
+    /// `idx.get() as usize` site shape.
+    #[inline]
+    pub fn get_usize(self) -> usize {
+        I::to_usize(self.get())
+    }
+    #[inline]
+    pub fn to_optional(self) -> GenericIndexOptional<I, M> {
+        GenericIndexOptional(self.0, core::marker::PhantomData)
+    }
+}
+impl<I: GenericIndexInt, M> GenericIndexOptional<I, M> {
+    #[inline]
+    pub fn is_some(self) -> bool {
+        !self.is_none()
+    }
+}
+
+/// `GenericIndex::Optional` — `MAX` is `none`.
+#[repr(transparent)]
+pub struct GenericIndexOptional<I, M = ()>(I, core::marker::PhantomData<M>);
+impl<I: Copy, M> Clone for GenericIndexOptional<I, M> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<I: Copy, M> Copy for GenericIndexOptional<I, M> {}
+impl<I: PartialEq, M> PartialEq for GenericIndexOptional<I, M> {
+    #[inline]
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl<I: Eq, M> Eq for GenericIndexOptional<I, M> {}
+impl<I: core::fmt::Debug, M> core::fmt::Debug for GenericIndexOptional<I, M> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl<I: GenericIndexInt, M> GenericIndexOptional<I, M> {
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0 == I::NULL_VALUE
+    }
+
+    pub const NONE: Self = Self(I::NULL_VALUE, core::marker::PhantomData);
+    /// Alias for `unwrap()` matching the local-newtype API that pre-existed in
+    /// `bun_bundler::output_file::IndexOptional`.
+    #[inline]
+    pub fn get(self) -> Option<GenericIndex<I, M>> {
+        self.unwrap()
+    }
+    #[inline]
+    pub fn unwrap(self) -> Option<GenericIndex<I, M>> {
+        if self.0 == I::NULL_VALUE {
+            None
+        } else {
+            Some(GenericIndex(self.0, core::marker::PhantomData))
+        }
+    }
+}
+
+/// Backing-integer bound for `GenericIndex`.
+pub trait GenericIndexInt: Copy + Eq + PartialOrd {
+    const NULL_VALUE: Self;
+    fn to_usize(self) -> usize;
+}
+macro_rules! generic_index_int { ($($t:ty),*) => { $(
+    impl GenericIndexInt for $t {
+        const NULL_VALUE: Self = <$t>::MAX;
+        #[inline] fn to_usize(self) -> usize { self as usize }
+    }
+)* } }
+generic_index_int!(u8, u16, u32, u64, usize, i32, i64);
+
+/// Generic-integer bound used by `validateIntegerRange` / `getInteger`
+/// (JSGlobalObject). Provides the small surface those callers need:
+/// range as `i128`, and lossy/wrapping casts from the JSC numeric
+/// carriers (i32 / f64).
+pub trait Integer: Copy + Default {
+    const MIN_I128: i128;
+    const MAX_I128: i128;
+    const ZERO: Self;
+    fn from_i32(v: i32) -> Self;
+    fn from_f64(v: f64) -> Self;
+}
+macro_rules! impl_integer {
+    ($($t:ty),* $(,)?) => { $(
+        impl Integer for $t {
+            const MIN_I128: i128 = <$t>::MIN as i128;
+            const MAX_I128: i128 = <$t>::MAX as i128;
+            const ZERO: Self = 0;
+            #[inline] fn from_i32(v: i32) -> Self { v as Self }
+            #[inline] fn from_f64(v: f64) -> Self { v as Self }
+        }
+    )* };
+}
+impl_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// The `From` conversions that hold because `usize` has 64 bits on every target.
+pub trait LosslessFrom<T> {
+    fn lossless_from(value: T) -> Self;
+}
+const _: () = assert!(usize::BITS == u64::BITS);
+macro_rules! impl_lossless_from {
+    ($($from:ty => $to:ty),*) => { $(
+        impl LosslessFrom<$from> for $to {
+            #[inline(always)]
+            fn lossless_from(value: $from) -> Self {
+                value as Self
+            }
+        }
+    )* };
+}
+impl_lossless_from!(u32 => usize, u64 => usize, usize => u64);
+
+/// Primitive integers transcodable as native-endian raw bytes.
+///
+/// Explicit trait bound used by the MySQL protocol reader
+/// (`bun_sql::ReadableInt`), which re-exports this under its local name.
+pub trait NativeEndianInt: Copy + 'static {
+    const SIZE: usize;
+    /// Reinterpret `b[..SIZE]` as `Self` (native endian).
+    fn from_ne_slice(b: &[u8]) -> Self;
+}
+
+macro_rules! impl_native_endian_int {
+    ($($t:ty),* $(,)?) => {$(
+        impl NativeEndianInt for $t {
+            const SIZE: usize = core::mem::size_of::<$t>();
+            #[inline]
+            fn from_ne_slice(b: &[u8]) -> Self {
+                let mut a = [0u8; core::mem::size_of::<$t>()];
+                a.copy_from_slice(&b[..core::mem::size_of::<$t>()]);
+                <$t>::from_ne_bytes(a)
+            }
+        }
+    )*};
+}
+impl_native_endian_int!(u8, i8, u16, i16, u32, i32, u64, i64);
+
+// ── rand ──────────────────────────────────────────────────────────────────
+// xoshiro256++; the exact algorithm keeps `bun.fastRandom()` output
+// reproducible.
+pub mod rand {
+    /// xoshiro256++ pseudo-random number generator.
+    #[derive(Clone, Copy)]
+    pub struct DefaultPrng {
+        s: [u64; 4],
+    }
+    impl DefaultPrng {
+        /// Seed via splitmix64.
+        pub fn init(seed: u64) -> Self {
+            let mut sm = seed;
+            let mut s = [0u64; 4];
+            for slot in &mut s {
+                sm = sm.wrapping_add(0x9e3779b97f4a7c15);
+                let mut z = sm;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                *slot = z ^ (z >> 31);
+            }
+            Self { s }
+        }
+        #[inline]
+        pub fn next_u64(&mut self) -> u64 {
+            let r = self.s[0]
+                .wrapping_add(self.s[3])
+                .rotate_left(23)
+                .wrapping_add(self.s[0]);
+            let t = self.s[1] << 17;
+            self.s[2] ^= self.s[0];
+            self.s[3] ^= self.s[1];
+            self.s[1] ^= self.s[2];
+            self.s[0] ^= self.s[3];
+            self.s[2] ^= t;
+            self.s[3] = self.s[3].rotate_left(45);
+            r
+        }
+    }
+}
+
+/// Port of `bun.fastRandom()`. Thread-local xoshiro256++ seeded once per
+/// process from the OS CSPRNG (or `BUN_DEBUG_HASH_RANDOM_SEED` in debug).
+/// The clock stands in for as long as the OS has no seed to give.
+pub fn fast_random() -> u64 {
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicU64, Ordering as O};
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    fn random_seed() -> Option<u64> {
+        let mut v = SEED.load(O::Relaxed);
+        while v == 0 {
+            // Should also apply to canary builds, but bun_core has no `canary`
+            // cargo feature yet, so debug-only for now (no
+            // regression vs. either pre-dedup copy — tracked separately).
+            #[cfg(debug_assertions)]
+            if let Some(n) = crate::env_var::BUN_DEBUG_HASH_RANDOM_SEED.get() {
+                SEED.store(n, O::Relaxed);
+                return Some(n);
+            }
+            let mut buf = [0u8; 8];
+            v = os_entropy(&mut buf).then(|| u64::from_ne_bytes(buf))?;
+            SEED.store(v, O::Relaxed);
+            v = SEED.load(O::Relaxed);
+        }
+        Some(v)
+    }
+    thread_local! {
+        static PRNG: Cell<Option<rand::DefaultPrng>> = const { Cell::new(None) };
+    }
+    PRNG.with(|p| {
+        let prng = p
+            .take()
+            .or_else(|| random_seed().map(rand::DefaultPrng::init));
+        let Some(mut prng) = prng else {
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::time::nano_timestamp() as u64 ^ (u64::from(std::process::id()) << 32);
+            let first = rand::DefaultPrng::init(now).next_u64();
+            return first.wrapping_add(CALLS.fetch_add(1, O::Relaxed));
+        };
+        let v = prng.next_u64();
+        p.set(Some(prng));
+        v
+    })
+}
+
+// ── hash ──────────────────────────────────────────────────────────────────
+// `bun.hash` one-shot Wyhash / XxHash64 wrappers over `bun_hash`.
+pub mod hash {
+    pub use bun_hash::XxHash64;
+    /// One-shot seeded XXH64 over `bytes`.
+    #[inline]
+    pub fn xxhash64(seed: u64, bytes: &[u8]) -> u64 {
+        bun_hash::XxHash64::hash(seed, bytes)
+    }
+}
+
+// ── base64 ────────────────────────────────────────────────────────────────
+// Thin simdutf-backed encoders + scalar decoder — the subset
+// tier-0/1 callers need (npm auth, sourcemaps,
+// ansi_renderer). Full URL-safe / streaming variants stay in bun_base64.
+pub mod base64 {
+    use crate::vec::BorrowedBuf;
+    use bun_simdutf_sys::simdutf;
+    use bun_simdutf_sys::simdutf::base64::Alphabet;
+
+    /// Max encoded length for `source.len()` input bytes (standard alphabet,
+    /// padded). Port of `bun.base64.encodeLen`.
+    #[inline]
+    pub const fn encode_len(source: &[u8]) -> usize {
+        // simdutf::base64_length_from_binary(len, default)
+        standard_encoder_calc_size(source.len())
+    }
+
+    /// `bun.base64.encode` — standard alphabet, padded. Returns bytes written.
+    pub fn encode(dest: &mut [u8], source: &[u8]) -> usize {
+        let mut dest = BorrowedBuf::from(dest);
+        simdutf::base64::encode(source, dest.unfilled(), Alphabet::Standard);
+        dest.len()
+    }
+
+    /// Encoded output size for a standard-base64 input of `source_len` bytes.
+    #[inline]
+    pub const fn standard_encoder_calc_size(source_len: usize) -> usize {
+        source_len.div_ceil(3) * 4
+    }
+
+    /// Standard-base64 encode, returning the written sub-slice of `dest`.
+    pub fn standard_encode<'a>(dest: &'a mut [u8], source: &[u8]) -> &'a [u8] {
+        let n = encode(dest, source);
+        &dest[..n]
+    }
+
+    /// Result of a decode-into-buffer call.
+    #[derive(Clone, Copy, Debug)]
+    pub struct DecodeResult {
+        pub written: usize,
+        pub fail: bool,
+    }
+
+    /// Scalar fallback base64 decode (the SIMD path lives in
+    /// bun_base64). Tolerates missing padding; stops at first invalid char.
+    pub fn decode(dest: &mut [u8], source: &[u8]) -> DecodeResult {
+        const INV: u8 = 0xFF;
+        static LUT: [u8; 256] = {
+            let mut t = [INV; 256];
+            let mut i = 0u8;
+            while i < 26 {
+                t[(b'A' + i) as usize] = i;
+                i += 1;
+            }
+            let mut i = 0u8;
+            while i < 26 {
+                t[(b'a' + i) as usize] = 26 + i;
+                i += 1;
+            }
+            let mut i = 0u8;
+            while i < 10 {
+                t[(b'0' + i) as usize] = 52 + i;
+                i += 1;
+            }
+            t[b'+' as usize] = 62;
+            t[b'/' as usize] = 63;
+            t
+        };
+        let mut w = 0usize;
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &c in source {
+            if c == b'=' || c == b'\n' || c == b'\r' {
+                continue;
+            }
+            let v = LUT[c as usize];
+            if v == INV {
+                return DecodeResult {
+                    written: w,
+                    fail: true,
+                };
+            }
+            acc = (acc << 6) | v as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                if w >= dest.len() {
+                    return DecodeResult {
+                        written: w,
+                        fail: true,
+                    };
+                }
+                dest[w] = (acc >> bits) as u8;
+                w += 1;
+            }
+        }
+        DecodeResult {
+            written: w,
+            fail: false,
+        }
+    }
+}
+
+/// A C string that is zeroed before it is freed. A slice of them is a `char **`.
+#[repr(transparent)]
+pub struct SensitiveCString(core::ptr::NonNull<core::ffi::c_char>);
+
+// SAFETY: it is the only owner of the allocation.
+unsafe impl Send for SensitiveCString {}
+// SAFETY: `&self` only reads.
+unsafe impl Sync for SensitiveCString {}
+
+impl SensitiveCString {
+    /// The string ends at the first NUL in `bytes`.
+    pub fn new(bytes: &[u8]) -> Self {
+        let bytes = crate::slice_to_nul(bytes);
+        let Some(p) = core::ptr::NonNull::new(bun_alloc::default_alloc::malloc(bytes.len() + 1))
+        else {
+            crate::out_of_memory();
+        };
+        let p = p.cast::<u8>();
+        // SAFETY: `p` is a fresh allocation of `len + 1` writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p.as_ptr(), bytes.len());
+            p.add(bytes.len()).write(0);
+        }
+        Self(p.cast())
+    }
+
+    pub(crate) fn as_non_null(&self) -> core::ptr::NonNull<core::ffi::c_char> {
+        self.0
+    }
+
+    pub fn as_cstr(&self) -> &core::ffi::CStr {
+        // SAFETY: `new` has terminated it, and it lives until `drop`.
+        unsafe { core::ffi::CStr::from_ptr(self.0.as_ptr()) }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.as_cstr().to_bytes()
+    }
+}
+
+impl Clone for SensitiveCString {
+    fn clone(&self) -> Self {
+        Self::new(self.as_bytes())
+    }
+}
+
+impl PartialEq for SensitiveCString {
+    fn eq(&self, other: &Self) -> bool {
+        crate::strings::eql_long(self.as_bytes(), other.as_bytes())
+    }
+}
+
+impl Drop for SensitiveCString {
+    fn drop(&mut self) {
+        let len = self.as_bytes().len();
+        // SAFETY: `new` got the allocation from `default_alloc`, whose `free` needs no size.
+        unsafe {
+            secure_zero(core::slice::from_raw_parts_mut(self.0.as_ptr().cast(), len));
+            bun_alloc::default_alloc::free(self.0.as_ptr().cast());
+        }
+    }
+}
+
+/// Optimization-resistant memory zeroing — re-exported from `bun_alloc`.
+pub use bun_alloc::secure_zero;
+
+// ── argv ──────────────────────────────────────────────────────────────────
+// `bun.argv` — process argv as a slice of NUL-terminated byte strings.
+// The owned `ZBox` backing for the
+// initial OS argv lives in `ARGV_STORAGE`; `ARGV` points to the *view*
+// slice that call sites read (and that `set_argv` swaps for the
+// `--compile` exec-argv splicing path). Exposed via a tiny
+// `Argv` wrapper so call sites can use it both as a slice (`.get(0)`,
+// `.iter()`, `.len()`, `.as_slice()`) and as an `IntoIterator<Item = &[u8]>`
+// for `for arg in argv()`.
+static ARGV_STORAGE: Once<Vec<ZBox>> = Once::new();
+/// Null, or from a `&'static`.
+static ARGV: core::sync::atomic::AtomicPtr<&'static [&'static ZStr]> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Raw `(argc, argv)` as passed to `main` by the C runtime. Captured by
+/// [`init_argv`] before any other code runs. On glibc / macOS / Windows,
+/// libstd captures argv independently via a `.init_array` constructor /
+/// `_NSGetArgv` / `GetCommandLineW`, so `std::env::args_os()` works without
+/// this; on **musl-static** the `.init_array` constructor is invoked with no
+/// arguments (musl's `__libc_start_main` does not forward `(argc,argv,envp)`
+/// to constructors), so `std::env::args_os()` returns empty and we must read
+/// the kernel-provided block ourselves from a clang-linked
+/// `extern "C" fn main`.
+static OS_ARGC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static OS_ARGV: core::sync::atomic::AtomicPtr<crate::CStrRef<'static>> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Capture the raw `argc`/`argv` passed to `main` by the C runtime. Must be
+/// the very first call in `main`, before the crash handler (whose panic path
+/// dumps the command line) or anything else that might call [`argv()`].
+///
+/// # Safety
+/// `argv` must point to `argc` valid NUL-terminated C strings that live for
+/// the entire process (the kernel/crt argv block does). Calling this after
+/// [`argv()`] has been observed is a logic error — the `Once` slot will
+/// already have been populated from the fallback path.
+pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const crate::CStrRef<'static>) {
+    OS_ARGC.store(argc.max(0) as usize, core::sync::atomic::Ordering::Relaxed);
+    OS_ARGV.store(argv.cast_mut(), core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Kernel-provided argv slice if [`init_argv`] was called, else `None`.
+#[inline]
+#[cfg(not(windows))]
+fn raw_os_argv() -> Option<&'static [crate::CStrRef<'static>]> {
+    let p = OS_ARGV.load(core::sync::atomic::Ordering::Relaxed);
+    if p.is_null() {
+        return None;
+    }
+    let n = OS_ARGC.load(core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `init_argv` contract — `p` points to `n` C-string pointers that
+    // live for the process lifetime.
+    Some(unsafe { core::slice::from_raw_parts(p, n) })
+}
+
+fn argv_storage() -> &'static [ZBox] {
+    ARGV_STORAGE.get_or_init(|| {
+        // Windows: the CRT-provided `char** argv` captured by `init_argv` is
+        // ANSI-encoded (CP_ACP) — lossy for non-ASCII argv (e.g.
+        // `bun -e "🌊 测试"`, https://github.com/oven-sh/bun/issues/11610).
+        // libstd's `args_os()` splits `GetCommandLineW` itself with the MSVC
+        // CRT (2008+) rules — the argv every `wmain` program, node included,
+        // sees — without loading shell32.dll for `CommandLineToArgvW`.
+        // `into_string()` is an O(1) check that moves the buffer through; only
+        // an arg with an unpaired surrogate takes the lossy copy (→ U+FFFD, as
+        // before).
+        #[cfg(windows)]
+        let args = std::env::args_os()
+            .map(|a| {
+                ZBox::from_vec(
+                    a.into_string()
+                        .unwrap_or_else(|a| a.to_string_lossy().into_owned())
+                        .into_bytes(),
+                )
+            })
+            .collect();
+        #[cfg(not(windows))]
+        let args = match raw_os_argv() {
+            Some(raw) => raw
+                .iter()
+                .map(|arg| ZBox::from_bytes(arg.to_cstr().to_bytes()))
+                .collect(),
+            // Entry points that don't go through `extern "C" fn main` (the
+            // `cargo test` harness, Rust `fn main()` via `lang_start`). On
+            // glibc/macOS this also works for the real binary — only
+            // musl-static needs the `raw_os_argv` path above.
+            None => std::env::args_os()
+                .map(|a| ZBox::from_vec_with_nul(a.into_encoded_bytes()))
+                .collect(),
+        };
+        args
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn argv_view_init() -> &'static &'static [&'static ZStr] {
+    use core::sync::atomic::Ordering::{Relaxed, Release};
+    static INITIAL: Once<&'static [&'static ZStr]> = Once::new();
+    let initial = INITIAL.get_or_init(|| {
+        let mut view: Vec<&'static ZStr> = argv_storage().iter().map(ZBox::as_zstr).collect();
+        // Splice BUN_OPTIONS tokens after argv[0].
+        if let Some(opts) = crate::env_var::BUN_OPTIONS.get() {
+            let original_len = view.len();
+            append_options_env::<&'static ZStr>(opts, &mut view);
+            set_bun_options_argc(view.len() - original_len);
+        }
+        view.leak()
+    });
+    let published = core::ptr::from_ref(initial).cast_mut();
+    let _ = ARGV.compare_exchange(core::ptr::null_mut(), published, Release, Relaxed);
+    initial
+}
+
+#[inline]
+fn argv_view() -> &'static [&'static ZStr] {
+    let view = ARGV.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: see `ARGV`.
+    unsafe { view.as_ref() }.unwrap_or_else(argv_view_init)
+}
+
+#[derive(Clone, Copy)]
+pub struct Argv(&'static [&'static ZStr]);
+impl Argv {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&'static ZStr> {
+        self.0.get(i).copied()
+    }
+    #[inline]
+    pub fn iter(&self) -> ArgvIter {
+        ArgvIter {
+            inner: self.0,
+            i: 0,
+        }
+    }
+    /// Borrow the underlying `[&ZStr]` view.
+    #[inline]
+    pub fn as_slice(&self) -> &'static [&'static ZStr] {
+        self.0
+    }
+    /// Owned `Vec` copy of the view — used by call sites that need to append
+    /// (e.g. `--compile` exec-argv splicing) before leaking + `set_argv`.
+    #[inline]
+    pub fn to_vec(&self) -> Vec<&'static ZStr> {
+        self.0.to_vec()
+    }
+}
+impl IntoIterator for Argv {
+    type Item = &'static [u8];
+    type IntoIter = ArgvIter;
+    #[inline]
+    fn into_iter(self) -> ArgvIter {
+        self.iter()
+    }
+}
+pub struct ArgvIter {
+    inner: &'static [&'static ZStr],
+    i: usize,
+}
+impl Iterator for ArgvIter {
+    type Item = &'static [u8];
+    #[inline]
+    fn next(&mut self) -> Option<&'static [u8]> {
+        let z = *self.inner.get(self.i)?;
+        self.i += 1;
+        Some(z.as_bytes())
+    }
+}
+
+/// `bun.argv` accessor.
+#[inline]
+pub fn argv() -> Argv {
+    Argv(argv_view())
+}
+
+/// Empty until the first `argv()` has returned. For the crash handler, which may have interrupted that call.
+pub fn argv_if_initialized() -> Argv {
+    match ARGV.load(core::sync::atomic::Ordering::Acquire).is_null() {
+        true => Argv(&[]),
+        false => argv(),
+    }
+}
+
+// ─── BUN_OPTIONS argv injection ──────────────────────────────────────────────
+/// Number of arguments injected into `argv` by the `BUN_OPTIONS` environment
+/// variable. Set once during single-threaded startup (`init_argv`).
+static BUN_OPTIONS_ARGC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Read accessor for the injected-arg count.
+///
+/// Forces the lazy `argv_view()` init before reading: `argv()` is lazy, so a caller that reads
+/// `bun_options_argc()` *before* `argv()` (e.g. the standalone-executable
+/// path in `Command::start`) would otherwise see 0 and miscount the
+/// BUN_OPTIONS-injected args when computing the passthrough offset.
+#[inline]
+pub fn bun_options_argc() -> usize {
+    let _ = argv_view();
+    BUN_OPTIONS_ARGC.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// Write accessor (single-threaded startup).
+#[inline]
+pub(crate) fn set_bun_options_argc(n: usize) {
+    BUN_OPTIONS_ARGC.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Trait for arg types accepted by [`append_options_env`].
+pub trait OptionsEnvArg {
+    fn from_slice(s: &[u8]) -> Self;
+    fn from_buf(buf: Vec<u8>) -> Self;
+}
+
+/// Leaked-allocation arm of `append_options_env` (process-lifetime argv
+/// storage) — argv entries live for the process, so the allocation is
+/// intentionally never freed.
+impl OptionsEnvArg for &'static ZStr {
+    fn from_slice(s: &[u8]) -> Self {
+        let mut v = Vec::with_capacity(s.len() + 1);
+        v.extend_from_slice(s);
+        v.push(0);
+        let z: &'static [u8] = v.leak();
+        ZStr::from_slice_with_nul(z)
+    }
+    fn from_buf(mut buf: Vec<u8>) -> Self {
+        buf.push(0);
+        let z: &'static [u8] = buf.leak();
+        ZStr::from_slice_with_nul(z)
+    }
+}
+
+pub fn is_bootstrap_flag(argument: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 4] = [
+        b"--trace-event",
+        b"--trace-env",
+        b"--trace-exit",
+        b"--stack-trace-limit",
+    ];
+    PREFIXES.iter().any(|prefix| argument.starts_with(prefix))
+}
+
+/// The bootstrap flag that native code carries out where `internal/process/pre_execution` cannot be loaded.
+pub fn is_stack_trace_limit_flag(argument: &[u8]) -> bool {
+    argument.starts_with(b"--stack-trace-limit")
+}
+
+/// Parse a `BUN_OPTIONS`-style string
+/// (`--flag=value --flag2 "quoted value" bare`) and insert each token into
+/// `args` starting at index 1 (callers prepend a placeholder at [0]).
+pub fn append_options_env<A: OptionsEnvArg>(env: &[u8], args: &mut Vec<A>) {
+    let mut i: usize = 0;
+    let mut offset_in_args: usize = 1;
+    while i < env.len() {
+        // skip whitespace
+        while i < env.len() && env[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= env.len() {
+            break;
+        }
+
+        // Handle all command-line arguments with quotes preserved
+        let start = i;
+        let mut j = i;
+
+        // Check if this is an option (starts with --)
+        let is_option = j + 2 <= env.len() && env[j] == b'-' && env[j + 1] == b'-';
+
+        if is_option {
+            // Find the end of the option flag (--flag)
+            while j < env.len() && !env[j].is_ascii_whitespace() && env[j] != b'=' {
+                j += 1;
+            }
+
+            let end_of_flag = j;
+            let mut found_equals = false;
+
+            // Check for equals sign
+            if j < env.len() && env[j] == b'=' {
+                found_equals = true;
+                j += 1; // Move past the equals sign
+            } else if j < env.len() && env[j].is_ascii_whitespace() {
+                j += 1; // Move past the space
+                while j < env.len() && env[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+
+            // Handle quoted values
+            if j < env.len() && (env[j] == b'\'' || env[j] == b'"') {
+                let quote_char = env[j];
+                j += 1; // Move past opening quote
+                while j < env.len() && env[j] != quote_char {
+                    j += 1;
+                }
+                if j < env.len() {
+                    j += 1; // Move past closing quote
+                }
+            } else if found_equals {
+                // If we had --flag=value (no quotes), find next whitespace
+                while j < env.len() && !env[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            } else {
+                // No value found after flag (e.g., `--flag1 --flag2`).
+                j = end_of_flag;
+            }
+
+            // Copy the entire argument including quotes
+            args.insert(offset_in_args, A::from_slice(&env[start..j]));
+            offset_in_args += 1;
+
+            i = j;
+            continue;
+        }
+
+        // Non-option arguments or standalone values
+        let mut buf: Vec<u8> = Vec::new();
+
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escape = false;
+        while i < env.len() {
+            let ch = env[i];
+            if escape {
+                buf.push(ch);
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if ch == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if in_single {
+                if ch == b'\'' {
+                    in_single = false;
+                } else {
+                    buf.push(ch);
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if ch == b'"' {
+                    in_double = false;
+                } else {
+                    buf.push(ch);
+                }
+                i += 1;
+                continue;
+            }
+            if ch == b'\'' {
+                in_single = true;
+            } else if ch == b'"' {
+                in_double = true;
+            } else if ch.is_ascii_whitespace() {
+                break;
+            } else {
+                buf.push(ch);
+            }
+            i += 1;
+        }
+
+        args.insert(offset_in_args, A::from_buf(buf));
+        offset_in_args += 1;
+    }
+}
+
+/// Swap the global argv view.
+#[inline]
+pub fn set_argv(view: &'static &'static [&'static ZStr]) {
+    let view = core::ptr::from_ref(view).cast_mut();
+    ARGV.store(view, core::sync::atomic::Ordering::Release);
+}
+
+// ── getcwd ────────────────────────────────────────────────────────────────
+/// Writes the current working directory into `buf` and returns it.
+pub fn getcwd(buf: &mut PathBuffer) -> crate::CrateResult<&ZStr> {
+    #[cfg(unix)]
+    // SAFETY: `buf` provides `MAX_PATH_BYTES` writable bytes for `getcwd`; on
+    // success the returned pointer aliases `buf` and is NUL-terminated, so
+    // `strlen` reads in-bounds.
+    unsafe {
+        let p = libc::getcwd(buf.0.as_mut_ptr().cast(), buf.0.len());
+        if p.is_null() {
+            if crate::ffi::errno() == libc::ENOENT {
+                return Err(crate::CrateError::CurrentWorkingDirectoryUnlinked);
+            }
+            return Err(crate::CrateError::Unexpected);
+        }
+        Ok(ZStr::from_c_ptr(p))
+    }
+    #[cfg(windows)]
+    {
+        // Windows: wrap
+        // `kernel32.GetCurrentDirectoryW` and transcode WTF-16 → WTF-8.
+        use bun_windows_sys::GetCurrentDirectoryW;
+        let mut wbuf = WPathBuffer::ZEROED;
+        // SAFETY: `wbuf` has `PATH_MAX_WIDE` writable u16 units.
+        let n = unsafe { GetCurrentDirectoryW(wbuf.0.len() as u32, wbuf.0.as_mut_ptr()) } as usize;
+        if n == 0 {
+            return Err(crate::CrateError::Unexpected);
+        }
+        if n >= wbuf.0.len() {
+            return Err(crate::CrateError::NameTooLong);
+        }
+        // WTF-16 → WTF-8 into the caller's `PathBuffer`. Surrogate pairs are
+        // combined; unpaired surrogates are encoded as 3-byte WTF-8.
+        let src = &wbuf.0[..n];
+        let out = &mut buf.0;
+        let mut wi = 0usize;
+        let mut bi = 0usize;
+        while wi < src.len() {
+            let (cp, adv) = crate::strings::decode_wtf16_raw(&src[wi..]);
+            wi += adv as usize;
+            let mut tmp = [0u8; 4];
+            let nb = crate::strings::encode_wtf8_rune(&mut tmp, cp);
+            if bi + nb >= out.len() {
+                return Err(crate::CrateError::NameTooLong);
+            }
+            out[bi..bi + nb].copy_from_slice(&tmp[..nb]);
+            bi += nb;
+        }
+        Ok(ZStr::nul_terminate(out, bi))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        Err(crate::CrateError::Unexpected)
+    }
+}
+
+// ── which ─────────────────────────────────────────────────────────────────
+// `bun.which` lives in the `bun_which` crate (tier-2, full Windows PATHEXT
+// support). bun_core cannot re-export it (bun_which → bun_core dep cycle), so
+// callers import `bun_which::which` directly. See `src/bun.rs` for the
+// `bun::which` re-export.
+//
+// A POSIX-only copy is kept here because `spawn_sync_inherit` (below) needs
+// PATH resolution at tier-0 and cannot reach up to `bun_which`. This is a
+// load-bearing duplicate; do NOT dedup against `src/which/lib.rs`.
+/// Tier-0 POSIX `which`. Resolves `bin` against `cwd` and each `PATH` entry
+/// for an executable named `bin`; returns the NUL-terminated match written
+/// into `buf`. POSIX semantics; Windows `PATHEXT` handling stays in
+/// `bun_which` (tier-2).
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn which<'a>(
+    buf: &'a mut PathBuffer,
+    path: &[u8],
+    cwd: &[u8],
+    bin: &[u8],
+) -> Option<&'a ZStr> {
+    if bin.is_empty() {
+        return None;
+    }
+    // If `bin` contains a separator, resolve relative to cwd only.
+    let has_sep = crate::strings::contains_char(bin, b'/');
+    fn check<'a>(buf: &'a mut PathBuffer, dir: &[u8], bin: &[u8]) -> Option<&'a ZStr> {
+        let mut n = 0usize;
+        if !dir.is_empty() {
+            if dir.len() + 1 + bin.len() + 1 > buf.0.len() {
+                return None;
+            }
+            buf.0[..dir.len()].copy_from_slice(dir);
+            n = dir.len();
+            if buf.0[n - 1] != b'/' {
+                buf.0[n] = b'/';
+                n += 1;
+            }
+        }
+        if n + bin.len() + 1 > buf.0.len() {
+            return None;
+        }
+        buf.0[n..n + bin.len()].copy_from_slice(bin);
+        n += bin.len();
+        let path = ZStr::nul_terminate(buf, n);
+        (crate::ffi::access(path.into(), libc::X_OK) == 0).then_some(path)
+    }
+    // Absolute `bin` → probe it directly without joining `cwd`.
+    if bin.starts_with(b"/") {
+        return check(buf, b"", bin);
+    }
+    if has_sep {
+        // Relative with separator → resolve against cwd only; trim
+        // trailing '/' from cwd and strip a leading "./" from bin.
+        let cwd = {
+            let mut c = cwd;
+            while let [rest @ .., b'/'] = c {
+                c = rest;
+            }
+            c
+        };
+        let bin = bin.strip_prefix(b"./").unwrap_or(bin);
+        return check(buf, cwd, bin);
+    }
+    // Bare names go straight to PATH — do NOT consult cwd.
+    for dir in crate::strings::split(path, b":") {
+        if dir.is_empty() {
+            continue;
+        }
+        if let Some(found) = check(buf, dir, bin) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+// ── auto_reload_on_crash / reload_process group ───────────────────────────
+// Full body of `reloadProcess` depends on
+// `bun.spawn` (tier-4); the crash-handler only needs the flag + the
+// thread-coordination helpers + a best-effort POSIX `execve` path.
+use core::sync::atomic::{AtomicBool, Ordering as AOrdering};
+static AUTO_RELOAD_ON_CRASH: AtomicBool = AtomicBool::new(false);
+static RELOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static RELOAD_IN_PROGRESS_ON_CURRENT_THREAD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[inline]
+pub fn auto_reload_on_crash() -> bool {
+    AUTO_RELOAD_ON_CRASH.load(AOrdering::Relaxed)
+}
+#[inline]
+pub fn set_auto_reload_on_crash(v: bool) {
+    AUTO_RELOAD_ON_CRASH.store(v, AOrdering::Relaxed)
+}
+
+#[inline]
+pub fn is_process_reload_in_progress_on_another_thread() -> bool {
+    RELOAD_IN_PROGRESS.load(AOrdering::Relaxed)
+        && !RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.get())
+}
+
+/// Not `pthread_exit`: it frees a stack that other threads may borrow from, and runs TLS destructors while the reload prepares `execve`.
+fn park_until_reloaded() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
+/// Port of `bun.maybeHandlePanicDuringProcessReload`.
+#[inline(never)]
+pub fn maybe_handle_panic_during_process_reload() {
+    if is_process_reload_in_progress_on_another_thread() {
+        crate::output::flush();
+        #[cfg(debug_assertions)]
+        crate::debug_warn!("panic() called during process reload, ignoring");
+        park_until_reloaded();
+    }
+}
+
+static RESTART_ARGUMENTS: Once<Vec<ZBox>> = Once::new();
+
+/// `reload_process` starts the process with the arguments it was started with, except those that `replace` gives another text for.
+pub fn replace_restart_arguments(replace: impl Fn(&[u8]) -> Option<&'static [u8]>) {
+    RESTART_ARGUMENTS.get_or_init(|| {
+        let arguments = argv_storage().iter().map(|argument| argument.as_bytes());
+        arguments
+            .map(|argument| ZBox::from_bytes(replace(argument).unwrap_or(argument)))
+            .collect()
+    });
+}
+
+/// What `reload_process` does when its call does not replace the process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnReloadFailure {
+    Return,
+    /// Exits with 1, panics on Windows, and parks when another thread is reloading.
+    Exit,
+}
+
+/// Port of `bun.reloadProcess`.
+/// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
+/// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
+pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
+    // Exactly one thread may perform the reload: the JS thread and the watcher's grace-window
+    // fallback can both reach here, and concurrent execve prep crashes on musl. The swap elects a
+    // winner; a loser parks or returns. A thread that already owns the reload may re-enter.
+    let owns_reload = RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.get());
+    if !owns_reload && RELOAD_IN_PROGRESS.swap(true, AOrdering::SeqCst) {
+        if on_failure == OnReloadFailure::Return {
+            return;
+        }
+        park_until_reloaded();
+    }
+    RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.set(true));
+
+    if clear_terminal {
+        crate::output::flush();
+        crate::output::disable_buffering();
+        crate::output::reset_terminal_all();
+    }
+    crate::output::stdio::restore();
+
+    #[cfg(windows)]
+    {
+        // Signal the watcher-manager parent via magic exit code.
+        use crate::windows_sys::kernel32::{GetCurrentProcess, GetLastError, TerminateProcess};
+        // = 3224497970. Parent
+        // watcher-manager compares the child's exit code against exactly this.
+        const WATCHER_RELOAD_EXIT: u32 = 0xC031_EF32;
+        let rc = TerminateProcess(GetCurrentProcess(), WATCHER_RELOAD_EXIT);
+        if rc == 0 {
+            let err = GetLastError();
+            if on_failure == OnReloadFailure::Return {
+                crate::output::err_generic("Failed to reload process: {}", (err,));
+                return;
+            }
+            panic!("Error while reloading process: {}", err);
+        } else {
+            if on_failure == OnReloadFailure::Return {
+                crate::output::err_generic("Failed to reload process", ());
+                return;
+            }
+            panic!("Unexpected error while reloading process\n");
+        }
+    }
+
+    #[cfg(unix)]
+    // SAFETY: FFI calls receive only locally-built NUL-terminated argv/envp arrays; on success
+    // `execve` never returns, on failure errno is read. No borrowed Rust state observed after.
+    unsafe {
+        {
+            unsafe extern "C" {
+                safe fn on_before_reload_process_posix(close_inherited_fds: bool);
+            }
+            on_before_reload_process_posix(true);
+        }
+
+        // We clone argv so that the memory address isn't the same as the libc one.
+        let args = RESTART_ARGUMENTS
+            .get()
+            .map_or_else(argv_storage, Vec::as_slice);
+        let dupe_argv: Vec<ZBox> = args
+            .iter()
+            .map(|z| ZBox::from_vec_with_nul(z.as_bytes().to_vec()))
+            .collect();
+        let mut newargv: Vec<*const core::ffi::c_char> =
+            dupe_argv.iter().map(|z| z.as_ptr()).collect();
+        newargv.push(core::ptr::null());
+
+        // We clone envp so that the memory address of environment variables isn't
+        // the same as the libc one.
+        let mut dupe_env: Vec<ZBox> = Vec::new();
+        let mut p = c_environ();
+        while !p.is_null() && !(*p).is_null() {
+            let s = crate::ffi::cstr(*p);
+            dupe_env.push(ZBox::from_vec_with_nul(s.to_bytes().to_vec()));
+            p = p.add(1);
+        }
+        let mut envp: Vec<*const core::ffi::c_char> = dupe_env.iter().map(|z| z.as_ptr()).collect();
+        envp.push(core::ptr::null());
+
+        // we must clone selfExePath in case argv[0] was not an absolute path
+        let exec_path = self_exe_path().expect("unreachable");
+
+        libc::execve(
+            exec_path.as_ptr(),
+            newargv.as_ptr().cast(),
+            envp.as_ptr().cast(),
+        );
+        // execve only returns on error.
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        crate::err_generic!(
+            "Failed to reload \"<b>{}<r>\": {} <d>(execve)<r>",
+            bstr::BStr::new(exec_path.as_bytes()),
+            crate::system_errno_name(errno).unwrap_or("unknown error"),
+        );
+        if on_failure == OnReloadFailure::Return {
+            return;
+        }
+        crate::Global::exit(1);
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        // Bun only targets POSIX + Windows; any other target
+        // is a build-time error, not a runtime panic.
+        let _ = (clear_terminal, on_failure);
+        compile_error!("unsupported platform for reload_process");
+    }
+}
+
+/// Replaces this process with Bun run with `args`.
+#[cfg(unix)]
+pub fn exec_self(args: &[&[u8]], keep_open: Option<Fd>) -> i32 {
+    unsafe extern "C" {
+        safe fn on_before_reload_process_posix(close_inherited_fds: bool);
+    }
+    let mut argv: Vec<ZBox> = Vec::with_capacity(args.len() + 1);
+    argv.push(ZBox::from_bytes(
+        argv_storage().first().map_or(&b"bun"[..], ZBox::as_bytes),
+    ));
+    argv.extend(args.iter().map(ZBox::from_bytes));
+    let mut pointers: Vec<*const core::ffi::c_char> = argv.iter().map(|z| z.as_ptr()).collect();
+    pointers.push(core::ptr::null());
+    let exec_path = self_exe_path().expect("unreachable").as_ptr();
+    on_before_reload_process_posix(false);
+    // SAFETY: `pointers` is a null-terminated array of NUL-terminated strings that outlive the call, `environ` is the
+    // process's own, and `fcntl` takes no pointer.
+    unsafe {
+        if let Some(fd) = keep_open {
+            let flags = libc::fcntl(fd.native(), libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd.native(), libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            }
+        }
+        libc::execve(exec_path, pointers.as_ptr().cast(), c_environ().cast());
+    }
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+}
+
+// ── spawn_sync_inherit ────────────────────────────────────────────────────
+/// Minimal "spawn argv, inherit stdio, wait" used by crash_handler's
+/// symbolizer. Port of the subset of `bun.spawnSync` needed at tier-0.
+/// Full `bun.spawnSync` (with buffered stdio, env, cwd) is in bun_spawn.
+#[derive(Debug, Clone, Copy)]
+pub struct SpawnStatus {
+    pub(crate) code: i32,
+}
+impl SpawnStatus {
+    #[inline]
+    pub fn is_ok(self) -> bool {
+        self.code == 0
+    }
+}
+
+// ── posix_spawn_bun FFI (canonical #[repr(C)] mirror) ─────────────────────
+// RULE: libc `posix_spawn`/`posix_spawnp` must NEVER be called directly on
+// Linux/FreeBSD. Bun ships its own vfork-based spawner in
+// `src/jsc/bindings/bun-spawn.cpp` (`posix_spawn_bun`) which is async-signal-
+// safe, supports CLOEXEC sweeps, pdeathsig, PTY setup, and writes the exec
+// errno back through a pipe. glibc's posix_spawn forks (not vfork) on some
+// configurations and musl's has had signal-mask bugs; ours is the audited
+// path. macOS keeps libc `posix_spawnp` for the non-PTY case because Apple's
+// implementation is a true kernel fast-path (no fork at all), but the macOS
+// PTY path also routes through `posix_spawn_bun` (setsid + TIOCSCTTY before
+// exec), hence `cfg(unix)` here.
+//
+// This is the single source of truth for the request layout; `spawn_sys`
+// re-exports these types rather than re-declaring them. The #[repr(C)] data
+// mirrors are target-agnostic so the module compiles on all platforms; only
+// the extern decl is `cfg(unix)`.
+pub mod spawn_ffi {
+    use core::ffi::{c_char, c_int};
+
+    /// Matches `bun_spawn_request_file_action_t::kind`.
+    #[repr(u8)]
+    #[derive(Copy, Clone, PartialEq, Eq, Default)]
+    pub enum FileActionType {
+        #[default]
+        None = 0,
+        Close = 1,
+        Dup2 = 2,
+        Open = 3,
+    }
+
+    /// Matches `bun_spawn_request_file_action_t`.
+    ///
+    /// ABI: this struct crosses FFI to `posix_spawn_bun` via `*const Action`
+    /// (see [`ActionsList`]) and must match
+    /// bun-spawn.cpp's C struct exactly. `path` on the
+    /// C side is an 8-byte thin nullable pointer — so it MUST be
+    /// `*const c_char` here, not `Option<CString>` (which is a 16-byte fat
+    /// pointer and would shift `fds`/`flags`/`mode`).
+    #[repr(C)]
+    pub struct Action {
+        pub kind: FileActionType,
+        pub path: *const c_char,
+        pub fds: [c_int; 2],
+        pub flags: c_int,
+        pub mode: c_int,
+    }
+
+    impl Default for Action {
+        fn default() -> Self {
+            Self {
+                kind: FileActionType::None,
+                path: core::ptr::null(),
+                fds: [0; 2],
+                flags: 0,
+                mode: 0,
+            }
+        }
+    }
+
+    /// Matches `bun_spawn_file_action_list_t`.
+    #[repr(C)]
+    pub struct ActionsList {
+        pub ptr: *const Action,
+        pub len: usize,
+    }
+
+    impl Default for ActionsList {
+        fn default() -> Self {
+            Self {
+                ptr: core::ptr::null(),
+                len: 0,
+            }
+        }
+    }
+
+    /// Matches `bun_spawn_request_t`.
+    #[repr(C)]
+    pub struct BunSpawnRequest {
+        pub chdir_buf: *const c_char,
+        pub detached: bool,
+        pub new_process_group: bool,
+        pub actions: ActionsList,
+        pub pty_slave_fd: c_int,
+        pub linux_pdeathsig: c_int,
+        /// `setuid(uid)` in the child before exec when `set_uid` is true.
+        pub uid: u32,
+        /// `setgid(gid)` in the child before exec when `set_gid` is true.
+        pub gid: u32,
+        pub set_uid: bool,
+        pub set_gid: bool,
+        /// Linux: directory fd of the cgroup the child starts in. -1 = unset.
+        pub cgroup_fd: c_int,
+    }
+
+    impl Default for BunSpawnRequest {
+        fn default() -> Self {
+            Self {
+                chdir_buf: core::ptr::null(),
+                detached: false,
+                new_process_group: false,
+                actions: ActionsList::default(),
+                pty_slave_fd: -1,
+                linux_pdeathsig: 0,
+                uid: 0,
+                gid: 0,
+                set_uid: false,
+                set_gid: false,
+                cgroup_fd: -1,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        pub fn posix_spawn_bun(
+            pid: *mut c_int,
+            path: *const c_char,
+            request: *const BunSpawnRequest,
+            pending_fork: *const core::ffi::c_void,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> isize;
+    }
+}
+
+/// Stdin disposition for [`spawn_sync_inherit`] / [`spawn_sync_inherit_no_stdin`].
+/// The `Ignore` case wires fd 0 to `/dev/null` (`NUL` on Windows) so the
+/// child never blocks on a TTY read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinBehavior {
+    Inherit,
+    Ignore,
+}
+
+/// Spawn argv, inherit stdout/stderr, **ignore stdin** (fd 0 ← /dev/null),
+/// wait.
+pub fn spawn_sync_inherit_no_stdin(argv: &[impl AsRef<[u8]>]) -> crate::CrateResult<SpawnStatus> {
+    spawn_sync_inherit_impl(argv, StdinBehavior::Ignore)
+}
+
+pub fn spawn_sync_inherit(argv: &[impl AsRef<[u8]>]) -> crate::CrateResult<SpawnStatus> {
+    spawn_sync_inherit_impl(argv, StdinBehavior::Inherit)
+}
+
+fn spawn_sync_inherit_impl(
+    argv: &[impl AsRef<[u8]>],
+    stdin: StdinBehavior,
+) -> crate::CrateResult<SpawnStatus> {
+    // Empty argv: fail like the Windows path below instead of panicking on
+    // the `argv[0]` reads in the per-OS unix arms.
+    if argv.is_empty() {
+        return Err(crate::CrateError::FileNotFound);
+    }
+    #[cfg(unix)]
+    // SAFETY: argv strings are owned `ZBox`es (NUL-terminated) kept alive in
+    // `cargs` for the duration of the spawn; `ptrs`/`environ` are null-
+    // terminated `*const c_char` arrays as required by `posix_spawn_bun` /
+    // `posix_spawnp`. `waitpid` is passed a valid `&mut c_int` out-param.
+    unsafe {
+        let cargs: Vec<ZBox> = argv
+            .iter()
+            .map(|a| ZBox::from_vec_with_nul(a.as_ref().to_vec()))
+            .collect();
+        let mut ptrs: Vec<*const core::ffi::c_char> = cargs.iter().map(|z| z.as_ptr()).collect();
+        ptrs.push(core::ptr::null());
+
+        let environ = c_environ();
+
+        // Linux/FreeBSD: route through Bun's vfork-based posix_spawn_bun.
+        // It uses execve (no PATH search), so resolve argv[0] via $PATH first
+        // to preserve the `posix_spawnp`-like contract callers expect (e.g.
+        // crash_handler spawning `llvm-symbolizer` by bare name).
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let pid: libc::pid_t = {
+            let arg0 = argv[0].as_ref();
+            let mut pathbuf = PathBuffer::ZEROED;
+            let exe: *const core::ffi::c_char = if crate::strings::contains_char(arg0, b'/') {
+                // Contains a separator → use as-is (execve resolves relative
+                // to cwd, matching posix_spawnp semantics for non-bare names).
+                ptrs[0]
+            } else {
+                let path_env = getenv_z(crate::zstr!("PATH")).unwrap_or(b"");
+                match which(&mut pathbuf, path_env, b".", arg0) {
+                    Some(z) => z.as_ptr(),
+                    None => return Err(crate::CrateError::FileNotFound),
+                }
+            };
+
+            // dup2(n, n) for fds 0..=2 — posix_spawn_bun's Dup2 same-fd path
+            // clears CLOEXEC and bumps the close-range floor past stdio. An
+            // empty actions list would start the close-range at fd 1.
+            // StdinBehavior::Ignore swaps the fd-0 action for an Open of
+            // /dev/null (posix_spawn_bun: open(path, flags, mode) → dup2 onto
+            // fds[0]).
+            let mut inherit_stdio: [spawn_ffi::Action; 3] =
+                core::array::from_fn(|fd| spawn_ffi::Action {
+                    kind: spawn_ffi::FileActionType::Dup2,
+                    fds: [fd as core::ffi::c_int, fd as core::ffi::c_int],
+                    ..Default::default()
+                });
+            if stdin == StdinBehavior::Ignore {
+                inherit_stdio[0] = spawn_ffi::Action {
+                    kind: spawn_ffi::FileActionType::Open,
+                    path: c"/dev/null".as_ptr(),
+                    fds: [0, 0],
+                    flags: libc::O_RDONLY,
+                    mode: 0,
+                };
+            }
+            let req = spawn_ffi::BunSpawnRequest {
+                actions: spawn_ffi::ActionsList {
+                    ptr: inherit_stdio.as_ptr(),
+                    len: inherit_stdio.len(),
+                },
+                ..Default::default()
+            };
+            let mut pid: core::ffi::c_int = 0;
+            // SAFETY: exe/ptrs/environ are NUL-terminated; req layout matches C.
+            let rc = spawn_ffi::posix_spawn_bun(
+                &raw mut pid,
+                exe,
+                &raw const req,
+                core::ptr::null(),
+                ptrs.as_ptr(),
+                environ,
+            );
+            if rc != 0 {
+                return Err(crate::CrateError::Unexpected);
+            }
+            pid as libc::pid_t
+        };
+        // macOS: Apple's posix_spawnp is a kernel fast-path (no fork); keep it
+        // for the non-PTY inherit case. PTY spawns go through spawn_sys.
+        #[cfg(target_os = "macos")]
+        let pid: libc::pid_t = {
+            struct FileActions(libc::posix_spawn_file_actions_t);
+            impl Drop for FileActions {
+                fn drop(&mut self) {
+                    // SAFETY: `posix_spawn_file_actions_init` made it.
+                    unsafe { libc::posix_spawn_file_actions_destroy(&raw mut self.0) };
+                }
+            }
+            // StdinBehavior::Ignore → file action opening /dev/null onto fd 0;
+            // stdout/stderr stay inherited.
+            let actions = if stdin == StdinBehavior::Ignore {
+                let mut actions = core::ptr::null_mut();
+                if libc::posix_spawn_file_actions_init(&raw mut actions) != 0 {
+                    return Err(crate::CrateError::Unexpected);
+                }
+                let mut actions = FileActions(actions);
+                let rc = libc::posix_spawn_file_actions_addopen(
+                    &raw mut actions.0,
+                    0,
+                    c"/dev/null".as_ptr(),
+                    libc::O_RDONLY,
+                    0,
+                );
+                if rc != 0 {
+                    return Err(crate::CrateError::Unexpected);
+                }
+                Some(actions)
+            } else {
+                None
+            };
+            let mut pid: libc::pid_t = 0;
+            let rc = libc::posix_spawnp(
+                &raw mut pid,
+                ptrs[0],
+                actions
+                    .as_ref()
+                    .map_or(core::ptr::null(), |it| &raw const it.0),
+                core::ptr::null(),
+                ptrs.as_ptr().cast::<*mut core::ffi::c_char>(),
+                environ.cast::<*mut core::ffi::c_char>(),
+            );
+            if rc != 0 {
+                return Err(crate::CrateError::Unexpected);
+            }
+            pid
+        };
+        // Android: bionic only added posix_spawnp at API 28 and the `libc`
+        // crate doesn't bind it for `target_os = "android"`; bun-spawn.cpp is
+        // gated to LINUX/DARWIN/FREEBSD. Fall back to fork+execvp.
+        #[cfg(target_os = "android")]
+        let pid: libc::pid_t = {
+            let _ = environ;
+            let pid = libc::fork();
+            if pid < 0 {
+                let _ = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                return Err(crate::CrateError::Unexpected);
+            }
+            if pid == 0 {
+                // Child. execvp inherits stdio + environ, which is exactly the
+                // "inherit" contract this helper promises. On failure, _exit
+                // (no destructors / atexit hooks in a forked child).
+                if stdin == StdinBehavior::Ignore {
+                    // StdinBehavior::Ignore: fd 0 ← /dev/null.
+                    let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                    if devnull < 0 || libc::dup2(devnull, 0) < 0 {
+                        libc::_exit(127);
+                    }
+                    if devnull != 0 {
+                        libc::close(devnull);
+                    }
+                }
+                libc::execvp(ptrs[0], ptrs.as_ptr());
+                libc::_exit(127);
+            }
+            pid
+        };
+        // Other unix (e.g. NetBSD/OpenBSD if ever targeted): not a Bun
+        // platform. Fail loudly rather than silently fork.
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "macos",
+            target_os = "android",
+        )))]
+        let pid: libc::pid_t = {
+            let _ = (&ptrs, environ, stdin);
+            return Err(crate::CrateError::Unexpected);
+        };
+
+        let mut status: i32 = 0;
+        loop {
+            let r = libc::waitpid(pid, &raw mut status, 0);
+            if r == -1 {
+                let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                if e == libc::EINTR {
+                    continue;
+                }
+                return Err(crate::CrateError::Unexpected);
+            }
+            break;
+        }
+        let code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            -1
+        };
+        Ok(SpawnStatus { code })
+    }
+    #[cfg(windows)]
+    {
+        // Route through `std::process::Command` (CreateProcessW, no event
+        // loop) with inherited stdio — see spawn/lib.rs:307 for the
+        // PORTING.md rationale on why off-loop spawns may bypass bun_spawn on
+        // Windows. Do NOT return `Unexpected` here: that bubbles up as
+        // `error: An unknown error occurred (Unexpected)` and fails every
+        // `bun init` invocation on Windows (test/cli/init/init.test.ts).
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        // argv is WTF-8 (selfExePath etc.); decode to WTF-16 for CreateProcessW.
+        fn to_os(b: &[u8]) -> OsString {
+            let mut wbuf = vec![0u16; b.len() + 1];
+            let n = crate::strings::convert_utf8_to_utf16_in_buffer(&mut wbuf, b).len();
+            OsString::from_wide(&wbuf[..n])
+        }
+
+        let mut iter = argv.iter();
+        let argv0 = iter.next().ok_or(crate::CrateError::FileNotFound)?;
+        let mut cmd = std::process::Command::new(to_os(argv0.as_ref()));
+        for arg in iter {
+            cmd.arg(to_os(arg.as_ref()));
+        }
+        // Inherit stdio + environ (Command default).
+        // StdinBehavior::Ignore → NUL device.
+        if stdin == StdinBehavior::Ignore {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        let status = cmd.status().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => crate::CrateError::FileNotFound,
+            std::io::ErrorKind::PermissionDenied => crate::CrateError::AccessDenied,
+            _ => crate::CrateError::Unexpected,
+        })?;
+        let code = status.code().unwrap_or(-1);
+        Ok(SpawnStatus { code })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (argv, stdin);
+        Err(crate::CrateError::Unexpected)
+    }
+}
+
+// ── Timespec ──────────────────────────────────────────────────────────────
+// `bun.timespec` — `#[repr(C)] { sec: i64, nsec: i64 }`.
+// CANONICAL — the `bun` facade re-exports this as `bun::timespec`; do NOT
+// re-port this struct elsewhere. The two `bun_sys::{linux,posix}::timespec`
+// shims are DIFFERENT types (kernel/libc timespec layouts)
+// for syscall ABI and intentionally do NOT alias this.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+impl_pod!(Timespec);
+
+/// Lowercase alias (`bun.timespec`).
+#[allow(non_camel_case_types)]
+pub type timespec = Timespec;
+
+impl Timespec {
+    pub const EPOCH: Timespec = Timespec { sec: 0, nsec: 0 };
+    const NS_PER_S: i64 = crate::time::NS_PER_S as i64;
+    const NS_PER_MS: i64 = crate::time::NS_PER_MS as i64;
+
+    #[inline]
+    pub fn eql(&self, other: &Timespec) -> bool {
+        self == other
+    }
+
+    /// `self - other`. Mimics C wrapping behaviour.
+    pub fn duration(&self, other: &Timespec) -> Timespec {
+        let mut sec = self.sec.wrapping_sub(other.sec);
+        let mut nsec = self.nsec.wrapping_sub(other.nsec);
+        if nsec < 0 {
+            sec = sec.wrapping_sub(1);
+            nsec = nsec.wrapping_add(Self::NS_PER_S);
+        }
+        Timespec { sec, nsec }
+    }
+
+    pub fn order(&self, other: &Timespec) -> core::cmp::Ordering {
+        match self.sec.cmp(&other.sec) {
+            core::cmp::Ordering::Equal => self.nsec.cmp(&other.nsec),
+            o => o,
+        }
+    }
+
+    /// Nanoseconds (saturating at `u64::MAX`).
+    pub fn ns(&self) -> u64 {
+        if self.sec <= 0 {
+            return self.nsec.max(0) as u64;
+        }
+        let s_ns = (self.sec as u64).saturating_mul(Self::NS_PER_S as u64);
+        // Saturates at i64::MAX (not u64::MAX) on overflow.
+        s_ns.checked_add(self.nsec.max(0) as u64)
+            .unwrap_or(i64::MAX as u64)
+    }
+
+    /// Milliseconds (signed, wrapping).
+    #[inline]
+    pub fn ms(&self) -> i64 {
+        self.sec
+            .wrapping_mul(1000)
+            .wrapping_add(self.nsec.div_euclid(Self::NS_PER_MS))
+    }
+    #[inline]
+    pub fn ms_unsigned(&self) -> u64 {
+        self.ns() / Self::NS_PER_MS as u64
+    }
+
+    #[inline]
+    pub fn greater(&self, other: &Timespec) -> bool {
+        self.order(other).is_gt()
+    }
+
+    pub fn add_ms(&self, interval: i64) -> Timespec {
+        let sec_inc = interval / 1000;
+        let nsec_inc = (interval % 1000) * Self::NS_PER_MS;
+        let mut t = *self;
+        t.sec = t.sec.wrapping_add(sec_inc);
+        t.nsec = t.nsec.wrapping_add(nsec_inc);
+        if t.nsec >= Self::NS_PER_S {
+            t.sec = t.sec.wrapping_add(1);
+            t.nsec -= Self::NS_PER_S;
+        }
+        t
+    }
+
+    /// Advance by a fractional millisecond count, preserving sub-ms precision
+    /// as nanoseconds (matches sinon/fake-timers `tick(msFloat)` semantics).
+    pub fn add_ms_float(&self, interval_ms: f64) -> Timespec {
+        const MS_PER_S: i64 = 1000;
+        let ns_per_ms_f = Self::NS_PER_MS as f64;
+        let mut t = *self;
+        let ms_inc = interval_ms.floor() as i64;
+        // nanoRemainder: floor((msFloat * 1e6) % 1e6)
+        let nsec_inc = (interval_ms * ns_per_ms_f).rem_euclid(ns_per_ms_f).floor() as i64;
+        let sec_inc = ms_inc / MS_PER_S;
+        let ms_remainder = ms_inc.rem_euclid(MS_PER_S);
+        t.sec = t.sec.wrapping_add(sec_inc);
+        t.nsec = t
+            .nsec
+            .wrapping_add(ms_remainder * Self::NS_PER_MS + nsec_inc);
+        if t.nsec >= Self::NS_PER_S {
+            t.sec = t.sec.wrapping_add(1);
+            t.nsec -= Self::NS_PER_S;
+        } else if t.nsec < 0 {
+            t.sec = t.sec.wrapping_sub(1);
+            t.nsec += Self::NS_PER_S;
+        }
+        t
+    }
+
+    /// `bun.timespec.orderIgnoreEpoch` — EPOCH = "no timeout", treated as +∞.
+    pub fn order_ignore_epoch(a: Timespec, b: Timespec) -> core::cmp::Ordering {
+        if a == b {
+            return core::cmp::Ordering::Equal;
+        }
+        if a == Self::EPOCH {
+            return core::cmp::Ordering::Greater;
+        }
+        if b == Self::EPOCH {
+            return core::cmp::Ordering::Less;
+        }
+        a.order(&b)
+    }
+    /// `bun.timespec.minIgnoreEpoch`.
+    #[inline]
+    pub fn min_ignore_epoch(self, b: Timespec) -> Timespec {
+        if Self::order_ignore_epoch(self, b).is_lt() {
+            self
+        } else {
+            b
+        }
+    }
+
+    /// Construct from a signed nanosecond count. Euclidean division keeps
+    /// `nsec ∈ [0, 1e9)` for negative inputs so `ns()`/`order()` round-trip.
+    #[inline]
+    pub(crate) const fn from_ns(ns: i64) -> Timespec {
+        Timespec {
+            sec: ns.div_euclid(Self::NS_PER_S),
+            nsec: ns.rem_euclid(Self::NS_PER_S),
+        }
+    }
+
+    /// Monotonic clock (`CLOCK_MONOTONIC` / QPC). Boot-relative on every
+    /// platform; never compare against wall-clock epoch. Fake-timers override
+    /// via `mock_time::set` / `mock_time::clear`.
+    #[inline]
+    pub fn now(mode: TimespecMockMode) -> Timespec {
+        if matches!(mode, TimespecMockMode::AllowMockedTime) {
+            if let Some(ns) = mock_time::get() {
+                return Timespec::from_ns(ns);
+            }
+        }
+        Self::now_real()
+    }
+    /// Convenience for `now(AllowMockedTime)` (downstream short-name).
+    #[inline]
+    pub fn now_allow_mocked_time() -> Timespec {
+        Self::now(TimespecMockMode::AllowMockedTime)
+    }
+
+    fn now_real() -> Timespec {
+        #[cfg(unix)]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            Timespec {
+                sec: ts.tv_sec,
+                nsec: ts.tv_nsec,
+            }
+        }
+        #[cfg(windows)]
+        {
+            // QPC via the c-bindings.cpp shim: the same clock as WTF::MonotonicTime::now.
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            clock_gettime_monotonic(&mut sec, &mut nsec);
+            Timespec { sec, nsec }
+        }
+    }
+
+    /// The monotonic clock as of the kernel's last timer tick on Linux, so 1 to 10 ms behind [`Timespec::now`] at a fifth of the cost.
+    pub fn now_coarse() -> Timespec {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) == 0 {
+                return Timespec {
+                    sec: ts.tv_sec,
+                    nsec: ts.tv_nsec,
+                };
+            }
+        }
+        Self::now_real()
+    }
+
+    #[inline]
+    pub fn since_now(&self, mode: TimespecMockMode) -> u64 {
+        Self::now(mode).duration(self).ns()
+    }
+    #[inline]
+    pub fn ms_from_now(mode: TimespecMockMode, interval: i64) -> Timespec {
+        Self::now(mode).add_ms(interval)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimespecMockMode {
+    AllowMockedTime,
+    ForceRealTime,
+}
+
+/// Mocked-time storage. The data lives at T0 so `Timespec::now` reads it
+/// directly; the test-runner (`useFakeTimers`) writes via `set`/`clear`
+/// from `bun_runtime::test_runner::timers::FakeTimers`. Thread-local, like
+/// each VM's fake timer heap.
+pub mod mock_time {
+    use core::cell::Cell;
+
+    thread_local! {
+        static MOCKED_TIME_NS: Cell<Option<i64>> = const { Cell::new(None) };
+        /// Mocked wall-clock `Date.now()` in ms.
+        static MOCKED_WALL_MS: Cell<Option<f64>> = const { Cell::new(None) };
+    }
+
+    /// Set the mocked monotonic time (nanoseconds). Called by fake-timers.
+    #[inline]
+    pub fn set(ns: i64) {
+        MOCKED_TIME_NS.set(Some(ns));
+    }
+    /// Clear the mocked time so `Timespec::now(AllowMockedTime)` reads the
+    /// real clock again.
+    #[inline]
+    pub fn clear() {
+        MOCKED_TIME_NS.set(None);
+    }
+    /// Current mocked time, or `None` if not mocked.
+    #[inline]
+    pub fn get() -> Option<i64> {
+        MOCKED_TIME_NS.get()
+    }
+    /// Set the mocked wall-clock time (`Date.now()` in ms). Called by
+    /// fake-timers alongside `set` so calendar-based consumers and the
+    /// monotonic timer heap move through the same mock.
+    #[inline]
+    pub fn set_wall_ms(ms: f64) {
+        MOCKED_WALL_MS.set(Some(ms));
+    }
+    /// Clear the mocked wall-clock time.
+    #[inline]
+    pub fn clear_wall() {
+        MOCKED_WALL_MS.set(None);
+    }
+    /// Current mocked wall-clock time in ms, or `None` if not mocked.
+    #[inline]
+    pub(crate) fn wall_ms() -> Option<f64> {
+        MOCKED_WALL_MS.get()
+    }
+}
+
+// ── f16 ───────────────────────────────────────────────────────────────────
+// IEEE-754 binary16. Rust's `f16` is still nightly-only,
+// so model it as a transparent `u16` bit-container with `f64` widening for the
+// one hot caller (ConsoleObject Float16Array printing). PERF: scalar
+// soft-float decode; revisit once `core::f16` stabilizes.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct f16(pub(crate) u16);
+
+impl f16 {
+    /// Widen to `f64` (exact).
+    pub(crate) fn to_f64(self) -> f64 {
+        let h = self.0 as u32;
+        let sign = (h >> 15) & 1;
+        let exp = (h >> 10) & 0x1F;
+        let frac = h & 0x3FF;
+        let signf = if sign != 0 { -1.0 } else { 1.0 };
+        if exp == 0 {
+            if frac == 0 {
+                return signf * 0.0;
+            }
+            // subnormal: 2^-14 * (frac / 1024)
+            return signf * (frac as f64) * 2.0_f64.powi(-24);
+        }
+        if exp == 0x1F {
+            return if frac == 0 {
+                signf * f64::INFINITY
+            } else {
+                f64::NAN
+            };
+        }
+        signf * (1.0 + (frac as f64) / 1024.0) * 2.0_f64.powi(exp as i32 - 15)
+    }
+}
+impl From<f16> for f64 {
+    #[inline]
+    fn from(h: f16) -> f64 {
+        h.to_f64()
+    }
+}
+impl From<f16> for f32 {
+    #[inline]
+    fn from(h: f16) -> f32 {
+        h.to_f64() as f32
+    }
+}
+impl_pod!(f16);
+impl core::fmt::Display for f16 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.to_f64().fmt(f)
+    }
+}
+
+// ── perf ──────────────────────────────────────────────────────────────────
+// `bun.perf`. The Linux ftrace backend is
+// libc-only, so it folds in directly and `bun_core::perf::trace("X")` is real
+// instrumentation on Linux. macOS: signposts wrap `Bun__signpost_emit`
+// (c-bindings.cpp) which keys on the codegen `PerfEvent` int — that table
+// lives in `bun_perf` (T2, owns generated_perf_trace_events), so T0 reports
+// disabled on macOS. **No functional divergence today**: `bun_perf`'s Darwin
+// arm currently routes through the `bun_sys::darwin::os_log::signpost::Interval`
+// stub whose `end()` is a no-op, so neither tier emits signposts yet. When
+// `Bun__signpost_emit` is wired, callers above T0 use `bun_perf::trace`; T0
+// callsites (audited r5) are bundler/parser hot paths where Linux ftrace is
+// the profiling target. Windows/other platforms are no-ops.
+pub mod perf {
+    use crate::{AtomicTriState, TriState};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::Ordering;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::sync::Once;
+
+    /// Per-span state returned by `trace()`. `end()` is idempotent; `Drop`
+    /// calls it so `let _t = trace("x");` works as a scope guard.
+    #[must_use = "bind to a local (`let _t = perf::trace(..)`) so the span has nonzero duration"]
+    pub struct Ctx {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        linux: Option<Linux>,
+    }
+    impl Ctx {
+        pub(crate) const DISABLED: Ctx = Ctx {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            linux: None,
+        };
+        #[inline]
+        pub fn end(&mut self) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(l) = self.linux.take() {
+                l.end();
+            }
+        }
+    }
+    impl Drop for Ctx {
+        #[inline]
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    // Tri-state so the disabled fast path is a single Relaxed load (this sits
+    // on every `trace()` call across the bundler/parser hot paths). The flag
+    // is write-once-at-init so Relaxed is sufficient; a benign init race just
+    // re-runs the env probe.
+    static IS_ENABLED: AtomicTriState = AtomicTriState::unknown();
+
+    #[cold]
+    fn is_enabled_init() -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let on = crate::env_var::feature_flag::BUN_TRACE
+            .get()
+            .unwrap_or(false)
+            && Linux::is_supported();
+        // macOS: os_signpost requires `bun_sys::darwin::OSLog` (above T0).
+        // **`bun_perf` is the canonical entry point** (it drives both the
+        // ftrace and signpost backends via `PerfEvent`); `bun_core::perf` is
+        // the T0 subset for low-tier callers that cannot reach `bun_perf` and
+        // only need Linux ftrace. T0 therefore reports disabled on macOS.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let on = false;
+        IS_ENABLED.store(
+            if on { TriState::Yes } else { TriState::No },
+            Ordering::Relaxed,
+        );
+        on
+    }
+
+    #[inline]
+    pub(crate) fn is_enabled() -> bool {
+        match IS_ENABLED.load(Ordering::Relaxed) {
+            TriState::No => false,
+            TriState::Yes => true,
+            TriState::Unknown => is_enabled_init(),
+        }
+    }
+
+    /// Single source of truth for the Linux ftrace FFI decls (defined in
+    /// `src/jsc/bindings/linux_perf_tracing.cpp`). Re-exported so `bun_perf`
+    /// (the canonical signpost/ftrace entry point) imports these instead of
+    /// re-declaring them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub mod sys {
+        unsafe extern "C" {
+            /// No preconditions; returns 0/1 based on tracefs availability.
+            pub safe fn Bun__linux_trace_init() -> core::ffi::c_int;
+            pub fn Bun__linux_trace_emit(
+                event_name: *const core::ffi::c_char,
+                duration_ns: i64,
+            ) -> core::ffi::c_int;
+        }
+    }
+
+    /// `bun.perf.trace("Event.name")`. Emits an ftrace span on Linux when
+    /// `BUN_TRACE=1`; no-op elsewhere (macOS signposts live in `bun_perf`).
+    #[inline]
+    pub fn trace(name: &'static str) -> Ctx {
+        if !is_enabled() {
+            let _ = name;
+            return Ctx::DISABLED;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            return Ctx {
+                linux: Some(Linux::init(name)),
+            };
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = name;
+            Ctx::DISABLED
+        }
+    }
+
+    // ── Linux ftrace backend (folded from src/perf/lib.rs) ────────────────
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    struct Linux {
+        start_time: u64,
+        name: &'static str,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl Linux {
+        fn is_supported() -> bool {
+            static INIT_ONCE: Once = Once::new();
+            static IS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+            INIT_ONCE.call_once(|| {
+                let r = sys::Bun__linux_trace_init();
+                IS_INITIALIZED.store(r != 0, Ordering::Relaxed);
+            });
+            IS_INITIALIZED.load(Ordering::Relaxed)
+        }
+        #[inline]
+        fn init(name: &'static str) -> Self {
+            Self {
+                start_time: crate::Timespec::now(crate::TimespecMockMode::ForceRealTime).ns(),
+                name,
+            }
+        }
+        fn end(self) {
+            if !Self::is_supported() {
+                return;
+            }
+            let duration = crate::Timespec::now(crate::TimespecMockMode::ForceRealTime)
+                .ns()
+                .saturating_sub(self.start_time);
+            // The FFI wants a NUL-terminated name. Build a small
+            // stack CString from the &'static str literal.
+            let mut buf = [0u8; 96];
+            let n = self.name.len().min(buf.len() - 1);
+            buf[..n].copy_from_slice(&self.name.as_bytes()[..n]);
+            // SAFETY: FFI; pointer is NUL-terminated within `buf`.
+            let _ = unsafe {
+                sys::Bun__linux_trace_emit(
+                    buf.as_ptr().cast::<core::ffi::c_char>(),
+                    i64::try_from(duration).unwrap_or(i64::MAX),
+                )
+            };
+        }
+    }
+}
+
+// ── form_data ─────────────────────────────────────────────────────────────
+// `bun.FormData.{Encoding, getBoundary}`.
+// The JSC-touching parts (`toJS`, the field map,
+// multipart parser) stay in `bun_runtime::webcore::form_data`; T0 owns only
+// the encoding-detection types so `Request`/`Response`/`Body` can name them
+// without a runtime→core cycle. Per PORTING.md §JSC: `to_js` is an extension
+// method that lives in the higher-tier crate.
+pub mod form_data {
+    /// `FormData.Encoding` — `union(enum) { URLEncoded, Multipart: []const u8 }`.
+    /// `Multipart` owns its boundary (the Box moves in directly).
+    #[derive(Debug)]
+    pub enum Encoding {
+        URLEncoded,
+        /// boundary
+        Multipart(Box<[u8]>),
+    }
+
+    impl Encoding {
+        pub fn get(content_type: &[u8]) -> Option<Encoding> {
+            // RFC 2045 §5.1 / RFC 7231 §3.1.1.1: media type and subtype are
+            // case-insensitive.
+            if crate::strings_impl::contains_case_insensitive_ascii(
+                content_type,
+                b"application/x-www-form-urlencoded",
+            ) {
+                return Some(Encoding::URLEncoded);
+            }
+            if !crate::strings_impl::contains_case_insensitive_ascii(
+                content_type,
+                b"multipart/form-data",
+            ) {
+                return None;
+            }
+            let boundary = get_boundary(content_type)?;
+            Some(Encoding::Multipart(Box::from(boundary)))
+        }
+    }
+
+    /// `FormData.getBoundary` — borrow the `boundary=` value out of a
+    /// `Content-Type` header. Returns `None` on malformed quoting.
+    ///
+    /// Parameters are `;`-delimited per RFC 7231 and the parameter *name* must
+    /// be exactly `boundary`, so a different parameter (`xboundary=FAKE`) or a
+    /// `boundary=` substring inside another parameter's value is not picked up
+    /// by an unanchored substring search. A `;` inside a quoted parameter
+    /// value (RFC 7230 quoted-string, `\` escapes the next byte) does not
+    /// delimit parameters.
+    pub fn get_boundary(content_type: &[u8]) -> Option<&[u8]> {
+        let mut rest = content_type;
+        loop {
+            let semi = index_of_unquoted_semicolon(rest)?;
+            rest = &rest[semi + 1..];
+            let param = crate::strings_impl::trim_left(rest, b" \t");
+            // RFC 2045 §5.1: parameter attribute names are case-insensitive;
+            // the `=` value is matched byte-exact (the boundary delimiter in
+            // the body must match it verbatim).
+            let Some(eq) = crate::strings::index_of_char_usize(param, b'=') else {
+                continue;
+            };
+            if !param[..eq].eq_ignore_ascii_case(b"boundary") {
+                continue;
+            }
+            let begin = &param[eq + 1..];
+            if begin.is_empty() {
+                return None;
+            }
+            let end = crate::strings::index_of_char_usize(begin, b';').unwrap_or(begin.len());
+            if begin[0] == b'"' {
+                if end > 1 && begin[end - 1] == b'"' {
+                    return Some(&begin[1..end - 1]);
+                }
+                // Opening quote with no matching closing quote — malformed.
+                return None;
+            }
+            return Some(&begin[..end]);
+        }
+    }
+
+    /// Index of the next `;` in `s` that is not inside an RFC 7230
+    /// quoted-string (`\` escapes the following byte inside quotes).
+    fn index_of_unquoted_semicolon(s: &[u8]) -> Option<usize> {
+        let mut in_quotes = false;
+        let mut i = 0;
+        while i < s.len() {
+            match s[i] {
+                b'"' => in_quotes = !in_quotes,
+                b'\\' if in_quotes => i += 1,
+                b';' if !in_quotes => return Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+}
+/// `bun.FormData` — capitalized namespace alias.
+pub use form_data as FormData;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_terminate_writes_the_nul() {
+        let mut bytes = *b"abc";
+        let string = ZStr::nul_terminate(&mut bytes, 2);
+        assert_eq!(string.as_bytes_with_nul(), b"ab\0");
+    }
+
+    #[test]
+    fn from_slice_until_nul_ends_at_the_first_nul() {
+        let bytes = |slice| ZStr::from_slice_until_nul(slice).map(ZStr::as_bytes_with_nul);
+        assert_eq!(bytes(b"ab\0c\0"), Some(&b"ab\0"[..]));
+        assert_eq!(bytes(b"ab"), None);
+        assert_eq!(bytes(b""), None);
+    }
+
+    #[test]
+    fn substring_keeps_the_nul() {
+        assert_eq!(zstr!("abc").substring(1).as_bytes_with_nul(), b"bc\0");
+        assert_eq!(zstr!("abc").substring(3).as_bytes_with_nul(), b"\0");
+        assert_eq!(WStr::from_buf(&[1, 2, 0], 2).substring(1).as_slice(), [2]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn substring_refuses_a_start_past_the_end() {
+        zstr!("abc").substring(4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn nul_terminate_refuses_a_full_buffer() {
+        ZStr::nul_terminate(&mut [b'a'], 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn from_buf_refuses_a_length_past_the_end() {
+        ZStr::from_buf(&b"ab\0"[..2], 2);
+    }
+
+    #[test]
+    #[should_panic]
+    fn from_buf_refuses_a_string_without_an_end() {
+        ZStr::from_buf(b"ab", 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn from_slice_with_nul_refuses_an_empty_slice() {
+        ZStr::from_slice_with_nul(b"");
+    }
+}

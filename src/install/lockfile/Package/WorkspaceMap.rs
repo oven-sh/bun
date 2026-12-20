@@ -1,0 +1,614 @@
+use bstr::BStr;
+use bun_alloc::Arena; // bumpalo::Bump re-export
+use bun_ast as js_ast;
+use bun_collections::StringArrayHashMap;
+use bun_core::strings;
+use bun_glob as glob;
+use bun_paths as path;
+use bun_paths::Path;
+
+use super::DependencyGroup;
+use crate::lockfile_real::{Lockfile, pruned_workspaces};
+use crate::package_manager::workspace_package_json_cache::{
+    GetJSONOptions, WorkspacePackageJSONCache,
+};
+use crate::package_manager::workspace_selection::{NegatedWorkspaces, workspaces_entry};
+
+bun_output::declare_scope!(Lockfile, hidden);
+
+pub(crate) struct WorkspaceMap {
+    map: Map,
+    /// Relative dirs of nameless members that declare dependencies, for `warn_skipped`.
+    skipped_with_dependencies: Vec<Box<[u8]>>,
+}
+
+type Map = StringArrayHashMap<Entry>;
+
+pub struct Entry {
+    pub(crate) name: Box<[u8]>,
+    pub(crate) version: Option<Box<[u8]>>,
+    /// `"installConfig": { "hoistingLimits": "workspaces" }` — this workspace's
+    /// node_modules must be self-contained (see `Lockfile::self_contained_workspaces`).
+    pub(crate) hoisting_limits: bool,
+    /// An `installConfig.hoistingLimits` value other than "workspaces" or "none", kept so
+    /// the caller can warn about it (outside `process_names_array`'s log window).
+    pub(crate) unsupported_hoisting_limits: Option<Box<[u8]>>,
+    /// Whether the glob walk followed a symlink to reach this workspace's folder. `None` means no
+    /// walk could tell, so the code that needs the answer has to check the disk.
+    pub(crate) is_behind_link: Option<bool>,
+}
+
+impl WorkspaceMap {
+    pub(crate) fn init() -> WorkspaceMap {
+        WorkspaceMap {
+            map: Map::default(),
+            skipped_with_dependencies: Vec::new(),
+        }
+    }
+
+    pub(crate) fn warn_skipped(&self, log: &bun_ast::Log) {
+        for dir in &self.skipped_with_dependencies {
+            log.add_warning_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "skipping workspace \"{}\": package.json has no \"name\"",
+                    bun_core::fmt::escape_control_chars(dir)
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn keys(&self) -> &[Box<[u8]>] {
+        self.map.keys()
+    }
+
+    pub(crate) fn values(&self) -> &[Entry] {
+        self.map.values()
+    }
+
+    /// Mark the workspaces listed in the root manifest's `workspaces.selfContained`
+    /// (by relative path or by package name) as self-contained. Returns the entries
+    /// that matched no workspace, for the caller to warn about.
+    pub(crate) fn mark_self_contained<'l>(&mut self, list: &[&'l [u8]]) -> Vec<&'l [u8]> {
+        let keys: Vec<Box<[u8]>> = self.map.keys().to_vec();
+        let mut matched = vec![false; list.len()];
+        for (i, entry) in self.map.values_mut().iter_mut().enumerate() {
+            let path = strings::without_trailing_slash(&keys[i]);
+            for (j, item) in list.iter().enumerate() {
+                let item = strings::without_trailing_slash(item);
+                let item = item.strip_prefix(b"./").unwrap_or(item);
+                if item == path || item == &*entry.name {
+                    entry.hoisting_limits = true;
+                    matched[j] = true;
+                }
+            }
+        }
+        list.iter()
+            .zip(matched)
+            .filter(|(_, m)| !m)
+            .map(|(item, _)| *item)
+            .collect()
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.map.count()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &[u8]) -> Option<&Entry> {
+        self.map.get(key)
+    }
+
+    /// `key` is the member's directory relative to the workspace root.
+    fn insert(&mut self, key: &[u8], value: Entry) {
+        self.map.put(key, value)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NamesArray<'a> {
+    Mutable(&'a js_ast::E::Array),
+    Immutable(&'a js_ast::E::ArrayJSON, bun_ast::Loc),
+}
+
+impl<'a> NamesArray<'a> {
+    pub(crate) fn from_expr(expr: &'a js_ast::Expr, value_loc: bun_ast::Loc) -> Option<Self> {
+        match &expr.data {
+            js_ast::ExprData::EArray(arr) => Some(NamesArray::Mutable(arr.get())),
+            js_ast::ExprData::EArrayJSON(arr) => Some(NamesArray::Immutable(arr.get(), value_loc)),
+            _ => None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            NamesArray::Mutable(arr) => arr.items.len(),
+            NamesArray::Immutable(arr, _) => arr.items().len(),
+        }
+    }
+
+    fn item_str<'s>(&'s self, i: usize, scratch: &'s Arena) -> Option<&'s [u8]> {
+        match self {
+            NamesArray::Mutable(arr) => arr.slice()[i].as_string(scratch),
+            NamesArray::Immutable(arr, _) => arr.items()[i].as_str(),
+        }
+    }
+
+    fn item_loc(&self, source: &bun_ast::Source, i: usize) -> bun_ast::Loc {
+        match self {
+            NamesArray::Mutable(arr) => arr.slice()[i].loc,
+            NamesArray::Immutable(_, array_loc) => {
+                crate::bun_json::array_item_loc(&source.contents, *array_loc, i)
+                    .unwrap_or(*array_loc)
+            }
+        }
+    }
+}
+
+// What to do with a listed (non-glob) workspace whose package.json is missing.
+#[derive(Clone, Copy)]
+pub(crate) enum MissingWorkspace<'a> {
+    Error,
+    Skip,
+    SkipIfInLockfile(&'a Lockfile),
+    /// Like `Skip`, and also skips a workspace whose package.json is empty. `bun install` exits on
+    /// an empty package.json, but runtime auto-install must let the running program continue.
+    SkipEmptyToo,
+}
+
+/// Returns `None` if there's no usable `"name"`. Nothing could link to or resolve such a workspace,
+/// so it's skipped, like in pnpm and npm.
+fn process_workspace_name(
+    workspace_names: &mut WorkspaceMap,
+    json_cache: &mut WorkspacePackageJSONCache,
+    abs_package_json_path: &[u8],
+    dir: &[u8],
+    log: &bun_ast::Log,
+    missing_workspace: MissingWorkspace<'_>,
+) -> crate::Result<Option<Entry>> {
+    let workspace_json = json_cache
+        .get_with_path(
+            log,
+            abs_package_json_path,
+            GetJSONOptions {
+                init_reset_store: false,
+                guess_indentation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()?;
+    if workspace_json.source.contents.is_empty() {
+        if matches!(missing_workspace, MissingWorkspace::SkipEmptyToo) {
+            return Ok(None);
+        }
+        crate::package_manager_real::install_with_manager::exit_on_empty_package_json(
+            abs_package_json_path,
+        );
+    }
+
+    // Scratch arena for `as_string_cloned`;
+    // results are immediately boxed so the bump can drop at scope exit.
+    let scratch = Arena::new();
+
+    let name = match workspace_json.root.get(b"name") {
+        Some(name_expr) => name_expr
+            .as_string_cloned(&scratch)
+            .filter(|name| !name.is_empty()),
+        None => None,
+    };
+    let Some(name) = name else {
+        bun_output::scoped_log!(
+            Lockfile,
+            "processWorkspaceName({}) has no name, skipping",
+            BStr::new(abs_package_json_path)
+        );
+        let json = &workspace_json.root;
+        let declares_dependencies = DependencyGroup::FOUR.iter().any(|group| {
+            json.get(group.prop())
+                .is_some_and(|deps| deps.property_count() > 0)
+        });
+        // Overlapping patterns match the same directory more than once.
+        let skipped = &mut workspace_names.skipped_with_dependencies;
+        if declares_dependencies && !skipped.iter().any(|skipped| **skipped == *dir) {
+            skipped.push(dir.into());
+        }
+        return Ok(None);
+    };
+
+    let hoisting_limits: Option<Box<[u8]>> = workspace_json
+        .root
+        .get(b"installConfig")
+        .and_then(|c| c.get(b"hoistingLimits"))
+        .map(|h| match h.as_string_cloned(&scratch) {
+            Some(v) => Box::<[u8]>::from(v),
+            // present but not a string
+            None => Box::<[u8]>::from(&b"<non-string>"[..]),
+        });
+    let entry = Entry {
+        name: Box::<[u8]>::from(name),
+        hoisting_limits: hoisting_limits.as_deref() == Some(b"workspaces".as_slice()),
+        unsupported_hoisting_limits: match hoisting_limits {
+            // "none" is yarn's default: no limit, which is how every workspace hoists
+            Some(v) if !matches!(&*v, b"workspaces" | b"none") => Some(v),
+            _ => None,
+        },
+        version: 'brk: {
+            if let Some(version_expr) = workspace_json.root.get(b"version") {
+                if let Some(version) = version_expr.as_string_cloned(&scratch) {
+                    break 'brk Some(Box::<[u8]>::from(version));
+                }
+            }
+            break 'brk None;
+        },
+        is_behind_link: None,
+    };
+    bun_output::scoped_log!(
+        Lockfile,
+        "processWorkspaceName({}) = {}",
+        BStr::new(abs_package_json_path),
+        BStr::new(&entry.name)
+    );
+
+    Ok(Some(entry))
+}
+
+/// The absolute directory that the `workspaces` of `source` are relative to.
+pub(crate) fn package_json_dir<'a>(source: &bun_ast::Source<'a>) -> &'a [u8] {
+    path::dirname(source.path.text)
+        .unwrap_or_else(|| bun_resolver::fs::FileSystem::get().top_level_dir())
+}
+
+/// `err.path` is relative to `root_dir`, or absolute when the pattern is.
+#[cold]
+fn add_glob_error(
+    log: &bun_ast::Log,
+    source: &bun_ast::Source,
+    loc: bun_ast::Loc,
+    user_pattern: &[u8],
+    root_dir: &[u8],
+    err: &bun_sys::Error,
+) -> crate::Error {
+    let failed_path = Path::resolve(&[root_dir, &err.path]);
+    let _ = bun_ast::add_error_pretty!(
+        log,
+        Some(source),
+        loc,
+        "Failed to run workspace pattern <b>{}<r>: <b>{}<r> ({} \"{}\")",
+        bun_core::fmt::escape_control_chars(user_pattern),
+        BStr::new(err.name()),
+        <&'static str>::from(err.syscall),
+        bun_core::fmt::escape_control_chars(&failed_path),
+    );
+    crate::Error::InstallFailed
+}
+
+impl WorkspaceMap {
+    /// `"workspaces"` is an array, or an object with a `"packages"` array. Any other value means no
+    /// workspaces.
+    pub(crate) fn process_manifest(
+        &mut self,
+        json_cache: &mut WorkspacePackageJSONCache,
+        log: &bun_ast::Log,
+        manifest: &js_ast::Expr,
+        source: &bun_ast::Source,
+        missing_workspace: MissingWorkspace<'_>,
+    ) -> crate::Result<u32> {
+        let names = manifest.as_property(b"workspaces").and_then(|q| {
+            if q.expr.is_array() {
+                Some(q)
+            } else {
+                q.expr.as_property(b"packages")
+            }
+        });
+        let Some(q) = names else { return Ok(0) };
+        let Some(arr) = NamesArray::from_expr(&q.expr, super::value_loc_of(source, q.loc)) else {
+            return Ok(0);
+        };
+        self.process_names_array(json_cache, log, arr, source, q.loc, missing_workspace)
+    }
+
+    pub(crate) fn process_names_array(
+        &mut self,
+        json_cache: &mut WorkspacePackageJSONCache,
+        log: &bun_ast::Log,
+        arr: NamesArray<'_>,
+        source: &bun_ast::Source,
+        loc: bun_ast::Loc,
+        missing_workspace: MissingWorkspace<'_>,
+    ) -> crate::Result<u32> {
+        let workspace_names = self;
+        let item_count = arr.len();
+        if item_count == 0 {
+            return Ok(0);
+        }
+
+        let orig_msgs_len = log.msgs.len();
+
+        let mut workspace_globs: Vec<Box<[u8]>> = Vec::new();
+        let mut negated = NegatedWorkspaces::default();
+        let root_dir: &[u8] = package_json_dir(source);
+
+        let scratch = Arena::new();
+
+        for i in 0..item_count {
+            let Some(input_path) = arr.item_str(i, &scratch) else {
+                let _ = bun_ast::add_error_pretty!(
+                    log,
+                    Some(source),
+                    arr.item_loc(source, i),
+                    "Workspaces expects an array of strings, like:\n  <r><green>\"workspaces\"<r>: [\n    <green>\"path/to/package\"<r>\n  ]"
+                );
+                return Err(crate::Error::InvalidPackageJSON);
+            };
+
+            if matches!(input_path, b"" | b"." | b"./" | b".\\") {
+                continue;
+            }
+
+            let entry: &[u8] = &workspaces_entry(input_path);
+            if glob::detect_glob_syntax(entry) {
+                if !negated.take(input_path) {
+                    workspace_globs.push(entry.into());
+                }
+                continue;
+            }
+
+            let entry: &[u8] = &path::from_portable(entry);
+            let mut dir = Path::new();
+            let processed = match Path::resolve(&[root_dir, entry, b"package.json"]).check_len() {
+                Ok(abs_package_json_path) => {
+                    let abs_dir = path::dirname_or_root(&abs_package_json_path);
+                    dir = Path::relative(root_dir, abs_dir).into_portable();
+                    // skip root package.json
+                    if dir.is_empty() {
+                        continue;
+                    }
+
+                    process_workspace_name(
+                        workspace_names,
+                        json_cache,
+                        &abs_package_json_path,
+                        &dir,
+                        log,
+                        missing_workspace,
+                    )
+                }
+                Err(err) => Err(err.into()),
+            };
+
+            let workspace_entry = match processed {
+                Ok(processed) => processed,
+                Err(err) => {
+                    if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
+                        let tolerated = match missing_workspace {
+                            MissingWorkspace::Skip | MissingWorkspace::SkipEmptyToo => true,
+                            MissingWorkspace::Error => false,
+                            MissingWorkspace::SkipIfInLockfile(lockfile) => {
+                                pruned_workspaces::lockfile_lists_workspace_path(lockfile, &dir)
+                            }
+                        };
+                        if tolerated {
+                            continue;
+                        }
+                    }
+                    if err == crate::Error::Sys(bun_errno::SystemErrno::EISDIR)
+                        || err == crate::Error::Sys(bun_errno::SystemErrno::EPERM)
+                        || err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT)
+                    {
+                        let _ = log.add_error_fmt(
+                            Some(source),
+                            arr.item_loc(source, i),
+                            format_args!(
+                                "Workspace not found \"{}\"",
+                                bun_core::fmt::escape_control_chars(input_path)
+                            ),
+                        );
+                    } else {
+                        let _ = log.add_error_fmt(
+                            Some(source),
+                            arr.item_loc(source, i),
+                            format_args!(
+                                "{} reading package.json for workspace package \"{}\" from \"{}\"",
+                                err.name(),
+                                bun_core::fmt::escape_control_chars(input_path),
+                                BStr::new(root_dir),
+                            ),
+                        );
+                    }
+                    continue;
+                }
+            };
+
+            let Some(workspace_entry) = workspace_entry else {
+                continue;
+            };
+            workspace_names.insert(&dir, workspace_entry);
+        }
+
+        if workspace_globs.len() > 0 {
+            for user_pattern in &workspace_globs {
+                let glob_pattern: &[u8] = &Path::join(&[user_pattern, b"package.json"]);
+
+                let mut walker = GlobWalker::init_with_cwd(
+                    glob_pattern,
+                    root_dir,
+                    glob::walk::Options {
+                        only_files: true,
+                        ..Default::default()
+                    },
+                    Some(ignored_workspace_paths),
+                );
+                walker.follow_matched_symlinks();
+                let mut iter = glob::walk::Iterator::new(&mut walker);
+                if let Err(e) = iter.init()? {
+                    return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
+                }
+
+                loop {
+                    let matched_path_owned = match iter.next()? {
+                        Ok(Some(r)) => r,
+                        Ok(None) => break,
+                        Err(e) => {
+                            return Err(add_glob_error(
+                                log,
+                                source,
+                                loc,
+                                user_pattern,
+                                root_dir,
+                                &e,
+                            ));
+                        }
+                    };
+                    let matched_path: &[u8] = &matched_path_owned;
+                    // The walk of an absolute pattern starts at its first wildcard, so it cannot
+                    // see symlinks in the part of the path before that.
+                    let is_behind_link =
+                        (!path::is_absolute(user_pattern)).then(|| iter.followed_link());
+
+                    let entry_dir = path::dirname_or_root(matched_path);
+
+                    if negated.excludes(entry_dir) {
+                        continue;
+                    }
+
+                    bun_output::scoped_log!(
+                        Lockfile,
+                        "matched path: {}, dirname: {}\n",
+                        BStr::new(matched_path),
+                        BStr::new(entry_dir)
+                    );
+
+                    let parts = [root_dir, entry_dir, b"package.json"];
+                    let processed = match Path::resolve(&parts).check_len() {
+                        Ok(abs_package_json_path) => {
+                            let abs_dir = path::dirname_or_root(&abs_package_json_path);
+                            let dir = Path::relative(root_dir, abs_dir).into_portable();
+                            // Skip the root package.json, which `**` or `../*` can match again.
+                            if dir.is_empty() {
+                                continue;
+                            }
+
+                            process_workspace_name(
+                                workspace_names,
+                                json_cache,
+                                &abs_package_json_path,
+                                &dir,
+                                log,
+                                missing_workspace,
+                            )
+                            .map(|entry| (dir, entry))
+                        }
+                        Err(err) => Err(err.into()),
+                    };
+
+                    let (workspace_path, workspace_entry) = match processed {
+                        Ok(processed) => processed,
+                        Err(err) => {
+                            if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
+                                continue;
+                            }
+                            let entry_base: &[u8] = path::basename(matched_path);
+                            let _ = log.add_error_fmt(
+                                Some(source),
+                                bun_ast::Loc::EMPTY,
+                                format_args!(
+                                    "{} reading package.json for workspace package \"{}\" from \"{}\"",
+                                    err.name(),
+                                    bun_core::fmt::escape_control_chars(entry_dir),
+                                    bun_core::fmt::escape_control_chars(entry_base),
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+
+                    let Some(workspace_entry) = workspace_entry else {
+                        continue;
+                    };
+                    workspace_names.insert(
+                        &workspace_path,
+                        Entry {
+                            is_behind_link,
+                            ..workspace_entry
+                        },
+                    );
+                }
+            }
+        }
+
+        if orig_msgs_len != log.msgs.len() {
+            return Err(crate::Error::InstallFailed);
+        }
+
+        // Sort the names for determinism
+        workspace_names
+            .map
+            .sort(|_keys, values: &[Entry], a: usize, b: usize| {
+                strings::order(&values[a].name, &values[b].name) == core::cmp::Ordering::Less
+            });
+
+        Ok(workspace_names.count() as u32)
+    }
+
+    /// Returns true if [`Self::process_names_array`] would make `abs_dir` a workspace, given that
+    /// `abs_dir` has a named package.json. It never reads the disk, so `**` also matches through a
+    /// symlink.
+    pub(crate) fn lists(arr: NamesArray<'_>, source: &bun_ast::Source, abs_dir: &[u8]) -> bool {
+        let root_dir: &[u8] = package_json_dir(source);
+        let dir: &[u8] = &Path::relative(root_dir, abs_dir).into_portable();
+        if dir.is_empty() {
+            return false;
+        }
+        let scratch = Arena::new();
+        let mut negated = NegatedWorkspaces::default();
+        let mut matched = false;
+        for i in 0..arr.len() {
+            let Some(input_path) = arr.item_str(i, &scratch) else {
+                return false;
+            };
+            let entry: &[u8] = &workspaces_entry(input_path);
+            if glob::detect_glob_syntax(entry) {
+                if !negated.take(input_path) {
+                    matched = matched || glob_lists(entry, dir, abs_dir);
+                }
+                continue;
+            }
+            // A workspace listed by its exact path is a member even if a negated pattern matches.
+            let abs = Path::resolve(&[root_dir, &path::from_portable(entry)]);
+            if Path::relative(root_dir, &abs).into_portable().as_bytes() == dir {
+                return true;
+            }
+        }
+        matched && !negated.excludes(dir)
+    }
+}
+
+/// Returns true if the glob `user_pattern` matches the package.json in `dir`. `abs_dir` is the
+/// absolute path of `dir`, which is what an absolute pattern is matched against.
+fn glob_lists(user_pattern: &[u8], dir: &[u8], abs_dir: &[u8]) -> bool {
+    let dir = if path::is_absolute(user_pattern) {
+        abs_dir
+    } else {
+        dir
+    };
+    if path::components(dir).any(ignored_workspace_paths) {
+        return false;
+    }
+    let pattern = Path::join(&[user_pattern, b"package.json"]).into_portable();
+    glob::matcher::match_prepared::<{ cfg!(windows) }>(
+        &pattern,
+        &glob::matcher::Shape::of(&pattern),
+        &[dir, b"/package.json"].concat(),
+        glob::Dots::Hide,
+    )
+    .matches()
+}
+
+const IGNORED_PATHS: &[&[u8]] = &[b"node_modules", b".git", b"CMakeFiles"];
+
+fn ignored_workspace_paths(path: &[u8]) -> bool {
+    IGNORED_PATHS.contains(&path)
+}
+
+type GlobWalker = glob::GlobWalker<glob::walk::SyscallAccessor, false>;

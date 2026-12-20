@@ -1,0 +1,33 @@
+#include "root.h"
+
+#include "ZigGlobalObject.h"
+#include "JavaScriptCore/JSCJSValue.h"
+
+namespace Bun {
+
+JSC_DECLARE_HOST_FUNCTION(jsFunction_arrayBufferViewHasBuffer);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_hasReifiedStatic);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_isASANEnabled);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_heapProfilerHasSnapshot);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_readFreedStringUnderASAN);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_nativeStackTrace);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_describeRejectedValuesWithoutScript);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_aotBuiltinMismatches);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_aotBuiltinEntries);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_aotBuiltinValue);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_builtinFeatureUses);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_aotRunEveryLibraryModule);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_aotNameClass);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_bytesAreInDedicatedRange);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_nativeBlockIsInDedicatedRange);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_domainOfBytes);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_addressOfPart);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_domainsOfAllocators);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_cellsAmongOtherKinds);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_BunString_threadIsolatedCopyRefCountDelta);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_BunString_makeThreadShareableRefCountDelta);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_emitMemoryPressure);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_isMemoryPressureWatcherInstalled);
+JSC_DECLARE_HOST_FUNCTION(jsFunction_spawnThreadsForTesting);
+
+}

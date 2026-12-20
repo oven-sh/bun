@@ -1,0 +1,237 @@
+//! JSC bridges for `bun_core::String` and `Utf8WithString`: the
+//! `StringJsc`/`Utf8WithStringJsc` extension traits and the free functions
+//! for bytes → JS string. Keeps `bun_core::string` free of
+//! `JSValue`/`JSGlobalObject` types.
+
+use bun_core::{EncodedSlice, String, Tag, Utf8WithString, strings};
+
+use crate::bindgen::{self, JsHeap};
+use crate::{EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, JsResult};
+
+// ── extern decls ────────────────────────────────────────────────────────────
+// `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle and `&String`/
+// `&mut String` are ABI-identical to non-null `*const String`/`*mut String`,
+// so shims that take only those are declared `safe fn`.
+//
+// `[[ZIG_EXPORT(...)]]`-annotated symbols are NOT redeclared here — route through `crate::cpp::*`,
+// which owns the canonical extern decl + per-mode exception scope.
+unsafe extern "C" {
+    safe fn BunString__toErrorInstance(
+        str: &String,
+        global_object: &JSGlobalObject,
+        kind: ErrorKind,
+    ) -> JSValue;
+}
+
+/// Mirrors `BunErrorKind` in headers-handwritten.h.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum ErrorKind {
+    Error = 0,
+    TypeError = 1,
+    SyntaxError = 2,
+    RangeError = 3,
+}
+
+/// `new <kind>(string)`: a WTF-backed message is shared, a static one
+/// atomized, a borrowed `EncodedSlice` copied.
+pub(crate) fn error_instance(string: &String, global: &JSGlobalObject, kind: ErrorKind) -> JSValue {
+    BunString__toErrorInstance(string, global, kind)
+}
+
+/// JSC conversions for `bun_core::String`.
+pub trait StringJsc {
+    fn from_js(value: JSValue, global: &JSGlobalObject) -> JsResult<bun_core::String>;
+    /// Borrow: JSC takes its own ref (or copies borrowed bytes).
+    fn to_js(&self, global: &JSGlobalObject) -> JsResult<JSValue>;
+    /// Consume: the +1 moves into the `JSString` (no ref/deref pair).
+    /// Borrowed (`EncodedSlice`) contents are copied.
+    fn into_js(self, global: &JSGlobalObject) -> JsResult<JSValue>;
+    fn to_js_by_parse_json(&self, global: &JSGlobalObject) -> JsResult<JSValue>;
+    /// `new Error(self)`: a WTF-backed message is shared, a static one
+    /// atomized, a borrowed `EncodedSlice` copied.
+    fn to_error_instance(&self, global: &JSGlobalObject) -> JSValue;
+    fn to_type_error_instance(&self, global: &JSGlobalObject) -> JSValue;
+}
+impl StringJsc for String {
+    #[track_caller]
+    fn from_js(value: JSValue, global_object: &JSGlobalObject) -> JsResult<String> {
+        crate::validation_scope!(scope, global_object);
+        let mut out: String = String::DEAD;
+        let ok = crate::cpp::BunString__fromJS(global_object, value, &mut out);
+
+        // If there is a pending exception, but stringifying succeeds, we don't return JSError.
+        // We do need to always call hasException() to satisfy the need for an exception check.
+        let has_exception = scope.has_exception_or_false_when_assertions_are_disabled();
+        if ok {
+            debug_assert!(out.tag() != Tag::Dead);
+        } else {
+            debug_assert!(has_exception);
+        }
+
+        if ok { Ok(out) } else { Err(JsError::Thrown) }
+    }
+    #[track_caller]
+    fn to_js(&self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+        crate::cpp::BunString__toJS(global_object, self)
+    }
+    #[track_caller]
+    fn into_js(mut self, global_this: &JSGlobalObject) -> JsResult<JSValue> {
+        // C++ moves the ref out of `self`, leaving it Dead.
+        crate::cpp::BunString__transferToJS(&mut self, global_this)
+    }
+    #[track_caller]
+    fn to_js_by_parse_json(&self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+        crate::cpp::BunString__toJSON(global_object, self)
+    }
+    fn to_error_instance(&self, global: &JSGlobalObject) -> JSValue {
+        error_instance(self, global, ErrorKind::Error)
+    }
+    fn to_type_error_instance(&self, global: &JSGlobalObject) -> JSValue {
+        error_instance(self, global, ErrorKind::TypeError)
+    }
+}
+
+/// JSC conversions for `bun_core::Utf8WithString`.
+pub trait Utf8WithStringJsc {
+    fn into_js(self, global: &JSGlobalObject) -> JsResult<JSValue>;
+}
+impl Utf8WithStringJsc for Utf8WithString {
+    fn into_js(self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+        let (utf8, string) = self.into_parts();
+        if string.is_empty() {
+            if let Some(utf8) = utf8.filter(|v| !v.is_empty()) {
+                return owned_utf8_into_js(global_object, utf8);
+            }
+        }
+        string.into_js(global_object)
+    }
+}
+
+/// calls toJS on all elements of `array`.
+pub fn to_js_array(global_object: &JSGlobalObject, array: &[String]) -> JsResult<JSValue> {
+    crate::cpp::BunString__createArray(global_object, array)
+}
+
+#[track_caller]
+pub fn create_utf8_for_js(global_object: &JSGlobalObject, utf8_slice: &[u8]) -> JsResult<JSValue> {
+    crate::cpp::BunString__createUTF8ForJS(global_object, utf8_slice)
+}
+
+/// UTF-8 `Vec<u8>` → JS string; the allocation (or its transcode) is
+/// adopted by JSC. Throws `STRING_TOO_LONG` when over [`String::max_length`]
+/// and `MEMORY_ALLOCATION_FAILED` when the transcode could not allocate.
+pub fn owned_utf8_into_js(global_object: &JSGlobalObject, utf8: Vec<u8>) -> JsResult<JSValue> {
+    if utf8.is_empty() {
+        return Ok(JSValue::js_empty_string(global_object));
+    }
+    match strings::decode_utf8_alloc(&utf8, false) {
+        Ok(strings::DecodedUtf8::Ascii) => owned_latin1_into_js(global_object, utf8),
+        Ok(strings::DecodedUtf8::Latin1(latin1)) => owned_latin1_into_js(global_object, latin1),
+        Ok(strings::DecodedUtf8::Utf16(utf16)) => owned_utf16_into_js(global_object, utf16),
+        Err(_) => Err(throw_utf16_transcode_failure(global_object, &utf8)),
+    }
+}
+
+/// The error for a `decode_utf8_alloc` of `utf8` that could not allocate its
+/// output: `STRING_TOO_LONG` when the result could not have fit in a string
+/// anyway, `MEMORY_ALLOCATION_FAILED` otherwise.
+#[cold]
+pub fn throw_utf16_transcode_failure(global_object: &JSGlobalObject, utf8: &[u8]) -> JsError {
+    if String::utf16_transcode_too_long(utf8) {
+        global_object.throw_string_too_long()
+    } else {
+        global_object.throw_memory_allocation_failed()
+    }
+}
+
+/// Latin-1 (or known-ASCII) `Vec<u8>` → JS string; the allocation is adopted
+/// by JSC. Throws `STRING_TOO_LONG` when over [`String::max_length`].
+pub fn owned_latin1_into_js(global_object: &JSGlobalObject, latin1: Vec<u8>) -> JsResult<JSValue> {
+    try_owned_latin1_into_js(global_object, latin1)
+        .ok_or_else(|| global_object.throw_string_too_long())
+}
+
+/// As [`owned_latin1_into_js`], `None` where that throws.
+pub fn try_owned_latin1_into_js(
+    global_object: &JSGlobalObject,
+    latin1: Vec<u8>,
+) -> Option<JSValue> {
+    if latin1.is_empty() {
+        return Some(JSValue::js_empty_string(global_object));
+    }
+    let latin1 = core::mem::ManuallyDrop::new(latin1);
+    EncodedSlice::latin1(&latin1).try_to_external_value(global_object)
+}
+
+/// UTF-16 `Vec<u16>` → JS string; the allocation is adopted by JSC.
+/// Throws `STRING_TOO_LONG` when over [`String::max_length`].
+pub fn owned_utf16_into_js(global_object: &JSGlobalObject, utf16: Vec<u16>) -> JsResult<JSValue> {
+    try_owned_utf16_into_js(global_object, utf16)
+        .ok_or_else(|| global_object.throw_string_too_long())
+}
+
+/// As [`owned_utf16_into_js`], `None` where that throws.
+pub fn try_owned_utf16_into_js(global_object: &JSGlobalObject, utf16: Vec<u16>) -> Option<JSValue> {
+    if utf16.is_empty() {
+        return Some(JSValue::js_empty_string(global_object));
+    }
+    let utf16 = core::mem::ManuallyDrop::new(utf16);
+    EncodedSlice::utf16(&utf16).try_to_external_value(global_object)
+}
+
+#[track_caller]
+pub fn parse_date(this: &String, global_object: &JSGlobalObject) -> JsResult<f64> {
+    crate::cpp::Bun__parseDate(global_object, this)
+}
+
+// ── escapeRegExp ────────────────────────────────────────────────────────────
+pub(crate) fn escape_reg_exp(input: &String) -> JsResult<Vec<u8>> {
+    let input = input.to_utf8();
+
+    let mut buf: Vec<u8> = Vec::new();
+
+    // Vec<u8> writes can only fail on OOM.
+    if bun_core::escape_reg_exp::escape_reg_exp(input.slice(), &mut buf).is_err() {
+        return Err(JsError::OutOfMemory);
+    }
+
+    Ok(buf)
+}
+
+pub(crate) fn escape_reg_exp_for_package_name_matching(input: &String) -> JsResult<Vec<u8>> {
+    let input = input.to_utf8();
+
+    let mut buf: Vec<u8> = Vec::new();
+
+    // Vec<u8> writes can only fail on OOM.
+    if bun_core::escape_reg_exp::escape_reg_exp_for_package_name_matching(input.slice(), &mut buf)
+        .is_err()
+    {
+        return Err(JsError::OutOfMemory);
+    }
+
+    Ok(buf)
+}
+
+/// Used in JS tests, see `internal-for-testing.ts`.
+/// Exercises the `sentinel = true` path of `toUTF16AllocForReal`, which is
+/// otherwise only reachable from Windows-only `bun build --compile`
+/// metadata code.
+pub(crate) fn to_utf16_alloc_sentinel<'a>(
+    heap: &JsHeap<'a>,
+    bytes: &[u8],
+) -> bindgen::Result<'a, String> {
+    let result = match strings::to_utf16_alloc_for_real(bytes, true) {
+        Ok(r) => r,
+        Err(err) => {
+            return Err(heap.error(format_args!("{err:?} toUTF16AllocForReal failed")));
+        }
+    };
+
+    // `to_utf16_alloc_for_real(.., sentinel=true)` includes the trailing
+    // NUL **in** `result.len()`, so slice it off before handing to JSC.
+    debug_assert_eq!(result.last().copied(), Some(0));
+
+    Ok(String::clone_utf16(&result[..result.len() - 1]))
+}

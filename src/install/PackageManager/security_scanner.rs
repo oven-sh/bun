@@ -1,0 +1,1394 @@
+use crate::lockfile::package::PackageColumns as _;
+use std::collections::VecDeque;
+use std::io::Write as _;
+
+use bstr::BStr;
+
+use crate::Error;
+use crate::bun_fs::FileSystem;
+use crate::bun_json::{Expr, ExprData};
+use crate::repository_real::RepositoryExt as _;
+use crate::resolution::{append_without_url_credentials, append_without_url_userinfo};
+use bun_collections::{ArrayHashMap, IdSet};
+use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
+use bun_core::strings;
+use bun_core::{self, Output, ZStr, zstr};
+use bun_event_loop::EventLoopHandle;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
+use bun_install::{DependencyID, PackageID, PackageManager};
+#[cfg(unix)]
+use bun_io::pipe_reader::ReaderFlags;
+use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
+use bun_spawn::SpawnResultExt as _;
+use bun_spawn::subprocess::{PipeState, StaticPipeWriter, StdioResult};
+use bun_spawn::{
+    self as spawn, Exited, ProcessExit, ProcessExitKind, ProcessHandle, Rusage, SpawnOptions,
+    Status, Stdio,
+};
+#[cfg(unix)]
+use bun_sys::Fd;
+use bun_sys::{self, File};
+
+use crate::hoisted_install as HoistedInstall;
+use crate::isolated_install as IsolatedInstall;
+use crate::package_manager_real::package_manager_options::Do;
+
+#[inline]
+fn signal_name(raw: u8) -> &'static str {
+    bun_sys::SignalCode(raw).name().unwrap_or("UNKNOWN")
+}
+
+pub(crate) struct PackagePath {
+    pkg_path: Box<[PackageID]>,
+    dep_path: Box<[DependencyID]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+pub enum SecurityAdvisoryLevel {
+    Fatal,
+    Warn,
+}
+
+pub struct SecurityAdvisory {
+    pub(crate) level: SecurityAdvisoryLevel,
+    pub(crate) package: Box<[u8]>,
+    pub(crate) url: Option<Box<[u8]>>,
+    pub(crate) description: Option<Box<[u8]>>,
+    pub(crate) pkg_path: Option<Box<[PackageID]>>,
+}
+
+pub struct SecurityScanResults {
+    pub(crate) advisories: Box<[SecurityAdvisory]>,
+    pub(crate) fatal_count: usize,
+    pub(crate) warn_count: usize,
+}
+
+impl SecurityScanResults {
+    pub(crate) fn has_fatal_advisories(&self) -> bool {
+        self.fatal_count > 0
+    }
+
+    pub(crate) fn has_warnings(&self) -> bool {
+        self.warn_count > 0
+    }
+
+    pub fn has_advisories(&self) -> bool {
+        !self.advisories.is_empty()
+    }
+}
+
+fn do_partial_install_of_security_scanner(
+    manager: &mut PackageManager,
+    log_level: crate::package_manager::Options::LogLevel,
+    security_scanner_pkg_id: PackageID,
+) -> Result<(), Error> {
+    if !manager.options.do_.contains(Do::INSTALL_PACKAGES) {
+        return Ok(());
+    }
+
+    let packages_to_install: Option<&[PackageID]> = Some(&[security_scanner_pkg_id]);
+
+    // The linker of the install that follows. `bun pm scan` has not chosen a configVersion.
+    let linker = crate::lockfile_real::resolve_node_linker(
+        manager.options.node_linker,
+        (manager.options.config_version)
+            .or(manager.lockfile.saved_config_version)
+            .unwrap_or(crate::config_version::ConfigVersion::V0),
+        manager.lockfile.workspace_paths.len() > 0,
+    );
+    let isolated = linker == bun_install_types::NodeLinker::NodeLinker::Isolated;
+    let mut summary = if isolated {
+        IsolatedInstall::install_isolated_packages(
+            manager,
+            /* install_root_dependencies */ true,
+            &[],
+            packages_to_install,
+            /* warn_incorrect_peers */ false,
+        )?
+    } else {
+        HoistedInstall::install_hoisted_packages(
+            manager,
+            &[],
+            true,
+            log_level,
+            packages_to_install,
+        )?
+    };
+    summary.fail += manager.report_offline_misses(
+        &summary.offline_misses,
+        &[security_scanner_pkg_id],
+        isolated,
+    )?;
+
+    if summary.fail > 0 {
+        return Err(crate::Error::PartialInstallFailed);
+    }
+
+    if summary.success == 0 && summary.skipped == 0 {
+        return Err(crate::Error::NoPackagesInstalled);
+    }
+
+    Ok(())
+}
+
+pub(crate) enum ScanAttemptResult {
+    Success(SecurityScanResults),
+    NeedsInstall(PackageID),
+}
+
+struct ScannerFinder<'a> {
+    manager: &'a PackageManager,
+    scanner_name: &'a [u8],
+}
+
+impl<'a> ScannerFinder<'a> {
+    fn find_in_root_dependencies(&self) -> Option<PackageID> {
+        let pkgs = &self.manager.lockfile.packages;
+        let string_buf = self.manager.lockfile.buffers.string_bytes.as_slice();
+        let root_deps = pkgs.items_dependencies()[PackageID::ROOT];
+
+        for dep_id in root_deps.ids() {
+            let Some(dep_pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+                continue;
+            };
+
+            if pkgs.items_resolution()[dep_pkg_id].tag != ResolutionTag::Npm {
+                continue;
+            }
+
+            let dep_name = self.manager.lockfile.buffers.dependencies[dep_id].name;
+            if dep_name.slice(string_buf) == self.scanner_name {
+                return Some(dep_pkg_id);
+            }
+        }
+
+        None
+    }
+
+    fn validate_not_in_workspaces(&self) -> Result<(), Error> {
+        let pkgs = &self.manager.lockfile.packages;
+        let pkg_deps = pkgs.items_dependencies();
+        let pkg_res = pkgs.items_resolution();
+        let string_buf = self.manager.lockfile.buffers.string_bytes.as_slice();
+
+        for pkg_idx in pkg_res.ids() {
+            if pkg_res[pkg_idx].tag != ResolutionTag::Workspace {
+                continue;
+            }
+
+            for dep in pkg_deps[pkg_idx].get(&self.manager.lockfile.buffers.dependencies) {
+                if dep.name.slice(string_buf) == self.scanner_name {
+                    return Err(crate::Error::SecurityScannerInWorkspace);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+pub(crate) fn perform_security_scan_after_resolution(
+    manager: &mut PackageManager,
+    original_cwd: &[u8],
+    seeds: &[PackageID],
+    loaded_lockfile: bool,
+) -> Result<Option<SecurityScanResults>, Error> {
+    let Some(security_scanner) = manager.options.security_scanner else {
+        return Ok(None);
+    };
+
+    // No command skips a configured scanner unless the run installs nothing into `node_modules`.
+    if manager.options.dry_run || !manager.options.do_.contains(Do::INSTALL_PACKAGES) {
+        return Ok(None);
+    }
+
+    let has_node_modules = {
+        let _entries_lock = FileSystem::get().fs.entries.lock();
+        manager.root_dir.has_comptime_query(b"node_modules")
+    };
+    // A command that names the packages it adds or updates scans only those packages and `seeds`.
+    // The install that wrote the lockfile and `node_modules` already scanned everything else.
+    let scan_all = manager.update_requests.is_empty()
+        || !loaded_lockfile
+        || !has_node_modules
+        || !matches!(
+            manager.subcommand,
+            bun_install::Subcommand::Add
+                | bun_install::Subcommand::Install
+                | bun_install::Subcommand::Update
+        );
+    scan_installing_scanner_if_needed(manager, security_scanner, scan_all, seeds, original_cwd)
+}
+
+pub fn perform_security_scan_for_all(
+    manager: &mut PackageManager,
+    original_cwd: &[u8],
+) -> Result<Option<SecurityScanResults>, Error> {
+    let Some(security_scanner) = manager.options.security_scanner else {
+        return Ok(None);
+    };
+
+    scan_installing_scanner_if_needed(manager, security_scanner, true, &[], original_cwd)
+}
+
+fn scan_installing_scanner_if_needed(
+    manager: &mut PackageManager,
+    security_scanner: &[u8],
+    scan_all: bool,
+    seeds: &[PackageID],
+    original_cwd: &[u8],
+) -> Result<Option<SecurityScanResults>, Error> {
+    match attempt_security_scan(
+        manager,
+        security_scanner,
+        scan_all,
+        seeds,
+        original_cwd,
+        Attempt::First,
+    )? {
+        ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
+        ScanAttemptResult::NeedsInstall(pkg_id) => {
+            bun_core::prettyln!("<r><yellow>Attempting to install security scanner from npm...<r>");
+            let log_level = manager.options.log_level;
+            do_partial_install_of_security_scanner(manager, log_level, pkg_id)?;
+            bun_core::prettyln!("<r><green><b>Security scanner installed successfully.<r>");
+
+            match attempt_security_scan(
+                manager,
+                security_scanner,
+                scan_all,
+                seeds,
+                original_cwd,
+                Attempt::AfterInstall,
+            )? {
+                ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
+                ScanAttemptResult::NeedsInstall(_) => Err(crate::Error::SecurityScannerRetryFailed),
+            }
+        }
+    }
+}
+
+pub fn print_security_advisories(manager: &PackageManager, results: &SecurityScanResults) {
+    if !results.has_advisories() {
+        return;
+    }
+
+    let pkgs = &manager.lockfile.packages;
+    let pkg_names = pkgs.items_name();
+    let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
+
+    for advisory in results.advisories.iter() {
+        Output::print(format_args!("\n"));
+
+        let package = escape_control_chars(&advisory.package);
+        match advisory.level {
+            SecurityAdvisoryLevel::Fatal => {
+                bun_core::pretty!("  <red>FATAL<r>: {}\n", package);
+            }
+            SecurityAdvisoryLevel::Warn => {
+                bun_core::pretty!("  <yellow>WARNING<r>: {}\n", package);
+            }
+        }
+
+        if let Some(pkg_path) = &advisory.pkg_path {
+            if let Some((_, ancestors @ [_, ..])) = pkg_path.split_last() {
+                bun_core::pretty!("    <d>via ");
+                for (idx, ancestor_id) in ancestors.iter().enumerate() {
+                    if idx > 0 {
+                        bun_core::pretty!(" › ");
+                    }
+                    let ancestor_name = pkg_names[*ancestor_id].slice(string_buf);
+                    bun_core::pretty!("{}", escape_control_chars(ancestor_name));
+                }
+                bun_core::pretty!(" › <red>{}<r>\n", package);
+            } else {
+                bun_core::pretty!("    <d>(direct dependency)<r>\n");
+            }
+        }
+
+        if let Some(desc) = &advisory.description {
+            if !desc.is_empty() {
+                bun_core::pretty!("    {}\n", escape_control_chars_multiline(desc));
+            }
+        }
+        if let Some(url) = &advisory.url {
+            if !url.is_empty() {
+                bun_core::pretty!("    <cyan>{}<r>\n", escape_control_chars(url));
+            }
+        }
+    }
+
+    Output::print(format_args!("\n"));
+    let total = results.fatal_count + results.warn_count;
+    if total == 1 {
+        if results.fatal_count == 1 {
+            bun_core::pretty!("<b>1 advisory (<red>1 fatal<r>)<r>\n");
+        } else {
+            bun_core::pretty!("<b>1 advisory (<yellow>1 warning<r>)<r>\n");
+        }
+    } else {
+        if results.fatal_count > 0 && results.warn_count > 0 {
+            bun_core::pretty!(
+                "<b>{} advisories (<red>{} fatal<r>, <yellow>{} warning{}<r>)<r>\n",
+                total,
+                results.fatal_count,
+                results.warn_count,
+                if results.warn_count == 1 { "" } else { "s" }
+            );
+        } else if results.fatal_count > 0 {
+            bun_core::pretty!(
+                "<b>{} advisories (<red>{} fatal<r>)<r>\n",
+                total,
+                results.fatal_count
+            );
+        } else {
+            bun_core::pretty!(
+                "<b>{} advisories (<yellow>{} warning{}<r>)<r>\n",
+                total,
+                results.warn_count,
+                if results.warn_count == 1 { "" } else { "s" }
+            );
+        }
+    }
+}
+
+pub(crate) fn prompt_for_warnings() -> bool {
+    let can_prompt = Output::is_stdin_tty();
+
+    if !can_prompt {
+        bun_core::pretty!(
+            "\n<red>Security warnings found. Cannot prompt for confirmation (no TTY).<r>\n"
+        );
+        bun_core::pretty!("<red>Installation cancelled.<r>\n");
+        return false;
+    }
+
+    bun_core::pretty!("\n<yellow>Security warnings found.<r> Continue anyway? [y/N] ");
+    Output::flush();
+
+    let mut reader = bun_core::output::stdin_reader();
+
+    let Ok(first_byte) = reader.take_byte() else {
+        bun_core::pretty!("\n<red>Installation cancelled.<r>\n");
+        return false;
+    };
+
+    let should_continue = match first_byte {
+        b'\n' => false,
+        b'\r' => {
+            let _ = reader.take_byte();
+            false
+        }
+        b'y' | b'Y' => match reader.take_byte() {
+            Ok(b'\n') => true,
+            Ok(b'\r') => matches!(reader.take_byte(), Ok(b'\n')),
+            _ => false,
+        },
+        _ => {
+            while !matches!(reader.take_byte(), Err(_) | Ok(b'\n' | b'\r')) {}
+            false
+        }
+    };
+
+    if !should_continue {
+        bun_core::pretty!("\n<red>Installation cancelled.<r>\n");
+        return false;
+    }
+
+    bun_core::pretty!("\n<yellow>Continuing with installation...<r>\n\n");
+    true
+}
+
+/// Everything that is not the project itself, so that a kind added later is scanned too.
+fn is_scannable_resolution(tag: ResolutionTag) -> bool {
+    !matches!(
+        tag,
+        ResolutionTag::Uninitialized | ResolutionTag::Root | ResolutionTag::Workspace
+    )
+}
+
+struct PackageCollector<'a> {
+    manager: &'a PackageManager,
+    dedupe: ArrayHashMap<PackageID, ()>,
+    queue: VecDeque<QueueItem>,
+    package_paths: ArrayHashMap<PackageID, PackagePath>,
+}
+
+struct QueueItem {
+    pkg_id: PackageID,
+    pkg_path: Vec<PackageID>,
+    dep_path: Vec<DependencyID>,
+}
+
+impl<'a> PackageCollector<'a> {
+    fn init(manager: &'a PackageManager) -> Self {
+        Self {
+            manager,
+            dedupe: ArrayHashMap::new(),
+            queue: VecDeque::new(),
+            package_paths: ArrayHashMap::new(),
+        }
+    }
+
+    /// Queues the package `dep_id` resolves to, unless it was queued before.
+    fn enqueue(&mut self, pkg_path: &[PackageID], dep_path: &[DependencyID], dep_id: DependencyID) {
+        let Some(pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+            return;
+        };
+        if self.dedupe.insert(pkg_id, ()).is_some() {
+            return;
+        }
+        self.queue.push_back(QueueItem {
+            pkg_id,
+            pkg_path: [pkg_path, &[pkg_id]].concat(),
+            dep_path: [dep_path, &[dep_id]].concat(),
+        });
+    }
+
+    /// The dependencies of the root package, then those of the workspace packages.
+    fn collect_all_packages(&mut self) {
+        let pkgs = &self.manager.lockfile.packages;
+        for (pkg_id, deps) in pkgs.items_dependencies().iter_enumerated() {
+            if pkg_id != PackageID::ROOT
+                && pkgs.items_resolution()[pkg_id].tag != ResolutionTag::Workspace
+            {
+                continue;
+            }
+            for dep_id in deps.ids() {
+                self.enqueue(&[pkg_id], &[], dep_id);
+            }
+        }
+    }
+
+    fn collect_update_packages(&mut self) {
+        let manager = self.manager;
+        let pkgs = &manager.lockfile.packages;
+        let resolutions = manager.lockfile.buffers.resolutions.as_slice();
+
+        for req in manager.update_requests.iter() {
+            let Some(package_id) = req.package_id().filter(|id| id.index() < pkgs.len()) else {
+                continue;
+            };
+            let importers = pkgs.items_resolution().ids().filter(|&pkg_id| {
+                matches!(
+                    pkgs.items_resolution()[pkg_id].tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace
+                )
+            });
+            for pkg_id in importers {
+                let deps = pkgs.items_dependencies()[pkg_id];
+                if let Some(dep_id) = deps.ids().find(|&dep_id| resolutions[dep_id] == package_id) {
+                    self.enqueue(&[pkg_id], &[], dep_id);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn collect_seeded_packages(&mut self, seeds: &[PackageID]) -> Result<(), Error> {
+        if seeds.is_empty() {
+            return Ok(());
+        }
+
+        let pkgs = &self.manager.lockfile.packages;
+        let resolutions = self.manager.lockfile.buffers.resolutions.as_slice();
+
+        let mut wanted = IdSet::<PackageID>::init_empty(pkgs.len())?;
+        for &seed in seeds {
+            if seed.index() < pkgs.len() {
+                wanted.set(seed);
+            }
+        }
+
+        for (parent, deps) in pkgs.items_dependencies().iter_enumerated() {
+            for dep_id in deps.ids() {
+                if let Some(target) = resolutions[dep_id].get()
+                    && wanted.is_set(target)
+                {
+                    self.enqueue(&[parent], &[], dep_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_queue(&mut self) {
+        let pkgs = &self.manager.lockfile.packages;
+
+        while let Some(item) = self.queue.pop_front() {
+            let pkg_deps = pkgs.items_dependencies()[item.pkg_id];
+            for dep_id in pkg_deps.ids() {
+                self.enqueue(&item.pkg_path, &item.dep_path, dep_id);
+            }
+
+            if is_scannable_resolution(pkgs.items_resolution()[item.pkg_id].tag) {
+                self.package_paths.put(
+                    item.pkg_id,
+                    PackagePath {
+                        pkg_path: item.pkg_path.into_boxed_slice(),
+                        dep_path: item.dep_path.into_boxed_slice(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn build_package_json(
+    manager: &PackageManager,
+    package_paths: &ArrayHashMap<PackageID, PackagePath>,
+) -> Result<Box<[u8]>, Error> {
+    let mut json_buf: Vec<u8> = Vec::new();
+
+    let pkgs = &manager.lockfile.packages;
+    let pkg_names = pkgs.items_name();
+    let pkg_resolutions = pkgs.items_resolution();
+    let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
+    let json_opts = bun_core::fmt::JSONFormatterUTF8Options::default();
+
+    json_buf.extend_from_slice(b"[\n");
+
+    let mut resolved: Vec<u8> = Vec::new();
+    let mut version: Vec<u8> = Vec::new();
+    let mut tarball: Vec<u8> = Vec::new();
+    let mut requested_range: Vec<u8> = Vec::new();
+    let mut first = true;
+    for (&pkg_id, paths) in package_paths.keys().iter().zip(package_paths.values()) {
+        let pkg_name = pkg_names[pkg_id];
+        let pkg_res = &pkg_resolutions[pkg_id];
+
+        if !first {
+            json_buf.extend_from_slice(b",\n");
+        }
+
+        resolved.clear();
+        version.clear();
+        tarball.clear();
+        requested_range.clear();
+        match pkg_res.kind() {
+            ResolutionKind::Npm(npm) => {
+                write!(&mut version, "{}", npm.version.fmt(string_buf))?;
+                append_without_url_userinfo(&mut tarball, npm.url.slice(string_buf));
+            }
+            kind => {
+                if pkg_res.tag == ResolutionTag::Folder {
+                    resolved.extend_from_slice(b"file:");
+                }
+                write!(&mut resolved, "{}", pkg_res.fmt_url(string_buf))?;
+                append_without_url_credentials(&mut version, &resolved);
+                match kind {
+                    ResolutionKind::Github(repository) => {
+                        let commit = if repository.resolved.is_empty() {
+                            repository.committish.slice(string_buf)
+                        } else {
+                            repository.resolved_commit(string_buf)
+                        };
+                        append_without_url_credentials(
+                            &mut tarball,
+                            &crate::package_manager_real::run_tasks::alloc_github_url_for_ref(
+                                manager, repository, commit,
+                            ),
+                        );
+                    }
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
+                        tarball.extend_from_slice(&version);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        match paths.dep_path.last() {
+            None => requested_range.extend_from_slice(&version),
+            Some(&dep_id) => append_without_url_credentials(
+                &mut requested_range,
+                manager.lockfile.buffers.dependencies[dep_id]
+                    .version
+                    .literal
+                    .slice(string_buf),
+            ),
+        }
+
+        write!(
+            &mut json_buf,
+            "  {{\n    \"name\": {},\n    \"version\": {},\n    \"requestedRange\": {},\n    \"tarball\": {}\n  }}",
+            bun_core::fmt::format_json_string_utf8(pkg_name.slice(string_buf), json_opts),
+            bun_core::fmt::format_json_string_utf8(&version, json_opts),
+            bun_core::fmt::format_json_string_utf8(&requested_range, json_opts),
+            bun_core::fmt::format_json_string_utf8(&tarball, json_opts),
+        )?;
+
+        first = false;
+    }
+
+    json_buf.extend_from_slice(b"\n]");
+    Ok(json_buf.into_boxed_slice())
+}
+
+// Security scanner subprocess entry point - uses IPC protocol for communication
+// Note: scanner-entry.ts must be in JavaScriptSources.txt for the build
+// scanner-entry.d.ts is NOT included in the build (type definitions only)
+const SCANNER_ENTRY_SOURCE: &[u8] = include_bytes!("./scanner-entry.ts");
+
+fn replace_first(source: &[u8], placeholder: &[u8], with: &[u8]) -> Vec<u8> {
+    let index = strings::index_of(source, placeholder).expect("placeholder in scanner-entry.ts");
+    [&source[..index], with, &source[index + placeholder.len()..]].concat()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    /// The scanner was missing and has been installed since.
+    AfterInstall,
+}
+
+fn attempt_security_scan(
+    manager: &mut PackageManager,
+    security_scanner: &[u8],
+    scan_all: bool,
+    seeds: &[PackageID],
+    original_cwd: &[u8],
+    attempt: Attempt,
+) -> Result<ScanAttemptResult, Error> {
+    if manager.options.log_level == crate::package_manager::Options::LogLevel::Verbose {
+        bun_core::pretty_errorln!(
+            "<d>[SecurityProvider]<r> Running at '{}'",
+            BStr::new(security_scanner)
+        );
+        bun_core::pretty_errorln!(
+            "<d>[SecurityProvider]<r> top_level_dir: '{}'",
+            BStr::new(FileSystem::get().top_level_dir())
+        );
+        bun_core::pretty_errorln!(
+            "<d>[SecurityProvider]<r> original_cwd: '{}'",
+            BStr::new(original_cwd)
+        );
+    }
+    let start_time = bun_core::time::milli_timestamp();
+
+    let finder = ScannerFinder {
+        manager,
+        scanner_name: security_scanner,
+    };
+    finder.validate_not_in_workspaces()?;
+
+    // After a partial install, the package might exist but not be in the lockfile yet
+    // In that case, we'll get null here but should still try to run the scanner
+    let security_scanner_pkg_id = finder.find_in_root_dependencies();
+    // Suppress JavaScript error output unless in verbose mode
+    let suppress_error_output =
+        manager.options.log_level != crate::package_manager::Options::LogLevel::Verbose;
+
+    let mut collector = PackageCollector::init(manager);
+
+    if scan_all {
+        collector.collect_all_packages();
+    } else {
+        collector.collect_update_packages();
+        collector.collect_seeded_packages(seeds)?;
+    }
+
+    collector.process_queue();
+
+    // Releases the collector's `&PackageManager` before `SecurityScanSubprocess` takes `&mut`.
+    let PackageCollector { package_paths, .. } = collector;
+    let json_data = build_package_json(manager, &package_paths)?;
+    let packages_scanned = package_paths.count();
+
+    let suppress: &[u8] = if suppress_error_output {
+        b"true"
+    } else {
+        b"false"
+    };
+    let code = replace_first(SCANNER_ENTRY_SOURCE, b"__SUPPRESS_ERROR__", suppress);
+    // The scanner's name is substituted last, so a placeholder inside the name is never replaced.
+    let mut quoted: Vec<u8> = Vec::new();
+    write!(
+        &mut quoted,
+        "{}",
+        bun_core::fmt::format_json_string_utf8(security_scanner, Default::default())
+    )?;
+    let code = replace_first(&code, b"__SCANNER_MODULE__", &quoted);
+
+    let event_loop_handle = manager.event_loop;
+    let mut scanner = Box::new(SecurityScanSubprocess {
+        manager,
+        event_loop_handle,
+        code: code.into_boxed_slice(),
+        json_data,
+        process: None,
+        ipc_reader: BufferedReader::init(),
+        ipc_data: Vec::new(),
+        has_received_ipc: false,
+        exit_status: None,
+        remaining_fds: 0,
+        json_writer: None,
+        _pin: core::marker::PhantomPinned,
+    });
+
+    scanner.spawn()?;
+
+    Output::flush();
+    while !scanner.is_done() {
+        scanner.manager.event_loop.tick(core::ptr::null_mut());
+    }
+
+    scanner.handle_results(
+        &package_paths,
+        start_time,
+        packages_scanned,
+        security_scanner,
+        security_scanner_pkg_id,
+        attempt,
+    )
+}
+
+pub struct SecurityScanSubprocess<'a> {
+    manager: &'a mut PackageManager,
+    event_loop_handle: EventLoopHandle,
+    code: Box<[u8]>,
+    json_data: Box<[u8]>,
+    process: Option<ProcessHandle>,
+    ipc_reader: BufferedReader,
+    ipc_data: Vec<u8>,
+    has_received_ipc: bool,
+    exit_status: Option<Status>,
+    remaining_fds: i8,
+    json_writer: Option<StaticPipeWriter<Box<[u8]>>>,
+    /// `on_process_exit` can run while `finish_spawn` holds `&mut self`.
+    _pin: core::marker::PhantomPinned,
+}
+
+bun_spawn::link_impl_ProcessExit! {
+    SecurityScan for SecurityScanSubprocess<'static> => |this| {
+        on_process_exit(status, rusage) => bun_removable_features::removable_body_behind_value!(Install, {
+            (*this).on_process_exit(status, rusage)
+        }),
+    }
+}
+
+impl<'a> SecurityScanSubprocess<'a> {
+    pub(crate) fn spawn(&mut self) -> Result<(), Error> {
+        self.ipc_data = Vec::new();
+        let owner = Owner::new(
+            PollTag::SecurityScanReader,
+            core::ptr::from_mut(self).cast(),
+        );
+        // SAFETY: `owner` points to the heap allocation that holds this reader.
+        unsafe { self.ipc_reader.set_owner(owner) };
+
+        // Two extra pipes for communicating with the scanner subprocess:
+        // - fd 3: child writes JSON response, parent reads
+        // - fd 4: parent writes packages JSON, child reads until EOF
+        //
+        // We can't inline the packages JSON into the code string because it can exceed
+        // command-line length limits (>1MB), and we can't use stdin because scanners
+        // may need stdin for their own setup (e.g. interactive prompts).
+
+        let exec_path = bun_core::self_exe_path()?;
+
+        // Like a lifecycle script, it gets the environment that the install resolved, with no
+        // `.env` file on top.
+        let code =
+            std::ffi::CString::new(&*self.code).map_err(|_| crate::Error::InvalidCharacter)?;
+        let mut argv = vec![exec_path, zstr!("--no-install"), zstr!("--no-env-file")];
+        argv.extend(bun_core::Global::ca_store_flag());
+        argv.extend([zstr!("-e"), ZStr::from_cstr(&code)]);
+        let env = self.manager.env_mut();
+        // Set in the process environment after the loader copied it.
+        if bun_io::parent_death_watchdog::is_enabled() {
+            env.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
+        }
+        let envp = env.map.to_envp();
+
+        #[cfg(windows)]
+        {
+            self.spawn_windows(&argv, envp.as_list())?;
+        }
+        #[cfg(not(windows))]
+        {
+            self.spawn_posix(&argv, envp.as_list())?;
+        }
+
+        Ok(())
+    }
+
+    /// Posix fd 4: .buffer stdio creates a nonblocking socketpair inside the
+    /// spawn machinery. The child's end is dup'd to fd 4 and closed in the
+    /// parent by spawn's to_close_at_end list. The parent's
+    /// end comes back via spawned.extra_pipes.
+    #[cfg(unix)]
+    fn spawn_posix(&mut self, argv: &[&ZStr], envp: bun_core::CStrList<'_>) -> Result<(), Error> {
+        let [ipc_read, ipc_write] = bun_sys::pipe()
+            .map_err(|_| crate::Error::IPCPipeFailed)?
+            .map(File::from_fd);
+        let extra_fds: Box<[Stdio]> = Box::new([
+            Stdio::Pipe(ipc_write.fd()), // fd 3: child inherits write end
+            Stdio::Buffer,               // fd 4: socketpair, parent's end in extra_pipes
+        ]);
+
+        let spawn_options = SpawnOptions {
+            stdout: Stdio::Inherit,
+            stderr: Stdio::Inherit,
+            stdin: Stdio::Inherit,
+            cwd: Box::from(FileSystem::get().top_level_dir()),
+            extra_fds,
+            ..Default::default()
+        };
+
+        let mut spawned = spawn::spawn_process_z(&spawn_options, argv, Some(envp))?
+            .map_err(|e| e.to_zig_err())?;
+
+        drop(ipc_write);
+
+        let _ = bun_sys::set_nonblocking(ipc_read.fd());
+        self.ipc_reader
+            .update_flags(|f| f.insert(ReaderFlags::NONBLOCKING));
+
+        let json_pipe = spawned.extra_pipes.swap_remove(1).into_owned();
+        self.finish_spawn(spawned, ipc_read, json_pipe)
+    }
+
+    /// The child does synchronous I/O on both fds, and `Stdio::Buffer` in `extra_fds` would give it overlapped ends.
+    #[cfg(windows)]
+    fn spawn_windows(&mut self, argv: &[&ZStr], envp: bun_core::CStrList<'_>) -> Result<(), Error> {
+        use bun_sys::windows::{PipeDirection, PipeMode, create_pipe_pair};
+
+        let create_pipe = |direction| {
+            let pair = create_pipe_pair(PipeMode::Overlapped, PipeMode::Synchronous, direction)
+                .map_err(|_| crate::Error::IPCPipeFailed)?;
+            Ok::<_, Error>((File::from(pair.ours), File::from(pair.theirs)))
+        };
+        let (ipc_read, ipc_write) = create_pipe(PipeDirection::Inbound)?;
+        let (json_write, json_read) = create_pipe(PipeDirection::Outbound)?;
+        let extra_fds: Box<[Stdio]> =
+            Box::new([Stdio::Pipe(ipc_write.fd()), Stdio::Pipe(json_read.fd())]);
+
+        let spawn_options = SpawnOptions {
+            stdout: Stdio::Inherit,
+            stderr: Stdio::Inherit,
+            stdin: Stdio::Inherit,
+            cwd: Box::from(FileSystem::get().top_level_dir()),
+            extra_fds,
+            ..Default::default()
+        };
+
+        let spawned = spawn::spawn_process_z(&spawn_options, argv, Some(envp))?
+            .map_err(|e| e.to_zig_err())?;
+
+        drop((ipc_write, json_read));
+
+        self.finish_spawn(spawned, ipc_read, Some(json_write))
+    }
+
+    /// Common post-spawn setup: start the fd 3 reader, attach the process,
+    /// start the fd 4 JSON writer, and begin watching for exit.
+    fn finish_spawn(
+        &mut self,
+        spawned: spawn::SpawnResult,
+        ipc_read: File,
+        json_stdio: StdioResult,
+    ) -> Result<(), Error> {
+        let json_source = core::mem::take(&mut self.json_data);
+
+        // ipc_reader (fd 3) + json_writer (fd 4)
+        self.remaining_fds = 2;
+        let event_loop = self.event_loop_handle;
+        let result = self
+            .ipc_reader
+            .start_exclusive_pipe(event_loop.as_event_loop_ctx(), ipc_read)
+            .map_err(|e| e.to_zig_err())?;
+        self.on_read_result(result);
+
+        let process = spawned.to_process_handle(event_loop);
+
+        let owner = Owner::new(
+            PollTag::SecurityScanWriter,
+            core::ptr::from_mut(self).cast(),
+        );
+        // SAFETY: `owner` points to the heap allocation that holds this writer from the next line on.
+        let writer = unsafe { StaticPipeWriter::create(owner, json_stdio, json_source) };
+        match self.json_writer.insert(writer).start(event_loop) {
+            Ok(state) => self.on_writer_state(state),
+            Err(e) => {
+                Output::err_generic(
+                    "Failed to start security scanner JSON pipe writer: {}",
+                    (e,),
+                );
+                return Err(crate::Error::JSONPipeWriterFailed);
+            }
+        }
+
+        // SAFETY: dropping `self` detaches `process`, which becomes its field.
+        let handler =
+            unsafe { ProcessExit::new(ProcessExitKind::SecurityScan, core::ptr::from_mut(self)) };
+        process.set_exit_handler(handler);
+
+        let mut rusage = bun_core::ffi::zeroed();
+        match self.process.insert(process).watch_or_reap(&mut rusage) {
+            Ok(None) => {}
+            Ok(Some(exit)) => exit.dispatch(&rusage),
+            Err(_) => return Err(crate::Error::ProcessWatchFailed),
+        }
+
+        Ok(())
+    }
+
+    pub fn on_writer_io(&mut self, event: IoEvent) {
+        if let Some(writer) = &self.json_writer {
+            self.on_writer_state(writer.on_io(event));
+        }
+    }
+
+    fn on_writer_state(&mut self, state: PipeState) {
+        if state == PipeState::Closed {
+            self.json_writer = None;
+            self.remaining_fds -= 1;
+        }
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.exit_status.is_some() && self.remaining_fds == 0
+    }
+
+    pub fn on_io(&mut self, event: IoEvent) {
+        let event_loop = self.event_loop_handle.as_event_loop_ctx();
+        let result = self
+            .ipc_reader
+            .read_chunks(event_loop, Some(event), |chunk, _| {
+                self.ipc_data.extend_from_slice(&chunk);
+                true
+            });
+        self.on_read_result(result);
+    }
+
+    fn on_read_result(&mut self, result: ReadResult) {
+        match result {
+            ReadResult::Pending => return,
+            ReadResult::Done => {}
+            ReadResult::Err(err) => {
+                Output::err_generic("Failed to read security scanner IPC: {}", (err,));
+            }
+        }
+        self.has_received_ipc = true;
+        self.remaining_fds -= 1;
+    }
+
+    pub(crate) fn on_process_exit(&mut self, status: Status, _: &Rusage) {
+        self.exit_status = Some(status);
+
+        if !self.has_received_ipc {
+            // The JSON may still be in the pipe, so drain it. Only EOF tears down the reader's
+            // poll.
+            #[cfg(not(windows))]
+            {
+                let fd = self.ipc_reader.get_fd();
+                if fd != Fd::INVALID {
+                    let mut saw_eof = false;
+                    let mut buf = [0u8; 4096];
+                    let mut spins: u32 = 0;
+                    loop {
+                        match bun_sys::read(fd, &mut buf) {
+                            Ok(0) => {
+                                saw_eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                self.ipc_data.extend_from_slice(&buf[..n]);
+                                spins = 0;
+                            }
+                            Err(e) => match e.get_errno() {
+                                bun_sys::E::EAGAIN => {
+                                    // Bounded spin only — if we don't converge
+                                    // to EOF here, fall through to the poll
+                                    // path below instead of busy-looping.
+                                    spins += 1;
+                                    if spins > 64 {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                _ => break,
+                            },
+                        }
+                    }
+                    self.has_received_ipc = !self.ipc_data.is_empty();
+                    if !saw_eof {
+                        return;
+                    }
+                }
+                // fd == INVALID falls through to the spec teardown below:
+                // the reader was never started (or already torn down), so
+                // it will not report — decrement here or the wait for `is_done` hangs.
+            }
+            #[cfg(windows)]
+            while let Some(event) = self.ipc_reader.try_read() {
+                self.on_io(event);
+                if self.has_received_ipc {
+                    return;
+                }
+            }
+            self.ipc_reader.deinit();
+            self.remaining_fds -= 1;
+        }
+    }
+
+    pub(crate) fn handle_results(
+        &mut self,
+        package_paths: &ArrayHashMap<PackageID, PackagePath>,
+        start_time: i64,
+        packages_scanned: usize,
+        security_scanner: &[u8],
+        security_scanner_pkg_id: Option<PackageID>,
+        attempt: Attempt,
+    ) -> Result<ScanAttemptResult, Error> {
+        let Some(status) = self.exit_status.clone() else {
+            Output::err_generic(
+                "Security scanner terminated without an exit status. This is a bug in Bun.",
+                (),
+            );
+            return Err(crate::Error::SecurityScannerProcessFailedWithoutExitStatus);
+        };
+
+        if self.ipc_data.is_empty() {
+            match &status {
+                Status::Exited(Exited { code, .. }) => {
+                    Output::err_generic(
+                        "Security scanner exited with code {} without sending data",
+                        (*code,),
+                    );
+                }
+                Status::Signaled(sig) => {
+                    Output::err_generic(
+                        "Security scanner terminated by signal {} without sending data",
+                        (signal_name(*sig),),
+                    );
+                }
+                _ => {
+                    Output::err_generic(
+                        "Security scanner terminated abnormally without sending data",
+                        (),
+                    );
+                }
+            }
+            return Err(crate::Error::NoSecurityScanData);
+        }
+
+        let json_source =
+            bun_ast::Source::init_path_string("ipc-message.json", self.ipc_data.as_slice());
+
+        let temp_log = bun_ast::Log::init();
+
+        let parsed = match crate::bun_json::ParsedJson::parse_json(&json_source, &temp_log) {
+            Ok(e) => e,
+            Err(e) => {
+                Output::err_generic("Security scanner sent invalid JSON: {}", (e.name(),));
+                if self.ipc_data.len() < 1000 {
+                    Output::err_generic("Response: {}", (BStr::new(&self.ipc_data),));
+                }
+                return Err(crate::Error::InvalidIPCMessage);
+            }
+        };
+        let json_expr = parsed.root;
+
+        if !matches!(json_expr.data, ExprData::EObjectJSON(_)) {
+            Output::err_generic("Security scanner IPC message must be a JSON object", ());
+            return Err(crate::Error::InvalidIPCFormat);
+        }
+
+        let Some(type_expr) = json_expr.get(b"type") else {
+            Output::err_generic("Security scanner IPC message missing 'type' field", ());
+            return Err(crate::Error::MissingIPCType);
+        };
+
+        let Some(type_str) = type_expr.as_utf8_string_literal() else {
+            Output::err_generic("Security scanner IPC 'type' must be a string", ());
+            return Err(crate::Error::InvalidIPCType);
+        };
+
+        if type_str == b"error" {
+            let Some(code_expr) = json_expr.get(b"code") else {
+                Output::err_generic("Security scanner error missing 'code' field", ());
+                return Err(crate::Error::MissingErrorCode);
+            };
+
+            let Some(code_str) = code_expr.as_utf8_string_literal() else {
+                Output::err_generic("Security scanner error 'code' must be a string", ());
+                return Err(crate::Error::InvalidErrorCode);
+            };
+
+            let (what, err) = match code_str {
+                b"MODULE_NOT_FOUND" => {
+                    // Only the first attempt installs it, and only a dependency of the root.
+                    if let (Attempt::First, Some(pkg_id)) = (attempt, security_scanner_pkg_id) {
+                        return Ok(ScanAttemptResult::NeedsInstall(pkg_id));
+                    }
+                    let name = BStr::new(security_scanner);
+                    if !bun_paths::is_package_path(security_scanner) {
+                        Output::err_generic(
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' is configured in bunfig.toml but the file could not be found.\n  <d>Please check that the file exists and the path is correct.<r>"
+                            ),
+                            (name,),
+                        );
+                    } else if attempt == Attempt::AfterInstall {
+                        Output::err_generic(
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' could not be found after installation attempt.\n  <d>If this is a local file, please check that the file exists and the path is correct.<r>"
+                            ),
+                            (name,),
+                        );
+                    } else {
+                        Output::err_generic(
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' is configured in bunfig.toml but is not installed.\n  <d>To install it, run: bun add --dev {}<r>"
+                            ),
+                            (name, name),
+                        );
+                    }
+                    return Err(match attempt {
+                        Attempt::AfterInstall => crate::Error::SecurityScannerNotFound,
+                        Attempt::First => crate::Error::SecurityScannerNotInDependencies,
+                    });
+                }
+                b"INVALID_VERSION" => ("error", crate::Error::InvalidScannerVersion),
+                b"SCAN_FAILED" => ("failed", crate::Error::ScannerFailed),
+                _ => {
+                    Output::err_generic(
+                        "Unknown security scanner error code: {}",
+                        (BStr::new(code_str),),
+                    );
+                    return Err(crate::Error::UnknownErrorCode);
+                }
+            };
+            if let Some(msg) = json_expr.get(b"message") {
+                if let Some(msg_str) = msg.as_utf8_string_literal() {
+                    Output::err_generic("Security scanner {}: {}", (what, BStr::new(msg_str)));
+                }
+            }
+            return Err(err);
+        } else if type_str != b"result" {
+            Output::err_generic(
+                "Unknown security scanner message type: {}",
+                (BStr::new(type_str),),
+            );
+            return Err(crate::Error::UnknownMessageType);
+        }
+
+        // if we got here then we got a result message so we can continue like normal
+        let duration = bun_core::time::milli_timestamp() - start_time;
+
+        if self.manager.options.log_level == crate::package_manager::Options::LogLevel::Verbose {
+            match &status {
+                Status::Exited(Exited { code, .. }) => {
+                    bun_core::pretty_errorln!(
+                        "<d>[SecurityProvider]<r> {} with exit code {} [{}ms]",
+                        if *code == 0 { "Completed" } else { "Failed" },
+                        code,
+                        duration
+                    );
+                }
+                Status::Signaled(sig) => {
+                    bun_core::pretty_errorln!(
+                        "<d>[SecurityProvider]<r> Terminated by signal {} [{}ms]",
+                        signal_name(*sig),
+                        duration
+                    );
+                }
+                _ => {
+                    bun_core::pretty_errorln!(
+                        "<d>[SecurityProvider]<r> Completed with unknown status [{}ms]",
+                        duration
+                    );
+                }
+            }
+        } else if self.manager.options.log_level
+            != crate::package_manager::Options::LogLevel::Silent
+            && duration >= 1000
+        {
+            let maybe_hourglass = if Output::enable_ansi_colors_stderr() {
+                "⏳"
+            } else {
+                ""
+            };
+            bun_core::pretty_errorln!(
+                "<d>{}[{}] Scanning {} package{} took {}ms<r>",
+                maybe_hourglass,
+                BStr::new(security_scanner),
+                packages_scanned,
+                if packages_scanned == 1 { "" } else { "s" },
+                duration
+            );
+        }
+
+        let Some(advisories_expr) = json_expr.get(b"advisories") else {
+            Output::err_generic("Security scanner result missing 'advisories' field", ());
+            return Err(crate::Error::MissingAdvisoriesField);
+        };
+
+        let advisories =
+            parse_security_advisories_from_expr(self.manager, advisories_expr, package_paths)?;
+
+        if !status.is_ok() {
+            match &status {
+                Status::Exited(Exited { code, .. }) => {
+                    if *code != 0 {
+                        Output::err_generic("Security scanner failed with exit code: {}", (*code,));
+                        return Err(crate::Error::SecurityScannerFailed);
+                    }
+                }
+                Status::Signaled(signal) => {
+                    Output::err_generic(
+                        "Security scanner was terminated by signal: {}",
+                        (signal_name(*signal),),
+                    );
+                    return Err(crate::Error::SecurityScannerTerminated);
+                }
+                _ => {
+                    Output::err_generic("Security scanner failed", ());
+                    return Err(crate::Error::SecurityScannerFailed);
+                }
+            }
+        }
+
+        let mut fatal_count: usize = 0;
+        let mut warn_count: usize = 0;
+        for advisory in advisories.iter() {
+            match advisory.level {
+                SecurityAdvisoryLevel::Fatal => fatal_count += 1,
+                SecurityAdvisoryLevel::Warn => warn_count += 1,
+            }
+        }
+
+        Ok(ScanAttemptResult::Success(SecurityScanResults {
+            advisories,
+            fatal_count,
+            warn_count,
+        }))
+    }
+}
+
+fn parse_security_advisories_from_expr(
+    manager: &PackageManager,
+    advisories_expr: Expr,
+    package_paths: &ArrayHashMap<PackageID, PackagePath>,
+) -> Result<Box<[SecurityAdvisory]>, Error> {
+    let mut advisories_list: Vec<SecurityAdvisory> = Vec::new();
+
+    let ExprData::EArrayJSON(array) = &advisories_expr.data else {
+        Output::err_generic(
+            "Security scanner 'advisories' field must be an array, got: {}",
+            (advisories_expr.data.tag_name(),),
+        );
+        return Err(crate::Error::InvalidAdvisoriesFormat);
+    };
+
+    for (i, item_value) in array.get().items().iter().enumerate() {
+        let item = Expr::from_json_value(item_value, advisories_expr.loc);
+        if !matches!(item.data, ExprData::EObjectJSON(_)) {
+            Output::err_generic(
+                "Security advisory at index {} must be an object, got: {}",
+                (i, item.data.tag_name()),
+            );
+            return Err(crate::Error::InvalidAdvisoryFormat);
+        }
+
+        let Some(name_expr) = item.get(b"package") else {
+            Output::err_generic(
+                "Security advisory at index {} missing required 'package' field",
+                (i,),
+            );
+            return Err(crate::Error::MissingPackageField);
+        };
+        let Some(name_str_temp) = name_expr.as_utf8_string_literal() else {
+            Output::err_generic(
+                "Security advisory at index {} 'package' field must be a string",
+                (i,),
+            );
+            return Err(crate::Error::InvalidPackageField);
+        };
+        if name_str_temp.is_empty() {
+            Output::err_generic(
+                "Security advisory at index {} 'package' field cannot be empty",
+                (i,),
+            );
+            return Err(crate::Error::EmptyPackageField);
+        }
+        let name_str: Box<[u8]> = Box::from(name_str_temp);
+
+        let string_or_null = |field: &str, err: Error| -> Result<Option<Box<[u8]>>, Error> {
+            let Some(expr) = item.get(field.as_bytes()) else {
+                return Ok(None);
+            };
+            if let Some(str) = expr.as_utf8_string_literal() {
+                return Ok(Some(Box::from(str)));
+            }
+            if matches!(expr.data, ExprData::ENull(_)) {
+                return Ok(None);
+            }
+            Output::err_generic(
+                "Security advisory at index {} '{}' field must be a string or null",
+                (i, field),
+            );
+            Err(err)
+        };
+        let desc_str = string_or_null("description", crate::Error::InvalidDescriptionField)?;
+        let url_str = string_or_null("url", crate::Error::InvalidUrlField)?;
+
+        let Some(level_expr) = item.get(b"level") else {
+            Output::err_generic(
+                "Security advisory at index {} missing required 'level' field",
+                (i,),
+            );
+            return Err(crate::Error::MissingLevelField);
+        };
+        let Some(level_str) = level_expr.as_utf8_string_literal() else {
+            Output::err_generic(
+                "Security advisory at index {} 'level' field must be a string",
+                (i,),
+            );
+            return Err(crate::Error::InvalidLevelField);
+        };
+        let level = if level_str == b"fatal" {
+            SecurityAdvisoryLevel::Fatal
+        } else if level_str == b"warn" {
+            SecurityAdvisoryLevel::Warn
+        } else {
+            Output::err_generic(
+                "Security advisory at index {} 'level' field must be 'fatal' or 'warn', got: '{}'",
+                (i, BStr::new(level_str)),
+            );
+            return Err(crate::Error::InvalidLevelValue);
+        };
+
+        // Look up the package path for this advisory
+        let mut pkg_path: Option<Box<[PackageID]>> = None;
+        let pkgs = &manager.lockfile.packages;
+        let pkg_names = pkgs.items_name();
+        let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
+
+        for (j, pkg_name) in pkg_names.iter().enumerate() {
+            if pkg_name.slice(string_buf) == &*name_str {
+                let pkg_id = PackageID::new(u32::try_from(j).expect("int cast"));
+                if let Some(paths) = package_paths.get(&pkg_id) {
+                    // Duplicate the path so it outlives the package_paths HashMap
+                    pkg_path = Some(Box::from(&*paths.pkg_path));
+                }
+                break;
+            }
+        }
+
+        advisories_list.push(SecurityAdvisory {
+            level,
+            package: name_str,
+            url: url_str,
+            description: desc_str,
+            pkg_path,
+        });
+    }
+
+    Ok(advisories_list.into_boxed_slice())
+}

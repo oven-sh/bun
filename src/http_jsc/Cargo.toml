@@ -1,0 +1,16 @@
+[package]
+name = "bun_http_jsc"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bun_core.workspace = true
+bun_http.workspace = true
+bun_http_types.workspace = true
+bun_jsc.workspace = true

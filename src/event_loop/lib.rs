@@ -1,0 +1,76 @@
+#![allow(non_snake_case)]
+#![warn(unused_must_use)]
+pub mod AnyTaskWithExtraContext;
+pub mod ConcurrentTask;
+pub mod DeferredTaskQueue;
+pub mod EventLoopTimer;
+
+pub enum LinkedSignatures {}
+
+// ────────────────────────────────────────────────────────────────────────────
+// AnyEventLoop / MiniEventLoop.
+// `EventLoopHandle::set_as_parent_of` wires the parent.
+// ────────────────────────────────────────────────────────────────────────────
+
+#[path = "MiniEventLoop.rs"]
+pub mod MiniEventLoop;
+// Module renamed `any_event_loop` so the *type* `AnyEventLoop` can be re-exported
+// at crate root without colliding (modules and types share the type namespace).
+// Downstream callers use `bun_event_loop::AnyEventLoop` as a type / for
+// associated fns (`::init()`, `::js()`), never as a
+// module path, so the snake_case module name is internal.
+#[path = "AnyEventLoop.rs"]
+pub mod any_event_loop;
+
+// ─── public surface ─────────────────────────────────────────────────────────
+
+pub type JsResult<T> = core::result::Result<T, bun_core::JsError>;
+pub use ConcurrentTask::{BoxedTask, ContextId, Task, TaskTag, Taskable, task_tag};
+
+// snake_case alias for the file-level-struct module so higher tiers avoid
+// the type/module namespace collision on the PascalCase form.
+pub use DeferredTaskQueue as deferred_task_queue;
+
+pub use any_event_loop::{
+    AnyEventLoop, EventLoopHandle, EventLoopTask, JsPoster, PostToJs, Posted,
+};
+pub use bun_io::PipeReadScratch;
+
+// JS-event-loop arm of `AnyEventLoop` / `EventLoopHandle`. `bun_event_loop` is
+// a lower tier than `bun_jsc`, so it cannot name `jsc::EventLoop` /
+// `jsc::VirtualMachine` directly. Owner is an erased `*mut jsc::EventLoop`;
+// `bun_jsc::event_loop` provides the `Jsc` arm.
+bun_dispatch::link_interface! {
+    pub JsEventLoop &[Jsc] {
+        // Changes when the loop runs a task, a timer, or I/O, but not when it drains microtasks.
+        fn iteration_number() -> u64;
+        fn uws_loop() -> &'static bun_uws::Loop;
+        fn event_loop_ctx() -> bun_io::EventLoopCtx;
+        fn tick();
+        fn auto_tick();
+        fn global_object() -> *mut ();
+        fn bun_vm() -> *mut ();
+        fn enter();
+        fn exit();
+        fn enqueue_task(task: Task);
+        fn enqueue_task_after_yield(task: Task);
+        fn js_poster() -> any_event_loop::JsPoster;
+        fn add_awaited_exits(delta: i32);
+    }
+}
+
+impl JsEventLoop {
+    /// `jsc::VirtualMachine::get().event_loop()` for the current thread.
+    #[inline]
+    pub(crate) fn current() -> Self {
+        // SAFETY: `__bun_js_event_loop_current` returns the live per-thread
+        // `jsc::EventLoop` (panics if none), so the `link_interface!` owner
+        // invariant for `Self::new` is upheld for every dispatch on this handle.
+        unsafe {
+            Self::new(
+                JsEventLoopKind::Jsc,
+                any_event_loop::__bun_js_event_loop_current(),
+            )
+        }
+    }
+}

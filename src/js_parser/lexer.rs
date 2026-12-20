@@ -1,0 +1,3451 @@
+//! JavaScript/JSON lexer.
+
+use core::fmt;
+
+use bun_alloc::Arena;
+use bun_ast as js_ast;
+use bun_ast::lexer_tables as tables;
+use bun_ast::trivia::{LegalComments, is_legal_comment, is_marked_comment};
+use bun_ast::{LexerLog, Loc, Log, Range, Source};
+use bun_core::Environment;
+use bun_core::fmt::hex_digit_value_u32;
+pub(crate) use bun_core::lexer::is_whitespace;
+use bun_core::strings;
+use bun_core::strings::CodepointIterator;
+use identifier as js_identifier;
+
+// Unicode ID-Start/ID-Continue tables moved DOWN to `bun_core` (pure data;
+// no upward deps) so `bun_core::lexer` / `MutableString` get full coverage
+// without a `bun_js_parser` dep. Re-export to preserve the public path.
+pub use bun_core::identifier;
+
+pub type CodePoint = i32;
+type JavascriptString<'s> = &'s [u16];
+
+pub use tables::{
+    KEYWORDS as Keywords, PropertyModifierKeyword,
+    STRICT_MODE_RESERVED_WORDS as StrictModeReservedWords, T, TOKEN_TO_STRING as tokenToString,
+    TypescriptStmtKeyword, is_strict_mode_reserved_word, is_type_script_accessibility_modifier,
+    keyword,
+};
+
+#[inline]
+#[allow(non_snake_case)]
+fn tokenToString_get(token: T) -> &'static [u8] {
+    tokenToString[token]
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct JSXPragma {
+    pub(crate) _jsx: js_ast::Span,
+    pub(crate) _jsx_frag: js_ast::Span,
+    pub(crate) _jsx_runtime: js_ast::Span,
+    pub(crate) _jsx_import_source: js_ast::Span,
+}
+
+impl JSXPragma {
+    // `Span.text` is a `StoreStr`; `.len()` via Deref<[u8]>.
+    pub(crate) fn jsx(&self) -> Option<js_ast::Span> {
+        if self._jsx.text.len() > 0 {
+            Some(self._jsx)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn jsx_frag(&self) -> Option<js_ast::Span> {
+        if self._jsx_frag.text.len() > 0 {
+            Some(self._jsx_frag)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn jsx_runtime(&self) -> Option<js_ast::Span> {
+        if self._jsx_runtime.text.len() > 0 {
+            Some(self._jsx_runtime)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn jsx_import_source(&self) -> Option<js_ast::Span> {
+        if self._jsx_import_source.text.len() > 0 {
+            Some(self._jsx_import_source)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+pub enum Error {
+    UTF8Fail,
+    OutOfMemory,
+    SyntaxError,
+    UnexpectedSyntax,
+    ParserError,
+    Backtrack,
+}
+bun_core::impl_tag_error!(Error);
+bun_core::oom_from_alloc!(Error);
+
+/// The current string literal, before `to_e_string`.
+#[derive(Clone, Copy)]
+pub enum StringLiteralRaw<'a> {
+    /// ASCII source text without escapes.
+    Ascii(&'a [u8]),
+    /// Already decoded into the arena.
+    Utf16(&'a [u16]),
+    /// Source text with escapes (ie '\n') still to be converted to their values (ie 0x0A).
+    NeedsDecode(&'a [u8]),
+}
+
+enum StringValue<'a> {
+    Utf8(&'a [u8]),
+    Utf16(&'a [u16]),
+}
+
+/// `packed struct(u8) { suffix_len: u2, needs_decode: bool, _padding: u5 = 0 }`
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+pub struct InnerStringLiteral(pub(crate) u8);
+impl InnerStringLiteral {
+    #[inline]
+    pub(crate) fn new(suffix_len: u8, needs_decode: bool) -> Self {
+        Self((suffix_len & 0b11) | ((needs_decode as u8) << 2))
+    }
+    #[inline]
+    pub(crate) fn suffix_len(self) -> u8 {
+        self.0 & 0b11
+    }
+    #[inline]
+    pub(crate) fn needs_decode(self) -> bool {
+        (self.0 >> 2) & 1 != 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IdentifierKind {
+    Normal,
+    Private,
+}
+
+#[derive(Clone, Copy)]
+pub struct ScanResult<'a> {
+    pub(crate) token: T,
+    pub(crate) contents: &'a [u8],
+}
+
+/// POD snapshot of all backtrack-relevant lexer state.
+///
+/// Backtracking can't snapshot the lexer with a full struct copy because
+/// `Lexer` owns heap-backed buffers and a `Log` pointer. Instead, callers do:
+///
+/// ```ignore
+/// let snap = p.lexer.snapshot();
+/// /* speculative parse */
+/// p.lexer.restore(&snap);
+/// ```
+///
+/// This struct is `Copy` and intentionally excludes `log`, `source`, `arena`
+/// (shared/unique borrows that never change across a backtrack) and the three
+/// growable `Vec` buffers (captured as lengths only — `restore()` truncates).
+#[derive(Clone, Copy)]
+pub struct LexerSnapshot<'a> {
+    pub(crate) current: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) approximate_newline_count: usize,
+    pub(crate) previous_backslash_quote_in_jsx: Range,
+    pub(crate) token: T,
+    pub(crate) has_newline_before: bool,
+    pub(crate) has_pure_comment_before: bool,
+    pub(crate) has_no_side_effects_comment_before: bool,
+    pub(crate) has_react_hooks_suppression_before: bool,
+    pub(crate) has_react_hooks_block_suppression: bool,
+    pub(crate) is_legacy_octal_literal: bool,
+    pub(crate) legacy_html_comment: Loc,
+    pub(crate) is_log_disabled: bool,
+    pub(crate) code_point: CodePoint,
+    pub(crate) identifier: &'a [u8],
+    pub(crate) jsx_pragma: JSXPragma,
+    pub(crate) number: f64,
+    pub(crate) rescan_close_brace_as_template_token: bool,
+    pub(crate) prev_error_loc: Loc,
+    pub(crate) prev_token_was_await_keyword: bool,
+    pub(crate) fn_or_arrow_start_loc: Loc,
+    pub(crate) regex_flags_start: Option<u16>,
+    pub(crate) string_literal_raw: StringLiteralRaw<'a>,
+    pub(crate) track_comments: bool,
+    pub(crate) track_react_suppressions: bool,
+    // Vec buffer lengths — restore() truncates back to these.
+    pub(crate) all_comments_len: usize,
+    pub(crate) comments_to_preserve_before_len: usize,
+}
+
+/// `'a` is the lifetime of the source contents (arena/source-owned slices like
+/// `identifier` and `string_literal_raw` borrow from the source or from
+/// the parser arena). `'log` is the lifetime of the `Log`, which the AST may outlive.
+pub struct Lexer<'a, 'log> {
+    pub(crate) log: &'log Log,
+    pub(crate) source: &'a Source<'a>,
+    /// Cached `source.contents()` slice. With `source: &'a Source` plus
+    /// `Source.contents: Cow<'a,[u8]>`, every inlined `step()` was a
+    /// 3-load dependent chain (`self.source` → Cow tag/ptr → Cow len) that
+    /// LLVM could not hoist (perf-annotate showed `mov 0x70(%rbx),%rax` at
+    /// ~8% of `next()` cycles). Caching the deref'd `&'a [u8]` here collapses
+    /// that to a single fat-ptr field load — but a *struct field* load LLVM
+    /// still won't hoist out of the token loop (perf-annotate of `next()`
+    /// showed `mov 0x80(%rbx),%rsi` at ~7.7% of its samples). The hot paths
+    /// therefore copy this into a local `let contents: &[u8]` once per
+    /// `next()` / `scan_single_line_comment()` / `parse_string_literal()`
+    /// call and thread it by value into every hot sub-scanner
+    /// (`step_with()`, `next_codepoint_with()`, `parse_string_literal_inner()`,
+    /// `parse_numeric_literal_or_dot()`), so the ptr+len stays in a register
+    /// for the whole token loop. `source` is kept for
+    /// error-reporting paths that need `path` / `identifier_name`.
+    pub(crate) contents: &'a [u8],
+    pub current: usize,
+    pub(crate) start: usize,
+    pub end: usize,
+    pub(crate) approximate_newline_count: usize,
+    pub(crate) previous_backslash_quote_in_jsx: Range,
+    pub token: T,
+    pub(crate) has_newline_before: bool,
+    pub(crate) has_pure_comment_before: bool,
+    pub(crate) has_no_side_effects_comment_before: bool,
+    /// Set (and never cleared by `next()`) once an `eslint-disable[-next-line]`
+    /// comment naming `react-hooks/rules-of-hooks` or `react-hooks/exhaustive-deps`
+    /// has been scanned. The parser reads this at function-body close to set
+    /// `flags::Function::HasReactHooksSuppression` / `flags::Arrow::HasReactHooksSuppression`.
+    pub(crate) has_react_hooks_suppression_before: bool,
+    /// Sticky variant of the above: set when the suppression comment is a bare
+    /// `eslint-disable` (no `-next-line` suffix). Never cleared by the
+    /// parser, so it applies to every subsequent function in the file.
+    pub(crate) has_react_hooks_block_suppression: bool,
+    pub(crate) is_legacy_octal_literal: bool,
+    /// The start of a string, and an escape in it that is an error if the code turns out strict. Sorted.
+    pub(crate) legacy_octal_escapes: Vec<(Loc, Loc)>,
+    pub(crate) legacy_html_comment: Loc,
+    pub(crate) is_log_disabled: bool,
+    pub(crate) legal_comments: LegalComments,
+    pub(crate) comments_to_preserve_before: Vec<js_ast::G::Comment>,
+    pub(crate) code_point: CodePoint,
+    pub(crate) identifier: &'a [u8],
+    pub(crate) jsx_pragma: JSXPragma,
+    pub(crate) number: f64,
+    pub(crate) rescan_close_brace_as_template_token: bool,
+    pub(crate) prev_error_loc: Loc,
+    pub(crate) prev_token_was_await_keyword: bool,
+    pub(crate) fn_or_arrow_start_loc: Loc,
+    pub(crate) regex_flags_start: Option<u16>,
+    pub(crate) arena: &'a Arena,
+    pub(crate) string_literal_raw: StringLiteralRaw<'a>,
+    pub(crate) temp_buffer_u16: Vec<u16>,
+    pub(crate) track_comments: bool,
+    pub(crate) track_react_suppressions: bool,
+    /// See `restart_with_literals`.
+    track_literals: bool,
+    /// `@name`, an intrinsic in the source of one of JavaScriptCore's builtins, is a name like any other.
+    pub(crate) jsc_builtin_syntax: bool,
+    pub(crate) all_comments: Vec<Range>,
+}
+
+impl<'a> LexerLog<'a> for Lexer<'a, '_> {
+    type Err = Error;
+    #[inline]
+    fn log(&self) -> &Log {
+        self.log
+    }
+    #[inline]
+    fn source(&self) -> &'a Source<'a> {
+        self.source
+    }
+    #[inline]
+    fn prev_error_loc_mut(&mut self) -> &mut Loc {
+        &mut self.prev_error_loc
+    }
+    #[inline]
+    fn start(&self) -> usize {
+        self.start
+    }
+    #[inline]
+    fn is_log_disabled(&self) -> bool {
+        self.is_log_disabled
+    }
+    #[inline]
+    fn syntax_err() -> Error {
+        Error::SyntaxError
+    }
+}
+
+impl<'a, 'log> Lexer<'a, 'log> {
+    #[inline]
+    pub fn loc(&self) -> Loc {
+        bun_ast::usize2loc(self.start)
+    }
+
+    #[cold]
+    pub(crate) fn add_range_error_with_notes(
+        &mut self,
+        r: Range,
+        args: fmt::Arguments<'_>,
+        notes: &[bun_ast::Data],
+    ) {
+        if self.is_log_disabled {
+            return;
+        }
+        if self.prev_error_loc.eql(r.loc) {
+            return;
+        }
+
+        // The Log API takes an owned `Box<[Data]>` here (error path only,
+        // allocation cost is moot).
+        let notes_owned: Box<[bun_ast::Data]> = notes.to_vec().into_boxed_slice();
+        self.log()
+            .add_range_error_fmt_with_notes(Some(self.source), r, notes_owned, args);
+        self.prev_error_loc = r.loc;
+    }
+
+    /// Capture a `Copy` snapshot of all backtrack-relevant state. See
+    /// `LexerSnapshot` doc.
+    pub(crate) fn snapshot(&self) -> LexerSnapshot<'a> {
+        LexerSnapshot {
+            current: self.current,
+            start: self.start,
+            end: self.end,
+            approximate_newline_count: self.approximate_newline_count,
+            previous_backslash_quote_in_jsx: self.previous_backslash_quote_in_jsx,
+            token: self.token,
+            has_newline_before: self.has_newline_before,
+            has_pure_comment_before: self.has_pure_comment_before,
+            has_no_side_effects_comment_before: self.has_no_side_effects_comment_before,
+            has_react_hooks_suppression_before: self.has_react_hooks_suppression_before,
+            has_react_hooks_block_suppression: self.has_react_hooks_block_suppression,
+            is_legacy_octal_literal: self.is_legacy_octal_literal,
+            legacy_html_comment: self.legacy_html_comment,
+            is_log_disabled: self.is_log_disabled,
+            code_point: self.code_point,
+            identifier: self.identifier,
+            jsx_pragma: self.jsx_pragma,
+            number: self.number,
+            rescan_close_brace_as_template_token: self.rescan_close_brace_as_template_token,
+            prev_error_loc: self.prev_error_loc,
+            prev_token_was_await_keyword: self.prev_token_was_await_keyword,
+            fn_or_arrow_start_loc: self.fn_or_arrow_start_loc,
+            regex_flags_start: self.regex_flags_start,
+            string_literal_raw: self.string_literal_raw,
+            track_comments: self.track_comments,
+            track_react_suppressions: self.track_react_suppressions,
+            all_comments_len: self.all_comments.len(),
+            comments_to_preserve_before_len: self.comments_to_preserve_before.len(),
+        }
+    }
+
+    /// Rewind to a prior `snapshot()`: copy each scalar field and
+    /// truncate the Vecs to their snapshotted lengths. `log`/`source`/`arena`
+    /// are left untouched.
+    pub(crate) fn restore(&mut self, original: &LexerSnapshot<'a>) {
+        // Keep this field list in sync with `snapshot()` and the Lexer struct fields.
+        self.current = original.current;
+        self.start = original.start;
+        self.end = original.end;
+        self.approximate_newline_count = original.approximate_newline_count;
+        self.previous_backslash_quote_in_jsx = original.previous_backslash_quote_in_jsx;
+        self.token = original.token;
+        self.has_newline_before = original.has_newline_before;
+        self.has_pure_comment_before = original.has_pure_comment_before;
+        self.has_no_side_effects_comment_before = original.has_no_side_effects_comment_before;
+        self.has_react_hooks_suppression_before = original.has_react_hooks_suppression_before;
+        self.has_react_hooks_block_suppression = original.has_react_hooks_block_suppression;
+        self.is_legacy_octal_literal = original.is_legacy_octal_literal;
+        self.legacy_html_comment = original.legacy_html_comment;
+        self.is_log_disabled = original.is_log_disabled;
+        self.code_point = original.code_point;
+        self.identifier = original.identifier;
+        self.jsx_pragma = original.jsx_pragma;
+        self.number = original.number;
+        self.rescan_close_brace_as_template_token = original.rescan_close_brace_as_template_token;
+        self.prev_error_loc = original.prev_error_loc;
+        self.prev_token_was_await_keyword = original.prev_token_was_await_keyword;
+        self.fn_or_arrow_start_loc = original.fn_or_arrow_start_loc;
+        self.regex_flags_start = original.regex_flags_start;
+        self.string_literal_raw = original.string_literal_raw;
+        self.track_comments = original.track_comments;
+        self.track_react_suppressions = original.track_react_suppressions;
+
+        debug_assert!(self.all_comments.len() >= original.all_comments_len);
+        debug_assert!(
+            self.comments_to_preserve_before.len() >= original.comments_to_preserve_before_len
+        );
+        debug_assert!(self.temp_buffer_u16.is_empty());
+
+        self.all_comments.truncate(original.all_comments_len);
+        self.comments_to_preserve_before
+            .truncate(original.comments_to_preserve_before_len);
+    }
+
+    /// Look ahead at the next n codepoints without advancing the iterator.
+    /// If fewer than n codepoints are available, then return the remainder of the string.
+    #[inline]
+    fn peek(&self, n: usize) -> &'a [u8] {
+        strings::peek_n_codepoints_wtf8(self.contents, self.current, n)
+    }
+
+    #[inline]
+    pub(crate) fn is_identifier_or_keyword(&self) -> bool {
+        (self.token as u32) >= (T::TIdentifier as u32)
+    }
+
+    // deinit → Drop (see impl Drop below)
+
+    fn decode_escape_sequences(
+        &mut self,
+        start: usize,
+        text: &[u8],
+        buf: &mut Vec<u16>,
+    ) -> Result<(), Error> {
+        let iterator = CodepointIterator::init(text);
+        let mut iter = strings::Cursor::default();
+        while iterator.next(&mut iter) {
+            let width = iter.width;
+            match iter.c {
+                0x0D => {
+                    // From the specification:
+                    //
+                    // 11.8.6.1 Static Semantics: TV and TRV
+                    //
+                    // TV excludes the code units of LineContinuation while TRV includes
+                    // them. <CR><LF> and <CR> LineTerminatorSequences are normalized to
+                    // <LF> for both TV and TRV. An explicit EscapeSequence is needed to
+                    // include a <CR> or <CR><LF> sequence.
+
+                    // Convert '\r\n' into '\n'
+                    let next_i: usize = iter.i as usize + 1;
+                    iter.i += (next_i < text.len() && text[next_i] == b'\n') as u32;
+
+                    // Convert '\r' into '\n'
+                    buf.push(u16::from(b'\n'));
+                    continue;
+                }
+
+                0x5C => {
+                    if !iterator.next(&mut iter) {
+                        return Ok(());
+                    }
+
+                    let c2 = iter.c;
+                    let width2 = iter.width;
+                    match c2 {
+                        // https://mathiasbynens.be/notes/javascript-escapes#single
+                        0x62 => {
+                            buf.push(0x08);
+                            continue;
+                        }
+                        0x66 => {
+                            buf.push(0x0C);
+                            continue;
+                        }
+                        0x6E => {
+                            buf.push(0x0A);
+                            continue;
+                        }
+                        0x76 => {
+                            // Vertical tab is invalid JSON
+                            // We're going to allow it.
+                            buf.push(0x0B);
+                            continue;
+                        }
+                        0x74 => {
+                            buf.push(0x09);
+                            continue;
+                        }
+                        0x72 => {
+                            buf.push(0x0D);
+                            continue;
+                        }
+
+                        // 1-3 digit octal, below 256
+                        0x30..=0x37 => {
+                            // Strict mode forbids the rest too, but Bun runs modules that have "\033[1m" or "\33[1m"
+                            if let Some(
+                                [b'1'..=b'7']
+                                | [_, b'0'..=b'7']
+                                | [_, b'8' | b'9', ..]
+                                | [_, b'0'..=b'7', b'8' | b'9', ..],
+                            ) = text.get(iter.i as usize..)
+                            {
+                                self.mark_legacy_octal_escape(start + iter.i as usize - 1);
+                            }
+                            iter.c = c2 - 0x30;
+                            for _ in 0..2 {
+                                match text.get(iter.i as usize + 1) {
+                                    Some(digit @ b'0'..=b'7') if iter.c < 0o40 => {
+                                        iter.c = iter.c * 8 + CodePoint::from(digit - b'0');
+                                        iter.i += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        0x38 | 0x39 => {
+                            iter.c = c2;
+                        }
+                        // 2-digit hexadecimal
+                        0x78 => {
+                            let mut value: CodePoint = 0;
+                            let mut c3: CodePoint;
+                            let mut width3: u8;
+
+                            if !iterator.next(&mut iter) {
+                                return self.syntax_error();
+                            }
+                            c3 = iter.c;
+                            width3 = iter.width;
+                            match hex_digit_value_u32(c3 as u32) {
+                                Some(d) => value = (value * 16) | d as CodePoint,
+                                None => {
+                                    self.end =
+                                        (start + iter.i as usize).saturating_sub(width3 as usize);
+                                    return self.syntax_error();
+                                }
+                            }
+
+                            if !iterator.next(&mut iter) {
+                                return self.syntax_error();
+                            }
+                            c3 = iter.c;
+                            width3 = iter.width;
+                            match hex_digit_value_u32(c3 as u32) {
+                                Some(d) => value = (value * 16) | d as CodePoint,
+                                None => {
+                                    self.end =
+                                        (start + iter.i as usize).saturating_sub(width3 as usize);
+                                    return self.syntax_error();
+                                }
+                            }
+
+                            iter.c = value;
+                        }
+                        0x75 => {
+                            // We're going to make this an i64 so we don't risk integer overflows
+                            // when people do weird things
+                            let mut value: i64 = 0;
+
+                            if !iterator.next(&mut iter) {
+                                return self.syntax_error();
+                            }
+                            let mut c3 = iter.c;
+                            let mut width3 = iter.width;
+
+                            // variable-length
+                            if c3 == 0x7B {
+                                // `iter.i` is the byte offset of `{` inside `text`;
+                                // back up past `\` and `u` only. `width3` is the
+                                // width of `{` itself, which `iter.i` already points
+                                // at — subtracting it lands one character too early.
+                                let hex_start = (iter.i as usize)
+                                    .saturating_sub(width as usize)
+                                    .saturating_sub(width2 as usize);
+                                let mut is_first = true;
+                                let mut is_out_of_range = false;
+                                'variable_length: loop {
+                                    if !iterator.next(&mut iter) {
+                                        // Ran out of literal before the closing `}`.
+                                        return self.syntax_error();
+                                    }
+                                    c3 = iter.c;
+
+                                    if c3 == 0x7D {
+                                        if is_first {
+                                            self.end = (start + iter.i as usize)
+                                                .saturating_sub(width3 as usize);
+                                            return self.syntax_error();
+                                        }
+                                        break 'variable_length;
+                                    }
+                                    match hex_digit_value_u32(c3 as u32) {
+                                        // Saturate: `is_out_of_range` is sticky, so any
+                                        // digit count still reports the range error.
+                                        Some(d) => value = value.saturating_mul(16) | d as i64,
+                                        None => {
+                                            self.end = (start + iter.i as usize)
+                                                .saturating_sub(width3 as usize);
+                                            return self.syntax_error();
+                                        }
+                                    }
+
+                                    // '\U0010FFFF
+                                    // copied from golang utf8.MaxRune
+                                    if value > 1_114_111 {
+                                        is_out_of_range = true;
+                                    }
+                                    is_first = false;
+                                }
+
+                                if is_out_of_range {
+                                    self.add_range_error(
+                                        Range {
+                                            loc: Loc {
+                                                start: i32::try_from(start + hex_start).unwrap(),
+                                            },
+                                            len: i32::try_from(
+                                                (iter.i as usize).saturating_sub(hex_start),
+                                            )
+                                            .unwrap(),
+                                        },
+                                        format_args!("Unicode escape sequence is out of range"),
+                                    )?;
+
+                                    return Ok(());
+                                }
+
+                                // fixed-length
+                            } else {
+                                // Fixed-length
+                                let mut j: usize = 0;
+                                while j < 4 {
+                                    match hex_digit_value_u32(c3 as u32) {
+                                        Some(d) => value = (value * 16) | d as i64,
+                                        None => {
+                                            self.end = (start + iter.i as usize)
+                                                .saturating_sub(width3 as usize);
+                                            return self.syntax_error();
+                                        }
+                                    }
+
+                                    if j < 3 {
+                                        if !iterator.next(&mut iter) {
+                                            return self.syntax_error();
+                                        }
+                                        c3 = iter.c;
+                                        width3 = iter.width;
+                                    }
+                                    j += 1;
+                                }
+                            }
+
+                            iter.c = value as CodePoint; // @truncate
+                        }
+                        0x0D => {
+                            // Make sure Windows CRLF counts as a single newline
+                            let next_i: usize = iter.i as usize + 1;
+                            iter.i += (next_i < text.len() && text[next_i] == b'\n') as u32;
+
+                            // Ignore line continuations. A line continuation is not an escaped newline.
+                            continue;
+                        }
+                        0x0A | 0x2028 | 0x2029 => {
+                            // Ignore line continuations. A line continuation is not an escaped newline.
+                            continue;
+                        }
+                        _ => {
+                            iter.c = c2;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            match iter.c {
+                -1 => return self.add_default_error(b"Unexpected end of file"),
+                c => strings::push_codepoint_utf16(buf, c as u32),
+            }
+        }
+        Ok(())
+    }
+
+    // PERF: heavy sub-scanner — the per-byte string body loop plus the
+    // escape/`\r\n`/`</script` slow paths. Keep it *out* of `next()` so that
+    // body stays small enough to partial-inline at the parser's call sites
+    // (see the note on `next()`); `parse_string_literal::<QUOTE>` is the only
+    // caller and stays `#[inline]`, so what folds into `next()` is just the
+    // token-kind set + the call here.
+    #[inline(never)]
+    fn parse_string_literal_inner<const QUOTE: i32>(
+        &mut self,
+        contents: &[u8],
+    ) -> Result<InnerStringLiteral, Error> {
+        let mut suffix_len: u8 = if QUOTE == 0 { 0 } else { 1 };
+        // A string that is recorded takes the less common way in `parse_string_literal`.
+        let mut needs_decode = self.track_literals;
+        'string_literal: loop {
+            match self.code_point {
+                0x5C => {
+                    needs_decode = true;
+                    self.step_with(contents);
+
+                    // Handle Windows CRLF
+                    if self.code_point == 0x0D {
+                        self.step_with(contents);
+                        if self.code_point == 0x0A {
+                            self.step_with(contents);
+                        }
+                        continue 'string_literal;
+                    }
+
+                    match self.code_point {
+                        // 0 cannot be in this list because it may be a legacy octal literal
+                        0x60 | 0x27 | 0x22 | 0x5C => {
+                            self.step_with(contents);
+                            continue 'string_literal;
+                        }
+                        _ => {}
+                    }
+                }
+                // This indicates the end of the file
+                -1 => {
+                    if QUOTE != 0 {
+                        self.add_default_error(b"Unterminated string literal")?;
+                    }
+                    break 'string_literal;
+                }
+
+                0x0D => {
+                    if QUOTE != 0x60 {
+                        self.add_default_error(b"Unterminated string literal")?;
+                    }
+
+                    // Template literals require newline normalization
+                    needs_decode = true;
+                }
+
+                0x0A => {
+                    // Implicitly-quoted strings end when they reach a newline OR end of file
+                    // This only applies to .env
+                    match QUOTE {
+                        0 => {
+                            break 'string_literal;
+                        }
+                        0x60 => {}
+                        _ => {
+                            self.add_default_error(b"Unterminated string literal")?;
+                        }
+                    }
+                }
+
+                0x24 => {
+                    if QUOTE == 0x60 {
+                        self.step_with(contents);
+                        if self.code_point == 0x7B {
+                            suffix_len = 2;
+                            self.step_with(contents);
+                            self.token = if self.rescan_close_brace_as_template_token {
+                                T::TTemplateMiddle
+                            } else {
+                                T::TTemplateHead
+                            };
+                            break 'string_literal;
+                        }
+                        continue 'string_literal;
+                    }
+                }
+                // exit condition (const-generic param can't be a pattern; guard is fine —
+                // the literal arms above still lower to a jump table)
+                c if c == QUOTE => {
+                    self.step_with(contents);
+                    break;
+                }
+
+                _ => {
+                    // Non-ASCII strings need the slow path
+                    if self.code_point >= 0x80 {
+                        needs_decode = true;
+                    } else if (QUOTE == 0x22 || QUOTE == 0x27) && Environment::IS_NATIVE {
+                        let remainder = &contents[self.current..];
+                        if remainder.len() >= 4096 {
+                            match index_of_interesting_character_in_string_literal(
+                                remainder,
+                                QUOTE as u8,
+                            ) {
+                                Some(off) => {
+                                    self.current += off;
+                                    self.end = self.current.saturating_sub(1);
+                                    self.step_with(contents);
+                                    continue;
+                                }
+                                None => {
+                                    self.current += remainder.len();
+                                    self.step_with(contents);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.step_with(contents);
+        }
+
+        Ok(InnerStringLiteral::new(suffix_len, needs_decode))
+    }
+
+    // PERF: each `QUOTE` instantiation is single-caller from `next()`.
+    #[inline]
+    pub(crate) fn parse_string_literal<const QUOTE: i32>(&mut self) -> Result<(), Error> {
+        if QUOTE != 0x60 {
+            self.token = T::TStringLiteral;
+        } else if self.rescan_close_brace_as_template_token {
+            self.token = T::TTemplateTail;
+        } else {
+            self.token = T::TNoSubstitutionTemplateLiteral;
+        }
+        // quote is 0 when parsing JSON from .env
+        // .env values may not always be quoted.
+        // PERF: keep the source slice register-resident through the hot string
+        // body loop — see `next_codepoint_with`.
+        let contents: &'a [u8] = self.contents;
+        self.step_with(contents);
+
+        let string_literal_details = self.parse_string_literal_inner::<QUOTE>(contents)?;
+
+        // Reset string literal
+        let base = if QUOTE == 0 {
+            self.start
+        } else {
+            self.start + 1
+        };
+        let suffix_len = string_literal_details.suffix_len() as usize;
+        let raw = contents
+            .get(base..self.end.wrapping_sub(suffix_len))
+            .unwrap_or_default();
+        self.string_literal_raw = if string_literal_details.needs_decode() {
+            if self.track_literals {
+                self.record_literal();
+            }
+            StringLiteralRaw::NeedsDecode(raw)
+        } else {
+            StringLiteralRaw::Ascii(raw)
+        };
+        Ok(())
+    }
+
+    /// Adds the current token to `all_comments`.
+    #[cold]
+    #[inline(never)]
+    fn record_literal(&mut self) {
+        self.all_comments.push(self.range());
+    }
+
+    /// With `restart_with_literals`: records that type arguments of an expression begin at the `<` at `less_than`. What
+    /// stands between them is recorded already.
+    #[inline]
+    pub(crate) fn record_type_arguments(&mut self, less_than: Loc) {
+        if self.track_literals {
+            self.insert_record(less_than, 1);
+        }
+    }
+
+    /// With `restart_with_literals`: records that the type behind an `as` or `satisfies` ends in front of the current
+    /// token.
+    #[inline]
+    pub(crate) fn record_end_of_type(&mut self) {
+        if self.track_literals {
+            self.insert_record(self.loc(), 0);
+        }
+    }
+
+    /// With `restart_with_literals`: records that the `await` or `yield` at `loc` is an operator and not a name.
+    #[inline]
+    pub(crate) fn record_operator(&mut self, loc: Loc) {
+        if self.track_literals {
+            self.insert_record(loc, b"await".len() as i32);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_record(&mut self, loc: Loc, len: i32) {
+        let before = self
+            .all_comments
+            .partition_point(|it| (it.loc.start, it.len) < (loc.start, len));
+        self.all_comments.insert(before, Range { loc, len });
+    }
+
+    /// Reads the first token again. From now on `all_comments` also gets each string, template piece, regular
+    /// expression and JSX text, and the comments that begin with `<!--` or `-->` or stand in a JSX tag. See also
+    /// `record_type_arguments`, `record_end_of_type` and `record_operator`.
+    #[cold]
+    pub(crate) fn restart_with_literals(&mut self) -> Result<(), Error> {
+        self.track_comments = true;
+        self.track_literals = true;
+        self.all_comments.clear();
+        self.comments_to_preserve_before.clear();
+        (self.current, self.start, self.end) = (0, 0, 0);
+        self.step();
+        self.next()
+    }
+
+    fn remaining(&self) -> &[u8] {
+        &self.contents[self.current..]
+    }
+
+    /// Note: split into an `#[inline(always)]` ASCII/EOF fast path plus
+    /// an outlined multibyte tail. `step()` is called from ~50 sites inside
+    /// the giant `next()` switch and inlines into it; with the multibyte
+    /// decode in the same body LLVM declined to inline `next_codepoint`
+    /// (showing as a separate ~2.7% symbol). The fast path is now 4 insns
+    /// (bounds cmp, load, cmp 0x80, store) so it folds into every `step()`
+    /// site.
+    ///
+    /// PERF: takes `contents: &[u8]` by value (a `Copy` fat-ptr) instead of
+    /// reloading `self.contents` from the struct. With `self.contents`, every
+    /// inlined site re-emitted `mov 0x80(%rbx),%rsi` to fetch the slice ptr+len
+    /// (perf-annotate of `next()` showed that single load at ~7.7% of `next()`
+    /// samples) — LLVM couldn't prove the field load loop-invariant across the
+    /// intervening `&mut self` writes. As a by-value SSA parameter it stays in
+    /// a register for the whole token loop.
+    /// Callers outside the hot loop use the thin `step()` wrapper
+    /// below, which loads `self.contents` once.
+    #[inline(always)]
+    fn next_codepoint_with(&mut self, contents: &[u8]) -> CodePoint {
+        let Some(&first) = contents.get(self.current) else {
+            self.end = contents.len();
+            return -1;
+        };
+
+        self.end = self.current;
+
+        // ASCII fast path, lifted explicitly so the multibyte branch
+        // is out of the per-byte hot loop entirely.
+        if first < 0x80 {
+            self.current += 1;
+            return first as CodePoint;
+        }
+
+        strings::lexer_step::next_codepoint_multibyte(contents, &mut self.current, first)
+    }
+
+    /// PERF: `contents` threaded by value — see [`Self::next_codepoint_with`].
+    #[inline]
+    fn step_with(&mut self, contents: &[u8]) {
+        self.code_point = self.next_codepoint_with(contents);
+
+        // Track the approximate number of newlines in the file so we can preallocate
+        // the line offset table in the printer for source maps. The line offset table
+        // is the #1 highest allocation in the heap profile, so this is worth doing.
+        // This count is approximate because it handles "\n" and "\r\n" (the common
+        // cases) but not "\r" or " " or " ". Getting this wrong is harmless
+        // because it's only a preallocation. The array will just grow if it's too small.
+        self.approximate_newline_count += (self.code_point == 0x0A) as usize;
+    }
+
+    #[inline]
+    pub fn step(&mut self) {
+        let contents: &[u8] = self.contents;
+        self.step_with(contents);
+    }
+
+    #[inline]
+    pub fn expect(&mut self, token: T) -> Result<(), Error> {
+        if self.token != token {
+            self.expected(token)?;
+        }
+        self.next()
+    }
+
+    #[inline]
+    pub(crate) fn expect_or_insert_semicolon(&mut self) -> Result<(), Error> {
+        if self.token == T::TSemicolon
+            || (!self.has_newline_before
+                && self.token != T::TCloseBrace
+                && self.token != T::TEndOfFile)
+        {
+            self.expect(T::TSemicolon)?;
+        }
+        Ok(())
+    }
+
+    // This is an edge case that doesn't really exist in the wild, so it doesn't
+    // need to be as fast as possible — keep it fully out of line so it never
+    // bloats `next()` (which dispatches here from the identifier arm).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn scan_identifier_with_escapes(
+        &mut self,
+        kind: IdentifierKind,
+    ) -> Result<ScanResult<'a>, Error> {
+        let mut result = ScanResult {
+            token: T::TEndOfFile,
+            contents: b"".as_slice(),
+        };
+        // First pass: scan over the identifier to see how long it is
+        loop {
+            // Scan a unicode escape sequence. There is at least one because that's
+            // what caused us to get on this slow path in the first place.
+            if self.code_point == 0x5C {
+                self.step();
+
+                if self.code_point != 0x75 {
+                    self.add_syntax_error(
+                        self.loc().to_usize(),
+                        format_args!(
+                            "{}",
+                            InvalidEscapeSequenceFormatter {
+                                code_point: self.code_point
+                            }
+                        ),
+                    )?;
+                }
+                self.step();
+                if self.code_point == 0x7B {
+                    // Variable-length
+                    self.step();
+                    while self.code_point != 0x7D {
+                        match self.code_point {
+                            0x30..=0x39 | 0x61..=0x66 | 0x41..=0x46 => {
+                                self.step();
+                            }
+                            _ => self.syntax_error()?,
+                        }
+                    }
+
+                    self.step();
+                } else {
+                    // Fixed-length
+                    for _ in 0..4 {
+                        match self.code_point {
+                            0x30..=0x39 | 0x61..=0x66 | 0x41..=0x46 => {
+                                self.step();
+                            }
+                            _ => self.syntax_error()?,
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if !is_identifier_continue(self.code_point) {
+                break;
+            }
+            self.step();
+        }
+
+        // Second pass: re-use our existing escape sequence parser
+        let original_text = self.raw();
+
+        debug_assert!(self.temp_buffer_u16.is_empty());
+        // Note: reshaped for borrowck — we move temp_buffer_u16 out, use it, then
+        // clear and put it back (mirrors `defer clearRetainingCapacity()`).
+        let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
+        tmp.reserve(original_text.len());
+        let decode_res = self.decode_escape_sequences(self.start, original_text, &mut tmp);
+        if let Err(e) = decode_res {
+            tmp.clear();
+            self.temp_buffer_u16 = tmp;
+            return Err(e);
+        }
+        result.contents = self.utf16_to_string(&tmp);
+        tmp.clear();
+        self.temp_buffer_u16 = tmp;
+
+        let identifier = if kind != IdentifierKind::Private {
+            result.contents
+        } else {
+            &result.contents[1..]
+        };
+
+        if !is_identifier_name(identifier) {
+            self.add_range_error(
+                Range {
+                    loc: bun_ast::usize2loc(self.start),
+                    len: i32::try_from(self.end - self.start).expect("int cast"),
+                },
+                format_args!(
+                    "Invalid identifier: \"{}\"",
+                    bstr::BStr::new(result.contents)
+                ),
+            )?;
+        }
+
+        // result.contents = result.contents; (no-op)
+
+        // Escaped keywords are not allowed to work as actual keywords, but they are
+        // allowed wherever we allow identifiers or keywords. For example:
+        //
+        //   // This is an error (equivalent to "var var;")
+        //   var var;
+        //
+        //   // This is an error (equivalent to "var foo;" except for this rule)
+        //   var foo;
+        //
+        //   // This is an fine (equivalent to "foo.var;")
+        //   foo.var;
+        //
+        result.token = if tables::keyword(result.contents).is_some() {
+            T::TEscapedKeyword
+        } else {
+            T::TIdentifier
+        };
+
+        Ok(result)
+    }
+
+    pub(crate) fn expect_contextual_keyword(
+        &mut self,
+        keyword: &'static [u8],
+    ) -> Result<(), Error> {
+        if !self.is_contextual_keyword(keyword) {
+            if cfg!(debug_assertions) {
+                self.add_error(
+                    self.start,
+                    format_args!(
+                        "Expected \"{}\" but found \"{}\" (token: {})",
+                        bstr::BStr::new(keyword),
+                        bstr::BStr::new(self.raw()),
+                        <&'static str>::from(self.token),
+                    ),
+                );
+            } else {
+                self.add_error(
+                    self.start,
+                    format_args!(
+                        "Expected \"{}\" but found \"{}\"",
+                        bstr::BStr::new(keyword),
+                        bstr::BStr::new(self.raw()),
+                    ),
+                );
+            }
+            return Err(Error::UnexpectedSyntax);
+        }
+        self.next()
+    }
+
+    pub(crate) fn maybe_expand_equals(&mut self) {
+        match self.code_point {
+            0x3E => {
+                // "=" + ">" = "=>"
+                self.token = T::TEqualsGreaterThan;
+                self.step();
+            }
+            0x3D => {
+                // "=" + "=" = "=="
+                self.token = T::TEqualsEquals;
+                self.step();
+
+                if self.code_point == 0x3D {
+                    // "=" + "==" = "==="
+                    self.token = T::TEqualsEqualsEquals;
+                    self.step();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn expect_less_than<const IS_INSIDE_JSX_ELEMENT: bool>(
+        &mut self,
+    ) -> Result<(), Error> {
+        match self.token {
+            T::TLessThan => {
+                if IS_INSIDE_JSX_ELEMENT {
+                    self.next_inside_jsx_element()?;
+                } else {
+                    self.next()?;
+                }
+            }
+            T::TLessThanEquals => {
+                self.token = T::TEquals;
+                self.start += 1;
+                self.maybe_expand_equals();
+            }
+            T::TLessThanLessThan => {
+                self.token = T::TLessThan;
+                self.start += 1;
+            }
+            T::TLessThanLessThanEquals => {
+                self.token = T::TLessThanEquals;
+                self.start += 1;
+            }
+            _ => {
+                self.expected(T::TLessThan)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expect_greater_than<const IS_INSIDE_JSX_ELEMENT: bool>(
+        &mut self,
+    ) -> Result<(), Error> {
+        match self.token {
+            T::TGreaterThan => {
+                if IS_INSIDE_JSX_ELEMENT {
+                    self.next_inside_jsx_element()?;
+                } else {
+                    self.next()?;
+                }
+            }
+
+            T::TGreaterThanEquals => {
+                self.token = T::TEquals;
+                self.start += 1;
+                self.maybe_expand_equals();
+            }
+
+            T::TGreaterThanGreaterThanEquals => {
+                self.token = T::TGreaterThanEquals;
+                self.start += 1;
+            }
+
+            T::TGreaterThanGreaterThanGreaterThanEquals => {
+                self.token = T::TGreaterThanGreaterThanEquals;
+                self.start += 1;
+            }
+
+            T::TGreaterThanGreaterThan => {
+                self.token = T::TGreaterThan;
+                self.start += 1;
+            }
+
+            T::TGreaterThanGreaterThanGreaterThan => {
+                self.token = T::TGreaterThanGreaterThan;
+                self.start += 1;
+            }
+
+            _ => {
+                self.expected(T::TGreaterThan)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// PERF: `next()` is the dispatch boundary between the parser and the
+    /// lexer's inner scanners; the parser calls it from hundreds of sites
+    /// (directly and via `expect()`). We deliberately *don't* mark it
+    /// `#[inline(never)]` — that turned every `lexer.next()` site into a real
+    /// call + caller-saved-register spill; we want it partial-inlinable at
+    /// leaf call sites (the EOF/`TSemicolon`/`TIdentifier`
+    /// fast tails fold into the caller and the bulky switch stays out of line).
+    /// To make that tractable for LLVM we instead anchor `#[inline(never)]` /
+    /// `#[cold]` on the *heavy, rare* sub-scanners (`scan_identifier_with_escapes`,
+    /// `parse_string_literal_inner`, `add_*error`) so this body stays small
+    /// enough that the partial-inliner extracts a clean cold region instead of
+    /// splitting the identifier scanner out as its own symbol (the failure mode
+    /// observed in `build/create-next` profiles that originally motivated the
+    /// `#[inline(never)]` here). The genuinely hot, tiny scanners
+    /// (`latin1_identifier_continue_length`, `parse_numeric_literal_or_dot`,
+    /// `parse_string_literal::<QUOTE>`) stay `#[inline]`/`#[inline(always)]` so
+    /// they merge *into* this body.
+    pub fn next(&mut self) -> Result<(), Error> {
+        self.has_newline_before = self.end == 0;
+        self.has_pure_comment_before = false;
+        self.has_no_side_effects_comment_before = false;
+        self.prev_token_was_await_keyword = false;
+
+        // PERF: bind the source slice once so every inlined `step()` in the
+        // token loop below reads a register-resident `Copy` fat-ptr instead of
+        // reloading `self.contents` (`mov 0x80(%rbx),%rsi`) at ~50 sites. See
+        // `next_codepoint_with`. `self.contents` is never reassigned during a
+        // `next()` call, so `contents == self.contents` throughout.
+        let contents: &[u8] = self.contents;
+
+        loop {
+            self.start = self.end;
+            self.token = T::TEndOfFile;
+
+            match self.code_point {
+                -1 => {
+                    self.token = T::TEndOfFile;
+                }
+
+                0x23 => {
+                    if self.start == 0 && contents.len() > 1 && contents[1] == b'!' {
+                        // "#!/usr/bin/env node"
+                        self.token = T::THashbang;
+                        'hashbang: loop {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x0D | 0x0A | 0x2028 | 0x2029 => {
+                                    break 'hashbang;
+                                }
+                                -1 => {
+                                    break 'hashbang;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.identifier = self.raw();
+                    } else {
+                        // "#foo"
+                        self.step_with(contents);
+                        if self.code_point == 0x5C {
+                            self.identifier = self
+                                .scan_identifier_with_escapes(IdentifierKind::Private)?
+                                .contents;
+                        } else {
+                            if !is_identifier_start(self.code_point) {
+                                self.syntax_error()?;
+                            }
+
+                            self.step_with(contents);
+                            while is_identifier_continue(self.code_point) {
+                                self.step_with(contents);
+                            }
+                            if self.code_point == 0x5C {
+                                self.identifier = self
+                                    .scan_identifier_with_escapes(IdentifierKind::Private)?
+                                    .contents;
+                            } else {
+                                self.identifier = self.raw();
+                            }
+                        }
+                        self.token = T::TPrivateIdentifier;
+                        break;
+                    }
+                }
+                0x0D | 0x0A | 0x2028 | 0x2029 => {
+                    self.has_newline_before = true;
+
+                    self.step_with(contents);
+                    continue;
+                }
+                0x09 | 0x20 => {
+                    // Consumes the remaining white space at once: an indented line has many of these
+                    // characters.
+                    while matches!(contents.get(self.current), Some(b' ' | b'\t')) {
+                        self.current += 1;
+                    }
+                    self.step_with(contents);
+                    continue;
+                }
+                0x28 => {
+                    self.step_with(contents);
+                    self.token = T::TOpenParen;
+                }
+                0x29 => {
+                    self.step_with(contents);
+                    self.token = T::TCloseParen;
+                }
+                0x5B => {
+                    self.step_with(contents);
+                    self.token = T::TOpenBracket;
+                }
+                0x5D => {
+                    self.step_with(contents);
+                    self.token = T::TCloseBracket;
+                }
+                0x7B => {
+                    self.step_with(contents);
+                    self.token = T::TOpenBrace;
+                }
+                0x7D => {
+                    self.step_with(contents);
+                    self.token = T::TCloseBrace;
+                }
+                0x2C => {
+                    self.step_with(contents);
+                    self.token = T::TComma;
+                }
+                0x3A => {
+                    self.step_with(contents);
+                    self.token = T::TColon;
+                }
+                0x3B => {
+                    self.step_with(contents);
+                    self.token = T::TSemicolon;
+                }
+                0x40 => {
+                    self.step_with(contents);
+                    if self.jsc_builtin_syntax && is_identifier_start(self.code_point) {
+                        while is_identifier_continue(self.code_point) {
+                            self.step_with(contents);
+                        }
+                        self.identifier = self.raw();
+                        self.token = T::TIdentifier;
+                    } else {
+                        self.token = T::TAt;
+                    }
+                }
+                0x7E => {
+                    self.step_with(contents);
+                    self.token = T::TTilde;
+                }
+                0x3F => {
+                    // '?' or '?.' or '??' or '??='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3F => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TQuestionQuestionEquals;
+                                }
+                                _ => {
+                                    self.token = T::TQuestionQuestion;
+                                }
+                            }
+                        }
+
+                        0x2E => {
+                            self.token = T::TQuestion;
+                            let current = self.current;
+
+                            // Lookahead to disambiguate with 'a?.1:b'
+                            if current < contents.len() {
+                                let c = contents[current];
+                                if c < b'0' || c > b'9' {
+                                    self.step_with(contents);
+                                    self.token = T::TQuestionDot;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.token = T::TQuestion;
+                        }
+                    }
+                }
+                0x25 => {
+                    // '%' or '%='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TPercentEquals;
+                        }
+                        _ => {
+                            self.token = T::TPercent;
+                        }
+                    }
+                }
+
+                0x26 => {
+                    // '&' or '&=' or '&&' or '&&='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TAmpersandEquals;
+                        }
+                        0x26 => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TAmpersandAmpersandEquals;
+                                }
+                                _ => {
+                                    self.token = T::TAmpersandAmpersand;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.token = T::TAmpersand;
+                        }
+                    }
+                }
+
+                0x7C => {
+                    // '|' or '|=' or '||' or '||='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TBarEquals;
+                        }
+                        0x7C => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TBarBarEquals;
+                                }
+                                _ => {
+                                    self.token = T::TBarBar;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.token = T::TBar;
+                        }
+                    }
+                }
+
+                0x5E => {
+                    // '^' or '^='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TCaretEquals;
+                        }
+                        _ => {
+                            self.token = T::TCaret;
+                        }
+                    }
+                }
+
+                0x2B => {
+                    // '+' or '+=' or '++'
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TPlusEquals;
+                        }
+                        0x2B => {
+                            self.step_with(contents);
+                            self.token = T::TPlusPlus;
+                        }
+                        _ => {
+                            self.token = T::TPlus;
+                        }
+                    }
+                }
+
+                0x2D => {
+                    // '+' or '+=' or '++'
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TMinusEquals;
+                        }
+                        0x2D => {
+                            self.step_with(contents);
+
+                            if self.code_point == 0x3E && self.has_newline_before {
+                                // Genuinely almost-never taken — kept out of `next()`'s
+                                // body so it doesn't share I-cache with the hot arms.
+                                self.skip_legacy_html_comment();
+                                continue;
+                            }
+
+                            self.token = T::TMinusMinus;
+                        }
+                        _ => {
+                            self.token = T::TMinus;
+                        }
+                    }
+                }
+
+                0x2A => {
+                    // '*' or '*=' or '**' or '**='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TAsteriskEquals;
+                        }
+                        0x2A => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TAsteriskAsteriskEquals;
+                                }
+                                _ => {
+                                    self.token = T::TAsteriskAsterisk;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.token = T::TAsterisk;
+                        }
+                    }
+                }
+                0x2F => {
+                    // '/' or '/=' or '//' or '/* ... */'
+                    self.step_with(contents);
+
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TSlashEquals;
+                        }
+                        0x2F => {
+                            self.scan_single_line_comment();
+                            self.scan_comment_text(false);
+                            continue;
+                        }
+                        0x2A => {
+                            // The `/* ... */` scan loop + its SIMD skip is pulled
+                            // out of line so it doesn't bloat the hot ASCII
+                            // identifier / whitespace / punctuator arms of
+                            // `next()` (`scan_single_line_comment` is outlined the
+                            // same way).
+                            self.scan_multi_line_comment_body()?;
+                            self.scan_comment_text(true);
+                            continue;
+                        }
+                        _ => {
+                            self.token = T::TSlash;
+                        }
+                    }
+                }
+
+                0x3D => {
+                    // '=' or '=>' or '==' or '==='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3E => {
+                            self.step_with(contents);
+                            self.token = T::TEqualsGreaterThan;
+                        }
+                        0x3D => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TEqualsEqualsEquals;
+                                }
+                                _ => {
+                                    self.token = T::TEqualsEquals;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.token = T::TEquals;
+                        }
+                    }
+                }
+
+                0x3C => {
+                    // '<' or '<<' or '<=' or '<<=' or '<!--'
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TLessThanEquals;
+                        }
+                        0x3C => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TLessThanLessThanEquals;
+                                }
+                                _ => {
+                                    self.token = T::TLessThanLessThan;
+                                }
+                            }
+                        }
+                        // Handle legacy HTML-style comments
+                        0x21 => {
+                            if self.peek("--".len()) == b"--" {
+                                self.legacy_html_comment = self.loc();
+                                self.skip_legacy_html_comment();
+                                continue;
+                            }
+
+                            self.token = T::TLessThan;
+                        }
+                        _ => {
+                            self.token = T::TLessThan;
+                        }
+                    }
+                }
+
+                0x3E => {
+                    // '>' or '>>' or '>>>' or '>=' or '>>=' or '>>>='
+                    self.step_with(contents);
+
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            self.token = T::TGreaterThanEquals;
+                        }
+                        0x3E => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TGreaterThanGreaterThanEquals;
+                                }
+                                0x3E => {
+                                    self.step_with(contents);
+                                    match self.code_point {
+                                        0x3D => {
+                                            self.step_with(contents);
+                                            self.token =
+                                                T::TGreaterThanGreaterThanGreaterThanEquals;
+                                        }
+                                        _ => {
+                                            self.token = T::TGreaterThanGreaterThanGreaterThan;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.token = T::TGreaterThanGreaterThan;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.token = T::TGreaterThan;
+                        }
+                    }
+                }
+
+                0x21 => {
+                    // '!' or '!=' or '!=='
+                    self.step_with(contents);
+                    match self.code_point {
+                        0x3D => {
+                            self.step_with(contents);
+                            match self.code_point {
+                                0x3D => {
+                                    self.step_with(contents);
+                                    self.token = T::TExclamationEqualsEquals;
+                                }
+                                _ => {
+                                    self.token = T::TExclamationEquals;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.token = T::TExclamation;
+                        }
+                    }
+                }
+
+                0x27 => {
+                    self.parse_string_literal::<0x27>()?;
+                }
+                0x22 => {
+                    self.parse_string_literal::<0x22>()?;
+                }
+                0x60 => {
+                    self.parse_string_literal::<0x60>()?;
+                }
+
+                0x5F | 0x24 | 0x61..=0x7A | 0x41..=0x5A => {
+                    let advance = latin1_identifier_continue_length(&contents[self.current..]);
+
+                    self.end = self.current + advance;
+                    self.current = self.end;
+
+                    self.step_with(contents);
+
+                    if self.code_point >= 0x80 {
+                        while is_identifier_continue(self.code_point) {
+                            self.step_with(contents);
+                        }
+                    }
+
+                    if self.code_point != 0x5C {
+                        // this code is so hot that if you save lexer.raw() into a temporary variable
+                        // it shows up in profiling
+                        self.identifier = self.raw();
+                        self.token = tables::keyword(self.identifier).unwrap_or(T::TIdentifier);
+                    } else {
+                        let scan_result =
+                            self.scan_identifier_with_escapes(IdentifierKind::Normal)?;
+                        self.identifier = scan_result.contents;
+                        self.token = scan_result.token;
+                    }
+                }
+
+                0x5C => {
+                    let scan_result = self.scan_identifier_with_escapes(IdentifierKind::Normal)?;
+                    self.identifier = scan_result.contents;
+                    self.token = scan_result.token;
+                }
+
+                0x2E | 0x30..=0x39 => {
+                    self.parse_numeric_literal_or_dot(contents)?;
+                }
+
+                _ => {
+                    // Check for unusual whitespace characters
+                    if is_whitespace(self.code_point) {
+                        self.step_with(contents);
+                        continue;
+                    }
+
+                    if is_identifier_start(self.code_point) {
+                        self.step_with(contents);
+                        while is_identifier_continue(self.code_point) {
+                            self.step_with(contents);
+                        }
+                        if self.code_point == 0x5C {
+                            let scan_result =
+                                self.scan_identifier_with_escapes(IdentifierKind::Normal)?;
+                            self.identifier = scan_result.contents;
+                            self.token = scan_result.token;
+                        } else {
+                            self.token = T::TIdentifier;
+                            self.identifier = self.raw();
+                        }
+                        break;
+                    }
+
+                    self.end = self.current;
+                    self.token = T::TSyntaxError;
+                    // Mirror the `next_inside_jsx_element` fix (#30959): advance
+                    // `code_point`/`current` past the bad byte so a subsequent
+                    // recovery `next()` dispatches on the *following* byte rather
+                    // than re-dispatching on the still-in-`code_point` bad byte.
+                    // In the main lexer the byte that falls through to this arm
+                    // is invalid in main-lexer context too, so re-dispatch
+                    // currently stays in `TSyntaxError` and the duplicate-scope
+                    // panic isn't reachable — but keeping the `current > end`
+                    // invariant consistent across both dispatch tables means
+                    // future recovery code doesn't have to reason about one arm
+                    // that leaves the lexer with `current == end`. `end` was
+                    // already advanced above, so the error range `[start, end)`
+                    // is unchanged.
+                    self.step_with(contents);
+                }
+            }
+
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn expected(&mut self, token: T) -> Result<(), Error> {
+        if self.is_log_disabled {
+            return Err(Error::Backtrack);
+        } else if !tokenToString_get(token).is_empty() {
+            self.expected_string(tokenToString_get(token))
+        } else {
+            self.unexpected()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unexpected(&mut self) -> Result<(), Error> {
+        let found: &[u8] = 'finder: {
+            self.start = self.start.min(self.end);
+
+            if self.start == self.contents.len() {
+                break 'finder b"end of file";
+            } else {
+                break 'finder self.raw();
+            }
+        };
+
+        self.add_range_error(
+            self.range(),
+            format_args!("Unexpected {}", bstr::BStr::new(found)),
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw(&self) -> &'a [u8] {
+        // `self.contents: &'a [u8]` — slice carries `'a` directly.
+        &self.contents[self.start..self.end]
+    }
+
+    pub(crate) fn is_contextual_keyword(&self, keyword: &'static [u8]) -> bool {
+        self.token == T::TIdentifier && self.raw() == keyword
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn expected_string(&mut self, text: &[u8]) -> Result<(), Error> {
+        if self.prev_token_was_await_keyword {
+            let mut notes: [bun_ast::Data; 1] = [bun_ast::Data::default()];
+            if !self.fn_or_arrow_start_loc.is_empty() {
+                notes[0] = bun_ast::range_data(
+                    Some(self.source),
+                    range_of_identifier(self.source, self.fn_or_arrow_start_loc),
+                    b"Consider adding the \"async\" keyword here",
+                );
+            }
+
+            let notes_ptr: &[bun_ast::Data] =
+                &notes[0..(!self.fn_or_arrow_start_loc.is_empty()) as usize];
+
+            self.add_range_error_with_notes(
+                self.range(),
+                format_args!("\"await\" can only be used inside an \"async\" function"),
+                notes_ptr,
+            );
+            return Ok(());
+        }
+        if self.contents.len() != self.start {
+            self.add_range_error(
+                self.range(),
+                format_args!(
+                    "Expected {} but found \"{}\"",
+                    bstr::BStr::new(text),
+                    bstr::BStr::new(self.raw())
+                ),
+            )
+        } else {
+            self.add_range_error(
+                self.range(),
+                format_args!("Expected {} but found end of file", bstr::BStr::new(text)),
+            )
+        }
+    }
+
+    fn scan_comment_text(&mut self, for_pragma: bool) {
+        let text = &self.contents[self.start..self.end];
+        let has_legal_annotation =
+            self.legal_comments.is_inline(is_marked_comment(text)) && is_legal_comment(text);
+        let is_multiline_comment = text.len() > 1 && text[1] == b'*';
+
+        if self.track_comments {
+            // Save the original comment text so we can subtract comments from the
+            // character frequency analysis used by symbol minification
+            self.all_comments.push(self.range());
+        }
+
+        // Omit the trailing "*/" from the checks below
+        let end_comment_text = if is_multiline_comment {
+            text.len() - 2
+        } else {
+            text.len()
+        };
+
+        if self.track_react_suppressions
+            && !(self.has_react_hooks_suppression_before && self.has_react_hooks_block_suppression)
+        {
+            let body = &text[..end_comment_text];
+            if let Some(i) = strings::index_of(body, b"eslint-disable") {
+                let after = &body[i + b"eslint-disable".len()..];
+                // Only `eslint-disable[-next-line] <rule>` with a word boundary; not `-line`.
+                let at_word_boundary = |s: &[u8]| s.first().is_none_or(|b| b.is_ascii_whitespace());
+                let matched = if strings::has_prefix_comptime(after, b"-next-line") {
+                    let rest = &after[b"-next-line".len()..];
+                    at_word_boundary(rest).then_some((false, rest))
+                } else if at_word_boundary(after) {
+                    Some((true, after))
+                } else {
+                    None
+                };
+                if let Some((is_block, rest)) = matched {
+                    if strings::contains(rest, b"react-hooks/rules-of-hooks")
+                        || strings::contains(rest, b"react-hooks/exhaustive-deps")
+                    {
+                        self.has_react_hooks_suppression_before = true;
+                        if is_block {
+                            self.has_react_hooks_block_suppression = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_legal_annotation {
+            self.comments_to_preserve_before.push(js_ast::G::Comment {
+                text: text.into(),
+                loc: self.loc(),
+            });
+        }
+
+        if !for_pragma {
+            return;
+        }
+
+        let mut rest = &text[0..end_comment_text];
+
+        while let Some(i) = strings::index_of_any(rest, b"@#") {
+            let c = rest[i];
+            rest = &rest[(i + 1).min(rest.len())..];
+            match c {
+                b'@' | b'#' => {
+                    let chunk = rest;
+                    let offset = self.scan_pragma(
+                        self.start + i + (text.len() - rest.len()),
+                        chunk,
+                        PureAnnotation::Allow,
+                    );
+
+                    rest = &rest[
+                        // The min is necessary because the file could end
+                        // with a pragma and hasPrefixWithWordBoundary
+                        // returns true when that "word boundary" is EOF
+                        offset.min(rest.len())..];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Scans the body of a `/* ... */` block comment, starting with
+    /// `self.code_point` positioned on the `*` of the opening `/*`. On a
+    /// successful close (`*/`) it returns with the iterator just past the `/`.
+    ///
+    /// PERF: pulled out of `next()` (which is the single largest non-JSC symbol)
+    /// so the multi-line body + its SIMD skip don't share I-cache with the hot
+    /// ASCII identifier / whitespace / punctuator arms. `#[inline(never)]`
+    /// (not `#[cold]`) because block comments, while rare per-token, are common
+    /// enough in real source that we don't want the branch pessimized.
+    #[inline(never)]
+    fn scan_multi_line_comment_body(&mut self) -> Result<(), Error> {
+        // PERF: keep the source slice register-resident — see `next_codepoint_with`.
+        let contents: &[u8] = self.contents;
+        // Consume the `*` of the opening `/*`.
+        self.step_with(contents);
+
+        loop {
+            match self.code_point {
+                0x2A => {
+                    self.step_with(contents);
+                    if self.code_point == 0x2F {
+                        self.step_with(contents);
+                        return Ok(());
+                    }
+                }
+                0x0D | 0x0A | 0x2028 | 0x2029 => {
+                    self.step_with(contents);
+                    self.has_newline_before = true;
+                }
+                -1 => {
+                    self.start = self.end;
+                    self.add_syntax_error(
+                        self.start,
+                        format_args!("Expected \"*/\" to terminate multi-line comment"),
+                    )?;
+                }
+                _ => {
+                    if self.code_point < 128 {
+                        let remainder = &contents[self.current..];
+                        if remainder.len() >= 512 {
+                            self.current +=
+                                skip_to_interesting_character_in_multiline_comment(remainder);
+                            self.end = self.current.saturating_sub(1);
+                            self.step_with(contents);
+                            continue;
+                        }
+                    }
+
+                    self.step_with(contents);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn mark_legacy_octal_escape(&mut self, backslash: usize) {
+        let string = self.loc();
+        let escapes = &mut self.legacy_octal_escapes;
+        if self.token != T::TStringLiteral {
+            self.add_error(
+                backslash,
+                format_args!("Legacy octal escape sequences cannot be used in template literals"),
+            );
+        } else if let Err(index) = escapes.binary_search_by_key(&string.start, |it| it.0.start) {
+            escapes.insert(index, (string, bun_ast::usize2loc(backslash)));
+        }
+    }
+
+    /// `<!--` or `-->`, and the rest of its line.
+    #[cold]
+    #[inline(never)]
+    fn skip_legacy_html_comment(&mut self) {
+        if self.legacy_html_comment.is_empty() {
+            self.legacy_html_comment = self.loc();
+        }
+        loop {
+            match self.code_point {
+                0x0D | 0x0A | 0x2028 | 0x2029 | -1 => break,
+                _ => {}
+            }
+            self.step();
+        }
+        if self.track_literals {
+            self.record_literal();
+        }
+    }
+
+    /// This scans a "// comment" in a single pass over the input.
+    ///
+    /// PERF: outlined for the same reason as `scan_multi_line_comment_body` —
+    /// keep the SIMD newline scan, arena allocation, and pragma scanning out of
+    /// `next()`'s hot ASCII arms. `#[inline(never)]` (not `#[cold]`) because
+    /// `//` comments are common enough that we don't want the branch pessimized.
+    #[inline(never)]
+    fn scan_single_line_comment(&mut self) {
+        // PERF: keep the source slice register-resident — see `next_codepoint_with`.
+        let contents: &[u8] = self.contents;
+        // Only the first `#` / `@` of a `//` comment can start a `__PURE__` annotation.
+        let mut first_marker = true;
+        loop {
+            // Find index of newline (ASCII/Unicode), non-ASCII, '#', or '@'.
+            if let Some(relative_index) =
+                bun_highway::index_of_newline_or_non_ascii_or_hash_or_at(&contents[self.current..])
+            {
+                let absolute_index = self.current + relative_index;
+                self.current = absolute_index; // Move TO the interesting char
+
+                self.step_with(contents); // Consume the interesting char, sets code_point, advances current
+
+                match self.code_point {
+                    0x0D | 0x0A | 0x2028 | 0x2029 => {
+                        // Is it a line terminator?
+                        // Found the end of the comment line.
+                        return; // Stop scanning. Lexer state is ready for the next token.
+                    }
+                    -1 => {
+                        return;
+                    } // EOF? Stop.
+
+                    0x23 | 0x40 => {
+                        let pragma_trigger_pos = self.end;
+                        let pure = if first_marker
+                            && strings::is_all_whitespace(
+                                &contents[self.start + 2..pragma_trigger_pos],
+                            ) {
+                            PureAnnotation::Allow
+                        } else {
+                            PureAnnotation::Ignore
+                        };
+                        first_marker = false;
+                        let chunk = js_ast::StoreStr::new(self.remaining());
+                        self.current += self.scan_pragma(pragma_trigger_pos, chunk.slice(), pure);
+                        continue;
+                    }
+                    _ => {
+                        // Non-ASCII (but not LS/PS), etc. Treat as normal comment char.
+                        // The character was consumed by step(). Let the outer loop continue.
+                        continue;
+                    }
+                }
+            } else {
+                // Highway found nothing until EOF
+                // Consume the rest of the line.
+                self.end = contents.len();
+                self.current = contents.len();
+                self.code_point = -1; // Set EOF state
+                return;
+            }
+        }
+        // unreachable
+    }
+
+    /// Scans the string for a pragma.
+    /// offset is used when there's an issue with the JSX pragma later on.
+    /// Returns the byte length to advance by if found, otherwise 0.
+    fn scan_pragma(
+        &mut self,
+        offset_for_errors: usize,
+        chunk: &[u8],
+        pure: PureAnnotation,
+    ) -> usize {
+        // Most are JSDoc tags.
+        if !matches!(chunk, [b'_' | b'j' | b' ', ..]) {
+            return 0;
+        }
+
+        if pure == PureAnnotation::Allow {
+            if strings::has_prefix_with_word_boundary(chunk, b"__PURE__") {
+                self.has_pure_comment_before = true;
+                return "__PURE__".len();
+            }
+            // Unlike in esbuild, not in a legal comment: a bundler that removes the function leaves that in front of the next one.
+            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__")
+                && !is_legal_comment(self.raw())
+                // `raw` of a line comment ends here.
+                && !is_legal_comment(&chunk[..strings::index_of_any(chunk, b"\r\n").unwrap_or(chunk.len())])
+            {
+                self.has_no_side_effects_comment_before = true;
+                return "__NO_SIDE_EFFECTS__".len();
+            }
+        }
+
+        if strings::has_prefix_with_word_boundary(chunk, b"jsx") {
+            if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsx", chunk) {
+                self.jsx_pragma._jsx = span;
+                return "jsx".len() + span.text.len();
+            }
+        } else if strings::has_prefix_with_word_boundary(chunk, b"jsxFrag") {
+            if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsxFrag", chunk) {
+                self.jsx_pragma._jsx_frag = span;
+                return "jsxFrag".len() + span.text.len();
+            }
+        } else if strings::has_prefix_with_word_boundary(chunk, b"jsxRuntime") {
+            if let Some(span) =
+                PragmaArg::scan(self.start + offset_for_errors, b"jsxRuntime", chunk)
+            {
+                self.jsx_pragma._jsx_runtime = span;
+                return "jsxRuntime".len() + span.text.len();
+            }
+        } else if strings::has_prefix_with_word_boundary(chunk, b"jsxImportSource") {
+            if let Some(span) =
+                PragmaArg::scan(self.start + offset_for_errors, b"jsxImportSource", chunk)
+            {
+                self.jsx_pragma._jsx_import_source = span;
+                return "jsxImportSource".len() + span.text.len();
+            }
+        } else if let Some(url) = chunk.strip_prefix(b" sourceMappingURL=") {
+            // Nothing in the URL is a pragma. These can be extremely long, so we use SIMD.
+            let end = strings::index_of_space_or_newline_or_non_ascii(url, 0);
+            return chunk.len() - url.len() + end.map_or(url.len(), |end| end as usize);
+        }
+
+        0
+    }
+
+    pub(crate) fn range(&self) -> Range {
+        Range {
+            loc: bun_ast::usize2loc(self.start),
+            // Saturate on overflow.
+            len: i32::try_from(self.end - self.start).unwrap_or(i32::MAX),
+        }
+    }
+
+    pub fn init_without_reading(log: &'log Log, source: &'a Source<'a>, arena: &'a Arena) -> Self {
+        // Deref `Cow<'static,[u8]>` once; the resulting `&[u8]` borrows
+        // `*source` (lifetime `'a`) regardless of Cow arm, so it is sound to
+        // cache for the lexer's lifetime.
+        let contents: &'a [u8] = source.contents();
+        Self {
+            log,
+            source,
+            contents,
+            current: 0,
+            start: 0,
+            end: 0,
+            approximate_newline_count: 0,
+            previous_backslash_quote_in_jsx: Range::NONE,
+            token: T::TEndOfFile,
+            has_newline_before: false,
+            has_pure_comment_before: false,
+            has_no_side_effects_comment_before: false,
+            has_react_hooks_suppression_before: false,
+            has_react_hooks_block_suppression: false,
+            is_legacy_octal_literal: false,
+            legacy_octal_escapes: Vec::new(),
+            legacy_html_comment: Loc::EMPTY,
+            is_log_disabled: false,
+            legal_comments: LegalComments::default(),
+            comments_to_preserve_before: Vec::new(),
+            code_point: -1,
+            identifier: b"",
+            jsx_pragma: JSXPragma::default(),
+            number: 0.0,
+            rescan_close_brace_as_template_token: false,
+            prev_error_loc: Loc::EMPTY,
+            prev_token_was_await_keyword: false,
+            fn_or_arrow_start_loc: Loc::EMPTY,
+            regex_flags_start: None,
+            arena,
+            string_literal_raw: StringLiteralRaw::Ascii(b""),
+            temp_buffer_u16: Vec::new(),
+            track_comments: false,
+            track_literals: false,
+            track_react_suppressions: false,
+            jsc_builtin_syntax: false,
+            all_comments: Vec::new(),
+        }
+    }
+
+    pub(crate) fn to_e_string(&mut self) -> Result<js_ast::E::String, Error> {
+        Ok(match self.string_value()? {
+            StringValue::Utf8(utf8) => js_ast::E::String::init(utf8),
+            StringValue::Utf16(utf16) => js_ast::E::String::init_utf16(utf16),
+        })
+    }
+
+    fn string_value(&mut self) -> Result<StringValue<'a>, Error> {
+        match self.string_literal_raw {
+            StringLiteralRaw::Ascii(raw) => Ok(StringValue::Utf8(raw)),
+            StringLiteralRaw::Utf16(utf16) => Ok(StringValue::Utf16(utf16)),
+            StringLiteralRaw::NeedsDecode(raw) => {
+                // escape parsing may cause a syntax error.
+                debug_assert!(self.temp_buffer_u16.is_empty());
+                let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
+                tmp.reserve(raw.len());
+                // `raw` is a part of the source. Pass its offset, so that `start + iter.i` inside the decoder lines up
+                // with absolute positions in the source.
+                let start = raw
+                    .as_ptr()
+                    .addr()
+                    .wrapping_sub(self.contents.as_ptr().addr());
+                let res = self.decode_escape_sequences(start, raw, &mut tmp);
+                if let Err(e) = res {
+                    tmp.clear();
+                    self.temp_buffer_u16 = tmp;
+                    return Err(e);
+                }
+                let first_non_ascii = strings::first_non_ascii16(&tmp);
+                // prefer to store an ascii e.string rather than a utf-16 one. ascii takes less memory, and `+` folding is not yet supported on utf-16.
+                let out = if first_non_ascii.is_some() {
+                    StringValue::Utf16(self.arena.alloc_slice_copy(&tmp))
+                } else {
+                    let result = self.arena.alloc_slice_fill_default::<u8>(tmp.len());
+                    strings::copy_utf16_into_utf8(result, &tmp);
+                    StringValue::Utf8(result)
+                };
+                tmp.clear();
+                self.temp_buffer_u16 = tmp;
+                Ok(out)
+            }
+        }
+    }
+
+    pub(crate) fn utf8_string_value(&mut self) -> Result<&'a [u8], Error> {
+        Ok(match self.string_value()? {
+            StringValue::Utf8(utf8) => utf8,
+            StringValue::Utf16(utf16) => {
+                self.arena.alloc_slice_copy(&strings::to_utf8_alloc(utf16))
+            }
+        })
+    }
+
+    pub(crate) fn scan_reg_exp(&mut self) -> Result<(), Error> {
+        self.regex_flags_start = None;
+        let mut paren_depth = 0u32;
+        loop {
+            match self.code_point {
+                0x28 => {
+                    paren_depth += 1;
+                    self.step();
+                }
+                0x29 => {
+                    match paren_depth.checked_sub(1) {
+                        Some(depth) => paren_depth = depth,
+                        None => self.add_error(
+                            self.end,
+                            format_args!("Unexpected \")\" in regular expression"),
+                        ),
+                    }
+                    self.step();
+                }
+                0x2F => {
+                    self.step();
+
+                    let mut has_set_flags_start = false;
+                    const FLAG_CHARACTERS: &[u8] = b"dgimsuvy";
+                    const MIN_FLAG: u8 = b'd'; // min of FLAG_CHARACTERS
+                    const MAX_FLAG: u8 = b'y'; // max of FLAG_CHARACTERS
+                    let mut flags = bun_collections::IntegerBitSet::<
+                        { (MAX_FLAG - MIN_FLAG) as usize + 1 },
+                    >::init_empty();
+                    let _ = FLAG_CHARACTERS;
+                    while is_identifier_continue(self.code_point) {
+                        match self.code_point {
+                            0x64 | 0x67 | 0x69 | 0x6D | 0x73 | 0x75 | 0x79 | 0x76 => {
+                                if !has_set_flags_start {
+                                    self.regex_flags_start = Some((self.end - self.start) as u16);
+                                    has_set_flags_start = true;
+                                }
+                                let flag = usize::from(
+                                    MAX_FLAG - u8::try_from(self.code_point).expect("int cast"),
+                                );
+                                if flags.is_set(flag) {
+                                    self.add_error(
+                                        self.current,
+                                        format_args!(
+                                            "Duplicate flag \"{}\" in regular expression",
+                                            char::from_u32(self.code_point as u32)
+                                                .unwrap_or('\u{FFFD}')
+                                        ),
+                                    );
+                                }
+                                flags.set(flag);
+
+                                self.step();
+                            }
+                            _ => {
+                                self.add_error(
+                                    self.current,
+                                    format_args!(
+                                        "Invalid flag \"{}\" in regular expression",
+                                        char::from_u32(self.code_point as u32)
+                                            .unwrap_or('\u{FFFD}')
+                                    ),
+                                );
+
+                                self.step();
+                            }
+                        }
+                    }
+                    if self.track_literals {
+                        self.record_literal();
+                    }
+                    return Ok(());
+                }
+                0x5B => {
+                    self.step();
+                    while self.code_point != 0x5D {
+                        self.scan_reg_exp_validate_and_step()?;
+                    }
+                    self.step();
+                }
+                _ => {
+                    self.scan_reg_exp_validate_and_step()?;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn utf16_to_string(&self, js: JavascriptString<'_>) -> &'a [u8] {
+        // Transcode into a temporary Vec and dupe into the arena.
+        let owned = strings::to_utf8_alloc_with_type(js);
+        self.arena.alloc_slice_copy(&owned)
+    }
+
+    pub(crate) fn next_inside_jsx_element(&mut self) -> Result<(), Error> {
+        self.has_newline_before = false;
+
+        loop {
+            self.start = self.end;
+            self.token = T::TEndOfFile;
+
+            match self.code_point {
+                -1 => {
+                    self.token = T::TEndOfFile;
+                }
+                0x0D | 0x0A | 0x2028 | 0x2029 => {
+                    self.step();
+                    self.has_newline_before = true;
+                    continue;
+                }
+                0x09 | 0x20 => {
+                    self.step();
+                    continue;
+                }
+                0x2E => {
+                    self.step();
+                    self.token = T::TDot;
+                }
+                0x3A => {
+                    self.step();
+                    self.token = T::TColon;
+                }
+                0x3D => {
+                    self.step();
+                    self.token = T::TEquals;
+                }
+                0x7B => {
+                    self.step();
+                    self.token = T::TOpenBrace;
+                }
+                0x7D => {
+                    self.step();
+                    self.token = T::TCloseBrace;
+                }
+                0x3C => {
+                    self.step();
+                    self.token = T::TLessThan;
+                }
+                0x3E => {
+                    self.step();
+                    self.token = T::TGreaterThan;
+                }
+                0x2F => {
+                    // '/' or '//' or '/* ... */'
+                    self.step();
+                    match self.code_point {
+                        0x2F => {
+                            'single_line_comment: loop {
+                                self.step();
+                                match self.code_point {
+                                    0x0D | 0x0A | 0x2028 | 0x2029 => {
+                                        break 'single_line_comment;
+                                    }
+                                    -1 => {
+                                        break 'single_line_comment;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if self.track_literals {
+                                self.record_literal();
+                            }
+                            continue;
+                        }
+                        0x2A => {
+                            self.step();
+                            'multi_line_comment: loop {
+                                match self.code_point {
+                                    0x2A => {
+                                        self.step();
+                                        if self.code_point == 0x2F {
+                                            self.step();
+                                            break 'multi_line_comment;
+                                        }
+                                    }
+                                    0x0D | 0x0A | 0x2028 | 0x2029 => {
+                                        self.step();
+                                        self.has_newline_before = true;
+                                    }
+                                    -1 => {
+                                        self.start = self.end;
+                                        self.add_syntax_error(
+                                            self.start,
+                                            format_args!(
+                                                "Expected \"*/\" to terminate multi-line comment"
+                                            ),
+                                        )?;
+                                    }
+                                    _ => {
+                                        self.step();
+                                    }
+                                }
+                            }
+                            if self.track_literals {
+                                self.record_literal();
+                            }
+                            continue;
+                        }
+                        _ => {
+                            self.token = T::TSlash;
+                        }
+                    }
+                }
+                0x27 => {
+                    self.step();
+                    self.parse_jsx_string_literal::<b'\''>()?;
+                }
+                0x22 => {
+                    self.step();
+                    self.parse_jsx_string_literal::<b'"'>()?;
+                }
+                _ => {
+                    if is_whitespace(self.code_point) {
+                        self.step();
+                        continue;
+                    }
+
+                    if is_identifier_start(self.code_point) {
+                        self.step();
+                        while is_identifier_continue(self.code_point) || self.code_point == 0x2D {
+                            self.step();
+                        }
+
+                        self.identifier = self.raw();
+                        self.token = T::TIdentifier;
+                        break;
+                    }
+
+                    self.end = self.current;
+                    self.token = T::TSyntaxError;
+                    // Advance `code_point`/`current` past the bad byte so that a
+                    // subsequent recovery `next()` (e.g. via `expect(...)` inside
+                    // `parse_jsx_attribute`) dispatches on the *following*
+                    // byte instead of re-dispatching on the still-in-`code_point` bad
+                    // byte. Without this step the recovery `next()` synthesises a
+                    // zero-length token at the offset of the next byte, and the byte
+                    // after that then gets tokenised a second time at the same
+                    // `start` — the parser pushes two `FunctionArgs` scopes at that
+                    // offset in `parse_paren_expr` and trips the strict-monotonicity
+                    // debug assertion in `push_scope_for_parse_pass` (see #30959).
+                    // `end` was already advanced above, so the step below only moves
+                    // `current`/`code_point` forward and leaves the error range
+                    // `[start, end)` intact.
+                    self.step();
+                }
+            }
+
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_jsx_string_literal<const QUOTE: u8>(&mut self) -> Result<(), Error> {
+        let mut backslash = Range::NONE;
+        let mut needs_decode = false;
+
+        'string_literal: loop {
+            match self.code_point {
+                -1 => {
+                    self.syntax_error()?;
+                }
+                0x26 => {
+                    needs_decode = true;
+                    self.step();
+                }
+
+                0x5C => {
+                    backslash = Range {
+                        loc: Loc {
+                            start: i32::try_from(self.end).expect("int cast"),
+                        },
+                        len: 1,
+                    };
+                    self.step();
+
+                    continue;
+                }
+                c if c == QUOTE as i32 => {
+                    if backslash.len > 0 {
+                        backslash.len += 1;
+                        self.previous_backslash_quote_in_jsx = backslash;
+                    }
+                    self.step();
+                    break 'string_literal;
+                }
+
+                _ => {
+                    // Non-ASCII strings need the slow path
+                    if self.code_point >= 0x80 {
+                        needs_decode = true;
+                    }
+                    self.step();
+                }
+            }
+            backslash = Range::NONE;
+        }
+
+        self.token = T::TStringLiteral;
+
+        let raw_content_slice = &self.contents[self.start + 1..self.end - 1];
+        if needs_decode {
+            debug_assert!(self.temp_buffer_u16.is_empty());
+            let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
+            tmp.reserve(raw_content_slice.len());
+            self.decode_jsx_entities(raw_content_slice, &mut tmp);
+
+            self.string_literal_raw = StringLiteralRaw::Utf16(self.arena.alloc_slice_copy(&tmp));
+            tmp.clear();
+            self.temp_buffer_u16 = tmp;
+        } else {
+            self.string_literal_raw = StringLiteralRaw::Ascii(raw_content_slice);
+        }
+        if self.track_literals {
+            self.record_literal();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expect_jsx_element_child(&mut self, token: T) -> Result<(), Error> {
+        if self.token != token {
+            self.expected(token)?;
+        }
+
+        self.next_jsx_element_child()
+    }
+
+    pub(crate) fn next_jsx_element_child(&mut self) -> Result<(), Error> {
+        self.has_newline_before = false;
+        self.start = self.end;
+        self.token = T::TEndOfFile;
+
+        match self.code_point {
+            -1 => {
+                self.token = T::TEndOfFile;
+            }
+            0x7B => {
+                self.step();
+                self.token = T::TOpenBrace;
+            }
+            0x3C => {
+                self.step();
+                self.token = T::TLessThan;
+            }
+            _ => {
+                let mut needs_fixing = false;
+
+                'string_literal: loop {
+                    match self.code_point {
+                        -1 => {
+                            self.syntax_error()?;
+                        }
+                        0x26 | 0x0D | 0x0A | 0x2028 | 0x2029 => {
+                            needs_fixing = true;
+                            self.step();
+                        }
+                        0x7B | 0x3C => {
+                            break 'string_literal;
+                        }
+                        _ => {
+                            // Non-ASCII strings need the slow path
+                            needs_fixing = needs_fixing || self.code_point >= 0x80;
+                            self.step();
+                        }
+                    }
+                }
+
+                self.token = T::TStringLiteral;
+                let raw_content_slice = &self.contents[self.start..self.end];
+
+                if needs_fixing {
+                    debug_assert!(self.temp_buffer_u16.is_empty());
+                    let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
+                    tmp.reserve(raw_content_slice.len());
+                    self.fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
+                    self.string_literal_raw =
+                        StringLiteralRaw::Utf16(self.arena.alloc_slice_copy(&tmp));
+
+                    tmp.clear();
+                    self.temp_buffer_u16 = tmp;
+                } else {
+                    self.string_literal_raw = StringLiteralRaw::Ascii(raw_content_slice);
+                }
+                if self.track_literals && !self.is_empty_jsx_text() {
+                    self.record_literal();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn is_empty_jsx_text(&self) -> bool {
+        matches!(self.string_literal_raw, StringLiteralRaw::Utf16([]))
+    }
+
+    pub(crate) fn fix_whitespace_and_decode_jsx_entities(
+        &mut self,
+        text: &[u8],
+        decoded: &mut Vec<u16>,
+    ) {
+        let mut after_last_non_whitespace: Option<u32> = None;
+
+        // Trim whitespace off the end of the first line
+        let mut first_non_whitespace: Option<u32> = Some(0);
+
+        let iterator = CodepointIterator::init(text);
+        let mut cursor = strings::Cursor::default();
+
+        while iterator.next(&mut cursor) {
+            match cursor.c {
+                0x0D | 0x0A | 0x2028 | 0x2029 => {
+                    if let (Some(start), Some(end)) =
+                        (first_non_whitespace, after_last_non_whitespace)
+                    {
+                        // Newline
+                        if !decoded.is_empty() {
+                            decoded.push(b' ' as u16);
+                        }
+
+                        // Trim whitespace off the start and end of lines in the middle
+                        self.decode_jsx_entities(&text[start as usize..end as usize], decoded);
+                    }
+
+                    // Reset for the next line
+                    first_non_whitespace = None;
+                }
+                0x09 | 0x20 => {}
+                _ => {
+                    // Check for unusual whitespace characters
+                    if !is_whitespace(cursor.c) {
+                        after_last_non_whitespace = Some(cursor.i + cursor.width as u32);
+                        if first_non_whitespace.is_none() {
+                            first_non_whitespace = Some(cursor.i);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(start) = first_non_whitespace {
+            if !decoded.is_empty() {
+                decoded.push(b' ' as u16);
+            }
+
+            self.decode_jsx_entities(&text[start as usize..text.len()], decoded);
+        }
+    }
+
+    fn maybe_decode_jsx_entity(&mut self, text: &[u8], cursor: &mut strings::Cursor) {
+        if let Some(length) =
+            strings::index_of_char(&text[cursor.width as usize + cursor.i as usize..], b';')
+        {
+            let length = length as usize;
+            let end = cursor.width as usize + cursor.i as usize;
+            let entity = &text[end..end + length];
+            if entity.is_empty() {
+                return;
+            }
+            if entity[0] == b'#' {
+                let mut number = &entity[1..entity.len()];
+                let mut base: u8 = 10;
+                if number.len() > 1 && number[0] == b'x' {
+                    number = &number[1..number.len()];
+                    base = 16;
+                }
+
+                // Note: bytes-based integer parse — source bytes are
+                // not guaranteed UTF-8 so we never round-trip through &str (PORTING.md §Strings).
+                // Also reject values outside the Unicode range (0..=0x10FFFF); otherwise
+                // `push_codepoint_utf16` hits `debug_assert`s in `u16_lead`/`u16_trail`
+                // (release builds would silently encode garbage surrogate pairs).
+                cursor.c = match bun_core::parse_int::<i32>(number, base) {
+                    Ok(v) if (0..=0x10FFFF).contains(&v) => v,
+                    // Not an entity, so it is text
+                    Err(strings::ParseIntError::InvalidCharacter) => return,
+                    Ok(_) | Err(strings::ParseIntError::Overflow) => {
+                        self.add_error(
+                            self.start,
+                            format_args!(
+                                "JSX entity escape is too big: {}",
+                                bstr::BStr::new(entity)
+                            ),
+                        );
+                        strings::UNICODE_REPLACEMENT as CodePoint
+                    }
+                };
+
+                cursor.i += u32::try_from(length).expect("int cast") + 1;
+                cursor.width = 1;
+            } else if let Some(ent) = tables::JSX_ENTITY.get(entity) {
+                cursor.c = *ent;
+                cursor.i += u32::try_from(length).expect("int cast") + 1;
+            }
+        }
+    }
+
+    pub(crate) fn decode_jsx_entities(&mut self, text: &[u8], out: &mut Vec<u16>) {
+        let iterator = CodepointIterator::init(text);
+        let mut cursor = strings::Cursor::default();
+
+        while iterator.next(&mut cursor) {
+            if cursor.c == 0x26 {
+                self.maybe_decode_jsx_entity(text, &mut cursor);
+            }
+
+            strings::push_codepoint_utf16(out, cursor.c as u32);
+        }
+    }
+
+    pub(crate) fn expect_inside_jsx_element(&mut self, token: T) -> Result<(), Error> {
+        if self.token != token {
+            self.expected(token)?;
+            return Err(Error::SyntaxError);
+        }
+
+        self.next_inside_jsx_element()
+    }
+
+    pub(crate) fn expect_inside_jsx_element_with_name(
+        &mut self,
+        token: T,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        if self.token != token {
+            self.expected_string(name)?;
+            return Err(Error::SyntaxError);
+        }
+
+        self.next_inside_jsx_element()
+    }
+
+    fn scan_reg_exp_validate_and_step(&mut self) -> Result<(), Error> {
+        if self.code_point == 0x5C {
+            self.step();
+        }
+
+        match self.code_point {
+            0x0D | 0x0A | 0x2028 | 0x2029 => {
+                // Newlines aren't allowed in regular expressions
+                self.syntax_error()?;
+            }
+            -1 => {
+                // EOF
+                self.syntax_error()?;
+            }
+            _ => {
+                self.step();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rescan_close_brace_as_template_token(&mut self) -> Result<(), Error> {
+        if self.token != T::TCloseBrace {
+            self.expected(T::TCloseBrace)?;
+        }
+
+        self.rescan_close_brace_as_template_token = true;
+        self.code_point = 0x60;
+        self.current = self.end;
+        self.end -= 1;
+        self.next()?;
+        self.rescan_close_brace_as_template_token = false;
+        Ok(())
+    }
+
+    pub(crate) fn raw_template_contents(&mut self) -> &'a [u8] {
+        let mut text: &[u8] = b"";
+
+        match self.token {
+            T::TNoSubstitutionTemplateLiteral | T::TTemplateTail => {
+                text = &self.contents[self.start + 1..self.end - 1];
+            }
+            T::TTemplateMiddle | T::TTemplateHead => {
+                text = &self.contents[self.start + 1..self.end - 2];
+            }
+            _ => {}
+        }
+
+        if strings::index_of_char(text, b'\r').is_none() {
+            // `text` already borrows `self.source: &'a Source<'a>` → `&'a [u8]`.
+            return text;
+        }
+
+        // From the specification:
+        //
+        // 11.8.6.1 Static Semantics: TV and TRV
+        //
+        // TV excludes the code units of LineContinuation while TRV includes
+        // them. <CR><LF> and <CR> LineTerminatorSequences are normalized to
+        // <LF> for both TV and TRV. An explicit EscapeSequence is needed to
+        // include a <CR> or <CR><LF> sequence.
+        let mut bytes: Vec<u8> = text.to_vec();
+        let mut end: usize = 0;
+        let mut i: usize = 0;
+        let mut c: u8;
+        while i < bytes.len() {
+            c = bytes[i];
+            i += 1;
+
+            if c == b'\r' {
+                // Convert '\r\n' into '\n'
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+
+                // Convert '\r' into '\n'
+                c = b'\n';
+            }
+
+            bytes[end] = c;
+            end += 1;
+        }
+
+        bytes.truncate(end);
+        self.arena.alloc_slice_copy(&bytes)
+    }
+
+    // PERF: single caller (`next()`'s `0x2E | 0x30..=0x39` arm) per
+    // monomorphization. `#[inline]` makes the body available cross-CGU so
+    // LLVM's single-caller heuristic merges it into `next()`;
+    // the hot `T::TDot` early-return then sits inside `next()`'s jump table
+    // with no call overhead.
+    #[inline]
+    fn parse_numeric_literal_or_dot(&mut self, contents: &[u8]) -> Result<(), Error> {
+        // Number or dot;
+        let first = self.code_point;
+        self.step_with(contents);
+
+        // Dot without a digit after it;
+        if first == 0x2E && (self.code_point < 0x30 || self.code_point > 0x39) {
+            // "..."
+            if (self.code_point == 0x2E && self.current < contents.len())
+                && contents[self.current] == b'.'
+            {
+                self.step_with(contents);
+                self.step_with(contents);
+                self.token = T::TDotDotDot;
+                return Ok(());
+            }
+
+            // "."
+            self.token = T::TDot;
+            return Ok(());
+        }
+
+        let mut underscore_count: usize = 0;
+        let mut last_underscore_end: usize = 0;
+        let mut has_dot_or_exponent = first == 0x2E;
+        let mut base: f32 = 0.0;
+        self.is_legacy_octal_literal = false;
+
+        // Assume this is a number, but potentially change to a bigint later;
+        self.token = T::TNumericLiteral;
+
+        // Check for binary, octal, or hexadecimal literal;
+        if first == 0x30 {
+            match self.code_point {
+                0x62 | 0x42 => {
+                    base = 2.0;
+                }
+                0x6F | 0x4F => {
+                    base = 8.0;
+                }
+                0x78 | 0x58 => {
+                    base = 16.0;
+                }
+                0x30..=0x37 | 0x5F => {
+                    base = 8.0;
+                    self.is_legacy_octal_literal = true;
+                }
+                _ => {}
+            }
+        }
+
+        if base != 0.0 {
+            // Integer literal;
+            let mut is_first = true;
+            let mut is_invalid_legacy_octal_literal = false;
+            let mut integer = bun_core::fmt::RadixInteger::default();
+            let bits_per_digit: u32 = if base == 2.0 {
+                1
+            } else if base == 8.0 {
+                3
+            } else {
+                4
+            };
+            if !self.is_legacy_octal_literal {
+                self.step_with(contents);
+            }
+
+            'integer_literal: loop {
+                match self.code_point {
+                    0x5F => {
+                        // Cannot have multiple underscores in a row;
+                        if last_underscore_end > 0 && self.end == last_underscore_end + 1 {
+                            self.syntax_error()?;
+                        }
+
+                        // The first digit must exist;
+                        if is_first || self.is_legacy_octal_literal {
+                            self.syntax_error()?;
+                        }
+
+                        last_underscore_end = self.end;
+                        underscore_count += 1;
+                    }
+
+                    0x30 | 0x31 => {
+                        integer.push_digit(bits_per_digit, (self.code_point - 0x30) as u32);
+                    }
+
+                    0x32..=0x37 => {
+                        if base == 2.0 {
+                            self.syntax_error()?;
+                        }
+                        integer.push_digit(bits_per_digit, (self.code_point - 0x30) as u32);
+                    }
+                    0x38 | 0x39 => {
+                        if self.is_legacy_octal_literal {
+                            is_invalid_legacy_octal_literal = true;
+                        } else if base < 10.0 {
+                            self.syntax_error()?;
+                        }
+                        integer.push_digit(bits_per_digit, (self.code_point - 0x30) as u32);
+                    }
+                    0x41..=0x46 => {
+                        if base != 16.0 {
+                            self.syntax_error()?;
+                        }
+                        integer.push_digit(bits_per_digit, (self.code_point + 10 - 0x41) as u32);
+                    }
+                    0x61..=0x66 => {
+                        if base != 16.0 {
+                            self.syntax_error()?;
+                        }
+                        integer.push_digit(bits_per_digit, (self.code_point + 10 - 0x61) as u32);
+                    }
+                    _ => {
+                        // The first digit must exist;
+                        if is_first {
+                            self.syntax_error()?;
+                        }
+
+                        break 'integer_literal;
+                    }
+                }
+
+                self.step_with(contents);
+                is_first = false;
+            }
+            self.number = integer.to_f64();
+
+            let is_big_integer_literal = self.code_point == 0x6E && !has_dot_or_exponent;
+
+            // Slow path: do we need to re-scan the input as text?
+            if is_big_integer_literal || is_invalid_legacy_octal_literal {
+                let mut text = self.raw();
+
+                // Can't use a leading zero for bigint literals;
+                if is_big_integer_literal && self.is_legacy_octal_literal {
+                    self.syntax_error()?;
+                }
+
+                // Filter out underscores;
+                if underscore_count > 0 {
+                    let bytes = self
+                        .arena
+                        .alloc_slice_fill_default::<u8>(text.len() - underscore_count);
+                    let mut i: usize = 0;
+                    for &char in text {
+                        if char != b'_' {
+                            bytes[i] = char;
+                            i += 1;
+                        }
+                    }
+                    text = bytes;
+                }
+
+                // Store bigints as text to avoid precision loss;
+                if is_big_integer_literal {
+                    self.identifier = text;
+                } else if is_invalid_legacy_octal_literal {
+                    match bun_core::wtf::parse_double(text) {
+                        Ok(num) => {
+                            self.number = num;
+                        }
+                        Err(_) => {
+                            self.add_syntax_error(
+                                self.start,
+                                format_args!("Invalid number {}", bstr::BStr::new(text)),
+                            )?;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Floating-point literal;
+            let is_invalid_legacy_octal_literal =
+                first == 0x30 && (self.code_point == 0x38 || self.code_point == 0x39);
+
+            // Initial digits;
+            loop {
+                if self.code_point < 0x30 || self.code_point > 0x39 {
+                    if self.code_point != 0x5F {
+                        break;
+                    }
+
+                    // Cannot have multiple underscores in a row;
+                    if last_underscore_end > 0 && self.end == last_underscore_end + 1 {
+                        self.syntax_error()?;
+                    }
+
+                    // The specification forbids underscores in this case;
+                    if is_invalid_legacy_octal_literal {
+                        self.syntax_error()?;
+                    }
+
+                    last_underscore_end = self.end;
+                    underscore_count += 1;
+                }
+                self.step_with(contents);
+            }
+
+            // Fractional digits;
+            if first != 0x2E && self.code_point == 0x2E {
+                // An underscore must not come last;
+                if last_underscore_end > 0 && self.end == last_underscore_end + 1 {
+                    self.end -= 1;
+                    self.syntax_error()?;
+                }
+
+                has_dot_or_exponent = true;
+                self.step_with(contents);
+                if self.code_point == 0x5F {
+                    self.syntax_error()?;
+                }
+                loop {
+                    if self.code_point < 0x30 || self.code_point > 0x39 {
+                        if self.code_point != 0x5F {
+                            break;
+                        }
+
+                        // Cannot have multiple underscores in a row;
+                        if last_underscore_end > 0 && self.end == last_underscore_end + 1 {
+                            self.syntax_error()?;
+                        }
+
+                        last_underscore_end = self.end;
+                        underscore_count += 1;
+                    }
+                    self.step_with(contents);
+                }
+            }
+
+            // Exponent;
+            if self.code_point == 0x65 || self.code_point == 0x45 {
+                // An underscore must not come last;
+                if last_underscore_end > 0 && self.end == last_underscore_end + 1 {
+                    self.end -= 1;
+                    self.syntax_error()?;
+                }
+
+                has_dot_or_exponent = true;
+                self.step_with(contents);
+                if self.code_point == 0x2B || self.code_point == 0x2D {
+                    self.step_with(contents);
+                }
+                if self.code_point < 0x30 || self.code_point > 0x39 {
+                    self.syntax_error()?;
+                }
+                loop {
+                    if self.code_point < 0x30 || self.code_point > 0x39 {
+                        if self.code_point != 0x5F {
+                            break;
+                        }
+
+                        // Cannot have multiple underscores in a row;
+                        if last_underscore_end > 0 && self.end == last_underscore_end + 1 {
+                            self.syntax_error()?;
+                        }
+
+                        last_underscore_end = self.end;
+                        underscore_count += 1;
+                    }
+                    self.step_with(contents);
+                }
+            }
+
+            // Take a slice of the text to parse;
+            let mut text: &[u8] = self.raw();
+
+            // Filter out underscores;
+            if underscore_count > 0 {
+                let mut i: usize = 0;
+                let bytes = self
+                    .arena
+                    .alloc_slice_fill_default::<u8>(text.len() - underscore_count);
+                for &char in text {
+                    if char != b'_' {
+                        bytes[i] = char;
+                        i += 1;
+                    }
+                }
+                text = bytes;
+            }
+
+            if self.code_point == 0x6E && !has_dot_or_exponent {
+                // The only bigint literal that can start with 0 is "0n"
+                if text.len() > 1 && first == 0x30 {
+                    self.syntax_error()?;
+                }
+
+                // Store bigints as text to avoid precision loss;
+                self.identifier = text;
+            } else if !has_dot_or_exponent && text.len() <= f64::DIGITS as usize {
+                // Parse an integer that a double holds exactly (very fast path). esbuild stops at
+                // 32 bits, which leaves timestamps in milliseconds to the slower float parser.
+                let mut number: i64 = 0;
+                for &c in text {
+                    number = number * 10 + i64::from(c - b'0');
+                }
+                self.number = number as f64;
+            } else {
+                // Parse a double-precision floating-point number
+                match bun_core::wtf::parse_double(text) {
+                    Ok(num) => {
+                        self.number = num;
+                    }
+                    Err(_) => {
+                        self.add_syntax_error(self.start, format_args!("Invalid number"))?;
+                    }
+                }
+            }
+        }
+
+        // An underscore must not come last;
+        if last_underscore_end > 0 && self.end == last_underscore_end + 1 {
+            self.end -= 1;
+            self.syntax_error()?;
+        }
+
+        // Handle bigint literals after the underscore-at-end check above;
+        if self.code_point == 0x6E && !has_dot_or_exponent {
+            self.token = T::TBigIntegerLiteral;
+            self.step_with(contents);
+        }
+
+        // Identifiers can't occur immediately after numbers;
+        if is_identifier_start(self.code_point) {
+            self.syntax_error()?;
+        }
+        Ok(())
+    }
+}
+
+// These two accept more than `is_identifier`, which decides what is printed without quotes for any engine.
+#[inline]
+pub fn is_identifier_start(codepoint: i32) -> bool {
+    js_identifier::is_identifier_start(codepoint)
+        || (codepoint > 0x7F && bun_core::lexer::is_recent_identifier_start(codepoint))
+}
+#[inline]
+pub fn is_identifier_continue(codepoint: i32) -> bool {
+    js_identifier::is_identifier_part(codepoint)
+        || (codepoint > 0x7F
+            && (bun_core::lexer::is_type_script_identifier_part(codepoint)
+                || bun_core::lexer::is_recent_identifier_part(codepoint)))
+}
+
+pub use bun_core::identifier::{is_identifier, is_identifier_utf16};
+
+fn is_identifier_name(text: &[u8]) -> bool {
+    let iter = CodepointIterator::init(text);
+    let mut cursor = strings::Cursor::default();
+    if !iter.next(&mut cursor) || !is_identifier_start(cursor.c) {
+        return false;
+    }
+    while iter.next(&mut cursor) {
+        if !is_identifier_continue(cursor.c) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn range_of_identifier(source: &Source, loc: Loc) -> Range {
+    let contents = &source.contents;
+    if loc.start == -1 || usize::try_from(loc.start).expect("int cast") >= contents.len() {
+        return Range::NONE;
+    }
+
+    let iter = CodepointIterator::init(&contents[loc.to_usize()..]);
+    let mut cursor = strings::Cursor::default();
+
+    let mut r = Range { loc, len: 0 };
+    if iter.bytes.is_empty() {
+        return r;
+    }
+    let text = iter.bytes;
+    let end = u32::try_from(text.len()).expect("int cast");
+
+    if !iter.next(&mut cursor) {
+        return r;
+    }
+
+    // Handle private names
+    if cursor.c == 0x23 {
+        if !iter.next(&mut cursor) {
+            r.len = 1;
+            return r;
+        }
+    }
+
+    if is_identifier_start(cursor.c) || cursor.c == 0x5C {
+        while iter.next(&mut cursor) {
+            if cursor.c == 0x5C {
+                // Search for the end of the identifier
+
+                // Skip over bracketed unicode escapes such as "\u{10000}"
+                if cursor.i + 2 < end
+                    && text[cursor.i as usize + 1] == b'u'
+                    && text[cursor.i as usize + 2] == b'{'
+                {
+                    cursor.i += 2;
+                    while cursor.i < end {
+                        if text[cursor.i as usize] == b'}' {
+                            cursor.i += 1;
+                            break;
+                        }
+                        cursor.i += 1;
+                    }
+                }
+            } else if !is_identifier_continue(cursor.c) {
+                r.len = i32::try_from(cursor.i).expect("int cast");
+                return r;
+            }
+        }
+
+        r.len = i32::try_from(cursor.i).expect("int cast");
+    }
+
+    r
+}
+
+// PERF: force-inline — sole call site is the identifier arm of `next()`, the
+// hottest token by frequency. It's tiny, so it belongs *inside* `next()`'s
+// body (a call + ret per identifier would dominate it).
+#[inline(always)]
+fn latin1_identifier_continue_length(name: &[u8]) -> usize {
+    // We don't use SIMD for this because the input will be very short.
+    latin1_identifier_continue_length_scalar(name)
+}
+
+#[inline(always)]
+pub(crate) fn latin1_identifier_continue_length_scalar(name: &[u8]) -> usize {
+    static CONTINUES: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut c = 0u8;
+        while c < 0x80 {
+            table[c as usize] = matches!(c, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_');
+            c += 1;
+        }
+        table
+    };
+    for (i, &c) in name.iter().enumerate() {
+        if !CONTINUES[c as usize] {
+            return i;
+        }
+    }
+
+    name.len()
+}
+
+/// Whether a `__PURE__` match at this position marks the next call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureAnnotation {
+    Allow,
+    Ignore,
+}
+
+pub struct PragmaArg;
+
+impl PragmaArg {
+    pub(crate) fn is_newline(c: CodePoint) -> bool {
+        c == 0x0D || c == 0x0A || c == 0x2028 || c == 0x2029
+    }
+
+    pub(crate) fn scan(offset_: usize, pragma: &[u8], text_: &[u8]) -> Option<js_ast::Span> {
+        let mut text = &text_[pragma.len()..];
+        let mut iter = CodepointIterator::init(text);
+
+        let mut cursor = strings::Cursor::default();
+        if !iter.next(&mut cursor) {
+            return None;
+        }
+
+        // One or more whitespace characters
+        if !is_whitespace(cursor.c) {
+            return None;
+        }
+
+        while is_whitespace(cursor.c) {
+            if !iter.next(&mut cursor) {
+                break;
+            }
+        }
+        let start: u32 = cursor.i;
+        text = &text[cursor.i as usize..];
+        cursor = strings::Cursor::default();
+        iter = CodepointIterator::init(text);
+        let _ = iter.next(&mut cursor);
+
+        let mut i: usize = 0;
+        while !is_whitespace(cursor.c) && !Self::is_newline(cursor.c) {
+            i += cursor.width as usize;
+            if i >= text.len() {
+                break;
+            }
+
+            if !iter.next(&mut cursor) {
+                break;
+            }
+        }
+
+        Some(js_ast::Span {
+            range: Range {
+                len: i32::try_from(i).expect("int cast"),
+                loc: Loc {
+                    start: i32::try_from(
+                        start
+                            + u32::try_from(offset_).expect("int cast")
+                            + u32::try_from(pragma.len()).expect("int cast"),
+                    )
+                    .unwrap(),
+                },
+            },
+            text: js_ast::StoreStr::new(&text[0..i]),
+        })
+    }
+}
+
+/// Byte offset of the next character `scan_multi_line_comment_body` has to
+/// inspect one code point at a time: the first `*` (potential `*/`
+/// terminator), `\r` / `\n` (newline tracking for ASI), or non-ASCII byte
+/// (U+2028/U+2029 and other multi-byte sequences). Returns `text_.len()` when
+/// the rest of the input has no such byte — the comment is unterminated, so
+/// the caller's next `step()` lands on EOF and reports the error.
+fn skip_to_interesting_character_in_multiline_comment(text_: &[u8]) -> usize {
+    bun_highway::index_of_interesting_character_in_multiline_comment(text_).unwrap_or(text_.len())
+}
+
+fn index_of_interesting_character_in_string_literal(text_: &[u8], quote: u8) -> Option<usize> {
+    bun_highway::index_of_interesting_character_in_string_literal(text_, quote)
+}
+
+struct InvalidEscapeSequenceFormatter {
+    code_point: i32,
+}
+
+impl fmt::Display for InvalidEscapeSequenceFormatter {
+    fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code_point {
+            0x22 => writer.write_str("Unexpected escaped double quote '\"'"),
+            0x27 => writer.write_str("Unexpected escaped single quote \"'\""),
+            0x60 => writer.write_str("Unexpected escaped backtick '`'"),
+            0x5C => writer.write_str("Unexpected escaped backslash '\\'"),
+            _ => writer.write_str("Unexpected escape sequence"),
+        }
+    }
+}

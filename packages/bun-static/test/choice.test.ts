@@ -258,6 +258,13 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       `import { EventEmitter, on } from "node:events";
       console.log(Object.getPrototypeOf(on(new EventEmitter(), "a")) === Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype));`,
     ],
+    [
+      "a disposable stack falls back to its own prototype",
+      "main.mjs",
+      `function Bare() {}
+      Bare.prototype = undefined;
+      console.log([DisposableStack, AsyncDisposableStack].map(C => Reflect.construct(C, [], Bare) instanceof C));`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

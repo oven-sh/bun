@@ -5,6 +5,10 @@ function stackClass(name, isAsync) {
   let take;
   class Stack {
     #steps = [];
+    constructor() {
+      if (Object.getPrototypeOf(this) === Object.prototype && !$isObject(new.target.prototype))
+        Object.setPrototypeOf(this, Stack.prototype);
+    }
     #pending(method) {
       if (this.#steps) return this.#steps;
       throw new ReferenceError(`${name}.prototype.${method} requires that |this| be a pending ${name} object`);

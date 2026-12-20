@@ -19,7 +19,7 @@ static V part_join_bytes(V list) {
   if (!is_plain_list(list)) return 0;
   u64 size = 0;
   for (u32 n = 0; n < LEN(list); n++) size += is_bytes(ELEMENT(list, n)) ? LEN(ELEMENT(list, n)) ?: MAX_LENGTH : MAX_LENGTH;
-  if (size >= MAX_LENGTH / 2) return 0;
+  if (size >= MAX_LENGTH / 2 || !has_room(size)) return 0;
   V whole = new_bytes(U8_TAG, parts.bytes_prototype, size);
   for (u64 n = 0, at = 0; n < LEN(list); at += LEN(ELEMENT(list, n)), n++) memcpy(DATA(whole) + at, DATA(ELEMENT(list, n)), LEN(ELEMENT(list, n)));
   return whole;

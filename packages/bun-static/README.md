@@ -143,7 +143,7 @@ ranges, durations and `-u-` tags in `Intl`, most members of `Bun`, and the rarer
   A response that emits `close` before its end closes the connection, where Bun goes on to the next request.
   Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
 - A response copies what it cannot send at once, where Bun keeps a large buffer from being detached. `fetch` keeps the connection of a complete body that it cannot decompress.
-- A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. Its `error` handler and the source of a body see the `AsyncLocalStorage` stores that the handler of the request has entered.
+- A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. Its `error` handler and the source of a body see the `AsyncLocalStorage` stores that the handler of the request has entered. After 4096 tiny chunks, the stream of a request joins those that arrive together.
   A `reload` that needs the engine closes the listening socket and lets the engine open it again, so a connection may be refused meanwhile.
 - Code that the engine evaluates has its own `node:http2` and `ws`. They use a function that the program stores in `dns.lookup`, `net.connect`, `tls.connect` or `tls.createSecureContext`.
   **No other change to those modules reaches them**, such as to `net.Socket.prototype.connect`, and none to `https.request`. So a restriction that is made in that way does not hold for them. Its `dns.setServers` does not reach static code.

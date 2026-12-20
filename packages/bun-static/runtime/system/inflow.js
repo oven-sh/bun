@@ -6,6 +6,8 @@ const { call } = require("./serving");
 /** "Demand" of exchange.rs. */
 const [CHUNK, ALL, NEVER] = [1, 2, 3];
 const PIECE = 2 ** 24;
+/** A chunk takes far more room than so many bytes. After too many such, those that come in one turn are joined. */
+const [TINY, MAX_TINY_CHUNKS] = [32, 4096];
 const isOwnArray = bytes =>
   Object.getPrototypeOf(bytes) === Uint8Array.prototype && bytes.buffer.byteLength === bytes.length;
 const releaserOf = id => ({ release: () => $sys.uploadFree(id) });
@@ -30,6 +32,7 @@ class Inflow {
   source;
   /** The stream waits for a chunk. */
   #isWanted = false;
+  #tinyChunks = 0;
   /** What waits for all of it, with "resolve" and "reject". */
   #gatherer;
   constructor(id) {
@@ -86,6 +89,7 @@ class Inflow {
     if (this.hasFailed) return;
     if (bytes.length) {
       this.#isWanted = false;
+      if (bytes.length < TINY) this.#tinyChunks++;
       source.enqueue(isOwnArray(bytes) ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length));
     } else if (this.#isWanted && !this.isDone) return this.#demand(CHUNK);
     if (this.isDone && !this.hasFailed) source.close();
@@ -98,8 +102,10 @@ class Inflow {
   }
 
   open(source) {
-    const { DONE } = require("./readable");
-    source.onPull = () => ((this.#isWanted = true), this.#deliver(), DONE);
+    const { DONE, upon } = require("./readable");
+    const pull = () => ((this.#isWanted = true), this.#deliver(), DONE);
+    source.onPull = () =>
+      this.#tinyChunks < MAX_TINY_CHUNKS ? pull() : upon(new Promise(resolve => $prelude.soon(resolve)), pull);
     source.onCancel = () => this.cancel();
     (source.start(), this.#deliver());
   }

@@ -36,6 +36,14 @@ if (!isWindows) {
     expected: "expected.txt",
     every: isSample ? [1, 50] : [1, 1],
   });
+  // This rule's fixture isn't of the version in `version.json`, so writing the bundle again from a checkout of that
+  // version loses it. This fails then: without the fixture no case passes. Every case has types.
+  suites.push({
+    suite: "upstream",
+    rule: "no-unsafe-class-instance-assignment",
+    expected: "expected.txt",
+    every: isSample ? [1, 10] : [1, 1],
+  });
 }
 
 let dir: ReturnType<typeof tempDir> | undefined;

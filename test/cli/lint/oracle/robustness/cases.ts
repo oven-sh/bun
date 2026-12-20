@@ -729,6 +729,44 @@ export {};
     ];
   })(),
 
+  // ── infinite types: the rule followed one until the stack was full, or forever, which took gigabytes of memory ──
+  ...(
+    [
+      [
+        "a tuple",
+        "type A<O = {}> = readonly [O, A<[O]>, A<{ a: O }>];\ndeclare const a: A;\nexport const b: A<1> = a;\n",
+        0,
+      ],
+      [
+        "a conditional type",
+        "type A<O = {}> = O extends string ? 0 : readonly [O, A<[O]>, A<{ a: O }>];\ndeclare const a: A;\nexport const b: A<1> = a;\n",
+        0,
+      ],
+      [
+        "two tuples with a class",
+        "class Point { x = 0 }\ntype S<O = {}> = readonly [Point, S<{ a: O }>];\ntype T<O = {}> = readonly [Point, T<[O]>];\n" +
+          "declare const s: S<1>;\nexport const t: T<1> = s as never as S<1>;\n",
+        0,
+      ],
+      // Only the place that expects the infinite type is given up.
+      [
+        "an index signature, next to a finite type",
+        "class Point { x = 0 }\ninterface Nest<T> { [key: string]: Nest<T[]> | Point }\ndeclare const plain: { x: number };\n" +
+          "declare const nest: Nest<number>;\nexport const a: Nest<string> = nest as never as Nest<number>;\nexport const b: Point = plain;\n",
+        1,
+      ],
+    ] as const
+  ).map(([type, text, reports]): Case => ({
+    name: `no-unsafe-class-instance-assignment with an infinite type: ${type}`,
+    file: "a.ts",
+    text: () => text,
+    rules: { "typescript/no-unsafe-class-instance-assignment": "error" },
+    args: typed,
+    compilerOptions: { strict: true },
+    reports: reports ? { "@typescript-eslint/no-unsafe-class-instance-assignment": reports } : {},
+    exitCode: reports,
+  })),
+
   // ── the type checker runs out of stack while answering a rule's query, with no file checked before it's linted ──
   {
     name: "3,000 nested generic calls: reports the promise, or warns that the type checker ran out of stack",

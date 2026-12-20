@@ -3,8 +3,12 @@
 //! `generate-presets.mjs` writes them to `presets.txt`, from @eslint/js 10.0.1 and @typescript-eslint/eslint-plugin
 //! 8.71.1. Each line is `name<tab>JSON`. The JSON is an array of config objects, where a string is replaced by the
 //! objects of the config with that name.
+//!
+//! `disable-type-checked` also turns off the built-in rules that need types and are newer than that version.
 
+use crate::linter::registry::Registry;
 use crate::options::Json;
+use crate::rule::Plugin;
 use bun_core::strings;
 
 /// Converts `recommendedTypeChecked` to `recommended-type-checked`.
@@ -41,15 +45,38 @@ fn canonical(name: &[u8]) -> Option<Vec<u8>> {
 /// - `typescript-eslint/recommended`, `/recommended-type-checked`, `/strict`, `/stylistic`, `/all`,
 ///   `/base`, `/eslint-recommended`, `/disable-type-checked`, .., also as `@typescript-eslint/..`,
 ///   `plugin:@typescript-eslint/..`, `tseslint/recommendedTypeChecked`
-pub(super) fn find(name: &[u8]) -> Option<Vec<Json>> {
+pub(super) fn find(name: &[u8], registry: &Registry) -> Option<Vec<Json>> {
+    let name = canonical(name)?;
     let mut objects = Vec::new();
-    for object in parse(&canonical(name)?)? {
+    for object in parse(&name)? {
         match &object {
             Json::String(other) => objects.extend(parse(other)?),
             _ => objects.push(object),
         }
     }
+    if name == b"typescript/disable-type-checked" {
+        objects.extend(typed_rules_off(&objects, registry));
+    }
     Some(objects)
+}
+
+/// A config object that turns off every typescript-eslint rule that needs types and that `objects` don't mention: a
+/// rule that's built in and newer than the table.
+fn typed_rules_off(objects: &[Json], registry: &Registry) -> Option<Json> {
+    let is_listed = |id: &[u8]| {
+        let mut rules = objects.iter().filter_map(|it| it.get(b"rules"));
+        rules.any(|rules| rules.get(id).is_some())
+    };
+    let typed = registry
+        .all()
+        .iter()
+        .filter(|it| it.meta.plugin == Plugin::TypeScript && it.meta.needs_types());
+    let ids = typed.map(|it| [b"@typescript-eslint/", it.meta.name.as_bytes()].concat());
+    let off: Vec<(Vec<u8>, Json)> = ids
+        .filter(|id| !is_listed(id))
+        .map(|id| (id, Json::Number(0.0)))
+        .collect();
+    (!off.is_empty()).then(|| Json::Object(vec![(b"rules".to_vec(), Json::Object(off))]))
 }
 
 /// The line of `presets.txt` for `name`. Release builds embed the file compressed and inflate it on first use.

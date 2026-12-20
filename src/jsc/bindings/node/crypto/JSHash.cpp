@@ -14,6 +14,7 @@
 #include <JavaScriptCore/Error.h>
 #include "NodeValidator.h"
 #include <JavaScriptCore/FunctionPrototype.h>
+#include "OpenSSLCryptoUniquePtr.h"
 #include "UpdateWithUTF8.h"
 
 namespace Bun {
@@ -336,7 +337,7 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncDigest, (JSC::JSGlobalObject * lexicalGl
 static bool digestConvertedUTF8(const EVP_MD* md, StringView text, std::span<uint8_t, EVP_MAX_MD_SIZE> output)
 {
     struct {
-        bssl::ScopedEVP_MD_CTX context;
+        WebCore::OpenSSLCryptoScoped<EVP_MD_CTX, EVP_MD_CTX_init, EVP_MD_CTX_cleanup> context;
         bool update(std::span<const uint8_t> bytes) { return EVP_DigestUpdate(context.get(), bytes.data(), bytes.size()); }
     } digest;
     return EVP_DigestInit_ex(digest.context.get(), md, nullptr)

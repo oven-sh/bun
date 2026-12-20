@@ -449,7 +449,9 @@ const limitOfAPackedTest = 300_000;
 const limitOfAProjectRun = isASAN || isDebug ? limitWithASAN : limitOfATest - 30_000;
 const limitOfAPackedRun = Math.max(limitOfAPackedTest - 30_000, limitOfAProjectRun);
 
-async function ranIn(dir: string, flags: string[], limit: number) {
+async function ranIn(dir: string, flags: string[], atMost: number) {
+  // Bun.spawn takes whole milliseconds. `limitWithASAN` is a fraction of one off for some numbers of files that CI's runner has under way.
+  const limit = Math.ceil(atMost);
   // A Bun with assertions on a busy machine took half of the five seconds of bun:test for a test that loads a module of Bun's library, and a test that takes longer in
   // one run alone fails the project. So there a test of the run has an eighth of the limit of the run: one that hangs is still failed and named by the run itself.
   const patience = isASAN || isDebug ? [`--timeout=${Math.round(limit / 8)}`] : [];
@@ -579,10 +581,10 @@ export function mockLaidOver(part: number, parts: number) {
     // Twice: `bun test` on Windows names a test file with the other stroke.
     for (const [stroke, system] of [["/", "POSIX"], ["\\", "Windows"]] as const)
       test(`a compiled run that reads, prints or ends otherwise has a line for each, with file names as on ${system}`, () => readsMadeUpRuns(stroke));
-    // A real run: only that shows that `run()` is given the limit. Its test file waits for a notification that nobody sends.
+    // A real run: only that shows that `run()` is given the limit, and takes it. Its test file waits for a notification that nobody sends.
     test("a run that never ends is ended at its limit", async () => {
       using dir = tempDir("aot-mock-laid-over", { "test/a.test.ts": "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n" });
-      const ended = await ranIn(String(dir), ["./test/a.test.ts"], 250);
+      const ended = await ranIn(String(dir), ["./test/a.test.ts"], 249.5);
       expect({ hasEnded: ended.hasEnded, ends: ended.atItsEnd.get(`${ofTheRun}ends`) }).toEqual({ hasEnded: false, ends: "no summary, ended at its limit of 0.25 s" });
     });
     const withoutMockingPreload = witnesses.filter(column => !column.includes(".laid-by-preload."));

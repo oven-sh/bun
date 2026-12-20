@@ -23,6 +23,18 @@ import path, { join } from "path";
 import { asyncIterableBodyShapes, settled as settledBody } from "../../web/streams/async-iterable-body-shapes";
 import { drain, fill, openFifo, untilWatched } from "./fifo-helpers";
 
+// Whether the folder that the tests write to is on a file system that clones.
+const clones = (() => {
+  if (!isLinux) return false;
+  using dir = tempDir("bun-write-clones", { source: Buffer.alloc(4096, "a") });
+  try {
+    fs.copyFileSync(join(String(dir), "source"), join(String(dir), "target"), fs.constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 let i = 0;
 const IS_UV_FS_COPYFILE_DISABLED =
   process.platform === "win32" && process.env.BUN_FEATURE_FLAG_DISABLE_UV_FS_COPYFILE === "1";
@@ -477,16 +489,12 @@ const IS_UV_FS_COPYFILE_DISABLED =
       }
     });
 
-    it.skipIf(!isLinux)("a slice shares its blocks with the file where the file system can do that", async () => {
+    it.skipIf(!clones)("a slice shares its blocks with the file", async () => {
       using dir = tempDir("bun-write-slice-shares", {});
       const [source, target] = ["source", "target"].map(name => join(String(dir), name));
       const bytes = makeBytes(16 * 1024 * 1024);
       fs.writeFileSync(source, bytes);
-      try {
-        fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE_FORCE);
-      } catch {
-        return;
-      }
+      fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE_FORCE);
       const writtenBytes = () => Number(/^write_bytes: (\d+)$/m.exec(fs.readFileSync("/proc/self/io", "utf8"))[1]);
       const before = writtenBytes();
       expect(await Bun.write(target, Bun.file(source).slice(65536))).toBe(bytes.length - 65536);

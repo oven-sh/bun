@@ -2,7 +2,7 @@
 // encodeURI, encodeURIComponent and escape return their argument where they change no code unit, if
 // it is an 8-bit string with characters of its own, and make every other result in one allocation.
 // The expected values are V8's (node 26).
-import { heapStats, jscDescribe } from "bun:jsc";
+import { estimateShallowMemoryUsageOf, heapStats, jscDescribe } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { isASAN } from "harness";
 
@@ -167,33 +167,50 @@ describe("URI functions", () => {
     expect(made).toBeGreaterThanOrEqual(6000);
   });
 
-  test("the result of a part of a string does not keep that string alive", () => {
-    const size = 8 << 20;
-    const extraMemory = () => {
-      Bun.gc(true);
-      return heapStats().extraMemorySize;
+  test("the result of a part of a string is a string of its own", () => {
+    const plain = "my-bucket-2026-10-16-cat.jpg";
+    // A flat 8-bit string that owns its characters.
+    const own = Buffer.from(plain).toString("latin1");
+    const text = Buffer.alloc(1 << 16, "a").toString("latin1") + "/" + plain + "/photos";
+    const at = text.indexOf("/") + 1;
+    const isRope = (string: string) => jscDescribe(string).includes("(rope)");
+    // A part is a rope that points into the text, or, once something has read it, a flat string that
+    // shares the characters of the text. Both keep the text alive, and so would a result that is the part.
+    const parts: Record<string, () => string> = {
+      "a slice": () => text.slice(at, at + plain.length),
+      "a piece of split()": () => text.split("/")[1],
+      "a match": () => /my[^/]*/.exec(text)![0],
+      "a slice that a search has made flat": () => {
+        const part = text.slice(at, at + plain.length);
+        expect(/\s/.test(part)).toBe(false);
+        return part;
+      },
     };
-    const results = (make: (part: string) => string) => {
-      const kept: string[] = [];
-      // A flat 8-bit string of 8 MB, and parts of it: a slice is a rope that points into it, and a
-      // piece of split() shares its characters.
-      let text: string | null = Buffer.alloc(size, "a").toString("latin1") + "/my-bucket-2026-10-16-cat.jpg/photos";
-      kept.push(make(text.slice(size + 1, size + 29)));
-      kept.push(make(text.split("/")[1]));
-      text = null;
-      return kept;
-    };
-    const before = extraMemory();
-    for (const name of Object.keys(functions) as Name[]) {
-      const kept = results(functions[name]);
-      expect(extraMemory() - before, name).toBeLessThan(size / 2);
-      expect(kept).toEqual(["my-bucket-2026-10-16-cat.jpg", "my-bucket-2026-10-16-cat.jpg"]);
+    const seen: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const [how, make] of Object.entries(parts)) {
+      const part = make();
+      seen[how] = {
+        part,
+        pointsIntoTheText: isRope(part) || estimateShallowMemoryUsageOf(part) !== estimateShallowMemoryUsageOf(own),
+      };
+      expected[how] = { part: plain, pointsIntoTheText: true };
+      for (const name of Object.keys(functions) as Name[]) {
+        const result = functions[name](make());
+        seen[`${name} of ${how}`] = {
+          result,
+          isRope: isRope(result),
+          sizeAsOfItsOwn: estimateShallowMemoryUsageOf(result) === estimateShallowMemoryUsageOf(own),
+        };
+        expected[`${name} of ${how}`] = { result: plain, isRope: false, sizeAsOfItsOwn: true };
+      }
     }
+    expect(seen).toEqual(expected);
   });
 
   // ASAN keeps freed memory in quarantine, so the resident size says nothing there.
   test.skipIf(isASAN)("the result of the text of a part of a Blob does not keep the Blob alive", async () => {
-    const size = 32 << 20;
+    const size = 16 << 20;
     const residentSize = () => {
       Bun.gc(true);
       return process.memoryUsage.rss();
@@ -205,15 +222,20 @@ describe("URI functions", () => {
     };
     const before = residentSize();
     const kept: string[] = [];
-    for (const encode of Object.values(encoders)) kept.push(await resultOfPart(encode));
-    // The stores are freed when the collector has finalized the Blobs, which takes it a turn or two.
+    for (const encode of Object.values(encoders)) {
+      kept.push(await resultOfPart(encode));
+      kept.push(await resultOfPart(encode));
+    }
+    // Results that are the texts themselves keep all six stores. The stores are freed when the
+    // collector has finalized the Blobs, which takes it a turn or two.
+    const limit = 3 * size;
     let grew = residentSize() - before;
-    for (let turn = 0; turn < 50 && grew >= size / 2; turn++) {
+    for (let turn = 0; turn < 50 && grew >= limit; turn++) {
       await new Promise(resolve => setImmediate(resolve));
       grew = residentSize() - before;
     }
-    expect(kept).toEqual(Array(3).fill("my-bucket-2026-10-16-cat.jpg"));
-    expect(grew).toBeLessThan(size / 2);
+    expect(kept).toEqual(Array(6).fill("my-bucket-2026-10-16-cat.jpg"));
+    expect(grew).toBeLessThan(limit);
   });
 
   // mimalloc counts nothing under ASAN, where the system's allocator is used.

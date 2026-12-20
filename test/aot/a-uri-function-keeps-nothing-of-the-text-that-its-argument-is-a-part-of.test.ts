@@ -25,7 +25,7 @@ for (const [name, take] of Object.entries(roads)) {
   const before = held();
   for (let i = 0; i < 12; i++) kept.push(take());
   const texts = Math.round((held() - before) / size);
-  // The last texts may still lie in a frame. A program that keeps them keeps all twelve.
+  // A program whose answers are the parts keeps all twelve texts. The limit is half of that.
   console.log(name, kept.length, kept.at(-1).length, texts < 6 ? "keeps no text" : "keeps " + texts + " texts");
 }
 `;

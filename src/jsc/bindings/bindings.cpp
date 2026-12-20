@@ -2265,6 +2265,7 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
     uint8_t c1Type = c1->type();
     uint8_t c2Type = c2->type();
 
+    constexpr bool loose = !isStrict && !enableAsymmetricMatchers;
     switch (c1Type) {
     // Map/Set stay specialised: expect(...).toEqual on collections is hot enough
     // that the per-entry recursion should be a direct call.
@@ -2280,6 +2281,7 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
             return false;
         }
 
+        HashSet<unsigned> matchedFallbacks;
         auto iter1 = JSSetIterator::create(vm, globalObject->setIteratorStructure(), set1, IterationKind::Keys);
         JSValue key1;
         while (iter1->next(globalObject, key1)) {
@@ -2289,15 +2291,24 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
                 continue;
             }
 
-            // We couldn't find the key in the second set. This may be a false positive due to how
-            // JSValues are represented in JSC, so we need to fall back to a linear search to be sure.
             auto iter2 = JSSetIterator::create(vm, globalObject->setIteratorStructure(), set2, IterationKind::Keys);
             JSValue key2;
             bool foundMatchingKey = false;
+            unsigned index = 0;
             while (iter2->next(globalObject, key2)) {
+                if constexpr (loose) {
+                    if (matchedFallbacks.contains(++index))
+                        continue;
+                    bool hasExactMatch = set1->has(globalObject, key2);
+                    RETURN_IF_EXCEPTION(scope, {});
+                    if (hasExactMatch)
+                        continue;
+                }
                 bool equal = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, key1, key2, gcBuffer, stack, scope, false);
                 RETURN_IF_EXCEPTION(scope, {});
                 if (equal) {
+                    if constexpr (loose)
+                        matchedFallbacks.add(index);
                     foundMatchingKey = true;
                     break;
                 }
@@ -2327,22 +2338,43 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
             return false;
         }
 
+        HashSet<unsigned> matchedFallbacks;
         auto iter1 = JSMapIterator::create(vm, globalObject->mapIteratorStructure(), map1, IterationKind::Entries);
         JSValue key1, value1;
         while (iter1->nextKeyValue(globalObject, key1, value1)) {
             JSValue value2 = map2->get(globalObject, key1);
             RETURN_IF_EXCEPTION(scope, {});
-            if (value2.isUndefined()) {
-                // We couldn't find the key in the second map. This may be a false positive due to
-                // how JSValues are represented in JSC, so we need to fall back to a linear search
-                // to be sure.
+            bool missing = value2.isUndefined();
+            if constexpr (loose) {
+                if (missing) {
+                    missing = !map2->has(globalObject, key1);
+                    RETURN_IF_EXCEPTION(scope, {});
+                }
+            }
+            if (missing) {
                 auto iter2 = JSMapIterator::create(vm, globalObject->mapIteratorStructure(), map2, IterationKind::Entries);
                 JSValue key2;
                 bool foundMatchingKey = false;
+                unsigned index = 0;
                 while (iter2->nextKeyValue(globalObject, key2, value2)) {
+                    if constexpr (loose) {
+                        if (matchedFallbacks.contains(++index))
+                            continue;
+                        bool hasExactMatch = map1->has(globalObject, key2);
+                        RETURN_IF_EXCEPTION(scope, {});
+                        if (hasExactMatch)
+                            continue;
+                    }
                     bool keysEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, key1, key2, gcBuffer, stack, scope, false);
                     RETURN_IF_EXCEPTION(scope, {});
                     if (keysEqual) {
+                        if constexpr (loose) {
+                            bool valuesEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, value1, value2, gcBuffer, stack, scope, false);
+                            RETURN_IF_EXCEPTION(scope, {});
+                            if (!valuesEqual)
+                                continue;
+                            matchedFallbacks.add(index);
+                        }
                         foundMatchingKey = true;
                         break;
                     }
@@ -2352,7 +2384,8 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
                     return false;
                 }
 
-                // Compare both values below.
+                if constexpr (loose)
+                    continue;
             }
 
             bool valuesEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, value1, value2, gcBuffer, stack, scope, false);

@@ -761,6 +761,57 @@ const cases: Case[] = [
 
   // Map and Set.
   {
+    name: "maps with loosely equal keys and values",
+    a: () => new Map([["1", false]]),
+    b: () => new Map([[1, 0]]),
+    strict: false,
+    loose: true,
+  },
+  {
+    name: "maps cannot reuse an exact key for a loose match",
+    a: () =>
+      new Map<unknown, number>([
+        ["1", 0],
+        [1, 0],
+      ]),
+    b: () =>
+      new Map([
+        [1, 0],
+        [2, 0],
+      ]),
+    strict: false,
+    loose: false,
+  },
+  {
+    name: "maps preserve exact keys with undefined values during loose matching",
+    a: () =>
+      new Map<unknown, number | undefined>([
+        ["1", 0],
+        [1, undefined],
+      ]),
+    b: () =>
+      new Map<unknown, number | undefined>([
+        [1, undefined],
+        [true, 0],
+      ]),
+    strict: false,
+    loose: true,
+  },
+  {
+    name: "sets cannot reuse a loosely matching element",
+    a: () => new Set([true, "1"]),
+    b: () => new Set([1, 2]),
+    strict: false,
+    loose: false,
+  },
+  {
+    name: "sets reserve exact matches before coercing other keys",
+    a: () => new Set([1, "1"]),
+    b: () => new Set(["1", true]),
+    strict: false,
+    loose: true,
+  },
+  {
     name: "maps with different insertion order",
     a: () =>
       new Map([

@@ -908,11 +908,6 @@ impl Value {
         Ok(readable.value())
     }
 
-    /// [`Self::extract`] for an owner without a header list.
-    pub fn from_js(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Value> {
-        Self::extract(global_this, value, &mut ExtractedType::None)
-    }
-
     /// Fetch's ["extract a body"](https://fetch.spec.whatwg.org/#concept-bodyinit-extract). `extracted` takes the
     /// type of a body that does not hold it.
     pub(crate) fn extract(

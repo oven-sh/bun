@@ -356,6 +356,7 @@ public:
     need(!has_bit(claimed, b->shape) || b->shape < HEAP, "a unique shape has two objects", b->shape), put_bit(claimed, b->shape, true);
     if (s->index) storage((P)&s->index, 4, 4 * (shape_mask(s) + 1ul), s->index >= HEAP);
     if (!storage((P)&s->properties, 8ul * s->count, 8ul * s->capacity, s->properties >= HEAP)) return false;
+    for (u32 n = 0; s->ascends && n < s->count; n++) need(goes_on_ascending(s, n, PROPERTIES(s)[n].key), "keys do not ascend");
     for (Property& p : std::span(PROPERTIES(s), s->count)) value((P)&p, p.key & 1 ? 0 : p.key);
     return keys(s), true;
   }

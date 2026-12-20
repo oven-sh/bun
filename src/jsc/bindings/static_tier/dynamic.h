@@ -39,7 +39,9 @@ typedef struct Property { Key key; u32 flags; } Property;
 // Its `name` is the same in every run and every build. See src/parts/shapes.ts.
 // `declared` is its struct, or for a prototype that of the instances. Not every object may have a shape with one. See structs.h.
 // Without `has_heap_keys`, no key is a string of the heap. That bit is low enough for its word not to look like an address.
-typedef struct Shape { u32 flags, count, capacity : 28, has_heap_keys : 1; R properties, index, parent; u32 uses; u8 expected, credit; u16 declared; u32 name; } Shape;
+// If it `ascends`, it is unique, and its keys are integers in ascending order.
+static_assert(1 << 30 <= HEAP);
+typedef struct Shape { u32 flags, count, capacity : 28, has_heap_keys : 1, ascends : 1; R properties, index, parent; u32 uses; u8 expected, credit; u16 declared; u32 name; } Shape;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
 // Behind the header, or behind the four words of an array. No length is as large as an address, so a cache can test any reference.
 // `room` is capacity << 1, plus 1 if the slots are an allocation. A new function has no room, and the slots of its FunctionKind.
@@ -330,10 +332,23 @@ INLINE void shape_index(Shape* s, u32 n) {
   while (*at && (!at.is_far() || PROPERTIES(s)[(*at & at.mask) - 1].key)) at.next_for(PROPERTIES(s)[n].key);
   *at = (at.hash & ~at.mask) | (n + 1);
 }
+// Such an object needs no index while it has no gaps or is used in order. Otherwise the result is NEEDS_INDEX.
+constexpr i64 NEEDS_INDEX = -2;
+PROCESS_VARIABLES
+static u32 latest_ascending;
+KEPT_VARIABLES
+INLINE i64 search_ascending(const Shape* s, Key key) {
+  const Property* p = PROPERTIES(s);
+  if (!(key & 1) || key < p->key || key > p[s->count - 1].key) return -1;
+  for (u32 n : { (key - p->key) / 2, latest_ascending, latest_ascending + 1, s->count - 1 })
+    if (n < s->count && p[n].key == key) return latest_ascending = n;
+  return NEEDS_INDEX;
+}
 // Makes the index if there is none, and goes as far as it takes.
 OUTLINE i64 search_shape_fully(Shape* s, Key key) {
   const Property* p = PROPERTIES(s);
   if (!s->index) {
+    if (i64 n = s->ascends ? search_ascending(s, key) : NEEDS_INDEX; n != NEEDS_INDEX) return n;
     u64 bytes = 4 * (shape_mask(s) + 1ul);
     s->index = P_R((P)memset(alloc(bytes), 0, bytes)), note_store(&s->index);
     for (u32 n = 0; n < s->count; n++) if (p[n].key) shape_index(s, n);
@@ -470,7 +485,7 @@ static u64 bytes_after_gaps;
 INLINE B has_price(const Shape* from, Key key) { return from->has_heap_keys || key_on_heap(key) || (bytes_after_gaps >= FREE_BYTES_AFTER_GAPS && (is_late(from) || is_late_key(key))); }
 static Shape* new_successor(Shape* from, Key key, u32 flags, B may_go_on) {
   u32 name = name_after(from->name + (key_on_heap(key) ? entry_hash(key) : 0), key, flags);
-  Shape made { key ? from->flags : flags, from->count, from->capacity, from->has_heap_keys || key_on_heap(key), from->properties, 0, key ? P_R((P)from) : 0, 0, 0, 0, key && from->declared >= FIRST_STRUCT ? from->declared : 0, name };
+  Shape made { key ? from->flags : flags, from->count, from->capacity, from->has_heap_keys || key_on_heap(key), false, from->properties, 0, key ? P_R((P)from) : 0, 0, 0, 0, key && from->declared >= FIRST_STRUCT ? from->declared : 0, name };
   if (key) extend_properties(&made, may_go_on), PROPERTIES(&made)[made.count++] = Property { key, flags };
   made.credit = key && key == gap_key() ? IS_AFTER_GAP : from->credit & IS_AFTER_GAP;
   u64 bytes = 2 * sizeof(Shape) + (made.properties == from->properties ? 0 : made.capacity * sizeof(Property));
@@ -525,13 +540,16 @@ static Shape* transition(Shape* from, std::span<const Property> added) {
 }
 // The same properties, for any object.
 INLINE R undeclared(Shape* s) { return P_R((P)(s->declared && !(s->flags & UNIQUE) ? find_transition(s, 0, 0) : s)); }
+INLINE B goes_on_ascending(const Shape* s, u32 n, Key key) { return key & 1 && (!n || key > PROPERTIES(s)[n - 1].key); }
 OUTLINE Shape* make_unique(Body* b) {
   Shape* from = SHAPE(b);
   if (from->flags & UNIQUE) return from;
   if (UNLIKELY(fact_rows)) note_change(from);
   b->shape = P_R(alloc(sizeof(Shape)));
   is_framed((V)b) ? vector_push(&shapes_of_owned, b->shape) : (release_region(), vector_push(unique_bodies, P_R((P)b)));
-  return &(*SHAPE(b) = Shape { from->flags | UNIQUE, from->count, from->count + 4, from->has_heap_keys, copy_properties(from, from->count + 4) });
+  B ascends = HAS_PARTS;
+  for (u32 n = 0; ascends && n < from->count; n++) ascends = goes_on_ascending(from, n, PROPERTIES(from)[n].key);
+  return &(*SHAPE(b) = Shape { from->flags | UNIQUE, from->count, from->count + 4, from->has_heap_keys, ascends, copy_properties(from, from->count + 4) });
 }
 INLINE void watch(Body* b) {
   if (!(SHAPE(b)->flags & WATCHED)) make_unique(b)->flags |= WATCHED;
@@ -630,6 +648,7 @@ static void add_property(Body* b, Key key, V value, u32 flags) {
   SLOT(b, s->count) = value;
   if (next) return set_shape(b, P_R((P)next));
   if (key_on_heap(key) && TAG(R_P(key)) == STRING_TAG && UNLIKELY(EXTRA(R_P(key)) & VIEW)) key = P_R(name_without_owner(R_P(key)));
+  if (s->ascends && !goes_on_ascending(s, s->count, key)) s->ascends = false;
   note_store(&(PROPERTIES(s)[s->count++] = Property { key, flags }));
   s->has_heap_keys |= key_on_heap(key);
   if (s->index) shape_index(s, s->count - 1);
@@ -691,7 +710,7 @@ static void remove_property(Body* b, u32 n) {
   Shape* s = make_unique(b);
   forget_key(s, PROPERTIES(s)[n].key);
   if (tally.of == s && n < tally.walked) tally.listed -= is_listed_name(PROPERTIES(s)[n]);
-  PROPERTIES(s)[n] = {};
+  PROPERTIES(s)[n] = {}, s->ascends = false;
 }
 
 // Objects

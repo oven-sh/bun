@@ -333,6 +333,17 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncDigest, (JSC::JSGlobalObject * lexicalGl
     RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, digest.first(len), encoding));
 }
 
+static bool digestConvertedUTF8(const EVP_MD* md, StringView text, std::span<uint8_t, EVP_MAX_MD_SIZE> output)
+{
+    struct {
+        bssl::ScopedEVP_MD_CTX context;
+        bool update(std::span<const uint8_t> bytes) { return EVP_DigestUpdate(context.get(), bytes.data(), bytes.size()); }
+    } digest;
+    return EVP_DigestInit_ex(digest.context.get(), md, nullptr)
+        && updateWithConvertedUTF8(digest, text)
+        && EVP_DigestFinal_ex(digest.context.get(), output.data(), nullptr);
+}
+
 // oneShotDigest(algorithm, input, outputEncoding, outputLength, hasDigestOptions), which crypto.hash() has validated.
 // https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_hash.cc#L362-L501
 JSC_DEFINE_HOST_FUNCTION(jsOneShotDigest, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -429,6 +440,15 @@ JSC_DEFINE_HOST_FUNCTION(jsOneShotDigest, (JSC::JSGlobalObject * lexicalGlobalOb
     RETURN_IF_EXCEPTION(scope, {});
     if (inputView->is8Bit() && WTF::charactersAreAllASCII(inputView->span8())) {
         return digest(byteCast<uint8_t>(inputView->span8()));
+    }
+
+    if (md) {
+        std::array<uint8_t, EVP_MAX_MD_SIZE> output;
+        if (!digestConvertedUTF8(md, inputView, output)) {
+            throwCryptoError(lexicalGlobalObject, scope, ERR_get_error());
+            return {};
+        }
+        RELEASE_AND_RETURN(scope, StringBytes::encode(lexicalGlobalObject, scope, std::span { output }.first(outputLength), encoding));
     }
 
     JSValue converted = JSValue::decode(WebCore::constructFromEncoding(lexicalGlobalObject, inputView, BufferEncodingType::utf8));

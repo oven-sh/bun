@@ -143,6 +143,8 @@ for (const C of [Array, Map, Set, RegExp, ArrayBuffer, TypedArray])
 implement(TypedArray.prototype, {
   get [Symbol.toStringTag]() {
     if ($is(this, "typed")) return this.$$kindOfArray;
+    // A view of BigInts that the system library has made is a proxy.
+    if ($is(this, "object") && $hasOwn(this, "$$words")) return this[Symbol.toStringTag];
   },
 });
 for (const name of "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64".split(" "))

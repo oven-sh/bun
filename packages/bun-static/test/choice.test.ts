@@ -356,6 +356,13 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
         console.log(heir.format(n / 4), heir.resolvedOptions().locale, Reflect.ownKeys(heir), C("de") instanceof C);
       }`,
     ],
+    [
+      "the getter of the tag tells the kinds of views apart",
+      "main.mjs",
+      `const { get } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), Symbol.toStringTag);
+      const views = [BigInt64Array, BigUint64Array, Int32Array, DataView].map(C => new C(new ArrayBuffer(8 * n)));
+      console.log([...views, Object.create(views[0]), {}, n].map(x => get.call(x)));`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

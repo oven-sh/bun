@@ -1,6 +1,12 @@
 // Hardcoded module "node:perf_hooks"
-const { kNodeEntryTypes, NodeEntryObserver, PerformanceNodeEntry, kEmptyObject } = require("internal/shared");
-const { PerformanceNodeTiming, nodeTiming, timerify, eventLoopUtilization } = require("internal/perf/performance");
+const {
+  kNodeEntryTypes,
+  NodeEntryObserver,
+  enqueueNodeEntry,
+  hasObserver,
+  PerformanceNodeEntry,
+  kEmptyObject,
+} = require("internal/shared");
 const {
   validateBoolean,
   validateFunction,
@@ -14,6 +20,7 @@ const createRecordable = $bindgen("histogram.bind.ts", "createRecordable");
 const createInterval = $bindgen("histogram.bind.ts", "createInterval");
 const createSlidingWindow = $bindgen("histogram.bind.ts", "createSlidingWindow");
 const importRecordable = $bindgen("histogram.bind.ts", "importRecordable");
+const isHistogram = $bindgen("histogram.bind.ts", "isHistogram");
 
 const NumberMAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const kInt64Max = 2n ** 63n - 1n;
@@ -51,7 +58,89 @@ var constants = {
   NODE_PERFORMANCE_MILESTONE_V8_START: 4,
 };
 
+const milestone = $bindgen("node_timing.bind.ts", "milestone");
+const loopCounter = $bindgen("node_timing.bind.ts", "loopCounter");
+const loopCounterBigInt = $bindgen("node_timing.bind.ts", "loopCounterBigInt");
+const loopTimes = $bindgen("node_timing.bind.ts", "loopTimes");
 $bindgen("node_timing.bind.ts", "didLoadPerfHooks")();
+
+const getterDescriptor = (get: () => unknown, enumerable = true) => ({
+  __proto__: null,
+  enumerable,
+  configurable: true,
+  get,
+});
+const valueDescriptor = (value: unknown) => ({ __proto__: null, enumerable: true, configurable: true, value });
+
+function uvMetricsInfo() {
+  return { loopCount: loopCounter(0), events: loopCounter(1), eventsWaiting: loopCounter(2) };
+}
+
+function uvMetricsInfoBigInt() {
+  return { loopCount: loopCounterBigInt(0), events: loopCounterBigInt(1), eventsWaiting: loopCounterBigInt(2) };
+}
+
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/nodetiming.js
+class PerformanceNodeTiming {
+  declare startTime: number;
+  declare duration: number;
+  declare nodeStart: number;
+  declare v8Start: number;
+  declare environment: number;
+  declare bootstrapComplete: number;
+  declare loopStart: number;
+  declare loopExit: number;
+  declare idleTime: number;
+
+  constructor() {
+    Object.defineProperties(this, {
+      name: valueDescriptor("node"),
+      entryType: valueDescriptor("node"),
+      startTime: valueDescriptor(0),
+      duration: getterDescriptor(() => performance.now()),
+      // The indices are those of `Milestone` in src/jsc/node_timing.rs.
+      nodeStart: getterDescriptor(() => milestone(0)),
+      v8Start: getterDescriptor(() => milestone(1)),
+      environment: getterDescriptor(() => milestone(2)),
+      loopStart: getterDescriptor(() => milestone(4)),
+      loopExit: getterDescriptor(() => milestone(5)),
+      bootstrapComplete: getterDescriptor(() => milestone(3)),
+      idleTime: getterDescriptor(() => loopTimes()?.idle ?? 0),
+      uvMetricsInfo: getterDescriptor(uvMetricsInfo),
+      uvMetricsInfoBigInt: getterDescriptor(uvMetricsInfoBigInt, false),
+    });
+  }
+
+  [Symbol.for("nodejs.util.inspect.custom")](depth: number, options: import("node:util").InspectOptions) {
+    if (depth < 0) return this;
+    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+    const { inspect } = require("node:util");
+    return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
+  }
+
+  toJSON() {
+    return {
+      name: "node",
+      entryType: "node",
+      startTime: this.startTime,
+      duration: this.duration,
+      nodeStart: this.nodeStart,
+      v8Start: this.v8Start,
+      bootstrapComplete: this.bootstrapComplete,
+      environment: this.environment,
+      loopStart: this.loopStart,
+      loopExit: this.loopExit,
+      idleTime: this.idleTime,
+    };
+  }
+}
+Object.setPrototypeOf(PerformanceNodeTiming.prototype, PerformanceEntry.prototype);
+Object.setPrototypeOf(PerformanceNodeTiming, PerformanceEntry);
+
+function eventLoopUtilization(utilization1?, utilization2?) {
+  const { internalEventLoopUtilization } = require("internal/perf/event_loop_utilization");
+  return internalEventLoopUtilization(loopTimes(), utilization1, utilization2);
+}
 
 const kNodeObserver = Symbol("kNodeObserver");
 const kObserverCallback = Symbol("kObserverCallback");
@@ -162,6 +251,66 @@ Object.defineProperty(PerformanceObserverForNodeTypes, "name", {
   configurable: true,
 });
 
+// kEmptyObject (frozen, null-prototype) so the histogram read below cannot
+// pick up a polluted Object.prototype, matching node's default.
+interface Histogram {
+  record(value: number | bigint): void;
+}
+
+function timerify(
+  fn: (this: unknown, ...args: unknown[]) => unknown,
+  options: { histogram?: Histogram } = kEmptyObject,
+) {
+  validateFunction(fn, "fn");
+  validateObject(options, "options");
+  const { histogram } = options;
+  if (histogram !== undefined && (!isHistogram(histogram) || typeof histogram.record !== "function")) {
+    throw $ERR_INVALID_ARG_TYPE("options.histogram", ["RecordableHistogram"], histogram);
+  }
+
+  function timerified(this: unknown, ...args: unknown[]) {
+    const isConstructorCall = new.target !== undefined;
+    const start = performance.now();
+    const result = isConstructorCall ? Reflect.construct(fn, args, fn) : fn.$apply(this, args);
+    if (!isConstructorCall && typeof (result as Promise<unknown> | undefined)?.finally === "function") {
+      return (result as Promise<unknown>).finally(() => {
+        processTimerifyComplete(fn.name, start, args, histogram);
+      });
+    }
+    processTimerifyComplete(fn.name, start, args, histogram);
+    return result;
+  }
+
+  Object.defineProperties(timerified, {
+    length: {
+      __proto__: null,
+      configurable: false,
+      enumerable: true,
+      value: fn.length,
+    },
+    name: {
+      __proto__: null,
+      configurable: false,
+      enumerable: true,
+      value: `timerified ${fn.name}`,
+    },
+  });
+
+  return timerified;
+}
+
+function processTimerifyComplete(name: string, start: number, args: unknown[], histogram: Histogram | undefined) {
+  const duration = performance.now() - start;
+  if (histogram !== undefined) {
+    histogram.record(Math.ceil(duration * 1e6));
+  }
+  if (hasObserver("function")) {
+    const entry = new PerformanceNodeEntry(name, "function", start, duration, args);
+    for (let n = 0; n < args.length; n++) entry[n] = args[n];
+    enqueueNodeEntry(entry);
+  }
+}
+
 interface HistogramLayout {
   lowest?: number | bigint;
   highest?: number | bigint;
@@ -265,65 +414,44 @@ function monitorEventLoopDelay(
   );
 }
 
-if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
-  // NodePerformance.cpp has added them. This makes plain values of those that nobody has read or replaced.
-  $Object.$getOwnPropertyDescriptor(Performance.prototype, "nodeTiming");
-  $Object.$getOwnPropertyDescriptor(Performance.prototype, "timerify");
-  $Object.$getOwnPropertyDescriptor(Performance.prototype, "eventLoopUtilization");
-} else {
-  const kInspect = Symbol.for("nodejs.util.inspect.custom");
-  Object.defineProperty(PerformanceNodeTiming.prototype, kInspect, {
+const nodeTiming = new PerformanceNodeTiming();
+const PerformancePrototypeToJSON = Performance.prototype.toJSON;
+
+// Node augments the real `performance` object (not a forwarding shim), so
+// timerify/eventLoopUtilization/nodeTiming go on Performance.prototype,
+// non-enumerable, per lib/internal/perf/performance.js.
+Object.defineProperties(Performance.prototype, {
+  nodeTiming: {
     __proto__: null,
     configurable: true,
+    enumerable: false,
     writable: true,
-    value: {
-      [kInspect](this: typeof nodeTiming, depth: number, options: import("node:util").InspectOptions) {
-        if (depth < 0) return this;
-        const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
-        const { inspect } = require("node:util");
-        return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
-      },
-    }[kInspect],
-  });
-
-  const PerformancePrototypeToJSON = Performance.prototype.toJSON;
-
-  // Node augments the real `performance` object (not a forwarding shim), so
-  // timerify/eventLoopUtilization/nodeTiming go on Performance.prototype,
-  // non-enumerable, per lib/internal/perf/performance.js.
-  Object.defineProperties(Performance.prototype, {
-    nodeTiming: {
-      __proto__: null,
-      configurable: true,
-      enumerable: false,
-      writable: true,
-      value: nodeTiming,
+    value: nodeTiming,
+  },
+  timerify: {
+    __proto__: null,
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: timerify,
+  },
+  eventLoopUtilization: {
+    __proto__: null,
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: eventLoopUtilization,
+  },
+  toJSON: {
+    __proto__: null,
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: function toJSON(this: Performance) {
+      return { nodeTiming, ...PerformancePrototypeToJSON.$call(this), eventLoopUtilization: eventLoopUtilization() };
     },
-    timerify: {
-      __proto__: null,
-      configurable: true,
-      enumerable: false,
-      writable: true,
-      value: timerify,
-    },
-    eventLoopUtilization: {
-      __proto__: null,
-      configurable: true,
-      enumerable: false,
-      writable: true,
-      value: eventLoopUtilization,
-    },
-    toJSON: {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: function toJSON(this: Performance) {
-        return { nodeTiming, ...PerformancePrototypeToJSON.$call(this), eventLoopUtilization: eventLoopUtilization() };
-      },
-    },
-  });
-}
+  },
+});
 
 export default {
   timerify,

@@ -274,27 +274,18 @@ impl Port {
     /// Returns an upper bound on the number of events. Neither allocates nor frees.
     /// `start_ns` is the clock reading that the timeout was computed from.
     pub fn wait(&self, timeout_ns: Option<u64>, start_ns: Option<u64>) -> usize {
-        self.wait_at(None, timeout_ns, start_ns)
-    }
-
-    /// As [`wait`](Self::wait), for a caller that may have just read the clock.
-    pub fn wait_at(
-        &self,
-        now: Option<u64>,
-        timeout_ns: Option<u64>,
-        start_ns: Option<u64>,
-    ) -> usize {
         if timeout_ns == Some(0) || self.has_work() {
             self.fill_batch(Timeout::Zero);
         } else {
             self.shared.is_parked.store(true, Ordering::SeqCst);
-            self.park(now.unwrap_or_else(now_ns), timeout_ns, start_ns);
+            self.park(timeout_ns, start_ns);
             self.shared.is_parked.store(false, Ordering::SeqCst);
         }
         self.undispatched_count()
     }
 
-    fn park(&self, mut now: u64, timeout_ns: Option<u64>, start_ns: Option<u64>) {
+    fn park(&self, timeout_ns: Option<u64>, start_ns: Option<u64>) {
+        let mut now = now_ns();
         let next_due_ns = self
             .delayed
             .borrow()

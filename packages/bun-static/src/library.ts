@@ -75,9 +75,8 @@ export function spelledPrelude(program: ProgramText, hasSystem: boolean) {
     .sort()
     .map(name => {
       const text = readFileSync(join(SPELLED, name), "utf8");
-      const [, unless, isOwn, pattern] =
-        /^\/\/ Spelled(, without the system library)?( by the program itself)?: (.*)/m.exec(text)!;
-      return !(unless && hasSystem) && (isOwn ? program.own : program).has(new RegExp(pattern))
+      const [, unless, pattern] = /^\/\/ Spelled(, without the system library)?: (.*)/m.exec(text)!;
+      return !(unless && hasSystem) && program.has(new RegExp(pattern))
         ? `\n{\n${text.replace(INCLUDE, (_, id) => included(id))}}\n`
         : "";
     })

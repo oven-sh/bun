@@ -1292,6 +1292,104 @@ describe.concurrent("the original of a mocked module", () => {
       );
     });
 
+    test.each(["mock.module", "jest.mock", "jest.doMock", "vi.mock", "vi.doMock"])(
+      "require() returns the default of %s() if the factory's object lacks a part of it",
+      async mockModule => {
+        await expectFixturesToPass(
+          {
+            "file.cjs": `exports.name = "real"; exports.other = "other";`,
+            "file.mjs": `export const name = "real"; export const other = "other"; export default { name, other };`,
+            "instance.cjs": `class Client { name = "real"; query() { return "rows"; } } module.exports = new Client();`,
+            "reads.cjs": `exports.fs = () => require("node:fs"); exports.Module = () => require("node:module");`,
+            "partial.test.ts": `
+              import { expect, jest, mock, test, vi } from "bun:test";
+              ${mockModule}("node:fs", () => ({ __esModule: true, default: jest.requireActual("node:fs"), existsSync: () => "mocked" }));
+              ${mockModule}("node:module", () => {
+                const original = jest.requireActual("node:module");
+                return { __esModule: true, ...original, default: original, isBuiltin: () => "mocked" };
+              });
+              ${mockModule}("./file.cjs", () => ({ __esModule: true, default: jest.requireActual("./file.cjs"), name: "mocked" }));
+              ${mockModule}("./file.mjs", () => ({ __esModule: true, default: jest.requireActual("./file.mjs").default, name: "mocked" }));
+              ${mockModule}("./instance.cjs", () => ({ __esModule: true, default: jest.requireActual("./instance.cjs"), name: "mocked" }));
+
+              test("require()", () => {
+                expect(require("node:fs").readFileSync(import.meta.path, "utf8")).toContain("partial");
+                expect(typeof require("node:module")).toBe("function");
+                expect(require("./file.cjs").other).toBe("other");
+                expect(require("./file.mjs").other).toBe("other");
+                expect(require("./instance.cjs").query()).toBe("rows");
+              });
+              test("in a CommonJS file", () => {
+                const reads = require("./reads.cjs");
+                expect(typeof reads.fs().readFileSync).toBe("function");
+                expect(typeof reads.Module()).toBe("function");
+              });
+              test("import()", async () => {
+                expect((await import("node:fs")).existsSync("")).toBe("mocked");
+                expect((await import("node:module")).isBuiltin("")).toBe("mocked");
+                expect((await import("./file.cjs")).name).toBe("mocked");
+                expect((await import("./file.mjs")).name).toBe("mocked");
+                expect((await import("./instance.cjs")).name).toBe("mocked");
+              });
+            `,
+          },
+          3,
+        );
+      },
+    );
+
+    test.each(["mock.module", "vi.doMock"])(
+      "require() returns the function of a built-in module that is one, with %s()",
+      async mockModule => {
+        const specifiers = ["node:module", "node:assert", "node:events", "node:stream"];
+        await expectFixturesToPass(
+          {
+            "functions.test.ts": `
+              import { expect, mock, test, vi } from "bun:test";
+              for (const specifier of ${JSON.stringify(specifiers)}) {
+                const { default: original } = await import(specifier);
+                ${mockModule}(specifier, () => ({ __esModule: true, ...original, default: original, mocked: true }));
+                test(specifier, () => {
+                  expect(typeof require(specifier)).toBe("function");
+                  expect(require(specifier)).toBe(original);
+                });
+              }
+            `,
+          },
+          specifiers.length,
+        );
+      },
+    );
+
+    test("require() returns the factory's object if it has all of a built-in module, a package or a file", async () => {
+      await expectFixturesToPass(
+        {
+          "file.cjs": `exports.name = () => "real"; exports.other = "other";`,
+          "node_modules/pkg/package.json": `{ "name": "pkg", "main": "index.js" }`,
+          "node_modules/pkg/index.js": `exports.name = () => "real"; exports.other = "other";`,
+          "reads.cjs": `exports.all = () => [require("node:os").platform(), require("pkg").name(), require("./file.cjs").name()];`,
+          "whole.test.ts": `
+            import { expect, mock, test } from "bun:test";
+            import os from "node:os";
+            import pkg from "pkg";
+            import file from "./file.cjs";
+            mock.module("node:os", () => ({ __esModule: true, ...os, default: os, platform: () => "mocked" }));
+            mock.module("pkg", () => ({ __esModule: true, ...pkg, default: pkg, name: () => "mocked" }));
+            mock.module("./file.cjs", () => ({ __esModule: true, ...file, default: file, name: () => "mocked" }));
+
+            test("the mocked function", () => {
+              expect(require("./reads.cjs").all()).toEqual(["mocked", "mocked", "mocked"]);
+            });
+            test("the other exports", () => {
+              expect(typeof require("node:os").cpus).toBe("function");
+              expect([require("pkg").other, require("./file.cjs").other]).toEqual(["other", "other"]);
+            });
+          `,
+        },
+        2,
+      );
+    });
+
     test("require() of a mock doesn't load the module to compare its default", async () => {
       await expectFixturesToPass(
         {

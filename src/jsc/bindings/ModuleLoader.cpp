@@ -746,6 +746,13 @@ JSValue loadedBuiltinModule(Zig::GlobalObject* globalObject, const BunString& sp
     if (!Bun__resolveAndFetchBuiltinModule(&specifier, &res))
         return {};
     auto tag = res.result.value.tag;
+    // As in resolveAndFetchBuiltinModule(): the registry doesn't have these.
+    if (tag == SyntheticModuleType::BunObject)
+        return globalObject->bunObject();
+    if (tag == SyntheticModuleType::NodeModule)
+        return globalObject->m_nodeModuleConstructor.getInitializedOnMainThread(globalObject);
+    if (tag == SyntheticModuleType::NodeProcess)
+        return globalObject->processObject();
     if (!(tag & SyntheticModuleType::InternalModuleRegistryFlag))
         return {};
     constexpr auto mask = (SyntheticModuleType::InternalModuleRegistryFlag - 1);

@@ -106,7 +106,7 @@ impl<'a> P<'a, '_> {
         // There, each module has a `require` of its own, so that it has one does not tell whose it is.
         let is_own_in_dev_server = self.reassignments.assigns_module_require
             && self.options.output_format == Format::InternalBakeDev;
-        let require_hidden_from = if !self.options.bundle || is_own_in_dev_server {
+        let require_hidden_from = if is_own_in_dev_server {
             Loc::EMPTY
         } else if has_only_harmless(true) {
             Loc { start: i32::MAX }
@@ -136,6 +136,10 @@ impl<'a> P<'a, '_> {
 
     /// Whether the `module.require` at this place is not that of the CommonJS wrapper, or may not be.
     pub(crate) fn is_module_require_hidden(&self, loc: Loc) -> bool {
+        // Where the file runs, `module` has a `require`, and the file can have set another one.
+        if !self.options.bundle {
+            return self.is_module_initialized;
+        }
         let end = self.module_require_hidden_from.start;
         // "module.require('x'); var module = {}"
         let runs_before = loc.start < end

@@ -179,6 +179,15 @@ impl Stream {
         self.state().can_send() && !self.released.get() && !self.final_headers_end_stream.get()
     }
 
+    /// For an `Http2Stream` that is being destroyed, which fails its write itself.
+    pub(crate) fn forget_write_callbacks(&self) {
+        self.queue.with_mut(|frames| {
+            for frame in frames {
+                frame.callback = StrongOptional::empty();
+            }
+        });
+    }
+
     /// Closed, and JS has no `Http2Stream` for it any more.
     fn is_forgettable(&self) -> bool {
         self.is_closed() && (self.released.get() || !self.js_context.has())

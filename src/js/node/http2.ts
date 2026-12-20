@@ -32,8 +32,10 @@ const {
   hasObserver,
   enqueueNodeEntry,
   PerformanceNodeEntry,
+  ErrnoException,
   builtinChannel,
 } = require("internal/shared");
+const UV_ECANCELED: number = $bindgen("node_util_binding.bind.ts", "ecanceledErrorCode");
 const { STATUS_CODES, utcDate } = require("internal/http");
 const { kTimeout, getTimerDuration } = require("internal/timers");
 const { kCarriesHttp2 } = require("internal/net/symbols");
@@ -2300,6 +2302,11 @@ function endCallback(stream: Http2Stream, callback: (error?: Error | null) => vo
     callback(error ?? (isCut ? $ERR_STREAM_DESTROYED("end") : error));
   };
 }
+// Like node, after 'close'.
+function failQueuedWrite(stream: Http2Stream) {
+  const state = stream._writableState;
+  if (state.writing) state.onwrite(new ErrnoException(UV_ECANCELED, "write"));
+}
 function endWritableForUser(stream: Http2Stream) {
   if (stream.destroyed) return;
   stream[bunHTTP2StreamStatus] |= StreamState.EndedForUser;
@@ -2739,6 +2746,10 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     const native = session[bunHTTP2Native];
     // The table forgets a closed stream once it's released. A session without a parser has closed all of its streams.
     const closedOnWire = typeof id === "number" && (!native || native.releaseStream(id));
+    // From here on, native doesn't call the callback of a write that it still has data of.
+    if ((this[bunHTTP2StreamStatus] & StreamState.WriteQueued) !== 0 && this._writableState.writing) {
+      setImmediate(failQueuedWrite, this);
+    }
 
     let rstCode = this.rstCode;
     if (!rstCode) {

@@ -9679,12 +9679,14 @@ it.skipIf(!isLinux)("streams build no frames for what they have buffered when th
     Buffer.concat = concat;
   }
   await new Promise(resolve => server.close(resolve));
-  // Only the first stream's write completed while the transport was open. The other four had one write in flight and the rest buffered.
+  // Like node, the writes fail after 'close' of their streams and of the session.
+  await new Promise(resolve => setImmediate(resolve));
+  // Only the first write of the first stream was sent while the transport was open.
   expect({ errors, streams, completed, failed, batches }).toEqual({
     errors: [],
     streams: 5,
-    completed: 4000 + 4,
-    failed: { ERR_STREAM_DESTROYED: 4 * 3999 },
+    completed: 1,
+    failed: { ECANCELED: 5 * 4000 - 1 },
     batches: 1,
   });
 });

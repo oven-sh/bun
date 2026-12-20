@@ -2387,6 +2387,10 @@ impl VirtualMachine {
         uws::Loop::get().flush_pending_writes();
     }
 
+    pub(crate) fn has_js_thread_left_anything_open(&self) -> bool {
+        self.root_context.has_handles_of_thread() || self.has_test_file_sockets()
+    }
+
     pub(crate) fn close_what_js_thread_left_open(&self) {
         self.flush_before_exit();
         {

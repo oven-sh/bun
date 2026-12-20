@@ -238,6 +238,13 @@ impl ScriptExecutionContext {
         }
     }
 
+    pub(crate) fn has_handles_of_thread(&self) -> bool {
+        // SAFETY: a linked handle is alive.
+        let get = |link: &Cell<*mut AbortHandle>| unsafe { link.get().as_ref() };
+        core::iter::successors(get(&self.tail), |handle| get(&handle.prev))
+            .any(|handle| handle.seat.get() == SeatId::current())
+    }
+
     pub(crate) fn address_of_newest_handle(&self) -> usize {
         self.tail.get().addr()
     }

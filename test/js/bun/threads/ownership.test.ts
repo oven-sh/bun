@@ -40,6 +40,7 @@ const cases = [
   "an abandoned rewrite does not interrupt the end of its Thread",
   "an abandoned rewrite wakes its Thread while that ends",
   "a Thread ends when its abandoned S3 writer is collected",
+  "what a close handler opens and unrefs is closed with its Thread",
   "a download is aborted when its Thread ends",
   "an upload is cancelled before its Thread ends, though the response is dropped meanwhile",
   "an S3 download fails before its Thread ends",

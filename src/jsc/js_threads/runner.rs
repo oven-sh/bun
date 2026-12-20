@@ -1213,10 +1213,14 @@ fn close_what_is_left(vm: &VirtualMachine) {
         |vm| vm.event_loop().tick_immediate_tasks(),
         VirtualMachine::auto_tick_active,
     ];
+    // Limited, because a listener can open and unref another one each time.
+    let mut rounds_for_unrefd = 0..16;
     for step in steps.iter().cycle() {
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
-            || !(vm.is_event_loop_alive_despite_errors() || Bun__JSThreads__hasRejectedPromises())
+            || !(vm.is_event_loop_alive_despite_errors()
+                || Bun__JSThreads__hasRejectedPromises()
+                || (vm.has_js_thread_left_anything_open() && rounds_for_unrefd.next().is_some()))
             || vm.event_loop().has_concurrent_tasks()
             || seats::has_news()
         {

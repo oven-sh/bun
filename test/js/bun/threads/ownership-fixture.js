@@ -715,6 +715,20 @@ const cases = {
     await onThreadBesideCollectors(() => void s3File(server).writer().write("a"));
   },
 
+  async "what a close handler opens and unrefs is closed with its Thread"() {
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: ignore } });
+    const [port, state] = [server.port, {}];
+    const serve = () => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, routes: { "/": () => new Response() } });
+      server.unref();
+      state.url = server.url.href;
+    };
+    for (const close of [serve, () => queueMicrotask(serve)]) {
+      await onThread(() => whileEnding(port, close));
+      await onThread(() => assert.rejects(fetch(state.url), { code: "ECONNREFUSED" }));
+    }
+  },
+
   async "a download is aborted when its Thread ends"() {
     const start = controller => controller.enqueue(new Uint8Array(4e6));
     using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });

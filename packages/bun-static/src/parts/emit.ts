@@ -2993,6 +2993,7 @@ export class PartEmitter {
     };
     goOn(isReversed ? this.#op("Sub", length, this.#int(1)) : this.#int(0), Math.min(rounds, 0.9));
     this.#line(`Block ${head}`);
+    if (this.around.stops) this.#poll();
     const n = this.#line(`Get i ${counter}`);
     const absent = () => {
       const found = this.#cases(

@@ -381,25 +381,26 @@ bool replaceOwnProperty(JSGlobalObject* globalObject, JSObject* object, Property
     return true;
 }
 
-void restoreOwnProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue replaced, unsigned replacedAttributes, JSValue stored)
+bool restoreOwnProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue replaced, unsigned replacedAttributes, JSValue stored)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool isOpaque = isOpaqueProperty(globalObject, object, key);
-    RETURN_IF_EXCEPTION(scope, );
+    RETURN_IF_EXCEPTION(scope, true);
     if (isOpaque)
-        return;
+        return true;
     unsigned attributes = 0;
     JSValue current = getOwnPropertyStorage(globalObject, object, key, attributes);
-    RETURN_IF_EXCEPTION(scope, );
+    RETURN_IF_EXCEPTION(scope, true);
     if (current != stored)
-        return;
+        return false;
     ThroughLockOfBuiltins throughLock(vm, false);
     scope.release();
     if (replaced)
         putOwnPropertyStorage(globalObject, object, key, replaced, replacedAttributes, false);
     else
         JSCell::deleteProperty(object, globalObject, key);
+    return true;
 }
 
 class JSMockFunction final : public JSC::InternalFunction {

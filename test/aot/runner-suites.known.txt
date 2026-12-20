@@ -128,8 +128,12 @@ test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exp
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > the next test file reads no patch, with the source mocked in the same test file
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > through jest.doMock()
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > through mock.module() with an async factory
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > two mocks of two modules that re-export one name of a mocked module end in either order
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > two names of the patched module that are one export of the mock
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > vi.resetModules() leaves the patch to its end
+# The next one: a file exports a variable by itself, and by a second name through a mock that reads the namespace object of the variable's file. With --aot both names are
+# stored, in the order of the factory's object: a second name that the factory hands back from the original is stored over the first, as before the fix of `bun test` that this test holds.
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a name of such a variable that a factory hands back from the original leaves the variable to the other name
 test/js/bun/test/mock/mock-module.test.ts: a test file that has mocked modules > doesn't leak the modules that imported a mock after it ends
 test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in a cycle before its async factory runs throws, and the mock still loads
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.

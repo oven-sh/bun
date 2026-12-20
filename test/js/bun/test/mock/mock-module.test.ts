@@ -4063,6 +4063,60 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
     );
   });
 
+  test("a name of such a variable that a factory hands back from the original leaves the variable to the other name", async () => {
+    await expectFixturesToPass(
+      {
+        "impl.ts": `export const a = "real";`,
+        "wrapper.ts": `export * from "./impl";`,
+        "barrel.ts": `export { a } from "./impl"; export { a as b } from "./wrapper";`,
+        "partial.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          test("whichever comes first", async () => {
+            const impl = await import("./impl");
+            await mock.module("./wrapper", () => impl);
+            const barrel = await import("./barrel");
+            for (const factory of [
+              async importOriginal => ({ ...(await importOriginal()), a: "A" }),
+              async importOriginal => ({ b: (await importOriginal()).b, a: "A" }),
+            ]) {
+              await mock.module("./barrel", factory);
+              expect([impl.a, barrel.a, barrel.b]).toEqual(["A", "A", "A"]);
+              jest.unmock("./barrel");
+              expect(impl.a).toBe("real");
+            }
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test("two mocks of two modules that re-export one name of a mocked module end in either order", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "other.ts": `export { value } from "./source";`,
+        "order.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          test("and the object of the source has its value back", async () => {
+            const returned = { value: "mocked source" };
+            mock.module("./source", () => returned);
+            const [named, other] = [await import("./named"), await import("./other")];
+            for (const [first, second] of [["./named", "./other"], ["./other", "./named"]]) {
+              mock.module("./named", () => ({ value: "first" }));
+              mock.module("./other", () => ({ value: "second" }));
+              expect([named.value, other.value]).toEqual(["second", "second"]);
+              jest.unmock(first);
+              jest.unmock(second);
+              expect([returned, named.value, other.value]).toEqual([{ value: "mocked source" }, "mocked source", "mocked source"]);
+            }
+          });
+        `,
+      },
+      1,
+    );
+  });
+
   test("two names of the patched module that are one export of the mock", async () => {
     await expectFixturesToPass(
       {

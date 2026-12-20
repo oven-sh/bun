@@ -15,6 +15,9 @@ const OCCASIONAL = /^(node:child_process|Bun\.spawn|process\.(?!std|openStdin|se
 /** Without the library, the standard streams can only be written to. */
 const WATCHES_OUTPUT =
   /std(?:out|err)\d*\.(?:on|once|addListener|end)\(|pipe(?:line\d*\(.{0,200}|\([\w$.]*)\bstd(?:out|err)/g;
+/** Uses that the prelude leaves to the engine, of things that it has. */
+const FALLS_BACK =
+  /readdir(?:Sync)?\d*\([^;]{0,200}\brecursive: |(?:\bfile\d*\(.{0,200}\)|[fF]ile\d*|std(?:out|err))\.writer\(|console\.\w+\(["'`][^"'`\n]{0,200}%[joO]/g;
 
 /** A pattern for where a class, a function, a variable or a parameter gets a name. */
 const declarationOf = (name: string) =>
@@ -50,7 +53,7 @@ export function needsSystemLibrary(source: string, { modules, members }: SystemL
   const [text, words, isCode] = [new ProgramText(source), new Set(source.match(/[\w$]+/g)), testForCode(source)];
   const has = (pattern: string | RegExp) =>
     source.matchAll(new RegExp(pattern, "g")).some(({ index }) => isCode(index));
-  if (has(WATCHES_OUTPUT)) return true;
+  if (has(WATCHES_OUTPUT) || has(FALLS_BACK)) return true;
 
   const loaded = new Set(text.all(LOADS_MODULE).map(name => (name.includes(":") ? name : `node:${name}`)));
   if (loaded.has("node:bun")) words.add("Bun");

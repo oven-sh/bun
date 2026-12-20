@@ -171,6 +171,14 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     });
   });
 
+  test.each(["parts", "closed,parts"])("with a strict assertion needs no engine, without %s", async without => {
+    const source = `import strict, { ok } from "node:assert/strict";
+    ok(n), strict.ok(n), console.log(strict.ok === ok, ok.name);`;
+    expect(await compare("main.mjs", source, "--without", without)).toMatchObject({ startsEngine: false });
+    const failing = `try { ok(n < 0, "no"); } catch (error) { console.log(error.code, error.message, error.operator); }`;
+    await compare("main.mjs", source + failing, "--without", without);
+  });
+
   test.each([
     ["that computes", `${STEPS} step(x => x); ${LINES}`, []],
     ["with a loop", `${CHILD} for (let k = 0; k < n; k++) console.log(k);`, []],

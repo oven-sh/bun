@@ -56,6 +56,10 @@ describe.skipIf(!hasTier)("small programs", () => {
       'send(__module("node:http"));',
       'const h=__module("node:http");h.get(url, r => h.STATUS_CODES[r.statusCode]);',
       "function get(url, fetch = globalThis.fetch) {}",
+      "fs.readdirSync(join(a, b), {\n  recursive: true\n});",
+      "Bun.file(path).writer();",
+      "Bun.stdout.writer();",
+      'console.log("found %j", x);',
     ];
     const modest = [
       'const sleep=__module("node:timers/promises").setTimeout;',
@@ -78,6 +82,9 @@ describe.skipIf(!hasTier)("small programs", () => {
       "class Cache {\n  async fetch(key) {}\n}\ncache.fetch(1), { fetch: 1 };",
       'typeof Blob === "function" && x instanceof Blob;',
       'url.startsWith("http");',
+      "fs.readdirSync(a);\nfs.mkdirSync(b, { recursive: true });",
+      "this.options.writer();",
+      'console.log("%s is %d", a, b % o);',
     ];
     expect([...needy, ...modest].filter(source => needsSystemLibrary(source, library))).toEqual(needy);
   });

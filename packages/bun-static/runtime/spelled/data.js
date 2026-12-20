@@ -111,6 +111,9 @@ provide("node:assert", {
   strict: function strict(...args) {
     if (!args[0]) fallBack(strict, undefined, ...args);
   },
+  "strict.ok": function ok(...args) {
+    if (!args[0]) fallBack(ok, undefined, ...args);
+  },
   ifError: function ifError(error) {
     if (error != null) fallBack(ifError, undefined, error);
   },

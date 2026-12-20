@@ -10,6 +10,7 @@ const stateOf = decoder => ($runtimeOnly(), decoder.$$decoding ?? badReceiver())
 function decodeChunk(state, chunk, isLast, isStrict) {
   if (MAX_BYTES > 2 ** 29 && chunk.length >= 2 ** 29) refuseLargeFile();
   const { held } = state;
+  if (held && chunk.length > HUGE) needRoom(held.length + chunk.length);
   const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
   if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let at = bytes.length - 1;
@@ -31,6 +32,7 @@ function decodeChunk(state, chunk, isLast, isStrict) {
 function decodeGroups(state, chunk, isLast) {
   "use rare";
   const [held, encoding] = [textOnly(state.held), textOnly(state.encoding)];
+  if (chunk.length > HUGE) needRoom(held.length + chunk.length);
   const bytes = filledWith($typed("Buffer", held.length + chunk.length), held);
   $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let end = isLast ? bytes.length : bytes.length - (bytes.length % (encoding === "utf16le" ? 2 : 3));
@@ -43,7 +45,7 @@ function fromWindows1252(bytes) {
   "use rare";
   if (MAX_BYTES > 2 ** 29 && bytes.length >= 2 ** 29) refuseLargeFile();
   let [out, from] = ["", 0];
-  const text = $c_bytes_text(bytes, 0, bytes.length, 0);
+  const text = latin1Of(bytes);
   for (let at = 0; at < text.length; at++)
     if (text.charCodeAt(at) >> 5 === 4)
       [out, from] = [out + text.slice(from, at) + WINDOWS_1252.charAt(text.charCodeAt(at) & 31), at + 1];
@@ -136,11 +138,7 @@ provideClass(
         state.encoding === "utf16le" ? fromUTF16(state, bytes, isLast) : decodeChunk(state, bytes, isLast, true);
       const hasMark = !state.hasBegun && !state.ignoreBOM && text.charCodeAt(0) === 0xfeff;
       if (isLast) state.hasBegun = false;
-      if (
-        state.fatal &&
-        text.includes("\ufffd") &&
-        $c_str_utf8(text) + state.held !== held + $c_bytes_text(bytes, 0, bytes.length, 0)
-      ) {
+      if (state.fatal && text.includes("\ufffd") && utf8Of(text) + state.held !== held + latin1Of(bytes)) {
         state.held = "";
         throw withCode(
           new TypeError("The encoded data was not valid for encoding utf-8"),
@@ -378,7 +376,7 @@ implement(String.prototype, {
   },
   toWellFormed() {
     const s = textOf(this);
-    return isWellFormed(s) ? s : $c_bytes_text(bytesOf(s), 0, 2 ** 29, 1);
+    return isWellFormed(s) ? s : fromUTF8(bytesOf(s), 2 ** 29);
   },
 });
 __native(escape, given => {

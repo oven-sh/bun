@@ -126,7 +126,7 @@ function decodeForm(text) {
     const [high, low] = [digitValue(binary.charCodeAt(i + 1)), digitValue(binary.charCodeAt(i + 2))];
     bytes[count++] = c === 37 && high < 16 && low < 16 ? ((i += 2), 16 * high + low) : c === 43 ? 32 : c;
   }
-  return $c_bytes_text(bytes, 0, count, 1);
+  return fromUTF8(bytes, count);
 }
 function encodeForm(text) {
   "use shared";

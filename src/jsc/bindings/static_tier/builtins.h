@@ -32,6 +32,8 @@ INLINE B is_usual(V v) {
 // It may have any other names too. With a constructor or an iterator of its own, it would not be regular.
 INLINE B has_usual_protocol(V v) { return LIKELY(is_plain_list(v)) || (is_regular(v) && ((Body*)(v + 16))->proto == REALM->array); }
 INLINE B is_changeable(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && !list_flags(V_P(v)); }
+// Whether a shortcut may make so many elements, and a copy of them. Otherwise the prelude asks for room.
+INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (page_top + 4) * PAGE + 16 * count < HEAP_END; }
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
 // In place of a count that is already in the state.
 constexpr u32 AS_ANNOUNCED = ~0u;

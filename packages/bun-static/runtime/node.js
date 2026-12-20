@@ -56,7 +56,10 @@ const isUTF16 = encoding =>
   encoding === "utf16le" || encoding === "ucs2" || encoding === "utf-16le" || encoding === "ucs-2";
 const isBytes = x => $is(x, "typed") && x instanceof Uint8Array;
 const NIBBLES = Int8Array.from({ length: 128 }, (_, c) => digitValue(c));
-const unpackDigits = (text, bits) => $c_str_undigits(text, bits === 6 ? SEXTETS : NIBBLES, bits);
+function unpackDigits(text, bits) {
+  if (text.length > HUGE) needRoom(32 + (text.length >> 3) * bits);
+  return $c_str_undigits(text, bits === 6 ? SEXTETS : NIBBLES, bits);
+}
 /** As BufferEncodingType, or negative. */
 // prettier-ignore
 const codeOfEncoding = name => isUTF8(name) ? 0 : isLatin1(name) ? 3 : name === "hex" ? 7 : name === "base64" ? 5 : name === "ascii" ? 4 : name === "base64url" ? 6 : isUTF16(name) ? 2 : -1;
@@ -70,12 +73,14 @@ function toBinarySlowly(text, encoding) {
   const code = encodingOf(encoding);
   if (code < 0) return ask("encoding text", text, encoding, "latin1");
   if (code < 5) return code === 0 ? utf8Of(text) : code === 2 ? utf16Of(text) : text;
+  if (text.length > HUGE) needRoom(2 * text.length);
   const bytes = $typed("Buffer", text.length);
   return $c_bytes_text(bytes, 0, $c_bytes_encode(bytes, 0, bytes.length, text, code), 0);
 }
 function fromBinarySlowly(binary, encoding) {
   "use shared";
   "use rare";
+  if (binary.length > HUGE) needRoom(binary.length);
   const [code, bytes] = [encodingOf(encoding), filledWith($typed("Buffer", binary.length), binary)];
   if (code < 0) return ask("encoding text", binary, "latin1", encoding);
   for (let i = 0; code === 4 && i < bytes.length; i++) bytes[i] &= 127;
@@ -118,6 +123,7 @@ const filledWith = (bytes, binary) => ($c_bytes_write(bytes, 0, binary), bytes);
 function localBytes(x, anyView) {
   const size = $is(x, "host") ? $c_host_view_size(idOf(x) | 0, +!anyView) : -1;
   if (!$is(x, "host") || size < 0 || (__leavesBytes && size > 2 ** 29)) return x;
+  if (size > HUGE) needRoom(size);
   const copy = $typed("Buffer", size);
   return ($c_host_view_copy(idOf(x) | 0, copy), copy);
 }
@@ -125,6 +131,7 @@ function localBytes(x, anyView) {
 function bytesOf(data, encoding) {
   if (typeof data === "string") {
     const binary = toBinary(data, textOnly(encoding) || "utf8");
+    if (binary.length > HUGE) needRoom(binary.length);
     return filledWith($typed("Buffer", binary.length), binary);
   }
   const view = localBytes(__open ? storageOf(data) : data, true);
@@ -433,7 +440,7 @@ provide("", {
     if (!arguments.length) throwTypeError("btoa requires 1 argument (a string)");
     const text = ($runtimeOnly(), `${given}`);
     const bytes = bytesOf(text, "latin1");
-    return $c_bytes_text(bytes, 0, bytes.length, 0) === text
+    return latin1Of(bytes) === text
       ? textOfBytes(bytes, 0, bytes.length, "base64")
       : textOnly(onBytes(btoa, undefined, text));
   },

@@ -114,6 +114,7 @@ function cloneOfBytes(bytes) {
 const storageOf = view => ($is(view, "object") && $hasOwn(view, "$$words") ? view.$$words : view);
 const kindOfBuffer = o => (isSharedBuffer(o) ? "shared" : "buffer");
 function newSharedBuffer(length) {
+  if (numberOnly(length) > HUGE) needRoom(numberOnly(length));
   const buffer = $create(SharedArrayBuffer.prototype);
   buffer.$$bytes = $typed("Bytes", arrayLength(numberOnly(length)));
   return ((buffer.$$isShared = true), buffer);

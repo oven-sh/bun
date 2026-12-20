@@ -155,6 +155,30 @@ const cases = {
     ballast.fill(null);
     assert.equal(Buffer.from(wide).length + narrow.toLowerCase().length + bytes.toString().length, 352 * MB);
   },
+  async "decoding and copying without room"() {
+    const bytes = Buffer.alloc(128 * MB, "abcd");
+    const [text, cut] = [bytes.toString(), Buffer.from([0xe5])];
+    const numbers = new Float64Array(MB / 2);
+    leave(32);
+    refuses(
+      () => Buffer.from(bytes),
+      () => Buffer.from(text, "latin1"),
+      () => Buffer.from(text, "base64"),
+      () => atob(text),
+      () => btoa(text),
+      () => new Uint8Array(bytes.buffer).slice(),
+      () => new SharedArrayBuffer(128 * MB),
+      () => new TextDecoder("latin1").decode(bytes),
+      () => new TextDecoder("utf-16le").decode(bytes),
+      () => Array.from({ length: 64 }, () => new Float64Array(MB / 2)),
+      () => Array.from({ length: 64 }, () => new Float64Array(numbers)),
+      () => Array.from({ length: 64 }, () => numbers.slice()),
+    );
+    const decode = () => Array.fromAsync(ReadableStream.from([cut, bytes]).pipeThrough(new TextDecoderStream()));
+    await assert.rejects(decode(), RangeError);
+    ballast.fill(null);
+    assert.equal((await decode())[0].length, 128 * MB + 1);
+  },
   async "more output of a codec than fits"() {
     const many = pack => Buffer.concat(Array(400).fill(pack(Buffer.alloc(MB))));
     const [gzip, zstd] = [many(zlib.gzipSync), zlib.zstdCompressSync(Buffer.alloc(400 * MB))];

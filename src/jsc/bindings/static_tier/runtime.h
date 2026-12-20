@@ -294,16 +294,18 @@ static P str_utf8(P s) {
 }
 // Whether the result of "str_utf8" can be made.
 static B str_utf8_fits(P s) {
-  if (LEN(s) < MAX_LENGTH / 3 && !lacks_pages_for(16 + 3ul * LEN(s))) return true;
+  if (LEN(s) < MAX_LENGTH / 3 && !lacks_pages_for(2 * PAGE + 6ul * LEN(s))) return true;
   if (stays_rope(s)) return str_fits(size_of_rope(s), 0);
-  if (!IS_WIDE(s)) return is_ascii(DATA(s), LEN(s)) || str_fits(simdutf::utf8_length_from_latin1(DATA(s), LEN(s)), 0);
-  return str_fits(simdutf::utf8_length_from_utf16_with_replacement((char16_t*)DATA(s), LEN(s)).count, 0);
+  if (!IS_WIDE(s) && is_ascii(DATA(s), LEN(s))) return true;
+  u64 size = IS_WIDE(s) ? simdutf::utf8_length_from_utf16_with_replacement((char16_t*)DATA(s), LEN(s)).count : simdutf::utf8_length_from_latin1(DATA(s), LEN(s));
+  // The others go through "str_encode".
+  return IS_WIDE(s) && str_is_well_formed(s) ? str_fits(size, 0) : size < MAX_LENGTH && has_room(2 * PAGE + 3ul * LEN(s) + size);
 }
 // The same for the text of some bytes. The encoding is a BufferEncodingType.
 static B bytes_text_fits(P bytes, u64 from, u64 to, i64 encoding) {
   to = std::min<u64>(to, LEN(bytes)), from = std::min(from, to);
   u64 count = to - from;
-  if (encoding) return str_fits(encoding == 7 ? 2 * count : encoding > 4 ? (count + 2) / 3 * 4 : count >> (encoding == 2), 0);
+  if (encoding) return str_fits(encoding == 7 ? 2 * count : encoding > 4 ? (count + 2) / 3 * 4 : count >> (encoding == 2), encoding == 2);
   if (count < MAX_LENGTH && !lacks_pages_for(16 + 2 * count)) return true;
   P start = DATA(bytes) + from;
   if (!simdutf::validate_utf8(start, count)) return str_fits(count, WIDE);

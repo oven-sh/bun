@@ -321,6 +321,14 @@ function needRoomToDecode(bytes, from, to, encoding) {
   "use rare";
   if (!$c_bytes_text_fits(bytes, from, to, encodingOf(encoding))) throwTooLong();
 }
+function fromUTF8(bytes, end) {
+  if (bytes.length > HUGE && !$c_bytes_text_fits(bytes, 0, end, 0)) throwTooLong();
+  return $c_bytes_text(bytes, 0, end, 1);
+}
+function latin1Of(bytes) {
+  if (bytes.length > HUGE && !$c_str_fits(bytes.length, 0)) throwTooLong();
+  return $c_bytes_text(bytes, 0, bytes.length, 0);
+}
 const utf8Of = s => (s.length > HUGE && !$c_str_utf8_fits(s) && throwTooLong(), $c_str_utf8(s));
 const utf16Of = s => (s.length > HUGE && !$c_str_fits(2 * s.length, 0) && throwTooLong(), $c_str_utf16(s));
 const throwReadOnly = () => throwTypeError("Attempted to assign to readonly property.");
@@ -1352,7 +1360,7 @@ const FORMATS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float
 /** A new typed array of the same kind. */
 const viewLike = (view, count) =>
   __open
-    ? $c_dyn_view_like(viewOnly(view), count)
+    ? (count > HUGE / 8 && needRoom(count * viewOnly(view).$$size), $c_dyn_view_like(viewOnly(view), count))
     : view instanceof Buffer
       ? $typed("Buffer", count)
       : new view.constructor(count);
@@ -1376,13 +1384,13 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       const count = Math.trunc(source) || 0;
       if ($fold(isTooLarge, count))
         return __open ? engine("new", Typed, count) : $unsupported("a typed array this long");
-      if (count > HUGE && count <= limit) needRoom(count * size);
+      if (count > (__inParts ? HUGE / 8 : HUGE) && count <= limit) needRoom(count * size);
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
     const count = $is(items, "indexed") ? items.length : 0;
     if (size > 1 && count > limit) refuseLength(0, "");
-    if (count > HUGE) needRoom(count * size);
+    if (count > (__inParts ? HUGE / 8 : HUGE)) needRoom(count * size);
     const out = $typed(name, count);
     __open && $is(items, "list") ? convertItems(out, items) : $call(VIEW_SET, out, items);
     return out;

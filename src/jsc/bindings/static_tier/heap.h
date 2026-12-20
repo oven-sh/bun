@@ -274,6 +274,14 @@ RARE void reach_huge_page(u64 first, u64 to, B zeroed) {
   small_pages.streak = bytes >= HUGE_PAGE / 2 && bytes < 2 * HUGE_PAGE ? small_pages.streak + 1 : 0;
   if (int error = errno; (small_pages.streak > 1 || first + PER_HUGE_PAGE <= to) && !zeroed && madvise(PAGE_START(first), HUGE_PAGE, MADV_HUGEPAGE)) errno = error;
 }
+// Whether much of the last huge page's worth of the heap is in buffers that nothing has been written to. It goes by samples, with a step that no usual size divides.
+RARE UNSANITIZED B has_blank_buffers(void) {
+  constexpr u64 samples = 32, step = HUGE_PAGE / samples - 1576;
+  u64 blank = 0;
+  for (u64 at = page_top * PAGE - step, left = samples; left-- && at / PAGE >= first_own_page; at -= step)
+    if (Page& page = *PAGE_OF(at); page_state[at / PAGE] == USED && !page.size && state.pages[page.head].is_bytes) blank += !*(u64*)at;
+  return blank > samples / 3;
+}
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
@@ -292,9 +300,9 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if ((until_collection -= (to - from) * PAGE) < 0 && (head != from || to - from > 1) && !is_flattening) end_runs();
   if (HAS_PARTS && !is_prebuilding) limit_peak();
   if (to <= page_top) return;
-  // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap.
-  if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; HAS_PARTS && zeroed && last >= page_top * PAGE && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE)
-    madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
+  // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
+  if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; HAS_PARTS && last >= page_top * PAGE)
+    if ((zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
   for (u64 first = std::max((page_top + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
     reach_huge_page(first, to, zeroed);
   // One call is cheaper than a fault for each.

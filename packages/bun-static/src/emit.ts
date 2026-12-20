@@ -2332,6 +2332,10 @@ export class Emitter {
   dataOfProgram() {
     const { plan, image } = this;
     const { roots, globals, thrown, snapshot } = plan.inference;
+    // Every run writes to these, so they come before what the functions add to the image.
+    const stored = [...globals]
+      .filter(([, { type }]) => !constantOf(type) && !isNever(type))
+      .map(([g, { type }]) => ({ g, type, at: this.global(`g${g.id}`, plan.rep(type)) }));
     const procedures = plan.instances.map(f => this.function(f));
     const define = (name: string, params: Node[], body: Code, inline = false) =>
       procedures.push({ name, params, body: seq(body, ret()), inline, endsTraces: name === "uncaught" });
@@ -2392,9 +2396,6 @@ export class Emitter {
       this.typed(load(this.#thrown), thrown.type, "V"),
     ]);
     define("uncaught", [], [store(this.throwing, NO), withReserve(report), native("sys_exit", 1)]);
-    const stored = [...globals]
-      .filter(([, { type }]) => !constantOf(type) && !isNever(type))
-      .map(([g, { type }]) => ({ g, type, at: this.global(`g${g.id}`, plan.rep(type)) }));
     const [main] = this.#invoke(roots.main, []);
     define("set_globals", [], stored.map(({ g, at }) => g.initialized && store(at, as(this.literal(g.value), at.rep))));
     define("run", [], [

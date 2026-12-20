@@ -96,7 +96,7 @@ class PreludeEmitter extends OpenEmitter {
   }
 }
 
-function supplyMembers({ prelude, realm, suppliedGlobals }: Snapshot, paths: string[]) {
+function supplyMembers({ prelude, realm, suppliedGlobals, sharedCode }: Snapshot, paths: string[]) {
   const places = paths.map(path => {
     const steps = path.split(".");
     const key = steps.pop()!;
@@ -108,6 +108,7 @@ function supplyMembers({ prelude, realm, suppliedGlobals }: Snapshot, paths: str
     const accessors = prelude("suppliedLater")(path, key, holder, global || value);
     if (holder === realm) suppliedGlobals.set(key, accessors);
     else Object.defineProperty(holder, key, { ...accessors, enumerable, configurable: true });
+    sharedCode.set(accessors.get, prelude("getSupplied")).set(accessors.set, prelude("setSupplied"));
   }
 }
 async function supply(snapshot: Snapshot, { system }: Order, { members, ...needs }: Needs, namespaces: string[]) {

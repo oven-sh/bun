@@ -12,10 +12,8 @@ function newContext(size, key, mask) {
   const context = new Uint8Array(256);
   $c_bytes_hash(context, size, 0, context);
   if (!key) return context;
-  const block = new Uint8Array(size > 32 ? 128 : 64);
-  const bytes = key.length > block.length ? digestOf(newContext(size), size, key) : key;
-  for (let i = 0; i < block.length; i++) block[i] = mask ^ (i < bytes.length ? bytes[i] : 0);
-  return ($c_bytes_hash(context, size, 1, block), context);
+  const bytes = key.length > (size > 32 ? 128 : 64) ? digestOf(newContext(size), size, key) : key;
+  return ($c_bytes_hash_key(context, size, bytes, mask | 0), context);
 }
 function digestOf(context, size, bytes) {
   const out = $typed("Buffer", size & 127);

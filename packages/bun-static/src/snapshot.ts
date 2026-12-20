@@ -567,6 +567,8 @@ export class Snapshot {
   seesGlobalObject: boolean;
   /** Accessors for those that the system library has. */
   suppliedGlobals = new Map<string, PropertyDescriptor>();
+  /** Functions that run the code of another, which tells them apart by its callee. */
+  sharedCode = new Map<unknown, unknown>();
   #words?: Set<string>;
   #evaluates?: boolean;
   /** Of the functions that were made from strings and are not in the source. */

@@ -31,7 +31,7 @@ function endOfPlain(source: string, at: number, to: number) {
   return at;
 }
 /** From the start of a statement to that of the next top-level declaration, or else to the first code from `to` on. */
-function skip(source: string, at: number, to: number) {
+function skip(source: string, at: number, to: number, bounds?: number[]) {
   /** The position of each open bracket, which is negative in a template. */
   const open: number[] = [];
   for (let last = 0, opened = 0, from = at; at < to;) {
@@ -51,20 +51,27 @@ function skip(source: string, at: number, to: number) {
       if ((before === SEMICOLON || before === END) && isAt(DECLARATION, source, at - 1)) return at - 1;
     } else if (kind === OPENS) open.push(at - 1);
     else if (kind === TEXT || (kind === CLOSES && (opened = open.pop() ?? 0) < 0)) {
+      bounds?.push(at - 1);
       at = endOfText(source, at, kind === TEXT ? c : BACKTICK);
+      bounds?.push(at);
       if (c !== QUOTE && c !== APOSTROPHE && source.charCodeAt(at - 1) === BRACE) open.push(-1);
     } else if (kind === DIVIDES) {
       const next = source.charCodeAt(at);
       if (next === SLASH || next === STAR) {
         const ending = next === STAR ? "*/" : "\n";
+        bounds?.push(at - 1);
         at = Math.min((source.indexOf(ending, at + 1) >>> 0) + ending.length, source.length);
+        bounds?.push(at);
         continue;
       }
       const isPattern =
         source.charCodeAt(last - 1) === CLOSE
           ? isAt(AFTER_CONTROL, source, opened)
           : isAt(AFTER_OPERATOR, source, last);
-      if (isPattern && isAt(PATTERN, source, at - 1)) at = PATTERN.lastIndex;
+      if (isPattern && isAt(PATTERN, source, at - 1)) {
+        bounds?.push(at - 1, PATTERN.lastIndex);
+        at = PATTERN.lastIndex;
+      }
     }
     last = at;
   }
@@ -77,6 +84,12 @@ export function cutsOf(source: string) {
   for (let at = /^(#!.*)?/.exec(source)![0].length; (at = skip(source, at, source.length)) < source.length;)
     cuts.push(at);
   return cuts;
+}
+/** Tells whether a position is code. It reads the source once, for patterns that may match often. */
+export function testForCode(source: string) {
+  const bounds = [0];
+  for (let at = /^(#!.*)?/.exec(source)![0].length; at < source.length;) at = skip(source, at, source.length, bounds);
+  return (at: number) => lastUpTo(bounds, at) % 2 === 0;
 }
 /** For a pattern that seldom matches, and is global. */
 export const findInCode = (source: string, pattern: RegExp) =>

@@ -18,27 +18,25 @@ const SYSTEM_HOOKS = Object.create(null);
 const [SYSTEM_MODULES, LOADED_MODULES, NAMESPACES, ORIGINALS, SUPPLIED] = [0, 1, 2, 3, 4].map(() =>
   Object.create(null),
 );
+/** The compiler gives all of these accessors the code of the next two functions. */
 function suppliedLater(path, key, holder, original) {
   if (original) ORIGINALS[path] = original;
   SUPPLIED[path] = holder;
-  const get = function () {
-    return getSupplied(path, key, this);
-  };
-  function set(value) {
-    setSupplied(path, key, value, this);
-  }
-  return { get: Object.defineProperty(get, "$$supplies", { value: path }), set };
+  const forMember = f => Object.defineProperties(f, { $$supplies: { value: path }, $$suppliedKey: { value: key } });
+  return { get: forMember(function get() {}), set: forMember(function set(value) {}) };
 }
-function getSupplied(path, key, receiver) {
+const getSupplied = function callee() {
   "use single";
   "use rare";
-  return $c_dyn_get_for(supply(path, key), key, receiver);
-}
-function setSupplied(path, key, value, receiver) {
+  const [path, key] = [textOnly(callee.$$supplies), callee.$$suppliedKey];
+  return $c_dyn_get_for(supply(path, key), key, this);
+};
+const setSupplied = function callee(value) {
   "use single";
   "use rare";
-  orThrow(setProperty(supply(path, key), key, value, receiver));
-}
+  const [path, key] = [textOnly(callee.$$supplies), callee.$$suppliedKey];
+  orThrow(setProperty(supply(path, key), key, value, this));
+};
 const suppliedPath = (o, key) => ($c_dyn_flags(o, key) >= ACCESSOR ? $c_dyn_own(o, key)[0]?.$$supplies : undefined);
 function supply(path, key) {
   "use shared";
@@ -68,6 +66,8 @@ function knownModule(name) {
   $c_dyn_note_module(module);
   return (LOADED_MODULES[id] = module);
 }
+/** It would bring in the prelude's versions of the modules that the library replaces. */
+const spelledModule = name => undefined;
 __native(__module, name => {
   "use generic";
   return $fold(builtinModule, name) ?? knownModule(name) ?? loadInEngine(name);

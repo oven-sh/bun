@@ -5,6 +5,7 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
   const opens = name.endsWith("File");
   const most = run.length;
   HOST[`node:fs.${name}`] = takesCallback(function call(path, ...rest) {
+    "use list";
     const [a, b, c] = ($runtimeOnly(), rest);
     const callback = typeof a === "function" ? a : typeof b === "function" ? b : c;
     const [first, second] = [typeof a === "function" ? undefined : a, typeof b === "function" ? undefined : b];

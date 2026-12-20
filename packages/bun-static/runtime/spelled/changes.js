@@ -44,11 +44,13 @@ for (const [name, attempt] of __mixed ? Object.entries(CHANGES) : []) {
   const narrow = (x, options) =>
     name !== "mkdtemp" ? undefined : options === undefined ? textOnly(x) : textOrHandle(x, options);
   HOST[`node:fs.${name}Sync`] = function call(path, ...rest) {
+    "use list";
     const done = ($runtimeOnly(), attempt(path, ...rest));
     return narrow(done || (__open ? forward : onBytes)(call, undefined, path, ...rest), rest[0]);
   };
   if (name !== "fsync")
     HOST[`node:fs/promises.${name}`] = function call(path, ...rest) {
+      "use list";
       const done = ($runtimeOnly(), !engineLeads && attempt(path, ...rest));
       if (done) return later(-1, narrow(done));
       return followInEngine(

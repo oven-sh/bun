@@ -563,6 +563,7 @@ export class OpenInference extends Inference {
     return this.#codeClass(`${code.fn.id}|${this.id(code.resume ?? code.root)}`, code);
   }
   protected override codeOf(f: unknown): Class {
+    f = this.snapshot.sharedCode.get(f) ?? f;
     const root = this.snapshot.stubs.has(f) ? undefined : this.snapshot.closure(f);
     if (root?.fn.prelude && this.snapshot.paths.has(f) && !(f as Function).prototype) root.native ??= f;
     return this.#codeClass(`${this.id(f)}`, root && { fn: root.fn, root }, f);
@@ -577,7 +578,7 @@ export class OpenInference extends Inference {
     const { fn, root, resume } = c.code!;
     const target = fn.classNode ? this.#codeClass(`new ${c.id}`, { fn, root, allocates: true }) : c;
     const specializes = fn.prelude
-      ? !hasDirective(fn, "use rare")
+      ? !hasDirective(fn, "use rare") && !(this.snapshot.parts && hasDirective(fn, "use list"))
       : !this.isCoarse && fn.node.end - fn.node.start < 400;
     const template = new OpenLowering(this.snapshot, { fn, root }, 0).lowerEntry(
       target,

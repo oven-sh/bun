@@ -55,6 +55,7 @@ export class Image {
   #size = 0;
   #addresses = new Map<unknown, number>();
   #pending: unknown[] = [];
+  #last: [at: number, value: string][] = [];
   objects: [{ kind: string }, number][] = [];
   plan!: Plan;
 
@@ -207,12 +208,27 @@ export class Image {
     return this.#buffers.get(buffer)!;
   }
 
+  /** What such an object holds comes behind everything else, since pages become resident with their neighbors. */
+  protected isSeldomRead(_object: unknown) {
+    return false;
+  }
+  /** The same for the value that is to be at this address. */
+  protected writeLast(at: number, value: string) {
+    this.#last.push([at, value]);
+  }
+  /** That includes those that are found meanwhile. */
+  *#unwritten(): Generator<any> {
+    const seldomRead: unknown[] = [];
+    for (const object of this.#pending) this.isSeldomRead(object) ? seldomRead.push(object) : yield object;
+    yield* (this.#pending = seldomRead);
+  }
+
   /** `atoms` is the table that `interned` searches. */
   /** "isRare" takes the hash and the address of a string. */
   finish(isRare?: (hash: number, at: number) => boolean) {
     const { plan } = this;
     const views: Uint8Array[] = [];
-    for (const object of this.#pending as any[]) {
+    for (const object of this.#unwritten()) {
       const at = this.address(object);
       const c = plan.inference.objects.get(object)!;
       this.writeProperties(at, c, object);
@@ -228,6 +244,7 @@ export class Image {
       for (let n = 0; n < object.length; n++)
         this.write(data + n * size, rep, Object.hasOwn(object, n) ? object[n] : HOLE);
     }
+    for (const [at, value] of this.#last) this.write(at, "V", value);
     // Apart from the objects, so that large tables do not spread those over more pages.
     for (const view of views.sort((a, b) => +(a.byteLength > 1024) - +(b.byteLength > 1024)))
       this.words(this.address(view) + 4, view.length, this.dataOf(view));

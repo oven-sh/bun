@@ -41,10 +41,9 @@ function linkedPattern(list) {
       typeof list[4] === "number" ? (list[4] * 2 ** 51) | 0 : 0,
     );
 }
-const foreignPattern = (source, flags) => engine("new", RegExp, source, flags);
 function patternAt(list) {
   const pattern = linkedPattern(list);
-  return pattern ? regExpLiteral(pattern) : foreignPattern(list[0], list[1]);
+  return pattern ? regExpLiteral(pattern) : new RegExp(list[0], list[1]);
 }
 const template = (cooked, raw) =>
   Object.freeze(defineProperty(cooked, "raw", { __proto__: null, value: Object.freeze(raw) }));

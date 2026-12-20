@@ -53,7 +53,6 @@ function finishPattern(pattern) {
   compiler.names.forEach((name, n) => name.includes("\\") && (compiler.names[n] = ask("this group name", name)));
   if (compiler.names.length) pattern.names = compiler.names;
 }
-const foreignPattern = (source, flags) => new RegExp(source, flags);
 
 // Dates
 

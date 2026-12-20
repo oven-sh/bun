@@ -105,6 +105,9 @@ export function numberBuiltins({ snapshot, objects }: OpenInference) {
   return builtins;
 }
 
+/** The slot that tells the engine which built-in this is. */
+const PATH = HIDDEN + "path";
+
 export class OpenImage extends ShapedImage {
   inference: OpenInference;
   /** The descriptions, which get the addresses of their entries once there is machine code. */
@@ -122,6 +125,8 @@ export class OpenImage extends ShapedImage {
     this.#guarded = new Set(snapshot.prelude("GUARDS").keys());
     for (const o of this.inference.dynamic.array.statics)
       if (!this.#isOdd(o)) for (let p = o; (p = snapshot.prototypeOf(p));) this.#guarded.add(p);
+    // The first call of Symbol.for looks at each of them.
+    for (const [o, c] of this.inference.objects) if (c.kind === "symbol") this.address(o);
   }
   /** As `put_element` and `dyn_set_prototype` would have found. */
   #isOdd(list: object) {
@@ -202,6 +207,10 @@ export class OpenImage extends ShapedImage {
     ]);
   }
 
+  /** Most built-ins only stand for those of the engine. */
+  protected override isSeldomRead(o: object) {
+    return this.inference.snapshot.stubs.has(o);
+  }
   protected override writeProperties(at: number, c: Class, o: any) {
     if (!c.dynamic) return super.writeProperties(at, c, o);
     const { snapshot, folded, codes } = this.inference;
@@ -225,8 +234,9 @@ export class OpenImage extends ShapedImage {
         },
       ]);
     }
-    const slots = this.values(properties.map(([, d]) => d.value));
-    properties.forEach(([, d], n) => {
+    const slots = this.values(properties.map(([key, d]) => (key === PATH ? undefined : d.value)));
+    properties.forEach(([key, d], n) => {
+      if (key === PATH) this.writeLast(slots + 8 * n, d.value);
       if ("value" in d) return;
       const pair = [IMMORTAL | TAG.array, 2, this.values([d.get, d.set]), 2 << 2, this.shape([]), 0, 0, 0];
       this.words(slots + 8 * n, this.array(pair));

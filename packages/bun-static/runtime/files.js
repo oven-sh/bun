@@ -391,6 +391,7 @@ const mayBlock = path =>
 for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
   const [opens, narrow] = [name.endsWith("File"), narrowerFor(name)];
   HOST[`node:fs/promises.${name}`] = function call(path, ...rest) {
+    "use list";
     if (($runtimeOnly(), engineLeads || !takes(path, ...rest) || (opens && mayBlock(path)))) {
       const promise = fallBack(call, undefined, path, ...rest);
       if (__open && (name !== "readFile" || rest.length)) return promise;

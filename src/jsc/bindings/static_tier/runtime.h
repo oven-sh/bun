@@ -250,6 +250,16 @@ static void bytes_hash(P context, u64 size, u64 step, P bytes) {
   if (size == 32) run(SHA256_Init, SHA256_Update, SHA256_Final);
   if (size == 64) run(SHA512_Init, SHA512_Update, SHA512_Final);
 }
+// Adds the first block of an HMAC.
+static void bytes_hash_key(P context, u64 size, P key, u64 mask) {
+  u32 length = size > 32 ? 128 : 64, count = std::min<u32>(LEN(key), length);
+  P room = alloc(length), from = DATA(key);
+  memset(room, mask, length);
+  for (u32 n = 0; n < count; n++) room[n] ^= from[n];
+  Sequence block { {}, length, P_R(room) };
+  bytes_hash(context, size, 1, (P)&block);
+  dealloc(room);
+}
 // Adds the UTF-8 of a string, in pieces that stay in the cache.
 static void bytes_hash_text(P context, u64 size, P s) {
   if (stays_rope(s)) return hash_rope(context, size, s);

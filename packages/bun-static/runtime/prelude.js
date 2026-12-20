@@ -8,7 +8,7 @@
 // "use single": one instance of it and of each function in it, in an open program. "use prototype": as a closure, it has one.
 // "use frame": a stack trace shows it as a built-in.
 // "use method": a function expression that is no constructor.
-// "use inline": always inlined.
+// "use inline": always inlined. "use list": in parts, it is not compiled once more for each small count of arguments.
 // "use rare": never inlined. "use dense": the length of a sparse array is that of its dense part. "use sparse": it is the whole one,
 // and `$at`, `$present` and stores reach the rest. Without either, reading the length makes the array dense.
 // Each use of a rest parameter may be another list.

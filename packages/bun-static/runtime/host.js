@@ -947,10 +947,26 @@ function timeAt(given, month, day, hours, minutes, seconds, ms, isLocal) {
   return isLocal ? fromLocal(time) : clipTime(time);
 }
 const fieldOr = (time, n, field, value) => (n === field ? value : dateField(time, n));
-function withField(t, field, x, isLocal) {
+/** What a setter makes of a valid time and one number, as is usual. */
+function withField(time, name, field, isLocal, x) {
   "use shared";
+  const t = isLocal ? time + zoneOffset(time) : time;
   // prettier-ignore
-  return timeAt(fieldOr(t, 0, field, x), fieldOr(t, 1, field, x), fieldOr(t, 2, field, x), fieldOr(t, 3, field, x), fieldOr(t, 4, field, x), fieldOr(t, 5, field, x), fieldOr(t, 6, field, x), isLocal);
+  const found = timeAt(fieldOr(t, 0, field, x), fieldOr(t, 1, field, x), fieldOr(t, 2, field, x), fieldOr(t, 3, field, x), fieldOr(t, 4, field, x), fieldOr(t, 5, field, x), fieldOr(t, 6, field, x), isLocal);
+  return orAsk(found, "this method of a date", time, name, x);
+}
+/** The same for any time, and this many arguments. */
+function withFields(time, name, field, isLocal, length, first, second, third, fourth) {
+  "use shared";
+  "use single";
+  const [shifted, count] = [isLocal ? time + zoneOffset(time) : time, $min(length || 1, (field < 3 ? 3 : 7) - field)];
+  const [a, b, c, d] = [+first, count > 1 ? +second : NaN, count > 2 ? +third : NaN, count > 3 ? +fourth : NaN];
+  if (time !== time && field) return NaN;
+  const given = n => (n === 0 ? a : n === 1 ? b : n === 2 ? c : d);
+  const at = n => (n >= field && n - field < count ? given(n - field) : dateField(time === time ? shifted : 0, n));
+  const found = timeAt(at(0), at(1), at(2), at(3), at(4), at(5), at(6), isLocal);
+  if (found === found) return found;
+  return orAsk(found, "this method of a date", time, name, ...[a, b, c, d].slice(0, count));
 }
 function fromLocal(time) {
   const offset = zoneOffset(time - DAY);
@@ -1033,49 +1049,44 @@ for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(
   const field = DATE_FIELDS.indexOf(name.replace(/^[gs]et(UTC)?/, ""));
   const [isField, isLocal, isPlainText] = [field >= 0, !name.includes("UTC"), /^to(ISO|UTC|GMT)/.test(name)];
   const isLocalText = /^to(Date|Time|)String$/.test(name);
-  const { [name]: method } = {
-    [name](...args) {
-      if ($is(this, "host")) return forward(method, this, ...args);
+  const withoutArguments = {
+    [name]() {
+      if ($is(this, "host")) return forward(method, this);
       if (kind === "toJSON") return dateAsJSON(toObject(this));
       const time = timeOf(this);
       if (kind === "time") return time;
-      if (name === "toTemporalInstant" || (kind === "toLocale" && args.length)) return showTo(method, this, ...args);
+      if (name === "toTemporalInstant") return showTo(method, this);
       if (isPlainText) return textOfDate(time, name === "toISOString");
       if (isLocalText)
         return time === time
           ? (localTextOfDate(time, name) ?? ask("this method of a date", time, name))
           : "Invalid Date";
-      if (name === "setTime") return (this.$$time = clipTime(+args[0]));
       if (name === "getTimezoneOffset")
         return orAsk(0 - Math.trunc(zoneOffset(time) / 60000), "this method of a date", time, name);
       if (name === "getYear")
         return orAsk(dateField(time + zoneOffset(time), 0) - 1900, "this method of a date", time, name);
-      if (isField) {
-        const shifted = isLocal ? time + zoneOffset(time) : time;
-        if (kind === "get") {
-          const found = time === time ? dateField(shifted, field) : NaN;
-          return found === found || time !== time ? found : orAsk(found, "this method of a date", time, name);
-        }
-        const [first] = args;
-        if (args.length === 1 && typeof first === "number" && shifted === shifted) {
-          const changed = withField(shifted, field, first, isLocal);
-          return (this.$$time = orAsk(changed, "this method of a date", time, name, first));
-        }
-        const given = args.slice(0, (field < 3 ? 3 : 7) - field).map(n => +n);
-        if (time !== time && field) return NaN;
-        const fields = [0, 1, 2, 3, 4, 5, 6].map(n =>
-          n >= field && n - field < given.length
-            ? +given[n - field]
-            : n === field
-              ? NaN
-              : dateField(time === time ? shifted : 0, n),
-        );
-        return (this.$$time = orAsk(timeFrom(fields, isLocal), "this method of a date", time, name, ...given));
-      }
-      if (kind === "set") return (this.$$time = +ask("this method of a date", time, name, ...args.map(n => +n)));
-      return kind === "get" ? +ask("this method of a date", time, name) : ask("this method of a date", time, name);
+      if (!isField) return ask("this method of a date", time, name);
+      const found = time === time ? dateField(isLocal ? time + zoneOffset(time) : time, field) : NaN;
+      if (!isLocal || found === found || time !== time) return found;
+      return orAsk(found, "this method of a date", time, name);
     },
   };
+  const withArguments = {
+    [name](...args) {
+      if ($is(this, "host")) return forward(method, this, ...args);
+      const time = timeOf(this);
+      if (kind === "toLocale")
+        return args.length ? showTo(method, this, ...args) : ask("this method of a date", time, name);
+      const [first] = args;
+      if (name === "setTime") return (this.$$time = clipTime(+first));
+      if (!isField) return (this.$$time = +ask("this method of a date", time, name, +first));
+      if (args.length === 1 && typeof first === "number" && time === time)
+        return (this.$$time = withField(time, name, field, isLocal, first));
+      const changed = withFields(time, name, field, isLocal, args.length, ...args);
+      return time !== time && field ? NaN : (this.$$time = changed);
+    },
+  };
+  const { [name]: method } = kind === "set" || kind === "toLocale" ? withArguments : withoutArguments;
   Object.defineProperty(Date.prototype, name, hidden(method));
 }
 Date.prototype.toGMTString = Date.prototype.toUTCString;

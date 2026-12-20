@@ -184,6 +184,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   sys_rest: native("", VOID),
   bytes_random: native("t", VOID),
   num_radix: native("di", STRING),
+  bytes_hash_key: native("titi", VOID),
   bytes_hash_text: native("tis", VOID),
   sys_uuid: native("", STRING),
   date_text: native("d", STRING),

@@ -184,17 +184,20 @@ describe.concurrent.skipIf(!hasTier || isASAN)("these are no roots:", () => {
     );
 
   // These would hit a cell in too few runs.
-  test("the registers that Bun had", async () => {
+  test("the registers that Bun and the start have used", async () => {
     using cwd = tempDir("bun-static-roots", {
       "main.mjs": `
         import { openSync, readSync } from "node:fs";
-        const fd = openSync("/proc/self/mem", "r"), halves = new Uint32Array(20);
+        const fd = openSync("/proc/self/mem", "r"), halves = new Uint32Array(64);
         readSync(fd, halves, 0, 8, ${RUNTIME["&state.stack_top"]});
-        console.log(readSync(fd, halves, 0, 80, halves[0] - 96));
+        console.log(readSync(fd, halves, 0, 256, halves[0] - 256));
         console.log(halves.filter((half, n) => n & 1 && half >= 256 && half < 65536).length);`,
     });
     await build(cwd, "parts");
-    expect(await run(cwd, "./main")).toEqual(["80", "0", ""]);
+    const [bytes, foreign] = await run(cwd, "./main");
+    expect(bytes).toBe("256");
+    // One is the link to Bun's last frame, which is not searched. Its place depends on the processor.
+    expect(+foreign).toBeLessThanOrEqual(1);
   }, 600_000);
 
   test("what earlier cells have left in the spare room of arrays, in a large heap", async () => {

@@ -143,6 +143,8 @@ static void note_prototype(R p) {
 // Marking
 
 static struct Doubts* doubts;
+// It only links to the engine's stack. On ARM64, the saved registers lie between it and the top.
+static P first_frame;
 static R* mark_stack;
 static P map_room(u64 size) {
   P room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -585,8 +587,7 @@ struct Marker {
     List<P> skipped;
     // A small heap has not leaked much yet.
     if (reason & FULLY && (STRESSING || state.used_pages > (4 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
-    // The first frame only links to the engine's stack.
-    std::ranges::sort(skipped), skipped.append((P)state.stack_top - 16);
+    std::ranges::sort(skipped), skipped.append(first_frame);
     for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, [&](R cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
     std::ranges::sort(pinned), removeRepeatedElements(pinned);

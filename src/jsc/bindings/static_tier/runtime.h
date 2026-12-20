@@ -483,7 +483,8 @@ BEGIN_UNSANITIZED
 #include "dangling.h"
 END_UNSANITIZED
 
-static void* start(void) {
+// Inlined, this would leave foreign addresses in registers, which the program's outer frames would save. Returns the inspector's seed.
+OUTLINE u32 prepare_start(void) {
   started = sys_clock(true);
   state.memos = memos;
   void** function = state.functions;
@@ -505,6 +506,11 @@ static void* start(void) {
   else if (seed && program.prebuilt != RESTORES) Fast::start_inspector(seed);
   if (CHECKING && program.finds_dangling && program.prebuilt != PREBUILDS && program.prebuilt != RESTORES) move_heap_for_dangling();
   if (program.parts) start_parts();
+  return seed;
+}
+static void* start(void) {
+  first_frame = (P)__builtin_frame_address(0);
+  u32 seed = prepare_start();
   if (CHECKING && program.finds_dangling && program.prebuilt == RESTORES) move_heap_for_dangling();
   if (CHECKING && program.finds_dangling && program.prebuilt != PREBUILDS) start_dangling((P)alloca(LENT_FRAMES * LENT_SIZE));
   if (seed && program.prebuilt == RESTORES) Fast::start_inspector(seed);

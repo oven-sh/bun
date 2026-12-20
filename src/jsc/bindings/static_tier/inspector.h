@@ -445,7 +445,7 @@ public:
   void find_roots(P frame) {
     for (R cell : pins) put_bit(pinned, cell, false);
     pins.clear(), roots.clear();
-    for (P at = frame; at < (P)state.stack_top - 16; at += 4, credit--)
+    for (P at = frame; at < first_frame; at += 4, credit--)
       if (R cell = cell_with(UNTYPED(R, at)); cell && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
     for (R o : pins) {
       if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && HAS_PARTS && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });

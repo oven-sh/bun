@@ -366,7 +366,7 @@ export class Linker {
         path.length === 1
           ? [prelude(path[0]), 0]
           : [4, 0, cellOf(path.slice(0, -1)), image.dynamicKey(path.at(-1)!), 0];
-      return cells.getOrInsertComputed(JSON.stringify(path), () => image.array(words()));
+      return cells.getOrInsertComputed(JSON.stringify(path), () => image.holds(image.array(words()), "V"));
     }
     this.#section("modules");
     // There is no module 0, so it has run.

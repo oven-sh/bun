@@ -7,7 +7,7 @@ mode: center
 To convert a [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) to a `Uint8Array`, read its contents into an [`ArrayBuffer`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/ArrayBuffer) with `Bun.readableStreamToArrayBuffer`, then create a [`Uint8Array`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Uint8Array) that points to the buffer.
 
 ```ts
-const stream = new ReadableStream();
+const stream = new Blob(["hello world"]).stream();
 const buf = await Bun.readableStreamToArrayBuffer(stream);
 const uint8 = new Uint8Array(buf);
 ```
@@ -15,7 +15,7 @@ const uint8 = new Uint8Array(buf);
 The stream's `bytes()` method converts to a `Uint8Array` directly.
 
 ```ts
-const stream = new ReadableStream();
+const stream = new Blob(["hello world"]).stream();
 const uint8 = await stream.bytes();
 ```
 

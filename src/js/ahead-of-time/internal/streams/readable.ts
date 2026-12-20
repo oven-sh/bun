@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c5beac9ea61d8d6971fecccaa3a7b5e7ecd254c40dcf2d008a0ba40f8ce760a7.
+// Written against that file with the SHA-256 e5dcb0488c1614cfca53e8a7acb7b3e1cdc5ae39b4ddbcf59a681db02ca50eeb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -2350,9 +2350,24 @@ Readable.from = function (
 };
 
 // Node adds these in node:stream, which sockets, hashes and the stdio of workers and children do not load here.
-function defineOperator(name: string, length: number, returnsStream: boolean) {
+const operators: [name: string, length: number, returnsStream: boolean][] = [
+  ["drop", 1, true],
+  ["filter", 2, true],
+  ["flatMap", 2, true],
+  ["map", 2, true],
+  ["take", 1, true],
+  ["every", 1, false],
+  ["forEach", 2, false],
+  ["reduce", 3, false],
+  ["toArray", 1, false],
+  ["some", 1, false],
+  ["find", 2, false],
+];
+// Keep this a top-level loop, or the compiler loses the fast paths of test/aot/parallel/the-questions-of-the-library-say-yes.
+for (let i = 0; i < operators.length; i++) {
+  const { 0: name, 1: length, 2: returnsStream } = operators[i];
   let op: ((this: $Node.Readable, ...args: any[]) => any) | undefined;
-  function fn(this: $Node.Readable, ...args: unknown[]) {
+  const fn = function (this: $Node.Readable, ...args: unknown[]) {
     if (new.target) {
       throw $ERR_ILLEGAL_CONSTRUCTOR();
     }
@@ -2362,7 +2377,7 @@ function defineOperator(name: string, length: number, returnsStream: boolean) {
     }
     op ??= require("internal/streams/operators").promiseReturningOperators[name];
     return Promise.$resolve().then(() => op!.$apply(this, args));
-  }
+  };
   ObjectDefineProperty(fn, "name", { __proto__: null, value: name });
   ObjectDefineProperty(fn, "length", { __proto__: null, value: length });
   ObjectDefineProperty(Readable.prototype, name, {
@@ -2373,17 +2388,6 @@ function defineOperator(name: string, length: number, returnsStream: boolean) {
     writable: true,
   });
 }
-defineOperator("drop", 1, true);
-defineOperator("filter", 2, true);
-defineOperator("flatMap", 2, true);
-defineOperator("map", 2, true);
-defineOperator("take", 1, true);
-defineOperator("every", 1, false);
-defineOperator("forEach", 2, false);
-defineOperator("reduce", 3, false);
-defineOperator("toArray", 1, false);
-defineOperator("some", 1, false);
-defineOperator("find", 2, false);
 
 // Lazy to avoid circular references
 Readable.fromWeb = function (readableStream, options?) {

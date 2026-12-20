@@ -20,7 +20,8 @@ function joined(list) {
     const item = list[n];
     const part = typeof item === "object" && partOf(item);
     if (part && length === 1) return part.copy();
-    const known = typeof item === "string" ? item : part ? (part.bytes ?? "") : item == null ? "" : bytesIn(item);
+    const known =
+      typeof item === "string" ? item : part ? (part.bytes ?? "") : item == null && length > 1 ? "" : bytesIn(item);
     if (known !== undefined) chunks.push(known);
     else if ($prelude.isHost(item)) (chunks.push(item), (isForEngine = true));
     else {

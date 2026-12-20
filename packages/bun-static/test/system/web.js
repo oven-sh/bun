@@ -194,6 +194,7 @@ await each(
     {} instanceof Request,
     headers instanceof Headers,
   ],
+  () => Promise.all([[null], [undefined], [,], ["a", null]].map(list => new Blob(list).text())),
   () => TYPES.map(type => [new Blob(["a"], { type }).type, new Response(new Blob(["a"], { type })).headers]),
   async (blob = new Blob(["é", new Uint8Array([97]), new Blob(["b"])], { type: "a/b" })) => [
     blob.size,

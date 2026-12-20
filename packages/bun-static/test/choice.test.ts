@@ -210,6 +210,14 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       "main.mjs",
       `console.log(Object.getOwnPropertyDescriptor(Intl.Locale.prototype, "language").get.name);`,
     ],
+    [
+      "a format of Intl ignores a setter, and its getter checks the receiver",
+      "main.mjs",
+      `Object.defineProperty(Object.prototype, "locale", { set() { console.log("set"); }, configurable: true });
+      const { format } = new Intl.NumberFormat("de"), { get } = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, "format");
+      console.log(format(n + 0.5), format.length, get.name);
+      try { get.call({}); } catch (error) { console.log(error.name); }`,
+    ],
   ])("%s", async (_, name, source, startsEngine = false) => {
     expect(await compare(name, source, "--without", "inference,system")).toMatchObject({ startsEngine });
   });

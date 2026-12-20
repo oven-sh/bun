@@ -37,6 +37,8 @@ function localeFor(tag) {
   return "en-US";
 }
 class Format {
+  /** Declared, since Object.prototype may have a setter by this name. */
+  locale = "";
   constructor(setup) {
     "use shared";
     this.setup = setup;
@@ -121,8 +123,11 @@ function provideFormat(name, formatFor, members) {
       return (ours && format ? ours(format, a, b) : undefined) ?? narrow(showTo(realOf(this)[key], realOf(this), a, b));
     }
     function get() {
-      return $is(this, "host") ? hostOnly(this[key]) : (this.$$bound ??= (a, b) => $call(method, this, a, b));
+      if ($is(this, "host")) return hostOnly(this[key]);
+      if (__open && !($is(this, "object") && $hasOwn(this, "$$bound"))) return badReceiver();
+      return (this.$$bound ??= key === "compare" ? (a, b) => $call(method, this, a, b) : a => $call(method, this, a));
     }
+    Object.defineProperty(get, "name", { value: `get ${key}` });
     Object.defineProperty(
       (HOST[`${path}.prototype`] ??= {}),
       key,

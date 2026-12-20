@@ -575,23 +575,6 @@ extern "C" void Bun__JSThreads__endDormant(VM* vm)
     vm->group()->scheduler().endDormantThreads();
 }
 
-// While any Thread is alive, a termination retires each carrier that is not idle yet, and a Thread's joiners wake before its carrier is.
-extern "C" void Bun__JSThreads__letCarriersBecomeIdle(VM* vm)
-{
-    constexpr Seconds patienceBeforeRetiring = 250_ms;
-    constexpr Seconds timeBetweenLooks = 100_us;
-    // Only a hint, so relaxed: the engine decides what is terminated.
-    auto isBetweenThreads = [&](VM* other) {
-        auto& member = *other->groupMember();
-        bool hasRunThread = __atomic_load_n(&member.parker, __ATOMIC_RELAXED);
-        bool runsThread = __atomic_load_n(&member.threadID, __ATOMIC_RELAXED);
-        return other != vm && hasRunThread && !runsThread && !member.isTerminated.load() && !VMGroup::isStoppedForAnyChange(member);
-    };
-    auto end = MonotonicTime::now() + patienceBeforeRetiring;
-    while (std::ranges::any_of(vm->group()->vms(), isBetweenThreads) && MonotonicTime::now() < end)
-        BlockingScope::run(WhileBlocked::ChangeAnything, [&] { WTF::sleep(timeBetweenLooks); });
-}
-
 extern "C" bool Bun__JSThreads__hasTurnToEnd(VM* vm)
 {
     return !vm->entryScope && callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::hasTurnToEnd>(*vm);

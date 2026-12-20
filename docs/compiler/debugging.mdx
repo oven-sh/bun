@@ -148,6 +148,9 @@ A test run relaxes a few rules so that tests can work.
 | `process.versions`, `process.release`, `process.isBun`     | Tests can change them                                        | Read-only                                                                                |
 | Errors                                                     | Print a source excerpt                                       | [No source excerpt](#stack-traces)                                                       |
 | Unused code                                                | Compiled and counted with `--coverage`                       | Removed                                                                                  |
+| Files of a package with `"sideEffects": false`             | Run when they're imported, as in `bun test`                  | Left out if nothing uses their exports                                                   |
+
+A test run can load more files than the executable has. It can then compile some functions into slower code, so measure speed with the executable.
 
 Some build errors, like a macro call (`TS100053`), stop the whole run before the first test.
 

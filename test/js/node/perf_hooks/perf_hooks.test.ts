@@ -684,3 +684,29 @@ test.concurrent("gc({ type: 'minor' }) is reported as forced", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
 });
+
+test.concurrent.each(["freeze", "seal", "preventExtensions"])("loads after %s of Performance.prototype", async lock => {
+  const source = `
+    performance.eventLoopUtilization = () => "own";
+    Object.${lock}(Performance.prototype);
+    const keys = Object.keys(performance);
+    const hooks = require("perf_hooks");
+    console.log(JSON.stringify({
+      timerify: performance.timerify === hooks.timerify,
+      eventLoopUtilization: performance.eventLoopUtilization(),
+      nodeTiming: performance.nodeTiming.name,
+      toJSON: performance.toJSON().nodeTiming.name,
+      newKeys: Object.keys(performance).filter(key => !keys.includes(key)),
+    }));`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    timerify: true,
+    eventLoopUtilization: "own",
+    nodeTiming: "node",
+    toJSON: "node",
+    newKeys: [],
+  });
+  expect(exitCode).toBe(0);
+});

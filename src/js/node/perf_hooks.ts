@@ -420,7 +420,7 @@ const PerformancePrototypeToJSON = Performance.prototype.toJSON;
 // Node augments the real `performance` object (not a forwarding shim), so
 // timerify/eventLoopUtilization/nodeTiming go on Performance.prototype,
 // non-enumerable, per lib/internal/perf/performance.js.
-Object.defineProperties(Performance.prototype, {
+const members = {
   nodeTiming: {
     __proto__: null,
     configurable: true,
@@ -451,7 +451,16 @@ Object.defineProperties(Performance.prototype, {
       return { nodeTiming, ...PerformancePrototypeToJSON.$call(this), eventLoopUtilization: eventLoopUtilization() };
     },
   },
-});
+};
+if (Object.isExtensible(Performance.prototype)) {
+  Object.defineProperties(Performance.prototype, members);
+} else {
+  // Node has them from the start, so a program may freeze the prototype before it loads this module.
+  for (const name of Object.keys(members)) {
+    if (Object.hasOwn(performance, name)) continue;
+    Object.defineProperty(performance, name, { __proto__: null, ...members[name], enumerable: false });
+  }
+}
 
 export default {
   timerify,

@@ -397,6 +397,16 @@ ${howToList("some-sdk")}
       inferred(),
     ],
     [
+      "/* @ts-ignore */ above an import that the declaration file does not have, and a type that is inferred",
+      {
+        "src/index.ts": `/* @ts-ignore */\nimport type { Api } from "some-sdk";\nimport { getApi } from "./helper";\nconst inner: Api = getApi();\nexport const user = inner.user;\n`,
+        "src/helper.ts": helper("some-sdk"),
+      },
+      [],
+      unlisted("some-sdk"),
+      inferred(),
+    ],
+    [
       "a hand-written declaration file",
       { "src/index.ts": `export type { Shape } from "./shape";\n`, "src/shape.d.ts": shape },
       [],

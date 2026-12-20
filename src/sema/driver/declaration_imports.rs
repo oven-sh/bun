@@ -591,16 +591,24 @@ fn is_under_directive(pos: u32, (parsed, text): (&File<'_>, &[u8])) -> bool {
     })
 }
 
-/// True if the statement of `source` that has `pos` is under a directive in a `/* */` comment, which is the kind that
-/// the declaration file keeps. `statements`: those of `source`, in order.
+/// True if the statement of `source` that has `pos` is under a directive in a comment that the declaration file keeps
+/// above what it declares: `/** */` or `/*! */`. `statements`: those of `source`, in order.
 fn is_statement_under_directive(pos: u32, source: &File<'_>, statements: &[StmtId]) -> bool {
     let started = &statements[..statements.partition_point(|&it| source[it].start <= pos)];
     let holder = started.last().filter(|&&it| pos < source[it].loc.end);
     let start = holder.map_or(pos, |&it| source[it].start);
     let directive = source.comment_directives.iter().rfind(|it| it.end <= start);
-    let comment = directive.and_then(|it| source.text.get(it.start as usize..it.end as usize));
-    comment.is_some_and(|it| !it.trim_ascii_start().starts_with(b"//"))
-        && is_under_directive(start, (source, &source.text))
+    let is_kept = directive.is_some_and(|it| {
+        let (line, before) = (
+            &source.text[it.start as usize..],
+            &source.text[..it.end as usize],
+        );
+        let comment = strings::last_index_of(before, b"/*").map(|opening| &before[opening..]);
+        let is_jsdoc = matches!(comment, Some([_, _, b'*', next, _, ..]) if *next != b'/');
+        let is_pinned = matches!(comment, Some([_, _, b'!', _, _, _, ..]));
+        !line.trim_ascii_start().starts_with(b"//") && (is_jsdoc || is_pinned)
+    });
+    is_kept && is_under_directive(start, (source, &source.text))
 }
 
 /// The attributes after `end`, except for `resolution-mode`, and [`Import::end_of_attributes`].

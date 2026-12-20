@@ -277,8 +277,9 @@ struct timespec;
 int us_internal_loop_has_polls(us_loop_r loop);
 /* Nonzero if us_internal_loop_wait is known not to block. */
 int us_internal_loop_prepare_wait(us_loop_r loop);
-/* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
-void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
+/* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger.
+ * `entered_ns` is a clock reading from just before the call, or 0. */
+void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, uint64_t entered_ns, int will_idle);
 void us_internal_loop_dispatch(us_loop_r loop);
 
 /* SSL loop data */

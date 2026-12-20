@@ -205,6 +205,35 @@ describe.concurrent.skipIf(!hasTier)("a field that only the build uses keeps wha
   );
 });
 
+test.skipIf(!hasTier || isASAN)(
+  "a loop at the top level leaves nothing in a register that the runtime saves",
+  async () => {
+    const loops = [
+      "for (let n = 0; n < 800; n++) list.push(BYTES);",
+      "for (let n = 0; n < 800; n++) list[n] = BYTES;",
+      "for (let n = 0; n < 800; n++) list = { next: list, bytes: BYTES };",
+      "for (let n = 0; n < 40; n++) for (let k = 0; k < 20; k++) list.push(BYTES);",
+      "for (;;) if (list.push(BYTES) >= 800) break;",
+      "do list.push(BYTES); while (list.length < 800);",
+      "while (list.length < 800) list.push(BYTES);",
+    ];
+    const steps = loops.map(
+      loop => `list = [];
+        ${loop.replace("BYTES", "new Uint8Array(128 * 1024).fill(1)")}
+        held = rss();
+        list = null;
+        Bun.gc(true);
+        if (held - rss() > 50e6) console.log(${JSON.stringify(loop)});`,
+    );
+    const source = ["const rss = () => process.memoryUsage.rss();", "let list, held;", ...steps].join("\n");
+    using cwd = tempDir("bun-static-stale", { "main.mjs": source });
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without=inference");
+    expect(await run("./main")).toEqual([...loops, ""]);
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });
   expect(`${stderr}`).toContain("older than this Bun");

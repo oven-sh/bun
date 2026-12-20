@@ -140,6 +140,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_has_other_zone: native("", T.make(T.BOOL)),
   host_wake: native("di", VOID),
   host_microtasks: native("", T.INT32),
+  host_has_ticks: native("", T.make(T.BOOL)),
+  host_runs_ticks: native("", T.make(T.BOOL)),
   host_context: native("", T.INT32),
   host_enter: native("i", VOID),
   host_view_size: native("ii", POSITION),

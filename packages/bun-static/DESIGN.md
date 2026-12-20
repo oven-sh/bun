@@ -416,6 +416,8 @@ It has the inlined frames of each call, and what each is doing, so that those th
 - **Positions** follow JavaScriptCore (`src/places.ts`). No stage that edits the bundle keeps a source map: `src/origins.ts` compares the final text with the bundler's, and uses that one's map. It also undoes the bundler's renaming.
 - **Jobs** in parts run from a loop in `steps.h`, which also follows plain promises and gathers them for `Promise.all` and `race`. A `yield` goes on at once if its job would be the next.
 - **Async frames** in parts are found by following the running job's promise to the frames that await it. Elsewhere those have no known layout, so an open program that spells `.stack` links a small record to each promise.
+- **`processTicksAndRejections`** is in a trace in parts when Bun would be in that function: from the first tick of a turn until no tick or job is left (`isDraining`). A report leaves it out.
+  If the engine has to finish such a turn, an empty tick makes it enter the real one (`leaveTicks`). Other programs never show that frame.
 - **A shortcut that calls back**, such as `map` in parts, has an instruction that does nothing behind that call. The walk of the stack finds the frame's key in it.
 - **An evaluated function** notes its instruction in a list of its own, which is merged with the return addresses. The trace then keeps that function (`static_tier/evaluator_source.h`).
 - **An error of the engine** gets the return addresses when it crosses the bridge. When Bun formats its stack, they replace the bridge's frames, and Bun prints errors from that text.

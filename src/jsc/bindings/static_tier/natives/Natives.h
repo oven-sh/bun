@@ -203,9 +203,12 @@ enum News : unsigned {
     IsAmongJobs = 16,
     // The engine has taken the lead in an immediate, so its first turn is the rest of that one.
     IsAmongImmediates = 32,
+    IsDraining = 128,
 };
 void wakeAt(double due, unsigned news);
 void finishJobs();
+// The program runs ticks, or jobs that have followed one.
+bool isDraining();
 // Whether the engine has nothing that could come between the ticks and jobs of the program.
 bool isIdle();
 }

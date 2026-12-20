@@ -844,8 +844,6 @@ BINDING(askPlugins) {
   BunString asked = Bun::toString(name), importer = Bun::toString(from);
   RELEASE_AND_RETURN(scope, JSValue::decode(Bun__StaticTier__askPlugins(realm, &asked, &importer, kind)));
 }
-// Whether JavaScript is below the native code that has called the caller.
-BINDING(isNested) { return JSC::jsBoolean(JSC::vmEntryRecord(realm->vm().topEntryFrame)->prevTopEntryFrame()); }
 // Resolving would look for `then` once more.
 BINDING(fulfill) { return downcast<JSC::JSPromise>(ARGUMENT(0))->fulfill(realm->vm(), ARGUMENT(1)), JSC::jsUndefined(); }
 // Likewise, `then` would read the promise's `constructor`.
@@ -887,7 +885,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   auto& vm = realm->vm();
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
-  X(connect) X(run) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(isNested) X(fulfill) X(weight) X(weaken) X(collect)
+  X(connect) X(run) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(ageTickQueue) X(loosen) X(wasmMemory)
   X(apply) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
@@ -958,6 +956,9 @@ static B host_has_other_zone(void) {
   return WTF::getTimeZoneOverride(zone), zone != BRIDGE.first_zone;
 }
 static i64 host_microtasks(void) { return !is_connected() ? -1 : BRIDGE.realm->microtaskQueue().size(); }
+INLINE Bun::JSNextTickQueue* tick_queue(void) { return is_connected() ? uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->m_nextTickQueue.get() : nullptr; }
+static B host_has_ticks(void) { return tick_queue() && !tick_queue()->isEmpty(); }
+static B host_runs_ticks(void) { return tick_queue() && tick_queue()->isRunning(); }
 // Whether a script of node:vm below the caller has run out of time.
 static B host_is_stopping(void) { return is_connected() && (BRIDGE.realm->vm().traps().needHandling(JSC::VMTraps::NeedTermination) || BRIDGE.realm->vm().hasTerminationRequest()); }
 // Arguments take no stack here, but as in the engine, a call whose arguments would not fit throws. Both stacks count.

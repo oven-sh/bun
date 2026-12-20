@@ -430,7 +430,7 @@ function runJob(job) {
 const awaitersOf = (promise, limit) => $c_dyn_awaits(promise, limit);
 function awaitingPositions(limit) {
   const positions = awaitersOf(runningJob, limit);
-  return isDraining ? [...listOnly(positions ?? []), 0] : positions;
+  return !reportsTick && (drains() || $c_host_runs_ticks()) ? [...listOnly(positions ?? []), 0] : positions;
 }
 /** An error that the system library makes in the event loop has no other frames. */
 function noteRejection(promise, reason) {
@@ -438,15 +438,21 @@ function noteRejection(promise, reason) {
     reason.$$awaiters ??= framesAwaiting(promise);
 }
 
-/** The engine's frames are left out, except the one that ends Bun's stack traces while jobs are drained. */
+/** From the first tick of a turn until no tick or job is left, Bun's stack traces have processTicksAndRejections. */
 let isDraining = false;
-function serveJob(isNested) {
-  const outer = isDraining;
-  try {
-    return ((isDraining = !!isNested), runAnnouncedJob());
-  } finally {
-    isDraining = outer;
-  }
+/** The engine has yet to go on with that. See "leaveTicks". */
+let hasLeftTicks = false;
+const drains = () => isDraining || hasLeftTicks;
+/** The error of a tick is reported outside of that frame. */
+let reportsTick = false;
+/** Bun only prints it for an error whose "stack" has been read. */
+function withoutTicks(frames) {
+  const start = frames.indexOf("\n    at processTicksAndRejections (native:");
+  return start < 0 ? frames : frames.slice(0, start) + frames.slice(frames.indexOf(")", start) + 1);
+}
+function framesOf(o, isReport) {
+  const frames = textOfFrames(o.$$frames, isReport);
+  return (o.$$awaiters && !withoutTicks(frames) && textOfFrames(o.$$awaiters, isReport)) || frames;
 }
 
 function complain(kind, value, what) {

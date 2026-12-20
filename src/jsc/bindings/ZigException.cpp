@@ -473,7 +473,7 @@ public:
     }
 };
 
-static void populateStackTraceFromText(StringView stack, ZigStackTrace& trace)
+static void populateStackTraceFromText(StringView stack, ZigStackTrace& trace, bool hidesTicks = false)
 {
     V8StackTraceIterator iterator(stack);
     const uint8_t frame_count = trace.frames_cap;
@@ -483,6 +483,9 @@ static void populateStackTraceFromText(StringView stack, ZigStackTrace& trace)
     iterator.forEachFrame([&](const V8StackTraceIterator::StackFrame& frame, bool& stop) -> void {
         // As populateStackTrace would.
         if (Bun__StaticTier__hasFrames() && (frame.sourceURL.isEmpty() || frame.sourceURL == "unknown"_s))
+            return;
+        // See is_noisy_builtin.
+        if (hidesTicks && frame.sourceURL == "native"_s && frame.functionName == "processTicksAndRejections"_s)
             return;
         ASSERT(trace.frames_len < frame_count);
         auto& current = trace.frames_ptr[trace.frames_len];
@@ -835,7 +838,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                     return;
                 }
                 if (!stack.isEmpty()) {
-                    populateStackTraceFromText(stack, except.stack);
+                    populateStackTraceFromText(stack, except.stack, Bun__StaticTier__hasFrames());
 
                     if (except.stack.frames_len > 0) {
                         getFromSourceURL = false;

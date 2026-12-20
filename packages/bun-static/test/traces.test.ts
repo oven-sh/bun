@@ -38,3 +38,19 @@ for (const [name, modes, exitCode] of [
       const { stdout, stderr } = await run(process.execPath, name);
       expect(await run(exe)).toEqual({ stdout, stderr, exitCode });
     });
+
+test.concurrent.skipIf(!hasTier)("ticks and the jobs behind them have Bun's frame, whoever runs them", async () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), "bun-static-traces-"));
+  const exe = join(directory.path, "program");
+  const build = await run(process.execPath, "../../cli.ts", "ticks.mjs", "-o", exe, "--check", "--without=inference");
+  expect(build).toMatchObject({ stderr: [], exitCode: 0 });
+  const chains = ["call job", "job call job", "tick call job", "tick job call job", "tick job otherTick call job"];
+  const starts = ["timeouts", "immediates", "socket", "http"].flatMap(name => chains.map(chain => [chain, name]));
+  for (const args of [["never"], ["first"], ...starts]) {
+    const { stdout, stderr } = await run(process.execPath, "ticks.mjs", ...args);
+    expect(stderr[0]).toBe("error: uncaught");
+    expect({ args, ...(await run(exe, ...args)) }).toEqual({ args, stdout, stderr, exitCode: 1 });
+  }
+  expect((await run("env", "BUN_STATIC_STATS=1", exe, "never")).stderr).not.toContain("starting the engine");
+  expect((await run("env", "BUN_STATIC_STATS=1", exe, "first", "stat")).stderr).toContain("starting the engine");
+});

@@ -315,6 +315,9 @@ static bool isHeld, hasSources, isWatched, firesTimeouts, hasFailed, hasDueImmed
 
 bool isIdle() { return !Bun__hasJobsForCheckpoint(realm) && !Bun__isNextTickQueueNew(); }
 
+static bool drains;
+bool isDraining() { return drains; }
+
 void finishJobs()
 {
     // The first tick of all does not wait for them.
@@ -336,6 +339,7 @@ void wakeAt(double due, unsigned news)
     firstDue = due, hasSources = news & ExpectsEvents, hasDueImmediates = news & HasDueImmediates;
     if (news & IsAmongJobs)
         isAmongJobs = true;
+    drains = news & IsDraining;
     if (news & IsAmongImmediates)
         Bun__StaticTier__queueImmediates(true);
     if (news & HasNewImmediates)

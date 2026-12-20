@@ -11,6 +11,7 @@
 #include "BunSignalActions.h"
 #include "BunString.h"
 #include "ErrorCode.h"
+#include "JSNextTickQueue.h"
 #include "ErrorStackTrace.h"
 #include "JS2Native.h"
 #include <bitset>
@@ -36,7 +37,6 @@
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/TypedArrayController.h>
-#include <JavaScriptCore/VMEntryRecord.h>
 #include <JavaScriptCore/VMInlines.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/WeakInlines.h>

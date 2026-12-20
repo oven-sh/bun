@@ -649,7 +649,6 @@ function callMethod(collection, name, a, b) {
   return collection.size;
 }
 const beforeRejection = () => {};
-const serveJob = isNested => runAnnouncedJob();
 const beforeServing = request => {};
 function serve(request, values) {
   "use shared";
@@ -657,7 +656,7 @@ function serve(request, values) {
   const [o, name, value] = values;
   switch (request) {
     case Op.JOB:
-      return serveJob(o);
+      return runAnnouncedJob();
     case Op.TICK:
       return runAnnouncedTick();
     case Op.TIMER:

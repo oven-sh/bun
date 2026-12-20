@@ -53,6 +53,7 @@ export const SHORTCUT_FRAMES = `forEach some every find findIndex findLast findL
 /** The number of a frame that is never shown. See parts/tails.ts. */
 export const NO_TAIL_CALL = SHORTCUT_FRAMES.push([{ name: "", flags: UNSEEN | BUILTIN, end: 0 }, placeAt(0)]);
 const ADDED = "internal:system";
+const TICKS: FrameOwner = { name: "processTicksAndRejections", flags: BUILTIN | WRITTEN_IN_JS, end: 0 };
 const IN_JAVASCRIPT =
   /^(forEach|map|filter|some|every|find\w*|reduce\w*|flatMap|at|from|fromAsync|fromEntries|groupBy|try|Promise)$/;
 
@@ -180,7 +181,7 @@ export class FrameTable {
       const file = system?.files[before + 1]?.[1] ?? (system ? ADDED : "internal:static");
       return { file, line: line + 1 - (lastLines[before] ?? 0), column: position - starts[line] + 1 };
     };
-    this.add(0, [[{ name: "processTicksAndRejections", flags: BUILTIN | WRITTEN_IN_JS, end: 0 }, placeAt(0)]]);
+    this.add(0, [[TICKS, placeAt(0)]]);
   }
   addShortcuts() {
     SHORTCUT_FRAMES.forEach((frame, n) => this.add(n + 1, [frame]));
@@ -195,7 +196,10 @@ export class FrameTable {
     out.text((!owner.callee && owner.given) || owner.name);
     return (owner.record = { table: this, file, at }).at;
   }
-  #originOf({ flags, file = "" }: FrameOwner, place: number): Origin | null {
+  #originOf(owner: FrameOwner, place: number): Origin | null {
+    const { flags, file = "" } = owner;
+    // See initializeNextTickQueue in src/js/builtins.
+    if (owner === TICKS) return { file, line: 7, column: 39 };
     if (flags & (BUILTIN | UNSEEN)) return { file, line: flags & WRITTEN_IN_JS || file ? 1 : 0, column: 11 };
     const position = positionOf(place);
     return position === NOWHERE ? { file: "", line: 1, column: flags & DERIVED ? 28 : 11 } : this.#find(position);

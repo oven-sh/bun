@@ -282,18 +282,57 @@ function runUnannouncedJobs() {
 }
 const weakTargetOf = o => SYSTEM_HOOKS.weakTargetOf?.(o);
 const beforeHandOver = () => void $c_dyn_stop_jobs();
+function runTick() {
+  try {
+    ((runningJob = $shift(ticks)), runningJob());
+  } catch (error) {
+    reportTick(error);
+  }
+  runningJob = undefined;
+  $c_dyn_enter(undefined);
+}
+function reportTick(error) {
+  "use rare";
+  const outer = reportsTick;
+  try {
+    ((reportsTick = true), report(error));
+  } finally {
+    reportsTick = outer;
+  }
+}
+function runAnnouncedTick() {
+  (announcedTicks--, (hasTicked = true));
+  if (ticks.length) runInOwnContext(runTick);
+}
+/** An empty tick makes the engine run the remaining jobs in processTicksAndRejections too. Returns whether they have to pass other ticks first. */
+function leaveTicks(isAmongJobs) {
+  "use shared";
+  if (!isDraining || (!jobs.length && $c_host_microtasks() <= 0)) return isAmongJobs;
+  const hasTicks = ticks.length > 0 || $c_host_has_ticks();
+  if (isAmongJobs || !hasTicks) ((hasLeftTicks = true), $push(ticks, () => void (hasLeftTicks = false)));
+  return isAmongJobs && hasTicks;
+}
 /** Whether the engine has taken the lead in a job. The other jobs then come before the ticks. */
 let tookLeadInJob = false;
 function finishTurn(keepsRejections) {
   "use shared";
+  const wasDraining = isDraining;
+  try {
+    drainQueues(keepsRejections, wasDraining);
+  } finally {
+    isDraining = wasDraining;
+  }
+}
+function drainQueues(keepsRejections, wasDraining) {
   do {
-    while (ticks.length && !engineLeads) ((hasTicked = true), runReporting($shift(ticks)));
-    if (engineLeads) return;
+    while (ticks.length && !engineLeads) ((hasTicked = isDraining = true), runTick());
+    if (engineLeads) return leaveTicks(false);
     const outer = isInJob;
     isInJob = true;
     while (jobs.length && !engineLeads && !hasFirstTick()) runSomeJobs();
     isInJob = outer;
-    if (engineLeads) return ((tookLeadInJob = true), runJobsEarly(loaderJobs));
+    if (engineLeads) return ((tookLeadInJob = true), runJobsEarly(loaderJobs), leaveTicks(true));
+    if (!ticks.length) isDraining = wasDraining;
     for (
       let n = ticks.length || keepsRejections ? 0 : rejections.length;
       n > 0 && rejections.length && !engineLeads;
@@ -314,15 +353,6 @@ function runDeferred() {
 }
 /** The tick of a job comes after all jobs. */
 const deferInEngine = () => queueMicrotask(() => process.nextTick(runDeferred));
-/** The jobs have the same stack as when the engine runs them for the caller. */
-function finishNestedTurn() {
-  const outer = isDraining;
-  try {
-    return ((isDraining = true), engineLeads ? finishAlone() : (finishTurn(true), tookLeadInJob));
-  } finally {
-    isDraining = outer;
-  }
-}
 function newTimer(given, delay, repeats) {
   "use shared";
   const context = $c_dyn_context();
@@ -399,13 +429,18 @@ let isUndisturbed = false;
 /** As finishTurn, for as long as the order is the same without the engine. That reports the rejections, and knows whether a tick is the first. */
 function finishAlone() {
   "use shared";
-  while (isAlone && !hasFirstTick() && ticks.length + jobs.length > 0) {
-    while (ticks.length && isAlone) runReporting($shift(ticks));
-    if (!isAlone) break;
-    while (jobs.length && isAlone && !hasFirstTick()) runSomeJobs();
-    if (!isAlone || hasFirstTick()) return true;
+  const wasDraining = isDraining;
+  try {
+    while (isAlone && !hasFirstTick() && ticks.length + jobs.length > 0) {
+      while (ticks.length && isAlone) ((isDraining = true), runTick());
+      if (!isAlone) return leaveTicks(false);
+      while (jobs.length && isAlone && !hasFirstTick()) runSomeJobs();
+      if (!isAlone || hasFirstTick()) return leaveTicks(true);
+    }
+    return false;
+  } finally {
+    isDraining = wasDraining;
   }
-  return false;
 }
 const noteIdle = isIdle => void (isAlone = isIdle && !announcedJobs && !announcedTicks);
 function finishEngineTurn(isAmongJobs = finishAlone()) {
@@ -561,6 +596,7 @@ const Guest = {
   HAS_NEW_IMMEDIATES: 8,
   IS_AMONG_JOBS: 16,
   IS_AMONG_IMMEDIATES: 32,
+  IS_DRAINING: 128,
 };
 const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4 };
 let hasJoined = false;
@@ -574,6 +610,7 @@ function beforeSwitch() {
   if (holds + heldTimers > 0) guestNews |= Guest.KEEPS_ALIVE;
   if (eventSources > 0) guestNews |= Guest.EXPECTS_EVENTS;
   if (dueImmediates > 0) guestNews |= Guest.HAS_DUE_IMMEDIATES;
+  if (drains() && !reportsTick) guestNews |= Guest.IS_DRAINING;
   $c_host_wake(timeouts.length ? $at(timeouts, 0).$$due : Infinity, guestNews);
   ((guestNews = 0), (isAlone = isUndisturbed = false));
 }
@@ -722,7 +759,8 @@ const SYSTEM = {
   /** Runs the ticks and the promise jobs in the middle of a turn. */
   runJobs() {
     const outer = $c_dyn_context();
-    const isAmongJobs = ($c_dyn_enter(undefined), finishNestedTurn());
+    $c_dyn_enter(undefined);
+    const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(true), tookLeadInJob);
     // One of them may have started it.
     if (engineLeads) finishEngineTurn(isAmongJobs);
     $c_dyn_enter(outer);

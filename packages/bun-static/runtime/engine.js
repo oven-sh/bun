@@ -1631,7 +1631,7 @@ function bridge(roots, units, open) {
     (OPERATIONS.prepareTicks(), originalNextTick(f), (hasTicked = true));
   }
   let earlyJobs = 0;
-  const runJob = () => void (earlyJobs = earlyJobs ? earlyJobs - 1 : request(Op.JOB, binding.isNested()) + earlyJobs);
+  const runJob = () => void (earlyJobs = earlyJobs ? earlyJobs - 1 : request(Op.JOB) + earlyJobs);
   const runTick = () => request(Op.TICK);
   let checksRejections = false;
   const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));

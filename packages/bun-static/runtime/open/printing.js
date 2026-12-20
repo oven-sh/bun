@@ -101,8 +101,8 @@ Object.assign(SYSTEM, {
   factsOfTimer: timer => [timer.$$delay < 0 ? "Immediate" : "Timeout", timer.$$number, timer.$$repeats],
   /** That of an error which the prelude has thrown for Bun. */
   codeOf: error => ($hasOwn(error, "$$errorCode") ? error.$$errorCode : undefined),
-  /** The lines that its "stack" will have, if it has none yet. */
-  unreadFrames: error => (lacksStack(error) ? framesOf(error, 0) : undefined),
+  /** The lines to print, if it has no "stack" yet. */
+  unreadFrames: error => (lacksStack(error) ? withoutTicks(framesOf(error, 0)) : undefined),
   /** Gives it "sourceURL", "line" and "column", as reading its "stack" does in Bun. */
   placeOf(error) {
     const place = $create(null);
@@ -111,6 +111,6 @@ Object.assign(SYSTEM, {
   },
   framesAbove(f) {
     const o = $create(null);
-    return (noteFrames(o, traceLimit(), f), framesOf(o, 0));
+    return (noteFrames(o, traceLimit(), f), withoutTicks(framesOf(o, 0)));
   },
 });

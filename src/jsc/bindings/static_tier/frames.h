@@ -356,9 +356,12 @@ static P dyn_sites(P list) {
 // An error of the engine has frames of the bridge where those of static code belong. This runs on the engine's stack, and so stays out of the static heap.
 
 INLINE const JSC::Identifier& trace_name(JSC::VM& vm) { return WebCore::builtinNames(vm).bunNativePtrPrivateName(); }
+static B host_runs_ticks(void);
 static String waiting_returns(void) {
   WTF::Vector<u32, 64> keys;
   each_return(depth_for(10), [&](u32 pc, u64) { keys.append(pc); }, (u64*)programStack + SAVED_FRAME);
+  // As "awaitingPositions" in open/parts.js.
+  if (program.parts && (Natives::Guest::isDraining() || host_runs_ticks())) keys.append(0);
   return std::span { (const Latin1Character*)keys.span().data(), 4 * keys.size() };
 }
 // When it first crosses. `is_new`: the request that is being answered may have made it.
@@ -374,6 +377,8 @@ static String with_static_frames(JSC::JSObject* error, const String& stack, u32 
     if (is_of_bridge(StringView(stack).substring(at, to - at))) end = at, kept = count;
   JSC::JSValue noted = error && error->isErrorInstance() ? error->getDirect(error->vm(), trace_name(error->vm())) : JSC::JSValue();
   String keys = noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+  // Unless the engine's frames are cut off, they have processTicksAndRejections already.
+  if (end == stack.length() && keys.endsWith(StringView("\0\0\0\0"_span8))) keys = keys.left(keys.length() - 4);
   StringBuilder out { OverflowPolicy::RecordOverflow };
   out.append(StringView(stack).left(end));
   auto text = [](const u8* at) { u32 length = next_number(at); return String::fromUTF8ReplacingInvalidSequences(std::span { (const char8_t*)at, length }); };

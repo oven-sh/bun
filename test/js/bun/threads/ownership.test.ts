@@ -77,7 +77,7 @@ function testCases(command: () => string[]) {
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
 
-test("a Thread ends though the ShadowRealm of its download is collected", async () => {
+test.concurrent("a Thread ends though the ShadowRealm of its download is collected", async () => {
   const code = `
     const start = controller => controller.enqueue("a");
     using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });
@@ -87,6 +87,27 @@ test("a Thread ends though the ShadowRealm of its download is collected", async 
         await new Promise(done => new ShadowRealm().evaluate(download)(server.url.href, done));
         await Bun.sleep(1);
         Bun.gc(true);
+      }).asyncJoin();
+    }
+    console.log("ok");`;
+  expect(await run([bunExe(), "--useJSThreads", "-e", code])).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a Thread ends though the ShadowRealm of its S3 download is collected and not yet swept", async () => {
+  const code = `
+    import { fullGC } from "bun:jsc";
+    const start = controller => controller.enqueue(new Uint8Array(4 << 20));
+    const fetch = () => new Response(new ReadableStream({ start }));
+    using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
+    function download(endpoint, done) {
+      const client = new Bun.S3Client({ endpoint, bucket: "b", accessKeyId: "a", secretAccessKey: "s" });
+      client.file("file").stream().getReader().read().then(() => done());
+    }
+    for (let i = 0; i < 20; i++) {
+      await new Thread(async () => {
+        await new Promise(done => new ShadowRealm().evaluate("(" + download + ")")(server.url.href, done));
+        const socket = { data() {}, close: () => fullGC() };
+        (await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket })).unref();
       }).asyncJoin();
     }
     console.log("ok");`;

@@ -4393,8 +4393,7 @@ fn transpile_file<const DATA_ONLY: bool>(
             // The hooks are to see `require("fs")` as it was written.
             && !jsc_vm.has_module_hooks.get()
             // Node.js runs no tick while it imports one.
-            && !((lr.path.text.ends_with(b".cjs") || lr.path.text.starts_with(b"data:"))
-                && crate::cli::node_options::is_node())
+            && !(lr.path.text.ends_with(b".cjs") && crate::cli::node_options::is_node())
             // With the Node compile cache enabled, transpile on-thread so the
             // fetch hook sees every module.
             && !bun_jsc::node_compile_cache::is_enabled()

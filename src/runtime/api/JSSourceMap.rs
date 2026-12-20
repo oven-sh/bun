@@ -228,7 +228,9 @@ fn parse_map(
         text: mappings.slice(),
         position: 0,
     };
-    entries.reserve(mappings.count_segments());
+    // The count is too high for malformed text.
+    const MAX_RESERVED_ENTRIES: usize = 1 << 20;
+    entries.reserve(mappings.count_segments().min(MAX_RESERVED_ENTRIES));
 
     let (mut source, mut original_line, mut original_column, mut name) = (0.0, 0.0, 0.0, 0.0);
     loop {

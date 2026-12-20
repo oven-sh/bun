@@ -1398,6 +1398,22 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  // JSX only drops spaces, tabs and line breaks.
+  test("JSX text that only has other whitespace stays", async () => {
+    const rows = [
+      ["a = (\n  <b>\n    \u00a0\n  </b>\n);\n", "a = <b>\u00a0</b>;\n"],
+      ["a = <b>\n\u00a0\u00a0</b>;\n", "a = <b>\u00a0\u00a0</b>;\n"],
+      ["a = <b>\u2028</b>;\n", "a = <b>\u2028</b>;\n"],
+      ["a = <b>\n\u3000\n</b>;\n", "a = <b>\u3000</b>;\n"],
+      ["a = <b>\n  \n</b>;\n", "a = <b></b>;\n"],
+    ];
+    const names = rows.map((_, index) => `${index}.jsx`);
+    const texts = Object.fromEntries(rows.map(([text], index) => [names[index], text]));
+    const result = await format(texts, [], { reads: names });
+    expect(result.files).toEqual(Object.fromEntries(rows.map(([, printed], index) => [names[index], printed])));
+    expect(result.exitCode).toBe(0);
+  });
+
   // An object type that doesn't fit breaks, and one that's broken in the source stays broken. Prettier 3.9.9 and oxfmt
   // 0.72 put a function's only parameter on its own line unless the return type is already broken in the source, so
   // they print

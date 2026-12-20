@@ -2,6 +2,7 @@
 
 use core::cell::Cell;
 
+use super::performance::Performance;
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsStructure, JsWrapper, Result, to_js};
 use crate::generated_bindgen::event::{EventInit, EventName, js_Event as js};
 use crate::{JSArray, JSAtomString, JSObject};
@@ -26,6 +27,7 @@ const AT_TARGET: u16 = 2;
 
 pub struct Event {
     flags: Cell<Flags>,
+    time_stamp: f64,
 }
 
 pub(crate) type EventType<'a> = JsLocal<'a, JSAtomString>;
@@ -39,6 +41,7 @@ impl Event {
         flags.set(Flags::COMPOSED, composed);
         Self {
             flags: Cell::new(flags),
+            time_stamp: Performance::now(),
         }
     }
 
@@ -46,6 +49,7 @@ impl Event {
     pub(super) fn trusted() -> Self {
         Self {
             flags: Cell::new(Flags::TRUSTED),
+            time_stamp: Performance::now(),
         }
     }
 
@@ -161,7 +165,7 @@ impl Event {
     }
 
     pub(crate) fn get_time_stamp(&self) -> f64 {
-        0.0
+        self.time_stamp
     }
 
     pub(crate) fn get_return_value(&self) -> bool {

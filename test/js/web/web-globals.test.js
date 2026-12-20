@@ -315,6 +315,14 @@ test("MessageEvent", () => {
   expect(called).toBe(true);
 });
 
+test("Event.timeStamp is the time the event was created", () => {
+  const before = performance.now();
+  const event = new Event("event");
+  const after = performance.now();
+  expect(event.timeStamp).toBeGreaterThanOrEqual(before);
+  expect(event.timeStamp).toBeLessThanOrEqual(after);
+});
+
 test.each([Event, CustomEvent, ErrorEvent, CloseEvent, MessageEvent].map(C => [C.name, C]))(
   "new %s() without a type throws ERR_MISSING_ARGS",
   (_, C) => {

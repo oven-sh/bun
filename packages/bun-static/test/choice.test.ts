@@ -245,6 +245,13 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       query.escape = function second() {};
       console.log(resolve.name, namespaces[0].resolve.name, namespaces[1].escape.name, (await import("querystring")).escape.name);`,
     ],
+    [
+      "process inherits the methods of its emitter",
+      "main.mjs",
+      `process.on = () => "own";
+      console.log(process.on(), Object.keys(process).includes("on"), delete process.on, Object.hasOwn(process, "once"));
+      process.on("exit", () => console.log(Object.getPrototypeOf(process).on === process.on));`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

@@ -492,16 +492,25 @@ fn template_with_a_segment_in_front_takes_payload_segments_and_cuts() {
 
 #[test]
 fn template_with_an_occupied_segment_in_front_has_no_cuts() {
-    for shape in SegmentInFront::ALL {
-        let (mut original, _) = with_segment_in_front(&toy(), shape);
-        original[4096 - 8] = b'X';
-        let cut = text_pages(&toy(), 2..4);
-        assert_no_cuts(&original, 0x1000, NoCutReason::HeaderRoomExhausted);
-        assert_remove_error(&original, &[cut], ImageError::HeaderRoomExhausted);
-        let mut reserved = original.clone();
-        assert_eq!(reserve_payload_segments(&mut reserved), Ok(false));
-        assert!(reserved == original);
-    }
+    for_each_toy(|linked| {
+        let alignment = cut_model(linked).alignment;
+        for shape in SegmentInFront::ALL {
+            let (free, _) = with_segment_in_front(linked, shape);
+            let mut original = free.clone();
+            original[4096 - 8] = b'Z';
+            let cut = text_pages(linked, 2..4);
+            assert_no_cuts(&original, alignment, NoCutReason::HeaderRoomExhausted);
+            assert_remove_error(&original, &[cut], ImageError::HeaderRoomExhausted);
+            let mut reserved = original.clone();
+            assert_eq!(reserve_payload_segments(&mut reserved), Ok(false));
+            assert!(reserved == original);
+
+            // The table grows in the first 4096 bytes on every page size: what lies behind them is not in its way.
+            let mut behind = free.clone();
+            behind[4096] = b'Z';
+            assert_eq!(cut_model(&behind).max_cuts(), cut_model(&free).max_cuts());
+        }
+    });
 }
 
 #[test]

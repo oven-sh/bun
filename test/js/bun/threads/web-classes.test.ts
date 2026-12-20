@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { names } from "./web-classes-fixture.js";
@@ -40,6 +40,33 @@ describe("bun --useJSThreads", () => {
   ])("%s", async (_, code) => {
     const cmd = [bunExe(), "--useJSThreads", "-e", `${code}; console.log("done")`];
     expect(await run(cmd, { BUN_JSC_validateCellLocks: "1" })).toEqual(passed);
+  });
+
+  // An outdated stat is too rare to wait for, so the Threads find another file at the same path.
+  // A container's seccomp filter can refuse unshare().
+  const canUnshare = isLinux && !/Seccomp:\s*2/.test(readFileSync("/proc/self/status", "utf8"));
+  test.skipIf(!canUnshare)("the size of a Bun.file() is not what another thread has seen", async () => {
+    const code = `
+      const CLONE_FS = 0x200;
+      const { unshare, chdir } = require("bun:ffi").dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        unshare: { args: ["int"], returns: "int" },
+        chdir: { args: ["ptr"], returns: "int" },
+      }).symbols;
+      await Bun.write("file", "new text");
+      await Bun.write("old/file", "text");
+      const [file, state] = [Bun.file("/proc/thread-self/cwd/file"), { started: 0, isOver: false }];
+      const old = Buffer.from(path.resolve("old") + "\\0");
+      const ask = whole => {
+        assert.deepEqual([unshare(CLONE_FS), chdir(old)], [0, 0]);
+        Atomics.add(state, "started", 1);
+        while (!Atomics.load(state, "isOver")) whole.slice().size;
+      };
+      for (let i = 0; i < 3; i++) new Thread(ask, file.slice());
+      while (Atomics.load(state, "started") < 3) await Bun.sleep(1);
+      for (const end = performance.now() + 1000; performance.now() < end;) assert.equal(file.slice().size, 8);
+      Atomics.store(state, "isOver", true);
+      console.log("done");`;
+    expect(await run([bunExe(), "--useJSThreads", "-e", code], { BUN_JSC_jsThreadCarriers: "8" })).toEqual(passed);
   });
 
   // The reader has to lose its core to the writer between two loads, and only ASAN notices.

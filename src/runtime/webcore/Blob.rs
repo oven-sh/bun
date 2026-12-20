@@ -1580,28 +1580,7 @@ impl BlobExt for Blob {
             }
             // What was asked for. The file may have changed since somebody looked at it.
             store::Data::File(_) if self.is_file_slice.get() && self.size.get() != MAX_SIZE => {}
-            store::Data::File(file) => {
-                if file.seekable().is_none() {
-                    resolve_file_stat(file);
-                }
-
-                let (seekable, store_size) = (file.seekable(), file.max_size());
-                if seekable.is_some() && store_size != MAX_SIZE {
-                    let offset = self.offset.get();
-                    self.offset.set(store_size.min(offset));
-                    let available = store_size - self.offset.get();
-                    self.size.set(window_size(self.size.get(), available));
-                    return;
-                }
-
-                // For non-seekable files (pipes, FIFOs), the size is genuinely
-                // unknown — leave it as max_size so that stream readers don't
-                // treat it as an empty file.
-                if seekable == Some(false) {
-                    return;
-                }
-                self.size.set(0);
-            }
+            store::Data::File(file) => resolve_size_of_file(self, file, file.seekable().is_none()),
             store::Data::S3(_) => self.size.set(0),
         }
     }
@@ -1609,9 +1588,10 @@ impl BlobExt for Blob {
     /// For the stream of a body, which ends there: also a slice ends where the file does now.
     fn resolve_size_for_stream(&self) {
         if self.size.get() == MAX_SIZE {
-            update_file_stat(self);
+            resolve_current_size(self);
+        } else {
+            self.resolve_size();
         }
-        self.resolve_size();
         if self.is_file_slice.get()
             && let Some(size @ 1..) = size_on_disk(self)
         {
@@ -4521,8 +4501,7 @@ fn ask_for_size(blob: &Blob) -> f64 {
         if blob.is_s3() {
             return f64::NAN;
         }
-        update_file_stat(blob);
-        blob.resolve_size();
+        resolve_current_size(blob);
         if blob.size.get() == MAX_SIZE && blob.store.get().is_some() {
             return f64::INFINITY;
         } else if blob.size.get() == 0
@@ -4740,18 +4719,38 @@ fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
 }
 
 /// The store of a `Bun.file()` that the program keeps only knows what the file had when somebody looked at it first.
-fn update_file_stat(blob: &Blob) {
-    if let Some(store::Data::File(file)) = blob.store().map(|store| &store.data)
-        && file.seekable() == Some(true)
-    {
-        resolve_file_stat(file);
+fn resolve_current_size(blob: &Blob) {
+    match blob.store().map(|store| &store.data) {
+        Some(store::Data::File(file)) => {
+            resolve_size_of_file(blob, file, file.seekable() != Some(false));
+        }
+        _ => blob.resolve_size(),
     }
 }
 
-/// resolve file stat like size, last_modified
-fn resolve_file_stat(file: &store::File) {
+fn resolve_size_of_file(blob: &Blob, file: &store::File, should_stat: bool) {
+    let found = should_stat.then(|| resolve_file_stat(file)).flatten();
+    let (seekable, store_size) = (file.seekable(), found.unwrap_or_else(|| file.max_size()));
+    if seekable.is_some() && store_size != MAX_SIZE {
+        blob.offset.set(store_size.min(blob.offset.get()));
+        let available = store_size - blob.offset.get();
+        blob.size.set(window_size(blob.size.get(), available));
+        return;
+    }
+
+    // For non-seekable files (pipes, FIFOs), the size is genuinely
+    // unknown — leave it as max_size so that stream readers don't
+    // treat it as an empty file.
+    if seekable == Some(false) {
+        return;
+    }
+    blob.size.set(0);
+}
+
+/// Caches the mode, size and time. Returns the size, which another thread may replace with an older one in the cache.
+fn resolve_file_stat(file: &store::File) -> Option<SizeType> {
     // the file may not exist yet. That's okay.
-    let Ok(stat) = stat_file(file) else { return };
+    let stat = stat_file(file).ok()?;
     let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
         ((stat.st_size.max(0)) as u64) as SizeType
     } else {
@@ -4759,6 +4758,7 @@ fn resolve_file_stat(file: &store::File) {
     };
     file.set_stat(stat.st_mode as bun_sys::Mode, max_size);
     file.set_last_modified(stat_to_js_mtime(&stat));
+    Some(max_size)
 }
 
 /// Whether a second Blob over `store` reads the same bytes from the start.

@@ -1,15 +1,14 @@
 use bun_sema::bind::{CodeUnit, ScopeId, SymbolId};
 use bun_sema::check::aot::ClassRef;
 use bun_sema::hir::{Flags, FnId, FnKind, MemberId, MemberKind};
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 
 use super::{Context, Parts, Placements};
 use crate::ir::FunctionKey;
 use crate::ir::generated::FunctionFlags;
 use crate::lower::captures::Capture;
 use crate::lower::scope::analysis::{
-    FunctionSummary, GroupedList, LoopStores, ScopeAnalysis, StoresUnderHandlers, find_by_key,
-    sort_unique,
+    FunctionSummary, GroupedList, LoopStores, ScopeAnalysis, StoresUnderHandlers, sort_unique,
 };
 use crate::lower::scope::walk::ArgumentRead;
 use crate::lower::scope::{

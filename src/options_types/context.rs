@@ -41,6 +41,8 @@ pub struct ContextData {
 
     pub preloads: Vec<Box<[u8]>>,
     pub has_loaded_global_config: bool,
+    /// The bunfig.toml file that `args.define` comes from.
+    pub file_with_defines: Option<Box<[u8]>>,
     /// Where the process started, if a relative `--cwd` changed its directory. Parsing the same arguments again gives the same result only from here.
     pub original_cwd: Option<Box<[u8]>>,
 }
@@ -84,6 +86,7 @@ impl ContextData {
             no_exit_on_error: false,
             preloads: Vec::new(),
             has_loaded_global_config: false,
+            file_with_defines: None,
             original_cwd: None,
         }
     }
@@ -136,6 +139,8 @@ pub struct BundlerOptions {
     pub footer: Box<[u8]>,
     pub output: crate::output_options::OutputOptions,
     pub css_chunking: bool,
+    /// The values of `--css-target`.
+    pub css_target: Vec<Box<[u8]>>,
     /// `None`: the target's default (`bun_bundler::options::default_min_chunk_size`).
     pub min_chunk_size: Option<u64>,
     pub module_preload: bool,
@@ -202,7 +207,7 @@ impl Default for BundlerOptions {
             ignore_dce_annotations: false,
             tree_shaking: bundle_enums::TreeShaking::WhenBundling,
             emit_dce_annotations: true,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             output_format: bundle_enums::Format::Esm,
             bytecode: false,
             bytecode_depth: u32::MAX,
@@ -212,6 +217,7 @@ impl Default for BundlerOptions {
             footer: Box::default(),
             output: Default::default(),
             css_chunking: false,
+            css_target: Vec::new(),
             min_chunk_size: None,
             module_preload: true,
             bake: false,

@@ -136,13 +136,9 @@ pub fn matches(list: &[u8], hostname: &[u8], port: u16) -> bool {
             if strings::eql_case_insensitive_ascii(hostname, entry_host, true) {
                 return true;
             }
-        } else if hostname.len() > entry_host.len()
-            && hostname[hostname.len() - entry_host.len() - 1] == b'.'
-            && strings::eql_case_insensitive_ascii(
-                &hostname[hostname.len() - entry_host.len()..],
-                entry_host,
-                true,
-            )
+        } else if let Some(at) = hostname.len().checked_sub(entry_host.len())
+            && let ([.., b'.'], suffix) = hostname.split_at(at)
+            && strings::eql_case_insensitive_ascii(suffix, entry_host, true)
         {
             return true;
         }

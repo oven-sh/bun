@@ -490,6 +490,8 @@ Standalone executables can automatically load configuration files from the direc
 - **`tsconfig.json`** and **`package.json`** loading is **disabled** — these are typically only needed at development time, and the bundler already uses them when compiling
 - **`.env`** and **`bunfig.toml`** loading is **enabled** — these often contain runtime configuration that may vary per deployment
 
+The executable doesn't set `NODE_ENV`. Set it to `production` when you run it, for `.env.production` and for packages it loads from disk.
+
 [`--aot`](/compiler/compatibility#config-files), the default of `bun compile`, disables `.env` and `bunfig.toml` too.
 
 <Note>
@@ -939,6 +941,8 @@ bun build --compile ./index.ts --outfile mycli
 
 In the compiled executable, the embedded database is read-write. Because the database is stored in memory, all changes are lost when the executable exits.
 
+If the database is in WAL mode, the embedded copy includes the commits that are still in its `-wal` file. An import with `type: "file"` embeds the database file exactly as it is on disk, except with `--aot`, which adds those commits to every database that it embeds.
+
 ### Embed N-API Addons
 
 You can embed `.node` files into executables.
@@ -951,7 +955,7 @@ console.log(addon.hello());
 
 If you're using `@mapbox/node-pre-gyp` or similar tools, require the `.node` file directly, or it won't bundle correctly.
 
-Some addons load a shared library that ships beside them, like `sharp` and `libvips`. With `--aot`, embed the folder that holds both:
+Some addons load a shared library that ships in another file. With `--aot`, the library is embedded if the package names it, with `require.resolve()` or an import, as newer versions of `sharp` do. If an addon doesn't find its library, embed the folder that holds both:
 
 ```bash terminal icon="terminal"
 bun build --compile --aot ./index.ts --asset node_modules/@img --outfile mycli

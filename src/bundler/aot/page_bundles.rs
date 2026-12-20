@@ -178,6 +178,7 @@ fn run<'h>(
     bundle.fail_if_no_entry_points()?;
 
     bundle.scan_for_secondary_paths();
+    bundle.bundle_source_phase_imports()?;
     bundle.disambiguate_pretty_paths();
     bundle.process_server_component_manifest_files()?;
     bundle.generate_js_stubs_for_css()?;
@@ -203,7 +204,7 @@ fn run<'h>(
 
     let manifests = write_page_manifests(bundle, &linker.graph, &chunks, &output_files, pages)?;
     let inputs = match lists_inputs {
-        true => list_inputs_of_pages(&linker, &chunks, entry_point),
+        true => list_inputs_of_pages(&linker, &chunks, &output_files, entry_point),
         false => Vec::new(),
     };
     Ok(PageOutputs {

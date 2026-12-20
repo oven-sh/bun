@@ -672,6 +672,7 @@ describe("bundler", () => {
         outdir: "/out",
         target: "bun",
         define: { Defined: "defined" },
+        development: true,
         jsx: { runtime: "preserve" },
         splitting,
         minifySyntax: minify,
@@ -684,11 +685,34 @@ describe("bundler", () => {
       });
     }
 
+    // A tag with a lowercase name is an HTML element
+    itBundled("jsx/PreserveTagOfComponentInCase", {
+      files: {
+        "/index.jsx": /* jsx */ `
+          export function parameter(Card, kind) {
+            switch (kind) { default: function Card() {} return <Card />; }
+          }
+          export function local(kind) {
+            let Card = kind;
+            switch (kind) { default: function Card() {} return <Card />; }
+          }
+        `,
+      },
+      jsx: { runtime: "preserve" },
+      minifyIdentifiers: true,
+      onAfterBundle(api) {
+        expect(api.readFile("/out.js").match(/<\w/g)).toEqual([
+          expect.stringMatching(/[A-Z]/),
+          expect.stringMatching(/[A-Z]/),
+        ]);
+      },
+    });
+
     itBundled("jsx/PreserveInTsconfigStillCompiles", {
       files: { "/index.jsx": `use(<a />);`, "/tsconfig.json": `{ "compilerOptions": { "jsx": "preserve" } }` },
       external: ["react"],
       onAfterBundle(api) {
-        api.expectFile("/out.js").toContain(`jsxDEV("a"`);
+        api.expectFile("/out.js").toContain(`jsx("a"`);
       },
     });
 
@@ -930,11 +954,9 @@ describe("bundler", () => {
   describe("jsxSideEffects", () => {
     itBundled("jsx/sideEffectsIsTheOnlyFlag", {
       backend: "cli",
-      // Only --aot builds for production by default.
-      development: !!process.env.BUN_BUNDLER_TEST_AOT,
       files: {
         "/index.jsx": `<unused />;`,
-        "/node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = tag => console.log(tag);`,
+        "/node_modules/react/jsx-runtime.js": `export const jsx = tag => console.log(tag);`,
       },
       jsx: { sideEffects: true },
       run: { stdout: "unused" },
@@ -945,8 +967,8 @@ describe("bundler", () => {
       env: { NODE_ENV: undefined },
       files: {
         "/index.jsx": `<unused />;`,
-        "/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx" } }`,
-        "/node_modules/react/jsx-runtime.js": `export const jsx = tag => console.log(tag);`,
+        "/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "tiny" } }`,
+        "/node_modules/tiny/jsx-runtime.js": `export const jsx = tag => console.log(tag);`,
       },
       jsx: { sideEffects: true },
       run: { stdout: "unused" },
@@ -1504,6 +1526,13 @@ describe("bundler", () => {
       },
     });
 
+    test.each([`<li {...props} {key} />`, `<li {...props} key={key} />`])("Bun.Transpiler accepts %s", code => {
+      const transpiler = new Bun.Transpiler({ loader: "jsx", tsconfig: { compilerOptions: { jsx: "react" } } });
+      expect(transpiler.transformSync(`/** @jsxRuntime automatic */ export default ${code}`)).toMatch(
+        /\("li", \{\s+\.\.\.props,\s+key\s+\}/,
+      );
+    });
+
     // key-after-spread falls back to `createElement` from the bare JSX package,
     // which is a second synthesized JsxImport part. When the only reference is
     // inside a dead function, that import must go too.
@@ -1534,6 +1563,7 @@ describe("bundler", () => {
     // JSX that only appears under a compile-time-false branch is dropped by
     // define-DCE before tree-shaking runs. The synthesized import must follow.
     itBundled("jsx/AutoImportDroppedDefineDeadBranch", {
+      development: true,
       files: {
         "/index.tsx": /* tsx */ `
           if (process.env.DEBUG) {

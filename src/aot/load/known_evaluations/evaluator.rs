@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::strings;
 use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
 use super::{CodeBeside, EvaluatingCall, FoundText};
+use crate::load::contents::entry_points::is_relative_path;
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;
@@ -243,11 +244,6 @@ impl<'a, 's> Evaluator<'a, 's> {
 
     pub(super) fn into_unknown_imports(self) -> FxHashSet<ImportedName> {
         self.unknown_imports.into_inner()
-    }
-
-    pub(super) fn list_files_read(&self) -> Vec<Rc<[u8]>> {
-        let read = self.files.iter().filter(|(_, contents)| contents.is_some());
-        read.map(|(path, _)| Rc::clone(path)).collect()
     }
 
     pub(super) fn find_texts(&mut self, calls: &[EvaluatingCall]) -> (Vec<FoundText>, usize) {
@@ -820,12 +816,15 @@ impl<'a, 's> Evaluator<'a, 's> {
                 module.map_or(Value::Unknown, Value::Global)
             }
             Value::Global(Global::RequireResolve) => match args {
-                [Value::String(specifier)] if is_relative(specifier) => {
+                [Value::String(specifier)] if is_relative_path(specifier) => {
                     self.join_path(&parent_directory(self.beside.path).into(), specifier)
                 }
+                // What it answers has no ".." left: none of them leads out of the folder that a link leads to.
                 [Value::String(path)] if path.starts_with(b"/") => {
-                    self.whole_paths.insert(Rc::clone(path));
-                    Value::Path(Rc::clone(path))
+                    let below_root = bun_paths::without_leading_sep(&**path);
+                    let path: Rc<[u8]> = from_argument(b"/", below_root).into();
+                    self.whole_paths.insert(Rc::clone(&path));
+                    Value::Path(path)
                 }
                 _ => Value::Unknown,
             },
@@ -889,6 +888,11 @@ impl<'a, 's> Evaluator<'a, 's> {
                     true => (self.beside.read_file_at_whole_path)(path),
                     false => (self.beside.read_file)(path),
                 };
+                if let Some(contents) = &contents
+                    && let Some(note) = self.beside.note_file_read
+                {
+                    note(path, contents.len());
+                }
                 let contents = contents.filter(|it| std::str::from_utf8(it).is_ok());
                 let contents: Option<Rc<[u8]>> = contents.map(Rc::from);
                 let length = contents.as_ref().map_or(0, |it| it.len());
@@ -1502,7 +1506,9 @@ impl<'a, 's> Evaluator<'a, 's> {
                     (Value::Global(Global::RegExp), Some(args)) => self.create_pattern(&args),
                     (Value::Global(Global::Array), Some(args)) => self.create_array_of(args),
                     (Value::Global(Global::Url), Some(args)) => match &args[..] {
-                        [Value::String(relative), Value::Path(path)] if is_relative(relative) => {
+                        [Value::String(relative), Value::Path(path)]
+                            if is_relative_path(relative) =>
+                        {
                             self.join_path(&parent_directory(path).into(), relative)
                         }
                         _ => Value::Unknown,
@@ -2108,8 +2114,10 @@ impl<'a, 's> Evaluator<'a, 's> {
     }
 
     fn call_static_of_object(&mut self, name: &[u8], args: &[Value]) -> Value {
-        if name == b"create" && args.len() == 1 {
-            let parent = match &args[0] {
+        if name == b"create"
+            && let [prototype] = args
+        {
+            let parent = match prototype {
                 Value::Object(id) => Some(*id),
                 Value::Null => None,
                 _ => return Value::Unknown,
@@ -2148,8 +2156,8 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn call_string_method(&mut self, text: &Rc<[u8]>, name: &[u8], args: &[Value]) -> Value {
         match name {
             b"replace" | b"replaceAll" => self.replace(text, name == b"replaceAll", args),
-            b"split" if args.len() == 1 => {
-                let parts = match &args[0] {
+            b"split" if let [argument] = args => {
+                let parts = match argument {
                     Value::String(separator) => strings::split(text, separator),
                     Value::Pattern(pattern) => strings::split(text, &pattern.literal),
                     Value::Matcher(it) if **it == Matcher::Blanks => strings::split_at_blanks(text),
@@ -2326,11 +2334,11 @@ impl<'a, 's> Evaluator<'a, 's> {
                     _ => Value::Unknown,
                 }
             }
-            b"reduce" if args.len() == 2 => {
-                let Value::Function(function, around) = args[0] else {
+            b"reduce" if let [reducer, initial] = args => {
+                let Value::Function(function, around) = *reducer else {
                     return Value::Unknown;
                 };
-                let mut sum = args[1].clone();
+                let mut sum = initial.clone();
                 for (index, element) in elements.iter().enumerate() {
                     let args = [
                         sum,
@@ -2349,10 +2357,6 @@ impl<'a, 's> Evaluator<'a, 's> {
 
 fn is_nullish(value: &Value) -> bool {
     matches!(value, Value::Undefined | Value::Null)
-}
-
-fn is_relative(specifier: &[u8]) -> bool {
-    specifier.starts_with(b"./") || specifier.starts_with(b"../")
 }
 
 fn append_to_path(folder: &[u8], added: &[u8]) -> Value {

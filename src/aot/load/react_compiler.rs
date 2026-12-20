@@ -149,6 +149,7 @@ impl<'a> ReactCompiler<'a> {
         };
         let file = ComponentFile {
             module,
+            resolve_dir: None,
             contents: &tree.text,
             loader,
             mode: self.mode,

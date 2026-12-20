@@ -35,9 +35,17 @@ pub(crate) fn report_explicit_phase_import(
         && !record.flags.contains(ImportRecordFlags::WAS_UNRESOLVED);
     let condition = match format {
         Format::Esm if record.source_index.is_invalid() && !is_turned_off => return,
+        Format::Esm if record.phase == ImportPhase::Source => {
+            let specifier = bun_core::fmt::quote(record.original_path);
+            let text = format_args!(
+                "Cannot import the source of {specifier} because it does not load as a WebAssembly file"
+            );
+            return log.add_range_error_fmt(Some(source), record.range, text);
+        }
         Format::Esm => "unless they are external",
         Format::Cjs => "with the \"cjs\" output format",
         Format::Iife => "with the \"iife\" output format",
+        Format::InternalBakeDev if record.phase == ImportPhase::Source => return,
         Format::InternalBakeDev => "in the development server",
     };
     let text = format_args!("Bundling {phase} imports is not supported {condition}");
@@ -74,6 +82,12 @@ fn report_unsupported_attributes(log: &Log, source: &Source, record: &ImportReco
             ),
         }
     }
+}
+
+/// Source indices.
+pub(crate) struct ImportOfCopy {
+    pub(crate) importer: usize,
+    pub(crate) copied: usize,
 }
 
 impl BundleV2<'_> {
@@ -188,6 +202,8 @@ impl BundleV2<'_> {
                 if loaders.get(copied) != Some(&Loader::Copy) || record.kind == ImportKind::Url {
                     continue;
                 }
+                self.imports_of_copies
+                    .push(ImportOfCopy { importer, copied });
                 self.dynamic_import_entry_points
                     .swap_remove(&record.source_index.get());
                 let url = [&unique_keys[copied], sources[copied].path.ignored_suffix()].concat();

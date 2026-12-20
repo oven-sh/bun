@@ -1,2 +1,0 @@
-[bun_runtime]
-"duplicate_body:src/runtime/socket/tls_socket_functions.rs" = 1

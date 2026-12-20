@@ -115,8 +115,7 @@ pub struct PageRule<'bump> {
 impl PageRule<'_> {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         dest.write_str("@page")?;
-        if self.selectors.len() >= 1 {
-            let firstsel = &self.selectors[0];
+        if let Some(firstsel) = self.selectors.first() {
             // Space is only required if the first selector has a name.
             if firstsel.name.is_some() {
                 dest.write_char(b' ')?;
@@ -201,7 +200,7 @@ impl<'bump> PageRule<'bump> {
 
         while let Some(decl) = parser.next() {
             if let Err(e) = decl {
-                if parser.parser.options.error_recovery {
+                if parser.parser.options.error_recovery == css::css_parser::ErrorRecovery::All {
                     parser.parser.options.warn(&e);
                     continue;
                 }

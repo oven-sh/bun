@@ -5197,9 +5197,16 @@
     "windows-aarch64": 100
   },
   "aot/build-scaling/build-scaling-3.test.ts": {
-    "default": 63500,
+    "default": 31800,
     "asan": 1100,
-    "musl": 67900,
+    "musl": 34000,
+    "windows": 100,
+    "windows-aarch64": 100
+  },
+  "aot/build-scaling/build-scaling-7.test.ts": {
+    "default": 31800,
+    "asan": 1100,
+    "musl": 34000,
     "windows": 100,
     "windows-aarch64": 100
   },

@@ -32,7 +32,7 @@
 // CI tests Linux under three distributions, on x64 and on arm64. Alpine on x64 is where it may count instructions. Debian on x64 judges what grows in memory
 // and in counts with glibc, and Alpine on arm64 with the other back end. The other lanes would judge that once more, and build nothing.
 //
-// The shapes are dealt out over the files build-scaling-<part>.test.ts in turn.
+// The shapes are dealt out over the files build-scaling-<part>.test.ts in turn. Part 3 of 6 is split between files 3 and 7, as parts 3 and 9 of 12.
 //
 //   bun test test/aot/build-scaling                                     all shapes (a minute on eight cores)
 //   AOT_BUILD_SCALING=wrappers bun test test/aot/build-scaling          the shapes whose name contains the text

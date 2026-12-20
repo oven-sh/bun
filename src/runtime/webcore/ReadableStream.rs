@@ -3,9 +3,7 @@ use core::ffi::c_void;
 
 use crate::webcore::jsc::SysErrorJsc as _;
 use crate::webcore::jsc::bindgen::{JsLocal, JsScope, JsWrapper};
-use crate::webcore::jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult,
-};
+use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 // `bun_jsc` not yet a dep; alias to local shim so `bun_jsc::Strong` etc. resolve.
 use crate::webcore::jsc as bun_jsc;
 use bun_ptr::{BackRef, RefPtr};
@@ -137,6 +135,7 @@ unsafe extern "C" {
         possible_readable_stream: JSValue,
         global_object: &JSGlobalObject,
     ) -> bool;
+    safe fn ReadableStream__storedError(possible_readable_stream: JSValue) -> JSValue;
     safe fn ReadableStream__empty(global: &JSGlobalObject) -> JSValue;
     safe fn ReadableStream__used(global: &JSGlobalObject, consumed: bool) -> JSValue;
     safe fn ReadableStream__errored(global: &JSGlobalObject, reason: JSValue) -> JSValue;
@@ -187,27 +186,111 @@ impl ReadableStream {
         Self::from_tag(tag, self.value, ptr)
     }
 
+    /// An unread stream of a file ends at the size that somebody has asked for. This lets it end where the file does now, or the slice, for
+    /// what copies it: a file that has grown would be cut off without an error.
+    pub(crate) fn extend_to_end_of_file(&self) {
+        let Some(stream) = self.tag_if_unstarted() else {
+            return;
+        };
+        let source = stream.source();
+        let Source::File(reader) = source.get() else {
+            return;
+        };
+        let (Some(end), webcore::file_reader::Lazy::Blob(store)) =
+            (reader.max_size.get(), reader.lazy.get())
+        else {
+            return;
+        };
+        let blob = Blob::init_with_store(store.clone());
+        if reader.is_file_slice {
+            let size = reader.max_size_of_pipe;
+            blob.offset
+                .set(reader.start_offset.unwrap_or(0) as webcore::blob::SizeType);
+            blob.size.set(size.map_or(webcore::blob::MAX_SIZE, |size| {
+                size as webcore::blob::SizeType
+            }));
+            blob.is_file_slice.set(true);
+        }
+        match webcore::blob::size_on_disk(&blob) {
+            // What is written to the file from now on can be made of this stream, so also a slice without an end of its own has one.
+            Some(size) if size > 0 || !reader.is_file_slice => {
+                reader.max_size.set(Some(end.max(size as usize)));
+            }
+            // Files in /proc always say 0.
+            _ if reader.is_file_slice => reader.max_size.set(reader.max_size_of_pipe),
+            _ => {}
+        }
+    }
+
+    /// Of the file that this stream still reads, itself or for an `HTMLRewriter`.
+    pub(crate) fn stat_file(&self) -> Option<bun_sys::Stat> {
+        match self.source().get() {
+            Source::File(reader) => reader.stat_file(),
+            Source::Bytes(bytes) => bytes.producer.get().stat_file(),
+            _ => None,
+        }
+    }
+
+    /// The error of a stream that has failed before anybody has read it.
+    pub(crate) fn error_if_failed(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        match self.source().get() {
+            Source::Bytes(bytes) => bytes.pending_error_to_js(global),
+            Source::JavaScript => {
+                Some(ReadableStream__storedError(self.value)).filter(|error| !error.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// All of a file has been read for this output of an `HTMLRewriter`, but a handler can still fail.
+    pub(crate) fn waits_for_handler_only(&self) -> bool {
+        let source = self.source();
+        source
+            .bytes()
+            .is_some_and(|bytes| bytes.producer.get().waits_for_handler_only())
+    }
+
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
     pub(crate) fn to_any_blob(
         &mut self,
         global_this: &JSGlobalObject,
     ) -> Option<webcore::blob::Any> {
         let mut blob = match self.tag_if_unstarted()?.source().get() {
-            Source::Blob(blobby) => blobby.to_any_blob(global_this)?,
+            Source::Blob(blobby) => blobby.to_any_blob()?,
             Source::File(blobby) => {
                 let webcore::file_reader::Lazy::Blob(store) = blobby.lazy.get() else {
                     return None;
                 };
-                let blob = Blob::init_with_store(store.clone(), global_this);
+                let blob = Blob::init_with_store(store.clone());
                 // The window `from_blob_copy_ref` moved onto the reader.
                 if let Some(offset) = blobby.start_offset {
                     blob.offset.set(offset as webcore::blob::SizeType);
                 }
-                if let Some(size) = blobby.max_size {
+                // Of a whole file it is the size that somebody asked for: see `part_of_file`.
+                if let Some(size) = blobby.max_size_of_pipe {
                     blob.size.set(size as webcore::blob::SizeType);
                 }
+                blob.is_file_slice.set(blobby.is_file_slice);
+                if let Some(end) = blobby.max_size.get()
+                    && blobby.is_file_slice
+                    && blobby.max_size_of_pipe != Some(end)
+                {
+                    blob.asked_size.set(end as webcore::blob::SizeType);
+                    blob.ends_like_stream.set(true);
+                }
+                // A file that has grown still ends where the stream would have. Stdin is read on from where it is, which no slice is.
+                if let Some(end) = blobby.max_size.get()
+                    && !blobby.is_file_slice
+                    && webcore::blob::size_on_disk(&blob)
+                        .is_some_and(|size| size > end as webcore::blob::SizeType)
+                    && !webcore::file_reader::is_stdin(store.data.as_file())
+                {
+                    blob.is_file_slice.set(true);
+                    blob.ends_like_stream.set(true);
+                    blob.size.set(end as webcore::blob::SizeType);
+                }
                 // it should be lazy, file shouldn't have opened yet.
-                debug_assert!(!blobby.started.get());
+                debug_assert!(blobby.flow.get() == webcore::file_reader::Flow::NotStarted);
                 webcore::blob::Any::Blob(blob)
             }
             Source::Bytes(bytes) => {
@@ -217,7 +300,7 @@ impl ReadableStream {
             }
             // Closed before anything read from it: the same store-less empty Blob `new Blob([])` gives.
             Source::JavaScript if ReadableStream__isClosedUnread(self.value, global_this) => {
-                webcore::blob::Any::Blob(Blob::init_empty(global_this))
+                webcore::blob::Any::Blob(Blob::default())
             }
             Source::JavaScript => return None,
         };
@@ -520,7 +603,7 @@ impl ReadableStream {
         bytes: impl Into<Vec<u8>>,
         recommended_chunk_size: webcore::blob::SizeType,
     ) -> JsResult<JSValue> {
-        let blob = Blob::init(bytes.into(), cx.global());
+        let blob = Blob::init(bytes.into());
         Self::from_blob_copy_ref(cx, &blob, recommended_chunk_size)
     }
 
@@ -541,18 +624,20 @@ impl ReadableStream {
                 NewSource::into_readable_stream(reader, cx)
             }
             webcore::blob::store::Data::File(_) => {
+                let (offset, _) = webcore::blob::part_of_file(blob);
+                let limit = |size: webcore::blob::SizeType| {
+                    (size != webcore::blob::MAX_SIZE).then_some(size as usize)
+                };
                 let reader = NewSource::new(
                     cx.global(),
                     FileReader {
                         event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                             cx.vm().event_loop_ptr(),
                         )),
-                        start_offset: Some(blob.offset.get() as usize),
-                        max_size: if blob.size.get() != webcore::blob::MAX_SIZE {
-                            Some(blob.size.get() as usize)
-                        } else {
-                            None
-                        },
+                        start_offset: Some(offset as usize),
+                        max_size: Cell::new(limit(webcore::blob::part_of_stream(blob))),
+                        max_size_of_pipe: limit(webcore::blob::part_of_pipe(blob)),
+                        is_file_slice: webcore::blob::is_slice_of_its_own(blob),
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
                         ..Default::default()
                     },
@@ -621,8 +706,8 @@ impl ReadableStream {
                 event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                     cx.vm().event_loop_ptr(),
                 )),
-                buffered: bun_jsc::JsCell::new(bytes),
-                read_error: bun_jsc::JsCell::new(Some(err)),
+                buffered: Cell::new(bytes),
+                read_error: Cell::new(Some(err)),
                 // The reader never starts: a sink attached later ends with the error.
                 done: Cell::new(true),
                 ..Default::default()
@@ -812,10 +897,8 @@ pub struct NewSource<C: SourceContext> {
     pub producer: Cell<streams::SourceHandle>,
     /// Reassigned in `start()`.
     pub global_this: Cell<jsc::GlobalRef>,
-    /// Back-reference to the owning `JS{Blob,Bytes,File}InternalReadableStreamSource`
-    /// wrapper. Starts `Weak` (set in [`Self::to_readable_stream`]), is
-    /// `Strong` while a [`NativeRef`] roots it.
-    pub this_jsvalue: JsCell<jsc::JsRef>,
+    /// The `JS{Blob,Bytes,File}InternalReadableStreamSource` wrapper: weak from [`Self::wrap`], strong while a [`NativeRef`] roots it.
+    pub this_jsvalue: jsc::JsRef,
     /// The producer's native ref does not root the wrapper ([`Self::unroot_wrapper`]).
     pub wrapper_unrooted: Cell<bool>,
     pub is_closed: Cell<bool>,
@@ -835,7 +918,7 @@ jsc::impl_abort_handle_owner!(
     abort_handle,
     |this, _cause| {
         // SAFETY: trait contract — `this` is live.
-        let wrapper = unsafe { (*this).this_jsvalue.get() };
+        let wrapper = unsafe { &(*this).this_jsvalue };
         // The wrapper owns `this` and roots its peers, and nothing on the stack roots it when a context stops.
         let keep_alive = wrapper.try_get().map(jsc::EnsureStillAlive);
         // Collected and not swept yet: so are those peers, and the finalizer releases this.
@@ -855,7 +938,7 @@ impl<C: SourceContext> NewSource<C> {
             ref_count: Cell::new(1),
             producer: Cell::new(streams::SourceHandle::None),
             global_this: Cell::new(global.into()),
-            this_jsvalue: JsCell::new(jsc::JsRef::empty()),
+            this_jsvalue: jsc::JsRef::empty(),
             wrapper_unrooted: Cell::new(false),
             is_closed: Cell::new(false),
             reader_context: Cell::new(None),
@@ -956,7 +1039,7 @@ impl<C: SourceContext> core::ops::Deref for NativeRef<C> {
 impl<C: SourceContext> Drop for NativeRef<C> {
     fn drop(&mut self) {
         if self.ref_count.get() == 2 {
-            self.this_jsvalue.with_mut(jsc::JsRef::downgrade);
+            self.this_jsvalue.downgrade();
         }
     }
 }
@@ -1007,8 +1090,7 @@ impl<C: SourceContext> NewSource<C> {
         }
         self.cancelled.set(true);
         C::on_cancel(self);
-        let mut p = self.producer.replace(streams::SourceHandle::None);
-        p.close(None);
+        self.producer.take().close(None);
     }
 
     fn is_reader_live(&self) -> bool {
@@ -1055,9 +1137,8 @@ impl<C: SourceContext> NewSource<C> {
     }
 
     fn upgrade_wrapper(&self) {
-        if self.this_jsvalue.get().is_not_empty() {
-            let global = &*self.global_this();
-            self.this_jsvalue.with_mut(|r| r.upgrade(global));
+        if self.this_jsvalue.is_not_empty() {
+            self.this_jsvalue.upgrade(&self.global_this());
         }
     }
 
@@ -1065,7 +1146,7 @@ impl<C: SourceContext> NewSource<C> {
     /// tells the producer if that happens.
     pub fn unroot_wrapper(&self) {
         self.wrapper_unrooted.set(true);
-        self.this_jsvalue.with_mut(jsc::JsRef::downgrade);
+        self.this_jsvalue.downgrade();
     }
 
     /// Undo [`Self::unroot_wrapper`]: a consumer that does not hold the wrapper takes the bytes.

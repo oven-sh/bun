@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isWindows, tls } from "harness";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
-import { inTurn } from "../aot/harness/shared-builds";
+import { inFolderOfItsOwn, inTurn } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation } from "../aot/harness/without-debug-information";
 import { readRemovedFeatures } from "../aot/trimmed-against-whole/removed-features";
 import {
@@ -13,6 +13,7 @@ import {
   canTrim,
   describeBytesRemovedWith,
   model,
+  sizeLeftIn,
   tempDirForAotBuilds,
   trimFeatureNamed,
 } from "./compile-trim-features";
@@ -150,8 +151,9 @@ for (const serialization of ["advanced", "json"] as const) {
 for (const use of [() => Bun.s3.file("a"), () => new Bun.S3Client(), () => Bun.file("s3://a/b")]) {
   try { console.log(typeof use()); } catch (error) { (${told})(error); }
 }
-await Bun.write("written.txt", new Response(new Blob(["written"]).stream()));
-console.log(await new Response(Bun.file("written.txt")).text());`,
+const ownFile = "written-" + process.pid + ".txt";
+await Bun.write(ownFile, new Response(new Blob(["written"]).stream()));
+console.log(await new Response(Bun.file(ownFile)).text());`,
     whole: "object true true\n" + "object\n".repeat(3) + "written\n",
     cut: "object true true\n" + "ERR_FEATURE_REMOVED true\n".repeat(3) + "written\n",
   },
@@ -243,10 +245,10 @@ const modulesWithNativeBindings: [specifier: string, remove: string, call: strin
   ["node:worker_threads", "worker", `new imported.Worker("./none.js")`],
   ["node:dns", "dns", `new imported.Resolver()`],
   ["node:dns", "dns", `imported.lookup("localhost", () => {})`],
-  ["node:dgram", "udp", ""],
+  ["node:dgram", "udp", `imported.createSocket("udp4").bind({ fd: 1 })`],
   ["node:net", "sockets", `imported.connect(1)`],
   ["node:tls", "sockets", `imported.connect(1)`],
-  ["node:test", "test", ""],
+  ["node:test", "test", `imported.test("name", () => {})`],
 ];
 
 // What leaves the file with each at the least, in KB: the native library behind it, not only the functions that JavaScript calls.
@@ -337,28 +339,33 @@ console.log(await response.text());`,
       .map(
         ([specifier, , call], index) => `import * as imported${index} from ${JSON.stringify(specifier)};
 console.log(typeof imported${index});
-try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEATURE_REMOVED', message: 'compile.trim.remove' }"}; console.log("returned"); } catch (error) { (${told})(error); }`,
+try { ${call.replace("imported", "imported" + index)}; console.log("returned"); } catch (error) { (${told})(error); }`,
       )
       .join("\n"),
   });
   afterAll(() => dir[Symbol.dispose]());
   const folder = String(dir);
 
-  const builds = new Map<string, Promise<{ executable: string; stdout: string; stderr: string; exitCode: number }>>();
-  const build = (entry: string, trim: object, how: "aot" | "plain" = "aot") =>
-    builds.getOrInsertComputed(JSON.stringify([entry, trim, how]), () => {
-      const executable = join(folder, `built-${builds.size}`);
-      const carrier = copyWithoutDebugInformation ? [copyWithoutDebugInformation] : [];
-      return inTurn(async () => ({
-        executable,
-        ...(await run(
-          [bunExe(), "build.mjs", `./${entry}`, executable, JSON.stringify(trim), how, ...carrier],
-          folder,
-        )),
-      }));
-    });
+  type Built = { executable: string; stdout: string; stderr: string; exitCode: number };
+  type How = "aot" | "plain";
+  const buildTo = (executable: string, entry: string, trim: object, how: How): Promise<Built> => {
+    const carrier = copyWithoutDebugInformation ? [copyWithoutDebugInformation] : [];
+    return inTurn(async () => ({
+      executable,
+      ...(await run([bunExe(), "build.mjs", `./${entry}`, executable, JSON.stringify(trim), how, ...carrier], folder)),
+    }));
+  };
+  const builds = new Map<string, Promise<Built>>();
+  /** What several cases ask for stays until the last one ends. */
+  const build = (entry: string, trim: object, how: How = "aot") =>
+    builds.getOrInsertComputed(JSON.stringify([entry, trim, how]), () =>
+      buildTo(join(folder, `built-${builds.size}`), entry, trim, how),
+    );
+  /** What one case asks for goes with it. Such cases run one after the other: the disk of a machine may have room for few executables. */
+  const withBuild = (entry: string, trim: object, how: How, work: (built: Built) => Promise<void>) =>
+    inFolderOfItsOwn("compile-trim-remove", async own => work(await buildTo(join(own, "built"), entry, trim, how)));
   const env = { ...bunEnv, LIBC: libc, BUN: bunExe(), KEY: tls.key, CERT: tls.cert };
-  const sizeOf = ({ executable }: { executable: string }) => statSync(fileOf(executable)).size;
+  const sizeOf = ({ executable }: { executable: string }) => sizeLeftIn(fileOf(executable));
   const isRemovedFrom = ({ executable }: { executable: string }, feature: string) =>
     readRemovedFeatures(fileOf(executable))!.includes(model.features.find(({ name }) => name === feature)!.index);
 
@@ -366,39 +373,38 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
     ["aot", "uses-them.ts", parts],
     ["plain", "uses-them-without-aot.ts", partsWithoutAot],
   ] as const)("%s", (how, entry, parts) => {
-    test.each([
+    test.serial.each([
       ["is kept", {}, "whole"],
       ["is removed", { remove: parts.map(({ remove }) => remove) }, "cut"],
-    ] as const)(
-      "where each %s: the names stay, and a call says whether the feature is there",
-      async (_, trim, which) => {
-        const built = await build(entry, trim, how);
+    ] as const)("where each %s: the names stay, and a call says whether the feature is there", (_, trim, which) =>
+      withBuild(entry, trim, how, async built => {
         expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
         expect(await run([built.executable], folder, env)).toMatchObject({
           stdout: parts.map(part => part[which]).join(""),
           exitCode: 0,
         });
-      },
+      }),
     );
   });
 
-  test.each(Object.keys(smallest))("the executable is smaller without %s", async name => {
-    const kept = await build("hello.ts", { allow: [name], log: true });
-    const withoutIt = await build("hello.ts", { log: true });
-    expect([kept, withoutIt]).toMatchObject([
-      { stdout: "built\n", exitCode: 0 },
-      { stdout: "built\n", exitCode: 0 },
-    ]);
-    const saved = statSync(fileOf(kept.executable)).size - statSync(fileOf(withoutIt.executable)).size;
-    if (saved <= smallest[name]! * 1024) {
-      const removed = readRemovedFeatures(fileOf(withoutIt.executable)) ?? [];
-      const bytes = trimFeatureNamed(name).features.map(feature => describeBytesRemovedWith(feature, removed));
-      console.log(
-        `with ${name}:\n${kept.stderr}without:\n${withoutIt.stderr}${bytes.join("\n")}\n${readLinkReview(name)}`,
-      );
-    }
-    expect(saved).toBeGreaterThan(smallest[name]! * 1024);
-  });
+  test.serial.each(Object.keys(smallest))("the executable is smaller without %s", name =>
+    withBuild("hello.ts", { allow: [name], log: true }, "aot", async kept => {
+      const withoutIt = await build("hello.ts", { log: true });
+      expect([kept, withoutIt]).toMatchObject([
+        { stdout: "built\n", exitCode: 0 },
+        { stdout: "built\n", exitCode: 0 },
+      ]);
+      const saved = sizeOf(kept) - sizeOf(withoutIt);
+      if (saved <= smallest[name]! * 1024) {
+        const removed = readRemovedFeatures(fileOf(withoutIt.executable)) ?? [];
+        const bytes = trimFeatureNamed(name).features.map(feature => describeBytesRemovedWith(feature, removed));
+        console.log(
+          `with ${name}:\n${kept.stderr}without:\n${withoutIt.stderr}${bytes.join("\n")}\n${readLinkReview(name)}`,
+        );
+      }
+      expect(saved).toBeGreaterThan(smallest[name]! * 1024);
+    }),
+  );
 
   test.each(leavesItsNeighbor)("%s leaves %s", async (_, entry, kept, cut, least) => {
     const both = [await build(entry, kept), await build(entry, cut)];
@@ -439,59 +445,62 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
     });
   });
 
-  test.each([
+  test.serial.each([
     ["names neither fetch nor HTTP/3", {}, "aot"],
     ["is built without http3", { remove: ["http3"] }, "plain"],
-  ] as const)("an HTTP/2 server that %s answers", async (_, trim, how) => {
-    const built = await build("serves-http2.ts", trim, how);
-    expect(isRemovedFrom(built, "Http3")).toBe(true);
-    await using server = Bun.spawn({ cmd: [built.executable], env, stdout: "pipe", stderr: "inherit" });
-    const { value } = await server.stdout.getReader().read();
-    if (!value) throw new Error(`the server exited with code ${await server.exited} before it listened`);
-    const response = await fetch(`https://127.0.0.1:${parseInt(new TextDecoder().decode(value))}/`, {
-      protocol: "http2",
-      headers: { "x-sent": "over HTTP/2" },
-      tls: { ca: tls.cert },
-    });
-    expect(await response.text()).toBe("over HTTP/2");
-  });
+  ] as const)("an HTTP/2 server that %s answers", (_, trim, how) =>
+    withBuild("serves-http2.ts", trim, how, async built => {
+      expect(isRemovedFrom(built, "Http3")).toBe(true);
+      await using server = Bun.spawn({ cmd: [built.executable], env, stdout: "pipe", stderr: "inherit" });
+      const { value } = await server.stdout.getReader().read();
+      if (!value) throw new Error(`the server exited with code ${await server.exited} before it listened`);
+      const response = await fetch(`https://127.0.0.1:${parseInt(new TextDecoder().decode(value))}/`, {
+        protocol: "http2",
+        headers: { "x-sent": "over HTTP/2" },
+        tls: { ca: tls.cert },
+      });
+      expect(await response.text()).toBe("over HTTP/2");
+    }),
+  );
 
-  test.each([
+  test.serial.each([
     ["aot", {}, "made"],
     ["aot", { remove: ["module-graph"] }, "ERR_FEATURE_REMOVED"],
     ["plain", {}, "made"],
     ["plain", { remove: ["module-graph"] }, "ERR_FEATURE_REMOVED"],
-  ] as const)("%s, %j: new Bun.ModuleGraph() answers %s", async (how, trim, answer) => {
-    const built = await build("makes-a-graph.ts", trim, how);
-    expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
-    expect(await run([built.executable], folder)).toEqual({
-      stdout: `function undefined\n${answer}\n`,
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  test("without bun-info the request for /bun:info is the program's to answer", async () => {
-    const built = await build("serves-bun-info.ts", { remove: ["bun-info"] });
-    expect(await run([built.executable], folder)).toEqual({ stdout: "fallback\n", stderr: "", exitCode: 0 });
-  });
-
-  test.each(["aot", "plain"] as const)(
-    "%s: the GC and heap snapshots visit the objects that a program has, whatever was removed",
-    async how => {
-      const built = await build("holds-instances.ts", { remove: ["s3", "redis", "bundler", "http3"] }, how);
+  ] as const)("%s, %j: new Bun.ModuleGraph() answers %s", (how, trim, answer) =>
+    withBuild("makes-a-graph.ts", trim, how, async built => {
       expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
-      expect(await run([built.executable], folder)).toEqual({ stdout: " true 10\n", stderr: "", exitCode: 0 });
-    },
+      expect(await run([built.executable], folder)).toEqual({
+        stdout: `function undefined\n${answer}\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+    }),
   );
 
-  test.each(Object.keys(tlsClients).map((name, index) => [name, index] as const))(
+  test.serial("without bun-info the request for /bun:info is the program's to answer", () =>
+    withBuild("serves-bun-info.ts", { remove: ["bun-info"] }, "aot", async built => {
+      expect(await run([built.executable], folder)).toEqual({ stdout: "fallback\n", stderr: "", exitCode: 0 });
+    }),
+  );
+
+  test.serial.each(["aot", "plain"] as const)(
+    "%s: the GC and heap snapshots visit the objects that a program has, whatever was removed",
+    how =>
+      withBuild("holds-instances.ts", { remove: ["s3", "redis", "bundler", "http3"] }, how, async built => {
+        expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
+        expect(await run([built.executable], folder)).toEqual({ stdout: " true 10\n", stderr: "", exitCode: 0 });
+      }),
+  );
+
+  test.serial.each(Object.keys(tlsClients).map((name, index) => [name, index] as const))(
     "%s keeps the bundled root certificates",
-    async (_, index) => {
-      const built = await build(`client-${index}.ts`, {});
-      expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
-      expect(isRemovedFrom(built, "BundledRootCerts")).toBe(false);
-    },
+    (_, index) =>
+      withBuild(`client-${index}.ts`, {}, "aot", async built => {
+        expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
+        expect(isRemovedFrom(built, "BundledRootCerts")).toBe(false);
+      }),
   );
 
   test("the bytes of the certificates are gone without bundled-root-certs", async () => {

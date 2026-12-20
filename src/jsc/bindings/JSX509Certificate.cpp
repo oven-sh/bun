@@ -507,9 +507,14 @@ JSUint8Array* JSX509Certificate::computeRaw(ncrypto::X509View view, JSGlobalObje
 
     BUF_MEM* bptr = bio;
 
+#if BUSE(HARDENED_MALLOC)
+    // A copy: the buffer of the BIO is BoringSSL's, and scripts read and write only what was allocated as bytes.
+    RELEASE_AND_RETURN(scope, Bun::createBuffer(globalObject, std::span(reinterpret_cast<const uint8_t*>(bptr->data), bptr->length)));
+#else
     // The ArrayBuffer aliases the BIO's internal buffer, so its destructor task owns the BIO.
     Ref<JSC::ArrayBuffer> buffer = JSC::ArrayBuffer::createFromBytes(std::span(reinterpret_cast<uint8_t*>(bptr->data), bptr->length), createSharedTask<void(void*)>([bio = WTF::move(bio)](void*) {}));
     RELEASE_AND_RETURN(scope, Bun::createBuffer(globalObject, WTF::move(buffer)));
+#endif
 }
 
 bool JSX509Certificate::computeIsCA(ncrypto::X509View view, JSGlobalObject* globalObject)

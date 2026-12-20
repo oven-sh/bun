@@ -2,6 +2,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSFunction, JSGlobalObject, JSHostFn, JSValue, JsResult};
 use bun_options_types::context::RESETS_BEFORE_EACH_TEST;
 
+use super::bun_test::Calling;
 use super::jest::Jest;
 use crate::generated_bindgen::vi_utils as generated;
 
@@ -47,14 +48,14 @@ fn run(global: &JSGlobalObject, reset: Reset) {
     }));
 }
 
-pub(crate) fn before_each_attempt(global: &JSGlobalObject, is_vitest: bool) {
+pub(crate) fn before_each_attempt(global: &JSGlobalObject, calling: Calling) {
     JSMock__willRunTest(global);
     let Some(runner) = Jest::runner() else { return };
     let set = runner.vi_config.get().resets;
     let configured = runner.resets_before_each_test;
     for (index, &reset) in RESETS.iter().enumerate() {
         // Vitest 5 clears mocks by default.
-        if set[index].or(configured[index]).unwrap_or(is_vitest && index == CLEAR_MOCKS) {
+        if set[index].or(configured[index]).unwrap_or_else(|| calling.is_vitest() && index == CLEAR_MOCKS) {
             run(global, reset);
         }
     }
@@ -93,14 +94,13 @@ fn number_option(
     let Some(value) = config.get(global, name)? else {
         return Ok(None);
     };
-    if !value.is_number() {
+    let Some(number) = value.get_number() else {
         return Err(global.throw_invalid_argument_type_value(
             format!("config.{name}"),
             "number",
             value,
         ));
-    }
-    let number = value.as_number();
+    };
     Ok(Some(if number > 0.0 && number < f64::from(u32::MAX) {
         (number as u32).max(1)
     } else {

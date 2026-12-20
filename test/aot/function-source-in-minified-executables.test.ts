@@ -29,7 +29,7 @@ const programs: Record<string, Record<string, string>> = {
 /* in front */ function declared<T>(this: unknown, a: T, b?: number, ...rest: T[]): T[] { /* inside */ return rest } // behind
 async function asynchronous(list) { await list; for await (const it of list) console.log(it); }
 function* generator() { yield; const sent = yield* generator(); yield (sent, 1) }
-async function* asynchronousGenerator({ a, b: [c] }) { yield await a }
+async function* asynchronousGenerator({ a, b: [c] }) { yield await a; yield () => { return undefined }; return undefined }
 function parameters({ a, b: [c, d = 1] = [], ...rest }, [e, , f] = [], g = () => 1, ...h) {}
 const shown: unknown[] = [
   declared, asynchronous, generator, asynchronousGenerator, parameters,
@@ -106,7 +106,10 @@ function members(a, b) {
 function literals() {
   return ["it's", 'say "hi"', "tab\\t", 0x10, 1e21, 1_000, .5, 10n, \`a\${1}b\`, "é", "\\u{1F600}", "a" + "b"];
 }
-const shown: unknown[] = [operators, members, literals];
+function keys({ "a": a, "b": c }) {
+  return [{ "a": a, "b": c, get "c"() { return 1 }, async "d"() {} }, class { static "e" = 1; static "f"() {} }];
+}
+const shown: unknown[] = [operators, members, literals, keys];
 ${show}`,
   },
   "branches that never run, and enums": {
@@ -216,5 +219,41 @@ console.log(JSON.stringify([
         ]);
       }),
     buildLimit,
+  );
+
+  test(
+    "code that means the same where a variable hides a constant or is named like a keyword",
+    () =>
+      slot(async () => {
+        for (const minifies of ["--minify-whitespace", "--minify"]) {
+          const { plain, aot } = await textsIn(
+            {
+              "main.ts": `// @ts-nocheck
+function constants(undefined, NaN, Infinity) { return [void 0, 0 / 0, 1 / 0, -1 / 0, 2 * (1 / 0), (0 / 0) ** 2, typeof (void 0)?.x].map(String) }
+function nested(undefined) { return () => [void 0].map(String) }
+function loop(async) { for ((async) of [1, 2]); return async }
+const evaluated = it => (0, eval)("(" + it + ")");
+console.log(JSON.stringify([
+  ...evaluated(constants)(7, 8, 9), ...evaluated(nested)(7)(), String(evaluated(loop)()),
+]));
+`,
+            },
+            minifies,
+          );
+          expect(plain).toEqual([
+            "undefined",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "Infinity",
+            "NaN",
+            "undefined",
+            "undefined",
+            "2",
+          ]);
+          expect(aot).toEqual(plain);
+        }
+      }),
+    buildLimit * 2,
   );
 });

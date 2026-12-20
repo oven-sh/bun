@@ -53,6 +53,10 @@ Server:
 ```ts#index.ts
 import index from "./index.html"
 
+const isDevelopment =
+  process.env.NODE_ENV !== "production" &&
+  process.execArgv.some((flag) => flag === "--hot" || flag === "--watch");
+
 Bun.serve({
   routes: {
     "/": index,
@@ -74,7 +78,7 @@ Bun.serve({
       // handle close
     }
   },
-  development: {
+  development: isDevelopment && {
     hmr: true,
     console: true,
   }

@@ -29,6 +29,15 @@ template <typename T> bool us_grow(us_unique_ptr<T, us_free> &buffer, size_t siz
   return true;
 }
 
+// The same for bytes that a peer chooses (us_malloc_bytes).
+template <typename T> bool us_grow_bytes(us_unique_ptr<T, us_free> &buffer, size_t size) {
+  auto *grown = (decltype(buffer.get()))us_realloc_bytes(buffer.get(), size);
+  if (!grown) return false;
+  buffer.release();
+  buffer.reset(grown);
+  return true;
+}
+
 using us_ssl_ctx_ptr = us_unique_ptr<SSL_CTX, SSL_CTX_free>;
 
 inline void us_x509_stack_free(STACK_OF(X509) *certs) { sk_X509_pop_free(certs, X509_free); }
@@ -59,8 +68,11 @@ CPPDECL X509_STORE *us_get_shared_default_ca_store();
 CPPDECL const uint8_t *us_get_default_ca_store_digest();
 
 // blocked_spkis.cpp
-// After X509_verify_cert: X509_V_OK, or the error of a chain that holds a blocked public key.
+// After X509_verify_cert: X509_V_OK, or the error of a chain that holds a blocked public key, or one distrusted for
+// server certificates with this one's dates.
 CPPDECL int us_x509_store_ctx_blocked_key_error(X509_STORE_CTX *ctx);
 // `hash` is SHA256_DIGEST_LENGTH bytes.
 CPPDECL void us_add_blocked_spki_for_testing(const uint8_t *hash);
+CPPDECL void us_add_distrusted_after_spki_for_testing(const uint8_t *hash, int64_t last_not_before,
+                                                      int64_t last_not_after);
 CPPDECL void us_clear_blocked_spkis_for_testing();

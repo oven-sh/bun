@@ -1,5 +1,6 @@
 #include "root.h"
 
+#include "CanStayInClone.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSMapInlines.h>
@@ -66,9 +67,46 @@ static bool addEntries(JSGlobalObject* globalObject, JSOrderedHashTable<Traits>*
 extern "C" bool JSC__JSMap__addAll(JSMap* map, JSGlobalObject* globalObject, const FfiSlice<EncodedJSValue>& keysAndValues) { return addEntries<MapTraits>(globalObject, map, keysAndValues.span()); }
 extern "C" bool JSC__JSSet__addAll(JSSet* set, JSGlobalObject* globalObject, const FfiSlice<EncodedJSValue>& keys) { return addEntries<SetTraits>(globalObject, set, keys.span()); }
 
+// Empty unless every key and value can stay in a clone, and as if there were no memory.
+template<typename Collection>
+static EncodedJSValue tryCopy(JSGlobalObject* globalObject, Collection* source, Structure* structure)
+{
+#if ENABLE(AOT)
+    if (!source->hasCompactStorage())
+        return {};
+    VM& vm = globalObject->vm();
+    for (auto entry = AOT::CompactStorage::transitAndNext(vm, source->storage(), 0); entry.storage; entry = AOT::CompactStorage::transitAndNext(vm, entry.storage, entry.entry + 1)) {
+        if (!canStayInClone(entry.key) || (entry.value && !canStayInClone(entry.value)))
+            return {};
+    }
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSObject* copy = source->clone(globalObject, vm, structure);
+    if (scope.exception()) [[unlikely]] {
+        (void)scope.tryClearException();
+        return {};
+    }
+    return JSValue::encode(copy);
+#else
+    return {};
+#endif
+}
+
+extern "C" EncodedJSValue JSC__JSMap__tryCopy(JSMap* map, JSGlobalObject* globalObject) { return tryCopy(globalObject, map, globalObject->mapStructure()); }
+extern "C" EncodedJSValue JSC__JSSet__tryCopy(JSSet* set, JSGlobalObject* globalObject) { return tryCopy(globalObject, set, globalObject->setStructure()); }
+
 extern "C" EncodedJSValue JSC__JSMap__entries(JSMap* map, JSGlobalObject* globalObject)
 {
     return JSValue::encode(JSMapIterator::create(globalObject->vm(), globalObject->mapIteratorStructure(), map, IterationKind::Entries));
+}
+
+extern "C" EncodedJSValue JSC__JSMap__keys(JSMap* map, JSGlobalObject* globalObject)
+{
+    return JSValue::encode(JSMapIterator::create(globalObject->vm(), globalObject->mapIteratorStructure(), map, IterationKind::Keys));
+}
+
+extern "C" EncodedJSValue JSC__JSMap__values(JSMap* map, JSGlobalObject* globalObject)
+{
+    return JSValue::encode(JSMapIterator::create(globalObject->vm(), globalObject->mapIteratorStructure(), map, IterationKind::Values));
 }
 
 extern "C" EncodedJSValue JSC__JSSet__keys(JSSet* set, JSGlobalObject* globalObject)

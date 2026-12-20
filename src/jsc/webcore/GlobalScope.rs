@@ -9,6 +9,7 @@ use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
 use crate::generated_bindgen::global_scope::js_GlobalScope as js;
+use crate::js_object::Writable;
 use crate::{JSObject, Stopped, WeakDomContext};
 
 #[derive(Default)]
@@ -26,8 +27,14 @@ static OVERRIDES: Overrides = Overrides {
 
 fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>) {
     let target = target.payload_guard();
+    let awaits_messages = target.has_listeners(heap, EventName::Message);
     if let Some(context) = target.context() {
-        context.set_global_scope_awaits_messages(target.has_listeners(heap, EventName::Message));
+        context.set_global_scope_awaits_messages(awaits_messages);
+    }
+    let parent_port = GlobalScope::existing(heap).and_then(|it| js::parent_port(it, heap));
+    if let Some(port) = parent_port {
+        port.payload_guard()
+            .set_global_scope_listens(awaits_messages);
     }
 }
 
@@ -88,6 +95,21 @@ impl GlobalScope {
         }
     }
 
+    // ── Bun.serve() ──
+
+    /// What `request.params` inherits from. No name of a parameter is found there.
+    pub fn request_params_prototype<'a>(heap: &JsHeap<'a>) -> JsLocal<'a, JSObject> {
+        let realm = heap.default_realm();
+        let this = Self::of(realm);
+        js::request_params_prototype(this, realm).unwrap_or_else(|| {
+            let root = realm.create_object_without_prototype();
+            (root.upcast()).put_to_string_tag(realm, "RequestParams", Writable::Yes);
+            let prototype = realm.create_object_with_prototype(root.as_seen().upcast());
+            js::set_request_params_prototype(this, realm, prototype.as_seen().upcast());
+            prototype.as_seen().upcast()
+        })
+    }
+
     // ── node:worker_threads ──
 
     /// The `Map` of `setEnvironmentData()`, of which a new worker gets a clone.
@@ -110,6 +132,9 @@ impl GlobalScope {
 
     pub(super) fn set_parent_port<'a>(heap: &JsHeap<'a>, port: JsWrapper<'a, MessagePortRef>) {
         js::set_parent_port(Self::of(heap), heap, port);
+        let has_listeners = Self::existing_target(heap)
+            .is_some_and(|it| (it.payload_guard()).has_listeners(heap, EventName::Message));
+        port.payload_guard().set_global_scope_listens(has_listeners);
     }
 
     pub(super) fn set_entry_evaluated_hook<'a>(heap: &JsHeap<'a>, hook: JsLocal<'a, JSObject>) {

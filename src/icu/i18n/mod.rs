@@ -80,7 +80,7 @@ pub(crate) mod timezone;
 pub(crate) mod tzfmt;
 mod tzgnames;
 mod tznames;
-mod tzrule;
+pub(crate) mod tzrule;
 pub(crate) mod ucol_res;
 pub(crate) mod unicode;
 mod units_complexconverter;

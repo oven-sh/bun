@@ -2,7 +2,7 @@
 # Whoever holds an object comes by what hangs below it, and below Function.prototype hangs `constructor`: Function. `[1, 2].map(f)` came there: the code behind `map` reads `constructor` off a value that nobody knows,
 # which hands on a class, its prototype and what stands above. If the evaluator went out with a holder that the library has let go, a program of one line would count as one that evaluates text
 # Whoever holds such a holder comes by the evaluator as anybody does, by a lookup, and only a name that the text of the program spells finds it: the run time refuses the text of whoever comes by it on another road.
-# The control: WebKit's aot/tests/image/holder-that-the-program-lets-go-hands-out-what-hangs-below-it.ir.
+# The control: WebKit's aot/tests/image/evaluator-that-the-program-hands-on-admits-code.ir.
 # OPTIONS: exclude=CodeOutsideImage
 # RUN: image
 # CHECK: flags

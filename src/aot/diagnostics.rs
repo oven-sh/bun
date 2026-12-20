@@ -122,6 +122,13 @@ impl DiagnosticBuffer {
         });
     }
 
+    pub(crate) fn take_all_with(&mut self, code: Code) -> Vec<Diagnostic> {
+        let all = std::mem::take(&mut self.diagnostics).into_iter();
+        let (taken, left) = all.partition(|it| it.code == code);
+        self.diagnostics = left;
+        taken
+    }
+
     pub(crate) fn add_int32_flow(&mut self, flow: Int32Flow) {
         self.int32_flows.push(flow);
     }
@@ -307,6 +314,8 @@ pub(crate) fn new_driver_diagnostic(
         source_line: 0,
         related: Vec::new(),
         project: 0,
+        external_source: Box::default(),
+        found_at: None,
         class: COMPILER_DIAGNOSTIC_CLASS,
         subject: DiagnosticSubject::None,
         file: None,

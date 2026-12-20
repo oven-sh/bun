@@ -21,7 +21,7 @@ impl Rule for NoNamedDefault {
             return;
         }
         // oxlint reports the imported name.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             cx.report(specifier.imported(), OXLINT);
         } else {
             cx.report(specifier.local(), USE_DEFAULT_IMPORT).data("name", specifier.local());

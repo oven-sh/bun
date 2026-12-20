@@ -243,23 +243,23 @@ fn extends_merges_settings_by_option() {
     let host = MemoryHost::new(&[("/lib/tsconfig.json", child), ("/lib/base.json", base)]);
     let merged = settings(&host, "/lib/a.tsx");
     assert!(merged.emits_decorator_metadata);
-    assert!(!merged.experimental_decorators);
+    assert!(merged.experimental_decorators);
     assert_eq!(merged.use_define_for_class_fields, Some(false));
     assert_eq!(render_jsx(&merged.jsx), "Classic dev h Fragment preact");
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn last_extended_file_decides_experimental_decorators() {
+fn nearest_file_decides_experimental_decorators() {
     let cases: [(&[Option<bool>], bool); 9] = [
         (&[Some(true)], true),
         (&[None], false),
-        (&[Some(true), None], false),
-        (&[Some(true), Some(false)], false),
+        (&[Some(true), None], true),
+        (&[Some(true), Some(false)], true),
         (&[None, Some(true)], true),
-        (&[Some(false), Some(true)], true),
-        (&[Some(true), Some(true), None], false),
-        (&[None, Some(true), Some(false)], false),
+        (&[Some(false), Some(true)], false),
+        (&[Some(true), Some(true), None], true),
+        (&[None, Some(true), Some(false)], true),
         (&[None, None, Some(true)], true),
     ];
     for (written, expected) in cases {
@@ -271,13 +271,13 @@ fn last_extended_file_decides_experimental_decorators() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn any_extended_file_sets_decorator_metadata() {
+fn nearest_file_decides_decorator_metadata() {
     let cases: [(&[Option<bool>], bool); 8] = [
         (&[Some(true)], true),
         (&[None], false),
         (&[Some(true), None], true),
         (&[Some(true), Some(false)], true),
-        (&[Some(false), Some(true)], true),
+        (&[Some(false), Some(true)], false),
         (&[None, Some(true), None], true),
         (&[None, None, Some(true)], true),
         (&[Some(false), None, Some(false)], false),
@@ -483,6 +483,80 @@ fn settings_start_from_command_line() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn project_config_does_not_decide_what_the_program_states() {
+    let written = r#"{"compilerOptions": {"jsx": "react-jsx", "jsxFactory": "config", "jsxFragmentFactory": "config", "jsxImportSource": "config"}}"#;
+    let own_fragment = |extends: &str| {
+        format!(r#"{{"extends": "{extends}", "compilerOptions": {{"jsxFragmentFactory": "own"}}}}"#)
+    };
+    let (extends_project, extends_base) = (
+        own_fragment("../tsconfig.json"),
+        own_fragment("../base.json"),
+    );
+    let host = MemoryHost::new(&[
+        // The config of the project, and the file that it extends.
+        ("/app/tsconfig.json", r#"{"extends": "./base.json"}"#),
+        ("/app/base.json", written),
+        ("/app/nested/tsconfig.json", written),
+        ("/app/extends_project/tsconfig.json", &extends_project),
+        ("/app/extends_base/tsconfig.json", &extends_base),
+        ("/named.json", written),
+    ]);
+    let mut options = bun_run();
+    options.jsx.runtime = JsxRuntime::Classic;
+    options.jsx.factory = vec![b"program".to_vec()];
+    options.jsx.import_source = b"program".to_vec();
+    let of = |options: &CodeOptions, path| render_jsx(&settings_with(&host, options, path).jsx);
+    let decided_by_config = "Automatic prod config config config";
+    assert_eq!(of(&options, "/app/a.tsx"), decided_by_config);
+
+    options.jsx_stated.runtime = true;
+    options.jsx_stated.factory = true;
+    assert_eq!(
+        of(&options, "/app/a.tsx"),
+        "Classic prod program config config"
+    );
+    // A config of a directory below decides all that it states itself, and so does the file of `--tsconfig-override`.
+    assert_eq!(of(&options, "/app/nested/a.tsx"), decided_by_config);
+    // What it takes from a file of the project with `extends` is not what it states itself.
+    let takes_from_project = "Classic prod program own config";
+    assert_eq!(
+        of(&options, "/app/extends_project/a.tsx"),
+        takes_from_project
+    );
+    assert_eq!(of(&options, "/app/extends_base/a.tsx"), takes_from_project);
+    options.tsconfig_override = Some(b"/named.json".to_vec());
+    assert_eq!(of(&options, "/app/a.tsx"), decided_by_config);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn project_config_that_extends_the_manifest_of_an_aot_package_leaves_the_package_its_options() {
+    let exports = r#""exports": {".": {"aot": "./index.aot.tsx", "default": "./index.js"}}"#;
+    let manifest =
+        format!(r#"{{"name": "shapes", {exports}, "compilerOptions": {{"jsxFactory": "make"}}}}"#);
+    let host = MemoryHost::new(&[
+        (
+            "/app/tsconfig.json",
+            r#"{"extends": "./node_modules/shapes/package.json"}"#,
+        ),
+        ("/app/node_modules/shapes/package.json", manifest.as_str()),
+    ]);
+    let mut options = bun_run();
+    options.jsx.factory = vec![b"program".to_vec()];
+    options.jsx_stated.factory = true;
+    let of = |path| render_jsx(&settings_with(&host, &options, path).jsx);
+    assert_eq!(
+        of("/app/a.tsx"),
+        "Automatic dev program React.Fragment react"
+    );
+    assert_eq!(
+        of("/app/node_modules/shapes/index.aot.tsx"),
+        "Automatic dev make React.Fragment react"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn options_of_other_json_types_are_ignored() {
     let ignored = lib_settings(
         r#"{
@@ -616,8 +690,12 @@ fn pragmas_override_one_member_each() {
             _ => atoms.intern(text.as_bytes()),
         });
         let pragmas = JsxPragmas {
-            classic,
-            is_development: None,
+            runtime: classic.map(|classic| match classic {
+                true => JsxRuntimePragma::Classic,
+                false => JsxRuntimePragma::Automatic {
+                    is_development: None,
+                },
+            }),
             factory,
             fragment_factory,
             import_source,
@@ -639,8 +717,9 @@ fn pragma_overrides_development() {
         (None, [false, true]),
     ] {
         let pragmas = JsxPragmas {
-            classic: Some(false),
-            is_development: written,
+            runtime: Some(JsxRuntimePragma::Automatic {
+                is_development: written,
+            }),
             ..JsxPragmas::default()
         };
         let found = [false, true].map(|is_development| {
@@ -721,6 +800,8 @@ fn bundler_transpiles_file_given_in_memory_under_no_config() {
         ("/app/sub/disk.tsx", "B"),
     ] {
         assert_eq!(configuration_of(&settings(&host, path)), expected, "{path}");
+        let overridden = settings_with(&host, &with_override("/app/sub"), path);
+        assert_eq!(configuration_of(&overridden), "B", "{path}");
     }
 }
 

@@ -1777,6 +1777,21 @@ describe("bundler", () => {
       run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("fromExt", "fromExt2") },
     });
   }
+  itBundled("cjs/NodeReadsExportNamesWithLineLimit", {
+    files: {
+      "/entry.mjs": `export * from "ext"; export const first = 1, second = 2;`,
+    },
+    runtimeFiles: externalStarFiles,
+    external: ["ext"],
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    lineLimit: 32,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`{ first: null,\nsecond: null,\n...require("ext") });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("first", "fromExt", "second") },
+  });
   // The specifier is a JSON string too.
   itBundled("cjs/ExportNamesStatementQuotesSpecifier", {
     files: {
@@ -1868,6 +1883,285 @@ describe("bundler", () => {
         expect(out).toContain("// @bun @bun-cjs");
         expect(out).not.toContain("0 && (");
       },
+    });
+  }
+});
+
+// In Node.js `require`, `__dirname` and `__filename` are parameters, which a `var` of the same name leaves as they are.
+describe("a var named like a parameter of a CommonJS module", () => {
+  for (const [name, source, expected] of [
+    ["require", `var require; module.exports = typeof require + require("./dep.cjs");`, "functiondep"],
+    [
+      "a-list",
+      `var requirejs, require, define; module.exports = typeof requirejs + require("./dep.cjs");`,
+      "undefineddep",
+    ],
+    ["itself", `var require = require; module.exports = typeof require;`, "function"],
+    ["a-default", `var require = require || (() => "own"); module.exports = require("fs").constants.F_OK;`, "0"],
+    ["no-exports", `var require = require || (() => "own"); console.log(require("fs").constants.F_OK);`, "0\n{}"],
+    ["or", `var require = require || (() => "own"); module.exports = require("./dep.cjs");`, "dep"],
+    [
+      "or-missing",
+      `var require = require || (it => require("./missing")); module.exports = require("./dep.cjs");`,
+      "dep",
+    ],
+    ["or-in-a-list", `var require = require || 1, dep = require("./dep.cjs"); module.exports = dep;`, "dep"],
+    ["nullish", `var x = 1, require = require ?? null, y = 2; module.exports = require("./dep.cjs") + x + y;`, "dep12"],
+    [
+      "a-conditional",
+      `var require = typeof require === "function" ? require : null; module.exports = require("./dep.cjs");`,
+      "dep",
+    ],
+    [
+      "and",
+      `var require = "function" == typeof require && require; module.exports = typeof require + require("./dep.cjs");`,
+      "functiondep",
+    ],
+    [
+      "not-a-function",
+      `var require = typeof require !== "function" ? x => "own " + x : require; module.exports = require("./dep.cjs");`,
+      "dep",
+    ],
+    ["negated", `var require = !require ? null : require; module.exports = require("./dep.cjs");`, "dep"],
+    [
+      "or-in-a-loop",
+      `for (var require = require || (x => require(x)); ; ) { module.exports = typeof require("fs"); break; }`,
+      "object",
+    ],
+    [
+      "or-then-a-function",
+      `var require = require || 1; var require = x => "own " + x; module.exports = require("a");`,
+      "own a",
+    ],
+    [
+      "or-then-assigned",
+      `var require = require || 1; require = x => "own " + x; module.exports = require("a");`,
+      "own a",
+    ],
+    [
+      "or-another-value",
+      `var require = globalThis.missing || (x => "own " + x); module.exports = require("a");`,
+      "own a",
+    ],
+    ["or-in-a-pattern", `var { require } = require || 1; module.exports = typeof require;`, "undefined"],
+    [
+      "or-in-a-function",
+      `module.exports = (function () { var require = require || (x => "own " + x); return require("a"); })();`,
+      "own a",
+    ],
+    [
+      "a-function",
+      `var first = typeof require; var require = x => "own " + x; module.exports = first + require("a");`,
+      "functionown a",
+    ],
+    ["a-block", `if (false) { var require = 1; } module.exports = typeof require;`, "function"],
+    ["a-property", `var require, r = {}; r.require = 1; module.exports = require("./dep.cjs") + r.require;`, "dep1"],
+    ["dirname", `var __dirname, __filename; module.exports = typeof __dirname + typeof __filename;`, "stringstring"],
+    [
+      "own-function",
+      `function require(x) { return "own " + x; } module.exports = require("./dep.cjs");`,
+      "own ./dep.cjs",
+    ],
+    ["nested", `module.exports = (function () { var require; return typeof require; })();`, "undefined"],
+    ["a-pattern", `var { require } = { require: x => "mine " + x }; module.exports = require("fs");`, "mine fs"],
+    ["a-renamed-pattern", `var { a: require } = { a: x => "mine " + x }; module.exports = require("fs");`, "mine fs"],
+    ["an-array-pattern", `var [require] = [x => "mine " + x]; module.exports = require("fs");`, "mine fs"],
+    [
+      "a-nested-pattern",
+      `var { a: [, { require }] } = { a: [0, { require: x => "mine " + x }] }; module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["a-comment", `var require /* not that one */ = x => "mine " + x; module.exports = require("fs");`, "mine fs"],
+    ["for-of", `for (var require of [x => "mine " + x]); module.exports = require("fs");`, "mine fs"],
+    [
+      "for-of-a-pattern",
+      `for (var { require } of [{ require: x => "mine " + x }]); module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["for-in", `for (var require in { key: 1 }); module.exports = require;`, "key"],
+    ["an-assigned-pattern", `var require; [require] = [x => "mine " + x]; module.exports = require("fs");`, "mine fs"],
+    [
+      "an-assigned-loop",
+      `var require; for (require of [x => "mine " + x]); module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["counted", `var require; require++; module.exports = String(require);`, "NaN"],
+    ["only-in-a-comment", `/* require = 1 */ var require; module.exports = require("./dep.cjs");`, "dep"],
+    ["in-a-block-of-a-loop", `for (var require; ;) { module.exports = require("./dep.cjs"); break; }`, "dep"],
+  ]) {
+    for (const minifyIdentifiers of [false, true]) {
+      itBundled(`cjs/VarOfParameter-${name}${minifyIdentifiers ? "-minified" : ""}`, {
+        target: "bun",
+        minifyIdentifiers,
+        files: {
+          // Not beside the bundle, which would find "./dep.cjs" when it runs
+          "/src/entry.cjs": `console.log(require("./file.cjs"));`,
+          "/src/file.cjs": source,
+          "/src/dep.cjs": `module.exports = "dep";`,
+        },
+        run: { stdout: expected },
+      });
+    }
+  }
+});
+
+describe("a fallback for require in a .js file", () => {
+  const declaration = `var require = require || (x => "own " + x);`;
+  const call = `console.log(require("./missing"));`;
+  for (const [name, source] of [
+    ["", call],
+    ["WithComment", `${call} /* exports.a */ typeof module;`],
+    ["WithDeadExports", `if (process.env.NODE_ENV === "test") module.exports = 1; ${call}`],
+    ["WithParameters", `(function (module, exports) { exports.a = module; })({}, {}); ${call}`],
+    ["WithConst", `const module = { exports: 1 }; module.exports; ${call}`],
+    ["WithFunction", `function exports() {} exports.a = 1; ${call}`],
+    ["WithArrow", `((module, exports) => { exports.a = module; })({}, {}); ${call}`],
+  ]) {
+    itBundled(`cjs/RequireWithFallbackInScript${name}`, {
+      files: { "/src/entry.js": `${declaration} ${source}` },
+      run: { stdout: "own ./missing" },
+    });
+  }
+  itBundled("cjs/RequireWithFallbackAndModule", {
+    files: {
+      "/src/entry.js": `${declaration} console.log(require("./dep.js")); module.exports = 1;`,
+      "/src/dep.js": `module.exports = "dep";`,
+    },
+    run: { stdout: "dep" },
+  });
+  // As ESM it has no wrapper, so its `require` is the fallback.
+  for (const [format, expected] of [
+    ["esm", "own ./dep.js own inner"],
+    ["cjs", "dep undefined"],
+    ["iife", "dep undefined"],
+  ] as const) {
+    itBundled(`cjs/RequireWithFallbackAndExports-${format}`, {
+      files: {
+        "/src/entry.js": `
+          ${declaration}
+          exports.dep = require("./dep.js");
+          let inner;
+          try { inner = require("inner"); } catch {}
+          console.log(exports.dep, inner);
+        `,
+        "/src/dep.js": `module.exports = "dep";`,
+      },
+      format,
+      run: { stdout: expected },
+    });
+  }
+  itBundled("cjs/RequireWithFallbackOfMissingFile", {
+    files: {
+      "/src/entry.js": `
+        ${declaration}
+        module.exports = { dep: require("./dep.js") };
+        if (typeof window !== "undefined") console.log(require("inner"), require.resolve("./inner"));
+        try { require("./missing"); } catch { console.log("caught"); }
+        console.log(module.exports.dep, (() => { try { return require.resolve("./missing"); } catch { return "caught"; } })());
+        require("./missing");
+      `,
+      "/src/dep.js": `module.exports = "dep";`,
+    },
+    run: { stdout: "caught\ndep caught", exitCode: 1, error: "Cannot find module './missing'" },
+  });
+  itBundled("cjs/RequireWithFallbackOfMissingFileAlone", {
+    files: {
+      "/src/entry.js": `try { console.log(require("./lib.js")); } catch { console.log("caught"); }`,
+      "/src/lib.js": `${declaration} module.exports = require("./missing");`,
+    },
+    run: { stdout: "caught" },
+  });
+  itBundled("cjs/RequireWithFallbackInModule", {
+    files: { "/src/entry.js": `${declaration} console.log(require("./missing")); export {};` },
+    run: { stdout: "own ./missing" },
+  });
+});
+
+describe("a var named __dirname or __filename", () => {
+  // node:path of a browser bundle splits at "/" alone.
+  const ownFolder = String.raw`__dirname.split(/[\\/]/).pop()`;
+  const withoutPath = [
+    [
+      "a-value",
+      `var __dirname = "/own", __filename = "/own/a.js"; module.exports = __dirname + __filename;`,
+      "/own/own/a.js",
+    ],
+    ["assigned-later", `var __dirname; __dirname = "/own"; module.exports = __dirname;`, "/own"],
+    ["a-closure", `var __dirname = "/own"; module.exports = (() => __dirname)();`, "/own"],
+    ["a-function", `var __dirname = "/own"; module.exports = f(); function f() { return __dirname; }`, "/own"],
+    ["after-a-call", `var now = Date.now(); var __dirname = "/own"; module.exports = __dirname;`, "/own"],
+    ["a-computed-value", `var __dirname = ["", "own"].join("/"); module.exports = __dirname;`, "/own"],
+    ["no-exports", `var __dirname = "/own"; console.log(__dirname);`, "/own\n{}"],
+  ];
+  const withPath = [
+    ["no-value", `var __dirname; module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "read-first",
+      `var first = ${ownFolder}; var __dirname = "/own"; module.exports = first + __dirname;`,
+      "own-folder/own",
+    ],
+    ["or", `var __dirname = __dirname || "/own"; module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "typeof",
+      `var __dirname = typeof __dirname === "string" ? ${ownFolder} : "/own"; module.exports = __dirname;`,
+      "own-folder",
+    ],
+    ["joined", `var __dirname = require("path").join(__dirname, "sub"); module.exports = ${ownFolder};`, "sub"],
+    ["appended", `var __dirname; __dirname += "/sub"; module.exports = ${ownFolder};`, "sub"],
+    ["a-condition", `if (Date.now() < 0) { var __dirname = "/own"; } module.exports = ${ownFolder};`, "own-folder"],
+    ["a-loop", `for (var __dirname of []); module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "a-hoisted-function",
+      `var first = f(); var __dirname = "/own"; module.exports = first + __dirname; function f() { return ${ownFolder}; }`,
+      "own-folder/own",
+    ],
+    ["a-pattern", `var { __dirname } = { __dirname: "/own" }; module.exports = __dirname;`, "/own"],
+    ["an-assigned-pattern", `var __dirname; [__dirname] = ["/own"]; module.exports = __dirname;`, "/own"],
+    ["for-in", `for (var __filename in { own: 1 }); module.exports = __filename;`, "own"],
+  ];
+  for (const [rows, hasPath] of [
+    [withoutPath, false],
+    [withPath, true],
+  ] as const) {
+    for (const [name, source, expected] of rows) {
+      for (const target of ["browser", "node", "bun"] as const) {
+        itBundled(`cjs/VarOfPath-${name}-${target}`, {
+          target,
+          files: {
+            "/entry.js": `console.log(require("./own-folder/file.cjs"));`,
+            "/own-folder/file.cjs": source,
+          },
+          onAfterBundle(api) {
+            if (hasPath) return;
+            const withoutComments = api.readFile("/out.js").replace(/^\/\/.*$/gm, "");
+            expect(withoutComments).not.toContain("own-folder");
+          },
+          run: { stdout: expected },
+        });
+      }
+    }
+  }
+});
+
+describe("a CommonJS module that import()s itself and throws", () => {
+  for (const minifySyntax of [false, true]) {
+    itBundled(`cjs/ThrowingModuleImportsItself${minifySyntax ? "-minified" : ""}`, {
+      target: "bun",
+      minifySyntax,
+      minifyWhitespace: minifySyntax,
+      minifyIdentifiers: minifySyntax,
+      files: {
+        "/entry.cjs": `
+          try { require("./throws.cjs"); } catch {}
+          try { require("./throws.cjs"); } catch {}
+        `,
+        "/throws.cjs": `
+          console.log("runs");
+          import("./throws.cjs").catch(error => console.log(error.message));
+          throw new Error("thrown");
+        `,
+      },
+      run: { stdout: "runs\nruns\nruns\nthrown\nthrown\nthrown" },
     });
   }
 });

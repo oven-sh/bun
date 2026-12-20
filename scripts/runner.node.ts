@@ -347,6 +347,7 @@ const aotTestsThatAskTheSystem = [
   "aot/programs-that-died-in-the-shell-on-one-platform",
   "aot/back-end-options-from-environment",
   "aot/program-handover",
+  "aot/program-file",
   "aot/parallel/process/",
   "aot/parallel/globals/",
   // Workers and threads.
@@ -361,6 +362,7 @@ const aotTestsThatAskTheSystem = [
   "aot/extensionless-entry-points",
   "aot/entry-points-behind-links",
   "aot/cli/entry-points-that-are-not-text",
+  "aot/cli/metafile-paths",
   "aot/resolver/",
   "aot/file-names-in-another-letter-case",
   "aot/build-errors-name-real-paths",
@@ -436,6 +438,7 @@ const aotTestsThatAskAlpine = [
 const aotTestsThatAskWindows = [
   "aot/engine/ir-",
   "aot/the-table-of-section-headers-has-room-on-windows",
+  "aot/fault-outside-the-executable",
   "aot/asking-about-a-class-keeps-none-of-its-code",
   "aot/process-env-opens-nothing",
   "aot/a-build-that-stops-says-where",
@@ -2468,12 +2471,59 @@ interface RemappedTrace {
   remap?: string;
 }
 
+/** Bun makes its temporary files in a folder of the current user alone, and tests look into the one that they set. */
+function makeFolderOfThisUser(folder: string, execPath: string) {
+  // The owner, SYSTEM and Administrators.
+  const rights = ["S-1-3-4", "S-1-5-18", "S-1-5-32-544"].map(sid => `*${sid}:(OI)(CI)F`);
+  const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const { status, stdout, stderr } = spawnSync(icacls, [folder, "/inheritance:r", "/grant:r", ...rights], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (status !== 0) throw new Error(`icacls failed for ${folder}: ${stderr || stdout}`);
+  checkThatBunUses(folder, execPath);
+}
+
+const usedParentFolders = new Set<string>();
+
+/** Once for each folder that temporary folders are made in. */
+function checkThatBunUses(folder: string, execPath: string) {
+  const parent = dirname(folder);
+  if (usedParentFolders.has(parent)) return;
+  usedParentFolders.add(parent);
+  // The compile cache lies in the folder for temporary files, and says where.
+  const script = `console.log(require("node:module").enableCompileCache().directory)`;
+  const { status, stdout, stderr } = spawnSync(execPath, ["-e", script], {
+    encoding: "utf8",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      TEMP: folder,
+      TMP: folder,
+      NODE_COMPILE_CACHE: undefined,
+      NODE_DISABLE_COMPILE_CACHE: undefined,
+      BUN_DEBUG_QUIET_LOGS: "1",
+    },
+  });
+  // A Bun that doesn't start fails the tests with a better message.
+  if (status !== 0) return console.warn(`Could not ask bun for its folder for temporary files: ${stderr || stdout}`);
+  // Both without links and short names: Bun answers with the folder that a link leads to.
+  const used = stdout.slice(0, stdout.toLowerCase().lastIndexOf("node-compile-cache"));
+  const real = (path: string) => realpathSync.native(path).toLowerCase();
+  if (existsSync(used) && real(used) === real(folder)) return;
+  throw new Error(
+    `The tests need a folder for temporary files that belongs to the current user. Bun doesn't use ${folder}, but ${stdout.trim()}. ` +
+      `Set TEMP to a folder that other users can't rename, and that isn't in one that they can rename.`,
+  );
+}
+
 async function spawnBun(
   execPath: string,
   { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr }: SpawnBunOptions,
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
   const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
+  if (isWindows) makeFolderOfThisUser(tmpdirPath, execPath);
   // See test/aot/harness/without-installing-packages.ts.
   mkdirSync(join(tmpdirPath, "node_modules"));
   const { username, homedir } = userInfo();
@@ -2521,6 +2571,11 @@ async function spawnBun(
       delete bunEnv[tmpdir];
     }
     bunEnv.TEMP = tmpdirPath;
+    if (args.some(arg => arg.endsWith("test-compile-cache-api-tmpdir.js"))) {
+      // It sets TEMP to a folder that Node's test/common/tmpdir.js makes, by default in the checkout. Bun only uses one that
+      // belongs to the current user.
+      bunEnv.NODE_TEST_DIR = tmpdirPath;
+    }
   }
   if (timeout === undefined) {
     timeout = spawnBunTimeout;

@@ -46,7 +46,7 @@ pub use arena_box::ArenaBox;
 /// allocator handle is kept inline for lifetime checking. Growth/free route
 /// through `<&MimallocArena as Allocator>` (= `mi_heap_realloc_aligned` /
 /// `mi_free`); reclaimed on arena `reset`/`Drop`.
-pub type ArenaVec<'a, T> = BabyVec<'a, T>;
+pub type ArenaVec<'a, T> = BabyVec<T, &'a MimallocArena>;
 pub use mimalloc_arena::{ArenaString, ArenaVecExt};
 
 /// `bumpalo::collections::Vec::from_iter_in` parity for [`ArenaVec`].
@@ -110,6 +110,24 @@ pub mod default_alloc {
             unsafe { libc::malloc(size) }
         } else {
             crate::mimalloc::mi_malloc(size)
+        }
+    }
+
+    /// Zeros, at a multiple of `align`, which is a power of two.
+    #[cfg(bun_hardened_malloc)]
+    pub(crate) fn zalloc_aligned(size: usize, align: usize) -> *mut c_void {
+        if cfg!(bun_asan) {
+            let mut block = core::ptr::null_mut();
+            // SAFETY: the alignment is a power of two and a multiple of a pointer's size, and a block that was allocated has `size` bytes.
+            unsafe {
+                if libc::posix_memalign(&raw mut block, align.max(size_of::<usize>()), size) != 0 {
+                    return core::ptr::null_mut();
+                }
+                block.write_bytes(0, size);
+            }
+            block
+        } else {
+            crate::mimalloc::mi_zalloc_auto_align(size, align)
         }
     }
 
@@ -386,6 +404,99 @@ macro_rules! oom_from_alloc {
     )+ };
 }
 
+#[cfg(bun_hardened_malloc)]
+use mimalloc::MI_MAX_ALIGN_SIZE;
+
+/// A `Box` for a value that has bytes of input in it, such as the state of a hash. With `bun_hardened_malloc` it lies outside of the domain of Rust's
+/// objects, among what C allocates: `GlobalAlloc` would take it for an object, by its alignment.
+#[cfg(not(bun_hardened_malloc))]
+pub type ApartBox<T> = Box<T>;
+
+#[cfg(bun_hardened_malloc)]
+pub struct ApartBox<T>(core::ptr::NonNull<T>);
+
+/// Zeros for a `T` in an [`ApartBox`], if there is memory.
+#[cfg(not(bun_hardened_malloc))]
+pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+    Box::try_new_zeroed().ok()
+}
+
+#[cfg(bun_hardened_malloc)]
+pub use apart_box::try_apart_zeroed;
+
+#[cfg(bun_hardened_malloc)]
+mod apart_box {
+    use super::{ApartBox, MI_MAX_ALIGN_SIZE, default_alloc};
+    use core::mem::MaybeUninit;
+    use core::ops::{Deref, DerefMut};
+    use core::ptr::NonNull;
+
+    impl<T> ApartBox<T> {
+        pub fn new(value: T) -> Self {
+            const { assert!(size_of::<T>() > 0 && align_of::<T>() <= MI_MAX_ALIGN_SIZE) };
+            let Some(block) = NonNull::new(default_alloc::malloc(size_of::<T>()).cast::<T>())
+            else {
+                crate::out_of_memory()
+            };
+            // SAFETY: the block was just allocated, with the size of `T` and at least its alignment.
+            unsafe { block.write(value) };
+            Self(block)
+        }
+    }
+
+    pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+        const { assert!(size_of::<T>() > 0) };
+        NonNull::new(default_alloc::zalloc_aligned(size_of::<T>(), align_of::<T>()).cast())
+            .map(ApartBox)
+    }
+
+    impl<T> ApartBox<MaybeUninit<T>> {
+        /// # Safety
+        /// As for `Box::assume_init`.
+        pub unsafe fn assume_init(self) -> ApartBox<T> {
+            ApartBox(core::mem::ManuallyDrop::new(self).0.cast())
+        }
+    }
+
+    impl<T> Deref for ApartBox<T> {
+        type Target = T;
+        #[inline]
+        fn deref(&self) -> &T {
+            // SAFETY: the value was written by `new`, or (of `MaybeUninit`) needs no writing, and it lives until `drop`.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl<T> DerefMut for ApartBox<T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: as in `deref`, and `self` is the only owner.
+            unsafe { self.0.as_mut() }
+        }
+    }
+
+    impl<T> Drop for ApartBox<T> {
+        fn drop(&mut self) {
+            // SAFETY: this is the only owner. The block came from `default_alloc`.
+            unsafe {
+                self.0.drop_in_place();
+                default_alloc::free(self.0.as_ptr().cast());
+            }
+        }
+    }
+
+    impl<T: Clone> Clone for ApartBox<T> {
+        fn clone(&self) -> Self {
+            Self::new((**self).clone())
+        }
+    }
+
+    // SAFETY: it owns a `T`, as a `Box` does.
+    unsafe impl<T: Send> Send for ApartBox<T> {}
+    // SAFETY: as above.
+    unsafe impl<T: Sync> Sync for ApartBox<T> {}
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Symbols hoisted DOWN into T0 so higher tiers can re-import without cycles.
 // ──────────────────────────────────────────────────────────────────────────
@@ -557,24 +668,27 @@ impl WTFStringImplStruct {
     }
     /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
     ///
-    /// Hot path is a single `lock xadd`; only the last-ref branch crosses FFI
+    /// Hot path is at most one `lock xadd`; only the last-ref branch crosses FFI
     /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
     #[inline]
     pub fn deref(&self) {
-        if self.is_static() {
+        let count = self.m_ref_count.load(Ordering::Relaxed);
+        if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
         }
-        let old = self
-            .m_ref_count
-            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
-        debug_assert!(old > 0); // hasAtLeastOneRef
-        if old != Self::S_REF_COUNT_INCREMENT {
-            return;
+        // Nobody can add a reference while this is the only one.
+        if count != Self::S_REF_COUNT_INCREMENT {
+            let old = self
+                .m_ref_count
+                .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
+            debug_assert!(old > 0); // hasAtLeastOneRef
+            if old != Self::S_REF_COUNT_INCREMENT {
+                return;
+            }
         }
-        // Cold path: last reference dropped — hand the impl to C++ for
+        // Last reference dropped — hand the impl to C++ for
         // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: `old == s_refCountIncrement` ⇒ count is now 0 and we held
-        // the sole ref; `self` is not touched again after this call.
+        // SAFETY: we held the sole ref; `self` is not touched again after this call.
         unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`
@@ -738,14 +852,6 @@ impl IndexType {
     const fn is_overflow(self) -> bool {
         (self.0 >> 31) != 0
     }
-    #[inline]
-    pub(crate) fn set_index(&mut self, index: u32) {
-        self.0 = (self.0 & 0x8000_0000) | (index & 0x7FFF_FFFF);
-    }
-    #[inline]
-    pub(crate) fn set_is_overflow(&mut self, v: bool) {
-        self.0 = (self.0 & 0x7FFF_FFFF) | ((v as u32) << 31);
-    }
 }
 
 const NOT_FOUND: IndexType = IndexType::new(u32::MAX >> 1, false); // maxInt(u31)
@@ -906,9 +1012,9 @@ pub(crate) fn bss_lazy_bytes(size: usize, align: usize) -> NonNull<u8> {
         // so the simpler eager allocation is kept. Use `mi_zalloc_aligned` (not
         // `mi_malloc`) so callers can uniformly rely on all-zeros — `init_at`
         // bodies skip writing zero-valued fields.
-        mimalloc::mi_zalloc_aligned(size, align).cast::<u8>()
+        mimalloc::patient::mi_zalloc_aligned(size, align).cast::<u8>()
     };
-    NonNull::new(ptr).expect("OOM")
+    NonNull::new(ptr).unwrap_or_else(|| out_of_memory())
 }
 
 /// Size of the shared demand-zero arena backing every `bss_*!` singleton on
@@ -1116,7 +1222,7 @@ pub type IndexMap = HashMap<HashKeyType, IndexType, IndexMapHasher>;
 
 #[derive(Clone, Copy)]
 pub struct Result {
-    hash: HashKeyType,
+    pub hash: HashKeyType,
     pub index: IndexType,
     pub status: ItemStatus,
 }
@@ -1283,8 +1389,8 @@ pub struct BSSStringList<
 
 struct BSSStringListUnused {
     backing_buf: &'static mut [MaybeUninit<u8>],
-    /// One slot per string: limits the string count, and LSan finds heap strings through it.
-    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
+    /// One slot per string: LSan finds heap strings through it.
+    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, { usize::MAX }>,
 }
 
 mod sealed {
@@ -1448,17 +1554,14 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         bun_wyhash::hash(key)
     }
 
-    pub fn get_or_put(
-        &mut self,
-        denormalized_key: &[u8],
-    ) -> core::result::Result<Result, AllocError> {
+    pub fn get_or_put(&mut self, denormalized_key: &[u8]) -> Result {
         let _key = Self::key_hash(denormalized_key);
 
         let _guard = self.mutex.lock();
         match self.index.entry(_key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let v = *e.get();
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: v,
                     status: match v.index() {
@@ -1466,15 +1569,15 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
                         i if i == UNASSIGNED.index() => ItemStatus::Unknown,
                         _ => ItemStatus::Exists,
                     },
-                })
+                }
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(UNASSIGNED);
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: UNASSIGNED,
                     status: ItemStatus::Unknown,
-                })
+                }
             }
         }
     }
@@ -1517,6 +1620,7 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         }
     }
 
+    /// Gives the key a new slot. Slots are never freed, and one that it had keeps its value.
     pub fn put(
         &mut self,
         result: &mut Result,
@@ -1524,35 +1628,28 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     ) -> core::result::Result<&mut ValueType, AllocError> {
         let _guard = self.mutex.lock();
 
-        if result.index.index() == NOT_FOUND.index() || result.index.index() == UNASSIGNED.index() {
-            result
-                .index
-                .set_is_overflow(self.backing_buf_used as usize > Self::MAX_INDEX);
-            if result.index.is_overflow() {
-                result.index.set_index(self.overflow_list.len());
-            } else {
-                result.index.set_index(self.backing_buf_used as u32);
-                self.backing_buf_used += 1;
-            }
-        }
-
-        // Insert into `index` only after the slot is materialized below, so a
+        // Insert into `index` only after the slot is materialized, so a
         // failed (fallible) `append` can't leave a dangling hash -> index entry.
-        let ret = if result.index.is_overflow() {
-            if self.overflow_list.len() == result.index.index() {
-                self.overflow_list.append(value)?
-            } else {
-                let ptr = self.overflow_list.at_index_mut(result.index);
-                *ptr = value;
-                ptr
-            }
+        let (index, ret) = if self.backing_buf_used as usize > Self::MAX_INDEX {
+            let index = IndexType::new(self.overflow_list.len(), true);
+            (index, self.overflow_list.append(value)?)
         } else {
-            let idx = result.index.index() as usize;
-            // Raw write — fresh slots are uninit; no drop glue runs.
-            self.backing_buf[idx].write(value)
+            let index = self.backing_buf_used;
+            self.backing_buf_used += 1;
+            let slot = self.backing_buf[index as usize].write(value);
+            (IndexType::new(index.into(), false), slot)
         };
-        self.index.insert(result.hash, result.index);
+        result.index = index;
+        self.index.insert(result.hash, index);
         Ok(ret)
+    }
+
+    /// Gives the key a slot that `put` has made, for this key or for another.
+    pub fn link(&mut self, result: &mut Result, index: IndexType) -> &mut ValueType {
+        let _guard = self.mutex.lock();
+        result.index = index;
+        self.index.insert(result.hash, index);
+        Self::slot_at(&mut self.overflow_list, &mut self.backing_buf, index).expect("made by put")
     }
 
     /// Returns true if the entry was removed.
@@ -1571,6 +1668,8 @@ pub struct BSSOnceMap<ValueType: 'static, const COUNT: usize>(Mutex<BSSOnceMapIn
 
 struct BSSOnceMapInner<ValueType: 'static> {
     index: HashMap<HashKeyType, OnceSlot<ValueType>, IndexMapHasher>,
+    /// The slot that a key has lost, for the `put` of an equal value.
+    removed: HashMap<HashKeyType, &'static Option<ValueType>, IndexMapHasher>,
     slots: BSSSlots<Option<ValueType>, BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
 }
 
@@ -1595,6 +1694,7 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
         let (this, backing_buf) = bss_lazy_slice(COUNT);
         this.write(Self(Mutex::new(BSSOnceMapInner {
             index: HashMap::default(),
+            removed: HashMap::default(),
             slots: BSSSlots::new(backing_buf),
         })))
     }
@@ -1609,29 +1709,60 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
         self.0.lock().index.insert(result.hash, None);
     }
 
+    pub fn get(&self, denormalized_key: &[u8]) -> Option<&'static ValueType> {
+        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        (*self.0.lock().index.get(&hash)?)?.as_ref()
+    }
+
+    /// The value that the key had when it was removed.
+    pub fn removed_value(&self, result: &OnceResult<ValueType>) -> Option<&'static ValueType> {
+        self.0.lock().removed.get(&result.hash)?.as_ref()
+    }
+
     /// Returns the key's value if it has one and `!replace`. A key removed since `get_or_put` stays removed.
+    /// A value that equals [`Self::removed_value`] takes no slot.
     pub fn put(
         &self,
         result: &OnceResult<ValueType>,
         value: ValueType,
         replace: bool,
-    ) -> core::result::Result<&'static ValueType, AllocError> {
-        let BSSOnceMapInner { index, slots } = &mut *self.0.lock();
+    ) -> core::result::Result<&'static ValueType, AllocError>
+    where
+        ValueType: PartialEq,
+    {
+        let BSSOnceMapInner {
+            index,
+            removed,
+            slots,
+        } = &mut *self.0.lock();
         let entry = index.get_mut(&result.hash);
         if !replace && let Some(&mut Some(Some(existing))) = entry {
             return Ok(existing);
         }
-        let slot = &*slots.reserve()?.write(Some(value));
-        if let Some(entry) = entry {
-            *entry = Some(slot);
+        let value = Some(value);
+        let slot = match removed.get(&result.hash) {
+            Some(&slot) if *slot == value => slot,
+            _ => &*slots.reserve()?.write(value),
+        };
+        match entry {
+            Some(entry) => {
+                *entry = Some(slot);
+                removed.remove(&result.hash);
+            }
+            None => _ = removed.insert(result.hash, slot),
         }
-        Ok(slot.as_ref().expect("just written"))
+        Ok(slot.as_ref().expect("holds a value"))
     }
 
     /// Returns true if the entry was removed.
     pub fn remove(&self, denormalized_key: &[u8]) -> bool {
         let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
-        self.0.lock().index.remove(&hash).is_some()
+        let BSSOnceMapInner { index, removed, .. } = &mut *self.0.lock();
+        let lost = index.remove(&hash);
+        if let Some(Some(slot @ Some(_))) = lost {
+            removed.insert(hash, slot);
+        }
+        lost.is_some()
     }
 }
 

@@ -82,7 +82,11 @@ struct Http3Context {
             Http3Response *res = (Http3Response *) s;
             Http3ResponseData *rd = res->getHttpResponseData();
             rd->receivedBodyBytes += len;
-            if (!rd->inStream) return;
+            if (!rd->inStream) {
+                /* Nothing waits for a body that is declared to be empty, but it can still come. */
+                if (len && rd->declaredContentLength == 0) us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
+                return;
+            }
             /* RFC 9114 §4.1.2. lsquic goes by the last header block with a content-length, trailers included. */
             if (fin && (us_quic_stream_connection_failed(s) ||
                     (rd->declaredContentLength != NO_CONTENT_LENGTH && rd->receivedBodyBytes != rd->declaredContentLength))) {
@@ -141,9 +145,9 @@ struct Http3Context {
         }, method == "*" ? cd->router.LOW_PRIORITY : cd->router.MEDIUM_PRIORITY);
     }
 
-    us_quic_udp_t *listen(const char *host, int port, int flags) {
+    us_quic_udp_t *listen(const char *host, int port, int flags, int *error, int *dnsError) {
         return us_quic_socket_context_listen((us_quic_socket_context_t *) this,
-            host, port, flags, sizeof(Http3ResponseData));
+            host, port, flags, sizeof(Http3ResponseData), error, dnsError);
     }
 
     void shutdown() { us_quic_socket_context_shutdown((us_quic_socket_context_t *) this); }

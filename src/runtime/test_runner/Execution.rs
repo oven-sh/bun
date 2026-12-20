@@ -473,8 +473,7 @@ impl Execution {
         // when using test.concurrent(), we can't do this because it could kill multiple tests at once.
         if let Some(current_group) = buntest.execution.active_group() {
             let sequences = current_group.sequences(&buntest.execution);
-            if sequences.len() == 1 {
-                let sequence = &sequences[0];
+            if let [sequence] = sequences {
                 if let Some(entry) = sequence.active_entry.get() {
                     let now = Timespec::now_force_real_time();
                     if buntest.sequence_entry(entry).timespec.get().order(&now) == core::cmp::Ordering::Less {
@@ -512,18 +511,15 @@ impl Execution {
                 // step the sequence
                 // if the group is complete, step the group
 
-                let Some((sequence, group)) = this.get_current_and_valid_execution_sequence(data)
+                let (RefDataValue::Execution { entry_data: Some(entry_data), .. }, Some((sequence, group))) =
+                    (data, this.get_current_and_valid_execution_sequence(data))
                 else {
                     group_log::log(format_args!(
                         "runOneCompleted: the data is outdated, invalid, or did not know the sequence",
                     ));
                     return Ok(StepResult::Waiting { timeout: Timespec::EPOCH });
                 };
-                let sequence_index = match data {
-                    RefDataValue::Execution { entry_data: Some(ed), .. } => ed.sequence_index,
-                    // get_current_and_valid_execution_sequence returned Some ⇒ data is Execution with entry_data
-                    _ => unreachable!(),
-                };
+                let sequence_index = entry_data.sequence_index;
 
                 debug_assert!(sequence.active_entry.get().is_some());
                 if sequence.waits_for_matchers() {
@@ -713,15 +709,13 @@ impl Execution {
                 // `BStr`'s `Debug` impl quotes and escapes for display.
                 bstr::BStr::new(entry.base.name.as_deref().unwrap_or(b"(unnamed)"))
             );
-            super::vi_utils::before_each_attempt(global_this, entry.calling.is_vitest());
+            super::vi_utils::before_each_attempt(global_this, entry.calling);
 
             if entry.base.test_id_for_debugger.get() != 0 {
                 if let Some(debugger) = VirtualMachine::get().debugger.get() {
-                    if debugger.test_reporter_agent.is_enabled() {
-                        debugger
-                            .test_reporter_agent
-                            .report_test_start(entry.base.test_id_for_debugger.get());
-                    }
+                    debugger
+                        .test_reporter_agent
+                        .report_test_start(entry.base.test_id_for_debugger.get());
                 }
             }
         }
@@ -768,30 +762,28 @@ impl Execution {
         if let Some(entry) = sequence.test(buntest) {
             if entry.base.test_id_for_debugger.get() != 0 {
                 if let Some(debugger) = VirtualMachine::get().debugger.get() {
-                    if debugger.test_reporter_agent.is_enabled() {
-                        use bun_jsc::Debugger::TestStatus as S;
-                        debugger.test_reporter_agent.report_test_end(
-                            entry.base.test_id_for_debugger.get(),
-                            match sequence.result.get() {
-                                Result::Pass => S::Pass,
-                                Result::Fail => S::Fail,
-                                Result::Skip => S::Skip,
-                                Result::FailBecauseTimeout => S::Timeout,
-                                Result::FailBecauseTimeoutWithDoneCallback => S::Timeout,
-                                Result::FailBecauseHookTimeout => S::Timeout,
-                                Result::FailBecauseHookTimeoutWithDoneCallback => S::Timeout,
-                                Result::Todo => S::Todo,
-                                Result::SkippedBecauseLabel => S::SkippedBecauseLabel,
-                                Result::FailBecauseFailingTestPassed => S::Fail,
-                                Result::FailBecauseFailsTestPassed => S::Fail,
-                                Result::FailBecauseTodoPassed => S::Fail,
-                                Result::FailBecauseExpectedHasAssertions => S::Fail,
-                                Result::FailBecauseExpectedAssertionCount => S::Fail,
-                                Result::Pending => S::Timeout,
-                            },
-                            elapsed_ns as f64,
-                        );
-                    }
+                    use bun_jsc::Debugger::TestStatus as S;
+                    debugger.test_reporter_agent.report_test_end(
+                        entry.base.test_id_for_debugger.get(),
+                        match sequence.result.get() {
+                            Result::Pass => S::Pass,
+                            Result::Fail => S::Fail,
+                            Result::Skip => S::Skip,
+                            Result::FailBecauseTimeout => S::Timeout,
+                            Result::FailBecauseTimeoutWithDoneCallback => S::Timeout,
+                            Result::FailBecauseHookTimeout => S::Timeout,
+                            Result::FailBecauseHookTimeoutWithDoneCallback => S::Timeout,
+                            Result::Todo => S::Todo,
+                            Result::SkippedBecauseLabel => S::SkippedBecauseLabel,
+                            Result::FailBecauseFailingTestPassed => S::Fail,
+                            Result::FailBecauseFailsTestPassed => S::Fail,
+                            Result::FailBecauseTodoPassed => S::Fail,
+                            Result::FailBecauseExpectedHasAssertions => S::Fail,
+                            Result::FailBecauseExpectedAssertionCount => S::Fail,
+                            Result::Pending => S::Timeout,
+                        },
+                        elapsed_ns as f64,
+                    );
                 }
             }
         }

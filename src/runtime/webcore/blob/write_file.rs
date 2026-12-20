@@ -1,6 +1,3 @@
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 #[cfg(not(windows))]
 use bun_io::fd_wait::{Interest, JobFd};
 #[cfg(not(windows))]
@@ -21,15 +18,37 @@ use crate::webcore::body;
 #[cfg(windows)]
 pub(crate) use super::windows::WriteFile;
 
+/// A write that the JS thread has begun.
+#[cfg(not(windows))]
+pub(crate) struct Unfinished {
+    /// Still open: the reader of a FIFO could see its end before another open.
+    pub(crate) file: JobFd,
+    pub(crate) written: usize,
+    /// What comes after `written`.
+    pub(crate) rest: Vec<u8>,
+}
+
+#[cfg(not(windows))]
+enum DestinationFile {
+    Closed {
+        mkdirp: bool,
+    },
+    /// By the JS thread, which has begun to write.
+    Opened(JobFd),
+}
+
 #[cfg(not(windows))]
 pub(crate) struct WriteFile {
     destination: RefPtr<Store>,
+    file: DestinationFile,
     source: RefPtr<Store>,
     /// Of the bytes of `source`.
     range: core::ops::Range<usize>,
+    /// Of `range`.
     written: usize,
+    /// Before `range`, by the JS thread.
+    written_before: usize,
     could_block: bool,
-    mkdirp: bool,
 }
 
 #[cfg(not(windows))]
@@ -46,14 +65,41 @@ impl WriteFile {
         let write = WriteFile {
             range: start..start + source_blob.shared_view().len(),
             written: 0,
+            written_before: 0,
             could_block: false,
-            mkdirp,
             destination,
+            file: DestinationFile::Closed { mkdirp },
             source,
         };
+        write.schedule(cx)
+    }
+
+    /// Writes the rest. Returns the promise of the whole write.
+    pub(crate) fn finish(
+        destination: RefPtr<Store>,
+        Unfinished {
+            file,
+            written,
+            rest,
+        }: Unfinished,
+        cx: &bun_jsc::JsThread<'_>,
+    ) -> JSValue {
+        let write = WriteFile {
+            range: 0..rest.len(),
+            written: 0,
+            written_before: written,
+            could_block: false,
+            destination,
+            file: DestinationFile::Opened(file),
+            source: Store::init(rest),
+        };
+        write.schedule(cx)
+    }
+
+    fn schedule(self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        FdJob::schedule(write, (promise, bun_ptr::BackRef::new(cx.global())), cx);
+        FdJob::schedule(self, (promise, bun_ptr::BackRef::new(cx.global())), cx);
         value
     }
 }
@@ -67,18 +113,26 @@ impl FdOp for WriteFile {
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
         let file = self.destination.data.as_file();
         let pathlike = &file.pathlike;
-        let fd = fd_job::open(
-            pathlike,
-            sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
-            self.mkdirp,
-        )?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let is_begun = matches!(self.file, DestinationFile::Opened(_));
+        let fd = match &mut self.file {
+            DestinationFile::Opened(file) => {
+                let borrowed = JobFd::Borrowed(file.get());
+                core::mem::replace(file, borrowed)
+            }
+            DestinationFile::Closed { mkdirp } => fd_job::open(
+                pathlike,
+                sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
+                *mkdirp,
+            )?,
+        };
 
         // Only what the store knows by now: fstat() is expensive, and a path is opened with O_NONBLOCK.
         self.could_block =
             pathlike.is_fd() && file.seekable().is_some() && !sys::is_regular_file(file.mode());
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if !self.could_block && self.range.len() > 1024 {
+        if !is_begun && !self.could_block && self.range.len() > 1024 {
             // Preallocating grows the file, and O_APPEND writes after its end.
             let appends = pathlike.is_fd()
                 && sys::get_fcntl_flags(fd.get())
@@ -126,7 +180,7 @@ impl FdOp for WriteFile {
     ) -> jsc::JsResult<()> {
         let result = result.map(|()| {
             note_written(&self.destination);
-            self.written as SizeType
+            (self.written_before + self.written) as SizeType
         });
         drop(self);
         settle(promise.swap(), &global_this, result)
@@ -171,28 +225,14 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
     /// The context of the script that asked for the write.
     pub(crate) context: bun_jsc::ContextId,
     /// JSC_BORROW: process-lifetime global; `BackRef` so the deref is safe and
-    /// (being `Copy`) detaches from `&self` for use across `&mut self` and
-    /// past `heap::take(this)`.
+    /// (being `Copy`) detaches from `&self` for use across `&mut self`.
     pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) mkdirp_if_not_exists: bool,
 }
 
 impl WriteFileWaitFromLockedValueTask {
-    pub(crate) fn then_wrap(this: NonNull<c_void>, value: &mut body::Value) {
-        // SAFETY: `this` is the Box-allocated task registered as `locked.task` below;
-        // ownership is reclaimed here (the `Locked` arm re-leaks it).
-        let this = unsafe {
-            bun_core::heap::take(this.cast::<WriteFileWaitFromLockedValueTask>().as_ptr())
-        };
-        let _ = Self::then(this, value);
-        // TODO: properly propagate exception upwards
-    }
-
-    pub(crate) fn then(
-        mut this: Box<WriteFileWaitFromLockedValueTask>,
-        value: &mut body::Value,
-    ) -> jsc::JsResult<()> {
+    pub(crate) fn then(mut this: Box<Self>, value: &mut body::Value) -> jsc::JsResult<()> {
         let global_ref = this.global_this;
         let global_this = global_ref.get();
         let context = global_this.bun_vm().context_of(this.context);
@@ -251,9 +291,7 @@ impl WriteFileWaitFromLockedValueTask {
                 }
             }
             body::Value::Locked(locked) => {
-                // Re-registering for a future callback — `this` stays alive.
-                locked.on_receive_value = Some(Self::then_wrap);
-                locked.task = Some(bun_core::heap::into_raw_nn(this).cast::<c_void>());
+                locked.set_on_receive_value(body::OnReceiveValue::WriteFile(this, Self::then));
             }
         }
         Ok(())

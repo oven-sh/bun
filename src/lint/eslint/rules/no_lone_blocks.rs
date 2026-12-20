@@ -71,27 +71,40 @@ fn check_as_oxlint<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a
     }
 }
 
+/// Where a block is. A function body counts as a block around it.
+#[derive(PartialEq)]
+enum Placement {
+    Unnested,
+    AmongSiblings,
+    OnlyChild,
+}
+
 /// `block` has the statements `body`.
 #[inline(never)]
 fn check<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a, NoLoneBlocks>) {
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         return check_as_oxlint(block, body, cx);
     }
-    // Whether it's in a block, which includes a function body, and whether it's the only statement there.
-    let (is_nested, is_only_child) = match block.parent() {
+    let placement = match block.parent() {
         Node::Stmt(parent) => match parent.as_block() {
-            Some(siblings) => (true, has_one(siblings)),
+            Some(siblings) if has_one(siblings) => Placement::OnlyChild,
+            Some(_) => Placement::AmongSiblings,
             None => return,
         },
-        Node::Func(func) => (true, func.body_statements().is_some_and(has_one)),
-        Node::File(_) => (false, false),
-        Node::Case(case) if !has_one(case.body()) => (false, false),
+        Node::Func(func) if func.body_statements().is_some_and(has_one) => Placement::OnlyChild,
+        Node::Func(_) => Placement::AmongSiblings,
+        Node::File(_) => Placement::Unnested,
+        Node::Case(case) if !has_one(case.body()) => Placement::Unnested,
         _ => return,
     };
-    if !is_only_child && cx.language().ecma_version >= 2015 && has_block_level_binding(body) {
+    if placement != Placement::OnlyChild && cx.language().ecma_version >= 2015 && has_block_level_binding(body) {
         return;
     }
-    cx.report(block, if is_nested { REDUNDANT_NESTED_BLOCK } else { REDUNDANT_BLOCK });
+    let message = match placement {
+        Placement::Unnested => REDUNDANT_BLOCK,
+        Placement::AmongSiblings | Placement::OnlyChild => REDUNDANT_NESTED_BLOCK,
+    };
+    cx.report(block, message);
 }
 
 impl Rule for NoLoneBlocks {
@@ -111,7 +124,7 @@ impl Rule for NoLoneBlocks {
         // Fast path: most blocks are the body of an `if`, a loop or a `try` statement.
         if let Node::Stmt(parent) = block.parent()
             && parent.tag() != StmtTag::Block
-            && !(cx.language().is_oxlint && body.is_empty())
+            && !(cx.language().is_oxlint() && body.is_empty())
         {
             return;
         }

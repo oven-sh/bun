@@ -346,7 +346,7 @@ describe.concurrent("rules that sort", () => {
           [...new Set(all.map((_, i) => all[(i * 19 + (i >> 2)) % all.length]))],
         ];
       }),
-    ])("--fix terminates and keeps every key: %s", async (_, keys) => {
+    ])("--fix-dangerously terminates and keeps every key: %s", async (_, keys) => {
       expect(keys.length).toBeGreaterThan(21);
       const before = `export const table = {\n${keys.map((key, i) => `  "${key}": ${i}, // ${key}\n`).join("")}};\n`;
       using dir = tempDir("bun-lint-rules", {
@@ -361,13 +361,13 @@ describe.concurrent("rules that sort", () => {
       ]);
       expect(read()).toBe(before);
 
-      expect((await reports(String(dir), ["--fix", "table.js"])).found).toEqual([]);
+      expect((await reports(String(dir), ["--fix-dangerously", "table.js"])).found).toEqual([]);
       const fixed = read();
       expect(fixed).not.toBe(before);
       // Each key keeps its value and its comment.
       expect(fixed.split("\n").sort()).toEqual(before.split("\n").sort());
       expect((await reports(String(dir), ["table.js"])).found).toEqual([]);
-      expect((await reports(String(dir), ["--fix", "table.js"])).found).toEqual([]);
+      expect((await reports(String(dir), ["--fix-dangerously", "table.js"])).found).toEqual([]);
       expect(read()).toBe(fixed);
     });
 
@@ -381,7 +381,7 @@ export const more = { a1: 1, a2: 2, v10: 3, v2: 4, v1: 5, a1x: 6, a12: 7 };
 export const numbers = { "2a": 1, "1e": 2, 15: 3 };
 `,
       });
-      expect((await reports(String(dir), ["--fix", "a.js"])).found).toEqual([]);
+      expect((await reports(String(dir), ["--fix-dangerously", "a.js"])).found).toEqual([]);
       expect(readFileSync(join(String(dir), "a.js"), "utf8"))
         .toBe(`export const versions = { a12: 3, a20: 1, v1beta1: 2, v2: 4, v10: 5 };
 export const names = { a1: 4, a1b: 2, a20: 5, a2b: 1, a12: 6, v10: 3 };
@@ -459,7 +459,8 @@ test("looking up a missing file doesn't get slower as the directory gets larger"
       output: `✓ No problems in ${count} files`,
       exitCode: 0,
     });
-    return Number(proc.resourceUsage()!.cpuTime.user);
+    // Linux knows the sum exactly, and splits it by what it finds at a few ticks.
+    return Number(proc.resourceUsage()!.cpuTime.total);
   }
   using one = project(i => `module${i}`);
   using many = project(i => `${i % 50}/module${i}`);

@@ -106,6 +106,28 @@ var __moduleCache;
 // When you do know the module is CJS
 export var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
 
+// A module that threw runs again, as in Node.js.
+export var __commonJSRetry = (cb, mod) => () => {
+  try {
+    return (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+  } catch (e) {
+    throw ((mod = 0), e);
+  }
+};
+
+// For "import()" of such a module: as in Node.js, it doesn't run again after it threw there.
+export var __importOnce = load => {
+  var errors = (__importErrors ??= new WeakMap());
+  if (errors.has(load)) throw errors.get(load);
+  try {
+    return load();
+  } catch (e) {
+    throw (errors.set(load, e), e);
+  }
+};
+/*__PURE__*/
+var __importErrors;
+
 export var __name = (target, name) => {
   Object.defineProperty(target, "name", {
     value: name,
@@ -116,15 +138,13 @@ export var __name = (target, name) => {
   return target;
 };
 
-// ESM export -> CJS export
-// except, writable incase something re-exports
-// (`deprecatedNamespaceObjectSetters`; `__exportGetters` replaces this in 1.5)
+// `__export` with setters, for `deprecatedNamespaceObjectSetters: true`
 var __returnValue = v => v;
 function __exportSetter(name, newValue) {
   this[name] = __returnValue.bind(null, newValue);
 }
 
-export var __export = /* @__PURE__ */ (target, all) => {
+export var __exportSetters = /* @__PURE__ */ (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -134,7 +154,8 @@ export var __export = /* @__PURE__ */ (target, all) => {
     });
 };
 
-export var __exportGetters = /* @__PURE__ */ (target, all) => {
+// ESM export -> CJS export
+export var __export = /* @__PURE__ */ (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -342,7 +363,34 @@ export var $$typeof = /* @__PURE__ */ Symbol.for("react.element");
 
 export var __jsonParse = /* @__PURE__ */ a => JSON.parse(a);
 
-export var __promiseAll = args => Promise.all(args);
+// Calls the functions in `args`. The first one that throws ends that, as in a module whose import throws.
+export var __promiseAll = args => {
+  var started = [];
+  try {
+    for (var it of args) started.push(typeof it === "function" ? it() : it);
+  } catch (e) {
+    started.push(Promise.reject(e));
+  }
+  return Promise.all(started);
+};
+
+export var __toBinary = base64 => {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);
+  var table = new Uint8Array(128);
+  for (var i = 0; i < 64; i++) table[i < 26 ? i + 65 : i < 52 ? i + 71 : i < 62 ? i - 4 : i * 4 - 205] = i;
+  var n = base64.length,
+    bytes = new Uint8Array((((n - +(base64[n - 1] == "=") - +(base64[n - 2] == "=")) * 3) / 4) | 0);
+  for (var i = 0, j = 0; i < n;) {
+    var c0 = table[base64.charCodeAt(i++)],
+      c1 = table[base64.charCodeAt(i++)],
+      c2 = table[base64.charCodeAt(i++)],
+      c3 = table[base64.charCodeAt(i++)];
+    bytes[j++] = (c0 << 2) | (c1 >> 4);
+    bytes[j++] = (c1 << 4) | (c2 >> 2);
+    bytes[j++] = (c2 << 6) | c3;
+  }
+  return bytes;
+};
 
 // ASCII-only output escapes the non-ASCII text of a template literal, which is right for `strings` and wrong for
 // `strings.raw`. `strings` is the engine's template object of the escaped text: one for each place in the source.

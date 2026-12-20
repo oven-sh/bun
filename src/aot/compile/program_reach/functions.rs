@@ -227,8 +227,8 @@ impl FileScan<'_, '_> {
         let &unit = self.units.unit_of_class.get(&extending)?;
         match interest {
             Interest::Unit(extended) => {
-                let is_class = self.units.units[extended as usize].is_class;
-                is_class.then_some((unit, None))
+                let part = self.units.units[extended as usize].part;
+                matches!(part, Part::ClassBodies { .. }).then_some((unit, None))
             }
             Interest::Binding(defined) => Some((unit, Some(Interest::TestedBinding(defined)))),
             Interest::TestedBinding(_)
@@ -284,7 +284,7 @@ impl FileScan<'_, '_> {
         match interest {
             Interest::Unit(unit) | Interest::Piece(unit) => {
                 match self.units.units[unit as usize].part {
-                    Part::Bodies => false,
+                    Part::Bodies | Part::ClassBodies { .. } => false,
                     Part::Declarator(_)
                     | Part::Class(_)
                     | Part::Statement(_)
@@ -308,7 +308,7 @@ impl FileScan<'_, '_> {
             Interest::Export(module, _)
             | Interest::CalledExport(module, _)
             | Interest::BoundExport(module, _)
-            | Interest::CalledBoundExport(module, _)
+            | Interest::CalledBoundExport(module, _, _)
             | Interest::NamespaceExport(module, _)
             | Interest::EveryExport(module) => self.holds_code_of(module),
             Interest::Evaluation(_)
@@ -353,7 +353,7 @@ impl FileScan<'_, '_> {
 
     /// Whether the body makes nothing of the unit where nothing reaches it.
     fn waits_in_body(&self, unit: &Unit) -> bool {
-        let Part::Bodies = unit.part else {
+        let (Part::Bodies | Part::ClassBodies { .. }) = unit.part else {
             return true;
         };
         unit.functions.first().is_some_and(|function| {

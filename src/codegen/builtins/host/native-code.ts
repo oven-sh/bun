@@ -50,3 +50,11 @@ export const deepComparison = (
   }) satisfies b.FunctionField;
 // While an async context is set, native code keeps a callback inside a wrapper of its own, and a getter that answers what is kept hands out the wrapper: an object that no script has made.
 export const mayAnswerWrapperKeptIn = (cell: string) => b.createdIn(b.object, b.nativeCell(cell));
+
+const cppOfGeneratedClass = (name: string) => `Bun::Bindgen::Generated::JS${name}`;
+export const generatedClass = (name: string, schema: string) =>
+  b.cppClass(cppOfGeneratedClass(name), `Generated${schema}.h`);
+export const structureOfGeneratedClass = (name: string) =>
+  `globalObject->m_bindgenAdditions.m_classes[${cppOfGeneratedClass(name)}::classIndex].getConcurrently()`;
+export const prototypeOfGeneratedClass = (name: string) =>
+  `Bun::Bindgen::prototypeForClass<${cppOfGeneratedClass(name)}>(globalObject)`;

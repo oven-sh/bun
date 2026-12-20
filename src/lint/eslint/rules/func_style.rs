@@ -92,7 +92,7 @@ impl FuncStyle {
             return;
         };
         // For oxlint, parentheses are a node between the two.
-        if cx.language().is_oxlint && e.is_parenthesized() {
+        if cx.language().is_oxlint() && e.is_parenthesized() {
             return;
         }
         let expects_declaration = match self.named_exports {
@@ -207,7 +207,7 @@ impl Rule for FuncStyle {
         // oxlint skips a function that's declared more than once: merged with a namespace, interface or type of the
         // same name.
         let is_merged =
-            cx.language().is_oxlint && func.symbol().is_some_and(|it| it.declaration_count() > 1);
+            cx.language().is_oxlint() && func.symbol().is_some_and(|it| it.declaration_count() > 1);
         if expects_expression
             && !is_merged
             && !is_overloaded_function(statement, func, is_exported, cx)

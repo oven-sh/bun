@@ -1,6 +1,8 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use bun_core::ExternalShared;
+
 use crate::{
     ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsResult, ProtectedJSValue,
 };
@@ -27,7 +29,7 @@ pub struct ArrayBuffer {
     /// True for resizable ArrayBuffer or growable SharedArrayBuffer — borrowing
     /// a slice from one is unsafe (it can shrink/reallocate underneath you).
     pub resizable: bool,
-    /// Set by [`JSValue::as_pinned_arraybuffer`] when an ArrayBuffer was actually pinned (as opposed to a bufferless view merely held); [`ArrayBuffer::unpin`] is a no-op otherwise.
+    /// Set by [`JSValue::as_pinned_arraybuffer`]; [`ArrayBuffer::unpin`] is a no-op otherwise.
     pub pinned: bool,
 }
 
@@ -66,7 +68,7 @@ unsafe extern "C" {
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle;
     // `&mut *mut u8` is ABI-identical to a non-null `void**` out-param the
     // callee fills on success.
-    safe fn Bun__allocUint8ArrayForCopy(
+    pub(crate) safe fn Bun__allocUint8ArrayForCopy(
         global: &JSGlobalObject,
         len: usize,
         out: &mut *mut u8,
@@ -107,6 +109,11 @@ unsafe extern "C" {
         ptr: *const c_void,
         len: usize,
     ) -> JSValue;
+    safe fn JSC__ArrayBuffer__createUndetachable(
+        global: &JSGlobalObject,
+        len: usize,
+    ) -> Option<ExternalShared<JSCArrayBuffer>>;
+    safe fn JSC__ArrayBuffer__toJS(self_: &JSCArrayBuffer, global: &JSGlobalObject) -> JSValue;
     fn JSC__ArrayBuffer__asBunArrayBuffer(self_: &JSCArrayBuffer, out: *mut ArrayBuffer);
     // safe: `JSCArrayBuffer` is an `opaque_handle!` ZST handle (`!Freeze` via
     // `UnsafeCell`); `&` is ABI-identical to a non-null `*mut` and the C++
@@ -125,7 +132,7 @@ unsafe extern "C" {
 }
 
 impl JSValue {
-    /// Releases a pin on this value's backing `JSC::ArrayBuffer`. Only for a value whose pin actually pinned a buffer; prefer [`ArrayBuffer::unpin`], which knows.
+    /// Releases a pin on this value's bytes. Only for a value that was pinned; prefer [`ArrayBuffer::unpin`], which knows.
     pub fn unpin_array_buffer(self) {
         JSC__JSValue__unpinArrayBuffer(self);
     }
@@ -243,26 +250,13 @@ impl ArrayBuffer {
         })
     }
 
-    pub const EMPTY: ArrayBuffer = ArrayBuffer {
-        ptr: core::ptr::NonNull::<u8>::dangling().as_ptr(), // non-null empty
-        len: 0,
-        byte_len: 0,
-        value: JSValue::ZERO,
-        typed_array_type: JSType::Uint8Array,
-        shared: false,
-        resizable: false,
-        pinned: false,
-    };
-
-    // Via `#![feature(adt_const_params)]`: `JSType` derives `ConstParamTy`, so
-    // `KIND` is a true const-generic and the `match` const-folds (the
-    // unreachable arm becomes a post-mono `panic!`).
     pub fn create<const KIND: JSType>(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         crate::mark_binding!();
-        match KIND {
-            JSType::Uint8Array => crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false),
-            JSType::ArrayBuffer => crate::cpp::Bun__createArrayBufferForCopy(global, bytes),
-            _ => panic!("ArrayBuffer::create: KIND not implemented"),
+        const { assert!(matches!(KIND, JSType::Uint8Array | JSType::ArrayBuffer)) };
+        if KIND == JSType::Uint8Array {
+            crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false)
+        } else {
+            crate::cpp::Bun__createArrayBufferForCopy(global, bytes)
         }
     }
 
@@ -280,16 +274,15 @@ impl ArrayBuffer {
         global: &JSGlobalObject,
         len: u32,
     ) -> JsResult<(JSValue, &'a mut [u8])> {
+        const { assert!(matches!(KIND, JSType::Uint8Array | JSType::ArrayBuffer)) };
         let mut ptr_out: *mut u8 = ptr::null_mut();
-        let buf = match KIND {
-            JSType::Uint8Array => crate::host_fn::from_js_host_call(global, || {
+        let buf = crate::host_fn::from_js_host_call(global, || {
+            if KIND == JSType::Uint8Array {
                 Bun__allocUint8ArrayForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            JSType::ArrayBuffer => crate::host_fn::from_js_host_call(global, || {
+            } else {
                 Bun__allocArrayBufferForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            _ => panic!("ArrayBuffer::alloc: KIND not implemented"),
-        };
+            }
+        })?;
         // SAFETY: Bun__alloc*ForCopy writes a valid `len`-byte buffer pointer into ptr_out on success.
         let slice = unsafe { bun_core::ffi::slice_mut(ptr_out, len as usize) };
         Ok((buf, slice))
@@ -383,11 +376,6 @@ impl ArrayBuffer {
                 deallocator,
             )
         }
-    }
-
-    #[inline]
-    pub(crate) fn from_array_buffer(ctx: &JSGlobalObject, value: JSValue) -> ArrayBuffer {
-        Self::from_typed_array(ctx, value)
     }
 
     /// The equivalent of
@@ -527,8 +515,17 @@ impl PinnedArrayBuffer {
         !self.buffer.can_be_freed_while_pinned() || self.snapshot(global)
     }
 
+    /// The same for a borrow that ends with the call, whose copy no collection would free.
+    pub fn copy_for_call_if_freeable_while_pinned(&mut self) -> bool {
+        !self.buffer.can_be_freed_while_pinned() || self.copy_bytes(|_| {})
+    }
+
     /// Copies the bytes, and later reads use the copy. Returns `false` if the copy can't be allocated.
     pub fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
+        self.copy_bytes(|len| global.vm().report_extra_memory(len))
+    }
+
+    fn copy_bytes(&mut self, report: impl FnOnce(usize)) -> bool {
         if self.buffer.byte_len == 0 || self.copy.is_some() {
             return true;
         }
@@ -538,7 +535,7 @@ impl PinnedArrayBuffer {
             return false;
         }
         copy.extend_from_slice(bytes);
-        global.vm().report_extra_memory(copy.len());
+        report(copy.len());
         self.buffer.ptr = copy.as_mut_ptr();
         self.copy = Some(Box::new(NativeCopy {
             bytes: copy,
@@ -656,9 +653,6 @@ impl Drop for PinnedArrayBuffer {
         }
     }
 }
-
-// SAFETY: a pin and GC protection on a heap cell; constructed and dropped on the JS thread.
-unsafe impl crate::job::JsAffine for PinnedArrayBuffer {}
 
 // ──────────────────────────────────────────────────────────────────────────
 // BinaryType
@@ -813,123 +807,6 @@ impl TypedArrayType {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// MarkedArrayBuffer
-// ──────────────────────────────────────────────────────────────────────────
-
-#[derive(Default)]
-pub struct MarkedArrayBuffer {
-    pub buffer: ArrayBuffer,
-    pub owns_buffer: bool,
-    /// The bytes are from [`bun_sys::private_copy::map`].
-    pub is_private_copy: bool,
-}
-
-/// Bytes produced off-thread (`from_bytes`/`from_string`) are owned until they
-/// are handed to JSC; a result that is never converted (its VM went away, the
-/// conversion path bailed) frees them here.
-impl Drop for MarkedArrayBuffer {
-    fn drop(&mut self) {
-        if !self.owns_buffer {
-            return;
-        }
-        if self.is_private_copy {
-            // SAFETY: `from_private_copy` took the pages, and JSC did not get them.
-            unsafe {
-                bun_sys::Mmap::unmap_raw(
-                    self.buffer.ptr.cast(),
-                    core::ptr::without_provenance_mut(self.buffer.byte_len),
-                )
-            };
-            return;
-        }
-        // SAFETY: buffer.ptr was allocated by the global allocator (heap::alloc / allocator.dupe).
-        unsafe { bun_alloc::default_alloc::free(self.buffer.ptr.cast()) };
-    }
-}
-
-impl MarkedArrayBuffer {
-    pub fn from_array_buffer(ctx: &JSGlobalObject, value: JSValue) -> MarkedArrayBuffer {
-        MarkedArrayBuffer {
-            owns_buffer: false,
-            is_private_copy: false,
-            buffer: ArrayBuffer::from_array_buffer(ctx, value),
-        }
-    }
-
-    pub fn from_string(str: &[u8]) -> Result<MarkedArrayBuffer, bun_alloc::AllocError> {
-        Ok(MarkedArrayBuffer::from_bytes(
-            Box::from(str),
-            JSType::Uint8Array,
-        ))
-    }
-
-    pub fn from_bytes(bytes: Box<[u8]>, typed_array_type: JSType) -> MarkedArrayBuffer {
-        MarkedArrayBuffer {
-            // An empty boxed slice has no backing allocation (dangling ptr):
-            // nothing to own, so `drop` must not free it.
-            owns_buffer: !bytes.is_empty(),
-            is_private_copy: false,
-            buffer: ArrayBuffer::from_bytes(Box::leak(bytes), typed_array_type),
-        }
-    }
-
-    pub fn from_private_copy(copy: bun_sys::private_copy::PrivateCopy) -> MarkedArrayBuffer {
-        let copy = copy.into_raw();
-        MarkedArrayBuffer {
-            owns_buffer: true,
-            is_private_copy: true,
-            buffer: ArrayBuffer {
-                len: copy.len(),
-                byte_len: copy.len(),
-                typed_array_type: JSType::Uint8Array,
-                ptr: copy.as_ptr().cast(),
-                ..Default::default()
-            },
-        }
-    }
-
-    pub const EMPTY: MarkedArrayBuffer = MarkedArrayBuffer {
-        owns_buffer: false,
-        is_private_copy: false,
-        buffer: ArrayBuffer::EMPTY,
-    };
-
-    #[inline]
-    pub fn slice(&self) -> &[u8] {
-        self.buffer.byte_slice()
-    }
-
-    /// Ownership of the bytes moves to JSC (freed by the buffer's deallocator).
-    pub fn to_node_buffer(&mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        self.owns_buffer = false;
-        let mut buf = self.buffer;
-        if self.is_private_copy {
-            let len = buf.byte_len;
-            // SAFETY: the mapping is live, and only the deallocator unmaps it.
-            return unsafe {
-                JSValue::create_buffer_with_ctx(
-                    global,
-                    core::ptr::NonNull::from(buf.byte_slice_mut()),
-                    core::ptr::without_provenance_mut(len),
-                    bun_sys::Mmap::unmap_raw,
-                )
-            };
-        }
-        // SAFETY: the box that `from_bytes` gave up, or an empty slice.
-        JSValue::create_buffer_from_box(global, unsafe {
-            bun_core::heap::take(buf.byte_slice_mut())
-        })
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Deallocators
-// ──────────────────────────────────────────────────────────────────────────
-
-// `no_mangle` dropped: 0 C++ refs (phase_c_exports.rs mention is a comment).
-pub use bun_alloc::c_thunks::mi_free_bytes as MarkedArrayBuffer_deallocator;
-
-// ──────────────────────────────────────────────────────────────────────────
 // Free functions
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -1020,6 +897,18 @@ unsafe impl bun_ptr::ExternalSharedDescriptor for JSCArrayBuffer {
 }
 
 impl JSCArrayBuffer {
+    /// Creates a zeroed buffer that cannot be detached, resized or shared: its bytes are valid while a ref exists.
+    pub fn create_undetachable(
+        global: &JSGlobalObject,
+        len: usize,
+    ) -> JsResult<ExternalShared<Self>> {
+        crate::call_null_is_throw(global, || JSC__ArrayBuffer__createUndetachable(global, len))
+    }
+
+    pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
+        JSC__ArrayBuffer__toJS(self, global)
+    }
+
     pub fn as_array_buffer(&self) -> ArrayBuffer {
         let mut out = core::mem::MaybeUninit::<ArrayBuffer>::uninit();
         // SAFETY: C++ fully initializes `out`.

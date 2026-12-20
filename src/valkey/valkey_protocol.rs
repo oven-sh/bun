@@ -171,23 +171,17 @@ impl<'a> ValkeyReader<'a> {
 
     pub(crate) fn read_boolean(&mut self) -> Result<bool, RedisError> {
         let str = self.read_until_crlf()?;
-        if str.len() != 1 {
-            return Err(RedisError::InvalidBoolean);
-        }
-
-        match str[0] {
-            b't' => Ok(true),
-            b'f' => Ok(false),
+        match str {
+            b"t" => Ok(true),
+            b"f" => Ok(false),
             _ => Err(RedisError::InvalidBoolean),
         }
     }
 
     pub(crate) fn read_verbatim_string(&mut self) -> Result<Box<[u8]>, RedisError> {
-        let len = self.read_integer()?;
-        if !(0..=Self::MAX_BULK_LEN).contains(&len) {
+        let Ok(len @ ..=Self::MAX_BULK_LEN) = usize::try_from(self.read_integer()?) else {
             return Err(RedisError::InvalidVerbatimString);
-        }
-        let len = usize::try_from(len).expect("int cast");
+        };
         if self.pos + len > self.buffer.len() {
             return Err(RedisError::InvalidResponse);
         }
@@ -219,12 +213,12 @@ impl<'a> ValkeyReader<'a> {
     /// Declared lengths above this fail the parse so the connection state
     /// machine stops buffering instead of growing the read buffer toward an
     /// attacker-chosen size.
-    const MAX_BULK_LEN: i64 = 512 * 1024 * 1024;
+    const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 
     /// Maximum accepted length for a CRLF-terminated RESP line (`+ - : _ , # (`).
     /// Mirrors `MAX_BULK_LEN` so line-terminated replies get the same
     /// buffer-growth bound as length-prefixed blobs; the spec places no limit.
-    const MAX_LINE_LEN: usize = Self::MAX_BULK_LEN as usize;
+    const MAX_LINE_LEN: usize = Self::MAX_BULK_LEN;
 
     /// Caps an aggregate's `Vec::with_capacity` so the total bytes reserved
     /// across the whole parse — every nesting level combined — never exceed
@@ -263,14 +257,12 @@ impl<'a> ValkeyReader<'a> {
                 Ok(RESPValue::Integer(int))
             }
             RESPType::BulkString => {
-                let len = self.read_integer()?;
-                if len < 0 {
+                let Ok(len) = usize::try_from(self.read_integer()?) else {
                     return Ok(RESPValue::BulkString(None));
-                }
+                };
                 if len > Self::MAX_BULK_LEN {
                     return Err(RedisError::InvalidBulkString);
                 }
-                let len = usize::try_from(len).expect("int cast");
                 if self.pos + len > self.buffer.len() {
                     return Err(RedisError::InvalidResponse);
                 }
@@ -287,12 +279,10 @@ impl<'a> ValkeyReader<'a> {
                 if depth >= Self::MAX_NESTING_DEPTH {
                     return Err(RedisError::NestingDepthExceeded);
                 }
-                let len = self.read_integer()?;
-                if len < 0 {
+                let Ok(len) = usize::try_from(self.read_integer()?) else {
                     // RESP2 null array.
                     return Ok(RESPValue::Null);
-                }
-                let len = usize::try_from(len).expect("int cast");
+                };
                 let mut array =
                     Vec::with_capacity(self.take_prealloc_budget(len, size_of::<RESPValue>()));
                 // errdefer cleanup handled by Vec Drop on `?`
@@ -320,11 +310,9 @@ impl<'a> ValkeyReader<'a> {
                 Ok(RESPValue::Boolean(b))
             }
             RESPType::BlobError => {
-                let len = self.read_integer()?;
-                if !(0..=Self::MAX_BULK_LEN).contains(&len) {
+                let Ok(len @ ..=Self::MAX_BULK_LEN) = usize::try_from(self.read_integer()?) else {
                     return Err(RedisError::InvalidBlobError);
-                }
-                let len = usize::try_from(len).expect("int cast");
+                };
                 if self.pos + len > self.buffer.len() {
                     return Err(RedisError::InvalidResponse);
                 }
@@ -342,11 +330,9 @@ impl<'a> ValkeyReader<'a> {
                 if depth >= Self::MAX_NESTING_DEPTH {
                     return Err(RedisError::NestingDepthExceeded);
                 }
-                let len = self.read_integer()?;
-                if len < 0 {
+                let Ok(len) = usize::try_from(self.read_integer()?) else {
                     return Err(RedisError::InvalidMap);
-                }
-                let len = usize::try_from(len).expect("int cast");
+                };
 
                 let mut entries =
                     Vec::with_capacity(self.take_prealloc_budget(len, size_of::<MapEntry>()));
@@ -365,11 +351,9 @@ impl<'a> ValkeyReader<'a> {
                 if depth >= Self::MAX_NESTING_DEPTH {
                     return Err(RedisError::NestingDepthExceeded);
                 }
-                let len = self.read_integer()?;
-                if len < 0 {
+                let Ok(len) = usize::try_from(self.read_integer()?) else {
                     return Err(RedisError::InvalidSet);
-                }
-                let len = usize::try_from(len).expect("int cast");
+                };
 
                 let mut set =
                     Vec::with_capacity(self.take_prealloc_budget(len, size_of::<RESPValue>()));
@@ -400,10 +384,9 @@ impl<'a> ValkeyReader<'a> {
                 if depth >= Self::MAX_NESTING_DEPTH {
                     return Err(RedisError::NestingDepthExceeded);
                 }
-                let len = self.read_integer()?;
-                if len <= 0 {
+                let Ok(len @ 1..) = usize::try_from(self.read_integer()?) else {
                     return Err(RedisError::InvalidPush);
-                }
+                };
 
                 // First element is the push type
                 let push_type = self.read_value_with_depth(depth + 1)?;
@@ -424,7 +407,7 @@ impl<'a> ValkeyReader<'a> {
                 // errdefer free(push_type_dup) — drops automatically on `?`
 
                 // Read the rest of the data
-                let data_len = usize::try_from(len - 1).expect("int cast");
+                let data_len = len - 1;
                 let mut data =
                     Vec::with_capacity(self.take_prealloc_budget(data_len, size_of::<RESPValue>()));
                 // errdefer cleanup handled by Vec Drop on `?`
@@ -564,8 +547,7 @@ impl ReplyScanner {
                     RESPType::VerbatimString => RedisError::InvalidVerbatimString,
                     _ => RedisError::InvalidBulkString,
                 };
-                let len = reader.read_integer()?;
-                if len < 0 {
+                let Ok(len) = usize::try_from(reader.read_integer()?) else {
                     // Only `$-1` (RESP2 null bulk string) is legal; the tree
                     // parser rejects negative `!`/`=` lengths.
                     return if ty == RESPType::BulkString {
@@ -573,11 +555,10 @@ impl ReplyScanner {
                     } else {
                         Err(invalid)
                     };
-                }
+                };
                 if len > ValkeyReader::MAX_BULK_LEN {
                     return Err(invalid);
                 }
-                let len = usize::try_from(len).expect("int cast");
                 // The payload plus its trailing CRLF must be fully buffered.
                 if reader.buffer.len() - reader.pos < len + 2 {
                     return Err(RedisError::InvalidResponse);
@@ -608,28 +589,19 @@ impl ReplyScanner {
                 if depth >= ValkeyReader::MAX_NESTING_DEPTH {
                     return Err(RedisError::NestingDepthExceeded);
                 }
-                let len = reader.read_integer()?;
-                if len < 0 {
+                let Ok(len) = u64::try_from(reader.read_integer()?) else {
                     return Err(RedisError::InvalidMap);
-                }
-                Ok(Some(
-                    u64::try_from(len).expect("int cast").saturating_mul(2),
-                ))
+                };
+                Ok(Some(len.saturating_mul(2)))
             }
             RESPType::Attribute => {
                 if depth >= ValkeyReader::MAX_NESTING_DEPTH {
                     return Err(RedisError::NestingDepthExceeded);
                 }
-                let len = reader.read_integer()?;
-                if len < 0 {
+                let Ok(len) = u64::try_from(reader.read_integer()?) else {
                     return Err(RedisError::InvalidAttribute);
-                }
-                Ok(Some(
-                    u64::try_from(len)
-                        .expect("int cast")
-                        .saturating_mul(2)
-                        .saturating_add(1),
-                ))
+                };
+                Ok(Some(len.saturating_mul(2).saturating_add(1)))
             }
         }
     }

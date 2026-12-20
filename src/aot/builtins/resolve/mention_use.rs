@@ -353,7 +353,7 @@ impl Resolver<'_, '_> {
             && !self.is_inherited_object_prototype_member(Some(object.path.id), name)
             && !self.may_be_answered_by_accessor_above(object.path.id, name)
             && !self.is_deleted(member)
-            && !self.is_callee(self.outermost_assertion_of(member))
+            && !self.is_callee(member)
             && self.find_named_member(object, name).is_none()
     }
 
@@ -376,6 +376,8 @@ impl Resolver<'_, '_> {
                 if is_first
                     && self.input.runs_tests
                     && writes_on_first_operand(builtin)
+                    // Native code makes every member of the object before it deletes one.
+                    && builtin != BuiltinId::ReflectDeleteProperty
                     && !self.is_of_loader(operand)
                     && !self.exposes_first_operand(call, operand, builtin) =>
             {
@@ -619,6 +621,7 @@ impl Resolver<'_, '_> {
 
     fn is_callee(&self, function: ExprId) -> bool {
         let hir = self.input.hir;
+        let function = self.outermost_assertion_of(function);
         let Parent::Expr(parent) = self.input.bound.parent_of_expr(function) else {
             return false;
         };

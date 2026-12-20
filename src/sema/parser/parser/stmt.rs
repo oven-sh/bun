@@ -59,6 +59,12 @@ pub(crate) enum ModifiersOf {
     ClassMember,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Jump {
+    Continue,
+    Break,
+}
+
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn start(&self) -> Start {
@@ -158,7 +164,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 if !self.is_ecmascript
                     && !self.recovers()
                     // oxc treats them as names: `static as any = 1`.
-                    && !self.options.dialect.oxc
+                    && !self.options.dialect.is_oxc()
                     && self.is_followed_by_word_on_same_line() =>
             {
                 self.fail();
@@ -170,14 +176,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `nextTokenIsBindingIdentifierOrStartOfDestructuring`
     fn is_let_declaration(&mut self) -> bool {
-        let is_ecmascript = self.is_ecmascript || self.options.dialect.oxc;
+        let is_ecmascript = self.is_ecmascript || self.options.dialect.is_oxc();
         self.look_ahead(|p| {
             p.next();
             match p.token() {
                 T::OpenBrace | T::OpenBracket => true,
                 // acorn's `isLet`
                 T::In | T::InstanceOf if is_ecmascript => false,
-                token if is_ecmascript => token.is_identifier_or_keyword(),
+                token if is_ecmascript && !p.options.compiles => token.is_identifier_or_keyword(),
                 _ => p.is_binding_identifier(),
             }
         })
@@ -190,7 +196,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.is_too_deep() {
             return StmtId::NONE;
         }
-        if self.token() == T::Let && (self.is_ecmascript || self.options.dialect.oxc) {
+        if self.token() == T::Let && (self.is_ecmascript || self.options.dialect.is_oxc()) {
             let is_declaration = self.look_ahead(|p| {
                 p.next();
                 p.token() == T::OpenBracket || p.token() == T::Identifier && p.lx.has_escape
@@ -239,7 +245,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             p.next();
             // acorn and oxc require `using` on the same line as `await`.
             p.token() == T::Using
-                && !(p.newline_before() && (p.is_ecmascript || p.options.dialect.oxc))
+                && !(p.newline_before() && (p.is_ecmascript || p.options.dialect.is_oxc()))
                 && p.next_is_binding_on_same_line(false)
         })
     }
@@ -299,20 +305,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::Using => return self.is_using_declaration(),
                 T::Await => return self.is_await_using_declaration(),
                 // oxc accepts `type await = 1` and `interface await {}` in an async function.
-                T::Interface | T::Type if self.options.dialect.oxc => {
+                T::Interface | T::Type if self.options.dialect.is_oxc() => {
                     self.next();
                     return (self.is_identifier() || self.token() == T::Await)
                         && !self.newline_before();
                 }
                 T::Interface | T::Type => return self.next_is_identifier_on_same_line(),
-                T::Defer if self.recovers() => return self.next_is_identifier_on_same_line(),
+                T::Defer | T::Source if self.recovers() => {
+                    return self.next_is_identifier_on_same_line();
+                }
                 T::Module | T::Namespace => {
                     self.next();
                     // oxc clears the await context for the declaration.
                     return !self.newline_before()
                         && (self.is_identifier()
                             || self.token() == T::String
-                            || self.token() == T::Await && self.options.dialect.oxc);
+                            || self.token() == T::Await && self.options.dialect.is_oxc());
                 }
                 T::Abstract
                 | T::Accessor
@@ -336,7 +344,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     if previous == T::Declare
                         && matches!(self.token(), T::Using | T::Await)
                         && *last == first
-                        && self.options.dialect.oxc
+                        && self.options.dialect.is_oxc()
                     {
                         return false;
                     }
@@ -378,7 +386,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         return true;
                     }
                 }
-                T::Static => self.next(),
+                T::Static => {
+                    self.next();
+                    // In JavaScript that runs, a `static` at the end of a line is a name.
+                    if self.options.compiles && self.is_ecmascript && self.newline_before() {
+                        return false;
+                    }
+                }
                 _ => return self.is_flow() && self.flow_is_at_declaration_word(),
             }
         }
@@ -416,7 +430,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Class | T::Function | T::At => true,
             // oxc requires the name on the same line.
             T::Interface => {
-                !self.options.dialect.oxc
+                !self.options.dialect.is_oxc()
                     || self.look_ahead(|p| {
                         p.next();
                         !p.newline_before()
@@ -510,7 +524,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     || stop_on_static_block && self.peek() == T::OpenBrace)
             {
                 return flags;
-            } else if token == T::Default && of == ClassMember && self.options.dialect.oxc {
+            } else if token == T::Default && of == ClassMember && self.options.dialect.is_oxc() {
                 // oxc treats it like any other modifier.
                 self.next();
                 !self.newline_before() && self.can_follow_modifier()
@@ -569,7 +583,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // acorn stops here, no matter what else is wrong later.
         if self.recovers()
             && self.lx.is_script
-            && !self.options.dialect.oxc
+            && !self.options.dialect.is_oxc()
             && matches!(self.token(), T::Import | T::Export)
         {
             self.error_at_token(1128, &[]);
@@ -625,7 +639,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         let statement = self.declaration_worker(start, base, flags);
         self.context = saved;
-        let is_odd = match self.options.is_javascript {
+        let is_odd = match self.options.language.is_javascript() {
             true => is_invalid_javascript,
             false => flags.intersects(!(Flags::EXPORT | Flags::DEFAULT)),
         };
@@ -633,7 +647,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let site = self.call_site();
             oxc::declaration(&mut self.f, self.lx.src, statement, site);
         }
-        if self.options.is_javascript {
+        if self.options.language.is_javascript() {
             self.check_js_statement(statement);
         }
         statement
@@ -651,7 +665,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `declaration` restores the context.
     #[inline]
     fn clear_await_like_oxc(&mut self, flags: Flags) {
-        if self.options.dialect.oxc && !flags.intersects(Flags::EXPORT | Flags::CONST) {
+        if self.options.dialect.is_oxc() && !flags.intersects(Flags::EXPORT | Flags::CONST) {
             self.context &= !ctx::AWAIT;
         }
     }
@@ -938,7 +952,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.suspensions += 1;
                 self.f.rare_syntax |= rare::AWAIT_USING | rare::ODD_DECLARATION;
                 // Same as for an `await` expression: see `operand_of_await_outside_async`.
-                if self.options.dialect.oxc && !self.has_context(ctx::AWAIT) {
+                if self.options.dialect.is_oxc() && !self.has_context(ctx::AWAIT) {
                     self.flag_early_error(1308, (self.pos(), 0), &[]);
                 }
                 let keyword = self.pos();
@@ -954,7 +968,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // `for (let of X) { }`: the list is empty, and `of` is the keyword.
         if self.recovers()
             && self.token() == T::Of
-            && !self.options.dialect.oxc
+            && !self.options.dialect.is_oxc()
             && self.is_before_identifier_and_close_paren()
         {
             self.f.rare_syntax |= rare::ODD_DECLARATION;
@@ -981,7 +995,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 )
                 // The linter reports what follows the comma with oxc's message.
                 && (!self.is_ecmascript
-                    || self.options.dialect.oxc && self.s.var_decls.len() > base)
+                    || self.options.dialect.is_oxc() && self.s.var_decls.len() > base)
                 && (self.can_parse_semicolon() || matches!(self.token(), T::In | T::Of))
             {
                 self.f.rare_syntax |= rare::ODD_DECLARATION;
@@ -1121,7 +1135,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // `oxc::declaration` reports. For `let enum;` it has already been reported.
         let is_already_reported =
             |it: &Diagnostic| it.kind == DiagnosticKind::Parse && it.start == self.lx.start;
-        if self.options.is_javascript
+        if self.options.language.is_javascript()
             && !flags.contains(Flags::CONST)
             && self.is_for_oxc()
             && !self.f.diagnostics.last().is_some_and(is_already_reported)
@@ -1228,6 +1242,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn module_declaration(&mut self, start: Start, base: usize, flags: Flags) -> StmtId {
         let flags = self.ambient() | flags & Flags::EXPORT;
         let (name, name_pos, specifies_module);
+        let mut attributes = TypeNodeId::NONE;
         match self.token() {
             // `parseAmbientExternalModuleDeclaration`
             T::Global => {
@@ -1260,6 +1275,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 (name, name_pos) = (ModuleName::String(self.lx.atom), self.pos());
                 specifies_module = false;
                 self.next_after_string();
+                if self.token() == T::With && !self.is_ecmascript {
+                    self.next();
+                    attributes = self.type_literal();
+                }
             }
         }
         let (body, has_body) = match self.token() {
@@ -1273,6 +1292,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             name,
             name_pos,
             flags,
+            attributes,
             body,
             has_body,
             specifies_module,
@@ -1316,7 +1336,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.namespace_declaration(inner, Span::EMPTY, flags, specifies_module, nested);
             // ESTree has one declaration for `a.b`.
             self.unfinish_node(NodeData::Stmt(inner));
-            if self.options.is_javascript {
+            if self.options.language.is_javascript() {
                 self.check_js_statement(inner);
             }
             self.f.list(&[inner])
@@ -1332,6 +1352,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             name: ModuleName::Ident(name),
             name_pos,
             flags,
+            attributes: TypeNodeId::NONE,
             body,
             has_body: true,
             specifies_module,
@@ -1366,7 +1387,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // Inside a function it keeps the function's context. oxc treats an `await` in an exported
         // namespace as a top-level `await`.
         let saved = match self.has_context(ctx::TOP_LEVEL) {
-            true if self.options.dialect.oxc && self.has_context(ctx::AWAIT) => self.context,
+            true if self.options.dialect.is_oxc() && self.has_context(ctx::AWAIT) => self.context,
             // TypeScript reparses a namespace in the module's await context.
             true if !self.first_parse_is_off() => {
                 self.enter_context(0, ctx::TOP_LEVEL | self.cleared_in_types & !ctx::AWAIT)
@@ -1519,7 +1540,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let before = (self.has_top_level_await, self.has_plain_top_level_await);
             self.note_await();
             // For oxc, `for await` says nothing about whether the file is a module.
-            if self.options.dialect.oxc {
+            if self.options.dialect.is_oxc() {
                 (self.has_top_level_await, self.has_plain_top_level_await) = before;
             }
             self.next();
@@ -1533,7 +1554,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             starts_with_let = self.token() == T::Let;
             starts_with_async = self.token() == T::Async;
             let is_declaration = match self.token() {
-                T::Let if self.is_ecmascript || self.options.dialect.oxc => {
+                T::Let if self.is_ecmascript || self.options.dialect.is_oxc() => {
                     self.is_let_declaration()
                 }
                 T::Var | T::Let | T::Const => true,
@@ -1650,7 +1671,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     fn break_or_continue(&mut self) -> StmtId {
         let start = self.start();
-        let is_break = self.token() == T::Break;
+        let jump = if self.token() == T::Break {
+            Jump::Break
+        } else {
+            Jump::Continue
+        };
         self.next();
         let label = match self.can_parse_semicolon() {
             true => Atom::NONE,
@@ -1659,7 +1684,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 // `keyword_identifier_positions` may hold the start of the parent node instead of the
                 // identifier's own position. Only the oxc dialect records the label itself.
                 let label = self.lx.atom;
-                let at = match self.options.dialect.oxc {
+                let at = match self.options.dialect.is_oxc() {
                     true => self.pos(),
                     false => start.pos,
                 };
@@ -1671,17 +1696,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 label
             }
         };
-        let targets = match is_break {
-            true => ctx::IN_LOOP | ctx::IN_SWITCH,
-            false => ctx::IN_LOOP,
+        let targets = match jump {
+            Jump::Break => ctx::IN_LOOP | ctx::IN_SWITCH,
+            Jump::Continue => ctx::IN_LOOP,
         };
         if label.is_some() || !self.has_context(targets) {
             self.f.rare_syntax |= rare::ODD_JUMP;
         }
         self.semicolon();
-        let kind = match is_break {
-            true => StmtKind::Break(label),
-            false => StmtKind::Continue(label),
+        let kind = match jump {
+            Jump::Break => StmtKind::Break(label),
+            Jump::Continue => StmtKind::Continue(label),
         };
         self.add_stmt(kind, start, Span::EMPTY)
     }
@@ -1877,7 +1902,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.flow_statement_start = start.pos;
         }
         // TypeScript 5 has `allowInAnd(parseExpression)` here, the native parser doesn't.
-        let expression = match self.options.dialect.typescript_5 || self.is_ecmascript {
+        let expression = match self.options.dialect.is_typescript_5() || self.is_ecmascript {
             true => self.expression_allowing_in(),
             false => self.expression(),
         };
@@ -1918,7 +1943,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return self.flow_declaration_after_expression(start, expression);
         }
         if !self.is_ecmascript
-            && !self.options.dialect.oxc
+            && !self.options.dialect.is_oxc()
             && let Some(&Expr {
                 kind: ExprKind::Ident(name),
                 ..

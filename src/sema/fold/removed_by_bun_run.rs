@@ -10,7 +10,7 @@ use crate::bind::{Binding, BindingKind, CommonJsVariable};
 use crate::check::spans::skip_trivia;
 use crate::hir::{
     BinOp, Chain, ExprId, ExprKind, File, Flags, MemberKey, NameKind, PatId, PatKind, PropKey,
-    PropKind, StmtId, StmtKind, UnOp, VarKind,
+    PropKind, StmtId, StmtKind, Strictness, UnOp, VarKind,
 };
 use crate::import_sites::is_in_with_scope;
 use smallvec::SmallVec;
@@ -21,11 +21,19 @@ enum Rule {
     UndecidedTest,
 }
 
+/// Whose removal of unused code is asked about.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Remover {
+    #[default]
+    BunRun,
+    Build,
+}
+
 #[derive(Default)]
 struct Removal {
     parts: Vec<(TreeNode, Rule)>,
     depends_on_module_format: bool,
-    is_of_build: bool,
+    remover: Remover,
 }
 
 impl Folder<'_, '_> {
@@ -98,7 +106,7 @@ impl Folder<'_, '_> {
             return answer;
         }
         let mut removal = Removal {
-            is_of_build: true,
+            remover: Remover::Build,
             ..Default::default()
         };
         (removal.parts).push((TreeNode::Expr(e), Rule::UnusedValue));
@@ -166,7 +174,7 @@ impl Folder<'_, '_> {
     }
 
     fn push_parts_of_unused_value(&self, e: ExprId, rule: Rule, removal: &mut Removal) -> bool {
-        if removal.is_of_build && matches!(rule, Rule::UnusedValue) {
+        if removal.remover == Remover::Build && matches!(rule, Rule::UnusedValue) {
             let asked = (e, self.assumes_minify_syntax.get());
             if let Some(&answer) = self.unused_values_asked_of_build.borrow().get(&asked) {
                 return answer;
@@ -283,7 +291,7 @@ impl Folder<'_, '_> {
                     _ => None,
                 };
                 let has_items = |array: ExprId| matches!(hir[array].kind, ExprKind::Array(items) if !items.is_empty());
-                let inlines_arrays = (!removal.is_of_build || self.minifies_syntax())
+                let inlines_arrays = (removal.remover == Remover::BunRun || self.minifies_syntax())
                     && hir.ids(items).filter_map(spread_array).any(has_items);
                 parts.extend(hir.ids(items).map(|item| {
                     let part = spread_array(item).filter(|_| inlines_arrays);
@@ -301,7 +309,8 @@ impl Folder<'_, '_> {
             }
             ExprKind::Dot { .. } => self.is_listed_read(e),
             ExprKind::New(call)
-                if !hir[call].is_pure && (!removal.is_of_build || self.minifies_syntax()) =>
+                if !hir[call].is_pure
+                    && (removal.remover == Remover::BunRun || self.minifies_syntax()) =>
             {
                 match self.find_known_construction(hir[call]) {
                     Some(KnownConstruction::EmptyObject) => {}
@@ -341,11 +350,7 @@ impl Folder<'_, '_> {
         let mut e = e;
         loop {
             match hir[e].kind {
-                ExprKind::Dot {
-                    obj,
-                    chain: Chain::No,
-                    ..
-                } => {
+                ExprKind::Dot { obj, .. } => {
                     let Some((_, MemberKey::Name(name))) = hir.member_key(e) else {
                         return false;
                     };
@@ -439,8 +444,10 @@ pub fn is_removed_where_never_run(hir: &File<'_>, statement: StmtId) -> bool {
             let declaration = hir[declaration];
             declaration.kind != VarKind::Var || !binds_a_name(hir, declaration.pat)
         }),
+        // In sloppy mode it also declares a `var`.
         StmtKind::Fn(function) => {
-            !(hir[function].flags).intersects(Flags::ASYNC | Flags::GENERATOR)
+            hir[function].strictness == Strictness::BySyntax
+                && !(hir[function].flags).intersects(Flags::ASYNC | Flags::GENERATOR)
         }
         StmtKind::Block(list) => hir.ids(list).all(is_removed),
         StmtKind::If { yes, no, .. } => is_removed(yes) && is_removed(no),

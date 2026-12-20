@@ -5,8 +5,24 @@ use bun_sema::atom::Interner;
 use bun_sema::hir_from_data::DataValue;
 
 use super::services::BuildContext;
-pub(crate) use crate::bun_css::css_modules::is_module_path;
-use crate::css_module_graph::{Failure, load_exports, without_bom};
+use crate::Transpiler;
+pub(crate) use crate::bun_css::css_modules::is_module;
+use crate::css_module_graph::{Failure, Host, load_exports, without_bom};
+
+struct CssModuleHost<'a> {
+    transpiler: &'a mut Transpiler<'static>,
+    note_file_read: &'a dyn Fn(&[u8], usize),
+}
+
+impl Host for CssModuleHost<'_> {
+    fn transpiler(&mut self) -> &mut Transpiler<'static> {
+        self.transpiler
+    }
+
+    fn note_read(&mut self, path: &[u8], size: usize) {
+        (self.note_file_read)(path, size);
+    }
+}
 
 pub(crate) fn exported_names<'s>(
     context: &BuildContext,
@@ -14,9 +30,17 @@ pub(crate) fn exported_names<'s>(
     arena: &'s Arena,
     atoms: &Interner<'s>,
     log: &mut Log,
+    note_file_read: &dyn Fn(&[u8], usize),
 ) -> Result<&'s DataValue<'s>, Failed> {
     let contents = without_bom(file.contents.to_vec());
-    match context.with_worker(|transpiler| load_exports(transpiler, file.path, &contents)) {
+    let exports = context.with_worker(|transpiler| {
+        let mut host = CssModuleHost {
+            transpiler,
+            note_file_read,
+        };
+        load_exports(&mut host, file.path, file.loader, &contents)
+    });
+    match exports {
         Ok(exports) => {
             let intern = |(name, value): &(Vec<u8>, Vec<u8>)| {
                 (atoms.intern(name), DataValue::String(atoms.intern(value)))

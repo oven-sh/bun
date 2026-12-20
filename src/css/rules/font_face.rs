@@ -213,12 +213,16 @@ impl UnicodeRange {
         let tok = *input.next_including_whitespace()?;
         // Tag-only matches on `Dimension`/`Number` — payloads are never inspected.
         match tok {
-            css::Token::Dimension { .. } => return Self::parse_question_marks(input),
+            css::Token::Dimension { .. } => {
+                Self::parse_question_marks(input);
+                return Ok(());
+            }
             css::Token::Number { .. } => {
                 let after_number = input.state();
                 match input.next_including_whitespace() {
                     Ok(&css::Token::Delim(c)) if c == '?' as u32 => {
-                        return Self::parse_question_marks(input);
+                        Self::parse_question_marks(input);
+                        return Ok(());
                     }
                     Ok(&css::Token::Dimension { .. } | &css::Token::Number { .. }) => {}
                     _ => input.reset(&after_number),
@@ -233,7 +237,8 @@ impl UnicodeRange {
                     {
                         return Err(input.new_unexpected_token_error(next));
                     }
-                    return Self::parse_question_marks(input);
+                    Self::parse_question_marks(input);
+                    return Ok(());
                 }
             }
             _ => {}
@@ -242,7 +247,7 @@ impl UnicodeRange {
     }
 
     /// Consume as many '?' as possible
-    fn parse_question_marks<'bump>(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, ()> {
+    fn parse_question_marks<'bump>(input: &mut css::Parser<'_, 'bump>) {
         loop {
             let start = input.state();
             if let Ok(tok) = input.next_including_whitespace() {
@@ -251,7 +256,7 @@ impl UnicodeRange {
                 }
             }
             input.reset(&start);
-            return Ok(());
+            return;
         }
     }
 
@@ -621,9 +626,6 @@ pub struct FontFaceRule<'bump> {
 
 impl FontFaceRule<'_> {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         dest.write_str("@font-face")?;
         dest.whitespace()?;
         dest.write_char(b'{')?;

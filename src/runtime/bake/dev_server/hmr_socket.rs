@@ -36,7 +36,7 @@ impl HmrSocket {
         let mut header = [0u8; 1 + DevServer::CONFIGURATION_HASH_KEY_LEN];
         header[0] = MessageId::Version.char();
         header[1..].copy_from_slice(&dev.configuration_hash_key);
-        let send_status = ws.send(&header, Opcode::Binary, false, true);
+        let send_status = ws.send(&header, Opcode::Binary, false);
         self.underlying = Some(ws.us_socket());
 
         if send_status != SendStatus::Dropped {
@@ -166,10 +166,10 @@ impl HmrSocket {
                 response[0] = MessageId::SetUrlResponse.char();
                 response[1..].copy_from_slice(&rbi.get().to_ne_bytes());
 
-                let _ = ws.send(&response, Opcode::Binary, false, true);
+                let _ = ws.send(&response, Opcode::Binary, false);
             }
             x if x == IncomingMessageId::TestingBatchEvents as u8 => {
-                match &dev.testing_batch_events {
+                match &mut dev.testing_batch_events {
                     super::TestingBatchEvents::Disabled => {
                         if dev.current_bundle.is_some() {
                             dev.testing_batch_events = super::TestingBatchEvents::EnableAfterBundle;
@@ -188,14 +188,9 @@ impl HmrSocket {
                         // A duplicate `H` is a protocol violation, not an invariant.
                         return Err(InvalidMessage);
                     }
-                    super::TestingBatchEvents::Enabled(_event_const) => {
-                        // Replace-and-extract to satisfy borrowck.
-                        let super::TestingBatchEvents::Enabled(batch) = core::mem::replace(
-                            &mut dev.testing_batch_events,
-                            super::TestingBatchEvents::Disabled,
-                        ) else {
-                            unreachable!()
-                        };
+                    super::TestingBatchEvents::Enabled(batch) => {
+                        let batch = core::mem::take(batch);
+                        dev.testing_batch_events = super::TestingBatchEvents::Disabled;
 
                         // An unbundled route's request can start a bundle;
                         // `start_async_bundle` requires none in flight.
@@ -281,7 +276,7 @@ impl HmrSocket {
     }
 
     /// Drops this socket's visualizer subscriptions, `active_viewers` count and source map refs.
-    pub(super) fn release(&self, dev: &mut DevServer) {
+    fn release(&self, dev: &mut DevServer) {
         Self::on_unsubscribe(dev, self.subscriptions);
 
         if self.inspector_connection_id > -1 {
@@ -380,6 +375,19 @@ impl DevServer {
                 drop(unsafe { bun_core::heap::take(dw) });
             }
         });
+    }
+
+    pub(crate) fn close_hmr_sockets(&mut self) {
+        for &s in ::core::mem::take(&mut self.active_websocket_connections).keys() {
+            // SAFETY: a socket is live until it is closed. The borrow ends before that.
+            let socket = unsafe { &mut *s };
+            socket.release(self);
+            socket.dev = ::core::ptr::null_mut();
+            if let Some(websocket) = socket.underlying {
+                // SAFETY: `on_open` stored this upgraded socket, and the `Close` event removes its entry from the map.
+                unsafe { bun_uws::AnyWebSocket::from_us_socket(websocket) }.close();
+            }
+        }
     }
 
     pub(crate) fn publish(&self, topic: HmrTopic, message: &[u8], opcode: Opcode) {

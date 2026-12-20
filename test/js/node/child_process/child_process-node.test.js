@@ -252,8 +252,8 @@ describe("child_process cwd", () => {
   // - optionally whether the trimmed stdout result matches expectData
   function testCwd(options, { expectPidType, expectCode = 0, expectData }, done = () => {}) {
     const createDone = createDoneDotAll(done);
-    const { mustCall } = createCallCheckCtx(createDone(1500));
-    const exitDone = createDone(5000);
+    const { mustCall } = createCallCheckCtx(createDone());
+    const exitDone = createDone();
 
     const child = spawn(...common.pwdCommand, { stdio: ["inherit", "pipe", "inherit"], ...options });
 
@@ -341,7 +341,7 @@ describe("child_process cwd", () => {
         expectCode: 0,
         expectData: platformTmpDir,
       },
-      createDone(1500),
+      createDone(),
     );
     const shouldExistDir = isWindows ? "C:\\Windows\\System32" : "/dev";
     testCwd(
@@ -351,7 +351,7 @@ describe("child_process cwd", () => {
         expectCode: 0,
         expectData: shouldExistDir,
       },
-      createDone(1500),
+      createDone(),
     );
     testCwd(
       { cwd: Bun.pathToFileURL(tmpdir.path) },
@@ -360,16 +360,16 @@ describe("child_process cwd", () => {
         expectCode: 0,
         expectData: platformTmpDir,
       },
-      createDone(1500),
+      createDone(),
     );
   });
 
   it("shouldn't try to chdir to an invalid cwd", done => {
     const createDone = createDoneDotAll(done);
     // Spawn() shouldn't try to chdir() to invalid arg, so this should just work
-    testCwd({ cwd: "" }, { expectPidType: "number" }, createDone(1500));
-    testCwd({ cwd: undefined }, { expectPidType: "number" }, createDone(1500));
-    testCwd({ cwd: null }, { expectPidType: "number" }, createDone(1500));
+    testCwd({ cwd: "" }, { expectPidType: "number" }, createDone());
+    testCwd({ cwd: undefined }, { expectPidType: "number" }, createDone());
+    testCwd({ cwd: null }, { expectPidType: "number" }, createDone());
   });
 });
 
@@ -750,8 +750,7 @@ describe("fork", () => {
     // https://github.com/nodejs/node/blob/v20.5.0/test/parallel/test-child-process-fork-stdio.js
   });
   describe("fork", () => {
-    it.todo("message", done => {
-      // TODO - bun has no `send` method in the process
+    it("message", done => {
       const { mustCall } = createCallCheckCtx(done);
       const args = ["foo", "bar"];
       const n = fork(fixtures.path("child-process-spawn-node.js"), args);

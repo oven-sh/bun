@@ -76,6 +76,12 @@ fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
             max_timeout: None,
             tries: 4,
         };
+        crate::jsc_hooks::runtime_state().stop_dns.set(Some(|| {
+            let resolver = crate::jsc_hooks::dns_resolver().get();
+            resolver.map_or(bun_jsc::virtual_machine::SweepResult::Idle, |it| {
+                it.close_client_for_terminate()
+            })
+        }));
         // The VM-global resolver serves every context of the realm.
         RefPtr::new(Resolver::setup(global_this.bun_vm(), None, options))
     })
@@ -215,8 +221,6 @@ mod lib_c {
 
     /// The query a [`LibcLookup`] completes. If the VM tears down first, nothing is settled.
     struct LibcRequest(Option<PendingQuery>);
-    // SAFETY: only the JS thread touches the query.
-    unsafe impl bun_jsc::job::JsAffine for LibcRequest {}
     impl Drop for LibcRequest {
         fn drop(&mut self) {
             drop(self.0.take().map(PendingQuery::into_waiters));
@@ -338,7 +342,6 @@ impl bun_jsc::JobContext for ServiceLookup {
 // ──────────────────────────────────────────────────────────────────────────
 
 /// What `node:dns` passes as `req`.
-#[derive(bun_jsc::JsAffine)]
 struct NodeRequest {
     req: Strong,
     oncomplete: Strong,
@@ -1114,12 +1117,9 @@ pub(crate) mod internal {
         const DOT_LOCALHOST: &[u8] = b".localhost";
         let host = host.strip_suffix(b".").unwrap_or(host);
         strings::eql_case_insensitive_ascii(host, b"localhost", true)
-            || (host.len() >= DOT_LOCALHOST.len()
-                && strings::eql_case_insensitive_ascii(
-                    &host[host.len() - DOT_LOCALHOST.len()..],
-                    DOT_LOCALHOST,
-                    true,
-                ))
+            || (host.last_chunk::<{ DOT_LOCALHOST.len() }>()).is_some_and(|suffix| {
+                strings::eql_case_insensitive_ascii(suffix, DOT_LOCALHOST, true)
+            })
     }
 
     /// Chrome's `ServeLocalhost`: a localhost name is `[::1, 127.0.0.1]` without asking the resolver, narrowed like every other lookup by the family feature flags.
@@ -1512,13 +1512,24 @@ pub(crate) mod internal {
         }
     }
 
-    /// A prefetch passes `None` for `is_cache_hit` and gets no ref.
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Purpose {
+        Prefetch,
+        Connect,
+    }
+
+    enum Lookup {
+        Resolved(Arc<Request>),
+        Pending(Arc<Request>),
+    }
+
+    /// A prefetch gets no ref.
     fn getaddrinfo(
         loop_: &Loop,
         host: Option<&[u8]>,
         port: u16,
-        is_cache_hit: Option<&mut bool>,
-    ) -> Option<Arc<Request>> {
+        purpose: Purpose,
+    ) -> Option<Lookup> {
         #[cfg(windows)]
         let ascii_host = host.and_then(bun_dns::to_ascii);
         #[cfg(windows)]
@@ -1534,16 +1545,18 @@ pub(crate) mod internal {
             .unwrap_or(false)
         {
             if let Some(entry) = guard.get(&key, &mut timestamp_to_store) {
-                let is_cache_hit = is_cache_hit?;
+                if purpose == Purpose::Prefetch {
+                    return None;
+                }
 
-                if entry.result.get().is_some() {
-                    *is_cache_hit = true;
+                return Some(if entry.result.get().is_some() {
                     bun_output::scoped_log!(
                         dns,
                         "getaddrinfo({}) = cache hit",
                         bstr::BStr::new(host.unwrap_or(b""))
                     );
                     DNS_CACHE_HITS_COMPLETED.fetch_add(1, Ordering::Relaxed);
+                    Lookup::Resolved(Arc::clone(entry))
                 } else {
                     bun_output::scoped_log!(
                         dns,
@@ -1551,9 +1564,8 @@ pub(crate) mod internal {
                         bstr::BStr::new(host.unwrap_or(b""))
                     );
                     DNS_CACHE_HITS_INFLIGHT.fetch_add(1, Ordering::Relaxed);
-                }
-
-                return Some(Arc::clone(entry));
+                    Lookup::Pending(Arc::clone(entry))
+                });
             }
         }
 
@@ -1569,7 +1581,7 @@ pub(crate) mod internal {
         ));
 
         let _ = guard.try_push(Arc::clone(&req));
-        let caller_ref = is_cache_hit.is_some().then(|| Arc::clone(&req));
+        let caller_ref = (purpose == Purpose::Connect).then(|| Arc::clone(&req));
         DNS_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         DNS_CACHE_SIZE.store(guard.cache.len(), Ordering::Relaxed);
         drop(guard);
@@ -1581,10 +1593,7 @@ pub(crate) mod internal {
                 bstr::BStr::new(host.unwrap_or(b""))
             );
             after_result_entries(req, Err(netc::EAI_NONAME));
-            if let Some(is_cache_hit) = is_cache_hit {
-                *is_cache_hit = true;
-            }
-            return caller_ref;
+            return caller_ref.map(Lookup::Resolved);
         }
 
         if host.is_some_and(is_localhost_name) {
@@ -1594,10 +1603,7 @@ pub(crate) mod internal {
                 bstr::BStr::new(host.unwrap_or(b""))
             );
             after_result_entries(req, Ok(localhost_results(port)));
-            if let Some(is_cache_hit) = is_cache_hit {
-                *is_cache_hit = true;
-            }
-            return caller_ref;
+            return caller_ref.map(Lookup::Resolved);
         }
 
         // if dns_sd is unavailable, fall back to the work pool
@@ -1608,7 +1614,7 @@ pub(crate) mod internal {
                 "getaddrinfo({}) = cache miss (dns_sd)",
                 bstr::BStr::new(host.unwrap_or(b""))
             );
-            return caller_ref;
+            return caller_ref.map(Lookup::Pending);
         };
         #[cfg(not(target_os = "macos"))]
         let _ = loop_;
@@ -1619,7 +1625,7 @@ pub(crate) mod internal {
             bstr::BStr::new(host.unwrap_or(b""))
         );
         run_on_work_pool(req);
-        caller_ref
+        caller_ref.map(Lookup::Pending)
     }
 
     /// getaddrinfo() on `getaddrinfo_pool()`; the result reaches every waiter through
@@ -1636,7 +1642,7 @@ pub(crate) mod internal {
     }
 
     pub(crate) fn prefetch(loop_: &Loop, hostname: Option<&[u8]>, port: u16) {
-        let _ = getaddrinfo(loop_, hostname, port, None);
+        let _ = getaddrinfo(loop_, hostname, port, Purpose::Prefetch);
     }
 
     #[bun_core::define_linked(bun_install)]
@@ -1674,10 +1680,12 @@ pub(crate) mod internal {
         request: &mut MaybeUninit<*const Request>,
     ) -> c_int {
         let host = host.map(|host| host.to_cstr().to_bytes());
-        let mut is_cache_hit = false;
-        let req = getaddrinfo(loop_, host, port, Some(&mut is_cache_hit)).unwrap();
+        let (req, status) = match getaddrinfo(loop_, host, port, Purpose::Connect).unwrap() {
+            Lookup::Resolved(req) => (req, 0),
+            Lookup::Pending(req) => (req, 1),
+        };
         request.write(Arc::into_raw(req));
-        if is_cache_hit { 0 } else { 1 }
+        status
     }
 
     /// SAFETY: on the thread of `socket`'s loop. `socket` lives until it is notified or has cancelled, and
@@ -1811,8 +1819,6 @@ pub(crate) struct Resolver {
     /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
-
-bun_event_loop::impl_timer_owner!(Resolver; from_timer_ptr => event_loop_timer);
 
 bun_jsc::impl_abort_handle_owner!(Resolver, abort_handle, |this, _cause| {
     // SAFETY: trait contract.

@@ -24,12 +24,18 @@ use bun_ptr::{RefCount, RefPtr};
 
 use crate::JsCell;
 use crate::node_path::{PathLike, PathOrFileDescriptor};
-use crate::{GlobalRef, JSGlobalObject, JSValue, JsClass, WrapperGuard};
+use crate::{JSGlobalObject, JSValue, JsClass, WrapperGuard};
 
 /// Blob size type. Values are masked to 52 bits at the boundary.
 pub type SizeType = u64;
 /// Maximum blob size (52 bits).
 pub const MAX_SIZE: SizeType = (1u64 << 52) - 1;
+
+/// Behind the counts of an `Arc<[u8]>` the text, which input chooses, would lie among Rust's objects. With domains it has a block of its own.
+#[cfg(bun_hardened_malloc)]
+type OwnedContentType = std::sync::Arc<Box<[u8]>>;
+#[cfg(not(bun_hardened_malloc))]
+type OwnedContentType = std::sync::Arc<[u8]>;
 
 /// A Blob's `type` string with ownership encoded in the variant, so assigning
 /// a new value drops the old one and a static pointer can never be freed.
@@ -37,7 +43,7 @@ pub const MAX_SIZE: SizeType = (1u64 << 52) - 1;
 #[derive(Clone)]
 pub enum BlobContentType {
     Static(&'static [u8]),
-    Owned(std::sync::Arc<[u8]>),
+    Owned(OwnedContentType),
     /// Script named a type that Bun sends with a charset: `type` is `given`, a `Content-Type` header is `header`.
     Named {
         given: &'static [u8],
@@ -53,6 +59,18 @@ impl Default for BlobContentType {
 }
 
 impl BlobContentType {
+    #[cfg(bun_hardened_malloc)]
+    #[inline]
+    pub fn owned(text: impl Into<Box<[u8]>>) -> Self {
+        Self::Owned(OwnedContentType::new(text.into()))
+    }
+
+    #[cfg(not(bun_hardened_malloc))]
+    #[inline]
+    pub fn owned(text: impl Into<OwnedContentType>) -> Self {
+        Self::Owned(text.into())
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
@@ -86,7 +104,7 @@ impl BlobContentType {
     pub fn from_mime(mime: &MimeType) -> Self {
         match &mime.value {
             std::borrow::Cow::Borrowed(s) => Self::Static(s),
-            std::borrow::Cow::Owned(v) => Self::Owned(std::sync::Arc::from(v.as_slice())),
+            std::borrow::Cow::Owned(v) => Self::owned(v.as_slice()),
         }
     }
 
@@ -99,7 +117,7 @@ impl BlobContentType {
     pub fn from_clone(given: &[u8]) -> Self {
         Self::from_known_name(given)
             .filter(|known| known.given() == given)
-            .unwrap_or_else(|| Self::Owned(std::sync::Arc::from(given)))
+            .unwrap_or_else(|| Self::owned(given))
     }
 
     fn from_known_name(slice: &[u8]) -> Option<Self> {
@@ -119,7 +137,7 @@ impl BlobContentType {
     pub fn from_lowercased(slice: &[u8]) -> Self {
         let mut buf = vec![0u8; slice.len()];
         bun_core::strings::copy_lowercase(slice, &mut buf);
-        Self::Owned(std::sync::Arc::from(buf))
+        Self::owned(buf)
     }
 }
 
@@ -128,7 +146,7 @@ impl From<MimeType> for BlobContentType {
     fn from(mime: MimeType) -> Self {
         match mime.value {
             std::borrow::Cow::Borrowed(s) => Self::Static(s),
-            std::borrow::Cow::Owned(v) => Self::Owned(std::sync::Arc::from(v)),
+            std::borrow::Cow::Owned(v) => Self::owned(v),
         }
     }
 }
@@ -169,6 +187,13 @@ impl BodyFacts {
 // Blob
 // ──────────────────────────────────────────────────────────────────────────
 
+/// The Web interface that a blob is exposed as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlobInterface {
+    Blob,
+    File,
+}
+
 /// What a JS `Blob` wraps (`src/runtime/webcore/Blob.bind.ts`).
 ///
 /// Every JS-facing host-fn takes `&Blob` (not `&mut Blob`)
@@ -181,32 +206,26 @@ pub struct Blob {
     pub reported_estimated_size: Cell<usize>,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
+    /// What the file had of a slice when it became a body whose stream was asked for, or `MAX_SIZE`. The stream ends there.
+    pub asked_size: Cell<SizeType>,
     pub store: JsCell<Option<RefPtr<Store>>>,
     pub content_type: JsCell<BlobContentType>,
     pub content_type_was_set: Cell<bool>,
     /// Cached encoding probe of `shared_view()`.
     pub charset: Cell<AsciiStatus>,
-    /// Was it created via the `File` constructor?
-    pub is_jsdom_file: Cell<bool>,
+    pub interface: Cell<BlobInterface>,
     /// Set while these are, or were, the bytes of a Request or Response body.
     pub body_facts: Cell<BodyFacts>,
-    pub global_this: Cell<Option<GlobalRef>>,
+    /// Whether this is a slice of a file, whose `size` was asked for. The `size` of a whole file is what it had when somebody
+    /// looked, and it may have changed.
+    pub is_file_slice: Cell<bool>,
+    /// Whether it's a slice only because it was a stream of the file, which ended at the size that somebody had asked for.
+    pub ends_like_stream: Cell<bool>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
+    /// Dead or thread-shareable if another thread clones or drops the `Blob`.
     pub name: bun_ptr::JsCell<bun_core::String>,
 }
-
-// SAFETY: `global_this` is dereferenced only on its owning JS thread: pool jobs
-// carry it unread, and what VMs share (object-URL registry entries, the standalone-graph
-// template) has `None` and a `make_thread_shareable()`d `name`;
-// `store` (`RefPtr<Store>`) / `content_type` are atomically refcounted and
-// `Store::is_all_ascii` is atomic.
-unsafe impl Send for Blob {}
-// SAFETY: concurrent `&Blob` access only occurs under `ObjectURLRegistry`'s
-// mutex, on the standalone-graph template (never written after its `OnceLock`
-// init; dupes only bump atomic refcounts), or on the single owning JS thread;
-// the `Cell` fields are never raced with a writer.
-unsafe impl Sync for Blob {}
 
 impl Default for Blob {
     fn default() -> Self {
@@ -214,13 +233,15 @@ impl Default for Blob {
             reported_estimated_size: Cell::new(0),
             size: Cell::new(0),
             offset: Cell::new(0),
+            is_file_slice: Cell::new(false),
+            ends_like_stream: Cell::new(false),
+            asked_size: Cell::new(MAX_SIZE),
             store: JsCell::new(None),
             content_type: JsCell::new(BlobContentType::default()),
             content_type_was_set: Cell::new(false),
             charset: Cell::new(AsciiStatus::Unknown),
-            is_jsdom_file: Cell::new(false),
+            interface: Cell::new(BlobInterface::Blob),
             body_facts: Cell::new(BodyFacts::empty()),
-            global_this: Cell::new(None),
             last_modified: Cell::new(0.0),
             name: bun_ptr::JsCell::new(bun_core::String::DEAD),
         }
@@ -303,19 +324,7 @@ impl Blob {
         self.store.replace(None)
     }
 
-    /// Safe accessor for `global_this`. `None` only for default-constructed
-    /// blobs (e.g. structured-clone payloads before the receiving thread
-    /// patches it in); every JS-reachable `Blob` has it set at construction.
-    #[inline]
-    pub fn global_this(&self) -> Option<GlobalRef> {
-        self.global_this.get()
-    }
-
-    pub fn set_global_this(&self, global_this: &JSGlobalObject) {
-        self.global_this.set(Some(global_this.into()));
-    }
-
-    pub fn init_with_store(store: RefPtr<Store>, global_this: &JSGlobalObject) -> Blob {
+    pub fn init_with_store(store: RefPtr<Store>) -> Blob {
         let size = store.size();
         let content_type = if let store::Data::File(ref f) = store.data {
             BlobContentType::from_mime(&f.mime_type)
@@ -326,12 +335,11 @@ impl Blob {
         blob.size.set(size);
         blob.store.set(Some(store));
         blob.content_type.set(content_type);
-        blob.set_global_this(global_this);
         blob
     }
 
     /// Takes ownership of `bytes`.
-    pub fn init(bytes: Vec<u8>, global_this: &JSGlobalObject) -> Blob {
+    pub fn init(bytes: Vec<u8>) -> Blob {
         let size = bytes.len() as SizeType;
         let store = if !bytes.is_empty() {
             Some(Store::init(bytes))
@@ -341,14 +349,6 @@ impl Blob {
         let blob = Blob::default();
         blob.size.set(size);
         blob.store.set(store);
-        blob.set_global_this(global_this);
-        blob
-    }
-
-    #[inline]
-    pub fn init_empty(global_this: &JSGlobalObject) -> Blob {
-        let blob = Blob::default();
-        blob.set_global_this(global_this);
         blob
     }
 
@@ -356,21 +356,10 @@ impl Blob {
     /// bytes (`offset..offset+size` of the backing store). Empty for
     /// file-/S3-backed or zero-length blobs.
     pub fn shared_view(&self) -> &[u8] {
-        let Some(store) = self.store() else {
-            return b"";
-        };
-        if self.size.get() == 0 {
-            return b"";
+        match self.store() {
+            Some(store) => store.view(self.offset.get(), self.size.get()),
+            None => b"",
         }
-        let mut slice = store.shared_view();
-        if slice.is_empty() {
-            return b"";
-        }
-        // Defensive: `offset`/`size` may originate from untrusted
-        // structured-clone data; never index past the store's length.
-        let off = (self.offset.get() as usize).min(slice.len());
-        slice = &slice[off..];
-        &slice[..slice.len().min(self.size.get() as usize)]
     }
 
     /// Release the store ref without
@@ -387,13 +376,15 @@ impl Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
             offset: Cell::new(self.offset.get()),
+            is_file_slice: Cell::new(self.is_file_slice.get()),
+            ends_like_stream: Cell::new(self.ends_like_stream.get()),
+            asked_size: Cell::new(self.asked_size.get()),
             store: JsCell::new(self.store.get().clone()),
             content_type: JsCell::new(self.content_type.get().clone()),
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
             charset: Cell::new(self.charset.get()),
-            is_jsdom_file: Cell::new(self.is_jsdom_file.get()),
+            interface: Cell::new(self.interface.get()),
             body_facts: Cell::new(self.body_facts.get()),
-            global_this: Cell::new(self.global_this.get()),
             last_modified: Cell::new(self.last_modified.get()),
             name: self.name.clone(),
         }
@@ -476,7 +467,7 @@ impl Blob {
     }
 }
 
-/// The pointee of a `JSBlob` and of a `BlobRefPtr`. `Blob::from_js` and `Blob__dupe` read the pointer as `&Blob`.
+/// The pointee of a `JSBlob` and of an `IDLBlobRef`. `Blob::from_js` reads the pointer as `&Blob`.
 #[repr(C)]
 #[derive(bun_ptr::RefCounted)]
 pub struct RefCountedBlob {
@@ -567,7 +558,6 @@ pub mod store {
     impl Data {
         bun_core::enum_unwrap!(pub Data, File  => fn as_file  / as_file_mut  -> File);
         bun_core::enum_unwrap!(pub Data, S3    => fn as_s3    / as_s3_mut    -> S3);
-        bun_core::enum_unwrap!(pub Data, Bytes => fn as_bytes / as_bytes_mut -> Bytes);
     }
 
     #[repr(u8)]
@@ -812,13 +802,11 @@ pub mod store {
             // normalize start and ending
             if bun_core::strings::ends_with(path_name, b"/") {
                 path_name = &path_name[0..path_name.len()];
-            } else if bun_core::strings::ends_with(path_name, b"\\") {
-                path_name = &path_name[0..path_name.len() - 1];
+            } else if let Some(rest) = path_name.strip_suffix(b"\\") {
+                path_name = rest;
             }
-            if bun_core::strings::starts_with(path_name, b"/")
-                || bun_core::strings::starts_with(path_name, b"\\")
-            {
-                path_name = &path_name[1..];
+            if let [b'/' | b'\\', rest @ ..] = path_name {
+                path_name = rest;
             }
             path_name
         }
@@ -911,6 +899,13 @@ pub mod store {
                 return bytes.slice();
             }
             &[]
+        }
+
+        /// Clamped: `offset` and `size` may come from untrusted structured-clone data.
+        pub fn view(&self, offset: SizeType, size: SizeType) -> &[u8] {
+            let slice = self.shared_view();
+            let slice = &slice[slice.len().min(offset as usize)..];
+            &slice[..slice.len().min(size as usize)]
         }
 
         #[inline]

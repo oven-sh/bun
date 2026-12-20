@@ -165,6 +165,7 @@ class Served extends Peer {
 $hidesFields(Served, "ServerWebSocket");
 /** What the handle of that has for a channel. */
 class Bypass {
+  isHttp = false;
   isBorrowed = true;
   #served;
   #channel;

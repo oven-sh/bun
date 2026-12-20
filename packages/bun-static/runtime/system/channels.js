@@ -33,6 +33,7 @@ function joinFirst(queue) {
 }
 
 class Channel {
+  isHttp = false;
   queue = [];
   /** How much of the first has been sent, and how much of all has not. */
   offset = 0;
@@ -166,6 +167,7 @@ const releaser = id => () => $sys.tlsFree(id);
 
 /** The owner also has onHandshake(isComplete, error), onFailure(error), and onEvent(isSession, bytes). It closes this to refuse the peer. */
 class SecureChannel {
+  isHttp = false;
   id = 0;
   feeds = 0;
   queue = [];
@@ -273,7 +275,8 @@ class SecureChannel {
     this.owner.onOpen();
   }
   onData(input, isEvent) {
-    $sys.tlsFeed(this.id, input);
+    // Nothing would ever take what follows the end.
+    if (!this.hasReadGoodbye && !this.hasFailed) $sys.tlsFeed(this.id, input);
     if (input) this.owner.onRecords?.(input.length);
     // A stream below may answer inside a write, and that must not overtake what has been read.
     if (!this.hasBegun || this.feeds++) return;

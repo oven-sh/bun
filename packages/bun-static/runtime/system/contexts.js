@@ -92,7 +92,7 @@ function contextFor(options, isPrivate, mayServe, inUse = []) {
   const id = $sys.tlsContext(...texts, new Int32Array(settings.slice(count)));
   if (!id) return;
   if (model) $sys.tlsShareAuthorities(model.id, id);
-  const context = { id, settings, token: $prelude.whenUnused(releaser(id)) };
+  const context = { id, settings, interned: undefined, token: $prelude.whenUnused(releaser(id)) };
   if (!isPrivate && !hasFiles && recent.unshift(context) > MAX_RECENT) recent.pop();
   return context;
 }

@@ -1590,6 +1590,28 @@ note: Add it to "dependencies" or "peerDependencies". To publish a copy of its t
     },
   );
 
+  test("the warning about a package that is not a dependency points into a declare module", async () => {
+    using dir = tempDir("library-unlisted-pattern", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export type { Icon } from "./icon.svg";\n`,
+      "src/a.d.ts": `declare module "*.svg" {\n  import D, { A } from "names";\n  export interface Icon { a: [A, D] }\n}\n`,
+      "src/b.d.ts": `declare module "*.svg" {\n  import D, { A, B as C } from "names";\n  export class Icon { b: [A, C, D] }\n}\n`,
+      "node_modules/names/package.json": JSON.stringify({ name: "names", version: "1.0.0" }),
+      "node_modules/names/index.d.ts": `export type A = 1;\nexport type B = 2;\nexport default interface D {}\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
+    expect(portable(built.stderr)).toBe(`2 |   import D, { A } from "names";
+                           ^
+warn: "names" is not in "dependencies", so your users get "any" for it
+   at src/a.d.ts:2:24
+
+note: ${error("_.svg.d.ts")}
+note: Add it to "dependencies" or "peerDependencies". To publish a copy of its types instead, add "imports": { "#names": "names" } to package.json and import "#names"
+`);
+    expect(built.exitCode).toBe(0);
+  });
+
   test("there is one warning about a package, and it points into a declare module", async () => {
     using dir = tempDir("library-no-types-once", {
       "tsconfig.json": tsconfig,

@@ -32,7 +32,8 @@ impl NoUnsafeNegation {
         });
         // oxlint has a fix, which reprints the whole comparison.
         if cx.language().is_oxlint() {
-            report.fix(|fixer| {
+            // A fix in oxlint 1.87, but the result is another one.
+            report.suggest_fix(|fixer| {
                 let file = fixer.file();
                 let (negated, compared) = (file.slice(left.operand()?.outer_span()), file.slice(right.outer_span()));
                 Some(fixer.replace(e, [&b"!("[..], negated, b" ", operator.as_bytes(), b" ", compared, b")"].concat()))

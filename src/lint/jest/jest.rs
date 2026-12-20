@@ -58,15 +58,10 @@ impl<'a> Ctx<'a, '_> {
         at: Span,
         text: String,
     ) {
-        match self.runner {
-            Runner::Jest | Runner::Vitest => report.fix(|fixer| fixer.replace(at, text)),
-            Runner::Bun => {
-                let code_text = text.clone();
-                report.suggest_with(message, &[("code", code_text.as_bytes())], |fixer| {
-                    fixer.replace(at, text)
-                })
-            }
-        };
+        let code_text = text.clone();
+        report.suggest_with(message, &[("code", code_text.as_bytes())], |fixer| {
+            fixer.replace(at, text)
+        });
     }
 
     /// The same for a text that's expensive to build. The suggestion has the same message as the report.
@@ -76,10 +71,7 @@ impl<'a> Ctx<'a, '_> {
         message: &'static Message,
         fix: impl FnOnce(Fixer<'a>) -> Fix,
     ) {
-        match self.runner {
-            Runner::Jest | Runner::Vitest => report.fix(fix),
-            Runner::Bun => report.suggest(message, fix),
-        };
+        report.suggest(message, fix);
     }
 
     /// True if a fix may write `name` at `at`, because `name` refers to the runner's function there. For Jest and
@@ -165,13 +157,9 @@ pub(crate) const fn meta(runner: u8, name: &'static str, kind: Kind) -> Meta {
     }
 }
 
-/// The same for a rule whose fix can make a passing test fail. oxlint applies it as a fix. For `bun:test` it's a
-/// suggestion.
+/// The same for a rule whose fix can make a passing test fail, so it's a suggestion. oxlint 1.87 applies it as a fix.
 pub(crate) const fn meta_with_risky_fix(runner: u8, name: &'static str, kind: Kind) -> Meta {
-    match Runner::of(runner) {
-        Runner::Jest | Runner::Vitest => meta(runner, name, kind).fixable(Fixable::Code),
-        Runner::Bun => meta(runner, name, kind).has_suggestions(),
-    }
+    meta(runner, name, kind).has_suggestions()
 }
 
 /// Returns the [`mention_bit`] of each of `names`. For use in a constant.

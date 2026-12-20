@@ -8762,6 +8762,112 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       );
     });
 
+    describe("holds a fix back where it changes the program", () => {
+      const holds = async (rule: string, oxlintOnly: boolean, name: string, rows: string[][]) => {
+        const [plugin] = rule.split("/");
+        const oxlintrc = { plugins: [plugin], categories: { correctness: "off" }, rules: { [rule]: "error" } };
+        const configs: Record<string, string>[] = [{ ".oxlintrc.json": JSON.stringify(oxlintrc) }];
+        if (!oxlintOnly) configs.push({ "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` });
+        const file = (at: 0 | 1) => `${rows.map(it => it[at] ?? it[0]).join("\n")}\n`;
+        for (const config of configs) {
+          const result = await lint({ ...config, [name]: file(0) }, ["--fix", name], { reads: [name] });
+          expect(result.files[name]).toBe(file(1));
+          // It's still reported.
+          const isHeld = rows.some(it => it.length === 1);
+          expect(result.exitCode).toBe(isHeld ? 1 : 0);
+        }
+      };
+
+      test("jsx-a11y: an attribute after a spread, or with a call in its value", async () => {
+        await holds("jsx-a11y/scope", false, "a.jsx", [
+          ['a(<td scope="row" />)', "a(<td  />)"],
+          ['a(<td scope="row" {...b} />)', "a(<td  {...b} />)"],
+          ['a(<td {...b} scope="row" />)'],
+          ["a(<td scope={b()} />)"],
+        ]);
+        await holds("jsx-a11y/no-aria-hidden-on-focusable", false, "a.jsx", [
+          ['a(<button aria-hidden="true" />)', "a(<button  />)"],
+          ['a(<button {...b} aria-hidden="true" />)'],
+        ]);
+        await holds("jsx-a11y/aria-unsupported-elements", false, "a.jsx", [
+          ['a(<meta aria-hidden="true" />)', "a(<meta  />)"],
+          ['a(<meta {...b} aria-hidden="true" />)'],
+          ["a(<meta aria-hidden={b()} />)"],
+        ]);
+      });
+
+      test("jest, vitest: an assertion that can fail afterwards", async () => {
+        for (const plugin of ["jest", "vitest"]) {
+          const from = (line: string) => `test("a", async () => { ${line} })`;
+          await holds(`${plugin}/prefer-called-with`, false, "a.test.js", [[from("expect(a).toHaveBeenCalled()")]]);
+          await holds(`${plugin}/prefer-to-contain`, false, "a.test.js", [[from("expect(a.includes(b)).toBe(true)")]]);
+          await holds(`${plugin}/prefer-comparison-matcher`, false, "a.test.js", [[from("expect(a > b).toBe(true)")]]);
+          await holds(`${plugin}/prefer-expect-resolves`, false, "a.test.js", [[from("expect(await a()).toBe(1)")]]);
+          // `b` can throw before it returns a promise.
+          await holds(`${plugin}/no-unneeded-async-expect-function`, false, "a.test.js", [
+            ["async function a() {}"],
+            [
+              from("await expect(async () => { await a() }).rejects.toThrow()"),
+              from("await expect(a()).rejects.toThrow()"),
+            ],
+            [from("await expect(async () => { await b() }).rejects.toThrow()")],
+            [from("await expect(async () => { await a(b.c) }).rejects.toThrow()")],
+          ]);
+        }
+        await holds("vitest/prefer-strict-boolean-matchers", false, "a.test.js", [
+          ['test("a", () => { expect(a === b).toBeTruthy() })', 'test("a", () => { expect(a === b).toBe(true) })'],
+          ['test("a", () => { expect(!a).toBeFalsy() })', 'test("a", () => { expect(!a).toBe(false) })'],
+          ['test("a", () => { expect(a).toBeTruthy() })'],
+        ]);
+      });
+
+      test("typescript: a comment", async () => {
+        await holds("typescript/prefer-ts-expect-error", false, "a.ts", [["// @ts-ignore"], ["const a = b"]]);
+        await holds("typescript/ban-ts-comment", true, "a.ts", [["// @ts-ignore"], ["const a = b"]]);
+        // The line break stays.
+        await holds("typescript/ban-tslint-comment", true, "a.ts", [
+          ["function a() {"],
+          ["  return // tslint:disable-line", "  return "],
+          ["  b()"],
+          ["}"],
+        ]);
+      });
+
+      test("with an .oxlintrc.json, where oxlint 1.87 fixes it", async () => {
+        await holds("no-new-wrappers", true, "a.js", [["const a = new String(b)"]]);
+        await holds("no-unsafe-negation", true, "a.js", [["if (!a in b) c()"]]);
+        await holds("use-isnan", true, "a.js", [["if (a === NaN) b()"]]);
+        await holds("valid-typeof", true, "a.js", [["if (typeof a === undefined) b()"]]);
+        await holds("no-implicit-coercion", true, "a.js", [
+          ["const a = +b", "const a = Number(b)"],
+          ["const c = b * 1", "const c = Number(b)"],
+          ['const d = "" + b'],
+          ["const e = - -b"],
+        ]);
+        await holds("no-var", true, "a.js", [
+          ["for (var a = 0; a < 3; a++) b(a)", "for (let a = 0; a < 3; a++) b(a)"],
+          ["for (var c = 0; c < 3; c++) b(() => c)"],
+          ["while (b()) { var d; b(d); d = 1 }"],
+        ]);
+        await holds("react/exhaustive-deps", true, "a.jsx", [
+          ['import { useCallback } from "react"'],
+          ["export function A({ b }) { return useCallback(() => b) }"],
+        ]);
+      });
+
+      // These fixes stay, and don't continue the line before.
+      test("with an .oxlintrc.json, a `;` keeps the lines apart", async () => {
+        await holds("prefer-exponentiation-operator", true, "a.js", [
+          ["a()\nMath.pow((b), c)", "a()\n;(b) ** c"],
+          ["a()\nMath.pow(b, c)", "a()\nb ** c"],
+        ]);
+        await holds("no-unused-labels", true, "a.js", [
+          ["a()\nb: (c)()", "a()\n;(c)()"],
+          ["d: c()", "c()"],
+        ]);
+      });
+    });
+
     describe("doesn't write fixes that cause a syntax error", () => {
       const warning = (rules: string, file: string) =>
         `warn: Fixes from ${rules} were not applied to ${file} because they would cause a syntax error`;

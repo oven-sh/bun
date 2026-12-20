@@ -39,6 +39,12 @@ fn to_text(comment: Token) -> Vec<u8> {
     text
 }
 
+/// True if there's code before `comment` on its line. Upstream's fix also removes the line break after it, which joins
+/// the two lines: `return // tslint:disable-line` would return what's on the next one.
+fn is_after_code<'a>(file: &'a File<'a>, comment: Token<'a>) -> bool {
+    file.token_before(comment).is_some_and(|it| !strings::contains_char(file.slice(it.span().between(comment.span())), b'\n'))
+}
+
 impl Rule for BanTslintComment {
     const META: Meta = Meta::typescript("ban-tslint-comment", Kind::Suggestion)
         .fixable(Fixable::Code)
@@ -67,13 +73,17 @@ impl Rule for BanTslintComment {
             if cx.language().is_oxlint() {
                 let has_line_break = cx.text().get(comment.end() as usize) == Some(&b'\n');
                 let full_comment = Span::new(comment.start(), comment.end() + u32::from(has_line_break));
+                let removed = if is_after_code(cx.file(), comment) { comment.span() } else { full_comment };
                 cx.report(full_comment, COMMENT_DETECTED)
                     .data("text", strings::trim_js_whitespace(comment.comment_value()))
-                    .fix(|fixer| fixer.remove(full_comment));
+                    .fix(|fixer| fixer.remove(removed));
                 continue;
             }
             cx.report(comment, COMMENT_DETECTED).data("text", to_text(comment)).fix(|fixer| {
                 let file = fixer.file();
+                if is_after_code(file, comment) {
+                    return fixer.remove(comment);
+                }
                 let (start, end) = (file.position(comment.start()), file.position(comment.end()));
                 let range_start = file.offset(Position {
                     line: start.line,

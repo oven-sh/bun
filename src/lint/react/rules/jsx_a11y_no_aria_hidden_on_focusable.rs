@@ -1,4 +1,4 @@
-use crate::jsx::{
+use crate::jsx::{can_remove_attribute, 
     AttributeValue, as_jsx_element, get_element_type, get_prop_value, has_jsx_prop_ignore_case, parse_jsx_value,
 };
 use bun_lint::prelude::*;
@@ -24,7 +24,8 @@ impl Rule for NoAriaHiddenOnFocusable {
             && is_aria_hidden_true(aria_hidden_prop)
             && is_focusable(cx.file(), jsx_el)
         {
-            cx.report(aria_hidden_prop, NO_ARIA_HIDDEN_ON_FOCUSABLE).fix(|fixer| fixer.remove(aria_hidden_prop));
+            cx.report(aria_hidden_prop, NO_ARIA_HIDDEN_ON_FOCUSABLE)
+                .fix_where_safe(|| can_remove_attribute(jsx_el, aria_hidden_prop), |fixer| fixer.remove(aria_hidden_prop));
         }
     }
 }

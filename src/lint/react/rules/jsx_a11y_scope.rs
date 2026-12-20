@@ -1,5 +1,5 @@
 use crate::a11y::HTML_TAG;
-use crate::jsx::{as_jsx_element, get_element_type, has_jsx_prop_ignore_case};
+use crate::jsx::{as_jsx_element, can_remove_attribute, get_element_type, has_jsx_prop_ignore_case};
 use bun_lint_oxlint::text::contains_name;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -27,7 +27,8 @@ impl Rule for Scope {
         };
         let element_type = get_element_type(cx.file(), jsx_el);
         if *element_type != *b"th" && contains_name(&HTML_TAG, &element_type) {
-            cx.report(scope_attribute, SCOPE).fix(|fixer| fixer.remove(scope_attribute));
+            cx.report(scope_attribute, SCOPE)
+                .fix_where_safe(|| can_remove_attribute(jsx_el, scope_attribute), |fixer| fixer.remove(scope_attribute));
         }
     }
 }

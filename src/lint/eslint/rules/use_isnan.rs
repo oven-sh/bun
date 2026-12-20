@@ -103,9 +103,9 @@ impl UseIsnan {
             return;
         }
         let negates = matches!(op, BinOp::NotEq | BinOp::NotEqEq);
-        // oxlint has a fix instead of suggestions.
+        // oxlint 1.87 has a fix instead. The comparison is always false, and the call isn't.
         if cx.language().is_oxlint() {
-            report.fix(|fixer| {
+            report.suggest_fix(|fixer| {
                 let call: &[u8] = if negates { b"!isNaN(" } else { b"isNaN(" };
                 fixer.replace(e, [call, fixer.file().slice(compared.outer_span()), b")"].concat())
             });

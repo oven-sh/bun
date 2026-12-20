@@ -170,7 +170,7 @@ fn has_not_modifier(jest_fn_call: &ParsedExpectFnCall) -> bool {
 }
 
 /// The `expect(..)` in `expect(..).toBe(..)`, also as a call.
-fn expect_call<'a>(jest_fn_call: &ParsedExpectFnCall<'a>) -> Option<(Expr<'a>, Call<'a>)> {
+pub(crate) fn expect_call<'a>(jest_fn_call: &ParsedExpectFnCall<'a>) -> Option<(Expr<'a>, Call<'a>)> {
     let parent = jest_fn_call.head.parent?;
     Some((parent, parent.as_call()?))
 }
@@ -955,6 +955,37 @@ pub(crate) mod no_unneeded_async_expect_function {
     const NO_UNNEEDED_ASYNC_EXPECT_FUNCTION: &Message =
         &Message::new("", "Unnecessary async function wrapper");
 
+    /// True if `call` returns a promise whatever happens: it calls an `async` function of this file, and nothing in the
+    /// arguments can throw. Without the wrapper, anything else that throws does it before `expect` is called.
+    fn cannot_throw(call: Expr) -> bool {
+        let Some(call) = call.as_call() else {
+            return false;
+        };
+        let has_simple_arguments = call.args().iter().all(|it| {
+            it.as_fn().is_some()
+                || matches!(
+                    it.tag(),
+                    ExprTag::String | ExprTag::Number | ExprTag::BigInt | ExprTag::True | ExprTag::False | ExprTag::Null
+                )
+        });
+        let Some(name) = call.callee().as_ident().filter(|_| has_simple_arguments) else {
+            return false;
+        };
+        let Some(function) = Node::Expr(call.callee()).scope().resolve_name(name) else {
+            return false;
+        };
+        let declaration = match function.declarations().len() {
+            1 => function.declarations().next().and_then(Declaration::node),
+            _ => None,
+        };
+        let is_declared_async = match declaration {
+            Some(Node::Stmt(statement)) => statement.as_fn().is_some_and(Func::is_async),
+            Some(Node::Func(func)) => func.is_async(),
+            _ => false,
+        };
+        is_declared_async && !function.references().any(|it| it.is_write())
+    }
+
     pub(crate) fn run<'a>(jest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
         let Some(parsed_expect_call) = parse_expect_jest_fn_call(ctx.file, jest_node) else {
             return;
@@ -991,7 +1022,7 @@ pub(crate) mod no_unneeded_async_expect_function {
             && !inner_call.is_chain_root()
         {
             ctx.report(first_arg, NO_UNNEEDED_ASYNC_EXPECT_FUNCTION)
-                .fix(|fixer| {
+                .fix_where_safe(|| cannot_throw(inner_call), |fixer| {
                     // The fix keeps only the call, so a comment anywhere else in the function would be dropped.
                     let mut comments = fixer.file().comments_in(first_arg);
                     let keeps_comments = comments.all(|it| inner_call.span().contains(it.span()));

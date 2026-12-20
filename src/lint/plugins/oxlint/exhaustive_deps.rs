@@ -1096,7 +1096,8 @@ pub(crate) fn run<'a, R: Rule>(
             cx.report(node, DEPENDENCY_ARRAY_REQUIRED)
                 .called_with(node)
                 .data("hook", hook)
-                .fix(|fixer| fixer.insert_after(callback_node.outer_span(), ", []"));
+                // A fix in oxlint 1.87. With `[]` the hook never sees a new value of what the callback uses.
+                .suggest_fix(|fixer| fixer.insert_after(callback_node.outer_span(), ", []"));
         }
         return;
     }

@@ -530,18 +530,15 @@ impl<'a> State<'a> {
             return false;
         }
 
-        if self.is_in_loop(statement) {
-            if variables
-                .iter()
-                .any(|&variable| is_referenced_in_closure(variable))
-            {
-                return false;
-            }
-            if !is_loop_assignee(statement) && !declarations.iter().all(|it| it.init().is_some()) {
-                return false;
-            }
-        }
-        true
+        !self.keeps_value_between_iterations(statement, declarations)
+    }
+
+    /// True if a loop runs `statement` several times and that can be seen: a function refers to one of the variables,
+    /// or one without an initializer still has the last iteration's value.
+    fn keeps_value_between_iterations(&self, statement: Stmt<'a>, declarations: List<'a, VarDecl<'a>>) -> bool {
+        self.is_in_loop(statement)
+            && (Node::Stmt(statement).declared_symbols().iter().any(|&variable| is_referenced_in_closure(variable))
+                || !is_loop_assignee(statement) && !declarations.iter().all(|it| it.init().is_some()))
     }
 }
 
@@ -712,7 +709,11 @@ impl Rule for NoVar {
         cx.report(location, UNEXPECTED_VAR)
             .called_with(statement)
             .fix_where_safe(
-                || !cx.state.can_be_used_early(statement, declarations),
+                || {
+                    !cx.state.can_be_used_early(statement, declarations)
+                        // `can_fix` checks it without an oxlint config. oxlint 1.87's fix doesn't.
+                        && !(is_oxlint && cx.state.keeps_value_between_iterations(statement, declarations))
+                },
                 |fixer| {
                     if is_oxlint {
                         return fix_as_oxlint(fixer, statement, declarations);

@@ -68,7 +68,8 @@ impl Rule for PreferTsExpectError {
             } {
                 continue;
             }
-            cx.report(comment, PREFER_EXPECT_ERROR_COMMENT).fix(|fixer| {
+            // Where there's no error to ignore, the new comment is one.
+            cx.report(comment, PREFER_EXPECT_ERROR_COMMENT).fix_dangerously(|fixer| {
                 let value = comment.comment_value();
                 let at = strings::index_of(value, TS_IGNORE)?;
                 let is_line_comment = comment.kind() == TokenKind::Line;

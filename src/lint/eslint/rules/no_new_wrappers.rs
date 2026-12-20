@@ -48,9 +48,10 @@ impl Rule for NoNewWrappers {
             };
             let message = if is_symbol { NOT_A_CONSTRUCTOR } else { NO_CONSTRUCTOR };
             let report = cx.report(location, message).data("fn", name);
-            // oxlint's fix removes the `new`, or keeps only the argument if it's already a literal of that type.
+            // oxlint 1.87's fix removes the `new`, or keeps only the argument if it's already a literal of that type. An
+            // object becomes a primitive value, so here it's a suggestion.
             if cx.language().is_oxlint() {
-                report.fix(|fixer| {
+                report.suggest_fix(|fixer| {
                     let literal = call.args().first().map(get_inner_expression).filter(|it| match it.tag() {
                         ExprTag::True | ExprTag::False => name.is("Boolean"),
                         ExprTag::String => name.is("String"),

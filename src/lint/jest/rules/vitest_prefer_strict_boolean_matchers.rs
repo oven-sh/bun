@@ -1,4 +1,5 @@
 use crate::jest::{self, Ctx, PossibleJestNode, Runner};
+use crate::jest_matchers::expect_call;
 use bun_core::strings;
 use bun_lint::prelude::*;
 
@@ -9,7 +10,7 @@ const PREFER_STRICT_BOOLEAN_MATCHERS: &Message = &Message::new("", "Use `toBe({{
 const USE: &Message = &Message::new("", "Use `{{code}}`");
 
 impl<const RUNNER: u8> Rule for PreferStrictBooleanMatchers<RUNNER> {
-    const META: Meta = jest::meta_with_risky_fix(RUNNER, "prefer-strict-boolean-matchers", Kind::Suggestion);
+    const META: Meta = jest::meta_with_risky_fix(RUNNER, "prefer-strict-boolean-matchers", Kind::Suggestion).fixable(Fixable::Code);
     const ON: On = On::new().finish();
     type State<'a> = ();
 
@@ -24,6 +25,27 @@ impl<const RUNNER: u8> Rule for PreferStrictBooleanMatchers<RUNNER> {
     fn finish<'a>(&self, cx: &mut Cx<'a, Self>) {
         let ctx = Ctx { file: cx.file(), runner: Runner::of(RUNNER), report: &|at, message| cx.report(at, message) };
         jest::run_on_jest_nodes(&ctx, &run);
+    }
+}
+
+/// True if `e` is a comparison, a negation, `true` or `false`.
+fn is_always_boolean(e: Expr) -> bool {
+    match e.kind() {
+        ExprKind::True | ExprKind::False | ExprKind::Unary { op: UnOp::Not | UnOp::Delete, .. } => true,
+        ExprKind::Binary { op, .. } => matches!(
+            op,
+            BinOp::EqEq
+                | BinOp::NotEq
+                | BinOp::EqEqEq
+                | BinOp::NotEqEq
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::In
+                | BinOp::Instanceof
+        ),
+        _ => false,
     }
 }
 
@@ -49,6 +71,16 @@ fn run<'a>(possible_vitest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
         return;
     };
     let span = Span::new(matcher.span.start, possible_vitest_node.node.span().end);
+    let is_boolean = expect_call(&vitest_expect_fn_call)
+        .and_then(|(_, expect)| expect.args().first())
+        .is_some_and(is_always_boolean);
+    // A truthy value that isn't `true` passes before and fails afterwards.
+    let fix = |report: Report<'a>, at: Span, text: String| match is_boolean {
+        true => {
+            report.fix(|fixer| fixer.replace(at, text));
+        }
+        false => ctx.risky_fix(report, USE, at, text),
+    };
     // `.not.toBe(true)` would pass for everything but `true`.
     if ctx.runner == Runner::Bun
         && let Some(not) = vitest_expect_fn_call.modifiers().find(|it| it.is_name_equal("not"))
@@ -59,7 +91,7 @@ fn run<'a>(possible_vitest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
         };
         let report = ctx.report(span, PREFER_STRICT_BOOLEAN_MATCHERS).data("value", value).data("matcher_name", matcher_name);
         if strings::trim(ctx.file.slice(not.span.between(matcher.span)), b" \t\r\n") == b"." {
-            ctx.risky_fix(report, USE, not.span.to(span), format!("toBe({value})"));
+            fix(report, not.span.to(span), format!("toBe({value})"));
         }
         return;
     }
@@ -69,5 +101,5 @@ fn run<'a>(possible_vitest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
     };
     let report = ctx.report(span, PREFER_STRICT_BOOLEAN_MATCHERS).data("value", value).data("matcher_name", matcher_name);
     let call_name = if parent.tag() == ExprTag::Index { "\"toBe\"]" } else { "toBe" };
-    ctx.risky_fix(report, USE, span, format!("{call_name}({value})"));
+    fix(report, span, format!("{call_name}({value})"));
 }

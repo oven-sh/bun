@@ -65,6 +65,10 @@ fn fix_as_oxlint<'a>(fixer: Fixer<'a>, node: Expr<'a>, base: Expr<'a>, exponent:
     push_parenthesized_if(&mut expression, file.slice(exponent.outer_span()), exponent_needs_parens);
     let mut replacement = Vec::new();
     push_parenthesized_if(&mut replacement, &expression, needs_parens_for_parent(node));
+    // Not in oxlint 1.87.
+    if needs_semicolon_before(node, &replacement) {
+        replacement.insert(0, b';');
+    }
     fixer.replace(node, replacement)
 }
 
@@ -114,6 +118,13 @@ fn push_parenthesized_if(out: &mut Vec<u8>, text: &[u8], should_parenthesize: bo
     if should_parenthesize {
         out.push(b')');
     }
+}
+
+/// True if `replacement` in place of `node` would continue the line before it.
+fn needs_semicolon_before(node: Expr, replacement: &[u8]) -> bool {
+    matches!(replacement.first(), Some(b'(' | b'[' | b'/' | b'`'))
+        && ast_utils::is_start_of_expression_statement(node)
+        && ast_utils::needs_preceding_semicolon(node)
 }
 
 fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, call: Call<'a>) -> Option<Fix> {

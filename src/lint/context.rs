@@ -804,6 +804,16 @@ impl<'a> Report<'a> {
         )
     }
 
+    /// oxlint's `diagnostic_with_suggestion`: a suggestion with the same message as the report.
+    pub fn suggest_fix<F: IntoFix>(self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
+        self.suggest_as(
+            SuggestionKind::Suggestion,
+            const { &Message::new("", "") },
+            &[],
+            fix,
+        )
+    }
+
     /// Attaches a fix that's only correct for some code: [`Report::fix`] if `is_safe` returns true, otherwise
     /// [`Report::fix_dangerously`]. `--fix` must not change a program's behavior or break type checking, whatever the
     /// original tool's `--fix` does. `is_safe` is only called if the fix is read, so it can afford to look at scopes.

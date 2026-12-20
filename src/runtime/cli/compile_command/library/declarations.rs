@@ -126,7 +126,7 @@ pub(crate) fn add_declaration_files(
         .map(|placed| (&placed.file.source[..], &placed.path[..]))
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
-    warn_about_missing_types(&placed, format.is_some(), log);
+    warn_about_missing_types(&placed, (format.is_some(), writes_package_json), log);
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
         let module_format = if path.ends_with(b".d.cts")
@@ -155,7 +155,11 @@ pub(crate) fn add_declaration_files(
 }
 
 /// About the files that the entry points lead to. Nobody sees the types of the others.
-fn warn_about_missing_types(placed: &[Placed], is_bundled: bool, log: &Log) {
+fn warn_about_missing_types(
+    placed: &[Placed],
+    (is_bundled, writes_package_json): (bool, bool),
+    log: &Log,
+) {
     if !Kind::Warn.should_print(log.level.get()) {
         return;
     }
@@ -191,9 +195,14 @@ fn warn_about_missing_types(placed: &[Placed], is_bundled: bool, log: &Log) {
         }
         // Without a bundle, the JavaScript imports what the statement names, unless it only names types.
         let may_run = !is_bundled && import.kind == ImportKind::Value;
+        // `--library` writes a `package.json` without `imports`, and an `.aot.ts` file with the specifier as it is.
+        let can_copy = !may_run && !writes_package_json;
         let (package, effect) = (quote(package), lost(import));
         let text = format!("{package} is not in \"dependencies\", so your users {effect}");
-        let notes = [Some(error(path)), Some(how_to_list(named, why, may_run))];
+        let notes = [
+            Some(error(path)),
+            Some(how_to_list(named, why, (may_run, can_copy))),
+        ];
         warn(text, &why.location, notes);
     };
     for index in find_reachable(placed, |it| it == Reason::EntryPoint) {
@@ -251,8 +260,8 @@ fn warn_about_missing_types(placed: &[Placed], is_bundled: bool, log: &Log) {
     }
 }
 
-/// `specifier` names the package. `may_run`: the JavaScript may import it too.
-fn how_to_list(specifier: &[u8], why: &Unlisted, may_run: bool) -> String {
+/// `specifier` names the package. `may_run`: the JavaScript may import it too. `can_copy`: a name in `imports` works.
+fn how_to_list(specifier: &[u8], why: &Unlisted, (may_run, can_copy): (bool, bool)) -> String {
     let package = split_package_name(specifier).0;
     let types = quote(&[b"@types/", &mangle_scoped(package)[..]].concat()).to_string();
     let listed = match (why.has_types_package, may_run) {
@@ -264,7 +273,7 @@ fn how_to_list(specifier: &[u8], why: &Unlisted, may_run: bool) -> String {
     if why.is_inferred {
         return format!("A type that is inferred in this file names it. {add}");
     }
-    if may_run {
+    if !can_copy {
         return add;
     }
     let alias = [b"#", specifier].concat();

@@ -44,6 +44,7 @@ mod publish;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
+pub(super) use publish::Published;
 pub use publish::{
     DeclaredImport, Dependency, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
 };

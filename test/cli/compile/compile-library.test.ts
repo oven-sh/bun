@@ -1552,7 +1552,7 @@ warn: "some-sdk" is not in "dependencies", so your users get "any" for it
    at src/index.ts:1:27
 
 note: ${error("index.d.ts")}
-note: Add it to "dependencies" or "peerDependencies". To publish a copy of its types instead, add "imports": { "#some-sdk": "some-sdk" } to package.json and import "#some-sdk"
+note: Add it to "dependencies" or "peerDependencies"
 `,
     ],
     [
@@ -1607,7 +1607,7 @@ warn: "names" is not in "dependencies", so your users get "any" for it
    at src/a.d.ts:2:24
 
 note: ${error("_.svg.d.ts")}
-note: Add it to "dependencies" or "peerDependencies". To publish a copy of its types instead, add "imports": { "#names": "names" } to package.json and import "#names"
+note: Add it to "dependencies" or "peerDependencies"
 `);
     expect(built.exitCode).toBe(0);
   });

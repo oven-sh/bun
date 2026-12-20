@@ -473,6 +473,32 @@ ${howToList("some-sdk")}
       `/** @ts-ignore */\nimport type { Api } from "some-sdk";\nexport declare const user: (api: Api) => import("some-sdk").User;\n`,
     ],
     [
+      "/** @ts-ignore */ above an import that the declaration file does not have, and a type that is inferred",
+      {
+        "src/index.ts": `/** @ts-ignore */\nimport type { Api } from "some-sdk";\nimport { getApi } from "./helper";\nconst inner: Api = getApi();\nexport const user = inner.user;\n`,
+        "src/helper.ts": helper("some-sdk"),
+      },
+      [],
+      `export declare const user: import("some-sdk").User;\n`,
+    ],
+    [
+      "/** @ts-ignore */ above an import of another file of the package, and a type that is inferred",
+      {
+        "src/index.ts": `/** @ts-ignore */\nimport type { Sub } from "some-sdk/sub";\nimport { getApi } from "./helper";\nexport const user = getApi().user;\nexport const sub: Sub = 1;\n`,
+        "src/helper.ts": helper("some-sdk"),
+      },
+      [],
+      `/** @ts-ignore */\nimport type { Sub } from "some-sdk/sub";\nexport declare const user: import("some-sdk").User;\nexport declare const sub: Sub;\n`,
+    ],
+    [
+      "/** @ts-ignore */ above an import of many lines",
+      {
+        "src/index.ts": `/** @ts-ignore */\nimport type {\n  User,\n  Api,\n} from "some-sdk";\nexport type Both = User | Api;\n`,
+      },
+      [],
+      null,
+    ],
+    [
       "// @ts-ignore in a hand-written declaration file",
       { "src/index.ts": `export type { Shape } from "./shape";\n`, "src/shape.d.ts": `// @ts-ignore\n${shape}` },
       [],

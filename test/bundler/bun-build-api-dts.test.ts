@@ -24,7 +24,10 @@ export { join };
 };
 
 const WRITTEN = ["index.aot.ts", "index.d.ts", "index.js", "join.d.ts"];
-const filesIn = (folder: string) => readdirSync(folder, { recursive: true }).map(String).sort();
+const filesIn = (folder: string) =>
+  readdirSync(folder, { recursive: true })
+    .map(path => String(path).replaceAll("\\", "/"))
+    .sort();
 const described = (root: string, outputs: Bun.BuildArtifact[]) =>
   outputs
     .map(({ path, kind, loader }) => [path.replace(root, "").replaceAll("\\", "/").replace(/^\.\//, ""), kind, loader])

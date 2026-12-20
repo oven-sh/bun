@@ -86,6 +86,14 @@ pub enum NamedGlobal<'p> {
     Reference(FileId),
 }
 
+/// What [`Checker::resolve_declared_import`] asks about the whole program.
+pub(in crate::check) struct Published<'s> {
+    /// The `package.json` of each package that is built.
+    manifests: Vec<&'s Json>,
+    /// `Module::package_json_directory` of each file that a file of the project imports.
+    imported: FxHashSet<Atom>,
+}
+
 /// True if a field of the `package.json` installs the package that `specifier` names, or its types, with the package.
 fn lists_as_dependency(manifest: &Json, specifier: &[u8]) -> bool {
     let fields = [
@@ -219,28 +227,24 @@ impl<'p, 's> Checker<'p, 's> {
             .is_some_and(|it| lists_as_dependency(it, specifier))
     }
 
-    /// The same, for the packages that are built. One of them can have the code of another package of its workspace.
-    fn is_installed_with_what_is_built(&self, specifier: &[u8]) -> bool {
-        let files = self.files();
-        let built = &files.options.build_files.packages;
-        let is_built = |manifest: &Json| {
-            let name = manifest.get(b"name").and_then(Json::as_str);
-            name.is_some_and(|name| !name.is_empty() && built.iter().any(|it| it == name))
-        };
-        (files.package_jsons.iter()).any(|(directory, manifest)| {
-            !files.is_in_node_modules(directory)
-                && is_built(manifest)
-                && lists_as_dependency(manifest, specifier)
-        })
-    }
-
-    /// True if a file of the project imports a file of the package that has `target`.
-    fn is_imported_by_project(&self, target: FileId) -> bool {
-        let files = self.files();
-        let package = files.module(target).package_json_directory;
-        let is_of_package = |it: &FileId| files.module(*it).package_json_directory == package;
-        (0..files.modules.len() as u32).map(FileId).any(|file| {
-            !self.is_installed(file) && files.module(file).imports.values().any(is_of_package)
+    fn published(&self) -> &'p Published<'s> {
+        self.p.published.get_or_init(|| {
+            let files = self.files();
+            let built = &files.options.build_files.packages;
+            let is_built = |manifest: &Json| {
+                let name = manifest.get(b"name").and_then(Json::as_str);
+                name.is_some_and(|name| !name.is_empty() && built.iter().any(|it| it == name))
+            };
+            let manifests = files.package_jsons.iter();
+            let manifests = manifests
+                .filter(|(directory, it)| !files.is_in_node_modules(directory) && is_built(it));
+            let of_project =
+                (0..files.modules.len() as u32).filter(|&it| !self.is_installed(FileId(it)));
+            let imported = of_project.flat_map(|it| files.modules[it as usize].imports.values());
+            Published {
+                manifests: manifests.map(|(_, &it)| it).collect(),
+                imported: (imported.map(|&it| files.module(it).package_json_directory)).collect(),
+            }
         })
     }
 
@@ -398,16 +402,13 @@ impl<'p, 's> Checker<'p, 's> {
             return as_file;
         }
         let name = name.filter(|it| split_package_name(it).0 != split_package_name(specifier).0);
-        let named = name.as_deref().unwrap_or(specifier);
         // With `--packages=external`, the user leaves every package to those who install this one.
-        let is_unlisted = linkage.is_none()
+        let can_be_unlisted = linkage.is_none()
             && !is_dependency
             && !follows_bundle
             && !files.options.build_files.are_packages_external
-            && self.subpath_of_own_package(owner, specifier).is_none()
-            && !(name.as_ref()).is_some_and(|it| self.names_a_dependency(owner, it))
-            && !self.is_installed_with_what_is_built(named);
-        if !is_unlisted {
+            && self.subpath_of_own_package(owner, specifier).is_none();
+        if !can_be_unlisted {
             return DeclaredImport::Package(name, Dependency::Assumed);
         }
         let is_written = |it: &SpecifierUse| {
@@ -415,8 +416,18 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let is_inferred = kind == SpecifierKind::ImportType
             && !self.hir(file).specifier_uses.iter().any(is_written);
+        let published = self.published();
         // A dependency installs the packages that only its own types name.
-        if is_inferred && !self.is_imported_by_project(target) {
+        let package = files.module(target).package_json_directory;
+        if is_inferred && !published.imported.contains(&package) {
+            return DeclaredImport::Package(name, Dependency::Assumed);
+        }
+        // A package that is built can have the code of another package of its workspace.
+        let named = name.as_deref().unwrap_or(specifier);
+        let is_listed = |it: &&Json| lists_as_dependency(it, named);
+        if (name.as_ref()).is_some_and(|it| self.names_a_dependency(owner, it))
+            || published.manifests.iter().any(is_listed)
+        {
             return DeclaredImport::Package(name, Dependency::Assumed);
         }
         // A workspace can link one that it has itself.

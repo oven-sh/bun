@@ -13,12 +13,12 @@ use bun_sema::check::{
 };
 use bun_sema::hir::{
     ExprId, ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind,
-    Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression,
+    SpecifierUse, Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::{
-    SummaryOptions, is_relative, join, parent_directory, remove_file_extension,
+    SummaryOptions, is_relative, join, parent_directory, remove_file_extension, split_package_name,
 };
 use bun_sema::session::Session;
 use bun_sema::util::FxHashMap;
@@ -348,8 +348,6 @@ fn resolve_imports_in(
     let rewritten = checker.rewritten_specifiers(file);
     let mut list: Vec<Import> = Vec::new();
     let mut locations = FxHashMap::default();
-    let mut accepted: Vec<&[u8]> = Vec::new();
-    let mut has_inferred = false;
     let statements: Vec<StmtId> = top_level().collect();
     let heirs = find_heirs(&parsed);
     let source = checker.p.files.hir(file);
@@ -468,17 +466,19 @@ fn resolve_imports_in(
                 Target::Unresolved(why, located(&lost))
             }
             Target::Package(name, Some(unlisted)) => {
-                // The user can accept it like an error of the file.
-                let is_under_directive = is_under_directive(start, (&parsed, text));
-                if is_under_directive && !unlisted.is_inferred {
-                    accepted.push(&text[start as usize + 1..end - 1]);
-                }
+                // The user can accept it like an error of the file. No comment can be above a type that is inferred,
+                // so one above an import of the package in the source is for that too.
+                let package = split_package_name(name.as_deref().unwrap_or(specifier)).0;
+                let is_accepted_above = |it: &SpecifierUse| {
+                    split_package_name(checker.p.files.atoms.bytes(it.spec)).0 == package
+                        && is_under_directive(it.pos, (source, &source.text))
+                };
                 let is_accepted = holder.is_some()
                     || is_in_block
                     || is_unchecked
-                    || is_under_directive
-                    || may_be_missing(&parsed, start, at_top);
-                has_inferred |= unlisted.is_inferred && !is_accepted;
+                    || is_under_directive(start, (&parsed, text))
+                    || may_be_missing(&parsed, start, at_top)
+                    || unlisted.is_inferred && source.specifier_uses.iter().any(is_accepted_above);
                 let unlisted = (!is_accepted).then(|| Unlisted {
                     location: located(&lost),
                     ..unlisted
@@ -528,15 +528,6 @@ fn resolve_imports_in(
                 target,
             )
         });
-    }
-    // A `/** @ts-ignore */` above an import is also for the types that are inferred from it.
-    for import in (list.iter_mut()).filter(|_| has_inferred && !accepted.is_empty()) {
-        if let Target::Package(_, unlisted) = &mut import.target
-            && unlisted.as_ref().is_some_and(|it| it.is_inferred)
-            && accepted.contains(&&text[import.start as usize + 1..import.end as usize - 1])
-        {
-            *unlisted = None;
-        }
     }
     list.sort_by_number(|import| import.start);
     list

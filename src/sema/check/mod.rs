@@ -433,6 +433,8 @@ pub struct Program<'s> {
     auto_array_type: TypeId,
     /// See `Services::file_info`. Built on first use.
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
+    /// See `Checker::resolve_declared_import`. Built on first use.
+    published: std::sync::OnceLock<errors_declaration_emit::Published<'s>>,
     /// See `Checker::modules_that_export`. The first task that has built one and commits after its file publishes it.
     exporting_modules:
         std::sync::OnceLock<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
@@ -940,6 +942,7 @@ impl<'s> Program<'s> {
             only_checked_file,
             auto_array_type,
             package_names_of_linked_files: Default::default(),
+            published: Default::default(),
             exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),
             #[cfg(any(test, feature = "test_support"))]

@@ -121,10 +121,20 @@ test("a name of an export list beside a declaration that makes no value", async 
     list: readsGlobal,
     printed,
   }));
-  await printsAsPlainBun(program([...listed, ...read]));
+  // Here the list names an import of the name, which the declaration leaves as it is.
+  const imported = declarations.flatMap(([extension, declaration]) =>
+    importsOfTheName.map(([list, read]): Row => ({
+      extension,
+      declaration,
+      list,
+      printed: `s ${read}`,
+      unchecked: true,
+    })),
+  );
+  await printsAsPlainBun(program([...listed, ...read, ...imported]));
 });
 
-// tsc refuses each of these files. Inside such a file the name is the export and not the import, so the list exports a variable that nothing stores to.
+// tsc refuses each of these files. A declaration that would make a value takes the name from the import, so the list exports a variable that nothing stores to.
 test.todo("an import under the name of an exported declaration that makes no value", async () => {
   const rows = refusedByTsc.flatMap(([extension, declaration]) =>
     importsOfTheName.map(([list, read]): Row => ({

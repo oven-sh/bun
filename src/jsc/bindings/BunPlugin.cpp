@@ -1086,7 +1086,7 @@ static void overrideExportBinding(JSC::JSGlobalObject* globalObject, const Expor
     location.moduleNamespace->overrideExportValue(globalObject, location.name, value);
 }
 
-// What the importers of a live export read now, and empty if nothing has the name. Runs the getters of the object that the mock's factory returned.
+// What the importers of a live export read now, and empty if nothing has the name or the name has no value yet. Runs the getters of the object that the mock's factory returned.
 __attribute__((minsize)) static NEVER_INLINE JSValue readLiveExport(JSC::JSGlobalObject* globalObject, const ExportLocation& location)
 {
     ASSERT(location.isLive);
@@ -1102,23 +1102,25 @@ __attribute__((minsize)) static NEVER_INLINE JSValue readLiveExport(JSC::JSGloba
     }
     if (location.kind != ExportLocation::Kind::Binding)
         return {};
-    JSValue value = location.isVariable() ? location.readVariable(vm) : JSValue();
-    if (value)
-        return value;
+    // Empty for a variable that its module has yet to initialize: reading that through the namespace object throws.
+    if (location.isVariable())
+        return location.readVariable(vm);
     RELEASE_AND_RETURN(scope, location.moduleNamespace->get(globalObject, location.name));
 }
 
-// JSModuleMock::overwrittenLiveExports has four slots for each write of a patch: the object, the key, what was there and its attributes.
-// Script must not reach the list: the slots are defined and read directly, past any accessor of a prototype.
+// JSModuleMock::overwrittenLiveExports has three slots for each write of a patch: the object, the key, and a tuple of what was there and its attributes.
+// Script must not reach the list: the slots are defined and read directly, past any accessor of a prototype. What was there may be the cell of an accessor,
+// which no array takes as an element: so the tuple.
 struct LiveExportNote {
-    static constexpr unsigned slots = 4;
-    // In place of the attributes where the object had no own property. What was there is then what importers read: undefined, or for a default import of a Jest mock the object itself.
-    static constexpr int32_t noProperty = -1;
+    static constexpr unsigned slots = 3;
+    // In place of the attributes where there was nothing to put back: the object had no own property, or the binding had no value yet.
+    // `replaced` is then what importers read: nothing, undefined, or for a default import of a Jest mock the object itself.
+    static constexpr int32_t nothingThere = -1;
 
     unsigned index { 0 };
     JSObject* object { nullptr };
     JSValue replaced;
-    int32_t attributes { noProperty };
+    int32_t attributes { nothingThere };
 
     __attribute__((minsize)) static NEVER_INLINE std::optional<LiveExportNote> at(JSC::JSGlobalObject* globalObject, JSC::JSArray* notes, unsigned index)
     {
@@ -1126,7 +1128,8 @@ struct LiveExportNote {
         // An entry that was put back alone.
         if (!object || !object.isObject())
             return std::nullopt;
-        return LiveExportNote { index, asObject(object), notes->getDirectIndex(globalObject, index + 2), notes->getDirectIndex(globalObject, index + 3).asInt32() };
+        auto* was = uncheckedDowncast<JSC::InternalFieldTuple>(notes->getDirectIndex(globalObject, index + 2));
+        return LiveExportNote { index, asObject(object), was->getInternalField(0), was->getInternalField(1).asInt32() };
     }
 
     __attribute__((minsize)) static NEVER_INLINE std::optional<LiveExportNote> find(JSC::JSGlobalObject* globalObject, JSC::JSArray* notes, JSObject* object, const JSC::Identifier& key)
@@ -1138,10 +1141,10 @@ struct LiveExportNote {
         return std::nullopt;
     }
 
-    // What importers read before the write. Empty if the accessor that was there is not one that script can call.
+    // What importers read before the write. Empty if there was no value, or an accessor that is not one that script can call.
     JSValue originalValue(JSC::JSGlobalObject* globalObject) const
     {
-        if (attributes == noProperty || !(attributes & JSC::PropertyAttribute::AccessorOrCustomAccessorOrValue))
+        if (attributes == nothingThere || !(attributes & JSC::PropertyAttribute::AccessorOrCustomAccessorOrValue))
             return replaced;
         if (auto* accessor = dynamicDowncast<JSC::GetterSetter>(replaced))
             return accessor->callGetter(globalObject, object);
@@ -1156,6 +1159,16 @@ static std::pair<JSObject*, const JSC::Identifier&> liveExportTarget(const Expor
     return { location.moduleNamespace, location.name };
 }
 
+// Two names of a patched module may be one export of the mock: `export { a, a as b } from "./mocked"`.
+static bool isSameLiveExport(const ExportLocation& location, const ExportLocation& other)
+{
+    if (!location.isLive || !other.isLive || location.kind != other.kind)
+        return false;
+    auto [target, key] = liveExportTarget(location);
+    auto [otherTarget, otherKey] = liveExportTarget(other);
+    return target == otherTarget && key == otherKey;
+}
+
 // Stores `value` where the importers of a live export read it, and notes what was there for restoreOverwrittenLiveExports(). `read` is what readLiveExport() gave.
 // Returns false if there is no place to store it.
 __attribute__((minsize)) static NEVER_INLINE bool overrideLiveExport(Zig::GlobalObject* globalObject, JSModuleMock* mock, const ExportLocation& location, JSValue value, JSValue read)
@@ -1168,12 +1181,12 @@ __attribute__((minsize)) static NEVER_INLINE bool overrideLiveExport(Zig::Global
         return false;
     auto [target, key] = liveExportTarget(location);
 
-    // Two names of the patched module may be one export of the mock, and a mock that inherits the list patches again.
+    // A mock that inherits the list patches again.
     JSC::JSArray* notes = mock->overwrittenLiveExports.get();
     bool isNoted = !!LiveExportNote::find(globalObject, notes, target, key);
 
     JSValue replaced = read;
-    int32_t attributes = LiveExportNote::noProperty;
+    int32_t attributes = LiveExportNote::nothingThere;
     if (isProperty) {
         unsigned replacedAttributes = 0;
         JSValue storage;
@@ -1186,9 +1199,13 @@ __attribute__((minsize)) static NEVER_INLINE bool overrideLiveExport(Zig::Global
             attributes = replacedAttributes;
         }
     } else {
+        // Another name of the patched module may be this binding by another way, and have written it since `read`. Reading a variable runs nothing.
+        if (location.isVariable())
+            replaced = location.readVariable(vm);
         overrideExportBinding(globalObject, location, value);
         RETURN_IF_EXCEPTION(scope, true);
-        attributes = 0;
+        if (replaced)
+            attributes = 0;
     }
     if (isNoted)
         return true;
@@ -1198,7 +1215,7 @@ __attribute__((minsize)) static NEVER_INLINE bool overrideLiveExport(Zig::Global
         mock->overwrittenLiveExports.set(vm, mock, notes);
     }
     unsigned index = notes->length();
-    JSValue note[LiveExportNote::slots] = { target, JSC::jsString(vm, key.string()), replaced ? replaced : jsUndefined(), jsNumber(attributes) };
+    JSValue note[LiveExportNote::slots] = { target, JSC::jsString(vm, key.string()), JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), replaced, jsNumber(attributes)) };
     for (JSValue slot : note) {
         notes->putDirectIndex(globalObject, index++, slot);
         RETURN_IF_EXCEPTION(scope, true);
@@ -1214,6 +1231,9 @@ __attribute__((minsize)) static NEVER_INLINE void restoreOverwrittenLiveExport(Z
     notes->putDirectIndex(globalObject, note.index, jsNull());
     RETURN_IF_EXCEPTION(scope, );
     if (auto* moduleNamespace = dynamicDowncast<JSC::JSModuleNamespaceObject>(note.object)) {
+        // A variable can't go back to having no value. Its module gives it one.
+        if (note.attributes == LiveExportNote::nothingThere)
+            return;
         ExportLocation location = findExportLocation(globalObject, moduleNamespace, key);
         RETURN_IF_EXCEPTION(scope, );
         scope.release();
@@ -1222,7 +1242,7 @@ __attribute__((minsize)) static NEVER_INLINE void restoreOverwrittenLiveExport(Z
         return;
     }
     scope.release();
-    if (note.attributes == LiveExportNote::noProperty)
+    if (note.attributes == LiveExportNote::nothingThere)
         Bun::restoreOwnProperty(globalObject, note.object, key, JSValue(), 0);
     else
         Bun::restoreOwnProperty(globalObject, note.object, key, note.replaced, note.attributes);
@@ -3905,8 +3925,14 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
             if (moduleNamespaceObject) {
                 const ExportLocation& location = locations[i];
                 if (location.isLive) [[unlikely]] {
-                    overrideLiveExportUnlessSame(globalObject, mock, location, values.at(i), live.at(nextLive), live.at(nextLive + 1));
-                    RETURN_IF_EXCEPTION(scope, );
+                    // What was read above holds for one write. The last of two names of one export wins, as the last write of a variable does.
+                    bool isWrittenLater = false;
+                    for (size_t later = i + 1; later < names.size() && !isWrittenLater; ++later)
+                        isWrittenLater = isSameLiveExport(location, locations[later]);
+                    if (!isWrittenLater) {
+                        overrideLiveExportUnlessSame(globalObject, mock, location, values.at(i), live.at(nextLive), live.at(nextLive + 1));
+                        RETURN_IF_EXCEPTION(scope, );
+                    }
                     nextLive += slotsOfLive;
                     // Two mocks may write one property that two modules export. The last write is undone first, as above.
                     if (mock->overwrittenLiveExports && !mock->patchOrder)
@@ -10852,7 +10878,19 @@ __attribute__((minsize)) String keyOfImportWhileModuleMocksRun(Zig::GlobalObject
     return given;
 }
 
-JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, JSC::Identifier& name)
+// A default import of a Jest mock reads the object itself where it has no `default`.
+static void readExportWithoutProperty(JSC::JSGlobalObject* globalObject, JSC::JSObject* object, JSC::JSObject* mock, const JSC::Identifier& key, JSC::JSValue& read)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    bool isOwnName = object->hasProperty(globalObject, key);
+    RETURN_IF_EXCEPTION(scope, );
+    bool isRead = !isOwnName && mock->hasProperty(globalObject, key);
+    RETURN_IF_EXCEPTION(scope, );
+    if (isRead)
+        RELEASE_AND_RETURN(scope, void(read = mock->get(globalObject, key)));
+}
+
+JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, JSC::Identifier& name, JSC::JSValue& readWithoutProperty)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     // Most spies are on an export of a module that is no mock. That asks no more than this.
@@ -10865,13 +10903,8 @@ JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject* globalObject
     if (!location.isLive)
         return nullptr;
     if (location.kind == Zig::ExportLocation::Kind::Property) {
-        // A default import of a Jest mock reads the object itself where it has no `default`. A spy laid there would call nothing.
-        bool isOwnName = location.object->hasProperty(globalObject, location.key);
+        readExportWithoutProperty(globalObject, location.object, location.reader, location.key, readWithoutProperty);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        bool isRead = isOwnName || location.reader->hasProperty(globalObject, location.key);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        if (isRead && !isOwnName)
-            return nullptr;
     }
     if (location.object) {
         name = location.key;
@@ -10884,7 +10917,7 @@ JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject* globalObject
 }
 
 #if ENABLE(AOT)
-JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject* globalObject, JSC::JSObject* moduleNamespace, JSC::Identifier& name)
+JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject* globalObject, JSC::JSObject* moduleNamespace, JSC::Identifier& name, JSC::JSValue& readWithoutProperty)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -10917,6 +10950,8 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject* globalObject, JSC::
     if (!mock || !mock->exports)
         return nullptr;
     name = resolution.localName;
+    readExportWithoutProperty(globalObject, mock->exports.get(), mock, name, readWithoutProperty);
+    RETURN_IF_EXCEPTION(scope, nullptr);
     return mock->exports.get();
 }
 #endif

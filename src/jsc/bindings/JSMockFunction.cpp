@@ -3107,9 +3107,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
     }
 
     // A module mock's exports are read live from the object its factory returned, so spy on that object, under the name that the export has there.
+    JSValue readOfModuleMock;
 #if ENABLE(AOT)
     while (globalObject->aotInstance()) {
-        JSObject* exports = Bun::compiledMockExportHolder(globalObject, object, propertyKey);
+        JSObject* exports = Bun::compiledMockExportHolder(globalObject, object, propertyKey, readOfModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (!exports)
             break;
@@ -3117,7 +3118,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
     }
 #endif
     while (auto* moduleNamespaceObject = dynamicDowncast<JSModuleNamespaceObject>(object)) {
-        JSObject* exports = Bun::objectHoldingExportOfModuleMock(globalObject, moduleNamespaceObject, propertyKey);
+        JSObject* exports = Bun::objectHoldingExportOfModuleMock(globalObject, moduleNamespaceObject, propertyKey, readOfModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (!exports)
             break;
@@ -3224,6 +3225,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
             if (dynamicDowncast<JSMockFunction>(value)) {
                 return JSValue::encode(value);
             }
+        } else if (readOfModuleMock) [[unlikely]] {
+            // The spy is a new property of the object, as one that shadows an inherited property is, and wraps what importers read without it.
+            value = readOfModuleMock;
         }
 
         bool isNamespace = isModuleNamespace(object);
@@ -3241,7 +3245,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
         if (isOpaque)
             spyAttributes |= JSMockFunction::SpyAttributeOpaque;
 
-        if (hasValue && ((slotAttributes & PropertyAttribute::Function) != 0 || (value.isCell() && value.isCallable()))) {
+        if ((hasValue || readOfModuleMock) && ((slotAttributes & PropertyAttribute::Function) != 0 || (value.isCell() && value.isCallable()))) {
             wrapFunction(globalObject, mock, value);
             RETURN_IF_EXCEPTION(scope, {});
 

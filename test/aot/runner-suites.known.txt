@@ -112,6 +112,7 @@ test/js/bun/test/mock/mock-module.test.ts: a module that is linked, but not eval
 # With --aot, a mock of a loaded file still replaces no name that the file re-exports from a file that was mocked before it was loaded. JSC::AOT::mockExport() stores nothing
 # for such a name, and Bun cannot ask where the name is read: the engine hands it no record of a compiled file by its ModuleID that a mock call may ask for.
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a default import that a Jest mock answers with its object
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a name that has no value yet, of the module whose namespace object the factory returned
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a source that is mocked again keeps its new values when the patch ends
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > importOriginal() has the values of the mock, before and after a patch
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > jest.resetModules() leaves the patch to its end
@@ -126,6 +127,7 @@ test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exp
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > the next test file reads no patch, with the source mocked in the same test file
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > through jest.doMock()
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > through mock.module() with an async factory
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > two names of the patched module that are one export of the mock
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > vi.resetModules() leaves the patch to its end
 test/js/bun/test/mock/mock-module.test.ts: a test file that has mocked modules > doesn't leak the modules that imported a mock after it ends
 test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in a cycle before its async factory runs throws, and the mock still loads

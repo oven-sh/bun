@@ -496,10 +496,11 @@ String packageImportKey(Zig::GlobalObject*, const String& key, const String& imp
 bool isModuleMockWaitingForFactory(Zig::GlobalObject*, const String& key);
 // The object that the importers of `name` read it from at every use, if the module takes it from a module that was loaded as a mock. Null if not.
 // `name` becomes the name of the export in that object: `export { a as b } from "./mocked"` is `a` there.
-JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject*, JSC::JSModuleNamespaceObject*, JSC::Identifier& name);
+// `readWithoutProperty` is set where the object has no such property and importers read a value all the same: the default import of a Jest mock, which is the object.
+JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject*, JSC::JSModuleNamespaceObject*, JSC::Identifier& name, JSC::JSValue& readWithoutProperty);
 #if ENABLE(AOT)
 // The same for the namespace object of a compiled module. Null for any other object.
-JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* moduleNamespace, JSC::Identifier& name);
+JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* moduleNamespace, JSC::Identifier& name, JSC::JSValue& readWithoutProperty);
 #endif
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);

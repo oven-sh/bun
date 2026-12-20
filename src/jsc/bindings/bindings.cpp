@@ -3503,21 +3503,20 @@ static ALWAYS_INLINE JSC::JSString* substringOfResolved(JSC::VM& vm, JSC::JSStri
 {
     ASSERT(!string->isRope());
     ASSERT(!isPart || length < string->length());
-    auto* text = string->tryGetValueImpl();
-    if (length > 2 && JSC::JSRopeString::shouldMakeSubstringRope(*text, length) && nextCellIsOnFreeList(vm.ropeStringSpace())) [[likely]] {
+    if (length > 2 && nextCellIsOnFreeList(vm.ropeStringSpace())) [[likely]] {
         if (string->isSubstring())
             __builtin_unreachable();
-        if (isPart && text->length() == length)
+        if (auto* text = string->tryGetValueImpl(); isPart && (!text || text->length() == length))
             __builtin_unreachable();
         [[clang::always_inline]] return JSC::jsSubstringOfResolved(vm, nullptr, string, offset, length);
     }
     if (!length)
         return vm.smallStrings.emptyString();
     if (length == 1) {
-        if (auto character = (*text)[offset]; character <= JSC::maxSingleCharacterString)
+        if (auto character = (*string->tryGetValueImpl())[offset]; character <= JSC::maxSingleCharacterString)
             return vm.smallStrings.singleCharacterString(character);
     }
-    // Those of two characters have a cache, and a short one of a long string is a copy.
+    // Those of two characters have a cache.
     return substringOfResolvedSlow(vm, string, offset, length);
 }
 

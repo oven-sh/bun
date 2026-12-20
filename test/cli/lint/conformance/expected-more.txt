@@ -1,6 +1,8 @@
 FAIL more/reviews/eslint/no-func-assign#146 messages differ
 FAIL more/reviews/eslint/no-param-reassign#335 messages differ
 FAIL more/reviews/eslint/no-param-reassign#336 messages differ
+FAIL more/reviews/eslint/no-unused-labels#90 messages differ
+FAIL more/reviews/eslint/no-unused-labels#96 messages differ
 FAIL more/reviews/eslint/no-useless-rename#402 messages differ
 FAIL more/reviews/eslint/no-useless-rename#405 messages differ
 FAIL more/reviews/eslint/no-useless-rename#407 messages differ
@@ -13,6 +15,12 @@ FAIL more/reviews/eslint/no-useless-rename#417 messages differ
 FAIL more/reviews/eslint/no-useless-rename#419 messages differ
 FAIL more/reviews/eslint/no-useless-rename#420 messages differ
 FAIL more/reviews/eslint/no-useless-rename#421 messages differ
+FAIL more/reviews/eslint/prefer-exponentiation-operator#1146 messages differ
+FAIL more/reviews/eslint/prefer-exponentiation-operator#1601 messages differ
+FAIL more/reviews/eslint/prefer-exponentiation-operator#2212 messages differ
+FAIL more/reviews/eslint/require-await#256 messages differ
+FAIL more/reviews/eslint/require-await#257 messages differ
+FAIL more/reviews/typescript-eslint/await-thenable#370 messages differ
 FAIL more/reviews/typescript-eslint/consistent-generic-constructors#4 messages differ
 FAIL more/reviews/typescript-eslint/consistent-generic-constructors#8 messages differ
 FAIL more/reviews/typescript-eslint/consistent-generic-constructors#20 messages differ
@@ -24,13 +32,22 @@ FAIL more/reviews/typescript-eslint/consistent-generic-constructors#328 messages
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#81 messages differ
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#92 messages differ
 FAIL more/reviews/typescript-eslint/consistent-type-definitions#53 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#364 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#366 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#367 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#368 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#369 messages differ
+FAIL more/reviews/typescript-eslint/no-confusing-non-null-assertion#790 messages differ
+FAIL more/reviews/typescript-eslint/no-confusing-non-null-assertion#791 messages differ
 FAIL more/reviews/typescript-eslint/no-unused-vars#2174 messages differ
 FAIL more/reviews/typescript-eslint/prefer-optional-chain#174 messages differ
 FAIL more/reviews/typescript-eslint/prefer-optional-chain#184 messages differ
+FAIL more/oxlint-tsgolint/eslint/yoda#2 messages differ
+FAIL more/oxlint-tsgolint/typescript-eslint/ban-tslint-comment#5 messages differ
 
 0 cases have their messages in another order
 
-70 cases have a fix that --fix holds back
+133 cases have a fix that --fix holds back
 
-632 rules, 624 without failures, 0 not implemented
-76527 cases passed, 29 failed, 258 skipped
+632 rules, 616 without failures, 0 not implemented
+76510 cases passed, 46 failed, 258 skipped

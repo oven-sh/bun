@@ -2045,6 +2045,7 @@ test.concurrent.each(["source", "bundle"])("require.resolve() reads all of a joi
         require.resolve("./a" + "b"),
         require.resolve("./a" + "b" + ".js"),
         require.resolve(process.argv.length ? "./a" + "b" : "./a"),
+        (() => { const name = "ab"; return require.resolve("./" + name); })(),
       ];
       console.log(paths.map(path => require("node:path").basename(path)).join());
     `,
@@ -2055,7 +2056,7 @@ test.concurrent.each(["source", "bundle"])("require.resolve() reads all of a joi
     await Bun.build({ entrypoints: [join(String(dir), "entry.cjs")], outdir: String(dir), target: "bun" });
   }
   expect(await runWildcardScript(String(dir), mode === "bundle" ? "entry.js" : "entry.cjs")).toEqual({
-    stdout: "ab.js,ab.js,ab.js",
+    stdout: "ab.js,ab.js,ab.js,ab.js",
     stderr: "",
     exitCode: 0,
   });

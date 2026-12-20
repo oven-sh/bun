@@ -183,6 +183,19 @@ describe("bundler", () => {
     allowUnresolved: ["./a/*.min.js"],
   });
 
+  itBundled("allow-unresolved/TemplateJoinedWithStringDoesNotMatch", {
+    files: {
+      "/entry.js": /* js */ `
+        export const load = x => import(\`./a/\${x}.js\` + ".map");
+      `,
+    },
+    outdir: "/out",
+    allowUnresolved: ["./a/*.js"],
+    bundleErrors: {
+      "/entry.js": ["will not be bundled"],
+    },
+  });
+
   // 13. Multiple interpolations
   itBundled("allow-unresolved/MultipleInterpolations", {
     files: {

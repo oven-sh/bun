@@ -2200,7 +2200,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
 
         // Check if the feature flag is enabled
-        // Use the underlying string data directly without allocation.
         // Feature flag names should be ASCII identifiers, so UTF-16 is unexpected.
         if flag_string.is_utf16() {
             p.log().add_error(
@@ -2227,7 +2226,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .features
             .bundler_feature_flags
             .as_ref()
-            .is_some_and(|flags| flags.contains(&flag_string.data));
+            .is_some_and(|flags| flags.contains(&flag_string.flattened(p.arena).data));
         Some(Expr {
             data: Data::EBranchBoolean(E::Boolean { value: is_enabled }),
             loc,

@@ -10025,6 +10025,58 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
       ]);
     });
 
+    it("recursive rm ends while a delete-pending file is held open", async () => {
+      using dir = tempDir("fs-windows", { "root/held": "abc", "root/other": "", "root/directory/file": "" });
+      const root = join(String(dir), "root");
+      const { symbols, close } = openKernel32();
+      const handle = symbols.CreateFileW(
+        toWide(join(root, "held")),
+        DELETE,
+        FILE_SHARE_ALL,
+        null,
+        OPEN_EXISTING,
+        0,
+        null,
+      ) as bigint;
+      try {
+        expect(symbols.SetFileInformationByHandle(handle, FileDispositionInfo, Buffer.from([1, 0, 0, 0]), 4)).toBe(1);
+        const script = `
+          const fs = require("node:fs");
+          const remove = {
+            rmSync: async options => fs.rmSync("root", options),
+            rm: options => require("node:util").promisify(fs.rm)("root", options),
+            "promises.rm": options => fs.promises.rm("root", options),
+          };
+          for (const [name, rm] of Object.entries(remove)) {
+            for (const options of [{}, { force: true }, { maxRetries: 2, retryDelay: 10 }]) {
+              const result = await rm({ recursive: true, ...options }).then(() => "removed", error => error.code);
+              console.log(name, result, fs.readdirSync("root").join());
+            }
+          }
+        `;
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "-e", script],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        // Node.js fails with EPERM.
+        const expected = ["rmSync", "rm", "promises.rm"].flatMap(name => Array(3).fill(`${name} ENOTEMPTY held`));
+        expect({ lines: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+          lines: expected,
+          stderr: "",
+          exitCode: 0,
+        });
+      } finally {
+        symbols.CloseHandle(handle);
+        close();
+      }
+      fs.rmSync(root, { recursive: true });
+      expect(fs.readdirSync(String(dir))).toEqual([]);
+    });
+
     it("fchmod and utimes agree when the ACL denies FILE_WRITE_ATTRIBUTES", () => {
       using dir = tempDir("fs-windows", { f: "abc" });
       const file = join(String(dir), "f");

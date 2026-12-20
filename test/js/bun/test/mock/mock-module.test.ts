@@ -5494,11 +5494,25 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       const other = `mock.module("./other", () => ({ other: 2 }));`;
       const mocks = `mock.module("./dep.mjs", () => ({ dep: "mock" })); mock.module("./dep.cjs", () => ({ dep: "mock" }));`;
       test.each([
-        ["and then another module is mocked", "", other],
-        ["after it got the preload's mock, and then another module is mocked", "await load();", other],
-        ["of the file's own mock, and then another module is mocked", mocks, other],
-        ["and then mocked and unmocked again", "", `${mocks} unmock();`],
-      ])("after vi.doUnmock() %s", async (_, before, after) => {
+        ["vi.doUnmock(), and then another module is mocked", "unmock();", other],
+        ["vi.doUnmock() of the preload's mock that it read", "await load(); unmock();", other],
+        ["vi.doUnmock() of the file's own mock", `${mocks} unmock();`, other],
+        ["vi.doUnmock(), which comes again after another mock", "unmock();", `${mocks} unmock();`],
+        ["vi.doUnmock() after a lazy require(), and once more", `${other} lazy(); unmock();`, `${mocks} unmock();`],
+        [
+          "vi.doUnmock(), and the module imports a mocked one later",
+          `${other} unmock();`,
+          `await require("./dep.cjs").load(); mock.module("./another", () => ({}));`,
+        ],
+        [
+          "the end of vi.doMock() by a using statement",
+          `{
+            using a = vi.doMock("./dep.mjs", () => ({ dep: "mock" }));
+            using b = vi.doMock("./dep.cjs", () => ({ dep: "mock" }));
+          }`,
+          other,
+        ],
+      ])("after %s", async (_, before, after) => {
         const expectPreload = `
         import { expect, test } from "bun:test";
         import { dep } from "./dep.mjs";
@@ -5517,17 +5531,19 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
             mock.module("./dep.cjs", () => ({ dep: "preload" }));
           `,
             "dep.mjs": `export const dep = "real";`,
-            "dep.cjs": `exports.dep = "real";`,
+            "dep.cjs": `exports.dep = "real"; exports.load = () => import("./other");`,
             "other.ts": "export const other = 1;",
+            "another.ts": "export const another = 1;",
+            "lazy.cjs": `module.exports = () => require("./other");`,
             "importer.mjs": `import { dep } from "./dep.mjs"; export const get = () => dep;`,
             "importer.cjs": `const { dep } = require("./dep.cjs"); exports.get = () => dep;`,
             "1.test.ts": `
             import { expect, mock, test, vi } from "bun:test";
+            import lazy from "./lazy.cjs";
             const unmock = () => { vi.doUnmock("./dep.mjs"); vi.doUnmock("./dep.cjs"); };
             const load = async () => [(await import("./importer.mjs")).get(), require("./importer.cjs").get()];
             test("has the originals", async () => {
               ${before}
-              unmock();
               expect(await load()).toEqual(["real", "real"]);
               ${after}
             });

@@ -4124,6 +4124,18 @@ __attribute__((minsize)) static void dropKeptModule(Zig::GlobalObject* globalObj
     plugins.evictedPreloadCommonJSModules.remove(key);
 }
 
+__attribute__((minsize)) static bool usesModule(const BunPlugin::OnLoad& plugins, const String& kept, const String& used)
+{
+    if (auto* record = dynamicDowncast<JSC::CyclicModuleRecord>(plugins.evictedPreloadModules.get(kept).get())) {
+        for (auto& loaded : record->loadedModules().values()) {
+            if (withoutOriginalModuleQuery(loaded.m_module->moduleKey().string()) == used)
+                return true;
+        }
+    }
+    auto requires_ = plugins.requiresOfKeptModules.find(kept);
+    return requires_ != plugins.requiresOfKeptModules.end() && requires_->value.containsIf([&](auto& required) { return required.key == used; });
+}
+
 // If something that a kept module uses was replaced meanwhile, as after jest.resetModules(), the next test file would get two copies of it.
 __attribute__((minsize)) static void dropKeptModulesOfReplacedModules(Zig::GlobalObject* globalObject)
 {
@@ -4693,10 +4705,17 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     // After vi.doUnmock() in the test file, the next one gets the mock of the preload again, and so does what may have read the original.
     if (evict.keepsModulesFromBeforeMocks && !plugins.modulesWithoutMockOfPreload.isEmpty()) {
         Vector<String> unmocked = copyToVector(std::exchange(plugins.modulesWithoutMockOfPreload, {}));
+        HashSet<String> reached;
         while (!unmocked.isEmpty()) {
             String key = unmocked.takeLast();
-            if (gotWhatRanUnderMock.add(key).isNewEntry)
-                unmocked.appendVector(importersOf(key));
+            if (!reached.add(key).isNewEntry)
+                continue;
+            gotWhatRanUnderMock.add(key);
+            unmocked.appendVector(importersOf(key));
+            for (auto& kept : plugins.testFileOfKeptModules.keys()) {
+                if (usesModule(plugins, kept, key))
+                    unmocked.append(kept);
+            }
         }
     }
 
@@ -5458,6 +5477,9 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     ModulesToEvict evict;
+    auto& plugins = globalObject->onLoadPlugins;
+    if (!laterMock && plugins.displacedPreloadModuleMocks.containsIf([&](auto& displaced) { return uncheckedDowncast<JSModuleMock>(displaced.get())->specifier->tryGetValue().data == specifier; }))
+        plugins.modulesWithoutMockOfPreload.add(specifier);
 #if ENABLE(AOT)
     if (vm.hasCompiledCode())
         JSC::AOT::evictLoadedModules(globalObject);
@@ -8674,11 +8696,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* 
         if (mock->wasRestoredByTestMock)
             return JSValue::encode(returned);
 #endif
-        auto& displacedMocks = globalObject->onLoadPlugins.displacedPreloadModuleMocks;
         if (mock->isFromPreload && !JSMock__isInPreload(globalObject))
-            displacedMocks.append(JSC::Strong<JSC::JSObject> { vm, mock });
-        if (displacedMocks.containsIf([&](auto& displaced) { return uncheckedDowncast<JSModuleMock>(displaced.get())->specifier->tryGetValue().data == specifier.key; }))
-            globalObject->onLoadPlugins.modulesWithoutMockOfPreload.add(specifier.key);
+            globalObject->onLoadPlugins.displacedPreloadModuleMocks.append(JSC::Strong<JSC::JSObject> { vm, mock });
 #if ENABLE(AOT)
         // The next test file gets this mock again, so nothing that is linked to the original goes back to it.
         if (auto file = mock->isFromPreload && vm.hasCompiledCode() && !JSMock__isInPreload(globalObject) ? Bun::findMockedModule(specifier.key) : std::nullopt)

@@ -8,6 +8,7 @@
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > later files mock a package that a library loaded while the first file mocked it
 # In these the one instance is all that differs: every test of the fixture passes, every file runs, and some files run fewer times.
 test/js/bun/test/mock/mock-module.test.ts: a factory that loads a module which imports another mock > a mock that waits for the factory is a mock for what the factory loads too
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > but not if it got what a preload has loaded and mocks > after the end of vi.doMock() by a using statement
 test/js/bun/test/mock/mock-module.test.ts: import cycles through a mocked module > a factory that fails
 test/js/bun/test/mock/mock-module.test.ts: import cycles through a mocked module > require() of a module that imports the mock
 # The next one: a require() gives up on a mock whose factory has not settled, an import() of the same file is in flight, and the modules are reset. Every test of the fixture passes. Compiled, one body runs
@@ -61,9 +62,7 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an ear
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > vi.doUnmock() brings back what vi.doMock() set aside: expect(() => mock.module("./utils", () => { throw new Error("fails"); })).toThrow("fails");
 # These: a test file mocks what an earlier one has loaded. Plain and compiled both give the next file back what ran before the mocks, and differ in what runs again beside it.
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > files that mock it between files that don't
-test/js/bun/test/mock/mock-module.test.ts: a test file mocks a module that a preload has loaded > in one process > with jest.mock(), the mock reaches modules the preload loaded and mocked
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks a module that a preload has loaded > in one process > with mock.module(), the mock reaches modules the preload loaded and mocked
-test/js/bun/test/mock/mock-module.test.ts: a test file mocks a module that a preload has loaded > in one process > with vi.mock(), modules the preload loaded and mocked are left as they are
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > an async factory gets the original by import("./consumer") although the next mock evicts it at once
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > an async factory gets the original by vi.importActual("./consumer") although the next mock evicts it at once
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > jest.requireActual("./utils") > doesn't call the mock if the file imported the module after it mocked it, once

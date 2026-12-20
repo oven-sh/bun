@@ -63,6 +63,11 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
     expect(first.same).toEqual(expected.same);
     expect(new Set([...first.random, ...second.random]).size).toBe(2 * expected.random.length);
   });
+  test("a hash that the build makes has nothing of an earlier one", async () => {
+    using directory = tempDir("bun-static-crypto", {});
+    await build("remains.js", `${directory}/main`, ["--sealed"]);
+    expect(Buffer.from(await Bun.file(`${directory}/main`).arrayBuffer()).indexOf("a secreta secret")).toBe(-1);
+  });
   test("accepts and refuses what Bun does", async () => {
     const fuzzer = [bunExe(), join(import.meta.dir, "fuzzers/crypto/run.ts"), "0", "1", "3000"];
     expect(await run(fuzzer)).toEqual({ stdout: "", stderr: "", exitCode: 0 });

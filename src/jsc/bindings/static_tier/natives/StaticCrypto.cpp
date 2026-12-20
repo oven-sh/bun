@@ -66,6 +66,8 @@ static size_t digestSize(unsigned kind) { return EVP_MD_size(digestAt(kind)); }
 
 RunningDigest::RunningDigest(unsigned kind)
 {
+    // A digest only sets what it uses, and a build puts the whole state into the executable.
+    memset(context->md_data, 0, stateSize);
     EVP_DigestInit_ex(context.get(), digestAt(kind), nullptr);
 }
 
@@ -101,6 +103,8 @@ static Buffer digestStart(unsigned kind) { return Buffer(std::span(RunningDigest
 static Buffer digestStartWithKey(unsigned kind, Bytes key)
 {
     bssl::ScopedHMAC_CTX hmac;
+    memset(hmac->i_ctx.md_data, 0, stateSize);
+    memset(hmac->o_ctx.md_data, 0, stateSize);
     RELEASE_ASSERT(HMAC_Init_ex(hmac.get(), key.data(), key.size(), digestAt(kind), nullptr));
     Buffer state(2 * stateSize);
     memcpy(state.begin(), hmac->i_ctx.md_data, stateSize);

@@ -13,6 +13,7 @@ import {
   isLinux,
   isMusl,
   isWindows,
+  nodeExe,
   tempDir,
   tls as tlsCert,
   tmpdirSync,
@@ -1090,6 +1091,69 @@ it.concurrent("should not hang after destroy", async () => {
   }
 });
 
+describe("abort during lookup #13126", () => {
+  const runtimes: [string, string][] = [["bun", bunExe()]];
+  let referenceNode = nodeExe();
+  if (referenceNode) {
+    try {
+      const probe = Bun.spawnSync({
+        cmd: [referenceNode, "-p", '!process.versions.bun && Number(process.versions.node.split(".")[0]) >= 24'],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 5000,
+        maxBuffer: 1024,
+      });
+      if (probe.exitCode !== 0 || probe.stdout.toString().trim() !== "true") {
+        referenceNode = null;
+      }
+    } catch {
+      referenceNode = null;
+    }
+  }
+  if (referenceNode) {
+    runtimes.push(["node", referenceNode]);
+  } else {
+    for (const autoSelectFamily of [false, true]) {
+      it.skip(`node pending abort autoSelectFamily=${autoSelectFamily} (requires genuine Node >=24)`);
+    }
+  }
+
+  async function runFixture(exe: string, autoSelectFamily: boolean, alreadyAborted: boolean) {
+    await using proc = Bun.spawn({
+      cmd: [
+        exe,
+        join(import.meta.dir, "net-abort-lookup-fixture.cjs"),
+        String(autoSelectFamily),
+        String(alreadyAborted),
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "abort assertions passed\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  }
+
+  describe.each(runtimes)("%s pending abort", (_, exe) => {
+    for (const autoSelectFamily of [false, true]) {
+      it.concurrent(`autoSelectFamily=${autoSelectFamily}`, () => runFixture(exe, autoSelectFamily, false));
+    }
+  });
+
+  // Node destroys a pre-aborted Socket during construction and only guarantees
+  // reconnecting after close. Bun's immediate-connect behavior is a separate contract.
+  describe("bun already-aborted immediate connect", () => {
+    for (const autoSelectFamily of [false, true]) {
+      it.concurrent(`autoSelectFamily=${autoSelectFamily}`, () => runFixture(bunExe(), autoSelectFamily, true));
+    }
+  });
+});
+
 // Never calls back, so the connection attempt stays pending and never dials.
 const pendingLookup = () => {};
 
@@ -1133,13 +1197,18 @@ it.skipIf(isWindows || isMusl).each([
       `
       ${blackholePortSource}
       const events = [];
-      const socket = net.createConnection({ ...${options}, port, signal: AbortSignal.timeout(100) });
+      const controller = new AbortController();
+      const reason = new Error("pending connection aborted");
+      const socket = new net.Socket({ signal: controller.signal });
       for (const name of ["connectionAttempt", "connect"]) socket.on(name, () => events.push(name));
-      socket.on("error", error => events.push([error.name, error.code, error.cause?.name].join(" ")));
+      socket.on("error", error => events.push([error.name, error.code, error.cause === reason].join(" ")));
       socket.on("close", () => {
-        console.log(events.join(","));
+        events.push("close " + socket.destroyed);
         filler.destroy();
       });
+      process.once("beforeExit", () => console.log(events.join(",")));
+      socket.once("connectionAttempt", () => setImmediate(() => controller.abort(reason)));
+      socket.connect({ ...${options}, port });
       `,
     ],
     env: bunEnv,
@@ -1148,7 +1217,7 @@ it.skipIf(isWindows || isMusl).each([
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "connectionAttempt,AbortError ABORT_ERR TimeoutError\n",
+    stdout: "connectionAttempt,AbortError ABORT_ERR true,close true\n",
     stderr: "",
     exitCode: 0,
   });

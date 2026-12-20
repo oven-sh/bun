@@ -517,6 +517,36 @@ it.each([[undefined], [[0, 0]], [[0, 999_999_999]], [[-(2 ** 32), 1]]])(
   },
 );
 
+it("process.hrtime() takes a proxy of an array", () => {
+  const reads = [];
+  const since = new Proxy([-1000, 0], { get: (target, key) => (reads.push(key), target[key]) });
+  const [before] = process.hrtime();
+  const [seconds] = process.hrtime(since);
+  const [after] = process.hrtime();
+  expect(seconds - 1000).toBeWithin(before, after + 1);
+  expect([...new Set(reads)]).toEqual(["length", "0", "1"]);
+
+  expect(() => process.hrtime(new Proxy([0], {}))).toThrow(
+    'The value of "time" is out of range. It must be 2. Received 1',
+  );
+  expect(() => process.hrtime(new Proxy([0, 0], { get: () => "2" }))).toThrow(
+    expect.objectContaining({ code: "ERR_OUT_OF_RANGE" }),
+  );
+  expect(() => process.hrtime(new Proxy({ 0: 0, 1: 0, length: 2 }, {}))).toThrow(
+    expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+  );
+  for (const failing of ["length", "0", "1"]) {
+    const get = (target, key) => {
+      if (key === failing) throw new Error("no " + key);
+      return target[key];
+    };
+    expect(() => process.hrtime(new Proxy([0, 0], { get }))).toThrow("no " + failing);
+  }
+  const { proxy, revoke } = Proxy.revocable([0, 0], {});
+  revoke();
+  expect(() => process.hrtime(proxy)).toThrow(TypeError);
+});
+
 it("process.hrtime.bigint()", () => {
   const start = process.hrtime.bigint();
   const end = process.hrtime.bigint();

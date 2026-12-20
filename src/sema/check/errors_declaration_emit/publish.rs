@@ -86,12 +86,12 @@ pub enum NamedGlobal<'p> {
     Reference(FileId),
 }
 
-/// What [`Checker::resolve_declared_import`] asks about the whole program.
+/// What [`Checker::resolve_declared_import`] asks about the whole program. Nothing drops a `Program`, so it's in the arena.
 pub(in crate::check) struct Published<'s> {
     /// The `package.json` of each package that is built.
-    manifests: Vec<&'s Json>,
-    /// `Module::package_json_directory` of each file that a file of the project imports.
-    imported: FxHashSet<Atom>,
+    manifests: &'s [&'s Json],
+    /// `Module::package_json_directory` of each file that a file of the project imports. Sorted.
+    imported: &'s [Atom],
 }
 
 /// True if a field of the `package.json` installs the package that `specifier` names, or its types, with the package.
@@ -238,12 +238,18 @@ impl<'p, 's> Checker<'p, 's> {
             let manifests = files.package_jsons.iter();
             let manifests = manifests
                 .filter(|(directory, it)| !files.is_in_node_modules(directory) && is_built(it));
+            let manifests: Vec<&'s Json> = manifests.map(|(_, &it)| it).collect();
             let of_project =
                 (0..files.modules.len() as u32).filter(|&it| !self.is_installed(FileId(it)));
             let imported = of_project.flat_map(|it| files.modules[it as usize].imports.values());
+            let mut imported: Vec<Atom> =
+                (imported.map(|&it| files.module(it).package_json_directory)).collect();
+            imported.shared_sort_unstable_by_key(|it| it.0);
+            imported.dedup();
+            let arena = self.p.session.arena();
             Published {
-                manifests: manifests.map(|(_, &it)| it).collect(),
-                imported: (imported.map(|&it| files.module(it).package_json_directory)).collect(),
+                manifests: arena.alloc_slice_copy(&manifests),
+                imported: arena.alloc_slice_copy(&imported),
             }
         })
     }
@@ -419,7 +425,12 @@ impl<'p, 's> Checker<'p, 's> {
         let published = self.published();
         // A dependency installs the packages that only its own types name.
         let package = files.module(target).package_json_directory;
-        if is_inferred && !published.imported.contains(&package) {
+        if is_inferred
+            && (published
+                .imported
+                .binary_search_by_key(&package.0, |it| it.0))
+            .is_err()
+        {
             return DeclaredImport::Package(name, Dependency::Assumed);
         }
         // A package that is built can have the code of another package of its workspace.

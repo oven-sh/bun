@@ -387,6 +387,16 @@ ${howToList("some-sdk")}
       howToList("some-sdk"),
     ],
     [
+      "// @ts-ignore above an import that the declaration file does not have, and a type that is inferred",
+      {
+        "src/index.ts": `// @ts-ignore\nimport type { Api } from "some-sdk";\nimport { getApi } from "./helper";\nconst inner: Api = getApi();\nexport const user = inner.user;\n`,
+        "src/helper.ts": helper("some-sdk"),
+      },
+      [],
+      unlisted("some-sdk"),
+      inferred(),
+    ],
+    [
       "a hand-written declaration file",
       { "src/index.ts": `export type { Shape } from "./shape";\n`, "src/shape.d.ts": shape },
       [],
@@ -489,6 +499,15 @@ ${howToList("some-sdk")}
       },
       [],
       `/** @ts-ignore */\nimport type { Sub } from "some-sdk/sub";\nexport declare const user: import("some-sdk").User;\nexport declare const sub: Sub;\n`,
+    ],
+    [
+      "/** @ts-ignore */ above an import of many lines, and a type that is inferred",
+      {
+        "src/index.ts": `/** @ts-ignore */\nimport type {\n  Api,\n} from "some-sdk";\nimport { getApi } from "./helper";\nconst inner: Api = getApi();\nexport const user = inner.user;\n`,
+        "src/helper.ts": helper("some-sdk"),
+      },
+      [],
+      `export declare const user: import("some-sdk").User;\n`,
     ],
     [
       "/** @ts-ignore */ above an import of many lines",

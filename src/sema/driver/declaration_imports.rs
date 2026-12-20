@@ -471,7 +471,7 @@ fn resolve_imports_in(
                 let package = split_package_name(name.as_deref().unwrap_or(specifier)).0;
                 let is_accepted_above = |it: &SpecifierUse| {
                     split_package_name(checker.p.files.atoms.bytes(it.spec)).0 == package
-                        && is_under_directive(it.pos, (source, &source.text))
+                        && is_statement_under_directive(it.pos, source, &of_source)
                 };
                 let is_accepted = holder.is_some()
                     || is_in_block
@@ -589,6 +589,18 @@ fn is_under_directive(pos: u32, (parsed, text): (&File<'_>, &[u8])) -> bool {
         let mut code = lines.filter(|it| !it.is_empty() && !it.starts_with(b"//"));
         code.nth(1).is_none()
     })
+}
+
+/// True if the statement of `source` that has `pos` is under a directive in a `/* */` comment, which is the kind that
+/// the declaration file keeps. `statements`: those of `source`, in order.
+fn is_statement_under_directive(pos: u32, source: &File<'_>, statements: &[StmtId]) -> bool {
+    let started = &statements[..statements.partition_point(|&it| source[it].start <= pos)];
+    let holder = started.last().filter(|&&it| pos < source[it].loc.end);
+    let start = holder.map_or(pos, |&it| source[it].start);
+    let directive = source.comment_directives.iter().rfind(|it| it.end <= start);
+    let comment = directive.and_then(|it| source.text.get(it.start as usize..it.end as usize));
+    comment.is_some_and(|it| !it.trim_ascii_start().starts_with(b"//"))
+        && is_under_directive(start, (source, &source.text))
 }
 
 /// The attributes after `end`, except for `resolution-mode`, and [`Import::end_of_attributes`].

@@ -37,6 +37,11 @@ const LINES = `require("node:readline").createInterface({ input: require("node:f
   .on("line", line => (pairs[0].x += parseFloat(line))).on("close", () => console.log(pairs[0].x));`;
 const CLOSED = /^\d+ functions;/;
 const MANY = Array.from({ length: 1100 }, (_, k) => `v${k}`);
+const LONG_TEXT = `console.log("${"x".repeat(100_000)}".slice(-n));`;
+const MANY_READS = `const o = new Proxy({ v1: n }, {});
+let sum = 0;
+${MANY.map(name => `sum += o.${name} ?? o.${name}b ?? 1;`).join("\n")}
+console.log(sum);`;
 const NO_HEAP = `import { noHeap } from ${JSON.stringify(join(import.meta.dir, "../index.ts"))}; console.log(noHeap(() => n + 1));`;
 
 describe.concurrent.skipIf(!hasTier)("a program", () => {
@@ -127,6 +132,25 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       `${DYNAMIC + STEPS} import { Database } from "bun:sqlite";
       const x = step(x => x);
       if (n > 9) new Database(":memory:").run("select " + x);`,
+      [],
+      /^some objects are dynamic/,
+    ],
+    ["with a long text stays open", DYNAMIC + LONG_TEXT, [], /^some objects are dynamic/],
+    [
+      "with much dynamic code is in parts, without the library",
+      DYNAMIC + LONG_TEXT + MANY_READS,
+      [],
+      /^\d{1,3} functions are compiled in parts/,
+    ],
+    [
+      "with much dynamic code stays open on request",
+      DYNAMIC + LONG_TEXT + MANY_READS,
+      ["--without", "parts"],
+      /^some objects are dynamic/,
+    ],
+    [
+      "with much dynamic code that mostly computes stays open",
+      `${DYNAMIC + LONG_TEXT + MANY_READS + STEPS} console.log(step(x => x));`,
       [],
       /^some objects are dynamic/,
     ],

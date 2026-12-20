@@ -20,7 +20,7 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, withNamespaces, workerName, type Bundle } from "./bundle";
 import { asksForThread } from "./computed";
-import { mostlyComputes, Trips } from "./computes";
+import { hasMuchDynamicCode, mostlyComputes, Trips } from "./computes";
 import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
@@ -129,6 +129,8 @@ const USES_NO_HEAP = /\b(noHeap\d*) = compiler\d*\?\.noHeap\b.*\b\1\b/s;
 const MAX_CLOSED_SOURCE = 2e6;
 /** Inference takes several seconds on a larger program, and seldom resolves it. */
 const MAX_COMPUTING_SOURCE = 100_000;
+/** A smaller program is not reliably faster in parts, however much of it is dynamic. */
+const MIN_DYNAMIC_SOURCE = 100_000;
 
 const padded = (bytes: Buffer, to: number) => Buffer.concat([bytes], Math.ceil(bytes.length / to) * to);
 
@@ -392,19 +394,25 @@ export async function compileProgram(entry: string, signatures: string, options:
       ...(await compileInParts(bundle, flat, options, hasSystem ? systemLibrary(flat, options) : undefined)),
       reason,
     };
-  const attempt = (runsNothing?: boolean, plan = planOpen(flat, signatures, options, runsNothing)) =>
-    compileImage(bundle, plan, options);
+  const isFasterInParts = (plan: Plan) =>
+    allowsParts &&
+    bundle.source.length > MIN_DYNAMIC_SOURCE &&
+    hasMuchDynamicCode(plan) &&
+    !mostlyComputes(plan, false);
+  const attempt = async (runsNothing?: boolean, plan = planOpen(flat, signatures, options, runsNothing)) =>
+    isFasterInParts(plan) ? undefined : compileImage(bundle, plan, options);
   try {
     const image = await attempt(options.without?.includes("snapshot"), computing).catch(error =>
       error instanceof NeedsRunTime ? attempt(true) : Promise.reject(error),
     );
-    return { ...bundle, ...image, reason };
+    if (image) return { ...bundle, ...image, reason };
   } catch (error) {
     if (!(error instanceof TooWide) || movesCode || options.without?.includes("parts")) throw error;
-    const source = usesSystem ? captureScopesForEval(withNamespaces(bundle.source)) : flat;
-    const system = usesSystem ? systemLibrary(source, options) : undefined;
-    return { ...(await compileInParts(bundle, source, options, system)), reason: error.message };
+    reason = error.message;
   }
+  const source = usesSystem ? captureScopesForEval(withNamespaces(bundle.source)) : flat;
+  const system = usesSystem ? systemLibrary(source, options) : undefined;
+  return { ...(await compileInParts(bundle, source, options, system)), reason };
 }
 
 /** Nothing may be awaited until the data is written: promise jobs of the program would change the heap that has been inferred. */

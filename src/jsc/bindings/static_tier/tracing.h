@@ -85,6 +85,25 @@ OUTLINE void wipe_run(const Run& run) {
   for (u64 free = run.free, rest; free; free = rest)
     rest = free & (free + (free & -free)), memset(R_P(run.first) + std::countr_zero(free) * run.size, 0, std::popcount(free ^ rest) * run.size);
 }
+// A bit for each of so many cells of a page, and any bits after those. How many are marked is hard to predict, so nothing branches on that.
+INLINE u64 marks_of_run(u32 first, u32 size, u64 count) {
+  u64 marked = 0, shift = 3 + HAS_PARTS;
+  if (size > 8 << shift) {
+#pragma nounroll
+    for (u64 at = first + count * size; at > first;) at -= size, marked = 2 * marked + (live_bits[at >> shift >> 6] >> (at >> shift) % 64 & 1);
+    return marked;
+  }
+  // The marks of sixteen cells are in one chunk.
+  typedef u16 Offsets __attribute__((vector_size(32)));
+  typedef B Bits __attribute__((ext_vector_type(16)));
+  Offsets steps = Offsets { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } * (u16)size;
+  for (u32 n = 0; n < 64; n += 16, first += 16 * size) {
+    Chunk bits = __builtin_convertvector((steps + (u16)(first % (8 << shift))) >> (u16)shift, Chunk);
+    Chunk marks = look_up(CHUNK((P)live_bits + (first >> shift) / 8), bits >> 3) & look_up(Chunk { 1, 2, 4, 8, 16, 32, 64, 128 }, bits & 7);
+    marked |= (u64)__builtin_bit_cast(u16, __builtin_convertvector(marks != 0, Bits)) << n;
+  }
+  return marked;
+}
 // Since the last collection for a bulky cell.
 static u64 runs_after_bulk;
 OUTLINE void search_run(u32 bin) {
@@ -93,11 +112,9 @@ OUTLINE void search_run(u32 bin) {
   for (Page* page = state.current[bin]; !state.runs[bin].free;) {
     if (SWEPT(*page) >= page->carved) page = next_page(bin);
     u32 size = page->size, first = ((page - state.pages) << PAGE_BITS) + SWEPT(*page);
-    u64 inverse = UINT32_MAX / size + 1ul, count = std::min<u64>((page->carved - SWEPT(*page)) * inverse >> 32, STRESSING || census || (HAS_PARTS && zones) ? 1 : HAS_PARTS ? 64 : std::clamp<u64>((first >> PAGE_BITS == home_pages[bin] ? 256 + (home_extents[bin] = std::max<u32>(home_extents[bin], SWEPT(*page))) / 2 : MAX_SMALL) * inverse >> 32, 1, 64)), marked = 0;
+    u64 inverse = UINT32_MAX / size + 1ul, count = std::min<u64>((page->carved - SWEPT(*page)) * inverse >> 32, STRESSING || census || (HAS_PARTS && zones) ? 1 : HAS_PARTS ? 64 : std::clamp<u64>((first >> PAGE_BITS == home_pages[bin] ? 256 + (home_extents[bin] = std::max<u32>(home_extents[bin], SWEPT(*page))) / 2 : MAX_SMALL) * inverse >> 32, 1, 64));
     __builtin_prefetch(R_P(first), 1), SWEPT(*page) += count * size;
-    for (u64 at = first / GRANULE, end = (first + count * size) / GRANULE; page->used && at < end; at += 56)
-      for (u64 bits = UNTYPED(u64, (P)live_bits + at / 8) >> at % 8 & ~(~0ul << std::min<u64>(end - at, 56)); bits; bits &= bits - 1)
-        marked |= 1ul << (((at + __builtin_ctzl(bits) + 1) * GRANULE - 1 - first) * inverse >> 32);
+    u64 marked = page->used ? marks_of_run(first, size, count) : 0;
     state.runs[bin] = { ~marked & ~0ul >> (64 - count), first, size };
     if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
     if (HAS_PARTS) continue;

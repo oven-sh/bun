@@ -79,7 +79,7 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
       // About 45. With a shape each, they would take 95.
       expect(await megabytes("hidden")).toBeLessThan(70);
       // Both about 45. With a shape each, they would take 215 and 100.
-      expect(await megabytes("wide")).toBeLessThan(70);
+      expect(await megabytes("grown")).toBeLessThan(70);
       expect(await megabytes("optional")).toBeLessThan(70);
       // A new list for each loop would take 290 collections.
       const { stderr } = await run([exe, "loops"], { BUN_STATIC_STATS: "1" });

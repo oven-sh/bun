@@ -101,7 +101,7 @@ const cases = {
   empty,
   gaps,
   orders,
-  wide: () => grown(50_000, () => true),
+  grown: () => grown(50_000, () => true),
   optional: () => grown(300_000, (n, at) => at < 12 && (n >> at) & 1),
   hidden,
 };

@@ -10,6 +10,8 @@ const LOADS = String.raw`(?:__module|equire\d*|import|getBuiltinModule)\("(?:nod
 const LOADS_MODULE = new RegExp(String.raw`${LOADS}([\w/:]+)"`, "g");
 /** Of the modules that are not mostly static, these are often loaded for a member that needs no library. */
 const PARTLY_STATIC = ["node:http", "node:net", "node:timers/promises"];
+/** What a program that mostly computes may well use once or never, with a listener or without. */
+const OCCASIONAL = /^(node:child_process|Bun\.spawn|process\.(?!std|openStdin|send))/;
 /** Without the library, the standard streams can only be written to. */
 const WATCHES_OUTPUT =
   /std(?:out|err)\d*\.(?:on|once|addListener|end)\(|pipe(?:line\d*\(.{0,200}|\([\w$.]*)\bstd(?:out|err)/g;
@@ -79,4 +81,10 @@ export function needsSystemLibrary(source: string, { modules, members }: SystemL
     return false;
   }
   return used.some(isLeftToEngine);
+}
+
+/** Whether it seems to need the library for more than child processes and signals. */
+export function mayNeedItOften(source: string, library: SystemLibrary) {
+  const others = (paths: string[]) => paths.filter(path => !OCCASIONAL.test(path));
+  return needsSystemLibrary(source, { ...library, modules: others(library.modules), members: others(library.members) });
 }

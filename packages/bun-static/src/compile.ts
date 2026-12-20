@@ -40,7 +40,7 @@ import { Inference } from "./infer";
 import { withCompiledModules } from "./library";
 import { homeOf, virtualPath } from "./loader";
 import { define } from "./modules/file";
-import { needsSystemLibrary } from "./needs";
+import { mayNeedItOften, needsSystemLibrary } from "./needs";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
 import { numberBuiltins } from "./open/image";
@@ -257,11 +257,12 @@ function planOpen(
 }
 /** The plan of a program that is better off open, although it may then start the engine. */
 function planIfComputing(source: string, signatures: string, options: CompileOptions) {
-  if (source.length > MAX_COMPUTING_SOURCE) return;
+  if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource) return;
   const flat = captureScopesForEval(withCompiledModules(source));
+  const mayNeedLibraryOften = mayNeedItOften(source, systemLibrary());
   try {
     const plan = planOpen(flat, signatures, options, options.without?.includes("snapshot"));
-    if (mostlyComputes(plan)) return plan;
+    if (mostlyComputes(plan, mayNeedLibraryOften)) return plan;
   } catch (error) {
     if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
   }
@@ -386,7 +387,9 @@ export async function compileProgram(entry: string, signatures: string, options:
     return { ...bundle, ...image, reason };
   } catch (error) {
     if (!(error instanceof TooWide) || movesCode || options.without?.includes("parts")) throw error;
-    return { ...(await compileInParts(bundle, flat, options, undefined)), reason: error.message };
+    const source = usesSystem ? captureScopesForEval(withNamespaces(bundle.source)) : flat;
+    const system = usesSystem ? systemLibrary(source, options) : undefined;
+    return { ...(await compileInParts(bundle, source, options, system)), reason: error.message };
   }
 }
 

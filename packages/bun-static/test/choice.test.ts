@@ -33,6 +33,9 @@ function step(f) {
   for (let k = 0; k < n; k++) for (let i = 0; i < 2; i++) pairs[i] = f(pairs[i]).plus(pairs[1 - i]);
   return pairs[0].x;
 }`;
+const LINES = `require("node:readline").createInterface({ input: require("node:fs").createReadStream("/dev/null") })
+  .on("line", line => (pairs[0].x += parseFloat(line))).on("close", () => console.log(pairs[0].x));`;
+const MANY = Array.from({ length: 1100 }, (_, k) => `v${k}`);
 const NO_HEAP = `import { noHeap } from ${JSON.stringify(join(import.meta.dir, "../index.ts"))}; console.log(noHeap(() => n + 1));`;
 
 describe.concurrent.skipIf(!hasTier)("a program", () => {
@@ -65,6 +68,66 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       require("node:child_process").spawn("echo", ["a"]).stdout.on("data", bytes => console.log(bytes.toString().trim().split(" ").length));`,
       [],
       /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "that computes and has a listener for each line has it too",
+      `${DYNAMIC + STEPS} for (let k = 0; k < n; k++) pairs[0] = pairs[0].plus(pairs[1]); ${LINES}`,
+      [],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "that has nested loops besides that listener stays open",
+      `${DYNAMIC + STEPS} step(x => x); if (n > 9) ${LINES}`,
+      [],
+      /^some objects are dynamic/,
+    ],
+    [
+      "that computes and then serves has it too",
+      `${DYNAMIC + STEPS} const page = String(step(x => x));
+      require("node:http").createServer((request, response) => response.end(page)).listen(0).unref();`,
+      [],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "that computes rows for a database has it too",
+      `${DYNAMIC + STEPS} import { Database } from "bun:sqlite";
+      const query = new Database(":memory:").prepare("select ?");
+      for (let k = 0; k < n; k++) query.run(step(x => x));`,
+      [],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "that computes arguments for child processes has it too",
+      `${DYNAMIC + STEPS} import { execSync } from "node:child_process";
+      for (let k = 0; k < n; k++) execSync("true " + step(x => x));`,
+      [],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "that computes but is too wide to be open has it too",
+      `${DYNAMIC + CHILD + STEPS}
+      class Wide { constructor(x) { ${MANY.map(name => `this.${name} = x++;`).join("")} } }
+      let sum = step(x => x);
+      const all = [];
+      for (let k = 0; k < n; k++) all.push(new Wide(k + 0.5));
+      for (const o of all) { ${MANY.map(name => `sum += o.${name}++;`).join("")} }
+      console.log(sum);`,
+      [],
+      /^\d{4} functions are compiled in parts.*more than 8 KB/,
+    ],
+    [
+      "that computes and hides its source has it too",
+      `${DYNAMIC + RARE_CHILD + STEPS} console.log(step(x => x));`,
+      ["--no-function-source"],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "that computes and may store its result once stays open",
+      `${DYNAMIC + STEPS} import { Database } from "bun:sqlite";
+      const x = step(x => x);
+      if (n > 9) new Database(":memory:").run("select " + x);`,
+      [],
+      /^some objects are dynamic/,
     ],
     [
       "with a short loop has it too",

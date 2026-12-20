@@ -8,6 +8,7 @@ import type { Instr } from "./ssa";
 const MAX_DYNAMIC_SHARE = 0.1;
 /** Loops that are not nested do little with fewer. */
 const MIN_SITES = 10;
+const STARTS_CHILD = /(exec|execFile|spawn|fork)(Sync|Async)?\d*\(/;
 
 function loopsAround({ node }: Instr) {
   let count = 0;
@@ -17,7 +18,7 @@ function loopsAround({ node }: Instr) {
 const countSites = (instrs: Instr[]) => new Set(instrs.map(i => i.node)).size;
 
 /** Whether inference has resolved nearly all accesses and calls that the program's own code repeats. */
-export function mostlyComputes({ inference, instances, recursions, errors }: Plan) {
+export function mostlyComputes({ inference, instances, recursions, errors }: Plan, mayNeedLibraryOften: boolean) {
   const { origins, source, units } = inference.snapshot;
   if (errors.length || units.size) return false;
   const find = origins!.finder(source);
@@ -37,8 +38,12 @@ export function mostlyComputes({ inference, instances, recursions, errors }: Pla
   const handlers = [...own].filter(i => escaped.has(i.instance));
 
   const called = below(loops);
-  const resolved = countSites([...loops, ...called].filter(i => i.arms.length));
-  const dynamic = countSites([...loops, ...called, ...handlers, ...below(handlers)].filter(i => i.dynamic));
+  const dynamic = [...loops, ...called, ...handlers, ...below(handlers)].filter(i => i.dynamic);
   const isNested = loops.some(i => loopsAround(i) > 1 || recurs(i)) || called.some(loopsAround);
-  return (isNested || resolved >= MIN_SITES) && dynamic <= MAX_DYNAMIC_SHARE * resolved;
+  // One of these is enough for a trip to the engine for each line, row or request.
+  if (mayNeedLibraryOften && (dynamic.length || (handlers.length && !isNested))) return false;
+  if (dynamic.some(i => own.has(i) && STARTS_CHILD.test(source.slice(i.node.start, i.node.end)))) return false;
+
+  const resolved = countSites([...loops, ...called].filter(i => i.arms.length));
+  return (isNested || resolved >= MIN_SITES) && countSites(dynamic) <= MAX_DYNAMIC_SHARE * resolved;
 }

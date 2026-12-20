@@ -1,6 +1,6 @@
 // Runs race fixtures under bad schedules, and shorter than their own test files do. A new case of one of them is run here too.
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir, withoutAsanQuarantine } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
@@ -17,6 +17,7 @@ type Fixture = {
   notRaces?: string[];
   /** By schedule: cases that would take more than ten seconds under it on some lane. */
   tooSlow?: Record<string, string[]>;
+  measuresMemory?: string[];
 };
 
 const compiledWithEverythingShared = (file: string) => compiled(file, "--aot-testing=ShareEverything");
@@ -32,7 +33,11 @@ const fixtures: Record<string, Fixture> = {
   "compiled-owners-fixture.js": { args: ["0.2"] },
   "compiled-stubs-fixture.js": { args: ["0.2"] },
   "compiled-objects-fixture.ts": { args: ["0.2"] },
-  "compiled-synchronization-fixture.ts": { args: ["0.5"], notRaces: ["sleeperIsHandedTheLock"] },
+  "compiled-synchronization-fixture.ts": {
+    args: ["0.5"],
+    notRaces: ["sleeperIsHandedTheLock"],
+    measuresMemory: ["readsOfUnsetThreadLocalsAreFree"],
+  },
   "compiled-striped-tables-fixture.js": {
     args: ["0.1"],
     env: { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" },
@@ -84,7 +89,9 @@ test.if("on one core" in badSchedules)("threads on one core get short time slice
   expect(Number(result.stdout), dependsOnLoad).toBeLessThan(90);
 });
 
-for (const [file, { ways = [compiled], args = [], env, prints, notRaces, tooSlow }] of Object.entries(fixtures)) {
+for (const [file, { ways = [compiled], args = [], env, prints, notRaces, tooSlow, measuresMemory }] of Object.entries(
+  fixtures,
+)) {
   describe.each(ways.map(way => [way.name, way] as const))(`${file}, %s`, (_, way) => {
     const command = way(file);
     const races = casesOf(file).filter(name => !notRaces?.includes(name));
@@ -92,7 +99,8 @@ for (const [file, { ways = [compiled], args = [], env, prints, notRaces, tooSlow
       test.concurrent.each(races.filter(name => !tooSlow?.[title]?.includes(name)))(
         `%s, ${title}`,
         async name => {
-          const result = await run([...command(), name, ...args], schedule, env);
+          const { ASAN_OPTIONS } = measuresMemory?.includes(name) ? withoutAsanQuarantine(bunEnv) : bunEnv;
+          const result = await run([...command(), name, ...args], schedule, { ASAN_OPTIONS, ...env });
           expect(result).toEqual({ stdout: (prints ?? name) + "\n", stderr: "", exitCode: 0 });
         },
         120_000,

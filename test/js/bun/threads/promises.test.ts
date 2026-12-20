@@ -121,7 +121,8 @@ test.concurrent("a debugger looks for the handler of a rejection while other thr
     cmd: [bunExe(), "--useJSThreads", "--inspect-wait=127.0.0.1:0", "main.js"],
     cwd: String(dir),
     // Debugger::pauseIfNeeded() fails this validation at any throw, with or without threads.
-    env: { ...bunEnv, BUN_JSC_validateExceptionChecks: undefined },
+    // With Malloc, LeakSanitizer reports the inspector controller, which is leaked on purpose at exit.
+    env: { ...bunEnv, BUN_JSC_validateExceptionChecks: undefined, Malloc: undefined },
     stderr: "pipe",
   });
   const events: unknown[] = [];

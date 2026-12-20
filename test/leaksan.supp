@@ -148,3 +148,10 @@ leak:TemporalCore::buildCalendarTemplate
 # One list for each image, kept for good in a HashMap whose table is in bmalloc,
 # which LSAN does not scan. With Malloc=1 it is found to be reachable.
 leak:JSC::AOT::isExternalSpecifier
+
+# test/js/bun/threads, with Malloc=1
+# Global BitVectors, which store their pointer shifted.
+leak:StructureMemoryManager::tryMallocStructureBlockImpl
+leak:FFI::CallbackEntryPool::addBlock
+# One table for each native thread, in a thread_local that is never destroyed.
+leak:Bun::beginOrEndPluginResolutions

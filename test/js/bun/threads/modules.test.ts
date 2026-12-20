@@ -29,7 +29,9 @@ const helpers = /* js */ `
 `;
 
 async function spawn(cwd: string, ...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, BUN_JSC_useJSThreads: "1" }, stderr: "pipe" });
+  // With Malloc, LeakSanitizer reports atoms of the VM of `bun build`.
+  const env = { ...bunEnv, BUN_JSC_useJSThreads: "1", ...(cmd[1] === "build" && { Malloc: undefined }) };
+  await using proc = Bun.spawn({ cmd, cwd, env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
 }

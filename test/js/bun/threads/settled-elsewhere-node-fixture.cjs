@@ -181,10 +181,10 @@ async function sendBody(client, body) {
 }
 
 function spawnBun(...args) {
-  return Bun.spawn([process.execPath, ...args], {
-    env: { ...process.env, BUN_JSC_useJSThreads: "1", BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1", NO_COLOR: "1" },
-    stderr: "pipe",
-  });
+  const env = { ...process.env, BUN_JSC_useJSThreads: "1", BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1", NO_COLOR: "1" };
+  // With Malloc, LeakSanitizer reports atoms of the VM of `bun build`.
+  if (args[0] === "build") delete env.Malloc;
+  return Bun.spawn([process.execPath, ...args], { env, stderr: "pipe" });
 }
 
 async function nodeTest(elsewhere, body, expected = /1 pass\s+0 fail/) {

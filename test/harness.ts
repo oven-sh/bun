@@ -117,6 +117,9 @@ if (isASAN) {
     bunEnv.Malloc = "1";
     // The slow unwinder aborts in a frame of compiled code and cuts the report off.
     bunEnv.ASAN_OPTIONS += ":detect_leaks=0:fast_unwind_on_fatal=1";
+  } else if (/[\\/]test[\\/]js[\\/]bun[\\/]threads[\\/]/.test(Bun.main)) {
+    bunEnv.Malloc = "1";
+    bunEnv.ASAN_OPTIONS += ":fast_unwind_on_fatal=1";
   }
 }
 

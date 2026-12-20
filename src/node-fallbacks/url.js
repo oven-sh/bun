@@ -102,68 +102,17 @@ var protocolPattern = /^([a-z0-9.+-]+:)/i,
     "file:": true,
   };
 
-function hexValue(code) {
-  if (code >= 48 && code <= 57) return code - 48;
-  if (code >= 65 && code <= 70) return code - 55;
-  if (code >= 97 && code <= 102) return code - 87;
-  return -1;
-}
-
-var utf8Decoder;
-
-function decodeUtf8Bytes(bytes) {
-  if (utf8Decoder === undefined) utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-  return utf8Decoder.decode(new Uint8Array(bytes));
-}
-
-function decodeQueryComponent(str) {
-  try {
-    return decodeURIComponent(str);
-  } catch (_) {
-    return decodeQueryBytes(str);
-  }
-}
-
-function decodeQueryBytes(str) {
-  var out = "";
-  var bytes = [];
-  for (var i = 0; i < str.length; i++) {
-    var code = str.charCodeAt(i);
-    if (code === 37 && i + 2 < str.length) {
-      var hi = hexValue(str.charCodeAt(i + 1));
-      var lo = hexValue(str.charCodeAt(i + 2));
-      if (hi !== -1 && lo !== -1) {
-        bytes.push(hi * 16 + lo);
-        i += 2;
-        continue;
-      }
-    }
-    if (bytes.length > 0) {
-      out += decodeUtf8Bytes(bytes);
-      bytes = [];
-    }
-    out += str.charAt(i);
-  }
-  if (bytes.length > 0) out += decodeUtf8Bytes(bytes);
-  return out;
-}
-
 // https://github.com/Cap32/tiny-querystring/blob/master/tiny-querystring.js
 var querystring = {
-  parse(str) {
-    var decode = decodeQueryComponent;
-    return (str + "")
-      .replace(/\+/g, " ")
-      .split("&")
-      .filter(Boolean)
-      .reduce(function (obj, item, index) {
-        var equals = item.indexOf("=");
-        var key = decode(equals === -1 ? item : item.slice(0, equals));
-        var val = decode(equals === -1 ? "" : item.slice(equals + 1));
-        var prev = obj[key];
-        obj[key] = prev === undefined ? val : [].concat(prev, val);
-        return obj;
-      }, {});
+  parse(search) {
+    var query = Object.create(null);
+    new URLSearchParams(search).forEach(function (value, key) {
+      var prev = query[key];
+      if (prev === undefined) query[key] = value;
+      else if (Array.isArray(prev)) prev.push(value);
+      else query[key] = [prev, value];
+    });
+    return query;
   },
   stringify(obj) {
     var encode = encodeURIComponent;
@@ -217,14 +166,10 @@ Url.prototype.parse = function (url, parseQueryString, slashesDenoteHost) {
       this.pathname = simplePath[1];
       if (simplePath[2]) {
         this.search = simplePath[2];
-        if (parseQueryString) {
-          this.query = querystring.parse(this.search.substr(1));
-        } else {
-          this.query = this.search.substr(1);
-        }
+        this.query = parseQueryString ? querystring.parse(this.search) : this.search.substr(1);
       } else if (parseQueryString) {
         this.search = "";
-        this.query = {};
+        this.query = Object.create(null);
       }
       return this;
     }
@@ -410,15 +355,12 @@ Url.prototype.parse = function (url, parseQueryString, slashesDenoteHost) {
   var qm = rest.indexOf("?");
   if (qm !== -1) {
     this.search = rest.substr(qm);
-    this.query = rest.substr(qm + 1);
-    if (parseQueryString) {
-      this.query = querystring.parse(this.query);
-    }
+    this.query = parseQueryString ? querystring.parse(this.search) : this.search.substr(1);
     rest = rest.slice(0, qm);
   } else if (parseQueryString) {
     // no query string, but parseQueryString still requested
     this.search = "";
-    this.query = {};
+    this.query = Object.create(null);
   }
   if (rest) this.pathname = rest;
   if (slashedProtocol[lowerProto] && this.hostname && !this.pathname) {

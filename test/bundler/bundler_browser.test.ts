@@ -187,13 +187,13 @@ describe("bundler", () => {
     files: {
       "/entry.js": /* js */ `
         import { parse } from "node:url";
-        const { query } = parse("http://example.com/?a=%zz&b=%E4&c=x=y", true);
-        console.log(JSON.stringify(query));
+        console.log(JSON.stringify(parse("http://example.com/?a=%zz&b=%E4&c=x=y", true).query));
+        console.log(JSON.stringify(parse("/??x+y=1&?x+y=2&?x+y=3&toString=%41%", true).query));
       `,
     },
     target: "browser",
     run: {
-      stdout: '{"a":"%zz","b":"\uFFFD","c":"x=y"}',
+      stdout: '{"a":"%zz","b":"\uFFFD","c":"x=y"}\n{"?x y":["1","2","3"],"toString":"A%"}',
     },
   });
   // TODO: use nodePolyfillList to generate the code in here.

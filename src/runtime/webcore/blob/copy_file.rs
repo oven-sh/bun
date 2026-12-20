@@ -446,10 +446,14 @@ impl CopyFile {
         use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
         let mode = stat.st_mode as Mode;
         let dest_mode = self.destination_cached_mode;
+        let mut part = *stat;
+        part.st_size = size_of_file(stat).saturating_sub(self.offset) as i64;
+        // Some kernels copy nothing of a file in /proc, whose size is always 0.
+        let has_size = self.offset == 0 || stat.st_size > 0;
         if ISREG(mode)
             && (ISREG(dest_mode) || dest_mode == 0)
-            && self.offset == 0
-            && bun_sys::copy_file::is_worth_cloning(stat)
+            && has_size
+            && bun_sys::copy_file::is_worth_cloning(&part)
         {
             // Bun.write(Bun.file("a"), Bun.file("b"))
             Ok(TryWith::CopyFileRange)
@@ -531,7 +535,10 @@ impl Transfer {
                 remain => remain as usize,
             };
             let written: isize = match syscall {
-                TryWith::CopyFileRange => linux::copy_file_range(from, to, None, max, 0),
+                TryWith::CopyFileRange => match self.position.as_mut() {
+                    Some(position) => linux::copy_file_range_from(from, position, to, max),
+                    None => linux::copy_file_range(from, to, None, max, 0),
+                },
                 TryWith::Sendfile => linux::sendfile(to, from, self.position.as_mut(), max),
                 TryWith::Splice => linux::splice(from, to, max),
             };
@@ -550,7 +557,8 @@ impl Transfer {
                 // make sets O_APPEND on stdout, which sendfile() refuses: https://kylelaker.com/2018/08/31/stdout-oappend.html
                 E::EINVAL if core::mem::take(&mut self.may_clear_append) && clear_append(dest) => {}
                 // eCryptfs, for one, or a descriptor that the syscall does not work with: copy_file_range() refuses O_APPEND.
-                E::EINVAL | E::EBADF if self.copied == 0 => return Ok(None),
+                // EOVERFLOW: a slice begins behind the largest file that the file system can have. A read gets nothing there.
+                E::EINVAL | E::EBADF | E::EOVERFLOW if self.copied == 0 => return Ok(None),
                 errno => return Err(bun_sys::Error::from_code(errno, syscall.tag())),
             }
         }

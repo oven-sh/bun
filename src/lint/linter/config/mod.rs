@@ -717,7 +717,8 @@ pub struct Config {
     notes: Vec<Vec<u8>>,
     advice: Vec<Vec<u8>>,
     unknown_rules: Vec<Box<[u8]>>,
-    /// [`Config::unknown_added_rules`]
+    /// With an oxlint config: the rules that bunfig.toml or `--rule` turn on and that Bun doesn't have. They aren't
+    /// among `unknown_rules`. Every file's [`ResolvedConfig::unapplied_rules`] starts with them.
     unknown_added_rules: Vec<UnappliedRule>,
     js_plugins: Vec<Arc<js_plugin::Plugin>>,
     /// Each one's index in `js_locations`.
@@ -1093,12 +1094,6 @@ impl Config {
     /// The rules that are configured as something other than `"off"` and that Bun doesn't have. They're skipped.
     pub fn unknown_rules(&self) -> &[Box<[u8]>] {
         &self.unknown_rules
-    }
-
-    /// With an oxlint config: the rules that bunfig.toml or `--rule` turn on and that Bun doesn't have. They aren't
-    /// among [`Config::unknown_rules`].
-    pub fn unknown_added_rules(&self) -> &[UnappliedRule] {
-        &self.unknown_added_rules
     }
 
     /// `shouldIgnorePath(this.ignores, ..)`. `relative` is relative to the base path, and ends with a slash if it's a
@@ -1563,6 +1558,7 @@ impl Config {
         let mut rules: Vec<RuleSetting> = Vec::new();
         let mut config = ResolvedConfig {
             flavor: self.flavor,
+            unapplied_rules: self.unknown_added_rules.clone(),
             ..ResolvedConfig::default()
         };
         let mut plugins: Vec<&[u8]> = Vec::new();

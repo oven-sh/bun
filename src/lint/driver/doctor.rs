@@ -16,7 +16,7 @@ use bstr::BStr;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{self, Host, Route};
 use bun_lint::json::{object, text};
-use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
+use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, Unapplied, parse_rule_id};
 use bun_lint::options::Json;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
@@ -242,9 +242,9 @@ impl Rules {
         let unapplied = config.unapplied_rules.iter();
         let unapplied = unapplied.filter(|it| loader.reports_unapplied(it));
         self.not_run
-            .extend(unapplied.map(|it| match it.oxlint_plugin() {
-                Some(_) => (Reason::PluginOff, it.id.to_vec()),
-                None => (Reason::NotSupported, it.id.to_vec()),
+            .extend(unapplied.map(|it| match (it.why, it.oxlint_plugin()) {
+                (Unapplied::PluginOff, Some(_)) => (Reason::PluginOff, it.id.to_vec()),
+                _ => (Reason::NotSupported, it.id.to_vec()),
             }));
         for rule in config
             .configured()
@@ -415,11 +415,6 @@ pub(crate) fn lint(
     rules
         .not_run
         .extend(unknown.map(|it| (Reason::NotSupported, it.to_vec())));
-    let unknown = (all_loaded.iter()).flat_map(|it| it.config.unknown_added_rules());
-    let unknown = unknown.filter(|it| loader.reports_unapplied(it));
-    rules
-        .not_run
-        .extend(unknown.map(|it| (Reason::NotSupported, it.id.to_vec())));
     rules.finish();
     if rules.has_types && own.flavor != Flavor::Oxlint {
         loader.advise_about_typescript();

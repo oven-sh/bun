@@ -346,10 +346,10 @@ impl AddedOverride {
 /// Why an [`UnappliedRule`] doesn't run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Unapplied {
-    /// The config leaves the rule's built-in plugin off. That depends on the file:
-    /// [`ResolvedConfig::unapplied_rules`](crate::linter::ResolvedConfig::unapplied_rules).
+    /// The config leaves the rule's built-in plugin off.
     PluginOff,
-    /// Bun has no such rule. That's so for every file: [`Config::unknown_added_rules`].
+    /// Bun has no such rule. A name is wrong wherever it's written, so every file of the config has these, unless
+    /// something turns the rule off for the file.
     Unknown,
 }
 
@@ -376,7 +376,7 @@ impl UnappliedRule {
     }
 }
 
-/// What an [`AddedOverride`] changes about the [`Unapplied::PluginOff`] rules of the files it matches.
+/// What an [`AddedOverride`] changes about the [`UnappliedRule`]s of the files it matches.
 #[derive(Clone)]
 pub(crate) enum UnappliedChange {
     Add(UnappliedRule),
@@ -402,8 +402,8 @@ impl UnappliedChange {
 /// Where the settings of an [`AddedOverride`] come from.
 struct AddedSource<'a> {
     from: &'a AddedOverride,
-    /// For each of the object's `rules`: the index of its entry in [`AddedOverride::rules`], and whether it's one of
-    /// [`Config::unknown_added_rules`].
+    /// For each of the object's `rules`: the index of its entry in [`AddedOverride::rules`], and whether Bun has no
+    /// such rule.
     entries: Vec<(u32, bool)>,
 }
 
@@ -431,7 +431,7 @@ struct Rc<'r, 'l, 'a> {
     /// What bunfig.toml and the command line add after the root file's overrides, each with its
     /// [`AddedOverride::as_item`].
     added: &'a [(&'a AddedOverride, Json)],
-    /// [`Config::unknown_added_rules`]
+    /// The [`Unapplied::Unknown`] rules of all [`AddedOverride`]s.
     unknown_added: Vec<UnappliedRule>,
     /// [`Config::oxlintrc_option`]
     options: Vec<(Vec<u8>, Json)>,
@@ -1194,8 +1194,8 @@ impl<'a> Rc<'_, '_, 'a> {
     fn take_overrides(&mut self) -> Vec<ConfigObject> {
         let overrides = std::mem::take(&mut self.overrides);
         let file_plugin_bits = plugin_bits(&self.file_plugins);
-        // Nothing is taken back before the first `UnappliedChange::Add`.
-        let mut has_unapplied = false;
+        // Nothing is taken back before the first `UnappliedRule`.
+        let mut has_unapplied = !self.unknown_added.is_empty();
         let objects = overrides.into_iter().map(|pending| {
             let (mut object, plugins) = (pending.object, pending.plugins);
             object.override_plugin_sets = plugins
@@ -1225,8 +1225,7 @@ impl<'a> Rc<'_, '_, 'a> {
                             if has_unapplied {
                                 changes.push(UnappliedChange::Remove(setting.id.clone()));
                             }
-                        } else if !is_on
-                            && !is_unknown
+                        } else if (is_unknown || !is_on)
                             && let Some(written) = written
                             && let Some(origin) = written.origin
                         {
@@ -1235,7 +1234,10 @@ impl<'a> Rc<'_, '_, 'a> {
                                 origin,
                                 id: written.id[..].into(),
                                 plugin: setting.builtin_plugin,
-                                why: Unapplied::PluginOff,
+                                why: match is_unknown {
+                                    true => Unapplied::Unknown,
+                                    false => Unapplied::PluginOff,
+                                },
                                 key: setting.id.clone(),
                             }));
                         }

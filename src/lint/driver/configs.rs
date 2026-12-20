@@ -1539,8 +1539,6 @@ impl<'l> Loader<'l> {
             )
         })?;
         self.advise_about_js_plugins(&config, &sources);
-        let unknown = config.unknown_added_rules().iter();
-        self.report_unapplied(&unknown.map(|it| (None, it)).collect::<Vec<_>>());
         config.infer_globals(self.infers_globals_besides());
         Ok(config)
     }

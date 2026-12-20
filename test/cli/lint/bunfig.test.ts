@@ -3092,6 +3092,31 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
     });
   });
 
+  // Linting a path outside the working directory also builds oxlint's defaults, which have no plugins, to compare.
+  test("a config that no file is linted with doesn't fail the run for a rule that the files' config has", async () => {
+    const plugin = `export default { meta: { name: "custom" }, rules: { rule: { create: context => ({ DebuggerStatement: node => context.report({ node, message: "no" }) }) } } };\n`;
+    const config = `{ "jsPlugins": ["./plugin.js"] }`;
+    const tree = {
+      "app/.oxlintrc.json": config,
+      "app/plugin.js": plugin,
+      "app/bunfig.toml": `[lint.rules]\n"custom/rule" = "error"\n`,
+      "shared/.oxlintrc.json": config,
+      "shared/plugin.js": plugin,
+      "shared/a.js": "debugger;\n",
+    };
+    expect(await run(tree, ["--cwd", "app", "../shared/a.js"])).toEqual({
+      problems: ["shared/a.js custom/rule error", "shared/a.js no-debugger warn"],
+      stderr: "",
+      exitCode: 1,
+    });
+    // The config of the linted file is the one that counts.
+    expect(await run({ ...tree, "shared/.oxlintrc.json": "{}" }, ["--cwd", "app", "../shared/a.js"])).toEqual({
+      problems: ["shared/a.js no-debugger warn"],
+      stderr: failed("1 rule is not supported: custom/rule (bunfig.toml:2:1)"),
+      exitCode: 2,
+    });
+  });
+
   test("a rule of a plugin that bun lint has no rules for says so", async () => {
     const rules = `[lint.rules]\n"jsdoc/require-param" = "warn"\n"vue/no-dupe-keys" = "warn"\n`;
     expect(await run({ ...files, "bunfig.toml": rules })).toEqual({

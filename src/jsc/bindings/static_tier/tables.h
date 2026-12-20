@@ -22,41 +22,68 @@ INLINE B has_content(V key) { return V_is_ref(key) && (SHORT_TAG(key) == STRING_
 INLINE u32 table_hash(V key) { return !has_content(key) ? mix(key) : str_hash(SHORT_TAG(key) == STRING_TAG ? V_P(key) : R_P(UNTYPED(R, key + 4))); }
 // A word of the index has the number of an entry plus one, and the rest of its hash above that.
 INLINE u32* index_in(V t) { return (u32*)(DATA(t) + 8ul * (EXTRA(t) >> 2)); }
-// For a table without an index, a bit for the length of each key that has content: in the upper half if it is on the heap. It is in front of the entries.
-#define LENGTHS(t) UNTYPED(u32, (t) + 32)
+// For a table without an index, a byte for each entry: the print of its key if that has content. It is in front of the entries.
+#define PRINTS(t) UNTYPED(u64, (t) + 32)
+// Also in there. Some key has content and is on the heap.
+constexpr u64 HAS_HEAP_CONTENT = 128;
 // One with an index has this there.
-#define TABLE_WIDTH(t) LENGTHS(t)
+#define TABLE_WIDTH(t) UNTYPED(u32, (t) + 32)
 // Of an array. No other has a small number in place of its slots.
 INLINE B is_hashed_table(P p) { return TABLE_SIZE(p) - 1u < IMAGE - 1 && EXTRA(p) & OWNS_DATA; }
-INLINE u32 length_bits(V key) { return 0x10001u << (SHORT_TAG(key) == STRING_TAG ? LEN(key) % 16 : 0); }
-// The address of the entry, or null. A quick search makes no call, and is UNSURE where it would have to.
+// Keys that are equal have the same print, which is not 0. It needs no hash and flattens no rope. Four of them do not look like an address.
+constexpr u32 PRINT_MASK = 63;
+static_assert((PRINT_MASK + 1ul) << 24 <= HEAP);
+INLINE u32 print_of(V key) {
+  if (UNLIKELY(SHORT_TAG(key) != STRING_TAG)) return PRINT_MASK;
+  u64 length = LEN(key), wide = IS_WIDE(key);
+  if (UNLIKELY(length - 1 >= MAX_COPIED)) return 1 + length % 32;
+  const u8* bytes = (u8*)DATA(key);
+  u32 sample = length | bytes[0] << 8 | bytes[length / 2 << wide] << 16 | bytes[(length - 1) << wide] << 24;
+  return std::max(sample * 0x9e3779b1 >> 26, 1u);
+}
+// The top bit of each byte that has this print.
+INLINE u64 matches_of(u64 prints, u32 print) {
+  constexpr u64 ones = ~0ul / 255;
+  return (128 * ones - ((prints & PRINT_MASK * ones) ^ print * ones)) & 128 * ones;
+}
+// Of a key with content and what an entry has. False if it takes a call to tell.
+INLINE B is_plainly_same(V key, V other) { return key == other || (SHORT_TAG(key) == STRING_TAG && is_text(other) && is_same_short_text(V_P(key), V_P(other))); }
+// The address of the entry, or null. A quick search is UNSURE where it would take more effort. One BY_ADDRESS makes no call, and has to come first.
 #define UNSURE ((P)1)
 RARE P search_far(V t, V key, u32 width);
-template<B is_quick, B goes_far = false> INLINE P find_entry(V t, V key, u32 width) {
+enum Effort { BY_ADDRESS, BY_SHORT_TEXT, BY_ANY_CONTENT, HOWEVER_FAR };
+template<Effort effort> INLINE P find_entry(V t, V key, u32 width) {
+  constexpr B is_quick = effort <= BY_SHORT_TEXT, compares = effort >= BY_SHORT_TEXT, goes_far = effort == HOWEVER_FAR;
   if (!t) return 0;
   if (room_in(t, width) <= MAX_UNINDEXED) {
-    P end = DATA(t) + 8 * LEN(t);
-    // A branch for each key would be mispredicted.
+    if (!compares) {
+      P end = DATA(t) + 8 * LEN(t);
+      // A branch for each key would be mispredicted.
 #pragma nounroll
-    for (P at = DATA(t); at < end; at += 32 << width) {
-      P found = end;
-      for (int n = 3; n >= 0; n--) found = __builtin_unpredictable(UNTYPED(V, at + (8 * n << width)) == key) ? at + (8 * n << width) : found;
-      if (found < end) return found;
+      for (P at = DATA(t); at < end; at += 32 << width) {
+        P found = end;
+        for (int n = 3; n >= 0; n--) found = __builtin_unpredictable(UNTYPED(V, at + (8 * n << width)) == key) ? at + (8 * n << width) : found;
+        if (found < end) return found;
+      }
+      // Two of the image are equal only if they are the same.
+      return PRINTS(t) & (key < HEAP ? HAS_HEAP_CONTENT : ~0ul) && has_content(key) ? UNSURE : 0;
     }
-    // Looking into the keys would miss the cache, and two of the image are equal only if they are the same.
-    u32 lengths = LENGTHS(t) & (key < HEAP ? ~0u << 16 : ~0u);
-    if (!lengths || !has_content(key) || !(lengths & length_bits(key))) return 0;
-    if (is_quick) return UNSURE;
-    for (P at = DATA(t); at < end; at += 8 << width) if (part_seq(key, UNTYPED(V, at))) return at;
+    // Looking into all keys would miss the cache.
+    for (u64 left = matches_of(PRINTS(t), print_of(key)); left; left &= left - 1) {
+      P at = DATA(t) + ((__builtin_ctzl(left) - 7ul) << width);
+      V other = UNTYPED(V, at);
+      if (is_quick ? is_plainly_same(key, other) : part_seq(key, other)) return at;
+      if (is_quick && other != HOLE && (SHORT_TAG(key) != STRING_TAG || LEN(key) == LEN(other))) return UNSURE;
+    }
     return 0;
   }
-  u32 hash = !is_quick ? table_hash(key) : !has_content(key) ? mix(key) : SHORT_TAG(key) == STRING_TAG ? EXTRA(key) >> 3 : 0;
-  if (is_quick && !hash) return UNSURE;
+  u32 hash = compares ? table_hash(key) : !has_content(key) ? mix(key) : SHORT_TAG(key) == STRING_TAG ? EXTRA(key) >> 3 : 0;
+  if (!compares && !hash) return UNSURE;
   u32 mask = 2 * room_in(t, width) - 1;
   for (Probe probe { index_in(t), mask, hash }; u32 word = *probe;) {
     if ((word ^ hash) <= mask) {
       P at = DATA(t) + ((word & mask) - 1ul) * (8 << width);
-      if (UNTYPED(V, at) == key || (!is_quick && has_content(key) && part_seq(key, UNTYPED(V, at)))) return at;
+      if (V other = UNTYPED(V, at); other == key || (compares && has_content(key) && (is_quick ? is_plainly_same(key, other) : part_seq(key, other)))) return at;
       if (is_quick) return UNSURE;
     }
     if (goes_far) probe.next(key);
@@ -64,8 +91,17 @@ template<B is_quick, B goes_far = false> INLINE P find_entry(V t, V key, u32 wid
   }
   return 0;
 }
-RARE P search_far(V t, V key, u32 width) { return find_entry<false, true>(t, key, width); }
-[[gnu::flatten]] OUTLINE P search_table(V t, V key, u32 width) { return find_entry<false>(t, key, width); }
+RARE P search_far(V t, V key, u32 width) { return find_entry<HOWEVER_FAR>(t, key, width); }
+OUTLINE P search_any_content(V t, V key, u32 width) { return find_entry<BY_ANY_CONTENT>(t, key, width); }
+INLINE P find_by_content(V t, V key, u32 width) {
+  P at = is_text(key) && LEN(key) > MAX_SHORT_TEXT ? UNSURE : find_entry<BY_SHORT_TEXT>(t, key, width);
+  return LIKELY(at != UNSURE) ? at : search_any_content(t, key, width);
+}
+template<u32 width> OUTLINE P search_by_content(V t, V key) { return find_by_content(t, key, width); }
+INLINE P search_table(V t, V key, u32 width) {
+  P at = find_entry<BY_ADDRESS>(t, key, width);
+  return at != UNSURE ? at : width ? search_by_content<1>(t, key) : search_by_content<0>(t, key);
+}
 [[clang::preserve_most]] RARE void index_far_entry(V t, V key, u32 number);
 template<B is_quick = true> INLINE void index_entry(V t, V key, u32 number, u32 width) {
   u32 mask = 2 * room_in(t, width) - 1, hash = table_hash(key);
@@ -88,8 +124,8 @@ INLINE void append_entry(V t, V key, V value, u32 width) {
   ELEMENT(t, LEN(t)++) = key;
   if (width) ELEMENT(t, LEN(t)++) = value;
   TABLE_SIZE(t)++;
-  if (room_in(t, width) <= MAX_UNINDEXED) return void(LENGTHS(t) |= has_content(key) ? length_bits(key) & (key < HEAP ? 0xffff : ~0xffff) : 0);
-  index_entry(t, key, LEN(t) >> width, width);
+  if (room_in(t, width) > MAX_UNINDEXED) index_entry(t, key, LEN(t) >> width, width);
+  else if (has_content(key)) PRINTS(t) |= (u64)print_of(key) << 8 * ((LEN(t) >> width) - 1) | (key >= HEAP) * HAS_HEAP_CONTENT;
 }
 static void remove_entry(V t, P at, u32 width) {
   part_store(P_V(at), HOLE), TABLE_SIZE(t)--;
@@ -99,7 +135,7 @@ static void remove_entry(V t, P at, u32 width) {
 static Vector weak_tables_made[2];
 template<Home home = IN_HEAP> INLINE V empty_table(u32 kind, u64 values) {
   V t = new_list<home>(values + 1);
-  ((Sequence*)t)->data += 8, EXTRA(t) -= 4, LENGTHS(t) = 0;
+  ((Sequence*)t)->data += 8, EXTRA(t) -= 4, PRINTS(t) = 0;
   if (kind >= WEAK_MAP_TABLE && home == IN_HEAP) vector_push(weak_tables_made, t);
   return LAYOUT(t + 16) = kind >= WEAK_MAP_TABLE ? parts.weak_table_shape : REALM->empty_shape, t;
 }
@@ -133,7 +169,7 @@ INLINE V put_entry_of(V o, u32 kind, V key, V value) {
   V t = FIELD(o, 0);
   key = normal_key(key);
   if (!t) set_field(o, 0, t = width_of(kind) ? empty_table(kind, 8) : empty_table(kind, 4));
-  else if (P at = find_entry<true>(t, key, width_of(kind)); at && (at != UNSURE || (at = search_table(t, key, width_of(kind))))) return width_of(kind) && part_store(P_V(at) + 8, value), o;
+  else if (P at = search_table(t, key, width_of(kind))) return width_of(kind) && part_store(P_V(at) + 8, value), o;
   if (UNLIKELY(LEN(t) == EXTRA(t) >> 2)) {
     t = rebuild_table(o, kind, TABLE_SIZE(t) == MAX_UNINDEXED ? 4 * MAX_UNINDEXED : TABLE_SIZE(t) + TABLE_SIZE(t) / 2 + 1);
   }
@@ -206,12 +242,19 @@ static V dyn_table(u64 op, u64 kind, V o, V key, V value) {
   V result = op == TABLE_STEP ? step_cursor(o) : on_table(op, kind & 3, o, key, value);
   return result == HOLE ? key : result;
 }
-OUTLINE V read_table(u32 op, u32 kind, V o, V key) { return on_table(op == TABLE_HAS ? TABLE_HAS : TABLE_GET, kind, o, key, 0); }
+INLINE V answer_at(u32 op, P entry) { return op == TABLE_HAS ? boolean(entry) : entry ? UNTYPED(V, entry + 8) : 0; }
+template<TableOp op, u32 width> OUTLINE V read_table(V t, V key) {
+  P at = find_by_content(t, key, width);
+  return keep(t), answer_at(op, at);
+}
 template<TableKind kind, TableOp op, Home home = IN_HEAP> static V table_method(SIX) {
   NEED(begins_like(self, shapes.tables[kind]) && (kind < WEAK_MAP_TABLE || op != TABLE_PUT || is_tagged(a, OBJECT_TAG, BYTES_TAG)));
-  if (op > TABLE_HAS) return on_table<home>(op, kind, self, a, b);
-  P at = find_entry<true>(FIELD(self, 0), normal_key(a), width_of(kind));
-  return at == UNSURE ? read_table(op, kind, self, a) : op == TABLE_HAS ? boolean(at) : at ? UNTYPED(V, at + 8) : 0;
+  if constexpr (op > TABLE_HAS) return on_table<home>(op, kind, self, a, b);
+  else {
+    V t = FIELD(self, 0), key = normal_key(a);
+    P at = find_entry<BY_ADDRESS>(t, key, width_of(kind));
+    return at == UNSURE ? read_table<op, kind != SET_TABLE>(t, key) : answer_at(op, at);
+  }
 }
 // Nothing can have changed how these are iterated.
 INLINE B is_sealed_table(V v, TableKind kind) { return is_sealed && V_is_ref(v) && LAYOUT(v + 4) == layout_of(shapes.tables[kind], (&parts.map_prototype)[kind]); }

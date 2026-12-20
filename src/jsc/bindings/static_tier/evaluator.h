@@ -183,11 +183,11 @@ template<typename... Values> INLINE V call_any(V f, V self, Values... values) {
   return HAS_PARTS ? (release_region(), call<sizeof...(values)>(f, self, values...)) : enter_with(f, self, values...);
 }
 
-// Members. A name here is a key, and no index. It is on the heap unless the program spells it, and then only unique shapes have it, and no memo.
+// Members. A name here is a key, and no index. It is on the heap unless the program spells it, and then no memo has it.
 // So an instruction has a guess of its position instead.
 
 INLINE i64 find_by_guess(Shape* s, Key name, const Word& guess) {
-  if (!(s->flags & UNIQUE)) return -1;
+  if (!s->has_heap_keys) return -1;
   if (u16 n = guess; n < s->count && same_key(name, PROPERTIES(s)[n].key)) return n;
   i64 n = shape_search(s, name);
   if (n >= 0) const_cast<Word&>(guess) = n;
@@ -196,7 +196,7 @@ INLINE i64 find_by_guess(Shape* s, Key name, const Word& guess) {
 // Whether an object has that very key there, with no flags.
 INLINE B has_at(V o, Key name, u16 position) {
   Shape* s = SHAPE((Body*)(o + 4));
-  return (s->flags & ~WATCHED) == UNIQUE && position < s->count && UNTYPED(u64, PROPERTIES(s) + position) == name;
+  return is_changeable(s) && position < s->count && UNTYPED(u64, PROPERTIES(s) + position) == name;
 }
 // The name is not "length".
 OUTLINE V member_of(V v, Key name, const Word& guess) {
@@ -212,7 +212,7 @@ OUTLINE V member_of(V v, Key name, const Word& guess) {
 }
 template<B is_strict> OUTLINE void set_member(V v, Key name, V value, const Word& guess) {
   if (name < HEAP) return is_strict ? set_quickly(v, name, value, false, nullptr) : (Quietly {}, set_quickly(v, name, value, false, nullptr));
-  if (Body* b = (Body*)(v + 4); has_tag(v, OBJECT_TAG, OBJECT_TAG) && (SHAPE(b)->flags & ~WATCHED) == UNIQUE)
+  if (Body* b = (Body*)(v + 4); has_tag(v, OBJECT_TAG, OBJECT_TAG) && is_changeable(SHAPE(b)))
     if (i64 n = find_by_guess(SHAPE(b), name, guess); n >= 0 && !PROPERTIES(SHAPE(b))[n].flags) return own_slots(b), replace_at(R_P(b->slots) + 8 * n, value);
   is_strict ? dyn_set(v, name, value, false) : dyn_offer(v, name, value);
 }

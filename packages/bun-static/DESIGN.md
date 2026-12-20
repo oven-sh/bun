@@ -530,6 +530,17 @@ They are traced. `static_tier/dynamic.h` has the common operations, and calls `H
 - **A read** is a loan until any code runs. What a getter returned is parked in the runtime for that long.
 - **A member of a built-in** is a constant, unless inference sees something that may change it. If it misses a change, that change throws a `TypeError` at run time. Besides the types, it goes by what the abandoned snapshot has changed, and by how polyfills spell their way to a built-in (`src/open/roads.ts`). The prelude goes on with the originals, except under `"use visible"`.
 
+### Keys on the heap
+
+A key that the program does not mention is a string of the heap, and compares by its text. No cache has one. A shape says whether it has any, so that a lookup passes most prototypes without a search (`static_tier/heap_keys.h`).
+
+- **In a program in parts, objects share shapes with such keys,** as the rows of a table or the records of a JSON file should. A shared shape has a **lasting key**: the one permanent copy of that text.
+- **A step has to be earned,** since anyone may have chosen the keys and a shared shape is never freed. An object gets a shape of its own until the same step has been asked for 32 times. That number doubles with every 16 KB of such shapes and keys, so they stay below half a megabyte, and a step that is really frequent still gets its shape after any flood.
+- **A name that is put together from constants** is compared with what the compiler expects, and replaced by that string of the image (`src/parts/names.ts`).
+- **An instance that loses a key** keeps a shared shape. A private name that no code has takes the place, since the slots of parts must not move.
+- **A `for...in` over inherited keys** borrows a list that is kept by shape and prototype, until one of the prototypes changes (`static_tier/for_in.h`).
+- **A `Map` or `Set` of a few entries** has no index, and hashes nothing. It has six bits of each string, taken from its length and three characters, and only compares those that match.
+
 ### Code from strings
 
 Such code mostly works on the program's objects, so in the engine it would make a request for each access. It goes to the first of these that can take it:

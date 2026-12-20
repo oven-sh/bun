@@ -1,0 +1,67 @@
+// Keys that are only known at run time. See "Keys on the heap" in DESIGN.md.
+
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasTier } from "./tier";
+
+async function run(cmd: string[], env = {}) {
+  if (isASAN) cmd.unshift("setarch", "-R");
+  await using proc = Bun.spawn({ cmd, stderr: "pipe", env: { ...bunEnv, ...env } });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+const entryOf = (name: string) => join(import.meta.dir, `keys/${name}.js`);
+async function build(name: string, exe: string, flags: string[]) {
+  const result = await run([bunExe(), join(import.meta.dir, "../cli.ts"), entryOf(name), "-o", exe, ...flags]);
+  expect(result).toMatchObject({ exitCode: 0 });
+}
+const MODES = {
+  parts: ["--without", "inference"],
+  checked: ["--without", "inference", "--check"],
+};
+
+describe.concurrent.skipIf(!hasTier)("keys", () => {
+  for (const [mode, flags] of Object.entries(MODES))
+    test.each(["objects", "loops", "tables", "names", "memos", "evaluated"])(
+      `%s, ${mode}`,
+      async name => {
+        using directory = tempDir("bun-static-keys", {});
+        const exe = `${directory}/main`;
+        await build(name, exe, flags);
+        // The source only has its pieces.
+        if (name === "names")
+          expect(Buffer.from(await Bun.file(exe).arrayBuffer()).includes("~library/args")).toBe(true);
+        for (const seed of ["1", "2", "3"]) {
+          const expected = await run([bunExe(), entryOf(name), seed]);
+          expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+          expect(await run([exe, seed])).toEqual(expected);
+        }
+      },
+      300_000,
+    );
+
+  test.skipIf(isASAN)(
+    "take little memory",
+    async () => {
+      using directory = tempDir("bun-static-keys", {});
+      const exe = `${directory}/main`;
+      await build("memory", exe, MODES.parts);
+      const megabytes = async (name: string) => parseInt((await run([exe, name])).stdout);
+      // About 65. With a shape and six strings each, they would take 240.
+      expect(await megabytes("records")).toBeLessThan(100);
+      expect(await megabytes("flood")).toBeLessThan(6);
+      // Four times as many, which still get a shape after the flood.
+      expect(await megabytes("late")).toBeLessThan(400);
+      expect(await megabytes("prototypes")).toBeLessThan(10);
+      // About 45. With room for 40 keys each, they would take 400.
+      expect(await megabytes("empty")).toBeLessThan(80);
+      // About 55. With a shape each, they would take 150.
+      expect(await megabytes("gaps")).toBeLessThan(100);
+      // A new list for each loop would take 290 collections.
+      const { stderr } = await run([exe, "loops"], { BUN_STATIC_STATS: "1" });
+      expect(stderr).toMatch(/^collections: \d$/m);
+    },
+    300_000,
+  );
+});

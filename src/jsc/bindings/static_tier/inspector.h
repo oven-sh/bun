@@ -338,6 +338,13 @@ public:
     if (has_shadow && UNTYPED(R, shadow + P_R(at)) - cell <= size_of_cell(cell)) UNTYPED(R, shadow + P_R(at)) = p;
     return put_bit(claimed, cell, true), check_card(P_R(at), cell), true;
   }
+  void keys(const Shape* s) {
+    for (Property p : std::span(PROPERTIES(s), s->count)) {
+      if (!key_on_heap(p.key)) continue;
+      need(s->has_heap_keys, "a shape does not know of its key on the heap", p.key);
+      need(s->flags & UNIQUE || (lasting_keys.count && place_of_lasting(p.key) == p.key), "a shared shape has a key that does not last", p.key);
+    }
+  }
   // A list of bodies stands in for the barrier.
   B shape(Body* b) {
     if (!storage((P)&b->shape, sizeof(Shape), sizeof(Shape), false)) return false;
@@ -345,12 +352,12 @@ public:
     need(may_have_shape(b, s) || has_bit(gone, P_R(holder)), "an object does not fit its struct");
     // Of garbage, the marker only reads the count.
     if (has_bit(gone, P_R(holder)) && b->shape < first_own()) return true;
-    if (!(s->flags & UNIQUE)) return storage((P)&s->properties, 8ul * s->count, 8ul * s->count, false);
+    if (!(s->flags & UNIQUE)) return storage((P)&s->properties, 8ul * s->count, 8ul * s->count, false) && (keys(s), true);
     need(!has_bit(claimed, b->shape) || b->shape < HEAP, "a unique shape has two objects", b->shape), put_bit(claimed, b->shape, true);
     if (s->index) storage((P)&s->index, 4, 4 * (shape_mask(s) + 1ul), s->index >= HEAP);
     if (!storage((P)&s->properties, 8ul * s->count, 8ul * s->capacity, s->properties >= HEAP)) return false;
     for (Property& p : std::span(PROPERTIES(s), s->count)) value((P)&p, p.key & 1 ? 0 : p.key);
-    return true;
+    return keys(s), true;
   }
   // A dead table may have a key that has gone back to its pile, so a collection only must not lose any more.
   i64 lost_keys = 0;

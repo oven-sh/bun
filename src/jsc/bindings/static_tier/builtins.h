@@ -533,7 +533,12 @@ SHORTCUT(lend_keys) {
   V list = part_keys(f, self, a, b, c, d);
   return known = { BODY(a)->shape, list }, list;
 }
-SHORTCUT(names_of) { NEED(b == 3 && is_record(with_same_keys(a)) && !dyn_inherits_keys(V_P(a))); TAIL part_lend_keys(f, self, a, b, c, d); }
+#include "for_in.h"
+SHORTCUT(names_of) {
+  NEED(b == 3 && is_record(with_same_keys(a)));
+  if (UNLIKELY(dyn_inherits_keys(V_P(a)))) TAIL names_with_inherited(f, self, a, b, c, d);
+  TAIL part_lend_keys(f, self, a, b, c, d);
+}
 // The search may make an index, and a pointer to the shape does not keep its object.
 INLINE B has_key(V o, Key key) {
   i64 n = shape_find(SHAPE(BODY(o)), key);
@@ -544,20 +549,32 @@ SHORTCUT(own_symbols) { NEED(has_only_listed_names(a)); return new_list(0); }
 SHORTCUT(own_keys) { NEED(has_only_listed_names(a)); TAIL part_keys(f, self, a, b, c, d); }
 // Whether a loop over the keys of a record has come to that one.
 INLINE B is_next_key(V o, V name) { return V_is_ref(name) && is_record(o) && !is_packed(V_P(o)) && next_listed(PROPERTIES(SHAPE(BODY(o))), SHAPE(BODY(o))->count, name) >= 0; }
+// A pattern has a `lastIndex` and an error a `stack`, although their shapes may not.
+INLINE B may_be_unseen(V key) { return key == parts.last_index_key || key == REALM->stack_key; }
 template<B is_method> OUTLINE V search_own(SIX) {
   V o = with_same_keys(is_method ? self : a), name = is_method ? a : b;
-  NEED(is_record(o) && is_text(name) && (LEN(name) != 9 || !str_equals(V_P(name), R_P(parts.last_index_key))));
-  B is_found = has_key(o, key_of(name));
-  NEED(is_found || LEN(name) != 5 || memcmp(DATA(name), "stack", 5));
-  return boolean(is_found);
+  NEED((is_record(o) || (is_tagged(o, FUNCTION_TAG, ARGUMENTS_TAG) && !(dyn_state(o) & (EXOTIC | BUILTIN)))) && (is_text(name) || V_is_number(name) || is_tagged(name, SYMBOL_TAG, SYMBOL_TAG)));
+  Key key = own_key(name);
+  B is_found = LIKELY(SHORT_TAG(o) < ARRAY_TAG) ? has_key(o, key) : own_flags(V_P(o), key) >= 0;
+  NEED(is_found || !may_be_unseen(key));
+  return keep(o), boolean(is_found);
 }
 template<B is_method> static V has_own(SIX) {
-  if (is_next_key(is_method ? self : a, is_method ? a : b)) return 3;
+  V o = is_method ? self : a, name = is_method ? a : b;
+  if (is_next_key(o, name)) return 3;
+  // Mostly the program reads it too.
+  if (name - IMAGE < CODE - IMAGE && is_tagged(o, OBJECT_TAG, FUNCTION_TAG) && !(SHAPE(BODY(o))->flags & (EXOTIC | BUILTIN)) && !may_be_unseen(name))
+    if (Memo* m = first_memo(READS, LAYOUT(BODY(o)), name); is_for(m, LAYOUT(BODY(o)), name)) return boolean(is_own(m));
   TAIL search_own<is_method>(f, self, a, b, c, d);
 }
 constexpr auto part_has_own = has_own<false>, part_has_own_property = has_own<true>;
 SHORTCUT(has_private) { NEED(is_record(a) && b < HEAP); return boolean(has_key(a, b)); }
-OUTLINE V search_listed(SIX) { V o = with_same_keys(a); NEED(is_record(o) ? (b < HEAP || is_text(b)) && has_key(o, b < HEAP ? b : key_of(b)) : is_plain_list(a) && element_named(a, b) != HOLE); return 3; }
+OUTLINE V search_listed(SIX) {
+  V o = with_same_keys(a);
+  auto is_there = [&](Key key) { return has_key(o, key) || inherits_listed(a, key); };
+  NEED(is_record(o) ? is_text(b) && (is_next_inherited(a, b) || is_there(own_key(b))) : is_regular(a) && element_named(a, b) != HOLE);
+  return 3;
+}
 SHORTCUT(is_still_listed) {
   if (LIKELY(is_next_key(a, b))) return 3;
   TAIL search_listed(f, self, a, b, c, d);
@@ -615,7 +632,7 @@ SHORTCUT(define_property) {
 }
 
 // What copying the properties of one shape into another leads to, and where each goes. "except" has keys to leave out.
-struct CopyPlan { R to, from, except, result; u8* positions; u8 before, after; B has_getters, appends; };
+struct CopyPlan { R to, from, except, result; u8* positions; u8 before, after; B has_getters, appends; u8 refusals; };
 // As "except", FIELDS takes private names too, and getters as they are.
 constexpr u8 LEFT_OUT = 255, FIELDS = 1;
 OUTLINE void plan_copy(CopyPlan* plan, R to, R from, R except) {
@@ -690,18 +707,18 @@ static V part_define_all(V to, V shape, V count, V values, V spare) {
     }
   TAIL through<define_all_counted>(to, shape, count, values, spare);
 }
-// From an object with a shape of its own, or process.env, to an empty one. False if that could run code.
+// From an object with a shape of its own or with keys on the heap, or process.env, to an empty one. False if that could run code.
 OUTLINE B spread_dictionary(V to, V from, Shape* except, u32 spare) {
   Body* b = BODY(to);
   B needs_own_shape = false;
   if (from == environment) from = FIELD(from, 0);
-  if (b->shape != REALM->empty_shape || !is_record(from) || is_packed(V_P(from)) || !(SHAPE(BODY(from))->flags & UNIQUE)) return false;
+  if (b->shape != REALM->empty_shape || !is_record(from) || is_packed(V_P(from))) return false;
   std::span all(PROPERTIES(SHAPE(BODY(from))), SHAPE(BODY(from))->count);
   u32 flags = 0, count = spare;
   for (Property p : all) if (flags |= p.flags; p.key && !(p.flags & UNLISTED)) count++, needs_own_shape |= key_on_heap(p.key);
   if (flags & ACCESSOR) return false;
   begin_copy(b, b->shape, 0, count, 0);
-  if (needs_own_shape) {
+  if (needs_own_shape && SHAPE(BODY(from))->flags & UNIQUE) {
     Shape* s = make_unique(b);
     dealloc(R_P(std::exchange(s->properties, copy_properties(s, count + 4)))), s->capacity = count + 4, note_store(&s->properties);
   }
@@ -719,6 +736,11 @@ ONLY_COUNTED(spread, V to, V from, V except, V spare) {
   CopyPlan* plan = SHORT_TAG(from) == OBJECT_TAG ? plan_of(b->shape, source->shape, except) : 0;
   if (V copy = UNLIKELY(plan && (!plan->result || plan->has_getters)) ? unpacked(from) : from; copy != from) return spread_again(to, copy, except, spare);
   if (UNLIKELY(!plan || !plan->result)) {
+    if (plan && (SHAPE(b)->has_heap_keys || SHAPE(source)->has_heap_keys)) {
+      // The result may have earned a shape since.
+      if (++plan->refusals % 32 == 0) plan->to = 0;
+      if (spread_dictionary(to, from, (Shape*)except, spare)) return 0;
+    }
     if (!except) return dyn_spread(V_P(to), from) ? 0 : helper(SPREAD, to, from);
     V keys = new_list(0);
     for (Property p : std::span(PROPERTIES((Shape*)except), ((Shape*)except)->count)) part_push(keys, p.key);

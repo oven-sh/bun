@@ -375,9 +375,9 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
     JSONStep& step = json_steps[mix((u64)shape + (length << 16 | units[at] << 8 | units[end - 1])) % std::size(json_steps)];
     if (UNLIKELY(step.from != P_R((P)shape) || LEN(R_P(step.key)) != length || !str_matches(V_P(source), R_P(step.key), at))) {
       Key key = key_of(plain_string(at, length));
-      Shape* next = !(key & 1) && is_atom(key) && shape->count < i64_min(MAX_SHARED_KEYS, 96) && shape_find(shape, key) < 0 ? transition(shape, key, 0) : 0;
+      Shape* next = !(key & 1) && shape->count < i64_min(MAX_SHARED_KEYS, 96) && shape_find(shape, key) < 0 ? transition(shape, key, 0) : 0;
       if (!next) return 0;
-      step = { P_R((P)shape), key, P_R((P)next) };
+      step = { P_R((P)shape), PROPERTIES(next)[shape->count].key, P_R((P)next) };
     }
     return at = end + 1, (Shape*)R_P(step.to);
   }

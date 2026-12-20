@@ -25,6 +25,7 @@ import { breachIn } from "./breaches";
 import { operandsOfCopy } from "./copies";
 import { fieldsOf, lowerFields, lowerLiteral } from "./literals";
 import type { Loan } from "./loans";
+import { expectedName } from "./names";
 import { idAt, NO_MODULE, PLAIN, type Callee, type SharedOutline, type TopLevel } from "./outline";
 import { DECLARATION, EFFECT, MEMBER, UNRELATED, UNTRIED } from "./prebuilt";
 import { mayChange, SEALED_VALUES, sealedMember, unsealed } from "./sealed";
@@ -317,6 +318,10 @@ export class PartLowering extends OpenLowering {
   override keepsFunction(v: Var) {
     return !v.reassigned || this.#topLevel(v)?.kind === "function";
   }
+  #constantIn = (v: Var) => {
+    const top = this.#topLevel(v);
+    return top?.kind === "constant" ? top.value : undefined;
+  };
   /** The function that a variable has whenever it can be read. */
   #functionIn(v: Var): Fn | undefined {
     if (v.kind === "self") return v.fn;
@@ -956,6 +961,15 @@ export class PartLowering extends OpenLowering {
       return n.property.name === "__namespace"
         ? this.helper("namespaceOf", this.expr(n.object.arguments[0]))
         : this.helper("imported", this.expr(n.object), this.key(n));
+    const expected = expectedName(n, this.#constantIn);
+    if (expected) {
+      const made = super.evaluate(n);
+      return this.if(
+        this.emit("seq", [made, this.const(expected)]),
+        () => this.const(expected),
+        () => made,
+      );
+    }
     if (n.regex) {
       const name = `${n.regex.flags}/${n.regex.pattern}`;
       const { object, property, computed, parent: call } = n.parent ?? {};

@@ -425,6 +425,18 @@ INLINE B str_matches(P s, P part, i64 at) {
   if (UNLIKELY(length > 16 || IS_WIDE(s) | IS_WIDE(part) || is_rope(s))) return str_matches_any(s, part, at);
   return !hits_of((Chunk)(CHUNK(DATA(s) + at) != CHUNK(DATA(part))) & first_bytes(length));
 }
+constexpr u64 MAX_SHORT_TEXT = 192;
+static_assert(MAX_SHORT_TEXT <= MAX_COPIED, "it could be a rope");
+// Makes no call. False also for equal strings of more bytes than that, or of two widths.
+INLINE B is_same_short_text(P a, P b) {
+  u64 bytes = (u64)LEN(a) << IS_WIDE(a), head = std::min(bytes, 16ul);
+  if (LEN(a) != LEN(b) || bytes > MAX_SHORT_TEXT || IS_WIDE(a) != IS_WIDE(b)) return false;
+  auto differences = [=](u64 at) __attribute__((always_inline)) { return (Chunk)(CHUNK(DATA(a) + at) != CHUNK(DATA(b) + at)); };
+  Chunk found = differences(0) | differences(bytes - head);
+#pragma nounroll
+  for (u64 at = 16; at + 16 < bytes; at += 16) found |= differences(at);
+  return !hits_of(found & first_bytes(head));
+}
 INLINE B str_equals(P a, P b) { return a == b || (LEN(a) == LEN(b) && ((u64)a | (u64)b) >= HEAP && str_matches(a, b, 0)); }
 OUTLINE i64 str_compare_any(P a, P b) {
   flatten(a), flatten(b);

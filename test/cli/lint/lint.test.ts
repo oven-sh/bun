@@ -12208,6 +12208,8 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
           ["export const d = row !== null && row.size === 1;", "export const d = row?.size === 1;", true],
           ["if (row !== null && row.size) console.log();", "if (row?.size) console.log();", true],
           ["export const e = row && row.size ? 1 : 2;", "export const e = row?.size ? 1 : 2;", true],
+          ["export const f = Boolean(row && row.size);", "export const f = Boolean(row?.size);", true],
+          ["export const g = String(row && row.size);", "export const g = String(row?.size);", false],
         ];
         const code = (isRewritten: (keepsValue: boolean) => boolean) =>
           declarations + lines.map(([from, to, keepsValue]) => `${isRewritten(keepsValue) ? to : from}\n`).join("");

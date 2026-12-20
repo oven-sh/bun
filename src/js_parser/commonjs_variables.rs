@@ -3,9 +3,13 @@
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
 use bun_ast::symbol::{Kind, follow_symbols};
-use bun_ast::{E, Expr, ExprData, ExprNodeList, Loc, OpCode, Range, Ref, Stmt, StmtData};
+use bun_ast::{
+    B, DeclaredSymbol, DeclaredSymbolList, E, Expr, ExprData, ExprNodeList, G, Loc, LocalKind,
+    OpCode, Part, Range, Ref, S, Stmt, StmtData, Target,
+};
 use bun_collections::VecExt as _;
 use bun_core::strings;
+use bun_resolve_builtins::{Alias, Cfg};
 
 use crate::p::P;
 use crate::parser::options::Format;
@@ -164,39 +168,77 @@ impl<'a> P<'a, '_> {
     }
 
     /// The `module` of a bundled file has no `require`. If there is one, the file or a function that it passed `module` to has set
-    /// it. The entry point of a CommonJS bundle has the `module` of the runtime: the `require` of Node.js is in the prototype, and
-    /// that of Bun is the module's own and the same function as the variable `require`.
+    /// it. In the entry point of a CommonJS bundle, `module` is that of the runtime: "module.require !== module_require".
     fn has_own_module_require(&mut self, loc: Loc) -> Expr {
-        if self.options.output_format != Format::Cjs || !self.options.is_entry_point {
-            return self.own_module_require(loc);
-        }
-        self.record_usage(self.module_ref);
-        let has_own_property = E::Dot {
-            target: Expr::init_identifier(self.module_ref, loc),
-            name: b"hasOwnProperty".as_slice().into(),
-            name_loc: loc,
-            ..Default::default()
-        };
-        let name = E::String {
-            data: b"require".as_slice().into(),
-            ..Default::default()
-        };
-        let call = E::Call {
-            target: self.new_expr(has_own_property, loc),
-            args: ExprNodeList::init_one(self.new_expr(name, loc)),
-            ..Default::default()
+        let left = self.own_module_require(loc);
+        let Some(right) = self.original_module_require(loc) else {
+            return left;
         };
         let is_other = E::Binary {
-            left: self.own_module_require(loc),
-            right: self.value_for_require(loc),
+            left,
+            right,
             op: OpCode::BinStrictNe,
         };
-        let both = E::Binary {
-            left: self.new_expr(call, loc),
-            right: self.new_expr(is_other, loc),
+        self.new_expr(is_other, loc)
+    }
+
+    fn has_module_of_runtime(&self) -> bool {
+        self.options.output_format == Format::Cjs && self.options.is_entry_point
+    }
+
+    /// Whether `module.require` of this path must not become `require`: the file can assign to that, and the path is not bundled.
+    pub(crate) fn needs_original_module_require(&mut self, path: &[u8]) -> bool {
+        self.has_module_of_runtime()
+            && self.reassignments.may_assign(b"require", self.define)
+            && (path.starts_with(b"bun:") || Alias::has(path, Target::Node, Cfg::default()))
+    }
+
+    /// What `module.require` is before the entry point of a CommonJS bundle runs. The variable `require` does not tell, as a file
+    /// can assign to it, and it is another function in Node.js.
+    fn original_module_require(&mut self, loc: Loc) -> Option<Expr> {
+        if !self.has_module_of_runtime() {
+            return None;
+        }
+        if !self.module_require_ref.is_valid() {
+            self.module_require_ref = self.declare_generated_symbol(Kind::Other, b"module_require");
+        }
+        self.record_usage(self.module_require_ref);
+        Some(Expr::init_identifier(self.module_require_ref, loc))
+    }
+
+    /// "var module_require = module && module.require", in front of the file's code.
+    pub(crate) fn declaration_of_module_require(&mut self) -> Option<Part> {
+        let ref_ = self.module_require_ref;
+        if !ref_.is_valid() {
+            return None;
+        }
+        let loc = Loc::EMPTY;
+        self.record_usage(self.module_ref);
+        let value = E::Binary {
+            left: Expr::init_identifier(self.module_ref, loc),
+            right: self.own_module_require(loc),
             op: OpCode::BinLogicalAnd,
         };
-        self.new_expr(both, loc)
+        let local = S::Local {
+            kind: LocalKind::KVar,
+            decls: G::DeclList::init_one(Decl {
+                binding: self.b(B::Identifier { r#ref: ref_ }, loc),
+                value: Some(self.new_expr(value, loc)),
+            }),
+            ..Default::default()
+        };
+        let mut declared_symbols = DeclaredSymbolList::init_capacity(1).expect("oom");
+        declared_symbols.append_assume_capacity(DeclaredSymbol {
+            ref_,
+            is_top_level: true,
+        });
+        let stmt = self.s(local, loc);
+        Some(Part {
+            stmts: self.arena.alloc_slice_copy(&[stmt]).into(),
+            declared_symbols,
+            symbol_uses: self.take_symbol_uses(),
+            ..Default::default()
+        })
     }
 
     /// "module.require ? module.require(path) : require(path)", for a path that is bundled.
@@ -226,10 +268,21 @@ impl<'a> P<'a, '_> {
     /// "(module.require ? module.require : require).call(module, ...args)", for a path that is only known at run time.
     pub(crate) fn call_own_module_require_or(&mut self, require: Expr, args: &[Expr]) -> E::Call {
         let loc = require.loc;
+        let no = match self.original_module_require(loc) {
+            Some(left) => {
+                let either = E::Binary {
+                    left,
+                    right: require,
+                    op: OpCode::BinLogicalOr,
+                };
+                self.new_expr(either, loc)
+            }
+            None => require,
+        };
         let either = E::If {
             test: self.has_own_module_require(loc),
             yes: self.own_module_require(loc),
-            no: require,
+            no,
         };
         let call = E::Dot {
             target: self.new_expr(either, loc),

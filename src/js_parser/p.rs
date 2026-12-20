@@ -338,6 +338,8 @@ pub struct P<'a, 'log> {
     pub(crate) has_function_named_module_in_block: bool,
     /// If `is_module_initialized`, where `module.require` can begin to be another than that of the wrapper.
     pub(crate) module_require_hidden_from: bun_ast::Loc,
+    /// The variable for what `module.require` is before an entry point runs. Set on first use.
+    pub(crate) module_require_ref: Ref,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -1698,9 +1700,16 @@ impl<'a> P<'a, '_> {
         }
 
         match arg.data {
-            js_ast::ExprData::EString(_)
+            js_ast::ExprData::EString(mut path)
                 if state.may_be_own_module_require && !self.is_control_flow_dead =>
             {
+                path.resolve_rope_if_needed(self.arena);
+                if self.needs_original_module_require(path.string(self.arena)) {
+                    self.record_usage_of_runtime_require();
+                    let require = self.value_for_require(arg.loc);
+                    let call = self.call_own_module_require_or(require, &[arg]);
+                    return self.new_expr(call, arg.loc);
+                }
                 let without_own = TransposeState {
                     may_be_own_module_require: false,
                     ..*state
@@ -8763,6 +8772,7 @@ impl<'a, 'log> P<'a, 'log> {
             is_module_initialized: false,
             has_function_named_module_in_block: false,
             module_require_hidden_from: bun_ast::Loc::EMPTY,
+            module_require_ref: Ref::NONE,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,

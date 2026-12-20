@@ -1972,19 +1972,43 @@ describe("bundler", () => {
         ["SetByAssign", `var module = module || {}; Object.assign(module, { require: () => "own" })`, "own"],
         ["SetBesideFunction", `{ function module() {} } module.require = () => "own"`, "own"],
         ["SetByAlias", `var module = module || {}; const it = module; it.require = () => "own"`, "own"],
+        // With these, neither `require` nor whether `module` has a `require` of its own tells whose it is.
+        ...(format === "cjs"
+          ? [
+              ["RequireSet", `var module = module || {}; require = () => "other"`, "b"],
+              ["RequireSetInPattern", `var module = module || {}; ({ require } = { require: () => "x" })`, "b"],
+              ["RequireSetInFunction", `var module = module || {}; (() => { require = () => "other" })()`, "b"],
+              ["RequireSetByLoop", `var module = module || {}; for (require of [() => "other"]);`, "b"],
+              ["RequireSetAfterDirective", `"use strict"; var module = module || {}; require = () => "other"`, "b"],
+              ["BothSet", `var module = module || {}; require = module.require = () => "own"`, "own"],
+              ["SetToRequire", `var module = module || {}; require = () => "own"; module.require = require`, "own"],
+              ["SetToItself", `var module = module || {}; module.require = module.require || (() => "own")`, "b"],
+              ["SetToItselfByOr", `var module = module || {}; module.require ||= () => "own"`, "b"],
+              ["SetIfMissing", `var module = module || {}; if (!module.require) module.require = () => "own"`, "b"],
+              [
+                "RequireSetBeforeBuiltIn",
+                `var module = module || {}; require = () => "other"; module.require("path").join; module.require("node:os").EOL.length`,
+                "b",
+              ],
+              ["RequireSetBesideName", `var module_require = 1, module = module || {}; require = () => "other"`, "b"],
+            ]
+          : []),
       ]) {
-        itBundled(`cjs2esm/RequireOfVarModuleInEntryPoint${name}-${format}${minify ? "-minify" : ""}`, {
-          files: {
-            "/src/entry.cjs": `${code}; console.log(module.require("./b.cjs"), typeof module.require(globalThis.x ?? "node:path").join)`,
-            "/src/b.cjs": `module.exports = "b"`,
-          },
-          format,
-          target: "bun",
-          minifySyntax: minify,
-          minifyIdentifiers: minify,
-          minifyWhitespace: minify,
-          run: { stdout: `${stdout} ${stdout === "b" ? "function" : "undefined"}` },
-        });
+        for (const runtime of format === "cjs" ? (["bun", "node"] as const) : (["bun"] as const)) {
+          const suffix = `${format}${runtime === "node" ? "-node" : ""}${minify ? "-minify" : ""}`;
+          itBundled(`cjs2esm/RequireOfVarModuleInEntryPoint${name}-${suffix}`, {
+            files: {
+              "/src/entry.cjs": `${code}; console.log(module.require("./b.cjs"), typeof module.require(globalThis.x ?? "node:path").join)`,
+              "/src/b.cjs": `module.exports = "b"`,
+            },
+            format,
+            target: runtime,
+            minifySyntax: minify,
+            minifyIdentifiers: minify,
+            minifyWhitespace: minify,
+            run: { runtime, stdout: `${stdout} ${stdout === "b" ? "function" : "undefined"}` },
+          });
+        }
       }
     }
   }

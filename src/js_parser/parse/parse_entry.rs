@@ -1432,6 +1432,10 @@ impl<'a, 'log> Parser<'a, 'log> {
             });
         }
 
+        if let Some(part) = p.declaration_of_module_require() {
+            before.push(part);
+        }
+
         let is_commonjs_by_name =
             matches!(p.options.module_type, options::ModuleType::Cjs) && !p.has_es_module_syntax;
         if p.assigned_var_require.is_valid()

@@ -1029,6 +1029,7 @@ dependencies = [
  "bun_paths",
  "bun_react_compiler",
  "bun_removable_features",
+ "bun_resolve_builtins",
  "bun_sort",
  "bun_sys",
  "bun_url",

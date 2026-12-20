@@ -198,3 +198,14 @@ test("Buffer.concat reads a hole in the list from its prototype", () => {
   Object.setPrototypeOf(list, [undefined, Buffer.from("x")]);
   expect(Buffer.concat(list).toString()).toBe("axc");
 });
+
+test("Buffer.concat needs a list", () => {
+  // @ts-expect-error
+  expect(() => Buffer.concat()).toThrow(
+    expect.objectContaining({
+      name: "TypeError",
+      code: "ERR_INVALID_ARG_TYPE",
+      message: 'The "list" argument must be an instance of Array. Received undefined',
+    }),
+  );
+});

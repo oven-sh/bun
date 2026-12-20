@@ -4,7 +4,6 @@ use bun_lint_oxlint::ast_util::static_string;
 use bun_lint_oxlint::import::{common_js_require, is_nodejs_builtin_module};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
-use bun_lint::modules::ModuleSystem;
 use rustc_hash::FxHashSet;
 
 /// Forbid Node.js builtin modules.
@@ -64,11 +63,11 @@ impl Rule for NoNodejsModules {
             _ => None,
         };
         if let Some(module_name) = module_name {
-            let (node, module_system) = match stmt.tag() {
-                StmtTag::ImportEquals => (stmt.span_without_export(), ModuleSystem::Require),
-                _ => (stmt.span(), ModuleSystem::Import),
+            let node = match stmt.tag() {
+                StmtTag::ImportEquals => stmt.span_without_export(),
+                _ => stmt.span(),
             };
-            self.check(module_name, node, module_system, cx);
+            self.check(module_name, node, cx);
         }
     }
 
@@ -88,15 +87,14 @@ impl Rule for NoNodejsModules {
             _ => None,
         };
         if let Some(module_name) = module_name {
-            let module_system = if e.tag() == ExprTag::Call { ModuleSystem::Require } else { ModuleSystem::Import };
-            self.check(module_name, e.span(), module_system, cx);
+            self.check(module_name, e.span(), cx);
         }
     }
 }
 
 impl NoNodejsModules {
     /// upstream's `reportIfMissing`
-    fn check<'a>(&self, module_name: Name<'a>, node: Span, module_system: ModuleSystem, cx: &Cx<'a, Self>) {
+    fn check<'a>(&self, module_name: Name<'a>, node: Span, cx: &Cx<'a, Self>) {
         let name = module_name.bytes();
         if self.allow.contains(name) {
             return;
@@ -105,7 +103,7 @@ impl NoNodejsModules {
             None if name.starts_with(b"node:") || is_nodejs_builtin_module(name) => {
                 cx.report(node, OXLINT).data("module_name", module_name);
             }
-            Some(types) if types.of_name(name, module_system) == ImportType::Builtin => {
+            Some(types) if types.of_name(name) == ImportType::Builtin => {
                 cx.report(node, NO_NODEJS_MODULES).data("name", module_name);
             }
             _ => {}

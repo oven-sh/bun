@@ -17,11 +17,11 @@ use bun_sema::hir;
 pub use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
-    CachedConfig, CaseSensitivity, FileStamp, Host, ModuleDetection, ParseOptions, Paths,
-    ScriptKind, ancestors, basename, case_insensitive_hash, inside, is_declaration_file_name,
-    is_javascript, is_plainly_normalized, is_same_path, join, output_declaration_file_name,
-    parent_directory, remove_file_extension, root_length, to_file_name_lower_case, to_path,
-    typescript_path,
+    CachedConfig, CaseSensitivity, ENTRY_FIELDS_OF_LINTERS, FileStamp, Host, ModuleDetection,
+    ParseOptions, Paths, ScriptKind, ancestors, basename, case_insensitive_hash, inside,
+    is_declaration_file_name, is_javascript, is_plainly_normalized, is_same_path, join,
+    output_declaration_file_name, parent_directory, remove_file_extension, root_length,
+    to_file_name_lower_case, to_path, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -1504,7 +1504,7 @@ fn unmarshal_fields(object: &ObjectJSON, has_duplicates: bool) -> Option<Json> {
                 ExpectedType::String
             }
             // Not in `Fields`: for `Resolver::resolve_as_require`.
-            b"module" | b"jsnext:main" => ExpectedType::String,
+            _ if ENTRY_FIELDS_OF_LINTERS.contains(&name) => ExpectedType::String,
             b"dependencies"
             | b"devDependencies"
             | b"peerDependencies"

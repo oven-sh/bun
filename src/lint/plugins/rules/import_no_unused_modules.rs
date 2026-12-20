@@ -5,7 +5,7 @@ use crate::import_resolve::Resolvers;
 use crate::import_settings::Settings;
 use bun_core::strings;
 use bun_lint::language::Parser;
-use bun_lint::modules::{ModuleSystem, Modules};
+use bun_lint::modules::Modules;
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -210,7 +210,7 @@ fn imports_from_itself<'a>(file: &'a File<'a>, path: &[u8], is_prepared: bool) -
     let (mut has_default, mut new_imports) = (false, FxHashMap::<&'a [u8], bool>::default());
     for stmt in file.body() {
         let StmtKind::Import(import) = stmt.kind() else { continue };
-        let resolved = resolvers.resolve(file, import.spec().bytes(), ModuleSystem::Import);
+        let resolved = resolvers.resolve(file, import.spec().bytes());
         let Some(resolved_path) = resolved.file().filter(|it| !is_node_module(it)) else { continue };
         let is_itself = resolved_path == path;
         has_default |= is_itself && import.default().is_some();

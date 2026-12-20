@@ -101,8 +101,8 @@ impl Rule for NoCycle {
             let settings = Arc::new(file.settings().clone());
             let same = Arc::clone(&settings);
             ResolveBy {
-                resolve: Box::new(move |modules, from, specifier, module_system| {
-                    let found = Resolvers::of(&settings)?.resolve_from(modules, from, specifier, module_system);
+                resolve: Box::new(move |modules, from, specifier| {
+                    let found = Resolvers::of(&settings)?.resolve_from(modules, from, specifier);
                     found.file().map(<[u8]>::to_vec)
                 }),
                 is_known: Box::new(move |path, text| has_export_map(&Settings::new(&same), path, text)),
@@ -157,9 +157,9 @@ struct Search<'s, 'a> {
 
 impl Search<'_, '_> {
     /// `ignoreModule`. Like upstream, it resolves the name from the linted file even if another file imports it.
-    fn ignores(&self, name: &[u8], module_system: ModuleSystem) -> bool {
+    fn ignores(&self, name: &[u8]) -> bool {
         self.rule.ignore_external
-            && (self.types).is_external_module(name, &self.types.resolvers().resolve(self.file, name, module_system))
+            && (self.types).is_external_module(name, &self.types.resolvers().resolve(self.file, name))
     }
 
     fn is_in_my_component(&self, module: ModuleId, uses_components: bool) -> bool {
@@ -182,7 +182,7 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let is_traversed = |it: &&Declaration| {
-                    !self.ignores(&it.specifier, ModuleSystem::Import)
+                    !self.ignores(&it.specifier)
                         && !(self.rule.ignore_types && it.kind == RequestKind::StaticTypes)
                 };
                 let mut to_traverse = import.declarations.iter().filter(is_traversed).peekable();
@@ -387,7 +387,7 @@ impl NoCycle {
         let uses_components = !self.disable_scc && self.ignore_types && has_components;
         let mut traversed = FxHashSet::default();
         for check in self.checks(file) {
-            if search.ignores(check.specifier, check.via.module_system())
+            if search.ignores(check.specifier)
                 || self.allow_unsafe_dynamic_cyclic_dependency && check.via == Via::ImportCall
             {
                 continue;

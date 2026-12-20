@@ -78,7 +78,7 @@ impl Rule for NoRelativeParentImports {
         let cwd = modules.cwd();
         let directory = paths::resolve(cwd, paths::dirname(&paths::portable(file.path(), file.path())));
         for it in self.visitor.visit(file) {
-            let resolved = types.resolvers().resolve(file, it.specifier, it.module_system);
+            let resolved = types.resolvers().resolve(file, it.specifier);
             let Some(abs_dep_path) = resolved.file() else {
                 continue;
             };
@@ -87,7 +87,7 @@ impl Rule for NoRelativeParentImports {
             }
             let rel_dep_path = paths::relative(&directory, &paths::resolve(cwd, abs_dep_path));
             // Only a path that starts with `..` can be in a parent, and classifying a name can require resolving it.
-            if rel_dep_path.starts_with(b"..") && types.of_name(&rel_dep_path, it.module_system) == ImportType::Parent {
+            if rel_dep_path.starts_with(b"..") && types.of_name(&rel_dep_path) == ImportType::Parent {
                 let filename = paths::basename(file.path());
                 cx.report(it.source, FROM_PARENT).data("filename", filename).data("depPath", it.specifier);
             }

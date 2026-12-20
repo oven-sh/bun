@@ -176,9 +176,8 @@ pub struct Listed {
 pub type ListFiles<'h> =
     Box<dyn Fn(&[&[u8]], &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> + Send + Sync + 'h>;
 
-/// Takes the importing file's path, the specifier, and how it's loaded. Returns the resolved path.
-pub type Resolve =
-    Box<dyn Fn(&dyn Modules, &[u8], &[u8], ModuleSystem) -> Option<Vec<u8>> + Send + Sync>;
+/// Takes the importing file's path and the specifier. Returns the resolved path.
+pub type Resolve = Box<dyn Fn(&dyn Modules, &[u8], &[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
 /// [`Modules::resolve_by`]
 pub struct ResolveBy {
@@ -268,13 +267,7 @@ pub trait Modules: Sync {
     /// Resolves `specifier` from the file at `from` to an absolute path with `/` separators. Can be called at any time.
     /// As in eslint-import-resolver-node, a file found through a relative entry of [`Lookup::NodeWith`]'s `paths` is
     /// returned relative to the working directory.
-    fn resolve_file(
-        &self,
-        from: &[u8],
-        specifier: &[u8],
-        module_system: ModuleSystem,
-        lookup: &Lookup,
-    ) -> Option<Vec<u8>>;
+    fn resolve_file(&self, from: &[u8], specifier: &[u8], lookup: &Lookup) -> Option<Vec<u8>>;
 
     /// The working directory, in the same form.
     fn cwd(&self) -> &[u8];

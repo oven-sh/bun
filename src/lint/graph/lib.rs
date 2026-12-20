@@ -38,8 +38,8 @@ use bun_sema::config::{
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors,
-    is_javascript, join, mangle_scoped, typescript_path,
+    AsRequire, CaseSensitivity, Host, LinterResolver, OwnPaths, Resolver, ScriptKind, ancestors,
+    is_javascript, is_same_path, join, mangle_scoped, typescript_path,
 };
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
@@ -499,8 +499,8 @@ impl<'h> Graph<'h> {
         self.caches().typescript_configs.insert_ref(key, listed)
     }
 
-    /// Returns the configs whose `paths` eslint-import-resolver-typescript 4 tries for `from`'s imports, in its order.
-    /// An empty path means no config. `projects` is its `project` option.
+    /// Returns the configs that eslint-import-resolver-typescript 4 resolves `from`'s imports with, in its order. An
+    /// empty path means no config. `projects` is its `project` option.
     fn configs_of_typescript_resolver(&self, projects: &[&[u8]], from: &[u8]) -> &[Vec<u8>] {
         let directory = directory_of(from);
         let key = [directory, b"\0", &projects.join(&b"\0"[..])[..]].concat();
@@ -539,25 +539,7 @@ impl<'h> Graph<'h> {
                 None => listed,
             },
         };
-        let mut configs = Vec::new();
-        for config in chosen {
-            // `references: "auto"`
-            let referenced = self
-                .scopes_of(&config)
-                .split_last()
-                .map_or(&[][..], |it| it.1);
-            let contains_directory = |it: &&Scope| {
-                let rest = directory.strip_prefix(&it.base[..]);
-                !it.config.is_empty() && rest.is_some_and(|it| matches!(it, [] | [b'/', ..]))
-            };
-            configs.extend(
-                referenced
-                    .iter()
-                    .find(contains_directory)
-                    .map(|it| it.config.clone()),
-            );
-            configs.push(config);
-        }
+        let mut configs = chosen;
         if configs.is_empty() {
             configs.push(Vec::new());
         }
@@ -692,7 +674,7 @@ impl<'h> Graph<'h> {
     /// eslint-import-resolver-typescript 4's `resolve` with one `tsconfig.json`, for a file in the directory
     /// `directory`, which is a real path. It asks unrs-resolver, which is not how TypeScript resolves: the nearest
     /// package is taken, whether it has types or not. If that's JavaScript or nothing, the types in `@types` are taken
-    /// instead. The result is a real path.
+    /// instead. Links are followed in the result.
     fn resolve_as_typescript_resolver(
         &self,
         config: &[u8],
@@ -702,20 +684,57 @@ impl<'h> Graph<'h> {
         let ProjectResolver {
             resolver, base_url, ..
         } = self.resolver_of(config, directory);
-        let how = AsRequire {
+        let how = |own_paths: OwnPaths| AsRequire {
             extensions: &TYPESCRIPT_RESOLVER_EXTENSIONS,
             module_directories: &[],
             paths: &[],
             like: LinterResolver::EslintTypeScript {
                 base_url: base_url.as_deref(),
+                own_paths,
             },
+        };
+        // `references: "auto"`: the projects that the config references, if the file is below their `baseUrl` or else
+        // their directory.
+        let referenced = match config {
+            [] => &[][..],
+            _ => self
+                .scopes_of(config)
+                .split_last()
+                .map_or(&[][..], |it| it.1),
+        };
+        let contains_directory = |it: &&Scope| {
+            let rest = directory.strip_prefix(&it.base[..]);
+            !it.config.is_empty() && rest.is_some_and(|it| matches!(it, [] | [b'/', ..]))
         };
         // Only the directory of the importing file matters.
         let from = join(directory, b"index.js");
         let require = |specifier: &[u8]| {
-            let found = (!specifier.is_empty())
-                .then(|| resolver.resolve_as_require(specifier, &from, &how))??;
-            Some(self.real(found.0))
+            if specifier.is_empty() {
+                return None;
+            }
+            let mut referenced = referenced.iter().filter(contains_directory);
+            let through_reference = referenced.find_map(|it| {
+                let reference = &self.resolver_of(&it.config, directory).resolver;
+                reference.resolve_through_paths_of_reference(
+                    specifier,
+                    &from,
+                    &how(OwnPaths::Applied),
+                )
+            });
+            let found = match through_reference {
+                Some(Some(found)) => found,
+                Some(None) => {
+                    resolver
+                        .resolve_as_require(specifier, &from, &how(OwnPaths::Replaced))?
+                        .0
+                }
+                None => {
+                    resolver
+                        .resolve_as_require(specifier, &from, &how(OwnPaths::Applied))?
+                        .0
+                }
+            };
+            Some(self.linked(found))
         };
         // unrs-resolver's `Specifier::parse`: what follows the first `?` or `#` isn't part of the path, and it's put
         // back on the result. The first character is never one of the two.
@@ -738,6 +757,21 @@ impl<'h> Graph<'h> {
             && !is_absolute(specifier);
         let types = || resolve(&[b"@types/", &mangle_scoped(specifier)[..]].concat());
         has_types_package.then(types).flatten().or(found)
+    }
+
+    /// Returns `path` with symbolic links followed. Unlike [`Graph::real`], it keeps the spelling of `path` where only
+    /// the case differs from the names on the disk, as unrs-resolver does. eslint-plugin-import compares such paths
+    /// as they are spelled.
+    fn linked(&self, path: Vec<u8>) -> Vec<u8> {
+        let case_sensitivity = self.store.disk().case_sensitivity();
+        if case_sensitivity == CaseSensitivity::Sensitive {
+            return self.real(path);
+        }
+        let real = self.real(path.clone());
+        match is_same_path(&real, &path, case_sensitivity) {
+            true => path,
+            false => real,
+        }
     }
 
     /// Returns the path that identifies the file linted as `path`. oxlint follows links. eslint-plugin-import
@@ -770,7 +804,7 @@ impl<'h> Graph<'h> {
             return None;
         }
         if let (Flavor::EslintPluginImport, Some(by)) = (self.flavor(), self.resolver.get()) {
-            let found = (by.resolve)(self, typescript_path(from), specifier, module_system)?;
+            let found = (by.resolve)(self, typescript_path(from), specifier)?;
             return Some((Cow::Owned(join(&self.store.cwd, &found)), false));
         }
         self.resolve_any_path(&|| self.config_of(from), from, specifier, module_system)
@@ -1407,14 +1441,7 @@ impl Modules for Graph<'_> {
         })
     }
 
-    fn resolve_file(
-        &self,
-        from: &[u8],
-        specifier: &[u8],
-        // None of ESLint's resolvers is told whether it resolves an `import` or a `require`.
-        _: ModuleSystem,
-        lookup: &Lookup,
-    ) -> Option<Vec<u8>> {
+    fn resolve_file(&self, from: &[u8], specifier: &[u8], lookup: &Lookup) -> Option<Vec<u8>> {
         let from = from_native(from);
         let found = match lookup {
             // No system allows a path that long.
@@ -1437,7 +1464,7 @@ impl Modules for Graph<'_> {
                     Some(found) => found,
                     None => {
                         // `resolver.sync(path.dirname(file), source)`, which starts at the real path of that directory.
-                        let directory = self.real(directory.to_vec());
+                        let directory = self.linked(directory.to_vec());
                         let found = configs.iter().find_map(|config| {
                             self.resolve_as_typescript_resolver(config, &directory, specifier)
                         });

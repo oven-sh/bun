@@ -1652,6 +1652,11 @@ pub fn to_file_name_lower_case(file_name: &[u8]) -> Vec<u8> {
     out
 }
 
+/// unrs-resolver's `resolve_tsconfig_compiler_options`: nothing in a `tsconfig.json` applies to a file in a package.
+fn applies_config_as_unrs(from_dir: &[u8]) -> bool {
+    !strings::contains(from_dir, b"/node_modules/") && !from_dir.ends_with(b"/node_modules")
+}
+
 /// `EnsurePathIsNonModuleName`
 pub(crate) fn ensure_path_is_non_module_name(path: Vec<u8>) -> Vec<u8> {
     if get_root_length(&path) != 0 || path_is_relative(&path) {
@@ -1689,6 +1694,7 @@ pub enum LinterResolver<'a> {
     EslintTypeScript {
         /// `baseUrl`, absolute: where it looks after `paths`, before any package.
         base_url: Option<&'a [u8]>,
+        own_paths: OwnPaths,
     },
     /// oxc-resolver under oxlint: `compilerOptions.paths` are tried before any directory. The condition `import`
     /// matches and `types` doesn't, `a.js` also finds `a.ts`, `a/` is a directory, and a package's entry is its
@@ -1698,6 +1704,15 @@ pub enum LinterResolver<'a> {
         /// `baseUrl`, absolute: where it looks after `paths`, before any package.
         base_url: Option<&'a [u8]>,
     },
+}
+
+/// Whether the `paths` of a project apply to a specifier in one of its files.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OwnPaths {
+    Applied,
+    /// A project that it references has a pattern for the specifier: see
+    /// [`Resolver::resolve_through_paths_of_reference`].
+    Replaced,
 }
 
 /// `ForEachAncestorDirectory`: `dir`, then each of its ancestor directories up to the root.
@@ -2241,7 +2256,8 @@ enum Rules {
 }
 
 impl Rules {
-    /// oxc-resolver and its fork unrs-resolver, which differ in their options only.
+    /// oxc-resolver or its fork unrs-resolver. What is asked of [`Rules::Unrs`] alone is recorded from unrs-resolver
+    /// and not from oxlint.
     fn is_oxc_like(self) -> bool {
         matches!(self, Rules::Oxc | Rules::Unrs)
     }
@@ -2287,6 +2303,17 @@ impl Rules {
         }
     }
 }
+
+/// The fields of a `package.json` that only [`Resolver::resolve_as_require`] reads: those of [`Rules::main_fields`]
+/// that TypeScript doesn't know. [`Host::parse_package_json`] keeps them too.
+pub const ENTRY_FIELDS_OF_LINTERS: [&[u8]; 6] = [
+    b"fesm2020",
+    b"fesm2015",
+    b"esm2020",
+    b"es2020",
+    b"module",
+    b"jsnext:main",
+];
 
 /// `conditionNames` of eslint-import-resolver-typescript. `default` always matches.
 const UNRS_CONDITIONS: [&[u8]; 10] = [
@@ -3604,6 +3631,31 @@ impl<'h> Resolver<'h> {
         }
     }
 
+    /// The parameters of a lookup by [`Resolver::resolve_as_require`].
+    fn look_as_require<'a>(&self, how: &AsRequire, outcome: &'a Outcome<'a>) -> Look<'a> {
+        let (rules, condition) = match how.like {
+            LinterResolver::EslintNode => (Rules::Resolve, ModeCondition::Require),
+            // Its conditions are a set: see `condition_matches`.
+            LinterResolver::EslintTypeScript { .. } => (Rules::Unrs, ModeCondition::Import),
+            LinterResolver::Oxc { .. } => (Rules::Oxc, ModeCondition::Import),
+        };
+        Look {
+            mode: ModuleFormat::CommonJs,
+            condition,
+            // This also skips the lookup in `@types`.
+            typescript: false,
+            declarations: false,
+            ignores_exports: matches!(how.like, LinterResolver::EslintNode),
+            all_features: false,
+            rules,
+            ..self.look(
+                ResolutionMode::Require,
+                RequestedName::ModuleSpecifier,
+                outcome,
+            )
+        }
+    }
+
     /// Resolves `require(spec)` in the file `from` the way eslint-import-resolver-node does, which
     /// is what eslint-plugin-import's rules use by default. It tries the path as written, then with
     /// each of `extensions`, then as a directory's entry. A package is searched for in the
@@ -3623,31 +3675,16 @@ impl<'h> Resolver<'h> {
             require_extensions: how.extensions,
             ..Outcome::default()
         };
-        let (rules, condition) = match how.like {
-            LinterResolver::EslintNode => (Rules::Resolve, ModeCondition::Require),
-            // Its conditions are a set: see `condition_matches`.
-            LinterResolver::EslintTypeScript { .. } => (Rules::Unrs, ModeCondition::Import),
-            LinterResolver::Oxc { .. } => (Rules::Oxc, ModeCondition::Import),
-        };
+        let look = self.look_as_require(how, &outcome);
         let through_paths = !matches!(how.like, LinterResolver::EslintNode);
-        let look = Look {
-            mode: ModuleFormat::CommonJs,
-            condition,
-            // This also skips the lookup in `@types`.
-            typescript: false,
-            declarations: false,
-            ignores_exports: !through_paths,
-            all_features: false,
-            rules,
-            ..self.look(
-                ResolutionMode::Require,
-                RequestedName::ModuleSpecifier,
-                &outcome,
-            )
-        };
         let from_dir = parent_directory(from);
-        if let LinterResolver::EslintTypeScript { base_url } = how.like {
-            return Some((self.require_as_unrs(spec, from_dir, base_url, look)?, None));
+        if let LinterResolver::EslintTypeScript {
+            base_url,
+            own_paths,
+        } = how.like
+        {
+            let found = self.require_as_unrs(spec, from_dir, base_url, own_paths, look)?;
+            return Some((found, None));
         }
         match is_relative(spec) {
             true => {
@@ -3697,24 +3734,55 @@ impl<'h> Resolver<'h> {
         }
     }
 
+    /// For [`LinterResolver::EslintTypeScript`]: `spec` through the `paths` of this project, which the project of the
+    /// file `from` references. unrs-resolver asks each such project before the file's own one. The outer `None` means
+    /// that this project has no pattern for `spec`. If it has one, the `paths` of the file's own project don't apply,
+    /// whether a file is found here or not.
+    pub fn resolve_through_paths_of_reference(
+        &self,
+        spec: &[u8],
+        from: &[u8],
+        how: &AsRequire,
+    ) -> Option<Option<Vec<u8>>> {
+        let has_pattern = || {
+            let pattern = best_pattern(self.options.paths.iter(), spec);
+            pattern.is_some_and(|(_, targets, _)| !targets.is_empty())
+        };
+        if !applies_config_as_unrs(parent_directory(from))
+            || spec.starts_with(b".")
+            || !has_pattern()
+        {
+            return None;
+        }
+        let outcome = Outcome {
+            require_extensions: how.extensions,
+            ..Outcome::default()
+        };
+        Some(self.through_paths(spec, self.look_as_require(how, &outcome)))
+    }
+
     /// unrs-resolver's `require_without_parse` for [`LinterResolver::EslintTypeScript`].
     fn require_as_unrs(
         &self,
         spec: &[u8],
         from_dir: &[u8],
         base_url: Option<&[u8]>,
+        own_paths: OwnPaths,
         look: Look,
     ) -> Option<Vec<u8>> {
-        // `resolve_tsconfig_compiler_options`: nothing in the config applies to a file in a package.
-        let is_in_package =
-            strings::contains(from_dir, b"/node_modules/") || from_dir.ends_with(b"/node_modules");
-        if !is_in_package {
+        if applies_config_as_unrs(from_dir) {
             let through_config = match spec.starts_with(b".") {
                 true => self.through_root_dirs(spec, from_dir, look),
-                false => self.through_paths(spec, look).or_else(|| {
-                    let base_url = base_url.filter(|_| !is_rooted_disk_path(spec))?;
-                    self.file_or_directory(&join(base_url, spec), look)
-                }),
+                false => {
+                    let through_paths = match own_paths {
+                        OwnPaths::Applied => self.through_paths(spec, look),
+                        OwnPaths::Replaced => None,
+                    };
+                    through_paths.or_else(|| {
+                        let base_url = base_url.filter(|_| !is_rooted_disk_path(spec))?;
+                        self.file_or_directory(&join(base_url, spec), look)
+                    })
+                }
             };
             if through_config.is_some() {
                 return through_config;
@@ -5215,6 +5283,15 @@ impl<'h> Resolver<'h> {
                 }
             }
         };
+        /// For unrs-resolver, a string that resolves to nothing.
+        #[derive(Copy, Clone, PartialEq, Eq)]
+        enum Failure {
+            /// Not a path in the package, or for `imports` not a package either.
+            InvalidTarget,
+            /// A package that `imports` names.
+            PackageNotFound,
+        }
+        let mut failure: Option<Failure> = None;
         // Outermost first. An explicit stack, because the decoder accepts 10000 levels, which Go
         // handles by growing its stack.
         let mut entered: SmallVec<[Entered<'j>; 4]> = SmallVec::new();
@@ -5226,7 +5303,13 @@ impl<'h> Resolver<'h> {
                         look.trace(6413, &[]);
                         Entered::Conditions(b"", conditions.iter())
                     }
-                    Json::Array(targets) => Entered::Targets(targets.iter()),
+                    Json::Array(targets) => {
+                        if look.rules == Rules::Unrs && targets.is_empty() {
+                            failure = Some(Failure::InvalidTarget);
+                            break Found::No;
+                        }
+                        Entered::Targets(targets.iter())
+                    }
                     _ => {
                         let found = self.plain_export_target(
                             package_dir,
@@ -5238,14 +5321,16 @@ impl<'h> Resolver<'h> {
                             is_imports,
                             look,
                         );
-                        // For unrs-resolver a string that resolves to nothing ends the search, except in an array.
-                        let is_last_word = look.rules == Rules::Unrs
-                            && matches!(target, Json::String(_))
-                            && !matches!(entered.last(), Some(Entered::Targets(_)));
-                        break match found {
-                            Found::No if is_last_word => Found::Blocked,
-                            found => found,
-                        };
+                        if let (Rules::Unrs, Found::No, Json::String(name)) =
+                            (look.rules, &found, target)
+                        {
+                            let is_package = is_imports == IsImports::Yes && !is_relative(name);
+                            failure = Some(match is_package {
+                                true => Failure::PackageNotFound,
+                                false => Failure::InvalidTarget,
+                            });
+                        }
+                        break found;
                     }
                 };
                 match next_target(&mut inner) {
@@ -5254,6 +5339,27 @@ impl<'h> Resolver<'h> {
                 }
                 entered.push(inner);
             };
+            // Only an array goes on after a failure, with its next target. After its last target, the failure goes on
+            // outwards, unless it is a package that isn't found, which counts as a target that selects nothing.
+            if let Some(kind) = failure.take() {
+                let next = loop {
+                    match entered.last_mut() {
+                        None => return Found::Blocked,
+                        Some(Entered::Conditions(..)) => {}
+                        Some(Entered::Targets(rest)) => match rest.next() {
+                            Some(next) => break Some(next),
+                            None if kind == Failure::PackageNotFound => break None,
+                            None => {}
+                        },
+                    }
+                    entered.pop();
+                };
+                if let Some(next) = next {
+                    target = next;
+                    continue;
+                }
+                entered.pop();
+            }
             let is_below_aot = || {
                 entered.iter().any(|it| {
                     matches!(it, Entered::Conditions(condition, _) if *condition == AOT_CONDITION)
@@ -5519,7 +5625,6 @@ impl<'h> Resolver<'h> {
         if spec == b"#"
             || spec.starts_with(b"#/")
                 && self.options.module_resolution == ModuleResolutionKind::Node16
-                && look.rules != Rules::Unrs
         {
             look.trace(6272, &[Arg::Bytes(spec)]);
             return Found::No;

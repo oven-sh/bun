@@ -7,7 +7,7 @@ use crate::import_export_record::{
 use crate::import_resolve::{Resolved, Resolvers};
 use crate::import_settings::{DocStyle, Settings};
 use bun_lint::language::Parser;
-use bun_lint::modules::{ModuleSystem, Modules, Reader};
+use bun_lint::modules::{Modules, Reader};
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -347,9 +347,7 @@ impl<'a> ExportMaps<'a> {
 
     /// `ExportMapBuilder.get(source, context)`
     pub(crate) fn get(&self, source: &[u8]) -> Option<ExportMap<'a>> {
-        let path = self
-            .resolvers
-            .resolve(self.file, source, ModuleSystem::Import);
+        let path = self.resolvers.resolve(self.file, source);
         self.at(path.file()?)
     }
 
@@ -376,10 +374,7 @@ impl<'a> ExportMaps<'a> {
     /// `RemotePath.resolve`, in `map`. `None` is `null` or `undefined`.
     fn remote_path(&self, map: ExportMap, value: &[u8]) -> Option<Vec<u8>> {
         let from = map.path();
-        match self
-            .resolvers
-            .resolve_from(self.modules, from, value, ModuleSystem::Import)
-        {
+        match self.resolvers.resolve_from(self.modules, from, value) {
             Resolved::File(path) => Some(path),
             Resolved::Nothing | Resolved::Builtin => None,
         }

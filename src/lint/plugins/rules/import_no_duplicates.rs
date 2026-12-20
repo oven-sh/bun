@@ -1,6 +1,5 @@
 use crate::import_resolve::{Resolved, Resolvers};
 use bun_core::strings;
-use bun_lint::modules::ModuleSystem;
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -148,7 +147,7 @@ impl NoDuplicates {
         file: &'a File<'a>,
         source: &'a [u8],
     ) -> Cow<'a, [u8]> {
-        let default_resolver = |path: &'a [u8]| match resolvers.resolve(file, path, ModuleSystem::Import) {
+        let default_resolver = |path: &'a [u8]| match resolvers.resolve(file, path) {
             Resolved::File(found) => Cow::Owned(found),
             Resolved::Nothing | Resolved::Builtin => Cow::Borrowed(path),
         };

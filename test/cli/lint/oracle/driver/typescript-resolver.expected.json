@@ -1,0 +1,793 @@
+{
+  "versions": {"eslint-import-resolver-typescript":"4.4.5","unrs-resolver":"1.13.0"},
+  "projects": {
+    "packages: entries, exports, subpaths, nearer copies, a pnpm store": {
+      "src/main.js": {
+        "a": "node_modules/a/index.d.ts",
+        "b": "node_modules/b/t.d.ts",
+        "c": "node_modules/c/r.d.ts",
+        "d": "node_modules/d/lib/index.js",
+        "d/sub": "node_modules/d/sub.js",
+        "e": "node_modules/e/esm.d.ts",
+        "f": "node_modules/f/index.ts",
+        "g": "node_modules/g/main.d.cts",
+        "h": "node_modules/@types/h/index.d.ts",
+        "a/index": "node_modules/a/index.d.ts",
+        "a/index.js": "node_modules/a/index.d.ts",
+        "core-lib": "node_modules/core-lib/index.d.ts",
+        "core-b": "node_modules/core-b/index.d.ts",
+        "@sc/p": "node_modules/@types/sc__p/index.d.ts",
+        "plain": "node_modules/plain/index.js",
+        "onlyt": "node_modules/@types/onlyt/index.d.ts",
+        "mne": "node_modules/mne/lib/main.ts",
+        "mdir": "node_modules/mdir/lib/index.d.ts",
+        "ty": "node_modules/ty/u.d.ts",
+        "jm": "node_modules/jm/next.js",
+        "ex": "node_modules/ex/d.d.ts",
+        "ex/sub": "node_modules/ex/dist/sub.d.ts",
+        "ex/p/q": "node_modules/ex/dist/p/q.d.ts",
+        "ex/n": "node_modules/ex/node.js",
+        "ex/arr": "<not found>",
+        "ex/br": "node_modules/ex/br.js",
+        "ex/noext": "node_modules/ex/dist/noext.js",
+        "ex/dist/sub.js": "<not found>",
+        "n10": "node_modules/n10/e.js",
+        "cc": "<not found>",
+        "tv/sub": "<not found>",
+        "sp/file": "node_modules/sp/file.ts",
+        "sp/file.js": "node_modules/sp/file.ts",
+        "sp/dir": "node_modules/sp/dir/index.d.ts",
+        "sp/dir/": "node_modules/sp/dir/index.d.ts",
+        "sp/x.mjs": "node_modules/sp/x.mts",
+        "sp/x": "<not found>",
+        "sp/only": "node_modules/sp/only.d.ts",
+        "sp/inner": "node_modules/sp/inner/m.d.ts",
+        "sp/j": "node_modules/sp/j.json",
+        "plain/index.js": "node_modules/plain/index.js",
+        "plain/": "node_modules/plain/index.js",
+        "#internal": "src/internal.d.ts",
+        "#cond": "<not found>",
+        "#ty": "src/ty.d.ts",
+        "#dep": "node_modules/core-lib/index.d.ts",
+        "myself/x": "src/internal.d.ts",
+        "myself": "src/internal.d.ts",
+        "virtual:thing": "src/virtual/thing.js",
+        "@al/thing": "src/al/thing.js",
+        "src/bu": "src/bu.js",
+        "src/bu.js": "src/bu.js",
+        "exp/a": "node_modules/exp/dist/a.ts",
+        "exp/b": "node_modules/exp/dist/b.js",
+        "exp/d": "node_modules/exp/dist/d/index.js",
+        "exp/e": "node_modules/exp/dist/e.d.ts",
+        "exp/a.ts": "node_modules/exp/dist/a.ts",
+        "exp/al.js": "node_modules/exp/dist/al.ts",
+        "exp/none": "<not found>",
+        "exp/dist/a": "<not found>",
+        "other/a": "<not found>",
+        "other/b": "node_modules/other/b.js",
+        "prio": "prio.js",
+        "@al/pk": "node_modules/@al/pk/index.js",
+        "@al/conv.js": "src/al/conv.ts",
+        "exnull": "<not found>",
+        "tygone": "node_modules/tygone/index.js",
+        "modgone": "node_modules/modgone/index.js",
+        "h/sub": "node_modules/@types/h/sub.d.ts",
+        "nest": "node_modules/nest/i.d.mts",
+        "mm": "node_modules/mm/m.d.mts",
+        "sp/onlyts.js": "node_modules/sp/onlyts.ts",
+        "sp/dts.js": "node_modules/sp/dts.d.ts",
+        "sp/both": "node_modules/sp/both.js",
+        "sp/both/": "node_modules/sp/both/index.ts",
+        "sp/file.ts": "node_modules/sp/file.ts",
+        "sp/file.jsx": "<not found>",
+        "condgone": "<not found>",
+        "sp/q.js": "node_modules/sp/q.js.ts",
+        "sp/q2.js": "node_modules/sp/q2.js/index.js",
+        "sp/q3.js": "node_modules/sp/q3.js.js",
+        "./reld": "src/reld/m.d.ts",
+        "./reld2": "src/reld2/m.js",
+        "./reld2/": "src/reld2/m.js",
+        "./gen-only": "gen/gen-only.js",
+        "@pe": "src/pe.ts",
+        "@pd": "src/pd/m.d.ts",
+        "./rd": "src/rd.js"
+      },
+      "pkgs/outer/main.js": {
+        "near": "pkgs/outer/node_modules/near/index.d.ts",
+        "far2": "node_modules/far2/index.d.ts"
+      },
+      "pkgs/dom/main.js": {
+        "core-lib": "pkgs/dom/node_modules/core-lib/index.js",
+        "core-lib/sub": "node_modules/core-lib/sub.d.ts",
+        "core-lib/both": "pkgs/dom/node_modules/core-lib/both.js",
+        "core-b": "node_modules/@types/core-b/index.d.ts",
+        "blk": "<not found>",
+        "blk/sub": "<not found>",
+        "blk/only": "pkgs/dom/node_modules/blk/only.js",
+        "nomain": "node_modules/nomain/index.js",
+        "empty": "node_modules/empty/index.js",
+        "broken": "<not found>",
+        "condgone2": "<not found>"
+      },
+      "pn/main.js": {
+        "pdom": "pn/node_modules/.pnpm/pdom@1/node_modules/pdom/index.js",
+        "pdom2": "pn/node_modules/.pnpm/pdom2@1/node_modules/pdom2/index.js"
+      },
+      "pn/node_modules/.pnpm/pdom@1/node_modules/pdom/index.js": {
+        "pcore": "pn/node_modules/.pnpm/pcore@1/node_modules/pcore/index.js"
+      },
+      "pn/node_modules/.pnpm/pdom2@1/node_modules/pdom2/index.js": {
+        "pcore": "pn/node_modules/.pnpm/pcore@2/node_modules/pcore/index.d.ts"
+      }
+    },
+    "relative specifiers and extensions": {
+      "src/main.ts": {
+        "./x.js": "src/x.ts",
+        "./x": "src/x.ts",
+        "./x.ts": "src/x.ts",
+        "./y.js": "src/y.d.ts",
+        "./y": "src/y.d.ts",
+        "./y.ts": "src/y.d.ts",
+        "./y.d.ts": "src/y.d.ts",
+        "./y.d": "src/y.d.ts",
+        "./data": "src/data.json",
+        "./data/": "src/data/index.ts",
+        "./data.json": "src/data.json",
+        "./d2": "src/d2.node",
+        "./d3": "src/d3.js",
+        "./d4": "src/d4.ts",
+        "./d5": "src/d5.json",
+        "./b.ts/": "<not found>",
+        "./b.ts": "src/b.ts",
+        "./b": "src/b",
+        "./b/": "<not found>",
+        "./bdir.ts": "src/bdir.ts/index.ts",
+        "./bdir.ts/": "src/bdir.ts/index.ts",
+        "./bdir": "<not found>",
+        "./a.css.ts": "src/a.css.ts",
+        "./a.css": "src/a.css",
+        "./a.css?x": "src/a.css",
+        "./logo.svg?raw": "src/logo.svg",
+        "@/b.ts": "src/b.ts",
+        "@/b": "src/b",
+        "@/a.css": "src/a.css",
+        "src/logo.svg": "src/logo.svg",
+        "src/b": "src/b",
+        "pkg.js-core/core.wasm.js": "node_modules/pkg.js-core/core.wasm.js",
+        "pkg.js-core/core.wasm": "node_modules/pkg.js-core/core.wasm",
+        "pkg.js-core/worker.min.js": "node_modules/pkg.js-core/worker.min.js",
+        "pkg.js-core/worker.min": "node_modules/pkg.js-core/worker.min.js",
+        "pkg/css": "node_modules/pkg/dist/a.css",
+        "pkg/dist/a.css": "<not found>",
+        ".": "src/index.ts",
+        "..": "index.js",
+        "./": "src/index.ts",
+        "../": "index.js",
+        "./t.ts": "src/t.ts",
+        "./t.js": "src/t.ts",
+        "./t": "src/t.ts",
+        "./only.ts": "src/only.js",
+        "./only.tsx": "src/only.js",
+        "./only.jsx": "<not found>",
+        "./only.mjs": "<not found>",
+        "./q.js": "src/q.d.ts",
+        "./q": "src/q.d.ts",
+        "./e.mjs": "src/e.mts",
+        "./e.mts": "src/e.mts",
+        "./e": "<not found>",
+        "./e.js": "<not found>",
+        "./f.jsx": "src/f.tsx",
+        "./f.js": "src/f.tsx",
+        "./f": "src/f.tsx",
+        "./g": "src/g.d.ts",
+        "./g.d": "src/g.d.ts",
+        "./g.js": "src/g.d.ts",
+        "./c.cjs": "src/c.cts",
+        "./c": "<not found>",
+        "./m.js": "src/m.tsx",
+        "./m.jsx": "src/m.tsx",
+        "./n.jsx": "src/n.tsx",
+        "./n.js": "src/n.tsx",
+        "./dir": "src/dir.ts",
+        "./dir/": "src/dir/index.ts",
+        "./dirpkg": "src/dirpkg/lib.d.ts",
+        "./dirpkg/": "src/dirpkg/lib.d.ts",
+        "./dirpkg/lib": "src/dirpkg/lib.d.ts",
+        "./dirpkg/lib.js": "src/dirpkg/lib.d.ts",
+        "./xdir.js": "src/xdir.js/index.ts",
+        "./xdir": "<not found>",
+        "./onlydir": "src/onlydir/index.d.ts",
+        "./nomain": "src/nomain/index.js",
+        "./z.json": "src/z.json",
+        "./z": "src/z.json",
+        "./k.js": "src/k.js",
+        "./k": "src/k.js",
+        "./u.mjs": "src/u.mts",
+        "./u": "<not found>",
+        "./v": "src/v.js",
+        "./v.json": "src/v.json",
+        "./e1.js": "src/e1.js/index.js",
+        "./e1": "src/e1/index.ts",
+        "./none.css": "<not found>",
+        "./main": "src/main.ts",
+        "./main.ts?x=1": "src/main.ts"
+      },
+      "src/sub/main.ts": {
+        "..": "src.ts",
+        "../": "src/index.ts",
+        ".": "<not found>",
+        "../..": "index.js"
+      }
+    },
+    "directories with a package.json, queries and fragments": {
+      "src/main.ts": {
+        "./xj.jsx": "<not found>",
+        "./xj.tsx": "<not found>",
+        "./xj.js": "src/xj.ts",
+        "./w1.tsx": "<not found>",
+        "./w2.ts": "<not found>",
+        "./w2.js": "src/w2.tsx",
+        "./w2.jsx": "src/w2.tsx",
+        "./w3.js": "<not found>",
+        "./w3.ts": "<not found>",
+        "./w3.tsx": "src/w3.jsx",
+        "./h.mjs": "src/h.d.mts",
+        "./h.mts": "src/h.d.mts",
+        "./h": "<not found>",
+        "./h2.cjs": "src/h2.d.cts",
+        "./a1.css": "<not found>",
+        "./a2.css": "src/a2.css.ts",
+        "./a3.css": "src/a3.css.d.ts",
+        "./j.json": "<not found>",
+        "./mm": "src/mm/esm.js",
+        "./mo": "src/mo/lib.d.ts",
+        "./mo/lib.js": "src/mo/lib.d.ts",
+        "./tv": "src/tv/index.d.ts",
+        "./tv/sub": "src/tv/sub.d.ts",
+        "./ex": "src/ex/m.js",
+        "./br": "src/br/m.js",
+        "./r": "gen/r.ts",
+        "./s": "src/s.d.ts",
+        "./s.js": "src/s.d.ts",
+        "./s.jsx": "src/s.d.ts",
+        "./fr#frag": "src/fr.ts#frag",
+        "./fr.ts#frag": "src/fr.ts#frag",
+        "./mdir": "src/mdir/sub.json",
+        "./ty": "src/ty/u.d.ts",
+        "./jd.json": "src/jd.json",
+        "./jd": "src/jd.json",
+        "./idx": "src/idx/index.json",
+        "./idx2": "src/idx2/index.jsx",
+        "./up": "<not found>",
+        "./up.ts": "<not found>"
+      }
+    },
+    "moduleSuffixes and rootDirs": {
+      "src/main.ts": {
+        "./ms": "<not found>",
+        "./r": "gen/r.ts",
+        "./both": "src/both.js",
+        "./both.js": "src/both.js"
+      },
+      "gen/g.ts": {
+        "./onlysrc": "src/onlysrc.ts",
+        "./both": "gen/both.ts"
+      }
+    },
+    "odd packages and specifiers": {
+      "src/main.ts": {
+        "./q?x": "src/q.js",
+        "./q?x?y": "src/q.js?x",
+        "./has#hash": "src/has#hash.js",
+        "./has#hash.js": "src/has#hash.js",
+        "./q#frag": "src/q.js#frag",
+        "./q.js#frag?x": "src/q.js#frag",
+        "dual#frag": "node_modules/dual/index.js#frag",
+        "./dir": "src/dir/index.ts",
+        "./dir/": "src/dir/index.ts",
+        ".": "src/index.ts",
+        "./": "src/index.ts",
+        "./index": "src/index.ts",
+        ".hidden": "<not found>",
+        "./.hidden": "src/.hidden.ts",
+        "": "<not found>",
+        "fs": "<no report>",
+        "node:fs": "<no report>",
+        "fs/promises": "<no report>",
+        "bun:test": "<not found>",
+        "v": "<not found>",
+        "bu": "src/bu.ts",
+        "multi/q": "<not found>",
+        "nostar": "<not found>",
+        "nostar/x": "<not found>",
+        "@me/app/paths": "<not found>",
+        "file-pkg": "node_modules/file-pkg.js",
+        "@sc/file": "node_modules/@sc/file.ts",
+        "@sc/none": "<not found>",
+        "main-dir": "node_modules/main-dir/lib.json",
+        "main-dot": "node_modules/main-dot/index.js",
+        "main-empty": "node_modules/main-empty.ts",
+        "main-num": "node_modules/main-num/m.js",
+        "main-abs": "node_modules/main-abs/index.js",
+        "ex-false": "<not found>",
+        "ex-empty": "<not found>",
+        "ex-arr-empty": "<not found>",
+        "ex-cond": "node_modules/ex-cond/i.mjs",
+        "ex-cond/sub": "<not found>",
+        "ex-str": "node_modules/ex-str/s.ts",
+        "ex-str/s": "<not found>",
+        "ex-str/": "<not found>",
+        "ex-folder/lib/a.js": "node_modules/ex-folder/dist/a.js",
+        "ex-folder/lib/a": "node_modules/ex-folder/dist/a.js",
+        "ex-folder/lib/b": "node_modules/ex-folder/dist/b/index.js",
+        "ex-folder/lib/": "<not found>",
+        "ex-folder/pat/a": "node_modules/ex-folder/dist/a.js",
+        "ex-folder/pat/deep/a": "node_modules/ex-folder/deep/a.js",
+        "ex-folder/x1y": "node_modules/ex-folder/dist/x-1-y.js",
+        "ex-folder/bad": "<not found>",
+        "ex-folder/nm": "<not found>",
+        "ex-folder/dir": "node_modules/ex-folder/dist/index.js",
+        "ex-folder/slash": "node_modules/ex-folder/dist/index.js",
+        "ex-mixed": "<not found>",
+        "ex-nested-null": "node_modules/ex-nested-null/a.js",
+        "ex-dts": "node_modules/ex-dts/index.d.ts",
+        "nested-pkg/inner": "node_modules/nested-pkg/inner.js",
+        "nested-pkg/inner/": "node_modules/nested-pkg/inner/t.d.ts",
+        "nested-broken/inner": "<not found>",
+        "@types/direct": "node_modules/@types/direct/index.d.ts",
+        "direct": "node_modules/@types/direct/index.d.ts",
+        "dual": "node_modules/@types/dual/index.d.ts",
+        "dual/index.mjs": "node_modules/dual/index.mjs",
+        "mjs-main": "node_modules/@types/mjs-main/index.d.ts",
+        "json-main": "node_modules/json-main/data.json",
+        "noentry": "node_modules/@types/noentry/index.d.ts",
+        "deepnm": "<not found>",
+        "browser-field": "node_modules/browser-field/index.js",
+        "ipaddr.js": "node_modules/ipaddr.ts",
+        "ipaddr.js/lib/ipaddr": "node_modules/ipaddr.js/lib/ipaddr.js",
+        "#/x": "src/q.js",
+        "#a/q.js": "src/q.js",
+        "#arr": "<not found>",
+        "#bare-arr": "src/q.js",
+        "#null": "<not found>",
+        "#": "<not found>",
+        "@me/app": "src/q.js",
+        "@me/app/lib/q.js": "src/q.js",
+        "@me/app/pat/q.js": "src/q.js",
+        "@me/app/none": "<not found>",
+        "./weird.ts": "src/weird.ts.js",
+        "./weird.ts.js": "src/weird.ts.js",
+        "./noext": "src/noext",
+        "./data": "src/data.json",
+        "./data.json": "src/data.json",
+        "./mod": "src/mod.node",
+        "./mod.node": "src/mod.node",
+        "./q/": "src/q/index.js",
+        "./q": "src/q.js",
+        "./q.js/": "<not found>"
+      },
+      "pkgs/self/from.ts": {
+        "self-no-exports": "node_modules/self-no-exports/nm.js"
+      },
+      "pkgs/selfex/from.ts": {
+        "selfex/a": "pkgs/selfex/a.js",
+        "selfex/b": "<not found>",
+        "selfex": "<not found>"
+      }
+    },
+    "links: a workspace package, a linked directory, a pnpm store": {
+      "app/main.ts": {
+        "@me/lib": "packages/lib/index.js",
+        "@me/lib/util": "packages/lib/util.ts",
+        "@me/lib/util.js": "packages/lib/util.ts",
+        "dep": "node_modules/dep/index.d.ts",
+        "~/x": "app/x.ts",
+        "app/x": "app/x.ts",
+        "a": "node_modules/.pnpm/a@1/node_modules/a/index.js",
+        "b": "node_modules/.pnpm/@types+b@1/node_modules/@types/b/index.d.ts",
+        "near": "node_modules/near/far.js",
+        "../linked/sib": "real/sib.ts",
+        "../packages/lib": "packages/lib/index.js"
+      },
+      "packages/lib/from.ts": {
+        "dep": "packages/lib/node_modules/dep/index.js",
+        "./util": "packages/lib/util.ts",
+        "@me/lib": "packages/lib/index.js",
+        "~/x": "app/x.ts"
+      },
+      "linked/from.ts": {
+        "near": "real/node_modules/near/i.js",
+        "./sib": "real/sib.ts",
+        "../app/x": "app/x.ts"
+      }
+    },
+    "arrays in exports and imports": {
+      "src/main.ts": {
+        "a-cond-in-arr": "node_modules/a-cond-in-arr/b.js",
+        "a2-default-in-arr": "node_modules/a2-default-in-arr/b.js",
+        "b-arr-in-cond": "node_modules/b-arr-in-cond/b.js",
+        "c-missing-in-arr": "<not found>",
+        "c2-missing-cond-in-arr": "<not found>",
+        "d-invalid-in-arr": "node_modules/d-invalid-in-arr/b.js",
+        "e-invalid-cond": "<not found>",
+        "f-nm-cond-in-arr": "node_modules/f-nm-cond-in-arr/b.js",
+        "g-cond-arr-cond": "node_modules/g-cond-arr-cond/b.js",
+        "h-arr-cond-cond": "node_modules/h-arr-cond-cond/b.js",
+        "i-sub/s": "node_modules/i-sub/b.js",
+        "j-pat/p/b": "node_modules/j-pat/b.js",
+        "k-arr-then-default": "<not found>",
+        "l-top-arr": "node_modules/l-top-arr/b.js",
+        "m-arr-arr": "node_modules/m-arr-arr/b.js",
+        "n-nomatch-cond-in-arr": "node_modules/n-nomatch-cond-in-arr/b.js",
+        "o-null-cond-in-arr": "node_modules/o-null-cond-in-arr/b.js",
+        "#cond-in-arr": "src/q.js",
+        "#cond-in-arr-up": "src/q.js",
+        "#arr-in-cond": "src/q.js",
+        "#missing-in-arr": "<not found>"
+      }
+    },
+    "arrays in imports: after the last target": {
+      "src/main.ts": {
+        "#bare-last-then-default": "src/q.js",
+        "#up-last-then-default": "<not found>",
+        "#cond-last-in-arr": "<not found>",
+        "#arr-cond-invalid-then-arr-valid": "src/q.js"
+      }
+    },
+    "the issue: a nearer copy in JavaScript, another version with types further up": {
+      "main.js": {
+        "dom-lib": "node_modules/dom-lib/index.js",
+        "core-lib": "node_modules/core-lib/index.d.ts",
+        "dom-lib/both": "node_modules/dom-lib/both.js",
+        "dom-lib/sub": "node_modules/dom-lib/sub.js",
+        "dom-lib/declared": "node_modules/dom-lib/declared.js",
+        "dom-lib/sealed": "node_modules/dom-lib/sealed.js"
+      },
+      "node_modules/dom-lib/index.js": {
+        "core-lib": "node_modules/dom-lib/node_modules/core-lib/index.js"
+      },
+      "node_modules/dom-lib/both.js": {
+        "core-lib/both": "node_modules/dom-lib/node_modules/core-lib/both.js"
+      },
+      "node_modules/dom-lib/sub.js": {
+        "core-lib/sub": "node_modules/core-lib/sub.d.ts"
+      },
+      "node_modules/dom-lib/declared.js": {
+        "declared": "node_modules/@types/declared/index.d.ts"
+      },
+      "node_modules/dom-lib/sealed.js": {
+        "sealed": "<not found>"
+      }
+    },
+    "the issue, as pnpm links it": {
+      "main.js": {
+        "old": "node_modules/.pnpm/old@1.0.0/node_modules/old/index.js",
+        "new": "node_modules/.pnpm/new@1.0.0/node_modules/new/index.js"
+      },
+      "node_modules/.pnpm/old@1.0.0/node_modules/old/index.js": {
+        "core-lib": "node_modules/.pnpm/core-lib@1.0.0/node_modules/core-lib/index.js"
+      },
+      "node_modules/.pnpm/new@1.0.0/node_modules/new/index.js": {
+        "core-lib": "node_modules/.pnpm/core-lib@2.0.0/node_modules/core-lib/index.d.ts"
+      }
+    },
+    "the entry of a package, and @types": {
+      "main.js": {
+        "module-first": "node_modules/module-first/esm.d.ts",
+        "types-first": "node_modules/types-first/types.d.ts",
+        "jsnext": "node_modules/jsnext/next.js",
+        "beside": "node_modules/beside/index.d.ts",
+        "commonjs": "node_modules/commonjs/main.d.cts",
+        "types-gone": "node_modules/types-gone/index.js",
+        "versions/sub": "node_modules/versions/sub.js",
+        "untyped": "node_modules/@types/untyped/index.d.ts",
+        "untyped/sub": "node_modules/@types/untyped/sub.d.ts",
+        "@scope/untyped": "node_modules/@types/scope__untyped/index.d.ts",
+        "typed": "node_modules/typed/index.d.ts"
+      }
+    },
+    "conditions of exports": {
+      "main.js": {
+        "order": "node_modules/order/require.d.ts",
+        "types-last": "node_modules/types-last/default.d.ts",
+        "conditions/node": "node_modules/conditions/node.js",
+        "conditions/browser": "node_modules/conditions/browser.js",
+        "conditions/deno": "node_modules/conditions/default.js",
+        "gone": "<not found>",
+        "array": "<not found>",
+        "null": "node_modules/null/default.js",
+        "exports-null": "<not found>",
+        "directory": "node_modules/directory/dist/index.js"
+      }
+    },
+    "relative specifiers that TypeScript resolves differently": {
+      "src/sub/main.js": {
+        "../only.jsx": "<not found>",
+        "../package": "src/package/esm.js",
+        "../suffix": "<not found>",
+        "..": "src.ts",
+        "../slash": "src/slash.ts",
+        "../slash/": "src/slash/index.ts"
+      }
+    },
+    "paths, baseUrl, rootDirs, imports and the package's own name": {
+      "src/main.js": {
+        "@/a": "src/a.ts",
+        "virtual:thing": "src/virtual/thing.js",
+        "@exact": "src/exact.ts",
+        "aliased": "src/a.ts",
+        "./only": "generated/only.ts",
+        "./slash/": "src/slash.ts",
+        "base": "base.js",
+        "src/a": "src/a.ts",
+        "#internal": "src/internal.d.ts",
+        "#typed": "src/typed.d.ts",
+        "#package": "node_modules/aliased/index.d.ts",
+        "#fallback": "src/a.ts",
+        "#missing": "<not found>",
+        "myself": "src/internal.d.ts",
+        "myself/a": "src/a.ts",
+        "myself/b": "<not found>",
+        "dependency/paths": "node_modules/dependency/paths.js",
+        "dependency/base-url": "node_modules/dependency/base-url.js"
+      },
+      "node_modules/dependency/paths.js": {
+        "@/a": "<not found>"
+      },
+      "node_modules/dependency/base-url.js": {
+        "base": "node_modules/base/index.js"
+      }
+    },
+    "the entry of a package: the fields that Angular's packages have": {
+      "main.js": {
+        "fesm2020": "node_modules/fesm2020/fesm2020.js",
+        "fesm2015": "node_modules/fesm2015/fesm2015.js",
+        "esm2020": "node_modules/esm2020/esm2020.js",
+        "es2020": "node_modules/es2020/es2020.js",
+        "typings-gone": "node_modules/typings-gone/fesm.js",
+        "order": "node_modules/order/fesm2015.js"
+      }
+    },
+    "@types after paths and baseUrl": {
+      "src/main.js": {
+        "foo": "typings/foo.d.ts",
+        "bar": "local/bar/index.d.ts",
+        "nm": "typings/nm.d.ts",
+        "@/a": "typings/__a.d.ts",
+        "base": "@types/base/index.d.ts",
+        "dependency": "node_modules/dependency/index.js"
+      },
+      "node_modules/dependency/index.js": {
+        "foo": "node_modules/foo/index.js",
+        "base": "node_modules/@types/base/index.d.ts"
+      }
+    },
+    "two files of one directory with different projects": {
+      "src/m.js": {
+        "@/x": "a/x.js",
+        "@/only": "a/only.js"
+      },
+      "src/m.spec.js": {
+        "@/x": "b/x.js",
+        "@/only": "<not found>"
+      }
+    },
+    "absolute specifiers": {
+      "src/main.ts": {
+        "<dir>/src/x.js": "src/x.ts",
+        "<dir>/src/data": "src/data.json",
+        "<dir>/src/q": "src/q.js",
+        "<dir>/src/q/": "src/q/index.js",
+        "<dir>/src/package": "src/package/esm.js",
+        "<dir>/src/none": "<not found>"
+      }
+    },
+    "extends: baseUrl of the parent, paths of the child": {
+      "packages/a/src/main.ts": {
+        "@x/one": "pb/lib/one.ts",
+        "@y/one": "pb/lib/one.ts",
+        "bu": "pb/bu.ts",
+        "lib/one": "pb/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/a/m.ts": {
+        "@x/one": "pb/lib/one.ts",
+        "@y/one": "pb/lib/one.ts",
+        "bu": "pb/bu.ts",
+        "lib/one": "pb/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "pb/lib/one.ts",
+        "@y/one": "pb/lib/one.ts",
+        "bu": "pb/bu.ts",
+        "lib/one": "pb/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "extends: paths of the parent, baseUrl of the child": {
+      "packages/a/src/main.ts": {
+        "@x/one": "packages/a/cb/lib/one.ts",
+        "@y/one": "packages/a/cb/lib/one.ts",
+        "bu": "packages/a/cb/bu.ts",
+        "lib/one": "packages/a/cb/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/a/m.ts": {
+        "@x/one": "packages/a/cb/lib/one.ts",
+        "@y/one": "packages/a/cb/lib/one.ts",
+        "bu": "packages/a/cb/bu.ts",
+        "lib/one": "packages/a/cb/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "packages/a/cb/lib/one.ts",
+        "@y/one": "packages/a/cb/lib/one.ts",
+        "bu": "packages/a/cb/bu.ts",
+        "lib/one": "packages/a/cb/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "extends: rootDirs of the parent": {
+      "packages/a/src/main.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "gen/rd.ts"
+      },
+      "packages/a/m.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "extends: ${configDir}": {
+      "packages/a/src/main.ts": {
+        "@x/one": "packages/a/lib/one.ts",
+        "@y/one": "packages/a/cb/lib/one.ts",
+        "bu": "packages/a/cb/bu.ts",
+        "lib/one": "packages/a/cb/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/a/m.ts": {
+        "@x/one": "packages/a/lib/one.ts",
+        "@y/one": "packages/a/cb/lib/one.ts",
+        "bu": "packages/a/cb/bu.ts",
+        "lib/one": "packages/a/cb/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "packages/a/lib/one.ts",
+        "@y/one": "packages/a/cb/lib/one.ts",
+        "bu": "packages/a/cb/bu.ts",
+        "lib/one": "packages/a/cb/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "extends: two files": {
+      "packages/a/src/main.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/a/m.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "references: each project has paths and inherits a baseUrl": {
+      "packages/a/src/main.ts": {
+        "@x/one": "ta/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/b/src/main.ts": {
+        "@x/one": "ta/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "ta/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "references: each project has a baseUrl": {
+      "packages/a/src/main.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/b/src/main.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "<not found>",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "references: only the referencing project has paths": {
+      "packages/a/src/main.ts": {
+        "@x/one": "tb/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "tb/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/b/src/main.ts": {
+        "@x/one": "tb/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "tb/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "tb/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "tb/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    },
+    "references: each project inherits paths and a baseUrl": {
+      "packages/a/src/main.ts": {
+        "@x/one": "packages/a/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "packages/b/src/main.ts": {
+        "@x/one": "packages/a/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      },
+      "src/m.ts": {
+        "@x/one": "packages/a/lib/one.ts",
+        "@y/one": "<not found>",
+        "bu": "node_modules/bu.ts",
+        "lib/one": "node_modules/lib/one.ts",
+        "./rd": "<not found>"
+      }
+    }
+  }
+}

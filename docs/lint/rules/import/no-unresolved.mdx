@@ -14,11 +14,12 @@ deprecated: false
 
 A misspelled path, a file that moved, or a package that isn't installed only fails when you run or bundle the code. This rule looks up each import on disk and reports the ones it can't find.
 
-Paths resolve the way they do in Bun and TypeScript:
+Paths resolve the way `eslint-import-resolver-typescript` resolves them, which is close to Bun and TypeScript:
 
 - A path without an extension is tried with the JavaScript and TypeScript extensions and with `.json`, then as a folder with an `index` file.
 - `./user.js` also finds `./user.ts`.
-- `paths` in your `tsconfig.json` are followed.
+- `paths`, `baseUrl` and `rootDirs` in your `tsconfig.json` are followed. Options that only TypeScript reads, such as `moduleSuffixes`, `typeRoots` and a package's `typesVersions`, aren't.
+- A package is taken from the nearest `node_modules` that has it, whether it has types or not. If its entry is JavaScript and `@types` has the package, the types are taken.
 - Anything after a `?` is ignored.
 - Node.js built-in modules, `bun` and `bun:test` always resolve.
 - `import type` and `export type` aren't checked.

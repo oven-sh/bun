@@ -15,6 +15,8 @@ use crate::process::Status;
 static CHILDREN: AtomicU32 = AtomicU32::new(0);
 /// A Ctrl+C arrived while `CHILDREN > 0` and was left to them.
 static RECEIVED: AtomicBool = AtomicBool::new(false);
+/// How many have been left to children so far.
+static COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Process-lifetime; the handler is inert while no `Child` is alive. Not
 /// inherited by children: a caught signal resets to `SIG_DFL` on exec, and a
@@ -41,6 +43,7 @@ pub fn install() {
 #[cfg(unix)]
 extern "C" fn handler(sig: core::ffi::c_int) {
     if CHILDREN.load(Ordering::SeqCst) > 0 {
+        COUNT.fetch_add(1, Ordering::SeqCst);
         RECEIVED.store(true, Ordering::SeqCst);
         return;
     }
@@ -50,6 +53,7 @@ extern "C" fn handler(sig: core::ffi::c_int) {
 #[cfg(windows)]
 extern "system" fn handler(ctrl_type: bun_sys::windows::DWORD) -> bun_sys::windows::BOOL {
     if ctrl_type == bun_sys::windows::CTRL_C_EVENT && CHILDREN.load(Ordering::SeqCst) > 0 {
+        COUNT.fetch_add(1, Ordering::SeqCst);
         RECEIVED.store(true, Ordering::SeqCst);
         return bun_sys::windows::TRUE;
     }
@@ -73,6 +77,11 @@ impl Drop for Child {
     fn drop(&mut self) {
         CHILDREN.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Changes with each Ctrl+C that is left to the children.
+pub fn count() -> u32 {
+    COUNT.load(Ordering::SeqCst)
 }
 
 /// Whether a Ctrl+C was left to the children since the last call.

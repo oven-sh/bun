@@ -186,7 +186,8 @@ const raiseCtrlC = `
   };
 `;
 
-async function runInTerminal(cmd: string[], cwd: string) {
+/** A command that has not ended after `limit` milliseconds is killed, and with its terminal goes what it started. */
+async function runInTerminal(cmd: string[], cwd: string, limit?: number) {
   let output = "";
   const decoder = new TextDecoder();
   const eof = Promise.withResolvers<void>();
@@ -204,8 +205,16 @@ async function runInTerminal(cmd: string[], cwd: string) {
       exit: () => eof.resolve(),
     },
   });
+  const timer =
+    limit &&
+    setTimeout(() => {
+      proc.kill("SIGKILL");
+      proc.terminal?.close();
+      eof.resolve();
+    }, limit);
   // The last frame of a pseudoconsole comes after the exit of the process.
   const [exitCode] = await Promise.all([proc.exited, eof.promise]);
+  clearTimeout(timer);
   proc.terminal?.close();
   output += decoder.decode();
   return { text: Bun.stripANSI(output), exitCode, signalCode: proc.signalCode };
@@ -308,6 +317,62 @@ test.concurrent("Ctrl+C in $(...) does not run the command that the word belongs
   } else {
     expect(signalCode).toBe("SIGINT");
   }
+});
+
+// The shell opens a FIFO itself and waits until the other end is opened, so it starts `last.js` only after the Ctrl+C.
+test.concurrent.skipIf(isWindows)(
+  "Ctrl+C while the commands of a pipeline are being started ends the pipeline (--shell=bun)",
+  async () => {
+    using dir = tempDir("run-ctrl-c-pipeline-start", {
+      "package.json": JSON.stringify({
+        name: "t",
+        scripts: { go: "bun child.js | cat < fifo | bun last.js; echo after" },
+      }),
+      "child.js": `${raiseCtrlC}
+        process.once("SIGINT", () => {
+          require("fs").openSync("fifo", "w");
+          process.kill(process.pid, "SIGINT");
+        });
+        setInterval(() => {}, 1000);
+        raiseCtrlC();
+      `,
+      "last.js": `require("fs").writeFileSync("last-ran", "");`,
+    });
+    expect(spawnSync(["mkfifo", join(String(dir), "fifo")]).exitCode).toBe(0);
+    const { text, signalCode } = await runInTerminal([bunExe(), "run", "--shell=bun", "go"], String(dir), 30_000);
+    expect(text.split(/\r?\n/)).not.toContain("after");
+    expect(existsSync(join(String(dir), "last-ran"))).toBe(false);
+    expect(signalCode).toBe("SIGINT");
+  },
+);
+
+test.concurrent("a pipeline whose last command handles Ctrl+C goes on (--shell=bun)", async () => {
+  using dir = tempDir("run-ctrl-c-pipeline-handled", {
+    "package.json": JSON.stringify({
+      name: "t",
+      scripts: { go: "bun child.js | bun last.js; echo after" },
+    }),
+    "child.js": `${raiseCtrlC}
+      const { existsSync } = require("fs");
+      const timer = setInterval(() => {
+        if (!existsSync("listening")) return;
+        clearInterval(timer);
+        setInterval(() => {}, 1000);
+        raiseCtrlC();
+      }, 1);
+    `,
+    "last.js": `
+      process.on("SIGINT", () => {
+        console.log("handled");
+        process.exit(0);
+      });
+      setInterval(() => {}, 1000);
+      require("fs").writeFileSync("listening", "");
+    `,
+  });
+  const { text, exitCode } = await runInTerminal([bunExe(), "run", "--shell=bun", "go"], String(dir), 30_000);
+  expect(text.split(/\r?\n/)).toEqual(expect.arrayContaining(["handled", "after"]));
+  expect(exitCode).toBe(0);
 });
 
 // A signal that arrives before `bun run` knows the script's pid is forwarded once the spawn returns.

@@ -24,6 +24,7 @@ template<Home home = IN_HEAP> INLINE V slice_of(V s, i64 from, i64 to) {
 }
 
 OUTLINE V long_concat(u64 count, P* pieces, u64 length, u32 wide) {
+  for (P s : std::span(pieces, count)) if (is_whole_sum(s, length)) return P_V(s);
   // One that goes on growing needs a buffer.
   auto grows = [&](P s) { return 2 * LEN(s) > length && (EXTRA(s) & VIEW ? is_rope(s) || EXTRA(R_P(OWNER(s))) & BUFFER : HEADER(s) & IS_PILED && top_of(LONG_TEXTS) > 2); };
   // Nothing tells whether it gets read there, so now and then one is a rope.
@@ -63,6 +64,30 @@ static V part_owned_add(V a, V b) {
   P out = take_text(LEN(a) + LEN(b), 0);
   return copy_chunks(out + 16, DATA(a), LEN(a)), copy_chunks(out + 16 + LEN(a), DATA(b), LEN(b)), P_V(out);
 }
+
+// A row of additions. A concatenation copies all but its longest operand, so long texts are added one by one after all, which may share them.
+INLINE B is_long_sum(u64 length, u32 wide) { return UNLIKELY(length << wide > MAX_COPIED) && length < MAX_LENGTH; }
+template<auto add> OUTLINE V sum_in_steps(V count, V texts) {
+  V *operands = (V*)texts, sum = *operands;
+  for (u64 n = 1; n < count - 1; n++) sum = add_texts(sum, operands[n]);
+  return add(sum, operands[count - 1]);
+}
+template<auto add, typename... Values> OUTLINE V sum_in_steps_of(Values... values) {
+  V texts[] = { values... };
+  return sum_in_steps<add>(sizeof...(values), (V)texts);
+}
+template<auto add, auto at_once> static V sum_of_list(V count, V texts) {
+  u64 length = narrow_length(count, (P*)texts);
+  if (is_long_sum(length % ANY_WIDE, length / ANY_WIDE)) TAIL sum_in_steps<add>(count, texts);
+  TAIL at_once(count, texts);
+}
+template<auto add, auto at_once, typename... Values> static V sum_of(Values... values) {
+  if (is_long_sum(((u64)LEN(values) + ...), (IS_WIDE(values) | ...))) TAIL sum_in_steps_of<add>(values...);
+  TAIL at_once(values...);
+}
+constexpr auto part_sum = sum_of_list<part_add, part_concat>, part_owned_sum = sum_of_list<part_owned_add, part_owned_concat>;
+constexpr auto part_sum3 = sum_of<part_add, part_concat3, V, V, V>, part_owned_sum3 = sum_of<part_owned_add, part_owned_concat3, V, V, V>;
+constexpr auto part_sum4 = sum_of<part_add, part_concat4, V, V, V, V>, part_owned_sum4 = sum_of<part_owned_add, part_owned_concat4, V, V, V, V>;
 
 // An append to a variable. "own" is where its frame has the string that nothing else has, or a hole. See src/parts/appends.ts.
 INLINE B takes_more(P s, u64 more) {

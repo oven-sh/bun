@@ -334,12 +334,14 @@ static P date_text(f64 time) {
   return s;
 }
 // Of ASCII. Infinity if the time is local, unless that is expected.
-// What "toISOString" makes, or NaN.
+// What "toISOString" makes, also without the milliseconds or without the time. Or NaN.
 INLINE f64 usual_date(P s) {
   constexpr char form[] = "0000-00-00T00:00:00.000Z";
-  if (LEN(s) != 24) return NAN;
+  if (LEN(s) != 10 && ((LEN(s) != 20 && LEN(s) != 24) || DATA(s)[LEN(s) - 1] != 'Z')) return NAN;
   u32 fields[8] = {}, *field = fields;
-  for (u32 n = 0; n < 24; n++) {
+#pragma unroll
+  for (u32 n = 0; n < 23; n++) {
+    if ((n == 10 && LEN(s) == 10) || (n == 19 && LEN(s) == 20)) break;
     u8 digit = DATA(s)[n] - form[n];
     if (digit > (form[n] == '0' ? 9 : 0)) return NAN;
     form[n] == '0' ? (void)(*field = 10 * *field + digit) : (void)field++;
@@ -351,10 +353,13 @@ INLINE f64 usual_date(P s) {
   i32 days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day - 719469;
   return days * 864e5 + ((hour * 60 + minute) * 60 + second) * 1e3 + rest;
 }
+static f64 parsed_date(P s, B& is_local) {
+  f64 time = usual_date(s);
+  return is_local = false, time == time ? time : v8::ParseDateTimeString((u8*)CHARS(s), LEN(s), is_local);
+}
 static f64 date_parse(P s, B expects_local) {
-  if (f64 time = usual_date(s); time == time) return time;
-  B is_local = false;
-  f64 time = v8::ParseDateTimeString((u8*)CHARS(s), LEN(s), is_local);
+  B is_local;
+  f64 time = parsed_date(s, is_local);
   return time != time ? NAN : is_local > expects_local ? INFINITY : time;
 }
 static P sys_directory(void) {

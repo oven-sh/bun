@@ -56,6 +56,8 @@ import type { Description, Withdrawal } from "./worker";
 const MAX_WORD = 80;
 /** A search only touches a little of a longer one. */
 const MAX_HOT_PATTERN = 4096;
+/** Of the patterns that are only guessed, and of all their texts. Even a short one takes kilobytes of code. */
+const [MAX_GUESSES, MAX_GUESSED_LENGTH] = [256, 2 ** 16];
 /** Of the batches that one process assembles. */
 const MAX_COST = 2 ** 18;
 /** Columns overlap, and are so many entries apart. As bytes, that has to be a multiple of COLUMN_ABSENT + 1. */
@@ -120,6 +122,9 @@ export class Linker {
   #image!: ShapedImage;
   #sections = "";
   #patterns = new Map<string, CompiledPattern>();
+  /** The names of those that are expected to be made at run time, and the ones among them that no literal has. */
+  #expected: string[] = [];
+  #onlyExpected = new Set<string>();
   /** The codes of the patterns that may get matchers, with where their addresses go. */
   #codes = new Map<Int32Array, number>();
   /** Where the addresses of their matchers also go. */
@@ -211,7 +216,8 @@ export class Linker {
     if (this.#profile && !front.options.without?.includes("leads")) this.#counters = countersFor(front.source.length);
     for (const name of FIXED_LINKS) this.#need(name.replaceAll("$$", HIDDEN), 0);
     for (const id of front.starts) this.#need(`f${id}`, 0);
-    await this.#take(first, this.#profile?.patterns);
+    this.#expected = this.#profile ? (this.#profile.patterns ?? []) : this.#guessedPatterns();
+    await this.#take(first, this.#expected);
     this.#withdraw(await front.withdrawals);
     await this.#awaitPrelude();
     this.#image = new ShapedImage(this.prelude.image);
@@ -232,7 +238,15 @@ export class Linker {
     if (entries) saveProfile(path, this.#profile!, await entries);
     return true;
   }
-  /** "recorded" are the patterns that were made at run time. */
+  #guessedPatterns() {
+    const { record, without } = this.front.options;
+    // A recording only notes the patterns that it does not have.
+    if (record || without?.includes("patterns")) return [];
+    let length = 0;
+    const names = [...this.front.guessedPatterns].sort((a, b) => a.length - b.length);
+    return names.slice(0, MAX_GUESSES).filter(name => (length += name.length) <= MAX_GUESSED_LENGTH);
+  }
+  /** "recorded" are the patterns that are made at run time. */
   async #take(round: AsyncGenerator<CompiledPart>, recorded: string[] = []) {
     const [{ front }, first] = [this, this.#addresses.length];
     const compiling: Promise<void>[] = [];
@@ -258,6 +272,7 @@ export class Linker {
     // Those come behind the literals, which get matchers first.
     const last =
       recorded.length && this.#groups.reduce((a, b) => (b < BUILT && this.#placeOf(b) > this.#placeOf(a) ? b : a), 0);
+    for (const name of recorded) if (!this.#numbers.has("r" + name)) this.#onlyExpected.add("r" + name);
     for (const name of recorded) this.#need("r" + name, name.length > MAX_HOT_PATTERN ? UNUSED : last);
     const groups = new Uint16Array(this.#groups.slice(first)).map((group, n) => {
       const name = this.#names[first + n];
@@ -303,15 +318,17 @@ export class Linker {
   async #awaitPrelude() {
     const { front } = this;
     const { record, without } = front.options;
-    const busyInYarr = new Set<Int32Array>();
+    const preferred = new Set<Int32Array>();
     for (const n of without?.includes("patterns") ? [] : this.#links.flatMap(({ r }) => r ?? [])) {
       const { code, source } = this.#patterns.get(this.#names[n].slice(1))!;
       if (!code || (this.#profile && this.#groups[n] === UNUSED)) continue;
       this.#codes.set(code, 0);
-      if (this.#marked(Bun.hash.crc32(Buffer.from(source, "utf16le"))) !== UNUSED) busyInYarr.add(code);
+      const isBusyInYarr = this.#marked(Bun.hash.crc32(Buffer.from(source, "utf16le"))) !== UNUSED;
+      // A guess takes no matcher from a literal.
+      if (this.#profile ? isBusyInYarr : !this.#onlyExpected.has(this.#names[n])) preferred.add(code);
     }
     const codes = [...this.#codes.keys()];
-    const areBusy = codes.map(code => this.#marked(hashOfPattern(code)) !== UNUSED || busyInYarr.has(code));
+    const areBusy = codes.map(code => this.#marked(hashOfPattern(code)) !== UNUSED || preferred.has(code));
     this.#matchers = front.assistant.ask("lowerMatchers", codes, !!record, areBusy, this.#sharesSets);
     this.#matchers.catch(() => {});
 
@@ -321,8 +338,7 @@ export class Linker {
     const keys = this.#keys();
     this.prelude = await front.dataOfPrelude(this.#named("p"), keys.has, keys.all, recording?.laneSize);
     // It is found by its source as the program spells that.
-    for (const name of this.#profile?.patterns ?? [])
-      this.#patterns.get(name)!.source = name.slice(name.indexOf("/") + 1);
+    for (const name of this.#expected) this.#patterns.get(name)!.source = name.slice(name.indexOf("/") + 1);
     progress(`has the prelude and ${this.#patterns.size} patterns`);
   }
 
@@ -755,7 +771,7 @@ export class Linker {
   /** For "re_recorded" of patterns.h: a count, the hashes or lengths of the sources in ascending order, and the patterns. */
   #recordedPatterns() {
     const keyOf = ({ source }: CompiledPattern) => (source.length > 8192 ? source.length : hashOf(source));
-    const hashes = new Map(this.#profile?.patterns?.map(name => [name, keyOf(this.#patterns.get(name)!)]));
+    const hashes = new Map(this.#expected.map(name => [name, keyOf(this.#patterns.get(name)!)]));
     const names = [...hashes.keys()].sort((a, b) => hashes.get(a)! - hashes.get(b)!);
     return this.#image.array([
       names.length,

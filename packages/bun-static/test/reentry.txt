@@ -6,6 +6,7 @@ element define_all_counted: the same.
 element dyn_frames: the program cannot reach the list.
 argument dyn_tail_loop: the same.
 element call_import: the same.
+element named_match: the same, for the new match and for the names of its groups.
 pointer run: nor the instructions and constants of a unit.
 argument construct: only another target can run code, and then it passes a copy.
 argument run: the instructions that read them come first. evaluator/mixed.js tests that.

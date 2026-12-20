@@ -3934,7 +3934,7 @@ export class PartEmitter {
       case "closure":
         return this.#closure(i, args, instrs[position + 1]);
       case "concat":
-        return this.#construct("concat", args);
+        return this.#construct(i.x === "+" ? "sum" : "concat", args);
 
       case "not":
         return this.#made(this.#not(this.#truthy(a, 1 - this.#shareOfResult())), "B");
@@ -3960,9 +3960,10 @@ export class PartEmitter {
           this.#isWarm ? this.#either("i", need => (need(this.#isNumber(a)), itself()), slowly) : slowly(),
         );
       }
-      case "tostring":
+      case "tostring": {
         if (a.type === STRING) return a;
-        if (!this.#isWarm || !seems(a, SEEN.string)) return this.#made(this.#stub(i.op, a));
+        const slowly = () => this.#stub(i.x === "+" ? "addend" : "tostring", a);
+        if (!this.#isWarm || !seems(a, SEEN.string)) return this.#made(slowly());
         return this.#made(
           this.#either(
             "i",
@@ -3970,9 +3971,10 @@ export class PartEmitter {
               const line = (this.#needReference(a, need, TAGS.string), this.#as(a, "V"));
               return (this.ledger.strings.add(this.lines.length), line);
             },
-            () => this.#stub(i.op, a),
+            slowly,
           ),
         );
+      }
       case "has": {
         const key = !i.x && this.#count >= WARM && nameIn(b);
         const facts = key && key !== "length" && key !== "lastIndex" && this.around.profile!.factsOf(i, key);

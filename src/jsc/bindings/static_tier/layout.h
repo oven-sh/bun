@@ -77,7 +77,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
 #define FROM_FIVE(Y, X, name) Y(X, name##5) Y(X, name##6) Y(X, name##7) Y(X, name##8) Y(X, name##9) Y(X, name##10)
 #define OWNED_RESULTS(Y, X) \
-  Y(X, owned_add) Y(X, owned_concat) Y(X, owned_concat2) Y(X, owned_concat3) Y(X, owned_concat4) Y(X, owned_clone) Y(X, owned_iterate) \
+  Y(X, owned_add) Y(X, owned_concat) Y(X, owned_concat2) Y(X, owned_concat3) Y(X, owned_concat4) Y(X, owned_sum) Y(X, owned_sum3) Y(X, owned_sum4) Y(X, owned_clone) Y(X, owned_iterate) \
   Y(X, owned_slice) Y(X, owned_substring) Y(X, owned_trim) Y(X, owned_lower_case) Y(X, owned_upper_case) Y(X, owned_array_new) Y(X, owned_filled) Y(X, owned_take_rest) \
   Y(X, owned_stringify) Y(X, owned_array_splice) Y(X, owned_array_flat) Y(X, owned_array_concat) Y(X, owned_array_slice) Y(X, owned_array_join) Y(X, owned_array_from) Y(X, owned_array_entries) Y(X, owned_map) Y(X, owned_filter) \
   Y(X, owned_flat_map) Y(X, owned_sealed_map1) Y(X, owned_sealed_filter1) Y(X, owned_sealed_flat_map1) Y(X, owned_to_object) Y(X, owned_keys) Y(X, owned_values) Y(X, owned_from_entries) \
@@ -109,7 +109,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, copy_elements) Y(X, has) Y(X, delete) Y(X, instanceof) Y(X, create) Y(X, instance) Y(X, prototype) Y(X, member) Y(X, get_for) Y(X, spread) Y(X, append) \
   Y(X, truthy) Y(X, kind) Y(X, typeof) Y(X, seq) Y(X, leq) Y(X, lt) Y(X, le) Y(X, gt) Y(X, ge) Y(X, add) Y(X, sub) Y(X, mul) Y(X, div) Y(X, mod) Y(X, pow) \
   Y(X, and) Y(X, or) Y(X, xor) Y(X, shl) Y(X, sar) Y(X, shr) Y(X, increment) Y(X, decrement) Y(X, negate) Y(X, invert) Y(X, tonumber) Y(X, tonumeric) Y(X, tostring) \
-  Y(X, extend_text) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
+  Y(X, addend) Y(X, sum) Y(X, sum3) Y(X, sum4) Y(X, extend_text) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
   Y(X, concat2) Y(X, concat3) Y(X, concat4) Y(X, concat) Y(X, iterate) Y(X, next) Y(X, next_pair) Y(X, close) Y(X, abandon) Y(X, take) Y(X, taken) Y(X, await) Y(X, await_step) Y(X, awaited) Y(X, go_on) Y(X, forget) \
   Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
   Y(X, shared_pattern) Y(X, noting_set_computed) Y(X, native_with) Y(X, get_builtin) \
@@ -124,6 +124,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, expect) Y(X, step) Y(X, end_step) Y(X, reveal) Y(X, variable) Y(X, checked_variable) Y(X, declare) Y(X, at_run_time) Y(X, use_function) Y(X, note_store) \
   Y(X, bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed)
 #define PART_FUNCTION(X, name, ...) X(part_##name, writes)
+#define DATE_SHORTCUTS(Y, X, name, field) \
+  Y(X, get_##name, "Date#get" field) Y(X, get_utc_##name, "Date#getUTC" field) Y(X, set_##name, "Date#set" field) Y(X, set_utc_##name, "Date#setUTC" field)
 // The functions of the prelude that have direct code in builtins.h. "#" stands for ".prototype.".
 #define SHORTCUTS(Y, X) \
   Y(X, function_call, "Function.prototype.call") Y(X, function_apply, "Function.prototype.apply") Y(X, reflect_apply, "Reflect.apply") \
@@ -164,6 +166,14 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, then, "Promise#then") Y(X, async_next, "AsyncGenerator#next") Y(X, async_yield, "METHODS.yield") Y(X, async_sent, "METHODS.sent") \
   Y(X, async_returns, "METHODS.returns") Y(X, async_mode, "METHODS.mode") Y(X, async_given, "METHODS.given") Y(X, filled, "filled") Y(X, take_rest, "takeRest") \
   Y(X, sqrt, "Math.sqrt") Y(X, trunc, "Math.trunc") Y(X, sin, "Math.sin") Y(X, cos, "Math.cos") Y(X, exp, "Math.exp") Y(X, log, "Math.log") Y(X, raise, "Math.pow") \
+  DATE_SHORTCUTS(Y, X, year, "FullYear") DATE_SHORTCUTS(Y, X, month, "Month") DATE_SHORTCUTS(Y, X, day, "Date") DATE_SHORTCUTS(Y, X, hours, "Hours") \
+  DATE_SHORTCUTS(Y, X, minutes, "Minutes") DATE_SHORTCUTS(Y, X, seconds, "Seconds") DATE_SHORTCUTS(Y, X, milliseconds, "Milliseconds") \
+  Y(X, get_weekday, "Date#getDay") Y(X, get_utc_weekday, "Date#getUTCDay") Y(X, get_time, "Date#getTime Date#valueOf") Y(X, set_time, "Date#setTime") \
+  Y(X, get_zone_offset, "Date#getTimezoneOffset") Y(X, date_new, "Date") Y(X, date_utc, "Date.UTC") Y(X, parse_date, "Date.parse") \
+  Y(X, iso_text, "Date#toISOString") Y(X, date_json, "Date#toJSON") \
+  Y(X, tan, "Math.tan") Y(X, asin, "Math.asin") Y(X, acos, "Math.acos") Y(X, atan, "Math.atan") Y(X, atan2, "Math.atan2") Y(X, log2, "Math.log2") Y(X, log10, "Math.log10") \
+  Y(X, hypot, "Math.hypot") Y(X, sign, "Math.sign") Y(X, random, "Math.random") Y(X, to_number, "Number") Y(X, parse_float, "parseFloat") Y(X, is_safe, "Number.isSafeInteger") \
+  Y(X, from_point, "String.fromCodePoint") Y(X, collate, "String#localeCompare") Y(X, search, "String#search") Y(X, match_all, "String#matchAll") Y(X, object_create, "Object.create") Y(X, buffer_text, "Buffer#toString") \
   Y(X, get_i8, "DataView#getInt8") Y(X, get_u8, "DataView#getUint8") Y(X, get_i16, "DataView#getInt16") Y(X, get_u16, "DataView#getUint16") \
   Y(X, get_i32, "DataView#getInt32") Y(X, get_u32, "DataView#getUint32") Y(X, get_f32, "DataView#getFloat32") Y(X, get_f64, "DataView#getFloat64") \
   Y(X, set_i8, "DataView#setInt8") Y(X, set_u8, "DataView#setUint8") Y(X, set_i16, "DataView#setInt16") Y(X, set_u16, "DataView#setUint16") \
@@ -212,6 +222,10 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(index_prototype, "pIndexSteps.prototype") X(entries_text, "sentries") X(path_shape, "kroot dir base ext name") X(split_symbol, "pSymbol.split") X(spreadable_symbol, "pSymbol.isConcatSpreadable") X(regexp_split, "pRegExp.prototype[Symbol.split]") \
   X(protocol_keys, "k$$iterator $$next $$last") X(protocol_prototype, "pProtocolSteps.prototype") X(done_key, "sdone") X(view_values, "pTypedArray#values") \
   X(taker_keys, "k$$steps $$more") X(taker_prototype, "pTaker.prototype") \
+  X(date_prototype, "pDate.prototype") X(date_keys, "k$$time") X(date_to_primitive, "pDate.prototype[Symbol.toPrimitive]") X(date_value_of, "pDate#valueOf") \
+  X(iso_text, "pDate#toISOString") X(to_primitive_symbol, "pSymbol.toPrimitive") X(value_of_key, "svalueOf") X(iso_text_key, "stoISOString") \
+  X(search_symbol, "pSymbol.search") X(regexp_search, "pRegExp.prototype[Symbol.search]") X(utf_8_text, "sutf-8") X(latin1_text, "slatin1") X(hex_text, "shex") X(hex_digits, "s0123456789abcdef") \
+  X(matches_prototype, "pMatchSteps.prototype") X(matches_next, "pMatchSteps#next") X(matches_keys, "k$$searched $$subject $$from $$regexp") \
   X(environment_handler, "pENVIRONMENT_HANDLER") X(shape_places, "T") \
   X(status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs") X(follower, "qfollower 3 0") X(arrival, "qarrival 3 0") \
   X(exact_status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs atimeNs mtimeNs ctimeNs birthtimeNs") \
@@ -223,7 +237,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 
 #define RUNTIME_FUNCTIONS(X) \
   SEALED_METHODS(SEALED_METHOD, X) WALKS(SEALED_WALK, X) \
-  PART_FUNCTIONS(PART_FUNCTION, X) SHORTCUTS(PART_FUNCTION, X) X(dyn_table, writes) X(dyn_trace, writes) X(dyn_matched, writes) X(dyn_latest_match, writes) X(dyn_disabled_storage, writes) \
+  PART_FUNCTIONS(PART_FUNCTION, X) SHORTCUTS(PART_FUNCTION, X) X(dyn_table, writes) X(dyn_trace, writes) X(dyn_matched, writes) X(dyn_latest_match, writes) X(dyn_sets_zone, writes) X(dyn_disabled_storage, writes) \
   X(dyn_context, writes) X(dyn_enter, writes) X(dyn_pass_context, writes) X(dyn_run_jobs, writes) X(dyn_stop_jobs, writes) X(dyn_distrust_species, writes) X(dyn_gather, writes) X(dyn_promise_for, writes) X(dyn_trust_promises, writes) X(forget_everything, writes) \
   X(sys_start_wasm, writes) X(wasm_is_engine_due, writes) X(wasm_new_memory, writes) X(wasm_pages, writes) X(wasm_grow_memory, writes) X(wasm_init_memory, writes) X(wasm_open_window, writes) X(wasm_leave_window, writes) X(wasm_show_memory, writes) \
   X(wasm_new_table, writes) X(wasm_grow_table, writes) X(wasm_element, writes) X(wasm_function_index, writes) X(wasm_set_element, writes) X(wasm_share_table, writes) X(wasm_next_change, writes) X(wasm_new_global, writes) \

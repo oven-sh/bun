@@ -949,13 +949,15 @@ const HOST = {
     toString: function toString(encoding, start, end) {
       if (!$is(this, "typed"))
         return $is(this, "host") ? textOnly(forward(toString, this, encoding, start, end)) : badReceiver(undefined);
-      const from = clamp(start, this.length);
-      return textOfBytes(
-        this,
-        from,
-        $max(from, clamp(end === undefined ? this.length : end, this.length)),
-        `${encoding ?? "utf8"}`,
-      );
+      const length = this.length;
+      if (!length) return "";
+      const name = `${encoding === undefined ? "utf8" : encoding}`;
+      // An unknown encoding is refused before the positions are converted.
+      if (typeof start === "object" || typeof end === "object") textOfBytes(this, 0, 0, name);
+      const first = start === undefined ? 0 : +start;
+      const from = clamp(first, length);
+      const to = clamp(end === undefined || first > length ? length : end, length);
+      return textOfBytes(this, from, $max(from, to), name);
     },
     [Symbol.toStringTag]: "Uint8Array",
     indexOf: bufferSearch(1, at => at),

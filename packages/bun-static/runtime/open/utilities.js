@@ -42,7 +42,7 @@ function newPattern(source, flags) {
 function finishPattern(pattern) {
   "use shared";
   if (pattern.error !== NOT_COMPILED) return;
-  const [source, flags] = [sourceForYarr(pattern), pattern.flags];
+  const [source, flags] = [sourceForYarr(pattern), textOnly(pattern.flags)];
   const code = new Int32Array(7 + (source.length >> 1));
   if (!$c_re_compile(code, source, flags))
     throw new SyntaxError("Invalid regular expression: regular expression too large");
@@ -52,7 +52,7 @@ function finishPattern(pattern) {
   if (at < 0) return;
   const compiler = new PatternCompiler(source, flags);
   compiler.findGroups();
-  compiler.names.forEach((name, n) => name.includes("\\") && (compiler.names[n] = ask("this group name", name)));
+  forEachName(compiler.names, (name, n) => name.includes("\\") && (compiler.names[n] = ask("this group name", name)));
   if (compiler.names.length) pattern.names = compiler.names;
 }
 

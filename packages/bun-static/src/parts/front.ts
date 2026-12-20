@@ -88,6 +88,8 @@ export class Front {
   #needs!: Needs;
   #values = new Set<string>();
   #unsealed = new Set<string>();
+  /** See sources.ts. */
+  guessedPatterns = new Set<string>();
 
   constructor(
     public source: string,
@@ -138,6 +140,9 @@ export class Front {
       if (part.callsEval && this.options.noBundle) throw new Error("--no-bundle does not take a direct eval");
       for (const code of part.values) this.#values.add(code);
       for (const code of part.unsealed) this.#unsealed.add(code);
+      // Most of the system library never runs.
+      if (ranges[n][0] >= (system?.source.length ?? 0))
+        for (const name of part.patterns) this.guessedPatterns.add(name);
       for (const name of part.helpers) defined.add(name);
       for (const name of part.assumed) if (!defined.has(name)) missing.add(name);
       add(part, ranges[n][1], n === results.length - 1);

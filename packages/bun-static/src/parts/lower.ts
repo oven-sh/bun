@@ -139,6 +139,9 @@ export interface Part {
   branded: [position: number, struct: number][];
 }
 
+/** Each operand takes room in the frame until the last one is there. */
+const MAX_JOINED_SUMS = 11;
+
 export class PartLowering extends OpenLowering {
   captured: Var[] = [];
   /** The one that it constructs. */
@@ -772,7 +775,27 @@ export class PartLowering extends OpenLowering {
     return top ? top.kind === "variable" && top.isAssigned : v.reassigned;
   }
 
+  /** From its first string on, a row of additions makes one string, and none for the steps between. */
+  #joinedSum(n: Node): Reg | undefined {
+    const isText = (e: Node) => typeof e.value === "string" || e.type === "TemplateLiteral";
+    const isSum = (e: Node) => e.type === "BinaryExpression" && e.operator === "+";
+    const sums: Node[] = [];
+    for (let e = n; isSum(e) && sums.length < MAX_JOINED_SUMS; e = e.left) sums.unshift(e);
+    while (sums.length && !isText(sums[0].left) && !isText(sums[0].right)) sums.shift();
+    if (sums.length < 2 || this.part.without.includes("idioms")) return;
+    const textOf = (e: Node, value: Reg) => (isText(e) ? value : this.emit("tostring", [value], "+"));
+    const pieces = [this.expr(sums[0].left)];
+    for (const sum of sums) {
+      const value = this.expr(sum.right);
+      this.node = sum;
+      // Both operands of an addition are evaluated before either is converted.
+      if (sum === sums[0]) pieces[0] = textOf(sum.left, pieces[0]);
+      pieces.push(textOf(sum.right, value));
+    }
+    return this.emit("concat", pieces, "+");
+  }
   override binaryExpression(n: Node): Reg {
+    if (n.operator === "+") return this.#joinedSum(n) ?? super.binaryExpression(n);
     // As a minifier writes it.
     if (n.left.operator !== "typeof" || n.right.value !== "u" || !/^[<>]$/.test(n.operator))
       return super.binaryExpression(n);

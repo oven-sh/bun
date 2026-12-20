@@ -265,6 +265,12 @@ class PatternCompiler {
     this.needsTables = false;
     this.names = [];
   }
+  /** Or -1. */
+  groupNamed(name) {
+    "use shared";
+    for (let n = 0; n < this.names.length; n++) if (this.names[n] === name) return n;
+    return -1;
+  }
   eat(text) {
     "use shared";
     if (this.source.charCodeAt(this.at) !== text.charCodeAt(0)) return false;
@@ -390,7 +396,7 @@ class PatternCompiler {
       const name = this.until(">");
       if (!name || digitValue(name.charCodeAt(0)) < 10) this.invalid();
       if ([...name].some(c => digitValue(c.charCodeAt(0)) > 35 && !"_$".includes(c))) this.error = "this group name";
-      if (this.names.includes(name)) this.error = "duplicate group names";
+      if (this.groupNamed(name) >= 0) this.error = "duplicate group names";
       this.names[group] = name;
     } else if (group && this.eat("?")) {
       const modifiers = this.until(":");
@@ -435,7 +441,7 @@ class PatternCompiler {
       (this.unicode || this.source.includes("(?<")) &&
       this.eat("\\k<");
     if (named || (digit > 0 && digit < 10 && this.eat("\\"))) {
-      const group = named ? this.names.indexOf(this.until(">")) : this.number(10, 9);
+      const group = named ? this.groupNamed(this.until(">")) : this.number(10, 9);
       if (group < 0 || group >= this.groups || this.backward) this.error = "this backreference";
       const again = pair(BACKREF, 2 * group + (!this.flags.includes("i") ? 0 : this.unicode ? FOLDS_POINTS : 1));
       return this.unicode ? pair(BOUNDARY, 2, again) : again;
@@ -517,7 +523,7 @@ class PatternCompiler {
       else if (!this.eat("?")) this.groups++;
       else if (this.eat("<") && !this.eat("=") && !this.eat("!")) {
         const name = this.until(">");
-        if (this.names.includes(name) || name.includes("\\")) this.error = "this group name";
+        if (this.groupNamed(name) >= 0 || name.includes("\\")) this.error = "this group name";
         this.names[this.groups++] = withoutEscapes(name);
       }
     }
@@ -554,8 +560,10 @@ class PatternCompiler {
 
 class Pattern {
   /** The linker of parts has the rest already, so the pages of a code that never runs are not read. */
-  constructor(source, given, code, names, groups, matcher) {
+  constructor(anySource, anyFlags, code, names, groups, matcher) {
     "use shared";
+    // See hasFlag.
+    const [source, given] = [`${anySource}`, `${anyFlags}`];
     const flags = code ? given : [..."dgimsuvy"].filter(flag => given.includes(flag)).join("");
     const compiler = code ? undefined : new PatternCompiler(source, flags);
     this.code = compiler ? instructionsOf(compiler, given) : code;
@@ -697,8 +705,11 @@ const EMOJI_BY_KIND =
   "(?=[^]\\p{Emoji_Modifier})\\p{RGI_Emoji_Modifier_Sequence}|" +
   "(?=\\p{RI})\\p{RGI_Emoji_Flag_Sequence}|\\p{RGI_Emoji_Tag_Sequence}|" +
   "[\\p{Emoji_Presentation}--\\p{RI}]|[^\\0-~\\p{Emoji_Presentation}]\\ufe0f))";
-function sourceForYarr({ source, flags }) {
-  if (!flags.includes("v") || !source.includes(EMOJI) || source.includes("(?<=") || source.includes("(?<!"))
+/** In parts a pattern is dynamic. Without a type, its texts would have the methods that the program has given to strings. */
+const hasFlag = (pattern, flag) => textOnly(pattern.flags).includes(flag);
+function sourceForYarr(pattern) {
+  const source = textOnly(pattern.source);
+  if (!hasFlag(pattern, "v") || !source.includes(EMOJI) || source.includes("(?<=") || source.includes("(?<!"))
     return source;
   let [out, from, depth] = ["", 0, 0];
   for (let at = 0; at < source.length; at += source[at] === "\\" ? 2 : 1) {
@@ -776,10 +787,13 @@ function addCaptures(out, pattern, s, from) {
   for (let n = from; n < pattern.groups; n++) $push(out, capture(s, n));
   return out;
 }
+function forEachName(names, f) {
+  for (let n = 0; n < names.length; n++) if ($hasOwn(names, n)) f(textOnly(names[n]), n);
+}
 function namedCaptures(names, s) {
   "use shared";
   const groups = Object.create(null);
-  names.forEach((name, n) => (groups[name] = capture(s, n) ?? groups[name]));
+  forEachName(names, (name, n) => (groups[name] = capture(s, n) ?? groups[name]));
   return groups;
 }
 function lastMatch(pattern, s) {
@@ -788,12 +802,12 @@ function lastMatch(pattern, s) {
   match.index = $c_re_capture(0);
   match.input = s;
   match.groups = pattern.names && namedCaptures(pattern.names, s);
-  if (!__mentions.indices || !pattern.flags.includes("d")) return match;
+  if (!__mentions.indices || !hasFlag(pattern, "d")) return match;
   const indices = match.map((text, n) =>
     text === undefined ? text : [$c_re_capture(2 * n), $c_re_capture(2 * n + 1)],
   );
   indices.groups = pattern.names && Object.create(null);
-  pattern.names?.forEach((name, n) => (indices.groups[name] ??= indices[n]));
+  if (pattern.names) forEachName(pattern.names, (name, n) => (indices.groups[name] ??= indices[n]));
   match.indices = indices;
   return match;
 }
@@ -939,7 +953,7 @@ const toRegExp = (x, flags) => (x instanceof RegExp ? x : new RegExp(x === undef
 function escapeSource(pattern) {
   "use shared";
   "use rare";
-  const { source } = pattern;
+  const source = textOnly(pattern.source);
   let [out, from, inClass, isEscaped] = ["", 0, false, false];
   for (let n = 0; n < source.length; n++) {
     const c = source.charCodeAt(n);
@@ -989,7 +1003,7 @@ for (const [key, flag] of Object.entries({
 })) {
   implement(RegExp.prototype, {
     get [key]() {
-      return this.$$pattern.flags.includes(flag);
+      return hasFlag(this.$$pattern, flag);
     },
   });
 }

@@ -16,7 +16,7 @@
 #define FIELD(v, n) SLOT(BODY(v), n)
 
 // The shapes of the prelude's MODELS, or that its own stores lead to. The first four are by TableKind.
-static struct { R tables[4], cursor, generator, promise, async_generator, regexp, match, index, data_view, view, array_buffer, text_steps, protocol, taker; } shapes;
+static struct { R tables[4], cursor, generator, promise, async_generator, regexp, match, index, data_view, view, array_buffer, text_steps, protocol, taker, date, matches; } shapes;
 INLINE B has_shape(V v, R shape) { return check_alive(v), V_is_ref(v) && BODY(v)->shape == shape; }
 INLINE V set_field(V o, u64 n, V value) { return part_store(BODY(o)->slots + 8 * n, value); }
 INLINE V boolean(B x) { return 2 + x; }
@@ -30,9 +30,15 @@ INLINE B is_usual(V v) {
 }
 INLINE B is_changeable(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && !list_flags(V_P(v)); }
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
-template<u32 count> INLINE V call(V f, V self, V a = 0, V b = 0, V c = 0, V d = 0) { return state.call = count, DIRECT(f)(f, self, a, b, c, d); }
+// In place of a count that is already in the state.
+constexpr u32 AS_ANNOUNCED = ~0u;
+template<u32 count> INLINE V call(V f, V self, V a = 0, V b = 0, V c = 0, V d = 0) {
+  if (count != AS_ANNOUNCED) state.call = count;
+  return DIRECT(f)(f, self, a, b, c, d);
+}
 // The same for a shortcut that has a frame in stack traces. An instruction that does nothing has its place in SHORTCUT_FRAMES of src/frames.ts.
-enum { REDUCE_FRAME = 10, PROMISE_FRAME, FROM_FRAME, GROUP_FRAME };
+enum { REDUCE_FRAME = 10, PROMISE_FRAME, FROM_FRAME, GROUP_FRAME, REPLACE_FRAME, REPLACE_ALL_FRAME };
+// Takes the result of the call that has just returned.
 template<u32 key> INLINE V in_frame(V result) {
 #if CPU(X86_64)
   if constexpr (!!key) asm volatile(".byte 0x0f, 0x1f, 0x80; .long %c0" : : "i"((i32)(FRAME_MARK | key << 5)) : "memory");
@@ -182,8 +188,18 @@ SHORTCUT(ceil) { NEED(V_is_number(a)); return f64_V(ceil(V_f64(a))); }
 SHORTCUT(round) { NEED(V_is_number(a)); return f64_V(ceil(V_f64(a)) - (ceil(V_f64(a)) - 0.5 > V_f64(a))); }
 SHORTCUT(abs) { NEED(V_is_number(a)); return f64_V(fabs(V_f64(a))); }
 #define X(name) SHORTCUT(name) { NEED(V_is_number(a)); return f64_V(name(V_f64(a))); }
-X(sqrt) X(trunc) X(sin) X(cos) X(exp) X(log)
+X(sqrt) X(trunc) X(sin) X(cos) X(tan) X(asin) X(acos) X(atan) X(exp) X(log) X(log2) X(log10)
 #undef X
+SHORTCUT(atan2) { NEED(V_is_number(a) && V_is_number(b)); return f64_V(atan2(V_f64(a), V_f64(b))); }
+SHORTCUT(hypot) { NEED(state.call == 2 && V_is_number(a) && V_is_number(b)); return f64_V(hypot(V_f64(a), V_f64(b))); }
+SHORTCUT(sign) { NEED(V_is_number(a)); return V_f64(a) < 0 ? f64_V(-1) : V_f64(a) > 0 ? f64_V(1) : a; }
+SHORTCUT(random) { NEED(!is_prebuilding); return f64_V(sys_random()); }
+SHORTCUT(to_number) {
+  NEED(state.call - 1 < 4 && is_simple(a));
+  f64 x = to_number(a);
+  return keep(a), f64_V(x);
+}
+SHORTCUT(is_safe) { return boolean(fabs(V_f64(a)) < 0x1p53 && V_f64(a) == V_i64(a)); }
 SHORTCUT(raise) { NEED(V_is_number(a) && V_is_number(b)); return f64_V(f64_pow(V_f64(a), V_f64(b))); }
 SHORTCUT(is_integer) { return boolean(V_f64(a) - trunc(V_f64(a)) == 0); }
 SHORTCUT(is_nan) { return boolean(V_is_number(a) && V_f64(a) != V_f64(a)); }
@@ -230,7 +246,7 @@ SHORTCUT(take_nothing) { NEED(is_usual(a)); return 0; }
 // So that it may get an owned object. See src/parts/lending.ts.
 SHORTCUT(throw_about) { NEED(!state.call); return 0; }
 // Of strings, for which it cannot show whether the sort is stable.
-MAKER(array_concat) {
+template<Home home> OUTLINE V concat_any(SIX) {
   NEED(is_usual(self) && state.call <= 2);
   u64 count = state.call + 1, length = 0;
   V all[] = { self, a, b };
@@ -244,6 +260,16 @@ MAKER(array_concat) {
     if (!is_usual(v)) ELEMENT(out, LEN(out)++) = v;
     else note_stores(memcpy(DATA(out) + 8 * LEN(out), DATA(v), 8 * LEN(v)), 8 * LEN(v)), LEN(out) += LEN(v);
   return out;
+}
+MAKER(array_concat) {
+  B is_short = state.call == 1 && is_plain_list(self) && is_plain_list(a) && (u64)LEN(self) + LEN(a) <= 28;
+  if (!is_short || UNLIKELY(look(self, parts.spreadable_symbol))) TAIL concat_any<home>(f, self, a, b, c, d);
+  V out = new_list<home>(LEN(self) + LEN(a));
+  P to = DATA(out);
+  for (V list : { self, a })
+#pragma clang loop unroll(disable) vectorize(disable)
+    for (P from = DATA(list), end = from + 8 * LEN(list); from < end; from += 8, to += 8) UNTYPED(V, to) = UNTYPED(V, from);
+  return LEN(out) = LEN(self) + LEN(a), out;
 }
 // By a comparator that only subtracts, which is not called. Without NaN and -0, numbers that tie cannot be told apart.
 OUTLINE V sort_numbers(SIX) {
@@ -312,14 +338,19 @@ MAKER(array_slice) {
   V out = list_of<home>(count, DATA(self) + 8 * from);
   return keep(self), out;
 }
-// Only removes, and moves few.
+// Only adds two, and moves few.
 MAKER(array_splice) {
-  NEED(state.call - 1 < 2 && is_plain_list(self) && V_is_number(a) && is_position(b));
+  NEED(state.call - 1 < 4 && is_plain_list(self) && V_is_number(a) && is_position(b));
   u64 from = relative(a, LEN(self), 0), count = state.call == 1 ? LEN(self) - from : clamped(b, LEN(self) - from, 0), rest = LEN(self) - from - count;
   NEED(rest <= 64 && count <= 1024);
-  V out = new_list<home>(count);
-  copy_bytes(DATA(out), DATA(self) + 8 * from, 8 * (LEN(out) = count));
-  return note_stores(memmove(DATA(self) + 8 * from, DATA(self) + 8 * (from + count), 8 * rest), 8 * rest), LEN(self) -= count, out;
+  u64 added = i64_max(state.call - 2, 0);
+  if (added) release_region(), array_reserve(V_P(self), from + added + rest, 8);
+  V out = added ? new_list(count) : new_list<home>(count);
+  P at = DATA(self) + 8 * from;
+  copy_bytes(DATA(out), at, 8 * (LEN(out) = count));
+  memmove(at + 8 * added, at + 8 * count, 8 * rest);
+  if (added) UNTYPED(V, at + 8 * (added - 1)) = d, UNTYPED(V, at) = c;
+  return note_stores(at, 8 * (added + rest)), LEN(self) = from + added + rest, out;
 }
 MAKER(array_flat) {
   NEED(is_usual(self) && (!a || a == f64_V(1)));
@@ -347,6 +378,20 @@ template<B wants_index> OUTLINE V array_search_any(SIX) {
     if (V item = ELEMENT(self, n); is_unique ? item == a : wants_index ? part_seq(a, item) : same_value_zero(a, item)) return wants_index ? f64_V(n) : 3;
   return wants_index ? f64_V(-1) : 2;
 }
+// Latin-1 that takes one chunk.
+INLINE B is_word(V v) { return is_text(v) && LEN(v) - 1 < sizeof(Chunk) && !IS_WIDE(v); }
+// They have the same length.
+INLINE B is_same_word(V a, V b) { return !hits_of((Chunk)(CHUNK(DATA(a)) != CHUNK(DATA(b))) & first_bytes(LEN(b))); }
+template<B wants_index> OUTLINE V array_search_word(SIX) {
+  if (UNLIKELY(!is_word(a))) TAIL array_search_any<wants_index>(f, self, a, b, c, d);
+#pragma nounroll
+  for (u32 n = 0; n < LEN(self); n++)
+    if (V item = ELEMENT(self, n); is_text(item) && LEN(item) == LEN(a)) {
+      if (UNLIKELY(IS_WIDE(item))) TAIL array_search_any<wants_index>(f, self, a, b, c, d);
+      if (is_same_word(item, a)) return wants_index ? f64_V(n) : 3;
+    }
+  return wants_index ? f64_V(-1) : 2;
+}
 // A string is mostly one of the image, among others of the image.
 template<B wants_index> static V array_search(SIX) {
   if (UNLIKELY(!is_plain_list(self) || !V_is_ref(a) || b || LEN(self) > 64)) TAIL array_search_any<wants_index>(f, self, a, b, c, d);
@@ -354,7 +399,7 @@ template<B wants_index> static V array_search(SIX) {
   for (u32 n = 0; n < LEN(self); n++) {
     V item = ELEMENT(self, n);
     if (item == a) return wants_index ? f64_V(n) : 3;
-    if (std::max(item, a) >= HEAP && (SHORT_TAG(a) != STRING_TAG || (V_is_ref(item) && LEN(item) == LEN(a)))) TAIL array_search_any<wants_index>(f, self, a, b, c, d);
+    if (std::max(item, a) >= HEAP && (SHORT_TAG(a) != STRING_TAG || (V_is_ref(item) && LEN(item) == LEN(a)))) TAIL array_search_word<wants_index>(f, self, a, b, c, d);
   }
   return wants_index ? f64_V(-1) : 2;
 }
@@ -415,6 +460,14 @@ template<B is_backward, B wants_index> static V search_buffer(SIX) {
   return wants_index ? i64_V(at) : boolean(at >= 0);
 }
 constexpr auto part_buffer_index_of = search_buffer<false, true>, part_buffer_last_index_of = search_buffer<true, true>, part_buffer_includes = search_buffer<false, false>;
+SHORTCUT(buffer_text) {
+  B is_utf8 = !a || a == parts.utf8_text || a == parts.utf_8_text;
+  NEED((is_utf8 || a == parts.latin1_text || a == parts.hex_text) && has_bytes(self) && (!b || V_f64(b) >= 0) && (!c || V_f64(c) >= 0) && LEN(self) < MAX_LENGTH);
+  i64 from = clamped(b, LEN(self), 0), to = clamped(c, LEN(self), LEN(self));
+  NEED(to - from <= (i64)MAX_SMALL);
+  P text = a == parts.hex_text ? bytes_digits(V_P(self), from, to, R_P(parts.hex_digits), false) : bytes_text(V_P(self), from, to, is_utf8);
+  return keep(self), P_V(text);
+}
 SHORTCUT(buffer_view) {
   NEED(has_bytes(self) && LAYOUT(self + 16) == layout_of(shapes.view, parts.buffer_prototype) && is_position(a) && is_position(b));
   V buffer = SLOT((Body*)(self + 16), 0);
@@ -551,8 +604,15 @@ SHORTCUT(own_keys) { NEED(has_only_listed_names(a)); TAIL part_keys(f, self, a, 
 INLINE B is_next_key(V o, V name) { return V_is_ref(name) && is_record(o) && !is_packed(V_P(o)) && next_listed(PROPERTIES(SHAPE(BODY(o))), SHAPE(BODY(o))->count, name) >= 0; }
 // A pattern has a `lastIndex` and an error a `stack`, although their shapes may not.
 INLINE B may_be_unseen(V key) { return key == parts.last_index_key || key == REALM->stack_key; }
+// The usual test for a plain object asks it for "isPrototypeOf".
+template<B is_method> OUTLINE V search_object_prototype(SIX) {
+  V name = is_method ? a : b;
+  NEED(name < HEAP && is_text(name) && has_key(object_prototype, name));
+  return 3;
+}
 template<B is_method> OUTLINE V search_own(SIX) {
   V o = with_same_keys(is_method ? self : a), name = is_method ? a : b;
+  if (UNLIKELY(o == object_prototype)) TAIL search_object_prototype<is_method>(f, self, a, b, c, d);
   NEED((is_record(o) || (is_tagged(o, FUNCTION_TAG, ARGUMENTS_TAG) && !(dyn_state(o) & (EXOTIC | BUILTIN)))) && (is_text(name) || V_is_number(name) || is_tagged(name, SYMBOL_TAG, SYMBOL_TAG)));
   Key key = own_key(name);
   B is_found = LIKELY(SHORT_TAG(o) < ARRAY_TAG) ? has_key(o, key) : own_flags(V_P(o), key) >= 0;
@@ -586,21 +646,34 @@ SHORTCUT(tagged_text) {
   NEED(text && !recall(body_of(start_of(self)), parts.tag_symbol));
   return text;
 }
-SHORTCUT(get_prototype) { NEED(is_object(a) && !(dyn_state(a) & (EXOTIC | BUILTIN)) && body_of(V_P(a))->proto != parts.steps_prototype); return body_of(V_P(a))->proto ?: 1; }
+SHORTCUT(get_prototype) {
+  if (a == object_prototype) return 1;
+  NEED(is_object(a) && !(dyn_state(a) & (EXOTIC | BUILTIN)) && body_of(V_P(a))->proto != parts.steps_prototype);
+  return body_of(V_P(a))->proto ?: 1;
+}
+SHORTCUT(object_create) { NEED(!b && (a == 1 || is_tagged(a, OBJECT_TAG, OBJECT_TAG))); return P_V(dyn_create(a)); }
 SHORTCUT(freeze) { NEED(is_record(a) ? !is_packed(V_P(a)) : is_plain_list(a)); return dyn_close(V_P(a), READ_ONLY | PERMANENT), a; }
+// It takes one source at a time, and may leave the others to the prelude.
 SHORTCUT(assign) {
-  V keys = with_same_keys(b);
-  NEED(state.call == 2 && is_record(with_same_keys(a)) && is_record(keys) && is_in_order(keys, is_packed(V_P(b)) ? +UNLISTED : ACCESSOR | UNLISTED) && !(SHAPE(BODY(keys))->flags & UNIQUE));
+  V keys = with_same_keys(b), count = state.call;
+  NEED(count - 1 < 4 && is_record(with_same_keys(a)));
+  if (count == 1) return a;
+  if (!V_is_ref(b)) {
+    state.call = count - 1;
+    TAIL part_assign(f, self, a, c, d, 0);
+  }
+  NEED(is_record(keys) && is_in_order(keys, is_packed(V_P(b)) ? +UNLISTED : ACCESSOR | UNLISTED) && !(SHAPE(BODY(keys))->flags & UNIQUE));
   Shape* s = SHAPE(BODY(keys));
   for (u32 n = 0; n < s->count && !*throwing; n++) {
     Key key = PROPERTIES(s)[n].key;
     // A setter may have changed the source.
     if (shape_of(V_P(b)) != s && own_flags(V_P(b), key) & UNLISTED) continue;
     const Field* f = field_of(V_P(b), key);
-    if (V value = f ? list_field(V_P(b), f) : SHAPE(BODY(b)) == s && !is_packed(V_P(b)) ? FIELD(b, n) : get_named(b, key, 0); !*throwing) set_key(a, key, value, false, 0);
+    if (V value = f ? list_field(V_P(b), f) : SHAPE(BODY(b)) == s && !is_packed(V_P(b)) ? FIELD(b, n) : get_named(b, key, 0); !*throwing) set_quickly(a, key, value, false, 0);
   }
   PROPAGATE;
-  return a;
+  state.call = count - 1;
+  TAIL part_assign(f, self, a, c, d, 0);
 }
 // Of a plain object that is being made. Takes the value.
 static void put_member(V o, V name, V value) {
@@ -798,6 +871,12 @@ SHORTCUT(code_at) {
 SHORTCUT(char_at) { NEED(is_text(self) && (u64)V_i64(a) < LEN(self)); return P_V(str_unit(str_lone_code(V_P(self), V_i64(a)))); }
 #define NEED_TEXTS NEED(is_text(self) && is_text(a) && is_position(b))
 SHORTCUT(from_code) { NEED(state.call == 1 && V_is_number(a)); return P_V(str_unit(to_int32(V_f64(a)))); }
+SHORTCUT(from_point) { NEED(state.call == 1 && i64_V((u16)V_i64(a)) == a); return P_V(str_unit(V_i64(a))); }
+SHORTCUT(collate) {
+  i64 order = is_text(self) && is_text(a) && !b && !c && !is_prebuilding ? str_collate(V_P(self), V_P(a), 0) : 2;
+  NEED(order < 2);
+  return i64_V(order);
+}
 template<B wants_index> OUTLINE V find_far(V s, V part, i64 from) {
   i64 at = str_find_any(V_P(s), V_P(part), from);
   return wants_index ? i64_V(at) : boolean(at >= 0);
@@ -860,9 +939,18 @@ SHORTCUT(repeat) {
   return P_V(str_repeat(V_P(self), num_clamp(V_f64(a)) * LEN(self)));
 }
 SHORTCUT(parse_integer) {
+  // The text of such a number has no exponent.
+  if (f64 size = fabs(V_f64(a)); (size >= 1 || a == f64_V(0)) && size < 1e15 && (!b || b == f64_V(10))) return i64_V(V_i64(a));
   i64 value = is_text(a) && is_position(b) ? str_digits(V_P(a), (b ? to_int32(V_f64(b)) : 0) ?: 10) : -1;
   NEED(value >= 0);
   return i64_V(value);
+}
+SHORTCUT(parse_float) {
+  // The text of a number has all of it but the sign of a zero.
+  if (V_is_number(a)) return f64_V(V_f64(a) + 0.0);
+  NEED(is_text(a));
+  f64 x = str_float(V_P(a));
+  return keep(a), f64_V(x);
 }
 SHORTCUT(number_text) {
   NEED(V_is_number(self));
@@ -969,7 +1057,7 @@ SHORTCUT(buffer_from) {
 // Patterns. See "preparePattern" in runtime/open/parts.js.
 
 enum { PATTERN, LAST_INDEX, PATTERN_CODE, PATTERN_FLAGS };
-enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_EXTRAS = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32 };
+enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_INDICES = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32, HAS_NAMES = 64 };
 // An owned string may be gone when RegExp.$1 is read. So "piece" says where the characters are: in "text", or else on the desk.
 static struct { V text; Sequence piece; u32 groups; i32 registers[RE_REGISTERS]; } latest_match;
 static_assert(sizeof DESK.matched >= MAX_COPIED + 32);
@@ -1052,8 +1140,7 @@ OUTLINE B advance(V re, V s, u32 flags) {
   B found = search(re, s, from - (flags & IS_UNICODE && from && is_pair(V_P(s), from - 1)), flags);
   return FIELD(re, LAST_INDEX) = f64_V(found ? state.re_registers[1] : 0), found;
 }
-template<Home home, Home inner> static V execute(V re, V s, u32 flags) {
-  if (!advance(re, s, flags)) return 1;
+template<Home home, Home inner> INLINE V latest_match_list(V s) {
   B is_near = home == IN_REGION && latest_match.groups < 24;
   V out = latest_captures<home, inner>(s, 3 * is_near);
   // Its slots may take the end of its room.
@@ -1061,8 +1148,18 @@ template<Home home, Home inner> static V execute(V re, V s, u32 flags) {
   with(f64_V(latest_match.registers[0]), s, 0ul)(slots);
   return note_store(V_P(out) + 24), set_body(V_P(out) + 16, shapes.match, REALM->array, P_R(slots), 3 << 1 | !is_near), out;
 }
+template<Home home, Home inner> static V execute(V re, V s, u32 flags) { return advance(re, s, flags) ? latest_match_list<home, inner>(s) : 1; }
+// See matches.h.
+OUTLINE V execute_named(SIX);
+template<B is_all> OUTLINE V replace_by_calls(SIX);
+constexpr u32 MAX_REPLACED_GROUPS = 16;
 SHORTCUT(test) { NEED(is_text(a)); NEED_PATTERN(self, 0); return boolean(UNLIKELY(flags & (IS_GLOBAL | IS_STICKY)) ? advance(self, a, flags) : search(self, a, 0, 0)); }
-MAKER(exec) { NEED(is_text(a)); NEED_PATTERN(self, HAS_EXTRAS); return execute<home, inner>(self, a, flags); }
+MAKER(exec) {
+  NEED(is_text(a));
+  NEED_PATTERN(self, HAS_INDICES);
+  if (UNLIKELY(flags & HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
+  return execute<home, inner>(self, a, flags);
+}
 INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1); }
 template<Home home, Home inner> OUTLINE V split_by_pattern(SIX) {
   NEED(is_text(self) && !b);
@@ -1087,9 +1184,16 @@ OUTLINE V all_matches(V re, V s) {
 }
 MAKER(match) {
   NEED(is_text(self));
-  NEED_PATTERN(a, flags & IS_GLOBAL ? IS_STICKY : HAS_EXTRAS);
+  NEED_PATTERN(a, flags & IS_GLOBAL ? IS_STICKY : HAS_INDICES);
   NEED(look(a, parts.match_symbol) == parts.regexp_match && look(a, parts.exec_key) == parts.regexp_exec);
+  if (UNLIKELY((flags & (HAS_NAMES | IS_GLOBAL)) == HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
   return flags & IS_GLOBAL ? all_matches(a, self) : execute<home, inner>(a, self, flags);
+}
+SHORTCUT(search) {
+  NEED(is_text(self));
+  NEED_PATTERN(a, 0);
+  NEED(look(a, parts.search_symbol) == parts.regexp_search && look(a, parts.exec_key) == parts.regexp_exec);
+  return i64_V(search(a, self, 0, flags) ? state.re_registers[0] : -1);
 }
 // Whether a loop seems to use up a long text from an end, and a slice of it would keep little else alive.
 RARE B is_being_used_up(P s, u64 rest, B keeps_start) {
@@ -1139,6 +1243,7 @@ template<B all> static V replace(SIX) {
     NEED((!all || flags & IS_GLOBAL) && (is_text(f) || look(a, parts.replace_symbol) == parts.regexp_replace));
     if ((goes_on = flags & IS_GLOBAL)) FIELD(a, LAST_INDEX) = f64_V(0);
     if (!search(a, self, 0, 0)) return self;
+    if (!is_text(b) && !(flags & HAS_NAMES) && latest_match.groups <= MAX_REPLACED_GROUPS) TAIL replace_by_calls<all>(f, self, a, b, c, d);
   }
   P out = is_text(b) ? replace_matches(self, a, b, goes_on) : 0;
   NEED(out);
@@ -1146,9 +1251,11 @@ template<B all> static V replace(SIX) {
 }
 constexpr auto part_replace = replace<false>, part_replace_all = replace<true>;
 
+#include "matches.h"
 #include "json.h"
 #include "paths.h"
 #include "tables.h"
+#include "dates.h"
 #include "boxes.h"
 #include "steps.h"
 #include "sealed.h"
@@ -1171,7 +1278,7 @@ static void start_builtins(void) {
   shapes = { { reached(parts.map_keys), reached(parts.set_keys), reached(parts.weak_map_keys), reached(parts.weak_set_keys) },
     reached(parts.cursor_keys), parts.generator_keys, parts.promise_keys, reached(parts.async_generator_keys), reached(parts.regexp_keys), reached(parts.match_keys),
     reached(parts.index_keys), reached(parts.data_view_keys), reached(parts.view_keys), reached(parts.array_buffer_keys), reached(parts.text_steps_keys),
-    reached(parts.protocol_keys), reached(parts.taker_keys) };
+    reached(parts.protocol_keys), reached(parts.taker_keys), reached(parts.date_keys), reached(parts.matches_keys) };
   environment_handler = parts.environment_handler;
   keys_of_object_prototype = shape_of(R_P(object_prototype))->count;
 }

@@ -141,6 +141,7 @@ OUTLINE V other_steps(V source) {
   return next && is_own_next(iterator, next) ? iterator : helper(STEPS_OF, iterator);
 }
 COUNTED(iterate, V source) {
+  if (are_plain_matches(source)) return source;
   if (is_text(source) && texts_iterate_plainly()) return new_object<IN_HEAP>(shapes.text_steps, 3, with(source, f64_V(0), f64_V(0)), parts.text_steps_prototype);
   return plain_steps(source) ?: other_steps(source);
 }
@@ -209,6 +210,7 @@ COUNTED(next, V steps, V n) {
     if (!is_pair(V_P(s), at)) return FIELD(steps, STEPS_TO) = i64_V(at + 1), P_V(str_unit(str_code(V_P(s), at)));
   }
   if (can_call_next(steps)) return call_next(steps, n);
+  if (can_match_next(steps)) return next_match(steps);
   // A SegmentSteps, which has a fourth slot.
   if (begins_like(steps, shapes.index) && is_plain_list(FIELD(steps, 0)) && *DATA(FIELD(steps, 1)) == 'v')
     if (u64 n = V_i64(FIELD(steps, 2)) + 1; n < LEN(FIELD(steps, 0))) return FIELD(steps, 2) = i64_V(n), element_or_undefined(FIELD(steps, 0), n);

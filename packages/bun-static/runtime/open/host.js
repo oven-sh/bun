@@ -514,6 +514,7 @@ function keepChange(change) {
   const [kind, o, key, d] = [change[0], change[1], change[2], change[3]];
   const isSame = other => other[0] === kind && other[1] === o && (kind === "environment" || other[2] === key);
   const name = kind === "environment" ? o : key;
+  if (kind === "environment" && name === "TZ") $c_dyn_sets_zone();
   const named = ((changesByName ??= Object.create(null))[typeof name === "symbol" ? name : textOnly(name)] ??= []);
   let last = named.length - 1;
   while (last > 0 && !isSame(named[last])) last--;

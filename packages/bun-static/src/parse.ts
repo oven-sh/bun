@@ -39,6 +39,13 @@ export function* statementsOf(source: string, from = 0, to = source.length): Gen
   for (parser.nextToken(); parser.start < to;) yield parser.parseStatement(null, true, Object.create(null));
 }
 
+/** Throws unless there is one at the position. It reads no more than "length" characters. */
+export function expressionAt(source: string, at: number, length: number): Node {
+  const parser = new (Unchecked as any)({ ecmaVersion: "latest", sourceType: "module" }, source.slice(0, at + length));
+  parser.pos = at;
+  return (parser.nextToken(), parser.parseMaybeAssign());
+}
+
 export const parse = (source: string, options: Partial<Options> = {}): Node =>
   Unchecked.parse(source, { ecmaVersion: "latest", sourceType: "module", ...options });
 

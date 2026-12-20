@@ -30,6 +30,7 @@ import {
 } from "./outline";
 import { Claimant } from "./pure";
 import { unsealedIn } from "./sealed";
+import { PatternGuesser } from "./sources";
 
 export interface Scanned {
   events: Event[];
@@ -42,6 +43,8 @@ export interface Scanned {
   modules: string[];
   /** What it needs of the prelude, and few programs do. */
   values: string[];
+  /** Those that it seems to make at run time. */
+  patterns: string[];
   callsEval: boolean;
   /** The bundler's helpers that it defines, and the names that it has taken for such. */
   helpers: string[];
@@ -133,6 +136,9 @@ export function scan(source: string, from: number, to: number, impostors: string
     return (helper >= 0 && assumed.add(name), helper);
   }
   const around: Node[] = [];
+  const guesser = new PatternGuesser(source, (name, scopes) =>
+    scopes.slice(0, scopes.findLastIndex(scope => localsOf(scope).has(name)) + 1),
+  );
   function visit(n: Node, isTopLevel: boolean): void {
     if (isAwait(n) && !around.some(isFunction)) for (const code of TOP_LEVEL_AWAIT) values.add(code);
     switch (n.type) {
@@ -177,7 +183,11 @@ export function scan(source: string, from: number, to: number, impostors: string
       case "ImportExpression":
         if (isMostlyStatic(n.source.value)) modules.add(n.source.value);
         break;
+      case "NewExpression":
+        if (n.callee.name === "RegExp") guesser.guess(n, around);
+        break;
       case "CallExpression": {
+        if (n.callee.name === "RegExp") guesser.guess(n, around);
         callsEval ||= n.callee.name === "eval" && !n.optional;
         const name = n.arguments[0]?.value;
         if (typeof name === "string" && /require|module/i.test((n.callee.property ?? n.callee).name) && isBuiltin(name))
@@ -303,6 +313,7 @@ export function scan(source: string, from: number, to: number, impostors: string
     unsealed: unsealedIn(source.slice(from, to)),
     modules: [...modules],
     values: [...values],
+    patterns: [...guesser.found],
     callsEval,
     helpers: [...helpers],
     assumed: [...assumed],

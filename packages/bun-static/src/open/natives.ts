@@ -113,6 +113,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_table: runs("iivvv", ANY),
   dyn_matched: pure("vi", VOID),
   dyn_latest_match: pure("", ({ dynamic }) => T.instanceOf(dynamic.array)),
+  dyn_sets_zone: pure("", VOID),
   dyn_disabled_storage: pure("", VOID),
   dyn_context: pure("", ANY),
   dyn_enter: runs("v", VOID),

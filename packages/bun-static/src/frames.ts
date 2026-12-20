@@ -40,10 +40,14 @@ export type Frame = [owner: FrameOwner, place: number];
 const CALLS_PER_BLOCK = 32;
 /** As builtins.h marks them. */
 export const SHORTCUT_FRAMES = `forEach some every find findIndex findLast findLastIndex map filter reduce Promise
-  from groupBy`
+  from groupBy replace replaceAll`
   .split(/\s+/)
   .map((name): Frame => [
-    { name, flags: BUILTIN | WRITTEN_IN_JS | (name === "Promise" ? CONSTRUCTS : 0), end: 0 },
+    {
+      name,
+      flags: BUILTIN | (name.startsWith("replace") ? 0 : WRITTEN_IN_JS) | (name === "Promise" ? CONSTRUCTS : 0),
+      end: 0,
+    },
     placeAt(0, CALLBACK),
   ]);
 /** The number of a frame that is never shown. See parts/tails.ts. */

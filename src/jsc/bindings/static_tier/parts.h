@@ -4,7 +4,7 @@
 // Such code has nothing to clean up, and an exception unwinds it by tables. All other code tests the flag.
 
 enum { ADD, SUB, MUL, DIV, MOD, POW, AND, OR, XOR, SHL, SAR, SHR, LT, LE, GT, GE, INCREMENT, DECREMENT, NEGATE, INVERT, TO_NUMBER, TO_NUMERIC, TO_STRING,
-  LOOSE_EQUALS, COMPLAIN, SPREAD, APPEND, ITERATE, NEXT, CLOSE, ABANDON, TAKE, TAKEN, AWAIT, AWAITED, CONTEXT, PATTERN_AT, PREPARE_PATTERN, COPY_EXCEPT, REJECT, SUBSCRIBE, FOLLOW,
+  LOOSE_EQUALS, COMPLAIN, SPREAD, APPEND, ITERATE, NEXT, CLOSE, ABANDON, TAKE, TAKEN, AWAIT, AWAITED, CONTEXT, PATTERN_AT, PREPARE_PATTERN, GROUP_NAMES, COPY_EXCEPT, REJECT, SUBSCRIBE, FOLLOW,
   STEPS_OF, CHECK_RESULT, TO_KEY, HELPERS };
 enum { IS_UNDEFINED, IS_BOOLEAN, IS_NUMBER, IS_STRING, IS_SYMBOL, IS_BIGINT, IS_FUNCTION, IS_OBJECT, KINDS };
 // The notes begin with the address of each function or piece of one, then have where the note of each is.
@@ -1285,10 +1285,13 @@ template<u32 op> INLINE V on_numbers(f64 x, f64 y) {
   default: return f64_V(x);
   }
 }
+OUTLINE V time_or_same(V v);
 template<u32 op> INLINE V operate_counted(V a, V b) {
   constexpr B compares = op >= LT && op <= GE;
   if (op == ADD && is_text(a) && is_text(b)) return LEN(a) + LEN(b) >= MAX_LENGTH ? too_long() : P_V(str_add(V_P(a), V_P(b)));
   if (!is_simple(a) || !is_simple(b)) {
+    if (compares || op == SUB || op == DIV || op == TO_NUMBER)
+      if (V x = time_or_same(a), y = V_is_number(x) ? time_or_same(b) : 0; V_is_number(y)) return on_numbers<op>(V_f64(x), V_f64(y));
     V result = helper(op, a, b);
     return op == ADD && !*throwing && is_text(result) ? P_V(unowned(V_P(result))) : result - 2 * compares;
   }
@@ -1301,13 +1304,42 @@ OUTLINE V add_texts(V a, V b) {
   P sum = str_add(V_P(a), V_P(b));
   return keep(a), keep(b), P_V(sum);
 }
+// The usual sum takes no call: it is short, it is Latin-1, and a cell is at hand. Otherwise 0.
+template<typename... Values> INLINE V short_sum(u64 length, V first, Values... rest) {
+  u64 at = LEN(first);
+  if (UNLIKELY((IS_WIDE(first) | ... | IS_WIDE(rest)) || length > MAX_COPIED)) return 0;
+  if (length <= sizeof(Chunk)) {
+    Chunk units = CHUNK(DATA(first));
+    ((units = followed_by(units, at, V_P(rest)), at += LEN(rest)), ...);
+    return LIKELY(has_short_cell()) ? P_V(str_short(units, length)) : 0;
+  }
+  u32 bin = state.bins[(length + 47) / 16 * 4];
+  if (UNLIKELY(!has_cell(bin) || FENCING)) return 0;
+  P out = str_in(bin, length);
+  copy_chunks(out + 16, DATA(first), at);
+  ((copy_chunks(out + 16 + at, DATA(rest), LEN(rest)), at += LEN(rest)), ...);
+  return P_V(out);
+}
+OUTLINE V new_numeral(V v) { return P_V(str_number(V_f64(v))); }
+INLINE V numeral(V v) {
+  u64 n = V_i64(v);
+  return LIKELY(n < std::size(small_integers) && i64_V(n) == v && small_integers[n]) ? small_integers[n] : new_numeral(v);
+}
+template<u32 op> static V operate(V a, V b);
+// One is a string.
+OUTLINE V add_numeral(V a, V b) {
+  if (V_is_number(a)) TAIL operate<ADD>(numeral(a), b);
+  TAIL operate<ADD>(a, numeral(b));
+}
 template<u32 op> static V operate(V a, V b) {
   if (op >= INCREMENT) b = i64_V(op == NEGATE || op == INVERT ? -1 : 1);
   if (LIKELY(V_is_number(a) && V_is_number(b))) return on_numbers<op>(V_f64(a), V_f64(b));
   if (op == ADD && is_text(a) && is_text(b) && LEN(a) + LEN(b) < MAX_LENGTH) {
     if (!LEN(a) || !LEN(b)) return P_V(unowned(V_P(LEN(a) ? a : b)));
+    if (V sum = short_sum(LEN(a) + LEN(b), a, b); LIKELY(sum)) return sum;
     TAIL add_texts(a, b);
   }
+  if (op == ADD && (V_is_number(b) ? is_text(a) : V_is_number(a) && is_text(b))) TAIL add_numeral(a, b);
   TAIL counted<operate_counted<op>>(a, b);
 }
 constexpr auto part_add = operate<ADD>, part_sub = operate<SUB>, part_mul = operate<MUL>, part_div = operate<DIV>, part_mod = operate<MOD>, part_pow = operate<POW>,
@@ -1315,21 +1347,34 @@ constexpr auto part_add = operate<ADD>, part_sub = operate<SUB>, part_mul = oper
   part_lt = operate<LT>, part_le = operate<LE>, part_gt = operate<GT>, part_ge = operate<GE>, part_increment = operate<INCREMENT>, part_decrement = operate<DECREMENT>,
   part_negate = operate<NEGATE>, part_invert = operate<INVERT>, part_tonumber = operate<TO_NUMBER>, part_tonumeric = operate<TO_NUMERIC>;
 COUNTED(tostring, V v) { return is_simple(v) ? P_V(to_string(v)) : helper(TO_STRING, v); }
-static V part_tostring(V v) {
+// What is added to a string is converted without a hint.
+COUNTED(addend, V v) { return is_simple(v) ? P_V(to_string(v)) : helper(ADD, P_V(EMPTY), v); }
+template<auto otherwise> static V text_of_operand(V v) {
   if (LIKELY(is_text(v))) return v;
-  TAIL counted<tostring_counted>(v);
+  if (V_is_number(v)) return numeral(v);
+  TAIL counted<otherwise>(v);
 }
+constexpr auto part_tostring = text_of_operand<tostring_counted>, part_addend = text_of_operand<addend_counted>;
+// Whether the other operands are empty, so that it need not be copied. An owner may still drop it.
+INLINE B is_whole_sum(P s, u64 length) { return UNLIKELY(LEN(s) == length) && !(HEADER(s) & IS_PILED); }
 OUTLINE V concat_measured(V count, V texts, u64 length) { return P_V(concat_quickly(count, (P*)texts, length)); }
 static V part_concat(V count, V texts) {
   u64 length = narrow_length(count, (P*)texts);
   if (UNLIKELY(length % ANY_WIDE >= MAX_LENGTH)) TAIL counted<too_long<V, V>>(0ul, 0ul);
-  return P_V(concat_quickly(count, (P*)texts, length));
+  P first = *std::find_if((P*)texts, (P*)texts + count - 1, [](P s) { return LEN(s); });
+  return P_V(is_whole_sum(first, length % ANY_WIDE) ? first : concat_quickly(count, (P*)texts, length));
 }
-template<typename... Values> static V concat_of(Values... values) {
+template<typename... Values> OUTLINE V concat_slowly(Values... values) {
   u64 length = (LEN(values) + ...);
   if (UNLIKELY(length >= MAX_LENGTH)) TAIL counted<too_long<Values...>>(values...);
   P texts[] = { V_P(values)... };
   return concat_measured(sizeof...(values), (V)texts, length | (IS_WIDE(values) | ...) * ANY_WIDE);
+}
+template<typename... Values> static V concat_of(Values... values) {
+  u64 length = (LEN(values) + ...);
+  if (V whole; (is_whole_sum(V_P(whole = values), length) || ...)) return whole;
+  if (V sum = short_sum(length, values...); LIKELY(sum)) return sum;
+  TAIL concat_slowly(values...);
 }
 constexpr auto part_concat2 = concat_of<V, V>;
 constexpr auto part_concat3 = concat_of<V, V, V>;

@@ -94,14 +94,11 @@ function searchSlowly(pattern, s, from, sticky) {
 /** builtins.h cannot look into a Pattern. */
 function preparePattern(re) {
   "use shared";
-  const { code, error, global, sticky, unicode, names, flags, groups, matcher } = re.$$pattern;
+  const { code, error, global, sticky, unicode, names, groups, matcher } = re.$$pattern;
+  const hasIndices = hasFlag(re.$$pattern, "d");
+  const bits = (global ? 1 : 0) | (sticky ? 2 : 0) | (unicode ? 4 : 0) | (hasIndices ? 8 : 0) | (names ? 64 : 0);
   re.$$program = code;
-  re.$$traits =
-    error === NOT_COMPILED
-      ? 32
-      : error
-        ? 16
-        : global + 2 * sticky + 4 * unicode + (names || flags.includes("d") ? 8 : 0) + 256 * matcher + 2 ** 40 * groups;
+  re.$$traits = error === NOT_COMPILED ? 32 : error ? 16 : bits + 256 * matcher + 2 ** 40 * groups;
 }
 const startPattern = re => ((re.$$lastIndex = 0), preparePattern(re));
 const keepMatch = (pattern, s) => $c_dyn_matched(s, pattern.groups | 0);
@@ -500,6 +497,7 @@ const HELPERS = [
   () => (__mentions.context && engineLeads ? handleFor($c_host_context(), false) : undefined),
   patternAt,
   re => (finishPattern(re.$$pattern), preparePattern(re)),
+  re => re.$$pattern.names,
   copyExcept,
   rejectPromise,
   subscribe,

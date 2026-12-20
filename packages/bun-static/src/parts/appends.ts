@@ -8,7 +8,7 @@ import { STRING, type Block, type Flow } from "./flow";
 
 /** These bound the work for a function, and for a copy of a variable. */
 const [MAX_VARIABLES, MAX_STEPS] = [16, 400];
-const LOOKS = new Set("br not is seq typeof nonnull concat".split(" "));
+const LOOKS = new Set("br not is seq typeof nonnull".split(" "));
 
 export interface Appends {
   /** With the variable that gets the result. */

@@ -344,6 +344,18 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       os.homedir = function second() {};
       console.log(ofOS.homedir.name, (await import("node:os")).homedir.name, format.name, join === path.join);`,
     ],
+    [
+      "a function can inherit from a format of Intl",
+      "main.mjs",
+      `for (const C of [Intl.NumberFormat, Intl.DateTimeFormat]) {
+        function Heir() {
+          C.call(this, "de", { timeZone: "UTC" });
+        }
+        Heir.prototype = Object.create(C.prototype);
+        const heir = new Heir();
+        console.log(heir.format(n / 4), heir.resolvedOptions().locale, Reflect.ownKeys(heir), C("de") instanceof C);
+      }`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

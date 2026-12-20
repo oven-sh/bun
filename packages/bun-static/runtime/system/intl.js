@@ -78,20 +78,26 @@ function withRecent(start, complete) {
 }
 
 let localeStates;
+/** Where an object keeps its format, if an old-style subclass has called the constructor on it. */
+const LEGACY = Symbol("IntlLegacyConstructedSymbol");
+const { isPrototypeOf } = Object.prototype;
 /** "members" get the state that "prepare" made, and return null for undefined. The other members are those of an object of the engine,
  * as are all if it made none. */
 function intlClass(name, prepare, members) {
   const [key, states] = [`Intl.${name}`, new WeakMap()];
   if (name === "Locale") localeStates = states;
+  const isFormat = name === "DateTimeFormat" || name === "NumberFormat";
   const { [name]: C } = {
     [name]: function (...args) {
-      if (!new.target) return /^(Date|Number)/.test(name) ? new C(...args) : $leaveToEngine(key);
+      if (!new.target) return isFormat ? inHeir(this, new C(...args)) : $leaveToEngine(key);
       const state = prepare(args[0], args[1]);
       const real = state ? undefined : Reflect.construct($inEngine(key), args);
       states.set(this, real ? { __proto__: null, real } : { ...state });
       $prelude.crossesAs(this, () => real ?? makeReal(state));
     },
   };
+  const isHeir = o => isPrototypeOf.call(C.prototype, o);
+  const inHeir = (o, value) => (isHeir(o) ? Object.defineProperty(o, LEGACY, { value }) : value);
   const makeReal = state =>
     new ($inEngine(key))(state.locale, state.zone ? { timeZone: state.zone, ...state.options } : state.options);
   let enginePrototype;
@@ -106,11 +112,13 @@ function intlClass(name, prepare, members) {
     return isGetter ? value : Reflect.apply(value, real, args);
   }
   for (const [member, isGetter, length] of $data.intlMembers[name]) {
+    const acceptsHeir = isFormat && (member === "format" || member === "resolvedOptions");
     const { [member]: f } = {
       [member](...args) {
-        const state = isGetter && member === "format" && states.get(this);
-        if (!state) return use(this, member, isGetter, args);
-        return (state.format ??= state.locale ? x => use(this, member, false, [x]) : use(this, member, true, args));
+        const o = acceptsHeir && !states.has(this) && isHeir(this) ? (this[LEGACY] ?? this) : this;
+        const state = isGetter && member === "format" && states.get(o);
+        if (!state) return use(o, member, isGetter, args);
+        return (state.format ??= state.locale ? x => use(o, member, false, [x]) : use(o, member, true, args));
       },
     };
     Object.defineProperty(member === "constructor" ? C : f, "length", { value: length });

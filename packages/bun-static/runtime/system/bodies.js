@@ -228,7 +228,9 @@ const isStatus = n => n === 101 || (n >= 200 && n <= 599);
 function validStatus(given) {
   const n = Math.trunc(typeof given === "bigint" ? Number(given) : +given) || 0;
   if (isStatus(n)) return n;
-  const text = Math.abs(n) < 2 ** 63 ? n.toFixed() : n > 0 ? "9223372036854775807" : "-9223372036854775808";
+  // The processor's conversion to 64 bits saturates on ARM64 only.
+  const shown = process.arch === "x64" && typeof given === "number" && !(given < 2 ** 63) ? -Infinity : n;
+  const text = Math.abs(shown) < 2 ** 63 ? shown.toFixed() : shown > 0 ? "9223372036854775807" : "-9223372036854775808";
   throw new RangeError(`The status provided (${text}) must be 101 or in the range of [200, 599]`);
 }
 /** Without a body, for an object with the options. */

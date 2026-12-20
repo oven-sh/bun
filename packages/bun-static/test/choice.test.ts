@@ -291,6 +291,18 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       `const child = Bun.spawn(["cat"], { stdin: "pipe", get argv0() { this.ipc = () => {}; } });
       console.log(child.connected), child.kill();`,
     ],
+    [
+      "a status, a chunk and a receiver are refused in Bun's words",
+      "main.mjs",
+      `const log = error => console.log(error.code, error.message);
+      for (const status of [NaN, Infinity, 1e30, "x"]) await Promise.try(() => new Response("", { status })).catch(log);
+      await new ReadableStream().values().next.call({}).catch(log);
+      for (const chunk of [n, "a", undefined, new ArrayBuffer(n), new SharedArrayBuffer(n), new DataView(new ArrayBuffer(n))]) {
+        const { readable, writable } = new TextDecoderStream();
+        readable.getReader().read().catch(() => {});
+        await writable.getWriter().write(chunk).catch(log);
+      }`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

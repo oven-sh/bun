@@ -541,13 +541,17 @@ function converter(convert, finish) {
 }
 const { decode } = TextDecoder.prototype;
 const STREAMING = { __proto__: null, stream: true };
+function bytesOnly(chunk) {
+  if (ArrayBuffer.isView(chunk) || require("node:util/types").isAnyArrayBuffer(chunk)) return chunk;
+  throw $ERR_INVALID_ARG_TYPE("chunk", "BufferSource", chunk);
+}
 class TextDecoderStream {
   #decoder;
   #transformer;
   constructor(label = undefined, options) {
     const decoder = (this.#decoder = new TextDecoder(label, options));
     this.#transformer = converter(
-      chunk => decode.call(decoder, chunk ?? null, STREAMING),
+      chunk => decode.call(decoder, bytesOnly(chunk), STREAMING),
       () => decode.call(decoder),
     );
   }

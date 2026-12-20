@@ -4,7 +4,7 @@
 
 // prettier-ignore
 const { IN_ENGINE, OURS, nothing, amended, constructInEngine, callInEngine, readInEngine, asInterface, asBareInterface, listStatics, inspectsAs, hide,
-  invalidState, isDictionary, enforcedSize } = require("./interfaces");
+  codedTypeError, invalidState, isDictionary, enforcedSize } = require("./interfaces");
 
 const upon = (promise, fulfilled, rejected) => $prelude.promiseThen.call(promise, fulfilled, rejected);
 const DONE = Promise.resolve();
@@ -681,7 +681,9 @@ class Chunks {
   /** The step gets the functions that settle its promise. It may run a "pull" that calls the iterator. */
   static #inTurn(iterator, method, step) {
     if (!($isObject(iterator) && #lock in iterator))
-      return Promise.reject(new TypeError(`Can only call ${ITERATOR}.${method} on instances of ${ITERATOR}`));
+      return Promise.reject(
+        codedTypeError("ERR_INVALID_THIS", `Can only call ${ITERATOR}.${method} on instances of ${ITERATOR}`),
+      );
     const before = iterator.#latest;
     const { promise, resolve, reject } = Promise.withResolvers();
     iterator.#latest = promise;

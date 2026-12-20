@@ -5882,7 +5882,7 @@ it.each([Uint16Array, Int16Array, Uint32Array, Int32Array])("Buffer.from() keeps
   }
 });
 
-it.each([8, 65, 1023, 1024, 1025])("toString() decodes %d bytes of UTF-8", length => {
+it.each([8, 65, 512, 513, 1024, 1025])("toString() decodes %d bytes of UTF-8", length => {
   for (const [hex, text, isOneByte] of [
     ["61", "a", true],
     ["c280", "\x80", true],

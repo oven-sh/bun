@@ -2353,30 +2353,35 @@ pub fn decode_utf8_alloc(bytes: &[u8], fail_if_invalid: bool) -> Result<DecodedU
     }
 }
 
-const MAX_SHORT_UTF8: usize = 1024;
+pub const MAX_SHORT_UTF8: usize = 1024;
 
-/// A string of what [`decode_utf8_alloc`] gives, without measuring it first and in one allocation. `None` if `bytes` is long.
+/// A string of what [`decode_utf8_alloc`] gives, for up to [`MAX_SHORT_UTF8`] bytes.
 #[inline(always)]
-pub fn decode_short_utf8(bytes: &[u8]) -> Option<crate::String> {
-    let input = WithUtf16Len::utf8_worst_case(bytes, MAX_SHORT_UTF8)?;
-    Some(match first_non_ascii_usize(bytes) {
+pub fn decode_short_utf8(bytes: &[u8]) -> crate::String {
+    match first_non_ascii_usize(bytes) {
         None => crate::String::clone_latin1(bytes),
-        Some(first) => decode_short_non_ascii(bytes, input, first),
-    })
+        Some(first) => decode_short_non_ascii(bytes, first),
+    }
 }
 
+/// A copy from the stack costs less than measuring the text and making an external string.
 #[inline(never)]
-fn decode_short_non_ascii(bytes: &[u8], input: WithUtf16Len<'_>, first: usize) -> crate::String {
+fn decode_short_non_ascii(bytes: &[u8], first_non_ascii_idx: usize) -> crate::String {
     use simdutf::convert::utf8::to;
-    if matches!(bytes[first], 0xC2 | 0xC3) && unicode_draft::has_only_latin1_leads(&bytes[first..])
-    {
+    const MAX_UTF16: usize = MAX_SHORT_UTF8 / size_of::<u16>();
+    let (ascii, rest) = bytes.split_at(first_non_ascii_idx);
+    let utf16 = if matches!(rest, [0xC2 | 0xC3, ..]) && unicode_draft::has_only_latin1_leads(rest) {
         let mut latin1 = [MaybeUninit::uninit(); MAX_SHORT_UTF8];
         let mut latin1 = BorrowedBuf::from(&mut latin1[..]);
-        if to::latin1_with_errors(input, latin1.unfilled()).is_successful() {
+        let mut out = latin1.unfilled();
+        out.append(ascii);
+        let input = WithUtf16Len::utf8_worst_case(rest, out.capacity()).expect("it is short");
+        if to::latin1_with_errors(input, out).is_successful() {
             return crate::String::clone_latin1(latin1.filled());
         }
-    } else {
-        let mut utf16 = [MaybeUninit::uninit(); MAX_SHORT_UTF8];
+        invalid_utf8_to_utf16(Vec::new(), bytes, false)
+    } else if let Some(input) = WithUtf16Len::utf8_worst_case(bytes, MAX_UTF16) {
+        let mut utf16 = [MaybeUninit::uninit(); MAX_UTF16];
         let mut utf16 = BorrowedBuf::from(&mut utf16[..]);
         if to::utf16::with_errors::le(input, utf16.unfilled()).is_successful() {
             let (string, units) = crate::String::create_uninitialized_utf16(utf16.len());
@@ -2385,8 +2390,11 @@ fn decode_short_non_ascii(bytes: &[u8], input: WithUtf16Len<'_>, first: usize) -
             }
             return string;
         }
-    }
-    match invalid_utf8_to_utf16(Vec::new(), bytes, false) {
+        invalid_utf8_to_utf16(Vec::new(), bytes, false)
+    } else {
+        non_ascii_to_utf16_alloc(bytes, false, false)
+    };
+    match utf16 {
         Ok(utf16) => crate::String::create_external_globally_allocated_utf16(utf16),
         Err(_) => crate::String::utf16_transcode_failure(bytes),
     }

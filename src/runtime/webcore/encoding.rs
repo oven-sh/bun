@@ -354,11 +354,11 @@ fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
             chars.copy_from_slice(input);
             str
         }
+        Encoding::Buffer | Encoding::Utf8 if input.len() <= strings::MAX_SHORT_UTF8 => {
+            strings::decode_short_utf8(input)
+        }
         Encoding::Buffer | Encoding::Utf8 => {
             use strings::DecodedUtf8;
-            if let Some(string) = strings::decode_short_utf8(input) {
-                return string;
-            }
             match strings::decode_utf8_alloc(input, false) {
                 Ok(DecodedUtf8::Ascii) => BunString::clone_latin1(input),
                 Ok(DecodedUtf8::Latin1(latin1)) => {

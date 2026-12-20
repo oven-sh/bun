@@ -1833,6 +1833,11 @@ describe.concurrent("unknown rules", () => {
 
 describe.concurrent("invalid rule settings", () => {
   const source = { "a.js": "export {};\n" };
+  // The lines after `Unknown option` for an option that the rule only reads with an oxlint config.
+  const oxlintOption = (option: string, keys: string) =>
+    `\n  "${option}" is an oxlint option\n  This run uses Bun's defaults.\n  Expected ${keys}`;
+  const unusedVarsKeys = `"args", "argsIgnorePattern", "caughtErrors", "caughtErrorsIgnorePattern", "destructuredArrayIgnorePattern", "enableAutofixRemoval", "ignoreClassWithStaticInitBlock", "ignoreRestSiblings", "ignoreUsingDeclarations", "reportUsedIgnorePattern", "vars", or "varsIgnorePattern"`;
+  const idLengthKeys = `"min", "max", "exceptions", "exceptionPatterns", or "properties"`;
   // A line in `[lint.rules]`, the column the caret points at, and the error message.
   const cases: [line: string, column: number, said: string][] = [
     [
@@ -1881,6 +1886,69 @@ describe.concurrent("invalid rule settings", () => {
       `Invalid options for no-restricted-syntax\n  Syntax error in selector "Foo[" at position 4: Expected " " or [^ [\\],():#!=><~+.] but end of input found.`,
     ],
     [`"eqeqeq" = 3`, 12, `3 is not a valid severity for eqeqeq\n  Expected "off", "warn", or "error"`],
+    // Options of oxlint's version of a rule, under every name of the rule.
+    ...[
+      "no-unused-vars",
+      "eslint/no-unused-vars",
+      "typescript/no-unused-vars",
+      "@typescript-eslint/no-unused-vars",
+    ].map((rule): [string, number, string] => [
+      `"${rule}" = ["error", { reportVarsOnlyUsedAsTypes = true }]`,
+      rule.length + 18,
+      `Unknown option "reportVarsOnlyUsedAsTypes" for ${rule}${oxlintOption("reportVarsOnlyUsedAsTypes", unusedVarsKeys)}`,
+    ]),
+    [
+      `"@typescript-eslint/no-unused-vars" = ["error", { reportVarsOnlyUsedAsTypes = false }]`,
+      51,
+      `Unknown option "reportVarsOnlyUsedAsTypes" for @typescript-eslint/no-unused-vars${oxlintOption("reportVarsOnlyUsedAsTypes", unusedVarsKeys)}`,
+    ],
+    [
+      `"no-unused-vars" = ["error", { fix = { imports = "off" } }]`,
+      32,
+      `Unknown option "fix" for no-unused-vars${oxlintOption("fix", unusedVarsKeys)}`,
+    ],
+    [
+      `"import/no-cycle" = ["error", { ignoreTypes = true }]`,
+      33,
+      `Unknown option "ignoreTypes" for import/no-cycle${oxlintOption("ignoreTypes", `"commonjs", "amd", "esmodule", "ignore", "maxDepth", "ignoreExternal", "allowUnsafeDynamicCyclicDependency", or "disableScc"`)}`,
+    ],
+    [
+      `"id-length" = ["error", { checkGeneric = false }]`,
+      27,
+      `Unknown option "checkGeneric" for id-length${oxlintOption("checkGeneric", idLengthKeys)}`,
+    ],
+    [
+      `"no-inner-declarations" = ["error", "functions", { namespaces = "allow" }]`,
+      52,
+      `Unknown option "namespaces" for no-inner-declarations${oxlintOption("namespaces", `"blockScopedFunctions"`)}`,
+    ],
+    [
+      `"no-underscore-dangle" = ["error", { allowInUsingDeclarations = true }]`,
+      38,
+      `Unknown option "allowInUsingDeclarations" for no-underscore-dangle${oxlintOption("allowInUsingDeclarations", `"allow", "allowAfterThis", "allowAfterSuper", "allowAfterThisConstructor", "enforceInMethodNames", "allowFunctionParams", "enforceInClassFields", "allowInArrayDestructuring", or "allowInObjectDestructuring"`)}`,
+    ],
+    [
+      `"react/jsx-no-literals" = ["error", { restrictedAttributes = ["alt"] }]`,
+      39,
+      `Unknown option "restrictedAttributes" for react/jsx-no-literals${oxlintOption("restrictedAttributes", `"elementOverrides", "noStrings", "allowedStrings", "ignoreProps", or "noAttributeStrings"`)}`,
+    ],
+    // The same name isn't an oxlint option anywhere else in the options, or for another rule.
+    [
+      `"no-unused-vars" = ["error", { enableAutofixRemoval = { fix = true } }]`,
+      57,
+      `Unknown option "fix" for no-unused-vars\n  Expected "imports"`,
+    ],
+    [
+      `"id-length" = ["error", { ignoreTypes = true }]`,
+      27,
+      `Unknown option "ignoreTypes" for id-length\n  Expected ${idLengthKeys}`,
+    ],
+    // A misspelled option still gets the closest name.
+    [
+      `"import/no-duplicates" = ["error", { preferInline = true }]`,
+      38,
+      `Unknown option "preferInline" for import/no-duplicates\n  Did you mean "prefer-inline"?`,
+    ],
   ];
 
   test.each(cases.filter(it => it[2] !== ""))("%s is rejected", async (line, column, message) => {
@@ -1909,6 +1977,37 @@ describe.concurrent("invalid rule settings", () => {
       stderr: `error: "eror" is not a valid severity for eqeqeq\n  Expected "off", "warn", or "error"\n`,
       exitCode: 2,
     });
+  });
+
+  test("--rule and [[lint.overrides]] also say that an option is an oxlint option", async () => {
+    const said = `error: Unknown option "checkGeneric" for id-length${oxlintOption("checkGeneric", idLengthKeys)}\n`;
+    const override = `rules = { "id-length" = ["error", { checkGeneric = false }] }`;
+    const [flag, overrides] = await Promise.all([
+      lint(source, ["--rule", `id-length: [error, { checkGeneric: false }]`]),
+      lint({ ...source, "bunfig.toml": `[[lint.overrides]]\nfiles = ["*.ts"]\n${override}\n` }),
+    ]);
+    expect(flag).toEqual({ stdout: "", stderr: said, exitCode: 2 });
+    expect(overrides).toEqual({
+      stdout: "",
+      stderr: `3 | ${override}\n${" ".repeat(40)}^\n${said}    at bunfig.toml:3:37\n`,
+      exitCode: 2,
+    });
+  });
+
+  test("an oxlint option is accepted with an oxlint config", async () => {
+    const files = {
+      "a.ts": "const shape = { value: 1 };\nexport type Shape = typeof shape;\n",
+      ".oxlintrc.json": "{}",
+    };
+    const run = async (reportVarsOnlyUsedAsTypes: boolean) => {
+      const rules = bunfig({ "@typescript-eslint/no-unused-vars": ["error", { reportVarsOnlyUsedAsTypes }] });
+      const { stdout, stderr, exitCode } = await lint({ ...files, ...rules });
+      return { stdout: stdout.includes("Variable is declared but only used as a type."), stderr, exitCode };
+    };
+    expect(await Promise.all([run(true), run(false)])).toEqual([
+      { stdout: true, stderr: expect.not.stringContaining("error:"), exitCode: 1 },
+      { stdout: false, stderr: expect.not.stringContaining("error:"), exitCode: 0 },
+    ]);
   });
 
   test.each(["eqeqeq:", "eqeqeq: ", "no-var: error, eqeqeq:", "eqeqeq: [, smart]", "", " ", "{}"])(

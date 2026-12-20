@@ -190,8 +190,7 @@ impl Declarations<'_, '_> {
         self.bound.runtime.declarations.import_equals_symbols = import_equals;
         let bound = &*self.bound;
         let declaration_creates_binding = creates_binding;
-        // The variable that an export list names belongs to another symbol. A symbol that the list shares with a
-        // declaration of its name is in scope, and has a value only if a declaration makes one.
+        // The variable that an export list names belongs to another symbol.
         let creates_binding = |symbol: &GrowingSymbol| {
             let (mut is_declared, mut is_listed) = (false, false);
             for &d in symbol.decls.iter() {

@@ -363,6 +363,28 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       const views = [BigInt64Array, BigUint64Array, Int32Array, DataView].map(C => new C(new ArrayBuffer(8 * n)));
       console.log([...views, Object.create(views[0]), {}, n].map(x => get.call(x)));`,
     ],
+    [
+      "a named import ignores a store through the parent of its module",
+      "main.mjs",
+      `import dns from "node:dns";
+      import { lookup } from "node:dns/promises";
+      import fs from "node:fs";
+      import { readFile } from "node:fs/promises";
+      import readline from "node:readline";
+      import { createInterface } from "node:readline/promises";
+      import stream from "node:stream";
+      import { pipeline } from "node:stream/promises";
+      import timers from "node:timers";
+      import { setTimeout } from "node:timers/promises";
+      import util from "node:util";
+      import { isDate, isMap } from "node:util/types";
+      import * as types from "node:util/types";
+      function f() {}
+      dns.promises.lookup = fs.promises.readFile = readline.promises.createInterface = stream.promises.pipeline = f;
+      timers.promises.setTimeout = util.types.isDate = f;
+      Object.assign(util.types, { isMap: f, isSet: f });
+      console.log([lookup, readFile, createInterface, pipeline, setTimeout, isDate, isMap, types["is" + (n && "Set")]].map(x => x === f));`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

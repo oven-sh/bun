@@ -23,6 +23,7 @@ import { ProgramText } from "../text";
 import { assembleUnlinked, progress, textOfError } from "../tools";
 import { counting, Leanings } from "./leanings";
 import { marking, markOf, marksOfMatchers } from "./matchers";
+import { isOfPrelude } from "./outline";
 import { FIRST_BRANCH } from "./profile";
 import { Words } from "./words";
 
@@ -134,7 +135,7 @@ async function supply(snapshot: Snapshot, { system }: Order, { members, ...needs
   for (const name of namespaces) {
     const keys = Object.getOwnPropertyNames(await import(name));
     prelude("EXPORTS")[name.replace("node:", "")] = keys.join(" ");
-    for (const key of modules.has(name) && !name.endsWith("process") ? keys : [])
+    for (const key of (modules.has(name) || isOfPrelude(name)) && !name.endsWith("process") ? keys : [])
       if (typeof Object.getOwnPropertyDescriptor(require(name), key)?.value === "function") members.push([name, key]);
   }
   for (const [name, member] of members) (prelude("IMPORTS")[member] ??= realm.Array.of()).push(realm.__module(name));

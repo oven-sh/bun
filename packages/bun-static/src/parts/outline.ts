@@ -47,6 +47,9 @@ export interface Outline {
   members: [string, string][];
 }
 
+/** The system library has this module's name only. The object is the prelude's, which hears of changes to it. */
+export const isOfPrelude = (module: string) => module.endsWith("util/types");
+
 /** What a part sees of it. */
 export interface SharedOutline extends Omit<
   Outline,
@@ -169,7 +172,7 @@ export function outliner(system?: SystemLibrary) {
     import(name: string, start: number, spelling: string, module: string, member: string, declarator: number) {
       if (!declarator) imported.add(name);
       hopes.set(name, () => {
-        const keepsImports = system?.modules.includes(module.replace(/^(node:)?/, "node:"));
+        const keepsImports = system?.modules.includes(module.replace(/^(node:)?/, "node:")) && !isOfPrelude(module);
         if (member && assignedMembers.has(member) && !keepsImports) return;
         if (declarator) treatments.set(declarator, "dropped");
         treatments.set(start, imports.has(spelling) ? "dropped" : "lazy");

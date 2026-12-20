@@ -63,10 +63,12 @@ function knownModule(name) {
     return MODULES[name] ?? MODULES[textOnly(name).startsWith("node:") ? name.slice(5) : `node:${name}`];
   if (LOADED_MODULES[id]) return LOADED_MODULES[id];
   const module = objectOnly(SYSTEM_HOOKS.supply(id).value);
-  module.$$imports ??= presentExports(module);
+  keepExports(module);
   $c_dyn_note_module(module);
   return (LOADED_MODULES[id] = module);
 }
+/** A named import is read when it is first used, and must not see what the program has stored until then. */
+const keepExports = module => void (module.$$imports ??= presentExports(module));
 function presentExports(module) {
   "use shared";
   const values = $create(null);
@@ -641,6 +643,8 @@ function releaseUnused(isForced) {
 /** "$prelude" of the library. */
 const SYSTEM = {
   hooks: SYSTEM_HOOKS,
+  /** For a module that is also a member of another, as `fs.promises`. */
+  keepExports: module => keepExports(objectOnly(module)),
   /** A program may replace it before the library reads it. */
   promiseThen: Promise.prototype.then,
   report: error => void report(error),

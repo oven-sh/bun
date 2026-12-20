@@ -76,6 +76,7 @@ function fromBun(id: string, patches: Patch[]) {
     code = code.replace(/\brequire\("internal\/stream(s\/[\w-]+)?"\)/g, `(require("node:stream"), $&)`);
   for (const path of TWINS[id.replace(":", "/")] ?? [])
     code += `require("support").twin(module.exports, "${id}", "${path}");\n`;
+  if (id.endsWith("promises")) code += "$prelude.keepExports(module.exports);\n";
   return code
     .replace(/\$(debug|assert|bundleError)\(/g, "false && (0)(")
     .replace(/\$debug\b/g, "false")

@@ -6302,6 +6302,22 @@ pub fn cut_to_length(fd: Fd, length: u64) {
     let _ = ftruncate(fd, (length & i64::MAX as u64) as i64);
 }
 
+/// `cut_to_length` before the write. It fails for a file on a disk that stays longer, as one does while a process has it mapped.
+#[cfg(windows)]
+pub fn cut_before_write(fd: Fd, length: u64) -> Maybe<()> {
+    if length > 0 && get_file_size(fd).is_ok_and(|size| size <= length) {
+        return Ok(());
+    }
+    let cut = ftruncate(fd, (length & i64::MAX as u64) as i64);
+    if cut.is_err()
+        && windows::is_disk_file(fd)
+        && get_file_size(fd).is_ok_and(|size| size > length)
+    {
+        return cut;
+    }
+    Ok(())
+}
+
 /// `fallocate(fd, 0, offset, len)` on Linux, result discarded; no-op elsewhere.
 pub fn preallocate_file(
     fd: FdNative,

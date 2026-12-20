@@ -6689,8 +6689,15 @@ impl NodeFS {
         // descriptor it was handed.
         let truncates = (args.flag.as_int() & sys::O::TRUNC) != 0
             && matches!(args.file, PathOrFileDescriptor::Path(_));
+        #[cfg(not(windows))]
         if truncates {
             sys::cut_to_length(file.fd(), buf.len() as u64);
+        }
+        #[cfg(windows)]
+        if truncates && let Err(mut err) = sys::cut_before_write(file.fd(), buf.len() as u64) {
+            // In Node, the open truncates the file.
+            err.syscall = sys::Tag::open;
+            return Err(with_path_like(err, &args.file));
         }
 
         // Attempt to pre-allocate large files

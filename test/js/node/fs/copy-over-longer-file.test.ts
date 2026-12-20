@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import {
   constants,
   copyFileSync,
@@ -11,9 +11,11 @@ import {
   readFileSync,
   statSync,
   symlinkSync,
+  writeFile,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 // XFS and btrfs copy a file by cloning its blocks, which leaves a longer target's end in place. Elsewhere these copies go
 // another way.
@@ -205,4 +207,87 @@ test.skipIf(!clones).each([
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 1 true\n", stderr: "", exitCode: 0 });
+});
+
+// Windows doesn't cut a file while a process has it mapped, as Git has for a moment when it compares files.
+describe.skipIf(!isWindows)("a file that another process has mapped", () => {
+  const old = "what the file held, which is longer\n";
+
+  async function mapped() {
+    const dir = tempDir("write-mapped-file", {
+      source: "new\n",
+      target: old,
+      "map.mjs": `
+        import { dlopen, ptr } from "bun:ffi";
+        const { symbols } = dlopen("kernel32.dll", {
+          CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "usize"], returns: "usize" },
+          CreateFileMappingW: { args: ["usize", "ptr", "u32", "u32", "u32", "ptr"], returns: "usize" },
+          MapViewOfFile: { args: ["usize", "u32", "u32", "u32", "usize"], returns: "usize" },
+        });
+        const GENERIC_READ = 0x80000000, FILE_SHARE_ALL = 7, OPEN_EXISTING = 3, PAGE_READONLY = 2, FILE_MAP_READ = 4;
+        const name = Buffer.from("target\\0", "utf16le");
+        const file = symbols.CreateFileW(ptr(name), GENERIC_READ, FILE_SHARE_ALL, null, OPEN_EXISTING, 0, 0);
+        const mapping = symbols.CreateFileMappingW(file, null, PAGE_READONLY, 0, 0, null);
+        console.log(symbols.MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) ? "mapped" : "not mapped");
+        process.stdin.resume();
+      `,
+    });
+    const proc = Bun.spawn({
+      cmd: [bunExe(), "map.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const { value } = await proc.stdout.getReader().read();
+    expect(Buffer.from(value!).toString()).toBe("mapped\n");
+    return {
+      source: join(String(dir), "source"),
+      target: join(String(dir), "target"),
+      async [Symbol.asyncDispose]() {
+        proc.kill();
+        await proc.exited;
+        dir[Symbol.dispose]();
+      },
+    };
+  }
+
+  const writes: Record<string, (target: string, text: string) => unknown> = {
+    "fs.writeFileSync()": writeFileSync,
+    "fs.writeFile()": promisify(writeFile),
+    "fs.promises.writeFile()": promises.writeFile,
+    "Bun.write()": (target, text) => Bun.write(target, text),
+  };
+
+  test.each(Object.keys(writes))("%s fails and leaves it as it was", async way => {
+    await using files = await mapped();
+    const syscall = way.startsWith("fs.") ? "open" : expect.any(String);
+    for (const text of ["new\n", ""]) {
+      const write = async () => await writes[way](files.target, text);
+      await expect(write()).rejects.toThrow(expect.objectContaining({ code: "EUNKNOWN", errno: -4094, syscall }));
+      expect(readFileSync(files.target, "utf8")).toBe(old);
+    }
+  });
+
+  test.each([old.length, 2 * block + 100])(
+    "fs.writeFileSync() writes a text of %d bytes, which isn't shorter",
+    async size => {
+      await using files = await mapped();
+      const text = Buffer.alloc(size, "new").toString();
+      writeFileSync(files.target, text);
+      expect(readFileSync(files.target, "utf8") === text).toBe(true);
+    },
+  );
+
+  test.each(Object.keys(ways))("%s copies all of a file or nothing", async way => {
+    await using files = await mapped();
+    const copy = async () => await ways[way](files.source, files.target);
+    const error = await copy().then(
+      () => undefined,
+      error => error,
+    );
+    if (error) expect(error).toEqual(expect.objectContaining({ code: "EUNKNOWN", errno: -4094 }));
+    expect(readFileSync(files.target, "utf8")).toBe(error ? old : "new\n");
+  });
 });

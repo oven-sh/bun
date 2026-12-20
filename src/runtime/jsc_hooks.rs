@@ -1417,8 +1417,13 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         // linked when `set_timer(0)` removes it.
         StatWatcherScheduler::shutdown_for_exit(vm);
         // The realm is going (the VM's end, or the end of a test file under `--isolate`), and its
-        // connections are closed.
-        sql_rare(vm).forget_callbacks();
+        // connections are closed. An ending Thread comes back here if a close handler has opened one.
+        let may_have_connections = vm.is_ending_js_thread.get()
+            && vm.script_allowed()
+            && vm.has_js_thread_left_anything_open();
+        if !may_have_connections {
+            sql_rare(vm).forget_callbacks();
+        }
         if vm.is_js_thread() {
             all.event_loop_delay.disable_all();
         }

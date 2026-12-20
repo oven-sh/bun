@@ -1903,6 +1903,8 @@ describe("bundler", () => {
         checkedByOrderIf: `if (typeof module > "u") var module = {}; exports.a = module.require("./b.cjs")`,
         checkedByVoid: `var module = void 0 !== module ? module : {}; exports.a = module.require("./b.cjs")`,
         checkedByUndefined: `var module = module === undefined ? {} : module; exports.a = module.require("./b.cjs")`,
+        checkedTwice: `var module = !!module && module || {}; exports.a = module.require("./b.cjs")`,
+        checkedByNot: `if (!(typeof module < "u")) var module = {}; exports.a = module.require("./b.cjs")`,
         checkedByNull: `if (null == module) var module = {}; exports.a = module.require("./b.cjs")`,
         requireCheckedByOrder: `var require = typeof require < "u" ? require : () => "own"; exports.a = require("./b.cjs")`,
         requireCheckedByVoid: `var require = void 0 !== require && require || (() => "own"); exports.a = require("./b.cjs")`,

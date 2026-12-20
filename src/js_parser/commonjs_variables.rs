@@ -278,15 +278,19 @@ impl<'a> P<'a, '_> {
     pub(crate) fn choose_by_check<T>(
         &self,
         (name, type_name): (&[u8], &[u8]),
-        test: Expr,
+        mut test: Expr,
         yes: T,
         no: T,
     ) -> Option<T> {
         let is_variable = |it: Expr| matches!(it.data, ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == name);
         let is_type =
             |it| bun_ast::simplify::operand_of(it, OpCode::UnTypeof).is_some_and(is_variable);
+        let mut is_negated = false;
+        while let Some(negated) = bun_ast::simplify::operand_of(test, OpCode::UnNot) {
+            test = negated;
+            is_negated = !is_negated;
+        }
         let is_true = match test.data {
-            ExprData::EUnary(e) if e.op == OpCode::UnNot && is_variable(e.value) => false,
             ExprData::EBinary(e) if is_type(e.left) || is_type(e.right) => {
                 let is_left = is_type(e.left);
                 let other = if is_left { e.right } else { e.left };
@@ -315,7 +319,7 @@ impl<'a> P<'a, '_> {
             _ if is_variable(test) => true,
             _ => return None,
         };
-        Some(if is_true { yes } else { no })
+        Some(if is_true != is_negated { yes } else { no })
     }
 
     fn is_undefined_or_null(&self, expr: Expr) -> bool {

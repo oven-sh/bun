@@ -23,6 +23,7 @@ const kHasResized = Symbol("hasResized");
 const kRemainingChunk = Symbol("remainingChunk");
 const kFirstChunkSize = Symbol("firstChunkSize");
 const kOnListenerThrow = Symbol("onListenerThrow");
+const kAfterPush = Symbol("afterPush");
 
 const MIN_BUFFER_SIZE = 512;
 let dynamicallyAdjustChunkSize = (_?) => (
@@ -44,6 +45,7 @@ interface NativeReadable extends $Node.Readable {
   [kFirstChunkSize]: number;
   /** Takes what a listener throws at a chunk that was waited for. Without it that is a rejection, as in Node's fromWeb(). */
   [kOnListenerThrow]?: (error: unknown) => void;
+  [kAfterPush]?: () => void;
   debugId: number;
 }
 
@@ -228,6 +230,7 @@ function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);
   }
+  stream[kAfterPush]?.();
 }
 
 function handleNumberResult(stream: NativeReadable, result: number, chunk: Buffer | undefined, isClosed: boolean) {
@@ -302,4 +305,4 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow };
+export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow, kAfterPush };

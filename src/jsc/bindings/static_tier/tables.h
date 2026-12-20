@@ -41,6 +41,11 @@ INLINE u32 print_of(V key) {
   u32 sample = length | bytes[0] << 8 | bytes[length / 2 << wide] << 16 | bytes[(length - 1) << wide] << 24;
   return std::max(sample * 0x9e3779b1 >> 26, 1u);
 }
+// Eight of the bits between the prints tell the lengths of the keys, which is quicker to ask.
+INLINE u64 length_bit(V key) {
+  u32 length = SHORT_TAG(key) == STRING_TAG ? LEN(key) : 0;
+  return 1ul << (0x37362f2e17160f0eul >> 8 * (length % 8) & 63);
+}
 // The top bit of each byte that has this print.
 INLINE u64 matches_of(u64 prints, u32 print) {
   constexpr u64 ones = ~0ul / 255;
@@ -66,7 +71,7 @@ template<Effort effort> INLINE P find_entry(V t, V key, u32 width) {
         if (found < end) return found;
       }
       // Two of the image are equal only if they are the same.
-      return PRINTS(t) & (key < HEAP ? HAS_HEAP_CONTENT : ~0ul) && has_content(key) ? UNSURE : 0;
+      return PRINTS(t) & (key < HEAP ? HAS_HEAP_CONTENT : ~0ul) && has_content(key) && PRINTS(t) & length_bit(key) ? UNSURE : 0;
     }
     // Looking into all keys would miss the cache.
     for (u64 left = matches_of(PRINTS(t), print_of(key)); left; left &= left - 1) {
@@ -125,7 +130,7 @@ INLINE void append_entry(V t, V key, V value, u32 width) {
   if (width) ELEMENT(t, LEN(t)++) = value;
   TABLE_SIZE(t)++;
   if (room_in(t, width) > MAX_UNINDEXED) index_entry(t, key, LEN(t) >> width, width);
-  else if (has_content(key)) PRINTS(t) |= (u64)print_of(key) << 8 * ((LEN(t) >> width) - 1) | (key >= HEAP) * HAS_HEAP_CONTENT;
+  else if (has_content(key)) PRINTS(t) |= (u64)print_of(key) << 8 * ((LEN(t) >> width) - 1) | length_bit(key) | (key >= HEAP) * HAS_HEAP_CONTENT;
 }
 static void remove_entry(V t, P at, u32 width) {
   part_store(P_V(at), HOLE), TABLE_SIZE(t)--;

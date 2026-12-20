@@ -986,11 +986,21 @@ export class PartLowering extends OpenLowering {
         : this.helper("imported", this.expr(n.object), this.key(n));
     const expected = expectedName(n, this.#constantIn);
     if (expected) {
-      const made = super.evaluate(n);
+      const areAsExpected = ([first, ...rest]: typeof expected.variables): Reg => {
+        if (!first) return this.const(true);
+        const isSame = this.emit("seq", [this.expr(first.node), this.const(first.text)]);
+        return rest.length
+          ? this.if(
+              isSame,
+              () => areAsExpected(rest),
+              () => isSame,
+            )
+          : isSame;
+      };
       return this.if(
-        this.emit("seq", [made, this.const(expected)]),
-        () => this.const(expected),
-        () => made,
+        areAsExpected(expected.variables),
+        () => this.const(expected.text),
+        () => super.evaluate(n),
       );
     }
     if (n.regex) {

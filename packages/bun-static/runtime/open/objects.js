@@ -267,6 +267,12 @@ function justValue(value) {
   return ((d.value = value), d);
 }
 const plainly = value => ({ value, writable: true, enumerable: true, configurable: true });
+/** Whether it is a proxy that leaves its properties to its target to describe and to define, and no code would see us ask. */
+function passesDefinitions({ $$handler: handler }) {
+  if (!$is(handler, "object")) return false;
+  for (let o = handler; o; o = $prototypeOf(o)) if (isExotic(o)) return false;
+  return !("getOwnPropertyDescriptor" in handler || "defineProperty" in handler);
+}
 function setProperty(start, key, value, receiver) {
   "use shared";
   for (let o = start; o && o !== REMOTE; o = $prototypeOf(o)) {
@@ -290,8 +296,10 @@ function setProperty(start, key, value, receiver) {
     return set ? ($call(set, receiver, value), "") : READ_ONLY_TEXT;
   }
   if (!$is(receiver, "object")) return READ_ONLY_TEXT;
-  if (!$state(receiver) && !$is(receiver, "indexed") && key !== "lastIndex" && $c_dyn_flags(receiver, key) <= 0)
-    return ($define(receiver, key, value), "");
+  const holder =
+    isExotic(receiver) && key !== "stack" && passesDefinitions(receiver) ? objectOnly(receiver.$$target) : receiver;
+  if (!$state(holder) && !$is(holder, "indexed") && key !== "lastIndex" && $c_dyn_flags(holder, key) <= 0)
+    return ($define(holder, key, value), "");
   const old =
     isExotic(receiver) && !$is(receiver, "host")
       ? trap(receiver, "getOwnPropertyDescriptor", describe, key)

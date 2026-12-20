@@ -1,5 +1,5 @@
 // Names that a program puts together from constants, as in: const ARGS = `${PREFIX}/args`.
-// Only a string of the image can be the key of a memo, so the code takes that one if the result turns out to be equal.
+// Only a string of the image can be the key of a memo, so the code takes that one if the variables turn out to be as expected.
 
 import type { Node, Var } from "../scope";
 
@@ -25,10 +25,13 @@ function textOf(n: Node | undefined, valueOf: (v: Var) => unknown, depth: number
   return text;
 }
 
-/** What a template that gives a variable its value is expected to spell, if that may well be a key. */
+const variablesIn = (n: Node): Node[] => (n.type === "Identifier" ? [n] : (n.expressions?.flatMap(variablesIn) ?? []));
+
+/** What a template that gives a variable its value is expected to spell, if that may well be a key, and what its variables are then. */
 export function expectedName(n: Node, valueOf: (v: Var) => unknown) {
   if (n.type !== "TemplateLiteral" || !n.expressions.length) return;
   if (n.parent?.type !== "VariableDeclarator" && n.parent?.operator !== "=") return;
   const text = textOf(n, valueOf, 0);
-  return text && text.length <= MAX_LENGTH && !/\s/.test(text) ? text : undefined;
+  if (!text || text.length > MAX_LENGTH || /\s/.test(text)) return;
+  return { text, variables: variablesIn(n).map(node => ({ node, text: textOf(node, valueOf, 0)! })) };
 }

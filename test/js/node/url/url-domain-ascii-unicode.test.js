@@ -133,3 +133,7 @@ test.each(["xn--", "xn--a", "xn--0", "xn--example-", "xn--8i7caa", "xn--1ug", "x
     expect(url.domainToASCII(`${label}.bücher.com`)).toBe("");
   },
 );
+
+test.each(["", "/a", "?a", "#a", "\\a", ":80"])("%j has no domain", input => {
+  expect([url.domainToASCII(input), url.domainToUnicode(input)]).toEqual(["", ""]);
+});

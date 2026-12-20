@@ -2,13 +2,13 @@
 
 use super::jest::Jest;
 use bun_core::lexer::end_of_run;
-use bun_core::{Output, Timespec, TimespecMockMode};
 use bun_core::strings;
+use bun_core::{Output, Timespec, TimespecMockMode};
 use bun_jsc::event_loop::TopLevelWaitError;
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine, runtime_hooks};
 use bun_jsc::{
-    JSInternalPromise, JSPromise, JSValue, JsError, JsResult,
-    StringJsc as _, Strong, bun_string_jsc, js_promise,
+    JSInternalPromise, JSPromise, JSValue, JsError, JsResult, StringJsc as _, Strong,
+    bun_string_jsc, js_promise,
 };
 use bun_options_types::context::TestEnvironment;
 

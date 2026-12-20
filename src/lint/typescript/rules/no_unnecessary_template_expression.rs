@@ -2,7 +2,7 @@ use bun_core::strings;
 use bun_lint::ast::Regex as RegexLiteral;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{is_union_or_intersection_type, type_constituents};
-use bun_lint::types::utils::{ConstraintTypeInfo, get_constraint_info, is_string_like};
+use bun_lint::types::utils::{ConstraintTypeInfo, can_be_missing, get_constraint_info, is_string_like};
 use bun_lint::types::{SyntaxKind, Type};
 use bun_lint::utils::text::number_to_string;
 use bun_lint::utils::ts_utils::{
@@ -336,17 +336,23 @@ fn moved_type_needs_parentheses(template: TypeNode, moved: TypeNode) -> bool {
 }
 
 /// True if `` `${interpolation}` `` is probably there to convert whatever a caller passes to a string. The declared
-/// type is what the author promises, not what arrives at run time. This covers parameters and `` a = `${a}` ``.
+/// type is what the author promises, not what arrives at run time. This covers parameters, `` a = `${a}` `` and
+/// what [`can_be_missing`].
 fn is_coercion<'a>(template: Node<'a>, interpolation: Node<'a>) -> bool {
     let (Node::Expr(template), Node::Expr(interpolation)) = (template, interpolation) else {
         return false;
     };
     let Some(symbol) = interpolation.symbol() else {
-        return false;
+        return match interpolation.kind() {
+            ExprKind::Binary { op: BinOp::Nullish, right, .. } => !is_string_like(right.ty()),
+            _ => can_be_missing(interpolation),
+        };
     };
     let is_assigned_back = matches!(template.parent(), Node::Expr(parent)
         if parent.tag() == ExprTag::Assign && parent.left().and_then(Expr::symbol) == Some(symbol));
-    is_assigned_back || matches!(symbol.declarations().next(), Some(Declaration::Param(_)))
+    is_assigned_back
+        || can_be_missing(interpolation)
+        || matches!(symbol.declarations().next(), Some(Declaration::Param(_)))
 }
 
 /// `head` is the text before the interpolation, `outer` the interpolation including its parentheses.

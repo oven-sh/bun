@@ -15,6 +15,8 @@ pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
     pub(crate) calls_eval: bool,
     gives_var_require_value: bool,
+    /// Whether anything in the file assigns to `module.require`.
+    pub(crate) assigns_module_require: bool,
     /// For "var require = require || fn", which is `fn` where the file is no CommonJS module.
     pub(crate) has_var_require_with_fallback: bool,
     names: Vec<&'a [u8]>,
@@ -76,6 +78,17 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 self.reassignments.names.push(name);
             }
             ExprData::EArray(_) | ExprData::EObject(_) => self.note_assignment_to_pattern(target),
+            ExprData::EDot(e) if e.name.slice() == b"require" => {
+                self.reassignments.assigns_module_require |= self.is_named_module(e.target);
+            }
+            ExprData::EIndex(e)
+                if e.index
+                    .data
+                    .e_string()
+                    .is_some_and(|it| it.eql_comptime(b"require")) =>
+            {
+                self.reassignments.assigns_module_require |= self.is_named_module(e.target);
+            }
             _ => {}
         }
     }

@@ -55,3 +55,16 @@ fn mistake_in_a_type_that_bun_run_reads_over_is_one_of_grammar() {
         ],
     );
 }
+
+/// Without the cache of failed attempts this takes 2^64 steps.
+#[test]
+fn each_level_of_nested_infer_types_is_parsed_a_fixed_number_of_times() {
+    let mut text = "1".to_owned();
+    for _ in 0..64 {
+        text = format!("(1 extends (infer U extends {text} ? 1 : 2) ? 1 : 2)");
+    }
+    let (file, _) = parsed(&format!("type A = {text};"), typescript());
+    assert!(file.diagnostics.is_empty());
+    assert_eq!(file.type_params.len(), 64);
+    assert!(file.type_params.iter().all(|it| it.constraint.is_none()));
+}

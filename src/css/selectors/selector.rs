@@ -385,7 +385,10 @@ pub(crate) fn is_compatible(selectors: &[parser::Selector], targets: &Targets) -
                 // These support forgiving selector lists, so no need to check nested selectors.
                 Component::Is(sels) => {
                     // ... except if we are going to unwrap them.
-                    if should_unwrap_is(sels) && is_compatible(sels, targets) {
+                    if should_unwrap_is(sels) {
+                        if !is_compatible(sels, targets) {
+                            return false;
+                        }
                         continue;
                     }
                     F::IsSelector

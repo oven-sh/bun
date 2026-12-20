@@ -385,6 +385,7 @@ fn has_with_statement(hir: &File<'_>, bound: &Bound<'_>) -> bool {
     hir.stmts.iter().enumerate().any(|(index, statement)| {
         matches!(statement.kind, StmtKind::With { .. })
             && bound.parent_of_stmt(StmtId(index as u32)) != Parent::None
+            && !hir.is_in_jsdoc(statement.start)
     })
 }
 

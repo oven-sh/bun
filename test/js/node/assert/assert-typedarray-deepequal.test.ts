@@ -228,3 +228,19 @@ describe("partialDeepStrictEqual finds the expected elements in order", () => {
     }
   });
 });
+
+describe("partialDeepStrictEqual on the properties of a DataView", () => {
+  const view = (properties = {}) => Object.assign(new DataView(new ArrayBuffer(1)), properties);
+
+  test.each(["0", "5", "4294967294"])("ignores the index %s", key => {
+    assert.partialDeepStrictEqual(view(), view({ [key]: 1 }));
+    assert.partialDeepStrictEqual(view({ [key]: 2 }), view({ [key]: 1 }));
+  });
+
+  test.each(["name", "-1", "1.5", "4294967295", Symbol("key")])("compares %p", key => {
+    assert.partialDeepStrictEqual(view({ [key]: 1, more: 2 }), view({ [key]: 1 }));
+    for (const actual of [view(), view({ [key]: 2 })]) {
+      assert.throws(() => assert.partialDeepStrictEqual(actual, view({ [key]: 1 })), { code: "ERR_ASSERTION" });
+    }
+  });
+});

@@ -790,10 +790,8 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         RETURN_IF_EXCEPTION(scope, false);
         if (!contents)
             return false;
-        if (actualType == JSC::DataViewType)
-            return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
         // node also matches expected's own enumerable non-index properties
-        // on typed arrays; index keys stay with the contents containment.
+        // on every view; index keys stay with the contents containment.
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, nonIndexObjectSubset);
     }
 

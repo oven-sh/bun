@@ -14,11 +14,15 @@ function circle(...others) {
 const values = () => [0, -0, 1, "1", NaN, null, undefined, 1n, "a\nb\nc", "a\nx\nc", "a long text with a small change", "a long text with a small chance",
   {}, { x: 1 }, { x: "1" }, { x: undefined }, { [symbol]: 1 }, new Point(), Object.create(null), [], [1], [, 1], [undefined, 1], Object.assign([1], { x: 1 }),
   new Date(1), new Date(2), /a/, /a/g, new Set([1, {}]), new Set([{}, 1]), new Set([{ x: 1 }, 1]), new Map([[{}, 1]]), new Map([[{}, 2]]), new Map([[1, 1]]),
+  new Set([{}, { x: 1 }]), new Set([{}, {}]), new Map([[{}, 1], [[], 2]]), new Map([[{}, 1], [{}, 1]]), new Map([[{}, 1], [{}, 2]]),
   Buffer.from("a"), new Uint8Array([97]), new Float64Array([0]), new Float64Array([-0]), new ArrayBuffer(1), new ArrayBuffer(2), Object(1), Object(true),
   circle(), circle(1), Array.from({ length: 40 }, (_, n) => n), Array.from({ length: 40 }, (_, n) => n % 39)];
 const errors = () => [
   new Error("a"),
   new Error("b"),
+  new Error(""),
+  new Error(),
+  Object.defineProperty(new Error(), "message", { get: () => "a" }),
   new TypeError("a"),
   new Error("a", { cause: 1 }),
   new AggregateError([1], "a"),

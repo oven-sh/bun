@@ -1598,6 +1598,7 @@ declare const flags: Map<string, boolean>;
       "export const save = async () => callback();",
       "export const close = () => {\n  return callback();\n};",
       "export const load = (url: string) => fetch(url);",
+      'void "use strict";',
     ];
     const fixed = [
       ["if (tasks[1]?.done === true) use(task.done !== false);", "if (tasks[1]?.done) use(task.done);"],
@@ -3134,6 +3135,23 @@ describe.concurrent("--fix preserves behavior and comments", () => {
     expect(fix).toBeUndefined();
     expect(suggestions).toEqual([{ desc: message, fix: { range: [19, 57], text: "Date.now()" } }]);
     expect(suggested.texts).toEqual({ "a.js": "export const now = Date.now();\n" });
+  });
+
+  test("unicorn/no-typeof-undefined needs the global `undefined`, and a name that exists at run time", async () => {
+    const files = {
+      "shadowed.js": `export const a = (b, undefined) => typeof b === "undefined";\n`,
+      "type.ts": `import type { A } from "a";\nexport const b = typeof A === "undefined";\n`,
+    };
+    const { texts, reports } = await lint(
+      { ...files, "value.ts": `import { A } from "a";\nexport const b = typeof A === "undefined";\n` },
+      ["--fix", "--rule", "unicorn/no-typeof-undefined: warn"],
+    );
+    expect(texts).toEqual({
+      ...files,
+      "value.ts": `import { A } from "a";\nexport const b = A === undefined;\n`,
+    });
+    const ofRule = reports.filter(it => it.endsWith(" unicorn/no-typeof-undefined"));
+    expect(ofRule.map(it => it.slice(0, it.indexOf(" "))).sort()).toEqual(["shadowed.js:1:36", "type.ts:2:18"]);
   });
 
   test("a rule about comments can still change and delete them", async () => {

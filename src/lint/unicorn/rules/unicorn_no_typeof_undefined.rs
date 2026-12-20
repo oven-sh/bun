@@ -1,6 +1,7 @@
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::ast_utils::is_on_one_line;
+use bun_lint::utils::ts_utils::is_type_import;
 
 /// Disallow `typeof` comparisons with `undefined`.
 pub struct NoTypeofUndefined {
@@ -9,14 +10,20 @@ pub struct NoTypeofUndefined {
 
 const NO_TYPEOF_UNDEFINED: &Message = &Message::new("", "Compare with `undefined` directly instead of using `typeof`.");
 
-/// True if `e` is a name that nothing in the file declares, or only with `declare`. It might not exist at run time, where
-/// `typeof` is the only way to ask.
+/// True if `e` is a name that nothing in the file declares, or only with `declare` or `import type`. It might not exist
+/// at run time, where `typeof` is the only way to ask.
 fn may_be_undeclared(e: Expr<'_>) -> bool {
     let is_ambient = |declaration: Declaration<'_>| {
         let holder = declaration.parent().or_else(|| declaration.node());
         holder.and_then(Node::as_stmt).is_some_and(|it| it.flags().contains(Flags::AMBIENT))
     };
-    e.tag() == ExprTag::Ident && e.symbol().is_none_or(|it| it.declarations().all(is_ambient))
+    e.tag() == ExprTag::Ident
+        && e.symbol().is_none_or(|it| it.declarations().all(|it| is_ambient(it) || is_type_import(it)))
+}
+
+/// True if `undefined` is the name of a variable at `e`.
+fn is_undefined_declared(e: Expr<'_>) -> bool {
+    Node::Expr(e).scope().resolve("undefined").is_some()
 }
 
 impl Rule for NoTypeofUndefined {
@@ -75,7 +82,9 @@ impl Rule for NoTypeofUndefined {
         };
         match is_global_variable {
             true => cx.report(e, NO_TYPEOF_UNDEFINED).suggest_behavior_change(NO_TYPEOF_UNDEFINED, &[], generate_fix),
-            false => cx.report(e, NO_TYPEOF_UNDEFINED).fix_where_safe(|| !may_be_undeclared(argument), generate_fix),
+            false => cx
+                .report(e, NO_TYPEOF_UNDEFINED)
+                .fix_where_safe(|| !may_be_undeclared(argument) && !is_undefined_declared(e), generate_fix),
         };
     }
 }

@@ -2,6 +2,7 @@
 // instantiates those parameter types, and no others. The type of `fn(<A>(a: A) => a)` counted as a mention of every type parameter, so one that was only
 // inferred later was fixed as `unknown`.
 // https://github.com/oven-sh/bun/issues/50471
+// https://github.com/oven-sh/bun/issues/51410
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -25,7 +26,7 @@ async function check(source: string) {
   return { errors, exitCode };
 }
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.0.2 and 7.1.2.
 test.concurrent.each<[string, string, string[]]>([
   [
     "that is the result of the call",
@@ -35,6 +36,58 @@ export const same: typeof g = b;
 export const called: number = use((s) => { return s(1); });
 `,
     [],
+  ],
+  // https://github.com/oven-sh/bun/issues/51410
+  [
+    "of a call through a class, with the signature in its heritage clause",
+    `interface Service<Shape> { new (): {}; use<B>(f: (s: Shape) => B): B; }
+declare function service<Shape>(shape: Shape): Service<Shape>;
+class InHeritage extends service({ g }) {}
+const ofClass = InHeritage.use((s) => s.g("a"));
+export const called: string = ofClass;
+const Outside = service({ g });
+const ofConstant = Outside.use((s) => s.g("a"));
+export const same: string = ofConstant;
+export const neither: [number, number] = [ofClass, ofConstant];
+`,
+    [
+      "main.ts(11,43): error TS2322: Type 'string' is not assignable to type 'number'.",
+      "main.ts(11,52): error TS2322: Type 'string' is not assignable to type 'number'.",
+    ],
+  ],
+  [
+    "of a call through a class, with the signature in a function in its heritage clause",
+    `interface Service<Shape> { new (): {}; use<B>(f: (s: Shape) => B): B; }
+declare function service<Shape>(o: { make: () => Shape }): Service<Shape>;
+class InFunction extends service({ make: () => ({ g }) }) {}
+const b = InFunction.use((s) => s.g("a"));
+export const called: number = b;
+`,
+    ["main.ts(7,14): error TS2322: Type 'string' is not assignable to type 'number'."],
+  ],
+  [
+    "of a callback that does not read its parameter, and with a contextual type for the call",
+    `declare function use<B>(f: (s: typeof g) => B): B;
+const b = use((s) => 1);
+export const unread: string = b;
+export const inContext: number = use((s) => s);
+`,
+    [
+      "main.ts(5,14): error TS2322: Type 'number' is not assignable to type 'string'.",
+      "main.ts(6,14): error TS2322: Type '<A>(p: A) => A' is not assignable to type 'number'.",
+    ],
+  ],
+  [
+    "of a method of an array and of a promise",
+    `export const mapped: number[] = [g].map((s) => s(1));
+export const values: string = Object.values({ g }).map((s) => s(true));
+const later = Promise.resolve(g).then((s) => s(1));
+export const awaited: Promise<string> = later;
+`,
+    [
+      "main.ts(4,14): error TS2322: Type 'boolean[]' is not assignable to type 'string'.",
+      "main.ts(6,14): error TS2322: Type 'Promise<number>' is not assignable to type 'Promise<string>'.",
+    ],
   ],
   [
     "of a later callback",

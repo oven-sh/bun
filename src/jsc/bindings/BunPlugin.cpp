@@ -1128,11 +1128,14 @@ static bool isSameVariable(const ExportLocation& location, const ExportLocation&
     return location.isVariable() && other.isVariable() && location.environment == other.environment && location.offset == other.offset;
 }
 
-// JSModuleMock::overwrittenLiveExports has four slots for each place that a patch wrote: the object, the key, a tuple of what was there and its attributes,
-// and what the patch wrote last. Script must not reach the list: the slots are defined and read directly, past any accessor of a prototype.
+// Counts the patches of loaded modules, and the writes of live exports among them: JSModuleMock::patchOrder and LiveExportNote::sequence say which came later.
+static std::atomic<unsigned> patchesOfLoadedModules { 0 };
+
+// JSModuleMock::overwrittenLiveExports has five slots for each place that a patch wrote: the object, the key, a tuple of what was there and its attributes,
+// what the patch wrote last, and when. Script must not reach the list: the slots are defined and read directly, past any accessor of a prototype.
 // What was there may be the cell of an accessor, which no array takes as an element: so the tuple.
 struct LiveExportNote {
-    static constexpr unsigned slots = 4;
+    static constexpr unsigned slots = 5;
     // In place of the attributes where there was nothing to put back: the object had no own property, or the binding had no value yet.
     // `replaced` is then what importers read: nothing, undefined, or for a default import of a Jest mock the object itself.
     static constexpr int32_t nothingThere = -1;
@@ -1142,6 +1145,7 @@ struct LiveExportNote {
     JSValue replaced;
     int32_t attributes { nothingThere };
     JSValue written;
+    unsigned sequence { 0 };
 
     __attribute__((minsize)) static NEVER_INLINE std::optional<LiveExportNote> at(JSC::JSGlobalObject* globalObject, JSC::JSArray* notes, unsigned index)
     {
@@ -1150,7 +1154,7 @@ struct LiveExportNote {
         if (!object || !object.isObject())
             return std::nullopt;
         auto* was = uncheckedDowncast<JSC::InternalFieldTuple>(notes->getDirectIndex(globalObject, index + 2));
-        return LiveExportNote { index, asObject(object), was->getInternalField(0), was->getInternalField(1).asInt32(), notes->getDirectIndex(globalObject, index + 3) };
+        return LiveExportNote { index, asObject(object), was->getInternalField(0), was->getInternalField(1).asInt32(), notes->getDirectIndex(globalObject, index + 3), static_cast<unsigned>(notes->getDirectIndex(globalObject, index + 4).asNumber()) };
     }
 
     static JSC::Identifier keyAt(JSC::JSGlobalObject* globalObject, JSC::JSArray* notes, unsigned index)
@@ -1243,6 +1247,70 @@ __attribute__((minsize)) static NEVER_INLINE JSValue originalOfLiveExport(JSC::J
     RELEASE_AND_RETURN(scope, note->originalValue(globalObject, liveExportTarget(location).second));
 }
 
+// A later patch of another mock wrote the place of this note, and took what it found there for what was there: in its own note, or in what it saved of the
+// module that declares the variable, if it patched that module. Where that is the value of this note, it takes what this note has, so that its end puts
+// that back: the two mocks may end in any order. Which write is the later one is told by its sequence, not by what the place holds: two mocks may store the same number.
+// Returns false if there is no later write.
+__attribute__((minsize)) static NEVER_INLINE bool handOverLiveExportNote(Zig::GlobalObject* globalObject, JSModuleMock* mock, const LiveExportNote& note, const JSC::Identifier& key, const ExportLocation& variable)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get();
+    if (!virtualModules)
+        return false;
+    // The first of the later ones: the next of them took its value from there.
+    JSModuleMock* next = nullptr;
+    unsigned sequenceOfNext = std::numeric_limits<unsigned>::max();
+    JSC::JSArray* notesOfNext = nullptr;
+    unsigned indexInNotes = 0;
+    JSC::Identifier savedName;
+    for (auto& value : virtualModules->values()) {
+        auto* other = dynamicDowncast<JSModuleMock>(value.get());
+        if (!other || other == mock)
+            continue;
+        JSC::JSArray* notes = other->overwrittenLiveExports.get();
+        for (unsigned index = 0; notes && index < notes->length(); index += LiveExportNote::slots) {
+            auto later = LiveExportNote::at(globalObject, notes, index);
+            if (!later || later->object != note.object || later->sequence <= note.sequence || later->sequence >= sequenceOfNext || LiveExportNote::keyAt(globalObject, notes, index) != key)
+                continue;
+            next = other;
+            sequenceOfNext = later->sequence;
+            notesOfNext = notes;
+            indexInNotes = index;
+        }
+        JSObject* saved = other->originalExports.get();
+        auto* patched = other->patchedNamespace.get();
+        if (!saved || !patched || !variable.isVariable() || other->patchOrder <= note.sequence || other->patchOrder >= sequenceOfNext)
+            continue;
+        JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+        saved->getOwnPropertyNames(saved, globalObject, names, DontEnumPropertiesMode::Exclude);
+        RETURN_IF_EXCEPTION(scope, false);
+        for (auto& name : names) {
+            JSValue was = saved->get(globalObject, name);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (was != note.written)
+                continue;
+            ExportLocation location = findExportLocation(globalObject, patched, name);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (location.isLive || !isSameVariable(variable, location))
+                continue;
+            next = other;
+            sequenceOfNext = other->patchOrder;
+            notesOfNext = nullptr;
+            savedName = name;
+            break;
+        }
+    }
+    if (!next)
+        return false;
+    scope.release();
+    if (!notesOfNext)
+        next->originalExports->putDirectMayBeIndex(globalObject, savedName, note.attributes != LiveExportNote::nothingThere ? note.replaced : JSValue(next->originalExports.get()));
+    else if (LiveExportNote::at(globalObject, notesOfNext, indexInNotes)->replaced == note.written)
+        notesOfNext->putDirectIndex(globalObject, indexInNotes + 2, JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), note.replaced, jsNumber(note.attributes)));
+    return true;
+}
+
 // Stores `value` where the importers of a live export of `patched` read it, and notes what was there for restoreOverwrittenLiveExports(). `read` is what readLiveExport() gave.
 // Returns false if there is no place to store it.
 __attribute__((minsize)) static NEVER_INLINE bool overrideLiveExport(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSC::JSModuleNamespaceObject* patched, const ExportLocation& location, JSValue value, JSValue read)
@@ -1260,37 +1328,53 @@ __attribute__((minsize)) static NEVER_INLINE bool overrideLiveExport(Zig::Global
     auto note = LiveExportNote::find(globalObject, notes, location);
     RETURN_IF_EXCEPTION(scope, false);
 
-    JSValue replaced = read;
-    int32_t attributes = LiveExportNote::nothingThere;
+    // What the place holds, by itself: the storage of the property, or the variable.
+    JSValue held;
+    unsigned heldAttributes = 0;
     if (isProperty) {
-        unsigned replacedAttributes = 0;
-        JSValue storage;
-        bool isStored = Bun::replaceOwnProperty(globalObject, target, key, value, storage, replacedAttributes);
+        bool isStored = Bun::replaceOwnProperty(globalObject, target, key, value, held, heldAttributes);
         RETURN_IF_EXCEPTION(scope, false);
         if (!isStored)
             return false;
-        if (storage) {
-            replaced = storage;
-            attributes = replacedAttributes;
-        }
     } else {
-        if (!note && location.isVariable()) {
-            // A name of the patched module that is this variable by a way that is not live may have written it in this call, or in an earlier one.
-            // What that name saved is what was there. Reading a variable runs nothing.
-            JSValue saved = savedValueOfVariable(globalObject, mock, patched, location);
-            RETURN_IF_EXCEPTION(scope, false);
-            replaced = !saved ? location.readVariable(vm) : saved == mock->originalExports.get() ? JSValue()
-                                                                                                 : saved;
-        }
+        // Reading a variable runs nothing.
+        held = location.isVariable() ? location.readVariable(vm) : note ? note->written
+                                                                        : read;
         overrideExportBinding(globalObject, location, value);
         RETURN_IF_EXCEPTION(scope, true);
-        if (replaced)
-            attributes = 0;
     }
+
+    // The note stands while the place holds what the note says was stored, and no other mock wrote there later. If not, what it says was there is no longer
+    // what the end of this patch has to put back: the note ends here, as at the end of the patch, and another begins with what the place held now.
     if (note) {
-        scope.release();
-        notes->putDirectIndex(globalObject, note->index + 3, value);
-        return true;
+        bool isOver = handOverLiveExportNote(globalObject, mock, *note, LiveExportNote::keyAt(globalObject, notes, note->index), location);
+        RETURN_IF_EXCEPTION(scope, true);
+        isOver |= held != note->written;
+        if (!isOver) {
+            notes->putDirectIndex(globalObject, note->index + 3, value);
+            RETURN_IF_EXCEPTION(scope, true);
+            scope.release();
+            notes->putDirectIndex(globalObject, note->index + 4, jsNumber(++patchesOfLoadedModules));
+            return true;
+        }
+        notes->putDirectIndex(globalObject, note->index, jsNull());
+        RETURN_IF_EXCEPTION(scope, true);
+    }
+
+    JSValue replaced = held;
+    int32_t attributes = held ? static_cast<int32_t>(isProperty ? heldAttributes : 0) : LiveExportNote::nothingThere;
+    if (isProperty && !held) {
+        // No own property: what importers read, for the original of the patched module.
+        replaced = read;
+    } else if (!isProperty && location.isVariable()) {
+        // A name of the patched module that is this variable by a way that is not live may have written it in this call, or in an earlier one.
+        // What that name saved is what was there.
+        JSValue saved = savedValueOfVariable(globalObject, mock, patched, location);
+        RETURN_IF_EXCEPTION(scope, true);
+        if (saved) {
+            replaced = saved == mock->originalExports.get() ? JSValue() : saved;
+            attributes = replaced ? 0 : LiveExportNote::nothingThere;
+        }
     }
     if (!notes) {
         notes = JSC::constructEmptyArray(globalObject, nullptr);
@@ -1298,74 +1382,11 @@ __attribute__((minsize)) static NEVER_INLINE bool overrideLiveExport(Zig::Global
         mock->overwrittenLiveExports.set(vm, mock, notes);
     }
     unsigned index = notes->length();
-    JSValue slots[LiveExportNote::slots] = { target, JSC::jsString(vm, key.string()), JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), replaced, jsNumber(attributes)), value };
+    JSValue slots[LiveExportNote::slots] = { target, JSC::jsString(vm, key.string()), JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), replaced, jsNumber(attributes)), value, jsNumber(++patchesOfLoadedModules) };
     for (JSValue slot : slots) {
         notes->putDirectIndex(globalObject, index++, slot);
         RETURN_IF_EXCEPTION(scope, true);
     }
-    return true;
-}
-
-// A later patch of another mock wrote the place over the value of this note, and took that value for what was there: in its own note, or in what it saved of the
-// module that declares the variable, if it patched that module. It takes what this note has, so that its end puts that back: the two mocks may end in any order.
-// Which patch is the later one is told by JSModuleMock::patchOrder, not by what the place holds: two mocks may store the same number.
-// Returns false if there is no such patch.
-__attribute__((minsize)) static NEVER_INLINE bool handOverLiveExportNote(Zig::GlobalObject* globalObject, JSModuleMock* mock, const LiveExportNote& note, const JSC::Identifier& key, const ExportLocation& variable)
-{
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get();
-    if (!virtualModules)
-        return false;
-    // The first of the later ones: the next of them took its value from there.
-    JSModuleMock* next = nullptr;
-    JSC::JSArray* notesOfNext = nullptr;
-    unsigned indexInNotes = 0;
-    JSC::Identifier savedName;
-    for (auto& value : virtualModules->values()) {
-        auto* other = dynamicDowncast<JSModuleMock>(value.get());
-        if (!other || other == mock || other->patchOrder <= mock->patchOrder || (next && other->patchOrder > next->patchOrder))
-            continue;
-        JSC::JSArray* notes = other->overwrittenLiveExports.get();
-        bool isFound = false;
-        for (unsigned index = 0; notes && index < notes->length() && !isFound; index += LiveExportNote::slots) {
-            auto later = LiveExportNote::at(globalObject, notes, index);
-            isFound = later && later->object == note.object && later->replaced == note.written && LiveExportNote::keyAt(globalObject, notes, index) == key;
-            if (isFound) {
-                next = other;
-                notesOfNext = notes;
-                indexInNotes = index;
-            }
-        }
-        JSObject* saved = other->originalExports.get();
-        auto* patched = other->patchedNamespace.get();
-        if (isFound || !saved || !patched || !variable.isVariable())
-            continue;
-        JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
-        saved->getOwnPropertyNames(saved, globalObject, names, DontEnumPropertiesMode::Exclude);
-        RETURN_IF_EXCEPTION(scope, false);
-        for (auto& name : names) {
-            JSValue was = saved->get(globalObject, name);
-            RETURN_IF_EXCEPTION(scope, false);
-            if (was != note.written)
-                continue;
-            ExportLocation location = findExportLocation(globalObject, patched, name);
-            RETURN_IF_EXCEPTION(scope, false);
-            if (location.isLive || !isSameVariable(variable, location))
-                continue;
-            next = other;
-            notesOfNext = nullptr;
-            savedName = name;
-            break;
-        }
-    }
-    if (!next)
-        return false;
-    scope.release();
-    if (notesOfNext)
-        notesOfNext->putDirectIndex(globalObject, indexInNotes + 2, JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), note.replaced, jsNumber(note.attributes)));
-    else
-        next->originalExports->putDirectMayBeIndex(globalObject, savedName, note.attributes != LiveExportNote::nothingThere ? note.replaced : JSValue(next->originalExports.get()));
     return true;
 }
 
@@ -1400,8 +1421,8 @@ __attribute__((minsize)) static NEVER_INLINE void restoreOverwrittenLiveExport(Z
         overrideExportBinding(globalObject, location, note.replaced);
 }
 
-// Whether the patch of another mock stored `value` where `location` names.
-__attribute__((minsize)) static NEVER_INLINE bool isStoredByOtherPatch(Zig::GlobalObject* globalObject, JSModuleMock* mock, const ExportLocation& location, JSValue value)
+// Whether the patch of another mock stored `held`, which is what the place that `location` names holds.
+__attribute__((minsize)) static NEVER_INLINE bool isStoredByOtherPatch(Zig::GlobalObject* globalObject, JSModuleMock* mock, const ExportLocation& location, JSValue held)
 {
     auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get();
     if (!virtualModules || (location.kind != ExportLocation::Kind::Property && location.kind != ExportLocation::Kind::Binding))
@@ -1412,7 +1433,7 @@ __attribute__((minsize)) static NEVER_INLINE bool isStoredByOtherPatch(Zig::Glob
         JSC::JSArray* notes = other && other != mock ? other->overwrittenLiveExports.get() : nullptr;
         for (unsigned index = 0; notes && index < notes->length(); index += LiveExportNote::slots) {
             auto note = LiveExportNote::at(globalObject, notes, index);
-            if (note && note->object == target && note->written == value && LiveExportNote::keyAt(globalObject, notes, index) == key)
+            if (note && note->object == target && note->written == held && LiveExportNote::keyAt(globalObject, notes, index) == key)
                 return true;
         }
     }
@@ -1468,7 +1489,7 @@ __attribute__((minsize)) static NEVER_INLINE void overrideLiveExportUnlessSame(Z
     bool isUnchanged = read && JSC::sameValue(globalObject, value, read);
     RETURN_IF_EXCEPTION(scope, );
     // Where the same value is there by the patch of another mock, this mock stores it too: that patch may end first, and this one then keeps the value.
-    if (isUnchanged && !isStoredByOtherPatch(globalObject, mock, location, value))
+    if (isUnchanged && !isStoredByOtherPatch(globalObject, mock, location, read))
         return;
     scope.release();
     overrideLiveExport(globalObject, mock, patched, location, value, read);
@@ -4036,7 +4057,7 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
         }
 #endif
 
-        static std::atomic<unsigned> patches { 0 };
+        auto& patches = patchesOfLoadedModules;
         if (JSObject* overwritten = moduleNamespaceObject ? mock->originalExports.get() : nullptr) {
             if (!mock->patchOrder)
                 mock->patchOrder = ++patches;

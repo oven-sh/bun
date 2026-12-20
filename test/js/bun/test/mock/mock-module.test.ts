@@ -4122,6 +4122,14 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
                 expect([impl.a, barrel.b]).toEqual(["real", "real"]);
               }
             }
+            // The mock of the module ends under the patch, and the patch is made again: what the patch found at first is no longer what to put back.
+            mock.module("./impl", () => ({ a: "C" }));
+            mock.module("./barrel", () => ({ b: "B" }));
+            jest.unmock("./impl");
+            mock.module("./barrel", () => ({ b: "B2" }));
+            expect(impl.a).toBe("B2");
+            jest.unmock("./barrel");
+            expect(impl.a).toBe("real");
           });
         `,
       },
@@ -4141,7 +4149,7 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
             mock.module("./source", () => returned);
             const [named, other] = [await import("./named"), await import("./other")];
             // The two mocks may store the same value: which of them is the later one is not told by the value.
-            for (const [ofNamed, ofOther] of [["first", "second"], [1, 1]]) {
+            for (const [ofNamed, ofOther] of [["first", "second"], [1, 1], [["sa", "me"].join(""), ["sa", "me"].join("")]]) {
               for (const [first, second] of [["./named", "./other"], ["./other", "./named"]]) {
                 mock.module("./named", () => ({ value: ofNamed }));
                 mock.module("./other", () => ({ value: ofOther }));
@@ -4152,6 +4160,14 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
                 expect([returned, named.value, other.value]).toEqual([{ value: "mocked source" }, "mocked source", "mocked source"]);
               }
             }
+            // The first is mocked again, with the value of the second: it is the later one from then on.
+            mock.module("./named", () => ({ value: "first" }));
+            mock.module("./other", () => ({ value: "second" }));
+            mock.module("./named", () => ({ value: "second" }));
+            jest.unmock("./other");
+            expect(returned.value).toBe("second");
+            jest.unmock("./named");
+            expect(returned).toEqual({ value: "mocked source" });
           });
         `,
       },

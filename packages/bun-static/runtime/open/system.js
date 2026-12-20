@@ -62,12 +62,17 @@ function knownModule(name) {
   if (id === undefined)
     return MODULES[name] ?? MODULES[textOnly(name).startsWith("node:") ? name.slice(5) : `node:${name}`];
   if (LOADED_MODULES[id]) return LOADED_MODULES[id];
-  const [module, imports] = [objectOnly(SYSTEM_HOOKS.supply(id).value), $create(null)];
-  for (const key of $c_dyn_keys(module, WITH_NAMES))
-    if ($c_dyn_flags(module, key) < ACCESSOR) imports[key] = $c_dyn_own(module, key);
-  module.$$imports ??= imports;
+  const module = objectOnly(SYSTEM_HOOKS.supply(id).value);
+  module.$$imports ??= presentExports(module);
   $c_dyn_note_module(module);
   return (LOADED_MODULES[id] = module);
+}
+function presentExports(module) {
+  "use shared";
+  const values = $create(null);
+  for (const key of $c_dyn_keys(module, WITH_NAMES))
+    if ($c_dyn_flags(module, key) < ACCESSOR) values[key] = $c_dyn_own(module, key);
+  return values;
 }
 /** It would bring in the prelude's versions of the modules that the library replaces. */
 const spelledModule = name => undefined;
@@ -75,8 +80,15 @@ __native(__module, name => {
   "use generic";
   return $fold(builtinModule, name) ?? knownModule(name) ?? loadInEngine(name);
 });
-const importModule = (name, options) =>
-  knownModule(name) ? Promise.resolve(namespaceOf(name)) : engine("import", name, options);
+/** The compiler lists the library's modules that a statement imports. Any other exports what it has at its first `import()`. */
+const IS_IMPORTED = Object.create(null);
+function importModule(name, options) {
+  const module = knownModule(name);
+  if (!module) return engine("import", name, options);
+  const id = SYSTEM_MODULES[name];
+  if (id && !IS_IMPORTED[id]) [IS_IMPORTED[id], module.$$imports] = [true, presentExports(objectOnly(module))];
+  return Promise.resolve(namespaceOf(name));
+}
 /** The compiler fills in the names that Bun's modules export. */
 const EXPORTS = Object.create(null);
 function namespaceOf(name) {

@@ -235,6 +235,16 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       process.nextTick(function first(x) { console.log(x); }, n), process.nextTick(function second() {});
       hook.disable(), process.nextTick(function third() {});`,
     ],
+    [
+      "the first import of a module fixes its exports",
+      "main.mjs",
+      `import url, { resolve } from "node:url";
+      const query = require("node:querystring");
+      url.resolve = query.escape = function first() {};
+      const namespaces = [await import("node:url"), await import("node:querystring")];
+      query.escape = function second() {};
+      console.log(resolve.name, namespaces[0].resolve.name, namespaces[1].escape.name, (await import("querystring")).escape.name);`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

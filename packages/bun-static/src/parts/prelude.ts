@@ -117,8 +117,10 @@ function supplyMembers({ prelude, realm, suppliedGlobals, sharedCode }: Snapshot
 }
 async function supply(snapshot: Snapshot, { system }: Order, { members, ...needs }: Needs, namespaces: string[]) {
   const [{ prelude, realm }, modules] = [snapshot, new Set(needs.modules)];
+  const stated = new Set(system && snapshot.text.all(/=__module\("([^"]+)"/g));
   for (const id of system?.modules ?? [])
     for (const name of [id, id.replace("node:", "")]) {
+      if (stated.has(name)) prelude("IS_IMPORTED")[id] = true;
       prelude("SYSTEM_MODULES")[name] = id;
       modules.delete(name);
     }

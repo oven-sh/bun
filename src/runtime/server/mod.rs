@@ -49,6 +49,9 @@ use route_list::ServerRouteList;
 
 mod node_http_headers;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) mod static_tier;
+
 #[path = "RangeRequest.rs"]
 pub(crate) mod range_request;
 pub(crate) use range_request as RangeRequest;

@@ -66,6 +66,15 @@ extern "C"
     uWS::Loop::data(loop)->dateExpired = true;
   }
 
+  us_loop_t *uws_exchange_loop(us_loop_t *loop) {
+    return (us_loop_t *) uWS::Loop::exchange((uWS::Loop *) loop);
+  }
+
+  bool uws_loop_has_corked_socket(us_loop_t *loop) {
+    bool ssl;
+    return uWS::Loop::data(loop)->getAnyCorkedSocket(&ssl);
+  }
+
   void uws_loop_flush_pending_writes(us_loop_t *loop) {
     ((uWS::Loop *) loop)->flushPendingWrites();
   }

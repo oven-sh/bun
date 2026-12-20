@@ -11,9 +11,10 @@ use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd, File};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
-use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
+use crate::server::file_response_stream::{
+    FileBody, StartOptions as FileResponseStreamOptions, StreamOwner,
+};
 use crate::server::file_route::{status_for_preconditions, write_alt_svc, write_content_range};
-use crate::server::jsc::{JSGlobalObject, JsResult};
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
     write_status,
@@ -57,26 +58,19 @@ impl DirectoryRoute {
 
     /// Open `root` and construct the route. `url_prefix` must end in `/`.
     pub(crate) fn create(
-        global: &JSGlobalObject,
         root: &[u8],
         url_prefix: &[u8],
         enable_stat_cache: bool,
-    ) -> JsResult<RefPtr<DirectoryRoute>> {
+    ) -> bun_sys::Result<RefPtr<DirectoryRoute>> {
         debug_assert!(url_prefix.last() == Some(&b'/'));
         debug_assert!(!strings::contains(url_prefix, b"//"));
 
-        let root = match File::openat(
+        let root = File::openat(
             Fd::cwd(),
             root,
             bun_sys::O::DIRECTORY | bun_sys::O::CLOEXEC | bun_sys::O::RDONLY,
             0,
-        ) {
-            Ok(dir) => dir,
-            Err(err) => {
-                use bun_sys_jsc::ErrorJsc;
-                return Err(global.throw_value(err.to_js(global)?));
-            }
-        };
+        )?;
 
         let slots = if enable_stat_cache {
             STAT_CACHE_SLOTS
@@ -110,18 +104,40 @@ impl DirectoryRoute {
     fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
+        let Some(body) = route.write_head(req, resp, method) else {
+            return;
+        };
+        let server = route.server.get().unwrap();
+        FileResponseStream::start(FileResponseStreamOptions {
+            fd: body.fd,
+            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
+            resp: unsafe { StoredResponse::new(resp) },
+            vm: bun_ptr::BackRef::new(server.vm()),
+            file_type: body.file_type,
+            offset: body.offset,
+            length: body.length,
+            owner: StreamOwner::DirectoryRoute(route),
+        });
+    }
 
+    /// `None` if the response is complete, or if the request is for the next route.
+    pub(crate) fn write_head(
+        &self,
+        req: AnyRequest,
+        resp: AnyResponse,
+        method: Method,
+    ) -> Option<FileBody> {
         let mut path_buf = bun_paths::path_buffer_pool::get();
         let Some((rel_len, had_trailing_slash)) =
-            resolve_subpath(req.url(), &route.url_prefix, &mut path_buf.0[..])
+            resolve_subpath(req.url(), &self.url_prefix, &mut path_buf.0[..])
         else {
             bun_output::scoped_log!(DirectoryRoute, "reject {}", bstr::BStr::new(req.url()));
             write_miss(&req, resp);
-            return;
+            return None;
         };
         let rel: &[u8] = &path_buf.0[..rel_len];
 
-        let (file, stat, ext) = match route.open_subpath(rel, had_trailing_slash) {
+        let (file, stat, ext) = match self.open_subpath(rel, had_trailing_slash) {
             Some(Subpath::File(f, s)) => (f, s, extension_for_mime(rel)),
             Some(Subpath::DirectoryIndex(f, s)) => (f, s, &b"html"[..]),
             Some(Subpath::RedirectSlash) => {
@@ -129,24 +145,24 @@ impl DirectoryRoute {
                 let n = build_slash_redirect(req.url(), &mut loc.0[..]);
                 if n == 0 {
                     write_miss(&req, resp);
-                    return;
+                    return None;
                 }
                 req.set_yield(false);
                 write_status(resp, 301);
                 resp.write_header(b"location", &loc.0[..n]);
                 resp.end(b"", resp.should_close_connection());
-                return;
+                return None;
             }
             None => {
                 bun_output::scoped_log!(DirectoryRoute, "miss  {}", bstr::BStr::new(rel));
                 write_miss(&req, resp);
-                return;
+                return None;
             }
         };
 
         let size = u64::try_from(stat.st_size).unwrap_or(0);
 
-        let (last_modified_ms, lm_buf, lm_len) = route.stat_cache_lookup(rel, &stat);
+        let (last_modified_ms, lm_buf, lm_len) = self.stat_cache_lookup(rel, &stat);
         let last_modified = (lm_len > 0).then(|| &lm_buf[..lm_len]);
 
         let mut etag_buf = [0u8; 40];
@@ -173,15 +189,15 @@ impl DirectoryRoute {
             resp.write_header(b"last-modified", lm);
         }
         resp.write_header(b"etag", etag);
-        write_alt_svc(route.server.get(), resp);
+        write_alt_svc(self.server.get(), resp);
 
         if HTTPStatusText::is_null_body(status_code) {
             resp.end_without_body(resp.should_close_connection());
-            return;
+            return None;
         }
         if status_code == 412 {
             resp.end(b"", resp.should_close_connection());
-            return;
+            return None;
         }
 
         let (body_offset, body_len): (u64, u64) = match range {
@@ -192,7 +208,7 @@ impl DirectoryRoute {
             RangeRequest::Result::Unsatisfiable => {
                 write_content_range(resp, range, size);
                 resp.end(b"", resp.should_close_connection());
-                return;
+                return None;
             }
             RangeRequest::Result::None => {
                 resp.write_header(b"accept-ranges", b"bytes");
@@ -204,7 +220,7 @@ impl DirectoryRoute {
 
         if method == Method::HEAD {
             resp.end_without_body(resp.should_close_connection());
-            return;
+            return None;
         }
 
         bun_output::scoped_log!(
@@ -214,17 +230,12 @@ impl DirectoryRoute {
             size
         );
 
-        let server = route.server.get().unwrap();
-        FileResponseStream::start(FileResponseStreamOptions {
+        Some(FileBody {
             fd: file.into(),
-            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
-            resp: unsafe { StoredResponse::new(resp) },
-            vm: bun_ptr::BackRef::new(server.vm()),
             file_type: FileType::File,
             offset: body_offset,
             length: Some(body_len),
-            owner: StreamOwner::DirectoryRoute(route),
-        });
+        })
     }
 
     /// Open `rel` under the root. For directories: serve `index.html` when the

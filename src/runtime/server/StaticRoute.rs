@@ -252,7 +252,6 @@ impl StaticRoute {
     }
 
     pub(crate) fn on_head(self: RefPtr<Self>, resp: AnyResponse) {
-        debug_assert!(self.server.get().is_some());
         self.on_response_start();
         resp.corked(|| self.render_metadata_and_end(resp));
         self.on_response_complete(resp);
@@ -299,7 +298,6 @@ impl StaticRoute {
     }
 
     pub(crate) fn on(self: RefPtr<Self>, resp: AnyResponse) {
-        debug_assert!(self.server.get().is_some());
         self.on_response_start();
         if self.do_render_blob(resp) {
             self.on_response_complete(resp);

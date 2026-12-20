@@ -5003,22 +5003,28 @@ fn __bun_get_vm_ctx() -> bun_io::EventLoopCtx {
     VirtualMachine::get().loop_ctx()
 }
 
+/// `Date.parse`, which the static tier's server also needs while there is no VM.
+pub(crate) fn parse_date(string: &bun_core::StringView<'_>) -> bun_jsc::JsResult<f64> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !VirtualMachine::is_loaded() {
+        return Ok(crate::server::static_tier::parse_date(
+            string.to_utf8().slice(),
+        ));
+    }
+    bun_string_jsc::parse_date(string, VirtualMachine::get().global())
+}
+
 /// `dateForHeader`: wrap the header bytes in a
 /// `bun.String`, call `String.parseDate(&s, vm.global)`, return the integer
 /// value if finite and non-negative, else `None`. Lives in this crate (callers
 /// are `server::FileRoute` / `server::StaticRoute`) so `bun_uws_sys` (T0) has
 /// no upward hook into `bun_jsc`.
 pub(crate) fn parse_http_date(value: &[u8]) -> Option<u64> {
-    let vm = bun_jsc::virtual_machine::VirtualMachine::get();
-    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives
-    // the VM; `parse_http_date` is only reachable from a `Bun.serve` request
-    // callback (JS thread, VM live).
-    let global = unsafe { &*vm.global.get() };
     let string = bun_core::StringView::from_bytes(value);
     // The only callers — FileRoute / static
     // routes — treat a throw the same as "header absent / unparsable", so
     // swallow `JsError` here and surface `None`.
-    let Ok(date_f64) = bun_string_jsc::parse_date(&string, global) else {
+    let Ok(date_f64) = parse_date(&string) else {
         return None;
     };
     if !date_f64.is_nan() && date_f64.is_finite() && date_f64 >= 0.0 {

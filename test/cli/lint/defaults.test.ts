@@ -1126,6 +1126,22 @@ describe.concurrent("--fix-suggestions never deletes code that does something", 
     expect(exitCode).toBe(0);
   });
 
+  test("explains many unreachable places in linear time", async () => {
+    const length = isDebug || isASAN ? 1_000 : 20_000;
+    const line = "  function g() {} a();\n";
+    const unreachable = Buffer.alloc(length * line.length, line).toString();
+    using dir = tempDir("bun-lint-defaults-unreachable", {
+      "a.js": `function f() {\n  return 1;\n${unreachable}}\nf();\n`,
+    });
+    const cmd = [bunExe(), "lint", "--all", "--rule", "no-unreachable: error"];
+    // It takes a tenth of a second in a release build. Going through all statements for each place took half a minute.
+    const timeout = isDebug || isASAN ? 120_000 : 10_000;
+    await using proc = spawn({ cmd, env, cwd: String(dir), stdout: "pipe", stderr: "ignore", timeout });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.match(/Nothing runs after the return on line 2\./g)?.length).toBe(length);
+    expect(exitCode).toBe(1);
+  });
+
   test("an unused variable stays if its initializer can have side effects", async () => {
     const code = `const sent = sendEmail(user);
 const last = queue.pop();

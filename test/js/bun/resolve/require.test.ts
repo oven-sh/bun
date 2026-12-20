@@ -92,26 +92,33 @@ describe("require(specifier)", () => {
     });
   });
 
-  it.skipIf(isWindows)("finds no module for a specifier that starts with a backslash", async () => {
-    using dir = tempDir("require-backslash", {
-      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "*": ["./*"] } } }),
-      "file.js": `module.exports = "loaded";`,
-      "index.js": `
-        const codes = [];
-        for (const find of [require, require.resolve]) {
-          for (const specifier of ["\\\\file.js", "\\\\.\\\\file.js", "\\\\"]) {
-            try {
-              codes.push(find(specifier));
-            } catch (error) {
-              codes.push(error.code);
-            }
-          }
+  it.skipIf(isWindows)("takes a specifier that starts with a backslash", async () => {
+    const load = `
+      const find = specifier => {
+        try {
+          return require(specifier);
+        } catch (error) {
+          return error.code;
         }
-        console.log(require("file.js"), [...new Set(codes)].join());
-      `,
+      };
+      console.log(find("\\\\file.js"), find("\\\\folder\\\\file.js"), find("\\\\package"));
+    `;
+    const files = {
+      "file.js": `module.exports = "file";`,
+      "folder/file.js": `module.exports = "file in folder";`,
+      "node_modules/\\package/index.js": `module.exports = "package";`,
+      "index.js": load,
+    };
+    using withPaths = tempDir("require-backslash-paths", {
+      ...files,
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "*": ["./*"] } } }),
     });
-    const { stdout, stderr } = await bunRun(path.join(String(dir), "index.js"));
-    expect({ stdout, stderr }).toEqual({ stdout: "loaded MODULE_NOT_FOUND", stderr: "" });
+    using withoutPaths = tempDir("require-backslash", files);
+    const [paths, noPaths] = await Promise.all(
+      [withPaths, withoutPaths].map(dir => bunRun(path.join(String(dir), "index.js"))),
+    );
+    expect(paths.stdout).toBe("file file in folder package");
+    expect(noPaths.stdout).toBe("MODULE_NOT_FOUND MODULE_NOT_FOUND package");
   });
 
   describe("when the module throws after its require.cache entry was deleted", () => {

@@ -320,6 +320,7 @@ impl<'a> Transpiler<'a> {
         entry_point: &'e [u8],
         dot_slash: &'e OnceCell<Vec<u8>>,
     ) -> crate::Result<resolver::Result<'e>> {
+        let bust_count = Resolver::dir_cache_bust_count();
         match self._resolve_entry_point(entry_point, dot_slash) {
             Ok(r) => self.reject_unbundleable_entry_point(r, entry_point),
             Err(err) => {
@@ -338,7 +339,7 @@ impl<'a> Transpiler<'a> {
                 }
 
                 // Only re-query if we previously had something cached.
-                if busted {
+                if busted || Resolver::dir_cache_bust_count() != bust_count {
                     if let Ok(result) = self._resolve_entry_point(entry_point, dot_slash) {
                         return self.reject_unbundleable_entry_point(result, entry_point);
                     }
@@ -1313,6 +1314,7 @@ impl<'a> Transpiler<'a> {
                     repl_mode: self.options.repl_mode,
                     lower_toml_datetimes: false,
                     is_entry_point: false,
+                    is_without_commonjs_wrapper: false,
                 };
 
                 opts.apply_ts_config(this_parse.ts_config);

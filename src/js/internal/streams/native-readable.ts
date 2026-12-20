@@ -13,10 +13,13 @@ const transferToNativeReadable: (stream: ReadableStream) => NativePtr | undefine
 );
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { errorOrDestroy } = require("internal/streams/destroy");
+const { reportUncaughtException } = require("internal/shared");
 
 const kRefCount = Symbol("refCount");
 const kCloseState = Symbol("closeState");
 const kConstructed = Symbol("constructed");
+const kStartChunk = Symbol("startChunk");
+const kDefersFirstRead = Symbol("defersFirstRead");
 const kHighWaterMark = Symbol("highWaterMark");
 const kPendingRead = Symbol("pendingRead");
 const kHasResized = Symbol("hasResized");
@@ -38,6 +41,9 @@ interface NativeReadable extends $Node.Readable {
   [kRefCount]: number;
   [kCloseState]: [boolean];
   [kConstructed]: boolean;
+  /** What the source already had when it was started, until that is pushed. */
+  [kStartChunk]: ArrayBufferView | undefined;
+  [kDefersFirstRead]?: true;
   [kPendingRead]: boolean;
   [kHighWaterMark]: number;
   [kHasResized]: boolean;
@@ -78,7 +84,9 @@ function tryConstructNativeReadable(readableStream: ReadableStream, options, sig
   const bunNativePtr = transferToNativeReadable(readableStream);
   if (bunNativePtr === undefined) return undefined;
   try {
-    return fromNativeHandle(bunNativePtr, options, signal);
+    const stream = fromNativeHandle(bunNativePtr, options, signal);
+    stream[kDefersFirstRead] = true;
+    return stream;
   } catch (error) {
     bunNativePtr.cancel(error);
     throw error;
@@ -100,6 +108,7 @@ function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal, 
   $putByIdDirectPrivate(stream, "bunNativePtr", bunNativePtr);
   stream[kRefCount] = 0;
   stream[kConstructed] = false;
+  stream[kStartChunk] = undefined;
   stream[kPendingRead] = false;
   stream[kHasResized] = !dynamicallyAdjustChunkSize();
   stream[kCloseState] = [false];
@@ -157,15 +166,20 @@ function read(this: NativeReadable, maxToRead: number) {
       this[kHasResized] = true;
       this[kHighWaterMark] = Math.min(this[kHighWaterMark], result);
     }
-    if ($isTypedArrayView(result) && result.byteLength > 0) {
-      pushAndCheck(this, result);
-    }
-    const drainResult = ptr.drain();
+    // start() returns bytes only when they are all there is.
+    this[kStartChunk] = $isTypedArrayView(result) ? result : ptr.drain();
     this[kConstructed] = true;
-    $debug(`[${this.debugId}] drain result: ${drainResult?.byteLength ?? "null"}`);
-    if ((drainResult?.byteLength ?? 0) > 0) {
-      pushAndCheck(this, drainResult);
+    if (this[kDefersFirstRead]) {
+      // Node's fromWeb() waits for reader.read(), so a reader added right after this one gets the first chunk too.
+      Promise.$resolve().$then(() => repeatFirstRead(this));
+      return;
     }
+  }
+  const startChunk = this[kStartChunk];
+  if (startChunk) {
+    $debug(`[${this.debugId}] start chunk: ${startChunk.byteLength}`);
+    this[kStartChunk] = undefined;
+    if (startChunk.byteLength > 0) pushAndCheck(this, startChunk);
   }
   const chunk = getRemainingChunk(this, maxToRead);
   var result = ptr.pull(chunk, this[kCloseState]);
@@ -194,6 +208,23 @@ function read(this: NativeReadable, maxToRead: number) {
     );
   } else {
     handleResult(this, result, chunk, this[kCloseState][0]);
+  }
+}
+
+function repeatFirstRead(stream: NativeReadable) {
+  const state = stream._readableState;
+  state.reading = false;
+  stream.read(0);
+  // Readers can be added until the tick of resume(), which flows by itself. Once it has run, it found nothing to flow.
+  if (!state.resumeScheduled) flow(stream);
+}
+
+function flow(stream: NativeReadable) {
+  try {
+    while (stream.readableFlowing && stream.read() !== null);
+  } catch (error) {
+    reportUncaughtException(error);
+    process.nextTick(flow, stream);
   }
 }
 

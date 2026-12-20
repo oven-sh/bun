@@ -956,6 +956,62 @@ describe.each([
   });
 });
 
+describe.each([
+  ["Blob.stream()", () => new Blob(["hello"]).stream()],
+  ["Response.body", () => new Response("hello").body],
+  ["Bun.file().stream()", dir => Bun.file(`${dir}/hello`).stream()],
+])("Readable.fromWeb(%s) with two readers", (_, makeWeb) => {
+  const readers = {
+    async data(stream) {
+      let text = "";
+      await finishedP(stream.on("data", chunk => (text += chunk)));
+      return text;
+    },
+    async iterator(stream) {
+      let text = "";
+      for await (const chunk of stream) text += chunk;
+      return text;
+    },
+    toArray: async stream => (await stream.toArray()).join(""),
+  };
+
+  it.each([
+    ["data", "iterator"],
+    ["iterator", "data"],
+    ["data", "toArray"],
+    ["toArray", "data"],
+  ])("gives everything to %s and then %s", async (first, second) => {
+    using dir = tempDir("from-web-two-readers", { hello: "hello" });
+    const stream = Readable.fromWeb(makeWeb(dir));
+    // From a callback, ticks run ahead of microtasks. From a test's body they may not.
+    const texts = await new Promise(resolve =>
+      setImmediate(() => resolve(Promise.all([readers[first](stream), readers[second](stream)]))),
+    );
+    expect(texts).toEqual(["hello", "hello"]);
+  });
+
+  it("does not flow ahead of the tick of resume() after a read(0)", async () => {
+    using dir = tempDir("from-web-two-readers", { hello: "hello" });
+    await new Promise(resolve => setImmediate(resolve));
+    const stream = Readable.fromWeb(makeWeb(dir));
+    stream.read(0);
+    expect(await Promise.all([readers.data(stream), readers.toArray(stream)])).toEqual(["hello", "hello"]);
+  });
+});
+
+it("Readable.fromWeb: a Blob flows on after each uncaught exception of a 'data' listener", async () => {
+  const script = `
+    let bytes = 0, unreported = 0;
+    process.on("uncaughtException", (error, origin) => origin === "uncaughtException" && unreported--);
+    require("stream").Readable.fromWeb(new Blob([Buffer.alloc(1e6)]).stream())
+      .on("data", chunk => { bytes += chunk.length; unreported++; throw new Error("boom"); })
+      .on("end", () => console.log(bytes + " " + unreported));
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1000000 0\n", stderr: "", exitCode: 0 });
+});
+
 it("Readable.fromWeb: destroy() on a paused stream keeps the buffered chunk for read(), as in Node", async () => {
   const r = Readable.fromWeb(new Blob([Buffer.alloc(1024, "x")]).stream());
   const { promise, resolve } = Promise.withResolvers();

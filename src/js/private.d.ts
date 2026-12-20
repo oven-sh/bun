@@ -1614,6 +1614,7 @@ interface $BunModules {
   "internal/util/comparisons": $ModuleValue<typeof import("./internal/util/comparisons")>;
   "internal/util/debounce": $ModuleValue<typeof import("./internal/util/debounce")>;
   "internal/locks": $ModuleValue<typeof import("./internal/locks")>;
+  "internal/perf/performance": $ModuleValue<typeof import("./internal/perf/performance")>;
   "internal/util/debuglog": $ModuleValue<typeof import("./internal/util/debuglog")>;
   "internal/util/deprecate": $ModuleValue<typeof import("./internal/util/deprecate")>;
   "internal/util/inspect": $ModuleValue<typeof import("./internal/util/inspect")>;

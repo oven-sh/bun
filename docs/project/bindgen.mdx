@@ -761,6 +761,9 @@ methods of the prototype that the table of built-ins gives a feature, because co
 Code that has the global object and no capability makes one with `payload.to_js(global)`, which returns a
 `JSValue`, or `payload.into_js_wrapper(global)`, which returns the `JsWrapper`.
 
+With `prototypeFinishedIn: "File.h"`, a `webIDL` class passes its new prototype to `Bun::finishNamePrototype(vm, prototype)`,
+which that header declares. The table of built-ins does not see what it adds.
+
 A class that JavaScript names but cannot make, like `Crypto`, declares `construct: "illegal"`:
 `new Crypto()` throws `Illegal constructor`, and there is no `constructor` in Rust.
 

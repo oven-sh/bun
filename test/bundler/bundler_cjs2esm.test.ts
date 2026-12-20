@@ -1927,6 +1927,8 @@ describe("bundler", () => {
         // These did not fail the build before either.
         missing: `var module = module || {}; exports.a = globalThis.x ? module.require("./missing") : "b"`,
         missingInAnd: `var module = typeof module === "object" && module || {}; exports.a = globalThis.x ? module.require("./missing") : "b"`,
+        missingBesideFunction: `{ function module() {} } exports.a = globalThis.x ? module.require("./missing") : "b"`,
+        besideFunction: `{ function module() {} } exports.a = module.require("./b.cjs")`,
         ownId: `var module = typeof module === "object" && module || {}; module.id = "b"; exports.a = module.id`,
       };
       itBundled(`cjs2esm/RequireOfVarModule-${format}${minify ? "-minify" : ""}`, {
@@ -1953,6 +1955,7 @@ describe("bundler", () => {
         ["SetLater", `var module = module || {}; const later = () => { module.require = () => "own" }`, "b"],
         ["Set", `var module = module || {}; module.require = () => "own"`, "own"],
         ["SetByAssign", `var module = module || {}; Object.assign(module, { require: () => "own" })`, "own"],
+        ["SetBesideFunction", `{ function module() {} } module.require = () => "own"`, "own"],
         ["SetByAlias", `var module = module || {}; const it = module; it.require = () => "own"`, "own"],
       ]) {
         itBundled(`cjs2esm/RequireOfVarModuleInEntryPoint${name}-${format}${minify ? "-minify" : ""}`, {

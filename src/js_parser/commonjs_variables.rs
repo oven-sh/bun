@@ -140,10 +140,10 @@ impl<'a> P<'a, '_> {
         self.is_module_initialized && end != i32::MAX && !runs_before
     }
 
-    /// Whether this can be "module.require" in a bundled file that gives its own `module` a value.
+    /// Whether this can be "module.require" in a bundled file that also declares `module`, other than with a plain "var module".
     pub(crate) fn is_require_of_declared_module(&self, expr: Expr) -> bool {
         self.options.bundle
-            && self.is_module_initialized
+            && (self.is_module_initialized || self.has_function_named_module_in_block)
             && match expr.data {
                 ExprData::EDot(e) => self.is_named_module(e.target),
                 // "module[q]" can become it when `q` is replaced by its value.

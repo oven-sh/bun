@@ -334,6 +334,8 @@ pub struct P<'a, 'log> {
     pub(crate) is_module_hidden: bool,
     /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
     pub(crate) is_module_initialized: bool,
+    /// For "{ function module() {} }" where `module` stays that of the CommonJS wrapper.
+    pub(crate) has_function_named_module_in_block: bool,
     /// If `is_module_initialized`, where `module.require` can begin to be another than that of the wrapper.
     pub(crate) module_require_hidden_from: bun_ast::Loc,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
@@ -3079,8 +3081,10 @@ impl<'a> P<'a, '_> {
                     b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
                 ) =>
             {
-                self.options.module_type != options::ModuleType::Cjs
-                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts")
+                let can_be_script = self.options.module_type != options::ModuleType::Cjs
+                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts");
+                self.has_function_named_module_in_block |= !can_be_script && name == b"module";
+                can_be_script
             }
             _ => true,
         }
@@ -8757,6 +8761,7 @@ impl<'a, 'log> P<'a, 'log> {
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
             is_module_initialized: false,
+            has_function_named_module_in_block: false,
             module_require_hidden_from: bun_ast::Loc::EMPTY,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,

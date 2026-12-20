@@ -2374,7 +2374,7 @@ pub mod parse_worker {
             }
         };
 
-        // A boundary becomes an entry point, but imports lead past a redirect, so it is never linked.
+        // A boundary becomes an entry point, but imports lead past a redirect. Without parts it is not linked.
         if use_directive != UseDirective::None && ast.redirect_import_record_index != u32::MAX {
             ast = JSAst {
                 import_records: ast.import_records,

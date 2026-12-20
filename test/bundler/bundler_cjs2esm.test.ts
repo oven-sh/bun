@@ -375,6 +375,15 @@ describe("bundler", () => {
     },
     run: { stdout: "2 1" },
   });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfModuleFieldWithoutDefault", {
+    files: {
+      "/entry.mjs": `import value from "lib"; console.log(value.a, value === require("lib"));`,
+      "/node_modules/lib/package.json": `{ "main": "main.js", "module": "module.js" }`,
+      "/node_modules/lib/main.js": `module.exports = require("./module.js");`,
+      "/node_modules/lib/module.js": `export const a = 1;`,
+    },
+    run: { stdout: "1 true" },
+  });
   itBundled("cjs2esm/ModuleExportsBasedOnNodeEnvProduction", {
     files: {
       "/entry.js": /* js */ `

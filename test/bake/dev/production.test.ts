@@ -565,7 +565,10 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
-  test.concurrent("a route imports files that are only `module.exports = require()`", async () => {
+  test.concurrent.each([
+    ["everywhere", "", `import { Link } from "../boundary.cjs";`, "1 function"],
+    ["on the server", "if (process.browser) console.log(1);", `import "../boundary.cjs";`, "1 undefined"],
+  ])("a route imports files that are only `module.exports = require()` %s", async (_, prefix, importIt, html) => {
     const framework = {
       fileSystemRouterTypes: [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }],
       serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
@@ -575,12 +578,12 @@ export default function () {
       "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default() } });`,
       "routes/index.ts": `
         import * as ns from "../shim.cjs";
-        import { Link } from "../boundary.cjs";
-        export default () => ns.a + " " + Boolean(Link);
+        ${importIt}
+        export default () => ns.a + " " + typeof Link;
       `,
       "shim.cjs": `module.exports = require("./esm.mjs");`,
       "esm.mjs": `export const a = 1;`,
-      "boundary.cjs": `"use client";\nmodule.exports = require("./Link.cjs");`,
+      "boundary.cjs": `"use client";\n${prefix}\nmodule.exports = require("./Link.cjs");`,
       "Link.cjs": `exports.Link = function () {};`,
     });
 
@@ -593,7 +596,7 @@ export default function () {
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
-    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("1 true");
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe(html);
   });
 
   test.concurrent("--css-target applies", async () => {

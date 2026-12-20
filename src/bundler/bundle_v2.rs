@@ -1923,6 +1923,7 @@ pub mod bv2_impl {
         pub(crate) all_loaders: &'a [Loader],
         pub(crate) all_css_source_indices: &'a [Option<Index>],
         pub(crate) all_urls_for_css: &'a [&'a [u8]],
+        pub(crate) all_parts: &'a [bun_ast::PartList<'bump>],
         pub(crate) redirects: &'a [u32],
         /// See `BundleV2::imports_that_stop_at_redirects`.
         pub(crate) stops_at_redirect: &'a ImportSet,
@@ -2135,10 +2136,16 @@ pub mod bv2_impl {
                     }
                 }
 
-                self.stack.push(ReachFrame::Leave {
-                    source_index,
-                    was_dynamic_import,
-                });
+                // `ParseTask` empties a boundary that redirects. Its SSR copy is reached without an import.
+                let id = source_index.get() as usize;
+                let is_emptied_redirect = self.all_parts.get(id).is_some_and(|it| it.is_empty())
+                    && get_redirect_id(self.redirects[id]).is_some();
+                if !is_emptied_redirect {
+                    self.stack.push(ReachFrame::Leave {
+                        source_index,
+                        was_dynamic_import,
+                    });
+                }
 
                 self.stack[mark..].reverse();
             }
@@ -2312,6 +2319,7 @@ pub mod bv2_impl {
                 redirects: ast.redirect_import_record_index,
                 stops_at_redirect: &stops_at_redirect,
                 all_import_records: ast.import_records,
+                all_parts: ast.parts,
                 all_loaders: self.graph.input_files.items_loader(),
                 all_css_source_indices: self.graph.input_files.items_css_source_index(),
                 all_urls_for_css,
@@ -2639,13 +2647,13 @@ pub mod bv2_impl {
                         else {
                             continue;
                         };
-                        // "main" only redirects to "module", so there is one copy of the package.
+                        // The `require()` by which "main" redirects to "module" must not lead back to "main".
                         if redirect_chain(
                             ast.redirect_import_record_index,
                             ast_import_records,
                             Index::init(secondary_source_index),
                         )
-                        .any(|it| it.source_index.get() == source_index)
+                        .any(|it| core::ptr::eq(it, import_record))
                         {
                             continue;
                         }

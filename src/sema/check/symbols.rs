@@ -6430,6 +6430,13 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 return None;
             }
+            // `Awaited<ty>` ends after as many promises: `tailCount` in `getConditionalType`.
+            if self.awaiting.len() + 1 >= 1000 {
+                if let Some((error_node, _)) = error {
+                    self.error_at(error_node, 2589, &[]);
+                }
+                return None;
+            }
             if self.is_stack_low() {
                 return Some(TypeId::UNRESOLVED);
             }

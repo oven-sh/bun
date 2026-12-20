@@ -2412,6 +2412,89 @@ describe("bundler", () => {
       stdout: "object 7 true n",
     },
   });
+  // Code that gets the namespace as a value finds the `default` that the file exports.
+  const readsDefaultOfValue = {
+    "/entry.mjs": /* js */ `
+      import * as ns from "./c.cjs";
+      import { lib } from "./reexport.mjs";
+      const { default: fromPattern } = ns;
+      const fromValue = module => module.default;
+      console.log(
+        fromPattern === ns.default,
+        fromValue(ns) === ns.default,
+        ns["def" + "ault"] === ns.default,
+        "default" in ns,
+        fromValue(lib) === ns.default,
+        ns.default.n,
+        Object.keys(ns).join(","),
+      );
+    `,
+    "/reexport.mjs": /* js */ `
+      export * as lib from "./c.cjs";
+    `,
+  };
+  for (const minify of [false, true]) {
+    const options = {
+      cjs2esm: !minify,
+      minifySyntax: minify,
+      minifyIdentifiers: minify,
+      minifyWhitespace: minify,
+    };
+    const suffix = minify ? "Minified" : "";
+    // `module.exports` has no `default` of its own. Interop code asks for it and goes on with the object otherwise.
+    itBundled("cjs2esm/ModuleExportsHasNoDefaultOfItsOwn" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import lib from "./c.cjs";
+          const { default: fromPattern } = lib;
+          const fromKey = key => lib[key];
+          console.log(fromPattern, fromKey("default"), lib.run());
+        `,
+        "/c.cjs": /* js */ `
+          exports.handler = () => "handler";
+          exports.run = function () {
+            return (this.default || this.handler)();
+          };
+        `,
+      },
+      ...options,
+      run: {
+        stdout: "undefined undefined handler",
+      },
+    });
+    itBundled("cjs2esm/ModuleExportsOfImportCallHasNoDefaultOfItsOwn" + suffix, {
+      files: {
+        "/entry.js": /* js */ `
+          const lib = (await import("./c.cjs")).default;
+          console.log((lib.default ?? lib.handler)(), "default" in lib);
+        `,
+        "/c.cjs": /* js */ `
+          exports.handler = () => "handler";
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      splitting: true,
+      outdir: "/out",
+      run: {
+        file: "/out/entry.js",
+        stdout: "handler false",
+      },
+    });
+    itBundled("cjs2esm/ImportStarAsValueKeepsExportsDefault" + suffix, {
+      files: {
+        ...readsDefaultOfValue,
+        "/c.cjs": /* js */ `
+          exports.n = 7;
+          exports.default = { n: 8 };
+        `,
+      },
+      ...options,
+      run: {
+        stdout: "true true true true true 8 n,default",
+      },
+    });
+  }
 
   // A write through the namespace of a lifted CommonJS module assigns the
   // lifted binding, as a write to `module.exports` does, so every reader sees

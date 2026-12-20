@@ -1,9 +1,11 @@
 // `__dirname` and `__filename` hold the folder of the build, as with `bun build --compile`. Where that folder is on the machine, a program finds there what `bun build --compile` finds.
 // Where it is not, on the machine that the executable is shipped to, what the executable holds answers under those paths: its modules, and what --asset embedded.
+import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
+import { without } from "./harness/capabilities";
 import { built, spawned, withoutDebugInformation } from "./harness/commands";
 import { afterAll } from "./harness/default-timeout";
 import { compileCommand } from "./harness/flags";
@@ -65,6 +67,26 @@ console.log("statSync:", [fs.statSync(folder).isDirectory(), fs.statSync(path.jo
 console.log("listed and required:", fs.readdirSync(folder).sort().map(file => require(path.join(folder, file))).join());
 `;
 
+const reader = `const { Database } = require("bun:sqlite"), path = require("node:path");
+const [file = "names.db", ...folders] = process.argv.slice(2);
+for (const folder of folders) process.chdir(path.resolve(__dirname, folder));
+const folder = folders.length > 0 ? path.relative(path.resolve(__dirname, ...folders), __dirname) : __dirname;
+try {
+  const db = new Database(path.join(folder, "data", file.replace("%00", "\\0")), { readonly: true });
+  console.log(db.query("select name from names").get().name);
+} catch (error) {
+  console.log("throws " + error.code);
+}
+`;
+const writeDatabase = (folder: string, name: string, file = "names.db") => {
+  mkdirSync(join(folder, "data"), { recursive: true });
+  using db = new Database(join(folder, "data", file));
+  if (file === "write-ahead.db") db.run("pragma journal_mode = wal");
+  db.run("create table names (name)");
+  db.run("insert into names values (?)", [name]);
+  if (file === "write-ahead.db") db.run("pragma wal_checkpoint(truncate)");
+};
+
 describe("compile/aot/an executable finds what lay beside its source", () => {
   const root = String(tempDir("aot-beside-its-source", {}));
   const source = join(root, "the-folder-of-the-build");
@@ -85,17 +107,24 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     writeFileSync(join(source, "worker.cjs"), `postMessage("the worker ran");\n`);
     writeFileSync(join(source, "server.cjs"), program);
     writeFileSync(join(source, "bin", "tool.cjs"), tool);
+    writeFileSync(join(source, "reader.cjs"), reader);
+    writeDatabase(source, "embedded");
+    writeDatabase(source, "embedded too", "write-ahead.db");
     const files = ["./server.cjs", "--asset", "./public"];
     const builds = [
       [bunExe(), ...compileCommand, ...withoutDebugInformation(), ...files, "--outfile", executable("compiled")],
       [bunExe(), "build", "--compile", ...files, "--outfile", executable("bundled")],
       [bunExe(), ...compileCommand, ...withoutDebugInformation(), "./bin/tool.cjs", "--outfile", executable("tool")],
+      [
+        ...[bunExe(), ...compileCommand, ...withoutDebugInformation(), "./reader.cjs", "--asset", "./data"],
+        ...["--outfile", executable("reader")],
+      ],
     ];
     for (const build of await Promise.all(builds.map(build => spawned(build, source, bunEnv)))) built(build);
   }, 300_000);
 
-  const linesOf = async (name: string) => {
-    const run = await spawned([executable(name)], elsewhere, bunEnv);
+  const linesOf = async (name: string, ...args: string[]) => {
+    const run = await spawned([executable(name), ...args], elsewhere, bunEnv);
     expect({ stderr: run.stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     return run.stdout.trim().split("\n");
   };
@@ -134,6 +163,67 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     try {
       expect(await linesOf("tool")).toEqual(before);
     } finally {
+      renameSync(away, source);
+    }
+  });
+
+  test("where the folder of the build is gone it opens the database that it holds, and one on disk comes first", async () => {
+    expect(await linesOf("reader")).toEqual(["embedded"]);
+    renameSync(source, away);
+    try {
+      expect(await linesOf("reader")).toEqual(["embedded"]);
+      expect(await linesOf("reader", "write-ahead.db")).toEqual(["embedded too"]);
+      writeDatabase(source, "on disk");
+      expect(await linesOf("reader")).toEqual(["on disk"]);
+    } finally {
+      rmSync(source, { recursive: true, force: true });
+      renameSync(away, source);
+    }
+  });
+
+  test.each([".", "data"])(
+    "it opens a relative path after process.chdir() to %j below the folder of the build",
+    async to => {
+      expect(await linesOf("reader", "names.db", to)).toEqual(["embedded"]);
+      renameSync(source, away);
+      try {
+        expect(await linesOf("reader", "names.db", to)).toEqual(["embedded"]);
+      } finally {
+        renameSync(away, source);
+      }
+    },
+  );
+
+  test("it opens no database by a name that nothing has", async () => {
+    for (const [name, code] of [
+      ["none.db", "SQLITE_CANTOPEN"],
+      ["names.db%00", "ERR_INVALID_ARG_VALUE"],
+    ]) {
+      expect(await linesOf("reader", name)).toEqual(["throws " + code]);
+      expect(await linesOf("reader", name, ".")).toEqual(["throws " + code]);
+    }
+  });
+
+  test.skipIf(isWindows || !!without("non-root user"))(
+    "where the user cannot read the folder of the build it opens the database that it holds",
+    async () => {
+      chmodSync(source, 0);
+      try {
+        expect(await linesOf("reader")).toEqual(["embedded"]);
+      } finally {
+        chmodSync(source, 0o755);
+      }
+    },
+  );
+
+  test.skipIf(isWindows)("where a link on disk leads nowhere it opens the database that it holds", async () => {
+    renameSync(source, away);
+    try {
+      mkdirSync(join(source, "data"), { recursive: true });
+      symlinkSync("none.db", join(source, "data", "names.db"));
+      expect(await linesOf("reader")).toEqual(["embedded"]);
+    } finally {
+      rmSync(source, { recursive: true, force: true });
       renameSync(away, source);
     }
   });

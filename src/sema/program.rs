@@ -1390,10 +1390,8 @@ struct Resolution<'r> {
     mode: ResolutionMode,
     /// The file `parseTask.load` reads for `ResolvedFileName`: `getParseFileRedirect` of it, or else the file itself.
     path: &'r [u8],
-    /// `path`'s number from `prefetch_files`, or `NOT_NUMBERED`.
-    number: u32,
-    /// `shouldAddFile`, and there is a file to read.
-    should_add_file: bool,
+    /// `Some` if `shouldAddFile` and there is a file to read: `path`'s number from `prefetch_files`, or `NOT_NUMBERED`.
+    file_to_add: Option<u32>,
     /// `increaseDepth`
     increases_depth: bool,
     /// `packageId` of the task for `path`. `redirectedParseTask` has none.
@@ -1405,7 +1403,7 @@ struct Resolution<'r> {
     unsupported_extension: Option<UnsupportedExtension>,
 }
 
-/// `Resolution::number` of a path that `prefetch_files` didn't number. It numbers each distinct path it
+/// `KnownPath::number` of a path that `prefetch_files` didn't number. It numbers each distinct path it
 /// encounters, so equal numbers mean identical bytes. The loader threads compare paths anyway to
 /// find new files. The single thread that assigns file ids then only has to compare numbers.
 const NOT_NUMBERED: u32 = u32::MAX;
@@ -1661,7 +1659,7 @@ struct Loaded<'s, 'r> {
     imports: Vec<Resolution<'r>>,
     /// (path, is a lib, `increaseDepth`, `packageId`)
     references: Vec<(&'r [u8], bool, bool, Option<PackageId<'r>>)>,
-    /// `Resolution::number` for each of `references`. Empty if they aren't numbered.
+    /// `KnownPath::number` for each of `references`. Empty if they aren't numbered.
     reference_numbers: Vec<u32>,
     /// `SupplementalSourceFiles`: the files that a content mapper produced along with this one.
     supplemental: Vec<&'r [u8]>,
@@ -1679,7 +1677,7 @@ struct Loaded<'s, 'r> {
 #[derive(Copy, Clone)]
 struct ToLoad<'r> {
     path: &'r [u8],
-    /// `Resolution::number`
+    /// `KnownPath::number`
     number: u32,
     is_lib: bool,
     /// Index of its `PackageId` in `Prefetch::slots`.
@@ -1764,7 +1762,7 @@ impl SharedStep {
 /// What `Prefetch` knows about a path. Most imports lead to a file that's known, and take no lock.
 /// The flags are `Relaxed`: a stale `false` only costs work, because `read_next` decides again under the lock.
 struct KnownPath<'s, 'r> {
-    /// `Resolution::number`
+    /// Unique among the paths of one `Prefetch`.
     number: u32,
     /// It has been put in `PrefetchState::unread`, or never will be. Only set under the lock of the state.
     is_queued: AtomicBool,
@@ -1792,7 +1790,7 @@ impl KnownPath<'_, '_> {
 struct PrefetchState<'r> {
     shared_steps: Vec<Arc<SharedStep>>,
     to_resolve: Vec<Arc<NamesToResolve<'r>>>,
-    /// The files that no thread has begun to read, indexed by `Resolution::number`.
+    /// The files that no thread has begun to read, indexed by `KnownPath::number`.
     unread: Vec<Option<ToLoad<'r>>>,
     /// Number of files in `unread`.
     unread_count: usize,
@@ -2480,12 +2478,12 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                 .map(|&(path, is_lib, _, package_id)| refer_to(path, is_lib, package_id))
                 .collect();
             for it in &mut loaded.imports {
-                if it.should_add_file
+                if let Some(number) = &mut it.file_to_add
                     && it.unsupported_extension.is_none()
                     && !(is_javascript_file(host, it.path)
                         && strings::contains(it.path, b"/node_modules/"))
                 {
-                    it.number = refer_to(it.path, false, it.package_id);
+                    *number = refer_to(it.path, false, it.package_id);
                 }
             }
             for &path in &loaded.supplemental {
@@ -7472,7 +7470,7 @@ impl<'s> Files<'s> {
         let mut respelled: Vec<FileId> = Vec::new();
         // The `traceResolution` log, in order.
         let mut log: Vec<DiagAndArgs> = Vec::new();
-        // Caches `add`'s result for each path, indexed by `Resolution::number`.
+        // Caches `add`'s result for each path, indexed by `KnownPath::number`.
         let mut files_by_number: Vec<Option<FileId>> = Vec::new();
         let mut add_numbered = |number: u32,
                                 path: &[u8],
@@ -7651,12 +7649,12 @@ impl<'s> Files<'s> {
                                 is_importable,
                                 ..
                             } = resolution;
-                            if !resolution.should_add_file {
+                            let Some(number) = resolution.file_to_add else {
                                 if is_importable {
                                     only_found.push((*id, spec, mode, path));
                                 }
                                 continue;
-                            }
+                            };
                             if let Some(UnsupportedExtension { code, span }) =
                                 resolution.unsupported_extension
                             {
@@ -7672,7 +7670,7 @@ impl<'s> Files<'s> {
                                 continue;
                             }
                             let file = add_numbered(
-                                resolution.number,
+                                number,
                                 path,
                                 false,
                                 &mut modules,
@@ -9717,9 +9715,9 @@ impl<'s> Files<'s> {
                 spec,
                 mode,
                 path: redirect.map_or(in_program, |output| resolver.keep(output)),
-                number: NOT_NUMBERED,
-                should_add_file: should_add_file
-                    && redirect.is_none_or(|output| host.is_file(output)),
+                file_to_add: (should_add_file
+                    && redirect.is_none_or(|output| host.is_file(output)))
+                .then_some(NOT_NUMBERED),
                 increases_depth: resolved.is_external_library_import,
                 package_id: resolved.package_id.filter(|_| redirect.is_none()),
                 is_importable: matches!(diagnostic, None | Some(6142)),

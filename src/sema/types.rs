@@ -4004,11 +4004,12 @@ impl ComponentsId {
 }
 
 impl<'s> TypeStore<'s> {
-    /// `texts` must be the program's interner.
-    pub fn new_in(session: &'s Session, texts: Interner<'s>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new_in(session: &'s Session, texts: Interner<'s>) -> Self {
         TypeStore::with_records(session, texts, EmptyRecords::new_in(session))
     }
 
+    /// `texts` must be the program's interner.
     pub fn with_records(
         session: &'s Session,
         texts: Interner<'s>,

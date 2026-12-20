@@ -57,7 +57,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
                 .iter()
                 .flat_map(|loaded| &loaded.imports);
             for resolution in resolutions.filter(|it| {
-                it.should_add_file && it.is_importable && it.unsupported_extension.is_none()
+                it.file_to_add.is_some() && it.is_importable && it.unsupported_extension.is_none()
             }) {
                 let path = resolution.path;
                 let target = add(path, false, tables.modules, tables.depths, tables.found);

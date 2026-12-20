@@ -1099,6 +1099,22 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_compareBody(JSC::JSGlobal
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(JSC::jsNumber(normalizeCompareVal(result, sourceLength, targetLength))));
 }
 
+// Leaves `elements` empty if reading `list` could run JavaScript.
+static ALWAYS_INLINE bool tryAppendDenseElements(MarkedArgumentBuffer& elements, JSValue list)
+{
+    if (!isJSArray(list) || !hasContiguous(asArray(list)->indexingType()))
+        return false;
+    auto* butterfly = asArray(list)->butterfly();
+    for (auto& element : std::span { butterfly->contiguous().data(), butterfly->publicLength() }) {
+        if (!element) [[unlikely]] {
+            elements.clear();
+            return false;
+        }
+        elements.append(element.get());
+    }
+    return true;
+}
+
 static JSC::EncodedJSValue jsBufferConstructorFunction_concatBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -1139,11 +1155,13 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_concatBody(JSC::JSGlobalO
         }
     }
 
-    JSC::forEachInArrayLike(lexicalGlobalObject, asObject(listValue), [&](JSValue element) -> bool {
-        args.append(element);
-        return true;
-    });
-    RETURN_IF_EXCEPTION(throwScope, {});
+    if (!tryAppendDenseElements(args, listValue)) {
+        JSC::forEachInArrayLike(lexicalGlobalObject, asObject(listValue), [&](JSValue element) -> bool {
+            args.append(element);
+            return true;
+        });
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
     if (args.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(lexicalGlobalObject, throwScope);
         return {};

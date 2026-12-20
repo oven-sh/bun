@@ -190,3 +190,11 @@ describe("does not leak uninitialized memory when a getter mutates input buffers
     expect(out.every(b => b === 0xbb)).toBe(true);
   });
 });
+
+test("Buffer.concat reads a hole in the list from its prototype", () => {
+  const list = [Buffer.from("a"), Buffer.from("b"), Buffer.from("c")];
+  delete list[1];
+  expect(() => Buffer.concat(list)).toThrow('The "list[1]" argument must be an instance of Buffer or Uint8Array');
+  Object.setPrototypeOf(list, [undefined, Buffer.from("x")]);
+  expect(Buffer.concat(list).toString()).toBe("axc");
+});

@@ -1100,6 +1100,446 @@ test.concurrent(
   },
 );
 
+type Fixture = {
+  /** Each of these files exports one name of its own. */
+  modules: string[];
+  others?: Record<string, string>;
+  /** Links to make, from the path of each link to what it points to. */
+  links?: Record<string, string>;
+  from?: string;
+  specifiers: string[];
+};
+const manifest = (directory: string, fields: object) => ({ [`${directory}/package.json`]: JSON.stringify(fields) });
+
+/**
+ * Returns the file that each specifier resolves to with eslint-import-resolver-typescript. The file `from` imports
+ * every name from each specifier, so the one name that import/named doesn't report tells the file. The result is empty
+ * if it reports every name, and "unresolved" if import/no-unresolved reports the specifier.
+ */
+async function resolvedByTypeScriptResolver({ modules, others, links = {}, from = "main.js", specifiers }: Fixture) {
+  const names = modules.map((_, at) => `x${at}`);
+  const declared = modules.map((it, at) =>
+    /\.d\.[cm]?ts$/.test(it) ? `export declare const ${names[at]}: number;\n` : `export const ${names[at]} = 1;\n`,
+  );
+  const imported = (line: number) => names.map(it => `${it} as ${it}_${line}`).join(", ");
+  const files = {
+    "eslint.config.mjs": `export default [{
+      files: ["**/*.js"],
+      plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+      settings: {
+        "import/extensions": [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"],
+        "import/parsers": { "@typescript-eslint/parser": [".ts", ".mts", ".cts"] },
+        "import/resolver": { typescript: true },
+      },
+      rules: { "import/named": "error", "import/no-unresolved": "error" },
+    }];`,
+    ...others,
+    ...Object.fromEntries(modules.map((it, at) => [it, declared[at]])),
+    [from]: specifiers.map((it, line) => `import { ${imported(line)} } from ${JSON.stringify(it)};\n`).join(""),
+  };
+  const { raw, exitCode } = await lint(files, [from], {
+    before(dir) {
+      for (const [link, target] of Object.entries(links)) {
+        mkdirSync(dirname(join(dir, link)), { recursive: true });
+        symlinkSync(join(dir, target), join(dir, link), "junction");
+      }
+    },
+  });
+  type Message = { ruleId: string; line: number; message: string };
+  const messages: Message[] = JSON.parse(raw).results.flatMap((it: { messages: Message[] }) => it.messages);
+  const resolved = specifiers.map((specifier, at) => {
+    const here = messages.filter(it => it.line === at + 1);
+    if (here.some(it => it.ruleId === "import/no-unresolved")) return [specifier, "unresolved"];
+    const missing = new Set(here.map(it => /^(\w+) not found/.exec(it.message)?.[1]));
+    return [specifier, modules.filter((_, at) => !missing.has(names[at])).join(" + ")];
+  });
+  return { resolved: Object.fromEntries(resolved) as Record<string, string>, exitCode };
+}
+
+// The six tests below are recorded from eslint-import-resolver-typescript 4.4.5 with eslint-plugin-import 2.32.0 and
+// @typescript-eslint/parser 8.62.1 under ESLint 9.39.4. The resolver asks unrs-resolver 1.13.0, which is not how
+// TypeScript resolves: TypeScript prefers types in a directory further up to JavaScript in a nearer one.
+test.concurrent("import/resolver: typescript takes the nearest copy of a package, typed or not", async () => {
+  const { resolved, exitCode } = await resolvedByTypeScriptResolver({
+    modules: [
+      "node_modules/dom-lib/node_modules/core-lib/index.js",
+      "node_modules/dom-lib/node_modules/core-lib/both.js",
+      "node_modules/core-lib/index.js",
+      "node_modules/core-lib/index.d.ts",
+      "node_modules/core-lib/both.js",
+      "node_modules/core-lib/both.d.ts",
+      "node_modules/core-lib/sub.js",
+      "node_modules/core-lib/sub.d.ts",
+      "node_modules/dom-lib/node_modules/declared/index.js",
+      "node_modules/declared/index.d.ts",
+      "node_modules/@types/declared/index.d.ts",
+      "node_modules/dom-lib/node_modules/sealed/index.js",
+      "node_modules/sealed/index.d.ts",
+    ],
+    others: {
+      ...manifest("node_modules/dom-lib", { name: "dom-lib" }),
+      "node_modules/dom-lib/index.js": 'export * from "core-lib";\n',
+      "node_modules/dom-lib/both.js": 'export * from "core-lib/both";\n',
+      "node_modules/dom-lib/sub.js": 'export * from "core-lib/sub";\n',
+      "node_modules/dom-lib/declared.js": 'export * from "declared";\n',
+      "node_modules/dom-lib/sealed.js": 'export * from "sealed";\n',
+      ...manifest("node_modules/dom-lib/node_modules/core-lib", {
+        name: "core-lib",
+        version: "1.0.0",
+        main: "index.js",
+      }),
+      ...manifest("node_modules/core-lib", {
+        name: "core-lib",
+        version: "2.0.0",
+        main: "index.js",
+        types: "index.d.ts",
+      }),
+      ...manifest("node_modules/dom-lib/node_modules/declared", { name: "declared", main: "index.js" }),
+      ...manifest("node_modules/declared", { name: "declared", types: "index.d.ts" }),
+      ...manifest("node_modules/@types/declared", { name: "@types/declared", types: "index.d.ts" }),
+      ...manifest("node_modules/dom-lib/node_modules/sealed", { name: "sealed", exports: { "./only": "./index.js" } }),
+      ...manifest("node_modules/sealed", { name: "sealed", types: "index.d.ts" }),
+    },
+    specifiers: ["dom-lib", "core-lib", "dom-lib/both", "dom-lib/sub", "dom-lib/declared", "dom-lib/sealed"],
+  });
+  expect(resolved).toEqual({
+    "dom-lib": "node_modules/dom-lib/node_modules/core-lib/index.js",
+    "core-lib": "node_modules/core-lib/index.d.ts",
+    "dom-lib/both": "node_modules/dom-lib/node_modules/core-lib/both.js",
+    // The nearer copy has no such file.
+    "dom-lib/sub": "node_modules/core-lib/sub.d.ts",
+    // The nearer copy is JavaScript, so the types in `@types` are taken, not those of the copy further up.
+    "dom-lib/declared": "node_modules/@types/declared/index.d.ts",
+    // The nearer copy doesn't export its entry, which ends the search.
+    "dom-lib/sealed": "",
+  });
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("import/resolver: typescript takes the package that pnpm links beside a dependency", async () => {
+  const store = "node_modules/.pnpm";
+  const { resolved, exitCode } = await resolvedByTypeScriptResolver({
+    modules: [
+      `${store}/core-lib@1.0.0/node_modules/core-lib/index.js`,
+      `${store}/core-lib@2.0.0/node_modules/core-lib/index.js`,
+      `${store}/core-lib@2.0.0/node_modules/core-lib/index.d.ts`,
+    ],
+    others: {
+      ...manifest(`${store}/old@1.0.0/node_modules/old`, { name: "old" }),
+      [`${store}/old@1.0.0/node_modules/old/index.js`]: 'export * from "core-lib";\n',
+      ...manifest(`${store}/new@1.0.0/node_modules/new`, { name: "new" }),
+      [`${store}/new@1.0.0/node_modules/new/index.js`]: 'export * from "core-lib";\n',
+      ...manifest(`${store}/core-lib@1.0.0/node_modules/core-lib`, {
+        name: "core-lib",
+        version: "1.0.0",
+        main: "index.js",
+      }),
+      ...manifest(`${store}/core-lib@2.0.0/node_modules/core-lib`, {
+        name: "core-lib",
+        version: "2.0.0",
+        main: "index.js",
+        types: "index.d.ts",
+      }),
+    },
+    links: {
+      "node_modules/old": `${store}/old@1.0.0/node_modules/old`,
+      "node_modules/new": `${store}/new@1.0.0/node_modules/new`,
+      [`${store}/old@1.0.0/node_modules/core-lib`]: `${store}/core-lib@1.0.0/node_modules/core-lib`,
+      [`${store}/new@1.0.0/node_modules/core-lib`]: `${store}/core-lib@2.0.0/node_modules/core-lib`,
+      // What pnpm hoists, which every package in the store finds in a directory above its own.
+      [`${store}/node_modules/core-lib`]: `${store}/core-lib@2.0.0/node_modules/core-lib`,
+    },
+    specifiers: ["old", "new"],
+  });
+  expect(resolved).toEqual({
+    old: `${store}/core-lib@1.0.0/node_modules/core-lib/index.js`,
+    new: `${store}/core-lib@2.0.0/node_modules/core-lib/index.d.ts`,
+  });
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent(
+  "import/resolver: typescript reads a package's entry from nine fields, then looks in @types",
+  async () => {
+    const { resolved, exitCode } = await resolvedByTypeScriptResolver({
+      modules: [
+        "node_modules/module-first/esm.js",
+        "node_modules/module-first/esm.d.ts",
+        "node_modules/module-first/index.d.ts",
+        "node_modules/types-first/index.js",
+        "node_modules/types-first/typings.d.ts",
+        "node_modules/types-first/types.d.ts",
+        "node_modules/jsnext/index.js",
+        "node_modules/jsnext/next.js",
+        "node_modules/beside/index.js",
+        "node_modules/beside/index.d.ts",
+        "node_modules/commonjs/main.cjs",
+        "node_modules/commonjs/main.d.cts",
+        "node_modules/commonjs/index.d.ts",
+        "node_modules/types-gone/index.js",
+        "node_modules/versions/sub.js",
+        "node_modules/versions/types/sub.d.ts",
+        "node_modules/untyped/index.js",
+        "node_modules/untyped/sub.js",
+        "node_modules/@types/untyped/index.d.ts",
+        "node_modules/@types/untyped/sub.d.ts",
+        "node_modules/@scope/untyped/index.js",
+        "node_modules/@types/scope__untyped/index.d.ts",
+        "node_modules/typed/index.js",
+        "node_modules/typed/index.d.ts",
+        "node_modules/@types/typed/index.d.ts",
+      ],
+      others: {
+        ...manifest("node_modules/module-first", { name: "module-first", main: "index.js", module: "esm.js" }),
+        ...manifest("node_modules/types-first", {
+          name: "types-first",
+          main: "index.js",
+          typings: "typings.d.ts",
+          types: "types.d.ts",
+        }),
+        ...manifest("node_modules/jsnext", { name: "jsnext", main: "index.js", "jsnext:main": "next.js" }),
+        ...manifest("node_modules/beside", { name: "beside", main: "index.js" }),
+        ...manifest("node_modules/commonjs", { name: "commonjs", main: "main.cjs" }),
+        ...manifest("node_modules/types-gone", { name: "types-gone", types: "gone.d.ts", main: "index.js" }),
+        ...manifest("node_modules/versions", { name: "versions", typesVersions: { "*": { "*": ["types/*"] } } }),
+        ...manifest("node_modules/untyped", { name: "untyped", main: "index.js" }),
+        ...manifest("node_modules/@types/untyped", { name: "@types/untyped", types: "index.d.ts" }),
+        ...manifest("node_modules/@scope/untyped", { name: "@scope/untyped", main: "index.js" }),
+        ...manifest("node_modules/@types/scope__untyped", { name: "@types/scope__untyped", types: "index.d.ts" }),
+        ...manifest("node_modules/typed", { name: "typed", main: "index.js", types: "index.d.ts" }),
+        ...manifest("node_modules/@types/typed", { name: "@types/typed", types: "index.d.ts" }),
+      },
+      specifiers: [
+        "module-first",
+        "types-first",
+        "jsnext",
+        "beside",
+        "commonjs",
+        "types-gone",
+        "versions/sub",
+        "untyped",
+        "untyped/sub",
+        "@scope/untyped",
+        "typed",
+      ],
+    });
+    expect(resolved).toEqual({
+      "module-first": "node_modules/module-first/esm.d.ts",
+      "types-first": "node_modules/types-first/types.d.ts",
+      "jsnext": "node_modules/jsnext/next.js",
+      "beside": "node_modules/beside/index.d.ts",
+      "commonjs": "node_modules/commonjs/main.d.cts",
+      "types-gone": "node_modules/types-gone/index.js",
+      // `typesVersions` isn't read.
+      "versions/sub": "node_modules/versions/sub.js",
+      "untyped": "node_modules/@types/untyped/index.d.ts",
+      "untyped/sub": "node_modules/@types/untyped/sub.d.ts",
+      "@scope/untyped": "node_modules/@types/scope__untyped/index.d.ts",
+      "typed": "node_modules/typed/index.d.ts",
+    });
+    expect(exitCode).toBe(1);
+  },
+);
+
+test.concurrent("import/resolver: typescript takes the first condition of `exports` that is in its set", async () => {
+  const { resolved, exitCode } = await resolvedByTypeScriptResolver({
+    modules: [
+      "node_modules/order/require.js",
+      "node_modules/order/require.d.ts",
+      "node_modules/order/import.mjs",
+      "node_modules/order/import.d.mts",
+      "node_modules/types-last/default.js",
+      "node_modules/types-last/default.d.ts",
+      "node_modules/types-last/types.d.ts",
+      "node_modules/conditions/node.js",
+      "node_modules/conditions/browser.js",
+      "node_modules/conditions/default.js",
+      "node_modules/gone/default.js",
+      "node_modules/array/second.js",
+      "node_modules/null/default.js",
+      "node_modules/exports-null/index.js",
+      "node_modules/directory/dist/index.js",
+    ],
+    others: {
+      // `exports` are read whatever the `tsconfig.json` says.
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "commonjs", moduleResolution: "node10" } }),
+      ...manifest("node_modules/order", {
+        name: "order",
+        exports: { require: "./require.js", import: "./import.mjs" },
+      }),
+      ...manifest("node_modules/types-last", {
+        name: "types-last",
+        exports: { default: "./default.js", types: "./types.d.ts" },
+      }),
+      ...manifest("node_modules/conditions", {
+        name: "conditions",
+        exports: {
+          "./node": { node: "./node.js", default: "./default.js" },
+          "./browser": { browser: "./browser.js", default: "./default.js" },
+          "./deno": { deno: "./node.js", default: "./default.js" },
+        },
+      }),
+      ...manifest("node_modules/gone", { name: "gone", exports: { import: "./gone.mjs", default: "./default.js" } }),
+      ...manifest("node_modules/array", { name: "array", exports: ["./first.js", "./second.js"] }),
+      ...manifest("node_modules/null", { name: "null", exports: { import: null, default: "./default.js" } }),
+      ...manifest("node_modules/exports-null", { name: "exports-null", exports: null, main: "index.js" }),
+      ...manifest("node_modules/directory", { name: "directory", exports: { ".": "./dist/" } }),
+    },
+    specifiers: [
+      "order",
+      "types-last",
+      "conditions/node",
+      "conditions/browser",
+      "conditions/deno",
+      "gone",
+      "array",
+      "null",
+      "exports-null",
+      "directory",
+    ],
+  });
+  expect(resolved).toEqual({
+    "order": "node_modules/order/require.d.ts",
+    "types-last": "node_modules/types-last/default.d.ts",
+    "conditions/node": "node_modules/conditions/node.js",
+    "conditions/browser": "node_modules/conditions/browser.js",
+    "conditions/deno": "node_modules/conditions/default.js",
+    // A target that names no file ends the search, in an array too.
+    "gone": "unresolved",
+    "array": "unresolved",
+    "null": "node_modules/null/default.js",
+    "exports-null": "unresolved",
+    "directory": "node_modules/directory/dist/index.js",
+  });
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("import/resolver: typescript resolves a relative specifier without TypeScript's rules", async () => {
+  const { resolved, exitCode } = await resolvedByTypeScriptResolver({
+    modules: [
+      "src/only.js",
+      "src/package/esm.js",
+      "src/package/cjs.js",
+      "src/suffix.ios.ts",
+      "src.ts",
+      "src/slash.ts",
+      "src/slash/index.ts",
+    ],
+    others: {
+      ...manifest("src/package", { main: "cjs.js", module: "esm.js" }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { moduleSuffixes: [".ios", ""] } }),
+    },
+    from: "src/sub/main.js",
+    specifiers: ["../only.jsx", "../package", "../suffix", "..", "../slash", "../slash/"],
+  });
+  expect(resolved).toEqual({
+    "../only.jsx": "unresolved",
+    "../package": "src/package/esm.js",
+    "../suffix": "unresolved",
+    "..": "src.ts",
+    "../slash": "src/slash.ts",
+    "../slash/": "src/slash/index.ts",
+  });
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent(
+  "import/resolver: typescript applies paths, baseUrl and rootDirs, but not in a dependency",
+  async () => {
+    const { resolved, exitCode } = await resolvedByTypeScriptResolver({
+      modules: [
+        "src/a.ts",
+        "src/virtual/thing.js",
+        "src/exact.js",
+        "src/exact.ts",
+        "generated/only.ts",
+        "src/slash.ts",
+        "src/slash/index.ts",
+        "base.js",
+        "node_modules/base/index.js",
+        "src/internal.js",
+        "src/internal.d.ts",
+        "src/typed.d.ts",
+        "node_modules/aliased/index.js",
+        "node_modules/aliased/index.d.ts",
+      ],
+      others: {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            baseUrl: ".",
+            rootDirs: ["src", "generated"],
+            paths: {
+              "@/*": ["./src/*"],
+              "virtual:*": ["./src/virtual/*"],
+              "@exact": ["./src/exact.js"],
+              aliased: ["./src/a.ts"],
+            },
+          },
+        }),
+        ...manifest(".", {
+          name: "myself",
+          imports: {
+            "#internal": "./src/internal.js",
+            "#typed": { types: "./src/typed.d.ts", default: "./src/internal.js" },
+            "#package": "aliased",
+            "#fallback": ["missing", "./src/a.ts"],
+          },
+          exports: { ".": "./src/internal.js", "./a": "./src/a.ts" },
+        }),
+        ...manifest("node_modules/base", { name: "base", main: "index.js" }),
+        ...manifest("node_modules/aliased", { name: "aliased", main: "index.js" }),
+        ...manifest("node_modules/dependency", { name: "dependency" }),
+        "node_modules/dependency/paths.js": 'export * from "@/a";\n',
+        "node_modules/dependency/base-url.js": 'export * from "base";\n',
+      },
+      from: "src/main.js",
+      specifiers: [
+        "@/a",
+        "virtual:thing",
+        "@exact",
+        "aliased",
+        "./only",
+        "./slash/",
+        "base",
+        "src/a",
+        "#internal",
+        "#typed",
+        "#package",
+        "#fallback",
+        "#missing",
+        "myself",
+        "myself/a",
+        "myself/b",
+        "dependency/paths",
+        "dependency/base-url",
+      ],
+    });
+    expect(resolved).toEqual({
+      "@/a": "src/a.ts",
+      "virtual:thing": "src/virtual/thing.js",
+      "@exact": "src/exact.ts",
+      "aliased": "src/a.ts",
+      "./only": "generated/only.ts",
+      // With `rootDirs`, a separator at the end doesn't make it a directory.
+      "./slash/": "src/slash.ts",
+      "base": "base.js",
+      "src/a": "src/a.ts",
+      "#internal": "src/internal.d.ts",
+      "#typed": "src/typed.d.ts",
+      // A package that `imports` names isn't looked up in `paths`.
+      "#package": "node_modules/aliased/index.d.ts",
+      "#fallback": "src/a.ts",
+      "#missing": "unresolved",
+      "myself": "src/internal.d.ts",
+      "myself/a": "src/a.ts",
+      "myself/b": "unresolved",
+      "dependency/paths": "",
+      "dependency/base-url": "node_modules/base/index.js",
+    });
+    expect(exitCode).toBe(1);
+  },
+);
+
 test.concurrent("import/ignore with a RegExp object instead of a string: the package's rule runs", async () => {
   const theirs = `{ create: context => ({ Program(node) { context.report({ node, message: "theirs" }); } }) }`;
   const config = (ignore: string) => `export default [

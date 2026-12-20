@@ -1684,7 +1684,8 @@ pub enum LinterResolver<'a> {
     /// file. A condition matches if it is `types`, `import`, `esm2020`, `es2020`, `es2015`, `require`, `node`,
     /// `node-addons`, `browser` or `default`, and a target that names no file ends the search. `a.js` finds `a.ts`,
     /// `a.tsx` and `a.d.ts` before `a.js`. `compilerOptions.paths`, `baseUrl` and `rootDirs` don't apply to a file in
-    /// a `node_modules`, and no other option of the `tsconfig.json` applies at all.
+    /// a `node_modules`, and no other option of the `tsconfig.json` applies at all. Of [`AsRequire`], only `extensions`
+    /// applies.
     EslintTypeScript {
         /// `baseUrl`, absolute: where it looks after `paths`, before any package.
         base_url: Option<&'a [u8]>,
@@ -4532,7 +4533,9 @@ impl<'h> Resolver<'h> {
             let dot = strings::last_index_of_char(name, b'.').filter(|&at| at > 0);
             let (stem, extension) = path.split_at(path.len() - dot.map_or(0, |at| name.len() - at));
             let mut aliases = look.rules.extension_aliases().iter();
-            let aliases = aliases.find(|it| it.0 == extension).map_or(&[][..], |it| it.1);
+            let aliases = aliases
+                .find(|it| it.0 == extension)
+                .map_or(&[][..], |it| it.1);
             let mut aliased = aliases.iter().map(|it| [stem, *it].concat());
             // An alias comes before the name itself.
             return aliased

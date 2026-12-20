@@ -704,7 +704,7 @@ impl<'h> Graph<'h> {
         } = self.resolver_of(config, directory);
         let how = AsRequire {
             extensions: &TYPESCRIPT_RESOLVER_EXTENSIONS,
-            module_directories: &[b"node_modules"],
+            module_directories: &[],
             paths: &[],
             like: LinterResolver::EslintTypeScript {
                 base_url: base_url.as_deref(),
@@ -1425,15 +1425,13 @@ impl Modules for Graph<'_> {
                 let specifier = &specifier[..end];
                 let configs = self.configs_of_typescript_resolver(projects, &from);
                 let directory = directory_of(&from);
+                // Each config ends in a NUL. Another one separates them from the directory.
                 let mut key = Vec::new();
-                for config in configs {
-                    key.extend_from_slice(config);
-                    key.push(0);
-                }
-                for part in [&b""[..], directory, specifier] {
-                    key.push(0);
+                for part in configs.iter().map(Vec::as_slice).chain([b"", directory]) {
                     key.extend_from_slice(part);
+                    key.push(0);
                 }
+                key.extend_from_slice(specifier);
                 let caches = self.caches();
                 let found = match caches.typescript_resolver.get_ref(&key[..]) {
                     Some(found) => found,

@@ -1553,9 +1553,9 @@ impl BlobExt for Blob {
             true => size_on_disk(self),
             false => None,
         };
-        let size = i64::try_from(size.unwrap_or(known_size)).unwrap_or(i64::MAX);
-        let relative_start = slice_offset(start, size).unwrap_or(0);
-        let mut relative_end = slice_offset(end, size).unwrap_or(size);
+        let size_i64 = i64::try_from(size.unwrap_or(known_size)).unwrap_or(i64::MAX);
+        let relative_start = slice_offset(start, size_i64).unwrap_or(0);
+        let mut relative_end = slice_offset(end, size_i64).unwrap_or(size_i64);
 
         // More from the end than there is: that's the whole file, which can grow.
         if relative_start == 0 && !end.is_number() && known_size == MAX_SIZE {

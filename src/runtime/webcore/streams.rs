@@ -806,6 +806,7 @@ impl SourceHandle {
                 if global.has_exception() {
                     return;
                 }
+                debug_assert!(!cpp.belongs_to_another_thread());
                 crate::dispatch::fold(js::on_ready(cpp, global));
             }
             SourceHandle::ByteStream(p) => p.resume(),

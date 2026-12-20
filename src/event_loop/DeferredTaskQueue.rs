@@ -105,6 +105,11 @@ impl DeferredTaskQueue {
         self.posted_since_run.set(true);
     }
 
+    pub fn is_empty(&self) -> bool {
+        // SAFETY: a read of the length.
+        unsafe { &*self.map.get() }.is_empty()
+    }
+
     /// Whether the last pass may have left a task unrun. A task that only kept its entry did run.
     pub fn may_have_unrun_tasks(&self) -> bool {
         // SAFETY: a read of the length.

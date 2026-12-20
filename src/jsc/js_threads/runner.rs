@@ -1178,6 +1178,8 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
         }
         let owner = seats::owner();
         if try_become_idle(vm) && seats::try_release(false) {
+            // The next Thread would run them.
+            debug_assert!(vm.event_loop().deferred_tasks.is_empty());
             #[cfg(not(windows))]
             seats::release_poller_if_empty(vm);
             seats::leave_file_polls_to_heir(vm, owner);

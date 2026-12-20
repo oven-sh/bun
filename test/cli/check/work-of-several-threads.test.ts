@@ -1,6 +1,7 @@
 // Several threads that need the same type at about the same time must not all work it out.
 import { afterAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { measureCommand } from "../../aot/analysis-scaling/measure-check";
 import { endChildren, longLimit, spawn } from "../children";
 
 afterAll(endChildren);
@@ -75,6 +76,21 @@ export function f(list: number[], union: ${type}) {
 ${Array.from({ length: 30 }, (_, i) => `  list.map(it => it + ${i});`).join("\n")}
   union.${call};
 }`;
+  await expectToBeCheckedOnce(file);
+});
+
+// With a global declaration in it, the check of any earlier file may get to a file.
+test.concurrent("files that pass a function that's its own contextual type are checked once", async () => {
+  await expectToBeCheckedOnce(`declare global {}
+declare function callback<T extends Function>(f: T): T;
+declare function id<T>(value: T): T;
+export function f(list: number[]): void {
+${Array.from({ length: 30 }, (_, i) => `  list.map(it => it + ${i});`).join("\n")}
+  callback(() => id(list));
+}`);
+});
+
+async function expectToBeCheckedOnce(file: string) {
   using dir = tempDir("check-work-of-several-threads", {
     "tsconfig.json": tsconfig,
     "box.ts": `interface Box<T> { zip<U>(other: U, own?: T): [U, T] }`,
@@ -99,7 +115,7 @@ ${Array.from({ length: 30 }, (_, i) => `  list.map(it => it + ${i});`).join("\n"
   }
   const [one, several] = await Promise.all([queries(1), queries(4)]);
   expect(several / one).toBeLessThan(1.5);
-});
+}
 
 // The type of `rest` comes after a ring of methods, and the check of any file but the first is thrown away at the ring.
 const ring = (i: number) => `import type { Any } from "./index";
@@ -124,4 +140,110 @@ test("a check that's thrown away at a ring of methods costs no error", async () 
   expect(one.errors.every(it => /^ring\d\d\.ts\(7,14\): error TS2322: /.test(it))).toBe(true);
   const runs = await Promise.all([2, 4, 8, 16].map(threads => check(files, threads)));
   for (const { errors } of runs) expect(errors).toEqual(one.errors);
+});
+
+// Each file first tries to resolve its imports by itself, and repeats a little of the work of other files for that.
+const members = Array.from({ length: isDebug || isASAN ? 50 : 1000 }, (_, i) => i);
+
+test.each([
+  [
+    "a name from their `export *` barrel",
+    (i: number) => `export * from "./m${i}";`,
+    `import type { A0 as Other } from "./FROM";`,
+  ],
+  [
+    "a barrel as a namespace",
+    (i: number) => `export type { T as A${i}, T as B${i}, T as C${i}, T as D${i} } from "./type";`,
+    `import * as Other from "./FROM";`,
+  ],
+])("files that import %s don't each go through all of it", async (_, reExport, importing) => {
+  // Both programs have the barrel. They differ in whether the imported names lead through it.
+  async function importFrom(from: string) {
+    const member = (i: number) =>
+      `import "./cycle";\n${importing.replace("FROM", from)}\nexport type A${i} = 1;\nexport type B${i} = 2;\n`;
+    using dir = tempDir("check-work-of-several-threads", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { noEmit: true, module: "preserve", lib: ["es5"], types: [], skipLibCheck: true },
+      }),
+      // The files of one cycle of imports share the work on what they import.
+      "cycle.ts": members.map(i => `import "./m${i}";`).join("\n"),
+      "type.ts": `export type T = 1;`,
+      "index.ts": members.map(reExport).join("\n"),
+      ...Object.fromEntries(members.map(i => [`m${i}.ts`, member(i)])),
+    });
+    return await measureCommand(String(dir), [bunExe(), "check", "--threads=1"], longLimit);
+  }
+  const [direct, barrel] = [await importFrom("m0"), await importFrom("index")];
+  const unit = direct.instructions && barrel.instructions ? "instructions" : "processorMicroseconds";
+  expect(barrel[unit]! / direct[unit]!).toBeLessThan(3);
+});
+
+// A file can repeat the work of 3 others. With 100 it gives up halfway, and none of what it had by then may be kept.
+test.concurrent.each([3, 100])("imports through barrels and chains of %d files in one cycle", async count => {
+  const all = Array.from({ length: count }, (_, i) => i);
+  const last = count - 1;
+  const files = {
+    // This puts `use.ts` after the files it imports, and `early.ts` before some of them.
+    "a.ts": `import "./use";`,
+    "stars.ts": all.map(i => `export * from "./m${i}";`).join("\n") + `\nexport type * from "./hidden";`,
+    "named.ts": all.map(i => `export { v${i} } from "./m${i}";`).join("\n"),
+    "hidden.ts": `export const hidden = 1;`,
+    "broken.ts": `import "./use";\nexport { missing } from "./stars";\nexport { undeclared };`,
+    "ring1.ts": `export { ring } from "./ring2";`,
+    "ring2.ts": `export { ring } from "./ring1";`,
+    ...Object.fromEntries(
+      all.map(i => [
+        `m${i}.ts`,
+        `import "./early";\nexport const v${i} = "m";\n` +
+          (i < last ? `export { chained } from "./m${i + 1}";` : `export const chained = "end";`),
+      ]),
+    ),
+    ...Object.fromEntries(
+      ["early.ts", "use.ts"].map(file => [
+        file,
+        `import { v${last} as starred, hidden } from "./stars";
+import * as named from "./named";
+import { chained } from "./m0";
+import { missing, undeclared } from "./broken";
+export const a: 0 = starred;
+export const b: 0 = named.v${last};
+export const c: 0 = chained;
+export const d = [hidden, missing, undeclared];`,
+      ]),
+    ),
+    "into-ring.ts": `import { ring } from "./ring2";\nexport const e: 0 = ring;`,
+  };
+  for (const { errors, exitCode } of await Promise.all([1, 8].map(threads => check(files, threads)))) {
+    expect(errors.map(it => /^.*?TS\d+(: Type '.*?')?/.exec(it)![0])).toEqual([
+      "broken.ts(2,10): error TS2305",
+      "broken.ts(3,10): error TS2304",
+      `early.ts(5,14): error TS2322: Type '"m"'`,
+      `early.ts(6,14): error TS2322: Type '"m"'`,
+      `early.ts(7,14): error TS2322: Type '"end"'`,
+      "early.ts(8,19): error TS1362",
+      "ring1.ts(1,10): error TS2303",
+      "ring2.ts(1,10): error TS2303",
+      `use.ts(5,14): error TS2322: Type '"m"'`,
+      `use.ts(6,14): error TS2322: Type '"m"'`,
+      `use.ts(7,14): error TS2322: Type '"end"'`,
+      "use.ts(8,19): error TS1362",
+    ]);
+    expect(exitCode).toBe(1);
+  }
+});
+
+// The modules that a barrel has been through are in a list, and also in a set once there are many.
+test.concurrent.each([1, 30])("a barrel that reaches a module twice after %d others reports it once", async count => {
+  const others = Array.from({ length: count }, (_, i) => `other${i}`);
+  const files = {
+    ...Object.fromEntries(others.map(name => [`${name}.ts`, `export const ${name} = 1;`])),
+    "first.ts": others.map(name => `export * from "./${name}";\n`).join("") + `export const a = 1;`,
+    "twice.ts": `export const a = 2;`,
+    "again.ts": `export * from "./twice";`,
+    "index.ts": `export * from "./first";\nexport * from "./twice";\nexport * from "./again";`,
+  };
+  expect(await check(files, 1)).toMatchObject({
+    errors: [expect.stringContaining("index.ts(2,1): error TS2308")],
+    exitCode: 1,
+  });
 });

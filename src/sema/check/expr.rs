@@ -2945,8 +2945,8 @@ impl<'p, 's> Checker<'p, 's> {
             // error, and the alias is the only symbol available.
             let in_exports = (SymFlags::VALUE | SymFlags::EXPORT_VALUE) - SymFlags::ENUM_MEMBER;
             if !files.flags(sym).intersects(SymFlags::VALUE)
-                && let Ok(i) = bound.alias_idents.binary_search_by_key(&e, |alias| alias.0)
                 && !files.means(sym, in_exports)
+                && let Ok(i) = bound.alias_idents.binary_search_by_key(&e, |alias| alias.0)
             {
                 // `SymbolFlagsModuleMember`: the exports of a module or a namespace are searched
                 // without the aliases of enum members. A compiled program finds them.
@@ -7184,13 +7184,18 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getJsxNamespaceAt`. A `JSX` alias that doesn't resolve counts as absent, so this falls back
     /// to the global one.
     pub(super) fn jsx_namespace_at(&mut self, file: FileId, location: Node) -> Option<Sym> {
+        if let Some((of, namespace)) = self.implicit_jsx_namespace
+            && of == file
+        {
+            return namespace;
+        }
         let (files, hir) = (self.files(), self.hir(file));
         // `getJsxNamespaceContainerForImplicitImport`: the module that creates elements, if it
         // resolves.
-        let member = match files
+        let runtime = files
             .jsx_runtime(file)
-            .and_then(|spec| files.module_of_specifier(file, spec))
-        {
+            .and_then(|spec| files.module_of_specifier(file, spec));
+        let member = match runtime {
             Some(module) => files.module_export(module, known::JSX),
             None => {
                 let factory = if hir.kind(location) == Kind::JsxOpeningFragment {
@@ -7214,15 +7219,16 @@ impl<'p, 's> Checker<'p, 's> {
                     .and_then(|container| files.namespace_member(container, known::JSX))
             }
         };
-        if let Some(member) = member
-            && files.means(member, SymFlags::NAMESPACE)
-            && let Some(found) = files.resolve_alias_if_needed(member)
-        {
-            return Some(found);
+        let namespace = member
+            .filter(|&member| files.means(member, SymFlags::NAMESPACE))
+            .and_then(|member| files.resolve_alias_if_needed(member))
+            .or_else(|| {
+                files.resolve_alias_if_needed(files.global(known::JSX, SymFlags::NAMESPACE)?)
+            });
+        if runtime.is_some() {
+            self.implicit_jsx_namespace = Some((file, namespace));
         }
-        files
-            .global(known::JSX, SymFlags::NAMESPACE)
-            .and_then(|global| files.resolve_alias_if_needed(global))
+        namespace
     }
 
     /// `getJsxElementTypeAt`. Without a `JSX.Element` it's the error type, which is compatible with

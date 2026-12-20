@@ -2522,8 +2522,10 @@ struct Caches<'h> {
     dirs: Memo<&'h [u8], bool>,
     files: Memo<&'h [u8], bool>,
     /// The results of `resolve_module_name`. The key is `Resolver::redirect`, the directory, `//`, the mode as a digit, and
-    /// the specifier. No directory contains `//`.
+    /// the specifier. No directory contains `//`. For a non-relative specifier it's `first_directory_to_search`.
     resolved: Memo<&'h [u8], CachedResolution<'h>>,
+    /// The length of each directory's `first_directory_to_search`.
+    first_to_search: Memo<&'h [u8], usize>,
     /// `knownSymlinks.Directories`: the symlink target of a package directory in `node_modules`.
     /// `None`: it isn't a symlink.
     linked_packages: Memo<&'h [u8], Option<&'h [u8]>>,
@@ -2538,6 +2540,7 @@ impl Caches<'_> {
             dirs: Memo::new(memo_kind),
             files: Memo::new(memo_kind),
             resolved: Memo::new(memo_kind),
+            first_to_search: Memo::new(memo_kind),
             linked_packages: Memo::new(memo_kind),
             manifest_texts: None,
         }
@@ -3295,7 +3298,7 @@ impl<'h> Resolver<'h> {
         from: &[u8],
         mode: ResolutionMode,
     ) -> Option<ResolvedModule<'h>> {
-        let key = resolution_key(self.redirect, spec, from, mode);
+        let key = self.resolution_key(spec, from, mode);
         if let Some(&known) = self.caches.resolved.get_ref(key.as_slice()) {
             return known.module();
         }
@@ -3308,6 +3311,50 @@ impl<'h> Resolver<'h> {
         };
         let known = self.caches.resolved.insert_ref(self.keep(&key), found);
         known.module()
+    }
+
+    /// The key of `Caches::resolved`. Only the directory of `from` is used.
+    fn resolution_key(
+        &self,
+        spec: &[u8],
+        from: &[u8],
+        mode: ResolutionMode,
+    ) -> smallvec::SmallVec<[u8; 256]> {
+        let mut dir = parent_directory(from);
+        if !is_relative(spec)
+            && self.options.removed_module_resolution != Some(RemovedModuleResolution::Classic)
+        {
+            dir = self.first_directory_to_search(dir);
+        }
+        let mode = match mode {
+            ResolutionMode::None => b"//0",
+            ResolutionMode::Import => b"//1",
+            ResolutionMode::Require => b"//2",
+        };
+        let mut key = smallvec::SmallVec::new();
+        for part in [&self.redirect.to_le_bytes()[..], dir, mode, spec] {
+            key.extend_from_slice(part);
+        }
+        key
+    }
+
+    /// The nearest of `dir` and its ancestors that has a `package.json` or a `node_modules`, or is directly in a
+    /// `node_modules`. The search for a non-relative name sees nothing below it, so it has the same result from both.
+    fn first_directory_to_search<'d>(&self, dir: &'d [u8]) -> &'d [u8] {
+        let memo = &self.caches.first_to_search;
+        if let Some(&len) = memo.get_ref(dir) {
+            return &dir[..len];
+        }
+        let first = ancestors(dir).find_map(|it| {
+            if let Some(&len) = memo.get_ref(it) {
+                return Some(len);
+            }
+            let is_first = parent_directory(it).ends_with(b"/node_modules")
+                || self.is_file(&inside(it, b"package.json"))
+                || self.is_dir(&inside(it, b"node_modules"));
+            is_first.then_some(it.len())
+        });
+        &dir[..*memo.insert_ref(self.keep(dir), first.unwrap_or(dir.len()))]
     }
 
     /// Records in `tracer` every step of `resolve_module_name`, also of a name whose result is cached.
@@ -3380,7 +3427,7 @@ impl<'h> Resolver<'h> {
         if self.options.content_mappers.is_empty() {
             return None;
         }
-        let key = resolution_key(self.redirect, spec, from, mode);
+        let key = self.resolution_key(spec, from, mode);
         match *self.caches.resolved.get_ref(key.as_slice())? {
             CachedResolution::Found(_) => None,
             CachedResolution::NotFound { unclaimed } => unclaimed,
@@ -5622,21 +5669,6 @@ pub(crate) fn paths_of_types_versions(json: &Json) -> Option<Paths> {
             .filter_map(|(key, value)| Some((key.clone(), substitutions(value.as_array()?))))
             .collect(),
     )
-}
-
-/// The key of `Caches::resolved`. Only the directory of `from` is used.
-fn resolution_key(redirect: u32, spec: &[u8], from: &[u8], mode: ResolutionMode) -> Vec<u8> {
-    [
-        &redirect.to_le_bytes()[..],
-        parent_directory(from),
-        match mode {
-            ResolutionMode::None => b"//0",
-            ResolutionMode::Import => b"//1",
-            ResolutionMode::Require => b"//2",
-        },
-        spec,
-    ]
-    .concat()
 }
 
 /// `MatchPatternOrExact`: finds the entry of `table` for `name`. That's an exact match, or else the

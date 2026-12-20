@@ -753,6 +753,9 @@ pub(super) enum DerivedSig {
     Base = 2,
 }
 
+/// See `are_variances_order_independent`.
+const LARGEST_CYCLE: usize = 16;
+
 /// One operand of a comparison, as an index into the `stacks` of `is_deeply_nested_type`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelationSide {
@@ -1491,6 +1494,13 @@ impl<'p, 's> Checker<'p, 's> {
         if relation != Relation::Identity
             && is_object_kind(sd)
             && self.has_primitive_flag_as(target, td)
+        {
+            return false;
+        }
+        // The first test of `is_related_to_ex`, which needs no `Relater`.
+        if let TypeData::Template { texts, .. } = td
+            && relation != Relation::Identity
+            && self.is_definitely_not_related_to_template_literal(sd, texts, relation)
         {
             return false;
         }
@@ -2677,8 +2687,41 @@ impl<'p, 's> Checker<'p, 's> {
         let conditional = self.hir(file).node(node);
         let with_constraint =
             self.identity_instantiation_mapper(file, conditional, with_constraint);
-        let instantiated = self.conditional_type_uncached(file, node, with_constraint, true, None);
+        let instantiated = match self.is_union(constraint) {
+            true => self.distribute_over_constraint(file, node, with_constraint),
+            false => self.conditional_type_uncached(file, node, with_constraint, true, None),
+        };
         (!instantiated.is_never()).then_some(instantiated)
+    }
+
+    /// `getConditionalTypeInstantiation` with `forConstraint`, where `mapper` maps the check type to a union.
+    ///
+    /// FOR SPEED: each instantiation of a generic signature has its own clones of the type parameters, and so its own
+    /// conditional types. They all arrive here with the same mapper.
+    fn distribute_over_constraint(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        mapper: MapperId,
+    ) -> TypeId {
+        let compute = |c: &mut Self| c.conditional_type_uncached(file, node, mapper, true, None);
+        if !self.has_no_partial_types()
+            || (self.types().mapper_flags(mapper))
+                .contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES)
+        {
+            return compute(self);
+        }
+        let key = (file, node, mapper);
+        if let Some(known) = self.p.distributed_constraints.get(&self.task, &key) {
+            return known;
+        }
+        let (ty, stored) = self.run_undisturbed(compute);
+        if let Some(stored) = stored
+            && !self.is_error_type(ty)
+        {
+            (self.p.distributed_constraints).insert(&self.task, key, ty, stored);
+        }
+        ty
     }
 
     /// `isDistributionDependent`
@@ -3301,7 +3344,9 @@ impl<'p, 's> Checker<'p, 's> {
         // Only a thread that isn't measuring claims or waits. See `commit::Claims` for why.
         let mut has_claim = false;
         if self.task.commits() && !self.in_variance_computation && !measures_again {
-            match self.p.claim_variances(sym, cuts == 0) {
+            let is_pointless =
+                || !self.task.decides_variances() && self.is_decided_by_another_task(sym);
+            match self.p.claim_variances(sym, cuts == 0, &is_pointless) {
                 VarianceClaim::Known(variances) => {
                     return self.take_shared_variances(sym, variances);
                 }
@@ -3331,6 +3376,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.measured_before_crossing = 0;
             self.crossed_before_measuring = self.measurements_crossed;
             self.resolution_start = self.stack.len();
+            self.has_variance_claim = has_claim.then_some(sym);
+            self.is_contending = false;
+            self.task.assume_first_at_cycles(self.may_contend());
+            self.measurement_began = std::time::Instant::now();
+        } else if self.measurements_crossed != self.crossed_before_measuring {
+            self.contend_for_variances(sym);
         }
         let scope = self.begin_scope();
         let any_returns = self.any_returns_in_resolution;
@@ -3430,9 +3481,43 @@ impl<'p, 's> Checker<'p, 's> {
             self.measured_before_crossing = self.variances_measured.len();
         }
         if !was_computing && self.task.commits() {
-            self.share_measured_variances((sym, has_claim), before, is_open);
+            self.share_measured_variances(sym, before, is_open);
         }
         variances
+    }
+
+    /// Call when the measurement of `sym` begins inside one that has found a cycle. A large cycle is known to be undecided long
+    /// before its measurement ends, so no other task has to wait or to measure until then. See `commit::Contenders`.
+    #[cold]
+    #[inline(never)]
+    fn contend_for_variances(&mut self, sym: Sym) {
+        if !self.awaits_evaluations
+            || self.is_asked_in_any_order()
+            || self.task.decides_variances()
+            || self.task.was_discarded()
+        {
+            return;
+        }
+        if self.is_contending {
+            return self.note_undecided_variances(std::iter::once(sym));
+        }
+        let measured = self.variances_measured.iter().map(|it| it.0);
+        let unfinished = self.unfinished_measurements.iter().map(|it| it.sym);
+        let symbols: FxHashSet<Sym> = measured.chain(unfinished).collect();
+        if symbols.len() > LARGEST_CYCLE {
+            self.is_contending = true;
+            self.note_undecided_variances(symbols.into_iter());
+            self.give_up_variance_claim();
+            if !self.may_contend() {
+                self.discard_until_decided(self.unfinished_measurements[0].sym);
+            }
+        }
+    }
+
+    fn give_up_variance_claim(&mut self) {
+        let claimed = self.has_variance_claim.take();
+        let claimed = claimed.map(|sym| (sym, Some(NotShared::Notes)));
+        self.p.share_variances(&[], false, claimed);
     }
 
     /// Call when a measurement takes the variances of `sym` from another task. If that measured them in a cycle, it has
@@ -3452,16 +3537,18 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The variances of `sym` that another task has measured, if a file before the visited one decides them. The task is
-    /// discarded then, so it only needs some variances to get to its next statement with.
+    /// No variances, as during their measurement, if a file before the visited one decides those of `sym`. The task is
+    /// discarded then, so it only has to get to its next statement.
+    #[inline(never)]
     fn take_undecided(&mut self, sym: Sym) -> Option<&'s [u8]> {
         if !self.task.commits() || self.task.decides_variances() {
             return None;
         }
-        let variances = self.p.undecided_variances_of(sym)?;
-        self.discard_until_decided(sym);
-        self.variances_taken_of_cycles.insert(sym, variances);
-        Some(variances)
+        self.is_decided_by_another_task(sym).then(|| {
+            self.discard_until_decided(sym);
+            self.variances_taken_of_cycles.insert(sym, &[]);
+            &[][..]
+        })
     }
 
     /// Discards the task until another one has decided the variances of `sym`.
@@ -3502,8 +3589,8 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
-    /// Call in a task that commits, when an outermost measurement, of `sym`, has ended. `has_claim`
-    /// means this thread holds the claim on `sym`. `before` is `sharing_blockers` when the
+    /// Call in a task that commits, when an outermost measurement, of `sym`, has ended.
+    /// `before` is `sharing_blockers` when the
     /// measurement began. `is_open` means its result wasn't stored.
     ///
     /// `variances_measured` has what was stored since it began: the variances of `sym` and of the symbols
@@ -3541,9 +3628,10 @@ impl<'p, 's> Checker<'p, 's> {
     ///   compared during a measurement, and `checkTypeParameterDeferred` has its own markers.
     /// - `instantiation_count` and `relation_sizes` are lower. They only matter at a limit (2589,
     ///   2859), where the task is discarded.
+    #[inline(never)]
     fn share_measured_variances(
         &mut self,
-        (sym, has_claim): (Sym, bool),
+        sym: Sym,
         before: (usize, usize, u64, u64),
         is_open: bool,
     ) {
@@ -3551,10 +3639,32 @@ impl<'p, 's> Checker<'p, 's> {
         let has_crossed = now.3 != before.3;
         let decides = self.task.decides_variances();
         let has_notes = !self.task.order_dependent_variances.is_empty();
-        let depends_on_entry = !decides
+        let mut depends_on_entry = !decides
             && !self.task.was_discarded()
             && (now.2 != before.2 && self.task.has_entry_dependent_variances()
                 || has_crossed && (is_open || !self.are_variances_order_independent()));
+        self.task.assume_first_at_cycles(false);
+        if (depends_on_entry || self.task.has_assumed_first())
+            && !is_open
+            && self.may_contend()
+            && !self.task.was_discarded()
+            && (now.0, now.1) == (before.0, before.1)
+        {
+            if depends_on_entry {
+                self.note_undecided_variances(self.variances_measured.iter().map(|it| it.0));
+            }
+            self.give_up_variance_claim();
+            if self.turns_out_to_be_first() {
+                self.task.confirm_first();
+                // The next cycle still discards the visit. Then the recheck has to measure, as if nothing had been.
+                self.has_uncommitted_measurement_cycle = true;
+                self.task.commit_after_file_only();
+                depends_on_entry = false;
+            }
+        }
+        if self.task.has_assumed_first() {
+            self.task.discard_at_cycle();
+        }
         let is_decided_elsewhere = depends_on_entry || has_notes && !decides;
         let reason = match () {
             _ if (now.0, now.1) != (before.0, before.1) => Some(NotShared::Diagnostic),
@@ -3572,7 +3682,7 @@ impl<'p, 's> Checker<'p, 's> {
         if is_decided_elsewhere && reason == Some(NotShared::Notes) && !self.task.was_discarded() {
             self.task.note_unshared_variances();
             if depends_on_entry {
-                self.p.note_undecided_variances(&self.variances_measured);
+                self.note_undecided_variances(self.variances_measured.iter().map(|it| it.0));
                 self.discard_until_decided(sym);
             }
         }
@@ -3591,7 +3701,7 @@ impl<'p, 's> Checker<'p, 's> {
         let may_share = reason.is_none();
         // What was measured inside can be complete even if the outermost result isn't.
         let reason = reason.or_else(|| is_open.then_some(NotShared::Open));
-        let claimed = has_claim.then_some((sym, reason));
+        let claimed = self.has_variance_claim.take().map(|sym| (sym, reason));
         let not_registered = self.p.share_variances(measured, may_share, claimed);
         for (sym, variances) in not_registered {
             let Entry::Vacant(entry) = self.order_dependent.entry(sym) else {
@@ -3624,7 +3734,6 @@ impl<'p, 's> Checker<'p, 's> {
     /// ended later may have used the results of a cycle. If it's measured first and crosses none, it hasn't, and the same task
     /// measures the next one. Otherwise that's as many symbols as were measured. For a large cycle a thrown-away visit is cheaper.
     fn are_variances_order_independent(&mut self) -> bool {
-        const LARGEST_CYCLE: usize = 16;
         if self.variances_measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
             return false;
         }
@@ -8457,7 +8566,11 @@ impl<'p, 's> Checker<'p, 's> {
         let source_lookup = (by_name, has_properties, sm);
         let mut lacks_brought_members = false;
         // `getUnmatchedProperty`
-        for tp in &tm.shape().props {
+        let may_be_required = match require_optional_properties {
+            true => &tm.shape().props[..],
+            false => tm.resolved.props_without_optional_ends(),
+        };
+        for tp in may_be_required {
             if !(require_optional_properties || !tp.flags.contains(PropFlags::OPTIONAL))
                 || (self.property_of_source(source_lookup, &mut inherited, tp.name)).is_some()
                 // `isStaticPrivateIdentifierProperty`
@@ -8523,7 +8636,11 @@ impl<'p, 's> Checker<'p, 's> {
         // `getWidenedProperty` creates a symbol if the widened type is another one. Only a subtype relation tells them apart:
         // of the members of a union with `{}` that leaves `{}`, to which no object literal is a subtype.
         let distinguishes_widened = !r.relation.is_lenient();
-        for tp in &tm.shape().props {
+        let to_look_up = match by_name {
+            Some(_) => None,
+            None => self.properties_to_look_up(&sm, &tm),
+        };
+        for tp in wide_types::at_positions(&tm.shape().props, to_look_up.as_deref()) {
             if !excluded.is_empty() && excluded.contains(&tp.name)
                 || optionals_only && !tp.flags.contains(PropFlags::OPTIONAL)
                 || target_is_class && tp.name == known::prototype
@@ -10198,11 +10315,11 @@ impl<'p, 's> Checker<'p, 's> {
         key: TypeId,
     ) -> bool {
         let name = prop.name;
-        let is_symbol = self.atoms().is_symbol_name(name);
+        let is_symbol = || self.atoms().is_symbol_name(name);
         match key {
-            TypeId::SYMBOL => return is_symbol,
-            TypeId::STRING => return !is_symbol,
-            TypeId::NUMBER => return !is_symbol && self.is_numeric_name(name),
+            TypeId::SYMBOL => return is_symbol(),
+            TypeId::STRING => return !is_symbol(),
+            TypeId::NUMBER => return !is_symbol() && self.is_numeric_name(name),
             _ => {}
         }
         // A name that's a numeric literal in the source is a number, which no template literal type
@@ -10330,14 +10447,19 @@ impl<'p, 's> Checker<'p, 's> {
                 if source_start.starts_with(target_start) && source_end.ends_with(target_end) {
                     return false;
                 }
-                // A placeholder that is a type variable or another instantiable type can be related by another rule.
-                types.iter().all(|&t| {
-                    let flags = self.flags(t);
-                    flags & tf::PRIMITIVE != 0 && flags & tf::INSTANTIABLE == 0
-                })
+                self.are_plain_placeholders(types)
             }
             _ => false,
         }
+    }
+
+    /// False if a placeholder is a type variable or another instantiable type. Then a template literal type can be
+    /// related by another rule than its texts.
+    pub(super) fn are_plain_placeholders(&self, types: &[TypeId]) -> bool {
+        types.iter().all(|&t| {
+            let flags = self.flags(t);
+            flags & tf::PRIMITIVE != 0 && flags & tf::INSTANTIABLE == 0
+        })
     }
 
     /// `isTypeMatchedByTemplateLiteralType`. `compare` is `compareTypes`, reduced to "isn't `TernaryFalse`".

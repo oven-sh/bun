@@ -160,8 +160,9 @@ macro_rules! lists {
 fn room_up_to<T>(list: &mut Vec<T>, end: u32) -> &mut [MaybeUninit<T>] {
     let more = end as usize - list.len();
     if list.capacity() < end as usize {
-        // `reserve` would copy the whole block, which makes all of it resident.
-        let mut larger = Vec::with_capacity((end as usize).max(2 * list.capacity()));
+        // `reserve` would copy the whole block, which makes all of it resident. So would the next node, if the list
+        // had no room for the rest of the file.
+        let mut larger = Vec::with_capacity((end as usize + more / 8).max(2 * list.capacity()));
         larger.append(list);
         *list = larger;
     }

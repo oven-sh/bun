@@ -16,7 +16,7 @@
 //!   whatever that evaluation stored along the way unless it can find that too. A commit first stores the entries keyed
 //!   by a record, in log order, each with a release store, so an entry becomes visible after everything that was stored
 //!   while it was evaluated. Then it stores the entries keyed by a node or a symbol, each stamped with the commit's
-//!   number (`ByNode::stamps`). Then it announces that it has stored everything (`Numbers::stored`). Only then do the
+//!   number (`crate::table::stamped`). Then it announces that it has stored everything (`Numbers::stored`). Only then do the
 //!   entries with its number become visible, so they appear all at once, after the record-keyed entries.
 //! - **A file doesn't change under a statement.** The first time a task looks up a node of some file in a table, hit or
 //!   miss, it records the number of the last commit that has stored everything (`View::snapshot_of`). Until its own
@@ -43,8 +43,12 @@
 //!     is trusted once the earlier files of its own import cycle are done (`Checker::is_reachable_only_by_importers`).
 //!   - A discarded task stops at its next statement. The driver rechecks its file as soon as a commit resolves that cycle
 //!     (`Program::is_cycle_resolved`), on any thread. The recheck can be discarded at the file's next unresolved cycle.
-//!   - Once a file is discarded, one worker switches from the heavy files to the first unchecked files of the program, so
+//!   - Once a file is discarded, some workers switch from the heavy files to the first unchecked files of the program, so
 //!     cycles that everything uses are resolved early.
+//!   - A ring that every check enters at the same place needs no order (`Checker::keeps_ring_of_one_function`).
+//!   - A task that finds a cycle in a measurement of variances waits a while for the earlier files. If they are checked for
+//!     good by then and none has led to the cycle, it keeps the measurement, and publishes it when its file ends.
+//!     See `Contenders`.
 //! - **A cycle is seen whole or not at all.** A task has a snapshot per file but none for the record-keyed entries. So
 //!   it could miss one member of a cycle and hit the next, which doesn't close a cycle and isn't what any entry point
 //!   produces. The commit of a task that was trusted about a cycle follows a file, so none of it is withheld, and it
@@ -123,7 +127,7 @@
 //! - Variances don't wait for a commit either, unless a query closed a cycle through their measurement, or the task only
 //!   commits between files. See `Claims`.
 
-use super::task::{Precedence, Task, tables_of, tables_written_immediately};
+use super::task::{Precedence, Task, slot_of, tables_of, tables_written_immediately};
 use super::{Checker, Program, Query, Spare};
 use crate::hir::ExprId;
 use crate::local::{Log, node_word};
@@ -147,7 +151,13 @@ pub(super) struct Commits<'s> {
     evaluations: Evaluations,
     /// Variances that a task has measured and that a file earlier in program order decides, if it gets there too. Any other
     /// task that needs them is discarded without measuring them again. See `Checker::take_undecided`.
-    undecided: Guarded<FxHashMap<Sym, &'s [u8]>>,
+    undecided: Guarded<Contenders>,
+    /// Signaled when `undecided` has changed.
+    contenders_have_changed: Condvar,
+    /// `Files::rank_of_file` of the first file that waits for the last round. No task of a later file turns out to be first.
+    first_of_last_round: AtomicU32,
+    /// Indexed by file: the number of the last commit that has stored under it in `Program::deferred_nodes`.
+    last_to_defer_nodes: &'s [AtomicU32],
     /// The commits of tasks that `Task::close_cycle` trusted, ordered by number.
     cycle_commits: Guarded<Vec<CycleCommit>>,
     /// `Files::rank_of_file`, indexed by file.
@@ -323,6 +333,9 @@ impl<'s> Commits<'s> {
             },
             evaluations: Evaluations::default(),
             undecided: Guarded::default(),
+            contenders_have_changed: Condvar::new(),
+            first_of_last_round: AtomicU32::new(u32::MAX),
+            last_to_defer_nodes: &[],
             cycle_commits: Guarded::default(),
             ranks_of_files: &[],
             first_with_error: &[],
@@ -374,7 +387,7 @@ impl<'s> Commits<'s> {
     pub(super) fn release(&mut self) {
         *self.claims.table.get_mut() = FxHashMap::default();
         self.evaluations = Evaluations::default();
-        *self.undecided.get_mut() = FxHashMap::default();
+        *self.undecided.get_mut() = Contenders::default();
         *self.cycle_commits.get_mut() = Vec::new();
         *self.numbers.ranks.lock() = Vec::new();
         *self.numbers.began.lock() = Vec::new();
@@ -386,6 +399,7 @@ impl<'s> Commits<'s> {
         let none = ranks.iter().map(|_| AtomicU32::new(0));
         let words = || (0..ranks.len().div_ceil(32)).map(|_| AtomicU32::new(0));
         self.ranks_of_files = ranks;
+        self.last_to_defer_nodes = arena.alloc_slice_fill_iter(none.clone());
         self.first_with_error = arena.alloc_slice_fill_iter(none);
         self.pending_checks = arena.alloc_slice_fill_iter(words());
         self.checked = arena.alloc_slice_fill_iter(words());
@@ -780,6 +794,27 @@ enum ClaimState {
     GivenUp,
 }
 
+/// The variances that depend on where a cycle is entered, and that a task has got to before it knew whether it decides them.
+///
+/// Such a measurement can take longer than the rest of the program. So the task of the earliest file that has got to the cycle
+/// goes on, and at the end waits a while for the earlier files. If they are checked for good by then and none of them has got to
+/// the cycle, it was the first all along, and needn't measure again (`Checker::turns_out_to_be_first`). The tasks of later files
+/// are discarded as soon as they get to one of the symbols.
+#[derive(Default)]
+struct Contenders {
+    earliest: FxHashMap<Sym, Contender>,
+    /// `Files::rank_of_file` of the first file that isn't checked for good, or a lower one.
+    first_unchecked: u32,
+}
+
+#[derive(Copy, Clone)]
+struct Contender {
+    /// `Files::rank_of_file` of the file that the task visits.
+    rank: u32,
+    /// `Task::number`
+    task: u64,
+}
+
 /// The evaluations in progress that other tasks wait for instead of doing the same: of types that tasks ask for about files
 /// that they don't visit, of inferred return types, variables and type aliases (`Checker::waits_for_evaluation`).
 ///
@@ -797,7 +832,8 @@ enum ClaimState {
 /// **No deadlock.** A wait is for a task that is in the middle of a visit, on a thread of its own. `waiting` has which task
 /// waits for which, and no task begins a wait that would close a ring, so some task at the end of each chain doesn't wait
 /// here. It may wait for a claim on variances (`Claims`), but a thread that has one is measuring, and that one doesn't wait
-/// here, nor for a claim. It has no other wait: a task enters and waits only during `Checker::check_file`, which runs no other
+/// here, nor for a claim. It may wait a limited time for the earlier files (`Checker::turns_out_to_be_first`), but first removes
+/// what it has entered here. It has no other wait: a task enters and waits only during `Checker::check_file`, which runs no other
 /// task and asks no other thread for anything (`Checker::wait_for_evaluations`). So it gets to the end of a statement or of
 /// its file, and removes there what it has entered, whether it commits, has been discarded, or has met an error or a limit.
 /// The waiting task holds no lock and evaluates nothing inside a `OnceLock`. A call of `Checker::infer_ahead` is like a statement.
@@ -970,8 +1006,14 @@ impl<'s> Program<'s> {
     }
 
     /// See `Claims`. The caller is about to start an outermost measurement of `sym`'s variances. It isn't measuring
-    /// yet, so it has no claim. `may_claim` is true if its result has a chance of being shared.
-    pub(super) fn claim_variances(&self, sym: Sym, may_claim: bool) -> VarianceClaim<'s> {
+    /// yet, so it has no claim. `may_claim` is true if its result has a chance of being shared. It neither waits nor claims once
+    /// `is_pointless`.
+    pub(super) fn claim_variances(
+        &self,
+        sym: Sym,
+        may_claim: bool,
+        is_pointless: &dyn Fn() -> bool,
+    ) -> VarianceClaim<'s> {
         let claims = &self.commits.claims;
         let mut table = claims.table.lock();
         loop {
@@ -980,6 +1022,7 @@ impl<'s> Program<'s> {
                 return VarianceClaim::Known(variances);
             }
             match table.get(&sym).map(|claim| claim.state) {
+                _ if is_pointless() => return VarianceClaim::Unclaimed,
                 Some(ClaimState::GivenUp) => return VarianceClaim::Unclaimed,
                 Some(ClaimState::Taken) => {}
                 Some(ClaimState::Free) | None if !may_claim => return VarianceClaim::Unclaimed,
@@ -1049,15 +1092,18 @@ impl<'s> Program<'s> {
         not_registered
     }
 
-    /// See `Commits::undecided`.
-    pub(super) fn note_undecided_variances(&self, measured: &[(Sym, &'s [u8])]) {
-        let mut undecided = self.commits.undecided.lock();
-        undecided.extend(measured.iter().copied());
+    /// `file` isn't checked for good before the last round. See `Contenders`.
+    pub fn note_left_to_last_round(&self, file: FileId) {
+        let _undecided = self.commits.undecided.lock();
+        let rank = self.files.rank_of_file(file);
+        (self.commits.first_of_last_round).fetch_min(rank, Ordering::Relaxed);
+        self.commits.contenders_have_changed.notify_all();
     }
 
-    /// See `Commits::undecided`.
-    pub(super) fn undecided_variances_of(&self, sym: Sym) -> Option<&'s [u8]> {
-        self.commits.undecided.lock().get(&sym).copied()
+    /// Every file before `file` is checked for good. See `Contenders`.
+    pub fn note_first_unchecked(&self, file: FileId) {
+        self.commits.undecided.lock().first_unchecked = self.files.rank_of_file(file);
+        self.commits.contenders_have_changed.notify_all();
     }
 
     /// A task is going to check `file` and report its type errors. Call before any task begins.
@@ -1418,6 +1464,83 @@ impl<'s> Checker<'_, 's> {
         std::mem::take(&mut self.undecided_variances)
     }
 
+    fn as_contender(&self) -> Contender {
+        let rank = self.task.file.map(|file| self.files().rank_of_file(file));
+        Contender {
+            rank: rank.unwrap_or(u32::MAX),
+            task: self.task.number(),
+        }
+    }
+
+    /// True if the task may wait to find out whether it decides variances. See `Contenders`.
+    pub(super) fn may_contend(&self) -> bool {
+        self.awaits_evaluations
+            && self.as_contender().rank < self.p.commits.first_of_last_round.load(Ordering::Relaxed)
+            && !self.is_ahead
+            && !self.is_asked_in_any_order()
+            && self.task.order_dependent_variances.is_empty()
+    }
+
+    /// The variances of `symbols` depend on where their cycle is entered. See `Contenders`.
+    pub(super) fn note_undecided_variances(&self, symbols: impl Iterator<Item = Sym>) {
+        let own = self.as_contender();
+        let mut undecided = self.p.commits.undecided.lock();
+        for sym in symbols {
+            let earliest = undecided.earliest.entry(sym).or_insert(own);
+            if own.rank < earliest.rank {
+                *earliest = own;
+                self.p.commits.contenders_have_changed.notify_all();
+            }
+        }
+    }
+
+    /// True if another task has found that the variances of `sym` are undecided, and this one won't decide them.
+    pub(super) fn is_decided_by_another_task(&self, sym: Sym) -> bool {
+        let own = self.as_contender();
+        let earliest = self.p.commits.undecided.lock().earliest.get(&sym).copied();
+        earliest.is_some_and(|it| !self.may_contend() || it.task != own.task && it.rank <= own.rank)
+    }
+
+    /// Call when a measurement has ended that depends on where it was entered. Waits for the earlier files, and returns true if the
+    /// task would have measured the same had it begun after them. See `Contenders`.
+    #[cold]
+    pub(super) fn turns_out_to_be_first(&self) -> bool {
+        let (Some(view), Some(file)) = (self.task.view(), self.task.file) else {
+            return false;
+        };
+        let (commits, own) = (&self.p.commits, self.as_contender());
+        // A wait takes one thread. A second measurement takes all that have nothing else left to do.
+        let until = Instant::now() + self.measurement_began.elapsed() * 2;
+        let measured = || self.variances_measured.iter();
+        // The task of an earlier file may be waiting for one of them.
+        for OwnEvaluation { query, .. } in &self.evaluations {
+            commits.evaluations.remove(query, own.task);
+        }
+        let mut undecided = commits.undecided.lock();
+        while undecided.first_unchecked != own.rank {
+            let mut others = measured().filter_map(|it| undecided.earliest.get(&it.0));
+            let left = until.saturating_duration_since(Instant::now()).as_nanos() as u64;
+            if left == 0 || !self.may_contend() || others.any(|it| it.rank < own.rank) {
+                return false;
+            }
+            let _ = (commits.contenders_have_changed).timed_wait_guarded(&mut undecided, left);
+        }
+        drop(undecided);
+        // The nodes that an earlier file's check defers in this one are checked first, as are those that it would have deferred
+        // if a later file's check hadn't (`nodes_of_later_visits_found_earlier`).
+        if commits.last_to_defer_nodes[file.idx()].load(Ordering::Relaxed) > view.began.get()
+            || (self.p.nodes_deferred_by_later_files.lock()).contains_key(&file)
+        {
+            return false;
+        }
+        measured().all(|&(sym, variances)| {
+            let shared = self.p.serial_variances.lock().get(&sym).copied();
+            shared.is_none_or(|it| {
+                it == variances && !self.p.variances_of_cycles.lock().contains_key(&sym)
+            })
+        })
+    }
+
     /// Returns hashes of the queries in the cycle that got this task discarded. Empty if that cycle is already committed.
     pub fn take_unresolved_cycle(&self) -> Vec<u64> {
         self.task.take_cycle_members()
@@ -1666,6 +1789,10 @@ impl<'s> Checker<'_, 's> {
             let files = files.filter(|&file| !is_lib(file)).map(FileId);
             self.files_with_errors.extend(files);
         }
+        let deferred =
+            (log.node_keys.iter()).filter(|key| key[0] == const { slot_of("deferred_nodes") });
+        let mut with_deferred_nodes: Vec<u32> = deferred.map(|key| key[1]).collect();
+        with_deferred_nodes.dedup();
         let prepared = Commits::prepare(&tables, &self.task, &log);
         let asked = Instant::now();
         let mut committing = p.commits.committing.lock();
@@ -1689,6 +1816,11 @@ impl<'s> Checker<'_, 's> {
             if let Some(first) = p.commits.first_with_error.get(file.idx()) {
                 // `View::hide_since_last_commit` writes it too, outside the mutex.
                 let _ = first.compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
+        for &file in &with_deferred_nodes {
+            if let Some(last) = p.commits.last_to_defer_nodes.get(file as usize) {
+                last.store(number, Ordering::Relaxed);
             }
         }
         if !self.errors_met_in_later_files.is_empty() {

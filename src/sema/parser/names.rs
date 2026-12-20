@@ -411,7 +411,7 @@ impl Names {
         atoms: &dyn Intern,
     ) -> Atom {
         if self.scope == AtomScope::Shared {
-            return atoms.intern(text.text);
+            return atoms.intern_uncached(text.text);
         }
         self.mention(text.text, bit);
         if let Some(known) = known {

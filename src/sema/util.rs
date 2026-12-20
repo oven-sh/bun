@@ -651,14 +651,18 @@ pub(crate) struct WindowedSlots<A: Allocator + Clone = Global> {
     /// A series' counter is the window's entry count. Inserting into a window requires its lock.
     slot_table: Slots<InWindow, A, Windows<A>>,
     /// Neighboring windows have different locks.
-    locks: [Guarded<()>; WINDOW_LOCKS],
+    locks: [WindowLock; WINDOW_LOCKS],
 }
+
+/// In a cache line of its own, which stays with the thread that keeps inserting into the window of its newest ids.
+#[repr(align(64))]
+struct WindowLock(Guarded<()>);
 
 impl<A: Alloc> WindowedSlots<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
         WindowedSlots {
             slot_table: Slots::freeing_in(alloc, A::free_when_unread),
-            locks: std::array::from_fn(|_| Guarded::new(())),
+            locks: std::array::from_fn(|_| WindowLock(Guarded::new(()))),
         }
     }
 }
@@ -689,7 +693,7 @@ impl<A: Allocator + Clone> WindowedSlots<A> {
         make: impl FnOnce() -> u32,
     ) -> u32 {
         let window = (spread >> 32) as usize;
-        let _held = self.locks[window % WINDOW_LOCKS].lock();
+        let _held = self.locks[window % WINDOW_LOCKS].0.lock();
         let slots = self.slot_table.slots.get(window, Ordering::Relaxed);
         // Another thread may have inserted it first.
         let free = match slots.is_empty() {

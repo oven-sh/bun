@@ -312,6 +312,10 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
     unsafe { VirtualFree(at(start), size, MEM_DECOMMIT) != 0 }
 }
 
+pub(crate) fn has_transparent_huge_pages() -> bool {
+    false
+}
+
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
 
 pub(crate) fn populate(_start: usize, _size: usize) {}

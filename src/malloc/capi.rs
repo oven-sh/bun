@@ -466,6 +466,18 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
     out.is_some()
 }
 
+/// For a process that fills its heap quickly and ends soon: see "Huge pages" in `README.md`. Does nothing if the
+/// system has none or `MIMALLOC_ALLOW_THP` says otherwise.
+pub fn mi_use_huge_pages() {
+    thread::init_process();
+    arena::use_huge_pages();
+}
+
+#[inline]
+pub fn mi_uses_huge_pages() -> bool {
+    arena::uses_huge_pages()
+}
+
 /// Gives the system the free memory in the calling thread's pages.
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_on_thread_idle() {

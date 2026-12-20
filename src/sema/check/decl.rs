@@ -2635,7 +2635,7 @@ impl<'p, 's> Checker<'p, 's> {
             let has_other_default = innermost.is_some_and(|innermost| innermost.0 != param);
             let mut measurements = self.unfinished_measurements.iter();
             let is_measuring = measurements.any(|it| it.stack_height >= height);
-            self.task.hold_back();
+            self.note_state_was_read();
             // The measurement gets its result all the same, and it's one that no other task may take before the commit.
             self.has_uncommitted_measurement_cycle |= is_measuring;
             if has_other_default
@@ -5126,6 +5126,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// The type parameters that haven't been instantiated yet.
     #[inline]
     pub fn sig_type_params(&mut self, sig: SigId) -> List<'p, TypeId> {
+        if self.sig_facts(sig).contains(SigFacts::NO_TYPE_PARAMETERS) {
+            return List::default();
+        }
+        self.possible_sig_type_params(sig)
+    }
+
+    /// `sig_type_params` for a signature that may have some.
+    fn possible_sig_type_params(&mut self, sig: SigId) -> List<'p, TypeId> {
         let recent = self.recent_sig_type_params[sig.0 as usize % RECENT_SIGS];
         if recent.0 == sig {
             return List::Permanent(recent.1);
@@ -5538,6 +5546,9 @@ impl<'p, 's> Checker<'p, 's> {
         params: &[SigParam],
         count: usize,
     ) {
+        if self.sig_facts(sig).contains(SigFacts::NO_TYPE_PARAMETERS) {
+            return;
+        }
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::Decl { file, func, mapper }
                 if !self.trees_of_any_file(file).hir[func]
@@ -6466,7 +6477,16 @@ impl<'p, 's> Checker<'p, 's> {
     /// `signature.thisParameter`: its type and the signature that declares it. A context-sensitive
     /// function without a `this` parameter takes its contextual signature's
     /// (`assignContextualParameterTypes`: `createSymbolWithType(context.thisParameter, nil)`).
+    #[inline]
     pub(super) fn sig_this_parameter(&mut self, sig: SigId) -> Option<(TypeId, SigId)> {
+        if self.sig_facts(sig).contains(SigFacts::NO_THIS_PARAMETER) {
+            return None;
+        }
+        self.possible_sig_this_parameter(sig)
+    }
+
+    /// `sig_this_parameter` for a signature that may have one.
+    fn possible_sig_this_parameter(&mut self, sig: SigId) -> Option<(TypeId, SigId)> {
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::WithReturn { sig: inner, .. } => {
                 cold_path();
@@ -6540,6 +6560,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getTypePredicateOfSignature`
     #[inline]
     pub fn sig_predicate(&mut self, sig: SigId) -> Option<Predicate> {
+        if self.sig_facts(sig).contains(SigFacts::NO_TYPE_PREDICATE) {
+            return None;
+        }
         match self.cached_type_predicate(sig) {
             Some(cached) => cached,
             None => self.derive_and_cache_type_predicate(sig),

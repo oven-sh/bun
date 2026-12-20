@@ -778,6 +778,8 @@ fn is_like_new(task: &mut Task) -> bool {
         precedence,
         is_first_in_round,
         has_unshared_variances,
+        assumes_first_at_cycles,
+        assumed_first,
         cycle_members,
         members_in_progress,
         cycle_members_added,
@@ -812,6 +814,8 @@ fn is_like_new(task: &mut Task) -> bool {
         && precedence.get() == Precedence::Behind
         && !is_first_in_round.get()
         && !has_unshared_variances.get()
+        && !assumes_first_at_cycles.get()
+        && assumed_first.get() == AssumedFirst::No
         && cycle_members.get_mut().is_empty()
         && members_in_progress.get_mut().is_like_new()
         && cycle_members_added.get() == 0
@@ -888,6 +892,8 @@ fn ended_task_is_like_new() {
     check(&|task| task.set_precedence(Precedence::FirstInComponent));
     check(&|task| task.set_first_in_round(true));
     check(&|task| task.note_unshared_variances());
+    check(&|task| task.assume_first_at_cycles(true));
+    check(&|task| task.assumed_first.set(AssumedFirst::Unconfirmed));
     check(&|task| task.cycle_members.get_mut().push(1));
     check(&|task| (task.members_in_progress.get_mut()).add(0..1, 0, 1, |_| {}));
     check(&|task| task.cycle_members_added.set(1));

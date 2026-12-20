@@ -54,11 +54,11 @@ pub(super) struct ConditionalRoot {
     /// `getActualTypeVariable(root.checkType)`
     check_variable: TypeId,
     /// `root.extendsType`
-    extends_declared: TypeId,
+    pub(super) extends_declared: TypeId,
     /// True if the check and extends nodes are tuples of the same length without optional or rest elements.
     check_tuples: bool,
     /// `root.inferTypeParameters`
-    infer_params: SmallVec<[TypeId; 4]>,
+    pub(super) infer_params: SmallVec<[TypeId; 4]>,
 }
 
 /// What `getConditionalType` is called with, apart from `forConstraint`: the root's file and node, the mapper,
@@ -1844,6 +1844,14 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     let for_constraint = MapperId::IDENTITY;
                     c.resolve_conditional(file, node, one, distributed_over, for_constraint, None)
+                };
+                let by_tag = match for_constraint {
+                    true => None,
+                    false => self.tag_filter(file, node, mapper, value),
+                };
+                let map_member = |c: &mut Self, part: TypeId| match by_tag {
+                    Some(filter) => c.filter_by_tag(filter, part, &map_member),
+                    None => map_member(c, part),
                 };
                 return self.map_type_with_alias(value, map_member, alias);
             }

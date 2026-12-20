@@ -187,6 +187,9 @@ const MUCH_LONGER: usize = 8;
 /// looked up, and the standard library's sort exploits runs too.
 const MAX_RUNS_TO_MERGE: usize = 8;
 
+/// From this many types on, a sort is worth a hash table that saves comparisons.
+const LONG_SORT: usize = 24;
+
 /// See `join_by_position`.
 const MAX_STEPS_PER_POSITION: usize = 32;
 
@@ -367,20 +370,20 @@ struct ConstrainedTypeVariable {
 /// literal type if it starts with the template's first text, which is the first test in
 /// `inferFromLiteralPartsToTemplateLiteral`. With thousands of literals and patterns, testing every pair dominates the
 /// check time.
-struct PatternsByPrefix<'p> {
+pub(super) struct PatternsByPrefix<'p> {
     /// Each template literal type's first text and index, sorted.
     sorted: Vec<(&'p [u8], u32)>,
     /// For each entry of `sorted`, the nearest earlier entry whose text is a prefix of its text.
     parent: Vec<u32>,
-    /// Indices of the other patterns, which are string mappings.
+    /// Indices of the patterns that aren't template literal types.
     others: Vec<u32>,
 }
 
 impl<'p> PatternsByPrefix<'p> {
-    const MIN_PATTERNS: usize = 16;
+    pub(super) const MIN_PATTERNS: usize = 16;
     const NONE: u32 = u32::MAX;
 
-    fn new(c: &Checker<'p, '_>, patterns: &[TypeId]) -> Self {
+    pub(super) fn new(c: &Checker<'p, '_>, patterns: &[TypeId]) -> Self {
         let atoms = c.atoms();
         let (mut sorted, mut others) = (Vec::with_capacity(patterns.len()), Vec::new());
         for (at, &pattern) in patterns.iter().enumerate() {
@@ -414,7 +417,7 @@ impl<'p> PatternsByPrefix<'p> {
     }
 
     /// Collects the indices of the patterns that `value` may match, in ascending order.
-    fn candidates(&self, value: &[u8], into: &mut Vec<u32>) {
+    pub(super) fn candidates(&self, value: &[u8], into: &mut Vec<u32>) {
         into.clear();
         into.extend_from_slice(&self.others);
         // A text that `value` starts with sorts before `value`, and every text between the two starts with it too. So
@@ -901,6 +904,32 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// Returns those of the sorted `members` that none of the unions `named` has.
+    fn members_outside(&self, members: &[TypeId], named: &[TypeId]) -> Flat {
+        if named.len() <= MAX_STEPS_PER_POSITION
+            && let Some(inside) = self.positions_in(members, named)
+        {
+            let outside = (0..members.len()).filter(|&at| !inside.contains(at));
+            return outside.map(|at| members[at]).collect();
+        }
+        // `containsType` tests identity.
+        let mut in_named: Vec<TypeId> = Vec::new();
+        for &u in named {
+            in_named.extend_from_slice(self.parts(u));
+        }
+        in_named.sort_short_by_number(|m| m.arrival_order());
+        let is_in_named = |m: &TypeId| {
+            in_named
+                .binary_search_by_key(&m.arrival_order(), |n| n.arrival_order())
+                .is_ok()
+        };
+        members
+            .iter()
+            .copied()
+            .filter(|m| !is_in_named(m))
+            .collect()
+    }
+
     /// The end of `getUnionTypeWorker`. Returns the union of `members`, which are sorted, non-empty, and built from
     /// `actual`. The union gets a denormalized `origin` if some of `actual` are named unions, or were built from named
     /// unions, and no member belongs to two of them. If one named union contains all the members, it's the result, even
@@ -922,22 +951,7 @@ impl<'p, 's> Checker<'p, 's> {
                 None => self.intern_key(TypeKey::Union(members)),
             };
         }
-        // `containsType` tests identity.
-        let mut in_named: Vec<TypeId> = Vec::new();
-        for &u in &named {
-            in_named.extend_from_slice(self.parts(u));
-        }
-        in_named.sort_short_by_number(|m| m.arrival_order());
-        let is_in_named = |m: &TypeId| {
-            in_named
-                .binary_search_by_key(&m.arrival_order(), |n| n.arrival_order())
-                .is_ok()
-        };
-        let mut origin: Flat = members
-            .iter()
-            .copied()
-            .filter(|m| !is_in_named(m))
-            .collect();
+        let mut origin = self.members_outside(members, &named);
         if let [only] = named[..]
             && origin.is_empty()
         {
@@ -947,7 +961,8 @@ impl<'p, 's> Checker<'p, 's> {
         if let [only] = members {
             return *only;
         }
-        let origin = if in_named.len() + origin.len() == members.len() {
+        let in_named: usize = named.iter().map(|&u| self.parts(u).len()).sum();
+        let origin = if in_named + origin.len() == members.len() {
             for &union in &named {
                 self.insert_type(&mut origin, union);
             }
@@ -1747,10 +1762,16 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut new_origin = OriginKey::None;
                 let left: Vec<TypeId>;
                 if let UnionOrigin::Union(origin) = self.origin(ty) {
+                    let kept_set: Option<FxHashSet<TypeId>> =
+                        (origin.len() > 64).then(|| kept.iter().copied().collect());
+                    let is_kept = |u: &TypeId| match &kept_set {
+                        Some(set) => set.contains(u),
+                        None => kept.contains(u),
+                    };
                     left = origin
                         .iter()
                         .copied()
-                        .filter(|u| self.is_union(*u) || kept.contains(u))
+                        .filter(|u| self.is_union(*u) || is_kept(u))
                         .collect();
                     if origin.len() - left.len() == members.len() - kept.len() {
                         if let [only] = left[..] {
@@ -3628,12 +3649,41 @@ impl<'p, 's> Checker<'p, 's> {
             if same_name_group.len() < 2 {
                 continue;
             }
+            let is_cached = same_name_group.len() >= LONG_SORT && !self.sorts_clones_as_met.get();
             let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| match a.ty == b.ty {
                 true => std::cmp::Ordering::Equal,
+                false if is_cached => self.compare_types_cached(a.ty, b.ty),
                 false => self.compare_types(a.ty, b.ty),
             };
             merge_sort_by(same_name_group, &mut compare, &mut buffer);
         }
+    }
+
+    /// `compare_types` for two different types. FOR SPEED: narrowing a large union by another sorts much the same
+    /// members for each member of that one.
+    fn compare_types_cached(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
+        #[cfg(feature = "baselines")]
+        if self.questions.have_begun() {
+            return self.compare_types(a, b);
+        }
+        let known = self.recent_orders.borrow().get(a.0, b.0);
+        if let Some(known) = known {
+            return (known as i32).cmp(&0);
+        }
+        let order = self.compare_types(a, b);
+        self.recent_orders.borrow_mut().put(a.0, b.0, order as u32);
+        order
+    }
+
+    /// Sorts by `CompareTypes` and removes the duplicates. FOR SPEED: from a long list, first.
+    fn sort_and_dedup_ranked(&self, types: &mut Run<'p>) {
+        if types.len() >= LONG_SORT {
+            let mut seen = crate::util::FxHashSet::default();
+            seen.reserve(types.len());
+            types.retain(|it| seen.insert(it.ty));
+        }
+        self.sort_ranked(types);
+        types.dedup_by_key(|it| it.ty);
     }
 
     /// FOR SPEED: fills the empty `members` with the deduplicated members of `actual` in `CompareTypes` order, without
@@ -3723,8 +3773,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if !are_in_order {
-            self.sort_ranked(&mut singles);
-            singles.dedup_by_key(|it| it.ty);
+            self.sort_and_dedup_ranked(&mut singles);
         }
         match unions[..] {
             [] => members.extend(singles.iter().map(|it| it.ty)),
@@ -3783,8 +3832,7 @@ impl<'p, 's> Checker<'p, 's> {
             ends.push(runs.len());
         }
         if ends.len() > MAX_RUNS_TO_MERGE {
-            self.sort_ranked(&mut runs);
-            runs.dedup_by_key(|it| it.ty);
+            self.sort_and_dedup_ranked(&mut runs);
             return runs;
         }
         // So far no run begins after the end of the previous one.

@@ -179,6 +179,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
             parse: None,
             is_loaded: false,
             named: Some(id),
+            edges: &[],
         });
         id
     }

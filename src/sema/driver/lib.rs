@@ -7,6 +7,7 @@ mod compile;
 pub mod declaration_imports;
 pub mod format;
 pub mod host;
+mod import_order;
 mod incremental;
 pub mod outline;
 pub mod typed_files;
@@ -57,6 +58,7 @@ use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema::verify::{content_mapper_option_span, verify_project_references};
 use bun_threading::Guarded;
+use import_order::ImportOrder;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
@@ -488,6 +490,25 @@ fn has_little_memory() -> bool {
     memory_for_last_rounds() < MEMORY_FOR_FIRST_STACK_SIZE
 }
 
+/// Huge pages would double the memory of a smaller check, and where they're slow to get, its time too. Files tell
+/// more than bytes: the libraries and the types of Node.js, Bun and React alone have 8 MB, but only about 250 files.
+const MIN_SOURCES_FOR_HUGE_PAGES: usize = 400;
+/// From this many root files on, a check doesn't wait to have read those. By then it has taken half of its page faults.
+const MIN_ROOTS_FOR_HUGE_PAGES: usize = 100;
+
+/// 0 once there have been enough, and in a process that goes on after the check. `Relaxed`: it guards no other memory.
+static SOURCES_UNTIL_HUGE_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Call before `count` source files are read.
+fn expect_sources(count: usize) {
+    let count_down = |left: usize| (left != 0).then(|| left.saturating_sub(count));
+    let left =
+        SOURCES_UNTIL_HUGE_PAGES.try_update(Ordering::Relaxed, Ordering::Relaxed, count_down);
+    if left.is_ok_and(|left| left <= count) && !has_little_memory() {
+        bun_sema::session::use_huge_pages();
+    }
+}
+
 fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize] {
     match memory / last_rounds < MEMORY_FOR_FIRST_STACK_SIZE {
         true => &LAST_ROUND_STACK_SIZES[1..],
@@ -602,13 +623,14 @@ pub fn use_pool_for_lowering(name: &'static str) {
     make_pool(&LOWERING_POOL, name, LOWERING_STACK_SIZE);
 }
 
+const THREADS_AT_FIRST: usize = 10;
+
 /// For a process that ends after one request, and whose number of threads nobody chose. Each thread that joins touches
 /// megabytes of its own, and a short run ends no sooner for it. So the pool gets the others while the first stay busy.
 /// `now`: the first are there when the configuration has been read.
 pub fn start_threads_gradually(now: bool) {
-    const AT_FIRST: usize = 10;
     let pool = region_pool();
-    let allowed = AT_FIRST.min(pool.max_threads());
+    let allowed = THREADS_AT_FIRST.min(pool.max_threads());
     if !now && allowed == pool.max_threads() {
         return;
     }
@@ -629,6 +651,23 @@ pub fn start_threads_gradually(now: bool) {
         });
     if starter.is_err() {
         pool.allow_threads(usize::MAX);
+    }
+}
+
+/// Call after `start_threads_gradually` for each file that's read. `total` is the sum of their `bytes`. A run with much
+/// source text isn't short, so it doesn't wait for its threads. The bundled libs don't count: even the shortest run reads
+/// megabytes of them.
+pub(crate) fn start_threads_for(bytes: usize, total: &AtomicUsize) {
+    const BYTES_FOR_ONE_MORE: usize = 16 << 10;
+    let pool = region_pool();
+    if pool.allowed_threads() == pool.max_threads() {
+        return;
+    }
+    let total = total.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    // Every thread costs the same, and the nth saves about 1/n² of the work's time.
+    let wanted = THREADS_AT_FIRST + (total / BYTES_FOR_ONE_MORE).isqrt();
+    if wanted > pool.allowed_threads() {
+        pool.allow_threads(wanted);
     }
 }
 
@@ -1240,6 +1279,10 @@ impl<'a> Region<'a> {
     }
 
     fn work_off(&self) {
+        #[cfg(target_os = "linux")]
+        if is_pool_thread() {
+            bun_threading::spread::join();
+        }
         let _lent = self.caches.lend();
         while self.works_on_next_run() {}
     }
@@ -1310,6 +1353,63 @@ const MIN_TASKS: usize = 128;
 fn cost_of_file(files: &Files<'_>, file: FileId) -> usize {
     let (identifiers, type_nodes) = files.sizes[file.idx()];
     identifiers as usize + type_nodes as usize + 1
+}
+
+/// How many workers take the files in program order while a file waits for its recheck, which waits for all files before it.
+const WORKERS_IN_PROGRAM_ORDER: usize = 8;
+
+/// A file of this cost takes tens of milliseconds. In a large program that isn't heavy, but too long to begin at the very end.
+const MIN_COST_OF_LARGE_FILE: usize = 4_000;
+/// A large file begins while this many times its cost is left for each worker: its time grows faster than its cost.
+const LEAD_OF_LARGE_FILE: usize = 4;
+
+/// See `is_jammed`. With less left for each worker, the files behind the jam would be the last to end.
+const MIN_COST_LEFT_TO_AVOID_JAM: usize = 50_000;
+const MIN_FILES_OF_JAM: usize = 4;
+
+/// Returns the indices in `to_check` of the first few files that import a declaration file that costs `heavy_cost` with all
+/// that it brings along. However small they are, one of them is the first to resolve and to compare its types.
+///
+/// A file only counts for the first few imports that bring it along, or each of a thousand icons would be as large as their framework.
+fn first_users_of_large_libraries(
+    files: &Files<'_>,
+    to_check: &[FileId],
+    heavy_cost: usize,
+) -> FxHashSet<usize> {
+    const USERS_PER_LIBRARY: u8 = 3;
+    const MOST_TIMES_COUNTED: u8 = 8;
+    const MIN_COST_OF_LIBRARY: usize = 2000;
+    let is_library = |file: &&FileId| files.module(**file).facts.kind == FileKind::Declaration;
+    let mut users_left: Vec<Option<u8>> = vec![None; files.modules.len()];
+    let mut times_counted = vec![0; files.modules.len()];
+    let mut seen_from = vec![None; files.modules.len()];
+    let mut is_large = |library: FileId| {
+        let (mut cost, mut pending) = (0, vec![library]);
+        while let Some(it) = pending.pop() {
+            if times_counted[it.idx()] < MOST_TIMES_COUNTED
+                && seen_from[it.idx()].replace(library) != Some(library)
+            {
+                times_counted[it.idx()] += 1;
+                cost += cost_of_file(files, it);
+                pending.extend(files.module(it).edges.iter().filter(is_library));
+            }
+        }
+        cost >= heavy_cost.max(MIN_COST_OF_LIBRARY)
+    };
+    let mut users = FxHashSet::default();
+    for (index, &file) in to_check.iter().enumerate() {
+        for &library in files.module(file).edges.iter().filter(is_library) {
+            let left = users_left[library.idx()].get_or_insert_with(|| match is_large(library) {
+                true => USERS_PER_LIBRARY,
+                false => 0,
+            });
+            if *left != 0 {
+                *left -= 1;
+                users.insert(index);
+            }
+        }
+    }
+    users
 }
 
 /// See `TaskSize::ByCostAndThreads`. What lowering has found out about a type goes with the task, and the next task finds it out
@@ -2517,13 +2617,19 @@ pub fn check_provided_then<R>(
 
 /// `check_provided_then`. Calls `then` once.
 fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn FnMut(Report)) {
+    if provided.ends_the_process {
+        SOURCES_UNTIL_HUGE_PAGES.store(MIN_SOURCES_FOR_HUGE_PAGES, Ordering::Relaxed);
+    }
     // It's somebody else's if `bun lint` or `bun fmt` already created a pool.
     let pool = PoolOfChecks::get();
     let threads = match request.threads {
         0 => usize::from(bun_core::get_thread_count()),
         n => n,
     };
-    if provided.ends_the_process && request.threads == 0 && threads > 1 {
+    let starts_gradually = provided.ends_the_process && request.threads == 0 && threads > 1;
+    if starts_gradually {
+        #[cfg(target_os = "linux")]
+        bun_threading::spread::enable();
         start_threads_gradually(true);
     }
     let cwd = host::from_native(request.cwd);
@@ -2533,6 +2639,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     let project = named.map_or_else(|| cwd.clone(), |it| host::from_argument(&cwd, it));
     let mut disk =
         host::Disk::with_already_read(threads, provided.already_read, &project).started_in(&cwd);
+    disk.read_while_threads_start = starts_gradually.then(AtomicUsize::default);
     disk.before_read = provided.before_read;
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
@@ -2586,9 +2693,10 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     if disk.ends_the_process {
         let mut sessions = std::mem::take(&mut *disk.to_drop_before_the_process_ends.lock());
         let mut report = Some(report);
-        // The system unmaps a small program faster than threads wake up to free it.
-        let size: usize = sessions.iter().map(Session::allocated_bytes).sum();
-        if size < 64 << 20 && !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
+        // The system unmaps huge pages, or a small program, faster than threads wake up and free them.
+        let size = || sessions.iter().map(Session::allocated_bytes).sum::<usize>();
+        let is_quick_to_unmap = bun_sema::session::uses_huge_pages() || size() < 64 << 20;
+        if is_quick_to_unmap && !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
             let _not_dropped = std::mem::ManuallyDrop::new(std::mem::take(&mut sessions));
         }
         Session::drop_before_the_process_ends(sessions, |count, work| {
@@ -2635,6 +2743,7 @@ fn dependencies_not_installed(
 ) -> Vec<NotInstalled> {
     // The package name in each message, and the package that has its types.
     let mut missing: Vec<(&[u8], Vec<u8>)> = Vec::new();
+    let mut seen = FxHashSet::default();
     for reported in diagnostics {
         // `bun install` here can't install what a package in `node_modules` is missing.
         if strings::contains(&reported.path, b"/node_modules/") {
@@ -2667,7 +2776,7 @@ fn dependencies_not_installed(
             b"" => project,
             path => parent_directory(path),
         };
-        if !missing.iter().any(|it| it.0 == from && it.1 == package) {
+        if seen.insert((from, package.clone())) {
             missing.push((from, package));
         }
     }
@@ -2679,13 +2788,19 @@ fn dependencies_not_installed(
     let cwd_manifest = nearest(cwd);
     let mut found: Vec<NotInstalled> = Vec::new();
     let mut manifests: FxHashMap<Vec<u8>, Option<Json>> = FxHashMap::default();
+    // Most of `missing` share their directory or its ancestors, and a query can be a system call.
+    let mut manifest_of: FxHashMap<&[u8], Option<Vec<u8>>> = FxHashMap::default();
+    let mut has_pnp: FxHashMap<&[u8], bool> = FxHashMap::default();
+    let mut has_package: FxHashMap<(&[u8], Vec<u8>), bool> = FxHashMap::default();
     for (from, package) in missing {
-        let Some(manifest) = nearest(from) else {
+        let manifest = manifest_of.entry(from).or_insert_with(|| nearest(from));
+        let Some(manifest) = manifest.clone() else {
             continue;
         };
         // Yarn Plug'n'Play doesn't create a `node_modules`. Before Yarn 3 the file is `.pnp.js`.
         let has_file = |dir, name: &[u8]| host.is_file(&join(dir, name));
-        if ancestors(from).any(|dir| has_file(dir, b".pnp.cjs") || has_file(dir, b".pnp.js")) {
+        let is_pnp = |dir| has_file(dir, b".pnp.cjs") || has_file(dir, b".pnp.js");
+        if ancestors(from).any(|dir| *has_pnp.entry(dir).or_insert_with(|| is_pnp(dir))) {
             continue;
         }
         let parse = || host.parse_package_json(&arena, &host.read(&manifest)?);
@@ -2703,7 +2818,10 @@ fn dependencies_not_installed(
             ];
             let is_listed =
                 (kinds.iter()).any(|kind| json.get(kind).is_some_and(|it| it.get(&name).is_some()));
-            let in_modules = |dir| host.is_dir(&join(&join(dir, b"node_modules"), &name));
+            let in_modules = |dir| {
+                let is_dir = || host.is_dir(&join(&join(dir, b"node_modules"), &name));
+                *(has_package.entry((dir, name.clone()))).or_insert_with(is_dir)
+            };
             if !is_listed || ancestors(from).any(in_modules) {
                 continue;
             }
@@ -5435,6 +5553,9 @@ fn check_named_files(
         && project.written.include.is_none()
         && project.written.files.is_none();
     let included = project.files.len();
+    if included >= MIN_ROOTS_FOR_HUGE_PAGES {
+        expect_sources(MIN_SOURCES_FOR_HUGE_PAGES);
+    }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
     let is_true = |name: &[u8]| raw_options.contains(&(name.to_vec(), Json::Bool(true)));
     project.options.keeps_comments = request.after_file.is_some();
@@ -6304,6 +6425,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let to_infer = (to_infer.zip(visited_ahead))
             .filter(|_| threads > 1 && round == Round::Parallel && expected == Requested::All);
         (program.infers_ahead).store(to_infer.is_some(), Ordering::Relaxed);
+        let is_plain_check =
+            file_work.is_none() && to_infer.is_none() && expected == Requested::All;
+        let import_order = match is_plain_check && workers != 1 {
+            true => ImportOrder::new(host, program.files, &to_check, &costs),
+            false => None,
+        };
+        let import_order = import_order.as_ref();
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
         // order.
@@ -6314,7 +6442,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             TaskSize::ByCostAndThreads if round == Round::Parallel => (cost / MIN_TASKS).max(1),
             _ => task_cost,
         };
-        let is_heavy = |file: &usize| workers != 1 && size_of(*file) >= heavy_cost;
+        let first_users = match file_work {
+            None if workers != 1 => {
+                first_users_of_large_libraries(program.files, &to_check, heavy_cost)
+            }
+            _ => FxHashSet::default(),
+        };
+        let is_heavy = |file: &usize| {
+            workers != 1 && size_of(*file) >= heavy_cost || first_users.contains(file)
+        };
         let (mut queue, light): (Vec<usize>, Vec<usize>) =
             files.iter().partition(|it| is_heavy(it));
         let mut heavy = queue.len();
@@ -6357,7 +6493,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 }
             }
         }
-        queue.shared_sort_by_key(|&file| (taken_before[file], Reverse(size_of(file))));
+        let weight_of = |file: usize| match first_users.contains(&file) {
+            true => usize::MAX,
+            false => size_of(file),
+        };
+        queue.shared_sort_by_key(|&file| (taken_before[file], Reverse(weight_of(file))));
         let mut ahead_of_heavy = ahead.len();
         let cost_ahead: usize = ahead.iter().map(|&file| size_of(file)).sum();
         queue.extend(ahead);
@@ -6735,6 +6875,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let is_last = upcoming.is_none_or(|it| it < index) || spent >= task_cost;
                 let step = file_steps::count(FileStep::Commit);
                 let is_kept = checker.commit_after_file(is_last);
+                if let Some(import_order) = import_order {
+                    import_order.note_visited(index);
+                }
                 if let (Some(step), Some(began), false) = (&step, began, is_kept) {
                     step.note_discarded_visit(began);
                 }
@@ -6779,6 +6922,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     }
                     if !can_recheck_early && !recheck_when_first {
                         deferred_to_last_round.lock()[index] = true;
+                        program.note_left_to_last_round(file);
                     }
                     lost.lock().push(index);
                     visits_thrown_away.fetch_add(1, Ordering::Relaxed);
@@ -6790,6 +6934,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     is_checked[index] = true;
                     while is_checked.get(*next) == Some(&true) {
                         *next += 1;
+                    }
+                    if let Some(&first_unchecked) = to_check.get(*next).filter(|_| *next > index) {
+                        program.note_first_unchecked(first_unchecked);
                     }
                 }
                 let done = files_done.fetch_add(1, Ordering::Release) + 1;
@@ -6842,7 +6989,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             );
             checker.end_task_after_commits();
             // The checker borrows the files' HIR, so it must be gone before their trees are freed.
-            spares.lock().push((thread, checker.into_spare()));
+            let spare = checker.into_spare();
+            spares.lock().push((thread, spare));
             free_trees(trees_to_free);
             for file in texts_to_free {
                 if !program.files.is_tree_kept(file) && !program.has_buffered_diagnostics(file) {
@@ -6871,6 +7019,63 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         };
         let first_files_worker = AtomicUsize::new(usize::MAX);
         let workers_started = AtomicUsize::new(0);
+        // A file can be taken out of turn (`take_first_file`). Returns false if a worker has taken it before.
+        let is_taken: Vec<AtomicBool> = to_check.iter().map(|_| AtomicBool::new(false)).collect();
+        let cost_taken = AtomicUsize::new(0);
+        let take = |&file: &usize| {
+            let is_new = !is_taken[file].swap(true, Ordering::Relaxed);
+            if is_new {
+                cost_taken.fetch_add(size_of(file), Ordering::Relaxed);
+            }
+            is_new
+        };
+        let take_if_ready = |file: &usize| {
+            let import_order = import_order.filter(|_| !first_users.contains(file));
+            !import_order.is_some_and(|it| it.puts_off(*file)) && take(file)
+        };
+        let is_large = |file: &usize| {
+            file_work.is_none() && workers != 1 && size_of(*file) >= MIN_COST_OF_LARGE_FILE
+        };
+        let mut large: Vec<usize> = files.iter().copied().filter(is_large).collect();
+        large.shared_sort_by_key(|&file| Reverse(size_of(file)));
+        let large_taken = AtomicUsize::new(0);
+        // Returns the largest file that's left, once so little else is that it would otherwise be the last to end.
+        let take_large_file = || loop {
+            let at = large_taken.load(Ordering::Relaxed);
+            let &file = large.get(at)?;
+            let lead = size_of(file) * workers * LEAD_OF_LARGE_FILE;
+            if cost_taken.load(Ordering::Relaxed) + lead < cost {
+                return None;
+            }
+            large_taken.fetch_max(at + 1, Ordering::Relaxed);
+            if take_if_ready(&file) {
+                return Some(file);
+            }
+        };
+        // True while the first unchecked file is rechecked and many wait behind it. The files next to them tend to need the same
+        // types, and would be discarded as well, one after the other as each waits for the evaluation that the last has begun.
+        let is_jammed = || {
+            let cost_left = cost.saturating_sub(cost_taken.load(Ordering::Relaxed));
+            if file_work.is_some()
+                || cost_left < workers * MIN_COST_LEFT_TO_AVOID_JAM
+                || lost.lock().len() < MIN_FILES_OF_JAM
+            {
+                return false;
+            }
+            let first = final_files.lock().1;
+            !lost.lock().contains(&first)
+                && (visits.lock().get(first)).is_some_and(|visit| visit.rechecks != 0)
+        };
+        let (take_large_file, is_jammed) = (&take_large_file, &is_jammed);
+        let taken_in_order = AtomicUsize::new(0);
+        // Returns the first file in program order that no worker has taken, whichever run it's in.
+        let take_first_file = || loop {
+            let &file = files.get(taken_in_order.fetch_add(1, Ordering::Relaxed))?;
+            if take_if_ready(&file) {
+                return Some(file);
+            }
+        };
+        let (take, take_if_ready, take_first_file) = (&take, &take_if_ready, &take_first_file);
         // For each worker, the part of its run that it hasn't started. A worker can spend a long time on one file, or
         // wait in the middle of it for another thread's result. So a worker that finds the queue empty takes the second
         // half of the longest of these.
@@ -6942,13 +7147,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
             let (mut first, mut is_active) = (None, false);
             move || {
-                let mut next = || {
-                    if has_stopped.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    if let Some(file) = take_file_to_recheck(false) {
-                        return Some(file);
-                    }
+                let next_in_queue = || {
                     if let Some(at) = runs.lock()[id].next() {
                         return Some(queue[at]);
                     }
@@ -6962,7 +7161,30 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         take_run(is_mine || first_files_worker.load(Ordering::Relaxed) == id);
                     let at = run.next();
                     runs.lock()[id] = run;
-                    let file = at.or_else(|| steal_run(id)).map(|at| queue[at]);
+                    at.or_else(|| steal_run(id)).map(|at| queue[at])
+                };
+                let mut next = || {
+                    if has_stopped.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let is_jammed = is_jammed();
+                    if !is_jammed && let Some(file) = take_file_to_recheck(false) {
+                        return Some(file);
+                    }
+                    let ready = std::iter::from_fn(|| import_order?.take_ready()).find(take);
+                    if let Some(file) = ready.or_else(take_large_file) {
+                        return Some(file);
+                    }
+                    if id < WORKERS_IN_PROGRAM_ORDER.min(workers / 2)
+                        && !is_jammed
+                        && has_file_to_recheck()
+                        && let Some(file) = take_first_file()
+                    {
+                        return Some(file);
+                    }
+                    let file = std::iter::from_fn(next_in_queue).find(take_if_ready);
+                    let mut put_off = std::iter::from_fn(|| import_order?.take_any());
+                    let file = file.or_else(|| put_off.find(take));
                     file.or_else(|| take_file_to_recheck(true))
                 };
                 let seen = {

@@ -1929,7 +1929,10 @@ pub(crate) fn change_extension(path: &[u8], extension: &[u8]) -> Vec<u8> {
     }
 }
 
-fn extension_group(file: &[u8], extensions: &[&[&'static [u8]]]) -> Vec<&'static [u8]> {
+fn extension_group(
+    file: &[u8],
+    extensions: &[&[&'static [u8]]],
+) -> smallvec::SmallVec<[&'static [u8]; 8]> {
     extensions
         .iter()
         .filter(|group| group.iter().any(|e| file.ends_with(e)))
@@ -1987,11 +1990,7 @@ fn file_names_from_specs_noting(
     let key = |file: &[u8]| to_path(file, case_sensitivity).into_owned();
     let supported = supported_extensions(options);
     let mut literal_files = OrderedFiles::default();
-    // The files in insertion order, with `None` for a removed one, and each file's index by key.
-    // `ArrayHashMap::ordered_remove` moves every later entry, and a folder of demos that each exist as `.js` and `.tsx`
-    // removes every other file.
-    let mut wildcard_files: Vec<Option<Vec<u8>>> = Vec::new();
-    let mut wildcard_indices = crate::util::FxHashMap::<Vec<u8>, usize>::default();
+    let mut wildcard_files: Vec<Vec<u8>> = Vec::new();
     let mut wildcard_json_files = OrderedFiles::default();
     // A file with a content mapper's extension that no mapper reads isn't a file of the project.
     let mapper_files = &options.content_mapper_file_matcher;
@@ -2009,7 +2008,7 @@ fn file_names_from_specs_noting(
             extensions.push(b".json");
         }
         let mut json_only: Option<Vec<GlobPattern>> = None;
-        let matched = match_files(
+        wildcard_files = match_files(
             host,
             base,
             &extensions,
@@ -2018,11 +2017,18 @@ fn file_names_from_specs_noting(
             case_sensitivity,
             on_match,
         );
-        wildcard_indices.reserve(matched.len());
+        // Which of `wildcard_files` stay, and the index of each of those by key. `ArrayHashMap::ordered_remove` moves
+        // every later entry, and a folder of demos that each exist as `.js` and `.tsx` removes every other file.
+        let mut is_listed = vec![false; wildcard_files.len()];
+        let mut wildcard_indices =
+            crate::util::FxHashMap::<std::borrow::Cow<'_, [u8]>, usize>::default();
+        wildcard_indices.reserve(wildcard_files.len());
         // FOR SPEED: a file is only looked up under the extensions that some file has.
         let mut unused = extensions.clone();
-        for file in matched {
-            if mapper_files.is_unclaimed(&file) {
+        let literal_keys: FxHashSet<&[u8]> =
+            (literal_files.keys().iter()).map(Vec::as_slice).collect();
+        for (index, file) in wildcard_files.iter().enumerate() {
+            if mapper_files.is_unclaimed(file) {
                 continue;
             }
             if file.ends_with(b".json") {
@@ -2037,24 +2043,26 @@ fn file_names_from_specs_noting(
                 });
                 if patterns
                     .iter()
-                    .any(|p| p.matches_path(typescript_path(&file)))
+                    .any(|p| p.matches_path(typescript_path(file)))
                 {
-                    let key = key(&file);
+                    let key = key(file);
                     if !literal_files.contains_key(&key) {
-                        wildcard_json_files.entry(key).or_insert(file);
+                        wildcard_json_files
+                            .entry(key)
+                            .or_insert_with(|| file.clone());
                     }
                 }
                 continue;
             }
-            let group = extension_group(&file, supported);
+            let group = extension_group(file, supported);
             // `hasFileWithHigherPriorityExtension`
             let mut has_higher = false;
             for &extension in &group {
                 if file.ends_with(extension) && (extension != b".ts" || !file.ends_with(b".d.ts")) {
                     break;
                 }
-                let other = key(&change_extension(&file, extension));
-                if literal_files.contains_key(&other) || wildcard_indices.contains_key(&other) {
+                let other = key(&change_extension(file, extension));
+                if literal_keys.contains(&other[..]) || wildcard_indices.contains_key(&other[..]) {
                     // A declaration file has always been loaded alongside its JavaScript.
                     if extension == b".d.ts" && (file.ends_with(b".js") || file.ends_with(b".jsx"))
                     {
@@ -2075,22 +2083,26 @@ fn file_names_from_specs_noting(
                 if unused.contains(&extension) {
                     continue;
                 }
-                let lower = key(&change_extension(&file, extension));
-                let listed = wildcard_indices.remove(&lower);
-                if let Some(listed) = listed.and_then(|at| wildcard_files.get_mut(at)) {
-                    *listed = None;
+                let lower = key(&change_extension(file, extension));
+                if let Some(at) = wildcard_indices.remove(&lower[..]) {
+                    is_listed[at] = false;
                 }
             }
-            let key = key(&file);
-            if !literal_files.contains_key(&key) && !wildcard_indices.contains_key(&key) {
-                unused.retain(|it| !key.ends_with(it));
-                wildcard_indices.insert(key, wildcard_files.len());
-                wildcard_files.push(Some(file));
+            let key = to_path(file, case_sensitivity);
+            if !literal_keys.contains(&key[..])
+                && let std::collections::hash_map::Entry::Vacant(free) = wildcard_indices.entry(key)
+            {
+                unused.retain(|it| !free.key().ends_with(it));
+                free.insert(index);
+                is_listed[index] = true;
             }
         }
+        drop(wildcard_indices);
+        let mut is_listed = is_listed.into_iter();
+        wildcard_files.retain(|_| is_listed.next() == Some(true));
     }
     (literal_files.into_entries().1.into_iter())
-        .chain(wildcard_files.into_iter().flatten())
+        .chain(wildcard_files)
         .chain(wildcard_json_files.into_entries().1)
         .collect()
 }
@@ -2801,23 +2813,52 @@ fn match_files(
     let mut level: Vec<Vec<u8>> = bases.clone();
     let mut requested: FxHashSet<Vec<u8>> = Default::default();
     while !level.is_empty() {
-        let found: Vec<bun_threading::Guarded<Option<Listed>>> =
+        // Once every thread has a directory, it goes on with those below, because all threads wait between two rounds.
+        let most_per_task = match host.threads() > 1 && level.len() >= host.threads() {
+            true => 16,
+            false => 1,
+        };
+        // The listings of each task, and the subdirectories that it has left, each with its real path.
+        type Found = (Vec<(Vec<u8>, Listed)>, Vec<(Vec<u8>, Vec<u8>)>);
+        let found: Vec<bun_threading::Guarded<Found>> =
             level.iter().map(|_| Default::default()).collect();
-        host.parallel(level.len(), &|i| {
-            *found[i].lock() = Some(visitor.matchers.list(&level[i]));
-        });
-        let mut next = Vec::new();
-        for (path, listed) in level.into_iter().zip(found) {
-            let listed = listed.lock().take().unwrap();
-            for (_, file) in &listed.files {
-                on_match(file);
+        let list = |i: usize| {
+            let (listings, left) = &mut *found[i].lock();
+            let mut path = level[i].clone();
+            loop {
+                let listed = visitor.matchers.list(&path);
+                left.extend_from_slice(&listed.directories);
+                listings.push((path, listed));
+                // What's behind a link has to pass `requested` first.
+                let next =
+                    left.pop_if(|(path, real)| listings.len() < most_per_task && path == real);
+                let Some((next, _)) = next else {
+                    break;
+                };
+                path = next;
             }
-            for (directory, real) in &listed.directories {
-                if requested.insert(real.clone()) {
-                    next.push(directory.clone());
+        };
+        match level.len() {
+            1 => list(0),
+            count => host.parallel(count, &list),
+        }
+        let mut next = Vec::new();
+        for mut found in found {
+            let (listings, left) = std::mem::take(found.get_mut());
+            for (at, (path, listed)) in listings.into_iter().enumerate() {
+                if at != 0 && !requested.insert(path.clone()) {
+                    continue;
+                }
+                for (_, file) in &listed.files {
+                    on_match(file);
+                }
+                visitor.listed.insert(path, listed);
+            }
+            for (directory, real) in left {
+                if requested.insert(real) {
+                    next.push(directory);
                 }
             }
-            visitor.listed.insert(path, listed);
         }
         level = next;
     }

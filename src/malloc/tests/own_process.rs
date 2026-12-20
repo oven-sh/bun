@@ -562,3 +562,31 @@ fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
         assert!((0..64).map(block).any(|it| it == blocks[0]));
     });
 }
+
+#[test]
+fn whole_huge_pages_are_given_back_and_zeroed_blocks_in_them_hold_zeros() {
+    in_own_process(|| {
+        let in_small_pages = allocate(10, 100 * KIB);
+        // What follows also holds on a system that has none.
+        mi_use_huge_pages();
+        free(&in_small_pages);
+        for size in [4 * KIB, 100 * KIB, 5 * MIB, 20 * MIB] {
+            let blocks = allocate(80 * MIB / size, size);
+            let (kept, freed) = blocks.split_at(blocks.len() / 2);
+            free(freed);
+            // Half of them in memory that was written, and half in new memory.
+            let zeroed = blocks.iter().map(|_| mi_zalloc(size - TRAILER));
+            let zeroed: Vec<_> = zeroed.map(|it| it.expose_provenance()).collect();
+            for (blocks, byte) in [(kept, 1u8), (&zeroed, 0)] {
+                let expected = vec![byte; size - TRAILER];
+                // SAFETY: the block is live and has that many bytes.
+                let bytes =
+                    |&it| unsafe { core::slice::from_raw_parts(at::<u8>(it), expected.len()) };
+                assert!(blocks.iter().map(bytes).all(|it| it == expected), "{size}");
+                free(blocks);
+            }
+            mi_collect(true);
+            assert!(count_resident(&zeroed) <= zeroed.len() / 4, "{size}");
+        }
+    });
+}

@@ -53,6 +53,17 @@ pub fn give_back_free_memory() {
     bun_alloc::mimalloc::mi_on_thread_idle();
 }
 
+/// For a process that ends after one check. It needs more memory from now on, and takes a few thousand page faults in
+/// place of one for every 4 KB. `give_back_free_memory` then only lets other threads reuse the empty pages. Does nothing
+/// if the system has no huge pages.
+pub fn use_huge_pages() {
+    bun_alloc::mimalloc::mi_use_huge_pages();
+}
+
+pub fn uses_huge_pages() -> bool {
+    bun_alloc::mimalloc::mi_uses_huge_pages()
+}
+
 /// Makes mimalloc return freed pages right away instead of caching them for reuse.
 pub fn stop_keeping_free_pages() {
     bun_alloc::mimalloc::Opt::PurgeDelay.set(0);

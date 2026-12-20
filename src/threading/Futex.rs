@@ -38,11 +38,15 @@ pub fn wait(ptr: &AtomicU32, expect: u32, timeout_ns: Option<u64>) -> Result<(),
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let _asleep = crate::spread::Asleep::begin();
     imp::wait(ptr, expect, timeout_ns)
 }
 
 #[cold]
 pub fn wait_forever(ptr: &AtomicU32, expect: u32) {
+    #[cfg(target_os = "linux")]
+    let _asleep = crate::spread::Asleep::begin();
     loop {
         match imp::wait(ptr, expect, None) {
             // Shouldn't happen, but people can override system calls sometimes.

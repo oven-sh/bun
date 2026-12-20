@@ -9,7 +9,7 @@ use crate::class::SLICE;
 use crate::domain::{self, Bound, Cells};
 use crate::lock::Lock;
 use crate::meta::{self, Record};
-use crate::options::Opt;
+use crate::options::{self, Opt};
 use crate::page::Page;
 use crate::{bitmap, bits, map, os, report, scavenger, stats};
 
@@ -24,6 +24,9 @@ const FALLBACK_SIZE: usize = 128 << 20;
 const SMALLEST_STEP: usize = if cfg!(miri) { GROUP } else { 8 * GROUP };
 const LARGEST_STEP: usize = 16 << 30;
 const COMMIT_AHEAD: usize = 7;
+pub(crate) const TRANSPARENT_HUGE_PAGE: usize = 2 << 20;
+/// A value of `Opt::AllowThp`.
+const WHOLE_HUGE_PAGES: isize = 2;
 pub(crate) const LIGHT_UNITS: u64 = 0b1111;
 
 /// A bit for each of 64 slices. Only the thread that set a bit of `used` changes that bit of the next five.
@@ -648,6 +651,15 @@ impl Arena {
         }
     }
 
+    /// No huge page fits where some memory is resident already, so the free and clean slices there are taken for good.
+    fn give_up_slices_among_small_pages(&self) {
+        for group in self.groups {
+            let touched = group.used.load(SeqCst) | group.dirty.get();
+            let around = bits::touched_groups(touched, TRANSPARENT_HUGE_PAGE / SLICE);
+            set_bits(&group.used, around & !touched);
+        }
+    }
+
     /// How many slices from `index` on are free, up to `limit`.
     #[inline]
     fn free_from(&self, index: usize, limit: usize) -> usize {
@@ -1117,7 +1129,7 @@ pub(crate) fn purge(everything: bool) {
         return;
     }
     let granule = match Opt::MinimalPurgeSize.amount() {
-        0 if Opt::AllowThp.get() == 2 => 2 << 20,
+        0 if uses_huge_pages() => TRANSPARENT_HUGE_PAGE,
         size => size.clamp(SLICE, GROUP).next_power_of_two(),
     };
     stats::ARENA_PURGES.fetch_add(1, Relaxed);
@@ -1149,6 +1161,31 @@ pub(crate) fn reserve_at_start() {
         if size != 0 && Arena::reserve(size, page_size).is_none() {
             report::warn(format_args!("cannot reserve {size} bytes"));
         }
+    }
+}
+
+/// If so, memory becomes resident and is purged a `TRANSPARENT_HUGE_PAGE` at a time.
+#[inline]
+pub(crate) fn uses_huge_pages() -> bool {
+    Opt::AllowThp.get() == WHOLE_HUGE_PAGES
+}
+
+/// See `mi_use_huge_pages`.
+pub(crate) fn use_huge_pages() {
+    // Such arenas become accessible in steps that are smaller than a huge page.
+    if domain::ENABLED || !commits_eagerly() || !os::has_transparent_huge_pages() {
+        return;
+    }
+    let _guard = GROW_LOCK.lock();
+    Opt::AllowThp.set_from(options::Source::Default, WHOLE_HUGE_PAGES);
+    if !uses_huge_pages() {
+        return;
+    }
+    // Each hole would split a huge page, and interrupt every running thread to flush its TLB.
+    Opt::PurgeHoles.set_from(options::Source::Default, 0);
+    for arena in all().filter(|it| !it.is_exclusive) {
+        os::prefer_huge_pages(arena.start, arena.slices * SLICE);
+        arena.give_up_slices_among_small_pages();
     }
 }
 
@@ -1230,7 +1267,8 @@ pub(crate) fn claim(
     } else {
         Want::Dirty
     };
-    let home = &os::tls::get().homes[usize::from(most > 1)];
+    // A second home would be a second huge page that is resident and half empty.
+    let home = &os::tls::get().homes[usize::from(most > 1 && !uses_huge_pages())];
     let at_home = (is_shared && least <= 8).then(|| home.take(least, most, first));
     let taken = at_home.flatten().or_else(|| search(source, least, most));
     let taken = taken.or_else(|| search_again_or_grow(source, least));

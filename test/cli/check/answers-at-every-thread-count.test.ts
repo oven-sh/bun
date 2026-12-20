@@ -61,7 +61,43 @@ type Results<G> = { readonly [K in keyof G]: G[K] extends (...a: any[]) => infer
 export declare function store<G extends Getters>(o: { getters?: G & ThisType<Results<G>> & Getters }): () => Results<G>;
 `;
 
+// With this much text in the calls of top-level constants, a file is put off until those that it imports are checked.
+const schemas = Array.from({ length: 40 }, (_, i) => ({
+  file: `s${i + 10}.ts`,
+  text: `import { schema as part } from "./s${i === 0 ? 49 : (i >> 1) + 10}";
+export const schema = Object.freeze({ text: String("${Buffer.alloc(i % 4 ? 6000 : 1, "x")}"), ${i === 0 ? "" : "part"} });
+export const wrong: number = part.text;
+`,
+}));
+
 const programs: Record<string, { files: Record<string, string>; options?: object; errors: string[] }> = {
+  // `first.ts` is checked while `a.ts` is on its way to the variances.
+  "variances of a cycle that a file decides before it gets to another cycle": {
+    files: {
+      "first.ts": `${statements.split(";", 20).join(";")}\nexport {};\n`,
+      "t.ts": `// @ts-nocheck
+export interface A<T> { p0: { p: C<T> } }
+export interface B<T> { p0: B<T>; p1: D<C<T>> }
+export class C<T> { p0: A<(x: T) => void>; p1: A<T>; p2: D<C<T>>; q: D<1> extends D<number> ? T : (x: T) => void; }
+export interface D<T> { p0: C<C<T>>; p1: T }
+`,
+      "a.ts": `import type * as t from "./t";
+${statements}
+const a: t.A<string> = null! as t.A<"">;
+declare global { var ring: typeof ring }
+const c: t.C<string> = null! as t.C<"">;
+const d: t.D<string> = null! as t.D<"">;
+const b: t.B<string> = null! as t.B<"">;
+`,
+    },
+    options: { lib: ["es5"], skipLibCheck: true },
+    errors: ["a.ts(4,22): error TS2502: 'ring' is referenced directly or indirectly in its own type annotation."],
+  },
+  "schemas that are made of those of other files": {
+    files: Object.fromEntries(schemas.map(it => [it.file, it.text])),
+    options: { lib: ["es5"], skipLibCheck: true },
+    errors: schemas.map(it => `${it.file}(3,14): error TS2322: Type 'string' is not assignable to type 'number'.`),
+  },
   "a circular constraint before an enum that reads its own member": {
     files: {
       "a.ts": "export {};\n",
@@ -918,6 +954,50 @@ export declare function router<R extends Record<string, Query<any>>>(r: R): Rout
     errors: [
       "b.ts(3,14): error TS2322: Type 'number' is not assignable to type 'string'.",
       "c.ts(2,83): error TS2339: Property 'one' does not exist on type '{}'.",
+    ],
+  },
+  "a private property that's read by a later file's declaration that its own file gets to": {
+    files: {
+      "b.ts": `import { C } from "./a";
+const read = new C()["read"];
+export const late = new C()["unread"];
+export interface Lazy { read: typeof read }
+`,
+      "a.ts": `import type { Lazy } from "./b";
+export class C { private read = 1; private unread = 1; }
+${statements}
+export function f(lazy: Lazy): void { lazy.read; }
+`,
+    },
+    options: { noUnusedLocals: true },
+    errors: ["a.ts(2,44): error TS6133: 'unread' is declared but its value is never read."],
+  },
+  "variances that a file decides after an inference from a type that doubles": {
+    files: {
+      "first.ts": `${statements}\nexport {};\n`,
+      "t.ts": `export interface Watch<T> { (x: { source: Source<(x: T) => void> }): any }
+export interface Source<T> { set: (x: T) => void; sink: () => Sink<T> }
+export class Sink<T> { value!: T; pipe(x: () => T): () => Source<(x: T) => void> { return null!; } }
+`,
+      "a.ts": `import { Sink } from "./t";
+declare global {}
+interface From<S extends unknown[], V> { next(v: V): From<[...S, ...S], V> }
+interface To<S extends unknown[], V> { next(v: V): To<[...S, ...S], V> }
+declare const from: From<[1], number>;
+declare function f<V>(next: To<[1], V>["next"]): V;
+f(from.next);
+declare const sink: Sink<"">;
+const wider: Sink<string> = sink;
+`,
+      "b.ts": `import { Watch } from "./t";
+declare const watch: Watch<"">;
+const narrower: Watch<never> = watch;
+`,
+    },
+    options: { lib: ["es5"], skipLibCheck: true },
+    errors: [
+      `a.ts(9,7): error TS2322: Type 'Sink<"">' is not assignable to type 'Sink<string>'.`,
+      `b.ts(3,7): error TS2322: Type 'Watch<"">' is not assignable to type 'Watch<never>'.`,
     ],
   },
 };

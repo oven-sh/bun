@@ -188,6 +188,8 @@ pub(super) struct ActiveMappers {
     mappers: Vec<MapperId>,
     activations: Vec<Activation>,
     pushed: u32,
+    /// How often `find` has found one.
+    pub(super) hits: std::cell::Cell<u64>,
     recent_mapped: Recent,
 }
 
@@ -249,7 +251,13 @@ impl ActiveMappers {
     /// `findActiveMapper`
     #[inline]
     fn find(&self, mapper: MapperId) -> Option<usize> {
-        self.mappers.iter().rposition(|&m| m == mapper)
+        let at = self.mappers.iter().rposition(|&m| m == mapper)?;
+        self.hits.set(self.hits.get() + 1);
+        Some(at)
+    }
+
+    pub(super) fn all(&self) -> &[MapperId] {
+        &self.mappers
     }
 
     /// 0 if there is none.

@@ -1998,6 +1998,31 @@ impl<'p, 's> Checker<'p, 's> {
         (result, self.end_memoizable(begun))
     }
 
+    /// `run_memoizable` for work whose result tsgo doesn't cache. It also requires that nothing `work` read was only
+    /// valid for the queries in progress, or depended on how deep they are.
+    pub(super) fn run_undisturbed<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Option<Stored>) {
+        let marks = |c: &Self| {
+            let cuts = (
+                c.constraint_cuts.get(),
+                c.comparisons_of_deeply_nested_types,
+            );
+            (
+                c.taints,
+                c.untainting_events.get(),
+                c.in_progress_variance_reads,
+                c.interruptions(),
+                cuts,
+            )
+        };
+        let before = marks(self);
+        let (result, stored) = self.run_memoizable(work);
+        let is_undisturbed = marks(self) == before && !self.is_innermost_tainted();
+        (result, stored.filter(|_| is_undisturbed))
+    }
+
     /// `run_memoizable` split in two, for work that isn't a single call. Pairs can nest.
     fn begin_memoizable(&mut self) -> Memoizable {
         Memoizable {

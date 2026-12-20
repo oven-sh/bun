@@ -19,6 +19,8 @@ pub mod work_pool;
 pub mod guarded;
 pub mod io_thread_pool;
 pub mod signal_ring;
+#[cfg(target_os = "linux")]
+pub mod spread;
 pub mod unbounded_queue;
 #[path = "WaitGroup.rs"]
 pub mod wait_group;

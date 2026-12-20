@@ -435,6 +435,7 @@ impl Checker<'_, '_> {
     fn begin_visit(&mut self, file: FileId) {
         self.references_of_declared_aliases.clear();
         self.member_types_asked.clear();
+        self.known_inferences.clear();
         self.iterations_asked.clear();
         self.generators_compared.clear();
         self.has_ordered_member_types = false;
@@ -450,7 +451,9 @@ impl Checker<'_, '_> {
         self.recent_symbol_types.begin_visit();
         self.task
             .begin_file(file, !self.files().module(file).is_leaf());
-        self.note_visited_trees(file);
+        // From here on the task counts as a reader of the file's trees.
+        self.look_up_trees(file);
+        self.accepted_decorators.clear();
         let is_leaf = self.files().module(file).is_leaf();
         let is_private =
             !self.is_ahead && !self.is_asked_in_any_order() && self.files().exposes_nothing(file);

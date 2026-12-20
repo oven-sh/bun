@@ -315,6 +315,23 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32, const BIASED: bool>
         index
     }
 
+    /// `push` for `value(0)` to `value(count - 1)`, with consecutive indices.
+    pub fn push_copies(&self, count: u32, value: impl Fn(u32) -> T) -> Range<u32>
+    where
+        T: Copy,
+    {
+        if count == 0 {
+            return 0..0;
+        }
+        let first = self.len.add(count);
+        for at in 0..count {
+            let slot = (self.chunks).slot_or_install(first + at, Box::new_uninit_slice_in);
+            // SAFETY: as in `push`.
+            unsafe { slot.write(MaybeUninit::new(value(at))) };
+        }
+        first..first + count
+    }
+
     /// Returns element `index`, which must have been returned by `push`. An
     /// `AppendVec` checks that only in debug builds, because the comparison would add three
     /// instructions to the checker's most frequent operation.
@@ -390,7 +407,7 @@ impl<T> TypedArena<T> {
 /// Base-2 log of a segment's element count. Small segments waste less memory, because every task
 /// has several vectors and most of them are short. Large segments keep a shared vector's directory
 /// small, because it always has `OWN >> SEGMENT_BITS` entries.
-const SEGMENT_BITS: u32 = 14;
+const SEGMENT_BITS: u32 = 13;
 
 const SEGMENT: usize = 1 << SEGMENT_BITS;
 
@@ -813,7 +830,7 @@ pub unsafe trait Zeroed: Sized {
     /// Allocates from the allocator's zeroed memory. For a long slice that memory comes from the
     /// operating system, so a page that's never touched is never resident.
     fn zeroed_slice_in<A: Allocator>(len: usize, alloc: A) -> Box<[Self], A>;
-    /// Writes to the cell without changing its value.
+    /// Writes zero to a cell that is zero and that no other thread uses yet.
     fn touch(&self);
 }
 
@@ -837,8 +854,7 @@ macro_rules! zeroed {
             }
             #[inline]
             fn touch(&self) {
-                // Not `fetch_or(0)`, because the compiler may turn that into a plain load.
-                let _ = self.compare_exchange(0, 0, Ordering::Relaxed, Ordering::Relaxed);
+                self.store(0, Ordering::Relaxed);
             }
         }
     )*};
@@ -941,7 +957,11 @@ impl<C: Zeroed, A: Allocator + Clone> FixedCells<C, A> {
     #[inline]
     pub fn written_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &C)> {
         let (start, end) = (range.start, range.end);
-        let runs = start >> GRANULE_BITS..end.div_ceil(1 << GRANULE_BITS);
+        // Many tables stay empty. Their directories needn't become resident.
+        let runs = match self.granules.made.load(Ordering::Relaxed) {
+            0 => 0..0,
+            _ => start >> GRANULE_BITS..end.div_ceil(1 << GRANULE_BITS),
+        };
         runs.flat_map(move |run| {
             let number = self.directory[run].load(Ordering::Acquire);
             let first = start.max(run << GRANULE_BITS);

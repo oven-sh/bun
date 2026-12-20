@@ -10,7 +10,9 @@ use crate::local::{HashIndex, LOCAL, MaybeLocal};
 use crate::program::{FileId, ModuleTrees, Sym};
 use crate::session::{Arena, ArenaVec, Session};
 use crate::table::{ById, Frozen, RawWord};
-use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented, out_of_bounds};
+use crate::util::memory::{
+    AppendVec, Cells, OWN, Placeholder, Placeholders, Segmented, out_of_bounds,
+};
 use crate::util::{
     FxHashMap, FxHashSet, FxHasher, LocalVec, SharedSort, Window, Windowed, WindowedSlots, fx_hash,
     spread_in_window, spread_of,
@@ -2531,16 +2533,42 @@ impl Record for MapperRecord<'_> {
     }
 }
 
-impl Record for SigData<'_> {
+bitflags::bitflags! {
+    /// What the syntax of a signature's declaration rules out. Every call asks, and the declaration is several cache
+    /// misses away. As with `Types::add_facts`, it doesn't matter which task writes them or when.
+    #[derive(Copy, Clone)]
+    pub struct SigFacts: u8 {
+        const COMPUTED = 1;
+        const NO_TYPE_PARAMETERS = 1 << 1;
+        const NO_THIS_PARAMETER = 1 << 2;
+        const NO_TYPE_PREDICATE = 1 << 3;
+    }
+}
+
+struct SigRecord<'s> {
+    data: SigData<'s>,
+    /// `SigFacts::bits`
+    facts: AtomicU8,
+}
+
+impl<'s> SigRecord<'s> {
+    #[inline]
+    fn new(data: SigData<'s>) -> Self {
+        let facts = AtomicU8::new(0);
+        SigRecord { data, facts }
+    }
+}
+
+impl Record for SigRecord<'_> {
     fn is_same(&self, other: &Self) -> bool {
-        self == other
+        self.data == other.data
     }
     #[inline]
     fn hole() -> Self {
-        SigData::WithReturn {
+        SigRecord::new(SigData::WithReturn {
             sig: SigId(u32::MAX),
             ret: TypeId::UNRESOLVED,
-        }
+        })
     }
 }
 
@@ -2982,7 +3010,7 @@ pub struct OwnStore<'s> {
     atoms: Own<'s, List<'s, u8>>,
     components: Own<'s, List<'s, IndexComponent>>,
     mappers: Own<'s, MapperRecord<'s>>,
-    sigs: Own<'s, SigData<'s>>,
+    sigs: Own<'s, SigRecord<'s>>,
     summaries: TaskRecords<'s, Summary>,
     /// See `Summary::rank`.
     ranks: LocalVec<Rank, &'s Arena>,
@@ -2996,7 +3024,7 @@ pub struct OwnStore<'s> {
     pub(crate) notes_every_creation: bool,
     /// Ids the task has reserved but not used yet, by pool (`ID_POOLS`). Only used with
     /// `Sharing::Publishes`.
-    ids: [Cell<Placeholders<'s>>; ID_POOLS],
+    ids: [RefCell<Placeholders<'s>>; ID_POOLS],
     /// By kind, the records this task published that reference a node or symbol in one of `visited_files`, directly or
     /// through another record. Indexed by id.
     of_visited_files: [IdSet; 5],
@@ -3149,12 +3177,6 @@ impl<'s> OwnStore<'s> {
             call_in_progress,
             notes_every_creation,
         } = self;
-        let has_no_ids = |ids: &Cell<Placeholders<'s>>| {
-            let taken = ids.take();
-            let is_empty = taken.is_empty();
-            ids.set(taken);
-            is_empty
-        };
         #[cfg(feature = "baselines")]
         if creation_order.is_some() {
             return false;
@@ -3176,7 +3198,7 @@ impl<'s> OwnStore<'s> {
             && !has_unresolved_names.get()
             && first_request.get() == FirstRequest::NONE
             && *sharing == Sharing::Finds
-            && ids.iter().all(has_no_ids)
+            && ids.iter().all(|ids| ids.borrow().is_empty())
             && published.iter().all(|count| count.get() == 0)
             && visited_files.0.is_empty()
             && of_visited_files.iter().all(IdSet::is_like_new)
@@ -3422,9 +3444,20 @@ impl TypeData<'_> {
             TypeData::Cond {
                 file, node, mapper, ..
             } => window_of_mapper(*mapper, || Window::of_file_index(file.0, node.0)),
-            TypeData::Anon { mapper, .. } => {
-                window_of_mapper(*mapper, || Window::of_hashed(hash()))
-            }
+            TypeData::Anon { origin, mapper } => window_of_mapper(*mapper, || match *origin {
+                Origin::TypeLiteral(file, node) | Origin::Mapped(file, node) => {
+                    Window::of_file_index(file.0, node.0)
+                }
+                Origin::ObjectLiteral(file, e, ..) | Origin::WidenedLiteral(file, e, ..) => {
+                    Window::of_file_index(file.0, e.0)
+                }
+                Origin::ClassStatic(symbol)
+                | Origin::Function(symbol)
+                | Origin::EnumObject(symbol)
+                | Origin::Module(symbol) => window_of_symbol(symbol),
+                Origin::Namespace { .. } | Origin::GlobalThis => Window::of_hashed(hash()),
+            }),
+            TypeData::EnumLit { member, .. } => window_of_symbol(*member),
             TypeData::Fns { decls, mapper } => window_of_functions(decls, *mapper),
             TypeData::Union(members) | TypeData::Intersection(members) => list(members),
             TypeData::Tuple {
@@ -3535,12 +3568,12 @@ pub struct TypeStore<'s> {
     summaries: &'s PublishedRecords<'s, Summary>,
     /// Arena-allocated too. See `Summary::rank`.
     ranks: &'s AppendVec<Rank, &'s Session>,
-    sigs: Interned<'s, SigData<'s>>,
+    sigs: Interned<'s, SigRecord<'s>>,
     mappers: Interned<'s, MapperRecord<'s>>,
     components: Interned<'s, List<'s, IndexComponent>>,
-    /// The string literal types, regular and fresh, indexed by their value. There is one for nearly
+    /// One more than the id of each published string literal type, at `string_literal_index`. There is one for nearly
     /// every string in a program. They aren't in the hash index of `types`.
-    string_literals: [ById<Atom, TypeId, Frozen, &'s Session>; 2],
+    string_literals: Cells<AtomicU32, &'s Session>,
     /// See `Types::is_unresolved_name`.
     has_unresolved_names: AtomicBool,
     /// Provides the text of published atoms, which ranks are computed from.
@@ -3554,6 +3587,12 @@ pub struct TypeStore<'s> {
     creations: &'s AppendVec<CallSpan, &'s Session>,
     /// One more than a type's index in `creations`.
     creation_numbers: ById<TypeId, RawWord, Frozen, &'s Session>,
+}
+
+/// The regular and the fresh type are adjacent, because a check that needs one soon needs the other.
+#[inline]
+fn string_literal_index(value: Atom, fresh: bool) -> u32 {
+    value.0 * 2 + u32::from(fresh)
 }
 
 /// The text of a call, with its callee.
@@ -3749,7 +3788,7 @@ impl<'s> TypeStore<'s> {
             sigs: Interned::new_in(session),
             mappers: Interned::new_in(session),
             components: Interned::new_in(session),
-            string_literals: [ById::new_in(session), ById::new_in(session)],
+            string_literals: Cells::new_in(session),
             has_unresolved_names: AtomicBool::new(false),
             texts,
             spare_ids: Guarded::default(),
@@ -3804,6 +3843,7 @@ impl<'s> TypeStore<'s> {
     /// one thread. Everything it references must be published.
     pub fn publish_constant(&self, data: TypeData<'s>) -> TypeId {
         debug_assert!(!self.shares_records());
+        debug_assert!(!matches!(data, TypeData::StringLit { .. }));
         let created = (data, None);
         let spread = spread_in_window(&created);
         if let Some(id) = self.types.find(spread, |record| record.created == created) {
@@ -3858,12 +3898,11 @@ impl<'s> TypeStore<'s> {
     #[inline]
     fn next_id(&self, kind: Kind, class: usize, own: &OwnStore<'s>) -> Placeholder<'s> {
         let pool = kind as usize + class;
-        let mut ids = own.ids[pool].replace(Placeholders::default());
+        let mut ids = own.ids[pool].borrow_mut();
         if ids.is_empty() {
-            ids = self.reserve_ids(kind, pool);
+            *ids = self.reserve_ids(kind, pool);
         }
         let next = ids.take_first();
-        own.ids[pool].set(ids);
         let published = &own.published[kind as usize];
         published.set(published.get() + 1);
         next.expect("every reserved range has at least one id")
@@ -4672,6 +4711,7 @@ impl<'p, 's> Types<'p, 's> {
         members.iter().all(has_target_of_first) && members.iter().filter(is_given).count() <= 1
     }
 
+    #[inline(always)]
     fn new_record(&self, created: OwnedTypeKey<'s>, id: u32) -> (TypeRecord<'s>, ObjectFlags) {
         let data = &created.0;
         let may_be_reduced = match data {
@@ -5032,28 +5072,41 @@ impl<'p, 's> Types<'p, 's> {
     }
 
     pub fn intern(&self, mut data: TypeData<'s>) -> TypeId {
+        if let TypeData::StringLit { value, fresh } = data {
+            return self.string_literal(value, fresh);
+        }
         self.drop_flag_without_effect(&mut data);
-        let literal = match data {
-            TypeData::StringLit { value, fresh } if !value.is_own() => {
-                Some((value, &self.published.string_literals[usize::from(fresh)]))
-            }
-            _ => None,
+        self.intern_new((data, None))
+    }
+
+    pub fn string_literal(&self, value: Atom, fresh: bool) -> TypeId {
+        if value.0 < LOCAL
+            && let index = string_literal_index(value, fresh)
+            && let Some(cell) = self.published.string_literals.existing_acquire(index)
+            && let Some(id) = cell.load(Ordering::Acquire).checked_sub(1)
+        {
+            return TypeId(id);
+        }
+        self.unpublished_string_literal(value, fresh)
+    }
+
+    #[inline(never)]
+    fn unpublished_string_literal(&self, value: Atom, fresh: bool) -> TypeId {
+        let created = (TypeData::StringLit { value, fresh }, None);
+        if value.0 >= LOCAL || self.own.sharing != Sharing::Publishes {
+            return self.intern_new(created);
+        }
+        let (record, Destination::Published(id)) = self.new_record_of_task(created, LOCAL, false)
+        else {
+            unreachable!("a record that isn't bound is published");
         };
-        if let Some((value, known)) = literal
-            && let Some(id) = known.get(&value)
-        {
-            // Another task may have just inserted it (see below). The fence makes that task's earlier writes visible.
-            std::sync::atomic::fence(Ordering::Acquire);
-            return id;
+        let id = self.published.types.items.replace(id, record).id;
+        let cell = (self.published.string_literals).cell(string_literal_index(value, fresh));
+        // As in `Interned::publish_record`, nothing refers to the record of a thread that loses the race.
+        match cell.compare_exchange(0, id.0 + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => id,
+            Err(first) => TypeId(first - 1),
         }
-        let id = self.intern_new((data, None));
-        if let Some((value, known)) = literal
-            && !id.is_local()
-        {
-            cold_path();
-            known.insert(value, id);
-        }
-        id
     }
 
     /// `intern` for a type that has an alias or an origin.
@@ -5220,7 +5273,19 @@ impl<'p, 's> Types<'p, 's> {
 
     #[inline]
     pub fn sig(&self, id: SigId) -> &'p SigData<'s> {
-        self.own.sigs.records.get_layered(id.0)
+        &self.own.sigs.records.get_layered(id.0).data
+    }
+
+    /// Empty until `set_sig_facts` is called.
+    #[inline]
+    pub fn sig_facts(&self, id: SigId) -> SigFacts {
+        let record = self.own.sigs.records.get_layered(id.0);
+        SigFacts::from_bits_retain(record.facts.load(Ordering::Relaxed))
+    }
+
+    pub fn set_sig_facts(&self, id: SigId, facts: SigFacts) {
+        let record = self.own.sigs.records.get_layered(id.0);
+        record.facts.store(facts.bits(), Ordering::Relaxed);
     }
 
     /// Returns the signature that `sig` is transitively a clone of, which is the one that has the
@@ -5256,10 +5321,10 @@ impl<'p, 's> Types<'p, 's> {
             (spread_in_window(&data), data),
             |data| data.is_bound(self.own),
             |data| data.mentions_own(),
-            |record, data| record == data,
+            |record, data| record.data == *data,
             |data, _, is_bound| {
                 let home = self.destination_of(Kind::Sig, 0, &data, is_bound);
-                (data, home)
+                (SigRecord::new(data), home)
             },
         ))
     }

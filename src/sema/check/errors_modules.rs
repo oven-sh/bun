@@ -749,15 +749,17 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let statement = statement_of_alias_declaration(hir, decl);
         // FOR SPEED: nothing stops the check of such a declaration, which reports the same errors.
-        let has_phase_modifier = statement.is_some_and(|s| {
+        let may_have_invalid_clause = statement.is_some_and(|s| {
             matches!(hir[s].kind, StmtKind::Import(x)
-                if hir[x].type_only || hir[x].phase != ImportPhase::Evaluation)
+                if hir[x].phase != ImportPhase::Evaluation
+                    || hir[x].type_only
+                        && (hir.is_js() || self.grammar_error_of_import_clause(file, x).is_some()))
         });
         let is_checked = match statement {
             Some(s) => {
                 matches!(bound.parent_of_stmt(s), Parent::File)
                     && hir.import_attributes.is_empty()
-                    && !has_phase_modifier
+                    && !may_have_invalid_clause
             }
             // `checkWithStatement` doesn't check the body.
             None => !matches!(decl, Decl::Require(name) if hir.is_in_with(hir[name].pos)),

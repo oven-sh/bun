@@ -16,6 +16,10 @@ use smallvec::{SmallVec, smallvec};
 #[path = "infer_traces.rs"]
 mod traces;
 pub(super) use traces::COMMITS;
+#[path = "infer_repeats.rs"]
+mod repeats;
+use repeats::FoundCandidate;
+pub(super) use repeats::KnownInferences;
 
 /// The members of a union or an intersection during iteration.
 pub(super) type Parts = SmallVec<[TypeId; 8]>;
@@ -26,6 +30,10 @@ type Unmatched<'a> = std::borrow::Cow<'a, [TypeId]>;
 
 /// From this many pairs on, `Inference::visited` is searched through `Inference::visited_index`.
 const VISITED_INDEX_FROM: usize = 16;
+
+/// The types that `isTypeRelatedTo` can't tell from another type by their flags.
+const MAY_SIMPLIFY: u32 =
+    tf::UNION_OR_INTERSECTION | tf::INDEXED_ACCESS | tf::CONDITIONAL | tf::SUBSTITUTION;
 
 /// `ExpandingFlags`, by the estimate of `is_at_least_as_new`.
 const SOURCE_EXPANDS: u8 = 1;
@@ -107,6 +115,8 @@ pub(super) struct Inference {
     expanding: u8,
     /// See `MOST_PAIRS_PAST_CUT`.
     pairs_past_cut: u16,
+    /// The walk has depended on earlier candidates, or on where it's cut off. See `KnownInferences`.
+    is_unrepeatable: bool,
     /// The parameter type an inference started from.
     original_target: TypeId,
     /// `InferenceFlagsAnyDefault`: the call is in a JavaScript file, where a parameter without
@@ -162,6 +172,7 @@ impl Inference {
             target_stack: SmallVec::new(),
             expanding: 0,
             pairs_past_cut: 0,
+            is_unrepeatable: false,
             original_target: TypeId::NEVER,
             any_default: false,
             source_outer_mapper: MapperId::IDENTITY,
@@ -188,6 +199,12 @@ impl Inference {
         inference
     }
 
+    /// FOR STACK: it isn't inlined, because a ring of generic functions recurses in `choose_overload`.
+    #[inline(never)]
+    pub(super) fn of_candidate(params: &[TypeId], sig: SigId) -> Box<Inference> {
+        Box::new(Inference::for_params(params, Some(sig)))
+    }
+
     /// Resets it to what `for_params(&[], None)` returns. Every field is listed, so adding a field
     /// without handling it here is a compile error.
     pub(super) fn reset_to_empty(&mut self) {
@@ -205,6 +222,7 @@ impl Inference {
             target_stack,
             expanding,
             pairs_past_cut,
+            is_unrepeatable,
             original_target,
             any_default,
             source_outer_mapper,
@@ -238,9 +256,21 @@ impl Inference {
         *level = 0;
         (*priority, *inference_priority) = (0, PRIORITY_MAX);
         (*expanding, *pairs_past_cut) = (0, 0);
+        *is_unrepeatable = false;
         *original_target = TypeId::NEVER;
         (*source_outer_mapper, *conditional_outer_mapper) =
             (MapperId::IDENTITY, MapperId::IDENTITY);
+    }
+
+    #[inline]
+    fn key(&self, source: TypeId, target: TypeId) -> InferenceKey {
+        InferenceKey {
+            source,
+            target,
+            priority: self.priority,
+            contravariant: self.contra,
+            bivariant: self.bivariant,
+        }
     }
 
     /// `clearCachedInferences`
@@ -347,7 +377,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return;
         }
-        self.infer_types(n, source, target);
+        self.infer_or_repeat(n, source, target);
     }
 
     /// `inferFromTypes`
@@ -412,7 +442,9 @@ impl<'p, 's> Checker<'p, 's> {
                     true => &never[..],
                     false => self.parts(source),
                 });
-                let mut targets = Unmatched::Borrowed(self.parts(target));
+                let fewer = self.without_idle_literals(source, self.parts(target));
+                let mut targets =
+                    Unmatched::Borrowed(fewer.as_deref().unwrap_or_else(|| self.parts(target)));
                 // Identical members on both sides are matched, then those instantiated from the
                 // same generic type or alias.
                 self.infer_from_identical_or_base(n, &mut sources, &mut targets);
@@ -652,6 +684,13 @@ impl<'p, 's> Checker<'p, 's> {
         candidate: TypeId,
         target: TypeId,
     ) {
+        self.known_inferences.found.push(FoundCandidate {
+            index: index as u32,
+            candidate,
+            target,
+            priority: n.priority,
+            contra: n.contra && !n.bivariant,
+        });
         self.with_candidates(n, |c, n| c.add_candidate_to(n, index, candidate, target));
     }
 
@@ -803,13 +842,7 @@ impl<'p, 's> Checker<'p, 's> {
         target: TypeId,
         action: fn(&mut Self, &mut Inference, TypeId, TypeId),
     ) {
-        let key = InferenceKey {
-            source,
-            target,
-            priority: n.priority,
-            contravariant: n.contra,
-            bivariant: n.bivariant,
-        };
+        let key = n.key(source, target);
         let seen = if n.visited.len() < VISITED_INDEX_FROM {
             n.visited.iter().position(|v| v.0 == key)
         } else {
@@ -875,6 +908,7 @@ impl<'p, 's> Checker<'p, 's> {
         } else if is_cut_in_doubt {
             cold_path();
             n.pairs_past_cut += 1;
+            n.is_unrepeatable = true;
             action(self, n, source, target);
             // Another path may get to a pair that's left unfinished here, and not be cut off.
             if saved_expanding & BOTH_EXPAND != BOTH_EXPAND
@@ -887,6 +921,7 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             cold_path();
             n.inference_priority = PRIORITY_CIRCULARITY;
+            n.is_unrepeatable = true;
         }
         n.target_stack.pop();
         n.source_stack.pop();
@@ -964,6 +999,38 @@ impl<'p, 's> Checker<'p, 's> {
         matched.remove_from(sources, targets);
     }
 
+    /// FOR SPEED: the members `targets` of a large union, without the string literal types that no member of `source`
+    /// matches. Nothing is inferred to those, and `` `${Size} ${Size} ${Size} ${Size}` `` has thousands. Two of them
+    /// stay, so that what's left after the matching is still a union with a literal type in it.
+    #[inline]
+    fn without_idle_literals(&self, source: TypeId, targets: &[TypeId]) -> Option<Vec<TypeId>> {
+        if targets.len() < 64 || self.has_type_variables(source) {
+            return None;
+        }
+        let sources = self.parts(source);
+        if sources.len() > 8
+            || sources
+                .iter()
+                .any(|&s| self.is_kind(s, MAY_SIMPLIFY | tf::SUBSTITUTION))
+        {
+            return None;
+        }
+        let values: SmallVec<[Option<Atom>; 8]> = sources
+            .iter()
+            .map(|&s| self.string_literal_value(s))
+            .collect();
+        let mut idle = 0;
+        let is_kept = |&t: &TypeId| {
+            if self.flags(t) != tf::STRING_LITERAL || values.contains(&self.string_literal_value(t))
+            {
+                return true;
+            }
+            idle += 1;
+            idle <= 2
+        };
+        Some(targets.iter().copied().filter(is_kept).collect())
+    }
+
     /// `inferFromMatchingTypes` with `isTypeOrBaseIdenticalTo`.
     ///
     /// FOR SPEED: if one of two types may simplify, `isTypeRelatedTo` can't tell them apart by their flags. It calls
@@ -979,8 +1046,6 @@ impl<'p, 's> Checker<'p, 's> {
         sources: &mut Unmatched<'_>,
         targets: &mut Unmatched<'_>,
     ) {
-        let may_simplify =
-            tf::UNION_OR_INTERSECTION | tf::INDEXED_ACCESS | tf::CONDITIONAL | tf::SUBSTITUTION;
         let is_in_query = !self.stack.is_empty();
         let mut matched = Matched::default();
         let mut normalized_sources: SmallVec<[Option<TypeId>; 8]> = smallvec![None; sources.len()];
@@ -993,7 +1058,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.cuts() == 0
                     && s != t
                     && t != TypeId::MISSING
-                    && (self.flags(s) | target_flags) & may_simplify != 0
+                    && (self.flags(s) | target_flags) & MAY_SIMPLIFY != 0
                     && !self.has_primitive_flag(s)
                     && !is_target_primitive
                     && !self.is_stack_low()
@@ -1725,6 +1790,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if a.contains(ElemFlags::VARIADIC) && b.contains(ElemFlags::VARIADIC) {
                     // `[...T, ...U]`: `T` takes as many source elements as there are arguments for
                     // it.
+                    n.is_unrepeatable = true;
                     if let Some(implied_arity) = self
                         .inference_info_for_type(n, element_types[start_length])
                         .and_then(|i| self.with_candidates(n, |_, n| n.candidates[i].implied_arity))
@@ -1918,7 +1984,7 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(tm) = self.members_of_reduced_apparent_type(target) else {
             return false;
         };
-        let unmatched = (tm.shape().props.iter()).find(|&tp| {
+        let unmatched = (tm.resolved.props_without_optional_ends().iter()).find(|&tp| {
             let target_prop = (tp, tm.mapper);
             self.is_unmatched_property(
                 source,
@@ -1988,13 +2054,23 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `isTypeOrBaseIdenticalTo`
+    #[inline]
     fn is_type_or_base_identical_to(&mut self, s: TypeId, t: TypeId) -> bool {
         if t == TypeId::MISSING {
             return s == t;
         }
-        self.is_identical(s, t)
-            || self.flags(t) & tf::STRING != 0 && self.flags(s) & tf::STRING_LITERAL != 0
-            || self.flags(t) & tf::NUMBER != 0 && self.flags(s) & tf::NUMBER_LITERAL != 0
+        let (source_flags, target_flags) = (self.flags(s), self.flags(t));
+        // FOR SPEED: how `isTypeRelatedTo` ends for most pairs of members of two unions.
+        let are_different = match source_flags == target_flags {
+            true => {
+                source_flags & tf::STRING_LITERAL != 0
+                    && self.string_literal_value(s) != self.string_literal_value(t)
+            }
+            false => (source_flags | target_flags) & MAY_SIMPLIFY == 0,
+        };
+        !are_different && self.is_identical(s, t)
+            || target_flags & tf::STRING != 0 && source_flags & tf::STRING_LITERAL != 0
+            || target_flags & tf::NUMBER != 0 && source_flags & tf::NUMBER_LITERAL != 0
     }
 
     /// `inferFromProperties`
@@ -2013,7 +2089,8 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         };
         let mut inherited = self.inherited_of(sm.shape());
-        for tp in &tm.shape().props {
+        let to_look_up = self.properties_to_look_up(&sm, &tm);
+        for tp in wide_types::at_positions(&tm.shape().props, to_look_up.as_deref()) {
             // `getPropertyOfType(source, targetProp.Name)` comes before either `getTypeOfSymbol`: a
             // target property that the source lacks may be the one whose type is being resolved.
             let Some((sp, source_mapper)) =
@@ -2372,7 +2449,9 @@ impl<'p, 's> Checker<'p, 's> {
                 // `{ [P in keyof T]: X }`: reverse the mapping to recover the type it was mapped
                 // from, and infer from that to `T`, at a lower priority than a direct inference to
                 // `T`, and lower still if it is only partial.
-                if let Some(index) = self.inference_info_for_type(n, of)
+                let index = self.inference_info_for_type(n, of);
+                n.is_unrepeatable |= index.is_some();
+                if let Some(index) = index
                     && self.with_candidates(n, |_, n| n.candidates[index].fixed.is_none())
                     && let Some(inferred) = self.reverse_mapped_type(source, target, of)
                 {

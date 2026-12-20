@@ -22,6 +22,7 @@
 
 use super::decl::Predicate;
 use super::*;
+use crate::bind::FnOwner;
 use crate::table::{Id, Packed};
 
 /// A `Packed` type, or 0 if the return type isn't cached.
@@ -133,6 +134,41 @@ enum ReturnTypeSource {
 }
 
 impl<'p, 's> Checker<'p, 's> {
+    #[inline]
+    pub(super) fn sig_facts(&self, sig: SigId) -> SigFacts {
+        match self.types().sig_facts(sig) {
+            facts if facts.is_empty() => self.compute_sig_facts(sig),
+            facts => facts,
+        }
+    }
+
+    #[inline(never)]
+    fn compute_sig_facts(&self, sig: SigId) -> SigFacts {
+        let mut facts = SigFacts::COMPUTED;
+        if let SigData::Decl { file, func, .. } = *self.types().sig(sig) {
+            let trees = self.trees_of_any_file(file);
+            let declaration = &trees.hir[func];
+            // A function expression can take both from its contextual signature.
+            if !matches!(trees.bound.fns[func.idx()].owner, FnOwner::Expr(_)) {
+                let is_generic = !declaration.type_params.is_empty();
+                facts.set(SigFacts::NO_TYPE_PARAMETERS, !is_generic);
+                // An accessor takes that of the other accessor.
+                let may_have_this = declaration.this_param.is_some()
+                    || matches!(declaration.kind, FnKind::Getter | FnKind::Setter);
+                facts.set(SigFacts::NO_THIS_PARAMETER, !may_have_this);
+            }
+            // Without a return type, a predicate can be inferred.
+            let may_have_predicate = declaration.ret.is_none()
+                || matches!(
+                    trees.hir[declaration.ret].kind,
+                    TypeNodeKind::Predicate { .. }
+                );
+            facts.set(SigFacts::NO_TYPE_PREDICATE, !may_have_predicate);
+        }
+        self.types().set_sig_facts(sig, facts);
+        facts
+    }
+
     /// Returns `signature.resolvedReturnType` if it's cached and safe to read now.
     #[inline]
     pub(super) fn cached_return_type(&mut self, sig: SigId) -> Option<TypeId> {

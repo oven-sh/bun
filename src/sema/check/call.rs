@@ -2056,8 +2056,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let mapper = self.mapper_from(&type_params, &filled);
                     check_candidate = self.instantiate_sig(candidate, mapper);
                 } else {
-                    let mut context =
-                        Box::new(Inference::for_params(&type_params, Some(candidate)));
+                    let mut context = Inference::of_candidate(&type_params, candidate);
                     context.any_default = self.hir(s.file).is_js();
                     // A recursive resolution of a call with one candidate skips the constraints, which could
                     // otherwise be circular.

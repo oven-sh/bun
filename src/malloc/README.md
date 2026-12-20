@@ -64,6 +64,16 @@ Mapping over part of an arena is no substitute: the old pages stay in their VM o
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
 zeros. The records of heaps and threads are only kept for reuse.
 
+## Huge pages
+
+On Linux the allocator opts out of transparent huge pages, which make memory resident that nothing has touched. `bun check`
+fills its heap within seconds and ends, so unless the project is small it calls `mi_use_huge_pages`. From then on the
+arenas take one page fault for 2 MiB, a purge gives back only whole huge pages, and a sweep discards nothing. That costs some
+megabytes for each thread, mostly the unused ends of its slabs. `MIMALLOC_ALLOW_THP=0` turns it off.
+
+A part of a huge page that is discarded leaves the resident size at once, but Linux only frees it once memory is short. Until
+then a control group's usage is higher than the resident size.
+
 ## Running out of address space
 
 A block of 4 KiB or more that finds no slice goes in a gap between larger ones. An allocation that still fails is tried once

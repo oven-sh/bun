@@ -3483,8 +3483,14 @@ static JSC::EncodedJSValue madeThroughJest(JSC::JSGlobalObject* globalObject, JS
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     JSValue mock = JSValue::decode(make(globalObject, callframe, false));
     RETURN_IF_EXCEPTION(scope, {});
-    if (auto* made = dynamicDowncast<JSMockFunction>(mock); made && !made->isVitest)
-        made->isJest = true;
+    if (auto* made = dynamicDowncast<JSMockFunction>(mock)) {
+        if (!made->isVitest)
+            made->isJest = true;
+    } else if (make == spyOn && isProxy(mock)) [[unlikely]] {
+        // spyOn() returns a Proxy that is used as a mock as it found it. jest.fn() always makes a mock.
+        if (auto* behind = mockAtTargetOfProxy(mock); behind && !behind->isVitest)
+            behind->isJest = true;
+    }
     return JSValue::encode(mock);
 }
 

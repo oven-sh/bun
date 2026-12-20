@@ -1198,6 +1198,20 @@ describe.each([
     }
   });
 
+  test("throws what its `get` trap throws", () => {
+    const error = new Error("from the trap");
+    const throws = new Proxy(makeMock(), {
+      get() {
+        throw error;
+      },
+    });
+    const spyOn = makeMock === vi.fn ? vi.spyOn : jest.spyOn;
+    expect(() => vi.isMockFunction(throws)).toThrow(error);
+    expect(() => expect(throws).toHaveBeenCalled()).toThrow(error);
+    expect(() => spyOn({ method: throws }, "method")).toThrow(error);
+    if (makeMock === vi.fn) expect(() => vi.fn(throws)).toThrow(error);
+  });
+
   if (isBun) {
     test("is a receiver for every member of the prototype of a mock", () => {
       const implementation = () => 1;
@@ -1254,8 +1268,6 @@ describe.each([
           throw error;
         },
       });
-      expect(() => vi.isMockFunction(throws)).toThrow(error);
-      expect(() => expect(throws).toHaveBeenCalled()).toThrow(error);
       expect(() => fn.mockClear.call(throws)).toThrow(error);
     });
 
@@ -1277,6 +1289,15 @@ describe.each([
 });
 
 if (isBun) {
+  test("a mock() behind a Proxy becomes a Jest mock in jest.spyOn(), as a mock() does", () => {
+    const found = mock();
+    const behind = mock();
+    jest.spyOn({ method: found }, "method");
+    jest.spyOn({ method: new Proxy(behind, {}) }, "method");
+    expect(found.getMockName()).toBe("jest.fn()");
+    expect(behind.getMockName()).toBe("jest.fn()");
+  });
+
   test("a Proxy around another function is not a mock function", () => {
     const fn = jest.fn();
     const wrapped = new Proxy(() => {}, {});

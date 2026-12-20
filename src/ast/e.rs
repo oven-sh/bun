@@ -1768,7 +1768,7 @@ impl EString {
         bytes.into_bump_slice()
     }
 
-    pub(crate) fn rope_parts(&self) -> impl Iterator<Item = &[u8]> {
+    fn rope_parts(&self) -> impl Iterator<Item = &[u8]> {
         debug_assert!(self.is_utf8());
         core::iter::successors(Some(self), |part| part.next.as_deref()).map(EString::slice8)
     }

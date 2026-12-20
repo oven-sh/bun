@@ -2154,12 +2154,7 @@ impl Data {
                 hasher.update(&e.value);
             }
             Data::EString(e) => {
-                let current: &E::String = e;
-                if current.is_utf8() {
-                    current.rope_parts().for_each(|part| hasher.update(part));
-                } else {
-                    hasher.update(bun_core::slice_as_bytes(current.slice16()));
-                }
+                hasher.update(&e.wtf8());
                 hasher.update(b"\x00");
             }
             Data::ERequireString(e) => {

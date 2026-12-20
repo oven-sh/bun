@@ -18,6 +18,7 @@ const calls = {
     );
   },
   count: (...all) => all.length,
+  walk: item => [item].forEach((...all) => calls.grow(all[0])),
   deeper: (depth, f) => (depth ? calls.deeper(depth - 1, f) + 1 : f([1])),
 };
 function each(list, visit) {
@@ -27,10 +28,26 @@ function each(list, visit) {
     } catch {}
   return list.length;
 }
+function walkAfterLoop(list, queue, walk) {
+  const first = queue.last;
+  for (let n = 0; n < list.length; n++) first.name = list.join();
+  return (walk(queue), 1);
+}
+function walkAfterCalls(list, queue, walk) {
+  const first = queue.last;
+  do first.name = list.join();
+  while (calls.count(first) > list.length);
+  return (walk(queue), 1);
+}
 const cases = {
   closure: list => each(list, () => calls.grow(list)) + 1,
   laterClosure: list => calls.grow() + each(list, () => calls.count(list)),
   skippedClosure: list => (list.length > 1 && each(list, () => calls.count(list))) + calls.grow(),
+  laterArguments: list => calls.grow() + calls.count(list, 1, 2, 3, 4, 5),
+  skippedArguments: list => (list.length > 1 && calls.count(list, 1, 2, 3, 4, 5)) + calls.grow(),
+  // Here, the runtime saves the register that has it.
+  savedRegister: list => [walkAfterLoop][queue.count & 1](list, queue, calls.walk) + 1,
+  savedAfterCalls: list => [walkAfterCalls][queue.count & 1](list, queue, calls.walk) + 1,
 };
 
 const peak = () => parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) >> 10;

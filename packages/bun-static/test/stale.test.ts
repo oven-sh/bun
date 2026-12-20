@@ -34,7 +34,9 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
       );
     expect(around("Slot 16 1")).toEqual([0, 4, 4, 4, 0]);
     expect(around("Slot 16")).toEqual([4, 4, 4, 4, 4]);
-    expect(around("Slot 16 1", "Store 2 3 0 0")).toEqual([4, 4, 4, 4, 4]);
+    // Its address may be in a global variable, but nowhere else.
+    expect(around("Slot 16 1", "Store 2 3 0 0")).toEqual([0, 4, 4, 4, 0]);
+    expect(around("Slot 16 1", "Load i 3 0 0", "Store 2 4 0 0")).toEqual([4, 4, 4, 4, 4]);
     expect(around("Slot 16 1", "Store 3 2 8 0")).toEqual([4, 4, 4, 4, 4]);
   });
 

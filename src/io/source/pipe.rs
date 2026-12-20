@@ -551,9 +551,10 @@ impl Inner {
         self.defer_read_unless(had_unread_data);
     }
 
-    /// A reader that has caught up lets timers and other I/O run, however fast the writer refills the pipe.
+    /// A reader that has caught up lets timers and other I/O run, however fast the writer refills the pipe. One that drains eagerly
+    /// always does: its reads are large, and each can bring many messages.
     fn defer_read_unless(&self, is_behind: bool) {
-        if !is_behind {
+        if !is_behind || self.should_drain_eagerly.get() {
             self.inflight_read.with_taken(|inflight| {
                 inflight
                     .as_ref()
@@ -634,7 +635,8 @@ impl Inner {
                 return self.set_inflight_read(result.inspect(Request::defer_to_next_iteration));
             }
             if buffer.len() >= target_len || read_count == MAX_READS_PER_EVENT {
-                return self.set_inflight_read(result);
+                self.set_inflight_read(result);
+                return self.defer_read_unless(true);
             }
             match result.map(Request::take_sync_completion) {
                 Ok(Ok(completion)) if completion.buffer.is_empty() => return,

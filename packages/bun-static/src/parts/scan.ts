@@ -97,12 +97,27 @@ function hookOf({ computed, kind, property, key = property }: Node, value: Node)
   if (computed || /^(toString|valueOf|__proto__)$/.test(name)) return [ANY_MEMBER];
   return kind === "get" || kind === "set" ? [name] : [];
 }
+/** A built-in above it reads members of its own choice. */
+const hasPrototypeHook = (n: Node) =>
+  isClass(n) &&
+  n.body.body.some(
+    (m: Node) => !m.static && /^(method|get|set)$/.test(m.kind) && (n.superClass || hookOf(m, m.value).length),
+  );
+const mayBePrototype = ({ computed, property, key = property }: Node) =>
+  key && (literal(key) ? literal(key)!.value === "prototype" : computed || key.name === "prototype");
+const readsPrototype = (n: Node) =>
+  n.type === "ObjectPattern" ? n.properties.some(mayBePrototype) : n.type === "MemberExpression" && mayBePrototype(n);
+/** What the text of an array, the end of a pattern, a stack trace and a new symbol call. */
+const CALLED_BY_BUILT_INS = /^(join|return|prepareStackTrace|for|Symbol)$/;
 const hasMember = (n: Node): boolean => n.type === "MemberExpression" || children(n).some(hasMember);
 /** The members that it defines which run without a call, and whose object is there without `new`. */
 function hooksOf(n: Node): string[] {
   if (n.type === "ObjectExpression") return n.properties.flatMap((p: Node) => hookOf(p, p.value));
   if (n.type !== "AssignmentExpression") return n.static ? hookOf(n, n.value) : [];
-  return n.left.type.endsWith("Pattern") && hasMember(n.left) ? [ANY_MEMBER] : hookOf(n.left, n.right);
+  // A bare name may be a member of the global object.
+  const target = n.left.name ? { ...n.left, property: n.left } : n.left;
+  if (CALLED_BY_BUILT_INS.test(target.property?.name)) return [ANY_MEMBER];
+  return target.type.endsWith("Pattern") && hasMember(target) ? [ANY_MEMBER] : hookOf(target, n.right);
 }
 const converts = (...operands: Node[]) => (operands.every(isPrimitive) ? undefined : "valueOf");
 /** The member that it may run by itself, apart from what its operands do. */
@@ -125,6 +140,8 @@ function memberUsedBy(n: Node): string | undefined {
       return /^[-+~]/.test(n.operator) ? converts(n.argument) : undefined;
     case "TemplateLiteral":
       return converts(...n.expressions);
+    case "CallExpression":
+      return (n.callee.object ?? n.callee).name === "Symbol" ? converts(n.arguments[0]) : undefined;
   }
   return n.computed ? converts(n.key) : undefined;
 }
@@ -240,12 +257,23 @@ export function scan(source: string, from: number, to: number, impostors: string
   function noteRunning(n: Node) {
     if (hasRun) return;
     if ((hasRun = runsCode(n))) return tell("run");
-    const used = new Set<string | undefined>();
+    const [used, prototypes] = [new Set<string | undefined>(), new Set<string>()];
+    const stored = new Map<Node, string>();
+    let mayShadow = false;
     eachEvaluated(n, part => {
+      mayShadow ||= /^(Block|Class|For|Switch|With)/.test(part.type);
       for (const member of hooksOf(part)) tell("hook", member);
       used.add(memberUsedBy(part));
+      if (hasPrototypeHook(part)) tell("prototypeHook");
+      if (part.kind === "set" && part.static === false) tell("prototypeSetter", hookOf(part, part.value)[0]);
+      const { left } = part;
+      if (part.operator === "=" && left.property && !left.computed)
+        for (const target of [left, left.object]) stored.set(target, left.property.name);
+      if (readsPrototype(part) && !stored.has(part)) prototypes.add((!mayShadow && part.object?.name) || "");
     });
+    for (const [part, member] of stored) if (readsPrototype(part)) tell("prototypeStore", member);
     for (const member of used) if (member) tell("operation", member);
+    for (const name of prototypes) tell("prototype", name);
   }
   function declare(name: string, kind: string, { end }: Node) {
     mentioned.add(name);

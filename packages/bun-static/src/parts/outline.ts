@@ -111,6 +111,10 @@ export function outliner(system?: SystemLibrary) {
   let hasRun = false;
   /** The names of the accessors, by which a mere operation can run such code. A conversion counts as ANY_MEMBER. */
   const hooks = new Set<string>();
+  /** Whether a class has one for its instances. Until there is an instance, only its prototype leads to that. */
+  let hasPrototypeHook = false;
+  /** The names of the setters among those. */
+  const setters = new Set<string>();
   let isWhole = false;
   /** By the hash of a name, the end of the part that mentions it, or 0 if several do. */
   const mentions = new Map<number, number>();
@@ -135,6 +139,12 @@ export function outliner(system?: SystemLibrary) {
     operation(member: string) {
       hasRun ||= member === ANY_MEMBER ? hooks.size > 0 : hooks.has(member) || hooks.has(ANY_MEMBER);
     },
+    prototypeSetter: (member: string) => void setters.add(member),
+    /** A store can only run a setter of its name. */
+    prototypeStore: (member: string) => void (hasRun ||= setters.has(member) || setters.has(ANY_MEMBER)),
+    prototypeHook: () => void (hasPrototypeHook = true),
+    /** That of a built-in inherits from no class of the program. */
+    prototype: (of: string) => void (hasRun ||= hasPrototypeHook && (variables.has(of) || !(of in globalThis))),
     file: () => void (ofFile.length = 0),
     /** Its resource is disposed of at the end of its part. */
     using: () => void (isWhole = true),
@@ -245,8 +255,8 @@ export function outliner(system?: SystemLibrary) {
     if (end !== found.systemEnd) return;
     // The program starts afresh.
     for (const [name, facts] of hopes) if (!assigned.has(name)) Object.assign(variables.get(name)!, facts());
-    for (const known of [hopes, assigned, assignedMembers, mentions, hooks]) known.clear();
-    hasRun = false;
+    for (const known of [hopes, assigned, assignedMembers, mentions, hooks, setters]) known.clear();
+    hasRun = hasPrototypeHook = false;
   }
   function finish() {
     settleModules();

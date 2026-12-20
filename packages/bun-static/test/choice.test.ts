@@ -314,6 +314,7 @@ describe("a later constant", () => {
     "1n + 1",
     "({ [o]: 1 })",
     "(class { [o]; })",
+    "Symbol(o)",
   ];
   const otherMembers = ["o.y", "o.y = 1", "Symbol.for('a')", "(class { [Symbol.iterator]() {} })"];
   const uses = [
@@ -331,13 +332,41 @@ describe("a later constant", () => {
     "(class { [o.x]; })",
   ];
   const all = [...harmless, ...conversions, ...otherMembers, ...uses];
-  const keptAfter = (first: string) => all.filter(second => staysConstant(`${first}; ${second}`));
+  const keptAfter = (first: string, among = all) => among.filter(second => staysConstant(`${first}; ${second}`));
 
   test.each([
-    "class o { get x() {} toString() {} a = { get x() {} } }",
+    "class o { x() {} a = { get x() {} } }",
+    "class o extends p { constructor() {} }",
     "class o { static [p] = 'a' }",
     "var { toString } = Object.prototype",
+    "var o = { join() {} }",
   ])("stays one after %s", first => expect(keptAfter(first)).toEqual(all));
+
+  test.each([
+    "class o { get x() {} }",
+    "class o { toString() {} }",
+    "var o = class { [p]() {} }",
+    "class o extends Array { join() {} }",
+  ])("stays one unless the prototype of %s may be read", first => {
+    const reads = [
+      "o[p]",
+      "p.prototype",
+      "o['prototype']",
+      "var { prototype } = o",
+      "var Map = o; Map.prototype",
+      "{ let Map = o; Map.prototype }",
+    ];
+    const others = [...all, "p[0]", "Object.prototype.hasOwnProperty"].filter(second => !reads.includes(second));
+    expect(keptAfter(first, [...reads, ...others])).toEqual(others);
+  });
+
+  test("stays one after a store to a prototype, unless a setter may run", () => {
+    const stores = ["o.prototype.x = 1", "o.prototype.y = 1", "p.prototype = {}"];
+    const among = [...stores, "o.prototype.x += 1", "o.prototype.x.y = 1", "o.prototype[p] = 1", "p.y = o.prototype"];
+    expect(keptAfter("class o { get x() {} }", among)).toEqual(stores);
+    expect(keptAfter("class o { set x(value) {} }", among)).toEqual(stores.slice(1));
+    expect(keptAfter("class o { set ['x'](value) {} }", among)).toEqual([]);
+  });
 
   test.each(["class o { static get x() {} }", "var o = { set 'x'(value) {} }"])(
     "stays one unless the accessor of %s may run",
@@ -349,12 +378,18 @@ describe("a later constant", () => {
     "var o = { 'valueOf': f }",
     "var o = { __proto__: /a/, get source() {} }",
     "var o = { get ['x']() {} }",
+    "toString = f",
   ])("stays one only if nothing may run %s", first => expect(keptAfter(first)).toEqual(harmless));
 
   test.each([
     "RegExp.prototype.toString = f",
     "[o.valueOf] = [f]",
     "o.__proto__ = p",
+    "o.join = f",
+    "Object.prototype.return = f",
+    "Error.prepareStackTrace = f",
+    "Symbol.for = f",
+    "globalThis.Symbol = f",
     "for (;;) o.x, o = { get x() {} }",
   ])("is a variable after %s", first => expect(keptAfter(first)).toEqual([]));
 });
@@ -369,6 +404,9 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       [`const o = { __proto__: /a/, flags: "", get source() ${READ_LATER} };`, "[o] + ''"],
       [`RegExp.prototype.toString = function () ${READ_LATER};`, "[/a/] + ''"],
       [`const o = {}; [o.valueOf] = [() => ${READ_LATER}];`, "o + 1"],
+      [`class A { get x() ${READ_LATER} } class B extends A {}`, "B.prototype.x"],
+      [`const list = []; list.join = function () ${READ_LATER};`, "list + ''"],
+      [`const o = { toString() ${READ_LATER} };`, "Symbol(o)"],
     ].map(([hook, use]): [string, string, string] => [
       `${use} cannot see a later constant`,
       "main.mjs",

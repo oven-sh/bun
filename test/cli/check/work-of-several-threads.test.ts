@@ -1,7 +1,7 @@
 // Several threads that need the same type at about the same time must not all work it out.
 import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
-import { measureCommand } from "../../aot/analysis-scaling/measure-check";
+import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";
 import { endChildren, longLimit, spawn } from "../children";
 
 afterAll(endChildren);
@@ -174,8 +174,7 @@ test.each([
     return await measureCommand(String(dir), [bunExe(), "check", "--threads=1"], longLimit);
   }
   const [direct, barrel] = [await importFrom("m0"), await importFrom("index")];
-  const unit = direct.instructions && barrel.instructions ? "instructions" : "processorMicroseconds";
-  expect(barrel[unit]! / direct[unit]!).toBeLessThan(3);
+  expect(workRatio(barrel, direct)).toBeLessThan(3);
 });
 
 // A file can repeat the work of 3 others. With 100 it gives up halfway, and none of what it had by then may be kept.

@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
-import { measureCommand } from "../../aot/analysis-scaling/measure-check";
+import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";
 import { endChildren, longLimit, spawn } from "../children";
 import { modulesInCycles } from "./differential";
 
@@ -5771,9 +5771,8 @@ export const cell: never = [cellOf(table)];`,
         expect(reportedTypes(measured.stdout)).toEqual(["1[]"]);
         return measured;
       }
-      const [few, many] = [await measure(10), await measure(500)];
-      const unit = few.instructions && many.instructions ? "instructions" : "processorMicroseconds";
-      expect(many[unit]! / few[unit]!).toBeLessThan(3);
+      const [few, many] = [await measure(10), await measure(1500)];
+      expect(workRatio(many, few)).toBeLessThan(3);
     });
 
     test("the same two types are inferred from again where the other arguments decide the result", async () => {

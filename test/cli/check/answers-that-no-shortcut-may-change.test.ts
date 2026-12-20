@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
-import { measureCommand } from "../../aot/analysis-scaling/measure-check";
+import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";
 import { endChildren, longLimit, spawn } from "../children";
 
 afterAll(endChildren);
@@ -457,8 +457,7 @@ seen = pick("z");`;
       return await measureCommand(String(dir), command, longLimit);
     };
     const [from, to] = [await measure(small), await measure(large)];
-    const unit = from.instructions && to.instructions ? "instructions" : "processorMicroseconds";
-    return to[unit]! / from[unit]!;
+    return workRatio(to, from);
   }
 
   describe.skipIf(isDebug || isASAN)("the cost of a use doesn't grow with", () => {

@@ -24,6 +24,15 @@ async function compare(name: string, source: string, ...flags: string[]) {
 const DYNAMIC = "Array.prototype.x = n; console.log([].x);";
 const CHILD = `import { spawn } from "node:child_process"; spawn("true").on("exit", code => console.log(code));`;
 const RARE_CHILD = `if (n > 9) require("node:child_process").spawn("true");`;
+const STEPS = `class Pair {
+  constructor(x, y) { this.x = x, this.y = y; }
+  plus(o) { return new Pair(this.x + o.y, this.y - o.x); }
+}
+const pairs = [new Pair(n, 1), new Pair(1, n)];
+function step(f) {
+  for (let k = 0; k < n; k++) for (let i = 0; i < 2; i++) pairs[i] = f(pairs[i]).plus(pairs[1 - i]);
+  return pairs[0].x;
+}`;
 const NO_HEAP = `import { noHeap } from ${JSON.stringify(join(import.meta.dir, "../index.ts"))}; console.log(noHeap(() => n + 1));`;
 
 describe.concurrent.skipIf(!hasTier)("a program", () => {
@@ -32,6 +41,37 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     ["with dynamic objects is open", DYNAMIC, [], /^some objects are dynamic/],
     ["with a child process has the system library", DYNAMIC + CHILD, [], /^\d{4} functions are compiled in parts/],
     ["that may start one has it too", DYNAMIC + RARE_CHILD, [], /^\d{4} functions are compiled in parts/],
+    [
+      "that mostly computes stays open",
+      `${DYNAMIC + RARE_CHILD + STEPS} console.log(step(x => x));`,
+      [],
+      /^some objects are dynamic/,
+    ],
+    [
+      "that recurs stays open",
+      `${DYNAMIC + RARE_CHILD} const f = k => (k < 2 ? k : f(k - 1) + f(k - 2)); console.log(f(9 * n));`,
+      [],
+      /^some objects are dynamic/,
+    ],
+    [
+      "that computes with dynamic objects has the system library",
+      `${DYNAMIC + RARE_CHILD + STEPS} console.log(step(x => new Proxy(x, {})));`,
+      [],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "that computes for a listener has it too",
+      `${DYNAMIC + STEPS} step(x => x);
+      require("node:child_process").spawn("echo", ["a"]).stdout.on("data", bytes => console.log(bytes.toString().trim().split(" ").length));`,
+      [],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    [
+      "with a short loop has it too",
+      `${DYNAMIC + CHILD} for (let k = 0; k < n; k++) console.log(k);`,
+      [],
+      /^\d{4} functions are compiled in parts/,
+    ],
     [
       "with an option of Bun's has it too",
       DYNAMIC,

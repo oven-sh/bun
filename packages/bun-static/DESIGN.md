@@ -660,6 +660,9 @@ So `needs.ts` says whether the text seems to use something that only the library
 A program without the library has the [host APIs](#host-apis) of an inferred one, and the engine for the rest. A wrong answer costs time and memory, but changes no result.
 Such a program stays open, since even without the library it would take about a third more memory in parts.
 
+So does one that mostly computes, although it may then start the engine: with layouts, values and ownership it can be twenty times as fast as in parts.
+The build infers a program of up to 100 KB to find out. `computes.ts` looks at the loops, the recursion and the listeners outside of packages, and at what they call. At most a tenth as many operations there may be dynamic as are resolved.
+
 - **The kernel maps 64 KB around each page that is read.** So the image has the variables together, and the symbols too. Behind the other objects come the members of built-ins that only the engine has, and the paths by which that knows them.
 - **Each closure that the prelude makes during the build is compiled by itself,** and one with a list of arguments three times. Where a loop makes many, they leave the work to a shared function, say `"use list"`, or share all of their code (`sharedCode`).
 - **Buffers that are mostly unwritten get no huge pages,** as in an inferred program. Each time the heap reaches another huge page, it looks at samples of the last (`has_blank_buffers`).

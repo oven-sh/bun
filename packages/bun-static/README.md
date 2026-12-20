@@ -26,7 +26,7 @@ A file that the program reads relative to `import.meta` needs `--asset <file or 
 Static code runs on a stack of its own. The engine starts the first time that it is needed, and the two then take turns.
 
 No program goes to AOT whole. One in which every object has a fixed layout is **closed**. For any other, the build prints why not.
-That is compiled [**in parts**](#programs-in-parts) if it has more than 1.5 MB, or seems to need the system library.
+That is compiled [**in parts**](#programs-in-parts) if it has more than 1.5 MB, or seems to need the system library and does not mostly compute with fixed layouts.
 Otherwise it is **open**: its types are inferred as for a closed one, and only some objects are dynamic. So is one with an `aot` rule, or of up to 1.5 MB with a use of `noHeap`.
 
 | What has no fixed layout or direct call                                                                        | Where it runs                     |
@@ -54,7 +54,7 @@ Until the engine runs the event loop, the asynchronous ones of those **block**, 
 
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
 A closed script that mostly uses file streams, `node:readline`, sockets or child processes is faster and smaller with `--without inference`, which gives it the system library.
-Conversely, a program in parts that mostly computes, or builds tables at its top level, and seldom uses that library can be several times faster and smaller with `--without parts`.
+Conversely, the build only recognizes a program of up to 100 KB as one that mostly computes. A larger one, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
 
 Where the tiers meet:
 

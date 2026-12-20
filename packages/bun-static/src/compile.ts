@@ -20,6 +20,7 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, withNamespaces, workerName, type Bundle } from "./bundle";
 import { asksForThread } from "./computed";
+import { mostlyComputes } from "./computes";
 import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
@@ -126,6 +127,8 @@ const STARTS_GIVEN_FILE = /\bWorker\((?![^,)]*(import\.meta|__filename|["']))/;
 /** Its declaration in index.ts, and a use. */
 const USES_NO_HEAP = /\b(noHeap\d*) = compiler\d*\?\.noHeap\b.*\b\1\b/s;
 const MAX_CLOSED_SOURCE = 2e6;
+/** Inference takes several seconds on a larger program, and seldom resolves it. */
+const MAX_COMPUTING_SOURCE = 100_000;
 
 const padded = (bytes: Buffer, to: number) => Buffer.concat([bytes], Math.ceil(bytes.length / to) * to);
 
@@ -252,6 +255,17 @@ function planOpen(
     return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed);
   }
 }
+/** The plan of a program that is better off open, although it may then start the engine. */
+function planIfComputing(source: string, signatures: string, options: CompileOptions) {
+  if (source.length > MAX_COMPUTING_SOURCE) return;
+  const flat = captureScopesForEval(withCompiledModules(source));
+  try {
+    const plan = planOpen(flat, signatures, options, options.without?.includes("snapshot"));
+    if (mostlyComputes(plan)) return plan;
+  } catch (error) {
+    if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
+  }
+}
 function hidePaths({ origins }: Bundle, entry: string, script: string) {
   const real = realpathSync(entry);
   origins.show(file => (resolve(file) === real ? script : virtualPath(resolve(file), real)));
@@ -347,10 +361,11 @@ export async function compileProgram(entry: string, signatures: string, options:
   const wantsOpen = options.without?.includes("closed") || USES_NO_HEAP.test(bundle.source);
   const isSmall = bundle.source.length <= SMALL_SOURCE;
   const allowsParts = wantsParts || !(movesCode || options.without?.includes("parts") || (wantsOpen && isSmall));
-  const hasSystem =
-    allowsParts &&
-    !refusesSystem(options) &&
-    (wantsParts || !isSmall || options.execArgv?.length || needsSystemLibrary(bundle.source, systemLibrary()));
+  const allowsSystem = allowsParts && !refusesSystem(options);
+  const wantsSystem = allowsSystem && (wantsParts || !isSmall || options.execArgv?.length);
+  const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, systemLibrary());
+  const computing = usesSystem ? planIfComputing(bundle.source, signatures, options) : undefined;
+  const hasSystem = wantsSystem || (usesSystem && !computing);
   const flat = captureScopesForEval(
     hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
   );
@@ -362,10 +377,10 @@ export async function compileProgram(entry: string, signatures: string, options:
       ...(await compileInParts(bundle, flat, options, hasSystem ? systemLibrary(flat, options) : undefined)),
       reason,
     };
-  const attempt = (runsNothing?: boolean) =>
-    compileImage(bundle, planOpen(flat, signatures, options, runsNothing), options);
+  const attempt = (runsNothing?: boolean, plan = planOpen(flat, signatures, options, runsNothing)) =>
+    compileImage(bundle, plan, options);
   try {
-    const image = await attempt(options.without?.includes("snapshot")).catch(error =>
+    const image = await attempt(options.without?.includes("snapshot"), computing).catch(error =>
       error instanceof NeedsRunTime ? attempt(true) : Promise.reject(error),
     );
     return { ...bundle, ...image, reason };

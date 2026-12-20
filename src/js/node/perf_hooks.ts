@@ -415,7 +415,8 @@ function monitorEventLoopDelay(
 }
 
 const nodeTiming = new PerformanceNodeTiming();
-const PerformancePrototypeToJSON = Performance.prototype.toJSON;
+const PerformancePrototype = Performance.prototype;
+const PerformancePrototypeToJSON = PerformancePrototype.toJSON;
 
 // Node augments the real `performance` object (not a forwarding shim), so
 // timerify/eventLoopUtilization/nodeTiming go on Performance.prototype,
@@ -452,14 +453,18 @@ const members = {
     },
   },
 };
-if (Object.isExtensible(Performance.prototype)) {
-  Object.defineProperties(Performance.prototype, members);
+if (Object.isExtensible(PerformancePrototype)) {
+  Object.defineProperties(PerformancePrototype, members);
 } else {
   // Node has them from the start, so a program may freeze the prototype before it loads this module.
-  for (const name of Object.keys(members)) {
-    if (Object.hasOwn(performance, name)) continue;
-    Object.defineProperty(performance, name, { __proto__: null, ...members[name], enumerable: false });
+  // No loop: a computed key here slows performance.now() in a program compiled ahead of time.
+  if (!Object.hasOwn(performance, "nodeTiming")) Object.defineProperty(performance, "nodeTiming", members.nodeTiming);
+  if (!Object.hasOwn(performance, "timerify")) Object.defineProperty(performance, "timerify", members.timerify);
+  if (!Object.hasOwn(performance, "eventLoopUtilization")) {
+    Object.defineProperty(performance, "eventLoopUtilization", members.eventLoopUtilization);
   }
+  members.toJSON.enumerable = false;
+  if (!Object.hasOwn(performance, "toJSON")) Object.defineProperty(performance, "toJSON", members.toJSON);
 }
 
 export default {

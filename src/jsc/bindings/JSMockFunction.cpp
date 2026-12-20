@@ -38,6 +38,7 @@
 #include "BunPlugin.h"
 #include "BunCompiledModules.h"
 #include "NodeVM.h"
+#include <JavaScriptCore/ProxyObject.h>
 #include "AsyncContextFrame.h"
 #include "ErrorCode.h"
 #include "headers.h"
@@ -51,13 +52,27 @@ BUN_DECLARE_HOST_FUNCTION(JSMock__jsSpyOn);
 BUN_DECLARE_HOST_FUNCTION(JSMock__jsMockFn);
 extern "C" bool JSMock__isInPreload(Zig::GlobalObject*);
 
-#define CHECK_IS_MOCK_FUNCTION(thisValue)                                \
-    if (!thisObject) [[unlikely]] {                                      \
-        throwInvalidThisError(globalObject, scope, thisValue, "Mock"_s); \
-        return {};                                                       \
+// A method with a receiver that is not a mock runs again on the mock that the receiver is a Proxy of, or throws.
+#define CHECK_IS_MOCK_FUNCTION()  \
+    if (!thisObject) [[unlikely]] \
+        RELEASE_AND_RETURN(scope, mockMethodBehindProxy(globalObject, callframe));
+
+// For a function that makes a mock of `value`: a mock, or a Proxy that is used as one, is returned as it is.
+#define RETURN_IF_ALREADY_MOCK(value)                                 \
+    if (dynamicDowncast<JSMockFunction>(value))                       \
+        return JSValue::encode(value);                                \
+    if (isProxy(value)) [[unlikely]] {                                \
+        auto* mockBehindValue = mockBehindProxy(globalObject, value); \
+        RETURN_IF_EXCEPTION(scope, {});                               \
+        if (mockBehindValue)                                          \
+            return JSValue::encode(value);                            \
     }
 
 namespace Bun {
+
+static JSMockFunction* mockBehindProxy(JSC::JSGlobalObject*, JSValue);
+static JSC::EncodedJSValue mockMethodBehindProxy(JSC::JSGlobalObject*, JSC::CallFrame*);
+static JSC::EncodedJSValue mockGetterBehindProxy(JSC::JSGlobalObject*, JSC::EncodedJSValue thisValue, JSC::PropertyName, JSC::GetValueFunc);
 
 /**
  * intended to be used in an if statement as an abstraction over this double if statement
@@ -1122,8 +1137,8 @@ private:
 };
 
 static const HashTableValue JSMockFunctionPrototypeTableValues[] = {
-    { "mock"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsMockFunctionGetter_mock, 0 } },
-    { "_protoImpl"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsMockFunctionGetter_protoImpl, 0 } },
+    { "mock"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsMockFunctionGetter_mock, 0 } },
+    { "_protoImpl"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsMockFunctionGetter_protoImpl, 0 } },
     { "getMockImplementation"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly), NoIntrinsic, { HashTableValue::NativeFunctionType, jsMockFunctionGetMockImplementation, 0 } },
     { "getMockName"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly), NoIntrinsic, { HashTableValue::NativeFunctionType, jsMockFunctionGetMockName, 0 } },
     { "mockClear"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly), NoIntrinsic, { HashTableValue::NativeFunctionType, jsMockFunctionMockClear, 0 } },
@@ -1885,7 +1900,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionGetMockImplementation, __
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     using Kind = JSMockImplementation::Kind;
     auto* implementation = tryJSDynamicCast<JSMockImplementation*, Unknown>(thisObject->configuration().implementation);
@@ -1941,11 +1956,12 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionThrowThis, (JSC::JSGlobalObject * globalO
     return {};
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_mock, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_mock, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName name))
 {
     Bun::JSMockFunction* thisObject = dynamicDowncast<Bun::JSMockFunction>(JSValue::decode(thisValue));
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    CHECK_IS_MOCK_FUNCTION(JSValue::decode(thisValue))
+    if (!thisObject) [[unlikely]]
+        RELEASE_AND_RETURN(scope, mockGetterBehindProxy(globalObject, thisValue, name, jsMockFunctionGetter_mock));
 
     RELEASE_AND_RETURN(scope, JSValue::encode(thisObject->state()));
 }
@@ -1965,11 +1981,12 @@ JSC_DEFINE_CUSTOM_SETTER(jsMockFunctionSetter_prototype, (JSC::JSGlobalObject * 
     return !!mock;
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_protoImpl, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_protoImpl, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName name))
 {
     Bun::JSMockFunction* thisObject = dynamicDowncast<Bun::JSMockFunction>(JSValue::decode(thisValue));
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    CHECK_IS_MOCK_FUNCTION(JSValue::decode(thisValue))
+    if (!thisObject) [[unlikely]]
+        RELEASE_AND_RETURN(scope, mockGetterBehindProxy(globalObject, thisValue, name, jsMockFunctionGetter_protoImpl));
 
     if (auto* impl = tryJSDynamicCast<JSMockImplementation*, Unknown>(thisObject->configuration().implementation)) {
         if (impl->kind == JSMockImplementation::Kind::Call) {
@@ -1982,6 +1999,80 @@ JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_protoImpl, (JSC::JSGlobalObject * 
     return JSValue::encode(jsUndefined());
 }
 
+// The mock that the targets of `value`, a Proxy of a Proxy and so on, end in. No trap runs.
+static NEVER_INLINE JSMockFunction* mockAtTargetOfProxy(JSValue value)
+{
+    if (!value || !value.isCell())
+        return nullptr;
+    JSCell* cell = value.asCell();
+    while (cell->type() == JSC::ProxyObjectType) {
+        auto* proxy = uncheckedDowncast<JSC::ProxyObject>(cell);
+        if (proxy->isRevoked())
+            return nullptr;
+        cell = proxy->target();
+    }
+    return dynamicDowncast<JSMockFunction>(cell);
+}
+
+// The mock that `value`, a Proxy, is used as: the one at its target, if the Proxy gives the `mock` of that one.
+// A `get` trap can give the members of another mock, and then the calls that the Proxy shows are not the target's.
+static NEVER_INLINE JSMockFunction* mockBehindProxy(JSC::JSGlobalObject* globalObject, JSValue value)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* mock = mockAtTargetOfProxy(value);
+    if (!mock)
+        return nullptr;
+    JSObject* state = mock->state();
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSValue given = value.get(globalObject, Identifier::fromString(vm, "mock"_s));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return given == JSValue(state) ? mock : nullptr;
+}
+
+static ALWAYS_INLINE bool isProxy(JSValue value)
+{
+    return value.isCell() && value.asCell()->type() == JSC::ProxyObjectType;
+}
+
+static NEVER_INLINE JSC::EncodedJSValue mockMethodBehindProxy(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callframe)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSValue thisValue = callframe->thisValue();
+    auto* mock = mockBehindProxy(globalObject, thisValue);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!mock) {
+        throwInvalidThisError(globalObject, scope, thisValue, "Mock"_s);
+        return {};
+    }
+    JSValue method = callframe->jsCallee();
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, method, JSC::getCallData(method), mock, JSC::ArgList(callframe))));
+}
+
+// The getter is what reads `mock` through a Proxy, so it answers for the mock at the target.
+static NEVER_INLINE JSC::EncodedJSValue mockGetterBehindProxy(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName name, JSC::GetValueFunc getter)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto* mock = mockAtTargetOfProxy(JSValue::decode(thisValue));
+    if (!mock) {
+        throwInvalidThisError(globalObject, scope, JSValue::decode(thisValue), "Mock"_s);
+        return {};
+    }
+    RELEASE_AND_RETURN(scope, getter(globalObject, JSValue::encode(mock), name));
+}
+
+// What a matcher reads of a mock. `undefined` says that `value` is not a mock.
+using ReadOfMock = JSC::EncodedJSValue (*)(JSC::JSGlobalObject*, JSC::EncodedJSValue);
+static NEVER_INLINE JSC::EncodedJSValue readOfMockBehindProxy(JSC::JSGlobalObject* globalThis, JSC::EncodedJSValue value, ReadOfMock read)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalThis->vm());
+    auto* mock = mockBehindProxy(globalThis, JSValue::decode(value));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!mock)
+        return encodedJSUndefined();
+    RELEASE_AND_RETURN(scope, read(globalThis, JSValue::encode(mock)));
+}
+
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__getCalls(JSC::JSGlobalObject* globalThis, EncodedJSValue encodedValue)
 {
     auto scope = DECLARE_THROW_SCOPE(globalThis->vm());
@@ -1991,7 +2082,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__get
             return JSValue::encode(calls);
         RELEASE_AND_RETURN(scope, JSValue::encode(JSC::constructEmptyArray(globalThis, nullptr)));
     }
-    return encodedJSUndefined();
+    RELEASE_AND_RETURN(scope, readOfMockBehindProxy(globalThis, encodedValue, JSMockFunction__getCalls));
 }
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__getReturns(JSC::JSGlobalObject* globalThis, EncodedJSValue encodedValue)
 {
@@ -2002,7 +2093,16 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__get
             return JSValue::encode(returnValues);
         RELEASE_AND_RETURN(scope, JSValue::encode(JSC::constructEmptyArray(globalThis, nullptr)));
     }
-    return encodedJSUndefined();
+    RELEASE_AND_RETURN(scope, readOfMockBehindProxy(globalThis, encodedValue, JSMockFunction__getReturns));
+}
+// `fn.mock`, without a read of the property.
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__getState(JSC::JSGlobalObject* globalThis, EncodedJSValue encodedValue)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalThis->vm());
+    JSValue value = JSValue::decode(encodedValue);
+    if (auto* mock = tryJSDynamicCast<JSMockFunction*>(value))
+        RELEASE_AND_RETURN(scope, JSValue::encode(mock->state()));
+    RELEASE_AND_RETURN(scope, readOfMockBehindProxy(globalThis, encodedValue, JSMockFunction__getState));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionGetMockName, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
@@ -2012,7 +2112,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionGetMockName, (JSC::JSGlobalObject * globa
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue)
+    CHECK_IS_MOCK_FUNCTION()
 
     auto* jsName = thisObject->jsName();
     if (thisObject->isJest || thisObject->isVitest) {
@@ -2036,7 +2136,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockClear, (JSC::JSGlobalObject * globalO
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->clear();
     RETURN_IF_EXCEPTION(scope, {});
@@ -2050,7 +2150,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReset, (JSC::JSGlobalObject * globalO
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->reset(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -2064,7 +2164,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRestore, (JSC::JSGlobalObject * globa
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->clearSpy(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -2079,7 +2179,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockImplementation, (JSC::JSGlobalObject 
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     JSValue value = callframe->argument(0);
 
@@ -2102,7 +2202,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockImplementationOnce, (JSC::JSGlobalObj
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     JSValue value = callframe->argument(0);
 
@@ -2123,7 +2223,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockName, (JSC::JSGlobalObject * globalOb
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     // https://github.com/jestjs/jest/blob/bd1c6db7c15c23788ca3e09c919138e48dd3b28a/packages/jest-mock/src/index.ts#L849-L856
     if (thisObject->isVitest) {
@@ -2153,7 +2253,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnThis, (JSC::JSGlobalObject * gl
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->pushImpl(globalObject, JSMockImplementation::Kind::ReturnThis, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
@@ -2167,7 +2267,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnValue, (JSC::JSGlobalObject * g
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->pushImpl(globalObject, JSMockImplementation::Kind::ReturnValue, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2181,7 +2281,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnValueOnce, (JSC::JSGlobalObject
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->pushImplOnce(globalObject, JSMockImplementation::Kind::ReturnValue, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2195,7 +2295,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockResolvedValue, (JSC::JSGlobalObject *
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     auto* promise = JSC::JSPromise::resolvedPromise(globalObject, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2211,7 +2311,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockResolvedValueOnce, (JSC::JSGlobalObje
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     auto* promise = JSC::JSPromise::resolvedPromise(globalObject, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2227,7 +2327,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRejectedValue, (JSC::JSGlobalObject *
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->pushImpl(globalObject, JSMockImplementation::Kind::RejectedValue, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2241,7 +2341,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRejectedValueOnce, (JSC::JSGlobalObje
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->pushImplOnce(globalObject, JSMockImplementation::Kind::RejectedValue, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2255,7 +2355,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockThrow, (JSC::JSGlobalObject * globalO
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->pushImpl(globalObject, JSMockImplementation::Kind::ThrowValue, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2269,7 +2369,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockThrowOnce, (JSC::JSGlobalObject * glo
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     thisObject->pushImplOnce(globalObject, JSMockImplementation::Kind::ThrowValue, callframe->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2468,7 +2568,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionWithImplementation, __att
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    CHECK_IS_MOCK_FUNCTION(thisValue);
+    CHECK_IS_MOCK_FUNCTION();
 
     JSValue tempImplValue = callframe->argument(0);
     JSValue callback = callframe->argument(1);
@@ -2840,9 +2940,22 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockObject, (JSC::JSGlobalObject * lexica
     RELEASE_AND_RETURN(scope, JSValue::encode(automock(globalObject, callframe->argument(0), AutomockRole::Member, spy, false)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsMockFunctionIsMockFunction, (JSC::JSGlobalObject*, JSC::CallFrame* callframe))
+static NEVER_INLINE JSC::EncodedJSValue isProxyOfMock(JSC::JSGlobalObject* globalObject, JSValue value)
 {
-    return JSValue::encode(jsBoolean(!!dynamicDowncast<JSMockFunction>(callframe->argument(0))));
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto* mock = mockBehindProxy(globalObject, value);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(jsBoolean(!!mock));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsMockFunctionIsMockFunction, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
+{
+    JSValue value = callframe->argument(0);
+    if (dynamicDowncast<JSMockFunction>(value))
+        return JSValue::encode(jsBoolean(true));
+    if (isProxy(value)) [[unlikely]]
+        return isProxyOfMock(globalObject, value);
+    return JSValue::encode(jsBoolean(false));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMocked, (JSC::JSGlobalObject*, JSC::CallFrame* callframe))
@@ -3187,9 +3300,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
                 RETURN_IF_EXCEPTION(scope, {});
             }
 
-            if (dynamicDowncast<JSMockFunction>(value)) {
-                return JSValue::encode(value);
-            }
+            RETURN_IF_ALREADY_MOCK(value);
         }
 
         bool isNamespace = isModuleNamespace(object);
@@ -3266,9 +3377,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
             return {};
         }
     }
-    if (dynamicDowncast<JSMockFunction>(original)) {
-        return JSValue::encode(original);
-    }
+    RETURN_IF_ALREADY_MOCK(original);
 
     unsigned spyAttributes = 0;
     JSValue storage = getOwnPropertyStorage(globalObject, object, propertyKey, spyAttributes);
@@ -3334,8 +3443,10 @@ static JSC::EncodedJSValue mockFn(JSC::JSGlobalObject* lexicalGlobalObject, JSC:
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (isVitest && dynamicDowncast<JSMockFunction>(callframe->argument(0)))
-        return JSValue::encode(callframe->argument(0));
+    if (isVitest) {
+        JSValue implementation = callframe->argument(0);
+        RETURN_IF_ALREADY_MOCK(implementation);
+    }
 
     JSMockFunction* thisObject = createMockFunction(vm, globalObject, isVitest);
     // Vitest names every vi.fn() "Mock", even one that wraps a named function.
@@ -3411,3 +3522,4 @@ extern "C" __attribute__((minsize)) void JSMock__putMockFunctionUtilities(Zig::G
 }
 
 #undef CHECK_IS_MOCK_FUNCTION
+#undef RETURN_IF_ALREADY_MOCK

@@ -4,18 +4,13 @@ import type { DatabaseAdapter, OnConnected } from "./shared";
 
 type BunSQLite = $BunModules["bun:sqlite"];
 type Database = InstanceType<BunSQLite["Database"]>;
-type Statement = ReturnType<Database["prepare"]>;
-type Cursor = import("./query").Cursor;
 type SQLQueryResultMode = import("./query").SQLQueryResultMode;
 type SQLResultArray<T> = import("./shared").SQLResultArray<T>;
 
 // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 const { SQLDialect, SQLResultArray, firstKeyword } =
   require("internal/sql/shared") as typeof import("./shared").default;
-const {
-  SQLQueryResultMode,
-  symbols: { _stream },
-} = require("internal/sql/query");
+const { SQLQueryResultMode, SQLQueryFlags } = require("internal/sql/query");
 const { closeTimeoutMs } = require("internal/sql/pool");
 const { SQLiteError } = require("internal/sql/errors");
 const { reportUncaughtException } = require("internal/shared");
@@ -37,11 +32,11 @@ function lastInsertRowid(db: Database) {
 }
 
 class SQLiteQueryHandle implements BaseQueryHandle<Database> {
-  private mode = SQLQueryResultMode.objects;
+  protected mode = SQLQueryResultMode.objects;
 
-  private readonly sql: string;
-  private readonly values: unknown[] | Record<string, unknown>;
-  private readonly adapter: SQLiteAdapter;
+  protected readonly sql: string;
+  protected readonly values: unknown[] | Record<string, unknown>;
+  protected readonly adapter: SQLiteAdapter;
 
   public constructor(sql: string, values: unknown[] | Record<string, unknown>, adapter: SQLiteAdapter) {
     this.sql = sql;
@@ -57,7 +52,7 @@ class SQLiteQueryHandle implements BaseQueryHandle<Database> {
     query.resolve(this.execute(db));
   }
 
-  private execute(db: Database) {
+  protected execute(db: Database) {
     const { sql, values, mode, adapter } = this;
     const command = firstKeyword(sql);
     let result: SQLResultArray<unknown>;
@@ -122,180 +117,6 @@ class SQLiteQueryHandle implements BaseQueryHandle<Database> {
     result.command = command;
     return result;
   }
-
-  // For query.cursor().
-  private cursor: Cursor | null = null;
-  private rows = 0;
-  /// A statement that only reads stays on the last row of a batch until the next one is asked for.
-  private stmt: Statement | null = null;
-  private db: Database | null = null;
-  /// Of `stmt`, once its first row is read.
-  private runCount = -1;
-  /// Inside a call of `stmt`, which can run `column.from`.
-  private stepping = false;
-  /// Any other statement has run to its end, as without a cursor: it would hold the write lock of the database
-  /// between two batches. The rows that are left of it.
-  private written: SQLResultArray<unknown> | null = null;
-
-  setCursor(rows: number) {
-    this.rows = rows;
-    this.run = this.open;
-  }
-
-  private open(db: Database, query: Query<any, any>) {
-    this.cursor = query[_stream] as unknown as Cursor;
-    const { sql, mode, adapter } = this;
-    let stmt: Statement | undefined;
-    try {
-      // As in execute(): text without a statement is left to db.run(), which says so.
-      if (firstKeyword(sql) !== "") {
-        stmt = db.prepare<unknown, any[]>(sql);
-        if (stmt.native.columnsCount > 0 && stmt.readonly) {
-          if (mode === SQLQueryResultMode.objects) {
-            const columnFrom = $getByIdDirect(adapter.connectionInfo, "transform")?.column.from;
-            if (columnFrom !== undefined) stmt.native.$setColumnNameTransform(columnFrom);
-          }
-          this.stmt = stmt;
-          this.db = db;
-          adapter.openCursors.add(this);
-        }
-      }
-    } catch (err) {
-      throw toSQLiteError(err);
-    } finally {
-      if (this.stmt === null) stmt?.finalize();
-    }
-    if (this.stmt === null) {
-      this.written = this.execute(db);
-    }
-    this.cursorRead(this.rows);
-  }
-
-  cursorRead(rows: number) {
-    const written = this.written;
-    if (written !== null) {
-      if (written.length > rows) {
-        return this.cursor!.batch(new SQLResultArray(written.splice(0, rows)));
-      }
-      return this.endWritten(written, written.length > 0 ? new SQLResultArray(written.splice(0)) : null);
-    }
-    const stmt = this.stmt;
-    if (stmt === null) {
-      return;
-    }
-    const { mode, values, adapter } = this;
-    const native = stmt.native;
-    const raw = mode === SQLQueryResultMode.raw;
-    const batch = new SQLResultArray();
-    let result: SQLResultArray<unknown> | undefined;
-    this.stepping = true;
-    try {
-      let length = 0;
-      while (length < rows) {
-        let row: unknown;
-        const runCount = this.runCount;
-        if (runCount !== -1) {
-          row =
-            mode === SQLQueryResultMode.objects
-              ? native.iterateNext(runCount)
-              : native.$iterateArrayNext(runCount, raw);
-        } else {
-          // A Statement without parameters ignores its arguments.
-          const bindings = stmt.paramsCount > 0 ? [values] : undefined;
-          row = mode === SQLQueryResultMode.objects ? native.iterate(bindings) : native.$iterateArray(bindings, raw);
-          this.runCount = native.runCount;
-        }
-        // `column.from` closed the client.
-        if (adapter.closed) {
-          throw adapter.connectionClosedError();
-        }
-        if (row === null) {
-          result = this.finish(stmt, true);
-          break;
-        }
-        $putByValDirect(batch, length++, row);
-      }
-    } catch (err) {
-      return this.cursorFailed(err);
-    } finally {
-      this.stepping = false;
-    }
-    const cursor = this.cursor!;
-    if (batch.length > 0) {
-      cursor.batch(batch);
-    }
-    if (result !== undefined) {
-      cursor.end(result);
-    }
-  }
-
-  cursorClose() {
-    const written = this.written;
-    if (written !== null) {
-      return this.endWritten(written, null);
-    }
-    const stmt = this.stmt;
-    if (stmt === null) {
-      return;
-    }
-    let result: SQLResultArray<unknown>;
-    try {
-      result = this.finish(stmt, false);
-    } catch (err) {
-      return this.cursorFailed(err);
-    }
-    this.cursor!.end(result);
-  }
-
-  /// `last`: the rows that the consumer has not had.
-  private endWritten(written: SQLResultArray<unknown>, last: SQLResultArray<unknown> | null) {
-    this.written = null;
-    written.length = 0;
-    const cursor = this.cursor!;
-    if (last !== null) {
-      cursor.batch(last);
-    }
-    cursor.end(written);
-  }
-
-  /// The client closes. A statement that is on a row would keep the database open.
-  abort(err: Error) {
-    if (!this.stepping) {
-      this.cursorFailed(err);
-    }
-  }
-
-  private cursorFailed(err: unknown) {
-    const stmt = this.stmt;
-    this.stmt = null;
-    this.adapter.openCursors.delete(this);
-    try {
-      stmt?.finalize();
-      // bun:sqlite refused the close() that `column.from` made: the statement was on a row.
-      if (this.adapter.closed) this.db!.close();
-    } catch {}
-    this.cursor!.fail(toSQLiteError(err));
-  }
-
-  /// Ends the run of the statement, wherever it is, and makes what the query resolves with. `ended`: the
-  /// statement has no more rows, and the statements behind it in the text run, as without a cursor.
-  private finish(stmt: Statement, ended: boolean) {
-    const sql = this.sql;
-    const native = stmt.native;
-    const result = new SQLResultArray();
-    if (this.runCount !== -1) {
-      native.iterateEnd(this.runCount);
-    }
-    if (ended) {
-      native.$runTail(sql);
-    }
-    this.stmt = null;
-    this.adapter.openCursors.delete(this);
-    stmt.finalize();
-    result.affectedRows = 0;
-    result.command = firstKeyword(sql);
-    return result;
-  }
 }
 
 /** What the adapter reads of the options that `parseOptions()` made. */
@@ -322,8 +143,8 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
   private inBegin: boolean = false;
   private waitingBegins: OnConnected<Database>[] = [];
   private closeHandlers: Set<(err: Error) => void> = new Set();
-  /// The cursors whose statement is on a row.
-  public readonly openCursors: Set<SQLiteQueryHandle> = new Set();
+  /// The cursors whose statement is on a row. null: there has been none.
+  public openCursors: Set<{ abort(err: Error): void }> | null = null;
 
   constructor(connectionInfo: DefinedSQLiteOptions) {
     super();
@@ -361,7 +182,11 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
     }
   }
 
-  createQueryHandle(sql: string, values: unknown[] | Record<string, unknown>): SQLiteQueryHandle {
+  createQueryHandle(sql: string, values: unknown[] | Record<string, unknown>, flags: number): SQLiteQueryHandle {
+    if (flags & SQLQueryFlags.cursor) {
+      const { SQLiteCursorHandle } = require("internal/sql/cursor") as typeof import("./cursor").default;
+      return new SQLiteCursorHandle(sql, values, this);
+    }
     return new SQLiteQueryHandle(sql, values, this);
   }
   error(code: string, message: string) {
@@ -417,8 +242,10 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
 
     this.storedError = new Error("Connection closed");
 
-    for (const cursor of Array.from(this.openCursors)) {
-      cursor.abort(this.connectionClosedError());
+    if (this.openCursors !== null) {
+      for (const cursor of Array.from(this.openCursors)) {
+        cursor.abort(this.connectionClosedError());
+      }
     }
 
     if (this.db) {
@@ -494,4 +321,6 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
 
 export default {
   SQLiteAdapter,
+  SQLiteQueryHandle,
+  toSQLiteError,
 };

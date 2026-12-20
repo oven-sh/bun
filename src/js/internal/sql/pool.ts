@@ -3,7 +3,7 @@ import type { Query as QueryType } from "./query";
 import type { ArrayType, DatabaseAdapter, SQLArrayParameter, TransactionCommands } from "./shared";
 
 type SQLResultArray<T> = import("./shared").SQLResultArray<T>;
-type Cursor = import("./query").Cursor;
+type Cursor = import("./cursor").Cursor;
 type AsyncContext = import("../../node/async_hooks").Frame | undefined;
 
 const {

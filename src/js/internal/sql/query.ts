@@ -1,6 +1,6 @@
 import type { DatabaseAdapter, SQLHelper } from "./shared.ts";
 
-type SQLResultArray = import("./shared").SQLResultArray<unknown>;
+type Cursor = import("./cursor").Cursor;
 
 const _resolve = Symbol("resolve");
 const _reject = Symbol("reject");
@@ -17,8 +17,6 @@ const _settled = Symbol("settled");
 const _stream = Symbol("stream");
 
 const PublicPromise = Promise;
-const AsyncContextFrame = require("internal/async_context_frame");
-const { validateInteger } = require("internal/validators");
 
 /// `sql.CLOSE`: what the callback of a cursor returns to end the result early.
 const CLOSE = Symbol("sql.CLOSE");
@@ -27,20 +25,11 @@ export interface BaseQueryHandle<Connection> {
   cancel?(): void;
   setMode(mode: SQLQueryResultMode): void;
   run(connection: Connection, query: Query<any, any>): void | Promise<void>;
-  /// Before run(): the rows are read in batches, and the first one has `rows` rows. The batches go to the Cursor
-  /// of the query, each after a cursorRead() but the first, and a result ends with the rows that it has left.
-  setCursor(rows: number): void;
-  cursorRead(rows: number): void;
-  /// No more rows are wanted. `exclusive`: no other query waits for the connection, which may close instead of
-  /// reading the rest. The query still ends as it would have.
-  cursorClose(exclusive: boolean): void;
-  /// PostgreSQL: whether the server has the query of a cursor. See SQLDialect.cursorCancelledError().
-  readonly cursorSent?: boolean;
 }
 
 export type QueryHandler = (query: Query<any, any>, handle: any) => unknown;
 
-export type { Cursor, Query, SQLQueryResultMode };
+export type { Query, SQLQueryResultMode };
 export type QueryStrings = string | TemplateStringsArray | SQLHelper<any> | Query<any, any>;
 class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   public [_resolve]: (value: T) => void;
@@ -327,7 +316,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
       throw this[_adapter].notTaggedCallError();
     }
     // The most that an Execute of PostgreSQL can ask for.
-    validateInteger(rows, "rows", 1, 2 ** 31 - 1);
+    require("internal/validators").validateInteger(rows, "rows", 1, 2 ** 31 - 1);
     if (fn !== undefined && !$isCallable(fn)) {
       throw $ERR_INVALID_ARG_TYPE("fn", "function", fn);
     }
@@ -338,6 +327,8 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
       throw $ERR_INVALID_STATE("The query has a stream or a cursor already");
     }
     this[_flags] |= SQLQueryFlags.cursor;
+    // What only a cursor needs is a module of its own: a program without one does not load it.
+    const { Cursor, CursorIterator } = require("internal/sql/cursor") as typeof import("./cursor").default;
     const cursor = new Cursor(this, rows as number, fn);
     return fn !== undefined ? this : new CursorIterator(cursor);
   }
@@ -367,282 +358,6 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     // execute(), nobody has to handle it. What `onFinally` throws is the caller's own, and the mark is not reached.
     const result = super.finally(() => PublicPromise.$resolve(onFinally()).$then(() => $pokePromiseAsHandled(result)));
     return result;
-  }
-}
-
-/// What is behind query.cursor(). The handle of the query reads a batch when it is asked for one and gives it to
-/// batch(). The query settles when the server has nothing more to say of it: end() or fail().
-class Cursor {
-  query: Query<any, any>;
-  rows: number;
-  handle: BaseQueryHandle<any> | null = null;
-  /// Gets every batch. What it returns is awaited before the next batch is asked for, and CLOSE there asks for none.
-  sink: (rows: any[]) => unknown;
-  /// Of the caller of cursor(): a batch arrives from a socket event, which has none.
-  context = AsyncContextFrame.current();
-  /// The connection is the query's alone, see BaseQueryHandle.cursorClose().
-  exclusive = false;
-  /// `sink` has a batch and has not answered.
-  busy = false;
-  /// The consumer wants no more rows.
-  closed = false;
-  /// The server has no more rows.
-  ended = false;
-  settled = false;
-  /// What the query rejects with once it has ended.
-  failure: { error: unknown } | null = null;
-  /// What the last result said of itself: the query resolves with it.
-  result: SQLResultArray | null = null;
-  /// How many rows `sink` got.
-  count = 0;
-
-  // Of a CursorIterator. It is referenced from here only while a next() waits: one that is dropped closes the cursor.
-  iterated: boolean;
-  started = false;
-  done = false;
-  waiting: PromiseWithResolvers<IteratorResult<any[], undefined>> | null = null;
-  iterator: CursorIterator | null = null;
-  /// Answers `sink` for the batch that the iterator gave out.
-  release: ((answer?: typeof CLOSE) => void) | null = null;
-  /// What the query failed with while nobody waited. The next next() rejects with it.
-  error: { error: unknown } | null = null;
-
-  #answered = this.answered.bind(this);
-  #threw = this.threw.bind(this);
-
-  constructor(query: Query<any, any>, rows: number, sink: ((rows: any[]) => unknown) | undefined) {
-    this.query = query;
-    this.rows = rows;
-    this.iterated = sink === undefined;
-    this.sink = sink ?? nextOfIterator.bind(this);
-    query[_stream] = this;
-  }
-
-  awaitsIterator() {
-    return this.iterated && !this.started;
-  }
-
-  attach(handle: BaseQueryHandle<any>) {
-    this.handle = handle;
-    handle.setCursor(this.rows);
-  }
-
-  /// The query is cancelled, or what it was made on ends.
-  abandon(why: string) {
-    if (!this.closed) {
-      const sent = this.count > 0 || this.ended || this.handle?.cursorSent === true;
-      this.failure ??= { error: this.query[_adapter].cursorCancelledError(why, sent) };
-      this.close();
-    }
-  }
-
-  close() {
-    if (this.closed || this.ended) {
-      return;
-    }
-    this.closed = true;
-    const query = this.query;
-    if (query.active) {
-      this.handle!.cursorClose(this.exclusive);
-    } else if (query[_queryStatus] & SQLQueryStatus.executed) {
-      // It waits for a connection or for its text.
-      query.cancel();
-    }
-  }
-
-  batch(rows: any[]) {
-    if (this.settled) {
-      return;
-    }
-    // It was on its way when the consumer left. The server may wait for the next question.
-    if (this.closed) {
-      return this.handle!.cursorClose(this.exclusive);
-    }
-    this.busy = true;
-    this.count += (rows as SQLResultArray).count = rows.length;
-    let answer: unknown;
-    try {
-      answer = AsyncContextFrame.run(this.context, this.sink, undefined, rows);
-    } catch (error) {
-      return this.threw(error);
-    }
-    PublicPromise.$resolve(answer).$then(this.#answered, this.#threw);
-  }
-
-  answered(answer: unknown) {
-    this.busy = false;
-    if (this.ended) {
-      this.#settle();
-    } else if (answer === CLOSE) {
-      this.close();
-    } else if (!this.closed) {
-      this.handle!.cursorRead(this.rows);
-    }
-  }
-
-  threw(error: unknown) {
-    this.busy = false;
-    this.failure ??= { error };
-    if (this.ended) {
-      this.#settle();
-    } else {
-      this.close();
-    }
-  }
-
-  /// `result`: without rows. They went to batch().
-  end(result: SQLResultArray | null) {
-    this.result = result;
-    this.ended = true;
-    // What a consumer that was told to leave makes of its last batch is not waited for.
-    if (!this.busy || this.closed) {
-      this.#settle();
-    }
-  }
-
-  fail(error: unknown) {
-    // How the rest of the result went is nothing to a consumer that left.
-    if (!this.closed) {
-      this.failure ??= { error };
-    }
-    this.ended = true;
-    this.#settle();
-  }
-
-  #settle() {
-    if (this.settled) {
-      return;
-    }
-    this.settled = true;
-    const { query, failure } = this;
-    if (failure !== null) {
-      return query.reject(failure.error as Error);
-    }
-    let result = this.result;
-    if (result === null) {
-      // The consumer left before the server said what it says at the end of a result.
-      result = this.result = new (require("internal/sql/shared").SQLResultArray)() as SQLResultArray;
-      result.affectedRows = 0;
-    }
-    // Of a statement without rows, the adapter has the count.
-    if (this.count > 0 || result.count === null) {
-      result.count = this.count;
-    }
-    query.resolve(result);
-  }
-}
-
-/// `sink` of a cursor without a callback. A next() waits: it is what asked for the batch.
-function nextOfIterator(this: Cursor, rows: any[]) {
-  const waiting = this.waiting;
-  if (waiting === null) {
-    return CLOSE;
-  }
-  this.waiting = this.iterator = null;
-  const held = PublicPromise.withResolvers<typeof CLOSE | undefined>();
-  this.release = held.resolve;
-  waiting.resolve({ value: rows, done: false });
-  return held.promise;
-}
-
-function onIterated(this: Cursor) {
-  this.done = true;
-  const waiting = this.waiting;
-  if (waiting !== null) {
-    this.waiting = this.iterator = null;
-    waiting.resolve({ value: undefined, done: true });
-  }
-}
-
-function onIterationFailed(this: Cursor, error: unknown) {
-  // The query that close() cancels had not reached a connection.
-  if (this.closed && this.failure === null) {
-    return onIterated.$call(this);
-  }
-  this.done = true;
-  const waiting = this.waiting;
-  if (waiting !== null) {
-    this.waiting = this.iterator = null;
-    waiting.reject(error);
-  } else {
-    this.error = { error };
-  }
-}
-
-function leaveIteration(cursor: Cursor) {
-  if (!cursor.started || cursor.done) {
-    return false;
-  }
-  cursor.done = true;
-  const release = cursor.release;
-  if (release !== null) {
-    cursor.release = null;
-    release(CLOSE);
-  } else {
-    cursor.close();
-  }
-  return true;
-}
-
-function returned(value: unknown): IteratorResult<any[], unknown> {
-  return { value, done: true };
-}
-
-let droppedIterators: FinalizationRegistry<Cursor> | undefined;
-
-/// What query.cursor(rows) returns.
-class CursorIterator {
-  #cursor: Cursor;
-
-  constructor(cursor: Cursor) {
-    this.#cursor = cursor;
-    (droppedIterators ??= new FinalizationRegistry(leaveIteration)).register(this, cursor);
-  }
-
-  [Symbol.asyncIterator]() {
-    return this;
-  }
-
-  next(): Promise<IteratorResult<any[], undefined>> {
-    const cursor = this.#cursor;
-    const error = cursor.error;
-    if (error !== null) {
-      cursor.error = null;
-      return PublicPromise.$reject(error.error);
-    }
-    if (cursor.done) {
-      return PublicPromise.$resolve({ value: undefined, done: true });
-    }
-    if (cursor.waiting !== null) {
-      return PublicPromise.$reject(
-        $ERR_INVALID_STATE("next() was called before the batch of the call before it arrived"),
-      );
-    }
-    const waiting = (cursor.waiting = PublicPromise.withResolvers());
-    // The connection keeps the cursor: a next() that waits is not one that was dropped.
-    cursor.iterator = this;
-    const release = cursor.release;
-    if (release !== null) {
-      cursor.release = null;
-      release();
-    } else if (!cursor.started) {
-      cursor.started = true;
-      const query = cursor.query;
-      query.$then(onIterated.bind(cursor), onIterationFailed.bind(cursor));
-      query.execute();
-    }
-    return waiting.promise;
-  }
-
-  /// Settles when the connection can run the next query.
-  return(value?: unknown): Promise<IteratorResult<any[], unknown>> {
-    const cursor = this.#cursor;
-    if (!leaveIteration(cursor)) {
-      cursor.done = true;
-      return PublicPromise.$resolve({ value, done: true });
-    }
-    const left = returned.bind(undefined, value);
-    return cursor.query.$then(left, left);
   }
 }
 
@@ -710,5 +425,6 @@ export default {
     _results,
     _waiter,
     _stream,
+    _adapter,
   },
 };

@@ -935,9 +935,11 @@ declare namespace $Node {
     /** The next row of the run `runCount`, or `null` after the last one. */
     iterateNext(runCount: number): Row | null;
     iterateEnd(runCount: number): void;
-    /** iterate() and iterateNext() with each row as values() has it, or as raw() does. */
-    $iterateArray(bindings: SQLBindings | undefined, raw: boolean): SQLValue[] | (Uint8Array | null)[] | null;
-    $iterateArrayNext(runCount: number, raw: boolean): SQLValue[] | (Uint8Array | null)[] | null;
+    /**
+     * iterate() with `bindings` and iterateNext() with the number of the run, and each row as values() has it, or
+     * as raw() does.
+     */
+    $iterateArray(run: SQLBindings | number | undefined, raw: boolean): SQLValue[] | (Uint8Array | null)[] | null;
     readonly runCount: number;
     /** Rows get the prototype of `Class`. */
     as(Class: (new (...args: any[]) => unknown) | undefined): void;

@@ -1,5 +1,5 @@
 import type { NativeCreateConnection, NativeCreateQuery } from "./pool";
-import type { Cursor, Query } from "./query";
+import type { Query } from "./query";
 import type { ArrayType, SQLStatementDescription, TransactionCommands } from "./shared";
 
 type SQLArrayParameter = import("./shared").SQLArrayParameter;
@@ -195,7 +195,8 @@ function getArrayType(typeNameOrID: number | ArrayType | undefined): ArrayType |
 initPostgres(
   function onResolvePostgresQuery(query, result, commandTag, count, is_last, statement) {
     if (query[_flags] & SQLQueryFlags.cursor) {
-      return onPostgresCursor(query, result, commandTag, count, is_last, statement);
+      const { onPostgresResult } = require("internal/sql/cursor") as typeof import("./cursor").default;
+      return onPostgresResult(cmds, query, result, commandTag, count, is_last, statement);
     }
     if (is_last) {
       query.resolve(query[_results]);
@@ -223,47 +224,6 @@ initPostgres(
   onRejectQuery,
   arrayLiteral,
 );
-
-/// For a query with a cursor. The native query gives the batch that an Execute of its portal asked for as `result`,
-/// with no argument behind it. The rows that the portal ends with come with the arguments of
-/// onResolvePostgresQuery(), and the end of the query does.
-function onPostgresCursor(
-  query: Query<any, any>,
-  result: SQLResultArray<unknown>,
-  commandTag?: string | number,
-  count?: number,
-  is_last?: boolean,
-  statement?: SQLStatementDescription | number | null,
-) {
-  const cursor = query[_stream] as unknown as Cursor;
-  if (is_last) {
-    return cursor.end(cursor.result);
-  }
-  // For the rows that follow.
-  query[_handle].setPendingValue(new SQLResultArray());
-  if (commandTag === undefined) {
-    return cursor.batch(result);
-  }
-  const summary = new SQLResultArray();
-  if (typeof commandTag === "string") {
-    if (commandTag.length > 0) {
-      summary.command = commandTag;
-    }
-    summary.affectedRows = 0;
-  } else {
-    summary.command = cmds[commandTag];
-    // The tag of a portal counts the rows of its last Execute. A statement that writes returns a row for each
-    // row that it wrote, or none.
-    const returned = cursor.count + result.length;
-    summary.affectedRows = commandTag >= 1 && commandTag <= 4 ? returned || count! : 0;
-  }
-  summary.count = count || 0;
-  SQLResultArray.describe(summary, query[_handle], statement!);
-  cursor.result = summary;
-  if (result.length > 0) {
-    cursor.batch(result);
-  }
-}
 
 interface PostgresDotZig {
   init: (

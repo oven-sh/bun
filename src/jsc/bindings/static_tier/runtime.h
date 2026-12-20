@@ -477,6 +477,7 @@ BEGIN_UNSANITIZED
 #include "tracing.h"
 #include "weak.h"
 #include "idle.h"
+#include "mortal.h"
 #include "census.h"
 #include "doubts.h"
 #include "fences.h"

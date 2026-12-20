@@ -290,13 +290,13 @@ export class Emitter {
 
   // Values
 
-  protected literal(value: unknown): Value {
+  protected literal(value: unknown, isFirstValue = false): Value {
     const type = this.plan.inference.typeOf(value);
     const rep = this.plan.rep(type);
     if (rep === "i64" || rep === "B")
       return { code: shaped(rep, kind => constant(kind, +(value as number))), rep, type };
     if (typeof value === "number") return { code: convert(constant("d", value), "f64", rep), rep, type };
-    const address = int(this.image.address(value));
+    const address = int(isFirstValue ? this.image.storedAddress(value) : this.image.address(value));
     return { code: STRUCTS.has(rep) ? load(place(rep, address, 0, "constant")) : address, rep, type };
   }
   protected typed(code: Node, type: Type, rep = this.plan.rep(type)): Value {
@@ -329,7 +329,12 @@ export class Emitter {
   protected hasVariable(v: Instr) {
     return !isNever(v.type) && !constantOf(v.type) && v.op !== "const" && !this.ownership.isRaw(v);
   }
+  /** An empty object of the build has a class to itself. It may be the first node of a queue, and would never die as a constant. */
+  #avoidsConstant(type: Type) {
+    return !!constantOf(type) && type.cls[0]?.literalKeys?.length === 0 && this.plan.rep(type) === "P";
+  }
   protected narrow(v: Value, type: Type): Value {
+    if (v.rep === "P" && this.#avoidsConstant(type)) return { code: v.code, rep: "P", type };
     return v.rep === "P" && this.plan.valueClass(type) ? v : this.typed(v.code, type, v.rep);
   }
   #isSpecial(v: Value, code: number) {
@@ -1423,6 +1428,7 @@ export class Emitter {
     );
   }
   #holder(receiver: Value, { object, via }: { object?: unknown; via?: Field }): Value {
+    if (object && object === receiver.type.only && this.#avoidsConstant(receiver.type)) return receiver;
     return object !== undefined ? this.literal(object) : via ? this.#loadField(receiver, via) : receiver;
   }
   #steps(arm: Arm, object: Value, [step, ...rest]: Step[]): Code {
@@ -2398,7 +2404,8 @@ export class Emitter {
     define("uncaught", [], [store(this.throwing, NO), withReserve(report), native("sys_exit", 1)]);
     for (const { at } of stored) image.holds(Number(at.base.x), at.rep);
     const [main] = this.#invoke(roots.main, []);
-    define("set_globals", [], stored.map(({ g, at }) => g.initialized && store(at, as(this.literal(g.value), at.rep))));
+    const stores = stored.map(({ g, at }) => g.initialized && store(at, as(this.literal(g.value, true), at.rep)));
+    define("set_globals", [], stores);
     define("run", [], [
       [...snapshot.unset].map(name => native("assume_unset", image.address(name))),
       main,

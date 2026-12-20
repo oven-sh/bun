@@ -38,6 +38,8 @@ const maskFor = (count: number) => 2 ** Math.ceil(Math.log2(3 * count + 1)) - 1;
 
 /** What a word of the image may ever hold. As in tracing.h. */
 const [NO_REFERENCE, LOW_HALF] = [1, 2];
+/** As in mortal.h. */
+const [OBJECT, STORAGE, BYTES] = [0, 1, 2];
 
 /** Stands for an object that is in the image already. */
 export class Address {
@@ -62,6 +64,12 @@ export class Image {
   #addresses = new Map<unknown, number>();
   #pending: unknown[] = [];
   #last: [at: number, value: string][] = [];
+  /** By address, the second word of each `ImagePiece`. */
+  #pieces = new Map<number, number>();
+  #hasPieces = false;
+  #lastBytes = 0;
+  #endsWithObject = false;
+  #isFinished = false;
   objects: [{ kind: string }, number][] = [];
   plan!: Plan;
 
@@ -71,7 +79,11 @@ export class Image {
       this.#buffer.set(from.bytes, this.reserve(from.bytes.length) - IMAGE);
       this.#kinds.set(from.kinds);
       [this.#addresses, this.objects] = [from.strings, from.objects];
-    } else this.plan = from;
+    } else {
+      const { snapshot } = (this.plan = from).inference;
+      // The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target.
+      this.#hasPieces = !snapshot.parts && !["WeakRef", "FinalizationRegistry"].some(name => snapshot.words.has(name));
+    }
     // runtime.h finds these by position.
     for (let code = 0; code < 256; code++) this.address(String.fromCharCode(code));
     for (const text of ["", "undefined", "null", "false", "true"]) this.address(text);
@@ -93,7 +105,26 @@ export class Image {
     const at = this.#size;
     this.#size += 4 * Math.ceil(bytes / 4);
     if (this.#size > IMAGE_LIMIT - 2 * SEGMENT) throw new NeedsRunTime("this much data");
+    this.#endsWithObject = false;
     return IMAGE + at;
+  }
+  /** Reserves what mortal.h may clear once no word in use points into it. */
+  protected piece(bytes: number, kind = STORAGE): number {
+    if (!bytes || !this.#hasPieces) return this.reserve(bytes);
+    // A pointer to the end of a list, as that of an empty one, would keep this.
+    if (!this.#endsWithObject) this.reserve(4);
+    const at = this.reserve(bytes);
+    this.#pieces.set(at, ((IMAGE + this.#size - at) << 2) | kind);
+    this.#endsWithObject = kind === OBJECT;
+    return at;
+  }
+  /** Reserves what has no references. Among many strings, some hash would pass for one. */
+  #reserveBytes(bytes: number): number {
+    const at = this.reserve(bytes);
+    if (!bytes || !this.#hasPieces) return at;
+    if (this.#lastBytes + ((this.#pieces.get(this.#lastBytes) ?? 0) >> 2) !== at) this.#lastBytes = at;
+    this.#pieces.set(this.#lastBytes, ((IMAGE + this.#size - this.#lastBytes) << 2) | BYTES);
+    return at;
   }
   words(at: number, ...words: number[]) {
     words.forEach((word, n) => this.#view.setUint32(at - IMAGE + 4 * n, word, true));
@@ -118,7 +149,7 @@ export class Image {
     return at;
   }
 
-  /** As `array`, for what never gets an address of the heap. */
+  /** As `array`, for what never has an address of the heap or of a `piece`. */
   numbers(words: ArrayLike<number>): number {
     return this.holdsNumbers(this.array(words), 4 * words.length);
   }
@@ -148,7 +179,15 @@ export class Image {
     return this.#sets.get(`${words}`)!;
   }
 
+  /** For any use, such as a constant in code. The object then never dies. */
   address(value: any): number {
+    const at = this.storedAddress(value);
+    if (typeof value === "object" && this.#pieces.delete(at) && this.#isFinished)
+      throw new Error("internal error: an object has become a constant too late");
+    return at;
+  }
+  /** Only for a word of the image, or for the first value of a variable. */
+  storedAddress(value: any): number {
     if (value instanceof Address) return value.at;
     if (typeof value !== "string" && special(value) >= 0) return special(value);
     let at = this.#addresses.get(value);
@@ -156,11 +195,13 @@ export class Image {
     if (typeof value === "string") {
       const wide = +/[^\0-\xff]/.test(value);
       const size = 16 + (((value.length << wide) + 3) & -4);
-      at = this.holdsNumbers(this.reserve(size), size);
+      at = this.holdsNumbers(this.#reserveBytes(size), size);
       this.words(at, IMMORTAL | STRING_TAG, value.length, at + 16, wide);
     } else {
       const c = this.plan.inference.objects.get(value);
-      at = this.reserve(c ? this.plan.layout(c).size : 4);
+      const size = c ? this.plan.layout(c).size : 4;
+      const mayDie = (c?.kind === "object" || c?.kind === "array") && !this.plan.inference.snapshot.paths.has(value);
+      at = mayDie ? this.piece(size, this.plan.values.has(c) ? STORAGE : OBJECT) : this.reserve(size);
       if (!c || !this.plan.values.has(c)) this.holdsNumbers(at, 4);
       // Without a class, it is a symbol that only ever appears as a key.
       c ? this.#pending.push(value) : this.words(at, IMMORTAL);
@@ -182,9 +223,9 @@ export class Image {
     switch (rep) {
       case "R":
       case "P":
-        return this.words(at, this.address(value));
+        return this.words(at, this.storedAddress(value));
       case "V":
-        if (typeof value !== "number") return this.words(at, this.address(value));
+        if (typeof value !== "number") return this.words(at, this.storedAddress(value));
         view.setFloat64(offset, value, true);
         return this.words(at + 4, view.getUint32(offset + 4, true) + 1);
       case "N":
@@ -222,7 +263,7 @@ export class Image {
     if (attributes && flags.length)
       this.words(at + attributes, this.array([flags.length / 3, flags.length / 3, 0, -1, -1, ...flags]));
     if (!entries.length) return;
-    const side = this.reserve(20 + 12 * entries.length);
+    const side = this.piece(20 + 12 * entries.length);
     this.words(at + table, side);
     this.words(side, entries.length, entries.length, 0, -1, -1);
     entries.forEach(([key, d], n) => {
@@ -236,7 +277,7 @@ export class Image {
 
   #bytes(buffer: ArrayBufferLike): number {
     if (!this.#buffers.has(buffer)) {
-      this.#buffers.set(buffer, this.holdsNumbers(this.reserve(buffer.byteLength), buffer.byteLength));
+      this.#buffers.set(buffer, this.holdsNumbers(this.#reserveBytes(buffer.byteLength), buffer.byteLength));
       new Uint8Array(this.#view.buffer).set(new Uint8Array(buffer), this.#buffers.get(buffer)! - IMAGE);
     }
     return this.#buffers.get(buffer)!;
@@ -263,7 +304,7 @@ export class Image {
     const { plan } = this;
     const views: Uint8Array[] = [];
     for (const object of this.#unwritten()) {
-      const at = this.address(object);
+      const at = this.storedAddress(object);
       const c = plan.inference.objects.get(object)!;
       this.writeProperties(at, c, object);
       if (plan.values.has(c)) continue;
@@ -273,7 +314,8 @@ export class Image {
       if (c.kind !== "array") continue;
       const rep = plan.elementRep(c);
       const size = plan.sizeOf(rep);
-      const data = this.reserve(object.length * size);
+      const isNumeric = /^(B|N|N32|i32|i64|f64)$/.test(rep);
+      const data = isNumeric ? this.#reserveBytes(object.length * size) : this.piece(object.length * size);
       this.words(at + 4, object.length, data, object.length * 4);
       for (let n = 0; n < object.length; n++)
         this.write(data + n * size, rep, Object.hasOwn(object, n) ? object[n] : HOLE);
@@ -314,6 +356,8 @@ export class Image {
     const [rare_atoms, rare_atom_mask] = rare.length ? tableOf(rare) : [0, 0];
     this.objects.sort(([a], [b]) => +(b.kind === "symbol") - +(a.kind === "symbol"));
     const objects = this.array([...this.objects.map(([, at]) => at), 0]);
+    const pieces = this.array([...this.#pieces].flat());
+    this.#isFinished = true;
     return {
       data: new Uint8Array(this.#view.buffer, 0, (this.#size + 32 + SEGMENT) & -SEGMENT),
       atoms,
@@ -323,6 +367,8 @@ export class Image {
       rare_atoms,
       rare_atom_mask,
       objects,
+      pieces,
+      piece_count: this.#pieces.size,
     };
   }
 }

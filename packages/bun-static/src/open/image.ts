@@ -91,8 +91,7 @@ export class ShapedImage extends Image {
     const at = this.#shapes.get(text)!;
     return { at, flags, words, isOfLiteral: !!this.slice(at + 30, at + 31)[0] };
   }
-  values(values: unknown[]): number {
-    const at = this.reserve(8 * values.length);
+  values(values: unknown[], at = this.reserve(8 * values.length)): number {
     values.forEach((value, n) => this.write(at + 8 * n, "V", value));
     return at;
   }
@@ -235,7 +234,8 @@ export class OpenImage extends ShapedImage {
         },
       ]);
     }
-    const slots = this.values(properties.map(([key, d]) => (key === PATH ? undefined : d.value)));
+    const values = properties.map(([key, d]) => (key === PATH ? undefined : d.value));
+    const slots = this.values(values, this.piece(8 * values.length));
     properties.forEach(([key, d], n) => {
       if (key === PATH) this.writeLast(slots + 8 * n, d.value);
       if ("value" in d) return;

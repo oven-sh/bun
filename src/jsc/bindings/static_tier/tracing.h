@@ -213,6 +213,18 @@ static struct { i64 debt, gain; } sifting[2];
 // The number of lists, then each with its length in front, and then pairs of a slot and a list. An item below the heap is the number of a list.
 static Vector remains;
 OUTLINE void leave_remains(void);
+// Texts, hashes and numbers share the cards of the image with references. They last, so each would keep whatever gets its address, for good.
+// What src/image.ts says of each word has two bits. The low half of a value is a reference if the other half is 0.
+INLINE B is_number(P at) {
+  enum { NO_REFERENCE = 1, LOW_HALF };
+  u64 offset = (u64)at - IMAGE;
+  if (offset >= program.data_size || !program.word_kinds) return false;
+  u32 kind = notes[program.word_kinds + offset / 16] >> offset % 16 / 2 & 3;
+  return kind == NO_REFERENCE || (kind == LOW_HALF && UNTYPED(u32, at + 4));
+}
+// See mortal.h.
+OUTLINE void clear_dead_pieces(void);
+static B was_full, has_cleared_pieces;
 struct Marker {
   // What is collected. All else counts as marked.
   u32 low, size;
@@ -629,17 +641,8 @@ struct Marker {
     for (R* o = (R*)R_P(program.objects); entry != P_R(a) && *o; o++) if (*o == P_R(a)) entry = *o;
     return entry == P_R(a) ? (void)(*top++ = entry) : found.append(cell), entry == P_R(a);
   }
-  // Texts, hashes and numbers share the cards of the image with references. They last, so each would keep whatever gets its address, for good.
-  // What src/image.ts says of each word has two bits. The low half of a value is a reference if the other half is 0.
-  B is_number(P at) {
-    enum { NO_REFERENCE = 1, LOW_HALF };
-    u64 offset = (u64)at - IMAGE;
-    if (offset >= program.data_size || !program.word_kinds || !is_thorough()) return false;
-    u32 kind = notes[program.word_kinds + offset / 16] >> offset % 16 / 2 & 3;
-    return kind == NO_REFERENCE || (kind == LOW_HALF && UNTYPED(u32, at + 4));
-  }
   void scan_words(P from, P to) {
-    each_word(from, to, [&](R word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !is_number(at)) found.append(word); });
+    each_word(from, to, [&](R word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at))) found.append(word); });
   }
   void scan_card(u32 from) {
     work += 32;
@@ -760,7 +763,7 @@ struct Marker {
   }
 };
 
-static void mark_bridge(Marker& m) {
+static void mark_bridge(auto& m) {
   auto guess = [&](P p) { if (m.is_inside(P_V(p))) m.guess(P_R(p)); };
   for (auto& item : BRIDGE.outgoing) guess(item.pointer);
   for (u64 n = BRIDGE.taken; n < BRIDGE.incoming.size(); n++) guess(BRIDGE.incoming[n].pointer);
@@ -814,8 +817,9 @@ static void mark_fixed_objects(Marker& m) {
     return std::ranges::any_of(OUTLINE_OF(o).tables, [&](u32 at) { return at && UNTYPED(R, o + at) && is_much(UNTYPED(R, o + at), TABLE((TableRef*)(o + at))->length); });
   };
   // This takes the place of guesses that do not count as work. If it did, the heap would get more room.
+  // One that mortal.h has cleared has no header.
   for (R* o = (R*)R_P(program.objects); *o; o++)
-    if (m.work++; (was_written(*o) || was_written(*o + 28)) && !has_much_in_image(R_P(*o))) *m.top++ = *o, m.work -= 32;
+    if (m.work++; (was_written(*o) || was_written(*o + 28)) && HEADER(R_P(*o)) && !has_much_in_image(R_P(*o))) *m.top++ = *o, m.work -= 32;
   for (u64 at = 0; at < symbol_bytes; at += 16) if (*m.top++ = P_R(NEW_SYMBOLS + at); at % PAGE == 0) m.drain();
 }
 static void mark_roots(Marker& m) {
@@ -1021,7 +1025,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason);
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
   plan_collection(m, usage), debt = i64_max(debt - (i64)m.work / 16, 0);
-  is_collecting = false;
+  is_collecting = false, was_full = !m.is_young();
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release();
   if (has_many_dirty_pages()) purge();
@@ -1031,7 +1035,9 @@ OUTLINE void collect(u32 reason) {
   if (is_collecting || (u64)__builtin_frame_address(0) >= HEAP) return;
   __builtin_unwind_init();
   int error = errno;
+  if (has_cleared_pieces) reason |= FULLY;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
+  if (program.piece_count && !has_finished) clear_dead_pieces();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
   errno = error;
 }

@@ -18,6 +18,13 @@ function liveWords(...lines: string[]) {
   return [...live].filter((_, n) => n && n % 2 === 0).map(bits => words.filter(word => (bits >> word) & 1).length);
 }
 
+async function runIn(cwd: string, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  return stdout.split("\n");
+}
+
 describe.concurrent.skipIf(!hasTier)("stale words", () => {
   test("a list is needed from its first store to its last call, and any other slot always", () => {
     const around = (slot: string, ...more: string[]) =>
@@ -37,12 +44,7 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     "do not keep what has left a queue: %s",
     async command => {
       using cwd = tempDir("bun-static-stale", {});
-      async function run(...cmd: string[]) {
-        await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, env: bunEnv, stderr: "pipe" });
-        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
-        return stdout.split("\n");
-      }
+      const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
       const [name, ...flags] = command.split(" ");
       const source = join(import.meta.dir, "stale", name);
       await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", ...flags);
@@ -55,6 +57,66 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     600_000,
   );
 });
+
+describe.concurrent.skipIf(!hasTier).each([
+  ["closed", []],
+  ["open", ["--without=closed"]],
+  ["open", ["--without=closed,layouts,parts"]],
+])("the objects of the build: %s %j", (kind, flags) => {
+  const source = join(import.meta.dir, "stale/build.mjs");
+  const QUEUES = ["single", "filled", "several", "map", "table", "empty", "pair", "parent", "ring", "state"];
+  async function build(cwd: string, ...more: string[]) {
+    const lines = await runIn(
+      cwd,
+      bunExe(),
+      join(import.meta.dir, "../cli.ts"),
+      source,
+      "-o",
+      "main",
+      ...flags,
+      ...more,
+    );
+    expect(lines.join()).not.toContain("compiled in parts");
+    expect(lines.join().includes("some objects are dynamic") ? "open" : "closed").toBe(kind);
+  }
+
+  test.skipIf(isASAN)(
+    "keep nothing once they are dead",
+    async () => {
+      using cwd = tempDir("bun-static-stale", {});
+      await build(`${cwd}`);
+      for (const name of QUEUES) {
+        // A stale word keeps a node in a few runs of a hundred.
+        const runs = await Promise.all([1, 2, 3].map(() => runIn(`${cwd}`, "./main", name, "3000000")));
+        const [result, peak] = runs.sort((a, b) => +a[1] - +b[1])[0];
+        expect(result, name).toBe((await runIn(`${cwd}`, bunExe(), source, name, "3000000"))[0]);
+        expect(+peak, name).toBeLessThan(100);
+      }
+    },
+    600_000,
+  );
+
+  test("stay as long as they are in use", async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    await build(`${cwd}`, "--check");
+    for (const name of QUEUES) {
+      const [result] = await runIn(`${cwd}`, "./main", name, "10000");
+      expect(result, name).toBe((await runIn(`${cwd}`, bunExe(), source, name, "10000"))[0]);
+    }
+  }, 600_000);
+});
+
+test.skipIf(!hasTier)(
+  "a field or a variable that only the build uses keeps the target of a weak reference",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/owners.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main");
+    expect(await run("./main")).toEqual(await run(bunExe(), source));
+  },
+  600_000,
+);
 
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });

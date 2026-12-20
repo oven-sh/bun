@@ -310,6 +310,23 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       const imported = await import("node:process");
       stated.on("a", console.log), imported.once("a", console.log), process.emit("a", process.on.length);`,
     ],
+    [
+      "a signal arrives in the engine's loop although process.on is wrapped",
+      "main.mjs",
+      `import { runInThisContext } from "node:vm";
+      for (const [holder, key] of [[process, "on"], [Object.getPrototypeOf(process), "off"]]) {
+        const old = holder[key];
+        holder[key] = function (name, f) {
+          return console.log(key, name), old.call(this, name, f);
+        };
+      }
+      await new Promise(resolve => runInThisContext("setTimeout")(resolve, 1));
+      const timer = setTimeout(() => {}, 1e6);
+      process.on("SIGUSR2", function listener(name) {
+        process.off(name, listener), clearTimeout(timer);
+      });
+      process.kill(process.pid, "SIGUSR2");`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

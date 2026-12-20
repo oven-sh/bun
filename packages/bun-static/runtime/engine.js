@@ -1056,6 +1056,7 @@ function bridge(roots, units, open) {
   const replaced = new WeakMap();
   /** What the engine itself had, where the program has replaced a member of the system library. */
   const firstValues = new WeakMap();
+  const processPrototype = Reflect.getPrototypeOf(process);
   const additions = new WeakMap();
   const callOriginal = (o, name, args) => Reflect.apply(replaced.get(o)?.get(name) ?? o[name], o, args);
   /** See spelled/intl.js. */
@@ -1468,6 +1469,9 @@ function bridge(roots, units, open) {
           Object.keys(SAMPLES).forEach(symbolsOf);
         replaced.getOrInsert(o, new Map()).getOrInsert(key, old);
         if (isStatic(old)) firstValues.getOrInsert(o, new Map()).getOrInsertComputed(key, () => o[key]);
+        // The system library asks `process` for the methods that it inherits.
+        if ((o === process || o === processPrototype) && key in processPrototype)
+          firstValues.getOrInsert(process, new Map()).getOrInsertComputed(key, () => process[key]);
         const isOriginal = () => (key in o && !additions.get(o)?.has(key)) || keyOf(key) !== key;
         if (o === Object.prototype || kept.has(o === globalThis ? (old ?? 0) : isOriginal() && o)) return;
         if (!isOriginal()) additions.getOrInsert(o, new Set()).add(key);

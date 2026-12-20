@@ -109,7 +109,8 @@ pub struct TranspileSettings {
 pub(in crate::resolve) struct CodeConfig<'h> {
     pub base_url: Option<&'h [u8]>,
     paths: &'h [(&'h [u8], &'h [&'h [u8]])],
-    paths_directory: &'h [u8],
+    /// A substitution that covers all of this directory is too broad to list.
+    listing_boundary: &'h [u8],
     pub settings: &'h TranspileSettings,
 }
 
@@ -137,8 +138,19 @@ impl<'h> CodeConfig<'h> {
             let names_folder = !is_inside(start, strings::without_trailing_slash(&root));
             names_folder.then_some(ConfiguredName::Below { written, directory })
         };
+        // Of the patterns that match, only the one with the most text before its "*" is tried.
+        let certain_match_len = (self.paths.iter())
+            .filter_map(|it| it.0.strip_suffix(b"*"))
+            .filter(|written| prefix.starts_with(written))
+            .map(<[u8]>::len)
+            .max()
+            .unwrap_or(0);
         let mut names = Vec::new();
         for &(key, substitutions) in self.paths.iter().filter(|it| can_match(it.0, prefix)) {
+            if strings::index_of_char_usize(key, b'*').is_some_and(|star| star < certain_match_len)
+            {
+                continue;
+            }
             let Some(written) = key.strip_suffix(b"*") else {
                 if strings::contains_char(key, b'*') {
                     return None;
@@ -148,7 +160,7 @@ impl<'h> CodeConfig<'h> {
             };
             for &substitution in substitutions {
                 let directory = substitution.strip_suffix(b"/*")?;
-                names.push(below(written, directory, self.paths_directory)?);
+                names.push(below(written, directory, self.listing_boundary)?);
             }
         }
         if let Some(base_url) = self.base_url {
@@ -245,6 +257,7 @@ impl JsxFields {
 struct ParsedConfig {
     extends: Option<Vec<u8>>,
     base_url: Option<Vec<u8>>,
+    /// Whether the file with `paths` has a "baseUrl", even an empty one.
     states_base_url: bool,
     paths: Option<Paths>,
     paths_directory: Vec<u8>,
@@ -276,7 +289,7 @@ impl ParsedConfig {
         ParsedConfig {
             extends,
             paths: paths.map(|entries| parse_paths(entries, config_dir)),
-            paths_directory: config_dir.to_vec(),
+            paths_directory: base_url.clone().unwrap_or_else(|| config_dir.to_vec()),
             base_url,
             states_base_url: written_base_url.is_some(),
             jsx: JsxFields::parse(options),
@@ -290,10 +303,10 @@ impl ParsedConfig {
     fn inherit(&mut self, parent: ParsedConfig) {
         self.extends = parent.extends;
         self.base_url = self.base_url.take().or(parent.base_url);
-        self.states_base_url |= parent.states_base_url;
         if self.paths.is_none() {
             self.paths = parent.paths;
             self.paths_directory = parent.paths_directory;
+            self.states_base_url = parent.states_base_url;
         }
         self.jsx.inherit(parent.jsx);
         self.emits_decorator_metadata = self
@@ -306,13 +319,13 @@ impl ParsedConfig {
         self.use_define_for_class_fields = self.use_define_for_class_fields.or(use_define);
     }
 
-    fn apply_base_url_to_paths(&mut self) {
-        if let Some(base_url) = &self.base_url {
-            self.paths_directory.clone_from(base_url);
-        }
-        if let (Some(paths), false) = (&mut self.paths, self.states_base_url) {
+    fn drop_unusable_substitutions(&mut self) {
+        let has_base_url = self.states_base_url || self.base_url.is_some();
+        if let Some(paths) = &mut self.paths {
             paths.retain_mut(|(_, substitutions)| {
-                substitutions.retain(|text| is_relative_or_rooted(text));
+                substitutions.retain(|text| {
+                    (has_base_url || is_relative_or_rooted(text)) && !is_type_only(text)
+                });
                 !substitutions.is_empty()
             });
         }
@@ -464,18 +477,20 @@ impl<'h> Resolver<'h> {
         let merged = self.load_merged(path)?;
         let session: &'h Session = self.session;
         let arena = session.arena();
+        let base = merged.base_url.as_ref().unwrap_or(&merged.paths_directory);
+        let listing_boundary = ancestors(base)
+            .find(|it| is_inside(&merged.paths_directory, it))
+            .unwrap_or(base);
         let entries = merged.paths.as_deref().unwrap_or_default();
         let paths = entries.iter().map(|(key, substitutions)| {
-            let absolute = substitutions
-                .iter()
-                .map(|it| self.keep(&join(&merged.paths_directory, it)));
+            let absolute = substitutions.iter().map(|it| self.keep(&join(base, it)));
             let absolute: &'h [&'h [u8]] = arena.alloc_slice_fill_iter(absolute);
             (self.keep(key), absolute)
         });
         let config: &'h CodeConfig<'h> = arena.alloc(CodeConfig {
             base_url: merged.base_url.as_deref().map(|it| self.keep(it)),
             paths: arena.alloc_slice_fill_iter(paths),
-            paths_directory: self.keep(&merged.paths_directory),
+            listing_boundary: self.keep(listing_boundary),
             settings: self.create_settings(&merged),
         });
         Some(config)
@@ -509,7 +524,7 @@ impl<'h> Resolver<'h> {
             config_count += 1;
             merged.inherit(parent);
         }
-        merged.apply_base_url_to_paths();
+        merged.drop_unusable_substitutions();
         Some(merged)
     }
 
@@ -626,6 +641,12 @@ fn replace_config_dir(text: &[u8], config_dir: &[u8]) -> Vec<u8> {
 
 fn is_valid_pattern(text: &[u8]) -> bool {
     strings::count_char(text, b'*') <= 1
+}
+
+/// What `is_type_only_tsconfig_path` skips at run time.
+fn is_type_only(text: &[u8]) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.ends_with(b".d.ts") || text.ends_with(b".d.mts") || text.ends_with(b".d.cts")
 }
 
 fn is_relative_or_rooted(text: &[u8]) -> bool {

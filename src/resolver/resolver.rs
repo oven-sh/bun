@@ -3971,9 +3971,6 @@ impl<'a> Resolver<'a> {
             result.base_url_for_paths = in_file_dir(&result.base_url);
         }
 
-        // NOTE: return the `Box` so the caller (`dir_info_uncached`) takes
-        // ownership — intermediate configs in an extends-chain are dropped,
-        // the final one is interned into the DirInfo cache.
         Some(parsed)
     }
 
@@ -5748,7 +5745,7 @@ impl<'a> Resolver<'a> {
         if let Some(mut current) = parsed_tsconfig {
             // With `current`, a chain of up to 64 configs.
             let mut parent_configs: BoundedArray<TSConfigFile, 63> = BoundedArray::default();
-            let mut has_base_url = current.states_base_url;
+            let mut has_base_url = current.config.has_base_url();
             while !current.config.extends.is_empty() {
                 let config = &current.config;
                 let extended = resolve_keeping_sep(&[&config.abs_path, b"..", &config.extends]);
@@ -5768,7 +5765,7 @@ impl<'a> Resolver<'a> {
                     }
                 };
                 if let Some(parent_config) = parent_config_maybe {
-                    has_base_url |= parent_config.states_base_url;
+                    has_base_url |= parent_config.config.has_base_url();
                     parent_configs.append(core::mem::replace(&mut current, parent_config))?;
                 } else {
                     break;
@@ -5915,7 +5912,8 @@ impl<'a> Resolver<'a> {
         }
         let stated = manifests.into_iter().find_map(|manifest| {
             let parsed = self.parse_tsconfig(manifest.source.path.text, FD::INVALID);
-            Some(parsed.ok()??.alone(self.log)).filter(|it| it.has_compiler_options)
+            let config = parsed.ok().flatten()?.alone(self.log);
+            config.has_compiler_options.then_some(config)
         });
         Some(Arc::from(stated.unwrap_or_default()))
     }

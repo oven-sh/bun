@@ -202,15 +202,15 @@ pub struct TSConfigJSON {
 /// One file of an "extends" chain. Its "paths" can rely on the "baseUrl" of another.
 pub struct TSConfigFile {
     pub(crate) config: Box<TSConfigJSON>,
-    pub(crate) states_base_url: bool,
+    /// Also true for an empty "baseUrl", which other files do not inherit.
+    states_base_url: bool,
     warnings_without_base_url: bun_ast::Log,
 }
 
 impl TSConfigFile {
     /// For a file that is not merged with any other.
     pub fn alone(self, log: &bun_ast::Log) -> Box<TSConfigJSON> {
-        let has_base_url = self.states_base_url;
-        self.into_config(log, has_base_url)
+        self.into_config(log, false)
     }
 
     pub(crate) fn into_config(
@@ -218,7 +218,7 @@ impl TSConfigFile {
         log: &bun_ast::Log,
         chain_has_base_url: bool,
     ) -> Box<TSConfigJSON> {
-        if !chain_has_base_url {
+        if !chain_has_base_url && !self.states_base_url {
             self.warnings_without_base_url.append_to(log);
             self.config.paths.retain(|_, substitutions| {
                 substitutions.retain(|it| TSConfigJSON::is_relative_or_rooted(it));
@@ -866,10 +866,6 @@ impl TSConfigJSON {
             }
         }
 
-        if cfg!(debug_assertions) && has_base_url {
-            debug_assert!(!result.base_url.is_empty());
-        }
-
         Some(TSConfigFile {
             config: TSConfigJSON::new(result),
             states_base_url: has_base_url,
@@ -983,7 +979,7 @@ impl TSConfigJSON {
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) {
-        // One as short as "*" is dropped silently.
+        // Substitutions of up to two bytes, like "*", get no warning.
         if text.len() <= 2 || Self::is_relative_or_rooted(text) {
             return;
         }

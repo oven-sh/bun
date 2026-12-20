@@ -330,12 +330,14 @@ fn paths_start_at_base_url_of_another_file() {
         /inherits-url.json {"extends": "./configs/url.json", "compilerOptions": {"paths": {"a": ["bare", "./relative"]}}}
         /inherits-paths.json {"extends": "./configs/paths.json", "compilerOptions": {"baseUrl": "src"}}
         /no-url.json {"extends": "./configs/paths.json"}
+        /empty-url.json {"extends": "./configs/paths.json", "compilerOptions": {"baseUrl": ""}}
         "#,
     );
     let cases = [
         ["/inherits-url.json", "/src/bare /src/relative"],
         ["/inherits-paths.json", "/src/bare /src/relative"],
         ["/no-url.json", "/configs/relative"],
+        ["/empty-url.json", "/configs/relative"],
     ];
     for [config, expected] in cases {
         with_resolver(&host, &with_override(config), |resolver| {

@@ -68,6 +68,8 @@ for (let n = 0; n < 20; n++) work();
 let blocks = Array.from({ length: 140 }, (_, n) => filled(n + 1));
 const before = size();
 blocks = blocks.filter((_, n) => n % 20 === 19);
+// Or the heap may grow before they are freed, and then so many pages are free that they are given back even without trimming.
+Bun.gc(true);
 const cpu = () => process.cpuUsage().user;
 // That takes a few full collections, which are seconds apart here.
 for (let n = 0, start = cpu(); size() > before - 6 && (n < 100 || cpu() < start + ${shrinks === "true" ? 60e6 : 4e6}); n++) work();

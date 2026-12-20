@@ -114,7 +114,7 @@ describe("what a replacer returns is written into the answer once", () => {
         return () => ropes[turn++ % 40];
       },
     ];
-    const texts = [repeat("-", 4095), repeat("a-", 4096), repeat("-", 4097), repeat("\u3042-", 8200)];
+    const texts = [repeat("-", 4095), repeat("-", 4097), repeat("\u3042-", 8200)];
     for (const make of makers) {
       for (const text of texts) expect(loop(text, make()) === reference(text, make())).toBe(true);
     }

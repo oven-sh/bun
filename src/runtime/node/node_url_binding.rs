@@ -14,8 +14,8 @@ fn parse_as_host<'a>(heap: &JsHeap<'a>, domain: Text<'a>) -> Result<'a, Option<P
     let domain = domain.resolve(heap)?;
     let is_special = true;
     match split_host(domain.to_encoded_slice(), is_special) {
-        (host, None) => Ok(parse_host(host, is_special)?),
-        (_, Some(_)) => Ok(None),
+        (host, None) if host.len != 0 => Ok(parse_host(host, is_special)?),
+        _ => Ok(None),
     }
 }
 

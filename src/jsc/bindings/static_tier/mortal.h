@@ -102,6 +102,8 @@ OUTLINE void clear_dead_pieces(void) {
   static u32 due;
   u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (PAGE_LIMIT - FIRST_PAGE - state.used_pages) / 3);
   if (std::exchange(has_cleared_pieces, false)) due = std::min(due, next);
+  // The build does not see an addon whose path is computed. See "hasPieces" in src/image.ts.
+  if (Bun__process_dlopen_count) return;
   // A check then notices the use of any piece that the search has missed.
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.

@@ -112,4 +112,6 @@ function main(name, count) {
   }
   console.log(parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) >> 10);
 }
+// None of these is a sign of native code or of a weak reference.
+if (process.argv[4]) console.log("g.node", [".json", ".node"].join(), "$WeakRef");
 main(process.argv[2], Number(process.argv[3]));

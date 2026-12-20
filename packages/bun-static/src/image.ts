@@ -40,6 +40,7 @@ const maskFor = (count: number) => 2 ** Math.ceil(Math.log2(3 * count + 1)) - 1;
 const [NO_REFERENCE, LOW_HALF] = [1, 2];
 /** As in mortal.h. */
 const [OBJECT, STORAGE, BYTES] = [0, 1, 2];
+const SEES_DEATHS = /(?<![\w$])(WeakRef|FinalizationRegistry|FFI)(?![\w$])|\bbun:ffi\b|require\("[^"]*\.node"\)/;
 
 /** Stands for an object that is in the image already. */
 export class Address {
@@ -81,8 +82,9 @@ export class Image {
       [this.#addresses, this.objects] = [from.strings, from.objects];
     } else {
       const { snapshot } = (this.plan = from).inference;
-      // The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target.
-      this.#hasPieces = !snapshot.parts && !["WeakRef", "FinalizationRegistry"].some(name => snapshot.words.has(name));
+      // The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target,
+      // or to what native code has the address of.
+      this.#hasPieces = !snapshot.parts && !snapshot.text.has(SEES_DEATHS);
     }
     // runtime.h finds these by position.
     for (let code = 0; code < 256; code++) this.address(String.fromCharCode(code));

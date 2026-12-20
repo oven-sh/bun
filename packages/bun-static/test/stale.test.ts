@@ -118,6 +118,66 @@ test.skipIf(!hasTier)(
   600_000,
 );
 
+describe.concurrent.skipIf(!hasTier)("a field that only the build uses keeps what native code has", () => {
+  const cc = Bun.which("cc") ?? Bun.which("clang");
+  async function compare(cwd: string, load: string, lend: string, show: string, isIntact: string) {
+    await Bun.write(
+      join(cwd, "main.js"),
+      `class Pool {
+        all = Array.from({ length: 16 }, () => ({ bytes: null }));
+        free = [...this.all];
+      }
+      const pool = new Pool();
+      function lend(size) {
+        return pool.free.map((owner, id) => {
+          pool.free[id] = null;
+          return ${lend}((owner.bytes = new Uint8Array(size).fill(id)));
+        });
+      }
+      ${load};
+      const loans = lend(2048 * process.argv.length);
+      const items = [];
+      for (let round = 0; round < 6; round++) {
+        await new Promise(resolve => setImmediate(resolve));
+        for (let id = 0; id < 100_000; id++) items.push({ name: "n" + id });
+        for (let id = 0; id < 1000; id++) ${show}(new Uint8Array(4096).fill(255));
+        Bun.gc(true);
+      }
+      console.log(loans.every((loan, id) => ${isIntact}), pool.free.length, items[5].name);`,
+    );
+    await runIn(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", "-o", "main", "--without=closed,parts");
+    for (const cmd of [[bunExe(), "main.js"], ["./main"]]) expect(await runIn(cwd, ...cmd)).toEqual(["true 16 n5", ""]);
+  }
+
+  test.each(['import { ptr, read } from "bun:ffi"', "const { ptr, read } = Bun.FFI"])(
+    "%s",
+    async load => {
+      using cwd = tempDir("bun-static-stale", {});
+      await compare(`${cwd}`, load, "ptr", "ptr", "read.u8(loan, 100) === id");
+    },
+    600_000,
+  );
+
+  test
+    .skipIf(!cc)
+    .each([
+      'const addon = require("./addon.node")',
+      'const addon = {}; process.dlopen({ exports: addon }, ["./addon", "node"].join("."))',
+      'const addon = require("./" + (process.argv[9] ?? "addon") + ".node")',
+    ])(
+    "%s",
+    async load => {
+      using cwd = tempDir("bun-static-stale", {});
+      const [headers, source] = ["../../../src/runtime/napi", "addons/addon.c"].map(path =>
+        join(import.meta.dir, path),
+      );
+      await runIn(`${cwd}`, cc!, "-shared", "-fPIC", `-I${headers}`, source, "-o", "addon.node");
+      await compare(`${cwd}`, load, "addon.wrap", "addon.isWrapped", "!addon.finalized()");
+    },
+    600_000,
+  );
+});
+
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });
   expect(`${stderr}`).toContain("older than this Bun");

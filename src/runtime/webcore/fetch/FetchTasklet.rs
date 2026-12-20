@@ -754,6 +754,7 @@ impl FetchTasklet {
                 // `FetchTrace::publish` is a function of the realm's and keeps it alive.
                 debug_assert!(this.trace.get().is_none());
                 this.abandon_response_body();
+                this.poll_ref.disable();
                 return Ok(());
             }
             realm => realm.flatten(),
@@ -1771,10 +1772,17 @@ impl FetchTasklet {
         }
     }
 
+    /// Unless its Thread is ending, and has to wait for the last update.
+    fn unref_event_loop(&self) {
+        if !(self.abort_handle.context_stopped() && VirtualMachine::get().is_js_thread()) {
+            self.poll_ref.unref(bun_io::js_vm_ctx());
+        }
+    }
+
     fn park_body_stream(&self) {
         if self.response_stream.park() {
             bun_output::scoped_log!(FetchTasklet, "parkBodyStream");
-            self.poll_ref.unref(bun_io::js_vm_ctx());
+            self.unref_event_loop();
         }
     }
 
@@ -1909,7 +1917,7 @@ impl FetchTasklet {
         self.abort_transport();
         // Subscribers are told with the last update.
         if self.trace.get().is_none() {
-            self.poll_ref.unref(bun_io::js_vm_ctx());
+            self.unref_event_loop();
         }
         self.clear_stream_handlers();
         self.response.borrow().clear();
@@ -1923,7 +1931,7 @@ impl FetchTasklet {
         // transport should not by itself keep the event loop alive. The body
         // consumer hooks (`on_start_streaming`, `on_start_buffering`) re-ref if the caller reads the body.
         if self.waiting.get() == Some(Waiting::Body) {
-            self.poll_ref.unref(bun_io::js_vm_ctx());
+            self.unref_event_loop();
         }
         let global_this = self.global_this;
         let wrapper = response.clone().wrap(&global_this);

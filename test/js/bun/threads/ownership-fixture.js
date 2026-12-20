@@ -700,6 +700,22 @@ const cases = {
     });
   },
 
+  async "an upload is cancelled before its Thread ends, though the response is dropped meanwhile"() {
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na";
+    const data = (socket, bytes) => bytes.includes("POST") && socket.write(head);
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data } });
+    const port = server.port;
+    for (let i = 0; i < 20; i++) {
+      const state = { isCancelled: false };
+      await onThread(async () => {
+        const { body } = unfinishedPage(() => (state.isCancelled = true));
+        const response = await fetch(`http://127.0.0.1:${port}`, { method: "POST", body });
+        await whileEnding(port, () => response.body.cancel());
+      });
+      assert.ok(state.isCancelled);
+    }
+  },
+
   async "an S3 download fails before its Thread ends"() {
     const start = controller => controller.enqueue(new Uint8Array(1 << 20));
     using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });

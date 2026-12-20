@@ -40,6 +40,7 @@ const cases = [
   "an abandoned rewrite wakes its Thread while that ends",
   "a Thread ends when its abandoned S3 writer is collected",
   "a download is aborted when its Thread ends",
+  "an upload is cancelled before its Thread ends, though the response is dropped meanwhile",
   "an S3 download fails before its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",
@@ -69,6 +70,22 @@ function testCases(command: () => string[]) {
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
+
+test("a Thread ends though the ShadowRealm of its download is collected", async () => {
+  const code = `
+    const start = controller => controller.enqueue("a");
+    using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });
+    const download = "(url, done) => void fetch(url).then(() => done())";
+    for (let i = 0; i < 10; i++) {
+      await new Thread(async () => {
+        await new Promise(done => new ShadowRealm().evaluate(download)(server.url.href, done));
+        await Bun.sleep(1);
+        Bun.gc(true);
+      }).asyncJoin();
+    }
+    console.log("ok");`;
+  expect(await run([bunExe(), "--useJSThreads", "-e", code])).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+});
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;

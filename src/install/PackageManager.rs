@@ -1216,8 +1216,9 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) {
     }
 
     {
-        if let Some(node_path) = this.env_mut().get_node_path(paths_fs) {
-            let _ = this.env_mut().load_node_js_config(paths_fs, &node_path);
+        let stand_in = RunCommand::bun_node_file;
+        if let Some(node_path) = this.env_mut().get_node_path(paths_fs, stand_in) {
+            let _ = (this.env_mut()).load_node_js_config(paths_fs, &node_path, stand_in);
         } else {
             'brk: {
                 let current_path = this.env().get(b"PATH").unwrap_or(b"");
@@ -1230,7 +1231,7 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) {
                     break 'brk;
                 }
                 this.env_mut().map.put(b"PATH", &path_var);
-                let _ = this.env_mut().load_node_js_config(paths_fs, bun_path);
+                let _ = (this.env_mut()).load_node_js_config(paths_fs, bun_path, stand_in);
             }
         }
     }

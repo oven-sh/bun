@@ -1560,6 +1560,96 @@ describe.concurrent("bun run", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\nobject\nobject\n", stderr: "", exitCode: 0 });
   });
 
+  describe("where bun stands in for node", () => {
+    const programs = ["node", "bun"].flatMap(name => [name, `${name}.exe`, `${name}.cmd`]);
+    const env = Object.fromEntries(
+      Object.entries(bunEnv).filter(([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH"].includes(k.toUpperCase())),
+    );
+    env.PATH = (process.env.PATH ?? "")
+      .split(delimiter)
+      .filter(p => p && !programs.some(name => existsSync(join(p, name))))
+      .join(delimiter);
+
+    // found.js notes the package whose script has started it, and whether it is Bun that runs it.
+    const project = (scripts: Record<string, string>) =>
+      tempDir("bun-run-stands-in-for-each", {
+        "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+        "found.js": `
+          const { basename, join } = require("path");
+          require("fs").appendFileSync(join(__dirname, "found.txt"), basename(process.cwd()) + " " + typeof Bun + "\\n");
+        `,
+        "packages/tool/package.json": JSON.stringify({ name: "tool", version: "1.0.0", bin: "./tool.js" }),
+        "packages/tool/tool.js": `#!/usr/bin/env node\nrequire("../../found.js");\n`,
+        ...Object.fromEntries(
+          ["a", "b", "c"].map(name => [
+            `packages/${name}/package.json`,
+            JSON.stringify({ name, scripts, devDependencies: { tool: "workspace:*" } }),
+          ]),
+        ),
+      });
+    const run = async (cwd: string, args: string[], env_: Record<string, string | undefined> = env) => {
+      await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd, env: env_, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (exitCode !== 0) console.error(stdout, stderr);
+      return { stdout, exitCode };
+    };
+    const found = async (dir: string) => {
+      const counts: Record<string, number> = { a: 0, b: 0, c: 0 };
+      for (const line of (await Bun.file(join(dir, "found.txt")).text()).trim().split("\n")) {
+        const [name, bun] = line.split(" ");
+        if (bun === "object") counts[name]++;
+      }
+      return counts;
+    };
+
+    it.each([
+      "--filter * go",
+      "run --parallel --workspaces --if-present go",
+      "run --sequential --workspaces --if-present go",
+    ])("the scripts of every package find node and bun: bun %s", async args => {
+      using dir = project({ go: `bun ../../found.js && node ../../found.js && "$NODE" ../../found.js` });
+      const { exitCode } = await run(String(dir), args.split(" "));
+      expect({ found: await found(String(dir)), exitCode }).toEqual({ found: { a: 3, b: 3, c: 3 }, exitCode: 0 });
+    });
+
+    it("bun install runs the scripts of every package, and a script runs bunx", async () => {
+      using dir = project({ postinstall: "node ../../found.js", go: "bun x tool" });
+      const install = await run(String(dir), ["install"]);
+      expect({ found: await found(String(dir)), exitCode: install.exitCode }).toEqual({
+        found: { a: 1, b: 1, c: 1 },
+        exitCode: 0,
+      });
+      const { exitCode } = await run(String(dir), ["--filter", "*", "go"]);
+      expect({ found: await found(String(dir)), exitCode }).toEqual({ found: { a: 2, b: 2, c: 2 }, exitCode: 0 });
+    });
+
+    it("a script that runs another one has the folder in PATH once", async () => {
+      using dir = tempDir("bun-run-stands-in-once", {
+        "package.json": JSON.stringify({ scripts: { outer: "bun run --silent inner", inner: "node count.js" } }),
+        "count.js": `
+          const { delimiter, dirname } = require("path");
+          console.log(process.env.PATH.split(delimiter).filter(folder => folder === dirname(process.env.NODE)).length);
+        `,
+      });
+      expect(await run(String(dir), ["run", "--silent", "outer"])).toEqual({ stdout: "1\n", exitCode: 0 });
+    });
+
+    it.skipIf(isWindows)("a node in PATH goes before NODE from an outer bun run", async () => {
+      using dir = tempDir("bun-run-real-node", {
+        "package.json": JSON.stringify({ scripts: { ours: `echo "$NODE"`, go: `node && echo "$NODE"` } }),
+        "bin/node": "#!/bin/sh\necho installed\n",
+      });
+      const installed = join(String(dir), "bin", "node");
+      chmodSync(installed, 0o755);
+      const { stdout: ours } = await run(String(dir), ["run", "--silent", "ours"]);
+      const inner = { ...env, NODE: ours.trim(), PATH: join(String(dir), "bin") + delimiter + env.PATH };
+      expect(await run(String(dir), ["run", "--silent", "go"], inner)).toEqual({
+        stdout: `installed\n${installed}\n`,
+        exitCode: 0,
+      });
+    });
+  });
+
   // https://github.com/oven-sh/bun/issues/44033
   // Without a node in PATH, scripts get a `node.exe` that is a hard link to bun. A hard link cannot
   // cross volumes, so with %TEMP% on another drive it goes beside bun.exe.

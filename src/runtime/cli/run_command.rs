@@ -1830,16 +1830,7 @@ impl RunCommand {
     /// Returns the path to the
     /// fake `node` shim that points back at the running `bun` binary.
     pub(crate) fn bun_node_file_utf8() -> crate::Result<&'static ZStr> {
-        #[cfg(not(windows))]
-        let mut node = Path::from(bun_install::RunCommand::bun_node_dir());
-        #[cfg(windows)]
-        let mut node = Path::from(
-            bun_install::RunCommand::windows_node_shim_dir()
-                .ok_or(crate::Error::FailedToGetTempPath)?,
-        );
-        node.push(const_format::concatcp!("node", std::env::consts::EXE_SUFFIX).as_bytes());
-        let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
-        Ok(ZStr::from_slice_with_nul(stored))
+        bun_install::RunCommand::bun_node_file().ok_or(crate::Error::FailedToGetTempPath)
     }
 
     /// Creates
@@ -1915,7 +1906,8 @@ impl RunCommand {
         }
 
         let fs = bun_paths::fs::FileSystem::instance();
-        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"");
+        let stand_in = bun_install::RunCommand::bun_node_file;
+        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"", stand_in);
         // Windows is asked about several folders for this one.
         let bun_node_exe = match found_node {
             true => None,
@@ -1953,7 +1945,7 @@ impl RunCommand {
             }
 
             if force_using_bun {
-                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+                let _ = env_loader.load_node_js_config(fs, bun_node_exe, stand_in);
             } else {
                 env_loader.map.put(b"NODE", bun_node_exe);
                 env_loader.map.put(b"npm_node_execpath", bun_node_exe);

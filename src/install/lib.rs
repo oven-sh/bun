@@ -446,6 +446,20 @@ impl RunCommand {
         })
     }
 
+    /// The `node` that [`Self::create_fake_temporary_node_executable`] makes, or `None` without a folder for it.
+    pub fn bun_node_file() -> Option<&'static bun_core::ZStr> {
+        static FILE: std::sync::OnceLock<Option<bun_core::ZBox>> = std::sync::OnceLock::new();
+        FILE.get_or_init(|| {
+            #[cfg(not(windows))]
+            let mut node = bun_paths::Path::from(Self::bun_node_dir());
+            #[cfg(windows)]
+            let mut node = bun_paths::Path::from(Self::windows_node_shim_dir()?);
+            node.push(const_format::concatcp!("node", std::env::consts::EXE_SUFFIX).as_bytes());
+            Some(bun_core::ZBox::from_bytes(node.as_bytes()))
+        })
+        .as_deref()
+    }
+
     /// What [`Self::windows_node_shim_dir`] is called under `%TEMP%`.
     #[cfg(windows)]
     pub const WINDOWS_TEMP_DIR_NAME: &'static str = if bun_core::env::IS_DEBUG {

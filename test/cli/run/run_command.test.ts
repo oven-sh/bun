@@ -287,6 +287,29 @@ for (const mode of ctrlCModes) {
   });
 }
 
+test.concurrent("Ctrl+C in $(...) does not run the command that the word belongs to (--shell=bun)", async () => {
+  using dir = tempDir("run-ctrl-c-word", {
+    "package.json": JSON.stringify({
+      name: "t",
+      // In a pipeline, Ctrl+C ends only the member, as in bash.
+      scripts: { go: "echo input | bun command.js remove-$(bun child.js)" },
+    }),
+    "child.js": `${raiseCtrlC}
+      require("fs").writeSync(1, "half-of-a-name");
+      setInterval(() => {}, 1000);
+      raiseCtrlC();
+    `,
+    "command.js": `require("fs").writeFileSync("command-ran", process.argv[2]);`,
+  });
+  const { exitCode, signalCode } = await runInTerminal([bunExe(), "run", "--shell=bun", "go"], String(dir));
+  expect(existsSync(join(String(dir), "command-ran"))).toBe(false);
+  if (isWindows) {
+    expect(exitCode).toBe(0x3a);
+  } else {
+    expect(signalCode).toBe("SIGINT");
+  }
+});
+
 // A signal that arrives before `bun run` knows the script's pid is forwarded once the spawn returns.
 // `bun run` blocks every signal during the spawn, which is visible in /proc/<pid>/status.
 test.skipIf(!isLinux)(

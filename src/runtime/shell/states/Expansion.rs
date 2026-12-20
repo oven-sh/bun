@@ -545,8 +545,8 @@ impl<'a> Expansion<'a> {
         // Child is a Script (command substitution). Its captured stdout lives
         // in the duped `ShellExecEnv` it ran in.
         debug_assert!(matches!(interp.node(child).kind(), StateKind::Script));
-        if interp.failed() {
-            // The script failed: the rest of the word is not expanded.
+        if interp.interrupted(this) {
+            // The rest of the word is not expanded, and its command does not run.
             {
                 let me = interp.as_expansion_mut(this);
                 me.state = ExpansionState::Done;

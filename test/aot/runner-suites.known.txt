@@ -115,6 +115,7 @@ test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
 # With --aot, require() of a mock still returns its default, also where that is the default of the module itself.
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > also behind a second mock, vi.resetModules(), and a module that was loaded before
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the factory's object if it has all of a built-in module, a package or a file
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.doMock()
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.mock()
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of mock.module()

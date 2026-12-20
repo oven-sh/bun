@@ -2412,7 +2412,7 @@ describe("bundler", () => {
       stdout: "object 7 true n",
     },
   });
-  // Code that gets the namespace as a value finds the same `default`.
+  // Code that gets the namespace as a value finds the `default` that the file exports.
   const readsDefaultOfValue = {
     "/entry.mjs": /* js */ `
       import * as ns from "./c.cjs";
@@ -2441,16 +2441,44 @@ describe("bundler", () => {
       minifyWhitespace: minify,
     };
     const suffix = minify ? "Minified" : "";
-    itBundled("cjs2esm/ImportStarAsValueHasDefault" + suffix, {
+    // `module.exports` has no `default` of its own. Interop code asks for it and goes on with the object otherwise.
+    itBundled("cjs2esm/ModuleExportsHasNoDefaultOfItsOwn" + suffix, {
       files: {
-        ...readsDefaultOfValue,
+        "/entry.mjs": /* js */ `
+          import lib from "./c.cjs";
+          const { default: fromPattern } = lib;
+          const fromKey = key => lib[key];
+          console.log(fromPattern, fromKey("default"), lib.run());
+        `,
         "/c.cjs": /* js */ `
-          exports.n = 7;
+          exports.handler = () => "handler";
+          exports.run = function () {
+            return (this.default || this.handler)();
+          };
         `,
       },
       ...options,
       run: {
-        stdout: "true true true true true 7 n",
+        stdout: "undefined undefined handler",
+      },
+    });
+    itBundled("cjs2esm/ModuleExportsOfImportCallHasNoDefaultOfItsOwn" + suffix, {
+      files: {
+        "/entry.js": /* js */ `
+          const lib = (await import("./c.cjs")).default;
+          console.log((lib.default ?? lib.handler)(), "default" in lib);
+        `,
+        "/c.cjs": /* js */ `
+          exports.handler = () => "handler";
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      splitting: true,
+      outdir: "/out",
+      run: {
+        file: "/out/entry.js",
+        stdout: "handler false",
       },
     });
     itBundled("cjs2esm/ImportStarAsValueKeepsExportsDefault" + suffix, {

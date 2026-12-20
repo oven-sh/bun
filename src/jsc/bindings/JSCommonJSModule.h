@@ -259,8 +259,6 @@ inline bool hasCommonJSExtension(WTF::StringView path)
 // A .cjs or .cts file without exports is an ES module where it is imported, because its text decides. This says whether a require() has
 // run the file before: then the import has nothing to run again.
 bool hasRunAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
-// The same for a file with any extension, in the require cache of the global object.
-bool hasFileRunAsCommonJS(Zig::GlobalObject*, const WTF::String& path);
 bool isRunningAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
 
 class RequireResolveFunctionPrototype final : public JSC::JSNonFinalObject {

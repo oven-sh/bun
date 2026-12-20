@@ -64,6 +64,8 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
       const megabytes = async (name: string) => parseInt((await run([exe, name])).stdout);
       // About 65. With a shape and six strings each, they would take 240.
       expect(await megabytes("records")).toBeLessThan(100);
+      // About 130. With an index of twice the size, they would take 180.
+      expect(await megabytes("wide")).toBeLessThan(155);
       expect(await megabytes("flood")).toBeLessThan(6);
       // Four times as many, which still get a shape after the flood.
       expect(await megabytes("late")).toBeLessThan(400);

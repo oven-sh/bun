@@ -591,8 +591,10 @@ OUTLINE void grow_properties(Body* b) {
     if (p.key && live < n) forget_key(s, p.key), PROPERTIES(s)[live] = p, SLOT(b, live) = SLOT(b, n);
     live += !!p.key;
   }
+  // Wherever a dictionary has left the shared shapes, it stays just below a power of two. Just above, its index would be twice as large.
+  u32 capacity = HAS_PARTS && s->has_heap_keys && live == s->count ? std::bit_ceil(live + 5) - 4 : 2 * live + 4;
   s->count = live, forget_tally(s), note_store(&s->properties);
-  dealloc_unless_image(std::exchange(s->properties, copy_properties(s, s->capacity = 2 * live + 4)));
+  dealloc_unless_image(std::exchange(s->properties, copy_properties(s, s->capacity = capacity)));
   dealloc_unless_image(std::exchange(s->index, 0));
 }
 // The layout of an array that nothing has been done to, while there can be such an array.

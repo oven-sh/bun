@@ -10,6 +10,11 @@ function records(count) {
     return record;
   });
 }
+/** Records that outgrow their shared shape. */
+function wide() {
+  const entries = Array.from({ length: 70 }, (_, n) => [column(n), n]);
+  return Array.from({ length: 43_000 }, () => Object.fromEntries(entries));
+}
 /** Ever new keys, each of which comes often enough to look regular. */
 function flood() {
   for (let n = 0; n < 50_000; n++) {
@@ -88,6 +93,7 @@ function hidden() {
 }
 const cases = {
   records: () => records(500_000),
+  wide,
   flood,
   late: () => (flood(), records(2_000_000)),
   loops,

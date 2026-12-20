@@ -1877,11 +1877,12 @@ fn resolve_resize(r: Resize, sw: u32, sh: u32) -> (u32, u32) {
     let mut h: u32 = if r.h != 0 {
         r.h
     } else {
-        u32::try_from((r.w as u64) * (sh as u64) / (sw as u64))
+        let scaled = (r.w as u64) * (sh as u64);
+        u32::try_from((scaled * 2 + sw as u64) / (sw as u64 * 2))
             .unwrap_or(u32::MAX)
             .clamp(1, 0x3FFFF)
     };
-    if r.fit == Fit::Inside {
+    if r.fit == Fit::Inside && r.h != 0 {
         // Shrink the box so the source's aspect ratio is preserved and
         // both sides fit. (Sharp's `fit:'inside'`.)
         let sx = (w as f64) / (sw as f64);

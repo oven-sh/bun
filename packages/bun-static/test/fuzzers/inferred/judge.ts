@@ -193,7 +193,8 @@ if (import.meta.main) {
       // The engine's part takes long to build, and few programs get to it.
       const image = options.image || !(options.engine || options.sealed || options.without.includes("inference"));
       const make: typeof compileProgram = async (entry, rules, given) => {
-        const result: any = await compileProgram(entry, rules, { ...given, strict: options.image });
+        const without = [...options.without, "parts"];
+        const result: any = await compileProgram(entry, rules, { ...given, without, strict: options.image });
         return image ? { ...result, engine: undefined } : result;
       };
       const { reason, inParts } = (await makeExecutable(entry, { ...options, image }, make)) as any;

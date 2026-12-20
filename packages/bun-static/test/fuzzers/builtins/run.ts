@@ -27,7 +27,7 @@ import { isKnown } from "./known";
 /** One odd case makes all of a program open, or its arrays dynamic. So only programs that are dynamic anyway have many. */
 const MODES: Record<string, { flags: string[]; cases: number; weight: number }> = {
   default: { flags: [], cases: 1, weight: 4 },
-  closed: { flags: [], cases: 40, weight: 30 },
+  closed: { flags: ["--without", "parts"], cases: 40, weight: 30 },
   open: { flags: ["--without", "closed"], cases: 30, weight: 4 },
   dynamic: { flags: ["--without", "closed,layouts"], cases: 150, weight: 1 },
   parts: { flags: ["--without", "inference"], cases: 1200, weight: 2 },
@@ -106,7 +106,8 @@ async function compare(job: Job, cases: Case[], isFirst = false): Promise<(Findi
     if (found.some(f => f?.kind === "build")) return found;
     return [...Object.assign(Array(half), found), ...(await compare(job, cases.slice(half)))];
   }
-  const built = MODES[job.mode].flags.length ? job.mode : out.includes("are dynamic") ? "open" : "closed";
+  const chosen = out.includes("in parts") ? "parts" : out.includes("are dynamic") ? "open" : "closed";
+  const built = /default|closed/.test(job.mode) ? chosen : job.mode;
   if (isFirst) (tally(`${built} programs`), tally(`${built} cases`, cases.length));
   if (isFirst && existsSync(profile)) tally("profiles");
   const actual = await linesOf([exe], seed, cases.length, 40);

@@ -46,7 +46,8 @@ heap. The static tier decides types, layouts and lifetimes during the build, as 
 | slot           | Somewhere that has one inferred type: a field of a class, its elements, a parameter, a result or a global |
 | arm            | What an instruction does for one part of its operand's type                                               |
 | closed         | A program in which every class has a layout of its own. Sections 3 to 8 describe those                    |
-| open           | A program in which some objects are dynamic (section 9)                                                   |
+| in parts       | A program whose own code is compiled [without inference](#large-programs)                                 |
+| open           | An inferred program in which some objects are dynamic (section 9)                                         |
 | dynamic object | An object of the static heap that carries its keys and its prototype with it                              |
 | record         | Values at fixed offsets, with no keys: the variables of a large scope, or a [proven object](#records)     |
 | packed object  | A dynamic object with typed fields, by an [annotation](#annotations-in-parts) or a [guess](#packing)      |
@@ -70,7 +71,7 @@ Inference    types and callees, on SSA made on demand     │      infer.ts, low
   ▼                                                       │
 Plan         layouts, values, regions                     │      plan.ts
   ▼                                                       │
-cannot be closed? ── once more, as an open program ───────┘      engine.ts, open/
+cannot be closed? ── in parts, or once more as an open one┘      engine.ts, parts/, open/
   ▼
 Ownership    borrows, moves, stack allocation                    ownership.ts
   ▼
@@ -444,7 +445,7 @@ Work on many elements at once, such as the default sort and conversions between 
 A branch of the prelude that the types rule out costs nothing. **One that they do not rule out affects the program's types even if it never runs.**
 `SPELLINGS` in `src/snapshot.ts` switches some rare features off unless the source text mentions them. That is a heuristic, and a computed name defeats it.
 
-A closed program's built-ins skip the steps that only an unusual object can see, such as a pattern with its own `exec`. `src/unusual.ts` makes a program with such an object open,
+A closed program's built-ins skip the steps that only an unusual object can see, such as a pattern with its own `exec`. `src/unusual.ts` keeps a program with such an object from being closed,
 and `patterns.js`, `iterators.js`, `proxies.js` and `json.js` of `runtime/open` follow the specification. In parts, the first change to `RegExp.prototype` turns the shortcuts for patterns off.
 
 ### Host APIs
@@ -458,7 +459,7 @@ A static host API takes the usual arguments, and passes the rest to the engine, 
 | Prelude code alone                                                                | Timers, `EventTarget`, `AbortController`, `structuredClone`                                     | Bun's versions are made of the engine's objects                                      |
 | Bun's own source in `src/js`, which `src/library.ts` puts in front of the program | `node:stream`, `node:url`, `node:querystring`, and `node:zlib` if the source uses its internals | Packages depend on their internals                                                   |
 
-The last way, `EventTarget`, `AbortController`, `structuredClone` and `util.promisify` need an open program. All but `node:url` and `node:querystring` make a program open.
+The last way, `EventTarget`, `AbortController`, `structuredClone` and `util.promisify` need dynamic objects. All but `node:url` and `node:querystring` keep a program from being closed.
 
 The engine keeps its own streams, for files and sockets. The two sets of classes are **twins**: one crosses the bridge as the other, and their private symbols are paired,
 so each side's code works on the other's streams. A change to a compiled class is repeated on its twin, as one to a host API is on the real one. Those made during the build are found by comparison, and wait for the engine to start. With `--without modules`, the program uses the engine's streams.
@@ -481,7 +482,9 @@ The second row is why the fallback could go. Moving hard code to the engine does
 for each access, and they make more code hard. A dynamic object costs a few nanoseconds, and the engine does not start.
 
 The compiler tries a closed program first, because closed inference keeps long lists of classes apart and gives the fastest code. `obstacles` in `src/engine.ts` says when that
-will not do. The second attempt uses the subclasses in `src/open`, and shares everything else. If the snapshot has something that the image cannot hold, such as a changed built-in,
+will not do. A program that is large or [needs the system library](#small-programs) is then compiled [in parts](#large-programs). Only its prelude is open, so what this section says of the objects and the built-ins of an open program holds for it too.
+
+Any other is open as a whole. So is one for which a flag asks, or that needs inference for an `aot` rule or the contract of `noHeap`. That attempt uses the subclasses in `src/open`, and shares everything else. If the snapshot has something that the image cannot hold, such as a changed built-in,
 a third attempt runs all of the initialization at run time. An error after that fails the build.
 
 ### Escaping
@@ -578,7 +581,7 @@ Without the system library, a module whose bytes are in the source is compiled w
 
 ### Large programs
 
-Inference needs the whole program in one thread's memory. So an open program of more than 1.5 MB is compiled **in parts** (`src/parts`, `static_tier/parts.h`).
+Inference needs the whole program in one thread's memory. And in an application with dynamic objects, it finds few types that make up for the lack of the system library, and of a profile. So a program that cannot be closed, and has more than 1.5 MB or a use for that library, is compiled **in parts** (`src/parts`, `static_tier/parts.h`).
 Only the prelude goes through inference. Unless the program is sealed, its own objects are all dynamic, and none of its code runs during the build.
 
 | Step    | What it does                                                                                              | Where                                         |
@@ -655,6 +658,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 A small program in parts would mostly consist of [the system library](#the-system-library): that doubles the time of its build, and its resident memory.
 So `needs.ts` says whether the text seems to use something that only the library has. It asks a prelude without the library, and so needs no list of what that has.
 A program without the library has the [host APIs](#host-apis) of an inferred one, and the engine for the rest. A wrong answer costs time and memory, but changes no result.
+Such a program stays open, since even without the library it would take about a third more memory in parts.
 
 - **The kernel maps 64 KB around each page that is read.** So the image has the variables together, and the symbols too. Behind the other objects come the members of built-ins that only the engine has, and the paths by which that knows them.
 - **Each closure that the prelude makes during the build is compiled by itself,** and one with a list of arguments three times. Where a loop makes many, they leave the work to a shared function, say `"use list"`, or share all of their code (`sharedCode`).
@@ -1194,7 +1198,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 | Moving each function with something unsupported to the engine                                 | Replaced with dynamic objects                                                                                                                       |
 | Copying arrays for a list of native APIs                                                      | Each new API broke. `StaticTierArray` replaced it                                                                                                   |
 | Splitting whenever it is possible                                                             | `long` ran 27 times slower than AOT, because its loop calls WebAssembly                                                                             |
-| Compiling a small program in parts, for the system library                                    | Scripts that mostly do input and output took a third of the time and memory, but loops took 3.8x of AOT, and packages gained nothing                |
+| Compiling a closed program in parts, for the system library                                   | Scripts that mostly do input and output took a third of the time and memory, but loops took 3.8x of AOT, and packages gained nothing                |
 | Full sparse arrays by default                                                                 | Code with `new Array(n)` ran up to 20 times slower. Counters need the `sparse` rule                                                                 |
 | B3 and Air                                                                                    | Replaced by AOT's back end, which needs a quarter of the CPU time. On 46 closed benchmarks on x64, its code is 14% smaller and takes 4% more cycles |
 | B3's loop versioning and unrolling, more register allocator options, a doubled inlining limit | No gain on the benchmarks                                                                                                                           |
@@ -1212,7 +1216,7 @@ More fixes of the present kind will not remove these.
 - **Ownership is a small part of the CPU gain.** Values, stack allocation and drops together save 8% on `bench/`.
 - **Falling back finely and being fast conflict.** A request takes 0.1 to 0.3 microseconds, and the compiler does not know which code is hot. A split program can lose to AOT in both time and memory.
 - **Dynamic code is slower than AOT.** It has no tag for integers, and does not inline through a dynamic call. Escaping spreads, so in an open program most objects are dynamic.
-- **Precision is global.** One line in a dependency can make the program open. A large program gets only the solver's proofs, and only if it is sealed. Nothing is incremental.
+- **Precision is global.** One line in a dependency can keep the program from being closed. One in parts gets only the solver's proofs, and only if it is sealed. Nothing is incremental.
 - **Proofs rest on models that are written by hand.** A mistake in one is a memory error, or removes code that is needed. `drops.ts` checks one function at a time, and trusts the summaries of the others.
 - **The system library has to follow Bun.** A patch that no longer applies fails the build, but only tests notice a change to a native binding or to `fetch`.
 - **Fidelity rests on a second standard library and a list of known differences.** Each review and each new set of tests has found more.

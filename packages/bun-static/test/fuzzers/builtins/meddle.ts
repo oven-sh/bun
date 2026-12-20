@@ -125,7 +125,7 @@ for (let n = +process.argv[2]; n < +process.argv[3]; n++) {
 };
 
 const MODES: Record<string, string[]> = {
-  closed: [],
+  closed: ["--without", "parts"],
   open: ["--without", "closed"],
   parts: ["--without", "inference"],
   sealed: ["--without", "inference", "--sealed"],

@@ -25,7 +25,7 @@ test.concurrent.skipIf(!hasTier)(
   },
   600_000,
 );
-for (const flags of ["--check", "--without layouts", "--without inference --check", "--sealed"])
+for (const flags of ["--without parts --check", "--without parts,layouts", "--without inference --check", "--sealed"])
   test.concurrent.skipIf(!hasTier)(
     `an open program with ${flags}`,
     async () => void (await agrees(pathOf("open.js"), flags.split(" "))),
@@ -38,7 +38,7 @@ test.concurrent.skipIf(!hasTier)(
   },
   600_000,
 );
-for (const flags of ["--check", "--without inference"])
+for (const flags of ["--without parts --check", "--without inference"])
   test.concurrent.skipIf(!hasTier)(
     `jobs with ${flags}`,
     async () => void (await agrees(pathOf("jobs.js"), flags.split(" "))),
@@ -48,7 +48,7 @@ test.concurrent.skipIf(!hasTier)(
   "cloning a pattern leaves the layout of the others",
   async () => {
     const report =
-      await $`${process.execPath} ${import.meta.dir}/../cli.ts ${pathOf("clone.js")} -o ${directory}/clone --explain`.text();
+      await $`${process.execPath} ${import.meta.dir}/../cli.ts ${pathOf("clone.js")} -o ${directory}/clone --explain --without parts`.text();
     expect(report).toContain("RegExp is dynamic");
     expect(report).not.toMatch(/\bPattern is dynamic/);
   },

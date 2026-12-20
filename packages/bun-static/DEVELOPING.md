@@ -128,9 +128,9 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 - Under load, the output of plain Bun varies for `processes.js` and `web-fetch.js` of `system.test.ts`.
 - The corpus and test262 have failures, so compare the outcomes before and after a change. `test/known-failures.txt` is from the programs that were run last, and the rest of the corpus has more.
 - **`--check` frees memory by another path**, so test the allocator without it too.
-- **An exception in the closed attempt only makes the program open.** Watch that count.
+- **An exception in the closed attempt only makes the program open, or puts it in parts.** Watch that count.
 - `--without bundler` gives any program of several files to the linker of `src/modules`, and `--without linker` none.
-- `FLAGS="--without closed"` makes the corpus, the fuzzers and test262 build open programs. Add `,layouts` to make all objects dynamic, or `,snapshot` to run nothing during the build. `--without inference` is what a large program gets. Each build then takes about 15 seconds of CPU.
+- `FLAGS="--without closed"` makes the corpus, the fuzzers and test262 build open programs. Add `,layouts` to make all objects dynamic, or `,snapshot` to run nothing during the build. `--without inference` builds all in parts, and `,system` does so without the system library. Each build then takes about 15 seconds of CPU.
 - **A test without input runs during the build.** Make its values depend on `process.argv.length`.
 - After a change to C++, run `static.test.ts` with a debug build too (`--timeout 1500000`, about 50 minutes), and on ARM64. Run a debug executable under `setarch -R`. Its heap has 400 MB, and `limits` and `long` of `arrays.test.ts` and one case of `tails.mjs` run out of memory there. `processes-self.js` needs a faster start.
 

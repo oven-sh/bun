@@ -15,7 +15,7 @@ async function run(...cmd: string[]) {
 
 // Each prints what it does in Bun. One whose name starts with "closed" also has to keep its layouts.
 describe.concurrent.skipIf(!hasTier).each(readdirSync(PROGRAMS).filter(name => name.includes(".")))("%s", name => {
-  test.each(["", "closed,snapshot", "inference"])("without %p", async without => {
+  test.each(["", "closed,snapshot", "inference"])("without %p", async function check(without) {
     using directory = tempDir("bun-static-language", {});
     const [entry, exe] = [join(PROGRAMS, name), `${directory}/main`];
     const flags = ["--check", ...(without ? ["--without", without] : [])];
@@ -27,6 +27,7 @@ describe.concurrent.skipIf(!hasTier).each(readdirSync(PROGRAMS).filter(name => n
     expect(built).toMatchObject({ exitCode: 0 });
     if (name.startsWith("closed") && !without) expect(built.stdout).not.toContain("dynamic");
     expect(await run(exe)).toEqual(expected);
+    if (!without && built.stdout.includes("in parts")) await check("parts");
   });
 });
 

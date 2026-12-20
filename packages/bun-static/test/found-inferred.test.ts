@@ -25,9 +25,9 @@ async function agrees(file: string, ...flags: string[]) {
 const slow = (name: string, body: () => Promise<unknown>) => test.concurrent.skipIf(!hasTier)(name, body, 600_000);
 
 slow("a closed program", async () => expect(await agrees(pathOf("closed.js"))).not.toContain("dynamic"));
-slow("an open program", () => agrees(pathOf("open.js")));
-slow("an open program without layouts", () => agrees(pathOf("open.js"), "--without", "layouts"));
-slow("calls of parenthesized chains inside each other", () => agrees(pathOf("chains.js")));
+slow("an open program", () => agrees(pathOf("open.js"), "--without", "parts"));
+slow("an open program without layouts", () => agrees(pathOf("open.js"), "--without", "parts,layouts"));
+slow("calls of parenthesized chains inside each other", () => agrees(pathOf("chains.js"), "--without", "parts"));
 slow("copies from a dynamic object", () => agrees(pathOf("copies.js"), "--without", "closed"));
 // What runs during the build, and what runs later. Each needs a program of its own, since it may be what makes that open.
 for (const list of ["changes", "stays-closed"])

@@ -15,7 +15,8 @@ bun cli.ts app.ts -o app --explain
 
 **The build runs the program's top-level code**, up to the first statement that touches the outside world.
 As with a build script, only compile code that you would run.
-With `--assume-env`, reading `process.env` does not count as touching it: the variables read are taken to be unset,
+Unless it is [sealed](#starting-from-the-builds-memory), a program [in parts](#tiers) keeps nothing of that, and runs all of its code at run time.
+For the others there is `--assume-env`, with which reading `process.env` does not count as touching it: the variables read are taken to be unset,
 and the executable refuses to start if one is set. An alias of `process.env` made during the build cannot be read at run time.
 
 A file that the program reads relative to `import.meta` needs `--asset <file or directory>`, and reading it starts the engine. The build embeds the data of a package, and a `package.json`, where it sees the path. A path from `__dirname` is one of the build's machine. If the build sees that it leads to an embedded file, it falls back to that file where the disk has none. That happens where the path is read or handed on, so a write in the same source file goes to the disk, and one by the code that was handed the path fails. A source file that writes only hands a path on as an argument. Removing an embedded file does not hide it. Links, dotfiles and lockfiles of packages are left out.
@@ -24,7 +25,9 @@ A file that the program reads relative to `import.meta` needs `--asset <file or 
 
 Static code runs on a stack of its own. The engine starts the first time that it is needed, and the two then take turns.
 
-No program goes to AOT whole. One in which every object has a fixed layout is **closed**. Any other is **open**, and the build prints why.
+No program goes to AOT whole. One in which every object has a fixed layout is **closed**. For any other, the build prints why not.
+That is compiled [**in parts**](#programs-in-parts) if it has more than 1.5 MB, or seems to need the system library.
+Otherwise it is **open**: its types are inferred as for a closed one, and only some objects are dynamic. So is one with an `aot` rule, or of up to 1.5 MB with a use of `noHeap`.
 
 | What has no fixed layout or direct call                                                                        | Where it runs                     |
 | -------------------------------------------------------------------------------------------------------------- | --------------------------------- |
@@ -40,21 +43,22 @@ Neither tier loads `.env` or `bunfig.toml`.
 
 An object of the engine is a handle in static code (`runtime/host.js`). A static object is a `Proxy` in the engine
 (`runtime/engine.js`), behind a cell of its own if it is an array or an error (`BunStaticTierArray.h`). A typed array shares its bytes. Whatever may reach the engine is inferred to be changed in any way,
-**which slows it down even on runs that never start the engine**, and can make the program open. Printing only counts as reading.
+**which slows it down even on runs that never start the engine**, and can keep the program from being closed. Printing only counts as reading.
 
 A trip to the engine costs 0.1 to 0.3 microseconds, so **a loop that makes one on every turn can be tens of times slower than AOT**. These need none for their usual arguments:
 
 - Timers, `process.nextTick`, BigInt, dates, `URL`, `Buffer`, the common decoders, the common formats of `Intl`, assertions that hold, `util.inspect`, `util.format`, `util.parseArgs`, hashes, random bytes, `EventEmitter`, `node:path`, the one-step functions of `node:zlib`, the common functions of `node:fs`, reading all of a `Bun.file` or `Bun.stdin`, `Bun.write`, and printing plain data.
-- In an open program: `node:stream`, `node:url`, `node:querystring`, `EventTarget`, `AbortController`, `structuredClone`, `util.promisify` and secret keys.
+- Unless the program is closed: `node:stream`, `node:url`, `node:querystring`, `EventTarget`, `AbortController`, `structuredClone`, `util.promisify` and secret keys.
 
 Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine.
 
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
-A script that mostly uses file streams, `node:readline`, sockets or child processes is faster and smaller with `--without inference`, which gives it the system library.
+A closed script that mostly uses file streams, `node:readline`, sockets or child processes is faster and smaller with `--without inference`, which gives it the system library.
+Conversely, a program in parts that mostly computes, or builds tables at its top level, and seldom uses that library can be several times faster and smaller with `--without parts`.
 
 Where the tiers meet:
 
-- The engine gets a copy of a date, a pattern or a URL. Its changes come back only in an open program, and only at the end of the call that it got the copy in. Properties that it adds to those, to a promise or to a buffer are lost.
+- The engine gets a copy of a date, a pattern or a URL. Its changes come back only in a program that is not closed, and only at the end of the call that it got the copy in. Properties that it adds to those, to a promise or to a buffer are lost.
 - Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. A stream of bytes does not detach the static buffer that it is given to enqueue. `Bun.serve` sends bytes above 512 MB in chunks.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
@@ -62,17 +66,26 @@ Where the tiers meet:
 - In a closed program, a built-in object other than a function is another key of a `Map` once it has come back from the engine.
 - The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
 - The engine sees the fields of an `EventTarget` or an `Event` as they were when it first got it.
-- A static object that the engine holds only as a weak key is lost there after the turn, unless an open program passed it to the weak collection or to `util.aborted` itself.
+- A static object that the engine holds only as a weak key is lost there after the turn, unless a program that is not closed passed it to the weak collection or to `util.aborted` itself.
 - `instanceof` takes the engine's streams for instances of the compiled classes, but `isPrototypeOf` does not. `url.parse` prints no deprecation warning.
 - The engine hears one job late that a pending static promise has settled. In a closed program, `Promise.resolve` wraps a promise of the engine, and the text of a refusal does not name a function or the class of an object.
 - A host API has the keys that it has in `bun run` once everything is loaded, in another order. Without the system library, `import * as` gives the module itself.
 - A stack trace may lack the engine's frames between static ones.
 - In a closed program, a cycle through both heaps is never freed. Neither, in any, is a static key of a `WeakMap` that moved code makes.
 
-## Large programs
+## Programs in parts
 
-An open program of more than 1.5 MB is [compiled in parts](DESIGN.md#large-programs), unless it has an `aot` rule. `--without inference` and `--without parts` choose for any size.
-A profile makes it faster and smaller:
+Most applications cannot be closed, need the system library, and so are [compiled in parts](DESIGN.md#large-programs).
+
+| Flag                     | The program is                             |
+| ------------------------ | ------------------------------------------ |
+| None                     | Closed, or else [in parts or open](#tiers) |
+| `--without inference`    | In parts                                   |
+| `--without parts`        | Closed, or else open                       |
+| `--without closed`       | Open, or in parts above 1.5 MB             |
+| `--without closed,parts` | Open                                       |
+
+A profile makes a program in parts faster and smaller:
 
 ```sh
 bun cli.ts app.ts -o app --record app.profile
@@ -106,7 +119,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call keeps the arguments of its caller and uses stack, so a few hundred thousand to a few million in a row throw a `RangeError`.
 - The limits are 128 MB of data and 216 MB of machine code. A build that records has more code.
 
-Such a program has [the system library](DESIGN.md#the-system-library), so files, child processes, signals, terminals, TCP, UDP, DNS, TLS, `node:http`, `node:http2`, `ws`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
+With [the system library](DESIGN.md#the-system-library), files, child processes, signals, terminals, TCP, UDP, DNS, TLS, `node:http`, `node:http2`, `ws`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
 `--without system` leaves it out.
 
 The build compiles each WebAssembly module that it finds in the program's literals, its assets and the files that it names, also a variant that a package never loads. That can add tens of megabytes to the executable. `--without wasm` leaves them to the engine.
@@ -312,7 +325,7 @@ A type is a primitive, `object`, `plain`, `array`, `typed`, `function`, a class 
 those keys, or `@function` for the arrays, closures and empty objects made in it, combined with `!`, `&` and `|`.
 `unreached` says that an expression is never evaluated.
 
-- **Only `aot` and `build` apply to an open program**, and [declared structs](#declared-structs) to a sealed one.
+- **No rule applies to a program in parts**, but for [declared structs](#declared-structs) in a sealed one. Only `aot` and `build` apply to an open one.
 - Unlike `--strict --allow-traps`, `closed` keeps dates, BigInt and accessors. **A run only shows that it holds for that input**, and error paths often break it, as by reading `error.stack`.
   It may abort early: at a read that only might be of an error's stack, at a class whose method is detached elsewhere, at a function that is renamed and bound or printed elsewhere, or at a date in a program that may change `process.env`.
   Printing an object still starts the engine where it would, as on a terminal with colors. **After that, `process.exit`, `process.stdout.write` and an error in a callback abort.**
@@ -320,13 +333,13 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
   may have renamed it to. Only a bundle has paths. Code that runs during the build is not checked.
 - `{key}` does not see the keys after a spread. `@function` does not see build-time objects, or those of a shared built-in.
 
-`--explain`, and the error when inference gives up, list where types first mix.
+`--explain`, and the error when inference gives up, list where types first mix. For a program in parts, add `--without parts`.
 
 ## Results
 
-Against `bun compile` of the same build, on x64 without LTO, signatures or `--assume-env`. **Open programs are slower than AOT, and save memory only if the engine does not start.**
+Against `bun compile` of the same build, on x64 without LTO, signatures or `--assume-env`. **Open programs are slower than AOT, and save memory only if the engine does not start.** When this was measured, a program of up to 1.5 MB that could not be closed was always open.
 
-**The figures for packages are for loops that call one library,** on a small input and without I/O, and most of those programs are closed. They need not carry over to whole applications, which are mostly open or in parts, and may take more CPU time than with AOT.
+**The figures for packages are for loops that call one library,** on a small input and without I/O, and most of those programs are closed. They need not carry over to whole applications, which are mostly in parts, and may take more CPU time than with AOT.
 
 From an earlier version that counted references to one that traces, with all else that changed between them. These are geometric means of the least CPU time of three runs.
 
@@ -551,7 +564,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Refused by `--strict`:** Bun, Node and Web APIs other than those in `HOST` of `runtime/`. `eval`, `Proxy`, `BigInt`,
   `Date` objects, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
-  which mostly makes the program open. In a dependency, a statement that only sets variables is postponed alone (`src/postpone.ts`).
+  which mostly keeps the program from being closed. In a dependency, a statement that only sets variables is postponed alone (`src/postpone.ts`).
 - **A stale word on the stack may keep garbage,** and from a linked queue all that has been added since, until the heap is full. Most such words are known, but not all. Clearing the link of a node that leaves the queue avoids it.
 - **Aborts when reached:** [a full heap](DESIGN.md#a-full-heap), outside parts a string that passes 2^29 characters by a short addition outside a `try`, and `JSON.stringify` of an array with a fixed layout that is longer than 2^29. The engine extending a static class, changing the
   prototype of a static object or giving attributes to one element, where the build has not seen it coming. The other `sys_trap` messages of the runtime.
@@ -592,11 +605,11 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - Strings of up to 8 KB that extend the same string share none of it, so half a million can fill the heap. [Other loops](DEVELOPING.md#fences) take quadratic time or memory.
 - The name of a property that was sliced from a longer string keeps all of that alive, in parts only if that string is under 8 KB, much of it becomes names, or the name has over 256 characters. With inference, so does a part of a `URL`, and a finished generator keeps the last value that it yielded.
 - A string that keeps doubling is copied each time, and takes up to 1.8 GB before it throws. An array whose `length` is set to as much as 2^27 takes 8 bytes for each hole. Either can fill the heap where Bun needs next to nothing.
-- Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` skips it.
+- Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` and `--without inference` skip it.
 - One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. A program does not start under a `ulimit -v` of 4 GB. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, numbers that were chosen to collide make a `Map` or a `Set` take quadratic time.
   There is room for a few million live symbols. One that has reached the engine stays live.
 
-In an open program:
+In a program that is open or in parts:
 
 - `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`.
 - `isDeepStrictEqual` takes a date or an error whose prototype is `Object.prototype` for a plain object.

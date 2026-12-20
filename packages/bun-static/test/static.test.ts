@@ -505,11 +505,13 @@ suite("conformance", () => {
 });
 
 suite("tiers", () => {
-  async function executable(source: string, ...flags: string[]) {
+  async function byDefault(source: string, ...flags: string[]) {
     const exe = join(String(directory), `${count++}`);
     await Bun.write(`${exe}.js`, `const n = process.argv.length;\n${source}`);
     return { exe, ...(await run(bunExe(), join(root, "cli.ts"), `${exe}.js`, "-o", exe, ...flags)) };
   }
+  /** Closed or open, unless the flags say otherwise. */
+  const executable = (source: string, ...flags: string[]) => byDefault(source, "--without", "parts", ...flags);
   const traced = (...cmd: string[]) => run("env", "BUN_STATIC_STATS=1", ...cmd);
   const STATIC = "collections: 0\n";
   const RARE = `console.log("once");
@@ -859,11 +861,14 @@ await Bun.file(exe).delete();
     "function f(k) { let x = 0; eval('x = k'); return x; } console.log(f(n));",
     "import { Writable } from 'node:stream'; class W extends Writable { #n = n; #log() { console.log(this.#n); } _write() { this.#log(); } } new W().write('x');",
     "import { Worker, isMainThread, workerData } from 'node:worker_threads'; isMainThread ? new Worker(new URL(import.meta.url), { workerData: n }) : console.log(workerData);",
-  ])("what cannot be closed is open: %s", async source => {
-    const { exe, stdout } = await executable(source, "--check", await rulesFor(source));
-    expect(stdout).toStartWith("some objects are dynamic");
-    expect(await run(exe)).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
-    await Bun.file(exe).delete();
+  ])("what cannot be closed is open or in parts: %s", async source => {
+    const isInParts = /child_process|async_hooks/.test(source);
+    for (const flags of isInParts ? [[], ["--without", "parts"]] : [[]]) {
+      const { exe, stdout } = await byDefault(source, "--check", await rulesFor(source), ...flags);
+      expect(stdout).toMatch(isInParts && !flags.length ? /compiled in parts/ : /^some objects are dynamic/);
+      expect(await run(exe)).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
+      await Bun.file(exe).delete();
+    }
   });
 
   const many = Array.from({ length: 300 }, (_, n) => `v${n}`);

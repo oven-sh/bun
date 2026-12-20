@@ -304,7 +304,7 @@ export class Front {
       progress("solved the program");
       for (const helper of all) helper.tell("useFacts", proven);
       const planning = planner.ask("plan", this.options.keep);
-      const explaining = this.options.explain && planner.ask("explainPlans");
+      const explaining = this.options.explain && this.options.sealed && planner.ask("explainPlans");
       const withdrawing = Promise.all(helpers.map(helper => helper.ask("withdraw"))).then(all =>
         all.flat().sort((a, b) => a.key - b.key),
       );

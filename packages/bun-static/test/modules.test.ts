@@ -238,7 +238,7 @@ const PROGRAMS: Record<string, Record<string, string>> = {
 };
 
 describe.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))("%s", (name, files) => {
-  test.each(["", "closed,snapshot", "inference"])("without %p", async without => {
+  test.each(["", "closed,snapshot", "inference"])("without %p", async function check(without) {
     using directory = tempDir("bun-static-modules", files);
     const [cwd, [entry]] = [`${directory}`, Object.keys(files)];
     const [expected, built] = await Promise.all([
@@ -250,6 +250,7 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))("%s", (name,
     if (name.startsWith("closed") && !without) expect(built.stdout).not.toContain("dynamic");
     expect(readFileSync(`${cwd}/program`).includes("not-for-the-executable")).toBe(false);
     expect(await run(cwd, `${cwd}/program`)).toEqual(expected);
+    if (!without && built.stdout.includes("in parts")) await check("parts");
   });
 });
 

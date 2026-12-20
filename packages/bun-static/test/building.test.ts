@@ -80,7 +80,7 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
     using cwd = tempDir("bun-static-building", {
       "main.mjs": `let count = 0; function step() { count++; }\n${code}\nsetImmediate(() => console.log(count));`,
     });
-    const { stdout } = await build(cwd);
+    const { stdout } = await build(cwd, "--without", "parts");
     if (!code.includes('"')) expect(stdout).not.toContain("dynamic");
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
   });

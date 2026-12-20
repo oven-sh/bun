@@ -104,6 +104,8 @@ try {
   for (const path of result.forked) console.log(`the forked module ${path} runs in AOT`);
   for (const caveat of result.caveats) console.error(`warning: ${caveat}`);
   if (values.explain && emitter) console.log((await import("./src/report")).explain(emitter, source));
+  else if (values.explain && !values.sealed)
+    console.log("only an inferred build (--without parts) explains where run time starts and why a class is dynamic");
   console.log(result.summary);
 } catch (error) {
   // Each pass recurses, and generated code may nest thousands deep.

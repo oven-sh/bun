@@ -25,6 +25,7 @@ import {
   caveats,
   engineSource,
   exposesHash,
+  IGNORED_RULES,
   moveByRule,
   moveToEngine,
   obstacles,
@@ -38,6 +39,7 @@ import { Inference } from "./infer";
 import { withCompiledModules } from "./library";
 import { homeOf, virtualPath } from "./loader";
 import { define } from "./modules/file";
+import { needsSystemLibrary } from "./needs";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
 import { numberBuiltins } from "./open/image";
@@ -54,7 +56,7 @@ import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./rep
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
-import { NeedsRunTime, SHARES_HASHES, Snapshot, type Changes } from "./snapshot";
+import { NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
 import { EMPTY, type Instr } from "./ssa";
 import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
 import {
@@ -121,8 +123,9 @@ export interface CompileOptions extends PartOptions {
 const ASKS_IF_ENTRY = /\b(require\.main|mainModule|module\.parent|export (async )?(function|const|let) then)\b/;
 const HANDS_ON_PATH = /\((?<!(Require|ToPath|URL|name)\()(new URL\()?import\.meta\.(url|path|filename)\b/;
 const STARTS_GIVEN_FILE = /\bWorker\((?![^,)]*(import\.meta|__filename|["']))/;
+/** Its declaration in index.ts, and a use. */
+const USES_NO_HEAP = /\b(noHeap\d*) = compiler\d*\?\.noHeap\b.*\b\1\b/s;
 const MAX_CLOSED_SOURCE = 2e6;
-const MAX_INFERRED_SOURCE = 1.5e6;
 
 const padded = (bytes: Buffer, to: number) => Buffer.concat([bytes], Math.ceil(bytes.length / to) * to);
 
@@ -177,6 +180,11 @@ const openOptions = (flat: string, options: CompileOptions) => ({
   sharesHashes: SHARES_HASHES.test(flat),
   script: EMBEDDED + options.script,
 });
+const refusesSystem = ({ without = [] }: CompileOptions) => without.includes("system") || without.includes("modules");
+const caveatsOfParts = (options: CompileOptions) => [
+  ...(refusesSystem(options) ? ["there is no system library"] : []),
+  ...(options.rules && !options.sealed ? [IGNORED_RULES] : []),
+];
 /** The program's own objects are all dynamic, and none of it runs during the build. */
 async function compileInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
   const again = () =>
@@ -210,7 +218,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     ...bundle,
     image,
     engine,
-    caveats,
+    caveats: [...caveatsOfParts(options), ...caveats],
     summary,
     toPrebuild,
     emitter: undefined,
@@ -335,14 +343,21 @@ export async function compileProgram(entry: string, signatures: string, options:
   if (options.noFunctionSource) hidePaths(bundle, entry, script);
   // A function that a rule moves to the engine is better off with the engine's modules.
   const hasModules = !options.without?.includes("modules") && !movesCode;
-  const isLarge = bundle.source.length > MAX_INFERRED_SOURCE && !movesCode && !options.without?.includes("parts");
-  const hasSystem = (wantsParts || isLarge) && hasModules && !options.without?.includes("system");
+  // Only inference can check the contract of `noHeap`.
+  const wantsOpen = options.without?.includes("closed") || USES_NO_HEAP.test(bundle.source);
+  const isSmall = bundle.source.length <= SMALL_SOURCE;
+  const allowsParts = wantsParts || !(movesCode || options.without?.includes("parts") || (wantsOpen && isSmall));
+  const hasSystem =
+    allowsParts &&
+    !refusesSystem(options) &&
+    (wantsParts || !isSmall || options.execArgv?.length || needsSystemLibrary(bundle.source, systemLibrary()));
   const flat = captureScopesForEval(
     hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
   );
   progress(`bundled ${flat.length} characters`);
   if (hasSystem && flat.length >= (options.stopsFrom ?? Infinity)) throw new Bundled(bundle, flat, reason, signatures);
-  if (wantsParts || isLarge)
+  // A small program that does without the system library takes less memory if it is open.
+  if (allowsParts && (wantsParts || !isSmall || hasSystem))
     return {
       ...(await compileInParts(bundle, flat, options, hasSystem ? systemLibrary(flat, options) : undefined)),
       reason,

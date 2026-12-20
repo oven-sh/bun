@@ -9,7 +9,7 @@ import { run, scratch } from "./fuzzers/parts/batch";
 import { hasTier } from "./tier";
 
 const SEALED = ["--without", "inference", "--sealed"];
-const MODES = { inferred: [], sealed: SEALED };
+const MODES = { inferred: ["--without", "parts"], sealed: SEALED };
 
 /** In little time, with Bun or with "out". The first file is the entry. */
 async function agrees(given: string | Record<string, unknown>, flags = SEALED, out?: string) {

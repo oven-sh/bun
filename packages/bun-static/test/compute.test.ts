@@ -17,13 +17,15 @@ const MODES = {
   unchecked: [],
   closed: ["--strict"],
   unchained: ["--strict", "--without", "chains"],
+  inferred: ["--check", "--without", "parts"],
+  "inferred, unchecked": ["--without", "parts"],
   open: ["--check", "--without", "closed,layouts"],
   parts: ["--check", "--without", "inference"],
 };
 
 /** A program only needs the engine if it is given an argument. */
 describe.concurrent.skipIf(!hasTier).each([
-  ["evaluator", ["default", "parts"]],
+  ["evaluator", ["default", "inferred", "parts"]],
   ["scaling", ["unchecked", "open"]],
   ["dynamic", ["open"]],
   ["made", ["default", "open"]],
@@ -33,16 +35,16 @@ describe.concurrent.skipIf(!hasTier).each([
   ["handles", ["default", "open", "parts"]],
   ["shortcuts", ["default", "unchecked", "open", "parts"]],
   ["keys", ["default", "unchecked", "open", "parts"]],
-  ["forwards", ["default", "unchecked", "open", "parts"]],
-  ["lists", ["default", "unchecked", "open", "parts"]],
+  ["forwards", ["unchecked", "inferred", "inferred, unchecked", "open", "parts"]],
+  ["lists", ["unchecked", "inferred", "inferred, unchecked", "open", "parts"]],
   ["numbers", ["default", "closed", "open", "parts"]],
   ["rooms", ["default", "closed", "open"]],
   ["members", ["default", "closed", "open"]],
   ["chains", ["default", "closed", "unchained", "open"]],
   ["disturbed", ["parts"]],
-  ["names", ["unchecked"]],
-  ["inherited", ["default"]],
-  ["watches", ["unchecked"]],
+  ["names", ["inferred, unchecked"]],
+  ["inherited", ["default", "inferred"]],
+  ["watches", ["unchecked", "inferred, unchecked"]],
 ] as const)("%s", (name, modes) => {
   test.each([...modes])("%s", async mode => {
     const generated = name === "wasm" ? wasm : name === "chains" && chains(1);

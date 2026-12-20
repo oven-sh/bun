@@ -21,6 +21,41 @@ async function compare(name: string, source: string, ...flags: string[]) {
   return { ...built, startsEngine: actual.errors.includes("starting the engine") };
 }
 
+const DYNAMIC = "Array.prototype.x = n; console.log([].x);";
+const CHILD = `import { spawn } from "node:child_process"; spawn("true").on("exit", code => console.log(code));`;
+const RARE_CHILD = `if (n > 9) require("node:child_process").spawn("true");`;
+const NO_HEAP = `import { noHeap } from ${JSON.stringify(join(import.meta.dir, "../index.ts"))}; console.log(noHeap(() => n + 1));`;
+
+describe.concurrent.skipIf(!hasTier)("a program", () => {
+  test.each([
+    ["with fixed layouts is closed", "console.log(n);", [], /^\d+ functions;/],
+    ["with dynamic objects is open", DYNAMIC, [], /^some objects are dynamic/],
+    ["with a child process has the system library", DYNAMIC + CHILD, [], /^\d{4} functions are compiled in parts/],
+    ["that may start one has it too", DYNAMIC + RARE_CHILD, [], /^\d{4} functions are compiled in parts/],
+    [
+      "with an option of Bun's has it too",
+      DYNAMIC,
+      ["--exec-argv=--disallow-code-generation-from-strings"],
+      /^\d{4} functions are compiled in parts/,
+    ],
+    ["with a contract is open", DYNAMIC + RARE_CHILD + NO_HEAP, [], /^some objects are dynamic/],
+    ["is open on request", DYNAMIC + RARE_CHILD, ["--without", "parts"], /^some objects are dynamic/],
+  ])("%s", async (_, source, flags, note) => {
+    expect(await compare("main.mjs", source, ...flags)).toMatchObject({
+      out: expect.stringMatching(note),
+      errors: "",
+      startsEngine: false,
+    });
+  });
+
+  test("in parts says that it ignores rules about types", async () => {
+    using directory = scratch();
+    await Bun.write(directory.file("rules"), "n: number");
+    const { errors } = await compare("main.mjs", DYNAMIC + CHILD, "--signatures", directory.file("rules"));
+    expect(errors).toContain("warning: rules about types");
+  });
+});
+
 const COLLECT = "for (let k = 0; k < 3; k++) (await new Promise(resolve => setTimeout(resolve)), Bun.gc(true));";
 const READ_LATER = "{ try { return later; } catch (error) { return error.name; } }";
 

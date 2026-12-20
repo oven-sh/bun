@@ -49,8 +49,8 @@ const FLAGS: Record<string, string[]> = {
   parts: PARTS,
   check: [...PARTS, "--check"],
   sealed: [...PARTS, "--sealed"],
-  open: [],
-  opencheck: ["--check"],
+  open: ["--without", "parts"],
+  opencheck: ["--without", "parts", "--check"],
 };
 
 const { env } = process;

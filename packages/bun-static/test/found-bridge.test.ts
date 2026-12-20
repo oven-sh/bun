@@ -18,6 +18,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["guests", "--without closed --check"],
     ["guests", "--without inference"],
     ["taming", "--check"],
+    ["taming", "--without parts --check"],
     ["taming", "--without inference"],
     ["taming", "--without inference --sealed"],
     ["timeout", "--without inference"],

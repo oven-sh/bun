@@ -32,7 +32,7 @@ await Promise.all(
         .quiet();
       if (exitCode) Object.assign(row, { outcome: "failed", note: `${stderr}`.slice(0, 200) });
       else {
-        row.kind = `${stdout}`.startsWith("some objects are dynamic") ? "open" : "closed";
+        row.kind = stdout.includes("compiled in parts") ? "parts" : stdout.includes("are dynamic") ? "open" : "closed";
         const baseline = await $`${bun} compile ${row.entry} --outfile ${row.entry}.aot`.nothrow().quiet();
         if (baseline.exitCode) Object.assign(row, { outcome: "failed", note: `AOT: ${baseline.stderr}`.slice(0, 200) });
       }

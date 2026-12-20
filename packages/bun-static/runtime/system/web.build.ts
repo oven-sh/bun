@@ -9,7 +9,6 @@ export const patches: Area["patches"] = {
   // The class is the prelude's.
   "node/events": [
     [/(var defaultMaxListeners.*)[^]*(?=async function once\()/, "$1\n"],
-    [/(?<=const AsyncIteratorPrototype = ).*/, "Object.prototype;"],
     [/const getEventListenersForEventTarget[^]*(?=function eventTargetAgnosticRemoveListener)/, ""],
     [/const promise = \$newPromise\(\)/, "const { promise, resolve, reject } = Promise.withResolvers()"],
     [/\$(resolve|reject)Promise\w*\(promise, /g, "$1("],

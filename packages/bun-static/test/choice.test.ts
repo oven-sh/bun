@@ -252,6 +252,12 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       console.log(process.on(), Object.keys(process).includes("on"), delete process.on, Object.hasOwn(process, "once"));
       process.on("exit", () => console.log(Object.getPrototypeOf(process).on === process.on));`,
     ],
+    [
+      "events.on inherits from the asynchronous iterators",
+      "main.mjs",
+      `import { EventEmitter, on } from "node:events";
+      console.log(Object.getPrototypeOf(on(new EventEmitter(), "a")) === Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype));`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

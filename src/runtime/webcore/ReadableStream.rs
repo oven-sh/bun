@@ -111,7 +111,9 @@ unsafe extern "C" {
     ) -> bool;
     /// A held `JSReadableStream`'s tag and native source (`Invalid` if `value` is anything else). Pure.
     safe fn ReadableStreamTag__taggedStream(value: JSValue, ptr: &mut *mut c_void) -> Tag;
-    /// The same, but `JavaScript` for a stream that something has started or locked. Pure.
+    /// The same, whether or not the stream has failed. Pure.
+    safe fn ReadableStreamTag__source(value: JSValue, ptr: &mut *mut c_void) -> Tag;
+    /// As `taggedStream`, but `JavaScript` for a stream that something has started or locked. Pure.
     safe fn ReadableStreamTag__unstarted(value: JSValue, ptr: &mut *mut c_void) -> Tag;
     /// `possible_readable_stream` is read+overwritten in place; `ptr` is a
     /// stack out-param. Reference params discharge the only preconditions.
@@ -184,6 +186,17 @@ impl ReadableStream {
         let mut ptr = core::ptr::null_mut();
         let tag = ReadableStreamTag__unstarted(self.value, &mut ptr);
         Self::from_tag(tag, self.value, ptr)
+    }
+
+    /// For a producer that stops, also if the stream has failed.
+    pub(crate) fn clear_producer(&self) {
+        let mut ptr = core::ptr::null_mut();
+        let tag = ReadableStreamTag__source(self.value, &mut ptr);
+        if let Some(stream) = Self::from_tag(tag, self.value, ptr)
+            && let Some(bytes) = stream.source().bytes()
+        {
+            bytes.producer.set(streams::SourceHandle::None);
+        }
     }
 
     /// An unread stream of a file ends at the size that somebody has asked for. This lets it end where the file does now, or the slice, for

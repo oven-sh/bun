@@ -48,12 +48,9 @@ using Bun::Bindgen::Generated::JSBlobInternalReadableStreamSource;
 using Bun::Bindgen::Generated::JSBytesInternalReadableStreamSource;
 using Bun::Bindgen::Generated::JSFileInternalReadableStreamSource;
 
-// A JSReadableStream's tag and native source. Pure: no scope, no traps, no script.
-static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
+// The tag and native source of a stream in any state. Pure: no scope, no traps, no script.
+static int32_t tagOfSource(JSReadableStream* stream, void** ptr)
 {
-    // An errored stream reads as a JS stream: its readers get the stored error, which the native source does not have.
-    if (stream->m_state == ReadableStreamState::Errored)
-        return 0;
     // The RAW handle slot, not nativePtrForJS(): a transferred stream still tags.
     JSValue handle = stream->m_nativePtr.get();
     if (handle.isEmpty() || !handle.isCell())
@@ -72,6 +69,20 @@ static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
         return 4;
     }
     return 0;
+}
+
+// The same for who reads the stream.
+static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
+{
+    // An errored stream reads as a JS stream: its readers get the stored error, which the native source does not have.
+    return stream->m_state == ReadableStreamState::Errored ? 0 : tagOfSource(stream, ptr);
+}
+
+// For who feeds the stream.
+extern "C" int32_t ReadableStreamTag__source(JSC::EncodedJSValue value, void** ptr)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(value));
+    return stream ? tagOfSource(stream, ptr) : -1;
 }
 
 // Re-tag a value known to be a stream (one a Strong/Weak handle holds). -1, `*ptr` untouched, if it is not one after all.

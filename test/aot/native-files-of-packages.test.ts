@@ -28,7 +28,8 @@ const manifest = (name: string) => JSON.stringify({ name, main: "lib/index.js" }
 
 // For a program that has `fs`: the kilobytes of the process that are in memory. A page of the executable is among them
 // once it is read. On Linux only those of the part of the executable that is mapped around the byte at $EMBEDDED_AT of
-// its file are counted, because a Bun with assertions reads megabytes of its own code to load an addon.
+// its file are counted, because a Bun with assertions reads megabytes of its own code to load an addon. Elsewhere all
+// of the process is counted, so a test there embeds a file that is several times as large as what a load may add.
 const mapped = `const mapped = () => {
   if (process.platform !== "linux") {
     const all = Number(Bun.spawnSync(["ps", "-o", "rss=", "-p", String(process.pid)]).stdout.toString());
@@ -242,7 +243,8 @@ console.log(numbers.add(40, 2), createRequire(import.meta.url)("./beside.node").
   test.skipIf(!!without("C compiler") || !(isLinux || isMacOS))(
     "a library beside an addon and a copy of it are stored once, and a later run reads neither",
     async () => {
-      const tableSize = 16 << 20;
+      // macOS counts all of the process: half of the table leaves 32 MB for what the load of an addon adds by itself.
+      const tableSize = (isMacOS ? 64 : 16) << 20;
       const [name, copy] = isMacOS
         ? ["libnumber.1.dylib", "libnumber.1.0.0.dylib"]
         : ["libnumber.so.1", "libnumber.so.1.0.0"];

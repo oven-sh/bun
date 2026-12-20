@@ -381,6 +381,46 @@ test.concurrent("with an oxlint config, a comment inside a type-aware report on 
   ]);
 });
 
+// https://github.com/oven-sh/bun/issues/51439. This is what oxlint 1.87.0 with tsgolint 7.0.2004 reports: the one
+// label is the whole `!x`, and the type of `x` is in the help.
+test.concurrent("with an oxlint config, no-unnecessary-condition reports the whole `!x`", async () => {
+  using dir = tempDir("bun-lint-rules", {
+    ".oxlintrc.json": JSON.stringify({
+      categories: { correctness: "off" },
+      plugins: ["typescript"],
+      options: { typeAware: true },
+      rules: { "typescript/no-unnecessary-condition": "error" },
+    }),
+    "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true }, "include": ["*.ts"] }`,
+    "a.ts": [
+      `declare const child: { stdin: object; stdout: object };`,
+      `if (!child.stdin || !child.stdout) {`,
+      `  throw new Error("x");`,
+      `}`,
+      `export {};`,
+      ``,
+    ].join("\n"),
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "lint", "-f", "json", "a.ts"],
+    env,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  if (!stdout.startsWith("{")) throw new Error(`exit code ${exitCode}\n${stdout}\n${stderr}`);
+  const { diagnostics } = JSON.parse(stdout);
+  const message = "Unnecessary conditional, value is always falsy.";
+  const code = "typescript(no-unnecessary-condition)";
+  const help = "The checked value has type `object`.";
+  expect(diagnostics.map(({ message, code, help, labels }: any) => ({ message, code, help, labels }))).toEqual([
+    { message, code, help, labels: [{ span: { offset: 60, length: 12, line: 2, column: 5 } }] },
+    { message, code, help, labels: [{ span: { offset: 76, length: 13, line: 2, column: 21 } }] },
+  ]);
+  expect(exitCode).toBe(1);
+});
+
 // Where tsgolint's node for a report isn't typescript-eslint's, the four rules above report a different range with an
 // oxlint config. These are typescript-eslint's ranges. tsgolint's help is for an oxlint config only.
 describe.concurrent("the rules that report tsgolint's nodes keep typescript-eslint's ranges and print no help", () => {

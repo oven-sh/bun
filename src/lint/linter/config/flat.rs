@@ -12,7 +12,7 @@ use crate::linter::resolved::{find_formatting_rule, find_js_rule, needs_resolver
 use crate::linter::write_json;
 use crate::options::Json;
 use crate::paths::{self, package_of};
-use crate::rule::{Frameworks, Kind, Plugin, minor_of, release_of};
+use crate::rule::{Frameworks, Kind, NotReproduced, Plugin, minor_of, release_of};
 use crate::runner::RuleEntry;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -402,8 +402,8 @@ impl Reader<'_> {
         }
     }
 
-    /// Notes that the plugin registered as `prefix` runs its own rules only because the installed `version` of its
-    /// package is older than the [floor](Plugin::floor).
+    /// Notes that the plugin registered as `prefix` runs its own rules only because the built-in ones [don't
+    /// reproduce](Plugin::is_not_reproduced) the installed `version` of its package.
     fn note_package_below_floor(&mut self, prefix: &[u8], version: Option<&[u8]>) {
         let usual = Plugin::from_prefix(prefix).filter(|it| it.prefix().as_bytes() == prefix);
         let (Some(version), Some(package), Some(floor)) = (
@@ -413,18 +413,28 @@ impl Reader<'_> {
         ) else {
             return;
         };
-        if !self.registry.replaces_plugin(prefix) || Plugin::reproduces(prefix, Some(version)) {
+        if !self.registry.replaces_plugin(prefix) {
             return;
         }
-        let line = [
-            package.as_bytes(),
-            b" ",
-            version,
-            b" is installed. bun lint's built-in rules replace ",
-            floor.as_bytes(),
-            b" and later, so its rules run in JavaScript.",
-        ]
-        .concat();
+        let line = match Plugin::is_not_reproduced(prefix, Some(version)) {
+            None => return,
+            Some(NotReproduced::BelowFloor) => [
+                package.as_bytes(),
+                b" ",
+                version,
+                b" is installed. bun lint's built-in rules replace ",
+                floor.as_bytes(),
+                b" and later, so its rules run in JavaScript.",
+            ]
+            .concat(),
+            Some(NotReproduced::Prerelease) => [
+                package.as_bytes(),
+                b" ",
+                version,
+                b" is installed. bun lint's built-in rules don't replace this prerelease, so its rules run in JavaScript.",
+            ]
+            .concat(),
+        };
         if !self.packages_below_floor.contains(&line) {
             self.packages_below_floor.push(line);
         }
@@ -1155,6 +1165,7 @@ impl Reader<'_> {
         let versions_of_next = (self.js_locations.iter())
             .filter(|it| *it.0 == *next)
             .filter_map(|it| release_of(installed_version(Some(&it.1))?))
+            // A prerelease that the built-in rules replace has every change of its release.
             .map(|(major, minor, patch, _)| (major, minor, patch));
         // Of several, the oldest: its rules do what they did in that version.
         let next_plugin = versions_of_next.min().unwrap_or(NEXT_PLUGIN);

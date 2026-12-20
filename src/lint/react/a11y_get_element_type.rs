@@ -4,17 +4,6 @@ use crate::jsx_ast_utils::{Value, element_type, get_literal_prop_value, get_prop
 use bun_lint::prelude::*;
 use std::borrow::Cow;
 
-/// `Boolean(value)`
-fn is_truthy(value: &Json) -> bool {
-    match value {
-        Json::Null => false,
-        Json::Bool(value) => *value,
-        Json::Number(value) => *value != 0.0 && !value.is_nan(),
-        Json::String(text) => !text.is_empty(),
-        Json::Array(_) | Json::Object(_) => true,
-    }
-}
-
 /// What `getElementType(context)(node)` returns: the name of the element, or the value of its `polymorphicPropName`
 /// attribute, and then what `components` of `settings["jsx-a11y"]` has for that. It's a string, unless that attribute
 /// has another value, as in `<Box as />` or `<Box as={["a"]} />`. What `components` has is taken for a string.
@@ -23,7 +12,7 @@ fn element_type_value<'a>(file: &'a File<'a>, jsx: Jsx<'a>) -> Value<'a> {
     let Some(settings) = file.settings().get(b"jsx-a11y") else {
         return Value::String(raw_type);
     };
-    let setting = |name: &[u8]| settings.get(name).filter(|it| is_truthy(it));
+    let setting = |name: &[u8]| settings.get(name).filter(|it| it.is_truthy());
     let polymorphic_prop = (setting(b"polymorphicPropName").and_then(Json::as_str))
         .and_then(|name| get_prop_of_bytes(jsx, name, true))
         .map(get_literal_prop_value)

@@ -83,6 +83,14 @@ const code = "var x = 1;\nif (x == 2) debugger;\n";
 /** The prelude that `run` in evaluate.rs puts before a src/lint/driver script that runs a config file. */
 const prelude = (path: string, argument: object | "" = "") =>
   `const given = ${JSON.stringify({ path, marker: "<marker>", argument: argument && JSON.stringify(argument), commandLine: [] })};\n`;
+/**
+ * Runs a program the way `bun lint` runs the scripts of `src/lint/driver`: it's on stdin, because a command line is
+ * limited to 32,767 characters on Windows, and the scripts are as long as that together.
+ */
+const onStdin = (program: string) => ({
+  cmd: [bunExe(), "--no-install", "-e", "\x1e--bun-lint-program--\x1e"],
+  stdin: Buffer.from(program),
+});
 const rc = (config: object) => JSON.stringify({ root: true, ...config });
 const eqeqeq = { rules: { eqeqeq: "error" } };
 const noVar = { rules: { "no-var": "error" } };
@@ -671,7 +679,7 @@ describe.concurrent("an eslint.config.js", () => {
     // A path that `require.resolve(..)` returned is looked up with `/`.
     const content = { extends: ["./base.json", String.raw`C:\t\other.json`], parser: "nowhere", plugins: ["nowhere"] };
     await using proc = spawn({
-      cmd: [bunExe(), "--no-install", "-e", prelude("C:/t/.eslintrc.json", { pluginsFrom: "C:/t", content }) + source],
+      ...onStdin(prelude("C:/t/.eslintrc.json", { pluginsFrom: "C:/t", content }) + source),
       env,
       cwd: String(dir),
       stdout: "pipe",
@@ -702,7 +710,7 @@ describe.concurrent("an eslint.config.js", () => {
       .replaceAll('require("node:path")', 'require("node:path").win32');
     const content = { extends: ["C:\\t\\base.json", ".\\near.json", "a-package"], parser: "C:\\t\\parser.js" };
     await using proc = spawn({
-      cmd: [bunExe(), "--no-install", "-e", prelude("C:/t/.eslintrc.json", { pluginsFrom: "C:/t", content }) + source],
+      ...onStdin(prelude("C:/t/.eslintrc.json", { pluginsFrom: "C:/t", content }) + source),
       env,
       cwd: String(dir),
       stdout: "pipe",
@@ -732,7 +740,7 @@ describe.concurrent("an eslint.config.js", () => {
     const root = String(dir).replaceAll("\\", "/");
     const path = `${root}/./.eslintrc.js`;
     await using proc = spawn({
-      cmd: [bunExe(), "--no-install", "-e", prelude(path, { pluginsFrom: root }) + source.join("")],
+      ...onStdin(prelude(path, { pluginsFrom: root }) + source.join("")),
       env,
       cwd: String(dir),
       stdout: "pipe",
@@ -763,7 +771,7 @@ describe.concurrent("an eslint.config.js", () => {
     const keys = await Promise.all(
       paths.map(async path => {
         await using proc = spawn({
-          cmd: [bunExe(), "--no-install", "-e", prelude(path) + source.join("")],
+          ...onStdin(prelude(path) + source.join("")),
           env,
           cwd: join(path, ".."),
           stdout: "pipe",

@@ -389,12 +389,15 @@ impl Registry {
             }
     }
 
-    /// `{ package: version }`: each package that the built-in rules replace [from a version on](Plugin::floor).
+    /// `{ package: [floor, ..changes] }`: each package that the built-in rules replace [from a version
+    /// on](Plugin::floor), with the [versions that changed a rule](Plugin::changes).
     pub fn floors(&self) -> Json {
         let text = |it: &str| Json::String(it.as_bytes().to_vec());
-        let floors = Plugin::ALL
-            .iter()
-            .filter_map(|it| Some((it.package()?.as_bytes().to_vec(), text(it.floor()?))));
+        let floors = Plugin::ALL.iter().filter_map(|it| {
+            let versions = std::iter::once(it.floor()?).chain(it.changes().iter().copied());
+            let versions = Json::Array(versions.map(text).collect());
+            Some((it.package()?.as_bytes().to_vec(), versions))
+        });
         Json::Object(floors.collect())
     }
 

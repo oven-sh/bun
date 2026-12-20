@@ -446,6 +446,30 @@ note: ${tooOld.next}
       timeout,
     );
 
+    // A canary of 16.5.0 is from before the change of that version to no-html-link-for-pages, or from after it.
+    test(
+      "a prerelease that may lack a change of its release runs its own rules, and a note says why",
+      async () => {
+        const canary = (version: string) => doctor(project(builtIn, { ...current, next: version }), ["-f", "json"]);
+        const [unsure, sure] = await Promise.all([canary("16.5.0-canary.3"), canary("16.6.0-canary.1")]);
+        const summary = ({ stdout }: { stdout: string }) => {
+          const { rules, notes } = JSON.parse(stdout);
+          return { native: rules.native.length, javascript: Object.keys(rules.javascript), notes };
+        };
+        expect({ unsure: summary(unsure), sure: summary(sure) }).toEqual({
+          unsure: {
+            native: 6,
+            javascript: ["@next/eslint-plugin-next"],
+            notes: [
+              "@next/eslint-plugin-next 16.5.0-canary.3 is installed. bun lint's built-in rules don't replace this prerelease, so its rules run in JavaScript.",
+            ],
+          },
+          sure: { native: 28, javascript: [], notes: [] },
+        });
+      },
+      timeout,
+    );
+
     test(
       "the note is the same with an .eslintrc.json",
       async () => {

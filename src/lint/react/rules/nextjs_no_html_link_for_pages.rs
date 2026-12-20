@@ -1,7 +1,7 @@
 use crate::jsx::{get_jsx_attribute_name, get_string_literal_prop_value, has_jsx_prop};
 use bun_core::strings;
 use bun_lint::modules::Modules;
-use bun_lint::paths;
+use bun_lint::paths::{self, PathKind};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::eslint_utils::{StaticValue, find_variable_of, get_property_name, get_static_value};
@@ -288,7 +288,7 @@ fn parse_url_for_pages(modules: &dyn Modules, url_prefix: Vec<u8>, directory: Ve
                     urls.push(url_prefix.clone());
                 }
                 urls.push([&url_prefix[..], page].concat());
-            } else if entry.is_directory && !entry.is_symbolic_link {
+            } else if entry.kind == PathKind::Directory && entry.link.is_none() {
                 let url_prefix = [&url_prefix[..], &entry.name[..], b"/"].concat();
                 pending.push((url_prefix, paths::join(&directory, &entry.name)));
             }
@@ -303,7 +303,7 @@ fn parse_url_for_app_dir(modules: &dyn Modules, directory: &[u8], urls: &mut Vec
             Some(b"page") => urls.push(b"/".to_vec()),
             Some(b"layout") => {}
             Some(page) => urls.push([b"/", page].concat()),
-            None if entry.is_directory && !entry.is_symbolic_link => {
+            None if entry.kind == PathKind::Directory && entry.link.is_none() => {
                 let url_prefix = [b"/", &entry.name[..], b"/"].concat();
                 parse_url_for_pages(modules, url_prefix, paths::join(directory, &entry.name), urls);
             }

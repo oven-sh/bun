@@ -28,7 +28,7 @@ use bun_lint::modules::{
     Declaration, DirectoryEntry, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId,
     ModuleSystem, Modules, Reader, Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
 };
-use bun_lint::paths::{is_absolute, relative};
+use bun_lint::paths::{PathKind, is_absolute, relative};
 use bun_sema::atom::Interner;
 use bun_sema::bind::{BindOptions, Recycled, bind_for_lint_in};
 use bun_sema::config::{
@@ -1478,13 +1478,16 @@ impl Modules for Graph<'_> {
         let real = disk.realpath(&path);
         // The real path of an entry that isn't a link is its name in the real directory. The listing has told the
         // disk which entries are links, so it only asks the system about those.
-        let entry = |name: Vec<u8>, is_directory: bool| DirectoryEntry {
-            is_symbolic_link: disk.realpath(&inside(&path, &name)) != inside(&real, &name),
-            name,
-            is_directory,
+        let entry = |name: Vec<u8>, kind: PathKind| {
+            let led_to = disk.realpath(&inside(&path, &name));
+            DirectoryEntry {
+                link: (led_to != inside(&real, &name)).then_some(led_to),
+                name,
+                kind,
+            }
         };
-        let files = files.into_iter().map(|name| entry(name, false));
-        let directories = directories.into_iter().map(|name| entry(name, true));
+        let files = files.into_iter().map(|name| entry(name, PathKind::File));
+        let directories = (directories.into_iter()).map(|name| entry(name, PathKind::Directory));
         files.chain(directories).collect()
     }
 

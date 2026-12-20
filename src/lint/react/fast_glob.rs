@@ -5,8 +5,9 @@
 
 use bun_core::strings;
 use bun_lint::modules::Modules;
-use bun_lint::paths::{self, Style};
+use bun_lint::paths::{self, PathKind, Style};
 use bun_lint::prelude::*;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// Linux resolves a path through this many links.
@@ -68,7 +69,7 @@ pub(crate) fn process_root_dir(modules: &dyn Modules, root_dir: &[u8], roots: &m
             )),
             false => tasks.extend(inside),
         }
-        for (base, patterns) in tasks {
+        for (parent, patterns) in tasks {
             let globs: Vec<Glob> = patterns.iter().map(|it| Glob::new(it)).collect();
             if !is_dynamic_task {
                 let matching = patterns
@@ -78,19 +79,35 @@ pub(crate) fn process_root_dir(modules: &dyn Modules, root_dir: &[u8], roots: &m
                 continue;
             }
             // fast-glob spells a path with the base of its task: `../a/b` for `../a/*`.
-            let spelled = if base == b"." {
+            let spelled = if parent == b"." {
                 Vec::new()
             } else {
-                base.clone()
+                parent.clone()
             };
-            let mut pending = vec![(paths::resolve(modules.cwd(), &base), spelled, 0)];
-            while let Some((directory, spelled, links)) = pending.pop() {
+            let start = paths::resolve(modules.cwd(), &parent);
+            let trail = Rc::new(Trail {
+                before: Vec::new(),
+                start: start.clone(),
+            });
+            let mut pending = vec![(start, spelled, 0, trail)];
+            while let Some((directory, spelled, links, trail)) = pending.pop() {
                 for entry in modules.read_directory(&directory) {
-                    let links = links + u32::from(entry.is_symbolic_link);
-                    if !entry.is_directory || links > MAX_SYMBOLIC_LINKS {
+                    let links = links + u32::from(entry.link.is_some());
+                    if entry.kind != PathKind::Directory || links > MAX_SYMBOLIC_LINKS {
                         continue;
                     }
-                    let path = paths::join(&directory, &entry.name);
+                    let (path, trail) = match entry.link {
+                        // fast-glob goes around until the system refuses the path, and finds each directory again
+                        // under a longer name. With two links that's 2^40 directories.
+                        Some(led_to) if trail.has(&directory, &led_to) => continue,
+                        Some(led_to) => {
+                            let mut before = trail.before.clone();
+                            before.push((trail.start.clone(), directory.clone()));
+                            let start = led_to.clone();
+                            (led_to, Rc::new(Trail { before, start }))
+                        }
+                        None => (paths::join(&directory, &entry.name), Rc::clone(&trail)),
+                    };
                     let spelled = match spelled.is_empty() {
                         true => entry.name,
                         false => paths::join(&spelled, &entry.name),
@@ -100,11 +117,30 @@ pub(crate) fn process_root_dir(modules: &dyn Modules, root_dir: &[u8], roots: &m
                         roots.push(spelled.clone());
                     }
                     if may_match_inside(&globs, tested) {
-                        pending.push((path, spelled, links));
+                        pending.push((path, spelled, links, trail));
                     }
                 }
             }
         }
+    }
+}
+
+/// The directories that a walk has come through to where it is, by their real paths.
+struct Trail {
+    /// For each link that it followed: where it was when it started or followed the link before, and the directory
+    /// that has the link. It came through all from the one to the other.
+    before: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Where it was after the last link, or where it started.
+    start: Vec<u8>,
+}
+
+impl Trail {
+    /// Whether a walk that is in `directory` has come through `led_to`, which a link there leads to.
+    fn has(&self, directory: &[u8], led_to: &[u8]) -> bool {
+        let is_between = |from: &[u8], to: &[u8]| {
+            paths::is_at_or_inside(from, led_to) && paths::is_at_or_inside(led_to, to)
+        };
+        is_between(&self.start, directory) || self.before.iter().any(|it| is_between(&it.0, &it.1))
     }
 }
 

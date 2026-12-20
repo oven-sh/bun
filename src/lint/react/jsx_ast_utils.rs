@@ -434,39 +434,42 @@ impl Type {
 #[derive(Copy, Clone)]
 struct Node<'a> {
     e: Expr<'a>,
-    /// It's the container of `e`.
-    container: bool,
-    /// `e` has a `ChainExpression`, and this node is not inside it.
-    chain: bool,
-    /// How many `!` of `e` are outside this node.
-    non_null_outside: usize,
+    layer: Layer,
+}
+
+/// Which of the nodes of an expression a [`Node`] is.
+#[derive(Copy, Clone)]
+enum Layer {
+    Container,
+    /// The `ChainExpression`. The expression is a whole optional chain.
+    Chain,
+    /// The expression, or a `TSNonNullExpression` of it that has this many `!` outside of it.
+    Expression(usize),
 }
 
 impl<'a> Node<'a> {
     fn of(e: Expr<'a>) -> Self {
-        Node {
-            e,
-            container: false,
-            chain: e.is_chain_root(),
-            non_null_outside: 0,
-        }
+        let layer = match e.is_chain_root() {
+            true => Layer::Chain,
+            false => Layer::Expression(0),
+        };
+        Node { e, layer }
     }
 
     /// The `JSXExpressionContainer` that upstream has around the value `e`.
     fn container_of(e: Expr<'a>) -> Self {
         Node {
-            container: true,
-            ..Node::of(e)
+            e,
+            layer: Layer::Container,
         }
     }
 
     /// `node.type`
     fn ty(self) -> Type {
-        if self.container {
-            return Type::JSXExpressionContainer;
-        }
-        if self.chain {
-            return Type::ChainExpression;
+        match self.layer {
+            Layer::Container => return Type::JSXExpressionContainer,
+            Layer::Chain => return Type::ChainExpression,
+            Layer::Expression(_) => {}
         }
         let pattern_or = |pattern: Type, expression: Type| match self.e.is_assignment_target() {
             true => pattern,
@@ -529,24 +532,19 @@ impl<'a> Node<'a> {
 
     /// `node.expression`, where that's a node.
     fn expression(self) -> Option<Node<'a>> {
-        if self.container {
-            return Some(Node {
-                container: false,
-                ..self
-            });
-        }
-        if self.chain {
-            return Some(Node {
-                chain: false,
-                ..self
-            });
-        }
+        let e = self.e;
+        let non_null_outside = match self.layer {
+            Layer::Container => return Some(Node::of(e)),
+            Layer::Chain => {
+                let layer = Layer::Expression(0);
+                return Some(Node { e, layer });
+            }
+            Layer::Expression(non_null_outside) => non_null_outside,
+        };
         match self.e.kind() {
-            ExprKind::NonNull(_) if self.non_null_outside + 1 < self.e.non_null_count() => {
-                Some(Node {
-                    non_null_outside: self.non_null_outside + 1,
-                    ..self
-                })
+            ExprKind::NonNull(_) if non_null_outside + 1 < self.e.non_null_count() => {
+                let layer = Layer::Expression(non_null_outside + 1);
+                Some(Node { e, layer })
             }
             ExprKind::NonNull(expr)
             | ExprKind::As { expr, .. }
@@ -559,9 +557,9 @@ impl<'a> Node<'a> {
 
     /// `node.object`
     fn object(self) -> Option<Node<'a>> {
-        match self.container || self.chain {
-            true => None,
-            false => self.e.object().map(Node::of),
+        match self.layer {
+            Layer::Container | Layer::Chain => None,
+            Layer::Expression(_) => self.e.object().map(Node::of),
         }
     }
 }

@@ -59,10 +59,16 @@ function reproduces(name, version) {
     const found = /^(\d+)\.(\d+)\.(\d+)(-)?/.exec(it ?? "");
     return found && [+found[1], +found[2], +found[3], found[4] ? 0 : 1];
   };
-  const [installed, floor] = [release(version), release(floors[name])];
-  if (!installed) return false;
-  const at = installed.findIndex((part, index) => part !== floor[index]);
-  return at < 0 || installed[at] > floor[at];
+  const isBefore = (a, b) => {
+    const at = a.findIndex((part, index) => part !== b[index]);
+    return at >= 0 && a[at] < b[at];
+  };
+  const [installed, floor, ...changes] = [version, ...floors[name]].map(release);
+  if (!installed || isBefore(installed, floor)) return false;
+  // Nor one that comes before a release with a change, or with one since the minor version before: it has that or hasn't yet.
+  const [major, minor, patch, isRelease] = installed;
+  const first = [major, Math.max(minor - 1, 0), minor > 0 ? 1 : 0, 0];
+  return isRelease === 1 || !changes.some(it => !isBefore(it, first) && !isBefore([major, minor, patch, 1], it));
 }
 
 // How a worker for JavaScript plugins gets hold of a plugin: `{ module, export }`, the file of a module that is loaded and

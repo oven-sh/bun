@@ -15,6 +15,7 @@
 use crate::ast::{ExprKind, ExprTag, File, Name, StmtKind};
 use crate::language::LanguageOptions;
 use crate::options::Json;
+use crate::paths::PathKind;
 use crate::span::Span;
 use bun_core::strings;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -175,9 +176,10 @@ pub struct Listed {
 /// An entry found by [`Modules::read_directory`].
 pub struct DirectoryEntry {
     pub name: Vec<u8>,
-    /// Also true for a link to a directory, for which `Dirent.isDirectory()` is false.
-    pub is_directory: bool,
-    pub is_symbolic_link: bool,
+    /// What it is, or what it leads to. `Dirent.isDirectory()` is false for a link to a directory.
+    pub kind: PathKind,
+    /// The real path of what the entry leads to, if it's a symbolic link.
+    pub link: Option<Vec<u8>>,
 }
 
 /// [`Modules::list_files`]

@@ -127,7 +127,7 @@ With an ESLint config, ten plugins run natively: `@typescript-eslint`, `react`, 
 For `jsx-a11y` and `@next/next`, the native rules are the ones that `eslint-config-next` turns on: 6 rules of `jsx-a11y` and all 22 rules of `@next/next`. The other `jsx-a11y` rules run from `node_modules`. The native rules only replace a package that is new enough:
 
 - **eslint-plugin-jsx-a11y 6.10.2 and later.**
-- **@next/eslint-plugin-next 15.0 and later.** This package has the same version as your Next.js. Each project gets the behavior of its installed version. Where a rule changed between 15.0 and 16.5, the native rule reports what your version reports.
+- **@next/eslint-plugin-next 15.0 and later.** This package has the same version as your Next.js. Each project gets the behavior of its installed version. Where a rule changed between 15.0 and 16.5, the native rule reports what your version reports. A prerelease of a version that changed a rule, such as `16.5.0-canary.3`, runs from `node_modules`: it can be from before the change or from after it.
 
 An older install keeps running from `node_modules`, and nothing changes for it. Bun reads the version from the `package.json` of the package that your config loads. If Bun can't find that version, the package runs from `node_modules` too. `nativePluginRules` can't change this.
 

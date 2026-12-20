@@ -178,6 +178,28 @@ describe.concurrent("@next/next/no-html-link-for-pages", () => {
     timeout,
   );
 
+  // With the package, ESLint goes around such links until the system refuses the path: 2^40 directories for two.
+  test.skipIf(isWindows)(
+    "finds each directory once under `**` where links lead back up",
+    async () => {
+      const files = pages(["mono/a/pages/in-a.js", "mono/b/pages/in-b.js", "mono/b/deep/c/pages/in-c.js"]);
+      const symlinks = {
+        "mono/a/up": "..",
+        "mono/a/self": ".",
+        "mono/b/up": "..",
+        "mono/b/deep/top": "../..",
+        "mono/b/deep/c/a": "../../../a",
+      };
+      const links = ["/in-a", "/in-b", "/in-c", "/nope"].map(it => `href="${it}"`);
+      const probes = [{ name: "mono/**", rootDir: "mono/**", links }];
+      expect(await reported(files, probes, { symlinks })).toEqual({
+        reports: { "mono/**": to("/in-a", "/in-b", "/in-c") },
+        exitCode: 1,
+      });
+    },
+    timeout,
+  );
+
   test(
     "makes the regular expressions of the package from the names of the pages",
     async () => {

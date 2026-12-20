@@ -14925,12 +14925,27 @@ describe.concurrent("nativePluginRules", () => {
     test.each(kinds)(
       "@next/eslint-plugin-next 15.0.0 and later is replaced, and an older one runs its own rules, with %s",
       async (_, files) => {
-        const versions = ["16.5.3", "16.6.0-canary.1", "15.5.31", "15.0.0-canary.3", "14.2.35"];
+        const versions = [
+          "16.5.3",
+          "16.6.0-canary.1",
+          "16.5.0-canary.3",
+          "16.2.0-canary.7",
+          "15.5.31",
+          "15.2.0-canary.1",
+          "15.0.0-canary.3",
+          "14.2.35",
+        ];
         const results = await Promise.all(versions.map(version => ranWithNotes({ ...files, ...next(version) })));
         expect(Object.fromEntries(versions.map((version, at) => [version, results[at]]))).toEqual({
           "16.5.3": { ran: by("built in", "built in"), notes: [] },
           "16.6.0-canary.1": { ran: by("built in", "built in"), notes: [] },
+          // A rule changed in 16.5.0: this prerelease has the change, or hasn't yet.
+          "16.5.0-canary.3": { ran: by("built in", "package"), notes: [] },
+          // None changed between 16.1.0 and 16.2.0.
+          "16.2.0-canary.7": { ran: by("built in", "built in"), notes: [] },
           "15.5.31": { ran: by("built in", "built in"), notes: [] },
+          // One changed in 15.1.5, a patch that's as new as the prereleases of 15.2.0.
+          "15.2.0-canary.1": { ran: by("built in", "package"), notes: [] },
           "15.0.0-canary.3": {
             ran: by("built in", "package"),
             notes: [],

@@ -293,16 +293,50 @@ impl Plugin {
         }
     }
 
-    /// True if the built-in rules reproduce those of the package that an ESLint config registers as `prefix`.
-    /// `version` is the one in the package.json of the package that the config loaded. It has to reach the plugin's
-    /// [floor](Plugin::floor), if it has one. A prerelease comes before its release.
-    pub(crate) fn reproduces(prefix: &[u8], version: Option<&[u8]>) -> bool {
+    /// The versions of the [package](Plugin::package) after the [floor](Plugin::floor) in which one of its rules began
+    /// to report something else. The built-in rule compares the installed version with the one that changed it:
+    /// [`LanguageOptions::next_plugin`](crate::language::LanguageOptions::next_plugin).
+    pub const fn changes(self) -> &'static [&'static str] {
+        match self {
+            Plugin::Nextjs => &["15.1.0", "15.1.5", "15.4.0", "16.1.0", "16.5.0"],
+            _ => &[],
+        }
+    }
+
+    /// Why the built-in rules don't reproduce those of the package that an ESLint config registers as `prefix`, if
+    /// they don't. `version` is the one in the package.json of the package that the config loaded.
+    pub(crate) fn is_not_reproduced(
+        prefix: &[u8],
+        version: Option<&[u8]>,
+    ) -> Option<NotReproduced> {
         let mut all = Plugin::ALL.iter();
-        let plugin = all.find(|it| it.prefix().as_bytes() == prefix);
-        let Some(floor) = plugin.and_then(|it| it.floor()) else {
-            return true;
+        let plugin = all.find(|it| it.prefix().as_bytes() == prefix)?;
+        let floor = release_of(plugin.floor()?.as_bytes())?;
+        let Some(installed) = version.and_then(release_of) else {
+            return Some(NotReproduced::BelowFloor);
         };
-        version.and_then(release_of) >= release_of(floor.as_bytes())
+        // A prerelease comes before its release.
+        if installed < floor {
+            return Some(NotReproduced::BelowFloor);
+        }
+        let (major, minor, patch, is_release) = installed;
+        // A prerelease has the changes since the minor version before its own, or it doesn't have them yet. Those
+        // of a patch went into the prereleases of the next minor version first.
+        let first = (major, minor.saturating_sub(1), u32::from(minor > 0));
+        let is_since_last_minor =
+            |change: (u32, u32, u32)| first <= change && change <= (major, minor, patch);
+        let mut changes = plugin
+            .changes()
+            .iter()
+            .filter_map(|it| release_of(it.as_bytes()));
+        let may_have_it = |(major, minor, patch, _)| is_since_last_minor((major, minor, patch));
+        (!is_release && changes.any(may_have_it)).then_some(NotReproduced::Prerelease)
+    }
+
+    /// True if the built-in rules reproduce those of the package that an ESLint config registers as `prefix`: the
+    /// package has no [floor](Plugin::floor), or [nothing is in the way](Plugin::is_not_reproduced).
+    pub(crate) fn reproduces(prefix: &[u8], version: Option<&[u8]>) -> bool {
+        Plugin::is_not_reproduced(prefix, version).is_none()
     }
 
     /// The package that the built-in rules replace, if they only replace that specific package.
@@ -381,6 +415,16 @@ impl Frameworks {
         ("jest", Frameworks::JEST),
         ("vitest", Frameworks::VITEST),
     ];
+}
+
+/// [`Plugin::is_not_reproduced`]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum NotReproduced {
+    /// The package is older than the [floor](Plugin::floor), or its version isn't known.
+    BelowFloor,
+    /// The package is a prerelease of a version with a [change](Plugin::changes), or of the minor version after one
+    /// in a patch. It can be from before the change or from after it.
+    Prerelease,
 }
 
 /// The major, minor and patch version in `version`, and false if it's a prerelease, which comes before its release.

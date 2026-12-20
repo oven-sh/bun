@@ -357,6 +357,13 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
     if (size_t parsed; sizeof(Unit) == 2) return f64_V(WTF::parseDouble(std::span((const char16_t*)DATA(&piece), at - from), parsed));
     return f64_V(parse_number((P)&piece, true));
   }
+  static constexpr u32 LONG_SOURCE = 64 << 10;
+  [[gnu::noinline]] static V read_in_frame(V source) { return JSONReader { source, new_list(28) }.whole(); }
+  // Much of the reader's frames is never written. What earlier calls have left there would keep the last document alive while this one grows.
+  ALWAYS_INLINE static V read(V source) {
+    if (UNLIKELY(LEN(source) > LONG_SOURCE)) scrub_stack();
+    return read_in_frame(source);
+  }
   V array(u32 depth) {
     u32 bottom = LEN(stack);
     if (peek() != ']') do
@@ -449,9 +456,16 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
     return peek() < 0 && !has_changed ? result : HOLE;
   }
 };
+// Apart from "part_parse", whose own frame has room for a reader.
+[[gnu::noinline]] static V parse_long_json(SIX) {
+  V result = IS_WIDE(a) ? JSONReader<u16>::read(a) : JSONReader<u8>::read(a);
+  NEED(result != HOLE);
+  return keep(a), result;
+}
 SHORTCUT(parse) {
   NEED(is_text(a) && !b);
   flatten(a);
+  if (UNLIKELY(LEN(a) > JSONReader<u8>::LONG_SOURCE)) TAIL parse_long_json(f, self, a, b, c, d);
   V stack = new_list(28), result = IS_WIDE(a) ? JSONReader<u16> { a, stack }.whole() : JSONReader<u8> { a, stack }.whole();
   NEED(result != HOLE);
   return keep(a), result;
@@ -462,6 +476,6 @@ SHORTCUT(parse_bytes) {
   i64 from = clamped(b, LEN(a), 0), length = clamped(c, LEN(a), 0) - from;
   NEED(length > 0 && length < MAX_LENGTH / 2);
   Sequence range { { STRING_TAG }, length, P_R(DATA(a) + from), 0 };
-  V result = JSONReader<u8, true> { (V)&range, new_list(28) }.whole();
+  V result = JSONReader<u8, true>::read((V)&range);
   return keep(a), result == HOLE ? 0 : result;
 }

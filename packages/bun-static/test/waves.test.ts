@@ -115,3 +115,31 @@ console.log(user + system, state.index.length);`,
     expect(Math.max(...times) / Math.min(...times)).toBeLessThan(6);
   }, 300_000);
 });
+
+test.skipIf(!hasTier || isASAN)(
+  "JSON.parse does not keep the last document while it reads the next",
+  async () => {
+    using cwd = tempDir("bun-static-waves", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+const peak = () => parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]);
+const items = Array.from({ length: 1000 }, (_, id) => JSON.stringify({ id, tags: [[], [], [], []], at: { id } }) + ",");
+const list = "[" + items.join("").repeat(100 + process.argv.length) + "0]";
+const text = { list, nested: '{"page":{"items":' + list + "}}" }[process.argv[2]];
+// Leaves the document all over the stack.
+const visitors = [(a, b, c) => a === b && b === c];
+for (let n = 0; n < 40; n++) visitors.push((a, b, c) => [a].some(item => visitors[n](item, b, c)) && a === b && b === c);
+const steps = [() => visitors[40](...Array(3).fill(JSON.parse(text))), peak];
+const start = steps[1]();
+const peaks = [];
+for (let n = 0; n < 12; n++) peaks.push(steps[n & 1]() - start);
+console.log(peaks.at(-1) / peaks[1]);`,
+    });
+    await build(cwd, "--without", "inference");
+    for (const kind of ["list", "nested"]) {
+      const runs = await Promise.all([1, 2, 3].map(() => run(cwd, "./main", kind)));
+      // Of the peak after six to that after one.
+      expect(Math.min(...runs.map(({ stdout }) => parseFloat(stdout)))).toBeLessThan(2);
+    }
+  },
+  300_000,
+);

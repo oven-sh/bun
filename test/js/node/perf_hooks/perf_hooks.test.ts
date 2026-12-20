@@ -1,6 +1,6 @@
 import { estimateShallowMemoryUsageOf, heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import net from "net";
 import perf, { PerformanceObserver, type PerformanceNodeEntry } from "perf_hooks";
 
@@ -13,17 +13,22 @@ test("stubs", () => {
 });
 
 describe.concurrent("as node, eventLoopUtilization() counts the time before node:perf_hooks was loaded", () => {
-  // Several timers, since on a slow machine one can be due before the loop waits.
-  const source = `(async () => {
-    for (let i = 0; i < 5; i++) await Bun.sleep(10);
+  // Sleeps 20 times, since on a slow machine a timer can be due before the loop waits.
+  const sleepsAfter = (step: string) => `(async () => {
+    for (let i = 0; i < 20; i++) {
+      ${step};
+      await Bun.sleep(20);
+    }
     const { idle, utilization } = process.getBuiltinModule("perf_hooks").eventLoopUtilization();
-    console.log(idle > 0, utilization < 1);
+    console.log(idle > 100, utilization < 1);
   })()`;
   test.each([
-    ["on the main thread", source],
-    ["in a top-level await", `await ${source}`],
+    ["in timers", sleepsAfter("")],
+    ["in a top-level await", `await ${sleepsAfter("")}`],
+    ["after another thread woke the loop", sleepsAfter(`await process.getBuiltinModule("fs").promises.stat(".")`)],
   ])("%s", async (_, program) => {
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", program], argv0: "node", env: bunEnv, stderr: "pipe" });
+    using dir = tempDir("event-loop-idle", { "main.mjs": program });
+    await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/main.mjs`], argv0: "node", env: bunEnv, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
   });

@@ -756,7 +756,8 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 
     const struct timespec wait_ts = {(time_t) (wait_ns / 1000000000LL), (long) (wait_ns % 1000000000LL)};
     struct us_loop_metrics_t *const metrics = loop->data.metrics;
-    const int measures_idle = metrics && will_idle_inside_event_loop;
+    /* Not will_idle_inside_event_loop: had_wakeups can count a wakeup that the last poll consumed, and this one then blocks. */
+    const int measures_idle = metrics && wait_ns != 0;
     const uint64_t entered_ns = measures_idle ? us_internal_monotonic_ns() : 0;
     if (measures_idle)
         US_ADD_TO_METRIC(metrics->idle, 1 - 2 * (int64_t) entered_ns);
@@ -770,7 +771,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         US_ADD_TO_METRIC(metrics->idle, 2 * woke_ns - 1);
     if (metrics && loop->num_ready_polls > 0) {
         US_ADD_TO_METRIC(metrics->events, (uint64_t) loop->num_ready_polls);
-        if (!measures_idle)
+        if (!will_idle_inside_event_loop)
             US_ADD_TO_METRIC(metrics->events_waiting, (uint64_t) loop->num_ready_polls);
     }
     /* Before anything can set a timeout, which counts from sweep_tick. */

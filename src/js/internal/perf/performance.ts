@@ -34,6 +34,7 @@ class PerformanceNodeTiming extends PerformanceEntry {
   declare loopExit: number;
   declare idleTime: number;
 
+  /* oxlint-disable constructor-super */
   // @ts-expect-error super() would throw "Illegal constructor".
   constructor() {
     return $Object.$create(new.target.prototype, {

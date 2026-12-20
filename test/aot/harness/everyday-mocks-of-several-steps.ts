@@ -17,6 +17,9 @@ async function ran(files: Record<string, string>, words: string, oneThread: bool
     NO_COLOR: "1",
     BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: oneThread ? "1" : "0",
     BUN_DEBUG_TEST_AOT_WORDS: words,
+    // What a shell may ask every build and every start to log on stderr. The first also adds a line to `bun test`.
+    BUN_JSC_logAOTPhaseTimes: undefined,
+    BUN_AOT_VERBOSE: undefined,
   };
   const testFiles = Object.keys(files)
     .filter(name => name.includes(".test."))

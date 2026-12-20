@@ -728,6 +728,24 @@ const cases = {
       await onThread(() => whileEnding(port, close));
       await onThread(() => assert.rejects(fetch(state.url), { code: "ECONNREFUSED" }));
     }
+  async "a Thread does not close the server of one that starts while it ends"() {
+    const [isEnding, isServing] = [barrier(2), barrier(2)];
+    const first = onThread(async () => {
+      const { promise, resolve } = Promise.withResolvers();
+      const socket = { data: ignore, open: it => resolve(it.unref()), close: () => (isEnding(), isServing()) };
+      const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
+      await whileEnding(listener.port, ignore);
+      await promise;
+      listener.unref();
+    });
+    isEnding();
+    await onThread(async () => {
+      using server = Bun.serve({ port: 0, fetch: () => new Response("text") });
+      const url = server.url;
+      isServing();
+      await first;
+      assert.strictEqual(await (await fetch(url)).text(), "text");
+    });
   },
 
   async "a download is aborted when its Thread ends"() {

@@ -2397,11 +2397,7 @@ impl VirtualMachine {
             let _scope = self.event_loop().enter_scope();
             DomContext::of_realm(JsHeap::from_global(self.global()))
                 .stop_active_objects_of_thread();
-            if crate::js_threads::seats::are_several() {
-                self.root_context.stop_handles_of_thread();
-            } else {
-                let _ = self.stop_context_handles(crate::StopReason::Disposed);
-            }
+            self.root_context.stop_handles_of_thread();
             self.close_test_file_sockets();
         }
         crate::web_worker::join_child_workers(&self.child_workers.take());
@@ -5530,8 +5526,8 @@ impl VirtualMachine {
         data.iterator.set(data.head());
         while let Some(group) = NonNull::new(data.iterator.get()) {
             let group = group.as_ptr();
-            // SAFETY: `group` is a live `us_socket_group_t` linked in the loop. The caller's
-            // `stop_context_handles` stops whoever listens in it.
+            // SAFETY: `group` is a live `us_socket_group_t` linked in the loop. The caller
+            // stops whoever listens in it.
             unsafe {
                 data.iterator.set((*group).next());
                 if !self.is_test_runner_socket_group(group) {

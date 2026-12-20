@@ -820,7 +820,7 @@ pub(super) fn take_news(vm: &VirtualMachine) {
 
 /// Whether anything on this thread can belong to another seat than the current one.
 #[inline]
-pub fn are_several() -> bool {
+fn are_several() -> bool {
     super::enabled() && (SEATS.get()).is_some_and(|seats| seats.all.borrow().len() > 1)
 }
 

@@ -57,6 +57,40 @@ const projects: Record<string, Record<string, string>> = {
   },
 };
 
+// Each of these packages has its text set by a file that nothing but an `import` leads to. Its function is called through the namespace.
+const functionsToCall = {
+  "declared": `export function call() {}`,
+  "arrow": `export const call = () => {};`,
+  "alias": `const inner = () => {};\nconst other = inner;\nexport const call = other;`,
+  "conditional": `export const call = globalThis.other ? () => {} : () => {};`,
+  "stored": `export let call;\ncall = () => {};`,
+  "passed-through": `const same = f => f;\nexport const call = same(() => {});`,
+  "destructured": `const make = () => ({ inner: () => {} });\nexport const { inner: call } = make();`,
+  "with-properties": `export const call = Object.assign(() => {}, { key: 1 });`,
+  "made-through-a-namespace": `import * as maker from "./make.js";\nexport const call = maker.make();`,
+  "reads-this": `export function call() { return typeof this; }`,
+};
+const namesOfFunctions = Object.keys(functionsToCall);
+projects["called-through-a-namespace"] = {
+  ...Object.fromEntries(
+    Object.entries(functionsToCall).flatMap(([name, code]) =>
+      Object.entries({
+        "package.json": manifest(name, "false"),
+        "index.js": `import inner from "./classic.js";\nexport * from "./classic.js";\nexport default inner;\n`,
+        "classic.js": `import * as all from "./all.js";\nexport { all };\nexport * from "./all.js";\nexport default all;\n`,
+        "all.js": `${note(name)}import { setText } from "./text.js";\nexport * from "./call.js";\nexport * from "./text.js";\nsetText("set");\n`,
+        "text.js": `let text = "not set";\nexport const setText = value => { text = value; };\nexport const readText = () => text;\n`,
+        "make.js": `export const make = () => () => {};\n`,
+        "call.js": `${code}\n`,
+      }).map(([file, text]) => [`node_modules/${name}/${file}`, text]),
+    ),
+  ),
+  "it.test.js": testOf(
+    namesOfFunctions.map((name, i) => `import * as lib${i} from "${name}";`).join("\n"),
+    `[${namesOfFunctions.map((name, i) => `(lib${i}.call(), "${name} " + lib${i}.readText())`).join(", ")}].join()`,
+  ),
+};
+
 // Nobody asks for `d`, but its file is loaded, and the run fails as under `bun test`.
 const failing: Record<string, Record<string, string>> = {
   "file-that-throws": {

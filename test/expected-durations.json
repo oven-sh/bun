@@ -17,8 +17,8 @@
     }
   },
   "aot/files-that-a-package-declares-free-of-side-effects-run-in-a-test-run.test.ts": {
-    "default": 2100,
-    "asan": 8400
+    "default": 2300,
+    "asan": 9200
   },
   "aot/code-from-disk-behind-a-resolve-hook.test.ts": {
     "default": 4500,

@@ -6799,14 +6799,13 @@ maybe(() => { return f; });
               rules: { "no-var": "error", "no-debugger": "error", "typescript/await-thenable": "error" },
             }),
             "tsconfig.json": tsconfig,
-            // Both `var`s become `const`, so the written text declares `a` twice, which isn't reported.
-            "a.ts": "var a = 1; debugger;\nvar a = 2;\nexport async function f() {\n  await a;\n}\n",
+            "a.ts": "var a = 1; debugger;\nvar b = 2;\nexport async function f() {\n  await a;\n}\n",
           },
           ["--fix", "--type-aware", "-f", "json"],
           { reads: ["a.ts"] },
         );
         expect(files).toEqual({
-          "a.ts": "const a = 1; debugger;\nconst a = 2;\nexport async function f() {\n  await a;\n}\n",
+          "a.ts": "const a = 1; debugger;\nconst b = 2;\nexport async function f() {\n  await a;\n}\n",
         });
         const reports = JSON.parse(raw).diagnostics.map(
           (it: any) => `${it.filename}:${it.labels[0].span.line}:${it.labels[0].span.column} ${it.code}`,

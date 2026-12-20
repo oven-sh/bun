@@ -125,7 +125,15 @@ export const cases: Case[] = [
   js("no-var", "export var a = 1;\na;"),
   js("no-var", "export var a = 1;"),
   { ...js("no-var", "a; var a = 1;"), heldBack: true },
-  js("no-var", "var a = 1; var a = 2;"),
+  {
+    ...js("no-var", "var a = 1; var a = 2;"),
+    // oxlint 1.87 writes `const a` twice. oxlint 1.89 leaves it too.
+    written: {
+      fix: "var a = 1; var a = 2;\n",
+      suggestions: "var a = 1; var a = 2;\n",
+      dangerously: "var a = 1; var a = 2;\n",
+    },
+  },
   js("no-var", "switch (x) { case 1: var a = 1; a; break; case 2: a; }"),
   js("no-var", "switch (x) { case 1: var a = 1; a; }"),
   js("no-var", "var a = 1, /* c */ b = 2 // d\n;a; b;"),

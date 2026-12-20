@@ -6,7 +6,9 @@ use bun_resolver::{ExternalKind, Resolver};
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
 use crate::options::Target;
-use crate::resolve_import::{DISABLED_URL, can_ignore_suffix, split_file_url, split_suffix};
+use crate::resolve_import::{
+    DISABLED_URL, can_ignore_suffix, is_unknown_builtin, split_file_url, split_suffix,
+};
 use crate::transpiler::resolver_bundle_options_subset;
 
 impl BundleV2<'_> {
@@ -90,6 +92,7 @@ fn to_answer(result: &bun_resolver::Result, specifier: &[u8]) -> ResolveSuccess 
         namespace: namespace.into(),
         suffix: Box::default(),
         external: result.flags.is_external(),
-        is_side_effect_free: result.primary_side_effects_data != SideEffects::HasSideEffects,
+        is_side_effect_free: result.primary_side_effects_data != SideEffects::HasSideEffects
+            && !is_unknown_builtin(path),
     }
 }

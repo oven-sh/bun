@@ -2528,8 +2528,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/AutoExternalNode", {
-    todo: true,
-    // notImplemented: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2557,7 +2555,6 @@ describe.concurrent("bundler", () => {
   });
   itBundled("default/AutoExternalBun", {
     skipOnEsbuild: true,
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2581,7 +2578,7 @@ describe.concurrent("bundler", () => {
       const imports = new Bun.Transpiler().scanImports(file);
       expect(imports).toStrictEqual([
         // bun is transformed in destructuring the bun global
-        { kind: "import-statement", path: "node:fs/promises" },
+        { kind: "import-statement", path: "fs/promises" },
         { kind: "import-statement", path: "node:what-is-this" },
         { kind: "import-statement", path: "bun:what-is-this" },
       ]);

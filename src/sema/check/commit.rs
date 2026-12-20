@@ -134,6 +134,7 @@ use crate::local::{Log, node_word};
 use crate::program::{FileId, Files, Sym};
 use crate::session::Arena;
 use crate::table::{Prepared, Publish};
+use crate::util::memory::OwnCacheLine;
 use crate::util::{FxBuild, FxHashMap, SharedSort};
 use bun_threading::{Condvar, Guarded};
 use std::cell::{Cell, RefCell};
@@ -145,7 +146,7 @@ use std::time::{Duration, Instant};
 /// A field of `Program`.
 pub(super) struct Commits<'s> {
     /// `Checker::commit`'s mutex, around the last commit's number.
-    committing: Guarded<u32>,
+    committing: OwnCacheLine<Guarded<u32>>,
     numbers: &'s Numbers,
     claims: Claims,
     evaluations: Evaluations,
@@ -174,7 +175,7 @@ pub(super) struct Commits<'s> {
     /// `tables_written_immediately`
     immediate_tables: u128,
     /// `Program::commit_totals`
-    totals: [AtomicU64; 10],
+    totals: OwnCacheLine<[AtomicU64; 10]>,
     /// `Program::count_entries_found`
     counts_entries_found: AtomicBool,
 }
@@ -213,7 +214,7 @@ struct Numbers {
     /// This commit and all earlier ones have stored everything.
     stored: AtomicU32,
     /// The number of the newest commit by a task that `Task::close_cycle` trusted.
-    with_a_cycle: AtomicU32,
+    with_a_cycle: OwnCacheLine<AtomicU32>,
     /// Indexed by commit number: the highest `Files::rank_of_file` among the files the commit's task was checking. [0]
     /// is unused. `Commits` frees it, because arena contents are never dropped.
     ranks: Guarded<Vec<u32>>,
@@ -318,11 +319,11 @@ impl Drop for Commits<'_> {
 impl<'s> Commits<'s> {
     pub(super) fn new_in(arena: &'s Arena) -> Commits<'s> {
         Commits {
-            committing: Guarded::default(),
+            committing: OwnCacheLine::default(),
             numbers: arena.alloc(Numbers {
                 begun: AtomicU32::new(0),
                 stored: AtomicU32::new(0),
-                with_a_cycle: AtomicU32::new(0),
+                with_a_cycle: OwnCacheLine::default(),
                 ranks: Guarded::new(vec![0]),
                 began: Guarded::new(vec![0]),
                 hidden_since: Guarded::new(FxHashMap::default()),
@@ -479,6 +480,7 @@ impl<'s> Commits<'s> {
     pub(super) fn store(
         &self,
         tables: &[&dyn Publish<'s>],
+        task: &Task<'s>,
         prepared: &PreparedLog,
         number: u32,
     ) -> [u64; 2] {
@@ -488,7 +490,7 @@ impl<'s> Commits<'s> {
         for (entries, stored) in [under_records, under_nodes].into_iter().zip(&mut stored) {
             for &entry in entries {
                 if let Some(table) = tables.get(entry.slot as usize) {
-                    *stored += u64::from(table.store_prepared(entry, number));
+                    *stored += u64::from(table.store_prepared(task, entry, number));
                 }
             }
         }
@@ -839,7 +841,7 @@ struct Contender {
 /// The waiting task holds no lock and evaluates nothing inside a `OnceLock`. A call of `Checker::infer_ahead` is like a statement.
 #[derive(Default)]
 struct Evaluations {
-    shards: [EvaluationShard; 32],
+    shards: [OwnCacheLine<EvaluationShard>; 32],
     /// The task that a task waits for, both by `Task::number`. Lock order: take a shard's lock before this.
     waiting: Guarded<FxHashMap<u64, u64>>,
 }
@@ -1734,6 +1736,16 @@ impl<'s> Checker<'_, 's> {
         is_kept
     }
 
+    /// Call before `commit_after_file` if every other file is checked for good and nothing asks for a type afterwards.
+    pub fn leave_entries_unpublished(&mut self) {
+        self.discard_if_missed_cycle_member();
+        if !self.task.was_discarded() && self.p.declarations_left.lock().is_empty() {
+            self.task.buffer().take_log();
+            self.task.take_logged_at_cycles();
+            self.withheld_until_the_file_ends.clear();
+        }
+    }
+
     /// See the top of this file. Nothing may be in progress in the task.
     /// Returns true if the task continues, that is, if it isn't discarded.
     fn commit(&mut self, point: CommitPoint) -> bool {
@@ -1856,7 +1868,7 @@ impl<'s> Checker<'_, 's> {
             });
             p.publish_reported(task.number(), reported);
         }
-        let stored = (p.commits).store(&tables, &prepared, number);
+        let stored = (p.commits).store(&tables, task, &prepared, number);
         let held = entered.elapsed();
         drop(committing);
         p.commits.note_commit(stored, waited, held);

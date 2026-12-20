@@ -693,7 +693,7 @@ impl<'p, 's> Checker<'p, 's> {
             pairs[at].1 = new;
         }
         let mapped = match changed {
-            true => types.mapper_of(pairs),
+            true => types.mapper_of_or(pairs, second),
             false => first,
         };
         if instantiated.is_none() {
@@ -2634,7 +2634,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            return self.types().mapper_of(&pairs);
+            return self.types().mapper_of_or(&pairs, second);
         }
         let outer = pairs.len();
         let mut outer_mapper = None;

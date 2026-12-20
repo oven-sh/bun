@@ -44,6 +44,8 @@ pub(in super::super) struct KnownInferences {
     unsettled_at: u64,
     /// What the inferences in progress have found, the innermost last.
     pub(super) found: Vec<FoundCandidate>,
+    /// FOR SPEED: one entry for each type on their source stacks, and on their target stacks, the innermost last.
+    pub(in super::super) on_stacks: [Vec<OnStack>; 2],
 }
 
 impl KnownInferences {

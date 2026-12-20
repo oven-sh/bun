@@ -494,11 +494,32 @@ const NOT_PLAIN: RecursionId = (u8::MAX, 0, 0);
 
 /// The facts that `is_last_deeply_nested` caches about a type on a stack.
 #[derive(Copy, Clone)]
-struct OnStack {
+pub(super) struct OnStack {
     /// `plain_recursion_identity`
     identity: RecursionId,
     /// `identity_bit` of every identity that `has_matching_recursion_identity` can accept for the type, now or later.
     may_match: u64,
+}
+
+impl OnStack {
+    pub(super) const UNKNOWN: OnStack = OnStack {
+        identity: NOT_PLAIN,
+        may_match: u64::MAX,
+    };
+
+    /// False if `has_matching_recursion_identity` is.
+    #[inline]
+    pub(super) fn may_have(&self, identity: RecursionId) -> bool {
+        self.may_match & identity_bit(identity) != 0
+    }
+
+    /// False if the last type of a stack has no recursion identity in common with another, and all of them are known.
+    #[inline]
+    pub(super) fn may_last_recur(stack: &[OnStack]) -> bool {
+        stack.split_last().is_some_and(|(last, below)| {
+            below.iter().fold(0, |bits, it| bits | it.may_match) & last.may_match != 0
+        })
+    }
 }
 
 /// Returns one of 64 bits for `identity`.
@@ -1444,6 +1465,18 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_stack_low() {
             self.bailed_out();
             return false;
+        }
+        // FOR SPEED: the first rules of `isSimpleTypeRelatedTo`, before the regular type of a literal is created.
+        if relation != Relation::Identity
+            && match target {
+                TypeId::STRING => self.flags(source) == tf::STRING_LITERAL,
+                TypeId::NUMBER => self.flags(source) == tf::NUMBER_LITERAL,
+                TypeId::ANY => true,
+                TypeId::UNKNOWN => relation != Relation::StrictSubtype,
+                _ => false,
+            }
+        {
+            return true;
         }
         let (sd, td) = (self.data(source), self.data(target));
         // Every rule uses the flags, which all variants of `undefined` and of `null` share.
@@ -5794,7 +5827,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `known` has an `OnStack` for each entry of the stack, or is empty.
-    fn is_deeply_nested_among(
+    pub(super) fn is_deeply_nested_among(
         &mut self,
         t: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
@@ -6450,6 +6483,47 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         false
+    }
+
+    /// Returns the last entries of `known`, which are for `stack`. Fills in the last two, if that evaluates nothing.
+    #[inline]
+    pub(super) fn identities_on_stack<'a>(
+        &self,
+        stack: &[(TypeId, u32)],
+        known: &'a mut [OnStack],
+    ) -> &'a [OnStack] {
+        for (&(t, _), known) in stack.iter().rev().zip(known.iter_mut().rev()).take(2) {
+            if known.may_match == u64::MAX {
+                known.may_match = self.known_identities(t);
+            }
+        }
+        &known[known.len() - stack.len()..]
+    }
+
+    /// `identities_that_may_match`, or all bits where that would evaluate something.
+    fn known_identities(&self, t: TypeId) -> u64 {
+        let (mut t, mut data) = self.leftmost_object_type(t);
+        if is_mapped_kind(data) {
+            let Some(target) = self.p.mapped_targets.get(&self.task, &t) else {
+                return u64::MAX;
+            };
+            (t, data) = (target, self.data(target));
+        }
+        match data {
+            TypeData::Intersection(parts) => {
+                (parts.iter()).fold(0, |bits, &part| bits | self.known_identities(part))
+            }
+            // It's one of the two. See `recursion_identity_given`.
+            TypeData::Ref {
+                target,
+                args: TypeArguments::Given(_),
+            } => identity_bit((0, t.0, 0)) | identity_bit((1, target.file.0, target.id.0)),
+            TypeData::Tuple { .. } => {
+                identity_bit((0, t.0, 0))
+                    | identity_bit(self.recursion_identity_given(t, data, false))
+            }
+            _ => identity_bit(self.recursion_identity_given(t, data, false)),
+        }
     }
 
     /// See `OnStack::may_match`.
@@ -8760,7 +8834,7 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(class) = self.declaring_class_of_symbol(sym) else {
             return false;
         };
-        let this = self.intern(TypeData::ThisParam(class));
+        let this = self.this_param(class);
         let types = self.types();
         let this_in = |m| types.map(m, this);
         let Some(to) = this_in(a) else { return false };

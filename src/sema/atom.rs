@@ -9,6 +9,7 @@ use crate::util::memory::Cells;
 use crate::util::{AppendVec, GrowingSlots, SHARDS, out_of_bounds, spread_hash};
 use smallvec::SmallVec;
 use std::alloc::Global;
+use std::cell::Cell;
 use std::hint::cold_path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -178,6 +179,8 @@ pub struct Interner<'s> {
 /// covariant (`assert_covariant`). The session owns them (`Session::keep`), so they outlive every program
 /// that refers to them.
 struct Tables {
+    /// Empty unless the interner is `Interner::for_program`. A text is only in `slots` if its bucket had no room for it.
+    buckets: Vec<Bucket>,
     slots: Box<GrowingSlots<Global, SHARDS>>,
     texts: Texts,
     /// Class of each text (`class_of`), packed at `class::BITS` bits per text.
@@ -186,14 +189,54 @@ struct Tables {
     is_shared: bool,
 }
 
+/// One cache line of a table that never grows, so adding to it takes no lock. The slots are filled from the first to
+/// the last, and never change after that. A slot is 0, `Bucket::CLOSED`, or `Bucket::tag` with an atom's number plus 1.
+#[derive(Default)]
+#[repr(align(64))]
+struct Bucket([AtomicU32; 16]);
+
+impl Bucket {
+    /// The bucket counts as full, because the numbers of new atoms don't fit in a slot anymore. Also the mask of a number.
+    const CLOSED: u32 = (1 << 22) - 1;
+
+    #[inline]
+    fn tag(spread: u64) -> u32 {
+        spread as u32 & !Bucket::CLOSED
+    }
+}
+
 impl Tables {
-    fn new(is_shared: bool) -> Tables {
+    fn new(is_shared: bool, bucket_count: usize) -> Tables {
+        let mut buckets = Vec::with_capacity(bucket_count);
+        bun_alloc::prefault(buckets.spare_capacity_mut());
+        buckets.resize_with(bucket_count, Bucket::default);
         Tables {
+            buckets,
             slots: Box::default(),
             texts: AppendVec::new(),
             classes: Cells::default(),
             is_shared,
         }
+    }
+
+    /// Returns the atom of `text`, or else the free slot for it, if its bucket has one.
+    #[inline]
+    fn find_in_bucket(&self, spread: u64, text: &[u8]) -> Result<Atom, Option<&AtomicU32>> {
+        let at = ((spread >> 32) * self.buckets.len() as u64) >> 32;
+        for slot in &self.buckets.get(at as usize).ok_or(None)?.0 {
+            match slot.load(Ordering::Acquire) {
+                0 => return Err(Some(slot)),
+                Bucket::CLOSED => break,
+                value if value & !Bucket::CLOSED == Bucket::tag(spread) => {
+                    let index = (value & Bucket::CLOSED) - 1;
+                    if &**self.texts.get(index) == text {
+                        return Ok(Atom(index));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(None)
     }
 
     /// Stores the class of `text`, the text at `index` of `texts`. The thread that adds a text must call this before
@@ -817,7 +860,12 @@ impl Intern for InternerPerThread<'_> {
 impl<'s> Interner<'s> {
     /// For a single program, or for code that has no program.
     pub fn new_in(session: &'s Session) -> Self {
-        Self::with_known_atoms(session, false)
+        Self::with_known_atoms(session, false, 0)
+    }
+
+    /// `new_in`, for a program with about `atoms` atoms that several threads parse.
+    pub(crate) fn for_program(session: &'s Session, atoms: usize) -> Self {
+        Self::with_known_atoms(session, false, atoms.min(1 << 20) / 12)
     }
 
     /// Shared by several programs, which may add names to it concurrently while they load. A
@@ -825,11 +873,11 @@ impl<'s> Interner<'s> {
     /// atoms (`Atoms::find_published`, `TypeStore::link`), so each program layers its own interner
     /// on top with `over`.
     pub fn in_common(session: &'s Session) -> Self {
-        Self::with_known_atoms(session, true)
+        Self::with_known_atoms(session, true, 0)
     }
 
-    fn with_known_atoms(session: &'s Session, is_shared: bool) -> Self {
-        let tables = session.keep(Tables::new(is_shared));
+    fn with_known_atoms(session: &'s Session, is_shared: bool, buckets: usize) -> Self {
+        let tables = session.keep(Tables::new(is_shared, buckets));
         let this = Interner {
             session,
             tables,
@@ -861,7 +909,7 @@ impl<'s> Interner<'s> {
         let Tables { slots, texts, .. } = base.tables;
         Interner {
             session,
-            tables: session.keep(Tables::new(false)),
+            tables: session.keep(Tables::new(false, 0)),
             base: base.tables,
             // Texts are pushed under their shard's lock. With all shards locked, every text before
             // this length is complete.
@@ -918,6 +966,9 @@ impl<'s> Interner<'s> {
         if let Some(atom) = self.find_in_base(spread, text) {
             return atom;
         }
+        if let Some(atom) = self.intern_in_bucket(spread, text) {
+            return atom;
+        }
         let Tables { slots, texts, .. } = self.tables;
         let matches = |i: u32| &**texts.get(i - self.first) == text;
         if let Some(atom) = slots.find(spread, matches) {
@@ -929,6 +980,47 @@ impl<'s> Interner<'s> {
             self.first + index
         };
         Atom(slots.find_or_add(spread, matches, add))
+    }
+
+    /// Returns `None` if `text` belongs in `Tables::slots`.
+    fn intern_in_bucket(&self, spread: u64, text: &[u8]) -> Option<Atom> {
+        /// Threads that appended one text at a time would all write to the same cache lines.
+        const RUN: u32 = 128;
+        thread_local! {
+            /// The `Interner::number` that this thread has added to last, and the start and end of the rest of its run.
+            static OWN_RUN: Cell<(u64, u32, u32)> = const { Cell::new((0, 0, 0)) };
+        }
+        let tables = self.tables;
+        loop {
+            let free = match tables.find_in_bucket(spread, text) {
+                Ok(atom) => return Some(atom),
+                Err(free) => free?,
+            };
+            let (owner, mut index, mut end) = OWN_RUN.get();
+            if owner != self.number || index == end {
+                // The known atoms have fixed numbers.
+                let is_known = (tables.texts.len() as usize) < KNOWN_TEXTS.len();
+                let count = if is_known { 1 } else { RUN };
+                // SAFETY: making an empty text doesn't panic.
+                index = unsafe { tables.texts.push_copies(count, |_| b""[..].into()) }.start;
+                end = index + count;
+            }
+            OWN_RUN.set((self.number, index + 1, end));
+            let value = match index + 1 < Bucket::CLOSED {
+                true => {
+                    // SAFETY: this thread has pushed the empty text, and no atom has its number yet.
+                    unsafe { tables.texts.replace(index, text.into()) };
+                    tables.set_class(index, text);
+                    Bucket::tag(spread) | (index + 1)
+                }
+                false => Bucket::CLOSED,
+            };
+            // If another thread takes the slot first, no atom gets this number.
+            let stored = free.compare_exchange(0, value, Ordering::Release, Ordering::Relaxed);
+            if stored.is_ok() && value != Bucket::CLOSED {
+                return Some(Atom(index));
+            }
+        }
     }
 
     /// Returns the stored class of `atom`'s text.
@@ -957,7 +1049,14 @@ impl<'s> Interner<'s> {
 
     /// Returns `text`'s atom if it has been interned.
     pub fn lookup(&self, text: &[u8]) -> Option<Atom> {
-        let spread = hash_of(text);
+        self.find_hashed(hash_of(text), text)
+    }
+
+    fn find_hashed(&self, spread: u64, text: &[u8]) -> Option<Atom> {
+        match self.tables.find_in_bucket(spread, text) {
+            Err(None) => {}
+            in_bucket => return in_bucket.ok(),
+        }
         let Tables { slots, texts, .. } = self.tables;
         let matches = |i: u32| &**texts.get(i - self.first) == text;
         let own = || slots.find(spread, matches).map(Atom);
@@ -1020,12 +1119,8 @@ impl<'p, 's> Atoms<'p, 's> {
 
     #[inline]
     fn find_published(&self, spread: u64, text: &[u8]) -> Option<Atom> {
-        let Interner { tables, first, .. } = self.published;
-        let matches = |i: u32| &**tables.texts.get(i - first) == text;
         // Other tasks may be adding atoms concurrently.
-        let own = || tables.slots.find(spread, matches);
-        let base = self.published.find_in_base(spread, text);
-        base.or_else(|| own().map(Atom))
+        self.published.find_hashed(spread, text)
     }
 
     pub fn intern(&self, text: &[u8]) -> Atom {
@@ -1139,6 +1234,31 @@ pub fn number_to_string(n: f64) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn threads_agree_on_atoms_in_buckets_and_beyond() {
+        let count = if cfg!(miri) { 30 } else { 300 };
+        let texts: Vec<String> = (0..count).map(|at| at.to_string()).collect();
+        // Some buckets are full, all are, none is.
+        let rooms = [KNOWN_TEXTS.len(), 24, 8 * KNOWN_TEXTS.len()];
+        for room in rooms.into_iter().take(if cfg!(miri) { 1 } else { 3 }) {
+            let session = Session::new();
+            let atoms = Interner::for_program(&session, room);
+            let intern_all = || Vec::from_iter(texts.iter().map(|it| atoms.intern(it.as_bytes())));
+            let (mine, theirs) = std::thread::scope(|scope| {
+                let other = scope.spawn(intern_all);
+                (intern_all(), other.join().unwrap())
+            });
+            assert_eq!(mine, theirs);
+            for (text, atom) in texts.iter().zip(mine) {
+                assert_eq!(atoms.bytes(atom), text.as_bytes());
+                assert_eq!(atoms.lookup(text.as_bytes()), Some(atom));
+                assert_eq!(atoms.class(atom), class::IS_NUMERIC);
+            }
+            assert_eq!(atoms.lookup(b"never interned"), None);
+            assert_eq!(atoms.lookup(b""), Some(known::empty));
+        }
+    }
 
     /// A plain name has no stored class, so nothing orders the thread that asks for its class after the thread that
     /// allocates the cells for another name. Only Miri can fail this test.

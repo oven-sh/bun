@@ -67,7 +67,7 @@ use crate::session::{
 use crate::table::{Bases, ByNode, ByNodeIndirect, Frozen, RawWord};
 use crate::util::SharedSort;
 use crate::util::{
-    FxBuild, FxHashMap, FxHashSet, LONG_LIST, List, OrderedSet, ShardedMap, is_listed,
+    AppendVec, FxBuild, FxHashMap, FxHashSet, LONG_LIST, List, OrderedSet, ShardedMap, is_listed,
     out_of_bounds,
 };
 use crate::verify::{ConfigLocation, Problem};
@@ -1682,8 +1682,20 @@ struct ToLoad<'r> {
     /// `Resolution::number`
     number: u32,
     is_lib: bool,
-    /// Index of its `PackageId` in `PrefetchState::slots`.
+    /// Index of its `PackageId` in `Prefetch::slots`.
     package: Option<u32>,
+}
+
+impl<'r> ToLoad<'r> {
+    /// A file that shares its parse with no copy.
+    fn unshared(path: &'r [u8], known: &KnownPath, is_lib: bool) -> ToLoad<'r> {
+        ToLoad {
+            path,
+            number: known.number,
+            is_lib,
+            package: None,
+        }
+    }
 }
 
 /// `Files::prefetch_files`'s state for all copies of one package file.
@@ -1749,7 +1761,35 @@ impl SharedStep {
     }
 }
 
-struct PrefetchState<'s, 'r> {
+/// What `Prefetch` knows about a path. Most imports lead to a file that's known, and take no lock.
+/// The flags are `Relaxed`: a stale `false` only costs work, because `read_next` decides again under the lock.
+struct KnownPath<'s, 'r> {
+    /// `Resolution::number`
+    number: u32,
+    /// It has been put in `PrefetchState::unread`, or never will be. Only set under the lock of the state.
+    is_queued: AtomicBool,
+    /// A thread has begun to process the file.
+    is_begun: AtomicBool,
+    /// A file that's loaded so far refers to it.
+    is_referred_to: AtomicBool,
+    /// From when the file is loaded until it's taken.
+    loaded: Guarded<Option<Box<Loaded<'s, 'r>>>>,
+}
+
+impl KnownPath<'_, '_> {
+    fn new(number: u32) -> Self {
+        KnownPath {
+            number,
+            is_queued: AtomicBool::new(false),
+            is_begun: AtomicBool::new(false),
+            is_referred_to: AtomicBool::new(false),
+            loaded: Guarded::new(None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PrefetchState<'r> {
     shared_steps: Vec<Arc<SharedStep>>,
     to_resolve: Vec<Arc<NamesToResolve<'r>>>,
     /// The files that no thread has begun to read, indexed by `Resolution::number`.
@@ -1772,16 +1812,12 @@ struct PrefetchState<'s, 'r> {
     awaited: Option<u32>,
     /// The index of that file in `ready`, if it's there. It's processed before the last one.
     awaited_in_ready: Option<usize>,
-    /// Maps each path to its `Resolution::number`: 0, 1, .. in the order the paths are first seen.
-    seen: FxHashMap<&'r [u8], u32>,
-    /// By that number: a file that's loaded so far refers to it. It ends with the last `true`.
-    is_referred_to: Vec<bool>,
-    /// Number of files taken from `unread` that aren't in `done` yet.
+    /// Once the `awaited` file is loaded: how many files have been loaded since.
+    loaded_since_awaited: Option<usize>,
+    /// Number of files taken from `unread` that aren't loaded yet.
     in_progress: usize,
-    done: FxHashMap<&'r [u8], Box<Loaded<'s, 'r>>>,
-    /// Maps `PackageId.String` to an index in `slots`.
-    by_package_id: FxHashMap<Vec<u8>, u32>,
-    slots: Vec<Option<ParseSlot<'s, 'r>>>,
+    /// Number of threads that wait for `Prefetch::has_work`.
+    idle: usize,
     /// Files read during the code walk, with their stamp from just before the read.
     read_early: Vec<(ToLoad<'r>, FileStamp)>,
     /// Those of `read_early` that have changed since.
@@ -1793,39 +1829,26 @@ struct PrefetchState<'s, 'r> {
     expects_seeds: bool,
 }
 
-impl<'r> PrefetchState<'_, 'r> {
+impl<'r> PrefetchState<'r> {
     /// True if there's nothing more to load and no thread is loading. Once true it stays true, because only a thread
     /// that's loading a file can find more files.
     fn is_done(&self) -> bool {
         self.in_progress == 0 && self.unread_count == 0 && !self.expects_seeds
     }
 
-    /// Returns the number of the file at `path`. It's read before every other file in `unread` but the libraries, unless a
-    /// thread has already begun to read it. `shared_as`: the package file whose copies it shares a parse with.
-    fn read_next(&mut self, path: &'r [u8], is_lib: bool, shared_as: Option<PackageId<'r>>) -> u32 {
-        let next = self.unread.len() as u32;
-        let number = *self.seen.entry(path).or_insert(next);
-        if number == next {
-            let package = shared_as.map(|id| {
-                let new = self.slots.len() as u32;
-                let slot = *self.by_package_id.entry(id.to_bytes()).or_insert(new);
-                if slot == new {
-                    self.slots.push(None);
-                }
-                slot
-            });
-            self.unread.push(Some(ToLoad {
-                path,
-                number,
-                is_lib,
-                package,
-            }));
-            self.unread_count += 1;
+    /// `file` is read before every other file in `unread` but the libraries, unless a thread has already begun to read
+    /// it. Returns true if it's new. Otherwise it stays as it was first given.
+    fn read_next(&mut self, file: ToLoad<'r>, known: &KnownPath) -> bool {
+        self.put_on_top(file);
+        if known.is_queued.load(Ordering::Relaxed) {
+            return false;
         }
-        if let Some(file) = self.unread[number as usize] {
-            self.put_on_top(file);
-        }
-        number
+        known.is_queued.store(true, Ordering::Relaxed);
+        let at = file.number as usize;
+        self.unread.resize(self.unread.len().max(at + 1), None);
+        self.unread[at] = Some(file);
+        self.unread_count += 1;
+        true
     }
 
     fn put_on_top(&mut self, file: ToLoad<'r>) {
@@ -1835,19 +1858,27 @@ impl<'r> PrefetchState<'_, 'r> {
         }
     }
 
-    /// Call when `Prefetch::take` begins to wait for the file at `path`. The walk can't go on without it, so it's
+    /// Call when `Prefetch::take` begins to wait for the file `number`. The walk can't go on without it, so it's
     /// loaded next.
-    fn await_file(&mut self, path: &[u8]) {
-        self.awaited = self.seen.get(path).copied();
-        self.awaited_in_ready = None;
-        let Some(number) = self.awaited else {
-            return;
-        };
-        if self.unread[number as usize].is_some() {
-            self.to_read.push(number);
-        } else {
-            self.awaited_in_ready = self.ready.iter().position(|it| it.0.number == number);
+    fn await_file(&mut self, number: u32) {
+        (self.awaited, self.loaded_since_awaited) = (Some(number), None);
+        self.to_read.push(number);
+        self.awaited_in_ready = self.ready.iter().position(|it| it.0.number == number);
+    }
+
+    /// Call when the file `number` is loaded. Returns true if it's time to wake `Prefetch::take`.
+    fn did_load(&mut self, number: u32) -> bool {
+        /// The walk is much faster than the load. Woken for every file, it would interrupt a loading thread as often.
+        const FILES_PER_WAKE: usize = 32;
+        self.in_progress -= 1;
+        if self.awaited == Some(number) {
+            self.loaded_since_awaited = Some(0);
         }
+        let is_due = |count: &mut usize| {
+            *count += 1;
+            *count >= FILES_PER_WAKE.min(self.unread_count)
+        };
+        self.loaded_since_awaited.take_if(is_due).is_some() || self.is_done()
     }
 
     fn add_ready(&mut self, file: ToLoad<'r>, text: Option<Cow<'static, [u8]>>) {
@@ -1868,15 +1899,20 @@ impl<'r> PrefetchState<'_, 'r> {
     /// Removes and returns the file to read next.
     fn take_unread(&mut self) -> Option<ToLoad<'r>> {
         while let Some(number) = self.libs_to_read.pop().or_else(|| self.to_read.pop()) {
-            if let Some(file) = self.unread[number as usize].take() {
-                self.unread_count -= 1;
+            if let Some(file) = self.remove_unread(number) {
                 return Some(file);
             }
         }
         None
     }
 
-    /// Puts back a file that `take_unread` has returned and that's neither in `ready` nor in `done`.
+    fn remove_unread(&mut self, number: u32) -> Option<ToLoad<'r>> {
+        let file = self.unread.get_mut(number as usize)?.take()?;
+        self.unread_count -= 1;
+        Some(file)
+    }
+
+    /// Puts back a file that `take_unread` has returned and that's neither in `ready` nor loaded.
     fn read_again(&mut self, file: ToLoad<'r>) {
         self.unread[file.number as usize] = Some(file);
         self.unread_count += 1;
@@ -1890,7 +1926,15 @@ impl<'r> PrefetchState<'_, 'r> {
 /// That thread gets the same answers no matter when it asks. A loaded file stays until it's taken, and a file is only
 /// reported as not loaded once all files are loaded.
 struct Prefetch<'s, 'r> {
-    state: Guarded<PrefetchState<'s, 'r>>,
+    /// Boxed because it's written all the time, and the fields next to it are read all the time.
+    state: Box<Guarded<PrefetchState<'r>>>,
+    /// The paths given to `new`.
+    seeds: FxHashMap<&'r [u8], KnownPath<'s, 'r>>,
+    other_paths: ShardedMap<&'r [u8], KnownPath<'s, 'r>>,
+    next_number: AtomicU32,
+    /// Maps `PackageId.String` to an index in `slots`.
+    by_package_id: ShardedMap<Vec<u8>, u32>,
+    slots: AppendVec<Guarded<Option<ParseSlot<'s, 'r>>>>,
     /// Wakes the threads that process files, when a file is ready or all files are loaded.
     has_work: bun_threading::Condvar,
     /// Wakes the threads that only read. It's a separate condvar because they can't do anything
@@ -1905,39 +1949,43 @@ struct Prefetch<'s, 'r> {
 impl<'s, 'r> Prefetch<'s, 'r> {
     /// Each seed is (path, is a lib). The last one is read first.
     fn new(seeds: Vec<(&'r [u8], bool)>) -> Prefetch<'s, 'r> {
-        let mut state = PrefetchState {
-            shared_steps: Vec::new(),
-            to_resolve: Vec::new(),
-            seen: FxHashMap::default(),
-            is_referred_to: Vec::new(),
-            unread: Vec::new(),
-            unread_count: 0,
-            to_read: Vec::new(),
-            libs_to_read: Vec::new(),
-            ready: Vec::new(),
-            awaited: None,
-            awaited_in_ready: None,
-            in_progress: 0,
-            done: FxHashMap::default(),
-            by_package_id: FxHashMap::default(),
-            slots: Vec::new(),
-            read_early: Vec::new(),
-            stale: Vec::new(),
-            skipped_early: Vec::new(),
-            is_paused: false,
-            expects_seeds: false,
-        };
-        state.seen.reserve(seeds.len());
-        state.unread.reserve(seeds.len());
+        let mut state = PrefetchState::default();
+        let mut known_seeds = FxHashMap::with_capacity_and_hasher(seeds.len(), FxBuild);
+        // With room for what they import. It isn't touched unless it's needed.
+        state.unread.reserve(2 * seeds.len());
         for (path, is_lib) in seeds {
-            state.read_next(path, is_lib, None);
+            let next = KnownPath::new(known_seeds.len() as u32);
+            let known = known_seeds.entry(path).or_insert(next);
+            state.read_next(ToLoad::unshared(path, known, is_lib), known);
         }
         Prefetch {
-            state: Guarded::new(state),
+            state: Box::new(Guarded::new(state)),
+            next_number: AtomicU32::new(known_seeds.len() as u32),
+            seeds: known_seeds,
+            other_paths: ShardedMap::default(),
+            by_package_id: ShardedMap::default(),
+            slots: AppendVec::new(),
             has_work: bun_threading::Condvar::new(),
             has_to_read: bun_threading::Condvar::new(),
             has_loaded: bun_threading::Condvar::new(),
         }
+    }
+
+    fn known(&self, path: &'r [u8]) -> &KnownPath<'s, 'r> {
+        let known = (self.seeds.get(path)).or_else(|| self.other_paths.get_ref(path));
+        known.unwrap_or_else(|| {
+            let number = self.next_number.fetch_add(1, Ordering::Relaxed);
+            self.other_paths.insert_ref(path, KnownPath::new(number))
+        })
+    }
+
+    /// `ToLoad::package`
+    fn slot_of(&self, id: PackageId) -> u32 {
+        let id = id.to_bytes();
+        if let Some(&slot) = self.by_package_id.get_ref(&id) {
+            return slot;
+        }
+        *(self.by_package_id).insert_ref(id, self.slots.push(Guarded::new(None)))
     }
 
     fn is_done(&self) -> bool {
@@ -2050,7 +2098,7 @@ impl<'s, 'r> Prefetch<'s, 'r> {
         }
         state.is_paused = false;
         for file in &stale {
-            state.done.remove(file.path);
+            self.remove(file.path);
         }
         if !stale.is_empty() {
             let stale_paths: FxHashSet<&[u8]> = stale.iter().map(|file| file.path).collect();
@@ -2070,7 +2118,7 @@ impl<'s, 'r> Prefetch<'s, 'r> {
     /// Blocks until all files are loaded.
     fn wait(&self) {
         let mut state = self.state.lock();
-        state.awaited = None;
+        (state.awaited, state.loaded_since_awaited) = (None, None);
         while !state.is_done() {
             self.has_loaded.wait_guarded(&mut state);
         }
@@ -2078,47 +2126,39 @@ impl<'s, 'r> Prefetch<'s, 'r> {
 
     /// Blocks until the file at `path` is loaded, then removes and returns it. Returns `None` if
     /// `prefetch_files` doesn't load that file, or loaded it with a different `is_lib`.
-    fn take(&self, path: &[u8], is_lib: bool) -> Option<Box<Loaded<'s, 'r>>> {
-        let mut state = self.state.lock();
-        loop {
-            match state.done.remove_entry(path) {
-                Some((_, loaded)) if loaded.module.is_lib() == is_lib => return Some(loaded),
-                Some((path, loaded)) => {
-                    state.done.insert(path, loaded);
-                    return None;
-                }
-                None => {}
+    fn take(&self, path: &'r [u8], is_lib: bool) -> Option<Box<Loaded<'s, 'r>>> {
+        let known = self.known(path);
+        let is_loaded = || known.loaded.lock().is_some();
+        if !is_loaded() {
+            let mut state = self.state.lock();
+            while !is_loaded() && !state.is_done() {
+                state.await_file(known.number);
+                self.has_loaded.wait_guarded(&mut state);
             }
-            if state.is_done() {
-                return None;
-            }
-            state.await_file(path);
-            self.has_loaded.wait_guarded(&mut state);
         }
+        (known.loaded.lock()).take_if(|loaded| loaded.module.is_lib() == is_lib)
     }
 
     /// True if `take` would return the file. Call only after `wait`.
-    fn has(&self, path: &[u8], is_lib: bool) -> bool {
-        let state = self.state.lock();
-        let loaded = state.done.get(path);
-        loaded.is_some_and(|loaded| loaded.module.is_lib() == is_lib)
+    fn has(&self, path: &'r [u8], is_lib: bool) -> bool {
+        let loaded = self.known(path).loaded.lock();
+        (loaded.as_ref()).is_some_and(|loaded| loaded.module.is_lib() == is_lib)
     }
 
     /// Call only after `wait`.
     fn insert(&self, path: &'r [u8], loaded: Box<Loaded<'s, 'r>>) {
-        self.state.lock().done.insert(path, loaded);
+        *self.known(path).loaded.lock() = Some(loaded);
     }
 
     /// Call only after `wait`.
-    fn remove(&self, path: &[u8]) -> Option<Box<Loaded<'s, 'r>>> {
-        self.state.lock().done.remove(path)
+    fn remove(&self, path: &'r [u8]) -> Option<Box<Loaded<'s, 'r>>> {
+        self.known(path).loaded.lock().take()
     }
 
     /// Removes and returns the parse in `slot`, which is a `Loaded::parse`. Call only after `wait`, when no loader
     /// thread still has a clone of the `Arc`. A parse is a few thousand bytes, and this is the first time it's moved.
     fn take_parse(&self, slot: u32) -> Option<Parse<'s>> {
-        // All threads call this at the same time, so the parse is moved after the lock is released.
-        let parse_slot = self.state.lock().slots[slot as usize].take();
+        let parse_slot = self.slots.get(slot).lock().take();
         match parse_slot {
             Some(ParseSlot::Done { parse, .. }) => Arc::into_inner(parse),
             _ => None,
@@ -2204,18 +2244,20 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
         !names.is_empty()
     }
 
-    /// With `once`, returns true after reading or processing one batch, or after one wait.
-    fn load(&self, steps: LoadSteps, once: bool) -> bool {
+    /// Calls `then`. With `is_worth_it`, the other loading threads take parts of its long steps. That is more work in
+    /// total, so it only pays off if they would otherwise end up waiting for this thread.
+    fn with_helpers_if<R>(&self, is_worth_it: bool, then: &mut dyn FnMut() -> R) -> R {
         let threads = self.host.threads();
-        if threads < 2 {
-            return self.load_files(steps, once);
+        if threads < 2 || !is_worth_it {
+            return then();
         }
         let in_parallel: crate::util::InParallel<'_> =
             &|count, work| self.prefetch.in_parallel(count, work, threads);
-        crate::util::lend_helpers(in_parallel, || self.load_files(steps, once))
+        crate::util::lend_helpers(in_parallel, then)
     }
 
-    fn load_files(&self, steps: LoadSteps, once: bool) -> bool {
+    /// With `once`, returns true after reading or processing one batch, or after one wait.
+    fn load(&self, steps: LoadSteps, once: bool) -> bool {
         const RUN: usize = Prefetch::FILES_READ_IN_A_RUN;
         /// Contents that have been read occupy memory until they are processed.
         const AHEAD: usize = 256;
@@ -2239,6 +2281,8 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
             has_work,
             has_to_read,
             has_loaded,
+            slots,
+            ..
         } = prefetch;
         // A thread that only reads allocates nothing for the session, so it gets no arena.
         let mut arena = None;
@@ -2256,14 +2300,251 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
             let is_in_run = file.package.is_none() && run.is_some_and(|run| run.has(file.path));
             match is_in_run {
                 true => None,
-                false => read_to_load(host, mapping, build.is_some(), file.path),
+                false => self.with_helpers_if(file.is_lib, &mut || {
+                    read_to_load(host, mapping, build.is_some(), file.path)
+                }),
             }
         };
-        let give_back = |state: &mut PrefetchState<'s, 'r>, taken: &mut SmallVec<_>| {
+        let give_back = |state: &mut PrefetchState<'r>, taken: &mut SmallVec<_>| {
             state.in_progress -= taken.len();
             notify_for_work(has_work, taken.len(), host.threads());
             taken.drain(..).for_each(|file| state.read_again(file));
         };
+        // Returns the state, locked.
+        let mut parse_and_resolve = |file: ToLoad<'r>, text: Option<Cow<'static, [u8]>>| {
+            let ToLoad {
+                path,
+                is_lib,
+                package,
+                ..
+            } = file;
+            let mut slot = package.map(|slot| slots.get(slot).lock());
+            let parsed = match slot.as_deref_mut() {
+                None => None,
+                Some(Some(ParseSlot::InProgress(waiting))) => {
+                    waiting.push((file, text));
+                    drop(slot);
+                    return shared.lock();
+                }
+                Some(Some(ParseSlot::Done {
+                    parse,
+                    specifies_esm,
+                    path,
+                })) => Some((Arc::clone(parse), *specifies_esm, *path)),
+                Some(slot @ None) => {
+                    *slot = Some(ParseSlot::InProgress(Vec::new()));
+                    None
+                }
+            };
+            drop(slot);
+            let own = prefetch.known(path);
+            own.is_begun.store(true, Ordering::Relaxed);
+            let is_no_leaf =
+                options.parses_leaves_when_checked && own.is_referred_to.load(Ordering::Relaxed);
+            let arena = *arena.get_or_insert_with(|| session.arena());
+            let resolve_ahead = |names: &[(Atom, ResolutionMode, NameUse)]| {
+                const MANY: usize = 256;
+                if names.len() < MANY {
+                    return;
+                }
+                let job = Arc::new(NamesToResolve {
+                    path,
+                    names: names.iter().map(|it| (it.0, it.1)).collect(),
+                    next: AtomicUsize::new(0),
+                });
+                shared.lock().to_resolve.push(Arc::clone(&job));
+                has_work.notify_all();
+                while self.resolve_some(&job) {}
+                (shared.lock().to_resolve).retain(|it| !Arc::ptr_eq(it, &job));
+            };
+            let load_parsed = |specifies_esm: bool, parse: &Parse<'s>| {
+                let mut loaded = Files::load_parsed(
+                    arena,
+                    host,
+                    resolver,
+                    options,
+                    atoms,
+                    path,
+                    path,
+                    is_lib,
+                    specifies_esm,
+                    Err(parse),
+                    (build, None),
+                    &resolve_ahead,
+                );
+                loaded.parse = package;
+                loaded
+            };
+            let specifies_esm =
+                package.is_some() && Files::specifies_esm(resolver, options, path, is_lib);
+            let mut parsed_now = None;
+            let loaded = match (package, parsed) {
+                (Some(_), Some((parse, parsed_specifies_esm, parsed_path)))
+                    if parsed_specifies_esm == specifies_esm
+                            // A package file's text is always `Some`, because it has been read.
+                            && *parse.hir.text == *text.as_deref().unwrap_or_default()
+                            && get_base_file_name(parsed_path) == get_base_file_name(path) =>
+                {
+                    load_parsed(specifies_esm, &parse)
+                }
+                (Some(_), None) => {
+                    let text = text.unwrap_or_default();
+                    let parse = match run.filter(|run| run.has_file(host, path)) {
+                        Some(run) => {
+                            let key = ParseKey {
+                                options: options.for_parsing(),
+                                script_kind: host.script_kind(path),
+                                is_lib,
+                                specifies_esm,
+                                origin: host.origin(path),
+                                extent: TextExtent::Whole,
+                            };
+                            let parse = run.parse(host, path, key, Some(text));
+                            Parse {
+                                hir: parse.hir.share(arena),
+                                bound: parse.bound.share(arena),
+                                is_shared: true,
+                            }
+                        }
+                        None => {
+                            let (hir, bound) = Files::parse_and_bind(
+                                arena,
+                                host,
+                                options.for_parsing(),
+                                atoms,
+                                path,
+                                is_lib,
+                                specifies_esm,
+                                text,
+                                BindTime::Now,
+                            );
+                            Parse {
+                                hir,
+                                bound,
+                                is_shared: false,
+                            }
+                        }
+                    };
+                    let parse = Arc::new(parse);
+                    let loaded = load_parsed(specifies_esm, &parse);
+                    parsed_now = Some(ParseSlot::Done {
+                        parse,
+                        specifies_esm,
+                        path,
+                    });
+                    loaded
+                }
+                _ => Files::load_one(
+                    session,
+                    arena,
+                    run,
+                    host,
+                    resolver,
+                    options,
+                    atoms,
+                    mapping,
+                    path,
+                    is_lib,
+                    is_no_leaf,
+                    text,
+                    build,
+                    &resolve_ahead,
+                ),
+            };
+            let mut loaded = Box::new(loaded);
+            let mut found: SmallVec<[(ToLoad<'r>, &KnownPath); 8]> = SmallVec::new();
+            let mut refer_to = |path: &'r [u8], is_lib: bool, package_id: Option<PackageId>| {
+                let known = prefetch.known(path);
+                if !known.is_referred_to.load(Ordering::Relaxed) {
+                    known.is_referred_to.store(true, Ordering::Relaxed);
+                }
+                if !known.is_begun.load(Ordering::Relaxed) {
+                    let shared_as = package_id.filter(|_| {
+                        shares_parses
+                            && !known.is_queued.load(Ordering::Relaxed)
+                            && (build.is_none() || crate::resolve::is_declaration_file_name(path))
+                            && !options.is_content_mapped(path)
+                    });
+                    let file = ToLoad {
+                        path,
+                        number: known.number,
+                        is_lib,
+                        package: shared_as.map(|id| prefetch.slot_of(id)),
+                    };
+                    found.push((file, known));
+                }
+                known.number
+            };
+            // The sub tasks that don't depend on a file's depth in packages: all references, and these imports.
+            loaded.reference_numbers = (loaded.references.iter())
+                .map(|&(path, is_lib, _, package_id)| refer_to(path, is_lib, package_id))
+                .collect();
+            for it in &mut loaded.imports {
+                if it.should_add_file
+                    && it.unsupported_extension.is_none()
+                    && !(is_javascript_file(host, it.path)
+                        && strings::contains(it.path, b"/node_modules/"))
+                {
+                    it.number = refer_to(it.path, false, it.package_id);
+                }
+            }
+            for &path in &loaded.supplemental {
+                let known = prefetch.known(path);
+                found.push((ToLoad::unshared(path, known, false), known));
+            }
+            *own.loaded.lock() = Some(loaded);
+            let finish = |(slot, done)| slots.get(slot).lock().replace(done);
+            let waiting = match package.zip(parsed_now).and_then(finish) {
+                Some(ParseSlot::InProgress(waiting)) => waiting,
+                _ => Vec::new(),
+            };
+            let mut state = shared.lock();
+            let mut found_to_read = 0usize;
+            for (file, known) in found {
+                found_to_read += usize::from(state.read_next(file, known));
+            }
+            let runs_to_read = match reads {
+                true if keeps_what_it_reads => found_to_read,
+                true => found_to_read.div_ceil(RUN),
+                false => 0,
+            };
+            // This thread goes on with one of them, unless it returns now.
+            let for_others = (runs_to_read + waiting.len()).saturating_sub(usize::from(!once));
+            for (file, text) in waiting {
+                state.add_ready(file, text);
+            }
+            let wakes_walk = state.did_load(file.number);
+            if found_to_read > 0 || state.in_progress == 0 {
+                has_to_read.notify_all();
+            }
+            let to_wake = match state.is_done() {
+                true => usize::MAX,
+                false => for_others.min(state.idle),
+            };
+            if !wakes_walk && to_wake == 0 {
+                return state;
+            }
+            // These are system calls, which no other thread should wait for.
+            drop(state);
+            if wakes_walk {
+                has_loaded.notify_all();
+            }
+            notify_for_work(has_work, to_wake, host.threads());
+            shared.lock()
+        };
+        // `backlog`: how many files wait for a thread.
+        let mut process =
+            |file: ToLoad<'r>, mut text: Option<Cow<'static, [u8]>>, backlog: usize| {
+                /// How much text a waiting file brings along, with all that it imports.
+                const BYTES_PER_WAITING_FILE: usize = 256 << 10;
+                /// A file of this length can take as long as the rest of a program, however many files that has.
+                const VERY_LONG: usize = 3 << 19;
+                let per_thread = backlog * BYTES_PER_WAITING_FILE / host.threads().max(1);
+                let is_last_to_end = text
+                    .as_ref()
+                    .is_none_or(|it| it.len() >= per_thread.min(VERY_LONG));
+                self.with_helpers_if(is_last_to_end, &mut || parse_and_resolve(file, text.take()))
+            };
         loop {
             if once && !std::mem::replace(&mut is_first, false) {
                 return true;
@@ -2299,13 +2580,13 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                 if state.unread_count == 0 {
                     give_back(&mut state, &mut taken);
                 }
+                let backlog = state.unread_count;
                 drop(state);
                 let text = read(file);
-                state = shared.lock();
-                if text.as_ref().is_some_and(|text| text.len() >= LONG) {
-                    give_back(&mut state, &mut taken);
+                if !taken.is_empty() && text.as_ref().is_some_and(|text| text.len() >= LONG) {
+                    give_back(&mut shared.lock(), &mut taken);
                 }
-                state.add_ready(file, text);
+                state = process(file, text, backlog);
             } else if reads
                 && !keeps_what_it_reads
                 && state.unread_count != 0
@@ -2353,7 +2634,9 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                             continue;
                         };
                         let extent = extent_to_read(host, build.is_some(), file.path);
-                        let text = read_types_file(host, extent, file.path);
+                        let text = self.with_helpers_if(file.is_lib, &mut || {
+                            read_types_file(host, extent, file.path)
+                        });
                         let mut state = shared.lock();
                         state.read_early.push((file, stamp));
                         state.add_ready(file, Some(text));
@@ -2373,218 +2656,9 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                 if state.ready.len() == AHEAD {
                     has_to_read.notify_all();
                 }
-                let ToLoad {
-                    path,
-                    number: own_number,
-                    is_lib,
-                    package,
-                } = file;
-                let parsed = match package.map(|slot| &mut state.slots[slot as usize]) {
-                    None => None,
-                    Some(Some(ParseSlot::InProgress(waiting))) => {
-                        waiting.push((file, text));
-                        continue;
-                    }
-                    Some(Some(ParseSlot::Done {
-                        parse,
-                        specifies_esm,
-                        path,
-                    })) => Some((Arc::clone(parse), *specifies_esm, *path)),
-                    Some(slot @ None) => {
-                        *slot = Some(ParseSlot::InProgress(Vec::new()));
-                        None
-                    }
-                };
-                let is_no_leaf = options.parses_leaves_when_checked
-                    && state.is_referred_to.get(state.seen[path] as usize) == Some(&true);
+                let backlog = state.unread_count + state.ready.len();
                 drop(state);
-                let arena = *arena.get_or_insert_with(|| session.arena());
-                let resolve_ahead = |names: &[(Atom, ResolutionMode, NameUse)]| {
-                    const MANY: usize = 256;
-                    if names.len() < MANY {
-                        return;
-                    }
-                    let job = Arc::new(NamesToResolve {
-                        path,
-                        names: names.iter().map(|it| (it.0, it.1)).collect(),
-                        next: AtomicUsize::new(0),
-                    });
-                    shared.lock().to_resolve.push(Arc::clone(&job));
-                    has_work.notify_all();
-                    while self.resolve_some(&job) {}
-                    (shared.lock().to_resolve).retain(|it| !Arc::ptr_eq(it, &job));
-                };
-                let load_parsed = |specifies_esm: bool, parse: &Parse<'s>| {
-                    let mut loaded = Files::load_parsed(
-                        arena,
-                        host,
-                        resolver,
-                        options,
-                        atoms,
-                        path,
-                        path,
-                        is_lib,
-                        specifies_esm,
-                        Err(parse),
-                        (build, None),
-                        &resolve_ahead,
-                    );
-                    loaded.parse = package;
-                    loaded
-                };
-                let specifies_esm =
-                    package.is_some() && Files::specifies_esm(resolver, options, path, is_lib);
-                let mut parsed_now = None;
-                let loaded = match (package, parsed) {
-                    (Some(_), Some((parse, parsed_specifies_esm, parsed_path)))
-                        if parsed_specifies_esm == specifies_esm
-                            // A package file's text is always `Some`, because it has been read.
-                            && *parse.hir.text == *text.as_deref().unwrap_or_default()
-                            && get_base_file_name(parsed_path) == get_base_file_name(path) =>
-                    {
-                        load_parsed(specifies_esm, &parse)
-                    }
-                    (Some(_), None) => {
-                        let text = text.unwrap_or_default();
-                        let parse = match run.filter(|run| run.has_file(host, path)) {
-                            Some(run) => {
-                                let key = ParseKey {
-                                    options: options.for_parsing(),
-                                    script_kind: host.script_kind(path),
-                                    is_lib,
-                                    specifies_esm,
-                                    origin: host.origin(path),
-                                    extent: TextExtent::Whole,
-                                };
-                                let parse = run.parse(host, path, key, Some(text));
-                                Parse {
-                                    hir: parse.hir.share(arena),
-                                    bound: parse.bound.share(arena),
-                                    is_shared: true,
-                                }
-                            }
-                            None => {
-                                let (hir, bound) = Files::parse_and_bind(
-                                    arena,
-                                    host,
-                                    options.for_parsing(),
-                                    atoms,
-                                    path,
-                                    is_lib,
-                                    specifies_esm,
-                                    text,
-                                    BindTime::Now,
-                                );
-                                Parse {
-                                    hir,
-                                    bound,
-                                    is_shared: false,
-                                }
-                            }
-                        };
-                        let parse = Arc::new(parse);
-                        let loaded = load_parsed(specifies_esm, &parse);
-                        parsed_now = Some(ParseSlot::Done {
-                            parse,
-                            specifies_esm,
-                            path,
-                        });
-                        loaded
-                    }
-                    _ => Files::load_one(
-                        session,
-                        arena,
-                        run,
-                        host,
-                        resolver,
-                        options,
-                        atoms,
-                        mapping,
-                        path,
-                        is_lib,
-                        is_no_leaf,
-                        text,
-                        build,
-                        &resolve_ahead,
-                    ),
-                };
-                let mut loaded = Box::new(loaded);
-                // The sub tasks that don't depend on a file's depth in packages: all references, and these imports.
-                let predicted: Vec<usize> = (0..loaded.imports.len())
-                    .filter(|&at| {
-                        let it = &loaded.imports[at];
-                        it.should_add_file
-                            && it.unsupported_extension.is_none()
-                            && !(strings::contains(it.path, b"/node_modules/")
-                                && is_javascript_file(host, it.path))
-                    })
-                    .collect();
-                let found: Vec<(&'r [u8], bool, Option<PackageId<'r>>)> = loaded
-                    .references
-                    .iter()
-                    .map(|&(path, is_lib, _, package_id)| (path, is_lib, package_id))
-                    .chain(predicted.iter().map(|&at| {
-                        let it = &loaded.imports[at];
-                        (it.path, false, it.package_id)
-                    }))
-                    .collect();
-                let mut numbers: Vec<u32> = Vec::with_capacity(found.len());
-                state = shared.lock();
-                let before = state.unread.len();
-                for (path, is_lib, package_id) in found {
-                    let shared_as = package_id.filter(|_| {
-                        shares_parses
-                            && (build.is_none() || crate::resolve::is_declaration_file_name(path))
-                            && !options.is_content_mapped(path)
-                    });
-                    let number = state.read_next(path, is_lib, shared_as);
-                    numbers.push(number);
-                    if state.is_referred_to.len() <= number as usize {
-                        state.is_referred_to.resize(number as usize + 1, false);
-                    }
-                    state.is_referred_to[number as usize] = true;
-                }
-                for &path in &loaded.supplemental {
-                    let is_lib = false;
-                    state.read_next(path, is_lib, None);
-                }
-                let import_numbers = numbers.split_off(loaded.references.len());
-                loaded.reference_numbers = numbers;
-                for (&at, number) in predicted.iter().zip(import_numbers) {
-                    loaded.imports[at].number = number;
-                }
-                let found_to_read = state.unread.len() - before;
-                let mut made_ready = 0;
-                if let (Some(slot), Some(done)) = (package, parsed_now)
-                    && let Some(ParseSlot::InProgress(waiting)) =
-                        state.slots[slot as usize].replace(done)
-                {
-                    made_ready = waiting.len();
-                    for (file, text) in waiting {
-                        state.add_ready(file, text);
-                    }
-                }
-                state.done.insert(path, loaded);
-                state.in_progress -= 1;
-                if state.awaited == Some(own_number) || state.is_done() {
-                    has_loaded.notify_all();
-                }
-                if found_to_read > 0 || state.in_progress == 0 {
-                    has_to_read.notify_all();
-                }
-                if state.is_done() {
-                    has_work.notify_all();
-                } else {
-                    let runs_to_read = match reads {
-                        true if keeps_what_it_reads => found_to_read,
-                        true => found_to_read.div_ceil(RUN),
-                        false => 0,
-                    };
-                    // This thread goes on with one of them, unless it returns now.
-                    let taken_here = usize::from(!once);
-                    let for_others = (runs_to_read + made_ready).saturating_sub(taken_here);
-                    notify_for_work(has_work, for_others, host.threads());
-                }
+                state = process(file, text, backlog);
             } else if state.is_done() {
                 has_work.notify_all();
                 has_to_read.notify_all();
@@ -2592,7 +2666,9 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
             } else if state.is_paused {
                 return true;
             } else if processes {
+                state.idle += 1;
                 has_work.wait_guarded(&mut state);
+                state.idle -= 1;
             } else {
                 has_to_read.wait_guarded(&mut state);
             }
@@ -6969,7 +7045,17 @@ impl<'s> Files<'s> {
         let atoms: Interner<'s> = match (compile, run) {
             (Some(compile), _) => compile.inputs.atoms,
             (None, Some(run)) => run.atoms,
-            (None, None) => Interner::new_in(session),
+            (None, None) => {
+                const ATOMS_OF_LIBRARIES: usize = 48 << 10;
+                const ATOMS_PER_ROOT: usize = 32;
+                let roots = match root_file_names {
+                    RootFileNames::Listed(roots) | RootFileNames::ListedAndFound(roots, _) => {
+                        roots.len()
+                    }
+                    RootFileNames::Unlisted(_) => 0,
+                };
+                Interner::for_program(session, ATOMS_OF_LIBRARIES + roots * ATOMS_PER_ROOT)
+            }
         };
         // Owns the paths that are only needed until every file is found. They're freed together below, before the first
         // file is checked. In `session` they would stay allocated until the end.
@@ -7336,7 +7422,8 @@ impl<'s> Files<'s> {
             Some(prefetch) => prefetch,
             None => Prefetch::new(seeds),
         };
-        for found in (queued.iter())
+        // Only a build has tasks that aren't among `seeds`.
+        for found in (queued.iter().filter(|_| compile.is_some()))
             .map(|it| &all_found.files[it.0.file.idx()])
             .filter(|found| found.is_read)
         {
@@ -7465,8 +7552,9 @@ impl<'s> Files<'s> {
                             // unpredicted files of the queued tasks.
                             prefetch.wait();
                             all_are_loaded();
-                            let is_prefetched =
-                                |found: &FoundFile| prefetch.has(found.path.pretty, found.is_lib);
+                            let is_prefetched = |found: &FoundFile<'s>| {
+                                prefetch.has(found.path.pretty, found.is_lib)
+                            };
                             let mut missing: Vec<FileId> = (queued.iter())
                                 .filter(|it| !is_elided(it.0, it.1 + it.0.step.levels()))
                                 .map(|it| all_found.files[it.0.file.idx()].first)
@@ -8028,7 +8116,10 @@ impl<'s> Files<'s> {
                 false => targets.len(),
             };
             for target in &targets {
-                is_referred_to[target.idx()].store(true, Ordering::Relaxed);
+                // A store would take the cache line away from every other thread.
+                if !is_referred_to[target.idx()].load(Ordering::Relaxed) {
+                    is_referred_to[target.idx()].store(true, Ordering::Relaxed);
+                }
             }
             for declared in hir.modules.iter() {
                 let ModuleName::String(name) = declared.name else {
@@ -9389,9 +9480,16 @@ impl<'s> Files<'s> {
             }
         }
         // `isExtensionlessRelativePathImport`, with the answer of `getSuggestedImportExtension`.
+        let is_import_mode = |mode| mode == ResolutionMode::Import;
+        let mut modes =
+            (hir.specifier_uses.iter()).map(|u| mode_for_usage_location(options, default_mode, u));
+        let needs_extensions = options.resolves_like_node()
+            && (is_import_mode(default_mode)
+                || modes.any(is_import_mode)
+                || (hir.exprs.iter()).any(|e| matches!(e.kind, ExprKind::ImportCall { .. })));
         let extensionless_import = |spec: Atom| {
             let text = atoms.bytes(spec);
-            if !options.resolves_like_node()
+            if !needs_extensions
                 || !path_is_relative(text)
                 || strings::contains_char(get_base_file_name(text), b'.')
             {
@@ -13003,9 +13101,7 @@ impl<'s> Files<'s> {
                 let Some(symbol_decls) = symbol_decls else {
                     break;
                 };
-                for (sym, decls) in symbol_decls {
-                    self.memo.decls.insert_ref(sym, decls);
-                }
+                self.memo.decls.insert_all(&symbol_decls);
             }
         });
         let mut left_over = std::mem::take(&mut *left_over.lock());

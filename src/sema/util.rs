@@ -3,13 +3,15 @@
 mod helpers;
 pub mod memory;
 
-pub use helpers::{InParallel, has_helpers, lend_helpers, prefault, with_helpers};
+pub use bun_alloc::prefault;
+pub use helpers::{InParallel, has_helpers, lend_helpers, with_helpers};
 pub(crate) use memory::out_of_bounds;
 pub use memory::{AppendVec, LocalVec, SmallLocalVec};
 
 use crate::table::Alloc;
-use bun_threading::Guarded;
-use memory::{Fixed, FreeWhenUnread, Growing, Newest, Series, free_with_all};
+use memory::{
+    AppendVecInRuns, Count, Fixed, FreeWhenUnread, Growing, Newest, Series, free_with_all,
+};
 use smallvec::{SmallVec, smallvec};
 use std::alloc::{Allocator, Global};
 use std::hash::Hasher;
@@ -505,7 +507,7 @@ impl Placement for Shared {
 pub(crate) struct GrowingSlots<A: Allocator + Clone = Global, const N: usize = 1> {
     slot_table: Slots<Shared, A, Fixed<AtomicU64, N>>,
     /// Entry count of each shard. Inserting into a shard requires its lock.
-    lens: [Guarded<usize>; N],
+    lens: [Count; N],
 }
 
 impl<A: Allocator + Clone + Default, const N: usize> Default for GrowingSlots<A, N> {
@@ -518,7 +520,7 @@ impl<A: Allocator + Clone, const N: usize> GrowingSlots<A, N> {
     pub(crate) fn new_in(alloc: A) -> Self {
         GrowingSlots {
             slot_table: Slots::new_in(alloc),
-            lens: std::array::from_fn(|_| Guarded::new(0)),
+            lens: std::array::from_fn(|_| Count::default()),
         }
     }
 
@@ -530,7 +532,7 @@ impl<A: Allocator + Clone, const N: usize> GrowingSlots<A, N> {
     /// Calls `read` with every shard locked, so no thread can insert while it runs. This can't deadlock, because the
     /// locks are acquired in shard order, and no other code waits for a second shard lock while holding one.
     pub(crate) fn with_all_locked<R>(&self, read: impl FnOnce() -> R) -> R {
-        let _held: Vec<_> = self.lens.iter().map(Guarded::lock).collect();
+        let _held: Vec<_> = self.lens.iter().map(Count::lock).collect();
         read()
     }
 
@@ -552,8 +554,9 @@ impl<A: Allocator + Clone, const N: usize> GrowingSlots<A, N> {
             return found;
         }
         let index = make();
-        self.slot_table.add(shard, *len, spread, index);
-        *len += 1;
+        self.slot_table
+            .add(shard, len.value as usize, spread, index);
+        len.value += 1;
         index
     }
 }
@@ -646,26 +649,16 @@ impl Placement for InWindow {
     }
 }
 
-/// Number of locks in a `WindowedSlots`.
-const WINDOW_LOCKS: usize = 64;
-
 /// A `GrowingSlots` with a shard for each `Window`.
 pub(crate) struct WindowedSlots<A: Allocator + Clone = Global> {
     /// A series' counter is the window's entry count. Inserting into a window requires its lock.
     slot_table: Slots<InWindow, A, Windows<A>>,
-    /// Neighboring windows have different locks.
-    locks: [WindowLock; WINDOW_LOCKS],
 }
-
-/// In a cache line of its own, which stays with the thread that keeps inserting into the window of its newest ids.
-#[repr(align(64))]
-struct WindowLock(Guarded<()>);
 
 impl<A: Alloc> WindowedSlots<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
         WindowedSlots {
             slot_table: Slots::freeing_in(alloc, A::free_when_unread),
-            locks: std::array::from_fn(|_| WindowLock(Guarded::new(()))),
         }
     }
 }
@@ -696,7 +689,7 @@ impl<A: Allocator + Clone> WindowedSlots<A> {
         make: impl FnOnce() -> u32,
     ) -> u32 {
         let window = (spread >> 32) as usize;
-        let _held = self.locks[window % WINDOW_LOCKS].0.lock();
+        let mut len = self.slot_table.slots.series().count(window).lock();
         let slots = self.slot_table.slots.get(window, Ordering::Relaxed);
         // Another thread may have inserted it first.
         let free = match slots.is_empty() {
@@ -710,8 +703,7 @@ impl<A: Allocator + Clone> WindowedSlots<A> {
             }
         };
         let index = make();
-        let len = self.slot_table.slots.series().count(window);
-        let before = len.load(Ordering::Relaxed);
+        let before = len.value;
         match free {
             Some(free) if !is_too_full(before as usize + 1, slots.len()) => {
                 slots[free].store(slot_value(spread, index), Ordering::Release);
@@ -721,8 +713,7 @@ impl<A: Allocator + Clone> WindowedSlots<A> {
                 self.slot_table.add(window, before as usize, spread, index);
             }
         }
-        // Only the lock holder writes it.
-        len.store(before + 1, Ordering::Relaxed);
+        len.value += 1;
         index
     }
 }
@@ -816,14 +807,14 @@ impl<K: std::hash::Hash + Eq, V, A: Allocator + Clone, const N: usize> ShardedMa
 
 /// A `ShardedMap` backed by a `WindowedSlots`. Every `spread` argument is `spread_in_window(key)`.
 pub(crate) struct WindowedMap<K, V, A: Allocator + Clone = Global> {
-    /// Maps a hash to an entry's index in its list.
+    /// Maps a hash to an entry's index in `entries`.
     slot_table: Box<WindowedSlots<A>, A>,
-    entries: Box<[AppendVec<(K, V), A>; LISTS], A>,
+    entries: Box<AppendVecInRuns<(K, V), A>, A>,
 }
 
 impl<K, V, A: Alloc> WindowedMap<K, V, A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        let entries = std::array::from_fn(|_| AppendVec::new_in(alloc.clone()));
+        let entries = AppendVecInRuns::new_in(alloc.clone());
         WindowedMap {
             slot_table: Box::new_in(WindowedSlots::new_in(alloc.clone()), alloc.clone()),
             entries: Box::new_in(entries, alloc),
@@ -832,21 +823,15 @@ impl<K, V, A: Alloc> WindowedMap<K, V, A> {
 }
 
 impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
-    /// Selects the list by the tag, because keys inserted around the same time have the same window.
-    #[inline]
-    fn list(&self, spread: u64) -> &AppendVec<(K, V), A> {
-        &self.entries[shard_among(spread << 32, LISTS)]
-    }
-
     #[cfg(test)]
     pub(crate) fn entries(&self) -> usize {
-        self.entries.iter().map(|list| list.len() as usize).sum()
+        self.entries.count()
     }
 
     /// `get_acquire` for when no thread is inserting. See `WindowedSlots::find_frozen`.
     #[inline]
     pub(crate) fn get_frozen(&self, spread: u64, key: &K) -> Option<&V> {
-        let list = self.list(spread);
+        let list = &*self.entries;
         (self.slot_table)
             .find_frozen(spread, |i| list.get(i).0 == *key)
             .map(|i| &list.get(i).1)
@@ -855,7 +840,7 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
     /// Returns the value of `key`. Stored values never move.
     #[inline]
     pub(crate) fn get_acquire(&self, spread: u64, key: &K) -> Option<&V> {
-        let list = self.list(spread);
+        let list = &*self.entries;
         (self.slot_table)
             .find(spread, |i| list.get(i).0 == *key)
             .map(|i| &list.get(i).1)
@@ -866,7 +851,7 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
     where
         K: Clone,
     {
-        let list = self.list(spread);
+        let list = &*self.entries;
         let mut is_added = false;
         self.slot_table.find_or_add(
             spread,
@@ -881,17 +866,17 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
 
     /// The first half of `add_if_absent`, which takes no lock. Puts the pair where `add_pushed_if_absent` finds it, and
     /// returns its index. No lookup finds it yet. A pair that's never added stays allocated, and nothing refers to it.
-    pub(crate) fn push(&self, spread: u64, key: &K, value: V) -> u32
+    pub(crate) fn push(&self, key: &K, value: V) -> u32
     where
         K: Clone,
     {
-        self.list(spread).push((key.clone(), value))
+        self.entries.push((key.clone(), value))
     }
 
-    /// Inserts the pair at `index`, which `push` returned for `spread`, unless its key already has a value. Returns true
+    /// Inserts the pair at `index`, which `push` returned, unless its key already has a value. Returns true
     /// if it was inserted.
     pub(crate) fn add_pushed_if_absent(&self, spread: u64, index: u32) -> bool {
-        let list = self.list(spread);
+        let list = &*self.entries;
         let key = &list.get(index).0;
         let mut is_added = false;
         self.slot_table.find_or_add(

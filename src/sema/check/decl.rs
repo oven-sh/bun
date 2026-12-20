@@ -898,10 +898,44 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The type parameters that can be referenced in `scope`, outermost first.
     pub(super) fn type_params_in_scope(&mut self, file: FileId, scope: ScopeId) -> &'p [TypeId] {
-        if scope.is_none() || self.declares_no_type_params(file) {
+        let scope = self.scope_with_same_type_params(file, scope);
+        if scope.is_none() {
             return &[];
         }
         self.cached_outer_type_params(file, scope)
+    }
+
+    /// FOR SPEED: few scopes declare type parameters, so the others share the entries of a scope around them. Returns
+    /// `NONE` if there are no type parameters.
+    fn scope_with_same_type_params(&self, file: FileId, mut scope: ScopeId) -> ScopeId {
+        const MOST_STEPS: usize = 16;
+        if self.declares_no_type_params(file) {
+            return ScopeId::NONE;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        for _ in 0..MOST_STEPS {
+            if scope.is_none() || hir.is_js() {
+                break;
+            }
+            let s = &bound.scopes[scope.idx()];
+            match s.kind {
+                ScopeKind::Fn(f) if !hir[f].type_params.is_empty() => break,
+                ScopeKind::Class(_)
+                | ScopeKind::Interface(_)
+                | ScopeKind::TypeAlias(_)
+                | ScopeKind::TypeParams => break,
+                _ => scope = s.parent,
+            }
+        }
+        scope
+    }
+
+    /// True if `func` gets the type parameters of its contextual signature.
+    #[inline]
+    fn may_adopt_type_params(&self, file: FileId, func: FnId) -> bool {
+        self.hir(file)[func].type_params.is_empty()
+            && (self.takes_context(file, func))
+                .is_some_and(|owner| self.is_context_sensitive(file, owner))
     }
 
     /// True if no type parameter is visible in any scope of `file`, including the `this` types of
@@ -958,7 +992,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Maps every type parameter in scope to itself.
     pub fn identity_mapper(&mut self, file: FileId, scope: ScopeId) -> MapperId {
-        if scope.is_none() || self.declares_no_type_params(file) {
+        let scope = self.scope_with_same_type_params(file, scope);
+        if scope.is_none() {
             return MapperId::IDENTITY;
         }
         if let Some(cached) = self.p.identity_mappers.get(&self.task, &(file, scope)) {
@@ -982,7 +1017,7 @@ impl<'p, 's> Checker<'p, 's> {
         scope: ScopeId,
     ) -> MapperId {
         let declared = self.identity_mapper(file, scope);
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let bound = self.bound(file);
         // FOR SPEED: only a function with a contextual type adopts anything.
         let mut at = scope;
         loop {
@@ -991,8 +1026,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let s = &bound.scopes[at.idx()];
             if let ScopeKind::Fn(f) = s.kind
-                && hir[f].type_params.is_empty()
-                && self.takes_context(file, f).is_some()
+                && self.may_adopt_type_params(file, f)
             {
                 break;
             }
@@ -1484,8 +1518,7 @@ impl<'p, 's> Checker<'p, 's> {
         while scope.is_some() {
             let s = &bound.scopes[scope.idx()];
             if let ScopeKind::Fn(f) = s.kind
-                && hir[f].type_params.is_empty()
-                && self.takes_context(file, f).is_some()
+                && self.may_adopt_type_params(file, f)
                 && match hir[f].body {
                     FnBody::Block(stmts) => hir
                         .ids(stmts)
@@ -3596,8 +3629,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }),
                 (None, TypeNodeKind::Tuple(elems)) => Some(TypeData::Tuple {
                     elems: arguments,
-                    flags: self
-                        .list_of(elems.iter().map(|e| tuple_element_info(file, hir, &hir[e]))),
+                    flags: self.packed_list_of(
+                        elems.iter().map(|e| tuple_element_info(file, hir, &hir[e])),
+                    ),
                     readonly,
                 }),
                 (None, _) => None,

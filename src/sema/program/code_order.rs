@@ -217,7 +217,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
             let text = to_path_in(path, CaseSensitivity::Insensitive, &mut buffer[..]);
             registered_paths.contains(&text[..])
         };
-        ahead.skip_code_files(&is_code_path, code_paths.map(|it| it.1), self.entries.len());
+        ahead.skip_code_files(&is_code_path, code_paths.map(|it| it.1));
         for entry in &self.entries {
             if !entry.has_code() {
                 ahead.add_seed(entry.key.path, false);
@@ -236,19 +236,13 @@ impl<'r> Prefetch<'_, 'r> {
         &self,
         is_code_path: &dyn Fn(&[u8]) -> bool,
         code_paths: impl Iterator<Item = &'r [u8]>,
-        most_paths: usize,
     ) {
         let mut state = self.state.lock();
         let state = &mut *state;
-        state.seen.reserve(most_paths);
         for path in code_paths {
-            let next = state.unread.len() as u32;
-            let number = *state.seen.entry(path).or_insert(next);
-            if number == next {
-                state.unread.push(None);
-            } else if state.unread[number as usize].take().is_some() {
-                state.unread_count -= 1;
-            }
+            let known = self.known(path);
+            known.is_queued.store(true, Ordering::Relaxed);
+            state.remove_unread(known.number);
         }
         for unread in &mut state.unread {
             if unread.is_some_and(|file| is_code_path(file.path)) {
@@ -259,10 +253,9 @@ impl<'r> Prefetch<'_, 'r> {
     }
 
     pub(super) fn add_seed(&self, path: &'r [u8], is_lib: bool) {
+        let known = self.known(path);
         let mut state = self.state.lock();
-        let before = state.unread.len();
-        state.read_next(path, is_lib, None);
-        if state.unread.len() > before && state.expects_seeds {
+        if state.read_next(ToLoad::unshared(path, known, is_lib), known) && state.expects_seeds {
             self.has_to_read.notify_one();
             self.has_work.notify_one();
         }

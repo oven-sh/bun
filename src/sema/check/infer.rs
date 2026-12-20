@@ -8,7 +8,7 @@
 use super::creation_order::Recurrence;
 use super::*;
 use crate::bind::{Decl, ScopeKind};
-use crate::check::relate::RelationSide;
+use crate::check::relate::{OnStack, RelationSide};
 use crate::check::services::SignatureKind;
 use crate::util::SharedSort;
 use smallvec::{SmallVec, smallvec};
@@ -867,27 +867,19 @@ impl<'p, 's> Checker<'p, 's> {
         let push = 2 * n.source_stack.len() as u32;
         n.source_stack.push((source, push + 1));
         n.target_stack.push((target, push));
-        let by_request = n.sig.filter(|_| n.is_of_call);
+        for known in &mut self.known_inferences.on_stacks {
+            known.push(OnStack::UNKNOWN);
+        }
         // The target first, as with the push numbers.
-        if by_request.is_some() {
+        if n.is_of_call && n.sig.is_some() {
             self.note_member_type_asked(target);
             self.note_member_type_asked(source);
         }
         let mut is_cut_in_doubt = false;
         if push != 0 {
-            let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
-            let is_source_newer = self.is_last_newer_for_certain(&n.source_stack);
-            if is_source_newer != Some(false)
-                && self.is_deeply_nested_type(source, stacks, RelationSide::Source, 2, by_request)
-            {
-                n.expanding |= SOURCE_EXPANDS;
-            }
-            if self.is_deeply_nested_type(target, stacks, RelationSide::Target, 2, by_request) {
-                cold_path();
-                n.expanding |= TARGET_EXPANDS;
-            }
+            let is_source_newer = self.note_expanding_sides(n, source, target);
             let was_certain = n.expanding & SOURCE_EXPANDS_FOR_CERTAIN != 0;
-            let is_certain = was_certain || is_source_newer == Some(true);
+            let is_certain = was_certain || is_source_newer;
             let is_cut = n.expanding & BOTH_EXPAND == BOTH_EXPAND;
             is_cut_in_doubt = is_cut
                 && n.pairs_past_cut < MOST_PAIRS_PAST_CUT
@@ -925,10 +917,41 @@ impl<'p, 's> Checker<'p, 's> {
         }
         n.target_stack.pop();
         n.source_stack.pop();
+        for known in &mut self.known_inferences.on_stacks {
+            known.pop();
+        }
         n.expanding = saved_expanding;
         let visited: &mut [(InferenceKey, i32)] = &mut n.visited;
         visited[slot].1 = n.inference_priority;
         n.inference_priority = n.inference_priority.min(saved_priority);
+    }
+
+    /// The two calls of `isDeeplyNestedType` in `invokeOnce`. Returns true if `source` `is_last_newer_for_certain`.
+    #[inline(never)]
+    fn note_expanding_sides(&mut self, n: &mut Inference, source: TypeId, target: TypeId) -> bool {
+        let by_request = n.sig.filter(|_| n.is_of_call);
+        let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
+        let mut on_stacks = std::mem::take(&mut self.known_inferences.on_stacks);
+        let mut is_source_newer = None;
+        let known = self.identities_on_stack(stacks[0], &mut on_stacks[0]);
+        if OnStack::may_last_recur(known) {
+            is_source_newer = self.is_last_newer_for_certain(stacks[0], known);
+            let side = RelationSide::Source;
+            if is_source_newer != Some(false)
+                && self.is_deeply_nested_among(source, stacks, side, known, 2, by_request)
+            {
+                n.expanding |= SOURCE_EXPANDS;
+            }
+        }
+        let known = self.identities_on_stack(stacks[1], &mut on_stacks[1]);
+        let side = RelationSide::Target;
+        if OnStack::may_last_recur(known)
+            && self.is_deeply_nested_among(target, stacks, side, known, 2, by_request)
+        {
+            n.expanding |= TARGET_EXPANDS;
+        }
+        self.known_inferences.on_stacks = on_stacks;
+        is_source_newer == Some(true)
     }
 
     /// True for a walk through the members of a type like `Set<Set<A>>`, which tsgo finishes if anything in the program has
@@ -2747,7 +2770,7 @@ impl<'p, 's> Checker<'p, 's> {
                 flags,
                 source: PropSource::ReverseMapped(
                     ty,
-                    self.list_of(Self::declared_properties(&[prop], self.arena)),
+                    self.packed_list_of(Self::declared_properties(&[prop], self.arena)),
                 ),
                 mapper: MapperId::IDENTITY,
                 name_type: self.name_type_of_copy(source, prop),

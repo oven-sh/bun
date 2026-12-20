@@ -7,7 +7,6 @@ mod compile;
 pub mod declaration_imports;
 pub mod format;
 pub mod host;
-mod import_order;
 mod incremental;
 pub mod outline;
 pub mod typed_files;
@@ -58,7 +57,6 @@ use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema::verify::{content_mapper_option_span, verify_project_references};
 use bun_threading::Guarded;
-use import_order::ImportOrder;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
@@ -5552,6 +5550,7 @@ fn check_named_files(
             room_slot.files_found(session.allocated_bytes() + until_it_is_loaded);
         }
     };
+    let records = bun_sema::types::EmptyRecords::new_in(session);
     let files = Files::load(
         session,
         run,
@@ -5587,7 +5586,7 @@ fn check_named_files(
     // In an arena, so that no destructor runs for them. The session frees everything they refer to in one go.
     // `Program::release` frees the little that's on the regular heap.
     let files = session.arena().alloc(files);
-    let root = session.arena().alloc(Program::new(session, files));
+    let root = session.arena().alloc(Program::new(session, files, records));
     let program: &Program = root;
     report.files_loaded = program.files.modules.len();
     report.load_time = started.elapsed();
@@ -6399,13 +6398,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let to_infer = (to_infer.zip(visited_ahead))
             .filter(|_| threads > 1 && round == Round::Parallel && expected == Requested::All);
         (program.infers_ahead).store(to_infer.is_some(), Ordering::Relaxed);
-        let is_plain_check =
-            file_work.is_none() && to_infer.is_none() && expected == Requested::All;
-        let import_order = match is_plain_check && workers != 1 {
-            true => ImportOrder::new(host, program.files, &to_check, &costs),
-            false => None,
-        };
-        let import_order = import_order.as_ref();
+        let is_end_of_queries = file_work.is_none()
+            && expected == Requested::All
+            && request.after_file.is_none()
+            && only_emitted.is_empty();
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
         // order.
@@ -6848,10 +6844,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 // file's check evaluated. So a task only moves forward in program order.
                 let is_last = upcoming.is_none_or(|it| it < index) || spent >= task_cost;
                 let step = file_steps::count(FileStep::Commit);
-                let is_kept = checker.commit_after_file(is_last);
-                if let Some(import_order) = import_order {
-                    import_order.note_visited(index);
+                if is_end_of_queries && files_done.load(Ordering::Acquire) + 1 == to_check.len() {
+                    checker.leave_entries_unpublished();
                 }
+                let is_kept = checker.commit_after_file(is_last);
                 if let (Some(step), Some(began), false) = (&step, began, is_kept) {
                     step.note_discarded_visit(began);
                 }
@@ -7003,10 +6999,6 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
             is_new
         };
-        let take_if_ready = |file: &usize| {
-            let import_order = import_order.filter(|_| !first_users.contains(file));
-            !import_order.is_some_and(|it| it.puts_off(*file)) && take(file)
-        };
         let is_large = |file: &usize| {
             file_work.is_none() && workers != 1 && size_of(*file) >= MIN_COST_OF_LARGE_FILE
         };
@@ -7022,7 +7014,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 return None;
             }
             large_taken.fetch_max(at + 1, Ordering::Relaxed);
-            if take_if_ready(&file) {
+            if take(&file) {
                 return Some(file);
             }
         };
@@ -7045,11 +7037,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // Returns the first file in program order that no worker has taken, whichever run it's in.
         let take_first_file = || loop {
             let &file = files.get(taken_in_order.fetch_add(1, Ordering::Relaxed))?;
-            if take_if_ready(&file) {
+            if take(&file) {
                 return Some(file);
             }
         };
-        let (take, take_if_ready, take_first_file) = (&take, &take_if_ready, &take_first_file);
+        let (take, take_first_file) = (&take, &take_first_file);
         // For each worker, the part of its run that it hasn't started. A worker can spend a long time on one file, or
         // wait in the middle of it for another thread's result. So a worker that finds the queue empty takes the second
         // half of the longest of these.
@@ -7145,8 +7137,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     if !is_jammed && let Some(file) = take_file_to_recheck(false) {
                         return Some(file);
                     }
-                    let ready = std::iter::from_fn(|| import_order?.take_ready()).find(take);
-                    if let Some(file) = ready.or_else(take_large_file) {
+                    if let Some(file) = take_large_file() {
                         return Some(file);
                     }
                     if id < WORKERS_IN_PROGRAM_ORDER.min(workers / 2)
@@ -7156,9 +7147,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     {
                         return Some(file);
                     }
-                    let file = std::iter::from_fn(next_in_queue).find(take_if_ready);
-                    let mut put_off = std::iter::from_fn(|| import_order?.take_any());
-                    let file = file.or_else(|| put_off.find(take));
+                    let file = std::iter::from_fn(next_in_queue).find(take);
                     file.or_else(|| take_file_to_recheck(true))
                 };
                 let seen = {

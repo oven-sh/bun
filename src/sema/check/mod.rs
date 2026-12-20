@@ -143,6 +143,7 @@ pub use task::Precedence;
 
 const RECENT_SIGS: usize = 256;
 const RECENT_TYPE_PARAMS: usize = 64;
+const RECENT_THIS_PARAMS: usize = 128;
 const RECENT_ALIASES: usize = 128;
 
 /// The state of the checker at a `before_check_in_flow_loop` call.
@@ -250,6 +251,9 @@ pub(crate) use buffered_fields;
 macro_rules! buffered {
     ($field:ident) => {
         Buffered<At<{ task::slot_of(stringify!($field)) }>>
+    };
+    ($field:ident, in $cell:ident) => {
+        Buffered<crate::table::InRecord<{ task::slot_of(stringify!($field)) }, { CellInRecord::$cell as u8 }>>
     };
     ($field:ident, of expressions) => {
         Buffered<OfExpressions<{ task::slot_of(stringify!($field)) }>>
@@ -575,17 +579,26 @@ pub struct Program<'s> {
     /// For a type alias, the flag is true if `typeAliasLinks.typeParameters` is nil because no
     /// evaluation has ended with a successful `popTypeResolution`.
     declared_types: ByNode<Sym, (TypeId, bool), buffered!(declared_types), &'s Session>,
-    shapes: ByIdIndirect<TypeId, shape::Resolved<'s>, buffered!(shapes), &'s Session>,
+    shapes: ByIdIndirect<TypeId, shape::Resolved<'s>, buffered!(shapes, in Shape), &'s Session>,
     /// `intersectionTypes`, for sets that contain a union.
     distributed_intersections:
         ByKey<unions::IntersectionKey, TypeId, buffered!(distributed_intersections), &'s Session>,
-    sig_params: ByIdIndirect<SigId, ArenaBox<'s, [SigParam]>, buffered!(sig_params), &'s Session>,
+    sig_params: ByIdIndirect<
+        SigId,
+        ArenaBox<'s, [SigParam]>,
+        buffered!(sig_params, in Params),
+        &'s Session,
+    >,
     sig_type_params:
         ByIdIndirect<SigId, ArenaBox<'s, [TypeId]>, buffered!(sig_type_params), &'s Session>,
     /// `Signature.resolvedReturnType` of a signature with a `target`.
     resolved_return_types: ById<SigId, TypeId, buffered!(resolved_return_types), &'s Session>,
-    call_signatures:
-        ByIdInCell<TypeId, ArenaBox<'s, [SigId]>, buffered!(call_signatures), &'s Session>,
+    call_signatures: ByIdInCell<
+        TypeId,
+        ArenaBox<'s, [SigId]>,
+        buffered!(call_signatures, in CallSignatures),
+        &'s Session,
+    >,
     construct_signatures:
         ByIdInCell<TypeId, ArenaBox<'s, [SigId]>, buffered!(construct_signatures), &'s Session>,
     /// Keyed by the first of several signatures. The value is the list they're in, followed by the
@@ -593,7 +606,7 @@ pub struct Program<'s> {
     candidate_orders:
         ByIdIndirect<SigId, ArenaBox<'s, [SigId]>, buffered!(candidate_orders), &'s Session>,
     /// The result of `members` for a type, once it is final.
-    members: ByIdInCell<TypeId, shape::CachedMembers, buffered!(members), &'s Session>,
+    members: ByIdInCell<TypeId, shape::CachedMembers, buffered!(members, in Members), &'s Session>,
     /// `TypeReference.resolvedTypeArguments` of a deferred type reference.
     resolved_type_arguments: ByIdIndirect<
         TypeId,
@@ -729,8 +742,12 @@ pub struct Program<'s> {
     /// `global_ref` of a name, without type arguments.
     plain_global_refs: ById<Atom, TypeId, buffered!(plain_global_refs), &'s Session>,
     /// `CachedTypeKindEquivalentBaseType`
-    equivalent_base_types:
-        ById<TypeId, Option<TypeId>, buffered!(equivalent_base_types), &'s Session>,
+    equivalent_base_types: ById<
+        TypeId,
+        Option<TypeId>,
+        buffered!(equivalent_base_types, in EquivalentBaseType),
+        &'s Session,
+    >,
     /// `synthetic_default_import_types` of the modules with `Files::has_disputed_synthetic_default`.
     disputed_synthetic_defaults:
         ById<TypeId, bool, buffered!(disputed_synthetic_defaults), &'s Session>,
@@ -875,18 +892,31 @@ pub(crate) fn only_checked_file(files: &Files<'_>) -> Option<FileId> {
 }
 
 impl<'s> Program<'s> {
-    pub fn new(session: &'s Session, files: &'s Files<'s>) -> Program<'s> {
-        Program::with_inputs(session, files, &ProgramInputs::read(files))
+    pub fn new(
+        session: &'s Session,
+        files: &'s Files<'s>,
+        records: EmptyRecords<'s>,
+    ) -> Program<'s> {
+        Program::with_records(session, files, &ProgramInputs::read(files), records)
+    }
+
+    pub fn with_inputs(
+        session: &'s Session,
+        files: &'s Files<'s>,
+        inputs: &ProgramInputs,
+    ) -> Program<'s> {
+        Program::with_records(session, files, inputs, EmptyRecords::new_in(session))
     }
 
     #[allow(
         clippy::large_unopt_stack_frames,
         reason = "every table is made here and moved into the program, each with its chunks' addresses in line; runs once per program, close to the bottom of the stack"
     )]
-    pub fn with_inputs(
+    fn with_records(
         session: &'s Session,
         files: &'s Files<'s>,
         inputs: &ProgramInputs,
+        records: EmptyRecords<'s>,
     ) -> Program<'s> {
         let counts = &inputs.node_counts;
         // Nothing that mentions a leaf file's node is published, so the shared part has no capacity
@@ -909,7 +939,7 @@ impl<'s> Program<'s> {
             symbols,
         ] = std::array::from_fn(bases);
         let all_symbols = Bases::new_in(counts.iter().map(|it| it.1[9]), &session);
-        let mut types = TypeStore::new_in(session, files.atoms);
+        let mut types = TypeStore::with_records(session, files.atoms, records);
         let arena = session.arena();
         let auto_array_type =
             types.publish_constant(match files.global_type_of_arity(known::Array, 1) {
@@ -1468,6 +1498,7 @@ impl<'s> Program<'s> {
             unions_of_union_types: Default::default(),
             first_unit_properties: Default::default(),
             last_this_type: None,
+            literals_passed_over: Vec::new(),
             any_function_type: Default::default(),
             unions_without_subtypes: Default::default(),
             unrelated_classes: Default::default(),
@@ -1536,6 +1567,7 @@ impl<'s> Program<'s> {
             recent_type_params: Box::new(std::array::from_fn(|_| {
                 std::cell::Cell::new(((FileId(u32::MAX), TypeParamId(0)), TypeId::UNRESOLVED))
             })),
+            recent_this_params: Box::new([const { std::cell::Cell::new(None) }; _]),
             recent_steps: Box::new(std::array::from_fn(|_| {
                 std::cell::Cell::new(((FileId(u32::MAX), FnId(0), MapperId::IDENTITY), None))
             })),
@@ -1576,6 +1608,12 @@ impl<'s> Program<'s> {
             discriminated: Default::default(),
             implicit_jsx_namespace: None,
             conditional_roots: Default::default(),
+            mapped_modifiers_sources: Default::default(),
+            recent_mapped_layouts: Default::default(),
+            recent_function_types: Default::default(),
+            shared_declarations: Default::default(),
+            shared_declaration_lists: Default::default(),
+            uses_by_base_types: Default::default(),
             contextual_properties: Default::default(),
             apparent_types_of_intersections: spare.apparent_types_of_intersections,
             apparent_types_with_this_argument: Default::default(),
@@ -2991,6 +3029,17 @@ pub struct Checker<'p, 's> {
     implicit_jsx_namespace: Option<(FileId, Option<Sym>)>,
     /// Caches a `ConditionalRoot` per conditional type node, once the types of its check and extends nodes are final.
     conditional_roots: FxHashMap<(FileId, TypeNodeId), mapped::ConditionalRoot>,
+    /// The settled results of `mapped_modifiers_source`.
+    mapped_modifiers_sources: FxHashMap<(FileId, TypeNodeId), Option<(TypeId, bool)>>,
+    /// For an object type and the modifiers of a mapped type over its keys, such a mapped type. See `build_mapped_shape`.
+    recent_mapped_layouts: instantiate::Recent,
+    /// The most recent results of `uninstantiated_function_type`, by their first declaration.
+    recent_function_types: instantiate::Recent,
+    /// The results of `shared_declarations_of` that have one symbol, and those that have several.
+    shared_declarations: FxHashMap<mapped::DeclaredProp, SharedProps<'s>>,
+    shared_declaration_lists: crate::util::FxHashSet<SharedProps<'s>>,
+    /// The settled results of `use_of_type_arguments_by_base_types`.
+    uses_by_base_types: FxHashMap<Sym, shape::UseByBaseTypes>,
     /// See `contextual_property_of_value`.
     contextual_properties: FxHashMap<(TypeId, Atom, Option<TypeId>), Option<TypeId>>,
     /// `cachedTypes[CachedTypeKindApparentType]`, keyed by the intersection and a different `this` argument.
@@ -3246,6 +3295,8 @@ pub struct Checker<'p, 's> {
     recent_sig_type_params: Box<[(SigId, &'p [TypeId]); RECENT_SIGS]>,
     /// The most recent results of `type_param`, indexed by the low bits of the type parameter's number.
     recent_type_params: Box<[std::cell::Cell<((FileId, TypeParamId), TypeId)>; RECENT_TYPE_PARAMS]>,
+    /// The most recent results of `this_param`, indexed by the low bits of the symbol's number.
+    recent_this_params: Box<[std::cell::Cell<Option<(Sym, TypeId)>>; RECENT_THIS_PARAMS]>,
     /// The most recent results of `steps_of_sig_mapper` for functions with type parameters, indexed by the low bits of
     /// the mapper id.
     recent_steps: Box<[std::cell::Cell<instantiate::Steps>; RECENT_SIGS]>,
@@ -3866,8 +3917,11 @@ pub struct Checker<'p, 's> {
     checked_in_flow_loop: FxHashMap<Query, (u64, u64)>,
     /// The results of `first_unit_property`. A class without such a property has all its properties read each time.
     first_unit_properties: FxHashMap<TypeId, Option<(Atom, TypeId)>>,
-    /// The method or constructor of a class that contained the last `this`, and the type of `this` in it.
-    last_this_type: Option<(FileId, crate::node::Node, TypeId)>,
+    /// The class of the last `instance_this_type_in`, and its `this` type.
+    last_this_type: Option<(FileId, ClassId, TypeId)>,
+    /// One bit for each expression of the visited file. It's set for a string or a number that has been checked by a
+    /// caller that had no use for its type, so none is in `expr_types`.
+    literals_passed_over: Vec<u64>,
     /// See `any_function_type`.
     any_function_type: std::cell::OnceCell<TypeId>,
     /// `TryGetModuleSpecifierFromDeclaration(enclosingDeclaration)`, while the name of an import or an export is
@@ -4136,6 +4190,11 @@ impl<'p, 's> Checker<'p, 's> {
         ArenaBox::from_iter_in(items, self.arena)
     }
 
+    #[inline]
+    pub fn packed_list_of<T>(&self, items: impl IntoIterator<Item = T>) -> PackedList<'s, T> {
+        PackedList::new_in(self.list_of(items), self.arena)
+    }
+
     /// `IndexInfo.components`
     #[inline]
     pub fn index_components(&self, id: ComponentsId) -> &'p [IndexComponent] {
@@ -4155,6 +4214,17 @@ impl<'p, 's> Checker<'p, 's> {
         };
         recent.set(((file, tp), declared));
         declared
+    }
+
+    /// The `this` type parameter of the class or interface `owner`.
+    pub(super) fn this_param(&self, owner: Sym) -> TypeId {
+        let recent = &self.recent_this_params[owner.id.0 as usize % RECENT_THIS_PARAMS];
+        if let Some((_, known)) = recent.get().filter(|it| it.0 == owner) {
+            return known;
+        }
+        let this = self.intern(TypeData::ThisParam(owner));
+        recent.set(Some((owner, this)));
+        this
     }
 
     #[inline(never)]

@@ -3064,7 +3064,8 @@ impl<'h> Resolver<'h> {
             return found.to_vec();
         };
         look.outcome.has_original_path.set(true);
-        self.links.lock().push((self.keep(found), self.keep(&real)));
+        let link = (self.keep(found), self.keep(&real));
+        self.links.lock().push(link);
         real
     }
 

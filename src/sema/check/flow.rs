@@ -1231,6 +1231,8 @@ fn fill_with_zeros(list: &mut Vec<(u32, u64)>, len: usize) {
     const FEW: usize = 1 << 16;
     if list.capacity() < len || len > FEW {
         *list = Vec::new();
+    }
+    if len > FEW {
         *list = vec![(0, 0); len];
         return;
     }
@@ -6555,7 +6557,22 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getNarrowableTypeForReference`
+    #[inline]
     fn get_narrowable_type_for_reference(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        declared: TypeId,
+        check_mode: CheckMode,
+    ) -> TypeId {
+        match self.maybe_type_of_kind(declared, tf::INSTANTIABLE) {
+            true => self.narrowable_type_of_instantiable(file, e, declared, check_mode),
+            false => declared,
+        }
+    }
+
+    #[inline(never)]
+    fn narrowable_type_of_instantiable(
         &mut self,
         file: FileId,
         e: ExprId,
@@ -10839,6 +10856,11 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getExplicitThisType`: the declared type of `this`. Nothing is narrowed.
     fn explicit_this_type(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        if let Some(function) = self.function_directly_around(file, e)
+            && let Some(this) = self.instance_this_type_in(file, function)
+        {
+            return Some(this);
+        }
         let (class, side) = match self.this_container(file, e)? {
             Err(class_container) => class_container,
             Ok(func) => {

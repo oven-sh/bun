@@ -48,6 +48,67 @@ test.each([
   expect(await typeOfList(source)).toBe(expected);
 });
 
+async function errorsOf(source: string) {
+  const output = await check("export {};\n" + source);
+  const errors = Array.from(output.matchAll(/^a\.ts.*?: error (.*)/gm), match => match[1]);
+  expect(output).toContain(errors.length ? `Found ${errors.length} error` : "No type errors");
+  return errors;
+}
+
+test.concurrent("a mapped type filters the keys of objects whose properties have the same types", async () => {
+  expect(
+    await errorsOf(`declare function fields<const F>(fields: F): F;
+      declare const optional: { isOptional: true; a: 1 }, required: { isOptional: false };
+      type Optional<F> = { [K in keyof F]: F[K] extends { isOptional: true } ? K : never }[keyof F];
+      type Marked<F> = { [K in keyof F]: F[K] extends { isOptional: true } ? "?" : K }[keyof F];
+      const first = fields({ a: optional, b: required }), second = fields({ a: required, b: optional, c: optional });
+      type Is<A, B> = [A, B] extends [B, A] ? true : false;
+      const answers: number = null! as [
+        Is<Optional<typeof first>, "a">,
+        Is<Optional<typeof second>, "b" | "c">,
+        Is<Marked<typeof first>, "?" | "b">,
+        Is<Marked<typeof second>, "?" | "a">,
+      ];`),
+  ).toEqual([`TS2322: Type '[true, true, true, true]' is not assignable to type 'number'.`]);
+});
+
+test.concurrent("mapped types over the keys of one type have their own modifiers and templates", async () => {
+  expect(
+    await errorsOf(`interface Source { z: 1; readonly a?: 2 }
+      const same: number = null! as { [K in keyof Source]: Source[K] };
+      const keys: number = null! as { [K in keyof Source]: K };
+      const required: number = null! as { [K in keyof Source]-?: Source[K] };
+      const mutable: number = null! as { -readonly [K in keyof Source]: K };`),
+  ).toEqual(
+    [
+      `{ z: 1; readonly a?: 2 | undefined; }`,
+      `{ z: "z"; readonly a?: "a" | undefined; }`,
+      `{ z: 1; readonly a: 2; }`,
+      `{ z: "z"; a?: "a" | undefined; }`,
+    ].map(type => `TS2322: Type '${type}' is not assignable to type 'number'.`),
+  );
+});
+
+test.concurrent.each([
+  ["m(t: T[]): T", true],
+  ["m(t: T[]): U", false],
+  ["m(u: U[]): T", false],
+  ["m(t: T): { u: U }", false],
+  ["m(each: (u: U) => T): T", false],
+  ["m(this: U, t: T): T", false],
+  ["m(t: unknown): t is U", false],
+  ["m(t: T): T; m(): U", false],
+])("two instantiations of the method %s of a merged interface, which differ in U", async (method, areRelated) => {
+  expect(
+    await errorsOf(`interface Base<T, U> { ${method} }
+      interface Base<T, U> {}
+      interface Derived<T> extends Base<T, 1> { own: T }
+      declare const derived: Derived<"t">;
+      const wider: Base<string, 1> = derived;
+      const other: Base<"t", 2> = derived;`),
+  ).toEqual(areRelated ? [] : [`TS2322: Type 'Derived<"t">' is not assignable to type 'Base<"t", 2>'.`]);
+});
+
 const rows = (count: number, from: number) =>
   Array.from({ length: count }, (_, index) => `  if (c()) v = ${from + index};\n`).join("");
 const aroundLoop = (above: number, below: number) =>
@@ -484,4 +545,39 @@ seen = pick("z");`;
       expect(await growth(source(10), source(400))).toBeLessThan(3);
     });
   });
+});
+
+test.concurrent.each([
+  [
+    "a literal keeps its type only where a constraint asks for it",
+    'declare function f<K extends string, N>(o: { k: K; n: N[] }, s?: string): [K, N];\nconst r = f({ k: "a", n: [1] }, "s");',
+    '["a", number]',
+  ],
+  [
+    "a literal keeps its type for a const type parameter",
+    'declare function f<const T>(list: T[], other: unknown): T;\nconst r = f(["a", 1], 2);',
+    '"a" | 1',
+  ],
+  [
+    "a literal keeps its type for a template literal type",
+    'const r = { a: "id-1", b: ["B"], c: "c" } satisfies { a: `id-${number}`; b: Uppercase<string>[]; c: string };',
+    '{ a: "id-1"; b: "B"[]; c: string; }',
+  ],
+  [
+    "a literal that one overload takes as any string is a literal for the next",
+    'declare function f(s: string, n: number): 1;\ndeclare function f<T extends string>(s: T, n: string): T;\nconst r = f("a", "b");',
+    '"a"',
+  ],
+  [
+    "a type parameter is an ordinary type argument in its own function",
+    "function f<T>(x: T, again?: boolean): T[] { return again ? f(x) : [x] }\nconst r = f<string>;",
+    "(x: string, again?: boolean | undefined) => string[]",
+  ],
+  [
+    "`this` in an arrow function is that of the nearest method",
+    "class A { m() { return [() => this, { o: 1, m() { return (() => this.o)() } }.m()] as const } static s() { return () => this } }\nconst r = [new A().m(), A.s()] as const;",
+    "readonly [readonly [() => A, number], () => typeof A]",
+  ],
+])("%s", async (_, source, expected) => {
+  expect(await typeOfList(source + "\nconst n: number = [r] as const;")).toBe(`readonly [${expected}]`);
 });

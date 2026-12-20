@@ -17,9 +17,9 @@ use crate::local::{
 };
 use crate::program::{FileId, Sym};
 use crate::session::Session;
-use crate::types::{Follow, OwnStore, Visitor};
-use crate::util::memory::{Cells, FixedCells, ReplacedBlock, Zeroed};
-use crate::util::{AppendVec, Windowed, WindowedMap, spread_hash, spread_in_window};
+use crate::types::{CellInRecord, Follow, OwnStore, Visitor};
+use crate::util::memory::{AppendVecInRuns, Cells, FixedCells, ReplacedBlock, Zeroed};
+use crate::util::{Windowed, WindowedMap, spread_hash, spread_in_window};
 use std::alloc::{Allocator, Global};
 use std::hash::Hash;
 use std::hint::cold_path;
@@ -459,6 +459,8 @@ pub trait Location {
     /// file, which is the only one that looks up all of them. Another task only reaches an expression on the way to a
     /// declaration's type. Its entries are shared, and the task that checks the file finds them.
     const KEEPS_VISITED_FILE_LOCAL: bool = false;
+    /// For a table keyed by id. See `InRecord`.
+    const CELL_IN_RECORD: Option<CellInRecord> = None;
 }
 
 /// The slot is a field of the table.
@@ -481,6 +483,16 @@ pub(crate) struct OfExpressions<const SLOT: u32>;
 impl<const SLOT: u32> Location for OfExpressions<SLOT> {
     const SLOT: u32 = SLOT;
     const KEEPS_VISITED_FILE_LOCAL: bool = true;
+}
+
+/// `At`, for a table that has an entry for most types or signatures. The cell of an id is a field of its record, which
+/// whoever looks up the entry reads anyway. That's the shared cell of a published id, and the only cell of a task-local
+/// one. `CELL` is a `CellInRecord`, which no other table may have.
+pub(crate) struct InRecord<const SLOT: u32, const CELL: u8>;
+
+impl<const SLOT: u32, const CELL: u8> Location for InRecord<SLOT, CELL> {
+    const SLOT: u32 = SLOT;
+    const CELL_IN_RECORD: Option<CellInRecord> = Some(CellInRecord::ALL[CELL as usize]);
 }
 
 /// The entries are task-local and are dropped when the task begins its next file. No other task
@@ -655,7 +667,7 @@ impl Follow for Handle {
 /// never moves.
 pub struct ByNodeIndirect<K, T, P: Policy = Frozen, A: Alloc = Global> {
     handles: ByNode<K, Handle, P, A>,
-    values: AppendVec<T, A>,
+    values: AppendVecInRuns<T, A>,
     in_task: Slot<IndirectInTask<T>>,
 }
 
@@ -663,7 +675,7 @@ impl<K: NodeKey, T, P: Policy, A: Alloc> ByNodeIndirect<K, T, P, A> {
     pub fn new_in(bases: &Bases<A>, alloc: A) -> Self {
         ByNodeIndirect {
             handles: ByNode::new_in(bases, alloc.clone()),
-            values: AppendVec::new_in(alloc),
+            values: AppendVecInRuns::new_in(alloc),
             in_task: Slot::NONE,
         }
     }
@@ -711,7 +723,7 @@ impl<I: Id, V: Packed, P: Policy, A: Alloc> ById<I, V, P, A> {
 /// A value too large for a cell, for some of the ids of a kind that's numbered in creation order.
 pub struct ByIdIndirect<I, T, P: Policy = Frozen, A: Alloc = Global> {
     handles: ById<I, Handle, P, A>,
-    values: AppendVec<T, A>,
+    values: AppendVecInRuns<T, A>,
     in_task: Slot<IndirectInTask<T>>,
     /// See `hold_handles_of`.
     held_handle: Option<fn(&mut T) -> &mut Handle>,
@@ -727,7 +739,7 @@ impl<I: Id, T, P: Policy, A: Alloc> ByIdIndirect<I, T, P, A> {
     pub fn new_in(alloc: A) -> Self {
         ByIdIndirect {
             handles: ById::new_in(alloc.clone()),
-            values: AppendVec::new_in(alloc),
+            values: AppendVecInRuns::new_in(alloc),
             in_task: Slot::NONE,
             held_handle: None,
         }
@@ -846,14 +858,13 @@ impl<K: NodeKey, T, A: Alloc> ByNodeIndirect<K, T, Frozen, A> {
         self.values.get(self.handles.insert(key, handle).0)
     }
 
-    /// `insert` for each entry. The values are adjacent, so threads that do this at once share few cache lines.
+    /// `insert` for each entry.
     pub fn insert_all(&self, entries: &[(K, T)])
     where
         T: Copy,
     {
-        let indices = (self.values).push_copies(entries.len() as u32, |at| entries[at as usize].1);
-        for (index, entry) in indices.zip(entries) {
-            self.handles.insert(entry.0, Handle(index));
+        for &(key, value) in entries {
+            self.handles.insert(key, Handle(self.values.push(value)));
         }
     }
 
@@ -1190,9 +1201,23 @@ impl<I: Id, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ById<I, V, Buffe
         (self.cells.existing(number)).map_or(0, |cell| cell.load(Ordering::Relaxed))
     }
 
+    #[inline]
+    fn cell_in_record<'t>(own: &'t OwnStore, number: u32) -> Option<&'t AtomicU32> {
+        Some(own.cell_in_record(W::CELL_IN_RECORD?, number))
+    }
+
+    /// Returns the shared cell of the published id `number` for writing.
+    #[inline]
+    fn shared_cell<'t>(&'t self, own: &'t OwnStore, number: u32) -> &'t AtomicU32 {
+        Self::cell_in_record(own, number).unwrap_or_else(|| self.cells.cell(number))
+    }
+
     /// `published`, as `task` sees it.
     #[inline]
     fn seen(&self, task: &Task, number: u32) -> u32 {
+        if let Some(cell) = Self::cell_in_record(&task.own, number) {
+            return cell.load(Ordering::Acquire);
+        }
         if !task.commits() {
             return self.published(number);
         }
@@ -1208,8 +1233,11 @@ impl<I: Id, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ById<I, V, Buffe
     #[inline]
     pub fn get(&self, task: &Task, key: &I) -> Option<V> {
         let raw = match key.local_number() {
-            Some(number) => task.buffer().own_id(self.own_slot(), number),
-            None => match self.seen(task, key.number()) {
+            Some(number) if W::CELL_IN_RECORD.is_none() => {
+                task.buffer().own_id(self.own_slot(), number)
+            }
+            // `in_task` has nothing under an id with `LOCAL`.
+            _ => match self.seen(task, key.number()) {
                 0 => self.in_task(task, key.number()),
                 raw => raw,
             },
@@ -1222,7 +1250,15 @@ impl<I: Id, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ById<I, V, Buffe
     fn insert_in_task(&self, task: &Task, key: I, value: V) -> V {
         let (slot, new) = (self.own_slot(), value.pack());
         V::unpack(match key.local_number() {
-            Some(number) => task.buffer().put_own_id_if_empty(slot, number, new),
+            Some(number) => match Self::cell_in_record(&task.own, key.number()) {
+                Some(cell) => {
+                    if cell.load(Ordering::Relaxed) == 0 {
+                        cell.store(new, Ordering::Relaxed);
+                    }
+                    cell.load(Ordering::Relaxed)
+                }
+                None => task.buffer().put_own_id_if_empty(slot, number, new),
+            },
             None => match self.seen(task, key.number()) {
                 0 => (task.buffer()).put_published_id_if_empty(slot, key.number(), new),
                 raw => raw,
@@ -1248,7 +1284,7 @@ impl<I: Id, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ById<I, V, Buffe
             return own;
         }
 
-        self.cells.cell(number).put_if_empty(raw)
+        self.shared_cell(&task.own, number).put_if_empty(raw)
     }
 }
 
@@ -1315,8 +1351,10 @@ impl<I: Id + Follow, V: Packed<Cell = AtomicU32> + Follow, W: Location, A: Alloc
             (task.buffer()).store_published_id(self.own_slot(), number, value.pack());
             return value;
         };
-        task.buffer()
-            .store_own_id(self.own_slot(), number, value.pack());
+        match Self::cell_in_record(&task.own, key.number()) {
+            Some(cell) => cell.store(value.pack(), Ordering::Relaxed),
+            None => (task.buffer()).store_own_id(self.own_slot(), number, value.pack()),
+        }
         value
     }
 }
@@ -1329,7 +1367,7 @@ type IndirectInTask<T> = ListInTask<T>;
 /// Any holder, such as one of the checker's caches, must release it by then.
 #[inline]
 fn indirect_at<'p, 's, T: Send + 's, A: Alloc>(
-    values: &'p AppendVec<T, A>,
+    values: &'p AppendVecInRuns<T, A>,
     slot: &Slot<IndirectInTask<T>>,
     task: &Task<'s>,
     handle: Handle,
@@ -1356,7 +1394,7 @@ fn store_in_task<'s, T: Send + 's>(
 /// that only `value` can make the entry bound. A value in `values` whose handle is never committed stays there,
 /// unreachable, until the program is freed.
 fn store_value<'s, T: Follow + Send + 's, A: Alloc>(
-    (values, slot): (&AppendVec<T, A>, &Slot<IndirectInTask<T>>),
+    (values, slot): (&AppendVecInRuns<T, A>, &Slot<IndirectInTask<T>>),
     task: &Task<'s>,
     may_be_shared: bool,
     value: T,
@@ -1766,7 +1804,7 @@ pub(crate) trait Publish<'s>: Sync {
 
     /// Stores the entry unless the shared part has one by now. Returns true if it was stored. Runs under the commit
     /// mutex, while other tasks read the table. `number` is the commit's number.
-    fn store_prepared(&self, prepared: Prepared, number: u32) -> bool;
+    fn store_prepared(&self, task: &Task<'s>, prepared: Prepared, number: u32) -> bool;
 
     /// Returns a number that identifies the entry `task` has logged under `key`, and that's the same in every task that
     /// stores an entry for the same thing. A published id and a node are already such numbers.
@@ -1781,13 +1819,13 @@ pub(crate) trait Dense: Sync {
     type Value: Packed<Cell = AtomicU32>;
     /// Returns false if `key` has an entry. Otherwise touches what `store_in_commit` writes to. Any thread may call it
     /// at any time.
-    fn prepare_cell(&self, key: u32) -> bool;
+    fn prepare_cell(&self, key: u32, own: &OwnStore) -> bool;
     /// Returns a task's entry under `key`, which comes from its `Log`, or 0 if there is none.
     fn own(&self, buffer: &Buffer<'_>, key: u64) -> u32;
     /// Returns the shared-part key for `key`, which comes from a `Log`, or `None` if `key -> value` is bound.
     fn shared_key(&self, key: u64, value: &impl Follow, own: &OwnStore) -> Option<u32>;
     /// Called in commit `number`. Stores `raw` under `key` unless there's already an entry. Returns true if it stored.
-    fn store_in_commit(&self, key: u32, raw: u32, number: u32) -> bool;
+    fn store_in_commit(&self, key: u32, raw: u32, number: u32, own: &OwnStore) -> bool;
 }
 
 impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
@@ -1796,7 +1834,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
     type Value = V;
 
     #[inline]
-    fn prepare_cell(&self, key: u32) -> bool {
+    fn prepare_cell(&self, key: u32, _: &OwnStore) -> bool {
         self.cells.cell(key as usize).load(Ordering::Relaxed) == 0
     }
 
@@ -1821,7 +1859,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
 
     /// Only commits write to the table, one at a time.
     #[inline]
-    fn store_in_commit(&self, key: u32, raw: u32, number: u32) -> bool {
+    fn store_in_commit(&self, key: u32, raw: u32, number: u32, _: &OwnStore) -> bool {
         let cell = self.cells.cell(key as usize);
         let is_first = cell.load(Ordering::Relaxed) == 0;
         if is_first {
@@ -1837,8 +1875,8 @@ impl<I: Id + Follow, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
     type Value = V;
 
     #[inline]
-    fn prepare_cell(&self, key: u32) -> bool {
-        self.cells.cell(key).load(Ordering::Relaxed) == 0
+    fn prepare_cell(&self, key: u32, own: &OwnStore) -> bool {
+        self.shared_cell(own, key).load(Ordering::Relaxed) == 0
     }
 
     #[inline]
@@ -1855,8 +1893,8 @@ impl<I: Id + Follow, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
     /// Other tasks may write to the table immediately at the same time. An entry under a record is visible to every
     /// task as soon as it's stored.
     #[inline]
-    fn store_in_commit(&self, key: u32, raw: u32, _: u32) -> bool {
-        let cell = self.cells.cell(key);
+    fn store_in_commit(&self, key: u32, raw: u32, _: u32, own: &OwnStore) -> bool {
+        let cell = self.shared_cell(own, key);
         cell.load(Ordering::Relaxed) == 0 && cell.put_if_empty(raw) == raw
     }
 }
@@ -1875,11 +1913,13 @@ fn prepare_logged_cell<D: Dense<Value: Follow>>(
     }
     let computed = D::Value::unpack(raw);
     let shared_key = table.shared_key(key, &computed, &task.own)?;
-    table.prepare_cell(shared_key).then_some(Prepared {
-        key: u64::from(shared_key),
-        value: raw,
-        slot,
-    })
+    table
+        .prepare_cell(shared_key, &task.own)
+        .then_some(Prepared {
+            key: u64::from(shared_key),
+            value: raw,
+            slot,
+        })
 }
 
 /// `Publish::prepare_logged` for an indirect table. A value whose handle has `LOCAL` is bound (see `store_value`).
@@ -1898,8 +1938,8 @@ fn prepare_logged_handle<D: Dense<Value = Handle>>(
 
 /// `Publish::store_prepared` for a table with one cell per key.
 #[inline]
-fn store_prepared_cell(table: &impl Dense, prepared: Prepared, number: u32) -> bool {
-    table.store_in_commit(prepared.key as u32, prepared.value, number)
+fn store_prepared_cell(table: &impl Dense, task: &Task, prepared: Prepared, number: u32) -> bool {
+    table.store_in_commit(prepared.key as u32, prepared.value, number, &task.own)
 }
 
 /// A table whose values fit in a cell.
@@ -1908,8 +1948,8 @@ impl<'s, D: Dense<Value: Follow>> Publish<'s> for D {
         prepare_logged_cell(self, task, slot, key, self.own(task.buffer(), key))
     }
 
-    fn store_prepared(&self, prepared: Prepared, number: u32) -> bool {
-        store_prepared_cell(self, prepared, number)
+    fn store_prepared(&self, task: &Task<'s>, prepared: Prepared, number: u32) -> bool {
+        store_prepared_cell(self, task, prepared, number)
     }
 }
 
@@ -1920,8 +1960,8 @@ impl<'s, K: NodeKey, T: Follow + Send + Sync + 's, W: Location, A: Alloc> Publis
         prepare_logged_handle(&self.handles, task, slot, key)
     }
 
-    fn store_prepared(&self, prepared: Prepared, number: u32) -> bool {
-        store_prepared_cell(&self.handles, prepared, number)
+    fn store_prepared(&self, task: &Task<'s>, prepared: Prepared, number: u32) -> bool {
+        store_prepared_cell(&self.handles, task, prepared, number)
     }
 }
 
@@ -1932,8 +1972,8 @@ impl<'s, I: Id + Follow, T: Follow + Send + Sync + 's, W: Location, A: Alloc> Pu
         prepare_logged_handle(&self.handles, task, slot, key)
     }
 
-    fn store_prepared(&self, prepared: Prepared, number: u32) -> bool {
-        store_prepared_cell(&self.handles, prepared, number)
+    fn store_prepared(&self, task: &Task<'s>, prepared: Prepared, number: u32) -> bool {
+        store_prepared_cell(&self.handles, task, prepared, number)
     }
 }
 
@@ -1944,8 +1984,8 @@ impl<'s, I: Id + Follow, T: Follow + Send + Sync + 's, W: Location, A: Alloc> Pu
         self.0.prepare_logged(task, slot, key)
     }
 
-    fn store_prepared(&self, prepared: Prepared, number: u32) -> bool {
-        self.0.store_prepared(prepared, number)
+    fn store_prepared(&self, task: &Task<'s>, prepared: Prepared, number: u32) -> bool {
+        self.0.store_prepared(task, prepared, number)
     }
 }
 
@@ -1966,12 +2006,12 @@ where
         }
         Some(Prepared {
             key: spread,
-            value: self.published.push(spread, key, *value),
+            value: self.published.push(key, *value),
             slot,
         })
     }
 
-    fn store_prepared(&self, prepared: Prepared, _: u32) -> bool {
+    fn store_prepared(&self, _: &Task<'s>, prepared: Prepared, _: u32) -> bool {
         (self.published).add_pushed_if_absent(prepared.key, prepared.value)
     }
 

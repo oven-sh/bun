@@ -2308,6 +2308,18 @@ export function lastInAnObject() { ({ ...x6 } = o); }
     expect(exitCode).toBe(1);
   });
 
+  // A debug or sanitized build is too slow for this many members.
+  test.skipIf(isDebug || isASAN)("finds the members of a type that has more than fit in 16 bits", async () => {
+    const members = Array.from({ length: 65_540 }, (_, i) => `p${i}: ${i};`).join("");
+    const reads = [0, 1, 65_534, 65_535, 65_536, 65_539].map(i => `wide.p${i} satisfies ${i};`).join("");
+    using dir = project({
+      "a.ts": `declare const wide: {${members}};\n${reads}\nexport const wrong: 1 = wide.p65536;`,
+    });
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout.match(/error TS.*/g)).toEqual([expect.stringMatching(/TS2322.*65536/)]);
+    expect(exitCode).toBe(1);
+  });
+
   // Each reference to `list` or `o` walks back through the statements before it. None of them affects it, except the
   // ones the probes are about. This used to be quadratic: over 8 s for each of these files in a release build.
   test("doesn't slow down on 30,000 assignments to properties or `push` calls in a row", async () => {
@@ -5499,6 +5511,42 @@ const kind: number = Shape.kind;
   });
 
   describe("modules", () => {
+    test("a namespace is a value if any declaration of a name that it re-exports is one", async () => {
+      using dir = project({
+        "lib.d.ts": `interface A {}
+type B = 1;
+interface C {}
+declare const other: 1, C: 1;
+declare namespace Types { export { A, B }; }
+declare namespace Values { export { A, C }; }
+declare namespace Shadowed { interface C {} export { C }; }
+export { Types, Values, Shadowed };
+`,
+        "a.ts": `import { Types, Values, Shadowed } from "./lib";\nexport const all = [Types, Values, Shadowed];\n`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,21): error TS2708: Cannot use namespace 'Types' as a value.
+        a.ts(2,36): error TS2708: Cannot use namespace 'Shadowed' as a value."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("suggests an extension for import() in a CommonJS file", async () => {
+      using dir = project({
+        "tsconfig.json": `{ "compilerOptions": { "module": "nodenext", "lib": ["es2015"], "types": [], "noEmit": true, "skipLibCheck": true } }`,
+        "b.ts": `export const b = 1;\n`,
+        "a.cts": `import { b } from "./b";\nexport const both = [b, import("./b")];\n`,
+        "c.cts": `export { b } from "./missing";\n`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.cts(2,32): error TS2835: Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean './b.js'?
+        c.cts(1,19): error TS2307: Cannot find module './missing' or its corresponding type declarations."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("resolves a typed package, reports TS7016 for an untyped one and TS2307 for a missing one", async () => {
       using dir = project({
         "node_modules/typed/package.json": `{ "name": "typed", "types": "./types.d.ts", "main": "./index.js" }`,

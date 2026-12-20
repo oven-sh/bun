@@ -209,13 +209,12 @@ impl Program<'_> {
             };
             out.extend(self.take_buffer(file).into_iter().filter(is_checked));
             // The check of a file in between may have reported it before the first one committed.
-            let met = self.errors_met_by_earlier_files.lock();
-            if !met.is_empty() {
+            if out.iter().any(|d| d.is_dropped_by_first) {
+                let met = self.errors_met_by_earlier_files.lock();
                 out.retain(|d| {
                     !d.is_dropped_by_first || !met.get(&(file, d.start)).is_some_and(|it| it.1)
                 });
             }
-            drop(met);
             if !checked.unused_private_members.is_empty() {
                 let referenced = self.properties_referenced_before.lock();
                 let mut unused = checked.unused_private_members;
@@ -453,6 +452,7 @@ impl Checker<'_, '_> {
             .begin_file(file, !self.files().module(file).is_leaf());
         // From here on the task counts as a reader of the file's trees.
         self.look_up_trees(file);
+        self.literals_passed_over.clear();
         self.accepted_decorators.clear();
         let is_leaf = self.files().module(file).is_leaf();
         let is_private =
@@ -1204,7 +1204,6 @@ impl Checker<'_, '_> {
             usage,
             ..
         } = member;
-        let target = files.module_value(module);
         // This applies in a binding pattern too: `symbolFromModule == nil && nameText == InternalSymbolNameDefault`.
         if name == known::default {
             if self.module_has_default(usage, module) {
@@ -1212,7 +1211,10 @@ impl Checker<'_, '_> {
             }
             match decl {
                 Decl::ImportDefault(i) => self.report_non_default_export(file, i, module),
-                _ => self.error_no_module_member_symbol(module, target, member.node, name, start),
+                _ => {
+                    let target = files.module_value(module);
+                    self.error_no_module_member_symbol(module, target, member.node, name, start)
+                }
             }
         } else if !matches!(decl, Decl::Require(_))
             && files.is_only_importable_as_default(usage, module)
@@ -1223,6 +1225,7 @@ impl Checker<'_, '_> {
         } else if files.alias_links(sym).immediate_target.is_none()
             && self.symbol_from_variable(sym).is_none()
         {
+            let target = files.module_value(module);
             self.error_no_module_member_symbol(module, target, member.node, name, start);
         }
     }

@@ -336,7 +336,9 @@ impl Names {
         }
         self.shared_len = self.shared_len.saturating_add(len);
         // An entry that a wider mask no longer finds is looked up in the interner again.
-        self.grow_to(self.shared_len / 32);
+        // The more text has been parsed, the rarer a new name is.
+        let at_first = (self.shared_len / 32).min(1 << 10);
+        self.grow_to(at_first.max(self.shared_len / 256));
     }
 
     /// Adds free entries until `short` has about `slots`.

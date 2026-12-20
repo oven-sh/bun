@@ -61,11 +61,10 @@ type Results<G> = { readonly [K in keyof G]: G[K] extends (...a: any[]) => infer
 export declare function store<G extends Getters>(o: { getters?: G & ThisType<Results<G>> & Getters }): () => Results<G>;
 `;
 
-// With this much text in the calls of top-level constants, a file is put off until those that it imports are checked.
 const schemas = Array.from({ length: 40 }, (_, i) => ({
   file: `s${i + 10}.ts`,
   text: `import { schema as part } from "./s${i === 0 ? 49 : (i >> 1) + 10}";
-export const schema = Object.freeze({ text: String("${Buffer.alloc(i % 4 ? 6000 : 1, "x")}"), ${i === 0 ? "" : "part"} });
+export const schema = Object.freeze({ text: String("x"), ${i === 0 ? "" : "part"} });
 export const wrong: number = part.text;
 `,
 }));

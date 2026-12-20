@@ -28,6 +28,7 @@ use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sys::{EntryKind, ExistsAtType, Fd};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// TypeScript's `lib.*.d.ts` files embedded in the executable, by name.
@@ -500,9 +501,8 @@ pub struct Disk {
     reader_limit: Option<bun_threading::Semaphore>,
     /// `Host::io_pool`
     io_pool: Option<&'static bun_threading::ThreadPool>,
-    /// Readers that aren't in use, least recently used first.
-    idle_readers: bun_threading::Guarded<Vec<Reader>>,
-    idle_buffers: bun_threading::Guarded<Vec<Vec<u8>>>,
+    /// Readers that aren't in use.
+    idle_readers: Box<[IdleReader; MAX_IDLE_READERS]>,
     /// See `Host::take_unreadable`.
     unreadable: bun_threading::Guarded<Vec<Vec<u8>>>,
     /// See `AlreadyRead`. Keyed by `tspath.Path`, so such a file is found however its name is spelled, like a file on
@@ -627,10 +627,17 @@ struct Reader {
     directory: Vec<u8>,
     /// Opened when a second file is read from `directory`.
     handle: Option<bun_sys::Dir>,
+    /// For `read_file`.
+    buffer: Vec<u8>,
 }
 
+/// Has a cache line to itself.
+#[derive(Default)]
+#[repr(align(128))]
+struct IdleReader(bun_threading::Guarded<Option<Box<Reader>>>);
+
 /// The maximum number of idle readers, and so of open directories, that are retained.
-const MAX_IDLE_READERS: usize = 16;
+const MAX_IDLE_READERS: usize = 32;
 
 /// The number of threads that read concurrently on macOS, where opening a file takes locks that all threads contend on.
 /// With 16 threads and 45,000 files, 4 to 10 perform equally when the system opens files quickly. When it's slow, which
@@ -790,6 +797,15 @@ impl Disk {
         }
     }
 
+    /// The source files that a project's `include` finds are about to be read, so their threads can start now.
+    fn expect_to_read(&self, files: &[Vec<u8>]) {
+        const BYTES_PER_FILE: usize = 4 << 10;
+        if let Some(total) = &self.read_while_threads_start {
+            let sources = files.iter().filter_map(|it| ScriptKind::from_file_name(it));
+            crate::start_threads_for(sources.count() * BYTES_PER_FILE, total);
+        }
+    }
+
     fn on_threads(
         &self,
         count: usize,
@@ -843,8 +859,7 @@ impl Disk {
             // The bundler's condition, plus the same threshold for this check's own threads.
             io_pool: (threads > 3 && bun_threading::io_thread_pool::uses_io_pool())
                 .then(bun_threading::io_thread_pool::get),
-            idle_readers: bun_threading::Guarded::new(Vec::new()),
-            idle_buffers: bun_threading::Guarded::new(Vec::new()),
+            idle_readers: Box::default(),
             unreadable: bun_threading::Guarded::new(Vec::new()),
             bundled_libs: None,
             script_kinds: Vec::new(),
@@ -878,30 +893,13 @@ impl Disk {
             .map(|libs| (libs, name))
     }
 
-    /// Returns an idle reader whose last read was from `directory`. Otherwise returns a new one, or the least recently
-    /// used one once enough are retained.
-    fn take_reader(&self, directory: &[u8]) -> Reader {
-        let mut idle = self.idle_readers.lock();
-        match idle.iter().position(|r| r.directory == directory) {
-            Some(i) => idle.remove(i),
-            None if idle.len() >= MAX_IDLE_READERS => idle.remove(0),
-            None => Reader::default(),
+    /// Returns the place of the calling thread's reader. A thread tends to read the files of one directory in a row.
+    fn own_reader(&self) -> &bun_threading::Guarded<Option<Box<Reader>>> {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static NUMBER: usize = THREADS.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    fn return_reader(&self, reader: Reader) {
-        let mut idle = self.idle_readers.lock();
-        if idle.len() >= MAX_IDLE_READERS {
-            idle.remove(0);
-        }
-        idle.push(reader);
-    }
-
-    fn return_buffer(&self, buffer: Vec<u8>) {
-        let mut idle = self.idle_buffers.lock();
-        if idle.len() < MAX_IDLE_READERS {
-            idle.push(buffer);
-        }
+        &self.idle_readers[NUMBER.with(|&number| number) % MAX_IDLE_READERS].0
     }
 
     /// True if the entries of `path` are queried from the system every time. That's the case for the roots, which
@@ -1833,8 +1831,8 @@ impl Host for Disk {
             return read_at(path, keeps_mark).inspect(|text| self.did_read(text.len()));
         }
         let _turn = self.reader_limit.as_ref().map(ReadSlot::wait_for);
-        let mut reader = self.take_reader(parent);
-        let mut buffer = self.idle_buffers.lock().pop().unwrap_or_default();
+        let idle = self.own_reader();
+        let mut reader = idle.lock().take().unwrap_or_default();
         // The second and later files read from a directory are opened relative to the directory. An absolute path makes
         // the kernel look up every directory on the way again, and all threads contend on the ones near the root. For a
         // single file, opening the directory costs that walk and more. On macOS it always does: opens wait for one lock.
@@ -1850,14 +1848,13 @@ impl Host for Disk {
                     .map(bun_sys::Dir::from_fd);
             }
             let handle = reader.handle.as_ref();
-            handle.map(|directory| read_file(directory.fd(), name, &mut buffer))
+            handle.map(|directory| read_file(directory.fd(), name, &mut reader.buffer))
         };
         let read = read.unwrap_or_else(|| {
             let path = to_native(without_trailing_slash(path));
-            read_file(Fd::cwd(), path, &mut buffer)
+            read_file(Fd::cwd(), path, &mut reader.buffer)
         });
-        self.return_reader(reader);
-        self.return_buffer(buffer);
+        *idle.lock() = Some(reader);
         read.map(|bytes| {
             self.did_read(bytes.len());
             decoded(bytes, keeps_mark)
@@ -1915,7 +1912,11 @@ impl Host for Disk {
             return (Vec::new(), Vec::new());
         }
         match self.directory(path) {
-            Directory::Listed(listing) => listing.sorted(),
+            Directory::Listed(listing) => {
+                let entries = listing.sorted();
+                self.expect_to_read(&entries.0);
+                entries
+            }
             _ => (Vec::new(), Vec::new()),
         }
     }

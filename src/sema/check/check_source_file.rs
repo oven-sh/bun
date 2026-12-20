@@ -208,6 +208,7 @@ impl<'s> Checker<'_, 's> {
             unvisited.append(&mut self.unvisited_exprs);
             let (visited, rest): (Vec<_>, Vec<_>) = unvisited.into_iter().partition(|&(_, e)| {
                 self.cached_type_of_expr(file, e).is_some()
+                    || self.is_passed_over(file, e)
                     || self.checked_with_contextual_type.contains(&(file, e))
                     || (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some()
             });
@@ -2032,6 +2033,17 @@ impl<'s> Checker<'_, 's> {
         let hir = self.hir(file);
         loop {
             if e.is_none() || self.is_stack_low() {
+                return;
+            }
+            if self
+                .base_type_of_literal_expression(file, hir[e].kind)
+                .is_some()
+                && !self.is_rechecking()
+            {
+                if !self.is_passed_over(file, e) && self.cached_type_of_expr(file, e).is_none() {
+                    self.prepare_query_for_expr(file, e);
+                    self.pass_over_literal(e);
+                }
                 return;
             }
             let ty = self.type_of_expr(file, e);

@@ -45,6 +45,18 @@ pub(super) struct MappedInstantiation {
     nesting: u8,
 }
 
+/// The apparent type of `getModifiersTypeFromMappedType`.
+struct ModifiersType<'p> {
+    ty: Option<TypeId>,
+    /// `isMappedTypeWithKeyofConstraintDeclaration`
+    over_keyof: bool,
+    members: Option<Modifiers<'p>>,
+}
+
+/// A property with a declaration of its own, without its mapper: the file, the number of its symbol or, with the flag, of
+/// its member of an object literal, and the other fields of the `Prop`.
+pub(super) type DeclaredProp = ((FileId, u32, bool), Atom, PropFlags, TypeId);
+
 /// The parts of tsgo's `ConditionalRoot` that `getConditionalType` reads on every call. See
 /// `Checker::conditional_roots`.
 #[derive(Clone)]
@@ -905,6 +917,18 @@ impl<'p, 's> Checker<'p, 's> {
         undefined: bool,
         alias: Option<(Sym, &[TypeId])>,
     ) -> Option<TypeId> {
+        // FOR SPEED: a property of an object type whose members are resolved.
+        if self.is_plain_object_type(obj)
+            && !self.types().is_module_object(obj)
+            && let Some(name) = self.text_of_regular_key(index)
+            && let Some(members) = self
+                .recent_members_of(obj)
+                .or_else(|| self.stored_members(obj))
+            && !self.is_tuple(obj)
+            && let Some(prop) = members.resolved.prop(name)
+        {
+            return Some(self.type_of_prop(prop, members.mapper));
+        }
         let mut access_flags = AccessFlags::empty();
         access_flags.set(AccessFlags::INCLUDE_UNDEFINED, undefined);
         self.indexed_access_worker(obj, index, access_flags, AccessNode::None, alias)
@@ -2468,6 +2492,22 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         node: TypeNodeId,
     ) -> Option<(TypeId, bool)> {
+        if let Some(&known) = self.mapped_modifiers_sources.get(&(file, node)) {
+            return known;
+        }
+        let (source, is_only_read) =
+            self.only_reading(|c| c.derive_mapped_modifiers_source(file, node));
+        if is_only_read && self.is_mapped_modifiers_source_settled(file, node) {
+            self.mapped_modifiers_sources.insert((file, node), source);
+        }
+        source
+    }
+
+    fn derive_mapped_modifiers_source(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+    ) -> Option<(TypeId, bool)> {
         let param = &self.hir(file)[self.mapped_decl(file, node).param];
         let constraint = param.constraint;
         // This goes by the syntax, because the type of `keyof` of a non-generic type is already a
@@ -2500,6 +2540,9 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         node: TypeNodeId,
     ) -> bool {
+        if self.mapped_modifiers_sources.contains_key(&(file, node)) {
+            return true;
+        }
         let param = &self.hir(file)[self.mapped_decl(file, node).param];
         let constraint = param.constraint;
         if let TypeNodeKind::Keyof(of) = self.hir(file)[constraint].kind
@@ -3276,6 +3319,20 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
         constraint: TypeId,
     ) -> (List<'p, TypeId>, Option<Modifiers<'p>>) {
+        let modifiers = self.resolve_mapped_modifiers(file, node, mapper);
+        (
+            self.keys_with_modifiers(file, node, constraint, &modifiers),
+            modifiers.members,
+        )
+    }
+
+    /// Instantiates the modifiers type of the mapped type at `node`, and resolves its members.
+    fn resolve_mapped_modifiers(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        mapper: MapperId,
+    ) -> ModifiersType<'p> {
         let source = self.mapped_modifiers_source(file, node);
         let over_keyof = matches!(source, Some((_, true)));
         // `getReducedApparentType` replaces a type parameter with its constraint and removes an
@@ -3305,7 +3362,23 @@ impl<'p, 's> Checker<'p, 's> {
             }
             None => None,
         };
-        let keys = match modifiers {
+        ModifiersType {
+            ty: modifiers_ty,
+            over_keyof,
+            members: modifiers,
+        }
+    }
+
+    /// The keys of `mapped_key_types`.
+    fn keys_with_modifiers(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        constraint: TypeId,
+        modifiers: &ModifiersType<'p>,
+    ) -> List<'p, TypeId> {
+        let (modifiers_ty, over_keyof) = (modifiers.ty, modifiers.over_keyof);
+        match modifiers.members {
             // `forEachMappedTypePropertyKeyTypeAndIndexSignatureKeyType`. Over `keyof T`, it visits `T`'s properties
             // and index signatures one by one, because in the union `keyof T`, `string` has absorbed the names.
             Some(Modifiers::Object(owner, m)) if over_keyof => {
@@ -3348,8 +3421,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.each_type(bound)
             }
             _ => self.each_type(constraint),
-        };
-        (keys, modifiers)
+        }
     }
 
     /// Returns what `forEachType` visits: a union's members, or the type itself for anything else, including `never`.
@@ -3583,6 +3655,47 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// The last field of a `PropSource::Mapped` whose `modifiersProp` is `prop`.
+    fn shared_declarations_of(&mut self, prop: &Prop) -> Option<SharedProps<'s>> {
+        let declaration = match &prop.source {
+            PropSource::Mapped(_, _, declared) => return declared.clone_in(self.arena),
+            PropSource::Copy(_, parts, _) if let [only] = &parts[..] => {
+                return self.shared_declarations_of(only);
+            }
+            PropSource::Symbol(symbol) => (symbol.file, symbol.id.0, false),
+            PropSource::Literal(file, literal) => (*file, literal.0, true),
+            _ => {
+                let declared = Self::declared_properties(&[prop], self.arena);
+                if let [] | [_] = declared[..] {
+                    return self.shared_declarations_of(declared.first()?);
+                }
+                if let Some(&known) = self.shared_declaration_lists.get(&declared[..]) {
+                    return Some(known);
+                }
+                let created = SharedProps::new_in(declared.into_iter(), self.arena);
+                self.shared_declaration_lists.insert(created);
+                return Some(created);
+            }
+        };
+        let key = (declaration, prop.name, prop.flags, prop.name_type);
+        let arena = self.arena;
+        Some(*self.shared_declarations.entry(key).or_insert_with(|| {
+            SharedProps::new_in(Self::declared_properties(&[prop], arena).into_iter(), arena)
+        }))
+    }
+
+    /// The text of `key`, if it's a regular string literal type.
+    #[inline]
+    fn text_of_regular_key(&self, key: TypeId) -> Option<Atom> {
+        match *self.data(key) {
+            TypeData::StringLit {
+                value,
+                fresh: false,
+            } => Some(value),
+            _ => None,
+        }
+    }
+
     /// `resolveMappedTypeMembers` of `of`, the mapped type at `node` under `mapper`.
     pub(super) fn build_mapped_shape(
         &mut self,
@@ -3591,6 +3704,7 @@ impl<'p, 's> Checker<'p, 's> {
         node: TypeNodeId,
         mapper: MapperId,
     ) -> Shape<'s> {
+        let mark = self.non_cacheable_mark();
         let mapped = self.mapped_decl(file, node);
         let param = self.type_param(file, mapped.param);
         let constraint = self.mapped_constraint(file, node, mapper);
@@ -3605,7 +3719,47 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             TypeId::ERROR
         };
-        let (keys, modifiers) = self.mapped_key_types(file, node, mapper, constraint);
+        let modifiers = self.resolve_mapped_modifiers(file, node, mapper);
+        // See `Types::separate_key`. An `as` clause is instantiated for every key, using the mapper that includes the
+        // key.
+        let stores_keys_separately =
+            name_declared.is_none() && self.types().map(mapper, param).is_none();
+        // FOR SPEED: mapped types over `keyof` of the same object type, with the same modifiers, have the same properties
+        // except for their types. The key stands for those two.
+        let layout_key = match modifiers.members {
+            Some(Modifiers::Object(owner, m))
+                if modifiers.over_keyof
+                    && stores_keys_separately
+                    && self
+                        .recent_members_of(owner)
+                        .is_some_and(|stored| std::ptr::eq(stored.resolved, m.resolved)) =>
+            {
+                Some((
+                    owner.0,
+                    1 + 3 * mapped.optional() as u32 + mapped.readonly() as u32,
+                ))
+            }
+            _ => None,
+        };
+        if let Some(key) = layout_key
+            && let Some(other) = self.recent_mapped_layouts.get(key.0, key.1)
+            && let Some(other) = self.p.shapes.get_ref(&self.task, &TypeId(other))
+        {
+            shape.props.reserve_exact(other.shape.props.len());
+            for prop in &other.shape.props {
+                if let PropSource::Mapped(_, strips, declared) = prop.source {
+                    let source = PropSource::Mapped(of, strips, declared);
+                    shape.props.push(Prop {
+                        source,
+                        mapper,
+                        ..*prop
+                    });
+                }
+            }
+            return shape;
+        }
+        let keys = self.keys_with_modifiers(file, node, constraint, &modifiers);
+        let modifiers = modifiers.members;
         if keys.len() > 4 {
             shape.props.reserve_exact(keys.len());
         }
@@ -3615,13 +3769,28 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(declared) => self.is_assignable(declared, param),
                 None => true,
             };
-        // See `Types::separate_key`. An `as` clause is instantiated for every key, using the mapper that includes the
-        // key.
-        let stores_keys_separately =
-            name_declared.is_none() && self.types().map(mapper, param).is_none();
         // Maps each name to its index in `shape.props`. Only filled once there are 16 properties.
         let mut prop_indexes: FxHashMap<Atom, usize> = FxHashMap::default();
-        for key in keys {
+        // The properties of the modifiers type, if the keys are their names, one by one.
+        let props_of_keys = match modifiers {
+            Some(Modifiers::Object(owner, m))
+                if m.shape().props.len() == keys.len()
+                    && !self.types().is_module_object(owner)
+                    && (m.shape().props.iter().zip(keys.iter()))
+                        .all(|(prop, &key)| self.text_of_regular_key(key) == Some(prop.name))
+                    && m.resolved.has_distinct_names() =>
+            {
+                Some(&m.shape().props[..])
+            }
+            _ => None,
+        };
+        let has_distinct_names = name_declared.is_none()
+            && (props_of_keys.is_some()
+                || keys[..] == *self.parts(constraint)
+                    && keys
+                        .iter()
+                        .all(|&key| self.text_of_regular_key(key).is_some()));
+        for (at, &key) in keys.iter().enumerate() {
             let created =
                 (!stores_keys_separately).then(|| self.mapper_with_pair(mapper, param, key));
             let with_key =
@@ -3634,9 +3803,13 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 None => key,
             };
-            let key_name = self.property_name_of_type(key);
+            let key_name = match props_of_keys {
+                Some(props) => Some(props[at].name),
+                None => self.property_name_of_type(key),
+            };
             // `modifiersProp`: `getPropertyOfType(modifiersType, ..)`
             let source_prop = match (&modifiers, key_name) {
+                _ if let Some(props) = props_of_keys => Some(&props[at]),
                 (Some(Modifiers::Object(modifiers_type, m)), Some(name)) => self
                     .property_in_type(*modifiers_type, m, name)
                     .map(|(prop, _)| prop),
@@ -3656,6 +3829,7 @@ impl<'p, 's> Checker<'p, 's> {
                     self.property_name_of_type(name_ty)
                 };
                 let existing_index = match name {
+                    _ if has_distinct_names => None,
                     Some(name) if shape.props.len() < 16 => {
                         shape.props.iter().position(|p| p.name == name)
                     }
@@ -3708,7 +3882,7 @@ impl<'p, 's> Checker<'p, 's> {
                                 flags |= PropFlags::READONLY;
                             }
                             // `nameType`: a name created from a string type is a string name, even if it looks numeric.
-                            if self.is_string_like(name_ty) && self.is_numeric_name(name) {
+                            if self.is_numeric_name(name) && self.is_string_like(name_ty) {
                                 flags |= PropFlags::STRING_NAME;
                             }
                             if !prop_indexes.is_empty() {
@@ -3717,11 +3891,10 @@ impl<'p, 's> Checker<'p, 's> {
                             // `prop.Declarations = modifiersProp.Declarations`
                             let declared = match source_prop {
                                 Some(modifiers_prop) if links_declarations => {
-                                    Self::declared_properties(&[modifiers_prop], self.arena)
+                                    self.shared_declarations_of(modifiers_prop)
                                 }
-                                _ => SmallVec::new(),
+                                _ => None,
                             };
-                            let declared = (!declared.is_empty()).then(|| self.list_of(declared));
                             let is_separate_key = stores_keys_separately
                                 && name_ty == key
                                 && key != TypeId::UNRESOLVED;
@@ -3808,6 +3981,13 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         self.get_named_members(&mut shape.props);
+        if let Some(key) = layout_key
+            && props_of_keys.is_some()
+            && self.non_cacheable_mark() == mark
+            && !self.is_innermost_tainted()
+        {
+            self.recent_mapped_layouts.put(key.0, key.1, of.0);
+        }
         shape
     }
 
@@ -3935,7 +4115,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         self.intern(TypeData::Template {
-            texts: self.list_of(new_texts.iter().map(|t| self.atoms().intern(t))),
+            texts: self.packed_list_of(new_texts.iter().map(|t| self.atoms().intern(t))),
             types: self.list(&new_types),
         })
     }

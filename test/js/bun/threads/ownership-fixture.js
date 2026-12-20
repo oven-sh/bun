@@ -728,6 +728,12 @@ const cases = {
       await onThread(() => whileEnding(port, close));
       await onThread(() => assert.rejects(fetch(state.url), { code: "ECONNREFUSED" }));
     }
+    const bind = port => Bun.udpSocket({ hostname: "127.0.0.1", port });
+    await onThread(() => whileEnding(port, () => bind(0).then(it => (it.unref(), (state.port = it.port)))));
+    assert.ok(state.port);
+    (await bind(state.port)).close();
+  },
+
   async "a Thread does not close the server of one that starts while it ends"() {
     const [isEnding, isServing] = [barrier(2), barrier(2)];
     const first = onThread(async () => {

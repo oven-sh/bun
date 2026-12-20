@@ -20,7 +20,8 @@ mod trivago;
 pub(crate) use oxfmt::{ImportRun, PrintedImport, UnchangedImports};
 pub use settings::Settings;
 
-use bun_lint::ast::File;
+use bun_lint::ast::{File, Stmt, StmtKind};
+use std::ops::Range;
 
 #[derive(Debug)]
 enum How {
@@ -99,4 +100,56 @@ pub fn sorted_text<'a>(file: &'a File<'a>, how: &SortImports) -> Option<Vec<u8>>
         How::Ianvs(options) => ianvs::preprocess(&mut model, options, end_of_line),
         How::Oxfmt(_) | How::Native(_) | How::Organize(_) => None,
     }
+}
+
+/// Where `file` needs a `;` once the statements that `is_removed` returns true for are gone: before a statement that
+/// would otherwise continue the one above them. The plugins don't add it.
+///
+/// ```js
+/// foo()
+/// import a from "a"
+/// ;[b].forEach(c)
+/// ```
+fn semicolons_without<'a>(
+    file: &'a File<'a>,
+    is_removed: impl Fn(Stmt<'a>) -> bool,
+) -> impl Iterator<Item = u32> {
+    let mut previous: Option<Stmt<'a>> = None;
+    let mut is_after_removed = false;
+    file.body().iter().filter_map(move |statement| {
+        if is_removed(statement) {
+            is_after_removed = true;
+            return None;
+        }
+        let previous = previous.replace(statement);
+        let start = statement.span().start;
+        let needs_semicolon = std::mem::take(&mut is_after_removed)
+            && matches!(
+                file.text().get(start as usize),
+                Some(b'(' | b'[' | b'`' | b'+' | b'-' | b'/' | b'<')
+            )
+            && previous.is_some_and(|it| {
+                !matches!(
+                    it.kind(),
+                    StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. }
+                ) && !file.slice(it.span()).ends_with(b";")
+            });
+        needs_semicolon.then_some(start)
+    })
+}
+
+/// [`semicolons_without`] any imports, which a plugin puts at the start of the file.
+fn semicolons_without_imports<'a>(file: &'a File<'a>) -> Vec<u32> {
+    semicolons_without(file, |it| matches!(it.kind(), StmtKind::Import(_))).collect()
+}
+
+/// Appends `text[range]` to `out`, with a `;` at each offset in `semicolons`, which is sorted.
+fn extend_with_semicolons(out: &mut Vec<u8>, text: &[u8], range: Range<u32>, semicolons: &[u32]) {
+    let mut at = range.start;
+    for &semicolon in semicolons.iter().filter(|it| range.contains(it)) {
+        out.extend_from_slice(&text[at as usize..semicolon as usize]);
+        out.push(b';');
+        at = semicolon;
+    }
+    out.extend_from_slice(&text[at as usize..range.end as usize]);
 }

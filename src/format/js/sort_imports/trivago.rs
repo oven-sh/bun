@@ -5,6 +5,7 @@ use super::compare::natural_sort;
 use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
+use super::{extend_with_semicolons, semicolons_without_imports};
 use bun_core::strings::locale_compare;
 use bun_lint::regex::Regex;
 use bun_lint::span::Span;
@@ -323,6 +324,7 @@ pub(super) fn preprocess(
     let mut out = Vec::with_capacity(model.rest_start as usize + code.len() + 64);
     let mut pieces: Vec<Piece> = Vec::with_capacity(printer.pieces.len());
     let mut comments = model.comments.iter().enumerate().peekable();
+    let semicolons = semicolons_without_imports(model.file);
     let mut at = 0;
     let mut is_injected = false;
     // Appends the text from `at` to `to`, injecting the generated code where it belongs.
@@ -351,7 +353,7 @@ pub(super) fn preprocess(
                 });
             }
         }
-        out.extend_from_slice(&text[at as usize..to as usize]);
+        extend_with_semicolons(out, text, at..to, &semicolons);
     };
     for span in removed {
         if span.start > at {
@@ -367,6 +369,6 @@ pub(super) fn preprocess(
     {
         return None;
     }
-    out.extend_from_slice(&text[rest_start as usize..]);
+    extend_with_semicolons(&mut out, text, rest_start..text.len() as u32, &semicolons);
     Some(out)
 }

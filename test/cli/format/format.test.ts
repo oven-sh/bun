@@ -1436,6 +1436,80 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  // The plugins themselves join these statements: `a()[c].d()`
+  test.each([
+    [
+      '{"plugins": ["prettier-plugin-organize-imports"], "semi": false}',
+      'a()\nimport { b } from "b"\n;[c].d()\n',
+      "a()\n;[c].d()\n",
+    ],
+    [
+      '{"plugins": ["@trivago/prettier-plugin-sort-imports"], "importOrder": [], "semi": false}',
+      'a()\nimport { b } from "b"\n;[c].d()\n',
+      'import { b } from "b"\n\na()\n;[c].d()\n',
+    ],
+    [
+      '{"plugins": ["@ianvs/prettier-plugin-sort-imports"], "semi": false}',
+      'a()\nimport { b } from "b"\n;[c].d()\n',
+      'import { b } from "b"\n\na()\n;[c].d()\n',
+    ],
+    ['{"plugins": ["prettier-plugin-organize-imports"]}', 'a()\nimport { b } from "b"\n;[c].d()\n', "a();\n[c].d();\n"],
+    [
+      '{"plugins": ["@trivago/prettier-plugin-sort-imports"], "importOrder": [], "semi": false}',
+      'let a = b\nimport { c } from "c"\n\n// d\n;(function () {})()\n',
+      'import { c } from "c"\n\n// d\nlet a = b\n;(function () {})()\n',
+    ],
+    [
+      '{"plugins": ["prettier-plugin-organize-imports"]}',
+      'a = b\nimport c from "c"\nimport { d } from "d";\n`e`.f()\n',
+      "a = b;\n`e`.f();\n",
+    ],
+    [
+      '{"plugins": ["@trivago/prettier-plugin-sort-imports"], "importOrder": []}',
+      'a()\nimport { z } from "z"\nimport { b } from "b"\n(z, b)\n',
+      'import { b } from "b";\nimport { z } from "z";\n\na();\n\n(z, b);\n',
+    ],
+    [
+      '{"plugins": ["prettier-plugin-organize-imports"]}',
+      'a();\nimport { b } from "b";\n[c].d();\n',
+      "a();\n[c].d();\n",
+    ],
+  ])(
+    "adds a `;` where a Prettier plugin takes an import from between two statements: %s %j",
+    async (config, text, printed) => {
+      const result = await format({ ".prettierrc": config, "a.ts": text }, ["a.ts"], { reads: ["a.ts"] });
+      expect(result.files).toEqual({ "a.ts": printed });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  // With a multi-line comment on the line of a declaration, the plugin leaves the file as it is.
+  test.each([
+    [
+      'import { a } from "a";\nexport { b } from "b"; /* c\nd */\nimport { e } from "e";\n/* f */ a();\n',
+      'import { a } from "a";\nexport { b } from "b"; /* c\nd */\nimport { e } from "e";\n/* f */ a();\n',
+    ],
+    [
+      'export * from "a";\nimport { b } from "b"; /* c\nd */\nexport * from "a";\n/* f */ b();\n',
+      'export * from "a";\nimport { b } from "b"; /* c\nd */\nexport * from "a";\n/* f */ b();\n',
+    ],
+    [
+      'export { c } from "c";\nimport { b } from "b"; /* d\ne */\nexport { a } from "a";\nb(); /* f */\n',
+      'export { c } from "c";\nimport { b } from "b"; /* d\ne */\nexport { a } from "a";\nb(); /* f */\n',
+    ],
+    [
+      'import { a } from "a";\nexport { b } from "b"; /** c\n * d\n */\nimport { e } from "e";\na(); // */\n',
+      'import { a } from "a";\nexport { b } from "b"; /** c\n * d\n */\nimport { e } from "e";\na(); // */\n',
+    ],
+    ['export { b, a } from "c" /* d */\n;(e)()\n', 'export { a, b } from "c"; /* d */\ne();\n'],
+    ['export { a } from "b" // c\n\n;[d].e()\n', 'export { a } from "b"; // c\n[d].e();\n'],
+  ])("prettier-plugin-organize-imports keeps the comments after a declaration: %j", async (text, printed) => {
+    const config = `{ "plugins": ["prettier-plugin-organize-imports"] }`;
+    const result = await format({ ".prettierrc": config, "a.ts": text }, ["a.ts"], { reads: ["a.ts"] });
+    expect(result.files).toEqual({ "a.ts": printed });
+    expect(result.exitCode).toBe(0);
+  });
+
   // An object type that doesn't fit breaks, and one that's broken in the source stays broken. Prettier 3.9.9 and oxfmt
   // 0.72 put a function's only parameter on its own line unless the return type is already broken in the source, so
   // they print

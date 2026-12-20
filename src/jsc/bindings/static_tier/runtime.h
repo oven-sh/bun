@@ -75,6 +75,8 @@ static B is_prebuilding;
 // For tracing.h, in bytes: the pages that may be taken between two collections, what is left of those, and how far the heap may outgrow what is live.
 static i64 allowance, until_collection, headroom, largest_allocation;
 static i64 marked_bytes;
+// One of the PROCESS_VARIABLES, wherever it is. It is for a time, a seed or the like, half of which would pass for a reference for as long as it lasts.
+#define NO_ROOT [[gnu::section(".bss.static_tier_numbers")]] static
 KEPT_VARIABLES
 #include "heap.h"
 #include "region.h"
@@ -479,7 +481,7 @@ static f64 sys_clock(B monotonic) {
   return now.tv_sec * 1e3 + now.tv_nsec / 1e6 - monotonic * started;
 }
 static f64 sys_random(void) {
-  static u64 seed;
+  NO_ROOT u64 seed;
   while (!seed)
     if (syscall(SYS_getrandom, &seed, 8, 0) < 0 && errno != EINTR) die("unsupported: a kernel without getrandom");
   seed ^= seed >> 12, seed ^= seed << 25, seed ^= seed >> 27;

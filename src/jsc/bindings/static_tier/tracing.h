@@ -827,6 +827,7 @@ static void mark_variables(Marker& m) {
     span_of(outer_arenas), span_of(relied_keys), span_of(struct_shapes), span_of(unused_symbols), span_of(refusals), span_of(weak_tables_made), span_of(transitions),
     span_of(lasting_keys), span_of(watched_entries), span_of(buckets_of_entries),
     span_of(yarr_allocator), span_of(the_bridge), span_of(text), span_of(latest_match.piece.header), span_of(latest_match.piece.extra), span_of(skipped_elements),
+    span_of(structs_without_setters), span_of(index_positions),
     span_of(started), span_of(rested_at), span_of(rest_cost), span_of(typed_at), { KEPT(stop, bss), nullptr } };
   if (static B is_sorted; !std::exchange(is_sorted, true)) std::ranges::sort(skipped);
   for (P at = KEPT(start, bss); auto [from, to] : skipped) if (at && from >= at) m.guess_all((P)((u64)std::exchange(at, to) & -4), from);

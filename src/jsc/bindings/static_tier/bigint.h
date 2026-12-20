@@ -33,7 +33,7 @@ typedef u64 Limb __attribute__((aligned(4), may_alias));
 struct Divisor {
   u64 word, inverse;
   static Divisor of(u64 word) {
-    static Divisor last;
+    NO_ROOT Divisor last;
     return last.word == word ? last : last = { word, (u64)(((u128)~word << 64 | UINT64_MAX) / word) };
   }
   // `high` is less than the divisor, and becomes the remainder.

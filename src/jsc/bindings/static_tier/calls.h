@@ -58,7 +58,7 @@ static V value_of(const Natives::Value& value) {
   if (auto x = value.bytes()) {
     V bytes = new_bytes(BUFFER_TAG, parts.buffer_prototype, x->size());
     // A huge result would be in memory twice. But if one follows another, the allocator needs those pages again.
-    static MonotonicTime last_huge;
+    NO_ROOT MonotonicTime last_huge;
     B drops = x->size() >= 64 * MB && !is_prebuilding && std::exchange(last_huge, MonotonicTime::now()) + Seconds(x->size() / 250e6) < MonotonicTime::now();
     for (u64 at = 0, step = 8 * MB; at < x->size(); at += step) {
       const u8* from = x->data() + at;

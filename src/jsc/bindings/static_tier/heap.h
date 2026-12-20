@@ -261,7 +261,7 @@ static B fills_huge_page(u64 first) {
 // After a collection, the lowest that fill a huge page become one, also if a purge has split it. That takes a millisecond, which a short run
 // would not get back, and much longer if the kernel has to make room. So it gets a small part of the time, and none of the start.
 static void join_small_pages(void) {
-  static f64 paid_at;
+  NO_ROOT f64 paid_at;
   auto& [from, to, delay, allocated, streak] = small_pages;
   if (!to) return;
   if (from + PER_HUGE_PAGE <= std::min(to, page_top) && !(delay -= !!delay)) join_delays[from / PER_HUGE_PAGE] |= 1, from += PER_HUGE_PAGE;

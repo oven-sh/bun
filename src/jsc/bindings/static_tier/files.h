@@ -44,7 +44,7 @@ OUTLINE V exact_status(const struct statx& s, V prototype) {
   return new_object(parts.exact_status_shape, 18, with_all(18, (V)values, 18), prototype);
 }
 static V part_file_status(V path, V follows, V is_exact, V prototype) {
-  static struct statx s;
+  NO_ROOT struct statx s;
   static B is_refused;
   if (is_refused || !is_tagged(prototype, OBJECT_TAG, OBJECT_TAG) || !take_path(path)) return 0;
   if (i64 error = system_call(SYS_statx, AT_FDCWD, DESK.path, follows == 3 ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, (u64)&s))

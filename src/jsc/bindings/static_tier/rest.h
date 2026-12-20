@@ -11,7 +11,7 @@ static f64 rested_at, rest_cost = 5;
 // A program that only wakes for a timer has freed next to nothing, and would fault that in again each time.
 static void trim_allocator(f64 now) {
   static u64 due_pages;
-  static f64 due_time, due_work;
+  NO_ROOT f64 due_time, due_work;
   if (state.used_pages < due_pages && now < due_time) return;
   f64 work = thread_time();
   if (state.used_pages < due_pages && work < due_work) return (void)(due_time = now + 200);
@@ -26,7 +26,7 @@ static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime:
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
   constexpr f64 period = 1000;
-  static f64 since, spent, waited;
+  NO_ROOT f64 since, spent, waited;
   // The second is the size of a heap whose early rest has been put off by keys.
   static u64 largest, put_off;
   trim_allocator(now);

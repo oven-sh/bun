@@ -152,7 +152,7 @@ static P as_piece(P s) {
 // Whether a sum should flatten this operand. It then copies 128 characters on average, and a rope has about that many for each node.
 // Chance decides, since a count would stay at its limit in a rope that many sums start from.
 static B is_ripe(P rope) {
-  static u64 random;
+  NO_ROOT u64 random;
   if (is_draft(rope)) return is_compressed(rope) && (!suits_rope(LEN(rope)) || is_at_hand(rope));
   // A short one shares an operand with many others, which a few more sums should not undo. See "has_many_copies".
   if (P piece = rope; UNLIKELY(LEN(rope) <= MAX_SMALL))

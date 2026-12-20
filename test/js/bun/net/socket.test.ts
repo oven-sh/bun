@@ -7413,6 +7413,70 @@ describe.concurrent("tls socket that is paused when its graceful close starts", 
     });
   });
 
+  describe.each(["listening", "connecting"] as const)("on the %s side, after an earlier end()", side => {
+    it.each(["end()", "[Symbol.dispose]()"] as const)("pause() then %s reads the rest and closes", async ending => {
+      const upload = Buffer.alloc(100_000, "u");
+      const closed = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      let received = 0;
+      let paused = false;
+      const ended: SocketHandler = {
+        open: socket => void socket.end("reply"),
+        data(socket, data) {
+          received += data.length;
+          if (paused) return;
+          paused = true;
+          socket.pause();
+          ENDINGS[ending](socket);
+        },
+        error: (_socket, error) => closed[0].reject(error),
+        connectError: (_socket, error) => closed[0].reject(error),
+        close: () => closed[0].resolve(),
+      };
+      let reply = "";
+      let sent = 0;
+      let isUploading = false;
+      const sendUpload = (socket: Socket) => {
+        while (sent < upload.length) {
+          const wrote = socket.write(upload.subarray(sent));
+          if (wrote <= 0) return;
+          sent += wrote;
+        }
+        isUploading = false;
+        socket.end();
+      };
+      const peer: SocketHandler = {
+        open: socket => void socket.write("x"),
+        data: (_socket, data) => void (reply += data),
+        // The other side has ended and paused by now.
+        end(socket) {
+          isUploading = true;
+          setImmediate(sendUpload, socket);
+        },
+        drain: socket => void (isUploading && sendUpload(socket)),
+        error: (_socket, error) => closed[1].reject(error),
+        connectError: (_socket, error) => closed[1].reject(error),
+        close: () => closed[1].resolve(),
+      };
+      const listens = side === "listening";
+      using server = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls,
+        allowHalfOpen: !listens,
+        socket: listens ? ended : peer,
+      });
+      await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+        tls: { ca: tls.cert },
+        allowHalfOpen: listens,
+        socket: listens ? peer : ended,
+      });
+      await Promise.all(closed.map(({ promise }) => promise));
+      expect({ reply, received }).toEqual({ reply: "reply", received: 1 + upload.length });
+    });
+  });
+
   it("pause() then end() on the connecting side closes", async () => {
     const closed = Promise.withResolvers<void>();
     using server = Bun.listen({

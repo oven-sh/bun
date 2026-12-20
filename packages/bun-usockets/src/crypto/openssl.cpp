@@ -2309,6 +2309,8 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
   if (code == LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN && !reason && !ssl_gone(s)) {
     if (s->ssl_close_after_spill && !s->ssl_fatal_error) return s;
     if (ssl_close_waits_for_peer(s)) {
+      /* The owner may have paused since. As below, only a read delivers the peer's reply. */
+      us_socket_resume(s);
       ssl_send_lingering_fin(s);
       return s;
     }

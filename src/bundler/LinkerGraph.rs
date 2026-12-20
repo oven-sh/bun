@@ -266,10 +266,6 @@ pub struct LinkerGraph<'a> {
 
     pub(crate) is_scb_bitset: BitSet,
 
-    /// With code splitting, per file: which top-level `await`s it depends on, as a number. Files with different
-    /// numbers go into different chunks. Empty unless `find_awaited_chunks` needs that.
-    pub(crate) await_classes: Vec<u32>,
-
     /// This is for cross-module inlining of detected inlinable constants
     pub(crate) const_values: bun_ast::ConstValuesMap,
     /// This is for cross-module inlining of TypeScript enum constants
@@ -327,7 +323,6 @@ impl<'a> LinkerGraph<'a> {
             reachable_files: Vec::new(),
             stable_source_indices: Vec::new(),
             is_scb_bitset: BitSet::default(),
-            await_classes: Vec::new(),
             const_values: bun_ast::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
@@ -932,10 +927,6 @@ impl<'a> LinkerGraph<'a> {
         for v in self.ast.items_parts_mut() {
             bun_alloc::transfer_arena(v, heap);
         }
-    }
-
-    pub(crate) fn await_class(&self, file: crate::IndexInt) -> u32 {
-        self.await_classes.get(file as usize).copied().unwrap_or(0)
     }
 
     /// Marks each file that imports an async one, directly or through others, as async.

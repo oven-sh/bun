@@ -607,8 +607,6 @@ The generated `chunk-dqmx6gc8.js` file contains the shared code. To avoid collis
 
 Each `import()` of a bundled JavaScript module also gets its own chunk. If tree shaking removes every `import()` of a module and nothing else imports it, Bun doesn't write the chunk. That happens, for example, to an `import()` in a function that is only called behind a [`define`](#define) or [`features`](#features) gate that is `false`. With `treeShaking: false`, Bun writes the chunk. esbuild, by contrast, writes a chunk for every `import()` it can reach.
 
-A chunk waits for every top-level `await` in the modules that its own modules import, also when they import only for side effects. The exception is an [`external`](#external) module with a top-level `await`, because the bundler can't see it. If `setup.ts` imports such a module, and another file relies on what `setup.ts` did, import a value from `setup.ts` in that file and use it.
-
 With `target: "bun"`, a `require()` of a bundled ES module gets its own chunk too. The call stays synchronous: it becomes `import.meta.require("./chunk-<hash>.js")`, which runs the chunk when the call runs, so a `require()` in a function that never runs keeps its module out of startup. For other targets, or with `splitRequire: false` (`--no-split-require`), the module stays in the calling chunk behind a lazy wrapper. A `require()` of a CommonJS module isn't affected.
 
 In a `require()` cycle between such chunks, a module that is required again while its chunk is still loading gets a placeholder object that isn't filled in yet (`{}`), as with Bun's runtime `require()` of an ES module.

@@ -2268,6 +2268,24 @@ describe("bundler", () => {
     ],
   });
 
+  // app.js imports setup.js, so setup.js runs first, also if app.js is in a chunk with a file that waits for a top-level await.
+  itBundled("splitting/FileRunsAfterItsImportBesideTopLevelAwait", {
+    files: {
+      "/page-one.js": `import "./app.js";`,
+      "/page-two.js": `import "./connect.js"; await import("./app.js"); console.log("page-two");`,
+      "/app.js": `import "./use-connection.js"; import "./setup.js"; console.log("app, setup is", globalThis.setup);`,
+      "/use-connection.js": `import "./connect.js"; console.log("use-connection");`,
+      "/connect.js": `await null; console.log("connect");`,
+      "/setup.js": `globalThis.setup = "done";`,
+    },
+    entryPoints: ["/page-one.js", "/page-two.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "bun",
+    format: "esm",
+    run: { file: "/out/page-two.js", stdout: "connect\nuse-connection\napp, setup is done\npage-two" },
+  });
+
   // No cycle: both entry points run p before q. q is one import away from
   // entry.js and p is two.
   itBundled("splitting/SharedChunkKeepsSideEffectOrder", {

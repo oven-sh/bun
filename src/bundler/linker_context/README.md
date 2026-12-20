@@ -752,15 +752,6 @@ The renamed symbols are then used during final code generation to produce output
 - Handles dynamic imports across chunks
 - Manages chunk metadata for dependency resolution
 
-#### `findAwaitedChunks.rs`
-
-**Purpose**: Makes a chunk wait for the top-level `await`s that its files depend on.
-
-**Key functions**:
-
-- Finds the chunks that a chunk has to import for that, also where it uses nothing from them. Without an `await`, the order of an entry point's imports is enough
-- If a file would then wait for an `await` that it does not depend on, has the chunks computed again (`LinkerGraph::await_classes`): files go into one chunk only if they depend on the same ones
-
 #### `findAllImportedPartsInJSOrder.rs`
 
 **Purpose**: Determines the order of parts within JavaScript chunks.

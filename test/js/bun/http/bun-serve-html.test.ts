@@ -1807,6 +1807,29 @@ describe.each(["true", "{ hmr: false }", "false"])("development: %s", developmen
   });
 });
 
+test.concurrent("a plugin's setup() that throws in a request does not end the server", async () => {
+  using dir = tempDir("bun-serve-html-plugin-throws-in-a-request", {
+    "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+    "index.html": `<!DOCTYPE html><html><head><title>t</title></head><body></body></html>`,
+    "plugin.ts": `export default { name: "throws", setup() { throw new Error("setup failed on purpose"); } };`,
+    "serve.ts": /*ts*/ `
+      import html from "./index.html";
+      // Already loaded, so that setup() runs inside the request handler.
+      import "./plugin.ts";
+
+      const server = Bun.serve({ port: 0, development: false, routes: { "/": html } });
+      const status = () => fetch(server.url).then(response => response.status);
+      status().then(first => setTimeout(() => status().then(second => {
+        console.log(first, second);
+        process.exit(0);
+      }), 1));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ stdout, exitCode }, stderr).toEqual({ stdout: "500 500", exitCode: 0 });
+  expect(stderr.split("error: setup failed on purpose")).toHaveLength(2);
+});
+
 // process.chdir() leaves the cached top-level directory with a trailing slash,
 // which the dev server then used as its root. Reporting a bundle failure
 // relativizes the failing file against that root and hit a debug assertion

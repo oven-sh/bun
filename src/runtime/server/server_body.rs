@@ -723,6 +723,7 @@ impl ServePlugins {
                     }
                     jsc::js_promise::Status::Rejected => {
                         let value = promise.result(global.vm());
+                        promise.set_handled(global.vm());
                         self.handle_on_reject(global, value);
                         return Ok(());
                     }

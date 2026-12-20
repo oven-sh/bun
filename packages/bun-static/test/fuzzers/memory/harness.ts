@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 const PARTS = ["--without", "inference"];
 export const MODES: Record<string, string[]> = {
   default: [],
+  inferred: ["--without", "parts"],
   open: ["--without", "closed"],
   dynamic: ["--without", "closed,layouts"],
   parts: PARTS,

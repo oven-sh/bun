@@ -98,7 +98,7 @@ const PROGRAMS: Record<string, { source: string; input?: string; without?: strin
 
 test.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))(
   "%s",
-  async (_, { source, input = "[]", without, entry = "main.js" }) => {
+  async function check(name, { source, input = "[]", without, entry = "main.js" }): Promise<void> {
     using directory = tempDir("bun-static-aliases", { [entry]: source, "input.json": "[]" });
     async function run(...cmd: string[]) {
       if (isASAN) cmd.unshift("setarch", "-R");
@@ -107,12 +107,12 @@ test.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))(
       return { stdout, stderr, exitCode };
     }
     const flags = ["--check", ...(without ? ["--without", without] : [])];
-    expect(await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", ...flags)).toMatchObject({
-      exitCode: 0,
-    });
+    const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", ...flags);
+    expect(built).toMatchObject({ exitCode: 0 });
     await Bun.write(`${directory}/input.json`, input);
     const expected = await run(bunExe(), "./" + entry);
     expect(expected).toMatchObject({ exitCode: 0 });
     expect(await run("./main")).toEqual(expected);
+    if (built.stdout.includes("would start the engine")) await check(name, { source, input, without: "parts", entry });
   },
 );

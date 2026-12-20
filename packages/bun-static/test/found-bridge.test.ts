@@ -33,10 +33,10 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["depths", "--without closed --check"],
     ["depths", "--without inference"],
     ...(isASAN ? [] : [["garbage", "--without closed"]]),
-    ["ids", "--check"],
+    ["ids", "--without parts --check"],
     ["ids", "--without closed"],
     ["ids", "--without inference"],
-    ["plain", "--check"],
+    ["plain", "--without parts --check"],
     ["plain", "--without inference --check"],
   ])("%s %s", async (name, flags) => {
     using directory = tempDir("bun-static-found", {});

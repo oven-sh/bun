@@ -1,4 +1,4 @@
-# The 433 programs that abort or differ, of 16,437 of test/aot/parallel, by the cause of their first difference.
+# The 440 programs that abort or differ, of 16,437 of test/aot/parallel, by the cause of their first difference.
 # Unless it says otherwise, that was read off the output and not confirmed. The rest of the corpus was set aside, and has more.
 
 # By design: the static stack is deeper than Bun's, so a million calls that return finish where Bun throws RangeError. Only that row differs, and matching would need Bun's frame sizes.
@@ -24,6 +24,7 @@ room-of-lists-that-loops-fill/a-text-nearly-as-long-as-a-text-may-be-is-joined-w
 strings/key-joins-left-to-reads.mjs
 strings/lookups-by-concatenated-keys.ts
 texts/strings-between-constants.mjs
+room-of-lists-that-loops-fill/two-long-texts-from-in-front-are-joined-in-the-first-turn.ts
 
 # By design: static frames and the static stack have other sizes, so an overflow or the limit on arguments comes elsewhere.
 calls/stack-ends-entry-function-reads-args.ts
@@ -485,7 +486,6 @@ the-words-of-an-error-where-what-is-called-is-no-function/call-kept-under-the-na
 views/views-from-iterables.mjs
 views/views-from-iterators.js
 webassembly/a-trap-quotes-the-call-of-compiled-code.mjs
-what-a-refusal-says-of-a-value/a-map-whose-constructor-is-overwritten-holds-a-server-and-is-refused-by-kind.js
 what-a-refusal-says-of-a-value/an-object-without-a-prototype-that-holds-a-server-is-refused.js
 what-a-refusal-says-of-a-value/objects-that-are-not-plain-and-have-no-constructor.js
 
@@ -571,3 +571,12 @@ what-stands-above-the-socket-of-an-http-server/a-number.cjs
 builtins/the-first-key-of-bun-behind-a-require-of-bun-test.cjs
 the-environment-is-only-compared-in-a-loop/a-worker-that-shares-the-environment-is-started-between-two-loops.cjs
 the-environment-may-be-replaced-and-is-read-in-a-loop/a-worker-that-shares-the-environment-is-started-between-two-loops.cjs
+
+# Not fixed in parts, where a closed program agrees by way of the engine: attributes, class names and one wording of the system library, what is above its process, and the node:fs that node:wasi hands out. Read off the output. Unlikely in an ordinary program.
+a-standard-stream-that-is-only-printed/the-three-standard-streams-are-printed.js
+handlers-are-called-as-native-code-calls-them/a-child-ends.js
+host-objects/fetch-asked-about-and-printed.js
+what-node-net-brings/wasi-hands-out-the-object-of-fs.mjs
+what-stands-above-process/behind-a-printed-warning-for-the-answer-of-a-method.mjs
+what-stands-above-process/behind-a-printed-warning-for-whoever-was-handed-process.mjs
+what-the-message-of-a-refusal-reads/a-function-of-bun.mjs

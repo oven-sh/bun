@@ -1,4 +1,4 @@
-// default, sealed
+// inferred, sealed
 // The system does not take back a page that is locked, so it still has its bytes.
 import { dlopen } from "bun:ffi";
 

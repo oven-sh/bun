@@ -25,7 +25,7 @@ A file that the program reads relative to `import.meta` needs `--asset <file or 
 
 Static code runs on a stack of its own. The engine starts the first time that it is needed, and the two then take turns.
 
-No program goes to AOT whole. One in which every object has a fixed layout is **closed**. For any other, the build prints why not.
+No program goes to AOT whole. One in which every object has a fixed layout is **closed**, unless it computes little and always uses an API that takes the system library or else the engine. For any other, the build prints why not.
 That is compiled [**in parts**](#programs-in-parts) if it has more than 1.5 MB, or seems to need the system library and does not mostly compute with fixed layouts.
 Otherwise it is **open**: its types are inferred as for a closed one, and only some objects are dynamic. So is one with an `aot` rule, or of up to 1.5 MB with a use of `noHeap`.
 
@@ -53,8 +53,8 @@ A trip to the engine costs 0.1 to 0.3 microseconds, so **a loop that makes one o
 Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine.
 
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
-A closed script that mostly uses file streams, `node:readline`, sockets or child processes is faster and smaller with `--without inference`, which gives it the system library.
-Conversely, the build only recognizes a program of up to 100 KB as one that mostly computes. A larger one, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
+A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.
+Conversely, the build does not always recognize a program that mostly computes, and never one above 100 KB that cannot be closed. That, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
 
 Where the tiers meet:
 
@@ -77,13 +77,13 @@ Where the tiers meet:
 
 Most applications cannot be closed, need the system library, and so are [compiled in parts](DESIGN.md#large-programs).
 
-| Flag                     | The program is                             |
-| ------------------------ | ------------------------------------------ |
-| None                     | Closed, or else [in parts or open](#tiers) |
-| `--without inference`    | In parts                                   |
-| `--without parts`        | Closed, or else open                       |
-| `--without closed`       | Open, or in parts above 1.5 MB             |
-| `--without closed,parts` | Open                                       |
+| Flag                     | The program is                     |
+| ------------------------ | ---------------------------------- |
+| None                     | [Closed, in parts or open](#tiers) |
+| `--without inference`    | In parts                           |
+| `--without parts`        | Closed if it can be, or else open  |
+| `--without closed`       | Open, or in parts above 1.5 MB     |
+| `--without closed,parts` | Open                               |
 
 A profile makes a program in parts faster and smaller:
 

@@ -20,7 +20,7 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, withNamespaces, workerName, type Bundle } from "./bundle";
 import { asksForThread } from "./computed";
-import { mostlyComputes } from "./computes";
+import { mostlyComputes, Trips } from "./computes";
 import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
@@ -255,6 +255,14 @@ function planOpen(
     return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed);
   }
 }
+/** Why a program that could be closed is better off with the system library, provided that this has what it uses. */
+function reasonForSystem(source: string, plan: Plan) {
+  if (plan.errors.length || USES_NO_HEAP.test(source)) return;
+  const trips = new Trips(plan);
+  const use = trips.certainUse();
+  if (!use || trips.leaveRoomToCompute()) return;
+  return `a host API that would start the engine\n  in ${locate(plan, plan.inference.snapshot.source, use)}`;
+}
 /** The plan of a program that is better off open, although it may then start the engine. */
 function planIfComputing(source: string, signatures: string, options: CompileOptions) {
   if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource) return;
@@ -333,15 +341,21 @@ export async function compileProgram(entry: string, signatures: string, options:
   const wantsParts = options.record || options.profile || options.sealed || options.without?.includes("inference");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");
+  const wantsClosed = options.strict || signatures || options.without?.includes("parts") || refusesSystem(options);
+  let forSystem: string | undefined;
   if (options.strict || !(options.without?.includes("closed") || movesCode || wantsParts))
     try {
       const bundle = await flatten(entry, false, { ...options, script }, made);
       options.origins = bundle.origins;
-      return {
-        ...bundle,
-        ...(await compileImage(bundle, planClosed(bundle.source, signatures, options), options)),
-        reason: undefined,
-      };
+      let plan = planClosed(bundle.source, signatures, options);
+      forSystem = wantsClosed ? undefined : reasonForSystem(bundle.source, plan);
+      if (forSystem && !needsSystemLibrary(bundle.source, systemLibrary())) {
+        forSystem = undefined;
+        // That may have made a snapshot, and only the latest one can be compiled.
+        plan = planClosed(bundle.source, signatures, options);
+      }
+      if (!forSystem) return { ...bundle, ...(await compileImage(bundle, plan, options)), reason: undefined };
+      reason = forSystem;
     } catch (error: any) {
       if (options.strict || error instanceof BrokenRule || error instanceof ToolFailure) throw error;
       if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
@@ -363,7 +377,7 @@ export async function compileProgram(entry: string, signatures: string, options:
   const isSmall = bundle.source.length <= SMALL_SOURCE;
   const allowsParts = wantsParts || !(movesCode || options.without?.includes("parts") || (wantsOpen && isSmall));
   const allowsSystem = allowsParts && !refusesSystem(options);
-  const wantsSystem = allowsSystem && (wantsParts || !isSmall || options.execArgv?.length);
+  const wantsSystem = allowsSystem && (wantsParts || forSystem || !isSmall || options.execArgv?.length);
   const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, systemLibrary());
   const computing = usesSystem ? planIfComputing(bundle.source, signatures, options) : undefined;
   const hasSystem = wantsSystem || (usesSystem && !computing);

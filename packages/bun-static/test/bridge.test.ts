@@ -11,7 +11,7 @@ async function run(...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 const MODES = {
-  closed: { flags: [], note: /^\d+ functions;/ },
+  closed: { flags: ["--without", "parts"], note: /^\d+ functions;/ },
   open: { flags: ["--without", "closed"], note: /^some objects are dynamic/ },
   parts: { flags: ["--without", "inference"], note: /compiled in parts/ },
 };

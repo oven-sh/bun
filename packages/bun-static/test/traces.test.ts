@@ -22,7 +22,7 @@ const hasTier = !(await run(process.execPath, "--static-tier", "--describe")).ex
 for (const [name, modes, exitCode] of [
   ["frames.ts", ["closed", "closed,layouts", "inference", "inference,system"], 0],
   ["uncaught.mjs", ["", "inference", "inference,system"], 1],
-  ["reports.mjs", ["", "closed", "inference", "inference,system"], 1],
+  ["reports.mjs", ["parts", "closed", "inference", "inference,system"], 1],
   ["tails.mjs", ["", "closed,layouts", "inference"], 0],
   ["dynamic-tails.mjs", ["inference", "inference,system"], 0],
 ] as const)
@@ -34,7 +34,7 @@ for (const [name, modes, exitCode] of [
       const build = await run(process.execPath, "../../cli.ts", name, "-o", exe, "--check", ...flags);
       const warnings = without.includes("system") ? ["warning: there is no system library"] : [];
       expect(build).toMatchObject({ stderr: warnings, exitCode: 0 });
-      if (!without) expect(build.stdout[0]).not.toContain("dynamic");
+      if (!without || without === "parts") expect(build.stdout[0]).not.toContain("dynamic");
       const { stdout, stderr } = await run(process.execPath, name);
       expect(await run(exe)).toEqual({ stdout, stderr, exitCode });
     });

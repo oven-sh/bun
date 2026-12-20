@@ -32,7 +32,7 @@ describe.concurrent.skipIf(!hasTier).each([
   ["wasm", ["default", "parts"]],
   ["searches", ["default", "parts"]],
   ["jobs", ["default", "open", "parts"]],
-  ["handles", ["default", "open", "parts"]],
+  ["handles", ["inferred", "open", "parts"]],
   ["shortcuts", ["default", "unchecked", "open", "parts"]],
   ["keys", ["default", "unchecked", "open", "parts"]],
   ["forwards", ["unchecked", "inferred", "inferred, unchecked", "open", "parts"]],
@@ -73,7 +73,7 @@ test.concurrent.skipIf(!hasTier || isASAN)("frees what the engine has serialized
       console.log(most - first);`,
   });
   const exe = `${directory}/main`;
-  await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe);
+  await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe, "--without", "parts");
   expect(parseInt((await run(exe)).stdout)).toBeLessThan(50e6);
 });
 

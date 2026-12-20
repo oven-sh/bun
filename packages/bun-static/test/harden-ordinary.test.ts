@@ -276,7 +276,7 @@ describe.concurrent.skipIf(!hasTier)("a write to the standard output that fails"
     const source = `while (process.stdout.write("y\\n"));
       process.stdout.once("error", error => console.error(error.code));
       process.stdout.write("y\\n");`;
-    expect(await inShell(source, 'set -o pipefail; timeout 10 "$0" | true')).toEqual({
+    expect(await inShell(source, 'set -o pipefail; timeout 10 "$0" | true', "--without", "parts")).toEqual({
       out: "",
       errors: "EPIPE\n",
       code: 0,

@@ -16,7 +16,7 @@ import { GENERATORS, MIX } from "./generators";
 import { reduce, treeOf } from "./reduce";
 
 const FLAGS: Record<string, string[]> = {
-  closed: [],
+  closed: ["--without", "parts"],
   open: ["--without", "closed"],
   dynamic: ["--without", "closed,layouts,snapshot"],
   linked: ["--without", "bundler"],

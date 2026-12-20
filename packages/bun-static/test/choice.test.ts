@@ -35,6 +35,7 @@ function step(f) {
 }`;
 const LINES = `require("node:readline").createInterface({ input: require("node:fs").createReadStream("/dev/null") })
   .on("line", line => (pairs[0].x += parseFloat(line))).on("close", () => console.log(pairs[0].x));`;
+const CLOSED = /^\d+ functions;/;
 const MANY = Array.from({ length: 1100 }, (_, k) => `v${k}`);
 const NO_HEAP = `import { noHeap } from ${JSON.stringify(join(import.meta.dir, "../index.ts"))}; console.log(noHeap(() => n + 1));`;
 
@@ -141,6 +142,25 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       ["--exec-argv=--disallow-code-generation-from-strings"],
       /^\d{4} functions are compiled in parts/,
     ],
+    ["with fixed layouts and a child process has the system library", CHILD, [], /in parts.*would start the engine/],
+    [
+      "with fixed layouts that serves has it too",
+      `Bun.serve({ port: 0, fetch: request => new Response(request.url.slice(n)) }).stop();`,
+      [],
+      /in parts.*would start the engine/,
+    ],
+    [
+      "with fixed layouts and a trip on each turn has it too",
+      `import { spawnSync } from "node:child_process"; for (let k = 0; k < n; k++) spawnSync("true");`,
+      [],
+      /in parts.*would start the engine/,
+    ],
+    [
+      "with fixed layouts and a loop over its arguments has it too",
+      `${CHILD} for (const word of process.argv) console.log(word === "-v");`,
+      [],
+      /in parts.*would start the engine/,
+    ],
     ["with a contract is open", DYNAMIC + RARE_CHILD + NO_HEAP, [], /^some objects are dynamic/],
     ["is open on request", DYNAMIC + RARE_CHILD, ["--without", "parts"], /^some objects are dynamic/],
   ])("%s", async (_, source, flags, note) => {
@@ -149,6 +169,66 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       errors: "",
       startsEngine: false,
     });
+  });
+
+  test.each([
+    ["that computes", `${STEPS} step(x => x); ${LINES}`, []],
+    ["with a loop", `${CHILD} for (let k = 0; k < n; k++) console.log(k);`, []],
+    ["with a callback", `${CHILD} process.argv.forEach((_, k) => console.log(k));`, []],
+    ["that recurs", `${CHILD} const f = k => (k < 2 ? k : f(k - 1) + f(k - 2)); console.log(f(9 * n));`, []],
+    ["whose loop seldom makes a trip", `${CHILD} for (let k = 0; k < n; k++) if (k > 9) spawn("true");`, []],
+    [
+      "whose loop calls what seldom makes one",
+      `${CHILD} function report(k) { if (k < 9) return; spawn("true"); } for (let k = 0; k < n; k++) report(k);`,
+      [],
+    ],
+    [
+      "whose loop takes its bound from an argument",
+      `${CHILD} for (let k = 0; k < +process.argv[2]; k++) console.log(k);`,
+      [],
+    ],
+    [
+      "whose loop reads a text from the engine",
+      `const text = require("node:child_process").execSync("echo a", { encoding: "utf8" });
+      for (let k = 0; k < text.length; k++) console.log(text.charCodeAt(k));`,
+      [],
+    ],
+    [
+      "whose loop only starts with a trip",
+      `import { execSync } from "node:child_process"; for (const byte of execSync("echo a")) console.log(byte * n);`,
+      [],
+    ],
+    ["that may start a child process", RARE_CHILD, []],
+    [
+      "that may call what starts one",
+      `const start = () => require("node:child_process").spawn("true"); n > 9 && start();`,
+      [],
+    ],
+    [
+      "that may start one in a job",
+      `if (n > 9) Promise.resolve().then(() => require("node:child_process").spawn("true")); await n;`,
+      [],
+    ],
+    ["that uses what only the engine has", `console.log(new Bun.Transpiler().transformSync("a = " + n));`, []],
+    ["with a contract", CHILD + NO_HEAP, []],
+    ["that asks for it", CHILD, ["--without", "parts"]],
+  ])("with fixed layouts stays closed: one %s", async (_, source, flags) => {
+    expect((await compare("main.mjs", source, ...flags)).out).toMatch(CLOSED);
+  });
+
+  test("with rules stays closed", async () => {
+    using directory = scratch();
+    await Bun.write(directory.file("rules"), "n: number");
+    expect((await compare("main.mjs", CHILD + "console.log(n);", "--signatures", directory.file("rules"))).out).toMatch(
+      CLOSED,
+    );
+  });
+
+  test("whose package starts a child process stays closed", async () => {
+    using directory = scratch();
+    const path = directory.file("node_modules/rare/index.mjs");
+    await Bun.write(path, `export default () => require("node:child_process").spawn("true");`);
+    expect((await compare("main.mjs", `import rare from ${JSON.stringify(path)}; rare();`)).out).toMatch(CLOSED);
   });
 
   test("in parts says that it ignores rules about types", async () => {

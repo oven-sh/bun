@@ -969,10 +969,17 @@ export function mysqlColumnDefinition(
   );
 }
 
+// The NULL of a text-protocol row — page_protocol_com_query_response_text_resultset_row.html: the byte 0xfb where a
+// string<lenenc> would start. It is never a length: 251 is fc fb 00. A binary row marks NULL in its bitmap, and
+// StarRocks also sends this byte as the value of a BITMAP or HLL column, with the bit clear.
+export function mysqlNullMarker(): Buffer {
+  return Buffer.from([0xfb]);
+}
+
 // MySQL text-protocol resultset row — page_protocol_com_query_response_text_resultset_row.html:
-//   one string<lenenc> per column. (SQL NULL is the single byte 0xfb; not needed by any mock yet.)
-export function mysqlTextResultSetRow(seq: number, cols: (string | Buffer)[]): Buffer {
-  return mysqlRawPacket(seq, Buffer.concat(cols.map(c => mysqlLenencStr(c))));
+//   one string<lenenc> per column, or mysqlNullMarker() for SQL NULL.
+export function mysqlTextResultSetRow(seq: number, cols: (string | Buffer | null)[]): Buffer {
+  return mysqlRawPacket(seq, Buffer.concat(cols.map(c => (c === null ? mysqlNullMarker() : mysqlLenencStr(c)))));
 }
 
 // MySQL Textual Resultset — page_protocol_com_query_response_text_resultset.html, in the

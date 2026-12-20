@@ -1,8 +1,8 @@
 use bun_collections::BoundedArray;
 
-pub struct DecodedLengthInt {
-    pub value: u64,
-    pub bytes_read: usize,
+pub(crate) struct DecodedLengthInt {
+    pub(crate) value: u64,
+    pub(crate) bytes_read: usize,
 }
 
 // Length-encoded integer encoding/decoding
@@ -22,7 +22,7 @@ pub(crate) fn encode_length_int(value: u64) -> BoundedArray<u8, 9> {
     BoundedArray::from_slice(&buf[..len]).expect("len <= 9")
 }
 
-pub fn decode_length_int(bytes: &[u8]) -> Option<DecodedLengthInt> {
+pub(crate) fn decode_length_int(bytes: &[u8]) -> Option<DecodedLengthInt> {
     if bytes.is_empty() {
         return None;
     }

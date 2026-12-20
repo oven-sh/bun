@@ -2,6 +2,7 @@ use bun_sql::mysql::auth_method::Transport;
 use bun_sql::mysql::mysql_request::execute_query;
 use bun_sql::mysql::mysql_types::FieldType;
 use bun_sql::mysql::protocol::any_mysql_error::Error;
+use bun_sql::mysql::protocol::packet_reader::PacketReader;
 use bun_sql::mysql::protocol::packet_writer::PacketWriter;
 use bun_sql::mysql::protocol::prepared_statement::{Execute, ExecuteParam, set_statement_id};
 use bun_sql::mysql::session::{
@@ -745,4 +746,52 @@ fn the_parts_of_a_row_are_joined() {
         assert!(matches!(event, Ok(ReplyEvent::Row(reader)) if reader.peek() == parts.concat()));
         assert_eq!(peer.feed(bytes, Some(Command::Execute)), [Seen::Row]);
     }
+}
+
+/// Reads the row packet `payload` of a result with one column.
+fn read_row<T>(payload: &[u8], read: impl FnOnce(PacketReader<'_>) -> T) -> T {
+    let mut peer = Peer::ready(MODERN);
+    let columns = [packet(1, b"\x01"), packet(2, &column("a"))];
+    peer.feed(&columns.concat(), Some(Command::Execute));
+    let wire = packet(3, payload);
+    let row = peer.session.next_packet(&mut &wire[..]).unwrap().unwrap();
+    let event = peer
+        .session
+        .on_reply(&row, Command::Execute, &mut peer.statement);
+    match event {
+        Ok(ReplyEvent::Row(reader)) => read(reader),
+        _ => panic!("{payload:02x?} is not a row"),
+    }
+}
+
+#[test]
+fn a_row_value_is_null_for_the_marker_alone() {
+    // A text row: NULL, then "b".
+    read_row(b"\xfb\x01b", |reader| {
+        assert_eq!(reader.row_value(), Ok(None));
+        assert_eq!(reader.row_value(), Ok(Some(&b"b"[..])));
+        assert_eq!(reader.row_value(), Err(Error::InvalidEncodedLength));
+    });
+    // The binary row StarRocks sends: the header, a NULL bitmap with no bit set, the marker.
+    read_row(b"\0\0\xfb", |reader| {
+        assert_eq!(reader.read(2), Ok(&b"\0\0"[..]));
+        assert_eq!(reader.row_value(), Ok(None));
+        assert!(reader.peek().is_empty());
+    });
+    // A length of 251 has the marker as its second byte.
+    let long = [b'a'; 251];
+    read_row(&[&b"\xfc\xfb\0"[..], &long, b"\0"].concat(), |reader| {
+        assert_eq!(reader.row_value(), Ok(Some(&long[..])));
+        assert_eq!(reader.row_value(), Ok(Some(&b""[..])));
+        assert!(reader.peek().is_empty());
+    });
+    for cut_length in [&b"\xfc"[..], b"\xfc\x01", b"\xfd\x01\x02", b"\xfe\x01"] {
+        read_row(&[b"\x01a", cut_length].concat(), |reader| {
+            assert_eq!(reader.row_value(), Ok(Some(&b"a"[..])));
+            assert_eq!(reader.row_value(), Err(Error::InvalidEncodedLength));
+        });
+    }
+    read_row(b"\xfc\x2c\x01abc", |reader| {
+        assert_eq!(reader.row_value(), Err(Error::MalformedPacket));
+    });
 }

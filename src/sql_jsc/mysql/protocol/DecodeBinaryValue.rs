@@ -197,11 +197,12 @@ pub(crate) fn decode_binary_value(
         // carry the BINARY flag and charset 63, so the binary-charset heuristic in the
         // string/blob arm below would wrongly return them as a Buffer.
         FieldType::MYSQL_TYPE_NEWDECIMAL => {
+            let Some(string_data) = reader.row_value()? else {
+                return Ok(SQLDataCell::null());
+            };
             if raw {
-                let data = reader.encode_len_string()?;
-                return Ok(SQLDataCell::raw(data));
+                return Ok(SQLDataCell::raw(string_data));
             }
-            let string_data = reader.encode_len_string()?;
             Ok(SQLDataCell::string(string_data))
         }
 
@@ -216,11 +217,12 @@ pub(crate) fn decode_binary_value(
         | FieldType::MYSQL_TYPE_MEDIUM_BLOB
         | FieldType::MYSQL_TYPE_LONG_BLOB
         | FieldType::MYSQL_TYPE_BLOB => {
+            let Some(string_data) = reader.row_value()? else {
+                return Ok(SQLDataCell::null());
+            };
             if raw {
-                let data = reader.encode_len_string()?;
-                return Ok(SQLDataCell::raw(data));
+                return Ok(SQLDataCell::raw(string_data));
             }
-            let string_data = reader.encode_len_string()?;
             // Only treat as binary if character_set indicates the binary pseudo-charset.
             // The BINARY flag alone is insufficient because VARCHAR/CHAR columns
             // with _bin collations (e.g., utf8mb4_bin) also have the BINARY flag set,
@@ -233,15 +235,18 @@ pub(crate) fn decode_binary_value(
         }
 
         FieldType::MYSQL_TYPE_JSON => {
+            let Some(string_data) = reader.row_value()? else {
+                return Ok(SQLDataCell::null());
+            };
             if raw {
-                let data = reader.encode_len_string()?;
-                return Ok(SQLDataCell::raw(data));
+                return Ok(SQLDataCell::raw(string_data));
             }
-            let string_data = reader.encode_len_string()?;
             Ok(SQLDataCell::json(string_data))
         }
         FieldType::MYSQL_TYPE_BIT => {
-            let data = reader.encode_len_string()?;
+            let Some(data) = reader.row_value()? else {
+                return Ok(SQLDataCell::null());
+            };
             // BIT(1) is a special case, it's a boolean
             if column.column_length == 1 && !raw {
                 Ok(SQLDataCell::bool(data.first() == Some(&1)))

@@ -56,6 +56,16 @@ pub(crate) struct StartOfRun {
     pub keeps_code_without_names: bool,
     pub stays_in_compiled_files: bool,
     pub may_ask_module_loader: bool,
+    pub names_node_performance: bool,
+}
+
+/// Whether a file has the name of a member that NodePerformance.cpp adds to `Performance.prototype`.
+pub(crate) fn names_node_performance(application: &Files<'_>) -> bool {
+    let names: [&[u8]; 3] = [b"eventLoopUtilization", b"nodeTiming", b"timerify"];
+    application.compiled_files().iter().any(|&file| {
+        let text = &application.hir(file).text[..];
+        (names.iter()).any(|name| bun_core::strings::contains(text, name))
+    })
 }
 
 pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) -> Vec<BuiltinId> {
@@ -71,7 +81,8 @@ pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) ->
         .then_some(BuiltinId::InterpretedAsyncFiles);
     let module_loader = (may_interpret_files(options) && start.may_ask_module_loader)
         .then_some(BuiltinId::ModuleLoaderOfTestRuns);
-    let further = warnings.into_iter().chain(interpreted);
+    let performance = (start.names_node_performance).then_some(BuiltinId::NodePerformance);
+    let further = warnings.into_iter().chain(performance).chain(interpreted);
     let further = further.chain(interpreted_async).chain(module_loader);
     features.filter_map(read_for).chain(further).collect()
 }

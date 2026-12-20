@@ -189,6 +189,7 @@ pub(crate) struct Build<'a> {
     pub(crate) started_workers: StartedWorkers,
     importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
+    pub(crate) names_node_performance: bool,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
 }
@@ -556,6 +557,7 @@ impl<'a> Build<'a> {
             started_workers: StartedWorkers::default(),
             importers: Vec::new(),
             stays_in_compiled_files: false,
+            names_node_performance: false,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,
         }

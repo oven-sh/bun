@@ -5,13 +5,9 @@
 #include "GeneratedPerformance.h"
 #include "InternalModuleRegistry.h"
 #include "NodeCommandLine.h"
-#include "RemovableFeatures.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/CustomGetterSetter.h>
 #include <JavaScriptCore/ObjectConstructor.h>
-#if ENABLE(AOT)
-#include <JavaScriptCore/AOTMembersLeftOut.h>
-#endif
 
 namespace Bun {
 
@@ -20,10 +16,10 @@ using namespace JSC;
 static JSValue requirePerformanceMember(Zig::GlobalObject* globalObject, PropertyName name)
 {
     if (WTF::equal(name.uid(), "nodeTiming"_s))
-        return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "Performance.prototype.nodeTiming", "nodeTiming"_s);
+        return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "%NodePerformance%", "nodeTiming"_s);
     if (WTF::equal(name.uid(), "timerify"_s))
-        return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "Performance.prototype.timerify", "timerify"_s);
-    return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "Performance.prototype.eventLoopUtilization", "eventLoopUtilization"_s);
+        return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "%NodePerformance%", "timerify"_s);
+    return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "%NodePerformance%", "eventLoopUtilization"_s);
 }
 
 static JSC_DECLARE_CUSTOM_GETTER(loadPerformanceMember);
@@ -33,11 +29,9 @@ JSC_DEFINE_CUSTOM_GETTER(loadPerformanceMember, (JSGlobalObject * lexicalGlobalO
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* prototype = asObject(JSValue::decode(holder));
     auto* globalObject = defaultGlobalObject(prototype->globalObject());
+    if (!DeclaredModuleLoad::canLoad(globalObject, InternalModuleRegistry::InternalPerfPerformance))
+        return JSValue::encode(jsUndefined());
     JSValue value = requirePerformanceMember(globalObject, name);
-#if ENABLE(AOT)
-    if (vm.hasCompiledCode() && scope.exception()) [[unlikely]]
-        value = AOT::takeOmittedMemberPlaceholder(globalObject, makeString("performance."_s, StringView(name.uid())), prototype);
-#endif
     RETURN_IF_EXCEPTION(scope, {});
 
     unsigned attributes = 0;

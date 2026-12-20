@@ -31,6 +31,7 @@ const isStandardOutputStream: (value: unknown) => boolean | undefined = $newCppF
   1,
 );
 
+const ObjectDefineProperty = Object.defineProperty;
 const ObjectDefineProperties = Object.defineProperties;
 const SymbolAsyncDispose = Symbol.asyncDispose;
 const NumberIsNaN = Number.isNaN;
@@ -1803,6 +1804,45 @@ function endWritableNT(stream) {
 Readable.from = function (iterable, opts) {
   return from(Readable, iterable, opts);
 };
+
+// Node adds these in node:stream, which sockets, hashes and the stdio of workers and children do not load here.
+const operators: [name: string, length: number, returnsStream: boolean][] = [
+  ["drop", 1, true],
+  ["filter", 2, true],
+  ["flatMap", 2, true],
+  ["map", 2, true],
+  ["take", 1, true],
+  ["every", 1, false],
+  ["forEach", 2, false],
+  ["reduce", 3, false],
+  ["toArray", 1, false],
+  ["some", 1, false],
+  ["find", 2, false],
+];
+for (let i = 0; i < operators.length; i++) {
+  const { 0: name, 1: length, 2: returnsStream } = operators[i];
+  let op: ((this: $Node.Readable, ...args: any[]) => any) | undefined;
+  const fn = function (this: $Node.Readable, ...args: unknown[]) {
+    if (new.target) {
+      throw $ERR_ILLEGAL_CONSTRUCTOR();
+    }
+    if (returnsStream) {
+      op ??= require("internal/streams/operators").streamReturningOperators[name];
+      return (Stream.Readable ?? Readable).from(op!.$apply(this, args));
+    }
+    op ??= require("internal/streams/operators").promiseReturningOperators[name];
+    return Promise.$resolve().then(() => op!.$apply(this, args));
+  };
+  ObjectDefineProperty(fn, "name", { __proto__: null, value: name });
+  ObjectDefineProperty(fn, "length", { __proto__: null, value: length });
+  ObjectDefineProperty(Readable.prototype, name, {
+    __proto__: null,
+    value: fn,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
 
 // Lazy to avoid circular references
 let webStreamsAdapters;

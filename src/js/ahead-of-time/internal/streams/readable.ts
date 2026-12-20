@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9dab381af1f72afac8ef058cf517696c4eee8a2ac7693cfb3b6d60f2283460c3.
+// Written against that file with the SHA-256 1c38f6a00d48798635c3548379841f182f683948372862a02eaf6fd4d564b39f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -32,6 +32,7 @@ const isStandardOutputStream: (value: unknown) => boolean | undefined = $newCppF
   1,
 );
 
+const ObjectDefineProperty = Object.defineProperty;
 const ObjectDefineProperties = Object.defineProperties;
 const SymbolAsyncDispose = Symbol.asyncDispose;
 const NumberIsNaN = Number.isNaN;
@@ -2347,6 +2348,46 @@ Readable.from = function (
 ) {
   return from(Readable as $Node.ReadableConstructor, iterable, opts);
 };
+
+// Node adds these in node:stream, which sockets, hashes and the stdio of workers and children do not load here.
+const operators: [name: string, length: number, returnsStream: boolean][] = [
+  ["drop", 1, true],
+  ["filter", 2, true],
+  ["flatMap", 2, true],
+  ["map", 2, true],
+  ["take", 1, true],
+  ["every", 1, false],
+  ["forEach", 2, false],
+  ["reduce", 3, false],
+  ["toArray", 1, false],
+  ["some", 1, false],
+  ["find", 2, false],
+];
+// Keep this a top-level loop, or the compiler loses the fast paths of test/aot/parallel/the-questions-of-the-library-say-yes.
+for (let i = 0; i < operators.length; i++) {
+  const { 0: name, 1: length, 2: returnsStream } = operators[i];
+  let op: ((this: $Node.Readable, ...args: any[]) => any) | undefined;
+  const fn = function (this: $Node.Readable, ...args: unknown[]) {
+    if (new.target) {
+      throw $ERR_ILLEGAL_CONSTRUCTOR();
+    }
+    if (returnsStream) {
+      op ??= require("internal/streams/operators").streamReturningOperators[name];
+      return (Stream.Readable ?? Readable).from(op!.$apply(this, args));
+    }
+    op ??= require("internal/streams/operators").promiseReturningOperators[name];
+    return Promise.$resolve().then(() => op!.$apply(this, args));
+  };
+  ObjectDefineProperty(fn, "name", { __proto__: null, value: name });
+  ObjectDefineProperty(fn, "length", { __proto__: null, value: length });
+  ObjectDefineProperty(Readable.prototype, name, {
+    __proto__: null,
+    value: fn,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
 
 // Lazy to avoid circular references
 Readable.fromWeb = function (readableStream, options?) {

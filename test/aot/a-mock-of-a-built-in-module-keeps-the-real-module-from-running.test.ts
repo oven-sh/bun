@@ -16,7 +16,7 @@ function runsAsPlain(title: string, body: string, files: Record<string, string> 
       import { mock, test } from "bun:test";
       ${sayOf(name)}
       const keys = Object.keys;
-      const nonsense = () => ["nonsense"];
+      const nonsense = () => [Object.create(null)];
       function mocked() { return "mocked"; }
       class Mocked { say() { return "mocked"; } }
       test("${name}", async () => {

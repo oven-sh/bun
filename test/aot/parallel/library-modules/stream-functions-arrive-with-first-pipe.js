@@ -1,5 +1,5 @@
-// With node:net alone, Readable.prototype has no map(), filter() and so on. They arrive with all of node:stream, which the first pipe() that looks at
-// process.stdout loads. Each way is a process of its own.
+// With node:net alone, Readable.prototype has map(), filter() and so on, but Stream has no pipeline(). That arrives with all of node:stream, which the first
+// pipe() that looks at process.stdout loads. Each way is a process of its own.
 const ways = {
   "nothing"() {},
   "console.log"() {
@@ -56,13 +56,14 @@ if (way === undefined) {
 } else {
   const net = require("node:net");
   const prototype = Object.getPrototypeOf(Object.getPrototypeOf(net.Socket.prototype));
+  const inherited = typeof net.Socket.pipeline;
   const before = typeof prototype.map;
   ways[way](net);
   const names = Object.getOwnPropertyNames(prototype);
   require("node:fs").writeSync(
     1,
     [before, typeof prototype.map, typeof new net.Socket().toArray, names.length, names.slice(-11).join()].join(" ") +
-      "\n",
+      ` ${inherited} ${typeof net.Socket.pipeline}\n`,
   );
   process.exit(0);
 }

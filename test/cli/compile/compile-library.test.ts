@@ -702,6 +702,7 @@ declare module "./gone" {
       "two files that declare a pattern can import the same names, and add to each other",
       ["src/index.ts"],
       {
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { names: "1.0.0" } }),
         "src/index.ts": `export type { Icon } from "./icon.svg";\n`,
         "src/a.d.ts": `declare module "*.svg" {\n  import D, { A } from "names";\n  export interface Icon { a: [A, D] }\n}\n`,
         "src/b.d.ts": `declare module "*.svg" {\n  import D, { A, B as C } from "names";\n  export class Icon { b: [A, C, D] }\n}\n`,
@@ -1539,6 +1540,55 @@ ${[error("index.d.ts"), ...fix].map(it => `note: ${it}\n`).join("")}`);
     expect(text(join(String(dir), "dist/index.d.ts"))).toBe(line + "\n");
     expect(built.exitCode).toBe(0);
   });
+
+  test.each([
+    [
+      "some-sdk",
+      {},
+      { "index.d.ts": `export type { User } from "some-sdk";\n` },
+      `1 | export type { User } from "some-sdk";
+                              ^
+warn: "some-sdk" is not in "dependencies", so your users get "any" for it
+   at src/index.ts:1:27
+
+note: ${error("index.d.ts")}
+note: Add it to "dependencies" or "peerDependencies". To publish a copy of its types instead, add "imports": { "#some-sdk": "some-sdk" } to package.json and import "#some-sdk"
+`,
+    ],
+    [
+      "#some-sdk",
+      { imports: { "#some-sdk": "some-sdk" } },
+      {
+        "_node_modules/some-sdk/index.d.ts": `export type User = number;\n`,
+        "index.d.ts": `export type { User } from "./_node_modules/some-sdk/index.js";\n`,
+      },
+      "",
+    ],
+  ])(
+    "only types are imported from a package that is not a dependency, as %s",
+    async (specifier, fields, declarations, stderr) => {
+      using dir = tempDir("library-unlisted", {
+        "tsconfig.json": tsconfig,
+        "package.json": JSON.stringify({
+          name: "shapes",
+          version: "1.0.0",
+          devDependencies: { "some-sdk": "1.0.0" },
+          ...fields,
+        }),
+        "node_modules/some-sdk/package.json": JSON.stringify({ name: "some-sdk", version: "1.0.0" }),
+        "node_modules/some-sdk/index.d.ts": `export type User = number;\n`,
+        "src/index.ts": `export type { User } from "${specifier}";\n`,
+      });
+      const built = await bun(String(dir), "build", "--library", "src/index.ts");
+      expect(portable(built.stderr)).toBe(stderr);
+      const dist = join(String(dir), "dist");
+      const written = filesIn(dist).filter(path => path.endsWith(".d.ts"));
+      expect(Object.fromEntries(written.map(path => [path, text(join(dist, path))]))).toEqual(declarations);
+      // Nothing installs it with the package that is written.
+      expect(JSON.parse(text(join(dist, "package.json"))).dependencies).toBeUndefined();
+      expect(built.exitCode).toBe(0);
+    },
+  );
 
   test("there is one warning about a package, and it points into a declare module", async () => {
     using dir = tempDir("library-no-types-once", {

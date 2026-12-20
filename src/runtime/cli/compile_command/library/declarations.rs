@@ -16,7 +16,7 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, ImportKind, ImportedDefault, Lost, Target, Written,
+    Declarations, Described, Import, ImportKind, ImportedDefault, Lost, Target, Unlisted, Written,
     assigns_untyped_import, export_only_the_value, write_imports,
 };
 use bun_sema_driver::host::{package_around, to_native};
@@ -161,14 +161,50 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
     }
     let paths: BTreeSet<&[u8]> = placed.iter().map(|it| &it.path[..]).collect();
     let mut warned = FxHashSet::default();
+    let mut unlisted = FxHashSet::default();
+    let warn = |text: String, location: &Option<bun_ast::Location>, notes: [Option<String>; 2]| {
+        let note = |it: String| range_data(None, Range::NONE, it.into_bytes());
+        log.add_and_count(Msg {
+            kind: Kind::Warn,
+            data: Data {
+                text: text.into_bytes().into(),
+                location: location.clone(),
+            },
+            notes: notes.into_iter().flatten().map(note).collect(),
+            ..Default::default()
+        });
+    };
     for index in find_reachable(placed, |it| it == Reason::EntryPoint) {
         let Placed { path, file, .. } = &placed[index];
         let Declarations { text, imports, .. } = &file.declarations;
         for import in imports {
+            let specifier = || &text[import.start as usize + 1..import.end as usize - 1];
+            let error = || {
+                let path = quote(path);
+                format!("Without \"skipLibCheck\", they also get an error in {path}")
+            };
+            let lost = || match &import.lost {
+                Lost::Types => "get \"any\" for it".into(),
+                Lost::Inherited(heir) => format!("can't use what {} inherits from it", quote(heir)),
+                Lost::Exports => "can't import what \"export *\" takes from it".into(),
+            };
+            if let Some((name, why)) = import.unlisted() {
+                let named = name.unwrap_or_else(specifier);
+                let package = split_package_name(named).0;
+                if unlisted.insert((package, std::mem::discriminant(&import.lost))) {
+                    let package = quote(package);
+                    let effect = lost();
+                    let text =
+                        format!("{package} is not in \"dependencies\", so your users {effect}");
+                    let notes = [Some(error()), Some(how_to_list(named, why))];
+                    warn(text, &why.location, notes);
+                }
+                continue;
+            }
             let Some((why, location)) = import.untyped() else {
                 continue;
             };
-            let specifier = &text[import.start as usize + 1..import.end as usize - 1];
+            let specifier = specifier();
             let directory = bun_paths::dirname(path).filter(|_| is_relative(specifier));
             if !warned.insert((directory, specifier, std::mem::discriminant(&import.lost))) {
                 continue;
@@ -188,35 +224,34 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
             ];
             let names_other_types =
                 is_relative(specifier) && types.iter().any(|it| paths.contains(&it[..]));
-            let path = quote(path);
-            let error = format!("Without \"skipLibCheck\", they also get an error in {path}");
-            let lost = match &import.lost {
-                Lost::Types => "get \"any\" for it".into(),
-                Lost::Inherited(heir) => format!("can't use what {} inherits from it", quote(heir)),
-                Lost::Exports => "can't import what \"export *\" takes from it".into(),
-            };
             let wrong = || "get \"any\" or the wrong types for it".into();
             let (for_what, effect, error) = match why {
                 // They can have the file.
                 Untyped::Loaded => (" for this import attribute", wrong(), None),
                 _ if names_other_types => ("", wrong(), None),
-                _ => ("", lost, Some(error)),
+                _ => ("", lost(), Some(error())),
             };
             let notes = [error, how_to_add_types(why, specifier, is_asset)];
-            let note = |it: String| range_data(None, Range::NONE, it.into_bytes());
             let specifier = quote(specifier);
             let text = format!("{specifier} has no types{for_what}, so your users {effect}");
-            log.add_and_count(Msg {
-                kind: Kind::Warn,
-                data: Data {
-                    text: text.into_bytes().into(),
-                    location: location.clone(),
-                },
-                notes: notes.into_iter().flatten().map(note).collect(),
-                ..Default::default()
-            });
+            warn(text, location, notes);
         }
     }
+}
+
+/// `specifier` names a package that only types are imported from, so nothing of it is bundled.
+fn how_to_list(specifier: &[u8], why: &Unlisted) -> String {
+    let package = split_package_name(specifier).0;
+    let listed = match why.has_types_package {
+        true => quote(&[b"@types/", &mangle_scoped(package)[..]].concat()).to_string(),
+        false => "it".into(),
+    };
+    let alias = [b"#", specifier].concat();
+    format!(
+        "Add {listed} to \"dependencies\" or \"peerDependencies\". To publish a copy of its types instead, add \"imports\": {{ {alias}: {} }} to package.json and import {alias}",
+        quote(specifier),
+        alias = quote(&alias),
+    )
 }
 
 fn how_to_add_types(why: &Untyped, specifier: &[u8], is_asset: bool) -> Option<String> {
@@ -503,7 +538,7 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
             let is_source = bun_paths::strip_prefix(source, root_directory).is_some();
             let matches = |name: &[u8]| !is_source && match_pattern(name, specifier).is_some();
             if !is_relative(specifier) && names.iter().any(|it| it == specifier || matches(it)) {
-                import.target = Target::Package(None);
+                import.target = Target::Package(None, None);
             }
         }
     }
@@ -648,8 +683,8 @@ fn make_paths_unique(placed: &mut [Placed], kept: &BTreeSet<Vec<u8>>) {
 /// How one import of the declaration file at `from` is written. `paths` are by source.
 fn written_import(import: &Import, from: &[u8], paths: &BTreeMap<&[u8], &[u8]>) -> Written {
     match &import.target {
-        Target::Package(None) => return Written::Keep,
-        Target::Package(Some(name)) => return Written::Package(name.clone()),
+        Target::Package(None, _) => return Written::Keep,
+        Target::Package(Some(name), _) => return Written::Package(name.clone()),
         _ => {}
     }
     let Some(path) = import.source().and_then(|source| paths.get(source)) else {

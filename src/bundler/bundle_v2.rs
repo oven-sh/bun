@@ -2545,6 +2545,8 @@ pub mod bv2_impl {
                 outdir: &self.transpiler.options.output_dir,
                 root_dir: Some(&self.transpiler.options.root_dir),
                 linkage_of: &linkage_of,
+                are_packages_external: self.transpiler.options.packages
+                    == options::PackagesOption::External,
                 declared_exports: &mut self.graph.declared_exports,
             };
             if type_check(checked, self.transpiler.log()) {

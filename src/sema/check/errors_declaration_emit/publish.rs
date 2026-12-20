@@ -21,9 +21,22 @@ pub enum DeclaredImport<'p> {
     Ambient(Sym, &'p [u8]),
     /// A package, installed or not. `Some`: the specifier names a file of it in a way that only this project can
     /// follow, and this one names it through `node_modules`.
-    Package(Option<Vec<u8>>),
+    Package(Option<Vec<u8>>, Dependency),
     /// A path, a `#name` or what is bundled, which leads to no file with types.
     Unresolved,
+}
+
+/// Whether those who install the package have what a [`DeclaredImport::Package`] names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dependency {
+    /// Nothing says that they don't.
+    Assumed,
+    /// Its types are installed here and nothing else of it is imported, so nothing is bundled, and no field of
+    /// `package.json` installs it with the package.
+    Unlisted {
+        /// Its types are those of the `@types` package for it.
+        has_types_package: bool,
+    },
 }
 
 /// Why a specifier is [`DeclaredImport::Unresolved`].
@@ -242,7 +255,7 @@ impl<'p, 's> Checker<'p, 's> {
         let without_file = match is_bundled && (!is_dependency || kind == SpecifierKind::SideEffect)
         {
             true => DeclaredImport::Unresolved,
-            false => DeclaredImport::Package(None),
+            false => DeclaredImport::Package(None, Dependency::Assumed),
         };
         // No loader runs for an external package, so the attributes don't change its types.
         let is_left_out = linkage == Some(Linkage::External) && !is_relative(specifier);
@@ -270,7 +283,7 @@ impl<'p, 's> Checker<'p, 's> {
                     DeclaredImport::Unresolved
                 }
                 SpecifierKind::SideEffect => return None,
-                _ if stays => DeclaredImport::Package(None),
+                _ if stays => DeclaredImport::Package(None, Dependency::Assumed),
                 _ if files.is_shorthand_ambient_module_symbol(module) => DeclaredImport::Unresolved,
                 _ => DeclaredImport::Ambient(module, name),
             })
@@ -317,7 +330,7 @@ impl<'p, 's> Checker<'p, 's> {
             return module.and_then(as_ambient).unwrap_or(without_file);
         };
         if is_external {
-            return DeclaredImport::Package(None);
+            return DeclaredImport::Package(None, Dependency::Assumed);
         }
         let as_file = match files.module(target).facts.kind {
             FileKind::Json if kind == SpecifierKind::SideEffect => DeclaredImport::Unresolved,
@@ -333,7 +346,7 @@ impl<'p, 's> Checker<'p, 's> {
             return as_file;
         }
         if is_dependency && files.options.paths.is_empty() {
-            return DeclaredImport::Package(None);
+            return DeclaredImport::Package(None, Dependency::Assumed);
         }
         let path = files.module(target).file_name();
         let real = (path.to_vec(), false);
@@ -343,16 +356,31 @@ impl<'p, 's> Checker<'p, 's> {
         let name = (paths.iter())
             .map(|it| self.try_get_module_name_as_node_module((&it.0, false), file, mode, true))
             .find(|name| !name.is_empty() && !strings::contains(name, b"/node_modules/"));
+        let follows_bundle = is_bundled || self.is_installed(file);
         let is_left_out = !is_dependency
-            && (is_bundled || self.is_installed(file))
+            && follows_bundle
             && !(name.as_ref()).is_some_and(|it| self.names_a_dependency(owner, it));
-        match name {
-            _ if is_left_out => as_file,
-            Some(name) if split_package_name(&name).0 != split_package_name(specifier).0 => {
-                DeclaredImport::Package(Some(name))
-            }
-            _ => DeclaredImport::Package(None),
+        if is_left_out {
+            return as_file;
         }
+        let name = name.filter(|it| split_package_name(it).0 != split_package_name(specifier).0);
+        // A specifier that the emit generated can name what a listed package installs. `--packages=external` leaves
+        // every package to those who install this one.
+        let is_unlisted = linkage.is_none()
+            && imported.is_some()
+            && !is_dependency
+            && !follows_bundle
+            && !files.options.build_files.are_packages_external
+            && files.module(target).facts.kind == FileKind::Declaration
+            && self.subpath_of_own_package(owner, specifier).is_none()
+            && !(name.as_ref()).is_some_and(|it| self.names_a_dependency(owner, it));
+        let dependency = match is_unlisted {
+            true => Dependency::Unlisted {
+                has_types_package: strings::contains(path, b"/node_modules/@types/"),
+            },
+            false => Dependency::Assumed,
+        };
+        DeclaredImport::Package(name, dependency)
     }
 
     pub fn why_untyped(&self, file: FileId, specifier: &[u8]) -> Untyped {

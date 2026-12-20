@@ -1551,7 +1551,7 @@ Bun copies the hand-written `.d.ts` files that your types import. It adds these 
 | `data.json.d.cts`             | The type of `data.json`                                                                            |
 | `_.svg.d.ts`                  | The types in your `declare module "*.svg"`                                                         |
 | `env.globals.d.ts`            | The global types in `env.d.ts`                                                                     |
-| `_node_modules/`              | The types of bundled packages                                                                      |
+| `_node_modules/`              | The types of bundled packages, and of the packages that a `#name` in `"imports"` stands for        |
 | `_.._/`                       | The types of files outside `root`                                                                  |
 | `index-2.d.ts`, `index.d.cts` | The types of the entry point, if they don't match the bundle. `index.d.ts` re-exports what matches |
 
@@ -1561,6 +1561,13 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 - **Add `outdir` to `exclude` in `tsconfig.json`.** Otherwise `bun check` and `tsc` see the globals that you publish twice.
 - **`dts` can't be used with `compile`.**
 - **An import that has no types stays as you wrote it,** like with `tsc`, and your users get `any`. Bun warns if it bundles the code and it's not in `dependencies`. To accept that, put `/** @ts-ignore */` above the import.
+- **A package that you import only types from stays an import,** because it has no code in the bundle. Bun warns if the package isn't in `dependencies`, `peerDependencies` or `optionalDependencies`, because your users don't have it then.
+
+```txt
+warn: "some-sdk" is not in "dependencies", so your users get "any" for it
+```
+
+- **To publish a copy of those types instead,** give the package a name in `"imports"` of your `package.json`, like `"imports": { "#some-sdk": "some-sdk" }`, and import from `"#some-sdk"`. Bun writes the types to `_node_modules/`. A class with a private member in the copy is another type than the same class in the package that your users install themselves. To accept the warning, put `/** @ts-ignore */` above the import. There is no warning for a package in [`external`](#external), or with `--packages=external`. With `Bun.build()`, the warnings are in `logs` of the result.
 - **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one that you wrote: the one beside it, or the one that `"types"` names in `package.json`. If there is none, Bun infers it from the code and its JSDoc comments.
 - **A JSON, TOML, YAML or XML entry point gets the type of its value.** To write the types of `data.yaml` yourself, put them in `data.d.yaml.ts` or `data.yaml.d.ts`. A date in TOML is `{}`. With `--no-bundle`, these entry points get no types.
 - **Some options leave out `index.aot.ts`.** With `--minify-identifiers` (which `--minify` includes), `--no-bundle`, `--sourcemap=inline` or a `--format` other than `esm`, Bun writes the `.d.ts` files and warns about the rest.

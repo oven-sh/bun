@@ -224,6 +224,214 @@ export { greet } from "./greet.js";
 `);
   });
 
+  // Only types are imported from these packages, so nothing of them is bundled, and the imports stay as they are.
+  const typesOnly = {
+    ...project,
+    "package.json": JSON.stringify({ name: "greeter", version: "1.0.0", devDependencies: { "some-sdk": "1.0.0" } }),
+    "node_modules/some-sdk/package.json": JSON.stringify({ name: "some-sdk", version: "1.0.0", types: "index.d.ts" }),
+    "node_modules/some-sdk/index.d.ts": `export interface User {\n  id: number;\n}\nexport interface Api {\n  user: User;\n}\n`,
+    "node_modules/some-sdk/sub.d.ts": `export type Sub = number;\n`,
+    "node_modules/@types/typed/package.json": JSON.stringify({ name: "@types/typed", version: "1.0.0" }),
+    "node_modules/@types/typed/index.d.ts": `export type Typed = number;\n`,
+    "node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+    "node_modules/@types/node/index.d.ts": `declare module "node:stream" {\n  export interface Readable {\n    a: number;\n  }\n}\n`,
+    "node_modules/listed/package.json": JSON.stringify({ name: "listed", version: "1.0.0", types: "index.d.ts" }),
+    "node_modules/listed/index.d.ts": `import type { Deep } from "transitive";\nexport declare function deep(): Deep;\n`,
+    "node_modules/listed/index.js": `exports.deep = () => 1;\n`,
+    "node_modules/transitive/package.json": JSON.stringify({
+      name: "transitive",
+      version: "1.0.0",
+      types: "index.d.ts",
+    }),
+    "node_modules/transitive/index.d.ts": `export type Deep = number;\n`,
+    "src/index.ts": `import type { User } from "some-sdk";\nexport function getUser(): User {\n  return { id: 1 };\n}\n`,
+  };
+  const packageJson = (fields: object) => JSON.stringify({ ...JSON.parse(typesOnly["package.json"]), ...fields });
+  const withOptions = (compilerOptions: object) =>
+    JSON.stringify({
+      compilerOptions: { ...JSON.parse(project["tsconfig.json"]).compilerOptions, ...compilerOptions },
+    });
+  const unlisted = (name: string, lost = `get "any" for`) =>
+    `warn: "${name}" is not in "dependencies", so your users ${lost} it`;
+  const howToList = (specifier: string, listed = "it") =>
+    `note: Add ${listed} to "dependencies" or "peerDependencies". To publish a copy of its types instead, ` +
+    `add "imports": { "#${specifier}": "${specifier}" } to package.json and import "#${specifier}"`;
+
+  test("a package that only types are imported from gets a warning if it is not a dependency", async () => {
+    using dir = tempDir("build-dts-unlisted", typesOnly);
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect(built.stderr.replace(/ at .*[\\/]src[\\/]/g, " at src/")).toBe(`1 | import type { User } from "some-sdk";
+                              ^
+${unlisted("some-sdk")}
+   at src/index.ts:1:27
+
+note: Without "skipLibCheck", they also get an error in "index.d.ts"
+${howToList("some-sdk")}
+`);
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(
+      `import type { User } from "some-sdk";\nexport declare function getUser(): User;\n`,
+    );
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each<[string, Record<string, string>, string[], string, string]>([
+    ["--no-bundle", {}, ["--no-bundle"], unlisted("some-sdk"), howToList("some-sdk")],
+    [
+      "export type { .. } from",
+      { "src/index.ts": `export type { User } from "some-sdk";\n` },
+      [],
+      unlisted("some-sdk"),
+      howToList("some-sdk"),
+    ],
+    [
+      "export type * from",
+      { "src/index.ts": `export type * from "some-sdk";\n` },
+      [],
+      unlisted("some-sdk", `can't import what "export *" takes from`),
+      howToList("some-sdk"),
+    ],
+    [
+      "an interface that extends",
+      { "src/index.ts": `import type { User } from "some-sdk";\nexport interface Admin extends User {}\n` },
+      [],
+      unlisted("some-sdk", `can't use what "Admin" inherits from`),
+      howToList("some-sdk"),
+    ],
+    [
+      "import()",
+      { "src/index.ts": `export type Mine = import("some-sdk").User;\n` },
+      [],
+      unlisted("some-sdk"),
+      howToList("some-sdk"),
+    ],
+    [
+      "two files of the package",
+      { "src/index.ts": `export type { Sub } from "some-sdk/sub";\nexport type { User } from "some-sdk";\n` },
+      [],
+      unlisted("some-sdk"),
+      howToList("some-sdk/sub"),
+    ],
+    [
+      "a type that is inferred from it",
+      { "src/index.ts": `import type { Api } from "some-sdk";\nexport const user = (api: Api) => api.user;\n` },
+      [],
+      unlisted("some-sdk"),
+      howToList("some-sdk"),
+    ],
+    [
+      "a hand-written declaration file",
+      {
+        "src/index.ts": `export type { Shape } from "./shape";\n`,
+        "src/shape.d.ts": `import type { User } from "some-sdk";\nexport interface Shape {\n  user: User;\n}\n`,
+      },
+      [],
+      unlisted("some-sdk"),
+      howToList("some-sdk"),
+    ],
+    [
+      "paths",
+      {
+        "tsconfig.json": withOptions({ paths: { sdk: ["./node_modules/some-sdk/index.d.ts"] } }),
+        "src/index.ts": `export type { User } from "sdk";\n`,
+      },
+      [],
+      unlisted("some-sdk"),
+      howToList("some-sdk"),
+    ],
+    [
+      "types in @types",
+      { "src/index.ts": `export type { Typed } from "typed";\n` },
+      [],
+      unlisted("typed"),
+      howToList("typed", `"@types/typed"`),
+    ],
+  ])("the warning about a package that is not a dependency: %s", async (_, files, flags, warning, fix) => {
+    using dir = tempDir("build-dts-unlisted-each", { ...typesOnly, ...files });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags);
+    expect({
+      warnings: built.stderr.match(/^warn: ".*$/gm),
+      fixes: built.stderr.match(/^note: Add .*$/gm),
+      exitCode: built.exitCode,
+    }).toEqual({ warnings: [warning], fixes: [fix], exitCode: 0 });
+  });
+
+  test.each<[string, Record<string, string>, string[]]>([
+    ["--packages=external", {}, ["--packages=external"]],
+    ["--external", {}, ["--external=some-sdk"]],
+    ["dependencies", { "package.json": packageJson({ dependencies: { "some-sdk": "1.0.0" } }) }, []],
+    ["peerDependencies", { "package.json": packageJson({ peerDependencies: { "some-sdk": "1.0.0" } }) }, []],
+    ["optionalDependencies", { "package.json": packageJson({ optionalDependencies: { "some-sdk": "1.0.0" } }) }, []],
+    [
+      "@types in dependencies",
+      {
+        "package.json": packageJson({ dependencies: { "@types/typed": "1.0.0" } }),
+        "src/index.ts": `export type { Typed } from "typed";\n`,
+      },
+      [],
+    ],
+    ["/** @ts-ignore */", { "src/index.ts": `/** @ts-ignore */\nexport type { User } from "some-sdk";\n` }, []],
+    [
+      "/** @ts-ignore */, and a type that is inferred from it",
+      {
+        "src/index.ts": `/** @ts-ignore */\nimport type { Api } from "some-sdk";\nexport const user = (api: Api) => api.user;\n`,
+      },
+      [],
+    ],
+    [
+      "a module that a package declares",
+      {
+        "tsconfig.json": withOptions({ types: ["node"] }),
+        "package.json": packageJson({ devDependencies: { "@types/node": "1.0.0" } }),
+        "src/index.ts": `export type { Readable } from "node:stream";\n`,
+      },
+      [],
+    ],
+    [
+      "a package that only a dependency imports",
+      {
+        "package.json": packageJson({ dependencies: { listed: "1.0.0" } }),
+        "src/index.ts": `import { deep } from "listed";\nexport const made = deep();\n`,
+      },
+      [],
+    ],
+    [
+      "in a declare module block",
+      {
+        "src/index.ts": `/// <reference path="./env.d.ts" preserve="true" />\nexport const a = 1;\n`,
+        "src/env.d.ts": `declare module "virtual:user" {\n  import type { User } from "some-sdk";\n  export const user: User;\n}\n`,
+      },
+      [],
+    ],
+    [
+      "a file that the types of no entry point import",
+      {
+        "src/index.ts": `import { one } from "./other";\nexport const two: number = one + 1;\n`,
+        "src/other.ts": `export const one = 1;\nexport type { User } from "some-sdk";\n`,
+      },
+      [],
+    ],
+  ])("no warning about a package that is not a dependency: %s", async (_, files, flags) => {
+    using dir = tempDir("build-dts-unlisted-quiet", { ...typesOnly, ...files });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  test('the types of a package that "imports" names are copied, with no warning', async () => {
+    using dir = tempDir("build-dts-imports-alias", {
+      ...typesOnly,
+      "package.json": packageJson({ imports: { "#sdk": "some-sdk" } }),
+      "src/index.ts": `import type { Api } from "#sdk";\nexport const user = (api: Api) => api.user;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const read = (name: string) => readFileSync(join(String(dir), "out", name), "utf8");
+    expect(read("index.d.ts")).toBe(
+      `import type { Api } from "./_node_modules/some-sdk/index.js";\n` +
+        `export declare const user: (api: Api) => import("./_node_modules/some-sdk/index.js").User;\n`,
+    );
+    expect(read("_node_modules/some-sdk/index.d.ts")).toBe(typesOnly["node_modules/some-sdk/index.d.ts"]);
+  });
+
   test.each([
     "build ./shapes/src/plugin.ts --outdir shapes/out --dts",
     "build ./shapes/src/plugin.ts --outdir shapes/out --dts --no-bundle",

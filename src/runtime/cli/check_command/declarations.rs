@@ -173,6 +173,7 @@ fn emit_declarations(
         outdir,
         root_dir,
         linkage_of,
+        are_packages_external,
         declared_exports,
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
@@ -299,6 +300,7 @@ fn emit_declarations(
             content_mappers: provided_content_mappers(content_mappers.cloned()),
             build_files: BuildFiles {
                 publishes_types: true,
+                are_packages_external,
                 ..build_files.clone()
             },
             ..Default::default()

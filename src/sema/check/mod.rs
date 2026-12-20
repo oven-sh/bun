@@ -110,7 +110,7 @@ use aot::DiagnosticClass;
 use bun_threading::Guarded;
 use errors_aliases::{SpecifierSite, SpecifierUsage};
 pub use errors_declaration_emit::{
-    DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
+    DeclaredImport, Dependency, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
 };
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_small::SymbolAtLocation;

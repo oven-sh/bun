@@ -8,7 +8,9 @@ use bun_core::fmt::hex_lower;
 use bun_core::strings;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal, Untyped, names_declared_by};
+use bun_sema::check::{
+    Checker, DeclaredImport, Dependency, Linkage, NamedGlobal, Untyped, names_declared_by,
+};
 use bun_sema::hir::{
     ExprId, ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind,
     Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression,
@@ -30,12 +32,19 @@ pub enum Target {
     Source(Vec<u8>),
     /// The build writes a declaration file for it ([`describe`]) as if there were a file at this path.
     Described(Vec<u8>, Described),
-    /// A package. `Some`: the specifier only resolves inside this project, and this name resolves anywhere.
-    Package(Option<Vec<u8>>),
+    /// A package. `Some` name: the specifier only resolves inside this project, and this name resolves anywhere.
+    Package(Option<Vec<u8>>, Option<Unlisted>),
     /// Nothing that has types: why, and where the source has the specifier.
     Unresolved(Untyped, Option<Location>),
     /// The same, but the declaration file allows for it.
     Optional,
+}
+
+/// [`Dependency::Unlisted`]
+pub struct Unlisted {
+    pub has_types_package: bool,
+    /// Where the source has the specifier.
+    pub location: Option<Location>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +209,16 @@ impl Import {
     pub fn source(&self) -> Option<&[u8]> {
         match &self.target {
             Target::Source(source) | Target::Described(source, _) => Some(source),
-            Target::Package(_) | Target::Unresolved(..) | Target::Optional => None,
+            Target::Package(..) | Target::Unresolved(..) | Target::Optional => None,
+        }
+    }
+
+    /// `Some` if it stays, and names a package that those who install this one don't get: the name, if it isn't
+    /// the specifier.
+    pub fn unlisted(&self) -> Option<(Option<&[u8]>, &Unlisted)> {
+        match (&self.target, &self.holder) {
+            (Target::Package(name, Some(unlisted)), None) => Some((name.as_deref(), unlisted)),
+            _ => None,
         }
     }
 
@@ -329,6 +347,7 @@ fn resolve_imports_in(
     let rewritten = checker.rewritten_specifiers(file);
     let mut list: Vec<Import> = Vec::new();
     let mut locations = FxHashMap::default();
+    let mut accepted: Vec<&[u8]> = Vec::new();
     let statements: Vec<StmtId> = top_level().collect();
     let heirs = find_heirs(&parsed);
     let source = checker.p.files.hir(file);
@@ -401,7 +420,7 @@ fn resolve_imports_in(
         let keeps_its_name = is_in_block
             && !matches!(
                 declared,
-                DeclaredImport::Unresolved | DeclaredImport::Package(_)
+                DeclaredImport::Unresolved | DeclaredImport::Package(..)
             );
         let imports_at_top = at_top.filter(|_| kind == SpecifierKind::Import);
         let invalid_star = imports_at_top.and_then(|it| match parsed[it].kind {
@@ -426,8 +445,17 @@ fn resolve_imports_in(
             None if binding.is_some_and(|it| exports_all(parsed[it].kind)) => Lost::Exports,
             None => Lost::Types,
         };
+        let mut located = |lost: &Lost| {
+            let location = locations.entry((specifier.to_vec(), discriminant(lost)));
+            let location = location.or_insert_with(|| {
+                let names = binding.map(|it| names_declared_by(&parsed, it));
+                let name = names.and_then(|it| Some(atoms.bytes(it.first()?.0)));
+                locate(checker, (file, &of_source), specifier, (lost, name))
+            });
+            location.clone()
+        };
         let target = match target_of(checker, (file, specifier, &attributes), declared) {
-            _ if keeps_its_name => Target::Package(None),
+            _ if keeps_its_name => Target::Package(None, None),
             _ if is_optional => Target::Optional,
             Target::Unresolved(..) if has_to_stay => Target::Source(
                 described
@@ -435,13 +463,21 @@ fn resolve_imports_in(
                     .to_vec(),
             ),
             Target::Unresolved(why, _) if holder.is_none() => {
-                let location = locations.entry((specifier.to_vec(), discriminant(&lost)));
-                let location = location.or_insert_with(|| {
-                    let names = binding.map(|it| names_declared_by(&parsed, it));
-                    let name = names.and_then(|it| Some(atoms.bytes(it.first()?.0)));
-                    locate(checker, (file, &of_source), specifier, (&lost, name))
+                Target::Unresolved(why, located(&lost))
+            }
+            Target::Package(name, Some(unlisted)) => {
+                // The user can accept it like an error of the file.
+                let is_under_directive = is_under_directive(start, (&parsed, text));
+                if is_under_directive {
+                    accepted.push(&text[start as usize..end]);
+                }
+                let is_accepted =
+                    holder.is_some() || is_in_block || is_unchecked || is_under_directive;
+                let unlisted = (!is_accepted).then(|| Unlisted {
+                    location: located(&lost),
+                    ..unlisted
                 });
-                Target::Unresolved(why, location.clone())
+                Target::Package(name, unlisted)
             }
             target => target,
         };
@@ -487,6 +523,14 @@ fn resolve_imports_in(
             )
         });
     }
+    // No `/** @ts-ignore */` can be above a specifier that the emit generated.
+    for import in list.iter_mut().filter(|_| !accepted.is_empty()) {
+        if let Target::Package(_, unlisted @ Some(_)) = &mut import.target
+            && accepted.contains(&&text[import.start as usize..import.end as usize])
+        {
+            *unlisted = None;
+        }
+    }
     list.sort_by_number(|import| import.start);
     list
 }
@@ -501,7 +545,7 @@ fn resolve_re_export<'p>(
     let of_file = resolve(&[]);
     let own = match (Loader::of_specifier(specifier), &of_file) {
         (_, DeclaredImport::Json(_)) => Loader::Json,
-        (None, DeclaredImport::File(_) | DeclaredImport::Package(_)) => Loader::Js,
+        (None, DeclaredImport::File(_) | DeclaredImport::Package(..)) => Loader::Js,
         (own, _) => own.unwrap_or(Loader::File),
     };
     let loader = loader_named_by(attributes)
@@ -673,7 +717,14 @@ fn target_of(
             let source = join(parent_directory(checker.file_path(module.file)), &name);
             Target::Described(source, Described::Ambient(module))
         }
-        DeclaredImport::Package(name) => Target::Package(name),
+        DeclaredImport::Package(name, Dependency::Assumed) => Target::Package(name, None),
+        DeclaredImport::Package(name, Dependency::Unlisted { has_types_package }) => {
+            let unlisted = Unlisted {
+                has_types_package,
+                location: None,
+            };
+            Target::Package(name, Some(unlisted))
+        }
         DeclaredImport::Unresolved => match loads_data(attributes) {
             true => Target::Unresolved(Untyped::Loaded, None),
             false => Target::Unresolved(checker.why_untyped(file, specifier), None),
@@ -977,7 +1028,11 @@ mod tests {
         Import {
             end,
             holder: statement.map(|it| (it, Replacement::Nothing)),
-            ..Import::added(start as usize, ImportKind::Other, Target::Package(None))
+            ..Import::added(
+                start as usize,
+                ImportKind::Other,
+                Target::Package(None, None),
+            )
         }
     }
 

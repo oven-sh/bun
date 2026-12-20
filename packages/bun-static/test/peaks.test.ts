@@ -69,7 +69,8 @@ let blocks = Array.from({ length: 140 }, (_, n) => filled(n + 1));
 const before = size();
 blocks = blocks.filter((_, n) => n % 20 === 19);
 const cpu = () => process.cpuUsage().user;
-for (let n = 0, start = cpu(); size() > before - 6 && (n < 100 || cpu() < start + 4e6); n++) work();
+// That takes a few full collections, which are seconds apart here.
+for (let n = 0, start = cpu(); size() > before - 6 && (n < 100 || cpu() < start + ${shrinks === "true" ? 60e6 : 4e6}); n++) work();
 console.log(size() <= before - 6);
 const fresh = Array.from({ length: 140 }, () => new Uint8Array(1e5));
 console.log(blocks.every((b, n) => b.every(x => x === 20 * n + 20)), fresh.every(b => !b.some(Boolean)));`,

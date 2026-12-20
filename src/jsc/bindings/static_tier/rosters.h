@@ -65,5 +65,6 @@ template<auto store> INLINE V store_with_spares(V v, V key, V value, V, V, V) { 
 // "f" is the roster of a method.
 template<u32 n> INLINE V invoke_claimed(SIX) { TAIL invoke_with<n>(((Roster*)f)->keys().data()->key, self, a, b, c, d); }
 constexpr auto part_get_unlisted = unlisted<part_get, 0, 2>, part_set_unlisted = unlisted<store_with_spares<part_set>, 0, 3>, part_offer_unlisted = unlisted<store_with_spares<part_offer>, 0, 3>;
+constexpr auto part_get_at_unlisted = unlisted<part_get_at, 0, 2>, part_get_accessor_at_unlisted = unlisted<part_get_accessor_at, 0, 2>;
 template<u32 n> constexpr auto invoke_unlisted_with = unlisted<invoke_claimed<n>, 1, 0>;
 BY_COUNT(invoke_unlisted)

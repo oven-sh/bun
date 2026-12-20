@@ -943,7 +943,7 @@ either through `#factsOf`, and checks both alike, so a wrong forecast costs only
   Unlike the claims about a named shape, those of different rosters do not fail together. A roster takes about 50 bytes. A unique shape is entered once it is watched, and forgotten with the memos of its keys.
 - **A read whose shapes have the key in different places uses its column.** Where nothing is predicted, it has a site. So has one that also meets objects of unknown origin, such as JSON, beside a literal.
 - **An access to an element has a way for the kinds of arrays that are predicted.** In a short loop, its slow path still has those that it would have had otherwise.
-- **A miss is a call,** which costs what a site that meets many shapes does.
+- **A miss is a call,** which costs what a site that meets many shapes does. A class may get no struct, as when it is evaluated twice, so the stores of a constructor and a method or getter in a short loop have a site to fall back on.
 
 ### Futures
 

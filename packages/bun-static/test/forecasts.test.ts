@@ -22,16 +22,18 @@ async function inParts(file: string, env: object, flags: string[], ...mistakes: 
 const AUDITED = { BUN_STATIC_AUDIT: "1", BUN_STATIC_VERIFY: "1" };
 
 describe.concurrent.skipIf(!hasTier)("forecasts", () => {
-  /** No site ever has an answer, and a function that begins with "use" reads `missed` before it looks anything up. */
+  /** A function that begins with "use" reads `missed` before it calls one of these. */
+  const counting = (stubs: RegExp): Mistake => [
+    "emit.ts",
+    /^  #stub\(name.*/m,
+    `$& if (this.flow.code.name.startsWith("use") && ${stubs}.test(name))
+      this.#invoke(STUBS.get("get")!.id, [this.#address("pglobalThis"), this.#address(linkOf("missed"))]);`,
+  ];
+  /** No site ever has an answer. */
   const COUNTING: Mistake[] = [
     ["emit.ts", /^  #(bySite|setBySite)\(.*/gm, "$& need(this.#word(0));"],
     ["emit.ts", /if \(!builtin && id < FIRST_FUNCTION\) \{/, "$& return this.#made(slowly());"],
-    [
-      "emit.ts",
-      /^  #stub\(name.*/m,
-      `$& if (this.flow.code.name.startsWith("use") && /^(get|set|offer|define|invoke|call)/.test(name))
-        this.#invoke(STUBS.get("get")!.id, [this.#address("pglobalThis"), this.#address(linkOf("missed"))]);`,
-    ],
+    counting(/^(get|set|offer|define|invoke|call)/),
   ];
   test("that come true leave nothing to look up", async () => {
     expect(await inParts("forecasts/right.js", {}, [], ...COUNTING)).toEqual(await inBun("forecasts/right.js"));
@@ -53,6 +55,11 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
       ),
     );
     expect(lookups).toBeLessThanOrEqual(otherwise);
+  });
+
+  test("of a class without a struct fall back on sites", async () => {
+    const result = await inParts("forecasts/unlisted.js", {}, [], counting(/^(get|invoke|set(?!_at))/));
+    expect(result).toEqual(await inBun("forecasts/unlisted.js"));
   });
 
   test("make no instance larger", async () => {

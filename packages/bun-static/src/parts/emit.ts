@@ -1940,8 +1940,13 @@ export class PartEmitter {
       run[0].facts,
       keys,
       run.map(({ args }) => args[2]),
-      () => run.forEach(({ i, verb, args }) => ((this.#instr = i), this.#stub(verb, ...args))),
+      () => run.forEach(({ i, verb, args }) => ((this.#instr = i), this.#addSlowly(verb, args))),
     );
+  }
+  /** A forecast cannot tell whether a class gets its struct. Without one, every instance comes here. */
+  #addSlowly(verb: string, [object, key, v]: Value[]) {
+    if (this.around.forecast) this.#stub(`${verb}_at`, object, this.#site(key.constant), v);
+    else this.#stub(verb, object, key, v);
   }
   #fill(
     object: Value,
@@ -2034,7 +2039,15 @@ export class PartEmitter {
           ? this.#callInherited(f, facts, object, [], need)
           : this.#as(f, "V");
       };
-      return this.#either("i", quickly, () => this.#missed(verb, facts, o, index));
+      // Getters use other getters, so one read may have many inlined ones.
+      const hasSite = this.#hedges && facts.roster && !(facts.claims === CLAIMS_GETTER && this.#body.call);
+      if (!hasSite) return this.#either("i", quickly, () => this.#missed(verb, facts, o, index));
+      // An object of no struct mostly has the same member, and then the call is still as expected.
+      if (facts.claims === CLAIMS_GETTER)
+        return this.#either("i", quickly, () => this.#getByAccessor(object, index, facts));
+      const site = this.#site(key);
+      const missed = () => this.#missed("get_at", facts, o, site);
+      return this.#either("i", quickly, () => this.#getAt(object, site, 4, missed));
     }
     if (facts.roster) {
       const quickly = (need: Need) => {
@@ -2223,14 +2236,15 @@ export class PartEmitter {
       need(isConstant ? this.#op("Equal", getter, this.#address(`f${id}`)) : this.#not(this.#is(getter, 0)));
       if (id && !isConstant) need(this.#op("Equal", this.#field(getter, 20), this.#address(`i${id}`)));
       if (id) this.claims?.guesses.push([this.lines.length, getter, id]);
-      const flow = id && this.#inlinable(id);
+      // Behind a roster, it has been inlined already.
+      const flow = id && !facts.roster && this.#inlinable(id);
       // A function that calls none does not check the stack.
       if (!this.#checksStack && (!flow || makesCalls(flow.blocks))) need(this.#not(this.#isStackLow()));
       if (flow) this.ledger.getters.add(id);
       if (flow) return this.#as(this.#inline(flow, [{ type: OBJECT, rep: "V", line: getter }, object]), "V");
       return this.#enter(id, { type: OBJECT, rep: "V", line: getter }, object, []);
     };
-    return this.#either("i", quickly, () => this.#stub("get_accessor_at", object, site));
+    return this.#either("i", quickly, () => this.#missed("get_accessor_at", facts, object, site));
   }
   /** A Buffer is like a Uint8Array, and their tags differ in one bit. */
   #isLike(o: Line, tag: number) {
@@ -2811,7 +2825,7 @@ export class PartEmitter {
     if (this.#count && typeof onlyFunction(factOf(read).result) === "number") return false;
     const facts = this.#factsOf(read, this.#value(read.args[1]).constant);
     if ((facts?.claims! & CLAIMS_ABOVE) === CLAIMS_METHOD && !BUILTINS.has(facts!.callee!))
-      return this.#isCalledAtOnce(read, position);
+      return !this.#hedges && this.#isCalledAtOnce(read, position);
     if (this.#isHot) return false;
     if (facts && ((this.#isWarm && (facts.callee || facts.shape)) || (facts.shape && facts.slot >= 0))) return false;
     return this.#isCalledAtOnce(read, position);

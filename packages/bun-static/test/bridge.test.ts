@@ -89,4 +89,26 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(cycles).toBeLessThan(10);
     expect(megabytes).toBeLessThan(65);
   });
+
+  async function countCollections(name: string) {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, `bridge/${name}.js`), `${directory}/main`];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...MODES.open.flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(MODES.open.note), exitCode: 0 });
+    // The collections that the engine begins by itself would end in any round.
+    const { stdout, ...rest } = await run("env", "BUN_JSC_useConcurrentGC=0", "BUN_GC_TIMER_DISABLE=1", exe);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  test("slow young collections do not come early", async () => {
+    // It is about 50 if none is early, and 130 if all are. One may be early every 100 ms.
+    const { count, time } = await countCollections("young");
+    expect(count).toBeWithin(20, 70 + time / 100);
+  });
+
+  test("a single slow young collection does not put off the next", async () => {
+    // It is 16 if both are early, and 29 if only the first is.
+    expect(await countCollections("slow-once")).toBeLessThan(23);
+  });
 });

@@ -380,7 +380,7 @@ function bridge(roots, units, open) {
     return 64 * count;
   }
   const { nanoseconds } = Bun;
-  /** When the program will have run for long enough to pay for the last full collection. */
+  /** When the program will have run for long enough to pay for the last full or early collection. */
   let paidAt = 0;
   /** How many early ones in a row have freed little. */
   let misses = 0;
@@ -428,12 +428,20 @@ function bridge(roots, units, open) {
   const EARLY_ALLOWANCE = 3 << 19;
   const SMALL_HEAPS = 64 << 20;
   let reliefLimit = ALLOWANCE;
+  let lastWait = 0;
   /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
   function pace(hasHeapGrown, sizeOfHeaps) {
     const mayBeEarly = open && !hasRealms && sizeOfHeaps < SMALL_HEAPS;
-    if (mayBeEarly && !hasHeapGrown && nanoseconds() > paidAt) {
+    const start = nanoseconds();
+    if (mayBeEarly && !hasHeapGrown && start > paidAt) {
       // Without cycles, this is enough.
-      (collect(false), request(Op.SWEEP));
+      collect(false);
+      // Even that reads each weak table of the engine, and all of an array or a Map that has changed. Half a millisecond is usual.
+      const wait = 16 * (nanoseconds() - start - 5e5);
+      // A single slow one, such as the first, must not raise the peak.
+      paidAt = start + (wait < lastWait ? wait : lastWait);
+      lastWait = wait < 1e8 ? wait : 1e8;
+      request(Op.SWEEP);
       const [before, growth] = [weight(), weight() - lastingWeight];
       if (growth > (EARLY_ALLOWANCE / 2) * 2 ** misses || before > fullLimit) {
         collectBoth(false);

@@ -4729,7 +4729,8 @@ fn resolve_current_size(blob: &Blob) {
 }
 
 fn resolve_size_of_file(blob: &Blob, file: &store::File, should_stat: bool) {
-    let found = should_stat.then(|| resolve_file_stat(file)).flatten();
+    let stat = should_stat.then(|| stat_file(file).ok()).flatten();
+    let found = stat.map(|stat| cache_file_stat(file, &stat));
     let (seekable, store_size) = (file.seekable(), found.unwrap_or_else(|| file.max_size()));
     if seekable.is_some() && store_size != MAX_SIZE {
         blob.offset.set(store_size.min(blob.offset.get()));
@@ -4747,18 +4748,23 @@ fn resolve_size_of_file(blob: &Blob, file: &store::File, should_stat: bool) {
     blob.size.set(0);
 }
 
-/// Caches the mode, size and time. Returns the size, which another thread may replace with an older one in the cache.
-fn resolve_file_stat(file: &store::File) -> Option<SizeType> {
+/// resolve file stat like size, last_modified
+fn resolve_file_stat(file: &store::File) {
     // the file may not exist yet. That's okay.
-    let stat = stat_file(file).ok()?;
+    let Ok(stat) = stat_file(file) else { return };
+    cache_file_stat(file, &stat);
+}
+
+/// Returns the size, which another thread may replace with an older one in the cache.
+fn cache_file_stat(file: &store::File, stat: &bun_sys::Stat) -> SizeType {
     let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
         ((stat.st_size.max(0)) as u64) as SizeType
     } else {
         MAX_SIZE
     };
     file.set_stat(stat.st_mode as bun_sys::Mode, max_size);
-    file.set_last_modified(stat_to_js_mtime(&stat));
-    Some(max_size)
+    file.set_last_modified(stat_to_js_mtime(stat));
+    max_size
 }
 
 /// Whether a second Blob over `store` reads the same bytes from the start.

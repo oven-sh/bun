@@ -2959,28 +2959,30 @@ it.skipIf(isWindows).each([false, true])(
   },
 );
 
-describe("output that is in the pipe before spawn()'s caller reads", () => {
-  // Blocks until the child has written. The child stays until its stdin ends, so that 'exit' has no part in this.
-  function spawnAndBlock(stdio?: StdioOptions) {
+// Windows has no /bin/sh.
+describe.skipIf(isWindows)("output that is in the pipe in the turn of spawn()", () => {
+  // Blocks until the child has written. Then it runs `rest`, which by default waits for its stdin to end.
+  function spawnAndBlock({ stdio = "pipe" as StdioOptions, rest = "read _" } = {}) {
     using dir = tempDir("child-two-readers", {});
     const marker = path.join(String(dir), "written");
-    const script = `const fs = require("fs"); fs.writeSync(1, "hello"); fs.writeSync(2, "hello");
-      fs.mkdirSync(process.env.MARKER); await Bun.stdin.text();`;
-    const options = { env: { ...bunEnv, MARKER: marker }, stdio };
-    const child = isWindows
-      ? spawn(bunExe(), ["-e", script], options)
-      : spawn("/bin/sh", ["-c", `printf hello; printf hello >&2; : > "$MARKER"; read _`], options);
-    for (const deadline = Date.now() + 30_000; !fs.existsSync(marker) && Date.now() < deadline;) Bun.sleepSync(1);
-    expect(fs.existsSync(marker)).toBe(true);
+    const child = spawn("/bin/sh", ["-c", `printf hello; printf hello >&2; : > "$0"; ${rest}`, marker], { stdio });
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(marker)) {
+      if (Date.now() > deadline) {
+        child.kill("SIGKILL");
+        throw new Error("The child did not write in time");
+      }
+      Bun.sleepSync(1);
+    }
     return child;
   }
   // From a callback, ticks run ahead of microtasks. From a test's body they may not.
-  const fromCallback = <T>(run: () => Promise<T>) => new Promise<T>(resolve => setImmediate(() => resolve(run())));
+  const fromCallback = <T>(run: () => Promise<T>) => new Promise<T>(resolve => setTimeout(() => resolve(run())));
   const readers = {
     async data(stream) {
       let text = "";
       stream.on("data", chunk => (text += chunk));
-      await once(stream, "end");
+      if (!stream.readableEnded) await once(stream, "end");
       return text;
     },
     async iterator(stream) {
@@ -2998,15 +3000,15 @@ describe("output that is in the pipe before spawn()'s caller reads", () => {
     ["toArray", "data"],
   ] as const)("reaches %s and then %s", (first, second) => {
     it.each([
-      ["stdout", "at once", 3],
-      ["stderr", "at once", 3],
-      ["stdout", "at once", 2],
-      ["stdout", "after 'spawn'", 3],
-    ] as const)("of %s, %s, with %d stdio entries", async (name, when, count) => {
+      ["stdout", 0, 3],
+      ["stderr", 0, 3],
+      ["stdout", 0, 2],
+      ["stdout", 10, 3],
+    ] as const)("of %s, %d ticks apart, with %d stdio entries", async (name, ticks, count) => {
       const texts = await fromCallback(async () => {
-        using child = spawnAndBlock(Array(count).fill("pipe"));
+        using child = spawnAndBlock({ stdio: Array(count).fill("pipe") });
         const one = readers[first](child[name]);
-        if (when !== "at once") await once(child, "spawn");
+        for (let i = 0; i < ticks; i++) await new Promise(resolve => process.nextTick(resolve));
         const other = readers[second](child[name]);
         child.stdin!.end();
         return await Promise.all([one, other]);
@@ -3015,15 +3017,24 @@ describe("output that is in the pipe before spawn()'s caller reads", () => {
     });
   });
 
-  // On Windows a read of a pipe completes in the event loop.
-  it.skipIf(isWindows)("is returned by the first read() in a later turn of the event loop", async () => {
-    using child = spawnAndBlock();
-    await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
-    expect(String(child.stdout!.read())).toBe("hello");
+  it("comes before 'exit', and what awaits it goes on before 'end'", async () => {
+    using child = spawnAndBlock({ rest: "exit" });
+    const closed = once(child, "close");
+    const [chunk] = await once(child.stdout!, "data");
+    expect([String(chunk), child.stdout!.readableEnded, child.exitCode]).toEqual(["hello", false, null]);
+    await closed;
   });
 
-  // Windows has no cat.
-  it.skipIf(isWindows)("goes to another child that is given the pipe after a read()", async () => {
+  it("is returned by a first read() from an immediate", async () => {
+    const text = await fromCallback(async () => {
+      using child = spawnAndBlock();
+      await new Promise(resolve => setImmediate(resolve));
+      return String(child.stdout!.read());
+    });
+    expect(text).toBe("hello");
+  });
+
+  it("goes to another child that is given the pipe after a read()", async () => {
     using child = spawnAndBlock();
     child.stdout!.read();
     using cat = spawn("cat", { stdio: [child.stdout, "pipe", "ignore"] });
@@ -3034,21 +3045,34 @@ describe("output that is in the pipe before spawn()'s caller reads", () => {
   });
 });
 
-it.concurrent.each([
-  ["before the first tick", ""],
-  ["after the first tick", "process.nextTick(() => {});"],
-])("a child's output arrives if spawn() ran with process.nextTick faked %s", async (_, prelude) => {
+// Windows has no /bin/sh.
+it.skipIf(isWindows).concurrent.each([
+  ["a 'data' listener", `child.stdout.on("data", onChunk)`],
+  [
+    "a 'readable' listener",
+    `child.stdout.on("readable", () => { for (let c; (c = child.stdout.read()); ) onChunk(c); })`,
+  ],
+])("%s gets the rest of a child's output after fake timers discarded a chunk's ticks", async (_, listen) => {
   const script = `
-    ${prelude}
-    process.nextTick = () => {};
-    const child = require("child_process").spawn(process.execPath, ["-e", "console.log('hello'); await Bun.stdin.text()"]);
-    process.nextTick = setImmediate;
-    child.stdout.once("data", chunk => {
-      require("fs").writeSync(1, chunk);
-      child.kill();
-    });
+    const child = require("child_process").spawn("/bin/sh", ["-c", "read _; printf a; read _; printf b"]);
+    const { nextTick } = process;
+    let text = "";
+    const onChunk = chunk => (text += chunk);
+    ${listen};
+    child.on("close", () => console.log(text));
+    const { push } = child.stdout;
+    child.stdout.push = function (chunk) {
+      this.push = push;
+      process.nextTick = () => {};
+      setImmediate(() => {
+        process.nextTick = nextTick;
+        child.stdin.end();
+      });
+      return this.push(chunk);
+    };
+    setImmediate(() => child.stdin.write("\\n"));
   `;
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "hello\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ab\n", stderr: "", exitCode: 0 });
 });

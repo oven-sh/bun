@@ -59,6 +59,7 @@ var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 // Not the globals, which user code can replace: https://github.com/nodejs/node/blob/v26.12.1/lib/child_process.js#L76
 const setTimeout: typeof globalThis.setTimeout = $newCppFunction("node/NodeTimers.cpp", "functionSetTimeout", 1);
 const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeTimers.cpp", "functionClearTimeout", 1);
+const setNativeImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetNativeImmediate", 1);
 
 const MAX_BUFFER = 1024 * 1024;
 
@@ -1581,17 +1582,18 @@ class ChildProcess extends EventEmitter {
               });
             }
 
-            process.nextTick(
-              (exitCode, signalCode, err) => {
-                const { hooks } = asyncWrap;
-                if (hooks === undefined) return this.#handleOnExit(exitCode, signalCode, err);
-                hooks.makeCallback(handle, this.#handleOnExit, this, [exitCode, signalCode, err]);
-                hooks.destroyResource(handle);
-              },
-              exitCode,
-              signalCode,
-              err,
-            );
+            const report = () => {
+              const { hooks } = asyncWrap;
+              if (hooks === undefined) return this.#handleOnExit(exitCode, signalCode, err);
+              hooks.makeCallback(handle, this.#handleOnExit, this, [exitCode, signalCode, err]);
+              hooks.destroyResource(handle);
+            };
+            // Ticks that throw keep the microtask that delivers a chunk waiting.
+            if (isEarlyReadPending(this.#stdout) || isEarlyReadPending(this.#stderr)) {
+              Promise.$resolve().$then(() => process.nextTick(report));
+            } else {
+              process.nextTick(report);
+            }
           },
           lazy: true,
           ipc: has_ipc ? this.#emitIpcMessage.bind(this) : undefined,
@@ -1894,6 +1896,12 @@ function isInternalIpcMessage(message) {
 }
 
 const kIsUsedAsStdio = Symbol("kIsUsedAsStdio");
+const kEarlyRead = Symbol("kEarlyRead");
+
+function isEarlyReadPending(stream) {
+  const read = stream?.[kEarlyRead];
+  return read !== undefined && $isPromisePending(read);
+}
 
 // `_handle` of the stdout and the stderr of a child.
 class OutputPipe {
@@ -1910,7 +1918,13 @@ class OutputPipe {
   }
 
   readStart(size?: number) {
-    this.#read.$call(this.#stream, size);
+    const stream = this.#stream;
+    const pending = this.#read.$call(stream, size);
+    if (pending !== undefined && stream.$bunNativePtr.hasEarlyOutput?.()) {
+      stream[kEarlyRead] = pending;
+      // The poll would deliver it behind immediates, and behind a 'message' that the child sent after it.
+      setNativeImmediate(() => stream.$bunNativePtr.readEarlyOutput());
+    }
     return 0;
   }
 

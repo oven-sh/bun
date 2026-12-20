@@ -989,18 +989,27 @@ describe.each([
     );
     expect(texts).toEqual(["hello", "hello"]);
   });
+
+  it("does not flow ahead of the tick of resume() after a read(0)", async () => {
+    using dir = tempDir("from-web-two-readers", { hello: "hello" });
+    await new Promise(resolve => setImmediate(resolve));
+    const stream = Readable.fromWeb(makeWeb(dir));
+    stream.read(0);
+    expect(await Promise.all([readers.data(stream), readers.toArray(stream)])).toEqual(["hello", "hello"]);
+  });
 });
 
-it("Readable.fromWeb: what a 'data' listener throws at a Blob's first chunk is an uncaught exception", async () => {
+it("Readable.fromWeb: a Blob flows on after each uncaught exception of a 'data' listener", async () => {
   const script = `
-    process.on("uncaughtException", (error, origin) => console.log(origin, error.message));
-    require("stream").Readable.fromWeb(new Blob(["hello"]).stream())
-      .on("data", chunk => { throw new Error(chunk); })
-      .on("end", () => console.log("end"));
+    let bytes = 0, unreported = 0;
+    process.on("uncaughtException", (error, origin) => origin === "uncaughtException" && unreported--);
+    require("stream").Readable.fromWeb(new Blob([Buffer.alloc(1e6)]).stream())
+      .on("data", chunk => { bytes += chunk.length; unreported++; throw new Error("boom"); })
+      .on("end", () => console.log(bytes + " " + unreported));
   `;
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "uncaughtException hello\nend\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1000000 0\n", stderr: "", exitCode: 0 });
 });
 
 it("Readable.fromWeb: destroy() on a paused stream keeps the buffered chunk for read(), as in Node", async () => {

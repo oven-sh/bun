@@ -266,6 +266,12 @@ impl FileReader {
         unsafe { self.reader.set_owner(owner) };
     }
 
+    fn is_in_spawn_turn(&self) -> bool {
+        self.spawn_turn
+            .get()
+            .is_some_and(|turn| turn == self.event_loop.get().iteration_number())
+    }
+
     fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {
         self.event_loop.get().as_event_loop_ctx()
     }
@@ -443,7 +449,7 @@ impl FileReader {
             if !self.buffered.is_empty() {
                 return streams::Start::OwnedAndDone(self.buffered.replace(Vec::new()));
             }
-        } else if self.spawn_turn.get() == Some(self.event_loop.get().iteration_number()) {
+        } else if self.is_in_spawn_turn() {
             // Node has no output before it polls, so every reader added in this turn gets all of it. Later it has read ahead.
             self.on_read_result(self.reader.unpause());
             self.on_read_result(self.reader.watch(self.event_loop_ctx()));
@@ -1012,6 +1018,21 @@ impl Source {
             }
         }
         -1
+    }
+
+    /// Whether a start in the turn of the spawn left something in the pipe.
+    pub fn has_early_output(&self) -> bool {
+        #[cfg(unix)]
+        if self.is_in_spawn_turn() && self.reader.has_pending_read() {
+            let state = bun_core::is_readable(self.reader.get_fd());
+            return !matches!(state, bun_core::Pollable::NotReady);
+        }
+        false
+    }
+
+    pub fn read_early_output(&self, _: &mut JsScope<'_>) {
+        #[cfg(unix)]
+        self.read_before_exit();
     }
 
     pub fn set_flowing_from_js(&self, _: &mut JsScope<'_>, flag: JsLocal<'_>) {

@@ -1026,7 +1026,8 @@ pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JS
     MarkedArgumentBuffer::new(|roots| {
         let mut pending = Vec::new();
         // SAFETY: parsing runs no JavaScript. Nor does making the values: what would is left in `pending`. What throws
-        // returns without reading `input` again.
+        // returns without reading `input` again: the `position` of the error is from the log message's own copy of the
+        // line.
         let global = unsafe { cx.heap.global() };
         let result = parse_to_values(global, input.get(&cx.heap), roots, &mut pending)?;
         let global = cx.global();
@@ -1065,12 +1066,13 @@ fn parse_to_values(
                 Err(YamlParseError::OutOfMemory) => return Err(JsError::OutOfMemory),
                 Err(YamlParseError::StackOverflow) => return Err(global.throw_stack_overflow()),
                 Err(YamlParseError::SyntaxError) => {
-                    if !log.msgs.is_empty() {
-                        let first_msg = &log.msgs.get_mut()[0];
-                        let error_text = &first_msg.data.text;
-                        return Err(global.throw_value(global.create_syntax_error_instance(
-                            format_args!("YAML Parse error: {}", bstr::BStr::new(error_text)),
-                        )));
+                    if let Some(first_msg) = log.msgs.get_mut().first() {
+                        return Err(super::throw_parse_syntax_error(
+                            global,
+                            "YAML",
+                            first_msg,
+                            super::ParsePosition::Attach,
+                        ));
                     }
                     return Err(global.throw_value(global.create_syntax_error_instance(
                         format_args!("YAML Parse error: Unable to parse YAML string"),

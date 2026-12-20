@@ -2389,8 +2389,132 @@ folded: >
         });
 
         test.todo("error message includes line:col position", () => {
-          // ParseResultError carries Pos; the JS binding discards it.
+          // The position is in `error.position`. The message does not have it.
           expect(() => YAML.parse("a: 1\nb:\n\tc: 2")).toThrow(/line\s*\d|:\d+:\d+/);
+        });
+
+        describe("error position", () => {
+          function thrown(input: string | Uint8Array | Blob) {
+            let err: unknown;
+            try {
+              YAML.parse(input);
+            } catch (e) {
+              err = e;
+            }
+            expect(err).toBeInstanceOf(SyntaxError);
+            const { message, position } = err as SyntaxError & { position?: Bun.ParseErrorPosition };
+            return { message, position };
+          }
+
+          // https://github.com/oven-sh/bun/issues/51343
+          test("the SyntaxError has the place of the error in the document", () => {
+            const doc = "a: 1\nb: [1, 2\nc: 3\n";
+            const expected = {
+              message: "YAML Parse error: Unexpected token",
+              position: { line: 3, column: 1, offset: 14, lineText: "c: 3" },
+            };
+            expect(thrown(doc)).toEqual(expected);
+            expect(thrown(new TextEncoder().encode(doc))).toEqual(expected);
+            expect(thrown(new Blob([doc]))).toEqual(expected);
+            expect(thrown("\n\n" + doc).position).toEqual({ line: 5, column: 1, offset: 16, lineText: "c: 3" });
+          });
+
+          test("position is an own enumerable property", () => {
+            let err: unknown;
+            try {
+              YAML.parse("a: &x &y 1");
+            } catch (e) {
+              err = e;
+            }
+            expect(Object.getPrototypeOf(err)).toBe(SyntaxError.prototype);
+            expect(Object.getOwnPropertyDescriptor(err, "position")).toEqual({
+              value: { line: 1, column: 7, offset: 6, lineText: "a: &x &y 1" },
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          });
+
+          test("a setter for position on Error.prototype does not run", () => {
+            let calls = 0;
+            Object.defineProperty(Error.prototype, "position", {
+              configurable: true,
+              set() {
+                calls++;
+              },
+            });
+            try {
+              expect(thrown("a: 1\nb: [1, 2\nc: 3\n").position).toEqual({
+                line: 3,
+                column: 1,
+                offset: 14,
+                lineText: "c: 3",
+              });
+            } finally {
+              delete (Error.prototype as any).position;
+            }
+            expect(calls).toBe(0);
+          });
+
+          test("column counts UTF-16 code units and offset counts UTF-8 bytes", () => {
+            const doc = 'k: "\u{1F600}\u{1F600}" x: 1';
+            expect(thrown(doc).position).toEqual({ line: 1, column: 11, offset: 14, lineText: doc });
+            expect(doc[11 - 1]).toBe("x");
+            expect(new TextEncoder().encode(doc)[14]).toBe("x".charCodeAt(0));
+          });
+
+          test("is the place that an import of the same document reports", () => {
+            const docs = {
+              // A tab in the indentation, and a key with no `:`.
+              "tab.yaml": "a: 1\nb:\n\tc: 2",
+              "key.yaml": "a: 1\nb: 2\n- c\n- d\n",
+              "flow.yaml": "a: 1\nb: [1, 2\nc: 3\n",
+            };
+            using dir = tempDir("yaml-position-import", docs);
+            const places = Object.entries(docs).map(([file, doc]) => {
+              let imported: any;
+              try {
+                require(join(String(dir), file));
+              } catch (e: any) {
+                const { line, column, offset, lineText } = e.position;
+                imported = { line, column, offset, lineText };
+              }
+              return { file, parsed: thrown(doc).position, imported };
+            });
+            expect(places).toEqual([
+              {
+                file: "tab.yaml",
+                parsed: places[0].imported,
+                imported: { line: 3, column: 1, offset: 8, lineText: "\tc: 2" },
+              },
+              {
+                file: "key.yaml",
+                parsed: places[1].imported,
+                imported: { line: 3, column: 1, offset: 10, lineText: "- c" },
+              },
+              {
+                file: "flow.yaml",
+                parsed: places[2].imported,
+                imported: { line: 3, column: 1, offset: 14, lineText: "c: 3" },
+              },
+            ]);
+          });
+
+          test("at the end of the input, offset is the length in bytes and column is that of the last character", () => {
+            const doc = "a: [1, 2";
+            expect(thrown(doc).position).toEqual({ line: 1, column: 8, offset: 8, lineText: doc });
+            expect(Buffer.byteLength(doc)).toBe(8);
+          });
+
+          test("an error at the end of a document that ends in CRLF has no position", () => {
+            // The parser's location there is column 0 of the line after the last one, which is no place in the text:
+            // https://github.com/oven-sh/bun/pull/45554
+            expect(thrown("a: [1, 2\r\n")).toEqual({
+              message: "YAML Parse error: Unexpected token",
+              position: undefined,
+            });
+            expect(thrown("a: [1, 2\n").position).toEqual({ line: 1, column: 9, offset: 9, lineText: "a: [1, 2" });
+          });
         });
 
         test.todo("`<<:` merge preserves source property order", () => {

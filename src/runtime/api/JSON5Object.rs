@@ -38,7 +38,8 @@ pub(crate) fn stringify<'a>(
 
 pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
     // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
-    // defined and not set. What throws returns without reading `input` again.
+    // defined and not set. What throws returns without reading `input` again: the `position` of the error is from the
+    // log message's own copy of the line.
     let global = unsafe { heap.global() };
     super::with_text_format_source(global, input, b"input.json5", |bump, log, source| {
         let root =
@@ -49,14 +50,13 @@ pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
                     return Err(global.throw_stack_overflow());
                 }
                 Err(json5::ExternalError::SyntaxError) => {
-                    if !log.msgs.is_empty() {
-                        let first_msg = &log.msgs.get_mut()[0];
-                        return Err(global.throw_value(global.create_syntax_error_instance(
-                            format_args!(
-                                "JSON5 Parse error: {}",
-                                bstr::BStr::new(&first_msg.data.text),
-                            ),
-                        )));
+                    if let Some(first_msg) = log.msgs.get_mut().first() {
+                        return Err(super::throw_parse_syntax_error(
+                            global,
+                            "JSON5",
+                            first_msg,
+                            super::ParsePosition::Attach,
+                        ));
                     }
                     return Err(global.throw_value(global.create_syntax_error_instance(
                         format_args!("JSON5 Parse error: Unable to parse JSON5 string",),

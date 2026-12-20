@@ -7,7 +7,8 @@ use bun_parsers::json;
 
 pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
     // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
-    // defined and not set. What throws returns without reading `input` again.
+    // defined and not set. What throws returns without reading `input` again: the `position` of the error is from the
+    // log message's own copy of the line.
     let global = unsafe { heap.global() };
     // The parser is also the package manager's and the bundler's, so no code is this feature's alone and nothing stands in for this function where --trim removed the feature: it would run into what was removed with the others.
     if bun_removable_features::is_removed(bun_removable_features::Feature::Jsonc) {
@@ -42,12 +43,12 @@ pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
                         .find(|m| m.kind == bun_ast::Kind::Err)
                         .or_else(|| msgs.first());
                     if let Some(first_msg) = first_msg {
-                        return Err(global.throw_value(global.create_syntax_error_instance(
-                            format_args!(
-                                "JSONC Parse error: {}",
-                                bstr::BStr::new(&first_msg.data.text),
-                            ),
-                        )));
+                        return Err(super::throw_parse_syntax_error(
+                            global,
+                            "JSONC",
+                            first_msg,
+                            super::ParsePosition::Attach,
+                        ));
                     }
                     return Err(global.throw_value(global.create_syntax_error_instance(
                         format_args!("JSONC Parse error: Unable to parse JSONC string"),

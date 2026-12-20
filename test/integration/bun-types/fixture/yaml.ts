@@ -18,3 +18,10 @@ Bun.YAML.parse(new DataView(new ArrayBuffer(1)));
 Bun.YAML.parse(new Blob(["a: 1"]));
 // @ts-expect-error
 Bun.YAML.parse(1);
+
+try {
+  Bun.YAML.parse("a: [1, 2");
+} catch (error) {
+  const position = (error as { position?: Bun.ParseErrorPosition }).position;
+  expectType(position).is<Bun.ParseErrorPosition | undefined>();
+}

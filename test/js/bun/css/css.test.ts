@@ -10088,6 +10088,13 @@ describe("rules", () => {
             lowered("--c:C") + `@supports (color:oklch(0 0 0)){@container style(${either()}){.b{top:0}}}`,
           ],
         ]);
+        // A feature with a url() is not compared with the features that are there, so it is always added.
+        rows(old, [
+          [
+            "@container style((--c:url(a.png) oklch(60% .2 250)) or (--d:1)){.a{top:0}}",
+            `@container style((--c:url(a.png) oklch(60% .2 250)) or (--d:1) or (--c:url(a.png) ${oklchAs.lab})){.a{top:0}}`,
+          ],
+        ]);
         // Safari 15 has lab(), so the declaration has no @supports copy.
         stableRows({ safari: 15 << 16 }, [
           ["@container style(--c:C){.a{top:0}}", `@container style(${either()}){.a{top:0}}`],

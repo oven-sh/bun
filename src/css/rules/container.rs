@@ -200,12 +200,15 @@ impl<'bump> StyleQuery<'bump> {
                     }
                 }
                 for widest in added {
-                    if let Some(text) = Self::print(&widest, bump)
-                        && !printed.contains(&text)
-                    {
+                    // A value with a `url()` does not print here. It is not compared, so its
+                    // feature is also added to output that is minified again.
+                    if let Some(text) = Self::print(&widest, bump) {
+                        if printed.contains(&text) {
+                            continue;
+                        }
                         printed.insert(&text);
-                        conditions.push(Self::Feature(Box::new(Property::Custom(widest))));
                     }
+                    conditions.push(Self::Feature(Box::new(Property::Custom(widest))));
                 }
                 return;
             }

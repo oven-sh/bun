@@ -55,7 +55,12 @@ struct HttpThreadState {
 
 bun_jsc::impl_abort_handle_owner!(S3HttpDownloadStreamingTask, abort_handle, |this, _cause| {
     // SAFETY: trait contract — `this` is live (armed ⇒ not yet freed by `on_response`).
-    unsafe { (*this).abort() };
+    let this = unsafe { &*this };
+    this.abort();
+    // No other Thread can use its stream, so this one waits for the last update.
+    if VirtualMachine::get().is_ending_js_thread.get() && !this.is_cancelled.replace(true) {
+        this.poll_ref.ref_(bun_io::js_vm_ctx());
+    }
 });
 
 impl Taskable for S3HttpDownloadStreamingTask {

@@ -40,6 +40,7 @@ const cases = [
   "an abandoned rewrite wakes its Thread while that ends",
   "a Thread ends when its abandoned S3 writer is collected",
   "a download is aborted when its Thread ends",
+  "an S3 download fails before its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",
   "VMs are destroyed while their Threads have timers",

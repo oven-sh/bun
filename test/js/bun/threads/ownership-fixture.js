@@ -700,6 +700,20 @@ const cases = {
     });
   },
 
+  async "an S3 download fails before its Thread ends"() {
+    const start = controller => controller.enqueue(new Uint8Array(1 << 20));
+    using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });
+    const leaveUnread = () => {
+      const download = s3File(server).stream();
+      const pull = () => Bun.write(devNull, new Response(download));
+      return new Response(new ReadableStream({ pull }, { highWaterMark: 0 }));
+    };
+    const repeat = async () => {
+      for (let i = 0; i < 10; i++) await assert.rejects((await onThread(leaveUnread)).bytes(), { name: "S3Error" });
+    };
+    await Promise.all(Array.from({ length: 6 }, repeat));
+  },
+
   async "the listener of a Thread that has ended waits for a stack"() {
     const [controller, state] = [new AbortController(), { started: 0, failed: 0, isDone: 0, wasCalled: false }];
     await onThread(() => controller.signal.addEventListener("abort", () => (state.wasCalled = true)));

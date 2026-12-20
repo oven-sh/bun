@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/files-that-a-package-declares-free-of-side-effects-run-in-a-test-run.test.ts": {
+    "default": 2100,
+    "asan": 8400
+  },
   "aot/code-from-disk-behind-a-resolve-hook.test.ts": {
     "default": 4500,
     "asan": 18000

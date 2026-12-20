@@ -1,6 +1,6 @@
 // package.json says `"sideEffects": false`, and a file of the library imports another one by a statement that binds nothing: `import "./setup.mjs"`.
-// `bun build --compile` drops such a statement, so the executable never runs setup.mjs. A test run shows what the executable does.
-// `bun test`, which bundles nothing, runs setup.mjs.
+// `bun build --compile` drops such a statement, so the executable never runs setup.mjs.
+// A test run loads every file that `bun test` loads, with --aot as well: setup.mjs runs.
 //
 // Every form is a folder of one project, with a package.json of its own, and the project runs once in each way.
 // ID in a text is the folder's name: each line that is printed begins with it, and so does each global, because at default flags the test files share a realm.
@@ -74,19 +74,24 @@ const forms: Record<string, Record<string, string>> = {
   },
 };
 const dropped = ["made: 1 ready: undefined"];
+const loaded = ["setup runs", "made: 1 ready: true"];
 for (const [form, files] of Object.entries(forms)) {
   const id = add({ ...shared, ...files });
   test.concurrent(
-    `${form}, uncompiled and as an executable`,
+    `${form}: bun test loads the file, an executable leaves it out`,
     async () => {
-      expect(await seen(id, ["--isolate"])).toEqual(["setup runs", "made: 1 ready: true"]);
+      expect(await seen(id, ["--isolate"])).toEqual(loaded);
       expect(await runExecutable(id, [])).toEqual({ printed: dropped, exitCode: 0 });
       expect(await runExecutable(id, ["--aot"])).toEqual({ printed: dropped, exitCode: 0 });
     },
     240_000,
   );
   for (const [way, flags] of ways)
-    test.concurrent(`${form}, ${way}`, async () => expect(await seen(id, flags)).toEqual(dropped), 240_000);
+    test.concurrent(
+      `${form}: a test run loads the file, ${way}`,
+      async () => expect(await seen(id, flags)).toEqual(loaded),
+      240_000,
+    );
 }
 
 // An `export *` spells none of the names that it hands on, so such a statement stays: without it `made` is never initialized.

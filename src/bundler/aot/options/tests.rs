@@ -759,6 +759,20 @@ fn test_runner_follows_option() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn test_runs_ignore_declared_side_effects() {
+    for runs_tests in [false, true] {
+        let case = Case {
+            runs_tests,
+            ..Case::default()
+        };
+        let code = convert(case, |_| {}, |result, _| result.expect("options").code);
+        assert_eq!(code.ignores_declared_side_effects, runs_tests);
+        assert_eq!(code.loads_whole_barrels, runs_tests);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn entry_names_follow_root_and_not_compile_name() {
     let case = Case {
         entry_points: &[b"src/main.ts", b"src/workers/w.ts"],

@@ -377,7 +377,7 @@ bun compile ./app.ts --main-fields main --main-fields module
 
 ### `"sideEffects": false`
 
-This field tells bundlers that they can drop the package's files when nothing uses their exports. `bun run` ignores the field. `bun compile` follows it, for your own `package.json` too.
+This field tells bundlers that they can drop the package's files when nothing uses their exports. `bun run` and `bun test` ignore the field, with `--aot` too. `bun compile` follows it, for your own `package.json` too.
 
 ```ts
 import "polyfill"; // removed if polyfill has "sideEffects": false

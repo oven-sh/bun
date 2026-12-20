@@ -106,10 +106,15 @@ impl Mappings<'_> {
         let Some((&first, rest)) = self.text.split_first() else {
             return 0;
         };
-        let later: u32 = (self.text.iter().zip(rest))
-            .map(|(&before, &c)| u32::from(is_separator(before) & !is_separator(c)))
-            .sum();
-        usize::from(!is_separator(first)) + later as usize
+        // At most every other byte starts a segment, so a chunk's count fits a `u8`, which vectorizes best.
+        const CHUNK_LEN: usize = 256;
+        let mut count = usize::from(!is_separator(first));
+        for (before, chunk) in self.text.chunks(CHUNK_LEN).zip(rest.chunks(CHUNK_LEN)) {
+            let starts = (before.iter().zip(chunk))
+                .map(|(&before, &c)| u8::from(is_separator(before) & !is_separator(c)));
+            count += usize::from(starts.sum::<u8>());
+        }
+        count
     }
 
     /// What is not a base64 digit, the end of the text too, is read as a zero.

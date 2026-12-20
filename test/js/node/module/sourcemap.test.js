@@ -316,3 +316,8 @@ test.each([
   const map = new SourceMap({ sources: ["a.js"], mappings });
   expect([0, 2, 4].map(column => map.findEntry(0, column).originalLine)).toEqual(lines);
 });
+
+test("SourceMap reads a long run of the shortest segments", () => {
+  const map = new SourceMap({ sources: [], mappings: Buffer.alloc(2000, "C,").toString() + "C;" });
+  expect([1, 128, 129, 5000].map(column => map.findEntry(0, column).generatedColumn)).toEqual([1, 128, 129, 1001]);
+});

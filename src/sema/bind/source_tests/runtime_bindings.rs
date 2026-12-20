@@ -1593,6 +1593,56 @@ fn value_beside_exported_declaration_without_value() {
 }
 
 #[test]
+fn export_list_beside_declaration_without_value() {
+    for (path, declaration) in [
+        ("a.ts", "export namespace K { export type T = 1; }"),
+        ("a.ts", "export interface K {}"),
+        ("a.ts", "export type K = number;"),
+        ("a.ts", "export declare const K: number;"),
+        ("a.ts", "export declare function K(): void;"),
+        ("a.ts", "export declare class K {}"),
+        ("a.js", "/** @typedef {number} K */"),
+        ("a.js", "/** @typedef {number} K.T */"),
+    ] {
+        for list in [
+            "const f = 1; export { f as K };",
+            "export { f as K } from 'x';",
+            "export * as K from 'x';",
+        ] {
+            for text in [
+                format!("{declaration}\n{list}\nK;"),
+                format!("K;\n{list}\n{declaration}\nvar behind;"),
+            ] {
+                analyzed(path, &text, |s| {
+                    let listed = exported(s, s.workspace.atom("K"));
+                    assert!(!s.bound.has_runtime_value(listed), "{text}");
+                    assert_eq!(s.bound.binding_kind(listed), BindingKind::NoBinding);
+                    assert_eq!(s.binding("K", 0), Free, "{text}");
+                    for &declaration in s.bound.symbol(listed).decls.iter() {
+                        assert_eq!(s.bound.exported_variable(declaration), None, "{text}");
+                    }
+                });
+            }
+        }
+    }
+    // A list alone: no scope shows its symbol.
+    analyzed("a.ts", "const f = 1; export { f as K }; K;", |s| {
+        assert!(
+            s.bound
+                .has_runtime_value(exported(s, s.workspace.atom("K")))
+        );
+        assert_eq!(s.binding("K", 0), Free);
+    });
+    let made = "export namespace K { export const a = 1; } K;";
+    analyzed("a.ts", made, |s| {
+        assert!(
+            s.bound
+                .has_runtime_value(exported(s, s.workspace.atom("K")))
+        );
+    });
+}
+
+#[test]
 fn default_export_beside_export_under_its_name() {
     for text in [
         "export default class K {} export namespace K { export const t = 1; } K;",

@@ -539,6 +539,24 @@ pub(crate) fn copy_file_range(
     }
 }
 
+/// As [`copy_file_range`], but only the input has a place of its own: `out` is written at its file position.
+#[inline]
+pub fn copy_file_range_from(in_: i32, position: &mut i64, out: i32, len: usize) -> isize {
+    let off_out = core::ptr::null_mut::<i64>();
+    // SAFETY: the kernel validates the fds; `position` is live.
+    unsafe {
+        libc::syscall(
+            libc::SYS_copy_file_range,
+            in_,
+            &raw mut *position,
+            out,
+            off_out,
+            len,
+            0 as libc::c_long,
+        ) as isize
+    }
+}
+
 /// `pidfd_open(2)` — `Result` shape (caller maps to `bun_sys::Error`).
 #[inline]
 pub(crate) fn pidfd_open(pid: i32, flags: u32) -> Result<Fd, i32> {

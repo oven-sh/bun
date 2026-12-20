@@ -486,12 +486,12 @@ impl<R, E, C> Pipeline<R, E, C> {
         })
     }
 
-    pub fn on_portal_suspended(&mut self) -> Result<OnSuspended<'_, R>, AnyPostgresError> {
-        if self.written == 0 {
-            return Err(AnyPostgresError::UnexpectedMessage);
-        }
-        let head = self.head_mut()?;
-        Ok(match head.portal {
+    /// A PortalSuspended that no open portal explains is skipped, as every message that answers nothing is.
+    pub fn on_portal_suspended(&mut self) -> OnSuspended<'_, R> {
+        let Some(head) = self.queue.front_mut() else {
+            return OnSuspended::Nothing;
+        };
+        match head.portal {
             Portal::Synced => OnSuspended::Nothing,
             Portal::Open if !head.is_rejected() => {
                 head.stage = Stage::Suspended;
@@ -502,7 +502,7 @@ impl<R, E, C> Pipeline<R, E, C> {
                 head.stage = Stage::Answered;
                 OnSuspended::Close
             }
-        })
+        }
     }
 
     /// `true`: the host writes the next Execute of the portal.

@@ -995,6 +995,60 @@ declare module "bun" {
       writable(): WritableStream<string | NodeJS.TypedArray | DataView | ArrayBufferLike>;
 
       /**
+       * Reads the result in batches of `rows` rows (default 1), each when the
+       * batch before it is dealt with. Bun does not keep the rows of a batch,
+       * so a result of any size fits in memory.
+       *
+       * Without a callback it returns an async iterable, and the query starts
+       * at the first `next()`. To stop early, leave the `for await` loop: the
+       * `break` resolves when the connection can run the next query.
+       *
+       * Call it before the query starts. The last batch of a result can have
+       * fewer rows, and an empty result has no batch.
+       *
+       * - PostgreSQL: the server sends a batch when Bun asks for it. The query
+       *   uses the extended protocol, so it is one statement.
+       * - MySQL: the server sends the whole result, and Bun stops reading the
+       *   socket while no batch is asked for. A server that cannot send for
+       *   longer than its `net_write_timeout` closes the connection. Outside
+       *   a transaction or a reserved connection, stopping early can close the
+       *   connection, and the pool opens another one when it needs it. Inside
+       *   one, Bun reads and drops the rest of the result first.
+       * - SQLite: the statement stays on the last row of a batch.
+       *
+       * Until the query settles, its connection runs nothing else.
+       *
+       * @example
+       * ```ts
+       * for await (const rows of sql`SELECT * FROM events`.cursor(500)) {
+       *   await upload(rows);
+       * }
+       * ```
+       */
+      cursor(rows?: number): AsyncIterable<T>;
+
+      /**
+       * Reads the result in batches of `rows` rows (default 1) and gives each
+       * one to `fn`. Bun awaits what `fn` returns before it reads the next
+       * batch. See the overload without a callback.
+       *
+       * The query resolves to an array without rows that has the
+       * {@link ResultMetadata}, once `fn` has dealt with the last batch.
+       * `count` is the number of rows that `fn` got. To stop early, return
+       * {@link SQL.CLOSE}. If `fn` throws, the query rejects with that error.
+       *
+       * @example
+       * ```ts
+       * await sql`SELECT * FROM events`.cursor(500, async rows => {
+       *   await upload(rows);
+       *   if (enough()) return sql.CLOSE;
+       * });
+       * ```
+       */
+      cursor(fn: (rows: T) => unknown): Query<T>;
+      cursor(rows: number, fn: (rows: T) => unknown): Query<T>;
+
+      /**
        * Starts executing the query. Queries are lazy: they only run when
        * awaited or executed with this method.
        */
@@ -1192,6 +1246,17 @@ declare module "bun" {
      * prints `[REDACTED]` for the password and the TLS key.
      */
     options: Bun.__internal.DistributedMerge<SQL.Options>;
+
+    /**
+     * What the callback of {@link SQL.Query.cursor} returns to read no more
+     * rows. Every client has it: `sql.CLOSE`, and `tx.CLOSE` in a transaction.
+     */
+    static readonly CLOSE: unique symbol;
+    readonly CLOSE: typeof SQL.CLOSE;
+
+    /** The same value as {@link SQL.CLOSE} */
+    static readonly END: typeof SQL.CLOSE;
+    readonly END: typeof SQL.CLOSE;
 
     /**
      * Commits a distributed transaction, also known as a prepared transaction

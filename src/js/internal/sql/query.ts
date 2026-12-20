@@ -482,7 +482,8 @@ class Cursor {
   end(result: SQLResultArray | null) {
     this.result = result;
     this.ended = true;
-    if (!this.busy) {
+    // What a consumer that was told to leave makes of its last batch is not waited for.
+    if (!this.busy || this.closed) {
       this.#settle();
     }
   }
@@ -596,7 +597,9 @@ class CursorIterator {
       return PublicPromise.$resolve({ value: undefined, done: true });
     }
     if (cursor.waiting !== null) {
-      return PublicPromise.$reject($ERR_INVALID_STATE("next() was called before the batch of the call before it arrived"));
+      return PublicPromise.$reject(
+        $ERR_INVALID_STATE("next() was called before the batch of the call before it arrived"),
+      );
     }
     const waiting = (cursor.waiting = PublicPromise.withResolvers());
     const release = cursor.release;

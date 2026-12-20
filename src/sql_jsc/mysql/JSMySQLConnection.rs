@@ -733,12 +733,10 @@ impl JSMySQLConnection {
         if self.is_reading.get() || !self.is_active() {
             return;
         }
-        {
-            let _loop_guard = self.event_loop().enter_scope();
-            self.ensure_js_value_is_alive();
-            self.read(b"");
-            self.retire_if_idle();
-        }
+        let _entered = self.entered_from_js();
+        self.ensure_js_value_is_alive();
+        self.read(b"");
+        self.retire_if_idle();
         self.on_queue_changed();
     }
 

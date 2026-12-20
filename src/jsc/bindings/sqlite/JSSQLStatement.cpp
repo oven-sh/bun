@@ -2267,7 +2267,7 @@ static JSC::EncodedJSValue stepArrayIterator(JSC::JSGlobalObject* lexicalGlobalO
     arguments.ensureCapacity(columnCount);
     for (int i = 0; i < columnCount; i++) {
         Bun::SqliteColumn column { stmt, i };
-        JSValue value = raw ? toJSAsBuffer(vm, lexicalGlobalObject, column)
+        JSValue value = raw           ? toJSAsBuffer(vm, lexicalGlobalObject, column)
             : castedThis->useBigInt64 ? toJS<true, Bun::SqliteColumn>(vm, lexicalGlobalObject, column)
                                       : toJS<false, Bun::SqliteColumn>(vm, lexicalGlobalObject, column);
         RETURN_IF_EXCEPTION(scope, {});

@@ -183,7 +183,9 @@ class SQLiteQueryHandle implements BaseQueryHandle<Database> {
         const runCount = this.runCount;
         if (runCount !== -1) {
           row =
-            mode === SQLQueryResultMode.objects ? native.iterateNext(runCount) : native.$iterateArrayNext(runCount, raw);
+            mode === SQLQueryResultMode.objects
+              ? native.iterateNext(runCount)
+              : native.$iterateArrayNext(runCount, raw);
         } else {
           // A Statement without parameters ignores its arguments.
           const bindings = stmt.paramsCount > 0 ? [values] : undefined;
@@ -195,11 +197,11 @@ class SQLiteQueryHandle implements BaseQueryHandle<Database> {
           break;
         }
         $putByValDirect(batch, length++, row);
+        this.read++;
       }
     } catch (err) {
       return this.cursorFailed(err);
     }
-    this.read += batch.length;
     if (batch.length > 0) {
       cursor.batch(batch);
     }

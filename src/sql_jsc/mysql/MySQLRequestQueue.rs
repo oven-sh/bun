@@ -56,8 +56,7 @@ impl MySQLRequestQueue {
     pub(crate) fn is_waiting_to_write(&self) -> bool {
         let written = self.written.get();
         self.requests.get().get(written).is_some_and(|request| {
-            request.is_pending()
-                && (written == 0 || (Self::can_pipeline() && !request.is_cursor()))
+            request.is_pending() && (written == 0 || (Self::can_pipeline() && !request.is_cursor()))
         })
     }
 

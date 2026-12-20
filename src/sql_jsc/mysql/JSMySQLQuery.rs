@@ -437,10 +437,7 @@ impl JSMySQLQuery {
 
     pub fn cursor_read(&self, _: &mut JsScope<'_>, rows: u32) {
         if let Cursor::Open { held, .. } = self.cursor.get() {
-            self.cursor.set(Cursor::Open {
-                wanted: rows,
-                held,
-            });
+            self.cursor.set(Cursor::Open { wanted: rows, held });
             self.ask_connection();
         }
     }

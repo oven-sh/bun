@@ -1477,7 +1477,7 @@ impl PostgresSQLConnection {
             b'3' => reader.eat_message(&protocol::CLOSE_COMPLETE)?,
             b's' => {
                 reader.eat_message(&protocol::PORTAL_SUSPENDED)?;
-                self.on_portal_suspended()?;
+                self.on_portal_suspended();
             }
             b't' => {
                 let types = protocol::ParameterDescription::decode_internal(reader)?.parameters;
@@ -1609,14 +1609,12 @@ impl PostgresSQLConnection {
         Ok(())
     }
 
-    fn on_portal_suspended(&self) -> Result<(), AnyPostgresError> {
-        let deliver = self.pipeline.with_mut(|it| {
-            it.on_portal_suspended().map(|suspended| match suspended {
-                OnSuspended::Deliver(request) => Some(Some(request.clone())),
-                OnSuspended::Close => Some(None),
-                OnSuspended::Nothing => None,
-            })
-        })?;
+    fn on_portal_suspended(&self) {
+        let deliver = self.pipeline.with_mut(|it| match it.on_portal_suspended() {
+            OnSuspended::Deliver(request) => Some(Some(request.clone())),
+            OnSuspended::Close => Some(None),
+            OnSuspended::Nothing => None,
+        });
         match deliver {
             Some(Some(request)) => {
                 self.update_flags(|f| f.insert(ConnectionFlags::PORTAL_SUSPENDED));
@@ -1625,7 +1623,6 @@ impl PostgresSQLConnection {
             Some(None) => self.end_portal(true),
             None => {}
         }
-        Ok(())
     }
 
     fn on_ready_for_query(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {

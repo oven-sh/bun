@@ -2,7 +2,8 @@ use bun_ptr::RefPtr;
 use bun_sql::postgres::AnyPostgresError as Error;
 use bun_sql::postgres::handshake::{ChannelBinding, ConnectionStrings, Handshake, Phase};
 use bun_sql::postgres::pipeline::{
-    self, Cached, ErrorKind, MAX_PIPELINE_SIZE, OnCancel, OnError, Protocol, Step,
+    self, Cached, ErrorKind, MAX_PIPELINE_SIZE, OnCancel, OnClose, OnError, OnSuspended, Protocol,
+    Step,
 };
 use bun_sql::shared::SSLMode;
 
@@ -601,6 +602,127 @@ mod requests {
         let _ = push_simple(&mut pipeline, 'b');
         error(&mut pipeline, Canceled);
         assert_eq!(advance(&mut pipeline), [('b', Never)]);
+    }
+
+    fn push_portal(pipeline: &mut Pipeline, name: char, statement: &Statement) -> Turn {
+        let protocol = Protocol::Extended {
+            describe_first: !statement.declared.is_empty(),
+            portal: true,
+        };
+        pipeline.push(name, statement.clone(), protocol)
+    }
+
+    /// A portal whose first Execute was answered with PortalSuspended.
+    fn suspended() -> (Pipeline, Statement, Turn) {
+        let (mut pipeline, statement) = prepared(true);
+        let portal = push_portal(&mut pipeline, 'p', &statement);
+        assert_eq!(advance(&mut pipeline), [('p', Bind)]);
+        read(&mut pipeline, &[BindComplete]);
+        let delivered = pipeline.on_portal_suspended();
+        assert!(matches!(delivered, OnSuspended::Deliver(&'p')));
+        (pipeline, statement, portal)
+    }
+
+    #[test]
+    fn a_portal_is_written_alone() {
+        let (mut pipeline, statement) = prepared(true);
+        let _ = push(&mut pipeline, 'a', &statement);
+        let portal = push_portal(&mut pipeline, 'p', &statement);
+        let _ = push(&mut pipeline, 'b', &statement);
+        // Not behind a request whose answer is still to come, and nothing behind it.
+        assert_eq!(advance(&mut pipeline), [('a', Bind)]);
+        read(&mut pipeline, EXECUTED);
+        assert_eq!(ready(&mut pipeline), Some('a'));
+        assert_eq!(advance(&mut pipeline), [('p', Bind)]);
+
+        read(&mut pipeline, &[BindComplete]);
+        assert!(matches!(
+            pipeline.on_portal_suspended(),
+            OnSuspended::Deliver(&'p')
+        ));
+        assert_eq!(ready(&mut pipeline), None, "it answers nothing");
+        assert_eq!(advance(&mut pipeline), []);
+        assert!(pipeline.resume_portal(portal) && !pipeline.resume_portal(portal));
+
+        read(&mut pipeline, &[CommandComplete]);
+        assert!(pipeline.sync_portal(portal) && !pipeline.sync_portal(portal));
+        assert_eq!(advance(&mut pipeline), []);
+        assert_eq!(ready(&mut pipeline), Some('p'));
+        assert_eq!(advance(&mut pipeline), [('b', Bind)]);
+    }
+
+    #[test]
+    fn a_portal_that_is_closed_ends_as_one_that_was_answered() {
+        let (mut pipeline, _, portal) = suspended();
+        assert!(matches!(pipeline.close_portal(portal), OnClose::Now));
+        // The host wrote the Sync with the Close.
+        assert!(matches!(pipeline.close_portal(portal), OnClose::Nothing));
+        assert!(!pipeline.sync_portal(portal) && !pipeline.resume_portal(portal));
+        assert!(pipeline.live(portal).is_some());
+        assert_eq!(ready(&mut pipeline), Some('p'));
+
+        // While an Execute is under way, the Close waits for its answer.
+        let (mut pipeline, _, portal) = suspended();
+        assert!(pipeline.resume_portal(portal));
+        assert!(matches!(pipeline.close_portal(portal), OnClose::Later));
+        assert!(matches!(pipeline.on_portal_suspended(), OnSuspended::Close));
+        assert!(!pipeline.sync_portal(portal));
+        assert_eq!(ready(&mut pipeline), Some('p'));
+
+        let (mut pipeline, statement) = prepared(true);
+        let _ = push(&mut pipeline, 'a', &statement);
+        let portal = push_portal(&mut pipeline, 'p', &statement);
+        advance(&mut pipeline);
+        assert!(matches!(pipeline.close_portal(portal), OnClose::Unwritten));
+    }
+
+    #[test]
+    fn every_end_of_a_portal_owes_one_sync() {
+        // An error of the server.
+        let (mut pipeline, _, portal) = suspended();
+        assert!(pipeline.resume_portal(portal));
+        assert!(matches!(
+            error(&mut pipeline, Other),
+            OnError::Fail {
+                keep_error: true,
+                ..
+            }
+        ));
+        assert!(pipeline.sync_portal(portal) && !pipeline.sync_portal(portal));
+        assert_eq!(ready(&mut pipeline), Some('p'));
+
+        // A request that the host rejects, and a PortalSuspended that arrives after it.
+        let (mut pipeline, _, portal) = suspended();
+        assert!(pipeline.resume_portal(portal));
+        assert!(pipeline.reject(portal).is_some());
+        assert!(pipeline.sync_portal(portal));
+        assert!(matches!(
+            pipeline.on_portal_suspended(),
+            OnSuspended::Nothing
+        ));
+        assert_eq!(ready(&mut pipeline), Some('p'));
+
+        // A stale statement: the retry is a new batch, which owes its own.
+        let (mut pipeline, statement) = prepared(true);
+        let portal = push_portal(&mut pipeline, 'p', &statement);
+        advance(&mut pipeline);
+        let outcome = error(&mut pipeline, StaleStatement);
+        assert!(matches!(outcome, OnError::Retry { cancelled: false }));
+        assert!(pipeline.sync_portal(portal));
+        assert_eq!(ready(&mut pipeline), None);
+        assert_eq!(advance(&mut pipeline), [('p', ParseBind)]);
+        assert!(pipeline.sync_portal(portal));
+
+        // Only the request at the head, and no request that is not a portal.
+        let (mut pipeline, statement) = prepared(true);
+        let request = push(&mut pipeline, 'a', &statement);
+        let behind = push(&mut pipeline, 'b', &statement);
+        advance(&mut pipeline);
+        assert!(!pipeline.sync_portal(request) && !pipeline.sync_portal(behind));
+        assert!(matches!(
+            pipeline.on_portal_suspended(),
+            OnSuspended::Nothing
+        ));
     }
 
     #[test]

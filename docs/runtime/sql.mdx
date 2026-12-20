@@ -45,6 +45,7 @@ const sqliteResults = await sqlite`
 - Automatic configuration with environment variables
 - PostgreSQL `LISTEN` / `NOTIFY`
 - PostgreSQL `COPY` as web streams
+- Cursors, to read a large result in batches
 
 ---
 
@@ -1601,6 +1602,45 @@ const { count } = await query; // 2
 - Bun aborts a stream that is still open when its transaction, savepoint or reservation ends. Nothing of the `COPY` is stored, and `sql.begin` rolls back and rejects with the error of the `COPY`. Await `writer.close()` or `pipeTo()`, or read the stream to its end, before the callback returns or you call `release()`.
 - `query.cancel()`, `reader.cancel()` and leaving a `for await` loop end the `COPY`.
 - For Node.js streams, wrap them with `Readable.fromWeb()` and `Writable.fromWeb()`.
+
+---
+
+## Cursors
+
+`await query` keeps every row of the result in memory. `query.cursor(rows)` reads `rows` rows at a time (default 1), and reads the next batch only when you are done with the one before it.
+
+```ts
+for await (const rows of sql`SELECT * FROM events ORDER BY id`.cursor(500)) {
+  await upload(rows); // an array of up to 500 rows
+}
+```
+
+With a callback, the query is still a promise. Bun awaits the callback before it reads the next batch:
+
+```ts
+const { count } = await sql`SELECT * FROM events`.cursor(500, async rows => {
+  await upload(rows);
+  if (enough()) return sql.CLOSE; // read no more rows
+});
+```
+
+To stop early, leave the `for await` loop or return `sql.CLOSE` (also `sql.END`) from the callback. The `break` resolves when the connection can run the next query. If the callback throws, the query rejects with that error.
+
+- Call `cursor()` before the query starts. `.values()` and `.raw()` work with it.
+- The last batch of a result can have fewer rows. An empty result has no batch. With a callback, the query resolves to an array without rows that has the [result metadata](#result-metadata), and `count` is the number of rows the callback got.
+- The query has a connection for itself until it settles, also outside a transaction. A pool with `max: 1` runs nothing else meanwhile.
+- A cursor that is still open when its transaction, savepoint or reservation ends is closed. `sql.begin` rolls back and rejects with `ERR_POSTGRES_QUERY_CANCELLED` (or the `MYSQL` / `SQLITE` code). Read the cursor to its end, or leave the loop, before the callback returns.
+- An iterator that you drop without a `break` or `return()` keeps its connection until the garbage collector finds it.
+
+How each database limits memory:
+
+| Database   | What happens between batches                                                                                                                                                                                                                                                            |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PostgreSQL | The server sends a batch when Bun asks for it, one round trip for each batch. The query uses the extended protocol, so a text of several statements fails with `errno` `"42601"`. The server plans it without parallel workers.                                                         |
+| MySQL      | The server sends the whole result. Bun stops reading the socket while you have not asked for a batch, and the server waits. If it waits longer than its `net_write_timeout` (60 seconds by default), it closes the connection and the query rejects with `ERR_MYSQL_CONNECTION_CLOSED`. |
+| SQLite     | The statement stays on the last row of the batch. A write statement keeps its lock until the cursor ends.                                                                                                                                                                               |
+
+MySQL cannot stop a result that the server has started to send. When you stop early outside a transaction or a reserved connection, Bun reads and drops up to 1 MB of what is left, then closes the connection, and the pool opens another one when it needs it. Inside a transaction or on a reserved connection, Bun reads and drops the rest of the result, because the connection has to stay. Add a `LIMIT` when you know how many rows you need.
 
 ---
 

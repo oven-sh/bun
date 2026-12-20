@@ -1,0 +1,535 @@
+// query.cursor() on PostgreSQL: a portal that is read one Execute at a time. See sql-cursor.test.ts for what every
+// adapter does. The first tests are the cursor tests of the `postgres` package, under their names.
+import { SQL } from "bun";
+import { describe, expect, test } from "bun:test";
+import { describeWithContainer } from "harness";
+import {
+  pgBindComplete,
+  pgCloseComplete,
+  pgCommandComplete,
+  pgDataRow,
+  pgErrorResponse,
+  pgMockServer,
+  pgParameterDescription,
+  pgParseComplete,
+  pgRaw,
+  pgReadyForQuery,
+  pgRowDescription,
+} from "./wire-frames";
+
+const outcome = (promise: PromiseLike<unknown>) =>
+  promise.then(
+    () => "fulfilled",
+    e => e,
+  );
+/** The batch, the end of the iteration or the error. */
+const next = (iterator: AsyncIterator<unknown>): Promise<any> =>
+  iterator.next().then(
+    batch => batch,
+    e => e,
+  );
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+type Container = { host: string; port: number; ready: Promise<void> };
+
+describeWithContainer("postgres", { image: "postgres_plain", concurrent: true }, (container: Container) => {
+  const connect = async (options: Bun.SQL.Options = {}) => {
+    await container.ready;
+    return new SQL(`postgres://bun_sql_test@${container.host}:${container.port}/bun_sql_test`, {
+      max: 1,
+      ...options,
+    });
+  };
+  const pidOf = async (sql: SQL) => (await sql`select pg_backend_pid() as pid`)[0].pid as number;
+
+  describe.each([
+    ["named statements", {}],
+    ["prepare: false", { prepare: false }],
+  ] as [string, Bun.SQL.Options][])("%s", (_, options) => {
+    test("Cursor", async () => {
+      await using sql = await connect(options);
+      const order: string[] = [];
+      await sql`select 1 as x union select 2 as x`.cursor(async ([x]) => {
+        order.push(x.x + "a");
+        await tick();
+        order.push(x.x + "b");
+      });
+      expect(order.join("")).toBe("1a1b2a2b");
+    });
+
+    test("Unsafe cursor", async () => {
+      await using sql = await connect(options);
+      const order: string[] = [];
+      await sql.unsafe("select 1 as x union select 2 as x").cursor(async ([x]) => {
+        order.push(x.x + "a");
+        await tick();
+        order.push(x.x + "b");
+      });
+      expect(order.join("")).toBe("1a1b2a2b");
+    });
+
+    test.each([
+      ["Cursor custom n", 10, "10,10"],
+      ["Cursor custom with rest n", 11, "11,9"],
+      ["Cursor custom with less results than batch size", 21, "20"],
+    ])("%s", async (_, rows, sizes) => {
+      await using sql = await connect(options);
+      // The first run prepares the statement, the second finds it prepared.
+      for (let run = 0; run < 2; run++) {
+        const order: number[] = [];
+        await sql`select * from generate_series(1,20)`.cursor(rows, async x => {
+          order.push(x.length);
+        });
+        expect(order.join(",")).toBe(sizes);
+      }
+    });
+
+    test("Cursor cancel", async () => {
+      await using sql = await connect(options);
+      let result;
+      await sql`select * from generate_series(1,10) as x`.cursor(async ([{ x }]) => {
+        result = x;
+        return sql.CLOSE;
+      });
+      expect(result).toBe(1);
+    });
+
+    test("Cursor throw", async () => {
+      await using sql = await connect(options);
+      const order: string[] = [];
+      await sql`select 1 as x union select 2 as x`
+        .cursor(async ([x]) => {
+          order.push(x.x + "a");
+          await tick();
+          throw new Error("watty");
+        })
+        .catch(() => order.push("err"));
+      expect(order.join("")).toBe("1aerr");
+    });
+
+    test("Cursor error", async () => {
+      await using sql = await connect(options);
+      expect(await outcome(sql`wat`.cursor(() => {}))).toMatchObject({ errno: "42601" });
+    });
+
+    test("Multiple Cursors", async () => {
+      await using sql = await connect(options);
+      const result: number[] = [];
+      await sql.begin(async sql => [
+        await sql`select 1 as cursor, x from generate_series(1,4) as x`.cursor(async ([row]) => {
+          result.push(row.x);
+          await tick();
+        }),
+        await sql`select 2 as cursor, x from generate_series(101,104) as x`.cursor(async ([row]) => {
+          result.push(row.x);
+          await tick();
+        }),
+      ]);
+      expect(result.join(",")).toBe("1,2,3,4,101,102,103,104");
+    });
+
+    test("Cursor as async iterator", async () => {
+      await using sql = await connect(options);
+      const order: string[] = [];
+      for await (const [x] of sql`select generate_series(1,2) as x`.cursor()) {
+        order.push(x.x + "a");
+        await tick();
+        order.push(x.x + "b");
+      }
+      expect(order.join("")).toBe("1a1b2a2b");
+    });
+
+    test("Cursor as async iterator with break", async () => {
+      await using sql = await connect(options);
+      const order: string[] = [];
+      for await (const xs of sql`select generate_series(1,2) as x`.cursor()) {
+        order.push(xs[0].x + "a");
+        await tick();
+        order.push(xs[0].x + "b");
+        break;
+      }
+      expect(order.join("")).toBe("1a1b");
+    });
+
+    test("Async Iterator Unsafe cursor", async () => {
+      await using sql = await connect(options);
+      const order: string[] = [];
+      for await (const [x] of sql.unsafe("select 1 as x union select 2 as x").cursor()) {
+        order.push(x.x + "a");
+        await tick();
+        order.push(x.x + "b");
+      }
+      expect(order.join("")).toBe("1a1b2a2b");
+    });
+
+    test.each([
+      ["Async Iterator Cursor custom n", 10, "10,10"],
+      ["Async Iterator Cursor custom with rest n", 11, "11,9"],
+      ["Async Iterator Cursor custom with less results than batch size", 21, "20"],
+    ])("%s", async (_, rows, sizes) => {
+      await using sql = await connect(options);
+      const order: number[] = [];
+      for await (const x of sql`select * from generate_series(1,20)`.cursor(rows)) order.push(x.length);
+      expect(order.join(",")).toBe(sizes);
+    });
+
+    test("after a break at the first row of a large result, the same backend runs the next query", async () => {
+      await using sql = await connect(options);
+      const before = await pidOf(sql);
+      const seen: number[] = [];
+      for await (const [row] of sql`select generate_series(1, 100000000) as x`.cursor()) {
+        seen.push(row.x);
+        if (row.x === 3) break;
+      }
+      expect(seen).toEqual([1, 2, 3]);
+      expect(await sql`select 42 as x, pg_backend_pid() as pid`).toEqual([{ x: 42, pid: before }]);
+    });
+
+    test("after the callback throws, the next query gets only its own rows", async () => {
+      await using sql = await connect(options);
+      const thrown = new Error("watty");
+      const failed = sql`select x from generate_series(1, 10) as x`.cursor(2, () => {
+        throw thrown;
+      });
+      expect(await Promise.all([outcome(failed), sql`select 42 as x`])).toEqual([thrown, [{ x: 42 }]]);
+    });
+
+    test("an error of the server in the middle of the result rejects the query, and the connection goes on", async () => {
+      await using sql = await connect(options);
+      const before = await pidOf(sql);
+      const sizes: number[] = [];
+      const failed = sql`select 1 / (25 - x) as y from generate_series(1, 100) as x`.cursor(10, rows => {
+        sizes.push(rows.length);
+      });
+      expect(await outcome(failed)).toMatchObject({ errno: "22012" });
+      expect(sizes).toEqual([10, 10]);
+      expect(await sql`select 42 as x, pg_backend_pid() as pid`).toEqual([{ x: 42, pid: before }]);
+
+      // Also in a transaction, which it aborts.
+      const inside = sql.begin(async tx => {
+        for await (const _ of tx`select 1 / (3 - x) as y from generate_series(1, 5) as x`.cursor());
+      });
+      expect(await outcome(inside)).toMatchObject({ errno: "22012" });
+      expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
+    });
+
+    test("parameters, .values() and .raw()", async () => {
+      await using sql = await connect(options);
+      const batches: unknown[] = [];
+      for await (const rows of sql`select x from generate_series(1, ${7}::int) as x where x = any(${[1, 3, 5]}::int[])`.cursor(
+        2,
+      )) {
+        batches.push(rows.map(row => row.x));
+      }
+      for await (const rows of sql`select x, x * 2 from generate_series(1, 3) as x`.values().cursor(2)) {
+        batches.push([...rows]);
+      }
+      for await (const rows of sql`select 'ab' as a`.raw().cursor()) batches.push([...rows]);
+      expect(batches).toEqual([
+        [1, 3],
+        [5],
+        [
+          [1, 2],
+          [2, 4],
+        ],
+        [[3, 6]],
+        [[new Uint8Array([0x61, 0x62])]],
+      ]);
+    });
+
+    test("a statement that returns no rows runs once, and the query has its count", async () => {
+      await using sql = await connect(options);
+      await sql`create temporary table cursor_written (x int)`;
+      let calls = 0;
+      const inserted = await sql`insert into cursor_written select generate_series(1, 5)`.cursor(() => void calls++);
+      expect({ calls, count: inserted.count, command: inserted.command, rows: [...inserted] }).toEqual({
+        calls: 0,
+        count: 5,
+        command: "INSERT",
+        rows: [],
+      });
+      const returned: number[] = [];
+      const updated = await sql`update cursor_written set x = x + 1 returning x`.cursor(2, rows => {
+        returned.push(rows.length);
+      });
+      expect({ returned, count: updated.count, command: updated.command }).toEqual({
+        returned: [2, 2, 1],
+        count: 5,
+        command: "UPDATE",
+      });
+      expect(await sql`select sum(x)::int as sum from cursor_written`).toEqual([{ sum: 20 }]);
+    });
+
+    test("cancel() ends a cursor whose portal waits, and one whose batch is under way", async () => {
+      await using sql = await connect(options);
+      const before = await pidOf(sql);
+      let calls = 0;
+      const waiting = sql`select x from generate_series(1, 100000) as x`.cursor(100, () => {
+        calls++;
+        waiting.cancel();
+      });
+      expect(await outcome(waiting)).toMatchObject({ code: "ERR_POSTGRES_QUERY_CANCELLED" });
+      expect(calls).toBe(1);
+      expect(await sql`select 42 as x, pg_backend_pid() as pid`).toEqual([{ x: 42, pid: before }]);
+
+      const running = sql`select pg_sleep(30), x from generate_series(1, 2) as x`.cursor(() => {});
+      running.execute();
+      await using monitor = await connect();
+      while (
+        (await monitor`select 1 from pg_stat_activity where pid = ${before} and wait_event = 'PgSleep'`).length === 0
+      );
+      running.cancel();
+      expect(await outcome(running)).toMatchObject({ code: "ERR_POSTGRES_QUERY_CANCELLED" });
+      expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
+    });
+
+    test("a cursor that is open when its transaction ends is closed, and the transaction rolls back", async () => {
+      await using sql = await connect(options);
+      let iterator!: AsyncIterator<any[]>;
+      const transaction = sql.begin(async tx => {
+        iterator = tx`select x from generate_series(1, 100) as x`.cursor()[Symbol.asyncIterator]();
+        await iterator.next();
+      });
+      const expected = { code: "ERR_POSTGRES_QUERY_CANCELLED", message: "the transaction ended before the cursor did" };
+      expect(await outcome(transaction)).toMatchObject(expected);
+      expect(await next(iterator)).toMatchObject(expected);
+      expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
+    });
+
+    test("queries around a cursor on one connection are answered in their order", async () => {
+      await using sql = await connect(options);
+      await using reserved = await sql.reserve();
+      await reserved`select 1`;
+      const order: string[] = [];
+      const note = (name: string) => () => void order.push(name);
+      const before = reserved`select 1 as x`.then(note("before"));
+      const cursor = reserved`select x from generate_series(1, 3) as x`.cursor(note("batch")).then(note("cursor"));
+      const after = reserved`select 2 as x`.then(note("after"));
+      await Promise.all([before, cursor, after]);
+      expect(order).toEqual(["before", "batch", "batch", "batch", "cursor", "after"]);
+    });
+  });
+
+  test("a backend that is terminated in the middle of the result rejects the iterator", async () => {
+    await using sql = await connect({ max: 2 });
+    await using reserved = await sql.reserve();
+    const pid = await pidOf(reserved);
+    const iterator = reserved`select generate_series(1, 100000000) as x`.cursor(10)[Symbol.asyncIterator]();
+    expect((await iterator.next()).value.length).toBe(10);
+    await sql`select pg_terminate_backend(${pid})`;
+    expect(await next(iterator)).toMatchObject({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "57P01" });
+  });
+
+  test("a cursor uses the extended protocol: a text of several statements and a COPY are refused", async () => {
+    await using sql = await connect();
+    expect(await outcome(sql.unsafe("select 1; select 2").cursor(() => {}))).toMatchObject({ errno: "42601" });
+    expect(
+      await outcome(
+        sql
+          .unsafe("select 1; select 2")
+          .cursor(() => {})
+          .simple(),
+      ),
+    ).toMatchObject({ errno: "42601" });
+    expect(await outcome(sql`copy (select 1) to stdout`.cursor(() => {}))).toMatchObject({
+      code: "ERR_POSTGRES_COPY_NOT_SUPPORTED",
+    });
+    expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
+  });
+
+  test("two pooled cursors have a connection each, and a third query waits for one of them", async () => {
+    await using sql = await connect({ max: 2 });
+    const first = sql`select x from generate_series(1, 4) as x`.cursor(2)[Symbol.asyncIterator]();
+    const second = sql`select x from generate_series(1, 4) as x`.cursor(2)[Symbol.asyncIterator]();
+    expect([(await first.next()).value.length, (await second.next()).value.length]).toEqual([2, 2]);
+
+    let settled = false;
+    const third = sql`select 42 as x`.then(rows => ((settled = true), rows));
+    // A round trip on each connection: the third query would have been answered behind either batch.
+    expect([(await first.next()).value.length, (await second.next()).value.length]).toEqual([2, 2]);
+    expect(settled).toBe(false);
+
+    expect(await first.next()).toEqual({ value: undefined, done: true });
+    expect(await third).toEqual([{ x: 42 }]);
+    expect(await second.return!()).toEqual({ value: undefined, done: true });
+  });
+
+  test("next() rejects while the batch of the call before it has not arrived", async () => {
+    await using sql = await connect();
+    const iterator = sql`select x from generate_series(1, 3) as x`.cursor()[Symbol.asyncIterator]();
+    const first = iterator.next();
+    expect(await next(iterator)).toMatchObject({ code: "ERR_INVALID_STATE" });
+    expect((await first).value).toEqual([{ x: 1 }]);
+    expect(await iterator.return!()).toEqual({ value: undefined, done: true });
+    expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
+  });
+
+  test("an iterator that is dropped gives its connection back when it is collected", async () => {
+    await using sql = await connect();
+    await (async () => {
+      const iterator = sql`select generate_series(1, 100000000) as x`.cursor()[Symbol.asyncIterator]();
+      await iterator.next();
+    })();
+    let settled = false;
+    const query = sql`select 42 as x`.then(rows => ((settled = true), rows));
+    while (!settled) {
+      Bun.gc(true);
+      await tick();
+    }
+    expect(await query).toEqual([{ x: 42 }]);
+  });
+});
+
+// What the client writes, by the type of each message, for a portal of `total` rows.
+describe("on the wire", () => {
+  const pgPortalSuspended = () => pgRaw("s", Buffer.alloc(0));
+  const pgExecuteLimit = (body: Buffer) => body.readInt32BE(body.indexOf(0) + 1);
+
+  /** A server with one statement, whose portal has `total` rows. `failAt`: the row that is an error instead. */
+  async function portalServer(total: number, failAt = -1) {
+    const wire: string[] = [];
+    let sent = 0;
+    const { port, server } = await pgMockServer((type, body) => {
+      wire.push(type === "E" ? `E${pgExecuteLimit(body)}` : type === "C" ? `C${String.fromCharCode(body[0])}` : type);
+      switch (type) {
+        case "P":
+          return pgParseComplete();
+        case "D":
+          return [pgParameterDescription([]), pgRowDescription([{ name: "x", typeOid: 25 }])];
+        case "B":
+          sent = 0;
+          return pgBindComplete();
+        case "E": {
+          const frames: Buffer[] = [];
+          const limit = pgExecuteLimit(body);
+          while ((limit === 0 || frames.length < limit) && sent < total) {
+            if (sent === failAt) {
+              sent = total;
+              return [...frames, pgErrorResponse({ S: "ERROR", C: "22012", M: "division by zero" })];
+            }
+            frames.push(pgDataRow([Buffer.from(String(++sent))]));
+          }
+          // As the server does: a portal that gave as many rows as it was asked for is suspended, also at its end.
+          frames.push(frames.length === limit ? pgPortalSuspended() : pgCommandComplete(`SELECT ${frames.length}`));
+          return frames;
+        }
+        case "C":
+          return pgCloseComplete();
+        case "S":
+          return pgReadyForQuery();
+      }
+    });
+    return {
+      wire,
+      server,
+      sql: () => new SQL(`postgres://u@127.0.0.1:${port}/db`, { max: 1, prepare: false }),
+    };
+  }
+  const sizes = async (batches: AsyncIterable<any[]>) => {
+    const all: number[] = [];
+    for await (const rows of batches) all.push(rows.length);
+    return all;
+  };
+
+  test.each([
+    [10, [10, 10], ["P", "D", "B", "E10", "H", "E10", "H", "E10", "H", "S"]],
+    [11, [11, 9], ["P", "D", "B", "E11", "H", "E11", "H", "S"]],
+    [21, [20], ["P", "D", "B", "E21", "H", "S"]],
+  ])("cursor(%d) over 20 rows asks for the batches %j", async (rows, batches, messages) => {
+    const { wire, server, sql: connect } = await portalServer(20);
+    try {
+      await using sql = connect();
+      expect(await sizes(sql`select x`.cursor(rows))).toEqual(batches);
+      expect(wire).toEqual(messages);
+    } finally {
+      server.close();
+    }
+  });
+
+  // The server answers ReadyForQuery only to a Sync, and a second Sync would be answered twice.
+  test.each([
+    ["sql.CLOSE", ["P", "D", "B", "E2", "H", "CP", "S"], () => SQL.CLOSE],
+    [
+      "an error of the callback",
+      ["P", "D", "B", "E2", "H", "CP", "S"],
+      () => {
+        throw new Error("watty");
+      },
+    ],
+  ] as [string, string[], () => unknown][])("%s closes the portal with one Sync", async (_, messages, fn) => {
+    const { wire, server, sql: connect } = await portalServer(20);
+    try {
+      await using sql = connect();
+      await outcome(sql`select x`.cursor(2, fn));
+      expect(wire).toEqual(messages);
+      wire.length = 0;
+      expect(await sql`select x`.values()).toHaveLength(20);
+      expect(wire).toEqual(["P", "D", "B", "E0", "S"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a break closes the portal with one Sync, and return() waits for the answer", async () => {
+    const { wire, server, sql: connect } = await portalServer(20);
+    try {
+      await using sql = connect();
+      for await (const rows of sql`select x`.cursor(3)) {
+        expect(rows.map(row => row.x)).toEqual(["1", "2", "3"]);
+        break;
+      }
+      expect(wire).toEqual(["P", "D", "B", "E3", "H", "CP", "S"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("an error of the server after some batches is followed by one Sync", async () => {
+    const { wire, server, sql: connect } = await portalServer(20, 5);
+    try {
+      await using sql = connect();
+      const seen: number[] = [];
+      const failed = sql`select x`.cursor(2, rows => void seen.push(rows.length));
+      expect(await outcome(failed)).toMatchObject({ errno: "22012" });
+      expect(seen).toEqual([2, 2]);
+      expect(wire).toEqual(["P", "D", "B", "E2", "H", "E2", "H", "E2", "H", "S"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("cancel() of a cursor whose portal waits closes the portal with one Sync", async () => {
+    const { wire, server, sql: connect } = await portalServer(20);
+    try {
+      await using sql = connect();
+      const cancelled = sql`select x`.cursor(2, () => void cancelled.cancel());
+      expect(await outcome(cancelled)).toMatchObject({ code: "ERR_POSTGRES_QUERY_CANCELLED" });
+      expect(await sql`select x`.values()).toHaveLength(20);
+      expect(wire).toEqual(["P", "D", "B", "E2", "H", "CP", "S", "P", "D", "B", "E0", "S"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("nothing is written behind an open portal", async () => {
+    const { wire, server, sql: connect } = await portalServer(4);
+    try {
+      await using sql = connect();
+      await using reserved = await sql.reserve();
+      const iterator = reserved`select x`.cursor(2)[Symbol.asyncIterator]();
+      expect((await iterator.next()).value.length).toBe(2);
+      const behind = reserved`select x`.values();
+      behind.execute();
+      reserved.flush();
+      await tick();
+      expect(wire).toEqual(["P", "D", "B", "E2", "H"]);
+
+      expect((await iterator.next()).value.length).toBe(2);
+      expect(await iterator.next()).toEqual({ value: undefined, done: true });
+      expect(await behind).toHaveLength(4);
+      expect(wire).toEqual(["P", "D", "B", "E2", "H", "E2", "H", "E2", "H", "S", "P", "D", "B", "E0", "S"]);
+    } finally {
+      server.close();
+    }
+  });
+});

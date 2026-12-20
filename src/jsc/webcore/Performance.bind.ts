@@ -268,5 +268,6 @@ export const Performance = b.class({
   },
   calledFromCpp: {
     createForRealm: { static: true, returns: b.any, capability: "heap" },
+    hasLoadedPerfHooks: { static: true, returns: b.bool },
   },
 });

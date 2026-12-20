@@ -44,10 +44,8 @@ JSC_DEFINE_CUSTOM_GETTER(loadPerformanceMember, (JSGlobalObject * lexicalGlobalO
 
 bool isUnloadedPerformanceMember(const PropertySlot& slot)
 {
-    if (!slot.isCustom() || slot.customGetter() != GetValueFunc(loadPerformanceMember))
-        return false;
-    JSValue module = defaultGlobalObject(slot.slotBase()->globalObject())->internalModuleRegistry()->internalField(InternalModuleRegistry::InternalPerfPerformance).get();
-    return !module || module.isUndefined();
+    return slot.isCustom() && slot.customGetter() == GetValueFunc(loadPerformanceMember)
+        && !Bindgen::Generated::JSPerformance::hasLoadedPerfHooks();
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/performance.js

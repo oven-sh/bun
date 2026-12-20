@@ -1,6 +1,8 @@
 use bun_ast::Loader;
 use bun_options_types::aot_options::AotOptions;
 use bun_removable_features::Feature;
+use bun_sema::atom::Atom;
+use bun_sema::hir::{ExprKind, PropKey};
 use bun_sema::program::{CodeAnswer, FileId, Files, HostModuleId};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashSet, SharedSort};
@@ -59,13 +61,26 @@ pub(crate) struct StartOfRun {
     pub names_node_performance: bool,
 }
 
-/// Whether a file has the name of a member that NodePerformance.cpp adds to `Performance.prototype`.
+/// Whether a file may read a member that NodePerformance.cpp adds to `Performance.prototype`.
 pub(crate) fn names_node_performance(application: &Files<'_>) -> bool {
-    let names: [&[u8]; 3] = [b"eventLoopUtilization", b"nodeTiming", b"timerify"];
-    application.compiled_files().iter().any(|&file| {
-        let text = &application.hir(file).text[..];
-        (names.iter()).any(|name| bun_core::strings::contains(text, name))
-    })
+    let atom = |name: &str| application.atoms.lookup(name.as_bytes());
+    let members = ["eventLoopUtilization", "nodeTiming", "timerify"].map(atom);
+    let holders = ["performance", "Performance"].map(atom);
+    let is_named = |names: &[Option<Atom>]| {
+        let is_such = |name: Atom| names.contains(&Some(name));
+        names.iter().any(Option::is_some)
+            && application.compiled_files().iter().any(|&file| {
+                let hir = application.hir(file);
+                let mut keys = hir.pat_props.iter().map(|property| property.key);
+                keys.any(|key| matches!(key, PropKey::Name(name) if is_such(name)))
+                    || hir.exprs.iter().any(|expr| match expr.kind {
+                        ExprKind::Dot { name, .. } | ExprKind::String(name) => is_such(name),
+                        ExprKind::Ident(name) => is_such(name) && holders.contains(&Some(name)),
+                        _ => false,
+                    })
+            })
+    };
+    is_named(&members) && is_named(&holders)
 }
 
 pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) -> Vec<BuiltinId> {

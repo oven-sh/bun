@@ -67,7 +67,7 @@ const standardStreamModulesThatTestsCanWatch = standardStreamModules.map(load =>
   when: b.whenTestsReplaceBuiltins,
 }));
 
-// Any event target leads to Performance.prototype, so its members cannot load a module. The build names this entry for a program that has one of their names.
+// Any event target leads to Performance.prototype, so its members cannot load a module. The build names this entry for a program that may read one of them.
 const nodePerformance = "%NodePerformance%";
 const nodePerformanceModule: b.ModuleLoadSpec = {
   module: "internal/perf/performance",

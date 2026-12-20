@@ -913,6 +913,56 @@ test.concurrent.each([
   },
 );
 
+// Recorded with eslint-import-resolver-typescript 4.4.5 and eslint-plugin-import 2.32.0.
+describe.concurrent("import/resolver: typescript follows re-exports through the nearest dependency", () => {
+  const files = {
+    "eslint.config.mjs": `export default [{
+      plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+      settings: {
+        "import/extensions": [".js", ".ts"],
+        "import/parsers": { "@typescript-eslint/parser": [".ts"] },
+        "import/resolver": { typescript: true },
+      },
+      rules: { "import/named": "error" },
+    }];`,
+    "app.js": 'import { useOld, useNope } from "dom-lib";\nconsole.log(useOld, useNope);\n',
+    "node_modules/dom-lib/package.json": JSON.stringify({ name: "dom-lib", main: "index.js" }),
+    "node_modules/dom-lib/index.js": 'export { useOld } from "core-lib";\n',
+    "node_modules/core-lib/package.json": JSON.stringify({ name: "core-lib", main: "index.js", types: "index.d.ts" }),
+    "node_modules/core-lib/index.js": "export function useNew() {}\n",
+    "node_modules/core-lib/index.d.ts": "export declare function useNew(): void;\n",
+  };
+  const nested = {
+    "node_modules/dom-lib/node_modules/core-lib/package.json": JSON.stringify({ name: "core-lib", main: "index.js" }),
+    "node_modules/dom-lib/node_modules/core-lib/index.js": "export function useOld() {}\n",
+  };
+
+  test("a nearer JavaScript copy wins over a different version with types", async () => {
+    const { problems } = await lint({ ...files, ...nested }, ["app.js"]);
+    expect(problems).toEqual(["app.js:1:18 import/named"]);
+  });
+
+  test("the outer copy is used when it is the only one", async () => {
+    const { problems } = await lint(files, ["app.js"]);
+    expect(problems).toEqual(["app.js:1:10 import/named", "app.js:1:18 import/named"]);
+  });
+
+  test("the nearer JavaScript copy can have separate declarations", async () => {
+    const { problems } = await lint(
+      {
+        ...files,
+        ...nested,
+        "node_modules/@types/core-lib/package.json": JSON.stringify({ name: "@types/core-lib", types: "index.d.ts" }),
+        "node_modules/@types/core-lib/index.d.ts": "export declare function useDeclared(): void;\n",
+        "node_modules/dom-lib/index.js": 'export { useOld, useDeclared } from "core-lib";\n',
+        "app.js": 'import { useOld, useDeclared } from "dom-lib";\nconsole.log(useOld, useDeclared);\n',
+      },
+      ["app.js"],
+    );
+    expect(problems).toEqual(["app.js:1:10 import/named"]);
+  });
+});
+
 // This is what eslint-import-resolver-typescript 4.4.5 resolves, with eslint-plugin-import 2.32.0 under ESLint 10.12.
 // TypeScript itself resolves none of the first seven: no style sheets, no images, nothing with a `?` query, and under
 // `node16` nothing without its extension.

@@ -56,6 +56,20 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
   );
 
   test.skipIf(isASAN)(
+    "hiding and showing one takes no step for each of the others",
+    async () => {
+      using directory = tempDir("bun-static-keys", {});
+      const exe = `${directory}/main`;
+      await build("toggles", exe, MODES.parts);
+      const { stdout, ...rest } = await run([exe]);
+      expect(rest).toEqual({ stderr: "", exitCode: 0 });
+      // About 1. With those steps, it would be 7.
+      expect(parseFloat(stdout)).toBeLessThan(3);
+    },
+    300_000,
+  );
+
+  test.skipIf(isASAN)(
     "take little memory",
     async () => {
       using directory = tempDir("bun-static-keys", {});

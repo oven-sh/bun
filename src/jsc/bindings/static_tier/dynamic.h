@@ -547,11 +547,11 @@ constexpr u32 MIN_LEAP = 4, MIN_KEYS_AFTER_LEAP = 16, LEAP = 1u << 31;
 static Shape* transition(Shape* from, std::span<const Property> added) {
   u32 count = from->count + added.size(), hash = 0;
   // The claims about a struct go by its parents.
-  if (added.size() >= MIN_LEAP && count >= MIN_KEYS_AFTER_LEAP && count <= MAX_SHARED_KEYS && from->declared < FIRST_STRUCT && !is_late(from) && std::ranges::none_of(added, is_late_key, &Property::key)) {
+  if (added.size() >= MIN_LEAP && count >= MIN_KEYS_AFTER_LEAP && count <= MAX_SHARED_KEYS && from->declared < FIRST_STRUCT && !is_late(from)) {
     for (Property p : added) hash = std::rotl(hash, 9) ^ (p.key + (p.flags << 26)) * 0x9e3779b1;
     Shape* s = transitions.find(from, hash, LEAP | count);
     if (s && !memcmp(PROPERTIES(s) + from->count, added.data(), added.size_bytes())) return s;
-    if (!s && shapes_made < MAX_SHAPES) {
+    if (!s && shapes_made < MAX_SHAPES && std::ranges::none_of(added, is_late_key, &Property::key)) {
       Shape made { .flags = from->flags, .count = from->count, .properties = from->properties, .name = ~from->name };
       extend_properties(&made, false, added.size());
       for (Property p : added) PROPERTIES(&made)[made.count++] = p, made.name = name_after(made.name, p.key, p.flags);
@@ -584,10 +584,12 @@ static void add_shape_flags(Body* b, u32 flags) {
 }
 // Where new flags for one key have led. Code mostly goes on to the other keys, and each change would take a step for every key.
 static struct Reconfigured { R from; u16 position, flags; R to; } reconfigured[128];
+// A key may go back and forth between two sets of flags, so those get different entries.
+INLINE Reconfigured* reconfigured_at(const Shape* s, u32 n) { return &reconfigured[(n + key_hash(PROPERTIES(s)[s->count - 1].key) + 37 * PROPERTIES(s)[n].flags) % std::size(reconfigured)]; }
 // Gives each property the flags that `change` returns for its position and flags.
 template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Change change) {
   Shape *s = SHAPE(b), *next = s->flags & UNIQUE || s->count > MAX_SHARED_KEYS ? 0 : (Shape*)R_P(REALM->empty_shape);
-  Reconfigured* known = next && to == from + 1 && s->count > MAX_UNINDEXED_KEYS && !is_prebuilding ? &reconfigured[(from + key_hash(PROPERTIES(s)[s->count - 1].key)) % std::size(reconfigured)] : 0;
+  Reconfigured* known = next && to == from + 1 && s->count > MAX_UNINDEXED_KEYS && !is_prebuilding ? reconfigured_at(s, from) : 0;
   if (known && known->from == b->shape && known->position == from && known->flags == change(PROPERTIES(s)[from])) return (void)(b->shape = known->to);
   // A large object that has lost a key, and goes on to change one after another, is better off with an index.
   auto has_attributes = [](Property p) { return p.flags && !is_hidden(p.key); };

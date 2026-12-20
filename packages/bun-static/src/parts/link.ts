@@ -711,6 +711,7 @@ export class Linker {
         compresses_at_work: +!this.front.options.without?.includes("cold"),
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
+        tours: +!!this.front.options.withTours,
         recorded_patterns,
         reads,
       },

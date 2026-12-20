@@ -37,7 +37,9 @@ INLINE B has_no_references(const Page& page) { return page.size ? HAS_PARTS && p
 INLINE u8* card_of(u64 p) { return (u8*)CARDS + p / CARD; }
 // In the image or the build.
 static B was_written(u64 p) { return *card_of(p) | earlier_cards[p / CARD]; }
+OUTLINE void forget_in_tour(R cell);
 static B unmark(R cell) {
+  if (UNLIKELY(is_touring)) forget_in_tour(cell);
   if (!has_bit(live_bits, cell)) return false;
   if (HAS_PARTS) put_bit(older_bits, cell, false), put_bit(ripe_bits, cell, false);
   return put_bit(live_bits, cell, false), true;
@@ -230,6 +232,8 @@ INLINE R* append_some(R* out, Words words, auto wanted) {
 // See weak.h.
 struct Marker;
 static void hide_weak_lists(Marker&), show_weak_lists(Marker&), settle_weakly(Marker&);
+// Pairs of keys and values.
+static Vector weak_lists;
 // See idle.h. A frame has no slots for properties, and in the place of their address a bit for each idle capture.
 constexpr u32 ALL_IDLE = (1 << 29) - 1;
 static_assert(ALL_IDLE < IMAGE);
@@ -249,6 +253,9 @@ INLINE B is_number(P at) {
   u32 kind = notes[program.word_kinds + offset / 16] >> offset % 16 / 2 & 3;
   return kind == NO_REFERENCE || (kind == LOW_HALF && UNTYPED(u32, at + 4));
 }
+// See tour.h.
+INLINE B ends_slice(Marker&), admit_to_slice(Marker&, R);
+INLINE void read_frame_in_slice(Marker&, P);
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
@@ -433,6 +440,8 @@ struct Marker {
   // Whether the values in its page can be skipped. Constants from the build are stored without the barrier, and short storage may rely on its object's card.
   B lacks_references(R value) {
     if (value < low || value % 8 || PAGE_OF(value)->size - 1u < 8 * MAX_RESCANNED || reason & COMPLETELY || is_prebuilding || verifies) return false;
+    // After a slice, new cells go on filling the same pages.
+    if (reason & IN_SLICE && PAGE_OF(value)->size) return false;
     Contents& known = page_contents[value / PAGE];
     for (R at = value & -PAGE; known == UNSEARCHED; work += 32) {
       __builtin_prefetch(R_P(at) + 1024), __builtin_prefetch(R_P(at) + 1088);
@@ -459,10 +468,11 @@ struct Marker {
   }
   // Takes many objects at a time, so that their cache misses overlap, and does not branch on what they hold.
   // Only a large program has too many shapes for the cache. The checks try both ways.
-  void drain(void) { reason & MOVING ? drain<true>() : has_large_build() || ((STRESSING || program.inspects) && collections % 2) ? drain<false>() : drain_small(); }
+  void drain(void) { reason & MOVING ? drain<true>() : reason & IN_SLICE ? drain_slice() : has_large_build() || ((STRESSING || program.inspects) && collections % 2) ? drain<false>() : drain_small(); }
   template<B moves> [[gnu::noinline]] void drain(void) { drain_as<moves, true>(); }
   [[gnu::noinline]] void drain_small(void) { drain_as<false, false>(); }
-  template<B moves, B is_large> [[gnu::always_inline]] void drain_as(void) {
+  [[gnu::noinline]] void drain_slice(void) { drain_as<false, false, true>(); }
+  template<B moves, B is_large, B in_slice = false> [[gnu::always_inline]] void drain_as(void) {
     const u64 low = this->low, size = this->size, first_inferred = program.realm ? SYMBOL_TAG : OBJECT_TAG;
     R *out = edges, *full = edges + MAX_EDGES, *batch = edges + 4 * MAX_EDGES;
     auto add = [&](V v) __attribute__((always_inline)) { moves ? mark(v) : (void)(*out++ = edge_of(v)); };
@@ -494,6 +504,7 @@ struct Marker {
       return edges;
     };
     for (u64 length; top != mark_stack || long_lists.size(); out = end_round(length)) {
+      if (in_slice && ends_slice(*this)) return;
       if (UNLIKELY(long_lists.size()) && (top < mark_stack + ROUND || long_lists.size() > 4 * ROUND)) add_long_lists<moves>();
       length = std::min<u64>(top - mark_stack, ROUND);
       top -= length, work += 32 * length;
@@ -507,6 +518,7 @@ struct Marker {
         u32 tag = (fetch(n + AHEAD), TAG(p));
         if (STRESSING) out = flush(out), stress.holder = p;
         if (moves) list_parts(p);
+        if (in_slice && (tag >= ARRAY_TAG || (tag >= OBJECT_TAG && ((Body*)(p + 4))->room & 1)) && !admit_to_slice(*this, P_R(p))) continue;
         if (tag >= first_inferred) {
           const Outline& o = OUTLINE_OF(p);
 #pragma nounroll
@@ -527,7 +539,8 @@ struct Marker {
           for (u32 k = 0; k < d.halves; k++) add_at(p + d.start + 8 * d.values + 4 * k);
           if (add_all(p + d.start, d.values); UNLIKELY(parts.observations) && !prebuild) observe_survivor(d);
         } else if (tag - FUNCTION_TAG < 2) {
-          if (UNLIKELY(((Body*)(p + 4))->slots - 1 < idle_limit)) hide_idle(p);
+          if (in_slice && UNLIKELY(idle_slots(p))) { add_body((Body*)(p + 4)), read_frame_in_slice(*this, p); continue; }
+          if (!in_slice && UNLIKELY(((Body*)(p + 4))->slots - 1 < idle_limit)) hide_idle(p);
           add_later(p + 24, &INFO(p)->captures), add_body((Body*)(p + 4));
         } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : UNLIKELY(is_rope(p)) ? (add_at((P)&ROPE(p)->left), add_at((P)&ROPE(p)->right), out >= full ? (void)(out = flush(out)) : (void)0) : moves && OWNER(p) >= first_own() && PAGE_OF(p)->is_loose ? views.append(P_R(p)) : set(OWNER(p));
         else if (tag - ARRAY_TAG <= BYTES_TAG - ARRAY_TAG) {
@@ -861,8 +874,9 @@ static void mark_fixed_objects(Marker& m) {
     if (m.work++; (was_written(*o) || was_written(*o + 28)) && HEADER(R_P(*o)) && !has_much_in_image(R_P(*o))) *m.top++ = *o, m.work -= 32;
   for (u64 at = 0; at < symbol_bytes; at += 16) if (*m.top++ = P_R(NEW_SYMBOLS + at); at % PAGE == 0) m.drain();
 }
-static void mark_roots(Marker& m) {
-  if (!has_finished) m.search_stack((P)__builtin_frame_address(0));
+// The stack is searched from that frame on. The collector's own variables are below it, among words that the program has left there.
+static void mark_roots(Marker& m, P frame) {
+  if (!has_finished) m.search_stack(frame);
   m.scan_fixed_cards(IMAGE, (u64)NEW_SYMBOLS + symbol_bytes);
   if (m.reason & COMPLETELY) for (R at : std::span(cards_of_build.items, cards_of_build.length)) was_written(at) ? (void)0 : m.scan_card(at);
   else m.scan_fixed_cards(HEAP, HEAP + program.heap_size);
@@ -987,15 +1001,19 @@ static u64 timed_collections;
 INLINE B is_starting_up(void) { return timed_collections < 64; }
 INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.code_size / 16, (2 + is_starting_up()) << 20) : 192 << 10; }
 #include "pacing.h"
-static void plan_collection(Marker& m, Usage usage) {
+#include "tour.h"
+static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = (PAGE_LIMIT - FIRST_PAGE - state.used_pages) * PAGE;
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
+  i64 allocated = young + i64_max(filled_holes, 0);
   grace = 0;
   if (m.reason & COMPLETELY) complete_at = i64_max(4 * usage.live, 64 << 20);
   if (m.is_young()) settling_work -= m.reason & FOR_OWNERS || HAS_PARTS ? m.work : 0;
   else full_work = m.work, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
   if (is_launching) pace_launch(m);
+  else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
+  if (program.tours && m.is_young() && !STRESSING) note_surge(usage.live - before, start);
   if (shelf.text && !is_prebuilding && !has_finished) plan_shelving(room);
   // Each collection reads all of the stack.
   until_collection = allowance = i64_max(allowance, (2 << HAS_PARTS) * (state.stack_top - (u64)__builtin_frame_address(0)));
@@ -1003,8 +1021,9 @@ static void plan_collection(Marker& m, Usage usage) {
 OUTLINE void mark_and_sweep(u32 reason) {
   // How many of the unique bodies and the permanent cells have been there since one epoch has ended, and since two have.
   static struct Counts { u64 bodies, permanent; } once, twice;
-  if ((reason & FOR_OWNERS && settling_work <= 0) || (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8))) reason |= FULLY;
-  if (reason & FULLY && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
+  B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
+  if ((reason & FOR_OWNERS && settling_work <= 0) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
+  if (reason & FULLY && !(reason & TOURED) && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
   if (!(reason & FULLY) && HAS_PARTS && (STRESSING && stress.seed ? stress.below(4) : !trust)) reason |= AGAIN;
   if (reason & (FULLY | AGAIN) && HAS_PARTS && !is_prebuilding && !has_finished && (STRESSING && stress.seed ? stress.below(2) : rest_of_epoch && !trust)) reason |= AMID_EPOCH;
   u32 low = reason & COMPLETELY ? HEAP : first_own();
@@ -1021,6 +1040,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   std::ranges::fill(dropped_boxes, 0), empty_region();
   if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
   else if (HAS_PARTS) review_survivors(reason & AGAIN);
+  if (is_touring) m.is_young() ? copy_cards() : end_tour(m);
   Counts old = !m.is_young() ? Counts {} : reason & AGAIN ? twice : once;
   if (reason & FOR_OWNERS) clear(lone_bits);
   if (reason & MOVING) Mover::loosen_pages(reason);
@@ -1028,7 +1048,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
 
-  hide_weak_lists(m), mark_roots(m);
+  hide_weak_lists(m), mark_roots(m, (P)__builtin_frame_address(0));
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
@@ -1065,11 +1085,13 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
   Usage usage = sweep_pages(m);
   usage.used -= windows, usage.live -= windows;
+  if (is_touring) prune_tour();
+  if (!m.is_young()) tour_delay -= !!tour_delay;
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
-  if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason);
+  if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason, reason & TOURED ? tour.time : 0_s);
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
-  plan_collection(m, usage), debt = i64_max(debt - (i64)m.work / 16, 0);
-  is_collecting = false, was_full = !m.is_young();
+  plan_collection(m, usage, start), debt = i64_max(debt - (i64)m.work / 16, 0);
+  is_collecting = false, was_full = !m.is_young(), collected_at = start, loop_turns = 0;
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release();
   if (has_many_dirty_pages()) purge();
@@ -1089,14 +1111,16 @@ OUTLINE void collect(u32 reason) {
 }
 OUTLINE void collect_between_jobs(u32 reason) {
   if (INSPECTS(PAUSES)) TAIL Fast::inspect_pause(reason);
-  B is_provoked = STRESSING && stress.seed && (stress.moving_credit += stress.effort) > 0;
+  if (is_touring && !reason) continue_tour();
+  if (STRESSING && stress.seed && !reason && provoke_tour()) return;
+  B is_provoked = STRESSING && stress.seed && (stress.moving_credit += stress.effort) > 0 && !is_touring;
   if (!reason && !is_provoked && grace && until_collection >= 0 && !is_shelving_due) return;
   if (!reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2)) return;
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
   B can_move = program.moves && !is_prebuilding && !doubts && !census, may_move = can_move && !lacks_pages_for(marked_bytes);
   B shelves = (std::exchange(is_shelving_due, false) || (is_provoked && shelf.text && stress.seed % 2 && stress.below(2))) && can_move && has_shelf();
   is_move_overdue |= may_move && !is_launching && MonotonicTime::now() > move_paid_at && !are_ages_forgotten && is_compression_due();
-  if (is_provoked || (is_move_overdue && may_move) || old_bytes() > full_at) reason |= FULLY;
+  if (is_provoked || (is_move_overdue && may_move) || (old_bytes() > full_at && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
   if (may_move && reason & FULLY && (is_move_overdue || is_move_due() || reason & TIGHTLY || STRESSING)) reason |= MOVING;
   if (std::exchange(is_move_overdue, false) && !reason && !shelves) return;
   if (shelves && is_provoked && stress.below(4)) reason = 0;

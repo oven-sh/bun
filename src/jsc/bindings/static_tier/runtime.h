@@ -498,6 +498,7 @@ static f64 sys_random(void) {
   if (FENCING) end_fences();
   if (FINDS_DANGLING) search_dangling();
   if (getenv(names.statistics)) fprintf(stderr, "collections: %lu\n", collections);
+  if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
   if (program.has_system) Natives::Processes::finish();
   _exit(code);
 }

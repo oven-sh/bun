@@ -449,7 +449,8 @@ static Shape* place_for(Shape* s) {
   }
   // Neighbors do not collide in a column.
   static Shape *next, *end;
-  if (next == end) next = (Shape*)alloc(56 * sizeof(Shape)), end = next + 56, make_permanent((P)next);
+  // A tour reads all words of a card, so what an earlier cell has left there would stay alive.
+  if (next == end) next = (Shape*)memset(alloc(2048), 0, 2048), end = next + 2048 / sizeof(Shape), make_permanent((P)next);
   return next++;
 }
 static u32 shapes_made;

@@ -23,13 +23,11 @@ static void trim_allocator(f64 now) {
 // When the program has last asked a terminal for keys, which it does again after each.
 static MonotonicTime typed_at;
 static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime::now(); }
-// The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
-static f64 sys_until_rest(f64 now) {
+static f64 until_rest_is_due(f64 now) {
   constexpr f64 period = 1000;
   NO_ROOT f64 since, spent, waited;
   // The second is the size of a heap whose early rest has been put off by keys.
   static u64 largest, put_off;
-  trim_allocator(now);
   if (INSPECTOR_WANTS(TO_REST)) return 0;
   if (STRESSING && stress.seed && stress.credit > 0 && !stress.below(4)) return 0;
   // A trimmed heap may not grow at all while most of it dies, so all new pages count, and not only those that are left.
@@ -55,7 +53,36 @@ static f64 sys_until_rest(f64 now) {
   largest = size, put_off = 0;
   return rested_at = spent, waited = since = 0;
 }
-static void sys_pause(void) { pause_between_jobs(allowance * 5 / 16); }
+PROCESS_VARIABLES
+// Since the last collection.
+static u64 loop_turns;
+// When the last slice of a tour has ended, or the tour has begun.
+static MonotonicTime toured_at;
+// A server with a large heap only naps while it has clients: it gives pages back after a tour, and moves nothing. The rest is made up for once they stay away.
+static B is_napping;
+static enum OwedRest { NO_REST, QUIET_REST, URGENT_REST } owed_rest;
+// From then on, it is enough that the program mostly waits.
+static MonotonicTime rest_deadline;
+static Seconds quiet_for_rest(void);
+static void begin_nap(void), end_nap(void);
+// The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
+static f64 sys_until_rest(f64 now) {
+  static f64 heard_at;
+  trim_allocator(now);
+  if (!program.tours) return until_rest_is_due(now);
+  if (std::exchange(Natives::Loop::hasHadEvents, false)) heard_at = now;
+  // Each turn of the loop has a slice.
+  if (is_touring && MonotonicTime::now() < toured_at + 1_s) return 1;
+  B is_overdue = owed_rest && MonotonicTime::now() > rest_deadline;
+  if (is_overdue) pages_at_rest = 0;
+  f64 delay = owed_rest == URGENT_REST ? 0 : until_rest_is_due(now);
+  if (delay && !owed_rest) return delay;
+  f64 until_quiet = owed_rest == URGENT_REST ? 0 : heard_at + quiet_for_rest().milliseconds() - now;
+  if (until_quiet <= 0 || (is_overdue && !delay)) return owed_rest = NO_REST, rested_at = thread_time(), 0;
+  return delay ? std::min(delay, until_quiet) : (begin_nap(), 1);
+}
+KEPT_VARIABLES
+static void sys_pause(void) { loop_turns++, pause_between_jobs(allowance * 5 / 16); }
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);

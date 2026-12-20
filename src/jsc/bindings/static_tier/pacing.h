@@ -73,12 +73,12 @@ static void choose_thrift(Seconds took, Seconds gap) {
   f64 share = spent / (passed + 10_ms);
   thrift = typed_at || is_launching ? 0 : 256 * std::clamp((0.25 - share) / 0.15, 0.0, 1.0);
 }
-// Takes when this collection began. While they take under 0.5% of the time, as in a program that mostly waits, they come twice as often.
+// Takes when this collection began, and the time of its tour. While they take under 0.5% of the time, as in a program that mostly waits, they come twice as often.
 // While they take over a sixth, a small heap gets a few more megabytes.
-static void note_time(MonotonicTime start, u32 reason) {
+static void note_time(MonotonicTime start, u32 reason, Seconds toured) {
   static MonotonicTime end, full_paid_at;
   static Seconds credit, excess;
-  Seconds gap = end ? start - end : 0_s, took = (end = MonotonicTime::now()) - start;
+  Seconds gap = end ? std::max(start - end - toured, 0_s) : 0_s, took = (end = MonotonicTime::now()) - start + toured;
   if (reason & MOVING) move_paid_at = end + took * 50;
   if (gap > 250_ms) spurt = 0;
   if (reason & FULLY) full_paid_at = end + took * 32;
@@ -199,6 +199,71 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
 static void pace_launch(Marker& m) {
   is_launching = m.is_young() || (timed_collections == 1 && !(m.reason & TIGHTLY));
   if (is_launching) trust = timed_collections < 8, rest_of_epoch = 0, settling_work = 1, full_at = timed_collections < 24 ? i64_max(full_at, 10 << 20) : -1;
+}
+
+// Pauses. See tour.h.
+
+// In the marker's work. It takes a few milliseconds.
+constexpr i64 LONG_PAUSE = 12 << 20;
+static MonotonicTime collected_at;
+// Whether the thread has lately been idle for much of the time.
+static B often_waits(MonotonicTime now) {
+  static MonotonicTime since;
+  static f64 spent;
+  static B waits;
+  if (now > since + 1_s) {
+    f64 before = std::exchange(spent, thread_time());
+    waits = since && spent - before < (now - since).milliseconds() * (waits ? 0.9 : 0.6), since = now;
+  }
+  return waits;
+}
+// The bytes that have lately survived beyond what a tour keeps up with, which is about 3% of the heap in its time, and in no fewer than eight turns.
+static i64 surge;
+static i64 surge_at(MonotonicTime now) {
+  f64 tours = std::min((now - collected_at).nanoseconds() / (full_work + 1), loop_turns / 8.0);
+  return surge - std::min(tours, 32.0) * marked_bytes / 32;
+}
+// After a young collection.
+static void note_surge(i64 growth, MonotonicTime start) { surge = std::clamp<i64>(surge_at(start) + growth, 0, 3 * marked_bytes / 16); }
+// The heap would outgrow the tour, and much of what that marks would be dead by its end.
+static B is_surging(void) { return surge_at(MonotonicTime::now()) > marked_bytes / 16; }
+// Short pauses take more time in all. They are for a program that answers to others, if a full collection would take milliseconds, and much longer than a turn of its loop.
+static B minds_pauses(void) {
+  if (!program.tours || full_work < LONG_PAUSE || !loop_turns || is_surging()) return false;
+  auto now = MonotonicTime::now();
+  return often_waits(now) || ((Natives::Network::hasAccepted || typed_at) && (now - collected_at).nanoseconds() < (f64)loop_turns * full_work / 8);
+}
+// So many times, the allowance has been halved for shorter pauses.
+static u32 brevity;
+// If a young collection is long because its survivors go on living, several short ones cost no more. That is tried a step at a time. Returns the allowance.
+static i64 pace_pauses(Marker& m, Usage usage, i64 before, i64 allocated, MonotonicTime start) {
+  static struct { i64 count, allocated, newcomers, growth; Seconds paused, elapsed; } sums;
+  // In nanoseconds for each byte, without any brevity.
+  static f64 usual_cost;
+  // How often a step has been taken back, for how many periods there is no other, and how many have passed since that cost was measured.
+  static u32 regrets, delay, periods;
+  // One such period may be by chance, as when a table has grown.
+  static B was_dear;
+  if (STRESSING || !minds_pauses()) return allowance;
+  if (auto now = MonotonicTime::now(); m.is_young()) {
+    sums.count++, sums.allocated += allocated, sums.newcomers += usage.newcomers, sums.growth += usage.live - before;
+    sums.paused += now - start, sums.elapsed += start - collected_at;
+  }
+  if (sums.count >= (sums.elapsed > 5_s ? 6 : 20)) {
+    auto s = std::exchange(sums, {});
+    // A cell that gets old, only because it had less time to die, brings the next full collection nearer.
+    f64 bytes = i64_max(s.allocated, 1), cost = (s.paused.nanoseconds() + 0.5 * full_work * i64_max(s.growth, 0) / (headroom + 1)) / bytes;
+    if (!brevity) usual_cost = cost, periods = 0;
+    f64 percent = s.elapsed.nanoseconds() / 100 / bytes, margin = std::clamp(usual_cost / 3, percent / 4, 2 * percent);
+    B is_dear = cost > usual_cost + margin;
+    if (std::exchange(was_dear, is_dear) && is_dear) brevity = cost > usual_cost + 4 * margin ? 0 : brevity - 1, delay = (1 << regrets) - 1, regrets = std::min(regrets + 2, 8u);
+    else if (++periods > 512) brevity = 0;
+    else if (delay || is_dear) delay -= !!delay;
+    else if (s.paused > s.count * 1_ms && 4 * s.growth > 3 * s.newcomers) brevity += brevity < 3;
+    else if (s.paused < s.count * 200_us) brevity -= !!brevity;
+  }
+  if (brevity) rest_of_epoch = 0;
+  return i64_max(allowance >> brevity, i64_min(allowance, 1 << 20));
 }
 
 // Turns

@@ -169,6 +169,8 @@ enum {
   SHELVING = 1024,
   // The program has asked for it, and may look at what is left. Then a stale word matters even in a small heap.
   ON_REQUEST = 2048,
+  // See tour.h. The first only marks for a while, and the second goes on from those marks.
+  IN_SLICE = 4096, TOURED = 8192,
 };
 OUTLINE void collect(u32 reason), collect_for(i64 bytes), next_run(u32 bin, u32 reason);
 static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), end_tracing(void), end_runs(void), forget_storage(P), note_prototype(R);
@@ -180,8 +182,8 @@ static void collect_all(void) { collect(FULLY | ON_REQUEST); }
 static void settle(void) { collect(FOR_OWNERS); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.
 OUTLINE void collect_between_jobs(u32 reason);
-static B is_move_overdue, is_shelving_due;
-INLINE B wants_pause(i64 bytes) { return UNLIKELY(until_collection < bytes || is_move_overdue | is_shelving_due); }
+static B is_move_overdue, is_shelving_due, is_touring;
+INLINE B wants_pause(i64 bytes) { return UNLIKELY(until_collection < bytes || is_move_overdue | is_shelving_due | is_touring); }
 INLINE void pause_between_jobs(i64 bytes) {
   if (wants_pause(bytes) || STRESSING) collect_between_jobs(0);
 }
@@ -193,7 +195,7 @@ static Vector cards_of_build, shapes_of_owned;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
 // The first frame only links to the engine's stack.
 INLINE B has_own_caller(const u64* fp) { return (u64)fp >= STACK_BOTTOM && (u64)fp < state.stack_top - 16; }
-static u64 collections;
+static u64 collections, finished_tours;
 INLINE void make_permanent(P p) { vector_push(permanent_cells, P_R(p)); }
 INLINE i64 most_dirty_bytes(void) { return ((HAS_PARTS ? 16 : 64) << 20) + 2 * headroom; }
 INLINE B has_many_dirty_pages(void) { return dirty_pages > most_dirty_bytes() / PAGE; }

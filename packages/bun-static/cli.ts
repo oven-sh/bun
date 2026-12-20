@@ -37,6 +37,7 @@ const { values, positionals } = parseArgs({
   },
 });
 const without = values.without?.split(",") ?? [];
+const extras = values.with?.split(",") ?? [];
 if (values.propose) {
   await Bun.write(Bun.stdout, (await import("./src/parts/proposals")).propose(values.propose));
   process.exit(0);
@@ -50,7 +51,7 @@ if (values.rehearse && positionals.length) {
 if (
   !positionals.length ||
   !values.outfile ||
-  (values.with !== undefined && (values.with !== "records" || !values.sealed)) ||
+  extras.some(name => name !== "tours" && (name !== "records" || !values.sealed)) ||
   without.some(
     name =>
       !/^(values|stack|borrow|drops|turns|regions|integers|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|sharing|linker|overlap|removal|pages|leads|heat|predictions|training|precompiled|bootstrap)$/.test(
@@ -59,7 +60,7 @@ if (
   )
 ) {
   console.error(`usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
-  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]]
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours]
   [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,sharing,linker,overlap,removal,pages,leads,heat,predictions,training,precompiled,bootstrap]
   [--record <profile>] [--profile <profile> [--save-profile <file>] [--map-by-page]] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> -- <command that starts it>`);
@@ -84,7 +85,8 @@ try {
     allowTraps: values["allow-traps"],
     assumeEnv: values["assume-env"],
     sealed: values.sealed,
-    withRecords: values.with === "records",
+    withRecords: extras.includes("records"),
+    withTours: extras.includes("tours"),
     verify: values["verify-prebuilt"],
     noFunctionSource: values["no-function-source"],
     execArgv: values["exec-argv"],

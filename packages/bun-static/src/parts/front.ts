@@ -42,6 +42,8 @@ export interface PartOptions {
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
+  /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
+  withTours?: boolean;
   /** The text of the signatures. */
   rules?: string;
   /** Make an executable that enforces no annotations, but notes in this file which would hold. See proposals.ts. */

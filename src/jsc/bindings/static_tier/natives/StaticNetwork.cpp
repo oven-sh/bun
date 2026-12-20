@@ -124,6 +124,7 @@ static int socketAccept(int listener)
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
     if (fd >= 0)
         bsd_socket_nodelay(fd, 1);
+    hasAccepted |= fd >= 0;
     return fd;
 }
 static bool socketHasInput(int fd)

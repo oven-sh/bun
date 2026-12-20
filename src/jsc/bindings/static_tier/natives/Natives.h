@@ -194,10 +194,16 @@ namespace Loop {
 void start();
 bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);
+// Since the runtime has last cleared it.
+inline bool hasHadEvents;
 // Only a job has the characters of a string beyond the call that gets them. They must not move.
 void eachTextOfJobs(const std::function<void(const void*)>&);
 // Also if there are more jobs than those bytes are worth searching.
 bool someJobMayHave(Bytes);
+}
+namespace Network {
+// Whether the program has had a client.
+inline bool hasAccepted;
 }
 namespace Files {
 struct LentPath {

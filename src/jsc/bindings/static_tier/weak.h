@@ -6,8 +6,6 @@
 
 // It equals no value. A comparison may read its tag, which is that of no class.
 constexpr V DEAD_KEY = STATE + offsetof(State, mask);
-// Pairs of keys and values.
-static Vector weak_lists;
 static void weak_watch(P keys, P values) { vector_push(&weak_lists, P_R(keys)), vector_push(&weak_lists, P_R(values)); }
 struct Elements {
   static constexpr Outline::Step ANY_VALUE {};

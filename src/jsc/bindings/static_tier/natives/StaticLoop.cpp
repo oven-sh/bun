@@ -186,6 +186,7 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     int count = onlyOfBatch ? 0 : epoll_pwait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout, &noSignals);
     if (count <= 0)
         return -1;
+    hasHadEvents = true;
     unserved = std::span(batch).first(count), batchHasSent = false;
     eventsOfLodger = putLodgerFirst(unserved);
     unserved = unserved.subspan(std::max(eventsOfLodger, 1));

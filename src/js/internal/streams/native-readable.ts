@@ -13,7 +13,6 @@ const transferToNativeReadable: (stream: ReadableStream) => NativePtr | undefine
 );
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { errorOrDestroy } = require("internal/streams/destroy");
-const { reportUncaughtException } = require("internal/shared");
 
 const kRefCount = Symbol("refCount");
 const kCloseState = Symbol("closeState");
@@ -23,8 +22,6 @@ const kPendingRead = Symbol("pendingRead");
 const kHasResized = Symbol("hasResized");
 const kRemainingChunk = Symbol("remainingChunk");
 const kFirstChunkSize = Symbol("firstChunkSize");
-const kStartChunk = Symbol("startChunk");
-const kDefersFirstRead = Symbol("defersFirstRead");
 const kOnListenerThrow = Symbol("onListenerThrow");
 
 const MIN_BUFFER_SIZE = 512;
@@ -45,9 +42,6 @@ interface NativeReadable extends $Node.Readable {
   [kHasResized]: boolean;
   [kRemainingChunk]: Buffer | undefined;
   [kFirstChunkSize]: number;
-  /** What the source already had when it was started, until that is pushed. */
-  [kStartChunk]: ArrayBufferView | undefined;
-  [kDefersFirstRead]?: true;
   /** Takes what a listener throws at a chunk that was waited for. Without it that is a rejection, as in Node's fromWeb(). */
   [kOnListenerThrow]?: (error: unknown) => void;
   debugId: number;
@@ -82,9 +76,7 @@ function tryConstructNativeReadable(readableStream: ReadableStream, options, sig
   const bunNativePtr = transferToNativeReadable(readableStream);
   if (bunNativePtr === undefined) return undefined;
   try {
-    const stream = fromNativeHandle(bunNativePtr, options, signal);
-    stream[kDefersFirstRead] = true;
-    return stream;
+    return fromNativeHandle(bunNativePtr, options, signal);
   } catch (error) {
     bunNativePtr.cancel(error);
     throw error;
@@ -110,7 +102,6 @@ function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal, 
   stream[kHasResized] = !dynamicallyAdjustChunkSize();
   stream[kCloseState] = [false];
   stream[kFirstChunkSize] = firstChunkSize;
-  stream[kStartChunk] = undefined;
 
   const highWaterMark = options.highWaterMark;
   stream[kHighWaterMark] = typeof highWaterMark === "number" ? highWaterMark : 256 * 1024;
@@ -164,20 +155,15 @@ function read(this: NativeReadable, maxToRead: number) {
       this[kHasResized] = true;
       this[kHighWaterMark] = Math.min(this[kHighWaterMark], result);
     }
-    // start() returns bytes only when they are all there is.
-    this[kStartChunk] = $isTypedArrayView(result) ? result : ptr.drain();
-    this[kConstructed] = true;
-    if (this[kDefersFirstRead]) {
-      // Node's fromWeb() waits for reader.read(), so a reader added right after this one gets the first chunk too.
-      Promise.$resolve().$then(() => repeatRead(this));
-      return;
+    if ($isTypedArrayView(result) && result.byteLength > 0) {
+      pushAndCheck(this, result);
     }
-  }
-  const startChunk = this[kStartChunk];
-  if (startChunk) {
-    $debug(`[${this.debugId}] start chunk: ${startChunk.byteLength}`);
-    this[kStartChunk] = undefined;
-    if (startChunk.byteLength > 0) pushAndCheck(this, startChunk);
+    const drainResult = ptr.drain();
+    this[kConstructed] = true;
+    $debug(`[${this.debugId}] drain result: ${drainResult?.byteLength ?? "null"}`);
+    if ((drainResult?.byteLength ?? 0) > 0) {
+      pushAndCheck(this, drainResult);
+    }
   }
   const chunk = getRemainingChunk(this, maxToRead);
   var result = ptr.pull(chunk, this[kCloseState]);
@@ -206,17 +192,6 @@ function read(this: NativeReadable, maxToRead: number) {
     );
   } else {
     handleResult(this, result, chunk, this[kCloseState][0]);
-  }
-}
-
-/** Goes on after a `_read()` that returned without asking the source for data. */
-function repeatRead(stream: $Node.Readable) {
-  stream._readableState.reading = false;
-  try {
-    stream.read(0);
-    while (stream.readableFlowing && stream.read() !== null);
-  } catch (error) {
-    reportUncaughtException(error);
   }
 }
 
@@ -327,4 +302,4 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable, tryConstructNativeReadable, repeatRead, kOnListenerThrow };
+export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow };

@@ -2958,3 +2958,97 @@ it.skipIf(isWindows).each([false, true])(
     expect(bytes).toBe(size);
   },
 );
+
+describe("output that is in the pipe before spawn()'s caller reads", () => {
+  // Blocks until the child has written. The child stays until its stdin ends, so that 'exit' has no part in this.
+  function spawnAndBlock(stdio?: StdioOptions) {
+    using dir = tempDir("child-two-readers", {});
+    const marker = path.join(String(dir), "written");
+    const script = `const fs = require("fs"); fs.writeSync(1, "hello"); fs.writeSync(2, "hello");
+      fs.mkdirSync(process.env.MARKER); await Bun.stdin.text();`;
+    const options = { env: { ...bunEnv, MARKER: marker }, stdio };
+    const child = isWindows
+      ? spawn(bunExe(), ["-e", script], options)
+      : spawn("/bin/sh", ["-c", `printf hello; printf hello >&2; : > "$MARKER"; read _`], options);
+    for (const deadline = Date.now() + 30_000; !fs.existsSync(marker) && Date.now() < deadline;) Bun.sleepSync(1);
+    expect(fs.existsSync(marker)).toBe(true);
+    return child;
+  }
+  // From a callback, ticks run ahead of microtasks. From a test's body they may not.
+  const fromCallback = <T>(run: () => Promise<T>) => new Promise<T>(resolve => setImmediate(() => resolve(run())));
+  const readers = {
+    async data(stream) {
+      let text = "";
+      stream.on("data", chunk => (text += chunk));
+      await once(stream, "end");
+      return text;
+    },
+    async iterator(stream) {
+      let text = "";
+      for await (const chunk of stream) text += chunk;
+      return text;
+    },
+    toArray: async stream => (await stream.toArray()).join(""),
+  };
+
+  describe.each([
+    ["data", "iterator"],
+    ["iterator", "data"],
+    ["data", "toArray"],
+    ["toArray", "data"],
+  ] as const)("reaches %s and then %s", (first, second) => {
+    it.each([
+      ["stdout", "at once", 3],
+      ["stderr", "at once", 3],
+      ["stdout", "at once", 2],
+      ["stdout", "after 'spawn'", 3],
+    ] as const)("of %s, %s, with %d stdio entries", async (name, when, count) => {
+      const texts = await fromCallback(async () => {
+        using child = spawnAndBlock(Array(count).fill("pipe"));
+        const one = readers[first](child[name]);
+        if (when !== "at once") await once(child, "spawn");
+        const other = readers[second](child[name]);
+        child.stdin!.end();
+        return await Promise.all([one, other]);
+      });
+      expect(texts).toEqual(["hello", "hello"]);
+    });
+  });
+
+  // On Windows a read of a pipe completes in the event loop.
+  it.skipIf(isWindows)("is returned by the first read() in a later turn of the event loop", async () => {
+    using child = spawnAndBlock();
+    await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+    expect(String(child.stdout!.read())).toBe("hello");
+  });
+
+  // Windows has no cat.
+  it.skipIf(isWindows)("goes to another child that is given the pipe after a read()", async () => {
+    using child = spawnAndBlock();
+    child.stdout!.read();
+    using cat = spawn("cat", { stdio: [child.stdout, "pipe", "ignore"] });
+    child.stdin!.end();
+    const text = await readers.data(cat.stdout);
+    child.stdout!.destroy();
+    expect(text).toBe("hello");
+  });
+});
+
+it.concurrent.each([
+  ["before the first tick", ""],
+  ["after the first tick", "process.nextTick(() => {});"],
+])("a child's output arrives if spawn() ran with process.nextTick faked %s", async (_, prelude) => {
+  const script = `
+    ${prelude}
+    process.nextTick = () => {};
+    const child = require("child_process").spawn(process.execPath, ["-e", "console.log('hello'); await Bun.stdin.text()"]);
+    process.nextTick = setImmediate;
+    child.stdout.once("data", chunk => {
+      require("fs").writeSync(1, chunk);
+      child.kill();
+    });
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "hello\n", stderr: "", exitCode: 0 });
+});

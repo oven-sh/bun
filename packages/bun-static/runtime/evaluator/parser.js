@@ -435,7 +435,7 @@ function onlyRead(n) {
 function parseRegularExpression() {
   const [from, end] = [start, skipRegularExpression()];
   const [text, flags] = [source.slice(from + 1, end), source.slice(end + 1, at)];
-  need($c_re_is_valid(text, flags));
+  need($c_re_is_valid(text, flags) && (__mentions.indices || !flags.includes("d")));
   next();
   const n = withText(text, node("regexp", from));
   n.value = flags;

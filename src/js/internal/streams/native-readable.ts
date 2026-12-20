@@ -24,7 +24,7 @@ const kRemainingChunk = Symbol("remainingChunk");
 const kFirstChunkSize = Symbol("firstChunkSize");
 const kOnListenerThrow = Symbol("onListenerThrow");
 const kPushChunk = Symbol("pushChunk");
-const kQueueEof = Symbol("queueEof");
+const kOnEofQueued = Symbol("onEofQueued");
 
 const MIN_BUFFER_SIZE = 512;
 let dynamicallyAdjustChunkSize = (_?) => (
@@ -48,8 +48,7 @@ interface NativeReadable extends $Node.Readable {
   [kOnListenerThrow]?: (error: unknown) => void;
   /** In place of push(). */
   [kPushChunk]?: (chunk: Buffer | ArrayBufferView) => boolean;
-  /** In place of process.nextTick(). */
-  [kQueueEof]?: (callback: typeof pushEof, stream: NativeReadable) => void;
+  [kOnEofQueued]?: () => void;
   debugId: number;
 }
 
@@ -222,8 +221,8 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer | undef
 }
 
 function queueEof(stream: NativeReadable) {
-  if (stream[kQueueEof]) stream[kQueueEof](pushEof, stream);
-  else process.nextTick(pushEof, stream);
+  process.nextTick(pushEof, stream);
+  stream[kOnEofQueued]?.();
 }
 
 // EOF is pushed a tick after the last chunk. After a destroy() in between, Node emits 'close' without 'end'.
@@ -320,5 +319,5 @@ export default {
   kOnListenerThrow,
   kPendingRead,
   kPushChunk,
-  kQueueEof,
+  kOnEofQueued,
 };

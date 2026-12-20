@@ -59,6 +59,7 @@ var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 // Not the globals, which user code can replace: https://github.com/nodejs/node/blob/v26.12.1/lib/child_process.js#L76
 const setTimeout: typeof globalThis.setTimeout = $newCppFunction("node/NodeTimers.cpp", "functionSetTimeout", 1);
 const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeTimers.cpp", "functionClearTimeout", 1);
+const setImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetImmediate", 1);
 const setNativeImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetNativeImmediate", 1);
 
 const MAX_BUFFER = 1024 * 1024;
@@ -1364,7 +1365,7 @@ class ChildProcess extends EventEmitter {
             pipe.read = readAndKeepFlowing;
             pipe[kIsEarlyRead] = false;
             pipe[require("internal/streams/native-readable").kPushChunk] = pushOutput;
-            pipe[require("internal/streams/native-readable").kQueueEof] = queueRealTick;
+            pipe[require("internal/streams/native-readable").kOnEofQueued] = watchForLostEof;
             pipe[require("internal/streams/native-readable").kOnListenerThrow] = reportAndKeepFlowing;
             this.#closesNeeded++;
             pipe.once("close", () => {
@@ -2050,6 +2051,17 @@ function readOnAfterLostTicks(stream) {
   state.readingMore = false;
   keepFlowing(stream);
   stream.read(0);
+}
+
+// Behind the next poll, where Node sees the end: 'end' and 'close' need ticks too, and fake timers can be gone by then.
+function watchForLostEof(this: $Node.Readable) {
+  if (require("internal/process/next_tick_queue").isNextTickReplaced()) {
+    setImmediate(() => setImmediate(pushLostEof, this));
+  }
+}
+
+function pushLostEof(stream) {
+  if (!stream._readableState.ended && !stream.destroyed) stream.push(null);
 }
 
 // Any other program may be an older Bun, or compiled with one, which only reads Bun's format.

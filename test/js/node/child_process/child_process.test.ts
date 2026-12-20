@@ -3041,7 +3041,13 @@ describe.skipIf(isWindows)("output that is in the pipe in the turn of spawn()", 
     using child = spawnAndBlock({ stdio: ["pipe", "pipe", "pipe", "ipc"], also: "echo 1 >&3" });
     let text = "";
     child.stdout!.on("data", chunk => (text += chunk));
-    expect(await new Promise(resolve => child.on("message", () => resolve(text)))).toBe("hello");
+    const { promise, resolve, reject } = Promise.withResolvers();
+    child.on("message", () => resolve(text));
+    child.on("error", reject);
+    child.stdout!.on("error", reject);
+    child.on("disconnect", () => reject(new Error("The channel closed without a message")));
+    child.on("exit", (code, signal) => reject(new Error(`The child exited without a message: ${code ?? signal}`)));
+    expect(await promise).toBe("hello");
   });
 
   it("comes before 'exit' while ticks throw", async () => {
@@ -3069,8 +3075,43 @@ describe.skipIf(isWindows)("output that is in the pipe in the turn of spawn()", 
     expect(text).toBe("hello");
   });
 
+  describe.each([
+    ["no listener", stream => stream.read()],
+    ["a 'readable' listener", stream => stream.on("readable", () => {}).read()],
+  ])("is returned by a first read() with %s", (_, read) => {
+    it.each(["its", "another child's"])("after 'data' of %s stderr", async whose => {
+      await new Promise(resolve => setImmediate(resolve));
+      using child = spawnAndBlock();
+      using other = spawnAndBlock();
+      await once((whose === "its" ? child : other).stderr!, "data");
+      expect(String(read(child.stdout))).toBe("hello");
+    });
+  });
+
+  it.each(["stdin", "stderr"] as const)("is returned by a first read() after 'close' of %s", async name => {
+    const text = await fromCallback(async () => {
+      using child = spawnAndBlock({ rest: "exec sleep 30" });
+      await once(name === "stdin" ? child.stdin!.end() : child.stderr!.destroy(), "close");
+      return String(child.stdout!.read());
+    });
+    expect(text).toBe("hello");
+  });
+
+  it("comes from stdout first when stderr got its reader first", async () => {
+    const text = await fromCallback(async () => {
+      using child = spawnAndBlock();
+      let text = "";
+      const done = once(child.stderr!, "data");
+      child.stdout!.on("data", chunk => (text += chunk));
+      await done;
+      return text;
+    });
+    expect(text).toBe("hello");
+  });
+
   it("goes to another child that is given the pipe after a read()", async () => {
     using child = spawnAndBlock();
+    await once(child.stdout!.resume(), "resume");
     child.stdout!.read();
     using cat = spawn("cat", { stdio: [child.stdout, "pipe", "ignore"] });
     child.stdin!.end();
@@ -3081,33 +3122,139 @@ describe.skipIf(isWindows)("output that is in the pipe in the turn of spawn()", 
 });
 
 // Windows has no /bin/sh.
-it.skipIf(isWindows).concurrent.each([
-  ["a 'data' listener", `child.stdout.on("data", onChunk)`],
-  [
-    "a 'readable' listener",
-    `child.stdout.on("readable", () => { for (let c; (c = child.stdout.read()); ) onChunk(c); })`,
-  ],
-])("%s gets the rest of a child's output after fake timers discarded a chunk's ticks", async (_, listen) => {
-  const script = `
-    const child = require("child_process").spawn("/bin/sh", ["-c", "read _; printf a; read _; printf b"]);
-    const { nextTick } = process;
-    let text = "";
-    const onChunk = chunk => (text += chunk);
-    ${listen};
-    child.on("close", () => console.log(text));
-    const { push } = child.stdout;
-    child.stdout.push = function (chunk) {
-      this.push = push;
-      process.nextTick = () => {};
-      setImmediate(() => {
+describe.skipIf(isWindows).concurrent("a child's stdout with replaced built-ins", () => {
+  async function expectOutput(body: string, expected: string) {
+    using dir = tempDir("child-replaced-built-ins", {});
+    const script = `
+      const { once } = require("events");
+      const { nextTick } = process;
+      const sh = command => require("child_process").spawn("/bin/sh", ["-c", command]);
+      const turn = () => new Promise(resolve => setImmediate(resolve));
+      function blockUntilWritten() {
+        for (const deadline = Date.now() + 3000; !require("fs").existsSync("written"); ) {
+          if (Date.now() > deadline) throw new Error("The child did not write in time");
+        }
+      }
+      let text = "";
+      const onChunk = chunk => (text += chunk);
+      require("fs").stat(".", async () => { ${body} });
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  }
+
+  describe.each([
+    ["a 'data' listener", `child.stdout.on("data", onChunk)`],
+    [
+      "a 'readable' listener",
+      `child.stdout.on("readable", () => { for (let c; (c = child.stdout.read()); ) onChunk(c); })`,
+    ],
+  ])("%s", (_, listen) => {
+    it("gets the rest after fake timers discarded a chunk's ticks", () =>
+      expectOutput(
+        `const child = sh("read _; printf a; read _; printf b");
+        ${listen};
+        child.on("close", () => console.log(text));
+        const { push } = child.stdout;
+        child.stdout.push = function (chunk) {
+          this.push = push;
+          process.nextTick = () => {};
+          setImmediate(() => {
+            process.nextTick = nextTick;
+            child.stdin.end();
+          });
+          return this.push(chunk);
+        };
+        setImmediate(() => child.stdin.write("\\n"));`,
+        "ab\n",
+      ));
+
+    it.each([false, true])("gets early output when fake timers follow the spawn (init hook: %p)", hasHook =>
+      expectOutput(
+        `if (${hasHook}) require("async_hooks").createHook({ init() {} }).enable();
+        const child = sh("printf a; : > written; read _; printf b");
+        blockUntilWritten();
+        ${listen};
+        await once(child, "spawn");
+        process.nextTick = () => {};
+        await turn();
         process.nextTick = nextTick;
+        await turn();
+        console.log(text);
         child.stdin.end();
-      });
-      return this.push(chunk);
-    };
-    setImmediate(() => child.stdin.write("\\n"));
-  `;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ab\n", stderr: "", exitCode: 0 });
+        await once(child, "close");
+        console.log(text);`,
+        "a\nab\n",
+      ),
+    );
+
+    it("sees an early end when fake timers follow the spawn", () =>
+      expectOutput(
+        `const child = sh("printf a; exec >&-; : > written; read _");
+        blockUntilWritten();
+        ${listen};
+        child.on("close", () => console.log(text));
+        await once(child, "spawn");
+        process.nextTick = () => {};
+        await turn();
+        process.nextTick = nextTick;
+        child.stdin.end();`,
+        "a\n",
+      ));
+  });
+
+  it("ends after it was paused while fake timers discarded ticks", () =>
+    expectOutput(
+      `const child = sh("printf a; read _; printf b; exec >&-; : > written; read _");
+      await once(child.stdout, "data");
+      child.stdout.pause();
+      await turn();
+      await new Promise(resolve => child.stdin.write("\\n", resolve));
+      process.nextTick = () => {};
+      while (!require("fs").existsSync("written") || child.stdout.readableLength === 0) await turn();
+      await turn();
+      process.nextTick = nextTick;
+      child.stdin.end();
+      for await (const chunk of child.stdout) onChunk(chunk);
+      console.log(text);`,
+      "b\n",
+    ));
+
+  it.each([
+    ["early", "printf a; : > written; read _"],
+    ["later", ": > written; read _; printf a"],
+  ])("emits 'readable' once for %s output when fake timers hold ticks", (_, command) =>
+    expectOutput(
+      `const child = sh("${command}; read _");
+      blockUntilWritten();
+      let count = 0;
+      child.stdout.on("readable", () => count++);
+      await once(child, "spawn");
+      const held = [];
+      process.nextTick = (...args) => held.push(args);
+      child.stdin.write("\\n");
+      do await turn();
+      while (child.stdout.readableLength === 0);
+      process.nextTick = nextTick;
+      for (const args of held) nextTick(...args);
+      await turn();
+      console.log(count);
+      child.stdin.end();`,
+      "1\n",
+    ),
+  );
+
+  it("delivers early output when then() returns its own kind of promise", () =>
+    expectOutput(
+      `const { then } = Promise.prototype;
+      Promise.prototype.then = function (...args) {
+        return { then: then.bind(then.apply(this, args)) };
+      };
+      const child = sh("printf a; : > written");
+      blockUntilWritten();
+      child.stdout.on("data", onChunk);
+      child.on("exit", () => console.log(text));`,
+      "a\n",
+    ));
 });

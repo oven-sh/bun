@@ -769,22 +769,50 @@ export {};
 
   // ── quadratic time per place ── Two unions were compared member by member with the type checker, again at every
   // place that had the same two. The nodes of a syntax tree are such a union, and they're passed around everywhere.
-  {
-    name: "no-unsafe-class-instance-assignment with a union of 400 classes that's passed on 2,000 times",
-    file: "a.ts",
-    text: () =>
+  // `SyntaxNode` and not `Node`: in a file that's a script, that name is the interface of the DOM.
+  ...(() => {
+    const nodes = (count: number) =>
       "class Base { start = 0; end = 0; parent?: Base; }\n" +
-      seq(400, i => `class N${i} extends Base { children: Base[] = []; }\n`) +
-      "class Extra extends Base { children: Base[] = []; }\n" +
-      `type Node = ${seq(400, i => `N${i}`, " | ")};\n` +
-      "declare const node: Node;\ndeclare function visit(node: Node | Extra): void;\n" +
-      rep("visit(node);\n", 2_000),
-    rules: { "typescript/no-unsafe-class-instance-assignment": "error" },
-    args: typed,
-    compilerOptions: { strict: true },
-    reports: {},
-    exitCode: 0,
-  },
+      seq(count, i => `class N${i} extends Base { children: Base[] = []; }\n`) +
+      `type SyntaxNode = ${seq(count, i => `N${i}`, " | ")};\n`;
+    const about = {
+      file: "a.ts",
+      rules: { "typescript/no-unsafe-class-instance-assignment": "error" },
+      args: typed,
+      compilerOptions: { strict: true },
+      reports: {},
+      exitCode: 0,
+    };
+    return [
+      // No member of what's passed is a member of what's expected, so each is compared. The result is kept for the
+      // other places.
+      {
+        ...about,
+        name: "no-unsafe-class-instance-assignment with a union of 200 subclasses that's passed on 6,000 times",
+        text: () =>
+          nodes(200) +
+          seq(200, i => `class M${i} extends N${i} {}\n`) +
+          `declare const node: ${seq(200, i => `M${i}`, " | ")};\ndeclare function visit(node: SyntaxNode): void;\n` +
+          rep("visit(node);\n", 6_000),
+      },
+      // Each place expects another union, so no result is kept. Every member of what's passed is a member of what's
+      // expected, which takes no question to the type checker.
+      {
+        ...about,
+        name: "no-unsafe-class-instance-assignment with a union of 400 classes that's passed on to 2,000 wider unions",
+        text: () =>
+          nodes(400) +
+          "declare const node: SyntaxNode;\n" +
+          seq(
+            2_000,
+            i =>
+              `class E${i} extends Base { children: Base[] = []; }\n` +
+              `declare function visit${i}(node: SyntaxNode | E${i}): void;\nvisit${i}(node);\n`,
+          ),
+        isHeavy: true,
+      },
+    ] satisfies Case[];
+  })(),
 
   // ── the type checker runs out of stack while answering a rule's query, with no file checked before it's linted ──
   {

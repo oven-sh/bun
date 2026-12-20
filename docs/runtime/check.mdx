@@ -284,7 +284,7 @@ With `--incremental`, `bun check` saves its results. The next run checks only th
 bun check --incremental
 ```
 
-Only this flag, or `-i`, makes a check incremental. Without it, Bun checks every file, even if `tsconfig.json` sets `incremental` or `composite`, or if you pass `-b`.
+Only this flag, or `-i`, makes a check incremental. Without it, Bun checks every file, even if `tsconfig.json` sets `incremental` or `composite`, or if you pass `-b`. (On stable Bun 1.5.0, `tsconfig.json` `incremental` or `composite` and `-b` still make a check incremental, as in `tsc`; this restriction is newer than 1.5.0.)
 
 | What changed                                                             | What Bun checks again                              |
 | ------------------------------------------------------------------------ | -------------------------------------------------- |

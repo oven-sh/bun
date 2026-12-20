@@ -47,7 +47,18 @@ function keyOfField(name) {
   return (recentKeys.set(name, key), key);
 }
 
-function dataOf(chunk, encoding) {
+/** A chunk that waits without a copy, because one read can bring thousands of requests for the same large body. */
+class Borrowed {
+  constructor(chunk, encoding) {
+    [this.chunk, this.encoding] = [chunk, encoding];
+    if (typeof chunk !== "string") this.length = $prelude.sizeOfView(chunk);
+    else this.length = encoding === "utf8" ? Buffer.byteLength(chunk) : Buffer.from(chunk, encoding).length;
+  }
+}
+/** Bun copies from a resizable buffer and from the memory of WebAssembly. A view of the engine's may be either, and has no size here. */
+const isForBorrowing = chunk =>
+  (typeof chunk === "string" ? chunk.length : $prelude.sizeOfView(chunk)) > 1024 && !$prelude.followWasmBytes(chunk);
+function dataOf(chunk, encoding, borrows) {
   if (chunk == null) return "";
   if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
     const { isAnyArrayBuffer, isStringObject } = require("node:util/types");
@@ -60,6 +71,7 @@ function dataOf(chunk, encoding) {
   const isText = typeof chunk === "string";
   if (isText && encoding === "utf8" && chunk.length <= MAX_SHORT && Buffer.byteLength(chunk) === chunk.length)
     return chunk;
+  if (borrows && isForBorrowing(chunk)) return new Borrowed(chunk, encoding);
   const bytes = isText ? Buffer.from(chunk, encoding) : chunk.byteLength ? require("./contexts").ownBytes(chunk) : "";
   return bytes.length > MAX_SHORT || bytes === "" ? bytes : Buffer.prototype.toString.call(bytes, "latin1");
 }
@@ -263,7 +275,7 @@ class NodeHTTPResponse {
   }
   #put(before, data, after) {
     if (this.#flags & CURRENT) return this.#connection.send(before, data, after);
-    (this.#held ??= []).push([before, typeof data === "string" ? data : Buffer.from(data), after]);
+    (this.#held ??= []).push([before, ArrayBuffer.isView(data) ? Buffer.from(data) : data, after]);
     this.#heldSize += data.length;
   }
   writeContinue() {
@@ -348,15 +360,18 @@ class NodeHTTPResponse {
     if ((this.#awaitsDrain = connection.unsent > 0)) return false;
     return (this.#complete(0), true);
   }
+  #dataOf(chunk, encoding) {
+    return dataOf(chunk, encoding, this.#flags & HOLDS && this.#connection?.isCrowded);
+  }
   write(chunk, encoding, _, strictLength) {
-    return this.#send(dataOf(chunk, encoding), strictLength, false);
+    return this.#send(this.#dataOf(chunk, encoding), strictLength, false);
   }
   end(chunk, encoding, _, strictLength) {
-    return this.#send(dataOf(chunk, encoding), strictLength, true);
+    return this.#send(this.#dataOf(chunk, encoding), strictLength, true);
   }
   #sendFirst(code, message, fields, chunk, encoding, strictLength, bits, seconds, isEnd) {
     [code, message] = [code === undefined ? 200 : +code, message == null ? "" : `${message}`];
-    const data = dataOf(chunk, encoding);
+    const data = this.#dataOf(chunk, encoding);
     if (this.#flags & (CLOSED | COMPLETED)) throw codedError("ERR_STREAM_ALREADY_FINISHED", "Stream is already ended");
     (this.#checkLength(data, strictLength, isEnd), this.writeHead(code, message, fields, bits, seconds));
     return this.#send(data, undefined, isEnd, true);
@@ -371,6 +386,12 @@ class NodeHTTPResponse {
   start() {
     const [flags, connection, held] = [this.#flags, this.#connection, this.#held];
     if ((flags & (HOLDS | CLOSED | COMPLETED)) !== HOLDS || (flags & (THREW | ENDED)) === THREW) return false;
+    for (const part of held ?? []) {
+      const data = part[1];
+      // A buffer that has been detached no longer fits its framing.
+      if (data instanceof Borrowed && (part[1] = dataOf(data.chunk, data.encoding)).length !== data.length)
+        return false;
+    }
     if (!connection.startResponse(this, this.#isLast)) return false;
     [this.#flags, this.#held] = [(flags & ~HOLDS) | CURRENT, undefined];
     if (!held) return true;

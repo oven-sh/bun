@@ -436,6 +436,10 @@ class NodeHTTPServerSocket {
   setReader(response, reads) {
     if (reads || this.#reader === response) this.#reader = reads ? response : undefined;
   }
+  /** Whether too many responses wait for each to have a copy of its output. */
+  get isCrowded() {
+    return this.#waiting.length > 2;
+  }
   pauseBody(isPaused) {
     this.#pause(FOR_BODY, isPaused);
   }

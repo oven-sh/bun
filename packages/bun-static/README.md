@@ -147,6 +147,7 @@ ranges, durations and `-u-` tags in `Intl`, most members of `Bun`, and the rarer
   A `reload` that needs the engine closes the listening socket and lets the engine open it again, so a connection may be refused meanwhile.
 - Code that the engine evaluates has its own `node:http2` and `ws`. They use a function that the program stores in `dns.lookup`, `net.connect`, `tls.connect` or `tls.createSecureContext`.
   **No other change to those modules reaches them**, such as to `net.Socket.prototype.connect`, and none to `https.request`. So a restriction that is made in that way does not hold for them. Its `dns.setServers` does not reach static code.
+- While more than two pipelined responses of `node:http` wait, detaching a buffer of more than 1 KB that one of them was given closes the connection at its turn.
 - The `timeout` of a socket of `Bun.listen` or `Bun.connect` is exact, where Bun's may be four seconds late. `Bun.dns.prefetch` does nothing without the engine.
 - A body or the output of a child that is collected whole throws a `RangeError` when the heap is nearly full, and `zlib` fails with `Z_MEM_ERROR`. If the program collects the chunks itself, a full heap ends the process.
 - A server's `new tls.TLSSocket(socket)` removes the `data` and `readable` listeners that `socket` has. One that is added later hears the encrypted bytes, and so do all after `server.emit("connection", socket)`.

@@ -41,7 +41,6 @@ import type { Graph } from "./graph.ts";
 import { envify } from "./rust/cargo-env.ts";
 import { emitGeneratedInputsCheck, emitRustPlan, emitRustUnits, registerRustUnitRules } from "./rust/emit.ts";
 import { type PlanInput, planEnv, readPlan } from "./rust/plan.ts";
-import { emitSemaProfile } from "./rust/sema-pgo.ts";
 import { asanRustflag, buildRustGraph, linkedRlibs } from "./rust/units.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -872,7 +871,6 @@ export function emitRust(n: Graph, cfg: Config, inputs: RustBuildInputs): RustOu
       paths.some(path => (path.endsWith(sep) ? file.startsWith(path) : file === path)),
     );
   };
-  emitSemaProfile(n, cfg);
   emitRustUnits(
     n,
     { ...context, graph },

@@ -180,30 +180,11 @@ fn allocate_slowly(
         }
         if zero {
             at::<u8>(address).write_bytes(0, size.min(block.nonzero));
-            if arena::uses_huge_pages() {
-                write_to_each_huge_page(address, size);
-            }
         } else if cfg!(all(bun_debug, not(bun_asan))) && size <= class::MAX_RUN_BLOCK {
             at::<u8>(address).write_bytes(UNINITIALIZED, size);
         }
     }
     at(address)
-}
-
-/// Before Linux 6.13, a huge page that is read before it is written is split, and then takes a fault for each part.
-///
-/// # Safety
-/// The range must be the caller's, and hold zeros.
-#[inline(never)]
-unsafe fn write_to_each_huge_page(start: usize, size: usize) {
-    /// The rest of a longer block may never be used.
-    const MOST: usize = 8 << 20;
-    let mut address = start;
-    while address < start + size.min(MOST) {
-        // SAFETY: caller contract.
-        unsafe { at::<u8>(address).write_volatile(0) };
-        address = (address + 1).next_multiple_of(arena::TRANSPARENT_HUGE_PAGE);
-    }
 }
 
 #[cold]

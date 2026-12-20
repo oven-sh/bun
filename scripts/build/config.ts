@@ -154,8 +154,6 @@ export interface Config {
   pgoGenerate: string | undefined;
   /** IR PGO: .profdata file path (optimized build). Mutually exclusive with pgoGenerate. */
   pgoUse: string | undefined;
-  /** PGO of the type checker's crates (rust/sema-pgo.ts): `use` the checked-in profile, or `generate` a new one. */
-  semaPgo: "use" | "generate" | "off";
   asan: boolean;
   assertions: boolean;
   /** x64-only: target nehalem (no AVX). Default true on x64 — the only x64 build we ship. */
@@ -473,7 +471,6 @@ export interface PartialConfig {
   relr?: boolean;
   pgoGenerate?: string;
   pgoUse?: string;
-  semaPgo?: Config["semaPgo"];
   asan?: boolean;
   assertions?: boolean;
   baseline?: boolean;
@@ -1242,19 +1239,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     "executeOnlyStart=" + executeOnlyStart + " with hardened=" + hardened + " requires webkit=local",
     { hint: "The -hardened WebKit prebuilts are compiled without it, the others with it" },
   );
-  // Checks and instrumentation change the control flow that the profile describes, codegen units the names in it.
-  const fitsSemaProfile =
-    release &&
-    rustLto &&
-    !(asan || assertions || hardened || fuzzilli || smol || pgoGenerate || pgoUse) &&
-    !partial.rustIncremental &&
-    partial.rustCodegenUnits === undefined;
-  const semaPgo = partial.semaPgo ?? (fitsSemaProfile ? "use" : "off");
-  assert(["use", "generate", "off"].includes(semaPgo), `Unknown semaPgo: ${semaPgo}`, {
-    hint: "It is use, generate or off",
-  });
-  assert(semaPgo === "off" || fitsSemaProfile, `semaPgo=${semaPgo} requires a plain release build`);
-  assert(semaPgo !== "generate" || linux, "semaPgo=generate requires a Linux target");
   const jit = partial.jit ?? true;
   assert(
     jit || webkit === "local",
@@ -1543,7 +1527,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     relr: partial.relr ?? false,
     pgoGenerate,
     pgoUse,
-    semaPgo,
     asan,
     assertions,
     baseline,

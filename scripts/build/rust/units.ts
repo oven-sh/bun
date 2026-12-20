@@ -11,7 +11,7 @@
  * - Layout: `<buildDir>/rust-target/{host,<triple>}/{deps,build,incremental}`, without
  *   the profile level of cargo's `target/` tree; the per-unit hashes are computed here rather
  *   than being cargo's values.
- * - `-C metadata` covers only which crate it is (`symbolHash`). The incremental directory covers the rest.
+ * - `-C metadata` does not cover the dependencies (`symbolHash`). The incremental directory does instead.
  * - compiler_builtins does not get the ASAN flag (`unitRustflags`).
  * - Diagnostics: human-readable straight from rustc for units that are not
  *   pipelined; JSON (rendered by `run.ts`) only where the metadata artifact
@@ -27,7 +27,6 @@ import type { Config } from "../config.ts";
 import { assert } from "../error.ts";
 import { dylibPathVar, envify } from "./cargo-env.ts";
 import type { ManifestLints, MetadataPackage, RustPlan, RustcTargetInfo, UnitGraphUnit } from "./plan.ts";
-import { semaPgoFlags, semaPgoOf } from "./sema-pgo.ts";
 
 export type UnitKind = "lib" | "proc-macro" | "bin" | "build-script" | "build-script-run";
 
@@ -73,8 +72,7 @@ export interface RustUnit {
    * 16 hex digits: `-C metadata` (rustc mixes it into every symbol). Like cargo's `c_metadata` it leaves the
    * rustflags out, so an instrumented and an optimized PGO build — or any two builds differing only in flags — mangle
    * identically; and std crates hash by their path inside the sysroot, not relative to the checkout. Unlike cargo's
-   * it leaves out the dependencies, the features, the target, the cargo profile and the toolchain too: an order file
-   * names the symbols of an earlier commit, and the checked-in profile (sema-pgo.ts) those of another target as well.
+   * it leaves the dependencies out too: an order file or a profile names the symbols of an earlier commit.
    */
   symbolHash: string;
   /** 16 hex digits: cargo's `c_metadata`, which covers the dependencies. */
@@ -247,9 +245,8 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
     ]);
   };
   for (const unit of units) hashesOf(unit);
-  const symbolIdentity = (unit: RustUnit) => [packageKey(unit), unit.kind, unit.isStd, unit.platform === "host"];
-  for (const [own, alike] of Map.groupBy(units, unit => digest(symbolIdentity(unit)))) {
-    // cargo can plan a crate twice, with different features or on different dependencies.
+  for (const [own, alike] of Map.groupBy(units, unit => digest(identity(unit)))) {
+    // cargo can plan a crate twice, on different dependencies.
     for (const unit of alike) unit.symbolHash = alike.length === 1 ? own : unit.cargoHash;
   }
 
@@ -363,8 +360,6 @@ export interface RustcUnitManifest extends ManifestCommon {
   depBuildScriptOutputs: string[];
   /** `--time-trace=on`: where run.ts records the passes rustc reports, as timings.ts's `Phase[]`. */
   phases: string | undefined;
-  /** The unit is compiled with a profile and the crates around it are not (run.ts `hideProfileSummary`). */
-  hidesProfileSummary: boolean;
 }
 
 export const rustcPhasesPath = (output: string): string => `${output}.phases.json`;
@@ -563,7 +558,6 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
       "-Cllvm-args=-sanitizer-coverage-trace-pc-guard",
     );
   }
-  args.push(...semaPgoFlags(cfg, unit));
   // The depfile must name what rustc read: `-Zbinary-dep-depinfo` adds every rlib/rmeta/dylib it loaded
   // (transitive crates found through -L, the sysroot std for host units, proc-macro dylibs).
   args.push("-Z", "binary-dep-depinfo");
@@ -581,8 +575,6 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
   if (unit.kind === "bin") env.CARGO_BIN_NAME = unit.targetName;
   if (unit.buildScript !== undefined) env.OUT_DIR = unit.buildScript.scriptOutDir!;
   if (unit.isStd) env.RUSTC_BOOTSTRAP = "1";
-  // What rustc mixes into every symbol in place of its version, so that the names outlive an upgrade (`symbolHash`).
-  if (!isHost) env.RUSTC_FORCE_RUSTC_VERSION = "bun";
 
   return {
     kind: unit.kind,
@@ -604,7 +596,6 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
       .map(d => d.buildScript?.output)
       .filter((o): o is string => o !== undefined),
     phases: cfg.timeTrace ? rustcPhasesPath(unit.output) : undefined,
-    hidesProfileSummary: semaPgoOf(cfg, unit) === "use",
     libraryPath: libraryPath(ctx),
   };
 }

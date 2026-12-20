@@ -45,7 +45,7 @@ pub fn with_helpers<R>(then: impl FnOnce(InParallel<'_>) -> R) -> R {
 #[inline]
 pub fn prefault<T: Send>(room: &mut [MaybeUninit<T>]) {
     const AT_A_TIME: usize = 128 << 10;
-    if size_of_val(room) < 4 * AT_A_TIME || !bun_alloc::does_prefault() {
+    if size_of_val(room) < 4 * AT_A_TIME || !cfg!(target_os = "linux") {
         return bun_alloc::prefault(room);
     }
     let parts = room.chunks_mut(AT_A_TIME.div_ceil(size_of::<T>()));

@@ -490,34 +490,6 @@ fn has_little_memory() -> bool {
     memory_for_last_rounds() < MEMORY_FOR_FIRST_STACK_SIZE
 }
 
-/// Huge pages would double the memory of a smaller check, and where they're slow to get, its time too. Files tell
-/// more than bytes: the libraries and the types of Node.js, Bun and React alone have 8 MB, but only about 250 files.
-const MIN_SOURCES_FOR_HUGE_PAGES: usize = 400;
-/// From this many root files on, a check doesn't wait to have read those. By then it has taken half of its page faults.
-const MIN_ROOTS_FOR_HUGE_PAGES: usize = 100;
-
-/// 0 once there have been enough, and in a process that goes on after the check. `Relaxed`: it guards no other memory.
-static SOURCES_UNTIL_HUGE_PAGES: AtomicUsize = AtomicUsize::new(0);
-
-/// Call before `count` source files are read.
-fn expect_sources(count: usize) {
-    let count_down = |left: usize| (left != 0).then(|| left.saturating_sub(count));
-    let left =
-        SOURCES_UNTIL_HUGE_PAGES.try_update(Ordering::Relaxed, Ordering::Relaxed, count_down);
-    if left.is_ok_and(|left| left <= count) {
-        bun_sema::session::use_huge_pages(max_heap_for_huge_pages());
-    }
-}
-
-/// Huge pages raise a check's peak by up to a third, which must not get it killed.
-fn max_heap_for_huge_pages() -> usize {
-    /// Going back to small pages doesn't return what huge pages have cost by then.
-    const HEADROOM: usize = 4 << 30;
-    /// Other processes may share the memory, such as the checks of other packages.
-    const PROCESSES: usize = 4;
-    memory_for_last_rounds().saturating_sub(HEADROOM) / PROCESSES
-}
-
 fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize] {
     match memory / last_rounds < MEMORY_FOR_FIRST_STACK_SIZE {
         true => &LAST_ROUND_STACK_SIZES[1..],
@@ -2626,9 +2598,6 @@ pub fn check_provided_then<R>(
 
 /// `check_provided_then`. Calls `then` once.
 fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn FnMut(Report)) {
-    if provided.ends_the_process {
-        SOURCES_UNTIL_HUGE_PAGES.store(MIN_SOURCES_FOR_HUGE_PAGES, Ordering::Relaxed);
-    }
     // It's somebody else's if `bun lint` or `bun fmt` already created a pool.
     let pool = PoolOfChecks::get();
     let threads = match request.threads {
@@ -2702,10 +2671,9 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     if disk.ends_the_process {
         let mut sessions = std::mem::take(&mut *disk.to_drop_before_the_process_ends.lock());
         let mut report = Some(report);
-        // The system unmaps huge pages, or a small program, faster than threads wake up and free them.
-        let size = || sessions.iter().map(Session::allocated_bytes).sum::<usize>();
-        let is_quick_to_unmap = bun_sema::session::uses_huge_pages() || size() < 64 << 20;
-        if is_quick_to_unmap && !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
+        // The system unmaps a small program faster than threads wake up to free it.
+        let size: usize = sessions.iter().map(Session::allocated_bytes).sum();
+        if size < 64 << 20 && !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
             let _not_dropped = std::mem::ManuallyDrop::new(std::mem::take(&mut sessions));
         }
         Session::drop_before_the_process_ends(sessions, |count, work| {
@@ -5562,9 +5530,6 @@ fn check_named_files(
         && project.written.include.is_none()
         && project.written.files.is_none();
     let included = project.files.len();
-    if included >= MIN_ROOTS_FOR_HUGE_PAGES {
-        expect_sources(MIN_SOURCES_FOR_HUGE_PAGES);
-    }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
     let is_true = |name: &[u8]| raw_options.contains(&(name.to_vec(), Json::Bool(true)));
     project.options.keeps_comments = request.after_file.is_some();

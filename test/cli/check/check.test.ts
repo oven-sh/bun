@@ -25,7 +25,6 @@ import {
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { measureCommand } from "../../aot/analysis-scaling/measure-check";
-import { hasHardenedMalloc } from "../../aot/hardened-malloc";
 import { endChildren, longLimit, spawn } from "../children";
 import { modulesInCycles } from "./differential";
 
@@ -3578,86 +3577,6 @@ a.ts(4,7): error TS2322: Type '(typeof C)["a b"]' is not assignable to type 'num
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
       expect(stdout.trim()).toBe(`a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.`);
       expect(exitCode).toBe(1);
-    });
-
-    const hasHugePages = (() => {
-      const read = (path: string) => (isLinux && existsSync(path) ? readFileSync(path, "utf8").trim() : "");
-      return (
-        /\[(always|madvise)\]/.test(read("/sys/kernel/mm/transparent_hugepage/enabled")) &&
-        read("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") === String(2 << 20) &&
-        !/^THP_enabled:\s*0/m.test(read("/proc/self/status")) &&
-        read("/proc/sys/vm/overcommit_memory") !== "2" &&
-        process.constrainedMemory() >= 5 * 1024 ** 3 &&
-        [...read("/proc/self/limits").matchAll(/^Max (?:data size|address space) +(\d+)/gm)].every(
-          ([, limit]) => Number(limit) >= 10 * 1024 ** 3,
-        ) &&
-        !hasHardenedMalloc
-      );
-    })();
-
-    describe.concurrent.skipIf(!hasHugePages)("transparent huge pages", () => {
-      const asksForThem = /^VmFlags:.* hg\b/m;
-      const names = Array.from({ length: 400 }, (_, i) => `m${i}`);
-      const modules = (count: number) =>
-        Object.fromEntries(names.slice(0, count).map(name => [`${name}.ts`, "export {};\n"]));
-      const many = modules(100);
-      const imported = {
-        ...modules(names.length),
-        "main.ts": names.map(name => `import "./${name}";\n`).join(""),
-        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), files: ["a.ts", "main.ts"] }),
-      };
-      // Half of the address space counts as memory, and a quarter of what is over 4 GiB may be in huge pages.
-      const allowHeap = (megabytes: number) => `ulimit -v ${2 * (4096 + 4 * megabytes) * 1024}`;
-      const largeUnions = Array.from({ length: 200 }, (_, i) => `type T${i} = \`\${D}\${D}\${D}\${D}-${i}\`;\n`);
-      const largeTypes = {
-        ...many,
-        "large.ts": `export type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;\n${largeUnions.join("")}`,
-      };
-
-      test.each([
-        ["are used for many root files", many, "true", true],
-        ["are used for many imported files", imported, "true", true],
-        ["aren't used for few files", modules(70), "true", false],
-        ["aren't used with MIMALLOC_ALLOW_THP=0", many, "export MIMALLOC_ALLOW_THP=0", false],
-        ...(isASAN ? [] : [["aren't used with little memory", many, "ulimit -v 4000000", false] as const]),
-        // A debug build takes too long to make that many types.
-        ...(isASAN || isDebug
-          ? []
-          : ([
-              ["are used while the heap is small", many, allowHeap(160), true],
-              ["stop once the types of one file take too much memory", largeTypes, allowHeap(160), false],
-            ] as const)),
-      ])("%s", async (_, files, setup, expected) => {
-        // The errors don't fit in the pipe, so the process is still there after the first one is read.
-        using dir = project({ ...files, "a.ts": repeat(`${repeat("x", 1000)};\n`, 200) });
-        const start = `sh -c '${setup}; echo $$; exec "$0" check --all --threads 2' "$0"`;
-        await using proc = spawn({
-          cmd: ["sh", "-c", `${start} | { read pid; read error; cat /proc/$pid/smaps -; }`, bunExe()],
-          cwd: String(dir),
-          env,
-          timeout: longLimit,
-          stdout: "pipe",
-          stderr: "ignore",
-        });
-        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-        expect({
-          hasMappings: stdout.includes("VmFlags:"),
-          asks: asksForThem.test(stdout),
-          errors: stdout.match(/error TS2304/g)?.length,
-          exitCode,
-        }).toEqual({ hasMappings: true, asks: expected, errors: 199, exitCode: 0 });
-      });
-
-      test("aren't used by a program that runs after its check", async () => {
-        using dir = project({
-          ...many,
-          "a.ts": `declare const require: any;\nconsole.log(require("fs").readFileSync("/proc/self/smaps", "utf8"));\n`,
-        });
-        const { stdout, exitCode } = await run(String(dir), ["--check", "a.ts"]);
-        expect(stdout).toContain("VmFlags:");
-        expect(stdout).not.toMatch(asksForThem);
-        expect(exitCode).toBe(0);
-      });
     });
 
     test("checks two directories passed on the command line", async () => {

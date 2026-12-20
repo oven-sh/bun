@@ -405,9 +405,7 @@ fn add_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
         Some(_) => 64 / per_slice,
         None => length.div_ceil(per_slice),
     };
-    // In a huge page, the units that no block has used yet are resident too.
-    let pages_per_doubling = if arena::uses_huge_pages() { 4 } else { 1 };
-    let growth = (shard.cursor(class).pages_added.get() / pages_per_doubling).min(4);
+    let growth = shard.cursor(class).pages_added.get().min(4);
     let (page, contents) = shard.add_page(class, least, (least << growth).min(64 / per_slice))?;
     let records = map::records(page.start(), page.slices.get().into());
     for (back, record) in records.enumerate().skip(1) {

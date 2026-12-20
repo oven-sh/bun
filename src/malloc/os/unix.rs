@@ -493,38 +493,11 @@ unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     !cfg!(miri) && call() == 0
 }
 
-/// Whether `prefer_huge_pages` gives pages of 2 MiB. With larger system pages they have 32 or 512 MiB.
-pub(crate) fn has_transparent_huge_pages() -> bool {
-    cfg_select! {
-        all(target_os = "linux", not(miri)) => {
-            let mut buffer = [0; 16];
-            let setting = File::open(c"/sys/kernel/mm/transparent_hugepage/enabled")
-                .map_or_default(|it| it.read(&mut buffer));
-            let is_enabled =
-                setting.starts_with(b"[always]") || setting.starts_with(b"always [madvise]");
-            // SAFETY: it takes no pointer.
-            let is_off_in_process = || unsafe {
-                libc::prctl(libc::PR_GET_THP_DISABLE, 0usize, 0usize, 0usize, 0usize) == 1
-            };
-            page_size() == 4096 && is_enabled && !is_off_in_process()
-        }
-        _ => false,
-    }
-}
-
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: this advice does not change what the memory holds.
     unsafe {
         advise(_start, _size, libc::MADV_HUGEPAGE)
-    };
-}
-
-pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: this advice does not change what the memory holds.
-    unsafe {
-        advise(_start, _size, libc::MADV_NOHUGEPAGE)
     };
 }
 

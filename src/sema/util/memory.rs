@@ -407,7 +407,7 @@ impl<T> TypedArena<T> {
 /// Base-2 log of a segment's element count. Small segments waste less memory, because every task
 /// has several vectors and most of them are short. Large segments keep a shared vector's directory
 /// small, because it always has `OWN >> SEGMENT_BITS` entries.
-const SEGMENT_BITS: u32 = 13;
+const SEGMENT_BITS: u32 = 14;
 
 const SEGMENT: usize = 1 << SEGMENT_BITS;
 

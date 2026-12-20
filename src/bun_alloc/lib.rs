@@ -1782,17 +1782,11 @@ pub mod basic;
 #[inline]
 pub fn prefault<T>(room: &mut [core::mem::MaybeUninit<T>]) {
     #[cfg(target_os = "linux")]
-    if size_of_val(room) >= 32 << 10 && does_prefault() {
+    if size_of_val(room) >= 32 << 10 && !cfg!(miri) {
         populate(room.as_mut_ptr().cast(), size_of_val(room));
     }
     #[cfg(not(target_os = "linux"))]
     let _ = room;
-}
-
-/// False if `prefault` does nothing. With huge pages there are hardly any faults to save.
-#[inline]
-pub fn does_prefault() -> bool {
-    cfg!(all(target_os = "linux", not(miri))) && !mimalloc::mi_uses_huge_pages()
 }
 
 #[cfg(target_os = "linux")]

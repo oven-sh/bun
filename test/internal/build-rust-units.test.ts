@@ -16,13 +16,7 @@ import {
   type RustPlan,
   type UnitGraphUnit,
 } from "../../scripts/build/rust/plan.ts";
-import {
-  hideProfileSummary,
-  parseBuildScriptOutput,
-  rustcInvocation,
-  timePass,
-  writeDepfile,
-} from "../../scripts/build/rust/run.ts";
+import { parseBuildScriptOutput, rustcInvocation, timePass, writeDepfile } from "../../scripts/build/rust/run.ts";
 import { parseToml } from "../../scripts/build/rust/toml.ts";
 import {
   buildRustGraph,
@@ -575,48 +569,14 @@ describe("buildRustGraph + unitManifest", () => {
     const newer = { ...registry, id: registry.id.replace("1.2.3", "2.0.0"), version: "2.0.0" };
     plan.packages[newer.id] = newer;
     const before = unitsOf(plan)[0].symbolHash;
-    units.push({ ...units[0], is_std: true }, { ...units[0], platform: null }, { ...units[0], pkg_id: newer.id });
+    units.push(
+      { ...units[0], is_std: true },
+      { ...units[0], platform: null },
+      { ...units[0], pkg_id: newer.id },
+      { ...units[0], features: ["extra"] },
+    );
     expect(unitsOf(plan)[0].symbolHash).toBe(before);
-    units.push({ ...units[0], features: ["extra"] }, { ...units[0], dependencies: [on(4, "newer")] });
+    units.push({ ...units[0], dependencies: [on(4, "newer")] });
     expect(new Set(unitsOf(plan).map(unit => unit.symbolHash)).size).toBe(units.length);
-  });
-
-  test.each<[string, (plan: RustPlan) => void]>([
-    ["target", plan => (plan.unitGraph.units[0].platform = "aarch64-apple-darwin")],
-    ["host", plan => (plan.rustc.host = "aarch64-unknown-linux-gnu")],
-    ["toolchain", plan => Object.assign(plan.rustc, { version: "1.100.0-nightly", commitHash: "def" })],
-    ["cargo profile", plan => (plan.unitGraph.units[0].profile = { ...profile, debuginfo: 2 })],
-    ["set of features", plan => (plan.unitGraph.units[0].features = ["extra"])],
-  ])("a crate keeps its symbols, and not its file name, with another %s", (_, change) => {
-    const changed = planWith([]);
-    change(changed);
-    const [before, after] = [unitsOf(planWith([]))[0], unitsOf(changed)[0]];
-    expect(after.symbolHash).toBe(before.symbolHash);
-    expect(after.hash).not.toBe(before.hash);
-  });
-
-  test.each([
-    ["bun_sema", triple, "use", ["-Cprofile-use"]],
-    ["bun_sema", triple, "generate", ["-Cprofile-generate"]],
-    ["bun_sema", triple, "off", []],
-    ["bun_sema", null, "use", []],
-    ["bun_runtime", triple, "use", []],
-  ] as const)("%s for %s with --sema-pgo=%s gets %j", (name, platform, semaPgo, expected) => {
-    const plan = planWith([]);
-    plan.unitGraph.units[0].target.name = name;
-    plan.unitGraph.units[0].platform = platform;
-    const ctx = context(buildRustGraph(plan, "/build/rust-target"));
-    ctx.cfg.semaPgo = semaPgo;
-    const { args, hidesProfileSummary } = unitManifest(ctx, ctx.graph.units[0]) as RustcUnitManifest;
-    expect(args.filter(arg => arg.startsWith("-Cprofile-")).map(arg => arg.split("=")[0])).toEqual([...expected]);
-    expect(hidesProfileSummary).toBe(expected[0] === "-Cprofile-use");
-  });
-
-  test("hiding the profile summary renames the module flag in place, and fails where there is none", () => {
-    using dir = tempDir("profile-summary", { "a.rlib": "ProfileSummary\0ProfileSummaryProfileFormat" });
-    const rlib = join(String(dir), "a.rlib");
-    hideProfileSummary(rlib);
-    expect(readFileSync(rlib, "utf8")).toBe("ProfileSummary\0_rofileSummaryProfileFormat");
-    expect(() => hideProfileSummary(rlib)).toThrow("no profile summary");
   });
 });

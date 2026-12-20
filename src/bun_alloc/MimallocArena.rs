@@ -108,10 +108,6 @@ impl Hole {
 
 /// Returns whole pages to the system, discarding their contents.
 fn discard_pages(start: usize, size: usize) {
-    // Not worth splitting a huge page and interrupting the other threads for.
-    if size < 32 << 10 && mimalloc::mi_uses_huge_pages() {
-        return;
-    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const ADVICE: core::ffi::c_int = libc::MADV_DONTNEED;
     #[cfg(target_os = "macos")]

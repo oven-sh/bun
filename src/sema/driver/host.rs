@@ -1864,7 +1864,6 @@ impl Host for Disk {
         })
     }
     fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
-        crate::expect_sources(1);
         self.read(path).unwrap_or_else(|| {
             self.unreadable.lock().push(path.to_vec());
             Cow::default()

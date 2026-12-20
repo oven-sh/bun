@@ -440,8 +440,6 @@ struct Pages {
 
 impl Pages {
     const MOST_KEPT: usize = (4 << 20) / size_of::<[u32; PAGE]>();
-    /// Unused capacity is resident too after `session::use_huge_pages`.
-    const AT_FIRST: usize = Self::MOST_KEPT / 16;
 
     #[inline]
     fn get(&self, directory: &[u32], at: usize) -> u32 {
@@ -460,7 +458,7 @@ impl Pages {
     #[inline(never)]
     fn add(&mut self) -> u32 {
         if self.pool.is_empty() {
-            self.pool.reserve_exact(Self::AT_FIRST);
+            self.pool.reserve_exact(Self::MOST_KEPT);
             self.pool.push([0; PAGE]);
         }
         self.pool.push([0; PAGE]);

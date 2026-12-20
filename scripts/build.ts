@@ -448,7 +448,6 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   relr: "boolean",
   pgoGenerate: "string",
   pgoUse: "string",
-  semaPgo: "string",
   asan: "boolean",
   assertions: "boolean",
   baseline: "boolean",
@@ -691,7 +690,6 @@ Options:
                                   (codegen units a crate), rustIncremental and
                                   rustLto (off: the crates are linked as machine
                                   code), for faster rebuilds,
-                                  semaPgo (use|generate|off),
                                   debugInfo (full|lines|none) and linkerMap,
                                   for faster compiles and links,
                                   os, arch, abi,

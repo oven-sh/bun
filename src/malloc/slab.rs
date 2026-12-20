@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 
-use crate::arena::{self, LIGHT_UNITS};
+use crate::arena::LIGHT_UNITS;
 use crate::cell::{Link, Plain};
 use crate::class::{self, SLICE, Slab, UNIT};
 use crate::list::List;
@@ -267,7 +267,6 @@ pub(crate) fn refill(shard: &Shard, class: usize, slab: Slab, is_touched: bool) 
 /// Whether all of the next page is about to be touched, so that one system call can stand for its page faults.
 fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
     match slab.size() {
-        _ if arena::uses_huge_pages() => false,
         ..=UNIT => pages_filled >= 4,
         // The garbage collector's blocks, while its heap grows.
         class::MAX_SLAB_BLOCK => pages_filled >= 64,

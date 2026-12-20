@@ -168,7 +168,6 @@ function runRustc(unit: RustcUnitManifest): void {
         mkdirSync(dirname(unit.binDestination), { recursive: true });
         copyFileSync(unit.output, unit.binDestination);
       }
-      if (unit.hidesProfileSummary) hideProfileSummary(unit.output);
       writeDepfile(unit);
       if (unit.phases !== undefined) writeFileSync(unit.phases, JSON.stringify(phases) + "\n");
     }
@@ -208,23 +207,6 @@ function runRustc(unit: RustcUnitManifest): void {
     if (pending !== "") renderRustcMessage(pending);
     finish(exitStatus(status, signal));
   });
-}
-
-/**
- * ThinLTO copies a module's flags into every module that imports a function from it, and LLVM takes a module with the
- * flag `ProfileSummary` for profiled: it would optimize all of an importer's functions for size, since none is hot.
- * No option leaves the flag out, so it is renamed in the bitcode's strings. The functions keep their branch weights.
- */
-export function hideProfileSummary(rlib: string): void {
-  const bytes = readFileSync(rlib);
-  const at = bytes.indexOf("ProfileSummaryProfileFormat");
-  if (at < 0) {
-    throw new BuildError(`${rlib} has no profile summary`, {
-      hint: "If LLVM writes it differently now, update hideProfileSummary(). --sema-pgo=off builds without the profile.",
-    });
-  }
-  bytes.write("_", at);
-  writeFileSync(rlib, bytes);
 }
 
 /**

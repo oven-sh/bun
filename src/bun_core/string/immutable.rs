@@ -2353,6 +2353,45 @@ pub fn decode_utf8_alloc(bytes: &[u8], fail_if_invalid: bool) -> Result<DecodedU
     }
 }
 
+const MAX_SHORT_UTF8: usize = 1024;
+
+/// A string of what [`decode_utf8_alloc`] gives, without measuring it first and in one allocation. `None` if `bytes` is long.
+#[inline(always)]
+pub fn decode_short_utf8(bytes: &[u8]) -> Option<crate::String> {
+    let input = WithUtf16Len::utf8_worst_case(bytes, MAX_SHORT_UTF8)?;
+    Some(match first_non_ascii_usize(bytes) {
+        None => crate::String::clone_latin1(bytes),
+        Some(first) => decode_short_non_ascii(bytes, input, first),
+    })
+}
+
+#[inline(never)]
+fn decode_short_non_ascii(bytes: &[u8], input: WithUtf16Len<'_>, first: usize) -> crate::String {
+    use simdutf::convert::utf8::to;
+    if matches!(bytes[first], 0xC2 | 0xC3) && unicode_draft::has_only_latin1_leads(&bytes[first..])
+    {
+        let mut latin1 = [MaybeUninit::uninit(); MAX_SHORT_UTF8];
+        let mut latin1 = BorrowedBuf::from(&mut latin1[..]);
+        if to::latin1_with_errors(input, latin1.unfilled()).is_successful() {
+            return crate::String::clone_latin1(latin1.filled());
+        }
+    } else {
+        let mut utf16 = [MaybeUninit::uninit(); MAX_SHORT_UTF8];
+        let mut utf16 = BorrowedBuf::from(&mut utf16[..]);
+        if to::utf16::with_errors::le(input, utf16.unfilled()).is_successful() {
+            let (string, units) = crate::String::create_uninitialized_utf16(utf16.len());
+            if !string.is_dead() {
+                units.copy_from_slice(utf16.filled());
+            }
+            return string;
+        }
+    }
+    match invalid_utf8_to_utf16(Vec::new(), bytes, false) {
+        Ok(utf16) => crate::String::create_external_globally_allocated_utf16(utf16),
+        Err(_) => crate::String::utf16_transcode_failure(bytes),
+    }
+}
+
 #[inline(always)]
 fn non_ascii_to_utf16_alloc(
     bytes: &[u8],
@@ -2384,6 +2423,14 @@ fn non_ascii_to_utf16_alloc(
     }
     // Slow path: WTF-8 decode with replacement. `out` is still len 0 (we never
     // committed the failed fast-path write); reuse its capacity.
+    invalid_utf8_to_utf16(out, bytes, sentinel)
+}
+
+fn invalid_utf8_to_utf16(
+    mut out: Vec<u16>,
+    bytes: &[u8],
+    sentinel: bool,
+) -> Result<Vec<u16>, ToUTF16Error> {
     out.try_reserve(bytes.len() + if sentinel { 1 } else { 0 })
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
     let mut remaining = bytes;

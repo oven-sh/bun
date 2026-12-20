@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
+import { isStringOneByteRepresentation } from "node:v8";
 import vm from "node:vm";
 
 const BufferModule = await import("buffer");
@@ -5878,5 +5879,31 @@ it.each([Uint16Array, Int16Array, Uint32Array, Int32Array])("Buffer.from() keeps
   for (const length of [0, 1, 15, 16, 17, 79]) {
     const view = source.subarray(1, 1 + length);
     expect([...Buffer.from(view)]).toEqual(Array.from(view, element => element & 0xff));
+  }
+});
+
+it.each([8, 65, 1023, 1024, 1025])("toString() decodes %d bytes of UTF-8", length => {
+  for (const [hex, text, isOneByte] of [
+    ["61", "a", true],
+    ["c280", "\x80", true],
+    ["c3bf", "ÿ", true],
+    ["c480", "Ā", false],
+    ["c3a9e697a5", "é日", false],
+    ["f09f9880", "😀", false],
+    ["c3a9c3", "é\ufffd", false],
+    ["c3a9c080", "é\ufffd\ufffd", false],
+    ["e697", "\ufffd", false],
+    ["eda080", "\ufffd\ufffd\ufffd", false],
+  ]) {
+    const padding = Buffer.alloc(length - hex.length / 2, "x").latin1Slice();
+    for (const at of [0, 1, padding.length]) {
+      const bytes = Buffer.alloc(length, "x");
+      bytes.write(hex, at, "hex");
+      const decoded = bytes.toString();
+      expect([decoded, isStringOneByteRepresentation(decoded)]).toEqual([
+        padding.slice(0, at) + text + padding.slice(at),
+        isOneByte,
+      ]);
+    }
   }
 });

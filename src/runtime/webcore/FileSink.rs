@@ -16,9 +16,9 @@ use crate::generated_bindgen::file_sink::{
     Bun__FileSink__onRejectStream, Bun__FileSink__onResolveStream,
 };
 use crate::webcore::jsc::{EventLoopHandle, JSGlobalObject, JSValue, JsError, JsResult};
-use crate::webcore::readable_stream::{self, ReadableStream};
+use crate::webcore::readable_stream::{self, NativeRef, ReadableStream};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
-use crate::webcore::{self, AutoFlusher, PathOrFileDescriptor, streams};
+use crate::webcore::{self, AutoFlusher, FileReader, PathOrFileDescriptor, streams};
 
 bun_core::declare_scope!(FileSink, visible);
 
@@ -78,15 +78,34 @@ pub(crate) struct FileSink {
     held: Cell<Option<Held>>,
 }
 
-/// What a source that can still fail has given, while the file keeps its old content.
+/// Why a file keeps its old content for now.
+#[derive(Clone)]
+pub(crate) struct Hold {
+    /// Whether the source can, as the handlers of an `HTMLRewriter`.
+    pub(crate) can_fail: bool,
+    /// Still reads the old content for the source.
+    pub(crate) reader: Option<NativeRef<FileReader>>,
+}
+
+/// What the source has given meanwhile.
 struct Held {
     file: Fd,
     bytes: Vec<u8>,
+    hold: Hold,
 }
 
 impl Held {
     /// With more than this the file is replaced, although the source can still fail.
     const MAX_LENGTH: usize = 1024 * 1024;
+
+    fn is_over(&mut self) -> bool {
+        let reader = &mut self.hold.reader;
+        if reader.as_ref().is_some_and(|reader| !reader.is_through()) {
+            return false;
+        }
+        *reader = None;
+        !self.hold.can_fail || self.bytes.len() > Self::MAX_LENGTH
+    }
 }
 
 // `bun.ptr.RefCount(FileSink, "ref_count", deinit, .{})` — intrusive single-thread
@@ -120,13 +139,18 @@ fn is_pollable(mode: sys::Mode) -> bool {
     }
 }
 
+/// What happens to the content that a file has when it's opened.
+pub(crate) enum OldContent {
+    Keep,
+    Replace,
+    ReplaceLater(Hold),
+}
+
 pub struct Options {
     pub(crate) input_path: PathOrFileDescriptor,
     pub(crate) mode: bun_sys::Mode,
-    /// `Bun.write(path, stream)`: replace the file's contents.
-    pub(crate) truncate: bool,
-    /// Replace them only once the stream is over, or has given more than `Held::MAX_LENGTH`.
-    pub(crate) hold: bool,
+    /// `Bun.write(path, stream)` replaces it.
+    pub(crate) old_content: OldContent,
     /// `Bun.write(path, stream)`: create missing parent directories.
     pub(crate) mkdirp: bool,
 }
@@ -136,8 +160,7 @@ impl Default for Options {
         Self {
             input_path: PathOrFileDescriptor::Fd(Fd::INVALID),
             mode: 0o664,
-            truncate: false,
-            hold: false,
+            old_content: OldContent::Keep,
             mkdirp: false,
         }
     }
@@ -147,11 +170,14 @@ impl Options {
     pub(crate) fn flags(&self) -> i32 {
         let flags =
             bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY;
-        if self.truncate && !self.hold {
-            flags | bun_sys::O::TRUNC
-        } else {
-            flags
+        match self.old_content {
+            OldContent::Replace => flags | bun_sys::O::TRUNC,
+            OldContent::Keep | OldContent::ReplaceLater(_) => flags,
         }
+    }
+
+    pub(crate) fn replaces_content(&self) -> bool {
+        !matches!(self.old_content, OldContent::Keep)
     }
 }
 
@@ -600,10 +626,10 @@ impl FileSink {
         let opened = result?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
-            crate::node::fs::note_opened_for_write(path.slice(), options.truncate);
+            crate::node::fs::note_opened_for_write(path.slice(), options.replaces_content());
         }
-        if options.hold {
-            self.hold_for(opened.file.fd());
+        if let OldContent::ReplaceLater(hold) = &options.old_content {
+            self.hold_content_of(opened.file.fd(), hold.clone());
         }
         match options.input_path {
             PathOrFileDescriptor::Path(_) => self.close_with_graph(context),
@@ -791,6 +817,10 @@ impl FileSink {
             return sys::Result::Ok(JSValue::UNDEFINED);
         }
 
+        if self.held.is_some() {
+            return sys::Result::Ok(JSValue::js_number(0.0));
+        }
+
         let had_buffered_data = self.writer.has_pending_data();
         let rc = self.writer.flush(self);
         // `on_write` keeps the event loop alive while bytes sit in the buffer
@@ -869,33 +899,49 @@ impl FileSink {
         this
     }
 
-    pub(crate) fn hold_for(&self, file: Fd) {
-        self.held.set(Some(Held {
-            file,
-            bytes: Vec::new(),
-        }));
+    pub(crate) fn hold_content_of(&self, file: Fd, hold: Hold) {
+        let mut bytes = Vec::new();
+        let source = hold.reader.as_ref().and_then(|reader| reader.stat_file());
+        if let Some(size) = source.and_then(|stat| webcore::blob::size_of_regular_file(&stat)) {
+            // About as much will be held. A buffer that grows is copied, and both copies need memory.
+            _ = bytes.try_reserve_exact(size as usize);
+        }
+        self.held.set(Some(Held { file, bytes, hold }));
     }
 
-    fn hold(&self, mut held: Held, data: &[u8]) -> streams::Writable<'_> {
-        held.bytes.extend_from_slice(data);
-        let is_full = held.bytes.len() > Held::MAX_LENGTH;
+    fn hold(&self, mut held: Held, append: impl FnOnce(&mut Vec<u8>)) -> streams::Writable<'_> {
+        let length_before = held.bytes.len();
+        append(&mut held.bytes);
+        let added = held.bytes.len() - length_before;
+        let is_over = held.is_over();
         self.held.set(Some(held));
-        let rc = match is_full {
+        let rc = match is_over {
             true => self.replace_content(),
-            false => WriteResult::Wrote(data.len()),
+            false => WriteResult::Wrote(added),
         };
         match &rc {
             WriteResult::Err(err) => self.record_write_error(err),
-            _ => (self.stream_bytes).set(self.stream_bytes.get().map(|n| n + data.len() as u64)),
+            _ => (self.stream_bytes).set(self.stream_bytes.get().map(|n| n + added as u64)),
         }
-        self.to_result(rc, data.len() as u64)
+        self.to_result(rc, added as u64)
     }
 
-    /// Writes what was held in place of the old content of the file.
+    /// At the end of the source.
+    fn flush_all(&self) -> WriteResult {
+        match self.replace_content() {
+            WriteResult::Err(err) => WriteResult::Err(err),
+            _ => self.writer.flush(self),
+        }
+    }
+
+    /// Writes what was held in place of the old content of the file, which stays if the source has failed.
     fn replace_content(&self) -> WriteResult {
-        let Some(Held { file, bytes }) = self.held.take() else {
+        let Some(Held { file, bytes, .. }) = self.held.take() else {
             return WriteResult::Wrote(0);
         };
+        if self.has_stream_error() {
+            return WriteResult::Wrote(0);
+        }
         match sys::ftruncate(file, 0) {
             Err(err) => WriteResult::Err(err),
             Ok(()) if bytes.is_empty() => WriteResult::Wrote(0),
@@ -908,7 +954,7 @@ impl FileSink {
             return streams::Writable::Done;
         }
         if let Some(held) = self.held.take() {
-            return self.hold(held, data.slice());
+            return self.hold(held, |bytes| bytes.extend_from_slice(data.slice()));
         }
         let buffered_before = self.writer.buffered_len();
         let rc = self.writer.write(self, data.slice());
@@ -968,6 +1014,17 @@ impl FileSink {
         if self.done.get() {
             return streams::Writable::Done;
         }
+        if let Some(held) = self.held.take() {
+            return self.hold(held, |bytes| {
+                let length = bytes.len();
+                let list = core::mem::take(bytes);
+                *bytes = bun_core::strings::allocate_latin1_into_utf8_with_list(
+                    list,
+                    length,
+                    data.slice(),
+                );
+            });
+        }
         let buffered_before = self.writer.buffered_len();
         let rc = self.writer.write_latin1(self, data.slice());
         if self.counting_stream_bytes() {
@@ -983,6 +1040,11 @@ impl FileSink {
     pub(crate) fn write_utf16(&self, text: &[u16]) -> streams::Writable<'_> {
         if self.done.get() {
             return streams::Writable::Done;
+        }
+        if let Some(held) = self.held.take() {
+            return self.hold(held, |bytes| {
+                bun_core::strings::convert_utf16_to_utf8_append(bytes, text);
+            });
         }
         let buffered_before = self.writer.buffered_len();
         let rc = self.writer.write_utf16(self, text);
@@ -1043,11 +1105,7 @@ impl FileSink {
         // the outcome is delivered via `run_pending` and the call returns `Ok`.
         let has_pending = self.pending.is_pending();
 
-        let replaced = match self.replace_content() {
-            WriteResult::Err(err) => WriteResult::Err(err),
-            _ => self.writer.flush(self),
-        };
-        match replaced {
+        match self.flush_all() {
             WriteResult::Done(written) | WriteResult::Wrote(written) => {
                 self.written.set(self.written.get() + written as usize); // @truncate
                 if has_pending {
@@ -1099,7 +1157,7 @@ impl FileSink {
             return sys::Result::Ok(JSValue::js_number(self.written.get() as f64));
         }
 
-        let flush_result = self.writer.flush(self);
+        let flush_result = self.flush_all();
 
         // `writer.end()` only re-enters `on_close`, which never touches
         // `self.pending`; every arm that tears the writer down here with a

@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 
+use crate::webcore::file_sink::{Hold, OldContent};
 use crate::webcore::jsc::{
     self as jsc, JSGlobalObject, JSPromise, JSValue, JsResult, VirtualMachine,
 };
@@ -1088,10 +1089,14 @@ impl BlobExt for Blob {
         }
 
         let is_path = matches!(file.pathlike, PathOrFileDescriptor::Path(_));
-        let reads_the_destination = readable_stream
-            .stat_file()
+        let mut origin = readable_stream.origin();
+        let reads_the_destination = origin
+            .file
+            .as_ref()
+            .and_then(|reader| reader.stat_file())
             .is_some_and(|source| is_same_regular_file(&source, stat_file(file)));
-        if reads_the_destination && has_content_to_lose(&file.pathlike) {
+        if reads_the_destination && !origin.is_pumped && has_content_to_lose(&file.pathlike) {
+            origin.file = None;
             if let Some(promise) = write_whole_stream(self, cx, readable_stream, options)? {
                 return Ok(promise);
             }
@@ -1109,9 +1114,16 @@ impl BlobExt for Blob {
         }
 
         let file = &file.pathlike;
+        let can_lose = reads_the_destination || origin.is_rewritten;
         let options = streams::FileSinkOptions {
-            truncate: is_path,
-            hold: is_path && readable_stream.is_being_rewritten() && has_content_to_lose(file),
+            old_content: match is_path {
+                false => OldContent::Keep,
+                true if can_lose && has_content_to_lose(file) => OldContent::ReplaceLater(Hold {
+                    can_fail: origin.is_rewritten,
+                    reader: origin.file.filter(|_| reads_the_destination),
+                }),
+                true => OldContent::Replace,
+            },
             mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
             mode: options.mode.unwrap_or(WRITE_PERMISSIONS),
             ..Default::default()
@@ -2883,10 +2895,10 @@ fn start_file_sink(
         }
     };
     let flags = options.flags();
+    let replaces_content = options.replaces_content();
     let streams::FileSinkOptions {
         mode,
-        truncate,
-        hold,
+        old_content,
         mkdirp,
         ..
     } = options;
@@ -2905,10 +2917,10 @@ fn start_file_sink(
         }
         file => file?,
     };
-    node::fs::note_opened_for_write(path.slice(), truncate);
+    node::fs::note_opened_for_write(path.slice(), replaces_content);
     let sink = webcore::FileSink::init(file.fd(), event_loop);
-    if hold {
-        sink.hold_for(file.fd());
+    if let OldContent::ReplaceLater(hold) = old_content {
+        sink.hold_content_of(file.fd(), hold);
     }
     sink.start_writer(file.into())?;
     sink.close_with_graph(cx.context());

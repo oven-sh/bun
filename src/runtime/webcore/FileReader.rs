@@ -467,6 +467,11 @@ impl FileReader {
         }
     }
 
+    /// Whether nothing more is read from the file.
+    pub(crate) fn is_through(&self) -> bool {
+        self.done.get()
+    }
+
     /// Of the file that is read, or will be opened. `None` once it has been closed.
     pub(crate) fn stat_file(&self) -> Option<sys::Stat> {
         match self.lazy.get() {

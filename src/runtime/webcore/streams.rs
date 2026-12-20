@@ -536,11 +536,7 @@ impl PipeCell {
     }
 
     pub(crate) fn stream(&self) -> Option<crate::webcore::ReadableStream> {
-        let stream = js::pipe_stream(self.0.get()?);
-        if stream.is_empty() {
-            return None;
-        }
-        crate::webcore::ReadableStream::from_js_direct(stream)
+        ReadableSinkController::stream(self.0.get()?)
     }
 
     pub(crate) fn take_stream(&self) -> Option<crate::webcore::ReadableStream> {
@@ -654,21 +650,6 @@ pub enum SourceHandle {
 }
 
 impl SourceHandle {
-    /// Of the file that is still read for this source, if there is one.
-    pub(crate) fn stat_file(self) -> Option<sys::Stat> {
-        let mut source = self;
-        loop {
-            source = match source {
-                SourceHandle::FileReader(reader) => return reader.stat_file(),
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
-                SourceHandle::HTMLRewriter(pipe) => {
-                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
-                }
-                _ => return None,
-            };
-        }
-    }
-
     /// Disconnect the upstream source: JSController → detach; ByteStream → clear its SinkHandle.
     pub(crate) fn detach(self, global: &JSGlobalObject) {
         match self {

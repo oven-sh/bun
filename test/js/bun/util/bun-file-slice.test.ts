@@ -1474,6 +1474,69 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     );
   });
 
+  const detours: Record<string, (file: Bun.BunFile) => any> = {
+    "tee()": file => file.stream().tee()[0],
+    "tee() whose other branch is read too": file => {
+      const [one, other] = file.stream().tee();
+      void new Response(other).text();
+      return one;
+    },
+    "textStream()": file => new Response(file).textStream(),
+    "pipeThrough()": file => file.stream().pipeThrough(new TransformStream()),
+    "both ways of text": file =>
+      file.stream().pipeThrough(new TextDecoderStream()).pipeThrough(new TextEncoderStream()),
+    "a rewriter over tee()": file => new HTMLRewriter().transform(new Response(file.stream().tee()[0])),
+    "a rewriter over pipeThrough()": file =>
+      new HTMLRewriter().transform(new Response(file.stream().pipeThrough(new TransformStream()))),
+    "the clone of a rewriter": file => new HTMLRewriter().transform(new Response(file)).clone(),
+    "pipeThrough() of a rewriter": file =>
+      new HTMLRewriter().transform(new Response(file)).body!.pipeThrough(new TransformStream()),
+  };
+  describe.each(Object.keys(detours))("by way of %s", name => {
+    it.each([10, 300, 3000])("a file of %d KB", async kilobytes => {
+      await onto(
+        kilobytes,
+        path => Bun.write(path, detours[name](Bun.file(path))),
+        page => page,
+      );
+    });
+  });
+
+  it.each([10, 300, 3000])("pipeThrough() that ends before a file of %d KB does", async kilobytes => {
+    const start = () =>
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          controller.enqueue(chunk.subarray(0, 100));
+          controller.terminate();
+        },
+      });
+    await onto(
+      kilobytes,
+      path => Bun.write(path, Bun.file(path).stream().pipeThrough(start()) as any),
+      page => page.slice(0, 100),
+    );
+  });
+
+  it("another stream is written while somebody still reads the file", async () => {
+    await onto(
+      3000,
+      async path => {
+        const reader = Bun.file(path).stream().getReader();
+        await reader.read();
+        async function* chunks() {
+          yield "a new ";
+          // Written already: the reader has nothing to do with this stream.
+          while (readFileSync(path, "utf8") !== "a new ") await Bun.sleep(1);
+          yield "page";
+        }
+        const written = await Bun.write(path, new Response(chunks() as any));
+        await reader.cancel();
+        return written;
+      },
+      () => "a new page",
+    );
+  });
+
   it("large slices, which overlap what is written", async () => {
     const write = (start: number, end?: number) => (path: string) =>
       Bun.write(path, Bun.file(path).slice(start, end).stream());
@@ -1552,6 +1615,8 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       "a rewritten file, and the end fails": () => last().transform(longer().transform(file())),
       "a file rewritten twice": () => first().transform(longer().transform(longer().transform(file()))),
       "the clone of a rewritten file": () => first().transform(longer().transform(file()).clone()),
+      "the clone of what fails": () => first().transform(file()).clone(),
+      "the clone of what fails at the end": () => last().transform(file()).clone(),
       "a file, and rewritten again": () => longer().transform(first().transform(file())),
       "text": () => first().transform(new Response(page)),
       "text, and the end fails": () => last().transform(new Response("<p>short</p>")),

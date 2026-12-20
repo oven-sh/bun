@@ -184,7 +184,7 @@ impl Exchange {
     }
 }
 
-fn url_of(request: &Request, is_secure: bool, url: &mut SmallVec<[u8; 256]>) {
+fn url_of(request: &Request, response: AnyResponse, url: &mut SmallVec<[u8; 256]>) {
     let target = crate::webcore::Request::request_target_path(request.url());
     let host = request.header(b"host").filter(|host| {
         target.starts_with(b"/") && crate::webcore::Request::is_valid_host_header(host)
@@ -192,7 +192,7 @@ fn url_of(request: &Request, is_secure: bool, url: &mut SmallVec<[u8; 256]>) {
     let Some(host) = host else {
         return url.extend_from_slice(&target);
     };
-    let (scheme, default_port) = if is_secure {
+    let (scheme, default_port) = if matches!(response, AnyResponse::SSL(_)) {
         ("https://", 443)
     } else {
         ("http://", 80)
@@ -242,7 +242,7 @@ pub(super) fn dispatch(
     }
 
     let mut url = SmallVec::new();
-    url_of(request, matches!(response, AnyResponse::SSL(_)), &mut url);
+    url_of(request, response, &mut url);
     let mut lines = SmallVec::<[u8; 2048]>::new();
     for field in request.parsed().fields() {
         for line in [field.name, field.value] {

@@ -92,9 +92,8 @@ struct State {
     peers: Table<peer::Peer>,
 }
 
-// SAFETY: only the main thread calls the functions that use it. It holds nothing of a VM, so it needs no ticket.
-unsafe impl Sync for State {}
-
+/// Only that of the main thread is ever used.
+#[thread_local]
 static STATE: State = State {
     other_loop: Cell::new(core::ptr::null()),
     timer: Cell::new(-1),

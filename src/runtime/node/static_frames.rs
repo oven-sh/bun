@@ -22,9 +22,15 @@ type OnMessage = extern "C" fn(*mut c_void, i32, u16, FfiSlice<'_>);
 /// A longer message would have no room in the static heap. It is only refused once it has arrived.
 const MAX_PAYLOAD: usize = 1 << 29;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Client,
+    Server,
+}
+
 struct Frames {
     reader: Reader,
-    is_server: bool,
+    side: Side,
     /// Whether it stands for a socket of uWS rather than one of `websocket_client.rs`.
     is_served: bool,
     validates_utf8: bool,
@@ -71,7 +77,7 @@ impl Frames {
         let is_short = usize::from(len) <= MAX_CONTROL_PAYLOAD;
         Err(match header.opcode() {
             _ if header.rsv() != 0 => Failure::Rsv2Or3,
-            _ if header.mask() != self.is_server => Failure::Unmasked,
+            _ if header.mask() != (self.side == Side::Server) => Failure::Unmasked,
             Opcode::Continue if !is_in_message => Failure::Continuation,
             opcode @ (Opcode::Text | Opcode::Binary) if is_in_message => {
                 Failure::Interleaved(opcode)
@@ -114,9 +120,9 @@ impl Frames {
             if !self.is_served {
                 self.check_header(input)?;
             }
-            let message = match self.is_server {
-                true => self.reader.read_frame(input, self.max_len, &mut room),
-                false => self
+            let message = match self.side {
+                Side::Server => self.reader.read_frame(input, self.max_len, &mut room),
+                Side::Client => self
                     .reader
                     .read_frame_as::<false>(input, self.max_len, &mut room),
             };
@@ -159,7 +165,11 @@ extern "C" fn Bun__StaticFrames__new(
 ) -> Box<Frames> {
     Box::new(Frames {
         reader: Reader::new(deflate[0] != 0),
-        is_server,
+        side: if is_server {
+            Side::Server
+        } else {
+            Side::Client
+        },
         is_served,
         validates_utf8,
         max_len,

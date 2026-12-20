@@ -210,11 +210,6 @@
       "Template"
     ]
   },
-  "src/runtime/server/static_tier/mod.rs": {
-    "unsafe impl Sync": [
-      "State"
-    ]
-  },
   "src/runtime/shell/builtin/cp.rs": {
     "WorkPool::schedule*": 1,
     "intrusive_work_task!": [

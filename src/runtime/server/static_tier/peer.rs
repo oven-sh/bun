@@ -1,6 +1,7 @@
 //! The connections behind ServerWebSocket. A peer has the number of the exchange that it has come from.
 
 use core::cell::Cell;
+use core::ptr::NonNull;
 use std::rc::Rc;
 
 use bun_uws::{AnyResponse, AnyWebSocket};
@@ -14,8 +15,8 @@ use super::{DONE, Event, Id, Outcome, STATE, emit};
 
 pub(super) struct Peer {
     server: Rc<Server>,
-    /// Null before it has opened.
-    socket: Cell<*const AnyWebSocket>,
+    /// None before it has opened.
+    socket: Cell<Option<NonNull<AnyWebSocket>>>,
 }
 
 fn forget(id: Id) {
@@ -26,8 +27,9 @@ fn forget(id: Id) {
 
 /// The socket of the peer that the next argument names.
 fn socket_of<'a>(call: &mut Call<'a>) -> Option<&'a AnyWebSocket> {
+    let socket = STATE.peers.named_by(call)?.socket.get()?;
     // SAFETY: a peer leaves the table when it closes, and the loop frees a closed socket only at the end of its outermost tick.
-    unsafe { STATE.peers.named_by(call)?.socket.get().as_ref() }
+    Some(unsafe { socket.as_ref() })
 }
 
 pub(super) struct PeerHandler;
@@ -38,7 +40,9 @@ impl WebSocketHandler for PeerHandler {
         let corked = |event, details: &[Lent<'_>]| socket.cork(|| emit(event, id, details));
         match event {
             SocketEvent::Open => {
-                STATE.peers.get(id).inspect(|peer| peer.socket.set(socket));
+                if let Some(peer) = STATE.peers.get(id) {
+                    peer.socket.set(Some(NonNull::from(socket)));
+                }
                 corked(Event::Open, &[])
             }
             // It would have no room in the static heap.
@@ -89,7 +93,7 @@ pub(super) fn upgrade(call: &mut Call<'_>) -> Outcome {
             id,
             &Rc::new(Peer {
                 server,
-                socket: Cell::new(core::ptr::null()),
+                socket: Cell::new(None),
             }),
         );
         // SAFETY: the context is one of the app, which the peer keeps, and has PeerHandler. Nothing uses the response afterwards.

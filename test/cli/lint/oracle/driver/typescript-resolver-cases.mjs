@@ -1441,7 +1441,8 @@ export const projects = [
       "node_modules/directory/dist/index.js",
     ],
     json: {
-      "tsconfig.json": { "compilerOptions": { "module": "commonjs", "moduleResolution": "node10" } },
+      // `exports` are read whatever the tsconfig.json says.
+      "tsconfig.json": { "compilerOptions": { "moduleResolution": "bundler", "resolvePackageJsonExports": false } },
       "node_modules/order/package.json": {
         "name": "order",
         "exports": { "require": "./require.js", "import": "./import.mjs" },

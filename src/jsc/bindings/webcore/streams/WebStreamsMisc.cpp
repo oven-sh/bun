@@ -189,42 +189,37 @@ bool canTransferArrayBuffer(JSC::ArrayBuffer& buffer)
     return !buffer.isDetached() && buffer.isDetachable();
 }
 
-// The rare cases of transferArrayBufferImpl(): `buffer` is resizable, or it can't be detached. One that is pinned, for
-// example while fs.write() reads it, stays attached, as in ArrayBuffer::transferTo().
-static NEVER_INLINE RefPtr<JSC::ArrayBuffer> transferArrayBufferByCopying(JSGlobalObject* globalObject, JSC::ArrayBuffer& buffer)
-{
-    auto& vm = getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    const bool isDetachable = buffer.isDetachable();
-    if (!isDetachable && (buffer.isShared() || buffer.isWasmMemory())) [[unlikely]] {
-        throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
-        return nullptr;
-    }
-    // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
-    // fixed-length block, then detach the original.
-    RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
-    if (!copy) [[unlikely]] {
-        throwOutOfMemoryError(globalObject, scope);
-        return nullptr;
-    }
-    if (isDetachable) {
-        JSC::ArrayBufferContents droppedContents;
-        bool detached = buffer.transferTo(vm, droppedContents);
-        ASSERT_UNUSED(detached, detached);
-    }
-    return copy;
-}
-
 // spec TransferArrayBuffer(O) = ArrayBufferCopyAndDetach(O, undefined, fixed-length):
 // resizability must NOT survive the transfer, or a later user resize() invalidates every
 // byte length the byte controller recorded. No JSArrayBuffer wrapper cell is created.
 RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, JSC::ArrayBuffer& buffer)
 {
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(!buffer.isDetached());
-    if (!buffer.isDetachable() || buffer.isResizableNonShared()) [[unlikely]]
-        return transferArrayBufferByCopying(globalObject, buffer);
+    const bool isDetachable = buffer.isDetachable();
+    if (!isDetachable && (buffer.isShared() || buffer.isWasmMemory())) [[unlikely]] {
+        throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
+        return nullptr;
+    }
+    if (!isDetachable || buffer.isResizableNonShared()) [[unlikely]] {
+        // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
+        // fixed-length block, then detach the original. One that is pinned, for example while
+        // fs.write() reads it, stays attached, as in ArrayBuffer::transferTo().
+        RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
+        if (!copy) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return nullptr;
+        }
+        if (isDetachable) {
+            JSC::ArrayBufferContents droppedContents;
+            bool detached = buffer.transferTo(vm, droppedContents);
+            ASSERT_UNUSED(detached, detached);
+        }
+        return copy;
+    }
     JSC::ArrayBufferContents contents;
-    bool transferred = buffer.transferTo(getVM(globalObject), contents);
+    bool transferred = buffer.transferTo(vm, contents);
     ASSERT_UNUSED(transferred, transferred);
     return JSC::ArrayBuffer::create(WTF::move(contents));
 }

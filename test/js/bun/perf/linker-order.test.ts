@@ -22,6 +22,7 @@ import {
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
   demangleRust,
+  gatherNames,
   generateOrderFile,
   hintNames,
   NO_PROXY_SETTINGS,
@@ -438,6 +439,13 @@ describe("order file generator", () => {
  * Rust's mangling gives a crate, and the suffixes the optimizer gives a clone.
  */
 describe("order file hints", () => {
+  it("gathers what static programs share with other programs, and keeps startup in one piece", () => {
+    const startup = ["a", "b", "c"];
+    const later = ["x", "y", "z"];
+    expect(gatherNames(startup, later, ["c", "x", "own", "b", "z"])).toEqual(["z", "x", "c", "b", "a", "y"]);
+    expect(gatherNames(startup, later, [])).toEqual([...startup, ...later]);
+  });
+
   // Stands in for c++filt: what matters here is what happens to its output.
   const demangled: Record<string, string> = {
     _RNvCs1111_3foo3bar: "foo::bar",

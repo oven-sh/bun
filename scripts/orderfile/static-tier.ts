@@ -1,48 +1,130 @@
 #!/usr/bin/env bun
 /**
- * Writes static-tier.hints: the functions of bun that programs compiled by
- * packages/bun-static enter, the most common first. generate.ts cannot trace
- * those itself, since their compiler has dependencies to install.
+ * Writes the functions of bun that programs compiled by packages/bun-static
+ * enter, the most common first: static-tier.hints for those that never start
+ * the engine, and static-tier-engine.hints for what the others add. generate.ts
+ * cannot trace those itself, since their compiler has dependencies to install.
  *
- *   bun scripts/orderfile/static-tier.ts build/release/bun-profile < commands
+ *   bun run orderfile
+ *   bun scripts/orderfile/static-tier.ts build/release
+ *   bun run orderfile
  *
- * Each line of the input is an executable compiled with that bun, and its
- * arguments. None should start the engine. A name that a later build lacks is
- * ignored, so a stale list only costs resident pages.
+ * It compiles and runs the package's benchmarks and test programs, which takes
+ * some minutes. A name that a later build lacks is ignored, so a stale list only
+ * costs resident pages.
  */
-import { spawnSync } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import {
   buildTracerLibrary,
+  readNameList,
   readTextSymbols,
   readTrace,
+  runCommandAsync,
+  STATIC_TIER_ENGINE_HINTS,
   STATIC_TIER_HINTS,
+  STATIC_TIER_NOTE,
   withoutCloneSuffix,
   withScratch,
   writeStarts,
 } from "./generate.ts";
 
+const PACKAGE = resolve(import.meta.dirname, "../../packages/bun-static");
+const [CLOSED, OPEN, PARTS] = [[], ["--without=closed,parts"], ["--without=inference"]];
+// prettier-ignore
+const BENCHMARKS = { trees: 16, particles: 20, symbolic: 10, cache: 500000, layout: 400, logs: 50, async: 50, json: 100 };
+const TESTS = ["bridge", "compute", "language", "library", "moving", "parts", "system"];
+/** The tests reach far more of the engine than an application does. What fewer runs enter would only dilute the rest. */
+const MIN_RUNS_WITH_ENGINE = 6;
+
+function* programs(tiny: string): Generator<{ source: string; flags: string[]; args?: string[] }> {
+  for (const flags of [CLOSED, OPEN, PARTS, ["--without=inference,system"]]) yield { source: tiny, flags };
+  for (const [name, size] of Object.entries(BENCHMARKS))
+    for (const flags of [CLOSED, OPEN, PARTS]) yield { source: `bench/programs/${name}.ts`, flags, args: [`${size}`] };
+  for (const directory of TESTS)
+    for (const name of readdirSync(join(PACKAGE, "test", directory)).sort())
+      if (/(?<!^common)\.[cm]?js$/.test(name)) yield { source: `test/${directory}/${name}`, flags: PARTS };
+}
+
+/** What the workloads of generate.ts enter. */
+function tracedNames(orderFile: string): string[] {
+  const note = readFileSync(orderFile, "utf8").split(STATIC_TIER_NOTE)[1];
+  if (note === undefined) throw new Error(`${orderFile} is not from "bun run orderfile"`);
+  const names = readNameList(orderFile);
+  return names.slice(0, names.length - parseInt(note));
+}
+
+function mostCommon(traces: number[][], minRuns: number): number[] {
+  const found = new Map<number, { runs: number; weight: number }>();
+  for (const trace of traces)
+    for (const address of trace) {
+      const { runs, weight } = found.get(address) ?? { runs: 0, weight: 0 };
+      // A page matters more to a small program.
+      found.set(address, { runs: runs + 1, weight: weight + 1 / trace.length ** 2 });
+    }
+  return [...found]
+    .filter(([, { runs }]) => runs >= minRuns)
+    .sort(([, a], [, b]) => b.weight - a.weight)
+    .map(([address]) => address);
+}
+
 await withScratch("bun-orderfile-static-", async scratch => {
+  const buildDir = resolve(process.argv[2] ?? "build/release");
+  const bun = join(buildDir, "bun");
+  const traced = tracedNames(join(buildDir, "linker.order"));
   const tracer = buildTracerLibrary(scratch);
-  const symbols = readTextSymbols(resolve(process.argv[2]!));
-  const [starts, out] = [join(scratch, "starts.bin"), join(scratch, "trace.bin")];
+  const symbols = readTextSymbols(join(buildDir, "bun-profile"));
+  const [starts, tiny] = [join(scratch, "starts.bin"), join(scratch, "tiny.js")];
   writeStarts(
     starts,
     [...symbols.keys()].sort((a, b) => a - b),
   );
-  const env = { [tracer.preloadVar]: tracer.library, BUN_FUNCTRACE_STARTS: starts, BUN_FUNCTRACE_OUT: out };
-  const weights = new Map<number, number>();
-  for (const line of readFileSync(0, "utf8").trim().split("\n")) {
-    const [exe, ...args] = line.split(" ");
-    rmSync(out, { force: true });
-    const run = spawnSync(exe!, args, { env, stdio: ["ignore", "ignore", "inherit"] });
-    if (run.status !== 0) throw new Error(`"${line}" exited ${run.signal ?? run.status}`);
-    const trace = readTrace(out, line);
-    // A page matters more to a small program.
-    for (const address of trace) weights.set(address, (weights.get(address) ?? 0) + 1 / trace.length ** 2);
+  writeFileSync(tiny, `console.log("arguments:", process.argv.length);`);
+
+  const all = [...programs(tiny)];
+  const runs = all.map((): { trace: number[]; hasEngine: boolean }[] => []);
+  const pending = all.entries();
+  async function work() {
+    for (const [n, { source, flags, args = [] }] of pending) {
+      const directory = mkdtempSync(join(scratch, "program-"));
+      const exe = join(directory, "main");
+      const built = await runCommandAsync([bun, "cli.ts", source, "-o", exe, ...flags], { cwd: PACKAGE });
+      if (built.status !== 0) throw new Error(`could not compile ${source}\n${built.output}`);
+      // See test/system/common.js.
+      for (const engineAt of source.startsWith("test/system/") ? ["0", "1"] : ["0"]) {
+        const out = join(directory, `trace-${engineAt}.bin`);
+        const env = {
+          [tracer.preloadVar]: tracer.library,
+          BUN_FUNCTRACE_STARTS: starts,
+          BUN_FUNCTRACE_OUT: out,
+          ENGINE_AT: engineAt,
+          PLAIN_BUN: bun,
+          PEERS: join(PACKAGE, "test/system/peers"),
+        };
+        const cwd = mkdtempSync(join(directory, "cwd-"));
+        const { status } = await runCommandAsync([exe, ...args], { env, cwd, timeout: 120_000 });
+        // A few of the tests fail on purpose, or lack their input. What they enter until then still counts.
+        if (status !== 0) console.warn(`note: ${source} exited ${status}`);
+        const trace = readTrace(out, source);
+        const hasEngine = trace.some(address => symbols.get(address)?.some(name => name.startsWith("_ZN3JSC2VMC")));
+        runs[n]!.push({ trace, hasEngine });
+      }
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
-  const names = [...weights].sort((a, b) => b[1] - a[1]).flatMap(([address]) => symbols.get(address)?.[0] ?? []);
-  const lines = ["# Written by static-tier.ts.", "# format: elf", ...new Set(names.map(withoutCloneSuffix))];
-  writeFileSync(STATIC_TIER_HINTS, lines.join("\n") + "\n");
+  await Promise.all(Array.from({ length: Math.min(12, availableParallelism()) }, work));
+
+  function write(path: string, hasEngine: boolean, minRuns: number, known: string[]) {
+    const traces = runs.flat().flatMap(run => (run.hasEngine === hasEngine ? [run.trace] : []));
+    const found = mostCommon(traces, minRuns).flatMap(address => symbols.get(address)?.[0] ?? []);
+    const names = new Set(found.map(withoutCloneSuffix));
+    for (const name of known) names.delete(withoutCloneSuffix(name));
+    if (!names.size) throw new Error(`found nothing for ${path}`);
+    writeFileSync(path, ["# Written by static-tier.ts.", "# format: elf", ...names].join("\n") + "\n");
+    console.log(`${path}: ${names.size} functions from ${traces.length} runs`);
+    return names;
+  }
+  const alone = write(STATIC_TIER_HINTS, false, 1, []);
+  write(STATIC_TIER_ENGINE_HINTS, true, MIN_RUNS_WITH_ENGINE, [...traced, ...alone]);
 });

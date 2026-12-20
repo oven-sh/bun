@@ -109,6 +109,24 @@ test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > w
 test/js/bun/test/mock/mock-module.test.ts: a module that a factory loads while it runs > with import() and require()
 test/js/bun/test/mock/mock-module.test.ts: a module that is evicted while it is still loading > and fails to load
 test/js/bun/test/mock/mock-module.test.ts: a module that is linked, but not evaluated yet, when it is mocked > a Vitest test file with no mock call of its own still runs its imports one at a time > the transpiler cache doesn't mix up a file run as a test with the same file imported
+# With --aot, a mock of a loaded file still replaces no name that the file re-exports from a file that was mocked before it was loaded. JSC::AOT::mockExport() stores nothing
+# for such a name, and Bun cannot ask where the name is read: the engine hands it no record of a compiled file by its ModuleID that a mock call may ask for.
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a default import that a Jest mock answers with its object
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a source that is mocked again keeps its new values when the patch ends
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > importOriginal() has the values of the mock, before and after a patch
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > jest.resetModules() leaves the patch to its end
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > replaces a name of a chain of export * from, and its end puts the value of the mock back
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > replaces a name of an import that it exports, and its end puts the value of the mock back
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > replaces a name of export * from, and its end puts the value of the mock back
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > replaces a name of export { value as renamed } from, and its end puts the value of the mock back
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > replaces a name of export { value } from, and its end puts the value of the mock back
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > the collector runs while a getter of the source mocks it again
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > the end of the patch puts back what the object of the source had
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > the next test file reads no patch, with the source mocked in a preload
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > the next test file reads no patch, with the source mocked in the same test file
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > through jest.doMock()
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > through mock.module() with an async factory
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > vi.resetModules() leaves the patch to its end
 test/js/bun/test/mock/mock-module.test.ts: a test file that has mocked modules > doesn't leak the modules that imported a mock after it ends
 test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in a cycle before its async factory runs throws, and the mock still loads
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.

@@ -977,6 +977,39 @@ describe.concurrent("the original of a mocked module", () => {
     );
   });
 
+  test("keeps a name that a loaded module re-exports from a module mocked before its first load", async () => {
+    await expectFixturesToPass(
+      {
+        "db.ts": `export const save = () => "real";`,
+        "mail.ts": `export const send = () => "real";`,
+        "services.ts": `export * from "./db"; export * from "./mail";`,
+        "original.test.ts": `
+          import { expect, jest, mock, test, vi } from "bun:test";
+          mock.module("./db", () => ({ save: () => "db mock" }));
+          test("after a mock has patched the module", async () => {
+            await import("./services");
+            const seen = [];
+            const partial = async importOriginal => {
+              const original = await importOriginal();
+              seen.push(Object.keys(original));
+              return { ...original, send: () => "stub" };
+            };
+            await mock.module("./services", partial);
+            await mock.module("./services", partial);
+            const actual = await vi.importActual("./services");
+            expect([seen, Object.keys(actual), Object.keys(jest.requireActual("./services")), actual.save()]).toEqual([
+              [["save", "send"], ["save", "send"]],
+              ["save", "send"],
+              ["save", "send"],
+              "db mock",
+            ]);
+          });
+        `,
+      },
+      1,
+    );
+  });
+
   test("of a builtin and of a package", async () => {
     await expectFixturesToPass(
       {
@@ -3677,6 +3710,423 @@ describe.concurrent("a mock behind a barrel", () => {
             expect([Object.keys(named), Object.keys(star)]).toEqual([["missing", "renamed"], ["missing", "renamed"]]);
             expect([{ ...named }, { ...star }]).toEqual(Array(2).fill({ missing: undefined, renamed: undefined }));
             expect(readDirect).toThrow('No "missing" export is defined on the');
+          });
+        `,
+      },
+      1,
+    );
+  });
+});
+
+describe.concurrent("a mock of a loaded module that re-exports from a mocked module", () => {
+  const files = {
+    "source.ts": `export const value = "real"; export const other = "real other";`,
+    "named.ts": `export { value } from "./source";`,
+    "renamed.ts": `export { value as renamed } from "./source";`,
+    "star.ts": `export * from "./source";`,
+    "chain.ts": `export * from "./star";`,
+    "imported.ts": `import { value } from "./source"; export { value };`,
+  };
+
+  test.each([
+    ["export { value } from", "named", "value"],
+    ["export { value as renamed } from", "renamed", "renamed"],
+    ["export * from", "star", "value"],
+    ["a chain of export * from", "chain", "value"],
+    ["an import that it exports", "imported", "value"],
+  ])("replaces a name of %s, and its end puts the value of the mock back", async (_, barrel, name) => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "consumer.ts": `import { ${name} as binding } from "./${barrel}"; export const read = () => binding;`,
+        "barrel.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          const returned = { value: "mocked source", other: "mocked other" };
+          mock.module("./source", () => returned);
+          const barrel = await import("./${barrel}");
+          const { read } = await import("./consumer");
+          const seen = async () => [barrel.${name}, read(), (await import("./${barrel}")).${name}];
+          test("in the namespace object, a binding and a new import()", async () => {
+            mock.module("./${barrel}", () => ({ ${name}: "replaced", absent: "not an export" }));
+            expect(await seen()).toEqual(["replaced", "replaced", "replaced"]);
+            // The importers read the object that the factory of the source returned, so the value goes there, under the name it has there.
+            expect(returned).toEqual({ value: "replaced", other: "mocked other" });
+            jest.unmock("./${barrel}");
+            expect(await seen()).toEqual(["mocked source", "mocked source", "mocked source"]);
+            expect(returned).toEqual({ value: "mocked source", other: "mocked other" });
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test.each([
+    ["mock.module() with an async factory", `await mock.module("./named", async () => ({ value: "replaced" }));`],
+    ["jest.doMock()", `jest.doMock("./named", () => ({ value: "replaced" }));`],
+  ])("through %s", async (_, call) => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "entry.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          mock.module("./source", () => ({ value: "mocked source" }));
+          test("and back", async () => {
+            const named = await import("./named");
+            ${call}
+            expect(named.value).toBe("replaced");
+            jest.dontMock("./named");
+            expect(named.value).toBe("mocked source");
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test.each([
+    ["the same test file", [], `mock.module("./source", () => ({ value: "mocked source" }));`, "real"],
+    ["a preload", ["--preload", "./preload.ts"], ``, "mocked source"],
+  ])("the next test file reads no patch, with the source mocked in %s", async (_, args, mockSource, next) => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "preload.ts": `import { mock } from "bun:test"; mock.module("./source.ts", () => ({ value: "mocked source" }));`,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          ${mockSource}
+          const named = await import("./named");
+          mock.module("./named", () => ({ value: "replaced" }));
+          test("the patch", () => {
+            expect(named.value).toBe("replaced");
+          });
+        `,
+        "b.test.ts": `
+          import { expect, test } from "bun:test";
+          import * as named from "./named";
+          import * as source from "./source";
+          test("has ended", () => {
+            expect([named.value, source.value]).toEqual(["${next}", "${next}"]);
+          });
+        `,
+      },
+      2,
+      args,
+    );
+  });
+
+  test("importOriginal() has the values of the mock, before and after a patch", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "source2.ts": files["source.ts"],
+        "star2.ts": `export * from "./source2";`,
+        "original.test.ts": `
+          import { expect, mock, test, vi } from "bun:test";
+          test("and a name that the factory hands back stays a getter", async () => {
+            let flag = "off";
+            const returned = { get value() { return flag; }, other: "mocked other" };
+            const getter = Object.getOwnPropertyDescriptor(returned, "value").get;
+            mock.module("./source", () => returned);
+            const star = await import("./star");
+            const seen = [];
+            const partial = async importOriginal => {
+              const original = await importOriginal();
+              seen.push({ ...original });
+              return { ...original, other: "replaced" };
+            };
+            await mock.module("./star", partial);
+            flag = "on";
+            await mock.module("./star", partial);
+            expect(seen).toEqual([{ value: "off", other: "mocked other" }, { value: "on", other: "mocked other" }]);
+            expect({ ...(await vi.importActual("./star")) }).toEqual({ value: "on", other: "mocked other" });
+            // The module itself, spread: both names are what importers read now.
+            mock.module("./star", () => ({ ...star }));
+            flag = "live";
+            expect([star.value, star.other, Object.getOwnPropertyDescriptor(returned, "value").get === getter]).toEqual(["live", "replaced", true]);
+            // The original, spread: the name that was replaced goes back.
+            await mock.module("./star", async importOriginal => ({ ...(await importOriginal()) }));
+            expect([star.value, star.other]).toEqual(["live", "mocked other"]);
+          });
+          test("and the values of a source that was mocked again", async () => {
+            mock.module("./source2", () => ({ value: "mocked source", other: "mocked other" }));
+            const star = await import("./star2");
+            const seen = [];
+            const partial = async importOriginal => {
+              const original = await importOriginal();
+              seen.push({ ...original });
+              return { ...original, value: "replaced" };
+            };
+            await mock.module("./star2", partial);
+            const second = { value: "source again", other: "other again" };
+            mock.module("./source2", () => second);
+            await mock.module("./star2", partial);
+            expect(seen).toEqual([{ value: "mocked source", other: "mocked other" }, { value: "source again", other: "other again" }]);
+            expect([{ ...star }, second]).toEqual(Array(2).fill({ value: "replaced", other: "other again" }));
+            expect({ ...(await vi.importActual("./star2")) }).toEqual({ value: "source again", other: "other again" });
+          });
+        `,
+      },
+      2,
+    );
+  });
+
+  test("a default import that a Jest mock answers with its object", async () => {
+    await expectFixturesToPass(
+      {
+        "source.ts": `export const value = "real"; export default "real default";`,
+        "barrel.ts": `export { default, default as main, value } from "./source";`,
+        "consumer.ts": `
+          import def, { main } from "./barrel";
+          import ofSource from "./source";
+          export const read = () => [def, main, ofSource];
+        `,
+        "default.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          test("is handed back and replaced", async () => {
+            const returned = { value: "mocked source" };
+            jest.doMock("./source", () => returned);
+            const barrel = await import("./barrel");
+            const { read } = await import("./consumer");
+            expect(read()).toEqual([returned, returned, returned]);
+            const partial = async importOriginal => ({ ...(await importOriginal()), value: "replaced" });
+            await mock.module("./barrel", partial);
+            await mock.module("./barrel", partial);
+            expect([barrel.value, Object.keys(returned)]).toEqual(["replaced", ["value"]]);
+            expect(read().map(each => each === returned)).toEqual([true, true, true]);
+            await mock.module("./barrel", async importOriginal => ({ ...(await importOriginal()), main: "replaced default" }));
+            expect(read()).toEqual(["replaced default", "replaced default", "replaced default"]);
+            await mock.module("./barrel", partial);
+            expect([read().map(each => each === returned), Object.keys(returned)]).toEqual([[true, true, true], ["value"]]);
+            jest.dontMock("./barrel");
+            expect(returned).toEqual({ value: "mocked source" });
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test("a source that is mocked again keeps its new values when the patch ends", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "again.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          test("after one patch", async () => {
+            const first = { value: "mocked source" };
+            mock.module("./source", () => first);
+            const named = await import("./named");
+            mock.module("./named", () => ({ value: "replaced" }));
+            const second = { value: "source again" };
+            mock.module("./source", () => second);
+            expect(named.value).toBe("source again");
+            jest.unmock("./named");
+            expect([named.value, first, second]).toEqual(["source again", { value: "mocked source" }, { value: "source again" }]);
+            jest.unmock("./source");
+          });
+          test("between two patches", async () => {
+            const first = { value: "mocked source" };
+            mock.module("./source", () => first);
+            const named = await import("./named");
+            mock.module("./named", () => ({ value: "replaced" }));
+            const second = { value: "source again" };
+            mock.module("./source", () => second);
+            mock.module("./named", () => ({ value: "replaced twice" }));
+            expect([named.value, first, second]).toEqual(["replaced twice", { value: "replaced" }, { value: "replaced twice" }]);
+            jest.unmock("./named");
+            expect([named.value, first, second]).toEqual(["source again", { value: "mocked source" }, { value: "source again" }]);
+          });
+        `,
+      },
+      2,
+    );
+  });
+
+  test("the end of the patch puts back what the object of the source had", async () => {
+    // A pair of modules for each test: none is loaded a second time.
+    const pairs = Object.fromEntries(
+      Array.from({ length: 6 }, (_, index) => [
+        [`source${index}.ts`, `export const value = "real";`],
+        [`named${index}.ts`, `export { value } from "./source${index}";`],
+      ]).flat(),
+    );
+    await expectFixturesToPass(
+      {
+        ...pairs,
+        "fake.ts": `export const value = "fake";`,
+        "holders.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          const patched = async (returned, index) => {
+            await mock.module("./source" + index, () => returned);
+            const named = await import("./named" + index);
+            const before = named.value;
+            mock.module("./named" + index, () => ({ value: "replaced" }));
+            const during = named.value;
+            jest.unmock("./named" + index);
+            return [before, during, named.value];
+          };
+          test("no property", async () => {
+            const returned = { other: "mocked other" };
+            expect(await patched(returned, 0)).toEqual([undefined, "replaced", undefined]);
+            expect(Object.keys(returned)).toEqual(["other"]);
+          });
+          test("a property of a frozen object", async () => {
+            const returned = Object.freeze({ value: "mocked source" });
+            expect(await patched(returned, 1)).toEqual(["mocked source", "replaced", "mocked source"]);
+            expect(Object.isFrozen(returned)).toBe(true);
+          });
+          test("a getter", async () => {
+            const returned = { get value() { return "mocked source"; } };
+            const getter = Object.getOwnPropertyDescriptor(returned, "value").get;
+            expect(await patched(returned, 2)).toEqual(["mocked source", "replaced", "mocked source"]);
+            expect(Object.getOwnPropertyDescriptor(returned, "value").get).toBe(getter);
+          });
+          test("an export of the module whose namespace object the factory returned", async () => {
+            const fake = await import("./fake");
+            expect(await patched(fake, 3)).toEqual(["fake", "replaced", "fake"]);
+            expect(fake.value).toBe("fake");
+          });
+          test("what the patch keeps of it is out of reach of an accessor on a prototype", async () => {
+            await mock.module("./source4", () => ({ value: "mocked source" }));
+            const named = await import("./named4");
+            let calls = 0;
+            const indices = Array.from({ length: 16 }, (_, index) => index);
+            for (const index of indices) Object.defineProperty(Object.prototype, index, { configurable: true, set() { calls++; } });
+            let during;
+            try {
+              mock.module("./named4", () => ({ value: "replaced" }));
+              during = named.value;
+              jest.unmock("./named4");
+            } finally {
+              for (const index of indices) delete Object.prototype[index];
+            }
+            expect([during, named.value, calls]).toEqual(["replaced", "mocked source", 0]);
+          });
+          test("a Proxy keeps its value, and no trap is asked to store one", async () => {
+            const asked = [];
+            const refuse = trap => (...args) => (asked.push(trap), false);
+            const returned = new Proxy({ value: "mocked source" }, { set: refuse("set"), defineProperty: refuse("defineProperty"), deleteProperty: refuse("deleteProperty") });
+            expect([await patched(returned, 5), asked]).toEqual([["mocked source", "mocked source", "mocked source"], []]);
+          });
+        `,
+      },
+      6,
+    );
+  });
+
+  test("the collector runs while a getter of the source mocks it again", async () => {
+    const names = Array.from({ length: 12 }, (_, index) => "name" + index);
+    await expectFixturesToPass(
+      {
+        "source.ts": names.map(name => `export const ${name} = "real";`).join("\n"),
+        "star.ts": `export * from "./source";`,
+        "collect.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          const names = ${JSON.stringify(names)};
+          const object = value => Object.fromEntries(names.map(name => [name, value + " " + name]));
+          test("and the patch goes to the object that was read", async () => {
+            let armed = false;
+            const first = object("first");
+            Object.defineProperty(first, "name11", {
+              enumerable: true,
+              configurable: true,
+              get() {
+                if (armed) {
+                  armed = false;
+                  mock.module("./source", () => object("second"));
+                  Bun.gc(true);
+                }
+                return "first name11";
+              },
+            });
+            mock.module("./source", () => first);
+            const star = await import("./star");
+            armed = true;
+            mock.module("./star", () => object("replaced"));
+            Bun.gc(true);
+            expect(Object.values(first)).toEqual(Object.values(object("replaced")));
+            expect({ ...star }).toEqual(object("second"));
+            jest.unmock("./star");
+            Bun.gc(true);
+            expect(Object.values(first)).toEqual(Object.values(object("first")));
+          });
+        `,
+      },
+      1,
+      [],
+      { BUN_JSC_collectContinuously: "1" },
+    );
+  });
+
+  test.each(["jest", "vi"])("%s.resetModules() leaves the patch to its end", async api => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "preload.ts": `import { mock } from "bun:test"; mock.module("./source.ts", () => (globalThis.returned ??= { value: "mocked source" }));`,
+        "a.test.ts": `
+          import { expect, jest, mock, test, vi } from "bun:test";
+          const named = await import("./named");
+          const star = await import("./star");
+          mock.module("./named", () => ({ value: "replaced" }));
+          mock.module("./star", () => ({ value: "replaced again" }));
+          test("the patch", async () => {
+            ${api}.resetModules();
+            expect([named.value, star.value, (await import("./source")).value]).toEqual(Array(3).fill("replaced again"));
+          });
+        `,
+        "b.test.ts": `
+          import { expect, test } from "bun:test";
+          import * as named from "./named";
+          import * as source from "./source";
+          test("has ended", () => {
+            expect([named.value, source.value, globalThis.returned]).toEqual(["mocked source", "mocked source", { value: "mocked source" }]);
+          });
+        `,
+      },
+      2,
+      ["--preload", "./preload.ts"],
+    );
+  });
+
+  test("spyOn() of a renamed name spies on the name that the mock has", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "spy.test.ts": `
+          import { expect, mock, spyOn, test } from "bun:test";
+          const returned = { value: () => "mocked source" };
+          mock.module("./source", () => returned);
+          test("and adds no other name to it", async () => {
+            const renamed = await import("./renamed");
+            const spy = spyOn(renamed, "renamed").mockReturnValue("spied");
+            expect([renamed.renamed(), returned.value === spy, Object.keys(returned)]).toEqual(["spied", true, ["value"]]);
+            spy.mockRestore();
+            expect([renamed.renamed(), Object.keys(returned)]).toEqual(["mocked source", ["value"]]);
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test("spyOn() of a name that the namespace object of the mock lacks throws", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "fake.ts": `export const value = () => "fake";`,
+        "both.ts": `export { value, other } from "./source";`,
+        "spy.test.ts": `
+          import { expect, mock, spyOn, test } from "bun:test";
+          test("and a name that it has is spied on in that module", async () => {
+            const fake = await import("./fake");
+            await mock.module("./source", () => fake);
+            const both = await import("./both");
+            expect(() => spyOn(both, "other")).toThrow("expects the module namespace object to export \`other\`");
+            const spy = spyOn(both, "value").mockReturnValue("spied");
+            expect([both.value(), fake.value === spy]).toEqual(["spied", true]);
+            spy.mockRestore();
+            expect(fake.value()).toBe("fake");
           });
         `,
       },

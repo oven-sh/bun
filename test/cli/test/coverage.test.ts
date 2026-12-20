@@ -2303,13 +2303,13 @@ test.concurrent.each([
   `var module = module ?? {}`,
   `var module = typeof module === "object" ? module : {}`,
   `var a = 1, module = module`,
-])("module.require() is require() after %j, as without coverage", async declaration => {
+])("module.require() stays after %j, as without coverage", async declaration => {
   using dir = tempDir("cov-var-module", {
     "lib.cjs": `${declaration}; console.log(String(() => module.require("node:fs")));`,
     "a.test.js": `import "./lib.cjs";`,
   });
   const [plain, covered] = await Promise.all([bun(String(dir), ["test"]), bun(String(dir), ["test", "--coverage"])]);
-  if (!process.env.AOT_CHILDREN_STARTED) expect(plain.stdout).toContain(`() => require("node:fs")`);
+  expect(plain.stdout).toContain(`() => module.require("node:fs")`);
   expect(covered.stdout).toBe(plain.stdout);
   expect(covered.exitCode).toBe(0);
 });

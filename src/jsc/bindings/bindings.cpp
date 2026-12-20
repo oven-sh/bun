@@ -1241,8 +1241,16 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     if (v1.isEmpty() || v2.isEmpty())
         return v1.isEmpty() == v2.isEmpty();
 
-    if (v1.isPrimitive() || v2.isPrimitive())
+    if (v1.isPrimitive() || v2.isPrimitive()) {
+        if constexpr (!isStrict && !enableAsymmetricMatchers) {
+            if (v1.isPrimitive() && v2.isPrimitive()) {
+                bool isEqual = JSC::JSValue::equal(globalObject, v1, v2);
+                RETURN_IF_EXCEPTION(scope, false);
+                return isEqual;
+            }
+        }
         return false;
+    }
 
     RELEASE_ASSERT(v1.isCell());
     RELEASE_ASSERT(v2.isCell());

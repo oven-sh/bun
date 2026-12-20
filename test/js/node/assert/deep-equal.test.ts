@@ -120,27 +120,25 @@ const secretCryptoKey = (
 
 const cases: Case[] = [
   // Loose mode compares primitives with ==, strict mode with Object.is.
-  { name: "0 and -0", a: () => 0, b: () => -0, strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "0 and -0", a: () => 0, b: () => -0, strict: false, loose: true },
   { name: "NaN and NaN", a: () => NaN, b: () => NaN, strict: true, loose: true },
-  { name: "[0] and [-0]", a: () => [0], b: () => [-0], strict: false, loose: true, looseBug: "reports not equal" },
-  { name: "'1' and 1", a: () => "1", b: () => 1, strict: false, loose: true, looseBug: "reports not equal" },
-  { name: "['1'] and [1]", a: () => ["1"], b: () => [1], strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "[0] and [-0]", a: () => [0], b: () => [-0], strict: false, loose: true },
+  { name: "'1' and 1", a: () => "1", b: () => 1, strict: false, loose: true },
+  { name: "['1'] and [1]", a: () => ["1"], b: () => [1], strict: false, loose: true },
   {
     name: "'+00000000' and false",
     a: () => "+00000000",
     b: () => false,
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
-  { name: "'' and false", a: () => "", b: () => false, strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "'' and false", a: () => "", b: () => false, strict: false, loose: true },
   {
     name: "null and undefined",
     a: () => null,
     b: () => undefined,
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
   {
     name: "{ a: -0 } and { a: 0 }",
@@ -148,9 +146,8 @@ const cases: Case[] = [
     b: () => ({ a: 0 }),
     strict: false,
     loose: true,
-    looseBug: "reports not equal",
   },
-  { name: "1n and 1", a: () => 1n, b: () => 1, strict: false, loose: true, looseBug: "reports not equal" },
+  { name: "1n and 1", a: () => 1n, b: () => 1, strict: false, loose: true },
   { name: "new String('a') and 'a'", a: () => new String("a"), b: () => "a", strict: false, loose: false },
   { name: "two boxed equal strings", a: () => new String("a"), b: () => new String("a"), strict: true, loose: true },
   { name: "two boxed equal numbers", a: () => new Number(1), b: () => new Number(1), strict: true, loose: true },

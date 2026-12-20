@@ -432,7 +432,7 @@ struct Marker {
   }
   // Takes many objects at a time, so that their cache misses overlap, and does not branch on what they hold.
   // Only a large program has too many shapes for the cache. The checks try both ways.
-  void drain(void) { reason & MOVING ? drain<true>() : small_pages.to || ((STRESSING || program.inspects) && collections % 2) ? drain<false>() : drain_small(); }
+  void drain(void) { reason & MOVING ? drain<true>() : has_large_build() || ((STRESSING || program.inspects) && collections % 2) ? drain<false>() : drain_small(); }
   template<B moves> [[gnu::noinline]] void drain(void) { drain_as<moves, true>(); }
   [[gnu::noinline]] void drain_small(void) { drain_as<false, false>(); }
   template<B moves, B is_large> [[gnu::always_inline]] void drain_as(void) {
@@ -703,7 +703,7 @@ struct Marker {
     static_assert(CARD == 8 * 16);
     each_written_page(first_own(), page_top * PAGE, RECENT_CARD, [&](u64 n) {
       Page& page = state.pages[n];
-      if (small_pages.to) for (u64* table : { (u64*)CARDS, (u64*)earlier_cards, live_bits }) __builtin_prefetch(table + (n + 8) * CARD_WORDS);
+      if (has_large_build()) for (u64* table : { (u64*)CARDS, (u64*)earlier_cards, live_bits }) __builtin_prefetch(table + (n + 8) * CARD_WORDS);
       u64 written[CARD_WORDS + 1] {}, any = 0, wanted = reason & AGAIN && card_ages[n] ? ~0ul : 0;
       B has_survivors = page_state[n] == USED && (page.size ? page.used : has_survived(page.head * PAGE)), ages = !(reason & AMID_EPOCH);
       memcpy(written, card_of(n * PAGE), PAGE / CARD), page_contents[n] = UNSEARCHED;
@@ -908,7 +908,7 @@ static Usage sweep_pages(Marker& m) {
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
   for (u64 n = page_top; n-- > first_own() / PAGE;) {
     Page& page = state.pages[n];
-    if (small_pages.to) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);
+    if (has_large_build()) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);
     if (page_state[n] != USED) continue;
     if (!page.size) {
       Page& head = state.pages[n = page.head];

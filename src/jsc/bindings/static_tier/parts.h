@@ -74,13 +74,14 @@ static void start_parts(void) {
   state.stack_limit = STACK_BOTTOM + 8 * MB;
   if (program.code_size > 16 << 20) memo_masks[READS] = 16 * (MEMOS - 1), memo_masks[STORES] = 16 * (MEMOS / 4 - 1);
   state.plain_layout = list_layout = layout_of(REALM->empty_shape, REALM->array), object_prototype = REALM->object;
-  advise(HEAP + state.gap + (program.heap_size > 2 << 20 ? program.heap_size : (program.heap_size ? 4 : 2) << 20), HEAP_END, MADV_HUGEPAGE);
+  advise(start_of_huge_pages(), HEAP_END, MADV_HUGEPAGE);
   // Each page would fault twice, for a read and for a write.
   if (memo_masks[READS] == 16 * (MEMOS - 1)) advise((u64)memos, (u64)std::end(memos), POPULATE_WRITE);
   // The first collection would read each of these with a fault.
   if (program.data_size > 8 << 20) advise(CARDS + IMAGE / CARD, CARDS + (IMAGE + program.data_size) / CARD, POPULATE_READ);
   start_from_build();
-  if (program.heap_size > 2 << 20) start_with_small_pages(), is_launching = !STRESSING;
+  if (program.prebuilt != PREBUILDS) start_with_small_pages();
+  if (has_large_build()) is_launching = !STRESSING;
   if (program.reads) read_soon(HEAP, ahead.end_of_common_cells = end_of_common_cells);
   if (!parts.lane) return;
   int fd = open(R_P(parts.profile), O_RDWR | O_CLOEXEC);

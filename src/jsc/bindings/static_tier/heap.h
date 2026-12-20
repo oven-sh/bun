@@ -231,8 +231,10 @@ static void limit_peak(void) {
 }
 // The last huge page is half empty on average, which matters in a small heap. So these pages start out as small ones of the system.
 static struct { u64 from, to, delay, allocated, streak; } small_pages;
+INLINE B has_large_build(void) { return HAS_PARTS && program.heap_size > 2 << 20; }
+INLINE u64 start_of_huge_pages(void) { return HEAP + state.gap + (has_large_build() ? program.heap_size : (program.heap_size ? 2 : 1) * HUGE_PAGE); }
 static void start_with_small_pages(void) {
-  u64 from = ((page_top * PAGE + 2 * HUGE_PAGE - 1) & -HUGE_PAGE) / PAGE, count = 16 * PER_HUGE_PAGE;
+  u64 from = (has_large_build() ? (page_top * PAGE + 2 * HUGE_PAGE - 1) & -HUGE_PAGE : start_of_huge_pages()) / PAGE, count = (has_large_build() ? 16 : 8) * PER_HUGE_PAGE;
   if (from + count < PAGE_LIMIT) small_pages = { from, from + count, 16 }, madvise(PAGE_START(from), count * PAGE, MADV_NOHUGEPAGE);
 }
 // COLLAPSE does not ask.
@@ -272,7 +274,13 @@ static void join_small_pages(void) {
 RARE void reach_huge_page(u64 first, u64 to, B zeroed) {
   u64 bytes = state.allocated - std::exchange(small_pages.allocated, state.allocated);
   small_pages.streak = bytes >= HUGE_PAGE / 2 && bytes < 2 * HUGE_PAGE ? small_pages.streak + 1 : 0;
-  if (int error = errno; (small_pages.streak > 1 || first + PER_HUGE_PAGE <= to) && !zeroed && madvise(PAGE_START(first), HUGE_PAGE, MADV_HUGEPAGE)) errno = error;
+  B is_covered = first + PER_HUGE_PAGE <= to;
+  // Those of a zeroed cell would never be joined, and it may be all that a small program works on.
+  B is_huge = zeroed ? is_covered && !has_large_build() : is_covered || small_pages.streak > 1;
+  if (int error = errno; is_huge && madvise(PAGE_START(first), HUGE_PAGE, MADV_HUGEPAGE)) errno = error;
+  // Nor would the one before, if it is given back and filled again every few collections.
+  if (u64 full = first - PER_HUGE_PAGE; !has_large_build() && full * PAGE >= start_of_huge_pages() && fills_huge_page(full))
+    if (int error = errno; madvise(PAGE_START(full), HUGE_PAGE, MADV_HUGEPAGE)) errno = error;
 }
 // Whether much of the last huge page's worth of the heap is in buffers that nothing has been written to. It goes by samples, with a step that no usual size divides.
 RARE UNSANITIZED B has_blank_buffers(void) {
@@ -291,7 +299,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
       dirty_pages -= !!dirty_pages;
       if (zeroed) memset(PAGE_START(n), 0, PAGE);
     }
-    if (small_pages.to) blank_pages[n] = page_state[n] == CLEAN && to - from > 32 && (zeroed || join_delays[n / PER_HUGE_PAGE]);
+    if (small_pages.to) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
     state.pages[n] = Page { .head = head };
   }
@@ -305,8 +313,8 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
     if ((zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
   for (u64 first = std::max((page_top + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
     reach_huge_page(first, to, zeroed);
-  // One call is cheaper than a fault for each.
-  if (u64 batch = (to - 1) & -16; !zeroed && batch >= page_top && batch < small_pages.to && (ahead.needed_to = (batch + 16) * PAGE) > ahead.filled_to)
+  // One call is cheaper than a fault for each. A tiny heap would not use all that it brings in.
+  if (u64 batch = (to - 1) & -16; !zeroed && batch >= page_top && batch < small_pages.to && (has_large_build() || batch >= small_pages.from) && (ahead.needed_to = (batch + 16) * PAGE) > ahead.filled_to)
     if (int error = errno; madvise(PAGE_START(batch), 16 * PAGE, POPULATE_WRITE)) errno = error;
   page_top = to;
   if (UNLIKELY(ahead.pauses)) ahead.pauses--, usleep(3000);

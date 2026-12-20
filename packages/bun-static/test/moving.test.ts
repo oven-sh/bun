@@ -33,7 +33,8 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
         const expected = await run(cwd, [bunExe(), pathOf("holders.mjs"), ...args]);
         const stale = join(cwd, "stale" + args);
         for (const seed of ["1", "2", "3"]) {
-          const env = { ...WITHOUT_OTHERS, BUN_STATIC_STRESS: seed, BUN_STATIC_STALE: stale };
+          // Lazy binding would save old addresses from vector registers. See "Stress" in DEVELOPING.md.
+          const env = { ...WITHOUT_OTHERS, BUN_STATIC_STRESS: seed, BUN_STATIC_STALE: stale, LD_BIND_NOW: "1" };
           expect(await run(cwd, ["./main", ...args], env)).toBe(expected);
         }
         const lines = new Set((await Bun.file(stale).text()).split("\n"));

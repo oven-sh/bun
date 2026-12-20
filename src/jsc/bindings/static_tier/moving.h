@@ -316,7 +316,7 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
   // These only matter within a call.
   std::ranges::fill(state.pair, state.call = 0), state.arguments = 0;
   SetForScope no_noise(stress.random, 0);
-  SetForScope no_time(text_moved_at, MonotonicTime());
+  SetForScope no_time(text_moved_at, MonotonicTime()), no_deadline(shelf.paid_at, MonotonicTime());
   search("image", 0, (P)IMAGE, program.data_size), search("state", 0, (P)STATE, offsetof(State, cold_key)), search("variable", 0, __data_start, _end - __data_start);
   for (u64 n = FIRST_PAGE; n * PAGE < HEAP + program.heap_size; n++)
     if (page_state[n] == USED && !state.pages[n].size && state.pages[state.pages[n].head].used == FOREVER) search("build", 0, PAGE_START(n), PAGE);

@@ -279,6 +279,7 @@ With `--check` this needs no special build, and the seed is 1 unless one is give
 
 In parts, a seed also moves cells between jobs. A large program skips most chances, and a value like `5x100` takes 100 times as many. `BUN_STATIC_STALE=<file>` then lists each place that still has an old address, whether or not that is ever read: in the image, in any variable of Bun, in the head of an object, or in memory from `malloc`.
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
+Set `LD_BIND_NOW=1` too. Lazy binding saves the vector registers, which are full of references that were once copied, on the engine's stack. From there they get into the unused bytes of Bun's structures.
 
 Not listed are the parts of foreign pointers, which may be packed, and the hashes and links in the cells of the engine. It is made to clear the secrets of its free lists.
 

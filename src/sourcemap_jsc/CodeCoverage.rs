@@ -1057,8 +1057,9 @@ impl ByteRangeMapping {
             }
         };
         let mut placed_functions: Vec<PlacedRange> = Vec::new();
+        // Nothing is printed of them, so they aren't looked up in the source map: there are many more than functions.
         let mut placed_blocks: Vec<PlacedRange> =
-            (blocks.iter().map(|block| block.placed(place_of))).collect();
+            (blocks.iter().map(|block| block.placed(u64::from))).collect();
 
         if let Some(compiled) = &self.compiled {
             // A function that JSC has found in the text is one of the file's: the one whose head the start of JSC's range comes from, or the
@@ -1092,7 +1093,7 @@ impl ByteRangeMapping {
             };
             let known = of_file.iter().filter(|it| it.is_known);
             placed_functions.extend(known.map(|it| it.range.placed(place_in_file)));
-            placed_blocks.extend((compiled.blocks.iter()).map(|block| block.placed(place_in_file)));
+            placed_blocks.extend((compiled.blocks.iter()).map(|block| block.placed(u64::from)));
         }
         placed_functions.extend(functions.iter().map(|function| function.placed(place_of)));
 
@@ -1542,8 +1543,8 @@ extern "C" fn ByteRangeMapping__findExecutedLines(
 // writers and the test runner share one definition.
 pub use bun_options_types::code_coverage_options::Fraction;
 
-/// Where a basic block or function starts and ends in the file as it is written: the line in the upper 32 bits, the column in the
-/// lower ones. So it is the same one in each text of the file, and in each process that loaded the file.
+/// Where a function starts and ends in the file as it is written: the line in the upper 32 bits, the column in the lower ones. So it is
+/// the same one in each text of the file, and in each process that loaded the file. Of a basic block, its offsets in the text.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SourceRange {
     start: u64,

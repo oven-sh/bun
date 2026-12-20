@@ -1,3 +1,9 @@
+FAIL typescript-eslint/no-array-constructor#23 messages differ
+FAIL typescript-eslint/no-array-constructor#27 messages differ
+FAIL typescript-eslint/no-array-constructor#31 messages differ
+FAIL typescript-eslint/no-unnecessary-type-assertion#166 messages differ
+FAIL typescript-eslint/no-unnecessary-type-assertion#173 messages differ
+FAIL typescript-eslint/prefer-optional-chain#1147 messages differ
 FAIL typescript-eslint/prefer-optional-chain#1151 messages differ
 FAIL typescript-eslint/prefer-readonly#87 messages differ
 FAIL react/jsx-newline#60 messages differ
@@ -34,5 +40,5 @@ FAIL markdown/no-space-in-emphasis#205 messages differ
 
 55 cases have a fix that --fix holds back
 
-532 rules, 528 without failures, 0 not implemented
-71390 cases passed, 31 failed, 306 skipped
+532 rules, 526 without failures, 0 not implemented
+71384 cases passed, 37 failed, 306 skipped

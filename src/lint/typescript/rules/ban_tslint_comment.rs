@@ -60,6 +60,7 @@ fn is_after_code<'a>(file: &'a File<'a>, comment: Token<'a>) -> bool {
 impl Rule for BanTslintComment {
     const META: Meta = Meta::typescript("ban-tslint-comment", Kind::Suggestion)
         .fixable(Fixable::Code)
+        .changes_comments()
         .presets(Presets::STYLISTIC);
     const ON: On = On::new().finish();
     type State<'a> = ();

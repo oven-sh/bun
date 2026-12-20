@@ -3079,7 +3079,74 @@ describe.concurrent("--fix preserves behavior and comments", () => {
         'const a = require("a-package")\n;\nconst b = require("./b");\n[a, b].forEach(console.log)\n',
       ],
     },
+    {
+      rule: "unicorn/prefer-date-now",
+      kept: "export const now = (/* @__PURE__ */ new Date()).valueOf();\n",
+      dangerous: "export const now = Date.now();\n",
+      fixed: [
+        "export const now = /* @__PURE__ */ new Date().valueOf();\n",
+        "export const now = /* @__PURE__ */ Date.now();\n",
+      ],
+    },
+    {
+      rule: "@typescript-eslint/sort-type-constituents",
+      // The same comment twice.
+      kept: 'export type Letter = /* a letter */ "b" | /* a letter */ "a";\n',
+      dangerous: 'export type Letter = /* a letter */ "a" | "b";\n',
+      fixed: ['export type Letter = "b" | "a"; // a letter\n', 'export type Letter = "a" | "b"; // a letter\n'],
+      extension: "ts",
+    },
+    {
+      rule: "unicorn/prefer-optional-catch-binding",
+      kept: "try {\n  JSON.parse(process.argv[2]);\n} catch (error /* a SyntaxError */) {\n  console.log(1);\n}\n",
+      dangerous: "try {\n  JSON.parse(process.argv[2]);\n} catch {\n  console.log(1);\n}\n",
+      fixed: [
+        "try {\n  JSON.parse(process.argv[2]);\n} catch (error) /* istanbul ignore next */ {\n  console.log(1);\n}\n",
+        "try {\n  JSON.parse(process.argv[2]);\n} catch /* istanbul ignore next */ {\n  console.log(1);\n}\n",
+      ],
+    },
+    {
+      rule: "promise/no-new-statics",
+      // Without the `new`, the line break would end the `return` statement.
+      kept: "export function one() {\n  return new /* the\n    first */ Promise.resolve(1);\n}\n",
+      dangerous: "export function one() {\n  return Promise.resolve(1);\n}\n",
+      fixed: [
+        "export const one = new /* the first */ Promise.resolve(1);\n",
+        "export const one = /* the first */ Promise.resolve(1);\n",
+      ],
+    },
+    {
+      rule: "unicorn/no-typeof-undefined",
+      kept: 'export function isMissing(it) {\n  return typeof /* the\n    value */ it.value === "undefined";\n}\n',
+      dangerous: "export function isMissing(it) {\n  return it.value === undefined;\n}\n",
+      fixed: [
+        'export const isMissing = it => typeof /* its */ it.value /* is */ == /* not */ "undefined";\n',
+        "export const isMissing = it => /* its */ it.value /* is */ === /* not */ undefined;\n",
+      ],
+    },
   ];
+
+  test("a fix that would delete a comment is a suggestion", async () => {
+    const files = { "a.js": "export const now = (/* @__PURE__ */ new Date()).valueOf();\n" };
+    const args = ["--rule", "unicorn/prefer-date-now: warn"];
+    const [reported, suggested] = await Promise.all([lint(files, args), lint(files, ["--fix-suggestions", ...args])]);
+    const { message, fix, suggestions } = reported.json[0].messages[0];
+    expect(fix).toBeUndefined();
+    expect(suggestions).toEqual([{ desc: message, fix: { range: [19, 57], text: "Date.now()" } }]);
+    expect(suggested.texts).toEqual({ "a.js": "export const now = Date.now();\n" });
+  });
+
+  test("a rule about comments can still change and delete them", async () => {
+    const rules = ["capitalized-comments", "@typescript-eslint/ban-tslint-comment"];
+    const { texts } = await lint(
+      {
+        "a.ts":
+          "// tslint:disable-next-line\n// @ts-ignore\nexport const a: string = 1;\n// it's a number\nexport const b = 2;\n",
+      },
+      ["--fix", ...rules.flatMap(rule => ["--rule", `${rule}: warn`])],
+    );
+    expect(texts["a.ts"]).toBe("// @ts-ignore\nexport const a: string = 1;\n// It's a number\nexport const b = 2;\n");
+  });
 
   test.each(cases)("$rule", async ({ rule, kept, dangerous = kept, fixed, extension = "js" }) => {
     const [keptName, fixedName] = [`kept.${extension}`, `fixed.${extension}`];

@@ -1,5 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::ast_utils::is_on_one_line;
 
 /// Disallow `typeof` comparisons with `undefined`.
 pub struct NoTypeofUndefined {
@@ -52,9 +53,25 @@ impl Rule for NoTypeofUndefined {
             return;
         }
         let generate_fix = |fixer: Fixer<'a>| {
-            let op: &[u8] =
-                if matches!(op, BinOp::EqEqEq | BinOp::EqEq) { b" === undefined" } else { b" !== undefined" };
-            fixer.replace(e, [fixer.file().slice(argument.outer_span()), op].concat())
+            let op: &[u8] = if matches!(op, BinOp::EqEqEq | BinOp::EqEq) { b"===" } else { b"!==" };
+            let file = fixer.file();
+            let argument = argument.outer_span();
+            // After a `return`, a line break would end the statement.
+            if let Some(operator) = e.operator_span()
+                && file.comments_in(e).next().is_some()
+                && is_on_one_line(file, e.span())
+            {
+                let end = argument.start;
+                let before_argument = file.slice(Span::new(left.span().start + 6, end)).trim_ascii_start();
+                let end = operator.start;
+                let up_to_operator = file.slice(Span::new(argument.start, end));
+                let after_operator = file.slice(operator.between(right.span()));
+                return fixer.replace(
+                    e,
+                    [before_argument, up_to_operator, op, after_operator, b"undefined"].concat(),
+                );
+            }
+            fixer.replace(e, [file.slice(argument), b" ", op, b" undefined"].concat())
         };
         match is_global_variable {
             true => cx.report(e, NO_TYPEOF_UNDEFINED).suggest_behavior_change(NO_TYPEOF_UNDEFINED, &[], generate_fix),

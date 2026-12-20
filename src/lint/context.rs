@@ -341,6 +341,12 @@ impl<'a> CxBase<'a> {
             reads_hints: self.meta.has_hints && !language.is_oxlint() && sink.wants_help.get(),
             is_about_code: self.meta.languages.is_empty()
                 && !matches!(self.meta.kind, Kind::Layout),
+            if_comment_is_dropped: match self.meta.changes_comments
+                || !self.meta.languages.is_empty()
+            {
+                true => DroppedComment::Fix,
+                false => DroppedComment::Suggest,
+            },
             diagnostic: Some(diagnostic),
         }))
     }
@@ -396,6 +402,18 @@ type Data<'a> = SmallVec<[(&'static str, Cow<'a, [u8]>); 2]>;
 /// A report being built. See [`Cx::report`].
 pub struct Report<'a>(Box<Building<'a>>);
 
+/// What happens to a fix that drops a comment.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DroppedComment {
+    /// It stays a fix, because of [`Meta::changes_comments`], or because the rule is about another
+    /// [language](crate::rule::Meta::languages).
+    Fix,
+    /// It becomes a suggestion.
+    Suggest,
+    /// The report has such a suggestion.
+    HasSuggested,
+}
+
 #[doc(hidden)]
 pub struct Building<'a> {
     file: &'a File<'a>,
@@ -408,6 +426,7 @@ pub struct Building<'a> {
     /// False for a rule about another [language](crate::rule::Meta::languages), such as Markdown, and for the rules that
     /// report what a formatter would change.
     is_about_code: bool,
+    if_comment_is_dropped: DroppedComment,
     diagnostic: Option<Diagnostic>,
 }
 
@@ -678,6 +697,9 @@ impl<'a> Report<'a> {
     /// which must not overlap and are applied together.
     ///
     /// It's only called if the fix will be applied or shown, or if oxlint derives its help from it.
+    ///
+    /// `--fix` never deletes a comment, whatever the original tool's `--fix` does. A fix that would is offered as a
+    /// suggestion instead, unless the rule [is about comments](crate::rule::Meta::changes_comments).
     pub fn fix<F: IntoFix>(mut self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
         if self.reads_fixes() {
             let fix = fix(Fixer::new(self.file));
@@ -689,6 +711,20 @@ impl<'a> Report<'a> {
 
     #[inline(never)]
     fn set_fix(&mut self, fix: Option<Fix>) {
+        if self.if_comment_is_dropped != DroppedComment::Fix
+            && let Some(fix) = fix
+                .as_ref()
+                .filter(|it| !Fixer::new(self.file).keeps_comments(it))
+        {
+            self.if_comment_is_dropped = DroppedComment::HasSuggested;
+            let message = const { &Message::new("", "") };
+            return self.push_suggestion(
+                SuggestionKind::Suggestion,
+                message,
+                &[],
+                Some(fix.clone()),
+            );
+        }
         let fix = fix.map(|it| self.without_unread_text(it));
         if self.file.sink.wants_fixes.get()
             && let Some(diagnostic) = &mut self.diagnostic
@@ -927,7 +963,10 @@ impl Drop for Report<'_> {
             }
         }
         for suggestion in &mut diagnostic.suggestions {
-            if suggestion.kind == SuggestionKind::DangerousFix {
+            if suggestion.kind == SuggestionKind::DangerousFix
+                || this.if_comment_is_dropped == DroppedComment::HasSuggested
+                    && suggestion.message.is_empty()
+            {
                 suggestion.message = diagnostic.message.to_vec();
             }
         }

@@ -45,6 +45,7 @@ fn is_valid_ts_ignore_present_for_oxlint(comment: Token) -> bool {
 impl Rule for PreferTsExpectError {
     const META: Meta = Meta::typescript("prefer-ts-expect-error", Kind::Problem)
         .fixable(Fixable::Code)
+        .changes_comments()
         .deprecated();
     const ON: On = On::new().finish();
     type State<'a> = ();

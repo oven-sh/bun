@@ -1550,7 +1550,7 @@ pub struct CommandLine {
     pub project: Option<Vec<u8>>,
     /// `--build`, which need not be the first argument.
     pub build: bool,
-    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it has no effect, because only
+    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it's an error, because only
     /// the person who runs the command may allow a project to run programs.
     pub runs_external_code: bool,
     /// The other `options`.
@@ -1614,11 +1614,11 @@ impl CommandLineParser<'_> {
         let mut i = 0;
         while let Some(&s) = args.get(i) {
             i += 1;
-            match s.first() {
-                None => {}
-                Some(b'@') => self.parse_response_file(&s[1..]),
-                Some(b'-') => i = self.parse_option_value(args, i, s),
-                Some(_) => self.parsed.paths.push(s.to_vec()),
+            match s {
+                [] => {}
+                [b'@', file_name @ ..] => self.parse_response_file(file_name),
+                [b'-', ..] => i = self.parse_option_value(args, i, s),
+                _ => self.parsed.paths.push(s.to_vec()),
             }
         }
     }
@@ -1690,6 +1690,8 @@ impl CommandLineParser<'_> {
             if self.response_files.is_empty() {
                 self.parsed.runs_external_code =
                     matches!(inline_value.or(next), None | Some(b"true"));
+            } else {
+                self.parsed.errors.push(global(6266, &["runExternalCode"]));
             }
             return i + usize::from(next.is_some());
         }
@@ -2535,7 +2537,11 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
-    disk.content_mapper_processes = provided.content_mapper_transport.map(Processes::new);
+    disk.registers_content_mappers =
+        !matches!(provided.content_mappers, host::ContentMappers::Unsupported);
+    if let host::ContentMappers::Allowed(transport) = provided.content_mappers {
+        disk.content_mapper_processes = Some(Processes::new(transport));
+    }
     disk.build_files = provided.build_files;
     let mut _fitted = None;
     let _allowed = match (provided.ends_the_process, request.threads) {
@@ -2654,7 +2660,7 @@ fn dependencies_not_installed(
             continue;
         }
         // `@scope/name/path` and `name/path`
-        let names = if specifier[0] == b'@' { 2 } else { 1 };
+        let names = if specifier.starts_with(b"@") { 2 } else { 1 };
         let package: Vec<&[u8]> = strings::split(specifier, b"/").take(names).collect();
         let package = package.join(&b'/');
         let from = match &reported.path[..] {
@@ -4161,6 +4167,9 @@ impl Host for WithOutputs<'_> {
     fn content_mapper_processes(&self) -> Option<&Processes> {
         self.disk.content_mapper_processes()
     }
+    fn registers_content_mappers(&self) -> bool {
+        self.disk.registers_content_mappers()
+    }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         match self.built_now {
             Some(built_now) => (self.disk).with_helpers(self.helpers(built_now), count, work),
@@ -4320,21 +4329,11 @@ fn check_with_references(
         .map(|roots| roots.iter().map(|it| to_path(it, case_sensitivity)))
         .map(|paths| paths.map(Cow::into_owned).collect())
         .collect();
-    // The output directory of each project's declaration files, and the source directory it mirrors. `None`: next to
-    // the sources.
     let outputs: Vec<Option<(Vec<u8>, Vec<u8>)>> = projects
         .iter()
         .map(|p| {
-            let options = &p.project.options;
-            let output_dir = [&options.declaration_dir, &options.out_dir]
-                .into_iter()
-                .find(|dir| !dir.is_empty())?;
-            let root_dir = if options.root_dir.is_empty() {
-                parent_directory(&p.project.config_path)
-            } else {
-                options.root_dir.as_slice()
-            };
-            Some((output_dir.clone(), root_dir.to_vec()))
+            let (output_dir, root_dir) = p.project.declaration_output_dir_and_root_dir()?;
+            Some((output_dir.to_vec(), root_dir.to_vec()))
         })
         .collect();
     // In that case there's one program, `root`'s, and it reads what's on disk. Otherwise one program reads what another
@@ -4411,10 +4410,6 @@ fn check_with_references(
     let writes_declaration_files = |index: usize| {
         is_read_later[index] && !options_of_projects[index].no_emit && !reads_sources
     };
-    let output_of = |index: usize| {
-        let output = outputs[index].as_ref();
-        output.map(|it| (it.0.as_slice(), it.1.as_slice(), case_sensitivity))
-    };
     // Not `OutputDts`, for a source outside the common source directory.
     let declaration_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
@@ -4425,7 +4420,11 @@ fn check_with_references(
     // file itself.
     let js_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
-        if options.no_emit || options.emit_declaration_only || is_declaration_file_name(source) {
+        if options.no_emit
+            || options.emit_declaration_only
+            || is_declaration_file_name(source)
+            || options.is_content_mapped(source)
+        {
             return None;
         }
         let common = outputs[index].as_ref().map(|it| it.1.as_slice());
@@ -4440,7 +4439,8 @@ fn check_with_references(
     for (index, sources) in roots.iter().enumerate().filter(|_| !reads_sources) {
         for source in sources {
             if writes_declaration_files(index)
-                && output_declaration_file_name(source, None).is_some()
+                && (output_declaration_file_name(source, None).is_some()
+                    || options_of_projects[index].is_content_mapped(source))
             {
                 expected.add(path_of(declaration_file_path(index, source)), index);
             }
@@ -4463,22 +4463,17 @@ fn check_with_references(
     }
     let mut project_files = ProjectFiles::default();
     for index in (0..count).filter(|&index| is_reached[index]) {
-        for (source, path) in roots[index].iter().zip(&root_paths[index]) {
+        for source in &roots[index] {
             let output_dts = match reads_sources {
                 true => None,
-                false => output_declaration_file_name(source, output_of(index)),
+                false => projects[index].project.output_dts(host, source),
             };
-            if let Some(output_dts) = &output_dts {
-                let output_path = to_path(output_dts, case_sensitivity).into_owned();
-                let sources = project_files.outputs.entry(output_path).or_default();
-                sources.push(path.clone());
-            }
-            let per_project = project_files.sources.entry(path.clone()).or_default();
-            per_project.push(ProjectFile {
+            let file = ProjectFile {
                 project: index as u32,
                 source: source.clone(),
                 output_dts: output_dts.unwrap_or_default(),
-            });
+            };
+            project_files.add(file, case_sensitivity);
         }
     }
     let project_files = Arc::new(project_files);
@@ -4496,6 +4491,11 @@ fn check_with_references(
         .clamp(1, host.threads().max(1))
         .min(count.max(1));
     let built_now = (!reads_sources).then(|| AtomicUsize::new(0));
+    let is_mapper_failure = |it: &Diagnostic| {
+        bun_sema::content_mapper::is_failure(it.code)
+            && it.external_source.is_empty()
+            && host.registers_content_mappers
+    };
     // `built_before`: the number of projects built so far. `is_last`: every other project is already built. Returns
     // `Err` with the projects that have to be built first, besides the ones it references.
     let build = |index: usize,
@@ -4624,9 +4624,23 @@ fn check_with_references(
             awaited.dedup();
             return Err(awaited);
         }
+        // Its declarations would have `any` for what comes from a mapped file. So the other projects read what an earlier
+        // build wrote, as in `tsc`. If there was none, the failure is reported.
+        let lacks_mapped_files =
+            !context.is_reported && checked.diagnostics.iter().any(is_mapper_failure);
+        if lacks_mapped_files {
+            let output_dts = |source: &Vec<u8>| inputs[index].0.output_dts(host.disk, source);
+            let mut outputs = roots[index].iter().filter_map(output_dts).peekable();
+            if outputs.peek().is_some() && outputs.all(|it| host.disk.is_file(&it)) {
+                checked.diagnostics.clear();
+            }
+        }
         // `HandleNoEmitOptions`
         let is_before_emit = |it: &Diagnostic| it.code != incremental::COULD_NOT_WRITE_FILE;
-        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit)) && !reads_sources {
+        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit))
+            && !reads_sources
+            && !lacks_mapped_files
+        {
             let mut files = Vec::new();
             for (source, emitted_text) in std::mem::take(&mut checked.declaration_files) {
                 let path = declaration_file_path(index, &source);
@@ -4761,6 +4775,14 @@ fn check_with_references(
     // `BuildTask.report`: project by project, in build order. What two projects report about a file that both include
     // appears twice.
     let mut not_found = not_found.into_iter().peekable();
+    // A project that's only read, with no file in the directory that was passed, isn't reported.
+    let is_reported =
+        |index: usize| reports_references && has_named[index] || Some(index) == root_index;
+    // Projects that extend the same file have the same errors in it.
+    let mut known_mapper_errors: Vec<&ConfigError> = (0..count)
+        .filter(|&index| is_reported(index))
+        .flat_map(|index| &inputs[index].0.content_mapper_errors)
+        .collect();
     for (index, mut checked) in reports.into_iter().enumerate() {
         while let Some((_, d)) = not_found.next_if(|it| it.0 <= index) {
             // This is the build's error. A plain `tsc` only has what the project reports at its reference.
@@ -4771,15 +4793,34 @@ fn check_with_references(
                 });
             }
         }
-        if let Some(mut checked) = checked.get_mut().take()
-            // A project that's only read, with no file in the directory that was passed, isn't reported.
-            && (reports_references && has_named[index] || Some(index) == root_index)
-        {
-            for d in &mut checked.diagnostics {
-                d.project = index as u32;
-            }
+        let Some(mut checked) = checked.get_mut().take() else {
+            continue;
+        };
+        for d in &mut checked.diagnostics {
+            d.project = index as u32;
+        }
+        if is_reported(index) {
             report.report_task(checked);
             report.projects_checked += usize::from(reports_references);
+        } else if host.registers_content_mappers && !is_excluded[index] {
+            // Except for why it lacks its mapped files, which would silently be `any`.
+            let (project, mut last, mut diagnostics) = (&inputs[index].0, None, Vec::new());
+            for error in &project.content_mapper_errors {
+                if !known_mapper_errors.contains(&error) {
+                    known_mapper_errors.push(error);
+                    diagnostics.push(Diagnostic {
+                        project: index as u32,
+                        ..diagnostic_from_config_error(host, &project.config_path, error, &mut last)
+                    });
+                }
+            }
+            diagnostics.extend(checked.diagnostics.into_iter().filter(is_mapper_failure));
+            if !diagnostics.is_empty() {
+                report.report_task(Report {
+                    diagnostics,
+                    ..Default::default()
+                });
+            }
         }
     }
     report.follows_references = follows_references && named.is_none();
@@ -5065,9 +5106,8 @@ fn text_may_declare_a_global(
     options: ParseOptions,
     imports: &dyn Fn(&[u8]),
 ) -> bool {
-    let has = |word: &[u8]| strings::contains(text, word);
     // `/// <reference lib="webworker" />`
-    if has(b"<reference ") {
+    if may_have_reference(text) {
         return true;
     }
     // `declare global`, and `declare module "x"`, which in a module adds to the module x.
@@ -5091,6 +5131,22 @@ fn text_may_declare_a_global(
         }
     }
     options.module_detection != ModuleDetection::Force && is_script(host, path, text, options)
+}
+
+/// True if `text` may have a `/// <reference`. Its name is in any case, and any white space follows it.
+fn may_have_reference(text: &[u8]) -> bool {
+    const NAME: &[u8] = b"<reference";
+    let mut rest = text;
+    while let Some(at) = strings::index_of(rest, b"///") {
+        rest = &rest[at + 3..];
+        if let Some((name, [after, ..])) = rest.trim_ascii_start().split_at_checked(NAME.len())
+            && name.eq_ignore_ascii_case(NAME)
+            && after.is_ascii_whitespace()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True if neither an `import` nor an `export` makes the file a module, nor a `require` if it's JavaScript.
@@ -5229,156 +5285,6 @@ fn ends_with_declare(text: &[u8]) -> bool {
             None => return false,
         }
     }
-}
-
-/// Calls `visit` with each string that stands behind `from`, `import` or `require`, in any form. Judged by the text: a false
-/// positive only costs a parse.
-fn for_each_imported_name(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
-    for word in [&b"from"[..], b"import", b"require"] {
-        let mut from = 0;
-        while let Some(found) = strings::index_of(&text[from..], word) {
-            from += found + word.len();
-            let rest = skip_trivia(&text[from..]);
-            let rest = rest.strip_prefix(b"(").map_or(rest, skip_trivia);
-            if let [quote @ (b'"' | b'\'' | b'`'), name @ ..] = rest
-                && let Some(end) = strings::index_of_char_usize(name, *quote)
-            {
-                visit(&name[..end]);
-            }
-        }
-    }
-}
-
-/// The path of `name`, which is relative, as seen from the folder `directory`.
-fn path_from_folder(directory: &[u8], name: &[u8]) -> Vec<u8> {
-    let joined = [directory, b"/", name].concat();
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for part in strings::split(&joined, b"/") {
-        match part {
-            b"." => {}
-            b".." if parts.last().is_some_and(|last| !last.is_empty()) => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    parts.join(&b'/')
-}
-
-/// The one of `listed` that an import of `path`, a path without its resolution, may find.
-fn find_listed_file(listed: &FxHashMap<&[u8], usize>, path: &[u8]) -> Option<usize> {
-    const ENDINGS: [&[u8]; 16] = [
-        b"",
-        b".ts",
-        b".tsx",
-        b".d.ts",
-        b".mts",
-        b".cts",
-        b".js",
-        b".jsx",
-        b".mjs",
-        b".cjs",
-        b".json",
-        b"/index.ts",
-        b"/index.tsx",
-        b"/index.d.ts",
-        b"/index.js",
-        b"/index.jsx",
-    ];
-    const WRITTEN_AS_JAVASCRIPT: [(&[u8], &[&[u8]]); 4] = [
-        (b".js", &[b".ts", b".tsx", b".d.ts"]),
-        (b".jsx", &[b".tsx"]),
-        (b".mjs", &[b".mts", b".d.mts"]),
-        (b".cjs", &[b".cts", b".d.cts"]),
-    ];
-    let find =
-        |path: &[u8], ending: &&[u8]| listed.get([path, *ending].concat().as_slice()).copied();
-    ENDINGS
-        .iter()
-        .find_map(|ending| find(path, ending))
-        .or_else(|| {
-            WRITTEN_AS_JAVASCRIPT.iter().find_map(|(written, endings)| {
-                let stem = path.strip_suffix(*written)?;
-                endings.iter().find_map(|ending| find(stem, ending))
-            })
-        })
-}
-
-/// Calls `visit` with each relative name behind `declare module`. Judged by the text, as `text_may_declare_a_global` does.
-fn for_each_augmented_file(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
-    let mut from = 0;
-    while let Some(found) = strings::index_of(&text[from..], b"module") {
-        let is_declared = ends_with_declare(&text[..from + found]);
-        from += found + b"module".len();
-        if is_declared
-            && let [quote @ (b'"' | b'\''), name @ ..] = skip_trivia(&text[from..])
-            && let Some(end) = strings::index_of_char_usize(name, *quote)
-            && is_relative(&name[..end])
-        {
-            visit(&name[..end]);
-        }
-    }
-}
-
-/// The files of `files` that a program that starts elsewhere can't see unless it names them: modules that declare nothing for
-/// other files and bring in nothing that could. A file of `files` that one imports is judged by itself. A file beyond them may
-/// declare anything, and of the files that name a package the first brings the package in. A file that another adds to by
-/// `declare module` is seen with it: nothing else loads it. `is_wanted`: a file that counts whatever it holds. So a check of a few files of a large project reads each of the others once and loads only the few that
-/// matter.
-fn find_files_others_cannot_see(
-    host: &dyn Host,
-    files: &[Vec<u8>],
-    options: ParseOptions,
-    is_wanted: &(dyn Fn(&[u8]) -> bool + Sync),
-) -> FxHashSet<Vec<u8>> {
-    let listed: FxHashMap<&[u8], usize> = (files.iter().enumerate())
-        .map(|(at, it)| (it.as_slice(), at))
-        .collect();
-    let may_be_seen: Vec<AtomicBool> = files.iter().map(|_| AtomicBool::new(false)).collect();
-    let packages: Guarded<Vec<(Vec<u8>, usize)>> = Guarded::new(Vec::new());
-    host.parallel(files.len(), &|at| {
-        let file = &files[at][..];
-        let text = (!file.ends_with(b".json"))
-            .then(|| host.read(file))
-            .flatten();
-        if let Some(text) = &text {
-            for_each_augmented_file(text, &mut |name| {
-                let path = path_from_folder(parent_directory(file), name);
-                if let Some(augmented) = find_listed_file(&listed, &path) {
-                    may_be_seen[augmented].store(true, Ordering::Relaxed);
-                }
-            });
-        }
-        let is_seen = is_wanted(file)
-            || is_declaration_file_name(file)
-            || text.is_some_and(|text| {
-                let mut leads_beyond = false;
-                let mut named: Vec<(Vec<u8>, usize)> = Vec::new();
-                for_each_imported_name(&text, &mut |name| {
-                    if !is_relative(name) {
-                        named.push((name.to_vec(), at));
-                    } else if !leads_beyond {
-                        let path = path_from_folder(parent_directory(file), name);
-                        leads_beyond = find_listed_file(&listed, &path).is_none();
-                    }
-                });
-                if !named.is_empty() {
-                    packages.lock().append(&mut named);
-                }
-                leads_beyond || text_may_declare_a_global(host, file, &text, options, &|_| {})
-            });
-        if is_seen {
-            may_be_seen[at].store(true, Ordering::Relaxed);
-        }
-    });
-    // One file per name is enough to bring the package in, so the first counts.
-    let mut packages = std::mem::take(&mut *packages.lock());
-    packages.shared_sort_unstable();
-    packages.dedup_by(|a, b| a.0 == b.0);
-    for (_, at) in packages {
-        may_be_seen[at].store(true, Ordering::Relaxed);
-    }
-    let unseen = files.iter().zip(&may_be_seen);
-    let unseen = unseen.filter(|(_, it)| !it.load(Ordering::Relaxed));
-    unseen.map(|(file, _)| file.clone()).collect()
 }
 
 /// `check_project`. `named`: of all loaded files, only these files (sorted) and the files they refer to are checked.
@@ -5529,18 +5435,6 @@ fn check_named_files(
         && project.written.include.is_none()
         && project.written.files.is_none();
     let included = project.files.len();
-    if !request.plan_options.only_globals
-        && !request.plan_options.reports_only_requested_paths
-        && !project.options.reports_files_outside_its_roots()
-        && let Some(named) = named
-    {
-        let options = project.options.for_parsing();
-        let case_sensitivity = host.case_sensitivity();
-        project.options.roots_read_when_named =
-            find_files_others_cannot_see(host, &project.files, options, &|file| {
-                is_among(named, &to_path(file, case_sensitivity))
-            });
-    }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
     let is_true = |name: &[u8]| raw_options.contains(&(name.to_vec(), Json::Bool(true)));
     project.options.keeps_comments = request.after_file.is_some();

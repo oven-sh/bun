@@ -38,6 +38,7 @@ mod compiled_frames;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fault_registers;
+mod packed_text;
 #[cfg(unix)]
 mod program_file;
 mod stopped_builds;
@@ -440,6 +441,7 @@ mod draft {
     use bun_core::strings;
     use bun_core::{Environment, Global, Output, env_var, fmt as bun_fmt, pretty_fmt};
 
+    use super::packed_text::{self, PackedText};
     use super::{FmtAdapter, Write, debug, stderr_writer};
 
     /// D101: maps the `bun_io::Write::write_fmt` error into this crate's Error so
@@ -453,6 +455,10 @@ mod draft {
     /// `AtomicBool` static. Re-exported here for shorter call sites.
     use bun_core::output::enable_ansi_colors_stderr;
 
+    /// After an `abort()` of the C runtime the process ends with the exit code that it has when nobody handles it, 0xC0000409.
+    #[cfg(windows)]
+    static HAS_ABORTED: AtomicBool = AtomicBool::new(false);
+
     /// On POSIX this is `libc::abort()` (async-signal-safe).
     /// On Windows this is *not* MSVCRT `abort()` — it is
     /// `if (Debug) breakpoint(); kernel32.ExitProcess(3);`. UCRT `abort()` would
@@ -462,6 +468,9 @@ mod draft {
     fn abort() -> ! {
         #[cfg(windows)]
         {
+            if HAS_ABORTED.load(Ordering::Relaxed) {
+                std::process::abort()
+            }
             #[cfg(debug_assertions)]
             core::intrinsics::breakpoint();
             bun_sys::windows::kernel32::ExitProcess(3)
@@ -1852,24 +1861,14 @@ mod draft {
             reset_on_posix();
         }
 
-        install_hooks();
-    }
-
-    #[cfg(windows)]
-    static REPORTS_ABORTS: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
-
-    /// For a process that has loaded a compiled program or compiles one: an assertion of the engine that fails there calls `abort()`, which on Windows raises no exception.
-    pub fn report_aborts() {
+        // `abort()` raises no exception on Windows. An assertion of the engine that fails calls it.
         #[cfg(windows)]
         {
-            if !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
-                return;
-            }
-            REPORTS_ABORTS.store(true, Ordering::Relaxed);
             bun_sys::windows::set_abort_handler(Some(handle_abort_windows));
             WTFSetAbortReporter(Some(report_abort_windows));
         }
+
+        install_hooks();
     }
 
     /// One-shot state registration into lower-tier crates. Storage moved down:
@@ -2099,10 +2098,8 @@ mod draft {
             // SAFETY: no memory-safety preconditions; clears the top-level
             // filter back to the OS default.
             unsafe { bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None) };
-            if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
-                bun_sys::windows::set_abort_handler(None);
-                WTFSetAbortReporter(None);
-            }
+            bun_sys::windows::set_abort_handler(None);
+            WTFSetAbortReporter(None);
             return;
         }
 
@@ -2266,6 +2263,7 @@ mod draft {
     /// first statement of `handle_abort_windows` the `abort()` of a second thread ends the process.
     #[cfg(windows)]
     extern "C" fn report_abort_windows() {
+        HAS_ABORTED.store(true, Ordering::Relaxed);
         bun_core::debug::with_current_context(|pc, context| {
             let context = Some(context);
             crash_handler(CrashReason::Abort, TraceSeed::Fault { pc, context })
@@ -2802,27 +2800,14 @@ mod draft {
         // The following switch must be kept in sync with `bun.report`'s decoder implementation.
         match opts.reason {
             CrashReason::Panic(message) => {
-                use bun_zlib::deflate;
                 writer.write_byte(b'0')?;
 
-                let mut compressed = Vec::new();
-                let options = deflate::Options {
-                    level: deflate::Level::BEST,
-                    ..Default::default()
-                };
-                deflate::compress(message, &mut compressed, deflate::Container::Zlib, options)
-                    .map_err(|error| match error {
-                        bun_zlib::Error::Alloc(error) => crate::Error::Alloc(error),
-                        _ => crate::Error::Unexpected,
-                    })?;
+                let packed = PackedText::new(message);
+                let mut b64_bytes = [0; packed_text::MAX_ENCODED_LEN];
+                let b64_len = bun_base64::encode(&mut b64_bytes, packed.as_bytes());
+                let encoded = b64_bytes.get(..b64_len).unwrap_or_default();
 
-                let mut b64_bytes: [u8; 2048] = [0; 2048];
-                if bun_base64::encode_len(&compressed) > b64_bytes.len() {
-                    return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOSPC));
-                }
-                let b64_len = bun_base64::encode(&mut b64_bytes, &compressed);
-
-                writer.write_all(strings::trim_right(&b64_bytes[0..b64_len], b"="))?;
+                writer.write_all(strings::trim_right(encoded, b"="))?;
             }
 
             CrashReason::Unreachable => writer.write_byte(b'1')?,

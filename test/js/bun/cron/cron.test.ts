@@ -98,6 +98,33 @@ function saveCrontabState(): Disposable {
 // API shape
 // ==========================================================================
 
+async function buildExecutable(dir: string) {
+  const outfile = `${dir}/${isWindows ? "fixture.exe" : "fixture"}`;
+  await using build = Bun.spawn({
+    cmd: [bunExe(), "build", "--compile", "./fixture.js", "--outfile", outfile],
+    cwd: dir,
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([build.stderr.text(), build.exited]);
+  expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  return outfile;
+}
+
+/** The job would start the executable again and not the script. */
+const registerInExecutable = (title: string) => `
+  try {
+    await Bun.cron("./job.ts", "@yearly", "${title}");
+    console.log("registered");
+  } catch (error) {
+    console.log(error.message);
+  }
+  await Bun.cron.remove("${title}");
+`;
+const refusedInExecutable =
+  "Bun.cron(path, schedule, title) can't run a script from a standalone executable: use Bun.cron(schedule, handler) in this process, or register the script with `bun`\n";
+
 describe("Bun.cron API", () => {
   test("is a function", () => {
     expect(typeof Bun.cron).toBe("function");
@@ -738,7 +765,7 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
   const kept = "0 1 * * * keep\n";
   const untouched = kept + "# bun-cron: t\n* * * * * old\n";
 
-  async function run(fixture: string, env: Record<string, string> = {}) {
+  async function run(fixture: string, env: Record<string, string> = {}, inExecutable = false) {
     using dir = tempDir("cron-stub", {
       "bin/crontab": `#!/bin/sh
         if [ "$1" = -l ]; then cat table; eval "$AFTER_LIST"; exit 0; fi
@@ -756,7 +783,7 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
     });
     chmodSync(`${dir}/bin/crontab`, 0o755);
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "fixture.js"],
+      cmd: inExecutable ? [await buildExecutable(String(dir))] : [bunExe(), "fixture.js"],
       cwd: String(dir),
       env: { ...bunEnv, PATH: `${dir}/bin:${bunEnv.PATH}`, TMPDIR: `${dir}/tmp`, ...env },
       stdout: "pipe",
@@ -780,6 +807,16 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
       stdout: "",
       stderr: "",
       table: `${kept}# bun-cron: t\n${written} 'bun' run --cron-title=t --cron-period='${written}' '/job.ts'\n`,
+      tempFiles: 0,
+      exitCode: 0,
+    });
+  });
+
+  test("an executable registers no script, and removes jobs", async () => {
+    expect(await run(registerInExecutable("t"), {}, true)).toEqual({
+      stdout: refusedInExecutable,
+      stderr: "",
+      table: kept,
       tempFiles: 0,
       exitCode: 0,
     });
@@ -996,10 +1033,10 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
 
 // These hold whether or not the account has a GUI session (macOS) or a SID that resolves (Windows).
 describe.concurrent.skipIf(!isMacOS && !isWindows)("on any account (macOS, Windows)", () => {
-  async function run(fixture: string) {
+  async function run(fixture: string, inExecutable = false) {
     using dir = tempDir("cron-any-account", { "fixture.js": fixture, "job.ts": "", "home/.keep": "", "tmp/.keep": "" });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "fixture.js"],
+      cmd: inExecutable ? [await buildExecutable(String(dir))] : [bunExe(), "fixture.js"],
       cwd: String(dir),
       env: { ...bunEnv, HOME: `${dir}/home`, TMPDIR: `${dir}/tmp` },
       stderr: "pipe",
@@ -1021,6 +1058,11 @@ describe.concurrent.skipIf(!isMacOS && !isWindows)("on any account (macOS, Windo
     // The plist stays when `launchctl bootstrap` fails.
     const stdout = `registered ${isMacOS ? 1 : 0}\nremoved 0\nremoved nothing 0\n`;
     expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("an executable registers no script, and removes jobs", async () => {
+    const result = await run(registerInExecutable("bun-test-in-executable"), true);
+    expect(result).toEqual({ stdout: refusedInExecutable, stderr: "", exitCode: 0 });
   });
 
   test.skipIf(!isMacOS)("the logs go to the temporary directory of the user, whatever TMPDIR says", async () => {

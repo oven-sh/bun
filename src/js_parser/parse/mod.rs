@@ -203,21 +203,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !self.is_postfix_update()
             && !self.is_binary_operator()
             && self.is_start_of_expression()
-            && !self.is_call_of_await()
+            && !self.is_use_of_variable_named_await()
         {
             self.decide_top_level_await();
         }
         self.fn_or_arrow_data_parse.allow_await
     }
 
-    /// The function can be a global, or be declared further down.
+    /// It can be a global in a `.cjs` file, a `var` above, or a `function await` anywhere.
     #[cold]
-    fn is_call_of_await(&self) -> bool {
-        let has_text = |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
-        self.lexer.token == T::TOpenParen
-            && (self.source.path.text.ends_with(b".cjs")
-                || has_text(b"function await(")
-                || has_text(b"function await ("))
+    fn is_use_of_variable_named_await(&mut self) -> bool {
+        let can_follow_name = self.lexer.has_newline_before
+            || matches!(
+                self.lexer.token,
+                T::TOpenParen
+                    | T::TOpenBracket
+                    | T::TNoSubstitutionTemplateLiteral
+                    | T::TTemplateHead
+            );
+        can_follow_name
+            && *self.may_declare_await.get_or_insert_with(|| {
+                let has_text =
+                    |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
+                self.source.path.text.ends_with(b".cjs")
+                    || (self.symbols.iter()).any(|it| {
+                        it.kind == js_ast::symbol::Kind::Hoisted && it.original_name == b"await"
+                    })
+                    || has_text(b"function await(")
+                    || has_text(b"function await (")
+            })
     }
 
     /// Whether the "++" or "--" belongs to the name before it: "await++" and not "await ++x".
@@ -244,6 +258,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let mut is_star = false;
         let mut value: Option<ExprNodeIndex> = None;
+        p.lexer.record_operator(loc);
         // Nothing after a line break belongs to the "yield".
         if !p.lexer.has_newline_before {
             // Parse a yield-from expression, which yields from an iterator
@@ -293,7 +308,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<G::Class, Error> {
         let p = self;
         let mut extends: Option<Expr> = None;
-        let mut has_auto_accessor = false;
         let mut decorators = match class_opts.ts_decorators {
             [] => G::ClassDecorators::None,
             _ => p.written_class_decorators(),
@@ -375,6 +389,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(property) =
                 p.parse_property(js_ast::g::PropertyKind::Normal, &mut opts, None)?
             {
+                let property = properties.push_mut(property);
                 if let Some(starts) = &mut p.starts_for_parse_only {
                     let named_at = match property.class_static_block_ref() {
                         Some(block) => Some(block.loc),
@@ -402,10 +417,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         key.loc,
                         b"Classes cannot contain more than one constructor",
                     );
-                }
-                properties.push(property);
-                if property.kind == G::PropertyKind::AutoAccessor {
-                    has_auto_accessor = true;
                 }
 
                 if opts.ts_decorators.len() > 0 {
@@ -450,6 +461,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let close_brace_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseBrace)?;
 
+        let has_auto_accessor =
+            (properties.iter()).any(|prop| prop.kind == G::PropertyKind::AutoAccessor);
         Ok(G::Class {
             class_name: name,
             extends,
@@ -755,11 +768,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 let args_slice: &'a mut [G::Arg] = args.into_bump_slice_mut();
-                let mut arrow = p.parse_arrow_body(
-                    args_slice,
-                    &mut arrow_data,
-                    opts.is_after_question_and_before_colon,
-                )?;
+                let mut arrow = p.parse_arrow_body(args_slice, &mut arrow_data)?;
                 arrow.is_async = opts.is_async;
                 arrow.has_rest_arg = spread_range.len > 0;
                 p.pop_scope();
@@ -1092,6 +1101,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             token_range.loc,
                         )));
                     }
+                    p.lexer.record_operator(token_range.loc);
                     let r = p.store_name_in_ref(raw2);
                     break 'value p.new_expr(
                         E::Identifier {
@@ -1103,6 +1113,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
             } else {
+                p.lexer.record_operator(token_range.loc);
                 p.parse_expr(Level::Prefix)?
             };
 
@@ -1460,6 +1471,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.declare_without_side_effects(local);
                 }
             }
+            if kind == js_ast::symbol::Kind::Hoisted
+                && let Some(value) = value
+            {
+                p.note_var_with_value(&local, value);
+            }
 
             decls.push(G::Decl {
                 binding: local,
@@ -1766,11 +1782,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
                         };
-                        let arrow_body = p.parse_arrow_body(
-                            args,
-                            &mut data,
-                            flags == EFlags::AfterQuestionAndBeforeColon,
-                        )?;
+                        let arrow_body = p.parse_arrow_body(args, &mut data)?;
                         p.pop_scope();
                         return Ok(p.new_expr(arrow_body, async_range.loc));
                     }
@@ -1810,11 +1822,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 ..Default::default()
                             };
                             // Pop the scope on the error path too.
-                            let mut arrow_body = match p.parse_arrow_body(
-                                args,
-                                &mut data,
-                                flags == EFlags::AfterQuestionAndBeforeColon,
-                            ) {
+                            let mut arrow_body = match p.parse_arrow_body(args, &mut data) {
                                 Ok(body) => body,
                                 Err(e) => {
                                     p.pop_scope();
@@ -1850,13 +1858,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if Self::IS_TYPESCRIPT_ENABLED
                         && (!p.is_jsx_enabled() || p.is_ts_arrow_fn_jsx()?)
                     {
+                        let less_than = p.lexer.loc();
                         match p
                             .try_skip_type_script_type_parameters_then_open_paren_with_backtracking(
                             )? {
                             SkipTypeParameterResult::DidNotSkipAnything => {}
                             result => {
                                 p.lexer.next()?;
-                                return p.parse_paren_expr(
+                                let expr = p.parse_paren_expr(
                                     async_range.loc,
                                     level,
                                     ParenExprOpts {
@@ -1865,7 +1874,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             == SkipTypeParameterResult::DefinitelyTypeParameters,
                                         ..Default::default()
                                     },
-                                );
+                                )?;
+                                if !matches!(expr.data, js_ast::expr::Data::EArrow(_)) {
+                                    p.lexer.record_type_arguments(less_than);
+                                }
+                                return Ok(expr);
                             }
                         }
                     }

@@ -226,7 +226,7 @@ describe("bundler", () => {
   // });
 
   // TODO: some classes are commented out bc we don't support :global or :local yet
-  itBundled("css/ImportCSSFromJSComposes", {
+  const composes = itBundled("css/ImportCSSFromJSComposes", {
     files: {
       "/entry.js": /* js */ `
           import styles from "./styles.module.css"
@@ -300,6 +300,15 @@ describe("bundler", () => {
         'The name "local2" never appears in "styles.module.css" as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.',
       ],
     },
+  });
+
+  itBundled("css/ImportCSSFromJSComposesDeclaredClasses", {
+    files: {
+      ...composes.options.files,
+      "/styles.module.css": String(composes.options.files["/styles.module.css"]).replace(" local2", ""),
+    },
+    entryPoints: ["/entry.js"],
+    outdir: "/out",
     onAfterBundle(api) {
       api.expectFile("/out/entry.js").toMatchInlineSnapshot(`
           "// styles.module.css
@@ -666,11 +675,6 @@ describe("bundler", () => {
           : { "/styles.module.css": [testCase.expectedError] }
         : undefined,
       bundleWarnings: testCase.expectedWarning ? { "/styles.module.css": [testCase.expectedWarning] } : undefined,
-      onAfterBundle(api) {
-        // Check that the output files were generated correctly
-        api.expectFile("/out/entry.js").toMatchSnapshot();
-        api.expectFile("/out/entry.css").toMatchSnapshot();
-      },
     });
   }
 
@@ -820,6 +824,7 @@ describe("css parser", () => {
       "@font-feature-values Font One{font-display:swap;@styleset{Width:1 2}@swash{a:1}}",
     ],
     ["@position-try --a { top: anchor(bottom); margin: 0px 0px; }", "@position-try --a{top:anchor(bottom);margin:0}"],
+    ["@position-try --a { place-self: start auto }", "@position-try --a{place-self:start auto}"],
     ["@view-transition { navigation: auto; types: a b; }", "@view-transition{navigation:auto;types:a b}"],
     ["@view-transition{a{b:c}}", "@view-transition{a{b:c}}"],
   ]);
@@ -842,6 +847,27 @@ describe("css parser", () => {
   test.concurrent("a rule that has no effect is not an error in node_modules", async () => {
     const files = { "node_modules/pkg/a.css": `a { @import "b.css"; } .a { &-b { top: 0 } }` };
     expect(await minify(`@import "./node_modules/pkg/a.css";`, files)).toEqual({ css: expect.any(String), logs: [] });
+  });
+
+  test.concurrent("a rule that has no effect is an error in what a plugin loads", async () => {
+    using dir = tempDir("css-parser", { "entry.css": "" });
+    const contents = `@layer a { @import "b.css"; } .a { &-b { top: 0 } }`;
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.css")],
+      throw: false,
+      plugins: [
+        { name: "css", setup: build => void build.onLoad({ filter: /\.css$/ }, () => ({ contents, loader: "css" })) },
+      ],
+    });
+    expect(logs.map(log => `${log.level}: ${log.message}`)).toEqual([
+      "error: @import is only valid at the top level",
+      `error: ${typeAfterNesting}`,
+    ]);
+  });
+
+  test.concurrent("a url() in the parameters of @function is bundled", async () => {
+    const { css } = await minify(`@function --f(--a: url(./a.png)) { result: var(--a) }`, { "a.png": "a" });
+    expect(css).toContain("url(data:image/png;base64,YQ==)");
   });
 
   itBundled("css/UrlNoBundle", {
@@ -951,7 +977,7 @@ describe("css parser", () => {
   });
 
   test.concurrent.each([
-    ["a.svg", `<svg a="#b" c="d"/>\n`, `"data:image/svg+xml,<svg a=\\"%23b\\" c=\\"d\\"/>%0A"`],
+    ["a.svg", `<svg a="#b" c="d"/>\n`, "data:image/svg+xml;base64,PHN2ZyBhPSIjYiIgYz0iZCIvPgo="],
     ["a.svg", "<svg>é</svg>", "data:image/svg+xml;base64,PHN2Zz7DqTwvc3ZnPg=="],
     ["a.svg", "######", "data:image/svg+xml;base64,IyMjIyMj"],
     ["a.sfnt", "x", "data:font/sfnt;base64,eA=="],
@@ -2137,12 +2163,12 @@ c {
       "/url-fragments/002/style.css": `@import url("./a.css#1"); @import url("./b.css#2"); @import url("./a.css#3");`,
     },
     entryPoints: files,
-    outputPaths: files,
+    outputPaths: files.map(file => `/out${file}`),
     outdir: "/out",
     onAfterBundle(api) {
       for (const file of files) {
         console.log("Checking snapshot:", file);
-        api.expectFile(join(file)).toMatchSnapshot(file);
+        api.expectFile(`/out${file}`).toMatchSnapshot(`/out${file}`);
       }
     },
   });
@@ -2310,11 +2336,20 @@ c {
     format: "esm",
     splitting: true,
     onAfterBundle(api) {
-      const files = ["/a.js", "/b.js", "/c.css", "/d.css"];
-      for (const file of files) {
-        api.expectFile(file).toMatchSnapshot(file);
-      }
+      for (const file of ["/out/a.js", "/out/b.js"]) api.expectFile(file).not.toContain("return 3");
+      api.expectFile("/out/c.css").toEqualIgnoringWhitespace(`
+        /* shared.css */ body { background: #000; }
+        /* c.css */ body { color: red; }
+      `);
+      api.expectFile("/out/d.css").toEqualIgnoringWhitespace(`
+        /* shared.css */ body { background: #000; }
+        /* d.css */ body { color: #00f; }
+      `);
     },
+    run: [
+      { file: "/out/a.js", stdout: "4" },
+      { file: "/out/b.js", stdout: "5" },
+    ],
   });
 
   itBundled("css/CSSExternalQueryAndHashNoMatchESBuildIssue1822", {

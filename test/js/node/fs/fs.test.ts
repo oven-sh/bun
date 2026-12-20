@@ -697,8 +697,7 @@ describe("writeFile with a non-truncating flag", () => {
     expect(readFileSync(path, "utf8")).toBe("ZZ23456789");
   });
 
-  // An iterable `data` takes a separate slow path in fs.promises, with its own
-  // truncate.
+  // An iterable `data` takes a separate slow path in fs.promises.
   it.each(["r+", "rs+"])("promises.writeFile of an async iterable with flag %p overwrites in place", async flag => {
     const path = join(tmpdirSync(), "in-place-async-iter.txt");
     writeFileSync(path, "0123456789");
@@ -4368,7 +4367,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works (512 chunk)", async () => {
+  it("works (512 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 512,
     });
@@ -4389,7 +4388,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works with larger highWaterMark (1024 chunk)", async () => {
+  it("works with larger highWaterMark (1024 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 1024,
     });

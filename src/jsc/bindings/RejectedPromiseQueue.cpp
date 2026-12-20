@@ -35,7 +35,7 @@ void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromi
     reported->add(vm, promise);
 }
 
-void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& rejectionOwners)
+void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& rejectionOwners, JSC::MarkedArgumentBuffer& asyncContexts)
 {
     WTF::Locker locker { owner->cellLock() };
     for (Entry& entry : m_entries) {
@@ -43,6 +43,7 @@ void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer
             continue;
         promises.append(entry.promise.get());
         rejectionOwners.append(entry.rejectionOwner.get());
+        asyncContexts.append(entry.asyncContext.get());
     }
     m_entries.clear();
 }
@@ -76,6 +77,7 @@ void RejectedPromiseQueue::visit(JSC::JSCell* owner, Visitor& visitor)
         for (auto& entry : *entries) {
             visitor.append(entry.promise);
             visitor.append(entry.rejectionOwner);
+            visitor.append(entry.asyncContext);
         }
     }
     visitor.append(m_reported);

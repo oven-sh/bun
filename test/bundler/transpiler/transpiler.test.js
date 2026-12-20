@@ -1248,6 +1248,92 @@ describe("Bun.Transpiler", () => {
       exp("namespace x { export const y = 1; } await 1;", "var x;\n((x) => {\n  x.y = 1;\n})(x ||= {});\nawait 1");
     });
 
+    describe.each([
+      ["namespace x { export const y = VALUE }", "x.y"],
+      ["namespace x.z { export const y = VALUE }", "x.z.y"],
+      ["namespace x { export namespace z { export const y = VALUE } }", "x.z.y"],
+      ["enum x { y = VALUE }", "x.y"],
+      ["namespace x { export enum z { y = VALUE } }", "x.z.y"],
+    ])("this in %s", (container, result) => {
+      it.each([
+        "new (class { n = 1; m(a = this.n) { return a } })().m()",
+        "(class { static n = 1; static m(a = this.n) { return a } }).m()",
+        "new (class { n = 1; #m(a = this.n) { return a } m() { return this.#m() } })().m()",
+        "new (class { n = 1; *m(a = this.n) { yield a } })().m().next().value",
+        "new (class { n = 1; constructor(public a = this.n) {} })().a",
+        "Object.assign(new (class { n = 1; a; set m({ a = this.n }) { this.a = a } })(), { m: {} }).a",
+        "({ n: 1, m(a = this.n) { return a } }).m()",
+        "Object.assign({ n: 1, a: 0, set m([a = this.n]) { this.a = a } }, { m: [] }).a",
+        "(function (this: any, a = this.n) { return a }).call({ n: 1 })",
+        "(function (this: any, { [this.k]: a }) { return a }).call({ k: 'n' }, { n: 1 })",
+        "(function (this: any, ...[a = this.n]) { return a }).call({ n: 1 })",
+        "(function (this: any, a = () => this.n) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = (b = this.n) => b) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = <T,>(b = this.n) => b) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = true ? (b): any => this.n : 0) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = class extends this.B {}) { return a.n }).call({ B: class { static n = 1 } })",
+        "(function (this: any, a = { [this.k]: 1 }) { return a.n }).call({ k: 'n' })",
+        "(() => { function f(this: any, a = this.n) { return a } return f.call({ n: 1 }) })()",
+        "((a = function (this: any, b = this.n) { return b }) => a.call({ n: 1 }))()",
+        "(false ? (b) : c => function (this: any, a = this.n) { return a })().call({ n: 1 })",
+      ])("is the receiver in the parameters of %s", value => {
+        expect(new Function(`${ts.parsed(container.replace("VALUE", value))}; return ${result}`)()).toBe(1);
+      });
+
+      it.each([
+        "(a = this) => a",
+        "async (a = this) => a",
+        "<T,>(a = this) => a",
+        "({ a = this }) => a",
+        "(a = function (b = 1) {}, c = this) => a",
+        "[function (a = 1) {}, this]",
+        "[{ m(a = 1) {} }, this]",
+        "[x ? (b) : c => function (a = 1) {}, this]",
+        "{ [this.k](a = 1) {} }",
+        "class { m(a = 1) {} [this.k]() {} }",
+        "class extends this.B { m(a = 1) {} }",
+        "class { @d(this) m(a = 1) {} }",
+        "function (a = () => { enum z { y = this } }) {}",
+      ])("is rejected in %s", value => {
+        ts.expectParseError(container.replace("VALUE", value), 'Cannot use "this" here');
+      });
+    });
+
+    it("allows this in the parameters of a declaration in a namespace", () => {
+      ts.expectPrinted_(
+        "namespace x { export function f(this: any, a = this.n) {} }",
+        "var x;\n((x) => {\n  function f(a = this.n) {}\n  x.f = f;\n})(x ||= {})",
+      );
+      ts.expectPrinted_(
+        "namespace x { export class C { m(a = this.n) {} } }",
+        "var x;\n((x) => {\n\n  class C {\n    m(a = this.n) {}\n  }\n  x.C = C;\n})(x ||= {})",
+      );
+      ts.expectParseError("namespace x { function f(a = 1) {} this }", 'Cannot use "this" here');
+      ts.expectParseError("namespace x { function f(a?): void; function f(a) {} this }", 'Cannot use "this" here');
+    });
+
+    it.each([true, false])("this in a namespace with experimentalDecorators: %p", experimentalDecorators => {
+      const transpiler = new Bun.Transpiler({
+        loader: "ts",
+        tsconfig: { compilerOptions: { experimentalDecorators } },
+      });
+      const errors = member => {
+        try {
+          transpiler.transformSync(`namespace x { export class C { ${member} } }`);
+          return [];
+        } catch (e) {
+          return (e.errors ?? [e]).map(it => it.message);
+        }
+      };
+      expect(errors("m(@d() a = this) {}")).toEqual([]);
+      expect(errors("m(@d() a, b = this) {}")).toEqual([]);
+      expect(errors("@d() m(a = this) {}")).toEqual([]);
+      expect(errors("m(@d(function (b = this) {}) a) {}")).toEqual([]);
+      expect(errors("m(@d(this) a) {}")).toEqual(['Cannot use "this" here']);
+      expect(errors("m(a = this, @d(() => this) b) {}")).toEqual(['Cannot use "this" here']);
+      expect(errors("constructor(@d(this) a) {}")).toEqual(['Cannot use "this" here']);
+    });
+
     it("doesn't crash with functions assigned to enum values", () => {
       const exp = ts.expectPrinted_;
 
@@ -2375,6 +2461,10 @@ export default class {
       return <div id='user'>{user.name}</div>;
     }
   `);
+      expect(out).not.toContain("my-database");
+      expect(out).not.toContain("getUserById");
+      expect(out).toContain("export var __N_SSG = true;");
+      expect(out).toContain("export default function MyComponent(");
     });
 
     it("deletes dead exports and any imports only referenced in dead regions", () => {
@@ -2417,6 +2507,14 @@ export default class {
         expect(elim.transformSync(code)).not.toContain("./db");
         expect(elim.scan(code).imports.map(i => i.path)).not.toContain("./db");
       }
+    });
+
+    it.each([false, true])("imports no helper for an eliminated class (experimentalDecorators: %p)", legacy => {
+      const tsconfig = { compilerOptions: { experimentalDecorators: legacy } };
+      const elim = new Bun.Transpiler({ loader: "ts", tsconfig, exports: { eliminate: ["default", "B"] } });
+      expect(
+        elim.transformSync(`@d export default class A { @d a = 1 } @d export class B {} export const c = 1;`),
+      ).toBe("export const c = 1;\n");
     });
 
     it("drops the import of a statement that only re-exports eliminated exports", () => {
@@ -2803,8 +2901,21 @@ export default <>hi</>
     [{ "a.b": "c.d", e: "c.e" }, "f(a.b = 1, a['b']++, delete a.b, { e = 1 } = g, { e })", "f(c.d = 1, c.d++, delete c.d, { e: c.e = 1 } = g, { e: c.e })"],
     [{ q: "a.b" }, "f(q(), q``, q?.(), (0, q)(), new q(1))", "f(a.b(), a.b``, a.b?.(), (0, a.b)(), new a.b(1))"],
     [{ a: "b.c", b: "d", "b.c": "a" }, "f(a, b, b.c)", "f(b.c, d, a)"],
+    [{ a: '"éa"', b: '"aé"' }, "f(a.charCodeAt(2), b.charCodeAt(0), b.charCodeAt(1))", `f("éa".charCodeAt(2), 97, "aé".charCodeAt(1))`],
   ])("define %j", (define, code, expected) => {
     expect(new Bun.Transpiler({ define }).transformSync(code)).toBe(expected + ";\n");
+  });
+
+  it("counts the code units of a define and of a replaced export", () => {
+    const transpiler = new Bun.Transpiler({
+      define: { a: '"é😀"' },
+      exports: { replace: { b: "日本" } },
+      minify: { syntax: true },
+      inline: true,
+    });
+    expect(transpiler.transformSync("export const b = 1;\nf(`${a}!`.length, (b + b).length);")).toBe(
+      'export const b = "日本";\nf(4, 4);\n',
+    );
   });
 
   it.concurrent.each(["a[b]", "a[0]", 'a["b"', "a.", "a b"])("the define key %s is an error", async key => {
@@ -4166,12 +4277,12 @@ console.log(resolve.length)
     });
 
     it("identifier escapes", () => {
-      expectPrinted_("var _\u0076\u0061\u0072", "var _var");
-      expectParseError("var \u0076\u0061\u0072", 'Expected identifier but found "\u0076\u0061\u0072"');
+      expectPrinted_("var _\\u0076\\u0061\\u0072", "var _var");
+      expectParseError("var \\u0076\\u0061\\u0072", 'Expected identifier but found "\\u0076\\u0061\\u0072"');
       expectParseError("\\u0076\\u0061\\u0072 foo", "Unexpected \\u0076\\u0061\\u0072");
 
-      expectPrinted_("foo._\u0076\u0061\u0072", "foo._var");
-      expectPrinted_("foo.\u0076\u0061\u0072", "foo.var");
+      expectPrinted_("foo._\\u0076\\u0061\\u0072", "foo._var");
+      expectPrinted_("foo.\\u0076\\u0061\\u0072", "foo.var");
 
       // expectParseError("\u200Ca", 'Unexpected "\\u200c"');
       // expectParseError("\u200Da", 'Unexpected "\\u200d"');
@@ -6126,6 +6237,41 @@ const Layout = () => {
   });
 });
 
+describe.concurrent("a chain of unused import aliases takes linear time", () => {
+  const length = isDebug ? 6_000 : 20_000;
+  const alias = (i, step) => `import a${i} = a${i + step}.b;`;
+
+  let seed = 1;
+  const shuffled = Array.from({ length }, (_, i) => i);
+  for (let i = length - 1; i > 0; i--) {
+    const j = (seed = (seed * 48271) % 2147483647) % (i + 1);
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  async function timeOfBuild(line, step, flags) {
+    using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build", ...flags, "entry.ts"], env: bunEnv, cwd: String(dir) });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ keepsAlias: stdout.includes(".b"), exitCode }).toEqual({ keepsAlias: false, exitCode: 0 });
+    // Windows counts in ticks of 15.6 ms.
+    return Number(proc.resourceUsage().cpuTime.total) + 15_600;
+  }
+
+  it.each([
+    ["forwards", alias, ["--minify"]],
+    ["backwards", (i, step) => alias(length - i, step), ["--no-bundle", "--minify"]],
+    [
+      "in pairs that change direction",
+      (i, step) => alias((length - 1 - i) ^ 1, step) + (i % 2 ? `var s${i};` : ""),
+      ["--no-bundle", "--minify-syntax"],
+    ],
+    ["shuffled", (i, step) => alias(shuffled[i], step), []],
+  ])("%s", async (_, line, flags) => {
+    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => timeOfBuild(line, step, flags)));
+    expect(chain / unrelated).toBeLessThan(5);
+  });
+});
+
 describe("syntax", () => {
   const print = (code, options) =>
     new Bun.Transpiler({ loader: "js", deadCodeElimination: false, ...options })
@@ -6202,9 +6348,13 @@ describe("syntax", () => {
   });
 
   it.each([
-    ["a ? (b) => (c) : d => e", "a ? (b) => c : (d) => e;"],
-    ["a ? b => async c => (d) : e => f", "a ? (b) => async (c) => d : (e) => f;"],
-    ["a ? (b): T => (c) : d => e", "a ? (b) => c : (d) => e;"],
+    ["a ? (b as T) : c => (d): T => e", "a ? b : (c) => (d) => e;"],
+    ["a ? (b!) : c => d => (e): void => f", "a ? b : (c) => (d) => (e) => f;"],
+    ["a ? (<T>b) : c => (d): T => e", "a ? b : (c) => (d) => e;"],
+    ["a ? (b) : c => async (): Promise<T> => d", "a ? b : (c) => async () => d;"],
+    ["a ? (b) : c => async (...d): T => e", "a ? b : (c) => async (...d) => e;"],
+    ["a ? (b) : c => (d?): T => e", "a ? b : (c) => (d) => e;"],
+    ["a ? async() : b => b", "a ? async() : (b) => b;"],
     ["a ? b => (c): T => d : e", "a ? (b) => (c) => d : e;"],
   ])("finds the colon of the conditional in %s", (code, expected) => {
     expect(print(code, { loader: "ts" })).toBe(expected);

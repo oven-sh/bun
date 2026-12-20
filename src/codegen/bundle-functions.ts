@@ -91,7 +91,6 @@ interface BundledBuiltin {
   constructAbility: string;
   overriddenName: string;
   source: string;
-  params: string[];
   visibility: string;
   sourceOffset: number;
 }
@@ -361,7 +360,6 @@ function finishFunction(basename: string, fn: ParsedBuiltin, output: string): Bu
     name: fn.name,
     directives: fn.directives,
     source: finalReplacement,
-    params: fn.params,
     // Async functions automatically get Private visibility because the parser
     // upgrades them when they use await (see Parser.cpp parseFunctionBody)
     visibility: fn.directives.visibility ?? (fn.directives.linkTimeConstant || fn.async ? "Private" : "Public"),
@@ -643,7 +641,6 @@ JSBuiltinInternalFunctions::JSBuiltinInternalFunctions(JSC::VM& vm) : m_vm(vm)
     for (const fn of functions) {
       const name = `${lowerBasename}${cap(fn.name)}Code`;
       bundledHeader += `// ${fn.name}
-    #define WEBCORE_BUILTIN_${basename.toUpperCase()}_${fn.name.toUpperCase()} 1
     static constexpr JSC::ConstructAbility s_${name}ConstructAbility = JSC::ConstructAbility::${fn.constructAbility};
     static constexpr JSC::InlineAttribute s_${name}InlineAttribute = JSC::InlineAttribute::${fn.directives.alwaysInline ? "Always" : "None"};
     static constexpr JSC::ConstructorKind s_${name}ConstructorKind = JSC::ConstructorKind::None;
@@ -652,11 +649,6 @@ JSBuiltinInternalFunctions::JSBuiltinInternalFunctions(JSC::VM& vm) : m_vm(vm)
 
     `;
     }
-    bundledHeader += `#define WEBCORE_FOREACH_${basename.toUpperCase()}_BUILTIN_DATA(macro) \\\n`;
-    for (const fn of functions) {
-      bundledHeader += `    macro(${fn.name}, ${lowerBasename}${cap(fn.name)}, ${fn.params.length}) \\\n`;
-    }
-    bundledHeader += "\n";
     bundledHeader += `#define WEBCORE_FOREACH_${basename.toUpperCase()}_BUILTIN_CODE(macro) \\\n`;
     for (const fn of functions) {
       const name = `${lowerBasename}${cap(fn.name)}Code`;

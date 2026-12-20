@@ -303,6 +303,13 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
         await writable.getWriter().write(chunk).catch(log);
       }`,
     ],
+    [
+      "the namespace of node:process listens for process",
+      "main.mjs",
+      `import * as stated from "node:process";
+      const imported = await import("node:process");
+      stated.on("a", console.log), imported.once("a", console.log), process.emit("a", process.on.length);`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

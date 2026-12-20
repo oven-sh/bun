@@ -1,8 +1,8 @@
 use crate::a11y::{RESERVED_HTML_TAG, cow_to_ascii_lowercase, is_valid_aria_property};
-use crate::jsx::{can_remove_attribute, as_jsx_element, get_element_type, get_jsx_attribute_name};
-use bun_lint_oxlint::text::contains_name;
+use crate::jsx::{as_jsx_element, can_remove_attribute, get_element_type, get_jsx_attribute_name};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint_oxlint::text::contains_name;
 
 /// Enforces that reserved DOM elements do not contain ARIA roles, states, or properties.
 pub struct AriaUnsupportedElements;
@@ -32,7 +32,10 @@ impl Rule for AriaUnsupportedElements {
             if *attr_name == *b"role" || is_valid_aria_property(&attr_name) {
                 cx.report(attr, ARIA_UNSUPPORTED_ELEMENTS)
                     .data("attr_name", attr_name)
-                    .fix_where_safe(|| can_remove_attribute(jsx_el, attr), |fixer| fixer.remove(attr));
+                    .fix_where_safe(
+                        || can_remove_attribute(jsx_el, attr),
+                        |fixer| fixer.remove(attr),
+                    );
             }
         }
     }

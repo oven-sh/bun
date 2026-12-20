@@ -39,7 +39,14 @@ import { basename, dirname, join, parse, posix, sep, win32 } from "node:path";
 import { endChildren, spawn } from "../children";
 import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
-import { directoryOf, filesOf, cases as fixCases, flagSets, withoutHeldBack } from "./oracle/plugins/oxlint/fixes";
+import {
+  type Flags,
+  directoryOf,
+  filesOf,
+  cases as fixCases,
+  flagSets,
+  writtenWith,
+} from "./oracle/plugins/oxlint/fixes";
 import whatOxlintFixes from "./oracle/plugins/oxlint/fixes.expected.json";
 import whatOxlintMarks from "./oracle/plugins/oxlint/labels.json";
 import { filesOf as filesOfMessages, helpsOf, entries as messages, messagesOf } from "./oracle/plugins/oxlint/messages";
@@ -6625,9 +6632,7 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                flags === "fix"
-                  ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
-                  : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
+                writtenWith(flags as Flags, it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes]),
               ]),
             ),
           );
@@ -7383,7 +7388,8 @@ h();
 
     // From ESLint 8.57.1 and 9.39.5.
     test.each([
-      ["8.57.1", ["String(x)", "Number(x)", "Number(x)", "Boolean(x)", "String(x)", "s = String(s)"], []],
+      // `"" + x` and `String(x)` can differ, so `--fix` leaves them, and ESLint 8 has no suggestions here.
+      ["8.57.1", ["Number(x)", "Number(x)", "Boolean(x)"], []],
       ["9.39.5", ["Boolean(x)"], ["String(x)", "Number(x)", "Number(x)", "String(x)", "s = String(s)"]],
     ])("what no-implicit-coercion suggests was a fix in ESLint 8: eslint %s", async (version, fixes, suggestions) => {
       const { raw } = await lint(
@@ -8295,7 +8301,8 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         ["(-y)*1", "(-y)*1", []],
         ["1*-y", "1*-y", []],
         ["+-y", "+-y", []],
-        ["- - -y", "- Number(y)", [[7, 4]]],
+        // `--fix` leaves a double `-` as it is. It keeps a BigInt, and `Number()` doesn't.
+        ["- - -y", "- - -y", [[7, 4]]],
         ["(+y)-0", "(Number(y))-0", [[6, 2]]],
         ["(a*b)-0", "(a*b)-0", []],
         ["(a%b)*1", "(a%b)*1", []],
@@ -8321,8 +8328,8 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         ["+parseInt(y)", "+parseInt(y)", []],
         ["+y", "Number(y)", [[5, 2]]],
         ["+(y)", "Number(y)", [[5, 4]]],
-        ["- -y", "Number(y)", [[5, 4]]],
-        ["-(-(y))", "Number(y)", [[5, 7]]],
+        ["- -y", "- -y", [[5, 4]]],
+        ["-(-(y))", "-(-(y))", [[5, 7]]],
         ["y-0", "Number(y)", [[5, 3]]],
         ["y*1", "Number(y)", [[5, 3]]],
         ["1*y", "Number(y)", [[5, 3]]],
@@ -8712,9 +8719,9 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           "function f() { return Array.isArray([a]) }",
         ],
         ["unicorn/no-useless-spread", "function f() { return[...a.map(b)] }", "function f() { return a.map(b) }"],
-        ["no-extra-boolean-cast", "a()\n!!(a || b) ? a() : b()", "a()\n;(a || b) ? a() : b()"],
-        ["no-extra-boolean-cast", "a();\n!!(a || b) ? a() : b()", "a();\n(a || b) ? a() : b()"],
-        ["no-extra-boolean-cast", "if (a)\n!!(a || b) ? a() : b()", "if (a)\n(a || b) ? a() : b()"],
+        ["no-extra-boolean-cast", "a()\n!!(a, b) ? a() : b()", "a()\n;(a, b) ? a() : b()"],
+        ["no-extra-boolean-cast", "a();\n!!(a, b) ? a() : b()", "a();\n(a, b) ? a() : b()"],
+        ["no-extra-boolean-cast", "if (a)\n!!(a, b) ? a() : b()", "if (a)\n(a, b) ? a() : b()"],
         ["unicorn/no-zero-fractions", "a()\n1.0.toFixed(2)", "a()\n;(1).toFixed(2)"],
         ["unicorn/no-negated-condition", "a()\n!(a || b) ? a() : b()", "a()\n;(a || b) ? b() : a()"],
         ["logical-assignment-operators", "a()\na || (a = b)", "a()\na ||= b"],
@@ -8808,7 +8815,8 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
     describe("holds a fix back where it changes the program", () => {
       const holds = async (rule: string, oxlintOnly: boolean, name: string, rows: string[][]) => {
         const [plugin] = rule.split("/");
-        const oxlintrc = { plugins: [plugin], categories: { correctness: "off" }, rules: { [rule]: "error" } };
+        const plugins = rule.includes("/") ? [plugin] : [];
+        const oxlintrc = { plugins, categories: { correctness: "off" }, rules: { [rule]: "error" } };
         const configs: Record<string, string>[] = [{ ".oxlintrc.json": JSON.stringify(oxlintrc) }];
         if (!oxlintOnly) configs.push({ "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` });
         const file = (at: 0 | 1) => `${rows.map(it => it[at] ?? it[0]).join("\n")}\n`;
@@ -8848,10 +8856,9 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           await holds(`${plugin}/prefer-expect-resolves`, false, "a.test.js", [[from("expect(await a()).toBe(1)")]]);
           // `b` can throw before it returns a promise.
           await holds(`${plugin}/no-unneeded-async-expect-function`, false, "a.test.js", [
-            ["async function a() {}"],
             [
-              from("await expect(async () => { await a() }).rejects.toThrow()"),
-              from("await expect(a()).rejects.toThrow()"),
+              `async function a() {}\n${from("await expect(async () => { await a() }).rejects.toThrow()")}`,
+              `async function a() {}\n${from("await expect(a()).rejects.toThrow()")}`,
             ],
             [from("await expect(async () => { await b() }).rejects.toThrow()")],
             [from("await expect(async () => { await a(b.c) }).rejects.toThrow()")],
@@ -8865,14 +8872,11 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       });
 
       test("typescript: a comment", async () => {
-        await holds("typescript/prefer-ts-expect-error", false, "a.ts", [["// @ts-ignore"], ["const a = b"]]);
-        await holds("typescript/ban-ts-comment", true, "a.ts", [["// @ts-ignore"], ["const a = b"]]);
+        await holds("typescript/prefer-ts-expect-error", false, "a.ts", [["// @ts-ignore\nconst a = b"]]);
+        await holds("typescript/ban-ts-comment", true, "a.ts", [["// @ts-ignore\nconst a = b"]]);
         // The line break stays.
         await holds("typescript/ban-tslint-comment", true, "a.ts", [
-          ["function a() {"],
-          ["  return // tslint:disable-line", "  return "],
-          ["  b()"],
-          ["}"],
+          ["function a() {\n  return // tslint:disable-line\n  b()\n}", "function a() {\n  return\n  b()\n}"],
         ]);
         await holds("typescript/ban-tslint-comment", false, "a.ts", [["/* tslint:disable */a()", "a()"]]);
       });
@@ -8899,22 +8903,21 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           ["while (b()) { var d; b(d); d = 1 }"],
         ]);
         await holds("react/exhaustive-deps", true, "a.jsx", [
-          ['import { useCallback } from "react"'],
-          ["export function A({ b }) { return useCallback(() => b) }"],
+          ['import { useCallback } from "react"\nexport function A({ b }) { return useCallback(() => b) }'],
         ]);
       });
 
       test("typescript/consistent-type-imports: the import of the function that JSX calls", async () => {
         const jsx = "export const a = (): h.JSX.Element => <b />";
-        await holds("typescript/consistent-type-imports", false, "a.tsx", [['import { h } from "preact"'], [jsx]]);
+        await holds("typescript/consistent-type-imports", false, "a.tsx", [[`import { h } from "preact"\n${jsx}`]]);
         await holds("typescript/consistent-type-imports", false, "a.tsx", [
-          ["/** @jsx create */"],
-          ['import { create } from "./jsx"'],
-          ["export const a = (): create.JSX.Element => <b />"],
+          ['/** @jsx create */\nimport { create } from "./jsx"\nexport const a = (): create.JSX.Element => <b />'],
         ]);
         await holds("typescript/consistent-type-imports", false, "a.tsx", [
-          ['import { h } from "preact"', 'import type { h } from "preact"'],
-          ["export type A = h.JSX.Element"],
+          [
+            'import { h } from "preact"\nexport type A = h.JSX.Element',
+            'import type { h } from "preact"\nexport type A = h.JSX.Element',
+          ],
         ]);
       });
 

@@ -170,7 +170,9 @@ fn has_not_modifier(jest_fn_call: &ParsedExpectFnCall) -> bool {
 }
 
 /// The `expect(..)` in `expect(..).toBe(..)`, also as a call.
-pub(crate) fn expect_call<'a>(jest_fn_call: &ParsedExpectFnCall<'a>) -> Option<(Expr<'a>, Call<'a>)> {
+pub(crate) fn expect_call<'a>(
+    jest_fn_call: &ParsedExpectFnCall<'a>,
+) -> Option<(Expr<'a>, Call<'a>)> {
     let parent = jest_fn_call.head.parent?;
     Some((parent, parent.as_call()?))
 }
@@ -965,7 +967,12 @@ pub(crate) mod no_unneeded_async_expect_function {
             it.as_fn().is_some()
                 || matches!(
                     it.tag(),
-                    ExprTag::String | ExprTag::Number | ExprTag::BigInt | ExprTag::True | ExprTag::False | ExprTag::Null
+                    ExprTag::String
+                        | ExprTag::Number
+                        | ExprTag::BigInt
+                        | ExprTag::True
+                        | ExprTag::False
+                        | ExprTag::Null
                 )
         });
         let Some(name) = call.callee().as_ident().filter(|_| has_simple_arguments) else {
@@ -1022,12 +1029,16 @@ pub(crate) mod no_unneeded_async_expect_function {
             && !inner_call.is_chain_root()
         {
             ctx.report(first_arg, NO_UNNEEDED_ASYNC_EXPECT_FUNCTION)
-                .fix_where_safe(|| cannot_throw(inner_call), |fixer| {
-                    // The fix keeps only the call, so a comment anywhere else in the function would be dropped.
-                    let mut comments = fixer.file().comments_in(first_arg);
-                    let keeps_comments = comments.all(|it| inner_call.span().contains(it.span()));
-                    keeps_comments.then(|| fixer.replace(first_arg, inner_call.text()))
-                });
+                .fix_where_safe(
+                    || cannot_throw(inner_call),
+                    |fixer| {
+                        // The fix keeps only the call, so a comment anywhere else in the function would be dropped.
+                        let mut comments = fixer.file().comments_in(first_arg);
+                        let keeps_comments =
+                            comments.all(|it| inner_call.span().contains(it.span()));
+                        keeps_comments.then(|| fixer.replace(first_arg, inner_call.text()))
+                    },
+                );
         }
     }
 }

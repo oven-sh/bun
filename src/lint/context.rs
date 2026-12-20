@@ -1,13 +1,13 @@
 //! The context passed to a rule's listeners along with the node: the file, the rule's state, and the reporting API.
 
-use crate::utils::ast_utils::keep_apart;
 use crate::ast::{File, Ident, Name, Node, Packed};
 use crate::fix::{Fix, Fixer, IntoFix, SuggestionKind};
 use crate::language::Tool;
 use crate::oxlint_help::{self, Edits, Found, Help, Part};
 use crate::oxlint_messages;
-use crate::rule::{Message, Meta, Plugin, Rule, When};
+use crate::rule::{Kind, Message, Meta, Plugin, Rule, When};
 use crate::span::{Position, Span, Spanned};
+use crate::utils::ast_utils::keep_apart;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -339,6 +339,8 @@ impl<'a> CxBase<'a> {
             data: SmallVec::new(),
             reads_data: wants_text && message.may_have_placeholders || help.is_some(),
             reads_hints: self.meta.has_hints && !language.is_oxlint() && sink.wants_help.get(),
+            is_about_code: self.meta.languages.is_empty()
+                && !matches!(self.meta.kind, Kind::Layout),
             diagnostic: Some(diagnostic),
         }))
     }
@@ -403,6 +405,9 @@ pub struct Building<'a> {
     reads_data: bool,
     /// True if hints are shown. See [`Report::hint`].
     reads_hints: bool,
+    /// False for a rule about another [language](crate::rule::Meta::languages), such as Markdown, and for the rules that
+    /// report what a formatter would change.
+    is_about_code: bool,
     diagnostic: Option<Diagnostic>,
 }
 
@@ -716,12 +721,19 @@ impl<'a> Report<'a> {
     #[inline(never)]
     fn merged<F: IntoFix>(&mut self, fix: F) -> Option<Fix> {
         if !self.derives_help_from_fix() {
-            return fix.into_fix(self.file).map(|it| keep_apart(self.file, it));
+            return fix.into_fix(self.file).map(|it| self.keep_apart(it));
         }
         self.set_help_from_fix(fix.first_fix(), Edits::First);
         let fix = fix.into_fix(self.file);
         self.set_help_from_fix(fix.as_ref(), Edits::All);
-        fix.map(|it| keep_apart(self.file, it))
+        fix.map(|it| self.keep_apart(it))
+    }
+
+    fn keep_apart(&self, fix: Fix) -> Fix {
+        match self.is_about_code {
+            true => keep_apart(self.file, fix),
+            false => fix,
+        }
     }
 
     /// oxlint's `LintContext::finish_create_fix`: a diagnostic without a help gets `RuleFixer`'s description of the

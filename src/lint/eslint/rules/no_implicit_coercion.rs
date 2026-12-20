@@ -128,7 +128,9 @@ fn is_empty_string(e: Expr) -> bool {
 /// arguments. oxlint 1.87 doesn't.
 fn call_of(callee: &str, operand: Expr) -> Vec<u8> {
     let (open, close) = match operand.kind() {
-        ExprKind::Binary { op: BinOp::Comma, .. } => ("((", "))"),
+        ExprKind::Binary {
+            op: BinOp::Comma, ..
+        } => ("((", "))"),
         _ => ("(", ")"),
     };
     [callee.as_bytes(), open.as_bytes(), operand.text(), close.as_bytes()].concat()
@@ -178,8 +180,8 @@ fn report<'a>(node: Expr<'a>, recommendation: &[u8], remedy: Remedy, cx: &Cx<'a,
     // ESLint's suggestion is a fix in oxlint 1.87, and was one in ESLint 8. It still is where `Number(a)` is the same as
     // `+a`, `a * 1` and `a - 0`, unless those throw. `String(a)` can be something else than `"" + a`, and `-(-1n)` isn't a
     // number.
-    let is_same_number =
-        matches!(node.unary_op(), Some(UnOp::Plus)) || matches!(node.binary_op(), Some(BinOp::Mul | BinOp::Sub));
+    let is_same_number = matches!(node.unary_op(), Some(UnOp::Plus))
+        || matches!(node.binary_op(), Some(BinOp::Mul | BinOp::Sub));
     let is_fix_there = cx.language().is_oxlint() || cx.language().eslint_major == 8;
     let remedy = match remedy {
         Remedy::Suggestion if is_fix_there && is_same_number => Remedy::Fix,

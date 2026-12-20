@@ -253,8 +253,15 @@ fn flipped_text<'a>(
     // `a < b < 1` compares `a < b` with the `1`, and `1 > a < b` compares `1 > a` with the `b`.
     let needs_parentheses = !left_side.is_parenthesized()
         && (ast_utils::get_precedence(left_side) <= ast_utils::get_precedence(e)
-            || matches!(left_side.tag(), ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies));
-    let (opening, closing): (&[u8], &[u8]) = if needs_parentheses { (b"(", b")") } else { (b"", b"") };
+            || matches!(
+                left_side.tag(),
+                ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies
+            ));
+    let (opening, closing): (&[u8], &[u8]) = if needs_parentheses {
+        (b"(", b")")
+    } else {
+        (b"", b"")
+    };
     Some(
         [
             if needs_semicolon { b";" } else { space(needs_space_before) },

@@ -22,7 +22,13 @@ export interface Case {
    * does or can leave a type error. `true`: all of them.
    */
   heldBack?: true | number[];
+  /** oxlint 1.87 fixes it, and newer versions only suggest it, like `bun lint`. */
+  isSuggestion?: true;
+  /** What `bun lint` writes, where the code that oxlint writes is different code or doesn't parse. */
+  written?: Record<Flags, string>;
 }
+
+export type Flags = "fix" | "suggestions" | "dangerously";
 
 export const flagSets = { fix: ["--fix"], suggestions: ["--fix-suggestions"], dangerously: ["--fix-dangerously"] };
 
@@ -67,7 +73,7 @@ export const cases: Case[] = [
   js("prefer-const", "let a = 1; a;"),
   js("curly", "if (a) b();"),
   js("no-useless-escape", "a = '\\d';"),
-  js("valid-typeof", "typeof a == undefined;"),
+  { ...js("valid-typeof", "typeof a == undefined;"), isSuggestion: true },
   js("no-implicit-coercion", "a = !!b; a = +b;"),
   js("func-names", "a = function () {};"),
   { ...js("sort-keys", "a = { c: 1, b: 2 };"), heldBack: true },
@@ -176,10 +182,18 @@ export const cases: Case[] = [
   js("yoda", "a = ['b' === c,d]; if (1<e) {}"),
   js("eqeqeq", "typeof a=='b'; c /* d */ == 'e';"),
   js("prefer-object-has-own", "if (!Object.prototype.hasOwnProperty.call(a, b)) {} c = {}.hasOwnProperty.call(d, e);"),
-  js("no-new-wrappers", "a = new String('b'); c = new Number(d); e = new Boolean;"),
+  { ...js("no-new-wrappers", "a = new String('b'); c = new Number(d); e = new Boolean;"), isSuggestion: true },
   js("prefer-exponentiation-operator", "a = Math.pow(b, c); d = Math.pow(e + f, -g) * 2; h = -Math.pow(i, j);"),
   js("no-empty", "try { a(); } catch {}\nif (b) {}\ntry { c(); } catch (e) { f(); } finally {}\nswitch (d) {}"),
-  js("no-implicit-coercion", "a = '' + b; c += ''; d = +(e, f); g = typeof+h; i = ~j.indexOf(k);"),
+  {
+    ...js("no-implicit-coercion", "a = '' + b; c += ''; d = +(e, f); g = typeof+h; i = ~j.indexOf(k);"),
+    // `'' + b` and `String(b)` can differ for an object. oxlint writes `Number(e, f)` and `typeofNumber(h)`.
+    written: {
+      fix: "a = '' + b; c += ''; d = Number((e, f)); g = typeof Number(h); i = ~j.indexOf(k);\n",
+      suggestions: "a = String(b); c += ''; d = +(e, f); g = typeof+h; i = ~j.indexOf(k);\n",
+      dangerously: "a = String(b); c += ''; d = Number((e, f)); g = typeof Number(h); i = ~j.indexOf(k);\n",
+    },
+  },
   js(
     "no-console",
     "if (a) console.log(1); b = () => console.log(2); c = d ? console.log(3) : 4; console.log(5)\ne(console.log);",
@@ -188,12 +202,12 @@ export const cases: Case[] = [
     "prefer-arrow-callback",
     "a(function () { b(function () {}); }); c(function () { return this; }.bind(this)); d(e || async function f(g) {});",
   ),
-  js("use-isnan", "a === NaN; b != Number.NaN; c < NaN; d.indexOf(NaN);"),
+  { ...js("use-isnan", "a === NaN; b != Number.NaN; c < NaN; d.indexOf(NaN);"), isSuggestion: true },
   js("no-useless-rename", "import { a as a } from 'b'; const { c /* d */: c, e: e = 1 } = f; export { c as c };"),
   { rule: "no-useless-rename", file: "a.ts", text: "import { type a as a } from 'b'; export { type a as a };\n" },
   js("no-compare-neg-zero", "a < -0; -0 == b; c !== -0;"),
   js("no-unused-labels", "A: /* b */ for (;;) {}\nC: D: e();"),
-  js("no-unsafe-negation", "!a in b; !(c) instanceof  d;"),
+  { ...js("no-unsafe-negation", "!a in b; !(c) instanceof  d;"), isSuggestion: true },
   js("no-iterator", "a.__iterator__ = b; c['__iterator__'];"),
   js("no-empty-static-block", "class A { static {} }"),
   js("no-debugger", "if (a) debugger; else debugger\nfor (;;) debugger;"),
@@ -212,7 +226,10 @@ export const cases: Case[] = [
   { rule: "one-var", file: "a.ts", text: "declare const a: number; const b = 2; const c = 3;\n" },
   js("prefer-template", "a = `${b}` + c; d = e +\n  (f ? 'g' : 'h') + 'i';\n'j' + k"),
   ts("no-explicit-any", "let a: any; type B = keyof any; function c(...d: any) {}"),
-  ts("ban-ts-comment", "// @ts-ignore\nlet a: number = 'b';\n/* @ts-ignore: @ts-ignore */\nlet c: number = 'd';"),
+  {
+    ...ts("ban-ts-comment", "// @ts-ignore\nlet a: number = 'b';\n/* @ts-ignore: @ts-ignore */\nlet c: number = 'd';"),
+    isSuggestion: true,
+  },
   ts("consistent-type-assertions", "a = <B>c; d(<E>f); g = <H>i ? 1 : 2; j = <K>(l, m); n = () => <O>{};"),
   ts(
     "prefer-function-type",
@@ -532,10 +549,13 @@ export const cases: Case[] = [
   // The first letter after `<!--` and `-->`, which start comments in a script.
   js("capitalized-comments", "<!-- lower\na;\n--> lower\na;\n<!--lower\na;\n<!-- \u00e9cole"),
   // The fix replaces every `@ts-ignore` in the comment, after any number of `/`. A `<!--` becomes `//`.
-  ts(
-    "prefer-ts-expect-error",
-    "// @ts-ignore @ts-ignore\na;\n//// @ts-ignore\na;\n/* / * @ts-ignore @ts-ignore */\na;\n<!-- @ts-ignore\na;",
-  ),
+  {
+    ...ts(
+      "prefer-ts-expect-error",
+      "// @ts-ignore @ts-ignore\na;\n//// @ts-ignore\na;\n/* / * @ts-ignore @ts-ignore */\na;\n<!-- @ts-ignore\na;",
+    ),
+    heldBack: true,
+  },
   // After `a !== null && a.b !== null`: an operand that doesn't continue the chain, one that tests `a.b` again, and a
   // comparison of `a.b.c`.
   typed(
@@ -551,6 +571,13 @@ export function withoutHeldBack({ text, heldBack = [] }: Case, fixed: string): s
   const lines = text.split("\n");
   const kept = fixed.split("\n").map((line, index) => (heldBack.includes(index + 1) ? lines[index] : line));
   return kept.join("\n");
+}
+
+/** What `bun lint` writes with `flags`. `byOxlint` is the case's entry in fixes.expected.json. */
+export function writtenWith(flags: Flags, it: Case, byOxlint: Record<Flags, string>): string {
+  if (it.written) return it.written[flags];
+  if (it.isSuggestion) return { ...byOxlint, fix: it.text, suggestions: byOxlint.fix }[flags];
+  return flags === "fix" ? withoutHeldBack(it, byOxlint.fix) : byOxlint[flags];
 }
 
 export const directoryOf = (index: number) => `${index}-${cases[index].rule.replace(/^.*\//, "")}`;

@@ -143,7 +143,9 @@ pub(crate) fn is_identifier_ignore_case(attr: Prop, name: &[u8]) -> bool {
 pub(crate) fn can_remove_attribute(jsx: Jsx, attr: Prop) -> bool {
     let mut attributes_before = jsx.attrs().iter().take_while(|it| it.span() != attr.span());
     !attributes_before.any(|it| it.kind() == PropKind::Spread)
-        && !attr.value().is_some_and(|it| has_side_effect(it, HasSideEffectOptions::default()))
+        && !attr
+            .value()
+            .is_some_and(|it| has_side_effect(it, HasSideEffectOptions::default()))
 }
 
 /// Returns what follows an attribute's `=`. `None` for a bare `a` and for `{...a}`.

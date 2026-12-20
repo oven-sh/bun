@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { cases, directoryOf, filesOf, flagSets, withoutHeldBack } from "./fixes.ts";
+import { type Flags, cases, directoryOf, filesOf, flagSets, writtenWith } from "./fixes.ts";
 
 const [ours, ...oursArgs] = (process.env.BUN_LINT ?? "bun lint").split(" ");
 const oxlint = process.env.OXLINT_BIN;
@@ -48,8 +48,11 @@ function run(command: string, before: string[]): Texts {
 const expected: Texts = oxlint ? run(oxlint, []) : JSON.parse(readFileSync(expectedPath, "utf8"));
 cases.forEach((it, index) => {
   if (record && oxlint) return;
-  const texts = expected[directoryOf(index)];
-  texts.fix = withoutHeldBack(it, texts.fix);
+  const directory = directoryOf(index);
+  const byOxlint = expected[directory] as Record<Flags, string>;
+  expected[directory] = Object.fromEntries(
+    (Object.keys(byOxlint) as Flags[]).map(flags => [flags, writtenWith(flags, it, byOxlint)]),
+  );
 });
 const actual = run(ours, oursArgs);
 let differ = 0;

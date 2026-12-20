@@ -86,8 +86,14 @@ fn may_be_jsx_factory<'a>(file: &'a File<'a>, specifier: Specifier<'a>) -> bool 
     let is_named_by_comment = || {
         file.comments().any(|comment| {
             [&b"@jsx"[..], b"@jsxFrag"].iter().any(|tag| {
-                let mut words = comment.comment_value().split(u8::is_ascii_whitespace).skip_while(|it| it != tag).skip(1);
-                words.find(|it| !it.is_empty()).is_some_and(|it| it.split(|c| *c == b'.').next() == Some(name.bytes()))
+                let mut words = comment
+                    .comment_value()
+                    .split(u8::is_ascii_whitespace)
+                    .skip_while(|it| it != tag)
+                    .skip(1);
+                words
+                    .find(|it| !it.is_empty())
+                    .is_some_and(|it| strings::split(it, b".").next() == Some(name.bytes()))
             })
         })
     };
@@ -592,7 +598,12 @@ impl ConsistentTypeImports {
         };
         for report in &reports {
             let statement = report.import.stmt();
-            let is_safe = || !report.type_specifiers.iter().any(|it| may_be_jsx_factory(cx.file(), *it));
+            let is_safe = || {
+                !report
+                    .type_specifiers
+                    .iter()
+                    .any(|it| may_be_jsx_factory(cx.file(), *it))
+            };
             if report.has_value_or_unused_specifiers {
                 let locals = report
                     .type_specifiers

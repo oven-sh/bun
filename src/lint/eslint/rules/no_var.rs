@@ -535,10 +535,18 @@ impl<'a> State<'a> {
 
     /// True if a loop runs `statement` several times and that can be seen: a function refers to one of the variables,
     /// or one without an initializer still has the last iteration's value.
-    fn keeps_value_between_iterations(&self, statement: Stmt<'a>, declarations: List<'a, VarDecl<'a>>) -> bool {
+    fn keeps_value_between_iterations(
+        &self,
+        statement: Stmt<'a>,
+        declarations: List<'a, VarDecl<'a>>,
+    ) -> bool {
         self.is_in_loop(statement)
-            && (Node::Stmt(statement).declared_symbols().iter().any(|&variable| is_referenced_in_closure(variable))
-                || !is_loop_assignee(statement) && !declarations.iter().all(|it| it.init().is_some()))
+            && (Node::Stmt(statement)
+                .declared_symbols()
+                .iter()
+                .any(|&variable| is_referenced_in_closure(variable))
+                || !is_loop_assignee(statement)
+                    && !declarations.iter().all(|it| it.init().is_some()))
     }
 }
 

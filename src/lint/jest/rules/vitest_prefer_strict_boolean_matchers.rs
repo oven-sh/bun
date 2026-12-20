@@ -10,7 +10,9 @@ const PREFER_STRICT_BOOLEAN_MATCHERS: &Message = &Message::new("", "Use `toBe({{
 const USE: &Message = &Message::new("", "Use `{{code}}`");
 
 impl<const RUNNER: u8> Rule for PreferStrictBooleanMatchers<RUNNER> {
-    const META: Meta = jest::meta_with_risky_fix(RUNNER, "prefer-strict-boolean-matchers", Kind::Suggestion).fixable(Fixable::Code);
+    const META: Meta =
+        jest::meta_with_risky_fix(RUNNER, "prefer-strict-boolean-matchers", Kind::Suggestion)
+            .fixable(Fixable::Code);
     const ON: On = On::new().finish();
     type State<'a> = ();
 
@@ -31,7 +33,12 @@ impl<const RUNNER: u8> Rule for PreferStrictBooleanMatchers<RUNNER> {
 /// True if `e` is a comparison, a negation, `true` or `false`.
 fn is_always_boolean(e: Expr) -> bool {
     match e.kind() {
-        ExprKind::True | ExprKind::False | ExprKind::Unary { op: UnOp::Not | UnOp::Delete, .. } => true,
+        ExprKind::True
+        | ExprKind::False
+        | ExprKind::Unary {
+            op: UnOp::Not | UnOp::Delete,
+            ..
+        } => true,
         ExprKind::Binary { op, .. } => matches!(
             op,
             BinOp::EqEq

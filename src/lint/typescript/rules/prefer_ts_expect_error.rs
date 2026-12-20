@@ -69,20 +69,27 @@ impl Rule for PreferTsExpectError {
                 continue;
             }
             // Where there's no error to ignore, the new comment is one.
-            cx.report(comment, PREFER_EXPECT_ERROR_COMMENT).fix_dangerously(|fixer| {
-                let value = comment.comment_value();
-                let at = strings::index_of(value, TS_IGNORE)?;
-                let is_line_comment = comment.kind() == TokenKind::Line;
-                let open: &[u8] = if is_line_comment { b"//" } else { b"/*" };
-                let close: &[u8] = if is_line_comment { b"" } else { b"*/" };
-                // oxlint replaces every occurrence in the comment.
-                if tool == Tool::Oxlint {
-                    let parts: Vec<&[u8]> = strings::split(value, TS_IGNORE).collect();
-                    return Some(fixer.replace(comment, [open, &parts.join(&b"@ts-expect-error"[..]), close].concat()));
-                }
-                let after = &value[at + TS_IGNORE.len()..];
-                Some(fixer.replace(comment, [open, &value[..at], b"@ts-expect-error", after, close].concat()))
-            });
+            cx.report(comment, PREFER_EXPECT_ERROR_COMMENT)
+                .fix_dangerously(|fixer| {
+                    let value = comment.comment_value();
+                    let at = strings::index_of(value, TS_IGNORE)?;
+                    let is_line_comment = comment.kind() == TokenKind::Line;
+                    let open: &[u8] = if is_line_comment { b"//" } else { b"/*" };
+                    let close: &[u8] = if is_line_comment { b"" } else { b"*/" };
+                    // oxlint replaces every occurrence in the comment.
+                    if tool == Tool::Oxlint {
+                        let parts: Vec<&[u8]> = strings::split(value, TS_IGNORE).collect();
+                        return Some(fixer.replace(
+                            comment,
+                            [open, &parts.join(&b"@ts-expect-error"[..]), close].concat(),
+                        ));
+                    }
+                    let after = &value[at + TS_IGNORE.len()..];
+                    Some(fixer.replace(
+                        comment,
+                        [open, &value[..at], b"@ts-expect-error", after, close].concat(),
+                    ))
+                });
         }
     }
 }

@@ -17,7 +17,11 @@ pub struct Labels<'a> {
 /// True if `body` could be a directive without `statement`'s label.
 ///
 /// `known` remembers whether the parent of a statement and its labels can have directives.
-fn becomes_directive<'a>(statement: Stmt<'a>, body: Stmt<'a>, known: &mut AncestorMemo<'a, bool>) -> bool {
+fn becomes_directive<'a>(
+    statement: Stmt<'a>,
+    body: Stmt<'a>,
+    known: &mut AncestorMemo<'a, bool>,
+) -> bool {
     let has_directives = known.find(Node::Stmt(statement), |_, ancestor| match ancestor {
         Node::Stmt(it) if it.tag() == StmtTag::Labeled => None,
         Node::File(_) => Some(true),
@@ -25,7 +29,9 @@ fn becomes_directive<'a>(statement: Stmt<'a>, body: Stmt<'a>, known: &mut Ancest
         _ => Some(false),
     });
     has_directives == Some(true)
-        && body.as_expr().is_some_and(|e| e.as_string().is_some() || ast_utils::is_static_template_literal(e))
+        && body
+            .as_expr()
+            .is_some_and(|e| e.as_string().is_some() || ast_utils::is_static_template_literal(e))
 }
 
 /// True if `statement`'s label can be removed: no comment is lost, `body` doesn't become a directive, and it doesn't

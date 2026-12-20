@@ -647,3 +647,79 @@ test.concurrent("gc({ type: 'minor' }) is reported as forced", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
 });
+
+describe.concurrent.each(["bun", "node"])("performance before node:perf_hooks is loaded, as %s", argv0 => {
+  async function run(source: string, ...flags: string[]) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...flags, "-e", source], argv0, env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const ok = { stdout: "ok\n", stderr: "", exitCode: 0 };
+  const prelude = `
+    const assert = require("node:assert");
+    const names = ["eventLoopUtilization", "nodeTiming", "timerify"];`;
+  const members = `${prelude}
+    const values = names.map(name => {
+      const { value, ...attributes } = Object.getOwnPropertyDescriptor(Performance.prototype, name);
+      assert.deepStrictEqual(attributes, { writable: true, enumerable: false, configurable: true });
+      return value;
+    });
+    assert.deepStrictEqual(Object.keys(performance.eventLoopUtilization()), ["idle", "active", "utilization"]);
+    assert.strictEqual(performance.timerify(x => x + 1)(1), 2);
+    assert(performance.nodeTiming instanceof PerformanceEntry);
+    assert(performance.nodeTiming.nodeStart >= 0);
+    assert(!process.moduleLoadList.includes("NativeModule perf_hooks"));
+    const hooks = require("node:perf_hooks");
+    assert.strictEqual(values[0], hooks.eventLoopUtilization);
+    assert.strictEqual(values[1], hooks.performance.nodeTiming);
+    assert.strictEqual(values[2], hooks.timerify);
+    console.log("ok");`;
+
+  test("has Node's members", async () => {
+    expect(await run(members)).toEqual(ok);
+  });
+
+  test("has them in a worker", async () => {
+    const source = `new (require("node:worker_threads").Worker)(${JSON.stringify(members)}, { eval: true })`;
+    expect(await run(source)).toEqual(ok);
+  });
+
+  test("has them with --frozen-intrinsics", async () => {
+    expect(await run(members, "--frozen-intrinsics", "--no-warnings")).toEqual(ok);
+  });
+
+  test("keeps what a program assigned, defined or deleted", async () => {
+    const source = `${prelude}
+      Performance.prototype.eventLoopUtilization = 1;
+      delete Performance.prototype.timerify;
+      Object.defineProperty(Performance.prototype, "nodeTiming", { get: () => 2 });
+      const hooks = require("node:perf_hooks");
+      assert.deepStrictEqual(names.map(name => performance[name]), [1, 2, undefined]);
+      assert.strictEqual(hooks.timerify(hooks.eventLoopUtilization)().idle, 0);
+      console.log("ok");`;
+    expect(await run(source)).toEqual(ok);
+  });
+
+  test("an assignment to the instance leaves the prototype alone", async () => {
+    const source = `${prelude}
+      for (const name of names) performance[name] = name;
+      assert.deepStrictEqual(names.map(name => typeof Performance.prototype[name]), ["function", "object", "function"]);
+      require("node:perf_hooks");
+      assert.deepStrictEqual(names.map(name => performance[name]), names);
+      console.log("ok");`;
+    expect(await run(source)).toEqual(ok);
+  });
+
+  test("toJSON()", async () => {
+    const source = `
+      performance.eventLoopUtilization();
+      console.log(Object.keys(performance.toJSON()).join());
+      require("node:perf_hooks");
+      console.log(Object.keys(performance.toJSON()).join());`;
+    const stdout =
+      argv0 === "node"
+        ? "nodeTiming,timeOrigin,eventLoopUtilization\nnodeTiming,timeOrigin,eventLoopUtilization\n"
+        : "timeOrigin,timing\nnodeTiming,timeOrigin,timing,eventLoopUtilization\n";
+    expect(await run(source)).toEqual({ ...ok, stdout });
+  });
+});

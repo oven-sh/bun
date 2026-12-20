@@ -44,6 +44,11 @@ export const moduleGraphsCell = "ModuleGraph.graphs";
 export const linkAboveNativeEmitterCell = "EventEmitter.prototype.link";
 export const framesOfModuleGraphsCell = "ModuleGraph.frames";
 export const asyncContextCell = "GlobalObject.asyncContext";
+export const nodePerformanceCells = {
+  eventLoopUtilization: "Performance.eventLoopUtilization",
+  nodeTiming: "Performance.nodeTiming",
+  timerify: "Performance.timerify",
+};
 export const performanceTimingCell = "Performance.timing";
 export const timelineHandlerCell = "Performance.onresourcetimingbufferfull";
 // What dispatchEvent() was called on and what a listener was added to: an event answers it as its target.

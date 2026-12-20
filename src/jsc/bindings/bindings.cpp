@@ -9,6 +9,7 @@
  */
 #include "root.h"
 #include "NodeCommandLine.h"
+#include "NodePerformance.h"
 #include "RemovableFeatures.h"
 
 #include "CodeGenerationFromStrings.h"
@@ -6252,7 +6253,8 @@ restart:
 
                 if ((slot.attributes() & PropertyAttribute::DontEnum) != 0) {
                     if (property == propertyNames->underscoreProto
-                        || property == propertyNames->toStringTagSymbol || property == propertyNames->__esModule)
+                        || property == propertyNames->toStringTagSymbol || property == propertyNames->__esModule
+                        || Bun::isUnloadedPerformanceMember(slot))
                         continue;
                 }
 

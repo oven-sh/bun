@@ -26,7 +26,7 @@ use crate::load::runtime_host::RuntimeHost;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::runtime_roots::{
     FurtherLibraryCode, RuntimeRoots, StartOfRun, builtins_used_at_start, collect_runtime_roots,
-    may_interpret_files,
+    may_interpret_files, names_node_performance,
 };
 use crate::load::sources::{
     FreezeInput, FrozenSources, check_unique_paths_across_projects, freeze_sources,
@@ -995,10 +995,12 @@ impl<'a> Build<'a> {
                 contents.run.rejects_uncompiled_code.get(file.idx()) != Some(&true)
                     && may_run_code_outside_image(files, file)
             });
+        self.names_node_performance = names_node_performance(files);
         let start = StartOfRun {
             keeps_code_without_names: false,
             stays_in_compiled_files: true,
             may_ask_module_loader: false,
+            names_node_performance: self.names_node_performance,
         };
         let used_at_start = builtins_used_at_start(options.aot, start);
         let further = FurtherLibraryCode {

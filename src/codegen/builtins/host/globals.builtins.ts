@@ -6,6 +6,7 @@ import {
   framesOfModuleGraphsCell,
   functionOfTimersPromisesCell,
   moduleGraphsCell,
+  nodePerformanceCells,
   overriddenMainCell,
   performanceTimingCell,
   requestHandlerCell,
@@ -1980,6 +1981,15 @@ export default b.declarations(
         uses: { this: [madeAtFirstRequest, b.returnedFrom(performanceTimingCell)] },
         implementation: b.generic,
       },
+      // NodePerformance.cpp: undefined in an executable that lacks their module.
+      ...Object.fromEntries(
+        Object.entries(nodePerformanceCells).map(([name, cell]) => [
+          name,
+          b.property(b.union(name === "nodeTiming" ? b.object : b.callable, b.undefined), {
+            createdOnFirstRead: { capability: "heap", throws: true, uses: { this: [b.returnedFrom(cell)] } },
+          }),
+        ]),
+      ),
       onresourcetimingbufferfull: {
         this: timeline,
         ...eventHandlerAttribute(receiver),

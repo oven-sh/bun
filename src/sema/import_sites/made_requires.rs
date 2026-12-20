@@ -990,16 +990,10 @@ fn return_value_of_settled_function(
     let callee = follow_settled_bindings(hir, bound, hir[call].callee);
     let declared =
         settled_symbol(hir, bound, callee).map(|function| bound.binding_initializer(hir, function));
-    let function = match declared {
-        Some(BindingInitializer::Function(function)) => function,
-        _ => match expr_kind(hir, hir.skip_type_assertions(callee)) {
-            Some(ExprKind::Fn(function)) => function,
-            _ => return None,
-        },
-    };
-    match hir[call].chain {
-        Chain::No => last_answer_of(hir, function),
-        _ => None,
+    match (declared, hir[call].chain) {
+        (Some(BindingInitializer::Function(function)), Chain::No) => last_answer_of(hir, function),
+        (Some(BindingInitializer::Function(_)), _) => None,
+        _ => return_value_of(hir, hir[call], callee),
     }
 }
 
@@ -1037,7 +1031,8 @@ fn find_functions_stored_to(
         && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == name)
         && !hoisted.any(|it| it.function == declared)
         && !bound.function_flags(declared).intersects(other_ways)
-        && (hir[declared].kind == FnKind::Decl || !bound.finds_itself(hir, declared));
+        && (hir[declared].kind == FnKind::Decl || !bound.finds_itself(hir, declared))
+        && !is_exported_by_any_form(hir, bound, name);
     if !is_stored_as_written {
         return None;
     }
@@ -1290,7 +1285,7 @@ fn find_name_stored_with(hir: &File<'_>, bound: &Bound<'_>, function: FnId) -> O
         }
     })?;
     let functions = find_functions_stored_to(hir, bound, name)?;
-    (functions.contains(&function) && !is_exported_by_any_form(hir, bound, name)).then_some(name)
+    functions.contains(&function).then_some(name)
 }
 
 /// Returns true if the file reaches `function` by one name alone, only calls that name, and the build follows each of
@@ -1315,8 +1310,10 @@ fn is_followed_at_every_call_of(
             let callee = outermost_cast(hir, bound, mention);
             match bound.parent_of_expr(callee) {
                 Parent::Expr(call) => {
+                    // A call that the build finds late is held by its name from the folder of the file alone.
+                    let found = || follow_to_own_require(text, call, StepsLeft::ALL);
                     !matches!(expr_kind(hir, call), Some(ExprKind::Call(id)) if hir[id].callee == callee)
-                        || follow_to_own_require(text, call, StepsLeft::ALL).is_some()
+                        || matches!(found(), Some(OwnRequire::Made | OwnRequire::OfFile))
                 }
                 _ => true,
             }

@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-made-require-that-a-function-answers-with-is-warned-of-where-a-call-goes-out-of-sight.test.ts": {
+    "default": 8000,
+    "asan": 32000
+  },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
     "asan": 49400

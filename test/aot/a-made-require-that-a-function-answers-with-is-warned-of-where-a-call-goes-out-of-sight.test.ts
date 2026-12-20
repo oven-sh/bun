@@ -1,5 +1,6 @@
-// rolldown writes `function __require() { const require = createRequire(import.meta.url); __require = () => require; return require; }` into each file of its output that loads
-// through require(). The build follows `__require()("name")` to the require of the file: it embeds the file that is named, and says TS100096 only where such a function is handed on.
+// rolldown 1.5.1 writes `function __require() { const require = createRequire(import.meta.url); __require = () => require; return require; }` into each chunk that loads through
+// require(). The build follows `__require()("name")` to the require of the file: it embeds the file that is named, and says TS100096 only where such a function is handed on.
+// `__settled` is the shape of oven-sh/bun#51376, where a banner makes the require.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";

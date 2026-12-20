@@ -16,6 +16,7 @@
 // DIAGNOSTIC: TS100096 main.mjs:81
 // DIAGNOSTIC: TS100096 main.mjs:83
 // DIAGNOSTIC: TS100096 main.mjs:87
+// DIAGNOSTIC: TS100096 main.mjs:90
 // DIAGNOSTIC: TS100096 beside.mjs:3
 // DIAGNOSTIC: TS100096 beside.mjs:5
 // DIAGNOSTIC: TS100096 typed.ts:4
@@ -125,6 +126,9 @@ const storedAnother = createRequire(import.meta.url);
 let getStoredAnother = () => storedAnother;
 getStoredAnother = globalThis.other;
 console.log(getStoredAnother()("./stored-another.cjs"));
+const forAnotherFolder = createRequire(new URL("./sub/", import.meta.url));
+const getForAnotherFolder = () => forAnotherFolder;
+console.log(getForAnotherFolder()("./in-sub.cjs"));
 const storedAndTaken = createRequire(import.meta.url);
 let getStoredAndTaken = () => storedAndTaken;
 globalThis.held = getStoredAndTaken = () => storedAndTaken;
@@ -132,7 +136,7 @@ console.log(getStoredAndTaken()("./stored-and-taken.cjs"));
 console.log(answer("./answer.cjs"), list[0]("./listed.cjs"), getTwice(true)("./twice.cjs"));
 
 // FILE: written-by-a-bundler.mjs
-// A bundler writes this around a CommonJS file. The second form is the first one minified.
+// The shape of oven-sh/bun#51376: a bundler's function that answers with the require that a banner has made. The second form is the first one minified.
 import { createRequire as __createRequire } from "node:module";
 const require = __createRequire(import.meta.url);
 var __commonJSMin = (cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod, mod.exports), cb = null), mod.exports);
@@ -222,6 +226,9 @@ exports.value = "stored";
 
 // FILE: live.cjs
 exports.value = "live";
+
+// FILE: sub/in-sub.cjs
+exports.value = "sub/in-sub";
 
 // FILE: chained.cjs
 exports.value = "chained";

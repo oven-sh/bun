@@ -34,7 +34,7 @@ export const Subprocess = b.class({
   proto: {
     connected: { getter: b.bool },
     disconnect: {},
-    exitCode: { getter: b.u8.nullable },
+    exitCode: { getter: b.u32.nullable },
     exited: {
       getter: b.any.returning(table.instance("Promise").holding({ value: table.f64, reason: table.any }).spec),
       capability: "js",

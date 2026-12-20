@@ -171,6 +171,34 @@ describe("a kept slice from the end of a file that was shorter than it gets what
   });
 });
 
+describe("the size of a file that has changed since the program did something else with it", () => {
+  const asks: Record<string, (file: Bun.BunFile) => unknown> = {
+    "exists()": file => file.exists(),
+    "lastModified": file => file.lastModified,
+    "a slice from the end that nobody reads": file => file.slice(-100),
+    "the size of a slice from the end": file => file.slice(-100).size,
+    "a Response": file => new Response(file).text(),
+  };
+  const sizes: Record<string, (file: Bun.BunFile) => number> = {
+    "size": file => file.size,
+    "slice().size": file => file.slice().size,
+    "slice(0).size": file => file.slice(0).size,
+  };
+  it.each(Object.entries(asks))("%s", async (_, ask) => {
+    using dir = tempDir("bun-file-size-now", {});
+    const path = join(String(dir), "log");
+    for (const now of ["0123456789abcdefghij", "xyz", ""]) {
+      for (const [name, size] of Object.entries(sizes)) {
+        writeFileSync(path, "0123456789");
+        const file = Bun.file(path);
+        await ask(file);
+        writeFileSync(path, now);
+        expect([name, size(file), await new Response(file.stream()).text()]).toEqual([name, now.length, now]);
+      }
+    }
+  });
+});
+
 describe("a whole Bun.file() is read as it is now, whatever its size was before", () => {
   const whole: Record<string, (file: Blob) => Promise<string>> = {
     "text()": file => file.text(),

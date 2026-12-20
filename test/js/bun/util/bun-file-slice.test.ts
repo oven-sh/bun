@@ -1796,6 +1796,20 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     const script = `
       import fs from "node:fs";
       const page = fs.readFileSync("page.html", "utf8");
+      const { dev, ino } = fs.statSync("page.html", { bigint: true });
+      const isOfPage = fd => {
+        try {
+          const stats = fs.fstatSync(fd, { bigint: true });
+          return stats.dev === dev && stats.ino === ino;
+        } catch {
+          return false;
+        }
+      };
+      const until = async condition => {
+        for (let i = 0; i < 5000 && !condition(); i++) await Bun.sleep(1);
+      };
+      const isWindows = process.platform === "win32";
+      const numbers = Array.from({ length: 256 }, (_, fd) => fd);
       const results = [];
       for (const way of [response => response, response => response.clone()]) {
         for (const fails of [false, true]) {
@@ -1814,21 +1828,21 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
           const graph = new Bun.ModuleGraph();
           graph.run(() => Bun.write("page.html", response)).catch(() => {});
           await isAtEnd;
-          const next = fs.openSync("next", "w");
-          fs.closeSync(next);
+          let ofPage = [];
+          await until(() => isWindows || (ofPage = numbers.filter(isOfPage)).length > 0);
           graph.dispose();
-          // A thread closes the descriptor.
+          // Threads open and close the descriptors.
+          await until(() => !ofPage.some(isOfPage));
           const others = [];
-          while (!others.some(fd => fd < next) && others.length < 500) {
+          do {
             const fd = fs.openSync("other" + others.length, "w");
             fs.writeSync(fd, "other");
             others.push(fd);
-            await Bun.sleep(1);
-          }
+          } while (!others.some(fd => ofPage.includes(fd)) && others.length < 500);
           goOn();
           await Bun.sleep(20);
           results.push(
-            others.some(fd => fd < next),
+            others.some(fd => ofPage.includes(fd)),
             others.every((fd, i) => fs.readFileSync("other" + i, "utf8") === "other"),
             fs.readFileSync("page.html", "utf8") === page,
           );
@@ -1883,9 +1897,17 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
         import { expect, test } from "bun:test";
         import fs from "node:fs";
         test("opens files", async () => {
-          const others = Array.from({ length: 20 }, (_, i) => fs.openSync("other" + i, "w"));
+          const number = Number(fs.readFileSync("number", "utf8"));
+          const open = () => Array.from({ length: 20 }, (_, i) => fs.openSync("other" + i, "w"));
+          let others = open();
+          // Until one of them has the number of a file that the first test had open.
+          for (let i = 0; i < 2000 && !others.some(fd => fd <= number + 2); i++) {
+            for (const fd of others) fs.closeSync(fd);
+            await Bun.sleep(1);
+            others = open();
+          }
           for (const fd of others) fs.writeSync(fd, "other");
-          expect(others.some(fd => fd <= Number(fs.readFileSync("number", "utf8")) + 2)).toBe(true);
+          expect(others.some(fd => fd <= number + 2)).toBe(true);
           await Bun.sleep(100);
           for (const i of others.keys()) expect(fs.readFileSync("other" + i, "utf8")).toBe("other");
         });

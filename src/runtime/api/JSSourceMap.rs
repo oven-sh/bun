@@ -1,6 +1,7 @@
 //! This implements the JavaScript SourceMap class from Node.js.
 //! https://github.com/nodejs/node/blob/v26.12.1/lib/internal/source_map/source_map.js
 
+use bun_base64::zig_base64::STANDARD_ALPHABET_CHARS;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_sort::SharedSort;
@@ -72,6 +73,20 @@ pub(crate) fn read_source_map(
     JSValue::create_array_from_slice(global, &[json, base])
 }
 
+static DIGITS: [u8; 256] = {
+    let mut digits = [0; 256];
+    let mut digit = 0;
+    while digit < STANDARD_ALPHABET_CHARS.len() {
+        digits[STANDARD_ALPHABET_CHARS[digit] as usize] = digit as u8;
+        digit += 1;
+    }
+    digits
+};
+
+fn is_separator(c: u8) -> bool {
+    matches!(c, b',' | b';')
+}
+
 struct Mappings<'a> {
     text: &'a [u8],
     position: usize,
@@ -83,7 +98,18 @@ impl Mappings<'_> {
     }
 
     fn is_at_separator(&self) -> bool {
-        matches!(self.peek(), Some(b',' | b';'))
+        self.peek().is_some_and(is_separator)
+    }
+
+    /// The number of entries, unless the text is malformed.
+    fn count_segments(&self) -> usize {
+        let Some((&first, rest)) = self.text.split_first() else {
+            return 0;
+        };
+        let later: u32 = (self.text.iter().zip(rest))
+            .map(|(&before, &c)| u32::from(is_separator(before) & !is_separator(c)))
+            .sum();
+        usize::from(!is_separator(first)) + later as usize
     }
 
     /// What is not a base64 digit, the end of the text too, is read as a zero.
@@ -91,14 +117,7 @@ impl Mappings<'_> {
         let mut result: u32 = 0;
         let mut shift: u32 = 0;
         loop {
-            let digit = u32::from(match self.peek() {
-                Some(c @ b'A'..=b'Z') => c - b'A',
-                Some(c @ b'a'..=b'z') => c - b'a' + 26,
-                Some(c @ b'0'..=b'9') => c - b'0' + 52,
-                Some(b'+') => 62,
-                Some(b'/') => 63,
-                _ => 0,
-            });
+            let digit = u32::from(self.peek().map_or(0, |c| DIGITS[usize::from(c)]));
             self.position += 1;
             result = result.wrapping_add((digit & 31).wrapping_shl(shift));
             shift = shift.wrapping_add(5);
@@ -204,6 +223,7 @@ fn parse_map(
         text: mappings.slice(),
         position: 0,
     };
+    entries.reserve(mappings.count_segments());
 
     let (mut source, mut original_line, mut original_column, mut name) = (0.0, 0.0, 0.0, 0.0);
     loop {
@@ -290,10 +310,13 @@ impl JSSourceMap {
         } else {
             parse_map(global, payload, 0.0, 0.0, values, &mut entries)?;
         }
-        entries.shared_sort_by(|a, b| {
+        let by_position = |a: &Entry, b: &Entry| {
             (a.generated_line.total_cmp(&b.generated_line))
                 .then(a.generated_column.total_cmp(&b.generated_column))
-        });
+        };
+        if !entries.is_sorted_by(|a, b| by_position(a, b).is_le()) {
+            entries.shared_sort_by(by_position);
+        }
         let has_line_lengths = line_lengths.is_array() && line_lengths.get_length(global)? > 0;
 
         let this_value = structure.create(

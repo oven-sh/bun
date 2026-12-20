@@ -34,17 +34,13 @@ impl Mistake {
     /// Formats the error like Bun's other errors, with a code frame from `bunfig` ([`Options::bunfig`]).
     pub(crate) fn print(&self, cwd: &[u8], bunfig: &[u8], colors: bool) -> Vec<u8> {
         let text = fs::read(&paths::resolve(cwd, bunfig)).unwrap_or_default();
-        let text = strings::without_utf8_bom(&text);
         let location = self.at.and_then(|at| {
-            let before = text.get(..at)?;
-            let start = strings::last_index_of_char(before, b'\n').map_or(0, |it| it + 1);
-            let line = text.get(start..)?;
-            let end = strings::index_of_char_usize(line, b'\n').unwrap_or(line.len());
+            let position = position_in(&text, at)?;
             Some(bun_ast::Location {
                 file: bunfig.to_vec().into(),
-                line: strings::count_char(before, b'\n') as i32 + 1,
-                column: strings::utf8_decoded_len_utf16(before.get(start..)?) as i32 + 1,
-                line_text: Some(line.get(..end)?.to_vec().into()),
+                line: position.line,
+                column: position.column,
+                line_text: Some(position.line_text.to_vec().into()),
                 ..Default::default()
             })
         });
@@ -64,6 +60,27 @@ impl Mistake {
         printed.push('\n');
         printed.into_bytes()
     }
+}
+
+/// A byte offset in a bunfig, as Bun's errors show it.
+pub(crate) struct Position<'t> {
+    pub(crate) line: i32,
+    pub(crate) column: i32,
+    pub(crate) line_text: &'t [u8],
+}
+
+/// Where the byte offset `at` is in `text`, a whole bunfig.
+pub(crate) fn position_in(text: &[u8], at: usize) -> Option<Position<'_>> {
+    let text = strings::without_utf8_bom(text);
+    let before = text.get(..at)?;
+    let start = strings::last_index_of_char(before, b'\n').map_or(0, |it| it + 1);
+    let line = text.get(start..)?;
+    let end = strings::index_of_char_usize(line, b'\n').unwrap_or(line.len());
+    Some(Position {
+        line: strings::count_char(before, b'\n') as i32 + 1,
+        column: strings::utf8_decoded_len_utf16(before.get(start..)?) as i32 + 1,
+        line_text: line.get(..end)?,
+    })
 }
 
 /// Error message for `id`, which is `name` with `plugin`'s prefix, when the plugin has no such rule. It's printed after

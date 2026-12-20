@@ -2942,3 +2942,359 @@ module.exports = {
     expect(exitCode).toBe(1);
   });
 });
+
+// oxlint skips a rule of a plugin that's off, also one that its own config turns on. A rule in bunfig.toml or `--rule`
+// is written for Bun, so the run fails for it. https://github.com/oven-sh/bun/issues/51444
+describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule that doesn't run", () => {
+  const id = "vitest/no-restricted-vi-methods";
+  const setting = `"${id}" = ["error", { mock = "Avoid vi.mock" }]`;
+  const inOverride = `[[lint.overrides]]\nfiles = ["*.spec.ts"]\n[lint.overrides.rules]\n${setting}\n`;
+  const inRules = `[lint.rules]\n${setting}\n`;
+  const flag = ["--rule", `${id}: [error, { mock: "Avoid vi.mock" }]`];
+  const spec = `import { vi } from "vitest";\nvi.mock("./dep");\ndebugger;\n`;
+  const files = { "example.spec.ts": spec, ".oxlintrc.json": "{}" };
+  const rest = "Everything else was linted. Use --allow-unsupported to make this a warning.";
+  const isOff = (source: string, config = ".oxlintrc.json leaves") =>
+    `1 rule did not run because ${config} its plugin off: ${id} (${source})\n  ` +
+    (source === "--rule" ? "Turn it on with --plugin vitest" : `Turn it on in [lint]: plugins = ["vitest"]`);
+  const failed = (...lines: string[]) => `${lines.map(line => `error: ${line}\n`).join("")}  ${rest}`;
+  // oxlint's defaults report `debugger` as a warning.
+  const others = "example.spec.ts no-debugger warn";
+  const reported = `example.spec.ts ${id} error`;
+  const silent = { problems: [others], stderr: "", exitCode: 0 };
+
+  async function run(files: Record<string, string>, args: string[] = []) {
+    const { problems, stderr, exitCode } = await lint(files, ["-f", "json-with-metadata", ...args]);
+    // Without a config file in the working directory, the run also says how many files it linted and which rules need types.
+    const summary =
+      /^(warn: Skipped \d+ rules that need type information\n  Use --type-aware to run them\.|Linted \d+ files?.*)(\n|$)/gm;
+    return { problems, stderr: stderr.replace(summary, ""), exitCode };
+  }
+
+  test.each([
+    ["[[lint.overrides]]", inOverride, "bunfig.toml:4:1", []],
+    ["[lint.rules]", inRules, "bunfig.toml:2:1", []],
+    ["--rule", "", "--rule", flag],
+    // `--rule` is applied before and after `[[lint.overrides]]`.
+    [
+      "--rule next to [[lint.overrides]]",
+      `[[lint.overrides]]\nfiles = ["*.js"]\nrules = { "no-var" = "off" }\n`,
+      "--rule",
+      flag,
+    ],
+  ])("fails the run if its plugin is off: %s", async (_, bunfig, source, args) => {
+    expect(await run({ ...files, "bunfig.toml": bunfig }, args)).toEqual({
+      problems: [others],
+      stderr: failed(isOff(source)),
+      exitCode: 2,
+    });
+  });
+
+  test("is a warning with --allow-unsupported", async () => {
+    expect(await run({ ...files, "bunfig.toml": inOverride }, ["--allow-unsupported"])).toEqual({
+      problems: [others],
+      stderr: `warn: ${isOff("bunfig.toml:4:1")}`,
+      exitCode: 0,
+    });
+  });
+
+  test("runs once the plugin is on", async () => {
+    const ran = { problems: [others, reported], stderr: "", exitCode: 1 };
+    expect(await run({ ...files, "bunfig.toml": `[lint]\nplugins = ["vitest"]\n${inOverride}` })).toEqual(ran);
+    expect(await run({ ...files, "bunfig.toml": inOverride }, ["--vitest-plugin"])).toEqual(ran);
+    expect(await run(files, ["--plugin", "vitest", ...flag])).toEqual(ran);
+    expect(await run({ ...files, ".oxlintrc.json": `{ "plugins": ["vitest"] }`, "bunfig.toml": inRules })).toEqual(ran);
+  });
+
+  // `n` is eslint-plugin-n's name. oxlint's plugin is `node`, and it has the rule under both names.
+  test("one line names every rule and every plugin, by the name that turns the plugin on", async () => {
+    const code = `const path = new require("path");\nexport const a = [path].map(it => <b>{it}</b>);\n`;
+    const rules = `[lint.rules]\n"n/no-new-require" = "error"\n"react/jsx-key" = "error"\n"react-hooks/rules-of-hooks" = "error"\n`;
+    const tree = { "a.jsx": code, ".oxlintrc.json": `{ "categories": { "correctness": "off" } }` };
+    expect(await run({ ...tree, "bunfig.toml": rules })).toEqual({
+      problems: [],
+      stderr: failed(
+        `3 rules did not run because .oxlintrc.json leaves their plugins off: n/no-new-require (bunfig.toml:2:1), react/jsx-key (bunfig.toml:3:1), react-hooks/rules-of-hooks (bunfig.toml:4:1)\n  Turn them on in [lint]: plugins = ["node", "react"]`,
+      ),
+      exitCode: 2,
+    });
+    const fixed = ["a.jsx n/no-new-require error", "a.jsx react/jsx-key error"];
+    expect(await run({ ...tree, "bunfig.toml": `[lint]\nplugins = ["node", "react"]\n${rules}` })).toEqual({
+      problems: fixed,
+      stderr: "",
+      exitCode: 1,
+    });
+    const flags = ["--rule", "n/no-new-require: error", "--rule", "react/jsx-key: error"];
+    expect(await run(tree, flags)).toEqual({
+      problems: [],
+      stderr: failed(
+        `2 rules did not run because .oxlintrc.json leaves their plugins off: n/no-new-require (--rule), react/jsx-key (--rule)\n  Turn them on with --plugin node --plugin react`,
+      ),
+      exitCode: 2,
+    });
+    expect(await run(tree, ["--plugin", "node", "--plugin", "react", ...flags])).toEqual({
+      problems: fixed,
+      stderr: "",
+      exitCode: 1,
+    });
+  });
+
+  // Bun's own Prettier rule comes with an ESLint config. With an oxlint config, `prettier` is a package's name.
+  test("a rule of a plugin that oxlint doesn't have gets no advice to turn the plugin on", async () => {
+    const rules = `[lint.rules]\n"prettier/prettier" = "error"\n`;
+    expect(await run({ ...files, "bunfig.toml": rules })).toEqual({
+      problems: [others],
+      stderr: failed(
+        "1 rule did not run because oxlint has no built-in plugin for it: prettier/prettier (bunfig.toml:2:1)",
+      ),
+      exitCode: 2,
+    });
+  });
+
+  test.each([
+    ["a plugin that's off", "vitest/no-such-rule"],
+    ["a plugin that's on", "unicorn/no-such-rule"],
+    ["no plugin", "no-such-rule"],
+  ])("a name that isn't a rule fails the run too, under %s", async (_, typo) => {
+    const inRules = `[lint.rules]\n"no-var" = "error"\n"${typo}" = "error"\n`;
+    const inOverride = `[[lint.overrides]]\nfiles = ["*.spec.ts"]\nrules = { "${typo}" = "warn" }\n`;
+    const [rules, override, flag, without] = await Promise.all([
+      run({ ...files, "bunfig.toml": inRules }),
+      run({ ...files, "bunfig.toml": inOverride }),
+      run(files, ["--rule", `${typo}: error`]),
+      run({ "example.spec.ts": spec, "bunfig.toml": `[lint]\nflavor = "oxlint"\n${inRules}` }),
+    ]);
+    const unknown = (source: string) => ({
+      problems: [others],
+      stderr: failed(`1 rule is not supported: ${typo} (${source})`),
+      exitCode: 2,
+    });
+    expect(rules).toEqual(unknown("bunfig.toml:3:1"));
+    expect(override).toEqual(unknown("bunfig.toml:3:11"));
+    expect(flag).toEqual(unknown("--rule"));
+    expect(without).toEqual(unknown("bunfig.toml:5:1"));
+  });
+
+  test("a rule of a plugin that bun lint has no rules for says so", async () => {
+    const rules = `[lint.rules]\n"jsdoc/require-param" = "warn"\n"vue/no-dupe-keys" = "warn"\n`;
+    expect(await run({ ...files, "bunfig.toml": rules })).toEqual({
+      problems: [others],
+      stderr: failed(
+        `1 rule is not supported: jsdoc/require-param (bunfig.toml:2:1)\n  bun lint has no "jsdoc" rules. Turn it off or remove it.`,
+        `1 rule is not supported: vue/no-dupe-keys (bunfig.toml:3:1)\n  bun lint has no "vue" rules. Turn it off or remove it.`,
+      ),
+      exitCode: 2,
+    });
+  });
+
+  test("without a config file, under oxlint's defaults", async () => {
+    const { ".oxlintrc.json": _, ...withoutFile } = files;
+    const bunfig = `[lint]\nflavor = "oxlint"\n${inRules}`;
+    expect(await run({ ...withoutFile, "bunfig.toml": bunfig })).toEqual({
+      problems: [others],
+      stderr: failed(isOff("bunfig.toml:4:1", "oxlint's defaults leave")),
+      exitCode: 2,
+    });
+  });
+
+  test("prints nothing if the rule is off", async () => {
+    const off = `[lint.rules]\n"${id}" = "off"\n`;
+    expect(await run({ ...files, "bunfig.toml": off })).toEqual(silent);
+    expect(await run({ ...files, "bunfig.toml": inRules }, ["--rule", `${id}: off`])).toEqual(silent);
+    // The flag applies after `[[lint.overrides]]` too.
+    expect(await run({ ...files, "bunfig.toml": inOverride }, ["--rule", `${id}: off`])).toEqual(silent);
+    expect(await run({ ...files, "bunfig.toml": inOverride }, ["-A", id])).toEqual(silent);
+    const later = `${inRules}[[lint.overrides]]\nfiles = ["*.spec.ts"]\nrules = { "${id}" = "off" }\n`;
+    expect(await run({ ...files, "bunfig.toml": later })).toEqual(silent);
+  });
+
+  test.each([
+    ["unicorn", "unicorn/no-null"],
+    ["typescript", "@typescript-eslint/no-explicit-any"],
+    ["oxc", "oxc/no-barrel-file"],
+  ])("prints nothing if --disable-%s-plugin turned the plugin off", async (plugin, rule) => {
+    const rules = `[lint.rules]\n"${rule}" = "error"\n`;
+    expect(await run({ ...files, "bunfig.toml": rules }, [`--disable-${plugin}-plugin`])).toEqual(silent);
+  });
+
+  // As in oxlint.
+  test("prints nothing for -D and for the config file's own rules", async () => {
+    const other = `[[lint.overrides]]\nfiles = ["*.js"]\nrules = { "no-var" = "off" }\n`;
+    expect(await run(files, ["-D", id])).toEqual(silent);
+    expect(await run({ ...files, "bunfig.toml": other }, ["-D", id])).toEqual(silent);
+    const own = JSON.stringify({
+      rules: { [id]: "error" },
+      overrides: [{ files: ["*.ts"], rules: { [id]: "error" } }],
+    });
+    expect(await run({ ...files, ".oxlintrc.json": own })).toEqual(silent);
+  });
+
+  test("an override's `plugins` in the config file only turn the plugin on for that override's own rules", async () => {
+    const own = JSON.stringify({ overrides: [{ files: ["*.spec.ts"], plugins: ["vitest"], rules: {} }] });
+    expect(await run({ ...files, ".oxlintrc.json": own, "bunfig.toml": inOverride })).toEqual({
+      problems: [others],
+      stderr: failed(isOff("bunfig.toml:4:1")),
+      exitCode: 2,
+    });
+  });
+
+  describe("with Bun's config in the working directory and an oxlint config in a subdirectory", () => {
+    const tree = {
+      "example.spec.ts": spec,
+      "packages/a/example.spec.ts": spec,
+      "packages/a/.oxlintrc.json": "{}",
+    };
+    const nested = "packages/a/example.spec.ts no-debugger warn";
+    const root = ["example.spec.ts no-debugger error", reported];
+    const fails = {
+      problems: [...root, nested],
+      stderr: failed(isOff("bunfig.toml:4:1", "packages/a/.oxlintrc.json leaves")),
+      exitCode: 2,
+    };
+    const passes = { problems: [...root, nested], stderr: "", exitCode: 1 };
+
+    test("only the subdirectory's files fail the run", async () => {
+      expect(await run({ ...tree, "bunfig.toml": inOverride })).toEqual(fails);
+      // The rule runs in the one file that's linted.
+      expect(await run({ ...tree, "bunfig.toml": inOverride }, ["example.spec.ts"])).toEqual({
+        problems: root,
+        stderr: "",
+        exitCode: 1,
+      });
+    });
+
+    test.each([
+      ["`files` that don't match them", inOverride.replace("*.spec.ts", "./*.spec.ts")],
+      [
+        "`excludeFiles` that match them",
+        inOverride.replace("\n[lint.o", `\nexcludeFiles = ["packages/a/**"]\n[lint.o`),
+      ],
+      ["negated `files`", inOverride.replace("*.spec.ts", "!packages/a/**")],
+      ["a later override", `${inOverride}[[lint.overrides]]\nfiles = ["packages/a/**"]\nrules = { "${id}" = "off" }\n`],
+      [
+        "a later wildcard",
+        `${inOverride}[[lint.overrides]]\nfiles = ["packages/a/**"]\nrules = { "vitest/*" = "off" }\n`,
+      ],
+    ])("they don't if the rule isn't on for them: %s", async (_, bunfig) => {
+      expect(await run({ ...tree, "bunfig.toml": bunfig })).toEqual(passes);
+    });
+
+    test("they don't if a flag turns the plugin's rules off", async () => {
+      expect(await run({ ...tree, "bunfig.toml": inOverride }, ["--rule", "vitest/*: off"])).toEqual({
+        problems: ["example.spec.ts no-debugger error", nested],
+        stderr: "",
+        exitCode: 1,
+      });
+    });
+
+    test("a wildcard in the same table comes before the rule", async () => {
+      const bunfig = inOverride.replace(setting, `"vitest/*" = "off"\n${setting}`);
+      expect(await run({ ...tree, "bunfig.toml": bunfig })).toEqual({
+        ...fails,
+        stderr: failed(isOff("bunfig.toml:5:1", "packages/a/.oxlintrc.json leaves")),
+      });
+    });
+  });
+
+  test("a config passed with --config applies to every file, wherever the config is", async () => {
+    const tree = { "src/example.spec.ts": spec, "example.spec.ts": spec, "config/oxlint.json": "{}" };
+    const bunfig = inOverride.replace("*.spec.ts", "src/**");
+    expect(await run({ ...tree, "bunfig.toml": bunfig }, ["--config", "config/oxlint.json"])).toEqual({
+      problems: [others, `src/${others}`],
+      stderr: failed(isOff("bunfig.toml:4:1", "config/oxlint.json leaves")),
+      exitCode: 2,
+    });
+  });
+
+  test("--print-config prints what bunfig.toml and the flags add as overrides, like before", async () => {
+    const bunfig = `
+[lint.rules]
+"no-var" = "error"
+${setting}
+[lint.globals]
+mine = "readonly"
+[lint.settings]
+react = { version = "18" }
+[[lint.overrides]]
+files = ["*.spec.ts", "./src/**"]
+excludeFiles = ["vendor/**"]
+rules = { "no-console" = ["warn", { allow = ["error"] }] }
+globals = { theirs = "writable" }
+`;
+    const printed = async (files: Record<string, string>, args: string[]) => {
+      const { stdout, stderr, exitCode } = await lint(files, ["--print-config", ...args]);
+      return { overrides: JSON.parse(stdout).overrides, stderr, exitCode };
+    };
+    const first = {
+      files: ["**/*"],
+      env: null,
+      globals: { mine: "readonly" },
+      plugins: null,
+      rules: { "no-var": "deny", [id]: ["deny", [{ mock: "Avoid vi.mock" }]] },
+    };
+    const second = {
+      files: ["**/*.spec.ts", "src/**"],
+      excludeFiles: ["vendor/**"],
+      env: null,
+      globals: { theirs: "writable" },
+      plugins: null,
+      rules: { "no-console": ["warn", [{ allow: ["error"] }]] },
+    };
+    const own = { files: ["**/*.js"], env: null, globals: null, plugins: null, rules: { eqeqeq: "warn" } };
+    const oxlintrc = JSON.stringify({ overrides: [{ files: ["*.js"], rules: { eqeqeq: "warn" } }] });
+    const tree = {
+      ...files,
+      ".oxlintrc.json": oxlintrc,
+      "sub/.oxlintrc.json": "{}",
+      "sub/a.ts": "",
+      "bunfig.toml": bunfig,
+    };
+    expect(await printed(tree, ["example.spec.ts"])).toEqual({
+      overrides: [own, first, second],
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(await printed(tree, ["sub/a.ts"])).toEqual({ overrides: [first, second], stderr: "", exitCode: 0 });
+    const last = {
+      files: ["**/*"],
+      env: null,
+      globals: { flagged: "readonly" },
+      plugins: null,
+      rules: { eqeqeq: "deny", yoda: "warn" },
+    };
+    const flags = [
+      "--rule",
+      "yoda: warn",
+      "-D",
+      "eqeqeq",
+      "--global",
+      "flagged",
+      "--parser-options",
+      "ecmaVersion: 2020",
+    ];
+    const firstWithFlags = {
+      ...first,
+      globals: { mine: "readonly", flagged: "readonly" },
+      rules: { ...first.rules, yoda: "warn" },
+    };
+    expect(await printed(tree, ["example.spec.ts", ...flags])).toEqual({
+      overrides: [own, firstWithFlags, second, last],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // The flags only come after `[[lint.overrides]]`. Without any, `-D` is applied before the config file's overrides.
+  test("a wildcard flag without [[lint.overrides]] leaves -D and --print-config as they are", async () => {
+    const code = "debugger;\n";
+    const overrides = [{ files: ["*.js"], rules: { "no-debugger": "off" } }];
+    const tree = { "a.js": code, "sub/b.js": code, "sub/.oxlintrc.json": JSON.stringify({ overrides }) };
+    const flags = ["-D", "no-debugger", "--rule", "unicorn/*: off"];
+    expect(await run(tree, flags)).toEqual({ problems: ["a.js no-debugger error"], stderr: "", exitCode: 1 });
+    const { stdout, exitCode } = await lint(tree, ["--print-config", "sub/b.js", ...flags]);
+    expect(JSON.parse(stdout).overrides).toEqual([
+      { files: ["**/*.js"], env: null, globals: null, plugins: null, rules: { "no-debugger": "allow" } },
+    ]);
+    expect(exitCode).toBe(0);
+  });
+});

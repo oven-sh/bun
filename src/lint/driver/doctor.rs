@@ -16,7 +16,7 @@ use bstr::BStr;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{self, Host, Route};
 use bun_lint::json::{object, text};
-use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
+use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, Unapplied, parse_rule_id};
 use bun_lint::options::Json;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
@@ -183,6 +183,8 @@ enum Reason {
     NotSupported,
     /// Same, but for an ESLint 8 config. ESLint 8 reports the missing definition in every file.
     NotDefined,
+    /// bunfig.toml or `--rule` turns it on, and the oxlint config leaves its plugin off.
+    PluginOff,
     /// `bun fmt` does its job.
     Formatting,
     /// It needs types, and nothing turned them on.
@@ -194,6 +196,7 @@ impl Reason {
         match self {
             Reason::NotSupported => b"not_supported",
             Reason::NotDefined => b"not_defined",
+            Reason::PluginOff => b"plugin_off",
             Reason::Formatting => b"formatting",
             Reason::NeedsTypes => b"needs_types",
         }
@@ -206,6 +209,8 @@ impl Reason {
             (Reason::NotSupported, _) => "are not supported",
             (Reason::NotDefined, 1) => "is not defined by any plugin",
             (Reason::NotDefined, _) => "are not defined by any plugin",
+            (Reason::PluginOff, 1) => "has its plugin off, add the plugin to plugins in [lint]",
+            (Reason::PluginOff, _) => "have their plugin off, add the plugin to plugins in [lint]",
             (Reason::Formatting, 1) => "is a formatting rule, use bun fmt",
             (Reason::Formatting, _) => "are formatting rules, use bun fmt",
             (Reason::NeedsTypes, 1) => "needs types, use --type-aware",
@@ -231,9 +236,18 @@ struct Rules {
 }
 
 impl Rules {
-    /// `wants_types` says whether rules that need types run under `config`.
+    /// `wants_types` says whether rules that need types run under `config`, which comes from `loader`.
     #[optimize(size)]
-    fn add(&mut self, config: &ResolvedConfig, wants_types: bool) {
+    fn add(&mut self, loader: &Loader, config: &ResolvedConfig, wants_types: bool) {
+        let unapplied = config.unapplied_rules.iter();
+        let unapplied = unapplied.filter(|it| loader.reports_unapplied(it));
+        self.not_run.extend(unapplied.map(|it| {
+            let can_turn_on = it.why == Unapplied::PluginOff && it.oxlint_plugin().is_some();
+            match can_turn_on {
+                true => (Reason::PluginOff, it.id.to_vec()),
+                false => (Reason::NotSupported, it.id.to_vec()),
+            }
+        }));
         for rule in config
             .configured()
             .filter(|it| it.severity != Severity::Off)
@@ -382,7 +396,7 @@ pub(crate) fn lint(
                     if let Some(error) = &config.error {
                         return Err(Fatal(error.clone()));
                     }
-                    rules.add(config, loader.wants_types(&target.loaded, config));
+                    rules.add(loader, config, loader.wants_types(&target.loaded, config));
                 }
             }
         }
@@ -396,7 +410,7 @@ pub(crate) fn lint(
         .filter(|_| targets.is_empty())
     {
         if let FileConfig::Matched(config) = loader.config_of(&own, &paths::join(cwd, name)) {
-            rules.add(&config, loader.wants_types(&own, &config));
+            rules.add(loader, &config, loader.wants_types(&own, &config));
         }
     }
     let unknown = all_loaded.iter().flat_map(|it| it.config.unknown_rules());

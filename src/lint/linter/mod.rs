@@ -43,9 +43,9 @@ mod syntax;
 
 use bun_sort::SortByNumber;
 pub use config::{
-    Config, ConfigError, FileConfig, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions,
-    LoadLegacy, LoadLocatedPlugin, LoadPlugin, NamedPlugin, ShadowedBuiltinPlugin,
-    is_oxlint_plugin, oxlint_category,
+    AddedOverride, AddedRule, Config, ConfigError, FileConfig, LegacyFailure, LegacyFile,
+    LegacyKind, LegacyOptions, LoadLegacy, LoadLocatedPlugin, LoadPlugin, NamedPlugin, Origin,
+    ShadowedBuiltinPlugin, Unapplied, UnappliedRule, is_oxlint_plugin, oxlint_category,
 };
 pub use fixer::{
     Ending, FixReport, Fixed, MAX_AUTOFIX_PASSES, apply_fixes, breaks_syntax, is_parse_error,

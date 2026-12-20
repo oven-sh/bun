@@ -503,6 +503,20 @@ it("process.hrtime()", async () => {
   expect(end2[0] * 1e9 + end2[1]).toBeGreaterThan(start[0] * 1e9 + start[1]);
 });
 
+it.each([[undefined], [[0, 0]], [[0, 999_999_999]], [[-(2 ** 32), 1]]])(
+  "process.hrtime(%j) reads the clock of hrtime.bigint()",
+  since => {
+    const total = ([seconds, nanoseconds] = [0, 0]) => BigInt(seconds) * 1_000_000_000n + BigInt(nanoseconds);
+    const before = process.hrtime.bigint();
+    const time = process.hrtime(since);
+    const after = process.hrtime.bigint();
+    expect(time).toHaveLength(2);
+    expect(time[1]).toBeWithin(0, 1e9);
+    expect(total(time) + total(since)).toBeGreaterThanOrEqual(before);
+    expect(total(time) + total(since)).toBeLessThanOrEqual(after);
+  },
+);
+
 it("process.hrtime.bigint()", () => {
   const start = process.hrtime.bigint();
   const end = process.hrtime.bigint();

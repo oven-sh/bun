@@ -3856,6 +3856,27 @@ describe("stat", () => {
   });
 });
 
+describe("access", () => {
+  it("accessSync returns undefined", () => {
+    expect(fs.accessSync(import.meta.path)).toBeUndefined();
+    expect(fs.accessSync(import.meta.dir)).toBeUndefined();
+    expect(fs.accessSync(import.meta.path, constants.R_OK)).toBeUndefined();
+  });
+
+  it("promises.access fulfills with undefined", async () => {
+    expect(await promises.access(import.meta.path)).toBeUndefined();
+    expect(await promises.access(import.meta.dir)).toBeUndefined();
+    expect(await promises.access(import.meta.path, constants.R_OK)).toBeUndefined();
+    expect(await promisify(fs.access)(import.meta.path)).toBeUndefined();
+  });
+
+  it("access calls back with null alone", async () => {
+    const { promise, resolve } = Promise.withResolvers<unknown[]>();
+    fs.access(import.meta.path, (...args) => resolve(args));
+    expect(await promise).toStrictEqual([null]);
+  });
+});
+
 describe("exist", () => {
   it("should return false with invalid path", () => {
     expect(existsSync("/pathNotExist")).toBe(false);
@@ -7252,7 +7273,7 @@ describe('kernel32 long path conversion does not mangle "../../path" into "path"
   ];
   const existTests = [
     ["existsSync", 'assert.strictEqual(fs.existsSync("../../config"), true)'],
-    ["accessSync", 'assert.strictEqual(fs.accessSync("../../config"), null)'],
+    ["accessSync", 'assert.strictEqual(fs.accessSync("../../config"), undefined)'],
   ];
 
   for (const [name, code] of nonExistTests) {

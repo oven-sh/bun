@@ -62,6 +62,12 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           dirStatIsDir: fs.statSync(assetDir).isDirectory(),
           dirLstatIsDir: fs.lstatSync(assetDir).isDirectory(),
           accessOk: errcode(() => fs.accessSync(assetDir)) === "",
+          accessResults: [
+            fs.accessSync(asset),
+            fs.accessSync(assetDir),
+            await fs.promises.access(asset),
+            await fs.promises.access(assetDir),
+          ].map(String),
           accessWriteErr: errcode(() => fs.accessSync(asset, fs.constants.W_OK)),
           readdir: fs.readdirSync(assetDir).sort(),
           readdirHasAsset: fs.readdirSync(assetDir).includes(path.basename(asset)),
@@ -182,6 +188,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           dirStatIsDir: true,
           dirLstatIsDir: true,
           accessOk: true,
+          accessResults: ["undefined", "undefined", "undefined", "undefined"],
           accessWriteErr: "EACCES",
           // the hashed file-loader name is covered by readdirHasAsset
           readdir: expect.arrayContaining(["client", "config.json"]),

@@ -703,7 +703,7 @@ fn access_in_graph(
             sys::Error::from_code(E::EACCES, sys::Tag::access).with_path(path)
         ));
     }
-    Some(Ok(Null))
+    Some(Ok(()))
 }
 
 /// A writable copy of `contents`.
@@ -1380,12 +1380,6 @@ mod _async_tasks {
         #[inline]
         fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
             Ok(JSValue::js_boolean(self))
-        }
-    }
-    impl FsReturn for Null {
-        #[inline]
-        fn fs_to_js(self, _global: &JSGlobalObject) -> JsResult<JSValue> {
-            Ok(JSValue::NULL)
         }
     }
     impl FsReturn for Stats {
@@ -4354,13 +4348,10 @@ impl StringOrBytes {
     }
 }
 
-/// For use in `Return`'s definitions to act as `void` while returning `null` to JavaScript
-pub(crate) struct Null;
-
 pub(crate) mod ret {
     use super::*;
 
-    pub(crate) type Access = Null;
+    pub(crate) type Access = ();
     pub(crate) type AppendFile = ();
     pub(crate) type Close = ();
     pub(crate) type CopyFile = ();
@@ -4558,7 +4549,7 @@ impl NodeFS {
             args.path.slice_z(&mut self.sync_error_buf)
         };
         match sys::access(path, args.mode.as_int()) {
-            Ok(_) => Ok(Null),
+            Ok(()) => Ok(()),
             Err(err) => {
                 if !graph_may_answer_for(p) {
                     return Err(err.with_path(p));
@@ -4569,7 +4560,7 @@ impl NodeFS {
                     return result;
                 }
                 if is_missing_error(&err) && (mode & sys::posix::W_OK) == 0 && is_source_path(p) {
-                    return Ok(Null);
+                    return Ok(());
                 }
                 Err(err.with_path(p))
             }

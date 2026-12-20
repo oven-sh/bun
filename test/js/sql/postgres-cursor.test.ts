@@ -1,5 +1,6 @@
 // query.cursor() on PostgreSQL: a portal that is read one Execute at a time. See sql-cursor.test.ts for what every
-// adapter does. The tests with capitalized names, and "concurrent cursors", are those of the `postgres` package.
+// adapter does. The tests with capitalized names, and "concurrent cursors", are those of the `postgres` package,
+// which sql.test.ts has in comments.
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
 import { describeWithContainer } from "harness";

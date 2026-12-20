@@ -107,9 +107,17 @@ impl Inbox {
 
     fn wake(&self, state: &InboxState) -> bool {
         let had_news = self.news.fetch_add(1, Ordering::SeqCst) > 0;
-        match (state.mailbox, state.polled_loop) {
-            (None, _) => return false,
-            _ if had_news => {}
+        if !had_news {
+            state.ring();
+        }
+        state.mailbox.is_some()
+    }
+}
+
+impl InboxState {
+    fn ring(&self) {
+        match (self.mailbox, self.polled_loop) {
+            (None, _) => {}
             (Some(mailbox), Some(loop_)) => {
                 // SAFETY: as below.
                 unsafe { Bun__JSThreads__willWake(mailbox) };
@@ -118,7 +126,6 @@ impl Inbox {
             // SAFETY: it is taken out, under the lock, before its Thread ends.
             (Some(mailbox), None) => unsafe { Bun__JSThreads__ring(mailbox) },
         }
-        true
     }
 }
 
@@ -307,6 +314,8 @@ struct Seat {
 struct Seats {
     all: RefCell<Vec<&'static Seat>>,
     free: RefCell<Vec<&'static Seat>>,
+    /// Their Threads are closing what they have left open.
+    ending: RefCell<Vec<&'static Seat>>,
     current: Cell<&'static Seat>,
     pollers: RefCell<Vec<&'static Poller>>,
     /// The last is used next.
@@ -472,6 +481,7 @@ pub(super) fn create(vm: &VirtualMachine) {
     SEATS.set(Some(Box::leak(Box::new(Seats {
         all: RefCell::new(vec![seat]),
         free: RefCell::default(),
+        ending: RefCell::default(),
         current: Cell::new(seat),
         pollers: RefCell::new(vec![poller]),
         free_pollers: RefCell::default(),
@@ -710,6 +720,31 @@ pub fn owner() -> u64 {
     SEATS
         .get()
         .map_or(0, |seats| seats.current.get().owner.get())
+}
+
+/// Unlike `is_ending_js_thread`, this is not set aside while other Threads run.
+pub(super) fn count_as_ending() -> impl Drop {
+    let seat = seats().current.get();
+    seats().ending.borrow_mut().push(seat);
+    scopeguard::guard(seat.id, |id| {
+        seats().ending.borrow_mut().retain(|it| it.id != id);
+    })
+}
+
+pub(super) fn ending_seat_of(owner: u64) -> Option<SeatId> {
+    let ending = seats().ending.borrow();
+    Some(ending.iter().find(|it| it.owner.get() == owner)?.id)
+}
+
+/// Wakes the seat's Thread without counting as news.
+pub(super) fn enqueue_task(vm: &VirtualMachine, id: SeatId, task: bun_event_loop::Task) {
+    let seat = seat_with(id).expect("a seat lives as long as its VM");
+    if id == SeatId::current() {
+        vm.enqueue_task(task);
+    } else {
+        seat.queues.enqueue_task(task);
+    }
+    seat.inbox.state.lock().ring();
 }
 
 /// False if something has come, unless that is to be ignored.

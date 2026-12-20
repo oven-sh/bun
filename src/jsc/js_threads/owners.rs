@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use bun_collections::HashMap;
 use bun_event_loop::ConcurrentTask::{ConcurrentTask, OwnedConcurrentTask, TaskTag};
-use bun_event_loop::{PostToJs, Posted, Taskable, task_tag};
+use bun_event_loop::{PostToJs, Posted, Task, Taskable, task_tag};
 use bun_threading::Guarded;
 
 use super::seats::{self, Inbox};
@@ -66,6 +66,21 @@ impl Owner {
             return drop(self.vm.post::<T>(task));
         }
         drop(self.post_as(T::TAG, task, ConcurrentTask::create::<T>));
+    }
+
+    /// A finalizer runs on the VM of its object, but on whichever Thread is sweeping, or while all of them sleep.
+    /// If the owner has ended, any Thread runs the task: garbage alone must not start an heir, which nobody can join.
+    #[cold]
+    pub fn post_from_finalizer<T: Taskable>(&self, task: T::Payload) {
+        let vm = VirtualMachine::get();
+        if !vm.script_allowed() || !vm.owners.has_event_loop(self.id) {
+            vm.enqueue_task(Task::new::<T>(task));
+        } else if let Some(seat) = seats::ending_seat_of(self.id) {
+            // News would cut `close_what_is_left` short.
+            seats::enqueue_task(vm, seat, Task::new::<T>(task));
+        } else {
+            self.post::<T>(task);
+        }
     }
 
     /// Unless its VM is closed.

@@ -162,6 +162,38 @@ async function expectAllRefused(attempt) {
   assert.deepStrictEqual(allowed, []);
 }
 
+// Finalizers run on the Thread that collects, which either has an event loop or only blocks.
+async function onThreadBesideCollectors(run) {
+  for (const blocks of [false, true]) {
+    const state = { isDone: false };
+    const collector = onThread(async () => {
+      while (!Atomics.load(state, "isDone")) {
+        Bun.gc(true);
+        if (blocks) Atomics.wait(state, "isDone", false, 10);
+        else await Bun.sleep(10);
+      }
+    });
+    await onThread(run);
+    Atomics.store(state, "isDone", true);
+    await collector;
+  }
+}
+
+const neverSettles = () => new Promise(ignore);
+const abandonRewrite = input => new HTMLRewriter().on("a", { element: neverSettles }).transform(input);
+
+// Only this Thread and its heirs can cancel it.
+function unfinishedPage(didCancel) {
+  const target = new EventTarget();
+  const cancel = () => (target.dispatchEvent(new Event("a")), didCancel());
+  return new Response(new ReadableStream({ start: it => it.enqueue(Buffer.from("<a></a>")), cancel }));
+}
+
+// The end of the current Thread closes the connection.
+async function whileEnding(port, close) {
+  (await Bun.connect({ hostname: "127.0.0.1", port, socket: { data: ignore, close } })).unref();
+}
+
 const cases = {
   "a Thread cannot use the objects of its joiner": () =>
     expectAllRefused((make, use, end = ignore) =>
@@ -568,6 +600,68 @@ const cases = {
         assert.strictEqual(await text, "<a>b</a><a>b</a>");
       });
     }
+  },
+
+  async "an abandoned rewrite fails as its Thread after that has ended"() {
+    for (const chain of [page => page, page => new HTMLRewriter().transform(page)]) {
+      const [responses, state] = [[], { isCancelled: false }];
+      while (!state.isCancelled) {
+        await onThread(async () => {
+          responses.push(abandonRewrite(chain(unfinishedPage(() => (state.isCancelled = true)))));
+          await Bun.sleep(1);
+        });
+        await onThread(() => (Bun.gc(true), Bun.sleep(1)));
+      }
+    }
+  },
+
+  async "an abandoned rewrite fails on its own Thread"() {
+    await onThreadBesideCollectors(async () => {
+      const cancelled = Promise.withResolvers();
+      const response = abandonRewrite(unfinishedPage(() => cancelled.resolve(Thread.current.id)));
+      using keepAlive = setInterval(ignore, 1e6, response);
+      assert.strictEqual(await cancelled.promise, Thread.current.id);
+      await assert.rejects(response.text(), /will never settle/);
+    });
+  },
+
+  async "a server hears of an abandoned rewrite on its own Thread"() {
+    await onThreadBesideCollectors(async () => {
+      using server = Bun.serve({
+        port: 0,
+        fetch: () => abandonRewrite(new Response("<a></a>")),
+        error: () => Response.json(Thread.current.id),
+      });
+      assert.strictEqual(await (await fetch(server.url)).json(), Thread.current.id);
+    });
+  },
+
+  async "an abandoned rewrite does not interrupt the end of its Thread"() {
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: ignore } });
+    const [port, isEnding, hasCollected, state] = [server.port, barrier(2), barrier(2), {}];
+    const owner = onThread(async () => {
+      const element = () => (state.promise = neverSettles());
+      new HTMLRewriter().on("a", { element }).transform(new Response("<a></a>"));
+      await whileEnding(port, () => (isEnding(), hasCollected()));
+      const socket = net.connect(port, "127.0.0.1");
+      await once(socket, "connect");
+      quiet(socket.unref()).on("close", () => setTimeout(() => (state.hasFired = true), 20));
+    });
+    await onThread(() => (isEnding(), (state.promise = null), Bun.gc(true), hasCollected()));
+    await owner;
+    assert.ok(!state.hasFired);
+  },
+
+  async "an abandoned rewrite wakes its Thread while that ends"() {
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: ignore } });
+    const port = server.port;
+    const close = () => {
+      const cmd = isWindows ? ["ping", "-n", "100", "127.0.0.1"] : ["sleep", "100"];
+      const child = Bun.spawn(cmd, { stdio: ["ignore", "ignore", "ignore"] });
+      const text = abandonRewrite(new Response("<a></a>")).text();
+      text.catch(() => child.kill());
+    };
+    await onThreadBesideCollectors(() => whileEnding(port, close));
   },
 
   async "a download is aborted when its Thread ends"() {

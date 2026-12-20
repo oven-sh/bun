@@ -1206,6 +1206,7 @@ fn threads_end_without_closing(vm: &VirtualMachine) -> bool {
 /// listeners start, which is often a timer to connect again.
 fn close_what_is_left(vm: &VirtualMachine) {
     let _ending = vm.is_ending_js_thread.raise_for_scope();
+    let _counted = seats::count_as_ending();
     let steps: [fn(&VirtualMachine); 3] = [
         VirtualMachine::tick,
         // node:net emits `close` from one. The next step would wait for the timer of a listener.

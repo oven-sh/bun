@@ -172,7 +172,9 @@ test.skipIf(unsupported !== undefined || !(isLinux || isMacOS || isWindows))(
 // patchelf 0.15 then puts a page in front of the file, and a writable PT_LOAD of its own over that page for the ELF header, the
 // program headers and the path. The first PT_LOAD of the linker, with Bun's room for more program headers in it, begins a page into
 // the file. This writes the same file: no lane of CI has patchelf.
-const loaderPathInFront = (path: Buffer) => Buffer.concat([Buffer.from("/".repeat(40)), path]);
+const loaderPathInFront = (path: Buffer) => Buffer.concat([Buffer.alloc(40, "/"), path]);
+// Bun lets the program headers grow in the first 4096 bytes of the file, whatever the size of a page is.
+const sizeOfFront = 4096;
 
 function writeWithSegmentInFront(source: string, target: string, residue?: Buffer): number {
   const [PT_LOAD, PT_INTERP, PT_PHDR] = [1, 3, 6];
@@ -216,7 +218,7 @@ function writeWithSegmentInFront(source: string, target: string, residue?: Buffe
     inFront.writeUInt16LE(segments.length, 56);
     Buffer.concat(segments).copy(inFront, 64);
     path.copy(inFront, Number(pathAt));
-    residue?.copy(inFront, inFront.length - residue.length);
+    residue?.copy(inFront, sizeOfFront - residue.length);
     writeSync(to, inFront);
     const piece = Buffer.allocUnsafe(16 * 1024 * 1024);
     let length: number;
@@ -328,31 +330,34 @@ describe.skipIf(unsupported !== undefined || !isLinux || isHardened)(
       return { headers, loader };
     }
 
-    test("--aot gives the program segments of its own, and the program headers stay where they are", async () => {
-      sizeInFront();
-      const before = readLoaderPath(template);
-      expect(before.section).toEqual(before.segment);
-      const executable = await build("whole", template, "--aot");
-      expect(await run([executable], folder)).toEqual(ran);
+    test.concurrent(
+      "--aot gives the program segments of its own, and the program headers stay where they are",
+      async () => {
+        sizeInFront();
+        const before = readLoaderPath(template);
+        expect(before.section).toEqual(before.segment);
+        const executable = await build("whole", template, "--aot");
+        expect(await run([executable], folder)).toEqual(ran);
 
-      const { headers, loader } = expectTableInFront(executable);
-      expect(headers.filter(header => header.type === PT_BUN_PAYLOAD)).toHaveLength(1);
-      expect(headers.length).toBeGreaterThan(readElf64ProgramHeaders(template).length);
-      // The path is the same, and it made way for the headers.
-      expect(loader.path).toBe(before.path);
-      expect(loader.segment.offset).toBeGreaterThan(before.segment.offset);
+        const { headers, loader } = expectTableInFront(executable);
+        expect(headers.filter(header => header.type === PT_BUN_PAYLOAD)).toHaveLength(1);
+        expect(headers.length).toBeGreaterThan(readElf64ProgramHeaders(template).length);
+        // The path is the same, and it made way for the headers.
+        expect(loader.path).toBe(before.path);
+        expect(loader.segment.offset).toBeGreaterThan(before.segment.offset);
 
-      // The executable is a Bun with a segment in front as well.
-      const second = await build("second", executable, "--aot");
-      rmSync(executable);
-      expect(await run([second], folder)).toEqual(ran);
-      expect(expectTableInFront(second).loader).toEqual(loader);
-      rmSync(second);
-    });
+        // The executable is a Bun with a segment in front as well.
+        const second = await build("second", executable, "--aot");
+        rmSync(executable);
+        expect(await run([second], folder)).toEqual(ran);
+        expect(expectTableInFront(second).loader).toEqual(loader);
+        rmSync(second);
+      },
+    );
 
     // patchelf fills with X or Z what a path that it made shorter has left. No header names those bytes, so the page
     // is not known to be free: the table keeps its size. Bun's room lies behind the page, and the table does not go there.
-    test("where the page in front is not free, the program headers stay as they are", async () => {
+    test.concurrent("where the page in front is not free, the program headers stay as they are", async () => {
       const occupied = join(folder, "bun-with-occupied-segment-in-front");
       writeWithSegmentInFront(bun, occupied, Buffer.from("ZZZZZZZZ"));
       const count = readElf64ProgramHeaders(occupied).length;
@@ -365,7 +370,7 @@ describe.skipIf(unsupported !== undefined || !isLinux || isHardened)(
       rmSync(executable);
     });
 
-    test.skipIf(!canTrim).each([[["--trim"]], [["--aot", "--trim"]]])(
+    test.concurrent.skipIf(!canTrim).each([[["--trim"]], [["--aot", "--trim"]]])(
       "with %j the executable is as small as it is on Bun itself",
       async flags => {
         const name = flags.join("").replaceAll("-", "");

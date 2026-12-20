@@ -12225,6 +12225,35 @@ export const f = /** @type {Point} */ (new Point());
         expect(forEslint).toEqual(marked(text).filter(it => it !== "12:32 value" && it !== "15:47 value"));
       });
 
+      test("a member of a union is compared with the members of the union that's expected", async () => {
+        const text = `class Point { x = 0 }
+class Other { y = 0 }
+class Third { x = 0 }
+declare const plain: { x: number };
+declare const either: Point | Other;
+declare const mixed: Point | { x: number };
+declare const third: Third | Other;
+declare function draw(shape: Point | Other | undefined): void;
+draw(either);
+draw(plain); // 6 value
+draw(mixed); // 6 value
+draw(third); // 6 value
+draw(undefined);
+export function generic<T extends { x: number }>(value: T, more: T | Other) {
+  const a: T | Point = value; // 24 value
+  const b: T | Other | Point = more; // 32 value
+  const c: T | Other = more;
+  return [a, b, c];
+}
+`;
+        const files = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: strict }),
+          ".oxlintrc.json": oxlintrc,
+          "a.ts": text,
+        };
+        expect(await kinds(files, "a.ts", "--type-aware")).toEqual(marked(text));
+      });
+
       // typescript-eslint 8.76.0 does the same: what the subclass extends is an intersection, which isn't a class.
       test("an instance of a class that extends a mixin is reported", async () => {
         const text = `class Model { id = 0 }

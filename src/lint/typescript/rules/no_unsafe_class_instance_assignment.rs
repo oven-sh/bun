@@ -4,6 +4,7 @@ use bun_lint::types::tsutils::{
 };
 use bun_lint::types::utils::matches_type_or_base_type;
 use bun_lint::types::{IdMap, IdSet, IndexKind, ObjectFlags, Type, TypeFlags};
+use rustc_hash::FxHashMap;
 
 /// Disallow assigning non-instance values to class instance typed locations.
 pub struct NoUnsafeClassInstanceAssignment;
@@ -28,6 +29,10 @@ pub struct State<'a> {
     /// Caches [`ClassSearch::contains_class`] of a type. `None` for an infinite type. Most sites expect a type without a
     /// class, and few distinct ones.
     expects_class: IdMap<Type<'a>, Option<bool>>,
+    /// Caches [`find_violation`] of a site's type and the type that's expected there, for a literal and for anything
+    /// else. Comparing two unions takes a question to the type checker per pair of their members, and code that passes
+    /// one such union around has many sites with the same two types.
+    violations: FxHashMap<(Type<'a>, Type<'a>, bool), Option<Type<'a>>>,
     /// The comparisons in progress, outermost first. A recursive type would otherwise be compared with itself endlessly.
     active_comparisons: Vec<(Type<'a>, Type<'a>)>,
     /// True if a type at the site being checked turned out to be infinite. Nothing is reported for the site then.
@@ -150,6 +155,14 @@ fn is_instance_of<'a>(source: Type<'a>, class_type: Type<'a>) -> bool {
     })
 }
 
+/// True if `target` is a union with the member `source`. Such a value violates nothing: it's compared with that member
+/// too, and a type doesn't violate itself.
+fn is_member_of_union<'a>(source: Type<'a>, target: Type<'a>) -> bool {
+    target.is_union()
+        && !source.has_flags(TypeFlags::INSTANTIABLE)
+        && target.types().contains(source)
+}
+
 /// Returns the class that `target` expects an instance of and `source` isn't one of.
 fn find_violation<'a>(
     cx: &mut Context<'a>,
@@ -164,6 +177,7 @@ fn find_violation<'a>(
     let resolved_target = resolve_constraint(target)?;
     if resolved_source == resolved_target
         || resolved_source.has_flags(TypeFlags::ANY | TypeFlags::UNKNOWN | TypeFlags::NEVER)
+        || is_member_of_union(resolved_source, resolved_target)
         || !expects_class(cx, resolved_target)
         || cx
             .state
@@ -195,7 +209,9 @@ fn find_resolved_violation<'a>(
         return resolved_source
             .types()
             .iter()
-            .filter(|part| part.is_assignable_to(resolved_target))
+            .filter(|&part| {
+                !is_member_of_union(part, resolved_target) && part.is_assignable_to(resolved_target)
+            })
             .find_map(|part| find_violation(cx, part, resolved_target, shallow));
     }
 
@@ -283,10 +299,17 @@ fn check_types<'a>(
         return;
     }
     let is_literal = matches!(literal, Some(ExprTag::Object | ExprTag::Array));
-    let violation = find_violation(cx, source(), contextual_type, is_literal);
-    if let Some(violation) = violation
-        && !cx.state.is_infinite
-    {
+    let key = (source(), contextual_type, is_literal);
+    let violation = match cx.state.violations.get(&key) {
+        Some(&known) => known,
+        None => {
+            let found = find_violation(cx, key.0, contextual_type, is_literal);
+            let found = found.filter(|_| !cx.state.is_infinite);
+            cx.state.violations.insert(key, found);
+            found
+        }
+    };
+    if let Some(violation) = violation {
         let message = match literal {
             Some(ExprTag::Object) => OBJECT_LITERAL,
             _ => NON_INSTANCE,

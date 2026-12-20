@@ -767,6 +767,25 @@ export {};
     exitCode: reports,
   })),
 
+  // ── quadratic time per place ── Two unions were compared member by member with the type checker, again at every
+  // place that had the same two. The nodes of a syntax tree are such a union, and they're passed around everywhere.
+  {
+    name: "no-unsafe-class-instance-assignment with a union of 400 classes that's passed on 2,000 times",
+    file: "a.ts",
+    text: () =>
+      "class Base { start = 0; end = 0; parent?: Base; }\n" +
+      seq(400, i => `class N${i} extends Base { children: Base[] = []; }\n`) +
+      "class Extra extends Base { children: Base[] = []; }\n" +
+      `type Node = ${seq(400, i => `N${i}`, " | ")};\n` +
+      "declare const node: Node;\ndeclare function visit(node: Node | Extra): void;\n" +
+      rep("visit(node);\n", 2_000),
+    rules: { "typescript/no-unsafe-class-instance-assignment": "error" },
+    args: typed,
+    compilerOptions: { strict: true },
+    reports: {},
+    exitCode: 0,
+  },
+
   // ── the type checker runs out of stack while answering a rule's query, with no file checked before it's linted ──
   {
     name: "3,000 nested generic calls: reports the promise, or warns that the type checker ran out of stack",

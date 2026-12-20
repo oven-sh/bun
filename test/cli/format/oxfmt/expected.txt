@@ -112,6 +112,8 @@ FAIL oxfmt graphql/graphql/comments-inside-node-spans.graphql { printWidth: 80 }
 FAIL oxfmt graphql/graphql/comments-inside-node-spans.graphql { printWidth: 100 }
 FAIL oxfmt graphql/graphql/string-escapes.graphql { printWidth: 80 }
 FAIL oxfmt graphql/graphql/string-escapes.graphql { printWidth: 100 }
+FAIL prettier js/comments/arrow.js { printWidth: 80 }
+FAIL prettier js/comments/arrow.js { printWidth: 100 }
 FAIL oxfmt js/comments/arrow.js { printWidth: 80 }
 FAIL oxfmt js/comments/arrow.js { printWidth: 100 }
 FAIL oxfmt js/comments/empty-statement-head.js { printWidth: 80 }
@@ -199,5 +201,5 @@ FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseW
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "always" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseWrap: "never" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "never" }
-as Prettier prints them: 1524/1570
+as Prettier prints them: 1522/1570
 as oxfmt prints them, in its flavor: 1343/1498

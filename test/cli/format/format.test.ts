@@ -1342,6 +1342,36 @@ describe.concurrent("bun fmt", () => {
       ],
     ],
     [
+      "Prettier 3.9.9 writes a trailing comma after both of two nested arrow functions with line comments",
+      {},
+      [
+        [
+          "js",
+          "foo((a) => // b\n(c) => // d\n(e) => { f; });\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    (e) => {\n      f;\n    },\n);\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    (e) => {\n      f;\n    },,\n);\n",
+        ],
+        [
+          "js",
+          "foo((a) => // b\n(c) => // d\n[e, f]);\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    [e, f],\n);\n",
+          "foo((a) =>\n  // b\n  (c) =>\n    // d\n    [e, f],,\n);\n",
+        ],
+        [
+          "js",
+          "foo(() => // a\n(...b) => (c) => // d\ne => f => () => [g, g]);\n",
+          "foo(() =>\n  // a\n  (...b) => (c) =>\n    // d\n    (e) => (f) => () => [g, g],\n);\n",
+          "foo(() =>\n  // a\n  (...b) => (c) =>\n    // d\n    (e) => (f) => () => [g, g],\n  ,\n);\n",
+        ],
+        [
+          "js",
+          "foo(a, ({ b }) => // c\n() => // d\n() => ({ e }));\n",
+          "foo(a, ({ b }) =>\n  // c\n  () =>\n    // d\n    () => ({ e }),\n);\n",
+          "foo(a, ({ b }) =>\n  // c\n  () =>\n    // d\n    () => ({ e }),,\n);\n",
+        ],
+      ],
+    ],
+    [
       "Prettier 3.9.9 cuts off a multi-line comment after a multi-line string",
       {},
       [

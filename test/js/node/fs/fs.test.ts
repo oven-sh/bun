@@ -4159,7 +4159,9 @@ describe("rm", () => {
     }
   });
 
-  it.concurrent.each([true, false])("rm('..') ends if the working directory exists: %j", async exists => {
+  // Windows refuses to remove the working directory of a process.
+  const parentCases = isWindows ? [true] : [true, false];
+  it.concurrent.each(parentCases)("rm('..') ends if the working directory exists: %j", async exists => {
     using dir = tempDir("rm-parent", { "a/b/parent/here/1.txt": "", "a/b/parent/c/2.txt": "" });
     await using proc = Bun.spawn({
       cmd: [

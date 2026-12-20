@@ -8812,6 +8812,16 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       );
     });
 
+    // For the type checker the `@typedef` is a statement of its own.
+    test("one-var joins a declaration that has a JSDoc type in it, in a file with types", async () => {
+      const rules = `"one-var" = "error"\n"typescript/use-unknown-in-catch-callback-variable" = "error"\n`;
+      const text = (middle: string) =>
+        `const a = require("a");\nconst b = require("b"),\n  c = 1${middle} d = 2,\n  /** @typedef {object} T */\n  e = 3;\n`;
+      const all = { "bunfig.toml": `[lint.rules]\n${rules}`, "package.json": "{}", "a.js": text(";\nconst") };
+      const result = await lint(all, ["--fix", "a.js"], { reads: ["a.js"] });
+      expect(result.files["a.js"]).toBe(text(",\n"));
+    });
+
     describe("holds a fix back where it changes the program", () => {
       const holds = async (rule: string, oxlintOnly: boolean, name: string, rows: string[][]) => {
         const [plugin] = rule.split("/");

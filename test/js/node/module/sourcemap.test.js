@@ -308,6 +308,20 @@ test("SourceMap reads every base64 digit, and any other character as a zero", ()
 });
 
 test.each([
+  ["a Latin-1 character", "AA\u00e9C"],
+  ["a character whose low byte is a digit", "AA\u0143C"],
+  ["a character whose low byte is a separator", "A\u4e2c\u4e3bC"],
+  ["a lone surrogate", "AA\ud83dC"],
+  ["a surrogate pair", "A\u{1f600}C"],
+])("SourceMap reads %s as one zero for each code unit", (_, segment) => {
+  const map = new SourceMap({ sources: ["a.js"], mappings: `${segment},CACA;` });
+  expect([map.findEntry(0, 0), map.findEntry(0, 1)]).toEqual([
+    { generatedLine: 0, generatedColumn: 0, originalSource: "a.js", originalLine: 0, originalColumn: 1 },
+    { generatedLine: 0, generatedColumn: 1, originalSource: "a.js", originalLine: 1, originalColumn: 1 },
+  ]);
+});
+
+test.each([
   ["in order", "AAAA,EACA,EACA;", [0, 1, 2]],
   ["out of order at the start", "EAAA,FACA,IACA;", [1, 0, 2]],
   ["out of order at the end", "AAAA,IACA,FACA;", [0, 2, 1]],

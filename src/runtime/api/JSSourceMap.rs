@@ -223,11 +223,17 @@ fn parse_map(
         return Ok(());
     }
     let mappings = mappings.to_bun_string(global)?;
-    let mappings = mappings.to_utf8();
-    let mut mappings = Mappings {
-        text: mappings.slice(),
-        position: 0,
+    let narrowed: Vec<u8>;
+    let text = if mappings.is_utf16() {
+        // Each code unit is one digit, and `u8::MAX` is not in the alphabet.
+        narrowed = (mappings.utf16().iter())
+            .map(|&unit| u8::try_from(unit).unwrap_or(u8::MAX))
+            .collect();
+        &narrowed
+    } else {
+        mappings.latin1()
     };
+    let mut mappings = Mappings { text, position: 0 };
     // The count is too high for malformed text.
     const MAX_RESERVED_ENTRIES: usize = 1 << 20;
     entries.reserve(mappings.count_segments().min(MAX_RESERVED_ENTRIES));

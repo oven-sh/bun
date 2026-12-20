@@ -45,21 +45,41 @@ test("fetch with many headers does not crash", async () => {
   expect(customCount).toBe(300);
 });
 
-test("fetch with exactly 250 custom headers sends all of them", async () => {
+// The request head holds 256 headers without an allocation. fetch() adds at most 7 of its own:
+// Connection, User-Agent, Accept, Accept-Language, Host, Accept-Encoding, and Content-Length for a body.
+// So 249 custom headers and a body fill it exactly, and one more header is the first that does not fit.
+test.each([
+  ["GET", 249],
+  ["GET", 250],
+  ["POST", 248],
+  ["POST", 249],
+  ["POST", 250],
+] as const)("%s with %d custom headers sends all of them and every default", async (method, count) => {
   await using server = makeRawHttpServer().listen(0);
   await once(server, "listening");
-  const port = (server.address() as any).port;
+  const port = (server.address() as AddressInfo).port;
 
-  const headers = new Headers();
-  for (let i = 0; i < 250; i++) {
-    headers.set(`x-h-${i}`, `v${i}`);
-  }
-
-  const res = await fetch(`http://127.0.0.1:${port}/test`, { headers });
+  const custom = Array.from({ length: count }, (_, i) => [`x-h-${String(i).padStart(4, "0")}`, `v${i}`]);
+  const body = method === "POST" ? "x" : undefined;
+  const res = await fetch(`http://127.0.0.1:${port}/test`, { method, body, headers: custom });
   expect(res.status).toBe(200);
 
-  const { customCount } = (await res.json()) as any;
-  expect(customCount).toBe(250);
+  const { headerLines } = (await res.json()) as { headerLines: string[] };
+  expect({
+    custom: headerLines.slice(0, count),
+    defaults: headerLines.slice(count).map(line => line.slice(0, line.indexOf(":"))),
+  }).toEqual({
+    custom: custom.map(([name, value]) => `${name}: ${value}`),
+    defaults: [
+      "Connection",
+      "User-Agent",
+      "Accept",
+      "Accept-Language",
+      "Host",
+      "Accept-Encoding",
+      ...(body ? ["Content-Length"] : []),
+    ],
+  });
 });
 
 test("sends the user's Host, User-Agent and Accept after 251 other headers", async () => {

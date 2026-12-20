@@ -132,6 +132,8 @@ const response = await fetch("http://example.com", {
 });
 ```
 
+Bun sends `Accept-Language: *` when the request sets no `Accept-Language` header, as the Fetch standard says. To send another value, set the header.
+
 Bun sends credentials in the URL (`https://user:password@example.com/`) as a `Basic` `Authorization` header, unless the request sets an `Authorization` header itself. Node.js's `fetch` rejects such a URL instead. The `path` of a connection error leaves the credentials out.
 
 ### Response bodies
@@ -435,6 +437,7 @@ This prints the request and response headers to your terminal:
 [fetch] > Connection: keep-alive
 [fetch] > User-Agent: Bun/1.3.3
 [fetch] > Accept: */*
+[fetch] > Accept-Language: *
 [fetch] > Host: example.com
 [fetch] > Accept-Encoding: gzip, deflate, br, zstd
 

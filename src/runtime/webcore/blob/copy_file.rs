@@ -93,6 +93,37 @@ impl CopyFile {
         value
     }
 
+    /// On this thread, for the static tier.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn without_engine(
+        files: [PathOrFileDescriptor<'static>; 2],
+        [offset, max_length]: [SizeType; 2],
+        mkdirp: bool,
+        new_mode: Option<Mode>,
+    ) -> Result<SizeType, Box<SystemError>> {
+        use crate::webcore::blob::store::StoreExt as _;
+        // `Bun.stdout` and `Bun.stderr` know what they are.
+        let output = match files[0] {
+            PathOrFileDescriptor::Fd(fd) if matches!(fd.native(), 1 | 2) => Some(fd),
+            _ => None,
+        };
+        let status = output.and_then(|fd| bun_sys::fstat(fd).ok());
+        let [destination, source] =
+            files.map(|it| bun_core::handle_oom(Store::init_file(it, None)));
+        CopyFile {
+            destination_cached_mode: status.map_or(0, |it| it.st_mode as Mode),
+            destination_is_atty: output.is_some_and(bun_sys::isatty),
+            destination,
+            source,
+            offset,
+            max_length: max_length.min(MAX_SIZE),
+            mkdirp,
+            new_mode,
+            copied: Ok(0),
+        }
+        .copy()
+    }
+
     fn opens_destination(&self) -> bool {
         !self.destination.data.as_file().pathlike.is_fd()
     }

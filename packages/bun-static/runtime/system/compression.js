@@ -67,7 +67,12 @@ class Decompressor {
 
 const isBetween = (x, least, most) => x === undefined || (Number.isInteger(x) && x >= least && x <= most);
 function openWith(mode, options = {}, size) {
-  if (typeof options !== "object" || !options || options.windowBits !== undefined) return 0;
+  if (typeof options !== "object" || !options) return 0;
+  // Bun ignores it when it compresses.
+  if (
+    mode === GZIP || mode === DEFLATE_RAW ? !isBetween(options.windowBits, -15, 31) : options.windowBits !== undefined
+  )
+    return 0;
   const { level, memLevel, strategy, library = "zlib" } = options;
   if (library !== "zlib" && library !== "libdeflate") return 0;
   if (mode === ZSTD_ENCODE)
@@ -87,7 +92,7 @@ function withLibdeflate(mode, input, options) {
 }
 function atOnce(name, mode) {
   const f = (data, ...rest) => {
-    const input = typeof data === "string" ? Buffer.from(data) : $readableBytes(data);
+    const input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
     const packed = input && withLibdeflate(mode, input, rest[0]);
     if (packed) return new Uint8Array(packed.buffer);
     const id = input ? openWith(mode, rest[0], input.length) : 0;
@@ -99,7 +104,8 @@ function atOnce(name, mode) {
     };
     if (name.endsWith("Sync")) return finish($sys.codecWhole(id, input, 2 ** 28));
     return new Promise(resolve => {
-      if (input.length <= 4096) $prelude.soon(resolve, $sys.codecWhole(id, input, 2 ** 28));
+      // A short input can expand to any size.
+      if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(resolve, $sys.codecWhole(id, input, 2 ** 28));
       else
         require("./loop").inThread(
           x => resolve(typeof x === "number" ? undefined : x),

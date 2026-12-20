@@ -17,6 +17,9 @@ use super::static_codecs::Lent;
 use super::types::{
     Encoding, FileSystemFlags, Flavor, PathLike, PathOrFileDescriptor, StringOrBuffer,
 };
+use crate::api::glob;
+use crate::generated_bindgen::glob::GlobScanOptions;
+use crate::webcore::blob::{self, copy_file::CopyFile};
 
 #[repr(C)]
 struct Request {
@@ -135,6 +138,134 @@ fn path_of(bytes: &[u8]) -> Maybe<PathLike<'_>> {
     Ok(PathLike::borrowed(bytes))
 }
 
+fn wait_for_room(fd: Fd) -> Maybe<()> {
+    let mut event = libc::epoll_event {
+        events: libc::EPOLLOUT as u32,
+        u64: 0,
+    };
+    // SAFETY: there is one event, and the new descriptor is ours.
+    unsafe {
+        let epoll = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+        if epoll < 0 {
+            return Err(sys::Error::new(E::EMFILE, sys::Tag::epoll_ctl));
+        }
+        if libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, fd.native(), &raw mut event) == 0 {
+            libc::epoll_wait(epoll, &raw mut event, 1, -1);
+        }
+        libc::close(epoll);
+    }
+    Ok(())
+}
+
+/// `write_bytes_to_file_fast` if it must not wait, and otherwise `WriteFile`. Returns how much has been written.
+fn write_blob(
+    file: &PathOrFileDescriptor,
+    bytes: &[u8],
+    [waits, mut mkdirp, is_known_pipe]: [bool; 3],
+) -> Maybe<usize> {
+    let opened;
+    let (fd, path) = match file {
+        PathOrFileDescriptor::Fd(fd) => (*fd, None),
+        PathOrFileDescriptor::Path(path) => {
+            let (flag, mode) = if waits {
+                (sys::O::TRUNC, node_fs::DEFAULT_PERMISSION)
+            } else {
+                (0, 0o664)
+            };
+            let flags = flag | sys::O::WRONLY | sys::O::CREAT | sys::O::NONBLOCK | sys::O::CLOEXEC;
+            let open = || sys::File::open(&bun_paths::Path::from(path.slice()), flags, mode);
+            opened = blob::creating_parents(&mut mkdirp, path.slice(), open)?;
+            node_fs::note_opened_for_write(path.slice(), true);
+            (opened.fd(), Some(path))
+        }
+    };
+    if is_known_pipe {
+        wait_for_room(fd)?;
+    }
+    let mut count = 0;
+    while count < bytes.len() {
+        match sys::write(fd, &bytes[count..]) {
+            Ok(0) => break,
+            Ok(more) => count += more,
+            Err(error) if error.get_errno() != E::EAGAIN => return Err(error),
+            Err(_) if !waits => return Ok(count),
+            Err(_) => wait_for_room(fd)?,
+        }
+    }
+    if is_known_pipe {
+        wait_for_room(fd)?;
+    }
+    if path.is_some() && !waits {
+        let _ = sys::ftruncate(fd, count as i64);
+    }
+    Ok(count)
+}
+
+/// Replies with the count, or with the fields of the error. The source is a path or else a descriptor.
+fn copy_blob(
+    to: &PathOrFileDescriptor,
+    from: &[u8],
+    [fd, offset, limit, flags]: [f64; 4],
+    reply: &Reply,
+) {
+    // As in `writes.js`. The bits below are the mode.
+    const HAS_MODE: u32 = 0o1000;
+    const CREATES_PATH: u32 = 0o2000;
+    let named = |path: &[u8]| PathOrFileDescriptor::Path(PathLike::owned(path.to_vec()));
+    let files = [
+        match to {
+            PathOrFileDescriptor::Fd(fd) => PathOrFileDescriptor::Fd(*fd),
+            PathOrFileDescriptor::Path(path) => named(path.slice()),
+        },
+        if fd < 0.0 {
+            named(from)
+        } else {
+            PathOrFileDescriptor::Fd(Fd::from_native(fd as i32))
+        },
+    ];
+    let flags = flags as u32;
+    let mode = (flags & HAS_MODE != 0).then_some(flags & 0o777);
+    match CopyFile::without_engine(
+        files,
+        [offset as u64, limit as u64],
+        flags & CREATES_PATH != 0,
+        mode,
+    ) {
+        Ok(count) => reply.integer(count),
+        Err(error) => {
+            reply.number(error.errno.into());
+            reply.number(error.fd.into());
+            for text in [&error.message, &error.code, &error.path, &error.syscall] {
+                reply.text(text);
+            }
+        }
+    }
+}
+
+/// Replies with the paths and 1, or with nothing for the engine. The first `size` bytes of `texts` are the pattern, and the rest is the current directory.
+fn scan(cwd: &[u8], texts: &[u8], size: usize, flags: u32, reply: &Reply) -> Maybe<()> {
+    // As in `globs.js`.
+    let [
+        only_files,
+        throw_error_on_broken_symlink,
+        follow_symlinks,
+        absolute,
+        dot,
+    ] = [1, 2, 4, 8, 16].map(|bit| flags & bit != 0);
+    let options = GlobScanOptions {
+        only_files,
+        throw_error_on_broken_symlink,
+        follow_symlinks,
+        absolute,
+        dot,
+        cwd: None,
+    };
+    let (pattern, current) = texts.split_at(size);
+    let result =
+        glob::scan_without_engine([pattern, cwd, current], &options, &mut |it| reply.utf8(it));
+    result.map_or(Ok(()), |it| it.map(|()| reply.integer(1)))
+}
+
 #[rustfmt::skip]
 fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
     const SYNC: Flavor = Flavor::Sync;
@@ -168,6 +299,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
         b"chown" => fs.chown(&args::Chown { path, uid, gid }, SYNC)?,
         b"close" => fs.close(&args::Close { fd }, SYNC)?,
         b"copyFile" => fs.copy_file(&args::CopyFile { src: path, dest: path_of(other)?, mode: constants::Copyfile::from_raw(a as i32) }, SYNC)?,
+        b"copyBlob" => copy_blob(&file(path), path_of(other)?.slice(), request.numbers, reply),
         b"cp" => {
             let flags = args::CpFlags { recursive: a != 0.0, error_on_exist: b != 0.0, force: c != 0.0 };
             fs.cp(&args::Cp { src: path, dest: path_of(other)?, flags }, SYNC)?;
@@ -180,6 +312,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
         b"fsync" => fs.fsync(&args::Fsync { fd }, SYNC)?,
         b"ftruncate" => fs.ftruncate(&args::FTruncate { fd, len: Some(a as u64) }, SYNC)?,
         b"futimes" => fs.futimes(&args::Futimes { fd, atime, mtime }, SYNC)?,
+        b"glob" => scan(path.slice(), other, a as usize, b as u32, reply)?,
         b"lchown" => fs.lchown(&args::Chown { path, uid, gid }, SYNC)?,
         b"link" => fs.link(&args::Link { old_path: path, new_path: path_of(other)? }, SYNC)?,
         b"lstat" => reply.found(fs.lstat(&stat(path), SYNC)?),
@@ -219,6 +352,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             let args = args::Write::of_bytes(fd, rest.get(..b as usize).unwrap_or(rest), (c >= 0.0).then_some(c as i64));
             reply.integer(fs.write(&args, SYNC)?.bytes_written);
         }
+        b"writeBlob" => reply.integer(write_blob(&file(path), other, [a, b, c].map(|it| it != 0.0))? as u64),
         b"writeFile" => fs.write_file(&contents(path), SYNC)?,
         _ => return Err(sys::Error::from_code(E::ENOSYS, sys::Tag::open)),
     }
@@ -244,6 +378,28 @@ extern "C" fn Bun__StaticFiles__prepare(is_embedded: bool) {
         let _ = bun_standalone_graph::Graph::from_executable();
     }
     node_fs::move_waiting_descriptors();
+}
+
+#[repr(C)]
+struct EmbeddedBytes(*const u8, usize);
+
+/// The contents of an embedded file, for `static_tier/webassembly.h`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWasm__file(path: Lent<u8>, found: &mut EmbeddedBytes) {
+    let graph = bun_standalone_graph::Graph::from_executable().and_then(Result::ok);
+    if let Some(file) = graph.and_then(|graph| graph.find_ref(path.get())) {
+        let contents = file.contents();
+        *found = EmbeddedBytes(contents.as_ptr(), contents.len());
+    }
+}
+
+/// The image of the engine's program, which has the code of its WebAssembly modules.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWasm__image(found: &mut EmbeddedBytes) {
+    let graph = bun_standalone_graph::Graph::from_executable().and_then(Result::ok);
+    if let Some(program) = graph.and_then(|graph| graph.compiled_program.as_ref()) {
+        *found = EmbeddedBytes(program.image.as_ptr(), program.image.len());
+    }
 }
 
 /// Whether the executable has no say about the path, for `static_tier/files.h`.

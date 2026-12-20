@@ -16,6 +16,10 @@ class Handle {
   #fullSteps = 0;
   /** More input than this goes to a thread. */
   #quickLength;
+  /** The input of a step that has filled its room, with its bytes. */
+  #unfinished;
+  /** The same for a huge input: that, a position, and what has been copied from there. */
+  #rest;
   constructor(mode) {
     this.mode = mode;
     this.#quickLength =
@@ -25,7 +29,12 @@ class Handle {
     if (!(state instanceof Uint32Array)) throw $ERR_INVALID_ARG_TYPE("writeState", "Uint32Array", state);
     this.#release();
     [this.#state, this.#callback, this.#context] = [state, callback, $sys.context()];
-    this.#id = $sys.codecOpen(this.mode, parameters, size, $readableBytes(dictionary));
+    this.#id = $sys.codecOpen(
+      this.mode,
+      $prelude.isHost(parameters) ? $readableBytes(parameters) : parameters,
+      size,
+      $steadyBytes(dictionary) ?? $hugeBytes(dictionary),
+    );
     if (this.#id) this.#token = tokenFor(this.#id);
     return !!this.#id;
   }
@@ -59,32 +68,63 @@ class Handle {
   #checkIdle() {
     if (this.#isBusy) throw $ERR_INVALID_STATE("Write already in progress");
   }
+  #isHuge(input) {
+    return $prelude.isHost(input) && (this.#rest?.[0] === input || $hugeBytes(input));
+  }
+  /** A step over bytes that only the engine has room for, as several over copies. Yields their arguments, and returns its result. */
+  *#inPieces(flush, input, from, count, out, at, room) {
+    let piece = this.#rest?.[0] === input && this.#rest[1] === from ? this.#rest[2].subarray(0, count) : undefined;
+    for (this.#rest = undefined; ;) {
+      if (!piece?.length) piece = $readableBytes($hugeBytes(input).subarray(from, from + Math.min(count, 2 ** 24)));
+      const result = yield [count > piece.length ? 0 : flush, piece, 0, piece.length, out, at, room];
+      if (result?.length !== 2) return result;
+      const [roomLeft, read] = [result[0], piece.length - result[1]];
+      [piece, from, count] = [piece.subarray(read), from + read, count - read];
+      if (!roomLeft) this.#rest = [input, from, piece];
+      if (!roomLeft || piece.length || !count || this.#isClosed) return [roomLeft, count];
+      [at, room] = [at + room - roomLeft, roomLeft];
+    }
+  }
   writeSync(flush, input, from, count, out, at, room) {
     this.#checkIdle();
-    this.#record($sys.codecStep(this.#id, flush, $readableBytes(input), from, count, out, at, room));
+    if (this.#isHuge(input)) {
+      const steps = this.#inPieces(flush, input, from, count, out, at, room);
+      let step = steps.next();
+      while (!step.done) step = steps.next($sys.codecStep(this.#id, ...step.value));
+      return void this.#record(step.value);
+    }
+    const bytes = this.#unfinished?.[0] === input && input ? this.#unfinished[1] : $steadyBytes(input);
+    const result = $sys.codecStep(this.#id, flush, bytes, from, count, out, at, room);
+    this.#unfinished = bytes !== input && result?.[0] === 0 ? [input, bytes] : undefined;
+    this.#record(result);
   }
   write(flush, input, from, count, out, at, room) {
     this.#checkIdle();
-    const bytes = $readableBytes(input);
+    if (this.#isHuge(input)) return this.#goOn(this.#inPieces(flush, input, from, count, out, at, room));
+    const bytes = $steadyBytes(input);
     // The next step need not copy them again.
-    if (this.buffer === input && $prelude.isHost(input)) this.buffer = bytes;
+    if (this.buffer === input) this.buffer = bytes;
     const args = [flush, bytes, from, count, out, at, room];
     const isQuick = count <= this.#quickLength && room <= 2 ** 20;
     const use = result => this.#record(result) && this.#callback();
     this.#answer(use, isQuick, isQuick && $sys.codecStep(this.#id, ...args), $sys.codecStep, ...args);
   }
+  #goOn(steps, result) {
+    const { done, value } = steps.next(result);
+    if (!done) this.#answer(next => this.#goOn(steps, next), false, undefined, $sys.codecStep, ...value);
+    else if (this.#record(value)) this.#callback();
+  }
   writeAllSync(input, most) {
-    const result = $sys.codecWhole(
-      this.#id,
-      typeof input === "string" ? Buffer.from(input) : $readableBytes(input),
-      most,
-    );
+    const isHuge = typeof input === "string" ? $isHugeText(input) : $hugeBytes(input);
+    const result =
+      !isHuge && $sys.codecWhole(this.#id, typeof input === "string" ? Buffer.from(input) : $steadyBytes(input), most);
     this.#release();
     this.#context = undefined;
     if (result && result[0].length <= most) return result[0];
   }
   writeAll(input, limit, callback) {
-    const bytes = $readableBytes(input);
+    if ($hugeBytes(input)) return false;
+    const bytes = $steadyBytes(input);
     const isQuick = bytes.length <= this.#quickLength;
     const most = Math.min(limit, isQuick ? 2 ** 20 : Infinity);
     const use = result => callback.call(this, result?.[0], bytes.length - result?.[1]);
@@ -130,7 +170,10 @@ $provide("node_zlib_binding.bind.ts:NativeZlib", NativeZlib);
 $provide("node_zlib_binding.bind.ts:NativeBrotli", NativeBrotli);
 $provide("node_zlib_binding.bind.ts:NativeZstd", NativeZstd);
 $provide("node_zlib_binding.bind.ts:crc32", function crc32(data, value = 0) {
-  const bytes = typeof data === "string" ? Buffer.from(data) : ArrayBuffer.isView(data) && $readableBytes(data);
+  const bytes =
+    typeof data === "string"
+      ? !$isHugeText(data) && Buffer.from(data)
+      : ArrayBuffer.isView(data) && $readableBytes(data);
   return bytes && typeof value === "number" && value >>> 0 === value
     ? $sys.codecChecksum(bytes, value)
     : realBinding("crc32")(data, value);

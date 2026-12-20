@@ -118,11 +118,16 @@ enum Use { Name,
     Part,
     Whole,
     Waiting };
+// With one of those: the call may free the blocks of its file, always or if that has no name left. That takes time for each.
+constexpr int Freeing = 8, Closing = 16;
 static bool mayWaitAt(int fd, const char* path, int use)
 {
     struct statx s;
-    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE, &s))
+    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK, &s))
         return errno != ENOENT && errno != ENOTDIR;
+    if (s.stx_size > 4 << 20 && (use & Freeing || (use & Closing && !s.stx_nlink)))
+        return true;
+    use %= Freeing;
     auto isOn = [&](const std::vector<dev_t>& devices) { return std::ranges::count(devices, makedev(s.stx_dev_major, s.stx_dev_minor)); };
     if (S_ISLNK(s.stx_mode) || isOn(mounts().remote))
         return true;
@@ -132,7 +137,7 @@ static bool mayWaitAt(int fd, const char* path, int use)
 }
 static bool mayWait(const Argument& file, int use, bool onlyReads = false)
 {
-    if (use == Waiting || !mounts().isKnown)
+    if (use % Freeing == Waiting || !mounts().isKnown)
         return true;
     if (use < Opening && mounts().remote.empty())
         return false;
@@ -166,19 +171,63 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
     bool result = mayWaitAt(fd, "", use);
     return close(fd), result;
 }
-static bool fileIsAtHand(Argument path) { return !mayWait(path, Name, true); }
+
+// Nor may the calls add up, or go on once the disk has turned out to be slow.
+static struct InlineTime {
+    static constexpr Seconds burst = 10_ms, slow = 10_ms, maxPause = 5_s;
+    // To give a call to a thread would take this one about as long.
+    static constexpr Seconds handOver = 50_us;
+    MonotonicTime began, pausedUntil;
+    Seconds spent;
+
+    // A burst lasts until the loop delivers the reply to its first call.
+    bool begin(bool isFirst)
+    {
+        began = MonotonicTime::now();
+        if (isFirst)
+            spent = {};
+        return spent < burst && began >= pausedUntil;
+    }
+    void end()
+    {
+        auto now = MonotonicTime::now();
+        spent += std::max(now - began - handOver, 0_s);
+        if (now - began > slow)
+            pausedUntil = now + std::min((now - began) * 10, maxPause);
+    }
+} inlineTime;
+
+// If so, fileIsDone has to follow the call.
+static bool fileIsAtHand(Argument path, bool isFirst) { return inlineTime.begin(isFirst) && !mayWait(path, Name, true); }
+static void fileIsDone() { inlineTime.end(); }
+// As in files.js. It comes with the use.
+constexpr int First = 32;
 // Takes the use in front of the arguments of fileJob, and returns nothing if that has to be given to a thread.
 static Value fileTry(Arguments given)
 {
-    RELEASE_ASSERT(given.size() > 3);
-    int use = given[0].as<int>();
+    RELEASE_ASSERT(given.size() > 4);
+    int use = given[0].as<int>() & ~First;
     prepare(given[2]);
     auto name = given[1].text;
+    int flags = name == "readFile"_s || name == "open"_s || name == "writeFile"_s || name == "appendFile"_s ? given[4].as<int>() : 0;
     bool onlyReads = name == "stat"_s || name == "lstat"_s || name == "access"_s || name == "readdir"_s || name == "readlink"_s
-        || ((name == "readFile"_s || name == "open"_s) && given.size() > 4 && !(given[4].as<int>() & O_CREAT));
-    return mayWait(given[2], use, onlyReads) || (use == TwoNames && mayWait(given[3], use)) ? Value() : callNative(fileJob, given.subspan(1));
+        || ((name == "readFile"_s || name == "open"_s) && !(flags & O_CREAT));
+    bool frees = flags & O_TRUNC || name == "unlink"_s || name == "rm"_s || name == "writeBlob"_s || name.endsWith("truncate"_s);
+    if (!inlineTime.begin(given[0].as<int>() & First) || mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
+        || (use == TwoNames && mayWait(given[3], use | Freeing)))
+        return {};
+    Value reply = callNative(fileJob, given.subspan(1));
+    inlineTime.end();
+    return reply;
 }
 
+// Whether a read fails instead of waiting for more.
+static bool fileRefusesToWait(int fd)
+{
+    struct statx s;
+    int flags = fcntl(fd, F_GETFL);
+    return flags > 0 && flags & O_NONBLOCK && !syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_TYPE, &s) && (S_ISFIFO(s.stx_mode) || S_ISSOCK(s.stx_mode) || isatty(fd));
+}
 static int fileDuplicate(int fd)
 {
     return checked([&] { return fcntl(fd, F_DUPFD_CLOEXEC, 3); });
@@ -196,7 +245,7 @@ static void notifierRemove(int fd, int watch) { inotify_rm_watch(fd, watch); }
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileDuplicate),
+    static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileRefusesToWait), STATIC_NATIVE(fileDuplicate),
         STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove) };
     return natives;
 }

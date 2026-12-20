@@ -82,7 +82,7 @@ pub(crate) trait FileExt {
 /// `MimeType` from the path's extension, returning `None` for empty paths or
 /// unknown extensions.
 #[inline]
-fn mime_from_path_ext(sliced: &[u8]) -> Option<MimeType> {
+pub(crate) fn mime_from_path_ext(sliced: &[u8]) -> Option<MimeType> {
     if sliced.is_empty() {
         return None;
     }

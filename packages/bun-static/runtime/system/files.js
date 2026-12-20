@@ -15,7 +15,7 @@ function pathOf(x) {
   if (x instanceof String) return pathOf(`${x}`);
   if (x instanceof URL)
     return pathOf(x.href.startsWith("file:///") && !/%2f/i.test(x.pathname) ? Bun.fileURLToPath(x) : unusual());
-  const bytes = x instanceof Uint8Array && $readableBytes(x);
+  const bytes = x instanceof Uint8Array && $steadyBytes(x);
   return !bytes || bytes.includes(0) ? unusual() : bytes.length ? Buffer.from(bytes) : "";
 }
 const integer = (x, least, most = Infinity) => (Number.isSafeInteger(x) && x >= least && x <= most ? x : unusual());
@@ -25,6 +25,8 @@ const idOf = x => integer(x, -1, 2 ** 32 - 1);
 const modeOf = x => integer(typeof x === "string" && /^[0-7]+$/.test(x) ? parseInt(x, 8) : x, 0, 2 ** 32 - 1);
 const lengthOf = (x = 0) => Math.max(integer(x, -(2 ** 50), 2 ** 50), 0);
 const positionOf = x => (x == null || typeof x === "function" ? -1 : integer(x, -1, 2 ** 50));
+/** A write ignores any other. */
+const offsetOf = x => (Number.isSafeInteger(x) && x >= 0 ? positionOf(x) : -1);
 const booleanOf = (x, otherwise = false) => (x === undefined ? otherwise : typeof x === "boolean" ? x : unusual());
 // prettier-ignore
 const FLAGS = { __proto__: null, "r": 0, "r+": 2, "rs": 0o4010000, "rs+": 0o4010002, "w": 0o1101, "w+": 0o1102, "wx": 0o1301, "wx+": 0o1302,
@@ -45,12 +47,18 @@ function encodingOf(options, otherwise) {
   return typeof name === "string" && ENCODINGS.test(name) ? name.toLowerCase() : unusual();
 }
 const signalOf = x => (x == null ? undefined : x instanceof AbortSignal ? x : unusual());
+/** Only the engine has room for the largest buffers, and native code cannot see those. */
+const staticOnly = bytes => (!bytes || $prelude.isHost(bytes) ? unusual() : bytes);
 const dataOf = (x, encoding) =>
-  typeof x === "string" ? Buffer.from(x, encoding === "buffer" ? "utf8" : encoding) : ($readableBytes(x) ?? unusual());
+  staticOnly(
+    typeof x === "string"
+      ? !$isHugeText(x, encoding) && Buffer.from(x, encoding === "buffer" ? "utf8" : encoding)
+      : $readableBytes(x),
+  );
 /** The bytes themselves, and never a copy. */
 const targetOf = x => (!$prelude.isHost(x) && ArrayBuffer.isView(x) ? $readableBytes(x) : unusual());
 const viewsOf = (list, convert) =>
-  Array.isArray(list) ? Array.from(list, x => (ArrayBuffer.isView(x) ? convert(x) : unusual())) : unusual();
+  Array.isArray(list) ? Array.from(list, x => (ArrayBuffer.isView(x) && convert(x)) || unusual()) : unusual();
 const UTIME_NOW = 2 ** 30 - 1;
 /** Seconds and nanoseconds. */
 function timeOf(given) {
@@ -103,7 +111,9 @@ function write(file, data, options, usualFlag) {
   );
 }
 function remove(path, options = NO_OPTIONS) {
-  if (typeof options !== "object" || !options || Object.values(options).includes(undefined)) unusual();
+  if (typeof options !== "object" || !options) unusual();
+  if (["recursive", "force", "maxRetries", "retryDelay"].some(key => key in options && options[key] === undefined))
+    unusual();
   const { recursive, force, maxRetries = 0, retryDelay = 100 } = $optionsIn(options);
   const use = booleanOf(recursive) || maxRetries ? WAITING : NAME;
   return newCall(use, first, pathOf(path), undefined, recursive, booleanOf(force), fdOf(maxRetries), fdOf(retryDelay));
@@ -176,7 +186,8 @@ const OPERATIONS = {
   },
   readlink: findName,
   readv(fd, list, position) {
-    const views = viewsOf(list, targetOf);
+    // As IOV_MAX.
+    const views = viewsOf(list, targetOf).slice(0, 1024);
     const bytes = Buffer.allocUnsafe(
       integer(
         views.reduce((sum, view) => sum + view.length, 0),
@@ -184,9 +195,15 @@ const OPERATIONS = {
         2 ** 28,
       ),
     );
+    const places = views.map(view => [view.length, $prelude.followWasmBytes(view)]);
     return transfer(fd, bytes, 0, bytes.length, positionOf(position), ([count]) => {
       let at = 0;
-      for (const view of views) view.set(bytes.subarray(at, Math.min((at += view.length), count)));
+      places.forEach(([length, follow], n) => {
+        const piece = bytes.subarray(at, Math.min((at += length), count));
+        const view = follow ? follow() : views[n];
+        // It may have been detached meanwhile.
+        if (view.length) view.set(piece);
+      });
       return count;
     });
   },
@@ -216,14 +233,14 @@ const OPERATIONS = {
     const bytes = dataOf(data, isText && typeof count === "string" ? encodingOf(count, "utf8") : "utf8");
     // Bun ignores what comes behind an argument that is left out.
     if (isText || from == null || typeof from === "function")
-      return transfer(fd, bytes, 0, bytes.length, positionOf(from));
+      return transfer(fd, bytes, 0, bytes.length, offsetOf(from));
     if (count == null || typeof count === "function")
       return transfer(fd, bytes, integer(from, 0), bytes.length - from, -1);
-    return transfer(fd, bytes, from, integer(count, 0), positionOf(position));
+    return transfer(fd, bytes, from, integer(count, 0, 2 ** 31 - 1), offsetOf(position));
   },
   writeFile: (file, data, options) => write(file, data, options, "w"),
   writev(fd, list, position) {
-    const bytes = Buffer.concat(viewsOf(list, $readableBytes));
+    const bytes = staticOnly(Buffer.concat(viewsOf(list, $readableBytes)));
     return transfer(fd, bytes, 0, bytes.length || (list.length ? 0 : unusual()), positionOf(position));
   },
 };
@@ -233,7 +250,8 @@ const OPERATIONS = {
 const ENAMETOOLONG = -36;
 function errorOf(errno, [syscall, path, dest], call, key) {
   if (key === "readv" || key === "writev") syscall = call.c < 0 ? key : `p${key}`;
-  const error = require("./errors").systemError(errno, syscall, call?.shown ?? path, dest);
+  const fd = (syscall === "close" || syscall === "fdatasync") && typeof call?.file === "number" ? call.file : undefined;
+  const error = require("./errors").systemError(errno, syscall, call?.shown ?? path, dest, fd);
   // No call was made.
   if (errno === ENAMETOOLONG && Buffer.byteLength(path) >= 4096)
     (delete error.syscall, (error.message = error.message.slice(0, 4096)));
@@ -246,11 +264,24 @@ const abortError = signal => $makeAbortError(undefined, { cause: signal.reason }
 /** By file: how many changes threads are making. Later ones follow them there, or they would nearly always overtake. */
 const changing = new Map();
 const CHANGES = /^(write|append|f(data)?sync|f?truncate|close|rename|unlink)/;
+/** Who gets the first reply of the calls that have been made without a thread since the loop last came round. */
+let firstCallback;
+const FIRST = 32;
+function deliverFirst(reply) {
+  const callback = firstCallback;
+  firstCallback = undefined;
+  callback(reply);
+}
+const deliver = (callback, reply) =>
+  $prelude.soon(firstCallback ? callback : ((firstCallback = callback), deliverFirst), reply);
 /** Calls back with the reply, in a later turn. */
-function request(name, { use, file, other, a, b, c, d }, callback) {
+function request(name, call, callback) {
+  // A thread would hardly get there before what a FileSink has kept.
+  $flushFileSinks?.();
+  const { use, file, other, a, b, c, d } = call;
   const follows = changing.size && changing.has(file) && CHANGES.test(name);
-  const reply = !follows && $sys.fileTry(use, name, file, other, a, b, c, d);
-  if (reply) return $prelude.soon(callback, reply);
+  const reply = !follows && $sys.fileTry(firstCallback ? use : use | FIRST, name, file, other, a, b, c, d);
+  if (reply) return deliver(callback, reply);
   const changes = CHANGES.test(name) && changing.getOrInsert(file, { count: 0 });
   if (changes) changes.count++;
   function finish(reply) {
@@ -353,10 +384,12 @@ for (const [key, syscall, ask] of [
   const slowly = binding[key];
   binding[key] = (...args) => {
     const path = args[0];
-    const found = args[1] === undefined && typeof path === "string" && $sys.fileIsAtHand(path) && ask(path);
+    const isPlain = args[1] === undefined && typeof path === "string" && !$flushFileSinks;
+    const found = isPlain && $sys.fileIsAtHand(path, !firstCallback) && ask(path);
     if (!found) return slowly(...args);
+    $sys.fileIsDone();
     return new Promise((resolve, reject) =>
-      $prelude.soon(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve, found),
+      deliver(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve, found),
     );
   };
 }
@@ -392,6 +425,9 @@ const appenderTo = fd =>
 
 module.exports = {
   OPERATIONS,
+  WAITING,
+  newCall,
+  moving,
   binding,
   request,
   start,

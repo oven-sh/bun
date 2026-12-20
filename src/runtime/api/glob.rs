@@ -422,3 +422,33 @@ impl Glob {
         walker.matched_paths_to_js(heap).map_err(ScanError::Js)
     }
 }
+
+/// `scanSync` for the static tier, where the resolver may not know the `current` directory.
+/// `None` is an error that only the engine can word.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn scan_without_engine(
+    [pattern, cwd, current]: [&[u8]; 3],
+    options: &GlobScanOptions<'_>,
+    found: &mut dyn FnMut(&[u8]),
+) -> Option<bun_sys::Result<()>> {
+    let base = if options.absolute { current } else { b"" };
+    let joined = bun_paths::Path::join(&[base, cwd]);
+    let cwd = Some(match cwd {
+        _ if bun_paths::is_absolute(cwd) => cwd,
+        _ if cwd.is_empty() || joined.as_bytes().is_empty() => current,
+        _ => joined.as_bytes(),
+    });
+    let glob = Glob::constructor(bun_core::Utf8Bytes::Owned(pattern.to_vec()));
+    let argument = GlobScanArgument::Options(GlobScanOptions { cwd, ..*options });
+    let mut walker = glob.make_glob_walker(Some(argument), "scanSync").ok()?;
+    let result = walker.walk().ok()?;
+    let paths = match &walker {
+        AnyGlobWalker::Fs(walker) => &walker.matched_paths,
+        AnyGlobWalker::Standalone(walker) => &walker.matched_paths,
+    };
+    Some(result.map(|()| {
+        for path in paths.keys() {
+            found(path);
+        }
+    }))
+}

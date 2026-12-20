@@ -1,30 +1,179 @@
-// Bun.file and Bun.write. A member that is left to Blob.prototype gives the file to the engine, which has it from then on.
+// Bun.file, and how a Blob of a file is measured and read, as src/runtime/webcore/Blob.rs and FileReader.rs.
+// Spelled: \bBun\b|["']bun["']|openAsBlob
 
 const { OPERATIONS, binding, start, parsed, fileOf } = require("./files");
-const { readInEngine } = require("./interfaces");
-const { Blob, textOfBlob, writeWith } = require("./bodies");
+const { newType, typeOfScript, isString, Part } = require("./contents");
+const { UNKNOWN, blobOf, partOf, realBlobOf } = require("./blobs");
 const [CHUNK, WITHOUT_WAITING] = [2 ** 18, 0o4400];
+const [FIFO, DIRECTORY, REGULAR] = [1, 4, 8];
 
-function readError(error, file) {
-  if (error.code === "EISDIR")
-    Object.assign(error, { message: "Directories cannot be read like files", path: file, errno: 0 });
-  throw error;
+/** A file, and what has been seen of it. A Blob shares it with its slices and copies. */
+class Store {
+  /** The upper bits of the mode, once it has been measured. */
+  kind;
+  mode = 0;
+  /** Bun then prints the size of a slice. */
+  wasCloned = false;
+  size = UNKNOWN;
+  #time = UNKNOWN;
+  constructor(target) {
+    this.target = target;
+    this.isEmbedded = typeof target === "string" && target.startsWith("/$" + "bunfs/");
+  }
+  get path() {
+    return typeof this.target === "string" ? this.target : undefined;
+  }
+  get mime() {
+    return newType($sys.typeOfPath(this.path ?? ""));
+  }
+  /** As it is now. Undefined if that fails. */
+  status() {
+    const reply = $sys.fileCall(typeof this.target === "number" ? "fstat" : "stat", this.target, "", true);
+    if (!reply.pop()) return { kind: reply[2] >> 12, size: +reply[7], reply };
+  }
+  measure() {
+    const status = this.status();
+    if (!status) return;
+    [this.kind, this.mode] = [status.kind, +status.reply[2]];
+    this.size = status.kind === REGULAR || status.size > 0 ? status.size : UNKNOWN;
+    const time = status.reply[12] * 1000 + Math.floor(status.reply[13] / 1e6);
+    this.#time = time < 0 ? time + 2 ** 52 : time;
+  }
+  forgetTime() {
+    this.#time = UNKNOWN;
+  }
+  get lastModified() {
+    if (this.#time === UNKNOWN) this.measure();
+    return this.#time;
+  }
+  stat() {
+    return typeof this.target === "number" ? binding.fstat(this.target) : binding.stat(this.target);
+  }
+  /** Whether a second read would not get the same bytes. */
+  yieldsOnce() {
+    this.wasCloned = true;
+    const isDescriptor = typeof this.target === "number";
+    if (isDescriptor && this.kind === undefined) this.measure();
+    const kind = this.kind ?? this.status()?.kind;
+    return kind !== undefined && kind !== DIRECTORY && (isDescriptor || kind !== REGULAR);
+  }
 }
+
+/** The part of a file that a Blob stands for. */
+class Range {
+  from = 0;
+  /** Of a slice, or else what the file had when its size was asked for. */
+  size = UNKNOWN;
+  isSlice = false;
+  /** It is only a slice because it was a stream, which ends at the size that was asked for. */
+  endsLikeStream = false;
+  constructor(store) {
+    this.store = store;
+  }
+  copy() {
+    return Object.assign(new Range(this.store), this);
+  }
+  /** What a read gets. The limit is infinite if there is none. */
+  describe() {
+    const { isSlice, from, size } = this;
+    return {
+      target: this.store.target,
+      from: isSlice ? from : 0,
+      limit: isSlice && from + size < UNKNOWN ? size : Infinity,
+      isSlice,
+    };
+  }
+  narrow(from, size, isBounded) {
+    [this.from, this.size] = [this.from + from, size];
+    if (isBounded) [this.isSlice, this.endsLikeStream] = [this.from > 0 || size !== UNKNOWN, false];
+  }
+  /** Undefined unless it is a regular file. */
+  sizeOnDisk() {
+    const status = this.store.status();
+    if (status?.kind === REGULAR)
+      return this.isSlice ? Math.min(this.size, Math.max(status.size - this.from, 0)) : status.size;
+  }
+  isEmptyForGood() {
+    return !this.size && (this.isSlice || this.sizeOnDisk() === undefined);
+  }
+  #resolveSize() {
+    const { store } = this;
+    if (store.kind === undefined) store.measure();
+    if (store.kind === undefined) this.size = 0;
+    else if (store.size !== UNKNOWN) this.size = store.size - (this.from = Math.min(store.size, this.from));
+  }
+  /** The stream of a body ends where the file does now. */
+  forBody() {
+    const range = Object.assign(new Range(this.store), this);
+    if (this.isSlice) range.size = this.sizeOnDisk() || this.size;
+    else (range.#resolveSize(), (range.size = Math.min(range.size, this.size)));
+    return range;
+  }
+  askForSize() {
+    if (this.size === UNKNOWN) return (this.#resolveSize(), this.size === UNKNOWN ? Infinity : this.size);
+    if (!this.isSlice) return this.size;
+    const status = this.store.status();
+    if (status && status.kind !== REGULAR) return this.describe().limit;
+    return status ? Math.min(this.size, Math.max(status.size - this.from, 0)) : 0;
+  }
+  exists() {
+    const { store } = this;
+    if (this.size === UNKNOWN) this.#resolveSize();
+    else if (store.kind === undefined) store.measure();
+    return store.kind === REGULAR || store.kind === FIFO;
+  }
+  /** A promise of what the function makes of the bytes, which are its own. */
+  read(convert) {
+    const { target, from, limit, isSlice } = this.describe();
+    const fd = typeof target === "number" && $sys.fileRefusesToWait(target) ? $sys.fileDuplicate(target) : -1;
+    if (fd >= 0) return allOf(piecesOfPipe(fd, from, limit)).then(convert);
+    const call = { ...OPERATIONS.readFile(target), a: isSlice ? from : undefined, b: limit < Infinity ? limit : -1 };
+    // Only the engine has room for the largest.
+    call.convert = ([bytes]) => (bytes ? convert(bytes) : this.makeReal().bytes().then(convert));
+    const { promise, resolve, reject } = Promise.withResolvers();
+    this.store.forgetTime();
+    start("readPart", call, resolve, error => {
+      if (error?.code === "EISDIR")
+        Object.assign(error, { message: "Directories cannot be read like files", path: this.store.path, errno: 0 });
+      reject(error);
+    });
+    return promise;
+  }
+  readNow() {
+    const { target, from, limit } = this.describe();
+    if (!this.isSlice || this.store.isEmbedded) return binding.readFileSync(target).subarray(from, from + limit);
+    const call = OPERATIONS.readFile(target);
+    const reply = $sys.fileCall("readPart", target, call.other, from, limit < Infinity ? limit : -1);
+    return reply.pop() || !reply[0] ? binding.readFileSync(target).subarray(from, from + limit) : reply[0];
+  }
+  /** A file of the executable is in memory. */
+  load(part) {
+    if (this.store.status()?.kind !== REGULAR) return void (this.store.isEmbedded = false);
+    [part.bytes, part.name, part.range, part.typeWasSet] = [this.readNow(), part.shownName, undefined, true];
+    if (!this.isSlice) part.embeddedSize = part.bytes.length;
+  }
+  feed() {
+    return new FileFeed(this);
+  }
+  makeReal() {
+    return realBlobOf(partOfRange(this));
+  }
+}
+
 const closer = fd => () => $sys.fileCall("close", fd);
-/** The pieces of a file, from a descriptor that it closes. */
-function sourceOf(fd, stats, at, limit) {
-  const { Source } = require("./pipes");
-  if (stats.isDirectory()) throw ($sys.closeDescriptor(fd), require("./errors").systemError(-21, "fstat"));
-  if (!stats.isFile()) return new Source(fd);
+/** The pieces of a regular file, from a descriptor that it closes. */
+function piecesOfFile(fd, size, at, limit) {
   const guard = $prelude.whenUnused(closer(fd));
   let reading;
   const close = () => Promise.allSettled([reading]).then(() => (guard.release = void guard.release?.()));
+  /** Bun sees the end along with the last piece, so what is appended because of that piece is not read. */
+  const isAtEnd = count => count && count < CHUNK && at === size && binding.fstatSync(fd).size === size;
   function pull(callback) {
-    const bytes = Buffer.allocUnsafe(Math.min(Math.max(stats.size - at, 4096), CHUNK, limit));
+    const bytes = Buffer.allocUnsafe(Math.min(Math.max(size - at, 4096), CHUNK, limit));
     reading = binding.read(fd, bytes, 0, bytes.length, at).then(
       count => (
         (at = at === null ? at : at + count),
-        (limit -= count),
+        (limit = isAtEnd(count) ? 0 : limit - count),
         callback(count ? bytes.subarray(0, count) : (close(), null))
       ),
       error => (close(), callback(null, error)),
@@ -32,113 +181,100 @@ function sourceOf(fd, stats, at, limit) {
   }
   return { pull, close };
 }
-
-let pathOfWhole;
-class BunFile {
-  #file;
+/** The same of a pipe or a device. */
+function piecesOfPipe(fd, skipped, limit) {
+  const pipe = new (require("./pipes").Source)(fd);
+  function pull(callback) {
+    if (!limit) pipe.close();
+    if (!callback) return pipe.pull();
+    pipe.pull((bytes, error) => {
+      if (!bytes) return callback(bytes, error);
+      const kept = bytes.subarray(skipped, skipped + limit);
+      [skipped, limit] = [Math.max(skipped - bytes.length, 0), limit - kept.length];
+      kept.length ? callback(kept) : pull(callback);
+    });
+  }
+  return { pull, close: () => pipe.close(), waits: true };
+}
+function allOf({ pull, close }) {
+  const [chunks, { promise, resolve, reject }] = [[], Promise.withResolvers()];
+  pull(function take(bytes, error) {
+    if (bytes) return (chunks.push(bytes), $prelude.soon(pull, take));
+    (close(), error ? reject(error) : resolve(chunks));
+  });
+  return promise.then(require("./interfaces").joinBytes);
+}
+/** The feed of a stream. */
+class FileFeed {
+  #store;
   #from;
-  #limit;
-  /** Once Bun has read the size, its slices end there. */
-  #isMeasured = false;
-  /** A descriptor has only one. */
-  #stream;
-  constructor(file, from, limit) {
-    [this.#file, this.#from, this.#limit] = [file, from, limit];
-    $prelude.crossesAs(this, this.#makeReal);
+  #isSlice;
+  /** The most to read of a regular file, and of anything else. */
+  #size;
+  #sizeOfPipe;
+  constructor(range) {
+    const { store, size, isSlice } = range;
+    [this.#store, this.#from, this.#isSlice] = [store, isSlice ? range.from : 0, isSlice && !range.endsLikeStream];
+    this.#sizeOfPipe = isSlice || store.kind === REGULAR ? size : UNKNOWN;
+    this.#size = !isSlice && !size ? range.sizeOnDisk() || UNKNOWN : this.#sizeOfPipe;
   }
-  static {
-    pathOfWhole = o => #file in o && o.#from === undefined && o.#file;
+  /** A copy gets all of a file that has grown since its size was asked for. */
+  extendToEnd() {
+    if (!this.#isSlice && this.#size !== UNKNOWN) this.#size = Math.max(this.#size, this.#store.status()?.size ?? 0);
   }
-  #makeReal() {
-    const real = $inEngine("Bun.file")(this.#file);
-    if (this.#isMeasured && this.#from === undefined) Reflect.get(real, "size");
-    return this.#from === undefined ? real : real.slice(this.#from, this.#from + this.#limit);
+  readsOnce() {
+    return typeof this.#store.target === "number" || this.#store.yieldsOnce();
   }
-  #read() {
-    const call = { ...OPERATIONS.readFile(this.#file), a: this.#from, b: this.#limit < Infinity ? this.#limit : -1 };
-    // An embedded file comes whole.
-    const from = (this.name?.startsWith("/$" + "bunfs/") && this.#from) || 0;
-    call.convert = ([bytes]) => (bytes ? bytes.subarray(from, from + this.#limit) : super.bytes());
-    return new Promise((resolve, reject) => start("readPart", call, resolve, reject)).catch(error =>
-      readError(error, this.name),
-    );
+  #pieces() {
+    const [{ target }, from] = [this.#store, this.#from];
+    const fd = typeof target === "number" ? $sys.fileDuplicate(target) : binding.openSync(target, WITHOUT_WAITING);
+    if (fd < 0) throw Object.assign(require("./errors").systemError(fd, "dup"), { fd: target });
+    const stats = binding.fstatSync(fd);
+    if (stats.isDirectory()) throw ($sys.closeDescriptor(fd), require("./errors").systemError(-21, "fstat"));
+    if (!stats.isFile()) return piecesOfPipe(fd, stats.isCharacterDevice() ? 0 : from, this.#sizeOfPipe);
+    // Bun streams a descriptor from the start of its file, but the whole of stdin from where it is.
+    return piecesOfFile(fd, stats.size, target === 0 && !this.#isSlice ? null : Math.min(from, 2 ** 50), this.#size);
   }
-  /** Its mode and its size, which are 0 if it has none. */
-  #status() {
-    const reply = $sys.fileCall(typeof this.#file === "number" ? "fstat" : "stat", this.#file, "", true);
-    return reply.pop() ? [0, 0] : [reply[2], +reply[7]];
-  }
-  get name() {
-    return typeof this.#file === "string" ? this.#file : undefined;
-  }
-  get size() {
-    const [mode, size] = this.#status();
-    this.#isMeasured ||= size > 0;
-    return this.#from === undefined && (!mode || mode >> 12 === 8) ? size : readInEngine("Blob", "size", this);
-  }
-  async exists() {
-    const [mode, size] = this.#status();
-    this.#isMeasured ||= size > 0;
-    return [1, 8].includes(mode >> 12);
-  }
-  stat() {
-    return typeof this.#file === "number" ? binding.fstat(this.#file) : binding.stat(this.#file);
-  }
-  async bytes() {
-    return new Uint8Array(await this.#read());
-  }
-  async arrayBuffer() {
-    return new Uint8Array(await this.#read()).buffer;
-  }
-  async text() {
-    return textOfBlob(await this.#read());
-  }
-  async json() {
-    return new Blob([await this.text()]).json();
-  }
-  slice(...args) {
-    const [from = 0, to = Infinity] = args;
-    if (args.length > 2 || !args.every(x => Number.isSafeInteger(x) && x >= 0)) return super.slice(...args);
-    const end = this.#isMeasured && this.#from === undefined ? this.#status()[1] : this.#limit;
-    return new BunFile(this.#file, (this.#from ?? 0) + from, Math.max(Math.min(to, end) - from, 0));
-  }
-  write(data, options) {
-    return writeWith(data, source => super.write(source, options));
-  }
-  stream(...args) {
-    const [file, from, limit] = [this.#file, this.#from, this.#limit];
-    if (args.length || (from !== undefined && this.#status()[0] >> 12 !== 8)) return super.stream(...args);
-    if (this.#stream) return this.#stream;
-    let [source, rewinds] = [undefined, false];
-    async function open() {
-      const fd = typeof file === "number" ? $sys.fileDuplicate(file) : await binding.open(file, WITHOUT_WAITING);
-      if (fd < 0) throw require("./errors").systemError(fd, "dup");
-      return sourceOf(fd, binding.fstatSync(fd), from || (rewinds ? 0 : null), limit);
-    }
-    async function pull() {
-      const opened = await (source ??= open());
-      if (!state.lock) return;
-      const [bytes, error] = await new Promise(resolve => {
+  open(source) {
+    const pieces = this.#pieces();
+    source.limit = 0;
+    source.onCancel = async () => void (await pieces.close());
+    source.onPull = () =>
+      new Promise((resolve, reject) => {
         // Waiting for a pipe on behalf of no reader would keep the process alive.
-        if (opened.hold) state.onRelease = () => (opened.pull(), resolve([]));
-        opened.pull((...result) => resolve(result));
+        if (pieces.waits) source.onRelease = () => (pieces.pull(), resolve());
+        pieces.pull((bytes, error) => {
+          if (error) return reject(error);
+          resolve(bytes ? source.enqueue(require("./contents").valueOfBytes(bytes, "bytes", true)) : source.close());
+        });
       });
-      if (error) throw error;
-      if (bytes !== undefined) bytes ? state.enqueue(new Uint8Array(bytes)) : state.close();
-    }
-    const { Source, streamOf } = require("./readable");
-    const state = new Source(pull, async () => void (await (await source)?.close()), 0).start();
-    if (typeof file !== "number") {
-      // A pipe or a device cannot be read a second time.
-      state.file = () => ([0, 4, 8].includes(this.#status()[0] >> 12) ? new BunFile(file, from, limit) : undefined);
-      return streamOf(state);
-    }
-    // Bun streams a descriptor from the start of its file, but reads a body, and the whole of stdin, from where it is.
-    state.onLock = isOfBody => (rewinds = !isOfBody && (file !== 0 || from !== undefined));
-    return (this.#stream = streamOf(state));
+    source.start();
+  }
+  cancel() {}
+  #range() {
+    const range = new Range(this.#store);
+    [range.from, range.size, range.isSlice] = [this.#from, this.#sizeOfPipe, this.#isSlice];
+    return range;
+  }
+  lift() {
+    const range = this.#range();
+    if (this.#size !== UNKNOWN && this.#store.target !== 0 && range.sizeOnDisk() > this.#size)
+      [range.isSlice, range.endsLikeStream, range.size] = [true, true, this.#size];
+    return partOfRange(range);
+  }
+  makeReal() {
+    const range = this.#range();
+    if (range.sizeOnDisk() !== undefined) range.size = this.#size;
+    return range.makeReal().stream();
   }
 }
-delete Object.setPrototypeOf(BunFile.prototype, Blob.prototype).constructor;
+const partOfRange = range => new Part(undefined, range).typed(range.store.mime, false);
+const standardStores = [];
+/** Of a path or a descriptor. */
+function partOfFile(target) {
+  const isStandard = target === 0 || target === 1 || target === 2;
+  return partOfRange(new Range(isStandard ? (standardStores[target] ??= new Store(target)) : new Store(target)));
+}
 
 /** Undefined for an address. */
 function localFile(given) {
@@ -146,21 +282,22 @@ function localFile(given) {
   if (typeof file === "number" || (typeof file === "string" && !/^\w+:\/\//.test(file) && file.length < 1024))
     return file;
 }
-$provide("Bun.file", function file(...args) {
-  const name = args[1] === undefined ? localFile(args[0]) : undefined;
-  return name === undefined ? $inEngine("Bun.file")(...args) : new BunFile(name, undefined, Infinity);
-});
-$provide("Bun.write", function write(...args) {
-  const [path, data] = [args[2] === undefined && localFile(args[0]), args[1]];
-  const bytes = typeof path === "string" && (typeof data === "string" ? Buffer.from(data) : $readableBytes(data));
-  if (!bytes && data) return writeWith(data, source => $inEngine("Bun.write")(args[0], source, args[2]));
-  if (!bytes || /^\/(dev|proc)\//.test(path)) return $inEngine("Bun.write")(...args);
-  const own = typeof data === "string" ? bytes : Buffer.from(bytes);
-  const attempt = () => binding.writeFile(path, own).then(() => own.length);
-  return attempt().catch(error => {
-    if (error.code !== "ENOENT") throw error;
-    return binding.mkdir(require("node:path").dirname(path), { recursive: true }).then(attempt);
-  });
+/** The path or the descriptor of a Blob that is a whole file. */
+function pathOfWhole(o) {
+  const range = partOf(o)?.range;
+  return !!range && !range.isSlice && range.store.target;
+}
+$provide("Bun.file", function file(path, options) {
+  const target = localFile(path);
+  if (target === undefined) return $inEngine("Bun.file")(path, options);
+  const part = partOfFile(target);
+  if (!$isObject(options)) return blobOf(part);
+  const given = $optionsIn(options);
+  const { type } = given;
+  const mime = isString(type) && type !== "" && typeOfScript(`${type}`);
+  if (mime) part.typed(newType(mime.header, mime.header, mime.isCustom));
+  part.lastModified = +given.lastModified || 0;
+  return blobOf(part);
 });
 
-module.exports = { pathOfWhole };
+module.exports = { localFile, partOfFile, pathOfWhole };

@@ -1,0 +1,60 @@
+// Databases, files and data formats without the engine. The programs are like those of system.test.ts.
+
+import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { totalmem } from "node:os";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const PROGRAMS = join(import.meta.dir, "storage");
+
+/** In an empty directory. What it leaves there is part of the result. */
+async function run(cmd: string[], variables = {}) {
+  using cwd = tempDir("bun-static-storage", {});
+  const env = { ...bunEnv, ...variables };
+  const stdin = Buffer.from("a\r\n\nstop\né\n");
+  await using proc = Bun.spawn({
+    cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd,
+    stdin,
+    stderr: "pipe",
+    env,
+    cwd: `${cwd}`,
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr: stderr.replace(/^collections.*\n/gm, ""), exitCode, files: readdirSync(`${cwd}`).sort() };
+}
+async function build(source: string, output: string, ...flags: string[]) {
+  const cli = join(import.meta.dir, "../cli.ts");
+  expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference", ...flags])).toMatchObject({
+    exitCode: 0,
+  });
+}
+
+describe.concurrent.skipIf(!hasTier)("storage", () => {
+  test.each(readdirSync(PROGRAMS).filter(name => /(?<!^common|^huge)\.js$/.test(name)))("%s", async name => {
+    using directory = tempDir("bun-static-storage", {});
+    const [source, output] = [join(PROGRAMS, name), `${directory}/main`];
+    const checkpoints = readFileSync(source, "utf8").match(/\bcheckpoint\b/g)?.length ?? 1;
+    const expected = await run([bunExe(), source]);
+    expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+    // Only the second reuses memory.
+    for (const flags of [["--check"], []]) {
+      await build(source, output, ...flags);
+      for (let at = 0; at <= checkpoints; at++) {
+        const variables = at ? { ENGINE_AT: `${at}` } : { BUN_STATIC_STATS: "requests" };
+        expect({ at, ...(await run([output], variables)) }).toEqual({ at, ...expected });
+      }
+      if (flags.length) expect(await run([output], { BUN_STATIC_STRESS: "1" })).toEqual(expected);
+    }
+  });
+
+  test.skipIf(totalmem() < 12 * 2 ** 30)("huge.js", async () => {
+    using directory = tempDir("bun-static-storage", {});
+    const [source, output] = [join(PROGRAMS, "huge.js"), `${directory}/main`];
+    const expected = await run([bunExe(), source]);
+    expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+    await build(source, output);
+    expect(await run([output])).toEqual(expected);
+  });
+});

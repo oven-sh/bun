@@ -2,7 +2,9 @@ use crate::mal_prelude::*;
 use bun_alloc::Arena;
 use bun_ast::{ImportKind, ImportRecordFlags};
 use bun_collections::{ArrayHashMap, AutoBitSet, MapEntry};
+use bun_hash::{FxHashMap, FxHashSet, FxHasher};
 use bun_sort::{NumberKey, SortByNumber};
+use core::hash::Hasher;
 
 use crate::linker_context_mod::debug;
 use crate::options::{Loader, Target};
@@ -183,7 +185,7 @@ struct Group {
     /// or depend on, and (rule 2 only) the groups importing this one.
     deps: Vec<usize>,
     importers: Vec<usize>,
-    /// Those of `deps` that declare what the live parts use. See `imports`.
+    /// Those of `deps` that declare what the live parts use. Rule 2 has them in `ChunkImports`.
     uses: Vec<usize>,
     /// Wrapped modules (source indices) the group's side-effect-free files
     /// `init_x()` / `require_x()` at the top level, and the ones any of its
@@ -345,82 +347,198 @@ fn is_entry_chunk(group: &Group) -> bool {
     group.bits.count() == 1
 }
 
-/// The chunk of `from` has an import of the one of `to`. The chunk of an entry imports all that the entry loads, if something runs
-/// there. Any other only imports what it uses (`compute_cross_chunk_dependencies`).
-fn imports(groups: &[Group], from: usize, to: usize) -> bool {
-    let (group, bits) = (&groups[from], &groups[to].bits);
-    group.uses.iter().any(|&d| resolve(groups, d) == to)
-        || is_entry_chunk(group) && group.bits.subset_of(bits)
+/// What rule 2 asks about the imports and keys of the live groups, kept up to date while it folds them.
+struct ChunkImports {
+    /// The groups that the live parts of a group use something of.
+    used: Vec<FxHashSet<usize>>,
+    /// False if an import of the group runs nothing, whoever imports it.
+    may_run: Vec<bool>,
+    /// The groups by the hash of their `bits`. A group stays listed under the keys that it had.
+    by_key: FxHashMap<u64, Vec<usize>>,
 }
 
-/// Whether an import of `group` runs something in a chunk that `entries` load: files of the group or of one it imports, unless
-/// they have run before any of those entries loads.
-fn import_runs_something(
-    groups: &[Group],
-    group: usize,
-    entries: &AutoBitSet,
-    scratch: &mut Scratch,
-) -> bool {
-    let epoch = scratch.next_epoch();
-    scratch.stack.clear();
-    scratch.stack.push(group);
-    scratch.visited[group] = epoch;
-    while let Some(g) = scratch.stack.pop() {
-        if entries.subset_of(&groups[g].has_run_before) {
-            continue;
-        }
-        if !groups[g].pure {
-            return true;
-        }
-        let imported = match is_entry_chunk(&groups[g]) {
-            true => &groups[g].deps,
-            false => &groups[g].uses,
+impl ChunkImports {
+    /// Needs the `importers` of the groups.
+    fn new(groups: &mut [Group]) -> ChunkImports {
+        let mut imports = ChunkImports {
+            used: Vec::with_capacity(groups.len()),
+            may_run: vec![false; groups.len()],
+            by_key: FxHashMap::default(),
         };
-        for &d in imported {
-            let d = resolve(groups, d);
-            if core::mem::replace(&mut scratch.visited[d], epoch) != epoch {
-                scratch.stack.push(d);
+        for g in 0..groups.len() {
+            let uses = core::mem::take(&mut groups[g].uses);
+            let used = uses.iter().map(|&d| resolve(groups, d)).filter(|&d| d != g);
+            imports.used.push(used.collect());
+            if groups[g].merged_into.is_none() {
+                imports.list_key(groups, g);
+            }
+        }
+        for g in 0..groups.len() {
+            if groups[g].merged_into.is_none() && !groups[g].pure {
+                imports.mark_as_running(groups, g);
+            }
+        }
+        imports
+    }
+
+    fn list_key(&mut self, groups: &[Group], group: usize) {
+        let key = hash_of_key(groups[group].bits.words().iter().copied());
+        let listed = self.by_key.entry(key).or_default();
+        if !listed.contains(&group) {
+            listed.push(group);
+        }
+    }
+
+    /// An import of `group` may run something, and so may one of what imports it.
+    fn mark_as_running(&mut self, groups: &[Group], group: usize) {
+        if core::mem::replace(&mut self.may_run[group], true) {
+            return;
+        }
+        let mut pending = vec![group];
+        while let Some(g) = pending.pop() {
+            for &importer in &groups[g].importers {
+                let importer = resolve(groups, importer);
+                if !self.may_run[importer]
+                    && (is_entry_chunk(&groups[importer]) || self.used[importer].contains(&g))
+                {
+                    self.may_run[importer] = true;
+                    pending.push(importer);
+                }
             }
         }
     }
-    false
-}
 
-/// Folding `candidate` into `target` makes the candidate's importers import the target, and the target what the candidate
-/// imports. An import that is new and runs something runs it in front of its importer, and of the importer's later imports.
-fn would_run_earlier(
-    groups: &[Group],
-    candidate: usize,
-    target: usize,
-    scratch: &mut Scratch,
-) -> bool {
-    let importers = groups[candidate].importers.iter();
-    let from_importers = (importers.map(|&g| (resolve(groups, g), target)))
-        .filter(|&(from, _)| imports(groups, from, candidate));
-    let used = groups[candidate].uses.iter();
-    let from_target = used.map(|&d| (target, resolve(groups, d)));
-    from_importers.chain(from_target).any(|(from, to)| {
-        from != to
-            && from != candidate
-            && to != candidate
-            && !imports(groups, from, to)
-            && import_runs_something(groups, to, &groups[from].bits, scratch)
-    })
-}
-
-/// The key that `target` gets with the candidate's files is the key of a third group, whose files would join them.
-fn would_take_key_of_another(groups: &[Group], candidate: usize, target: usize) -> bool {
-    let (from, into) = (&groups[candidate].bits, &groups[target].bits);
-    if into.count() == 1 || from.subset_of(into) {
-        return false;
+    /// `from` has been folded into `into`.
+    fn did_fold(&mut self, groups: &[Group], from: usize, into: usize) {
+        for &importer in &groups[into].importers {
+            let importer = resolve(groups, importer);
+            if self.used[importer].remove(&from) {
+                self.used[importer].insert(into);
+            }
+        }
+        let used = core::mem::take(&mut self.used[from]);
+        self.used[into].extend(used);
+        self.used[into].remove(&from);
+        self.used[into].remove(&into);
+        self.list_key(groups, into);
+        // The chunk of an entry also imports what `from` only imported, without using anything of it.
+        let mut deps = groups[into].deps.iter().map(|&d| resolve(groups, d));
+        if self.may_run[from]
+            || self.may_run[into]
+            || is_entry_chunk(&groups[into]) && deps.any(|d| self.may_run[d])
+        {
+            self.may_run[into] = false;
+            self.mark_as_running(groups, into);
+        }
     }
-    let words = || from.words().iter().zip(into.words()).map(|(&a, &b)| a | b);
-    groups.iter().enumerate().any(|(g, group)| {
-        g != candidate
-            && g != target
-            && group.merged_into.is_none()
-            && group.bits.words().iter().copied().eq(words())
-    })
+
+    /// The chunk of `from` has an import of the one of `to`. The chunk of an entry imports all that the entry loads, if something
+    /// runs there. Any other only imports what it uses (`compute_cross_chunk_dependencies`).
+    fn has_import(&self, groups: &[Group], from: usize, to: usize) -> bool {
+        let group = &groups[from];
+        is_entry_chunk(group) && group.bits.subset_of(&groups[to].bits)
+            || self.used[from].contains(&to)
+    }
+
+    /// Whether an import of `group` runs something in a chunk that `entries` load: files of the group or of one it imports, unless
+    /// they have run before any of those entries loads.
+    fn runs_something(
+        &self,
+        groups: &[Group],
+        group: usize,
+        entries: &AutoBitSet,
+        scratch: &mut Scratch,
+    ) -> bool {
+        let epoch = scratch.next_epoch();
+        scratch.stack.clear();
+        scratch.stack.push(group);
+        scratch.visited[group] = epoch;
+        while let Some(g) = scratch.stack.pop() {
+            if !self.may_run[g] || entries.subset_of(&groups[g].has_run_before) {
+                continue;
+            }
+            if !groups[g].pure {
+                return true;
+            }
+            let mut visit = |d: usize| {
+                if core::mem::replace(&mut scratch.visited[d], epoch) != epoch {
+                    scratch.stack.push(d);
+                }
+            };
+            if is_entry_chunk(&groups[g]) {
+                let deps = groups[g].deps.iter();
+                deps.for_each(|&d| visit(resolve(groups, d)));
+            } else {
+                self.used[g].iter().for_each(|&d| visit(d));
+            }
+        }
+        false
+    }
+
+    /// Folding `candidate` into `target` makes the candidate's importers import the target, and the target what the candidate
+    /// imports. An import that is new and runs something runs it in front of its importer, and of the importer's later imports.
+    fn would_run_earlier(
+        &self,
+        groups: &[Group],
+        candidate: &Candidate,
+        target: usize,
+        scratch: &mut Scratch,
+    ) -> bool {
+        let mut is_new_and_runs = |from: usize, to: usize| {
+            from != to
+                && !self.has_import(groups, from, to)
+                && self.runs_something(groups, to, &groups[from].bits, scratch)
+        };
+        self.may_run[target]
+            && (candidate.importers.iter()).any(|&importer| is_new_and_runs(importer, target))
+            || (candidate.running_imports.iter()).any(|&used| is_new_and_runs(target, used))
+    }
+
+    /// The key that `target` gets with the candidate's files is the key of a third group, whose files would join them.
+    fn would_take_key_of_another(&self, groups: &[Group], candidate: usize, target: usize) -> bool {
+        let (from, into) = (&groups[candidate].bits, &groups[target].bits);
+        if into.count() == 1 || from.subset_of(into) {
+            return false;
+        }
+        let words = || from.words().iter().zip(into.words()).map(|(&a, &b)| a | b);
+        let listed = self.by_key.get(&hash_of_key(words()));
+        listed.into_iter().flatten().any(|&g| {
+            g != candidate
+                && g != target
+                && groups[g].merged_into.is_none()
+                && groups[g].bits.words().iter().copied().eq(words())
+        })
+    }
+}
+
+/// What `ChunkImports::would_run_earlier` asks of a candidate for each of its targets.
+#[derive(Default)]
+struct Candidate {
+    /// The groups whose chunks import the candidate's.
+    importers: Vec<usize>,
+    /// What the candidate uses and an import of which may run something.
+    running_imports: Vec<usize>,
+}
+
+impl Candidate {
+    fn set(&mut self, groups: &[Group], imports: &ChunkImports, candidate: usize) {
+        let importers = groups[candidate].importers.iter();
+        let importers = importers.map(|&g| resolve(groups, g));
+        self.importers.clear();
+        self.importers.extend(
+            importers.filter(|&g| g != candidate && imports.has_import(groups, g, candidate)),
+        );
+        let used = imports.used[candidate].iter().copied();
+        self.running_imports.clear();
+        self.running_imports
+            .extend(used.filter(|&d| imports.may_run[d]));
+    }
+}
+
+fn hash_of_key(words: impl Iterator<Item = usize>) -> u64 {
+    let mut hasher = FxHasher::default();
+    words.for_each(|word| hasher.write_usize(word));
+    hasher.finish()
 }
 
 /// Every `x` in `needs` (top-level `init_x()` / `require_x()` calls) lives in
@@ -1430,6 +1548,8 @@ pub(crate) fn merge_small_chunks(
         group.importers.sort_numbers();
         group.importers.dedup();
     }
+    let mut imports = ChunkImports::new(groups);
+    let mut asked = Candidate::default();
     let mut load_size: Vec<u64> = vec![0; entry_points_len];
     for group in groups.iter() {
         if group.merged_into.is_some() {
@@ -1553,6 +1673,7 @@ pub(crate) fn merge_small_chunks(
             }
             let last = first + list[first..].partition_point(|&g| groups[g].loaded_count <= most);
             let mut chosen = None;
+            asked.set(groups, &imports, candidate);
             for ti in first..last {
                 let target = groups_by_entry[rarest][ti];
                 let (c, t) = (&groups[candidate], &groups[target]);
@@ -1595,8 +1716,8 @@ pub(crate) fn merge_small_chunks(
                     );
                     continue;
                 }
-                if would_run_earlier(groups, candidate, target, &mut scratch)
-                    || would_take_key_of_another(groups, candidate, target)
+                if imports.would_run_earlier(groups, &asked, target, &mut scratch)
+                    || imports.would_take_key_of_another(groups, candidate, target)
                 {
                     continue;
                 }
@@ -1709,6 +1830,7 @@ pub(crate) fn merge_small_chunks(
             let renumber = out_of_order(&groups[candidate].importers, true)
                 || out_of_order(&groups[candidate].deps, false);
             fold(groups, candidate, target);
+            imports.did_fold(groups, candidate, target);
             groups[candidate].hoisted = true;
             folded_pure += 1;
             progressed = true;

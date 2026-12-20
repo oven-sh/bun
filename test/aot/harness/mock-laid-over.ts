@@ -366,8 +366,8 @@ function lastWordsOf(stderr: string) {
   return [...lines.slice(0, 6), ...kept, ...lines.slice(6).slice(-6)].map(line => line.slice(0, 200));
 }
 
-/** What a run says: its keys, and how it ends. `testFiles`: how many its command names. `endedAt`: the limit of the run, where it was ended at it. */
-function readingsOf({ stdout, stderr, exitCode }: { stdout: string; stderr: string; exitCode: number }, testFiles: number, endedAt?: number) {
+/** What a run says: its keys, and how it ends. `testFiles`: how many its command names. `limit`: `run()` ends a run that lasts that long, with SIGKILL. */
+function readingsOf({ stdout, stderr, exitCode, lasted = 0 }: { stdout: string; stderr: string; exitCode: number; lasted?: number }, testFiles: number, limit = Infinity) {
   // A file that runs twice reads twice, and the later reading would stand in the place of the first.
   const read = (into: Map<string, string>, key: string, value: string) =>
     into.set(key, into.has(key) ? `${into.get(key)}, and again ${value}` : value);
@@ -378,29 +378,32 @@ function readingsOf({ stdout, stderr, exitCode }: { stdout: string; stderr: stri
   }
   // The runner writes the name of a test file, and under it how each of its tests ended. A packed run has a folder for each column.
   const atItsEnd = new Map<string, string>();
-  let column = "";
+  const filesWithATest = new Set<string>();
+  let [file, column] = ["", ""];
   for (const line of stderr.split("\n")) {
     // Behind more than twenty passes it says once more which tests failed, under no file.
     if (/^\d+ tests (skipped|todo|failed):$/.test(line)) break;
-    const file = /^(?:c\/(.+)\/)?test\/\w+\.test\.ts:$/.exec(line);
-    if (file) column = file[1] ? `${file[1]} | ` : "";
+    const named = /^(?:c\/(.+)\/)?test\/\w+\.test\.ts:$/.exec(line);
+    if (named) [file, column] = [line, named[1] ? `${named[1]} | ` : ""];
     const [, how, title] = /^\((pass|fail|skip|todo)\) (.*?)(?: \[[\d.]+m?s\])?$/.exec(line) ?? [];
     if (how) read(atItsEnd, `${column}${ofTheRun}${title}`, how);
+    if (how) filesWithATest.add(file);
   }
-  const saidOfATest = atItsEnd.size > 0;
   const counted = [...stderr.matchAll(/^ *(\d+ (?:pass|skip|todo|fail|errors?))$/gm)].map(([, count]) => count);
-  const ran = /^Ran (\d+ tests? across (\d+) files?)\. /m.exec(stderr);
-  const ends = [...counted, ran?.[1] ?? "no summary", endedAt ? `ended at its limit of ${endedAt / 1000} s` : `exit code ${exitCode}`].join(", ");
+  const ran = /^Ran (\d+ tests? across \d+ files?)\. /m.exec(stderr);
+  const ended = exitCode === 137 && lasted >= limit ? `ended at its limit of ${limit / 1000} s` : `exit code ${exitCode}`;
+  const ends = [...counted, ran?.[1] ?? "no summary", ended].join(", ");
   atItsEnd.set(`${ofTheRun}ends`, ends);
   return {
     keys,
     atItsEnd,
     // `bun test` says what it counted, and exits with 0 or with 1.
     hasEnded: !!ran && exitCode <= 1,
-    // It counted every test file that the command names, it said how a test ended, and it exits with 1 where it counts a failure or an error, else with 0.
+    // It also said how a test of every file ended that the command names, and it exits with 1 where it counts a failure or an error, else with 0. A file that did not
+    // load has no such test: the mock is then read at one moment of six, and a compiled run that loads as little says the same.
     isWhole:
-      Number(ran?.[2]) === testFiles &&
-      saidOfATest &&
+      !!ran &&
+      filesWithATest.size === testFiles &&
       exitCode === Number(counted.some(count => /^[1-9]\d* (fail|errors?)$/.test(count))),
     /** For a failure: how the run ended, and under it what it wrote. */
     wrote: (flag: string) => [`bun test${flag}: ${ends}`, ...lastWordsOf(stderr).map(line => `  ${line}`)].join("\n"),
@@ -408,8 +411,13 @@ function readingsOf({ stdout, stderr, exitCode }: { stdout: string; stderr: stri
 }
 type Readings = ReturnType<typeof readingsOf>;
 
-/** The lines of the list for what the compiled run says otherwise than `bun test`, and what a failure shows beside them. */
-function differencesOf(name: string, plain: Readings, compiled: Readings) {
+/** The lines of the list for what the compiled run says otherwise than `bun test`, and what a failure shows beside them. Runs that cannot be compared fail here. */
+function differencesOf(name: string, plain: Readings, compiled: Readings, fewestKeys: number) {
+  // A run of plain that stopped on its way would pass for the wrong reason: a compiled run that stops there says the same. So would one that printed little.
+  expect(plain.isWhole, plain.wrote("")).toBe(true);
+  expect(plain.keys.size).toBeGreaterThan(fewestKeys);
+  // The list holds what a compiled run says otherwise, never that it came to no end.
+  expect(compiled.hasEnded, compiled.wrote(" --aot")).toBe(true);
   const [expectedOf, gotOf] = [plain, compiled].map(({ keys, atItsEnd }) => new Map([...atItsEnd, ...keys]));
   const moments = new Map<string, string[]>();
   const both: string[] = [];
@@ -447,21 +455,14 @@ async function ranIn(dir: string, flags: string[], limit: number) {
   const patience = isASAN || isDebug ? [`--timeout=${Math.round(limit / 8)}`] : [];
   const started = performance.now();
   const ran = await run([bunExe(), "test", ...patience, ...flags], dir, { ...bunEnv, NO_COLOR: "1" }, limit);
-  // `run()` ends it with SIGKILL.
-  const wasEnded = ran.exitCode === 137 && performance.now() - started >= limit;
-  return readingsOf(ran, flags.filter(flag => flag.endsWith(".test.ts")).length, wasEnded ? limit : undefined);
+  return readingsOf({ ...ran, lasted: performance.now() - started }, flags.filter(flag => flag.endsWith(".test.ts")).length, limit);
 }
 
 async function judge(name: string, { files, flags }: Project, fewestKeys: number, limit: number) {
   using plainDir = tempDir("aot-mock-laid-over", files);
   using compiledDir = tempDir("aot-mock-laid-over", files);
   const [plain, compiled] = await Promise.all([ranIn(String(plainDir), flags, limit), ranIn(String(compiledDir), ["--aot", ...flags], limit)]);
-  // A run of plain that stopped on its way would pass for the wrong reason: a compiled run that stops there says the same. So would one that printed little.
-  expect(plain.isWhole, plain.wrote("")).toBe(true);
-  expect(plain.keys.size).toBeGreaterThan(fewestKeys);
-  // The list holds what a compiled run says otherwise, never that it came to no end.
-  expect(compiled.hasEnded, compiled.wrote(" --aot")).toBe(true);
-  const { differing, shown } = differencesOf(name, plain, compiled);
+  const { differing, shown } = differencesOf(name, plain, compiled, fewestKeys);
   asked.add(name);
   found.push(...differing);
   if (!rewrite) expect(differing, shown).toEqual(known.filter(line => line.startsWith(name + " | ")));
@@ -512,29 +513,25 @@ export function packed(all: Map<string, Project>, columns: string[]): Project {
 
 const packedRuns = ["packed", "packed beside preloads that mock"];
 
-/** Two packed runs that nobody ran, and the line for each way in which the compiled one says otherwise. */
-function linesOfTwoMadeUpRuns() {
-  const counts = (pass: number, fail: number) => ["", ` ${pass} pass`, ` ${fail} fail`, `Ran ${pass + fail} tests across 2 files. [7.00ms]`, ""];
-  const plain = readingsOf(
-    {
-      stdout: ["KEY one | 1 mocked | before | fn = mock fn", "KEY one | 1 mocked | before | kept = real kept", "KEY two | 4 next test | before | fn = real fn", ""].join("\n"),
-      stderr: ["", "c/one/test/a.test.ts:", "(pass) mocked [1.20ms]", "", "c/two/test/a.test.ts:", "(pass) mocked [0.10ms]", ...counts(2, 0)].join("\n"),
-      exitCode: 0,
-    },
-    2,
+/** Packed runs that nobody ran: the line for each way in which a compiled one says otherwise, and how a run that cannot be compared fails its project. */
+function readsMadeUpRuns() {
+  const limit = 150_000;
+  const madeUp = (stdout: string[], stderr: string[], exitCode: number, lasted = 0) =>
+    readingsOf({ stdout: stdout.map(line => `${line}\n`).join(""), stderr: ["", ...stderr, ""].join("\n"), exitCode, lasted }, 2, limit);
+  const counts = (...counted: string[]) => ["", ...counted.map(count => ` ${count}`), "Ran 2 tests across 2 files. [7.00ms]"];
+  const [one, two] = ["c/one/test/a.test.ts:", "c/two/test/a.test.ts:"];
+  const loaded = [one, "(pass) mocked [1.20ms]", "", two, "(pass) mocked [0.10ms]"];
+  const keys = ["KEY one | 1 mocked | before | fn = mock fn", "KEY one | 1 mocked | before | kept = real kept", "KEY two | 4 next test | before | fn = real fn"];
+  const plain = madeUp(keys, [...loaded, ...counts("2 pass", "0 fail")], 0);
+  // It reads `fn` otherwise, prints `kept` twice and `added` alone, and leaves out the key of `two`. Behind more than twenty passes the runner names a failed test once
+  // more, under no file. It lasts as long as its limit, and ends by itself.
+  const compiled = madeUp(
+    ["fn = real fn", "kept = real kept", "kept = real kept", "added = mock added"].map(read => `KEY one | 1 mocked | before | ${read}`),
+    [one, "error: the module ran again", "(fail) mocked [0.50ms]", "", two, "(pass) mocked", "", "1 tests failed:", "(fail) mocked [0.50ms]", ...counts("1 pass", "1 fail")],
+    1,
+    limit,
   );
-  const compiled = readingsOf(
-    {
-      // It reads `fn` otherwise, prints `kept` twice and `added` alone, and leaves out the key of `two`.
-      stdout: ["fn = real fn", "kept = real kept", "kept = real kept", "added = mock added"].map(read => `KEY one | 1 mocked | before | ${read}\n`).join(""),
-      // Behind more than twenty passes the runner names a failed test once more, under no file.
-      stderr: ["", "c/one/test/a.test.ts:", "error: the module ran again", "(fail) mocked [0.50ms]", "", "c/two/test/a.test.ts:", "(pass) mocked", "", "1 tests failed:", "(fail) mocked [0.50ms]", ...counts(1, 1)].join("\n"),
-      exitCode: 1,
-    },
-    2,
-  );
-  expect({ plainIsWhole: plain.isWhole, compiledHasEnded: compiled.hasEnded }).toEqual({ plainIsWhole: true, compiledHasEnded: true });
-  expect(differencesOf("packed", plain, compiled).differing).toEqual([
+  expect(differencesOf("packed", plain, compiled, 2).differing).toEqual([
     "packed | one | before | added: SILENT | mock added | at 1",
     "packed | one | before | fn: SILENT | real fn | at 1",
     "packed | one | before | kept: SILENT | real kept, and again real kept | at 1",
@@ -542,13 +539,21 @@ function linesOfTwoMadeUpRuns() {
     "packed | the run | ends: loud | 1 pass, 1 fail, 2 tests across 2 files, exit code 1 | at 6",
     "packed | two | before | fn: loud | nothing | at 4",
   ]);
-  // A run that stopped on its way has no such lines: its project fails by what it wrote.
-  const ended = readingsOf({ stdout: "", stderr: "\nc/one/test/a.test.ts:\n(pass) mocked [0.50ms]\n", exitCode: 137 }, 2, 150_000);
-  expect({ hasEnded: ended.hasEnded, isWhole: ended.isWhole, wrote: ended.wrote(" --aot") }).toEqual({
-    hasEnded: false,
-    isWhole: false,
-    wrote: "bun test --aot: no summary, ended at its limit of 150 s\n  c/one/test/a.test.ts:\n  (pass) mocked [0.50ms]",
-  });
+  const notLoaded = [one, "", "# Unhandled error between tests", "error: the mock has no such export", "", two, "(pass) mocked [0.10ms]"];
+  const cannotBeCompared: [ofBunTest: Readings, ofAot: Readings, fewestKeys: number, says: string][] = [
+    // A file of `bun test` did not load, so no test of it ended.
+    [madeUp(keys, [...notLoaded, ...counts("1 pass", "1 fail", "1 error")], 1), compiled, 2, "bun test: 1 pass, 1 fail, 1 error, 2 tests across 2 files, exit code 1\n"],
+    // `bun test` exits otherwise than it counted, stops in front of its summary, or prints little.
+    [madeUp(keys, [...loaded, ...counts("2 pass", "0 fail")], 134), compiled, 2, "bun test: 2 pass, 0 fail, 2 tests across 2 files, exit code 134\n"],
+    [madeUp(keys, loaded, 0), compiled, 2, "bun test: no summary, exit code 0\n"],
+    [plain, compiled, keys.length, `Expected: > ${keys.length}\n`],
+    // The compiled run dies behind its summary, stops in front of it, is ended at its limit, or is ended by somebody else before that.
+    [plain, madeUp(keys, [...loaded, ...counts("2 pass", "0 fail")], 134), 2, "bun test --aot: 2 pass, 0 fail, 2 tests across 2 files, exit code 134\n"],
+    [plain, madeUp(keys, loaded, 0), 2, "bun test --aot: no summary, exit code 0\n"],
+    [plain, madeUp([], loaded.slice(0, 2), 137, limit), 2, "bun test --aot: no summary, ended at its limit of 150 s\n  c/one/test/a.test.ts:\n  (pass) mocked [1.20ms]\n"],
+    [plain, madeUp([], loaded.slice(0, 2), 137, limit - 1), 2, "bun test --aot: no summary, exit code 137\n"],
+  ];
+  for (const [ofBunTest, ofAot, fewestKeys, says] of cannotBeCompared) expect(() => differencesOf("packed", ofBunTest, ofAot, fewestKeys)).toThrow(says);
 }
 
 /**
@@ -570,7 +575,13 @@ export function mockLaidOver(part: number, parts: number) {
       test("every line of the list names a project", () => {
         expect(known.filter(line => line && !line.startsWith("#") && !namesAProject(line))).toEqual([]);
       });
-    test("a compiled run that reads, prints or ends otherwise has a line for each", linesOfTwoMadeUpRuns);
+    test("a compiled run that reads, prints or ends otherwise has a line for each", readsMadeUpRuns);
+    // A real run: only that shows that `run()` is given the limit.
+    test("a run that never ends is ended at its limit", async () => {
+      using dir = tempDir("aot-mock-laid-over", { "test/a.test.ts": "for (;;) Bun.sleepSync(50);\n" });
+      const ended = await ranIn(String(dir), ["./test/a.test.ts"], 250);
+      expect({ hasEnded: ended.hasEnded, ends: ended.atItsEnd.get(`${ofTheRun}ends`) }).toEqual({ hasEnded: false, ends: "no summary, ended at its limit of 0.25 s" });
+    });
     const withoutMockingPreload = witnesses.filter(column => !column.includes(".laid-by-preload."));
     const judgePacked = (name: string, columns: string[]) => () => judge(name, packed(all, columns), 5000, limitOfAPackedRun);
     test("the columns of real programs and a witness for each fault", judgePacked(packedRuns[0], withoutMockingPreload), limitOfAPackedTest);

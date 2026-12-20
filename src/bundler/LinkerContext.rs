@@ -4336,9 +4336,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         star_imported.find_first_set().map(|_| star_imported)
     }
 
-    /// Narrows `namespace_only_chunks` to the files whose exports object an import holds: a live part reads the
-    /// binding of an `import * as`, or an entry point exports it. The part of the exports object can be live for
-    /// another reason (a `require()` of the file, its own `module.exports`), and `import()` then stays as it is.
+    /// Narrows `namespace_only_chunks` to the files whose exports object code can get from an import: a live part
+    /// reads the binding of an `import * as`, or a file exports that binding and hands out its exports (it is an
+    /// entry point, or its own exports object is made). The part of the exports object can be live for another
+    /// reason (a `require()` of the file, its own `module.exports`), and `import()` then stays as it is.
     fn find_namespace_only_chunks(&mut self) -> Result<(), AllocError> {
         let Some(candidates) = self.namespace_only_chunks.take() else {
             return Ok(());
@@ -4347,6 +4348,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let exports_refs = graph.ast.items_exports_ref();
         let named_imports = graph.ast.items_named_imports();
         let imports_to_bind = graph.meta.items_imports_to_bind();
+        let export_aliases = graph.meta.items_sorted_and_filtered_export_aliases();
+        let resolved_exports = graph.meta.items_resolved_exports();
+        let entry_point_kinds = graph.files.items_entry_point_kind();
         // The candidate whose exports object a binding resolves to.
         let candidate_of = |binding: &ImportTracker| {
             let id = binding.source_index.get() as usize;
@@ -4370,13 +4374,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     held.set(target);
                 }
             }
-        }
 
-        let export_aliases = graph.meta.items_sorted_and_filtered_export_aliases();
-        let resolved_exports = graph.meta.items_resolved_exports();
-        for &source_index in graph.entry_points.items_source_index() {
-            let id = source_index as usize;
-            if !graph.files_live.is_set(id) || id >= export_aliases.len() {
+            if !entry_point_kinds[id].is_entry_point()
+                && !parts_live.is_set(bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize)
+            {
                 continue;
             }
             for alias in export_aliases[id].iter() {

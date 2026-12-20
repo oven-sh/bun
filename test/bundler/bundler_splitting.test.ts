@@ -5339,6 +5339,25 @@ describe("import() of a module whose namespace object is held", () => {
     });
   }
 
+  // The namespace object of another module has the one of this module as a member.
+  itBundled("splitting/ImportOfHeldNamespace/HeldThroughAnotherNamespace", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        import * as outer from "./outer.mjs";
+        const key = "ns";
+        const second = await import("./store.mjs");
+        console.log(outer[key] === second, (${describeNamespace})(second));
+      `,
+      "/outer.mjs": `export * from "./reexport.mjs";`,
+      "/reexport.mjs": `export * as ns from "./store.mjs";`,
+      "/store.mjs": store,
+    },
+    onAfterBundle: resolvesToHeldObject,
+    run: { file: "/out/entry.js", stdout: "true [object Module] count,default" },
+  });
+
   itBundled("splitting/ImportOfHeldNamespace/HolderLoadsAfterImport", {
     ...base,
     target: "bun",

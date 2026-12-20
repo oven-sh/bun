@@ -1,5 +1,6 @@
 all.tsx 1:1-180:1 Program: throws
 all.tsx 1:1-1:58 ImportDeclaration: 1
+all.tsx 1:1-180:1 parserServices: emitDecoratorMetadata esTreeNodeToTSNodeMap experimentalDecorators getContextualType() getResolvedSignature() getSymbolAtLocation() getTypeAtLocation() getTypeFromTypeNode() getTypeOfSymbolAtLocation() isolatedDeclarations program tsNodeToESTreeNodeMap
 all.tsx 1:8-1:11 ImportDefaultSpecifier: 128
 all.tsx 1:8-1:11 Identifier in ImportDefaultSpecifier.local: 128
 all.tsx 1:15-1:31 ImportSpecifier: 256
@@ -1667,6 +1668,7 @@ all.tsx 179:68-179:69 Identifier in FunctionExpression.params: 1
 all.tsx 179:71-179:73 BlockStatement: 1
 assertion.ts 1:1-3:1 Program: 1
 assertion.ts 1:1-1:41 VariableDeclaration: 1
+assertion.ts 1:1-3:1 parserServices: emitDecoratorMetadata esTreeNodeToTSNodeMap experimentalDecorators getContextualType() getResolvedSignature() getSymbolAtLocation() getTypeAtLocation() getTypeFromTypeNode() getTypeOfSymbolAtLocation() isolatedDeclarations program tsNodeToESTreeNodeMap
 assertion.ts 1:15-1:40 VariableDeclarator: 1048576
 assertion.ts 1:15-1:40 Identifier in VariableDeclarator.id: 1048576
 assertion.ts 1:18-1:40 TSTypeAnnotation: 1

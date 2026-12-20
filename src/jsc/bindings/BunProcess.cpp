@@ -1102,8 +1102,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTime, (JSC::JSGlobalObject * globalOb
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     uint64_t time = Bun__readHRTime(globalObject->bunVM());
-    double seconds = static_cast<double>(time / 1000000000);
-    double nanoseconds = static_cast<double>(time % 1000000000);
+    JSValue secondsValue = JSC::jsNumber(time / 1000000000);
+    JSValue nanosecondsValue = JSC::jsNumber(static_cast<int32_t>(time % 1000000000));
 
     auto arg0 = callFrame->argument(0);
     if (callFrame->argumentCount() > 0 && !arg0.isUndefined()) {
@@ -1125,30 +1125,14 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTime, (JSC::JSGlobalObject * globalOb
         double relativeNanoseconds = relativeNanosecondsValue.toNumber(globalObject);
         RETURN_IF_EXCEPTION(throwScope, {});
 
+        double seconds = secondsValue.asNumber();
+        double nanoseconds = nanosecondsValue.asNumber();
         bool needsBorrow = nanoseconds < relativeNanoseconds;
-        seconds = needsBorrow ? seconds - relativeSeconds - 1 : seconds - relativeSeconds;
-        nanoseconds = needsBorrow ? nanoseconds + 1000000000 - relativeNanoseconds : nanoseconds - relativeNanoseconds;
+        secondsValue = JSC::jsNumber(needsBorrow ? seconds - relativeSeconds - 1 : seconds - relativeSeconds);
+        nanosecondsValue = JSC::jsNumber(needsBorrow ? nanoseconds + 1000000000 - relativeNanoseconds : nanoseconds - relativeNanoseconds);
     }
 
-    JSC::JSArray* array = nullptr;
-    {
-        JSC::ObjectInitializationScope initializationScope(vm);
-        if ((array = JSC::JSArray::tryCreateUninitializedRestricted(
-                 initializationScope, nullptr,
-                 globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous),
-                 2))) {
-
-            array->initializeIndex(initializationScope, 0, JSC::jsNumber(seconds));
-            array->initializeIndex(initializationScope, 1, JSC::jsNumber(nanoseconds));
-        }
-    }
-
-    if (!array) [[unlikely]] {
-        JSC::throwOutOfMemoryError(globalObject, throwScope);
-        return {};
-    }
-
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(array));
+    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(JSC::constructArrayPair(globalObject, secondsValue, nanosecondsValue)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionHRTimeBigInt, (JSC::JSGlobalObject * globalObject_, JSC::CallFrame* callFrame))

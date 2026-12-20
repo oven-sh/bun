@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0a39cd80017a75dac9d69e17a6b7c4f306be5da5cd2c36b88d714982cbc3d836.
+// Written against that file with the SHA-256 54f988deda04fce0ccc644ce495c5f9525541c7cbae57808712c231a10f696a1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -47,6 +47,7 @@ const net = require("node:net");
 const fs = require("node:fs");
 const { $data } = require("node:fs/promises");
 const FileHandle = $data.FileHandle;
+const { streamsKeptForReader } = require("internal/streams/pipeline");
 const netSymbols = require("internal/net/symbols");
 const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
@@ -2158,6 +2159,10 @@ enum StreamState {
   HasSignal = 1 << 12,
   // END_STREAM closed the stream, and 'end' follows within a few ticks. Node's stream is not closed until then.
   EndsAtClose = 1 << 13,
+  // Native queued the last write and calls it back once all of it has left or was dropped.
+  WriteQueued = 1 << 14,
+  // A part of the body was dropped after end().
+  CutAfterEnd = 1 << 15,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -2348,9 +2353,18 @@ function closeStreamOnce(stream: Http2Stream, endWritable = false) {
   if (stream[kTimeout]) clearTimeout(stream[kTimeout]);
   stream[kTimeout] = null;
   stream.removeAllListeners("timeout");
-  if (endWritable && !stream._writableState.ending) {
-    emitAbortedOnce(stream);
-    endWritableForUser(stream);
+  if (endWritable) {
+    if (!stream._writableState.ending) {
+      emitAbortedOnce(stream);
+      endWritableForUser(stream);
+    } else if ((status & StreamState.WriteQueued) !== 0 && stream._writableState.writing) {
+      stream[bunHTTP2StreamStatus] |= StreamState.CutAfterEnd;
+      // One that was read to its end is destroyed next, so it just closes.
+      if (stream.readable) {
+        streamsKeptForReader.add(stream);
+        emitAbortedOnce(stream);
+      }
+    }
   }
   publishStreamCloseChannel(stream);
   return true;
@@ -2363,6 +2377,13 @@ function abortIfWritableOpen(stream: Http2Stream) {
   if (stream._writableState.ending) return false;
   if ((stream[bunHTTP2StreamStatus] & StreamState.Closed) === 0) emitAbortedOnce(stream);
   return true;
+}
+// The callback of end(), which gets an error if a part of the body was dropped.
+function endCallback(stream: Http2Stream, callback: (error?: Error | null) => void): (error?: Error | null) => void {
+  return error => {
+    const isCut = (stream[bunHTTP2StreamStatus] & StreamState.CutAfterEnd) !== 0;
+    callback(error ?? (isCut ? $ERR_STREAM_DESTROYED("end") : error));
+  };
 }
 function endWritableForUser(stream: Http2Stream) {
   if (stream.destroyed) return;
@@ -3013,6 +3034,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         encoding = undefined;
       }
     }
+    if (typeof callback === "function") callback = endCallback(this, callback);
 
     if ((status & StreamState.EndedCalled) !== 0) {
       // The writable is already ending, so this only queues the callback and never reaches _final.
@@ -3094,7 +3116,12 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         const status = native.writeStream(this.#id, chunk, undefined, endStream, callback, true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
-        if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);
+        if (status & kWriteFlushedWithoutCallback) {
+          this[bunHTTP2StreamStatus] &= ~StreamState.WriteQueued;
+          session[kDeferWriteCallback](callback);
+        } else {
+          this[bunHTTP2StreamStatus] |= StreamState.WriteQueued;
+        }
         if (endStream) {
           this[bunHTTP2StreamStatus] |= StreamState.EndStreamSent;
           // HALF_CLOSED_LOCAL settled synchronously; the dispatch was suppressed.
@@ -3146,7 +3173,12 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         const status = native.writeStream(this.#id, wireChunk, wireEncoding, endStream, callback, true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
-        if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);
+        if (status & kWriteFlushedWithoutCallback) {
+          this[bunHTTP2StreamStatus] &= ~StreamState.WriteQueued;
+          session[kDeferWriteCallback](callback);
+        } else {
+          this[bunHTTP2StreamStatus] |= StreamState.WriteQueued;
+        }
         if (endStream) {
           this[bunHTTP2StreamStatus] |= StreamState.EndStreamSent;
           // HALF_CLOSED_LOCAL settled synchronously; the dispatch was suppressed.

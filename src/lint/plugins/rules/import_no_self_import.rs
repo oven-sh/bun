@@ -66,7 +66,7 @@ impl Rule for NoSelfImport {
         };
         let file_path = paths::portable(file.path(), file.path());
         for it in visited {
-            if resolvers.resolve(file, it.specifier).file() == Some(&file_path[..]) {
+            if resolvers.resolve(file, it.specifier, it.module_system).file() == Some(&file_path[..]) {
                 cx.report(it.importer, IMPORTS_ITSELF);
             }
         }

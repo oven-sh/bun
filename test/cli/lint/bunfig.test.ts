@@ -932,37 +932,21 @@ rules = { "import/no-unassigned-import" = ["error", { allow = ["src/client/*.css
     },
   );
 
-  // Without a config file the resolver is the one that `"import/resolver" = "typescript"` names, so these are what
-  // eslint-import-resolver-typescript 4.4.5 resolves, and not what TypeScript does. The first is
-  // https://github.com/oven-sh/bun/issues/51429.
-  test("without a config file, imports resolve like eslint-import-resolver-typescript", async () => {
-    const manifest = (fields: object) => JSON.stringify(fields);
+  // With no eslint-import-resolver-typescript to agree with, the "typescript" resolver is TypeScript's own resolution.
+  // The package itself resolves none of these three: it reads no `moduleSuffixes` and no `typesVersions`, and it
+  // doesn't look for `only.jsx`.
+  test("without a config file, imports resolve the way TypeScript resolves them", async () => {
     const files = {
-      "bunfig.toml": `[lint.rules]\n"import/named" = "error"\n"import/no-unresolved" = "error"\n`,
-      "tsconfig.json": "{}",
-      "node_modules/dom-lib/package.json": manifest({ name: "dom-lib", main: "index.js" }),
-      "node_modules/dom-lib/index.js": 'export { useOld } from "core-lib";\n',
-      "node_modules/dom-lib/node_modules/core-lib/package.json": manifest({ name: "core-lib", main: "index.js" }),
-      "node_modules/dom-lib/node_modules/core-lib/index.js": "export function useOld() {}\n",
-      "node_modules/core-lib/package.json": manifest({ name: "core-lib", main: "index.js", types: "index.d.ts" }),
-      "node_modules/core-lib/index.js": "export function useNew() {}\n",
-      "node_modules/core-lib/index.d.ts": "export declare function useNew(): void;\n",
-      "node_modules/versions/package.json": manifest({
-        name: "versions",
-        typesVersions: { "*": { "*": ["types/*"] } },
-      }),
+      "bunfig.toml": `[lint.rules]\n"import/no-unresolved" = "error"\n`,
+      "tsconfig.json": JSON.stringify({ compilerOptions: { moduleSuffixes: [".ios", ""] } }),
+      "node_modules/versions/package.json": JSON.stringify({ typesVersions: { "*": { "*": ["types/*"] } } }),
       "node_modules/versions/types/sub.d.ts": "export {};\n",
+      "button.ios.ts": "export {};\n",
       "only.jsx": "export {};\n",
-      "app.js": [
-        'import { useOld, useNope } from "dom-lib";',
-        // TypeScript maps `.js` to `.jsx` and reads `typesVersions`.
-        'import "./only.js";',
-        'import "versions/sub";',
-        "console.log(useOld, useNope);\n",
-      ].join("\n"),
+      "app.ts": 'import "./button";\nimport "versions/sub";\nimport "./only.js";\nimport "./missing";\n',
     };
-    expect(await lintIn(".", files, ["app.js"])).toMatchObject({
-      found: ["app.js:1 import/named", "app.js:2 import/no-unresolved", "app.js:3 import/no-unresolved"],
+    expect(await lintIn(".", files, ["app.ts"])).toMatchObject({
+      found: ["app.ts:4 import/no-unresolved"],
       exitCode: 1,
     });
   });

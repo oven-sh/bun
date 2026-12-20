@@ -93,9 +93,9 @@ impl Rule for NoInternalModules {
                 if self.mode == Mode::Allow {
                     continue;
                 }
-                types.of_name(import_path)
+                types.of_name(import_path, visited.module_system)
             } else {
-                let resolved = types.resolvers().resolve(file, import_path);
+                let resolved = types.resolvers().resolve(file, import_path, visited.module_system);
                 // A module that doesn't resolve has no path to allow or forbid, so it isn't reported.
                 if resolved.file().is_none_or(|it| self.is_listed(&normalize_sep(it)) != (self.mode == Mode::Forbid)) {
                     continue;

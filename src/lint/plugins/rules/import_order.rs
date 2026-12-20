@@ -2,6 +2,7 @@ use crate::import_minimatch::Glob;
 use crate::import_type::{ImportType, ImportTypes};
 use bun_core::strings;
 use bun_lint::language::Parser;
+use bun_lint::modules::ModuleSystem;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::sort::merge_sort_indices;
@@ -599,7 +600,8 @@ impl Order {
         let import_type = match entry_type {
             EntryType::ImportObject => ImportType::Object,
             _ if is_type_only && self.type_group == TypeGroup::Single => ImportType::Type,
-            _ => types.of_name(value),
+            EntryType::Require => types.of_name(value, ModuleSystem::Require),
+            _ => types.of_name(value, ModuleSystem::Import),
         };
         let path_group_rank = || {
             let group = self.path_groups.iter().find(|it| it.glob.matches(value))?;

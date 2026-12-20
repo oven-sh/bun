@@ -272,7 +272,7 @@ impl Props {
         let resolve = |name: &[u8]| {
             types
                 .resolvers()
-                .resolve(cx.file(), name)
+                .resolve(cx.file(), name, visited.module_system)
         };
         let resolved_path = resolve(import_path);
         let extension = paths::extname(resolved_path.file().unwrap_or(import_path))

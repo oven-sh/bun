@@ -1683,6 +1683,9 @@ pub struct AsRequire<'a> {
 pub enum LinterResolver<'a> {
     /// eslint-import-resolver-node
     EslintNode,
+    /// With no config of ESLint or oxlint, for what TypeScript resolves to nothing: as `EslintNode`, but
+    /// `compilerOptions.paths` are tried before any directory, and a package's `exports` are honored.
+    BesideTypeScript,
     /// unrs-resolver 1.13 with the options of eslint-import-resolver-typescript 4. It is a fork of oxc-resolver, so
     /// what [`LinterResolver::Oxc`] says holds here too, with other tables: a package's entry is the first of `types`,
     /// `typings`, `fesm2020`, `fesm2015`, `esm2020`, `es2020`, `module`, `jsnext:main` and `main` that resolves to a
@@ -3634,7 +3637,9 @@ impl<'h> Resolver<'h> {
     /// The parameters of a lookup by [`Resolver::resolve_as_require`].
     fn look_as_require<'a>(&self, how: &AsRequire, outcome: &'a Outcome<'a>) -> Look<'a> {
         let (rules, condition) = match how.like {
-            LinterResolver::EslintNode => (Rules::Resolve, ModeCondition::Require),
+            LinterResolver::EslintNode | LinterResolver::BesideTypeScript => {
+                (Rules::Resolve, ModeCondition::Require)
+            }
             // Its conditions are a set: see `condition_matches`.
             LinterResolver::EslintTypeScript { .. } => (Rules::Unrs, ModeCondition::Import),
             LinterResolver::Oxc { .. } => (Rules::Oxc, ModeCondition::Import),
@@ -4212,6 +4217,11 @@ impl<'h> Resolver<'h> {
                 &self.options.base_dir
             } else {
                 &self.options.paths_base_dir
+            };
+            // unrs-resolver normalizes a target when it reads the config, which drops a separator at its end.
+            let target = match look.rules {
+                Rules::Unrs => strings::without_trailing_slash(target),
+                Rules::TypeScript | Rules::Resolve | Rules::Oxc => target,
             };
             let filled = target.replacen(b"*", matched, 1);
             look.trace(6093, &[Arg::Bytes(target), Arg::Bytes(&filled)]);

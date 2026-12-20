@@ -2,7 +2,10 @@ use super::call_sites::{
     expr_kind, find_module_printed_as_require, find_request_of_exports, is_free_common_js,
     is_free_name,
 };
-use super::parameters::{find_parameter_key_path, find_values_passed_for_pattern};
+use super::parameters::{
+    find_only_name_of, find_parameter_key_path, find_values_passed_for_pattern,
+    is_exported as is_exported_by_any_form,
+};
 use super::touched_exports::is_only_tested;
 use super::wrapper_variables::{
     names_redeclared_module, names_redeclared_require, redeclares_module,
@@ -10,8 +13,8 @@ use super::wrapper_variables::{
 use crate::atom::{Atom, known};
 use crate::bind::{
     Binding, BindingInitializer, BindingKind, BindingStability, Bound, CodeUnit, CommonJsVariable,
-    Decl, FnOwner, InitialState, Parent, PatParent, StoreKind, SymbolId, SymbolStore,
-    has_mapped_arguments,
+    Decl, FnOwner, FunctionFlags, InitialState, Parent, PatParent, StoreKind, SymbolId,
+    SymbolStore, has_mapped_arguments,
 };
 use crate::fold::{Decisions, outermost_cast};
 use crate::hir::{
@@ -987,12 +990,115 @@ fn return_value_of_settled_function(
     let callee = follow_settled_bindings(hir, bound, hir[call].callee);
     let declared =
         settled_symbol(hir, bound, callee).map(|function| bound.binding_initializer(hir, function));
-    match declared {
-        Some(BindingInitializer::Function(function)) => {
-            return_value_of_function(hir, hir[call], function)
-        }
-        _ => return_value_of(hir, hir[call], callee),
+    let function = match declared {
+        Some(BindingInitializer::Function(function)) => function,
+        _ => match expr_kind(hir, hir.skip_type_assertions(callee)) {
+            Some(ExprKind::Fn(function)) => function,
+            _ => return None,
+        },
+    };
+    match hir[call].chain {
+        Chain::No => last_answer_of(hir, function),
+        _ => None,
     }
+}
+
+/// Returns every function that `name` may hold, where the file declares `name` with a function and stores nothing but
+/// plain functions to it. A function that puts another in its own place at its first call is held so.
+fn find_functions_stored_to(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    name: SymbolId,
+) -> Option<SmallVec<[FnId; 2]>> {
+    let declared = match *bound.symbol(name).decls {
+        [Decl::Fn(function)] if hir[function].kind == FnKind::Decl => function,
+        [Decl::Var(pattern)] => {
+            let PatParent::Var(declaration) = bound.pat_parent[pattern.idx()] else {
+                return None;
+            };
+            let initial = hir.skip_type_assertions(hir[declaration].init.some()?);
+            match (hir[pattern].kind, expr_kind(hir, initial)) {
+                (PatKind::Ident(_), Some(ExprKind::Fn(function)))
+                    if bound.dynamic_lookup_scope(NodeData::Pat(pattern)).is_none() =>
+                {
+                    function
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let other_ways = FunctionFlags::USES_ARGUMENTS | FunctionFlags::HAS_DIRECT_EVAL;
+    let mut hoisted = bound.runtime.annex_b_functions().iter();
+    let is_stored_as_written = bound.binding_stability(name) == BindingStability::Stored
+        && !bound.is_visible_to_eval(name)
+        && !bound.is_appended_symbol(name)
+        && !bound.runtime.is_stored_by_function_of_block(name)
+        && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == name)
+        && !hoisted.any(|it| it.function == declared)
+        && !bound.function_flags(declared).intersects(other_ways)
+        && (hir[declared].kind == FnKind::Decl || !bound.finds_itself(hir, declared));
+    if !is_stored_as_written {
+        return None;
+    }
+    let mut functions = SmallVec::new();
+    functions.push(declared);
+    for store in bound.stores_to(name) {
+        let Parent::Expr(assignment) = bound.parent_of_expr(store.target) else {
+            return None;
+        };
+        let Some(ExprKind::Assign {
+            op: None,
+            target,
+            value,
+        }) = expr_kind(hir, assignment)
+        else {
+            return None;
+        };
+        let Some(ExprKind::Fn(stored)) = expr_kind(hir, hir.skip_type_assertions(value)) else {
+            return None;
+        };
+        // The value of the assignment is the function, so nothing may take it.
+        let is_dropped = match bound.parent_of_expr(outermost_cast(hir, bound, assignment)) {
+            Parent::Stmt(statement) => matches!(hir[statement].kind, StmtKind::Expr(_)),
+            Parent::Expr(above) => matches!(expr_kind(hir, above),
+                Some(ExprKind::Binary { op: BinOp::Comma, left, .. }) if left == assignment),
+            _ => false,
+        };
+        let is_plain_store = store.kind == StoreKind::Assign
+            && target == store.target
+            && is_dropped
+            && !bound.finds_itself(hir, stored);
+        if !is_plain_store {
+            return None;
+        }
+        functions.push(stored);
+    }
+    Some(functions)
+}
+
+/// `e` calls a name that is not settled. Returns what each function answers with that the name may hold.
+fn find_answers_of_stored_functions(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    e: ExprId,
+) -> Option<SmallVec<[ExprId; 2]>> {
+    let Some(ExprKind::Call(call)) = expr_kind(hir, e) else {
+        return None;
+    };
+    let callee = hir.skip_type_assertions(hir[call].callee);
+    let (Some(ExprKind::Ident(_)), Binding::Symbol(name)) =
+        (expr_kind(hir, callee), bound.binding(callee))
+    else {
+        return None;
+    };
+    if hir[call].chain != Chain::No || bound.dynamic_lookup_scope(NodeData::Expr(callee)).is_some()
+    {
+        return None;
+    }
+    let functions = find_functions_stored_to(hir, bound, name)?.into_iter();
+    let answers: Option<SmallVec<_>> = functions.map(|it| last_answer_of(hir, it)).collect();
+    answers.filter(|_| !is_answer_used_otherwise_than_called(hir, bound, name))
 }
 
 fn is_answer_of_callee_only_called(hir: &File<'_>, bound: &Bound<'_>, e: ExprId) -> bool {
@@ -1045,12 +1151,18 @@ fn find_require_among_all_that_is_stored(
     })
 }
 
+/// How a mention uses a name that it neither calls nor only tests. The entries of a name lie in this order, and
+/// `is_used_otherwise_than_called` reads the first of them, so `OfCallResult` stays the last.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum OtherUse {
     Escaped,
     Tracked,
+    /// The mention is what a plain function answers with.
+    Answered,
     OfCallResult,
 }
+
+const _: () = assert!(size_of::<(SymbolId, OtherUse)>() == 8);
 
 fn list_names_used_otherwise_than_called(
     hir: &File<'_>,
@@ -1070,20 +1182,22 @@ fn list_names_used_otherwise_than_called(
         if !is_called_or_asked_to_resolve(hir, bound, mention)
             && !is_only_tested(hir, bound, written)
         {
-            let is_tracked = match bound.parent_of_expr(written) {
-                Parent::Expr(member) => {
-                    (hir.member_key(member)).is_some_and(|(object, _)| object == written)
+            let other_use = match bound.parent_of_expr(written) {
+                Parent::Expr(member)
+                    if (hir.member_key(member)).is_some_and(|(object, _)| object == written) =>
+                {
+                    OtherUse::Tracked
                 }
-                Parent::VarInit(declaration) => {
-                    matches!(bound.initialized_binding(hir[declaration].pat),
-                        Binding::Symbol(taker) if bound.is_stable_binding(taker))
+                Parent::VarInit(declaration)
+                    if matches!(bound.initialized_binding(hir[declaration].pat),
+                        Binding::Symbol(taker) if bound.is_stable_binding(taker)) =>
+                {
+                    OtherUse::Tracked
                 }
-                _ => false,
+                _ if find_function_answered_by(hir, bound, written).is_some() => OtherUse::Answered,
+                _ => OtherUse::Escaped,
             };
-            names.push(match is_tracked {
-                true => (name, OtherUse::Tracked),
-                false => (name, OtherUse::Escaped),
-            });
+            names.push((name, other_use));
         } else if let (true, Parent::Expr(answer)) = (is_callee, bound.parent_of_expr(written))
             && !is_called_or_asked_to_resolve(hir, bound, answer)
             && !is_only_tested(hir, bound, outermost_cast(hir, bound, answer))
@@ -1117,6 +1231,116 @@ fn is_answer_used_otherwise_than_called(
     let names = &hir.lazy.cells.names_used_otherwise_than_called;
     let names = names.get_or_init(|| list_names_used_otherwise_than_called(hir, bound));
     names.binary_search_by_key(&function, |it| it.0).is_ok()
+}
+
+/// Returns the plain function that answers with `written`, which `last_answer_of` gives.
+fn find_function_answered_by(hir: &File<'_>, bound: &Bound<'_>, written: ExprId) -> Option<FnId> {
+    let mut value = written;
+    let function = loop {
+        match bound.parent_of_expr(value) {
+            Parent::Expr(above)
+                if matches!(expr_kind(hir, above),
+                    Some(ExprKind::Binary { op: BinOp::Comma, right, .. }) if right == value) =>
+            {
+                value = outermost_cast(hir, bound, above);
+            }
+            Parent::FnBody(function) => break function,
+            Parent::Stmt(statement) => match bound.parent_of_stmt(statement) {
+                Parent::FnBody(function) => break function,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    };
+    (last_answer_of(hir, function) == Some(value)).then_some(function)
+}
+
+fn find_name_of_function(hir: &File<'_>, bound: &Bound<'_>, function: FnId) -> Option<SymbolId> {
+    match bound.fns[function.idx()].owner {
+        FnOwner::Stmt(_) => Some(bound.declared_symbol(Decl::Fn(function))),
+        FnOwner::Expr(written) => match bound.parent_of_expr(outermost_cast(hir, bound, written)) {
+            Parent::VarInit(declaration) => match bound.initialized_binding(hir[declaration].pat) {
+                Binding::Symbol(name) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns the name that is not settled and that `find_functions_stored_to` says may hold `function`.
+fn find_name_stored_with(hir: &File<'_>, bound: &Bound<'_>, function: FnId) -> Option<SymbolId> {
+    let name = find_name_of_function(hir, bound, function).or_else(|| {
+        let FnOwner::Expr(written) = bound.fns[function.idx()].owner else {
+            return None;
+        };
+        let written = outermost_cast(hir, bound, written);
+        let Parent::Expr(assignment) = bound.parent_of_expr(written) else {
+            return None;
+        };
+        match expr_kind(hir, assignment) {
+            Some(ExprKind::Assign { target, value, .. }) if value == written => {
+                match bound.binding(target) {
+                    Binding::Symbol(name) => Some(name),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    })?;
+    let functions = find_functions_stored_to(hir, bound, name)?;
+    (functions.contains(&function) && !is_exported_by_any_form(hir, bound, name)).then_some(name)
+}
+
+/// Returns true if the file reaches `function` by one name alone, only calls that name, and the build follows each of
+/// those calls to a require.
+fn is_followed_at_every_call_of(
+    text: Text<'_, '_, '_, '_>,
+    decisions: &Decisions<'_>,
+    function: FnId,
+) -> bool {
+    let Text { hir, bound, .. } = text;
+    let find_written = |name: Atom| find_identifiers_written(hir, name);
+    let name = find_only_name_of(hir, bound, function, &find_written, false)
+        .or_else(|| find_name_stored_with(hir, bound, function));
+    let Some(name) = name else {
+        return false;
+    };
+    // The load analysis follows a call with the decisions of the file, and so does this.
+    let text = Text::of(hir, bound, Some(decisions));
+    let mentions = find_mentions_of(hir, bound, name, bound.symbol(name).name);
+    !is_answer_used_otherwise_than_called(hir, bound, name)
+        && mentions.into_iter().all(|mention| {
+            let callee = outermost_cast(hir, bound, mention);
+            match bound.parent_of_expr(callee) {
+                Parent::Expr(call) => {
+                    !matches!(expr_kind(hir, call), Some(ExprKind::Call(id)) if hir[id].callee == callee)
+                        || follow_to_own_require(text, call, StepsLeft::ALL).is_some()
+                }
+                _ => true,
+            }
+        })
+}
+
+/// `holder` is a settled name that holds a made require, and no mention hands it on but as the answer of a function.
+/// Returns true if the build follows every call of each such function.
+fn is_followed_through_functions_that_answer_with(
+    text: Text<'_, '_, '_, '_>,
+    decisions: &Decisions<'_>,
+    holder: SymbolId,
+) -> bool {
+    let Text { hir, bound, .. } = text;
+    let names = &hir.lazy.cells.names_used_otherwise_than_called;
+    let names = names.get_or_init(|| list_names_used_otherwise_than_called(hir, bound));
+    if names.binary_search(&(holder, OtherUse::Answered)).is_err() {
+        return true;
+    }
+    let mentions = find_mentions_of(hir, bound, holder, bound.symbol(holder).name);
+    let mut functions = mentions.into_iter().filter_map(|mention| {
+        find_function_answered_by(hir, bound, outermost_cast(hir, bound, mention))
+    });
+    functions.all(|function| is_followed_at_every_call_of(text, decisions, function))
 }
 
 thread_local! {
@@ -1155,23 +1379,10 @@ fn goes_out_of_sight(hir: &File<'_>, bound: &Bound<'_>, made: ExprId) -> bool {
         if is_called_or_asked_to_resolve(hir, bound, e) || is_only_tested(hir, bound, e) {
             return false;
         }
-        let name_of = |function: FnId| match bound.fns[function.idx()].owner {
-            FnOwner::Stmt(_) => Some(bound.declared_symbol(Decl::Fn(function))),
-            FnOwner::Expr(written) => {
-                match bound.parent_of_expr(outermost_cast(hir, bound, written)) {
-                    Parent::VarInit(declaration) => {
-                        match bound.initialized_binding(hir[declaration].pat) {
-                            Binding::Symbol(name) => Some(name),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
+        // This runs below `lets_made_requires_out_of_sight`, which the load analysis asks, so it cannot ask the load
+        // analysis about the calls as `is_followed_at_every_call_of` does.
         let is_answer_in_sight = |function: FnId| {
-            name_of(function).is_some_and(|name| {
+            find_name_of_function(hir, bound, function).is_some_and(|name| {
                 bound.is_stable_binding(name)
                     && !is_exported(bound, name)
                     && !is_answer_used_otherwise_than_called(hir, bound, name)
@@ -1273,7 +1484,11 @@ fn find_name_that_takes(hir: &File<'_>, bound: &Bound<'_>, made: ExprId) -> Opti
     }
 }
 
-fn is_followed_to_every_call(text: Text<'_, '_, '_, '_>, made: ExprId) -> bool {
+fn is_followed_to_every_call(
+    text: Text<'_, '_, '_, '_>,
+    decisions: &Decisions<'_>,
+    made: ExprId,
+) -> bool {
     let Text { hir, bound, .. } = text;
     if goes_out_of_sight(hir, bound, made) {
         return false;
@@ -1289,7 +1504,9 @@ fn is_followed_to_every_call(text: Text<'_, '_, '_, '_>, made: ExprId) -> bool {
     };
     if bound.is_stable_binding(holder) {
         return is_base_read
-            && (is_exported(bound, holder) || !has_escaping_use(hir, bound, holder));
+            && (is_exported(bound, holder)
+                || !has_escaping_use(hir, bound, holder)
+                    && is_followed_through_functions_that_answer_with(text, decisions, holder));
     }
     if IS_ASKING_WHOLE_FILE.replace(true) {
         return true;
@@ -1313,7 +1530,7 @@ pub fn find_made_requires_that_go_out_of_sight(
             && !decisions.is_dead_expr(e)
             && find_arguments_of_create_require(text, e, early).is_some()
     });
-    made.filter(|&made| !is_followed_to_every_call(text, made))
+    made.filter(|&made| !is_followed_to_every_call(text, decisions, made))
         .collect()
 }
 
@@ -1422,21 +1639,34 @@ fn find_require_in_all_stores(
 }
 
 fn return_value_of_function(hir: &File<'_>, call: Call, function: FnId) -> Option<ExprId> {
+    match (call.chain, hir[function].body) {
+        (Chain::No, FnBody::Block(statements)) if statements.len() != 1 => None,
+        (Chain::No, _) => last_answer_of(hir, function),
+        _ => None,
+    }
+}
+
+/// Returns what a plain function answers with: its body if that is an expression, or the value of the `return` that
+/// ends its body, where each statement before is a declaration or an expression and so cannot answer.
+fn last_answer_of(hir: &File<'_>, function: FnId) -> Option<ExprId> {
     let function = &hir[function];
     let is_plain_function = matches!(function.kind, FnKind::Arrow | FnKind::Expr | FnKind::Decl)
         && !function.flags.intersects(Flags::ASYNC | Flags::GENERATOR);
-    if call.chain != Chain::No || !is_plain_function {
+    if !is_plain_function {
         return None;
     }
     match function.body {
         FnBody::Expr(value) => Some(value),
-        FnBody::Block(statements) if statements.len() == 1 => {
-            match hir[hir.id_at(statements, 0)].kind {
-                StmtKind::Return(value) => value.some(),
+        FnBody::Block(statements) => {
+            let last = statements.len().checked_sub(1)?;
+            let kind_at = |at: usize| hir[hir.id_at(statements, at)].kind;
+            let cannot_answer = |at| matches!(kind_at(at), StmtKind::Var(_) | StmtKind::Expr(_));
+            match kind_at(last) {
+                StmtKind::Return(value) if (0..last).all(cannot_answer) => value.some(),
                 _ => None,
             }
         }
-        FnBody::Block(_) | FnBody::None => None,
+        FnBody::None => None,
     }
 }
 
@@ -1701,6 +1931,21 @@ fn follow_each_side_once(
             && !lets_made_requires_out_of_sight(text)
         {
             return Some(found);
+        }
+        if left.passes_late
+            && let Some(answers) = find_answers_of_stored_functions(hir, bound, e)
+        {
+            let left = StepsLeft { bindings, ..left };
+            let mut found = None;
+            let is_one_require = answers.into_iter().all(|answer| {
+                let of_answer = follow_each_side_once(text, answer, left, asked);
+                matches!(of_answer, Some(OwnRequire::Made | OwnRequire::OfFile))
+                    && *found.get_or_insert(of_answer) == of_answer
+            });
+            if is_one_require && are_only_called(&holders) && !lets_made_requires_out_of_sight(text)
+            {
+                return found.flatten();
+            }
         }
         if left.passes_late
             && let Some(ExprKind::Assign { target, .. }) = expr_kind(hir, e)

@@ -1578,3 +1578,40 @@ test("deepEqual matches a string key with a number or a function", () => {
     assert.deepEqual(new Set([text, "z"]), new Set(["z", other]));
   }
 });
+
+describe("maps whose keys start in the same order", () => {
+  const mapOf = (object: object) => new Map<string, unknown>(JSON.parse(JSON.stringify(Object.entries(object))));
+
+  test("are compared by key", () => {
+    const first = mapOf({ one: 1, two: 2, six: 6 });
+    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, two: 2, six: 6 }))).toBe(true);
+    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, six: 6, two: 2 }))).toBe(true);
+    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, six: 2, two: 6 }))).toBe(false);
+    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, two: 2, ten: 6 }))).toBe(false);
+  });
+
+  test.each<[string, (map: Map<string, unknown>) => void]>([
+    ["nothing else", () => {}],
+    ["delete()", map => map.delete("two")],
+    ["clear()", map => map.clear()],
+    [
+      "growing",
+      map => {
+        for (let i = 0; i < 100; i++) map.set(`${i}`, i);
+        for (let i = 0; i < 100; i++) map.delete(`${i}`);
+      },
+    ],
+  ])("see a value that a getter sets after %s", (_, change) => {
+    for (const value of [2, 3]) {
+      const second = mapOf({ one: {}, two: 5 - value });
+      second.set("one", {
+        get a() {
+          change(second);
+          second.set("two", value);
+          return 1;
+        },
+      });
+      expect(util.isDeepStrictEqual(mapOf({ one: { a: 1 }, two: 2 }), second)).toBe(value === 2);
+    }
+  });
+});

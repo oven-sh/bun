@@ -799,12 +799,13 @@ namespace {
 // The message from `analyze` in src/lint/code_path/estree.rs, which documents the layout.
 struct LintCodePaths {
     static constexpr size_t headerWords = 4, eventWords = 4, pathWords = 7, segmentWords = 8;
-    static constexpr uint32_t reachable = 1, used = 2;
+    static constexpr uint32_t reachable = 1, used = 2, listed = 4;
 
     uint32_t pathCount, segmentCount;
     std::span<const uint32_t> events, paths, segments, lists;
 
-    bool isUsed(uint32_t segment) const { return segment < segmentCount && segments[segment * segmentWords + 2] & used; }
+    // Whether it gets an object.
+    bool isVisible(uint32_t segment) const { return segment < segmentCount && segments[segment * segmentWords + 2] & (used | listed); }
 
     // Checks a list of segments, or of code paths if `ofPaths`.
     bool isList(uint32_t at, bool ofPaths) const
@@ -812,7 +813,7 @@ struct LintCodePaths {
         if (at >= lists.size() || lists[at] >= lists.size() - at)
             return false;
         for (uint32_t item : lists.subspan(at + 1, lists[at])) {
-            if (ofPaths ? item >= pathCount : !isUsed(item))
+            if (ofPaths ? item >= pathCount : !isVisible(item))
                 return false;
         }
         return true;
@@ -838,14 +839,14 @@ struct LintCodePaths {
         lists = words.subspan(listsAt, listLength);
         for (uint32_t i = 0; i < pathCount; ++i) {
             auto path = paths.subspan(size_t(i) * pathWords, pathWords);
-            if (path[0] >= originCount || path[1] > pathCount || !isUsed(path[2]))
+            if (path[0] >= originCount || path[1] > pathCount || !isVisible(path[2]))
                 return false;
             if (!isList(path[3], false) || !isList(path[4], false) || !isList(path[5], false) || !isList(path[6], true))
                 return false;
         }
         for (uint32_t i = 0; i < segmentCount; ++i) {
             auto segment = segments.subspan(size_t(i) * segmentWords, segmentWords);
-            if (!(segment[2] & used))
+            if (!(segment[2] & (used | listed)))
                 continue;
             if (segment[0] >= pathCount)
                 return false;
@@ -862,7 +863,7 @@ struct LintCodePaths {
 
 // `codePaths(shapes, origins)` asks Rust for the code paths of the file that's being linted and returns `[codePaths, segments, events]`.
 // The first two are indexed as in the message. `events`: a `Uint32Array` with the four words of each event.
-// A segment that never became current isn't part of any graph, so its index stays a hole.
+// The index of a segment that never became current stays a hole, unless `finalSegments`, `returnedSegments` or `thrownSegments` has it.
 // `shapes` holds four templates from `shape`, for a CodePath, its `internal`, a CodePathSegment and its `internal`.
 // `origins` holds the strings for `codePath.origin`.
 JSC_DEFINE_HOST_FUNCTION(jsLintCodePaths, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -931,7 +932,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintCodePaths, (JSGlobalObject * globalObject, CallFr
     for (uint32_t i = 0; i < message.pathCount; ++i)
         paths->setIndexQuickly(vm, i, JSFinalObject::create(vm, pathStructure));
     for (uint32_t i = 0; i < message.segmentCount; ++i) {
-        if (message.isUsed(i))
+        if (message.isVisible(i))
             segments->setIndexQuickly(vm, i, JSFinalObject::create(vm, segmentStructure));
     }
 
@@ -964,7 +965,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintCodePaths, (JSGlobalObject * globalObject, CallFr
             return outOfMemory();
     }
     for (uint32_t i = 0; i < message.segmentCount; ++i) {
-        if (!message.isUsed(i))
+        if (!message.isVisible(i))
             continue;
         auto words = message.segments.subspan(size_t(i) * LintCodePaths::segmentWords, LintCodePaths::segmentWords);
         JSObject* segment = asObject(segments->getIndexQuickly(i));
@@ -972,7 +973,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintCodePaths, (JSGlobalObject * globalObject, CallFr
         segment->putDirectOffset(vm, 5, jsBoolean(words[2] & LintCodePaths::reachable));
         JSObject* internal = JSFinalObject::create(vm, segmentInternalStructure);
         segment->putDirectOffset(vm, 6, internal);
-        internal->putDirectOffset(vm, 0, jsBoolean(true));
+        internal->putDirectOffset(vm, 0, jsBoolean(words[2] & LintCodePaths::used));
         if (!putList(segment, 1, words[3], segments) || !putList(segment, 2, words[4], segments) || !putList(segment, 3, words[5], segments) || !putList(segment, 4, words[6], segments) || !putList(internal, 1, words[7], segments)) [[unlikely]]
             return outOfMemory();
     }

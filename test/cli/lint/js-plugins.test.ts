@@ -1533,6 +1533,45 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
     timeout,
   );
 
+  // `yield` leaves from the segment between its argument and itself. ESLint 10.14 gives the same lists.
+  test(
+    "a code path's lists can have a segment that never starts",
+    async () => {
+      const plugin = `
+      const names = ["finalSegments", "returnedSegments", "thrownSegments"];
+      const ids = segments => "[" + segments.map(it => it.id) + "]";
+      const create = context => {
+        const started = [];
+        return {
+          onCodePathSegmentStart: segment => started.push(segment.id),
+          onCodePathEnd(codePath, node) {
+            if (node.type === "Program") return;
+            const text = names.map(name => ids(codePath[name])).join(" ");
+            const [first] = codePath.returnedSegments;
+            const prev = ids(first.prevSegments) + " " + ids(first.allNextSegments) + " " + first.reachable;
+            context.report({ node, message: "started [" + started + "] lists " + text + " first " + prev });
+          },
+        };
+      };
+      export default { meta: { name: "paths" }, rules: { lists: { create } } };`;
+      const { stdout, exitCode } = await lint(
+        {
+          ".oxlintrc.json": oxlintrc({ jsPlugins: ["./plugin.mjs"], rules: { "paths/lists": "error" } }),
+          "plugin.mjs": plugin,
+          "a.js": "function* a(x) { try { yield x; } catch {} }\n",
+          "b.js": "const a = { *b() { try { (yield c).d; } catch {} } };\n",
+        },
+        ["-f", "unix"],
+      );
+      expect(stdout.split("\n").slice(0, 2)).toEqual([
+        "a.js:1:1: started [s1_1,s2_1,s2_3,s2_4,s2_5] lists [s2_2,s2_5] [s2_2,s2_5] [] first [s2_1] [] true [Error/paths(lists)]",
+        "b.js:1:15: started [s1_1,s2_1,s2_3,s2_4,s2_5] lists [s2_2,s2_5] [s2_2,s2_5] [] first [s2_1] [] true [Error/paths(lists)]",
+      ]);
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
   test(
     "with more files than threads, every file gets exactly its own reports",
     async () => {

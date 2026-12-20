@@ -1018,10 +1018,10 @@ declare module "bun" {
        * - MySQL: the server sends the whole result, and Bun stops reading the
        *   socket while no batch is asked for. A server that cannot send for
        *   longer than its `net_write_timeout` closes the connection. When you
-       *   stop early outside a transaction or a reserved connection, Bun
-       *   closes the connection unless the whole result has arrived, which
-       *   ends a statement that still runs. Inside one, Bun reads and drops the
-       *   rest of the result.
+       *   stop early in a statement that reads, outside a transaction or a
+       *   reserved connection, Bun closes the connection unless the whole
+       *   result has arrived. Otherwise Bun reads and drops the rest of the
+       *   result.
        * - SQLite: a statement that only reads stays on the last row of a
        *   batch. Any other statement runs to its end before the first batch.
        *
@@ -1036,7 +1036,7 @@ declare module "bun" {
        * }
        * ```
        */
-      cursor(rows?: number): AsyncIterable<T>;
+      cursor(rows?: number): AsyncIterableIterator<T>;
 
       /**
        * Reads the result in batches of `rows` rows (default 1) and gives each

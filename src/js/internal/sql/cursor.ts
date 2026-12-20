@@ -98,10 +98,14 @@ class Cursor {
   }
 
   close() {
-    if (this.closed || this.ended) {
+    if (this.closed) {
       return;
     }
     this.closed = true;
+    if (this.ended) {
+      // The consumer has the last batch. What it makes of it is not waited for.
+      return this.#settle();
+    }
     const query = this.query;
     if (query.active) {
       this.handle!.cursorClose(this.exclusive);

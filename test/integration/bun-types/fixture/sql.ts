@@ -158,7 +158,7 @@ expectType(sql1`COPY users TO STDOUT`.readable()).is<ReadableStream<Uint8Array<A
 expectType(sql1`COPY users TO STDOUT`.readable().pipeTo(sql2`COPY users FROM STDIN`.writable())).is<Promise<void>>();
 sql1`COPY users FROM STDIN`.writable().getWriter().write("1\tAlice\n");
 
-expectType(sql1<{ id: number }[]>`select id from users`.cursor(100)).is<AsyncIterable<{ id: number }[]>>();
+expectType(sql1<{ id: number }[]>`select id from users`.cursor(100)).is<AsyncIterableIterator<{ id: number }[]>>();
 expectType(sql1<{ id: number }[]>`select id from users`.cursor(rows => rows.length)).is<
   Bun.SQL.Query<{ id: number }[]>
 >();

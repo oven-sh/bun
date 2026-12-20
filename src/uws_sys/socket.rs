@@ -851,7 +851,5 @@ impl<'a> AnySocket<'a> {
         fn shutdown(&self);
         fn shutdown_read(&self);
         fn local_port(&self) -> Option<u16>;
-        fn pause_stream(&self) -> bool;
-        fn resume_stream(&self) -> bool;
     }
 }

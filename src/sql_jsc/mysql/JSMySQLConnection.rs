@@ -324,8 +324,10 @@ impl JSMySQLConnection {
                 self.js_value.upgrade(&self.global_object);
             }
             let ctx = self.vm_ctx();
-            // What a paused cursor waits for is its consumer, which is in this process.
-            if self.is_connected() && (self.is_idle() || self.pace.get() == Pace::Paused) {
+            // What a paused cursor waits for is its consumer, which is in this process. A request behind the
+            // cursor waits for the cursor: a program that awaits it would end without a word.
+            let waits_for_consumer = self.pace.get() == Pace::Paused && !self.queue.is_followed();
+            if self.is_connected() && (self.is_idle() || waits_for_consumer) {
                 self.poll_ref.unref(ctx);
             } else {
                 self.poll_ref.r#ref(ctx);
@@ -705,11 +707,7 @@ impl JSMySQLConnection {
         if (was == Pace::Paused) == (pace == Pace::Paused) {
             return;
         }
-        let socket = self.socket.get();
-        let _ = match pace {
-            Pace::Paused => socket.pause_stream(),
-            Pace::Server | Pace::Consumer => socket.resume_stream(),
-        };
+        crate::jsc::set_reading(self.socket.get(), pace != Pace::Paused);
     }
 
     pub(crate) fn on_cursor_written(&self) {

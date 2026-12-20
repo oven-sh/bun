@@ -263,11 +263,13 @@ pub enum OnSuspended<'a, R> {
 pub enum OnClose {
     /// Close and Sync go out.
     Now,
+    /// The backend has run the last of it: its Sync is written, and only the ReadyForQuery is to come.
+    Ended,
     /// When the Execute that is under way is answered.
     Later,
     /// Its Bind is not written: the host cancels it.
     Unwritten,
-    /// Its Sync is written, or it is no portal.
+    /// It is no portal, or its Sync is written behind an Execute that the backend may still run.
     Nothing,
 }
 
@@ -355,6 +357,11 @@ impl<R, E, C> Pipeline<R, E, C> {
 
     pub fn has_written(&self) -> bool {
         self.written != 0
+    }
+
+    /// A request waits behind the head.
+    pub fn is_followed(&self) -> bool {
+        self.queue.len() > 1
     }
 
     /// Also while a request that user code has seen rejected can still change it.
@@ -534,7 +541,9 @@ impl<R, E, C> Pipeline<R, E, C> {
         if position >= written {
             return OnClose::Unwritten;
         }
+        let is_portal = matches!(entry.protocol, Protocol::Extended { portal: true, .. });
         match (entry.portal, entry.stage) {
+            (Portal::Synced, Stage::Answered) if is_portal => OnClose::Ended,
             (Portal::Synced, _) => OnClose::Nothing,
             (_, Stage::Suspended) => {
                 entry.portal = Portal::Synced;

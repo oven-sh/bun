@@ -1,5 +1,5 @@
 use bun_sql::mysql::auth_method::Transport;
-use bun_sql::mysql::cursor::{Cursor, Row};
+use bun_sql::mysql::cursor::{Cursor, Row, only_reads};
 use bun_sql::mysql::mysql_request::execute_query;
 use bun_sql::mysql::mysql_types::FieldType;
 use bun_sql::mysql::protocol::any_mysql_error::Error;
@@ -835,4 +835,41 @@ fn a_cursor_that_is_closed_drops_its_rows() {
     let mut ended = Cursor::Ended;
     assert!(!ended.close(true) && !ended.ask(1) && !ended.on_row() && !ended.retires());
     assert_eq!(ended.next_row(false), Row::Drop);
+}
+
+#[test]
+fn a_statement_that_reads_is_known_by_its_first_keyword() {
+    for text in [
+        &b"select 1"[..],
+        b"  SELECT 1;  \n",
+        b"With c as (select 1) select * from c",
+        b"(select 1) union (select 2)",
+        b"-- why\n# how\n/* what */ select 1",
+        b"show tables",
+        b"table t",
+        b"values (1)",
+        b"desc t",
+        b"DESCRIBE t",
+        b"explain select 1",
+    ] {
+        assert!(only_reads(text), "{}", bstr::BStr::new(text));
+    }
+    for text in [
+        &b""[..],
+        b"insert into t select 1 returning x",
+        b"delete from t returning x",
+        b"replace into t values (1) returning x",
+        b"call p()",
+        b"select 1; insert into t values (1)",
+        b"select ';'",
+        b"selects",
+        b"select_1",
+        b"/*! select 1 */",
+        b"/*M! select 1 */",
+        b"/* open",
+        b"-- only a comment",
+        b"update t set x = 1",
+    ] {
+        assert!(!only_reads(text), "{}", bstr::BStr::new(text));
+    }
 }

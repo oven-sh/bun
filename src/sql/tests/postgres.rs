@@ -655,8 +655,8 @@ mod requests {
     fn a_portal_that_is_closed_ends_as_one_that_was_answered() {
         let (mut pipeline, _, portal) = suspended();
         assert!(matches!(pipeline.close_portal(portal), OnClose::Now));
-        // The host wrote the Sync with the Close.
-        assert!(matches!(pipeline.close_portal(portal), OnClose::Nothing));
+        // The host wrote the Sync with the Close: the backend has nothing of it to run.
+        assert!(matches!(pipeline.close_portal(portal), OnClose::Ended));
         assert!(!pipeline.sync_portal(portal) && !pipeline.resume_portal(portal));
         assert!(pipeline.live(portal).is_some());
         assert_eq!(ready(&mut pipeline), Some('p'));
@@ -724,6 +724,16 @@ mod requests {
         assert!(pipeline.sync_portal(portal));
         assert_eq!(ready(&mut pipeline), Some('p'));
         assert!(!pipeline.is_written(portal));
+
+        // A request that is no portal has nothing to close, whatever it waits for.
+        let (mut pipeline, statement) = prepared(true);
+        let request = push(&mut pipeline, 'a', &statement);
+        advance(&mut pipeline);
+        read(&mut pipeline, EXECUTED);
+        assert!(matches!(pipeline.close_portal(request), OnClose::Nothing));
+        assert!(!pipeline.is_followed());
+        let _ = push(&mut pipeline, 'b', &statement);
+        assert!(pipeline.is_followed());
 
         // Only the request at the head, and no request that is not a portal.
         let (mut pipeline, statement) = prepared(true);

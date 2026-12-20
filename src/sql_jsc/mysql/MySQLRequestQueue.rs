@@ -76,6 +76,11 @@ impl MySQLRequestQueue {
         self.requests.get().is_empty()
     }
 
+    /// A request waits behind the head.
+    pub(crate) fn is_followed(&self) -> bool {
+        self.requests.get().len() > 1
+    }
+
     pub(crate) fn is_head_in_flight(&self) -> bool {
         self.requests
             .get()

@@ -308,6 +308,10 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   /// starts the query at its first next().
   cursor(rows?: number | ((rows: any[]) => unknown), fn?: (rows: any[]) => unknown) {
     if ($isCallable(rows)) {
+      // cursor(fn, rows) would read one row at a time without a word.
+      if (fn !== undefined) {
+        throw $ERR_INVALID_ARG_TYPE("rows", "number", rows);
+      }
       fn = rows;
       rows = 1;
     }

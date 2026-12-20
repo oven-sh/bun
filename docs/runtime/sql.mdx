@@ -1649,16 +1649,17 @@ How each database limits memory:
 What an open cursor costs on the server:
 
 - PostgreSQL keeps the statement open. It holds its locks on the tables and its snapshot, so a waiting `ALTER TABLE` blocks other queries and `VACUUM` cannot remove the rows that it can still see. The time that your code takes counts for `statement_timeout` and `transaction_timeout`. The server plans the query without parallel workers.
-- MySQL keeps a thread that waits to send. If it waits longer than its `net_write_timeout` (60 seconds by default), the server closes the connection and the query rejects with `ERR_MYSQL_CONNECTION_CLOSED`.
+- MySQL keeps a thread that waits to send. Bun reads the socket again when your code has taken every row of the last read, which is up to 512 KB of rows. If that takes longer than the server's `net_write_timeout` (60 seconds by default), the server closes the connection and the query rejects with `ERR_MYSQL_CONNECTION_CLOSED`. For slow work on each batch, raise the timeout of the session first: reserve a connection, run `SET SESSION net_write_timeout = 600` on it, and run the cursor on it.
 
-MySQL cannot stop a result that the server has started to send. What happens when you stop early depends on where the query runs:
+MySQL cannot stop a result that the server has started to send. What happens when you stop early depends on the statement and on where it runs:
 
-| Where the query runs                                                                 | When you stop early                                                                                                                  |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| On the pool, outside a transaction                                                   | Bun drops what it has received. If that is not the whole result, it closes the connection. The pool opens another when it needs one. |
-| In `sql.begin`, on a reserved connection, or after a `START TRANSACTION` of your own | Bun reads and drops the rest of the result, because the connection has to stay. This takes as long as the server takes to send it.   |
+| The query                                                                                                                                            | When you stop early                                                                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| One statement that reads, on the pool and outside a transaction. It starts with `SELECT`, `WITH`, `SHOW`, `TABLE`, `VALUES`, `DESCRIBE` or `EXPLAIN` | Bun drops what it has received. If that is not the whole result, it closes the connection. The pool opens another when it needs one. |
+| Any other statement, or a text of several statements                                                                                                 | Bun reads and drops the rest of the result. This takes as long as the server takes to send it.                                       |
+| Any query in `sql.begin`, on a reserved connection, or after a `START TRANSACTION` of your own                                                       | The same, because the connection has to stay.                                                                                        |
 
-A connection that closes in the middle of a statement ends that statement. For a statement that writes, such as MariaDB's `INSERT ... RETURNING`, the server rolls the write back, and the query still resolves. The later statements of a text with several statements do not run. So run a statement that writes in `sql.begin` or on a reserved connection, and add a `LIMIT` when you know how many rows you need.
+So a statement that writes and returns rows, such as MariaDB's `INSERT ... RETURNING`, writes every row, and every statement of a text runs. Add a `LIMIT` when you know how many rows you need. A connection that closes ends the statement that it runs: if a `SELECT` calls a function that writes, the server rolls that back.
 
 On SQLite, the statements behind the first one in a text run when the cursor has read every row, and do not run after an early stop.
 

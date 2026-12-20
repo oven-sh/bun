@@ -180,12 +180,7 @@ impl PostgresSQLConnection {
             return;
         }
         self.update_flags(|f| f.toggle(ConnectionFlags::COPY_OUT_PAUSED));
-        let socket = self.socket.get();
-        let _ = if reading {
-            socket.resume_stream()
-        } else {
-            socket.pause_stream()
-        };
+        crate::jsc::set_reading(self.socket.get(), reading);
         self.update_poll_ref();
     }
 

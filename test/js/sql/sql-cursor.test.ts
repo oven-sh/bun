@@ -305,19 +305,27 @@ function suite(dialect: Dialect, url: () => string) {
   });
 
   // MySQL has no RETURNING.
-  test.skipIf(dialect === "mysql")("a statement that writes and returns rows says how many it wrote", async () => {
-    await using db = await table();
-    const { sql, t } = db;
-    for (const rows of [1, 2, 3, 4]) {
-      const returned: number[][] = [];
-      const inserted = await sql`insert into ${t} values (1), (2), (3) returning x`.cursor(rows, batch => {
-        returned.push(batch.map((row: { x: number }) => row.x));
-      });
-      expect(returned.flat()).toEqual([1, 2, 3]);
-      expect({ count: inserted.count, affectedRows: inserted.affectedRows }).toEqual({ count: 3, affectedRows: 3 });
-    }
-    expect(await db.stored()).toHaveLength(12);
-  });
+  test.skipIf(dialect === "mysql")(
+    "a statement that writes and returns rows says what it says without a cursor",
+    async () => {
+      await using db = await table();
+      const { sql, t } = db;
+      const insert = () => sql`insert into ${t} values (1), (2), (3) returning x`;
+      const awaited = await insert();
+      // MariaDB reports the rows as a result, and no rows as written.
+      const expected = { count: 3, affectedRows: dialect === "mariadb" ? 0 : 3 };
+      expect({ count: awaited.count, affectedRows: awaited.affectedRows }).toEqual(expected);
+      for (const rows of [1, 2, 3, 4]) {
+        const returned: number[][] = [];
+        const inserted = await insert().cursor(rows, batch => {
+          returned.push(batch.map((row: { x: number }) => row.x));
+        });
+        expect(returned.flat()).toEqual([1, 2, 3]);
+        expect({ count: inserted.count, affectedRows: inserted.affectedRows }).toEqual(expected);
+      }
+      expect(await db.stored()).toHaveLength(15);
+    },
+  );
 
   test("the callback runs in the async context of the call to cursor()", async () => {
     await using sql = connect();
@@ -367,6 +375,29 @@ function suite(dialect: Dialect, url: () => string) {
     expect(await next(iterator)).toMatchObject(expected);
     expect(await iterator.next()).toEqual({ value: undefined, done: true });
     expect(await db.stored()).toEqual([]);
+  });
+
+  // The server has ended the result, and the consumer has not asked for what follows its last batch.
+  test("a cursor whose last batch the consumer holds is closed with its transaction, and by cancel()", async () => {
+    await using db = await table();
+    const { sql, t } = db;
+    let iterator!: AsyncIterator<{ x: number }[]>;
+    const transaction = sql.begin(async tx => {
+      await tx`insert into ${t} values (100)`;
+      iterator = series(tx, 3).cursor(5)[Symbol.asyncIterator]();
+      expect((await iterator.next()).value).toHaveLength(3);
+    });
+    const expected = { code: cancelled, message: "the transaction ended before the cursor did", ...sent };
+    expect(await outcome(transaction)).toMatchObject(expected);
+    expect(await next(iterator)).toMatchObject(expected);
+    expect(await db.stored()).toEqual([]);
+
+    const query = series(sql, 3);
+    const batches = query.cursor(5)[Symbol.asyncIterator]();
+    expect((await batches.next()).value).toHaveLength(3);
+    query.cancel();
+    expect(await outcome(query)).toMatchObject({ code: cancelled, message: "Query cancelled", ...sent });
+    expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
   });
 
   test("a cursor that is open when its savepoint ends is closed, and the savepoint rolls back", async () => {
@@ -464,6 +495,11 @@ function suite(dialect: Dialect, url: () => string) {
     expect(() => sql`select 1`.cursor("2")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
     // @ts-expect-error
     expect(() => sql`select 1`.cursor(1, "fn")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    // The batch size goes first.
+    // @ts-expect-error
+    expect(() => sql`select 1`.cursor(() => {}, 100)).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+    );
 
     const started = sql`select 1 as x`.execute();
     expect(() => started.cursor()).toThrow(expect.objectContaining({ code: "ERR_INVALID_STATE" }));
@@ -472,7 +508,12 @@ function suite(dialect: Dialect, url: () => string) {
     const twice = sql`select 1`;
     twice.cursor();
     expect(() => twice.cursor()).toThrow(expect.objectContaining({ code: "ERR_INVALID_STATE" }));
-    expect(() => twice.readable()).toThrow();
+    // Only PostgreSQL has the streams of COPY.
+    expect(() => twice.readable()).toThrow(
+      dialect === "postgres"
+        ? expect.objectContaining({ code: "ERR_INVALID_STATE", message: expect.stringContaining("has a cursor") })
+        : "readable() and writable() are not supported by this adapter (PostgreSQL only)",
+    );
 
     expect(() => sql("t").cursor()).toThrow(expect.objectContaining({ code: prefix + "NOT_TAGGED_CALL" }));
   });

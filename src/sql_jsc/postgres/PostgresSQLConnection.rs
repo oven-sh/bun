@@ -358,11 +358,12 @@ impl PostgresSQLConnection {
         }
         let flags = self.flags.get();
         // What a paused COPY TO STDOUT or the portal of a cursor waits for is its consumer, which is in this process.
-        let waits_for_consumer =
-            ConnectionFlags::COPY_OUT_PAUSED.union(ConnectionFlags::PORTAL_SUSPENDED);
+        // A request behind the portal waits for the portal: a program that awaits it would end without a word.
+        let waits_for_consumer = flags.contains(ConnectionFlags::COPY_OUT_PAUSED)
+            || (flags.contains(ConnectionFlags::PORTAL_SUSPENDED)
+                && !self.pipeline.get().is_followed());
         let idle = !flags.contains(ConnectionFlags::KEEP_ALIVE_REQUESTED)
-            && (flags.intersects(waits_for_consumer)
-                || (!self.has_requests() && self.write_buffer.get().is_empty()));
+            && (waits_for_consumer || (!self.has_requests() && self.write_buffer.get().is_empty()));
         if idle {
             self.poll_ref.unref(self.vm_ctx());
         } else {
@@ -816,7 +817,7 @@ impl Seat {
         match session.pipeline.with_mut(|it| it.close_portal(self.turn)) {
             OnClose::Now => session.end_portal(true),
             OnClose::Unwritten => session.cancel(self.turn),
-            OnClose::Later | OnClose::Nothing => {}
+            OnClose::Later | OnClose::Ended | OnClose::Nothing => {}
         }
     }
 
@@ -1032,6 +1033,16 @@ impl PostgresSQLConnection {
             return;
         };
         request.cancel_copy();
+        // Between two Executes of a portal, and after the last one, the backend runs nothing of it: a
+        // CancelRequest would stop nothing, or what another request has started by the time it arrives.
+        let closed = self.pipeline.with_mut(|it| it.close_portal(turn));
+        if let OnClose::Now | OnClose::Ended = closed {
+            if let OnClose::Now = closed {
+                self.end_portal(true);
+            }
+            let error = self.cancelled_error(Some(CANCELLED_ON_THE_WIRE));
+            return self.reject_in_flight(turn, error);
+        }
         match self.pipeline.with_mut(|it| it.cancel(turn)) {
             None => {}
             Some(OnCancel::Unqueued(entry)) => {
@@ -1043,10 +1054,6 @@ impl PostgresSQLConnection {
                 self.retire_if_idle();
             }
             Some(OnCancel::InFlight { may_run }) => {
-                // The backend ignores a CancelRequest while a portal waits for its next Execute.
-                if let OnClose::Now = self.pipeline.with_mut(|it| it.close_portal(turn)) {
-                    self.end_portal(true);
-                }
                 self.stop_cancelled_head();
                 let running = self.pipeline.get().running(turn);
                 // The backend answers the request that it is asked to stop with an error.

@@ -168,6 +168,17 @@ pub struct SqlRuntimeHooks {
     pub ssl_config_from_js: fn(&JSGlobalObject, JSValue) -> Option<Box<bun_http::SSLConfig>>,
 }
 
+/// Stops the reads of a connection's socket, or starts them again.
+pub(crate) fn set_reading(socket: bun_uws::AnySocket<'_>, reading: bool) {
+    use bun_uws::AnySocket::{SocketTcp, SocketTls};
+    let _ = match (socket, reading) {
+        (SocketTcp(socket), true) => socket.resume_stream(),
+        (SocketTcp(socket), false) => socket.pause_stream(),
+        (SocketTls(socket), true) => socket.resume_stream(),
+        (SocketTls(socket), false) => socket.pause_stream(),
+    };
+}
+
 bun_core::declare_linked! {
     /// The single `&'static` instance, defined in
     /// `bun_runtime::hw_exports::sql_hooks`. Link-time resolved — no

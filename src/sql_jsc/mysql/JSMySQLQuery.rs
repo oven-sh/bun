@@ -11,7 +11,7 @@ use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{JSArray, JsCell};
 use bun_ptr::{BackRef, RefPtr};
-use bun_sql::mysql::cursor::{Cursor, Row};
+use bun_sql::mysql::cursor::{Cursor, Row, only_reads};
 use bun_sql::mysql::protocol::any_mysql_error::{self as AnyMySQLError};
 use bun_sql::mysql::protocol::column_definition41::ColumnDefinition41;
 use bun_sql::mysql::protocol::prepared_statement::{Execute, set_statement_id};
@@ -417,9 +417,10 @@ impl JSMySQLQuery {
         let Some(state) = self.cursor.get().filter(|_| !self.is_completed()) else {
             return;
         };
-        // A transaction by hand is lost with its connection.
+        // A transaction by hand is lost with its connection, and so is what a statement has written so far.
         let retire = exclusive
-            && (state.connection.get().as_ref()).is_some_and(|it| !it.get_in_transaction());
+            && (state.connection.get().as_ref()).is_some_and(|it| !it.get_in_transaction())
+            && only_reads(self.query.to_utf8().slice());
         if !state.update(|cursor| cursor.close(retire)) {
             return;
         }

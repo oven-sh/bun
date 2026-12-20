@@ -3,11 +3,13 @@
 // which sql.test.ts has in comments.
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
-import { describeWithContainer } from "harness";
+import { bunEnv, bunExe, describeWithContainer } from "harness";
+import type { Socket } from "node:net";
 import {
   pgBindComplete,
   pgCloseComplete,
   pgCommandComplete,
+  outputAround,
   pgDataRow,
   pgErrorResponse,
   pgMockServer,
@@ -393,7 +395,9 @@ describe("on the wire", () => {
     let staleBinds = options.staleBinds ?? 0;
     let skipping = false;
     let prepared = false;
-    const { port, server } = await pgMockServer((type, body) => {
+    const sockets = new Set<Socket>();
+    const { port, server } = await pgMockServer((type, body, socket) => {
+      sockets.add(socket);
       wire.push(type === "E" ? `E${pgExecuteLimit(body)}` : type === "C" ? `C${String.fromCharCode(body[0])}` : type);
       // After an error, a server reads on at the next Sync.
       if (skipping && type !== "S") return;
@@ -435,6 +439,8 @@ describe("on the wire", () => {
     return {
       wire,
       server,
+      port,
+      sockets,
       sql: () => new SQL(`postgres://u@127.0.0.1:${port}/db`, { max: 1, prepare: options.prepare ?? false }),
     };
   }
@@ -542,6 +548,38 @@ describe("on the wire", () => {
       wire.length = 0;
       expect(await sizes(sql`select x`.cursor(10))).toEqual([10, 10]);
       expect(wire.filter(type => type === "P")).toHaveLength(1);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a program that awaits a query behind its cursor does not end without a word", async () => {
+    const { server, port, sockets } = await portalServer(20);
+    try {
+      // The cursor waits for the loop body, and the query in it waits for the cursor. Nothing ends that wait but
+      // the end of the connection.
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const sql = new Bun.SQL("postgres://u@127.0.0.1:${port}/db", { max: 1, prepare: false });
+           const reserved = await sql.reserve();
+           try {
+             for await (const rows of reserved\`select x\`.cursor(2)) {
+               console.log("waits");
+               await reserved\`select y\`.catch(e => console.log("behind", e.code));
+             }
+           } catch (e) {
+             console.log("cursor", e.code);
+           }`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = await outputAround(proc.stdout, "waits", () => sockets.forEach(socket => socket.destroy()));
+      expect(stdout).toBe("waits\nbehind ERR_POSTGRES_CONNECTION_CLOSED\ncursor ERR_POSTGRES_CONNECTION_CLOSED\n");
+      expect(await proc.exited).toBe(0);
     } finally {
       server.close();
     }

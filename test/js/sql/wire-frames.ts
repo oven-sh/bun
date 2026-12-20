@@ -39,6 +39,32 @@ export async function loopbackFence(): Promise<void> {
   server.close();
 }
 
+/**
+ * All that a program writes to `stream`. Once `marker` is in it, and the program has had the time to end if nothing
+ * keeps it alive, `then` runs.
+ */
+export async function outputAround(
+  stream: ReadableStream<Uint8Array>,
+  marker: string,
+  then: () => unknown,
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let output = "";
+  let ran = false;
+  for (;;) {
+    if (!ran && output.includes(marker)) {
+      ran = true;
+      // A program with an empty event loop is gone in fewer turns of it than these take.
+      for (let turn = 0; turn < 20; turn++) await loopbackFence();
+      await then();
+    }
+    const { value, done } = await reader.read();
+    if (done) return output + decoder.decode();
+    output += decoder.decode(value, { stream: true });
+  }
+}
+
 const heldPorts: net.Socket[] = [];
 
 /**

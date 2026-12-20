@@ -4,7 +4,6 @@ import { SQL } from "bun";
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, describeWithContainer } from "harness";
-import { existsSync, readFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import path from "node:path";
 import {
@@ -24,6 +23,7 @@ import {
   mysqlRawPacket,
   mysqlReadPackets,
   mysqlStmtPrepareOk,
+  outputAround,
 } from "./wire-frames";
 
 const outcome = (promise: PromiseLike<unknown>) =>
@@ -78,6 +78,12 @@ for (const image of images) {
       });
     };
     const connectionOf = async (sql: SQL) => (await sql`select connection_id() as id`)[0].id as number;
+    /** A table `(x int)` that is dropped when the block ends. */
+    const table = async (sql: SQL) => {
+      const name = "cursor_" + Bun.randomUUIDv7("hex").replaceAll("-", "");
+      await sql.unsafe(`create table ${name} (x int) engine = InnoDB`);
+      return { name, [Symbol.asyncDispose]: async () => void (await sql.unsafe(`drop table ${name}`)) };
+    };
 
     describe.each([
       // A statement with a parameter is prepared, and its rows come in the binary protocol.
@@ -222,6 +228,40 @@ for (const image of images) {
         expect(order).toEqual(["a12", "a3", "b12", "b3", "behind"]);
       });
     });
+
+    // A connection that closes ends the statement that it runs: the server does not start the ones behind it.
+    test("the statements behind the first one run when its cursor stops early", async () => {
+      await using sql = await connect();
+      await using t = await table(sql);
+      const before = await connectionOf(sql);
+      for await (const rows of sql.unsafe(`${tenMegabytes}; insert into ${t.name} values (1)`).cursor()) {
+        expect(rows).toHaveLength(1);
+        break;
+      }
+      expect(await sql.unsafe(`select x, connection_id() = ${before} as same from ${t.name}`)).toEqual([
+        { x: 1, same: 1 },
+      ]);
+    });
+
+    // And the server rolls back what that statement has written. Only MariaDB has a statement that writes and returns rows.
+    test.skipIf(image.image !== "mariadb_plain")(
+      "a statement that writes has written every row when its cursor stops early",
+      async () => {
+        await using sql = await connect();
+        await using t = await table(sql);
+        const before = await connectionOf(sql);
+        const insert = `insert into ${t.name} select n from (${series(5)}) s returning x, repeat('x', 100) as pad`;
+        for await (const rows of sql.unsafe(insert).cursor()) {
+          expect(rows).toHaveLength(1);
+          break;
+        }
+        const closed = await sql.unsafe(insert).cursor(2, () => sql.CLOSE);
+        expect(closed.count).toBe(2);
+        expect(
+          await sql.unsafe(`select count(*) = 200000 as stored, connection_id() = ${before} as same from ${t.name}`),
+        ).toEqual([{ stored: 1, same: 1 }]);
+      },
+    );
 
     test("each result of a text of several statements has its own batches", async () => {
       await using sql = await connect();
@@ -481,43 +521,78 @@ describe("with a server that the test scripts", () => {
     }
   });
 
-  const largestBuffer = (name: string) =>
-    Number(readFileSync(`/proc/sys/net/ipv4/${name}`, "utf8").split(/\s/)[2]) / MiB;
-  /** In MiB. The two sockets of a connection hold 10 MiB, or 36 since Linux 6.16. */
-  const moreThanTheSocketsHold = existsSync("/proc/sys/net/ipv4/tcp_rmem")
-    ? Math.ceil(largestBuffer("tcp_rmem") + largestBuffer("tcp_wmem")) + 12
-    : 32;
-
   test("a consumer that waits stops the server, and gets every row when it goes on", async () => {
     const megabyte = Buffer.alloc(MiB, "x");
-    const { promise: serverSocket, resolve: gotSocket } = Promise.withResolvers<Socket>();
-    const { server, sql: connect } = await mysqlMock(socket => {
+    const limit = 256;
+    const { promise: serverStopped, resolve: stopped } = Promise.withResolvers<number>();
+    const { server, sql: connect } = await mysqlMock(async socket => {
       socket.write(header);
-      for (let i = 0; i < moreThanTheSocketsHold; i++) socket.write(row((3 + i) & 0xff, megabyte));
-      socket.write(end((3 + moreThanTheSocketsHold) & 0xff));
-      gotSocket(socket);
+      let rows = 0;
+      // How much the two sockets of a connection hold differs by system. The server writes megabytes for as long
+      // as the system takes them, until what it has queued stays the same ten times in a row: a client that read
+      // on would take all of it.
+      for (let times = 0; times < 10 && rows < limit;) {
+        const unwritten = socket.writableLength;
+        if (unwritten === 0) {
+          socket.write(row((3 + rows++) & 0xff, megabyte));
+          times = 0;
+        } else {
+          await loopbackFence();
+          times = socket.writableLength === unwritten ? times + 1 : 0;
+        }
+      }
+      socket.write(end((3 + rows) & 0xff));
+      stopped(rows);
     });
     try {
       await using sql = connect();
       const iterator = sql.unsafe("select s").cursor()[Symbol.asyncIterator]();
       expect((await iterator.next()).value[0].s.length).toBe(MiB);
 
-      // The server cannot write what is left, at the same byte, ten times in a row. A client that read on would
-      // take all of it.
-      const socket = await serverSocket;
-      let unwritten = -1;
-      for (let times = 0; times < 10;) {
-        await loopbackFence();
-        times = socket.writableLength === unwritten ? times + 1 : 0;
-        unwritten = socket.writableLength;
-      }
-      expect(unwritten).toBeGreaterThan(0);
+      const sent = await serverStopped;
+      expect(sent).toBeLessThan(limit);
 
       let rows = 1;
       for (let batch = await iterator.next(); !batch.done; batch = await iterator.next()) {
         rows += batch.value.length;
       }
-      expect(rows).toBe(moreThanTheSocketsHold);
+      expect(rows).toBe(sent);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a program that awaits a query behind its cursor does not end without a word", async () => {
+    const { promise: serverSocket, resolve: gotSocket } = Promise.withResolvers<Socket>();
+    const { server, port } = await mysqlMock(socket => {
+      socket.write(Buffer.concat([header, row(3, "a"), row(4, "b")]));
+      gotSocket(socket);
+    });
+    try {
+      // The cursor waits for the loop body, and the query in it waits for the cursor. Nothing ends that wait but
+      // the loss of the connection. A socket that is not read sees a reset, and not that the server has closed.
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const sql = new Bun.SQL({ url: "mysql://root@127.0.0.1:${port}/db", max: 1 });
+           const reserved = await sql.reserve();
+           try {
+             for await (const rows of reserved.unsafe("select s").cursor()) {
+               console.log("waits");
+               await reserved.unsafe("select behind").catch(e => console.log("behind", e.code));
+             }
+           } catch (e) {
+             console.log("cursor", e.code);
+           }`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = await outputAround(proc.stdout, "waits", async () => (await serverSocket).resetAndDestroy());
+      expect(stdout).toBe("waits\nbehind ERR_MYSQL_CONNECTION_CLOSED\ncursor ERR_MYSQL_CONNECTION_CLOSED\n");
+      expect(await proc.exited).toBe(0);
     } finally {
       server.close();
     }

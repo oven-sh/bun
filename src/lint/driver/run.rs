@@ -1631,7 +1631,7 @@ impl Run<'_> {
         let because: &[u8] = b"the parser in your config only works with an eslint.config.js";
         not_linted(&loader, &environment.cwd, &of(false), [because; 2], b"");
         let mut seen: Vec<&Arc<_>> = Vec::new();
-        let mut with_unapplied_rules: Vec<(&[u8], &ResolvedConfig)> = Vec::new();
+        let mut with_unapplied_rules: Vec<(Vec<u8>, &ResolvedConfig)> = Vec::new();
         for result in linted.iter().flat_map(|it| &it.results) {
             let Some(config) = result.linted.as_ref().map(|it| &it.config) else {
                 continue;
@@ -1640,7 +1640,7 @@ impl Run<'_> {
                 seen.push(config);
                 not_built_in.add(config);
                 if !config.unapplied_rules.is_empty() {
-                    with_unapplied_rules.push((&result.path, config));
+                    with_unapplied_rules.push((paths::from_native(&result.path), config));
                 }
             }
         }

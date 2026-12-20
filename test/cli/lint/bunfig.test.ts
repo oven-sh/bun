@@ -3075,6 +3075,23 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
     expect(without).toEqual(unknown("bunfig.toml:5:1"));
   });
 
+  // A name is wrong for every file. A plugin is only off for the files of one config.
+  test("an override that matches no linted file still fails for a name that isn't a rule", async () => {
+    const override = (rule: string) => `[[lint.overrides]]\nfiles = ["*.spec.ts"]\nrules = { "${rule}" = "error" }\n`;
+    const tree = { "a.js": "debugger;\n", ".oxlintrc.json": "{}" };
+    const others = ["a.js no-debugger warn"];
+    expect(await run({ ...tree, "bunfig.toml": override("unicorn/no-such-rule") }, ["a.js"])).toEqual({
+      problems: others,
+      stderr: failed("1 rule is not supported: unicorn/no-such-rule (bunfig.toml:3:11)"),
+      exitCode: 2,
+    });
+    expect(await run({ ...tree, "bunfig.toml": override(id) }, ["a.js"])).toEqual({
+      problems: others,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("a rule of a plugin that bun lint has no rules for says so", async () => {
     const rules = `[lint.rules]\n"jsdoc/require-param" = "warn"\n"vue/no-dupe-keys" = "warn"\n`;
     expect(await run({ ...files, "bunfig.toml": rules })).toEqual({
@@ -3177,6 +3194,15 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
       ],
     ])("they don't if the rule isn't on for them: %s", async (_, bunfig) => {
       expect(await run({ ...tree, "bunfig.toml": bunfig })).toEqual(passes);
+    });
+
+    test("one line names the configs that leave the same plugins off", async () => {
+      const more = { "packages/b/example.spec.ts": spec, "packages/b/.oxlintrc.json": "{}" };
+      expect(await run({ ...tree, ...more, "bunfig.toml": inOverride })).toEqual({
+        problems: [...root, nested, nested.replace("/a/", "/b/")],
+        stderr: failed(isOff("bunfig.toml:4:1", "packages/a/.oxlintrc.json, packages/b/.oxlintrc.json leave")),
+        exitCode: 2,
+      });
     });
 
     test("they don't if a flag turns the plugin's rules off", async () => {

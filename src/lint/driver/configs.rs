@@ -1539,6 +1539,8 @@ impl<'l> Loader<'l> {
             )
         })?;
         self.advise_about_js_plugins(&config, &sources);
+        let unknown = config.unknown_added_rules().iter();
+        self.report_unapplied(&unknown.map(|it| (None, it)).collect::<Vec<_>>());
         config.infer_globals(self.infers_globals_besides());
         Ok(config)
     }
@@ -1563,19 +1565,9 @@ impl<'l> Loader<'l> {
 
     /// Adds the [`ResolvedConfig::unapplied_rules`] of the linted files to [`Loader::unsupported`]. `linted` has each
     /// config that has any, with the path of one of its files.
-    pub(crate) fn add_unapplied_rules(&self, linted: &[(&[u8], &ResolvedConfig)]) {
-        /// What the rules of one line have in common.
-        #[derive(PartialEq, Eq)]
-        enum Group {
-            /// The oxlint config, which leaves the rules' plugins off. `None` for oxlint's defaults.
-            PluginOff(Option<Vec<u8>>),
-            /// oxlint has no plugin for the rules.
-            NoPlugin,
-            /// The plugin that has no built-in rules, if that's why the rules don't exist.
-            Unknown(Option<Plugin>),
-        }
+    pub(crate) fn add_unapplied_rules(&self, linted: &[(Vec<u8>, &ResolvedConfig)]) {
         let cwd = self.cwd();
-        let mut groups: Vec<(Group, Vec<&UnappliedRule>)> = Vec::new();
+        let mut unapplied = Vec::new();
         for (path, config) in linted {
             let directory = match paths::is_absolute(path) {
                 true => paths::dirname(path),
@@ -1584,27 +1576,74 @@ impl<'l> Loader<'l> {
             let loaded = self.for_directory(directory).ok();
             let file = loaded.and_then(|it| Some(paths::relative(cwd, it.file.as_ref()?)));
             let rules = config.unapplied_rules.iter();
-            for rule in rules.filter(|it| self.reports_unapplied(it)) {
-                let group = match (rule.why, rule.oxlint_plugin()) {
-                    (Unapplied::PluginOff, Some(_)) => Group::PluginOff(file.clone()),
-                    (Unapplied::PluginOff, None) => Group::NoPlugin,
-                    (Unapplied::Unknown, _) => {
-                        Group::Unknown(rule.plugin.filter(|it| it.has_no_rules()))
-                    }
-                };
-                let is_same = |it: &&UnappliedRule| it.origin == rule.origin && it.id == rule.id;
-                match groups.iter_mut().find(|it| it.0 == group) {
-                    Some((_, rules)) if rules.iter().any(is_same) => {}
-                    Some((_, rules)) => rules.push(rule),
-                    None => groups.push((group, vec![rule])),
+            unapplied.extend(rules.map(|it| (file.clone(), it)));
+        }
+        self.report_unapplied(&unapplied);
+    }
+
+    /// Adds `rules` to [`Loader::unsupported`], one line for those that need the same change. Each one comes with its
+    /// oxlint config file, relative to the working directory. That's `None` for oxlint's defaults.
+    fn report_unapplied(&self, rules: &[(Option<Vec<u8>>, &UnappliedRule)]) {
+        /// What the rules of one line have in common.
+        #[derive(PartialEq, Eq)]
+        enum Group<'f> {
+            /// The oxlint configs that leave the rules' plugins off.
+            PluginOff(Vec<Option<&'f [u8]>>),
+            /// oxlint has no plugin for the rules.
+            NoPlugin,
+            /// The plugin that has no built-in rules, if that's why the rules don't exist.
+            Unknown(Option<Plugin>),
+        }
+        let cwd = self.cwd();
+        let mut groups: Vec<(Group, Vec<&UnappliedRule>)> = Vec::new();
+        for (file, rule) in rules.iter().filter(|it| self.reports_unapplied(it.1)) {
+            let group = match (rule.why, rule.oxlint_plugin()) {
+                (Unapplied::PluginOff, Some(_)) => Group::PluginOff(vec![file.as_deref()]),
+                (Unapplied::PluginOff, None) => Group::NoPlugin,
+                (Unapplied::Unknown, _) => {
+                    Group::Unknown(rule.plugin.filter(|it| it.has_no_rules()))
                 }
+            };
+            let is_same = |it: &&UnappliedRule| it.origin == rule.origin && it.id == rule.id;
+            match groups.iter_mut().find(|it| it.0 == group) {
+                Some((_, rules)) if rules.iter().any(is_same) => {}
+                Some((_, rules)) => rules.push(rule),
+                None => groups.push((group, vec![rule])),
             }
         }
         if groups.is_empty() {
             return;
         }
+        // The configs of a monorepo's packages usually leave the same plugins off.
+        let mut by_config = std::mem::take(&mut groups).into_iter();
+        while let Some((group, rules)) = by_config.next() {
+            let is_same = |known: &[&UnappliedRule]| {
+                let pairs = known.iter().zip(&rules);
+                known.len() == rules.len()
+                    && pairs
+                        .clone()
+                        .all(|(a, b)| a.origin == b.origin && a.id == b.id)
+            };
+            match group {
+                Group::PluginOff(files) => {
+                    let known = groups.iter_mut().find_map(|it| match &mut it.0 {
+                        Group::PluginOff(known) if is_same(&it.1) => Some(known),
+                        _ => None,
+                    });
+                    match known {
+                        Some(known) => known.extend(files),
+                        None => groups.push((Group::PluginOff(files), rules)),
+                    }
+                }
+                group => groups.push((group, rules)),
+            }
+        }
         let bunfig = &self.options.bunfig[..];
-        let bunfig_text = fs::read(&paths::resolve(cwd, bunfig)).unwrap_or_default();
+        let is_from_bunfig = |it: &&UnappliedRule| matches!(it.origin, Origin::Bunfig { .. });
+        let bunfig_text = match groups.iter().flat_map(|it| &it.1).any(is_from_bunfig) {
+            true => fs::read(&paths::resolve(cwd, bunfig)).unwrap_or_default(),
+            false => Vec::new(),
+        };
         let written = |rule: &UnappliedRule| {
             let position = match rule.origin {
                 Origin::Bunfig { key_at } => native::position_in(&bunfig_text, key_at),
@@ -1633,7 +1672,7 @@ impl<'l> Loader<'l> {
             let list = rules.iter().map(|it| written(it)).collect::<Vec<_>>();
             let list = list.join(&b", "[..]);
             match group {
-                Group::PluginOff(file) => {
+                Group::PluginOff(files) => {
                     let mut plugins: Vec<&[u8]> = Vec::new();
                     for plugin in rules.iter().filter_map(|it| it.oxlint_plugin()) {
                         if !plugins.contains(&plugin) {
@@ -1654,14 +1693,19 @@ impl<'l> Loader<'l> {
                         ]
                         .concat(),
                     };
-                    let (config, leaves): (&[u8], &[u8]) = match file {
-                        Some(file) => (file, b" leaves "),
-                        None => (b"oxlint's defaults", b" leave "),
+                    let configs = files.iter().take(3);
+                    let configs: Vec<&[u8]> = configs
+                        .map(|it| it.unwrap_or(b"oxlint's defaults"))
+                        .collect();
+                    let leaves: &[u8] = match files[..] {
+                        [Some(_)] => b" leaves ",
+                        [_, _, _, _, ..] => b", .. leave ",
+                        _ => b" leave ",
                     };
                     self.add_unsupported(&[
                         &count,
                         b" did not run because ",
-                        config,
+                        &configs.join(&b", "[..]),
                         leaves,
                         its,
                         b" off: ",

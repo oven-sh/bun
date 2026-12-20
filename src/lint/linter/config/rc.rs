@@ -346,14 +346,15 @@ impl AddedOverride {
 /// Why an [`UnappliedRule`] doesn't run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Unapplied {
-    /// The config leaves the rule's built-in plugin off.
+    /// The config leaves the rule's built-in plugin off. That depends on the file:
+    /// [`ResolvedConfig::unapplied_rules`](crate::linter::ResolvedConfig::unapplied_rules).
     PluginOff,
-    /// Bun has no such rule.
+    /// Bun has no such rule. That's so for every file: [`Config::unknown_added_rules`].
     Unknown,
 }
 
-/// A rule that bunfig.toml or `--rule` turns on for a file and that the file's oxlint config doesn't run. oxlint
-/// skips such a setting of its own config without a word. The user wrote this one for Bun, so the run reports it.
+/// A rule that bunfig.toml or `--rule` turns on and that an oxlint config doesn't run. oxlint skips such a setting of
+/// its own config without a word. The user wrote this one for Bun, so the run reports it.
 #[derive(Clone, Debug)]
 pub struct UnappliedRule {
     pub origin: Origin,
@@ -375,7 +376,7 @@ impl UnappliedRule {
     }
 }
 
-/// What an [`AddedOverride`] changes about the [`UnappliedRule`]s of the files it matches.
+/// What an [`AddedOverride`] changes about the [`Unapplied::PluginOff`] rules of the files it matches.
 #[derive(Clone)]
 pub(crate) enum UnappliedChange {
     Add(UnappliedRule),
@@ -401,8 +402,8 @@ impl UnappliedChange {
 /// Where the settings of an [`AddedOverride`] come from.
 struct AddedSource<'a> {
     from: &'a AddedOverride,
-    /// For each of the object's `rules`: the index of its entry in [`AddedOverride::rules`], and whether Bun has no
-    /// such rule.
+    /// For each of the object's `rules`: the index of its entry in [`AddedOverride::rules`], and whether it's one of
+    /// [`Config::unknown_added_rules`].
     entries: Vec<(u32, bool)>,
 }
 
@@ -430,6 +431,8 @@ struct Rc<'r, 'l, 'a> {
     /// What bunfig.toml and the command line add after the root file's overrides, each with its
     /// [`AddedOverride::as_item`].
     added: &'a [(&'a AddedOverride, Json)],
+    /// [`Config::unknown_added_rules`]
+    unknown_added: Vec<UnappliedRule>,
     /// [`Config::oxlintrc_option`]
     options: Vec<(Vec<u8>, Json)>,
     /// The `plugins` of all files, without those of overrides.
@@ -1066,11 +1069,24 @@ impl<'a> Rc<'_, '_, 'a> {
             let known = self.reader.unknown_rules.len();
             let entry = Json::Object(vec![(rule.id.clone(), rule.setting.clone())]);
             let read = self.read_rules(&entry)?;
-            let is_unknown = self.reader.unknown_rules.len() > known;
-            // It's reported for the files it applies to, as an `UnappliedRule`.
-            if is_unknown && rule.origin.is_some() {
-                self.reader.unknown_rules.truncate(known);
+            let unknown_rules = &mut self.reader.unknown_rules;
+            let unknown = read.iter().find(|setting| {
+                setting.severity != Severity::Off
+                    && unknown_rules.iter().any(|it| **it == *setting.id)
+            });
+            let unknown = unknown.zip(rule.origin);
+            // It's reported with where it's written, not as a rule of the config file.
+            if let Some((setting, origin)) = unknown {
+                unknown_rules.truncate(known);
+                self.unknown_added.push(UnappliedRule {
+                    origin,
+                    id: rule.id[..].into(),
+                    plugin: setting.builtin_plugin,
+                    why: Unapplied::Unknown,
+                    key: setting.id.clone(),
+                });
             }
+            let is_unknown = unknown.is_some();
             entries.extend(read.iter().map(|_| (at as u32, is_unknown)));
             settings.extend(read);
         }
@@ -1209,7 +1225,8 @@ impl<'a> Rc<'_, '_, 'a> {
                             if has_unapplied {
                                 changes.push(UnappliedChange::Remove(setting.id.clone()));
                             }
-                        } else if (is_unknown || !is_on)
+                        } else if !is_on
+                            && !is_unknown
                             && let Some(written) = written
                             && let Some(origin) = written.origin
                         {
@@ -1218,10 +1235,7 @@ impl<'a> Rc<'_, '_, 'a> {
                                 origin,
                                 id: written.id[..].into(),
                                 plugin: setting.builtin_plugin,
-                                why: match is_unknown {
-                                    true => Unapplied::Unknown,
-                                    false => Unapplied::PluginOff,
-                                },
+                                why: Unapplied::PluginOff,
                                 key: setting.id.clone(),
                             }));
                         }
@@ -1488,6 +1502,7 @@ impl Config {
             plugins: Vec::new(),
             overrides: Vec::new(),
             added: &added,
+            unknown_added: Vec::new(),
             options: Vec::new(),
             file_plugins: Vec::new(),
             override_rules: Vec::new(),
@@ -1560,11 +1575,13 @@ impl Config {
         let mut by_kind_of_file = rc.rules_by_file_kind();
         rc.reader.objects.append(&mut by_kind_of_file);
         let oxlintrc_options = std::mem::take(&mut rc.options);
+        let unknown_added_rules = std::mem::take(&mut rc.unknown_added);
         Ok(Config {
             // `oxc/no-barrel-file` depends on this.
             without_modules: !rc.has_plugin(Plugin::Import),
             oxlintrc_options,
             oxlint_print_config,
+            unknown_added_rules,
             ..rc.reader.finish()
         })
     }

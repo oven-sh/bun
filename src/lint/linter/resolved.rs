@@ -284,7 +284,8 @@ pub struct ResolvedConfig {
     pub formatting_rules: Vec<FormattingRule>,
     /// Plugins with [no built-in rules](Plugin::has_no_rules) whose rules oxlint's `categories` turn on.
     pub plugins_without_rules: Vec<Plugin>,
-    /// With an oxlint config: the rules that bunfig.toml or `--rule` turn on for the file and that don't run.
+    /// With an oxlint config: the rules that bunfig.toml or `--rule` turn on for the file and that don't run, because
+    /// the config leaves their plugin off.
     pub unapplied_rules: Vec<super::UnappliedRule>,
     /// The parts of `language` that JavaScript plugin rules see. Set if `js_plugins` isn't empty.
     pub js_settings: Option<Arc<js_plugin::FileSettings>>,

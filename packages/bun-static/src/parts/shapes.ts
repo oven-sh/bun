@@ -40,7 +40,7 @@ export function structOf(fn: Fn) {
 export function placeShapes(image: ShapedImage, claims: string[], addressOf: (link: string) => number) {
   const addresses = new Map<string, number>();
   const places: { name: number; at: number; words: number[] }[] = [];
-  const blank = (name: number) => image.array([0, 0, 0, 0, 0, -1, 0, 0, name]);
+  const blank = (name: number) => [image.array([0, 0, 0, 0, 0, -1, 0, 0]), image.numbers([name])][0];
   const never = blank(0);
   for (const [name, group] of Map.groupBy(claims, claim => parseInt(claim.slice(1)))) {
     const known = image.shapeNamed(name);
@@ -72,5 +72,6 @@ export function placeShapes(image: ShapedImage, claims: string[], addressOf: (li
     while (table[name & mask]) name++;
     table[name & mask] = at;
   }
-  return { addresses, table: image.array([...filter, mask, ...table]) + filter.byteLength };
+  image.numbers(filter);
+  return { addresses, table: image.array([mask, ...table]) };
 }

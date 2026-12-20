@@ -53,7 +53,7 @@ export class ShapedImage extends Image {
     if (!this.#hidden.has(key))
       this.#hidden.set(
         key,
-        this.array([
+        this.numbers([
           IMMORTAL | TAG.hidden,
           (key as string).startsWith(PRIVATE) ? 1 + +/\d_ [a-z]/.test(key as string) : 0,
           0,
@@ -74,7 +74,8 @@ export class ShapedImage extends Image {
       const isPlain =
         isOfLiteral && !flags && properties.every(([key]) => !isHidden(key) && !/^\d/.test(key as string));
       const summary = isPlain ? properties.reduce((all, [, flags]) => all | flags, UNIQUE) : 0;
-      return this.array([flags, length, length, list, 0, 0, summary, +(isOfLiteral && !flags && !!length) << 16, name]);
+      const at = this.array([flags, length, length, list, 0, 0, summary, +(isOfLiteral && !flags && !!length) << 16]);
+      return (this.numbers([name]), at);
     };
     if (flags & UNIQUE) return make();
     return this.#shapes.getOrInsertComputed(`${[flags, ...words]}`, text => {
@@ -239,7 +240,7 @@ export class OpenImage extends ShapedImage {
       if (key === PATH) this.writeLast(slots + 8 * n, d.value);
       if ("value" in d) return;
       const pair = [IMMORTAL | TAG.array, 2, this.values([d.get, d.set]), 2 << 2, this.shape([]), 0, 0, 0];
-      this.words(slots + 8 * n, this.array(pair));
+      this.words(slots + 8 * n, this.holdsNumbers(this.array(pair), 4));
     });
     const attributes = (key: Key, d: PropertyDescriptor) =>
       !("value" in d) ? (flagsOf(d) & ~READ_ONLY) | ACCESSOR : isHidden(key) ? 0 : flagsOf(d);

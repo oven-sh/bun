@@ -71,7 +71,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
   X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(live_words) X(has_system) X(max_bytes) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
+  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)

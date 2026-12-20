@@ -635,7 +635,7 @@ INLINE CopyPlan* plan_of(R to, R from, R except) {
 }
 INLINE void begin_copy(Body* b, R shape, u32 before, u32 after, u32 spare) {
   if (UNLIKELY(b->room >> 1 < after)) {
-    P slots = alloc(8 * (after + spare));
+    P slots = alloc_slots(b, after + spare);
     copy_bytes(slots, R_P(b->slots), 8 * before);
     if (b->room & 1) dealloc(R_P(b->slots));
     set_slots(b, slots, after + spare);

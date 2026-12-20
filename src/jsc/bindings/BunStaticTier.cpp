@@ -160,16 +160,19 @@ static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 
 // Leaves the caller's registers on its stack, calls `run` below `stack` or else in place, and returns on the stack that `run` names.
 // Calls and returns pair up, so a round trip leaves the processor's prediction of returns intact.
+// `run` gets cleared registers. The program's outer frames would save them, and half of any address of Bun may pass for a reference there.
 // clang-format off
 [[gnu::naked, gnu::noinline]] static void switchStack(void** saved, void* stack, void* (*run)())
 {
 #if CPU(X86_64)
     asm("push %rbp; push %rbx; push %r12; push %r13; push %r14; push %r15; mov %rsp, (%rdi); test %rsi, %rsi; cmovnz %rsi, %rsp; and $-16, %rsp;"
+        "xor %ebx, %ebx; xor %r12d, %r12d; xor %r13d, %r13d; xor %r14d, %r14d; xor %r15d, %r15d;"
         "call *%rdx; mov %rax, %rsp; pop %r15; pop %r14; pop %r13; pop %r12; pop %rbx; pop %rbp; ret");
 #else
 #define SAVED_REGISTERS(op) op " x19, x20, [sp]\n" op " x21, x22, [sp, 16]\n" op " x23, x24, [sp, 32]\n" op " x25, x26, [sp, 48]\n" op " x27, x28, [sp, 64]\n" \
     op " x29, x30, [sp, 80]\n" op " d8, d9, [sp, 96]\n" op " d10, d11, [sp, 112]\n" op " d12, d13, [sp, 128]\n" op " d14, d15, [sp, 144]\n"
     asm("sub sp, sp, 160\n" SAVED_REGISTERS("stp") "mov x3, sp\n str x3, [x0]\n cmp x1, 0\n csel x1, x1, x3, ne\n mov sp, x1\n"
+        ".irp n, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28\n mov x\\n, xzr\n .endr\n .irp n, 8, 9, 10, 11, 12, 13, 14, 15\n movi d\\n, 0\n .endr\n"
         "blr x2\n mov sp, x0\n" SAVED_REGISTERS("ldp") "add sp, sp, 160\n ret");
 #endif
 }

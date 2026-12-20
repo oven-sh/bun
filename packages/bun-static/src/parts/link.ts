@@ -353,7 +353,7 @@ export class Linker {
       return bodies.set(key, [image.shape(keys), prelude(proto), slots]).get(key)!;
     }
     const variables: number[] = [];
-    const variable = (value: number) => variables[variables.push(image.array([value, 0])) - 1];
+    const variable = (value: number) => variables[variables.push(image.holds(image.array([value, 0]), "V")) - 1];
     const wordsOf = (x: number | string | string[]) =>
       typeof x === "object"
         ? [Number(BigInt(x[0]) & 0xffffffffn), Number(BigInt(x[0]) >> 32n) + 1]
@@ -395,9 +395,10 @@ export class Linker {
     function infoOf(d: Linked) {
       if (addresses[d.info!]) return addresses[d.info!];
       const words = [0, d.captures, d.to, kindOf(d), 0];
-      if (d.constructs) words.push(d.struct);
-      if (hasIds || hasSource) image.array(hasIds ? [d.id, d.from] : [d.from]);
-      return (addresses[d.info!] = image.array(words));
+      if (hasIds || hasSource) image.numbers(hasIds ? [d.id, d.from] : [d.from]);
+      addresses[d.info!] = image.array(words);
+      if (d.constructs) image.numbers([d.struct]);
+      return addresses[d.info!];
     }
     /** Of closures whose code is the runtime's, by their captures and whether they construct. Each has a 0 in front of it. */
     const nativeInfos = (name: string, all: number[][], shape: number, slots: number) => {
@@ -407,11 +408,13 @@ export class Linker {
       for (const info of infos) this.#codeAddresses.push([info + INFO.direct, numberOf(name)]);
       return infos[0];
     };
-    const listOf = (values: unknown[]) =>
-      image.array([
+    const listOf = (values: unknown[]) => {
+      const list = image.array([
         ...[IMMORTAL | TAG.array, values.length, image.values(values), values.length << 2],
         ...[image.shape([]), prelude("Array.prototype"), 0, 0],
       ]);
+      return image.holdsNumbers(list, 4);
+    };
     const [header, , , ...restOfCode] = new Uint32Array(
       image.slice(prelude("NO_CODE"), prelude("NO_CODE") + 32).buffer,
     );
@@ -454,7 +457,7 @@ export class Linker {
         const d = described[n];
         if (!d) return image.reserve(24);
         if (d.constructs !== 1 && !isIdle(d)) infoOf(d);
-        const f = image.array([IMMORTAL | TAG.function, ...bodyOf(d), 0, 0]);
+        const f = image.holdsNumbers(image.array([IMMORTAL | TAG.function, ...bodyOf(d), 0, 0]), 4);
         return (checking && image.objects.push([{ kind: "function" }, f]), f);
       },
       i(_, n) {
@@ -466,7 +469,8 @@ export class Linker {
         const { source, flags, code, names } = this.#patterns.get(name)!;
         const isUsed = this.#codes.has(code!);
         const stored = code && (isUsed && this.#sharesSets ? withSharedSets(code, () => 0) : this.#asStored(code));
-        const view = stored && image.array([header, stored.length, isUsed ? 0 : image.array(stored), ...restOfCode]);
+        const view = stored && image.array([header, stored.length, isUsed ? 0 : image.numbers(stored), ...restOfCode]);
+        if (view) image.holdsNumbers(view, 4);
         if (view && isUsed) this.#codes.set(code, view + 8);
         const groups = names && listOf(Array.from(names, (name, n) => (n in names ? name : HOLE)));
         const list = listOf([
@@ -484,7 +488,12 @@ export class Linker {
         return list;
       },
       m: number => progress + 4 * +number,
-      v: values => image.array(JSON.parse(values).flatMap(wordsOf)),
+      v: values => {
+        const words = JSON.parse(values).flatMap(wordsOf);
+        const at = image.array(words);
+        for (let n = 0; n < words.length; n += 2) image.holds(at + 4 * n, "V");
+        return at;
+      },
       B: path => cellOf(JSON.parse(path)),
       c: site => image.array([-1, 0, 0, 0, image.dynamicKey(site.slice(site.indexOf(" ") + 1)), 0]),
       // They overlap. An entry of another column differs in the bits of its shape above the position, and so is a miss.
@@ -675,6 +684,7 @@ export class Linker {
         data,
         code,
         notes,
+        kinds: image.kinds(data.length),
         live: inferred.live.finish(),
         quotes: new QuoteTable().finish(""),
         frames: defersFrames ? Buffer.alloc(8) : await this.#frames(),

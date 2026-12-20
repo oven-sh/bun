@@ -65,6 +65,16 @@ static Page* next_page(u32 bin) {
 // Of each size, in a small program: none of its cells from SWEPT up to this address is marked.
 static R clear_until[ALL_BINS];
 INLINE void count_bytes(u64 bytes) { until_collection -= bytes, state.allocated += bytes; }
+// All words of what the stack points at count, even those that an earlier cell has left there. In a large heap, one of those may hold a lot.
+// Each full collection pays for so many bytes. A program that goes on for longer without one makes little that lasts.
+static i64 bytes_to_wipe;
+OUTLINE void wipe_run(const Run& run) {
+  // These have their own patterns for what is free.
+  if (CHECKING || program.inspects) return;
+  bytes_to_wipe -= std::popcount(run.free) * run.size;
+  for (u64 free = run.free, rest; free; free = rest)
+    rest = free & (free + (free & -free)), memset(R_P(run.first) + std::countr_zero(free) * run.size, 0, std::popcount(free ^ rest) * run.size);
+}
 // Since the last collection for a bulky cell.
 static u64 runs_after_bulk;
 OUTLINE void search_run(u32 bin) {
@@ -79,6 +89,7 @@ OUTLINE void search_run(u32 bin) {
       for (u64 bits = UNTYPED(u64, (P)live_bits + at / 8) >> at % 8 & ~(~0ul << std::min<u64>(end - at, 56)); bits; bits &= bits - 1)
         marked |= 1ul << (((at + __builtin_ctzl(bits) + 1) * GRANULE - 1 - first) * inverse >> 32);
     state.runs[bin] = { ~marked & ~0ul >> (64 - count), first, size };
+    if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
     if (HAS_PARTS) continue;
     count_bytes(std::popcount(state.runs[bin].free) * size);
     u64 end = (first & -PAGE) + page->carved, at = page->used ? (first + count * size) / 512 : end;
@@ -239,6 +250,8 @@ struct Marker {
   u64* new_bits(void) { return cleared((u64*)Scratch::malloc((page_top * PAGE - low) / GRANULE / 8) - low / GRANULE / 64); }
 
   B is_young(void) { return !(reason & FULLY); }
+  // Whether it takes pains to guess less. A small heap has not leaked much yet.
+  B is_thorough(void) { return STRESSING || program.inspects || (reason & FULLY && state.used_pages > (4 << 20) / PAGE); }
   B keeps_marks(void) { return !(reason & (FULLY | AGAIN)); }
   B has_survived(R cell) { return HAS_PARTS ? has_bit(older_bits, cell) || has_bit(ripe_bits, cell) : has_bit(is_young() ? live_bits : older_bits, cell); }
   B is_inside(V v) { return v - low < size; }
@@ -514,7 +527,7 @@ struct Marker {
   }
   ALWAYS_INLINE void keep_cell(R cell) {
     if (has_objects(*PAGE_OF(cell))) mark(cell);
-    else if (has_no_references(*PAGE_OF(cell))) set(cell);
+    else if (has_no_references(*PAGE_OF(cell)) || (HAS_PARTS && PAGE_OF(cell)->bin == bin_of(VIEW_SIZE) && !(EXTRA(R_P(cell)) & VIEW))) set(cell);
     else if (pin(cell); is_dead(cell)) unowned.append(cell);
   }
   ALWAYS_INLINE void guess(R word) { if (pin(word); (reason & FOR_OWNERS ? word : is_dead(word)) && cell_at(word) == word) work += 24 * HAS_PARTS, keep_cell(word); }
@@ -615,8 +628,17 @@ struct Marker {
     for (R* o = (R*)R_P(program.objects); entry != P_R(a) && *o; o++) if (*o == P_R(a)) entry = *o;
     return entry == P_R(a) ? (void)(*top++ = entry) : found.append(cell), entry == P_R(a);
   }
+  // Texts, hashes and numbers share the cards of the image with references. They last, so each would keep whatever gets its address, for good.
+  // What src/image.ts says of each word has two bits. The low half of a value is a reference if the other half is 0.
+  B is_number(P at) {
+    enum { NO_REFERENCE = 1, LOW_HALF };
+    u64 offset = (u64)at - IMAGE;
+    if (offset >= program.data_size || !program.word_kinds || !is_thorough()) return false;
+    u32 kind = notes[program.word_kinds + offset / 16] >> offset % 16 / 2 & 3;
+    return kind == NO_REFERENCE || (kind == LOW_HALF && UNTYPED(u32, at + 4));
+  }
   void scan_words(P from, P to) {
-    each_word(from, to, [&](R word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word)) found.append(word); });
+    each_word(from, to, [&](R word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !is_number(at)) found.append(word); });
   }
   void scan_card(u32 from) {
     work += 32;
@@ -754,16 +776,23 @@ static void mark_prebuild(Marker& m) {
   for (P o : b.of_system) m.mark(P_V(o));
   for (R o : b.seen.keys()) m.mark(o);
 }
-// Any of the KEPT_VARIABLES is a root, but for a few large ones.
+// Any of the KEPT_VARIABLES is a root, but for a few large ones, and times, hashes and foreign addresses that last. Half of one may hit a cell.
 static void mark_variables(Marker& m) {
-  auto span_of = [](auto& array) { return std::pair((P)array, (P)std::end(array)); };
+  auto span_of = [](auto& variable) { return std::pair((P)&variable, (P)(&variable + 1)); };
   static std::pair<P, P> skipped[] = { span_of(zone_offsets), span_of(small_integers), span_of(partial), span_of(memos), span_of(buckets), span_of(json_steps), span_of(json_leaps), span_of(json_leap_numbers),
     span_of(latest_match.registers), span_of(recent_frames), span_of(recent_handlers), span_of(copy_plans), span_of(structs), span_of(structs_by_name), span_of(molds),
-    span_of(structs_of_declared), span_of(recent_fields), span_of(unset_variables), { KEPT(stop, bss), nullptr } };
+    span_of(structs_of_declared), span_of(recent_fields), span_of(unset_variables),
+    span_of(frames_of_build), span_of(retired_shapes), span_of(permanent_cells), span_of(unique_bodies), span_of(cards_of_build), span_of(shapes_of_owned), span_of(arena_chunks), span_of(arena_owners),
+    span_of(outer_arenas), span_of(relied_keys), span_of(struct_shapes), span_of(unused_symbols), span_of(refusals), span_of(weak_tables_made), span_of(transitions),
+    span_of(yarr_allocator), span_of(the_bridge), span_of(text), span_of(latest_match.piece.header), span_of(latest_match.piece.extra), span_of(skipped_elements),
+    span_of(started), span_of(rested_at), span_of(rest_cost), span_of(typed_at), { KEPT(stop, bss), nullptr } };
   if (static B is_sorted; !std::exchange(is_sorted, true)) std::ranges::sort(skipped);
   for (P at = KEPT(start, bss); auto [from, to] : skipped) if (at && from >= at) m.guess_all((P)((u64)std::exchange(at, to) & -4), from);
   m.guess_all(KEPT(start, data), KEPT(stop, data));
-  if (HAS_PARTS) m.guess_all((P)structs, (P)std::end(structs)), forget_molds();
+  if (!HAS_PARTS) return;
+  // Not the name, which is a hash.
+  for (Struct& s : std::span(structs, struct_count)) for (R word : { s.root, s.proto, s.constructor, s.fields, s.filled }) m.guess(word);
+  m.work += 16 * struct_count, forget_molds();
 }
 // Only the stack and other regions point into a region, so its chunks are storage. Filling an object there has no barrier.
 static void mark_regions(Marker& m) {
@@ -773,6 +802,20 @@ static void mark_regions(Marker& m) {
   if (!program.regions_hold) return;
   for (u64 n = 0; n < outer_arenas.length; n += 4) note_stores(R_P(outer_arenas.items[n]), outer_arenas.items[n + 1] - outer_arenas.items[n]);
   note_stores(state.arena.next, state.arena.end - state.arena.next);
+}
+// Their storage and their strings would be guessed, with what earlier cells have left in the spare room. In parts, strings have pages of their own.
+static void mark_fixed_objects(Marker& m) {
+  // That is left to its own cards, since a run may have no other use for its pages.
+  auto has_much_in_image = [](P o) {
+    auto is_much = [](R storage, u64 count) { return storage < HEAP && count > Marker::MAX_RESCANNED; };
+    if (is_indexed(o) && is_much(P_R(DATA(o)), LEN(o))) return true;
+    if (is_dynamic(o)) return is_object(P_V(o)) && is_much(body_of(o)->slots, body_of(o)->room >> 1);
+    return std::ranges::any_of(OUTLINE_OF(o).tables, [&](u32 at) { return at && UNTYPED(R, o + at) && is_much(UNTYPED(R, o + at), TABLE((TableRef*)(o + at))->length); });
+  };
+  // This takes the place of guesses that do not count as work. If it did, the heap would get more room.
+  for (R* o = (R*)R_P(program.objects); *o; o++)
+    if (m.work++; (was_written(*o) || was_written(*o + 28)) && !has_much_in_image(R_P(*o))) *m.top++ = *o, m.work -= 32;
+  for (u64 at = 0; at < symbol_bytes; at += 16) if (*m.top++ = P_R(NEW_SYMBOLS + at); at % PAGE == 0) m.drain();
 }
 static void mark_roots(Marker& m) {
   if (!has_finished) m.search_stack((P)__builtin_frame_address(0));
@@ -787,6 +830,7 @@ static void mark_roots(Marker& m) {
   mark_variables(m);
   if (the_bridge) mark_bridge(m);
   if (prebuild && !has_finished) mark_prebuild(m);
+  if (!HAS_PARTS && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
 }
 
 // Collections
@@ -970,7 +1014,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   auto frames = std::span(frames_of_build.items, frames_of_build.length);
   if (is_prebuilding || has_finished) frames_of_build.length -= std::ranges::remove_if(frames, [&](R frame) { return m.is_dead(frame); }).size();
   else for (R frame : frames) note_store(R_P(frame));
-  if (HAS_PARTS && !m.is_young()) m.work += 128 * state.used_pages;
+  if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
   Usage usage = sweep_pages(m);
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
   if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason);

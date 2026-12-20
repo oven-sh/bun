@@ -100,7 +100,7 @@ export async function placeMatchers(
     })),
     ...stored.map((code, n) => ({
       place: rank(placeOf(hashOfPattern(codes[n])), isChosen.has(n) ? Infinity : code.byteLength),
-      run: () => (addresses[n] = isChosen.has(n) ? image.dataOf(code) : image.array(code)),
+      run: () => (addresses[n] = isChosen.has(n) ? image.dataOf(code) : image.numbers(code)),
     })),
   ];
   const used: [from: number, to: number] = [image.reserve(0), 0];

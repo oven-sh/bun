@@ -69,7 +69,8 @@ RARE void add_symbols(void) {
     if (unused_symbols.length) return;
   }
   if (is_prebuilding) lasting_bytes = symbol_bytes + 2 * SEGMENT;
-  if (is_full || mprotect(NEW_SYMBOLS + symbol_bytes, SEGMENT, PROT_READ | PROT_WRITE)) die("out of memory: too many symbols");
+  // The marker reads 64 bits for each field, even for the last one.
+  if (is_full || mprotect(NEW_SYMBOLS + symbol_bytes, SEGMENT + sizeof(R), PROT_READ | PROT_WRITE)) die("out of memory: too many symbols");
 }
 // It may still have the fields of an earlier one.
 INLINE P take_symbol(P example) {

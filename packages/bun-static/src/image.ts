@@ -36,12 +36,16 @@ export function hashOf(text: string, mayBeWide = true) {
 }
 const maskFor = (count: number) => 2 ** Math.ceil(Math.log2(3 * count + 1)) - 1;
 
+/** What a word of the image may ever hold. As in tracing.h. */
+const [NO_REFERENCE, LOW_HALF] = [1, 2];
+
 /** Stands for an object that is in the image already. */
 export class Address {
   constructor(public at: number) {}
 }
 export interface SavedImage {
   bytes: Uint8Array;
+  kinds: Uint8Array;
   strings: Map<string, number>;
   objects: Image["objects"];
 }
@@ -52,6 +56,8 @@ export class Image {
   #view = new DataView(new ArrayBuffer(IMAGE_LIMIT));
   #words = new Uint32Array(this.#view.buffer);
   #buffer = Buffer.from(this.#view.buffer);
+  /** Two bits for each word. */
+  #kinds = new Uint8Array(IMAGE_LIMIT / 16);
   #size = 0;
   #addresses = new Map<unknown, number>();
   #pending: unknown[] = [];
@@ -62,7 +68,8 @@ export class Image {
   /** One that goes on from a saved one takes no objects. */
   constructor(from: Plan | SavedImage) {
     if ("bytes" in from) {
-      this.bytes(from.bytes);
+      this.#buffer.set(from.bytes, this.reserve(from.bytes.length) - IMAGE);
+      this.#kinds.set(from.kinds);
       [this.#addresses, this.objects] = [from.strings, from.objects];
     } else this.plan = from;
     // runtime.h finds these by position.
@@ -73,6 +80,7 @@ export class Image {
   save(): SavedImage {
     return {
       bytes: this.slice(IMAGE),
+      kinds: this.kinds(this.#size),
       strings: new Map(this.#addresses.entries().filter(([value]) => typeof value === "string") as Iterable<any>),
       objects: this.objects.map(([{ kind }, at]) => [{ kind }, at]),
     };
@@ -91,6 +99,29 @@ export class Image {
     words.forEach((word, n) => this.#view.setUint32(at - IMAGE + 4 * n, word, true));
   }
 
+  /** For `is_number` of tracing.h, of so many bytes. */
+  kinds(size: number) {
+    return this.#kinds.slice(0, Math.ceil(size / 16));
+  }
+  #setKind(at: number, bytes: number, kind: number) {
+    for (let word = (at - IMAGE + 3) >> 2; word < (at - IMAGE + bytes) >> 2; word++)
+      this.#kinds[word >> 2] |= kind << (2 * (word & 3));
+  }
+  /** The collector skips these bytes, so nothing may ever store a reference there. */
+  holdsNumbers(at: number, bytes: number): number {
+    return (this.#setKind(at, bytes, NO_REFERENCE), at);
+  }
+  /** Nothing may ever store anything else there. */
+  holds(at: number, rep: Rep): number {
+    if (rep === "V") (this.#setKind(at, 4, LOW_HALF), this.holdsNumbers(at + 4, 4));
+    else if (/^(N|[Niuf]\d+)$/.test(rep)) this.holdsNumbers(at, this.plan.sizeOf(rep));
+    return at;
+  }
+
+  /** As `array`, for what never gets an address of the heap. */
+  numbers(words: ArrayLike<number>): number {
+    return this.holdsNumbers(this.array(words), 4 * words.length);
+  }
   array(words: ArrayLike<number>): number {
     const at = this.reserve(4 * words.length);
     if (words.length > 16) this.#words.set(words, (at - IMAGE) >> 2);
@@ -124,11 +155,13 @@ export class Image {
     if (at) return at;
     if (typeof value === "string") {
       const wide = +/[^\0-\xff]/.test(value);
-      at = this.reserve(16 + (value.length << wide));
+      const size = 16 + (((value.length << wide) + 3) & -4);
+      at = this.holdsNumbers(this.reserve(size), size);
       this.words(at, IMMORTAL | STRING_TAG, value.length, at + 16, wide);
     } else {
       const c = this.plan.inference.objects.get(value);
       at = this.reserve(c ? this.plan.layout(c).size : 4);
+      if (!c || !this.plan.values.has(c)) this.holdsNumbers(at, 4);
       // Without a class, it is a symbol that only ever appears as a key.
       c ? this.#pending.push(value) : this.words(at, IMMORTAL);
     }
@@ -145,6 +178,7 @@ export class Image {
       if (rep[0] === "O") this.words(at + this.plan.layout(c).size, code < 0 ? 8 : code);
       return code < 0 ? this.writeProperties(at, c, value) : undefined;
     }
+    this.holds(at, rep);
     switch (rep) {
       case "R":
       case "P":
@@ -202,7 +236,7 @@ export class Image {
 
   #bytes(buffer: ArrayBufferLike): number {
     if (!this.#buffers.has(buffer)) {
-      this.#buffers.set(buffer, this.reserve(buffer.byteLength));
+      this.#buffers.set(buffer, this.holdsNumbers(this.reserve(buffer.byteLength), buffer.byteLength));
       new Uint8Array(this.#view.buffer).set(new Uint8Array(buffer), this.#buffers.get(buffer)! - IMAGE);
     }
     return this.#buffers.get(buffer)!;
@@ -267,7 +301,7 @@ export class Image {
         while (words[at & mask]) at++;
         words[at & mask] = ((word + 1) << 7) | (hashAt(word) >> 22);
       }
-      return [this.array(words), mask];
+      return [this.numbers(words), mask];
     };
     const { usual = [], rare = [] } = Object.groupBy(strings, word =>
       isRare?.(hashAt(word), IMAGE + 4 * word) ? "rare" : "usual",
@@ -276,7 +310,7 @@ export class Image {
     for (const hash of rare.map(hashAt))
       for (let shift = 12; shift < 32; shift += 5)
         filter[Math.floor((hash * filter.length) / 2 ** 29)] |= 1 << (Math.imul(hash, 0x9e3779b1) >>> shift);
-    const [[atoms, atom_mask], atom_filter] = [tableOf(usual), this.array(filter)];
+    const [[atoms, atom_mask], atom_filter] = [tableOf(usual), this.numbers(filter)];
     const [rare_atoms, rare_atom_mask] = rare.length ? tableOf(rare) : [0, 0];
     this.objects.sort(([a], [b]) => +(b.kind === "symbol") - +(a.kind === "symbol"));
     const objects = this.array([...this.objects.map(([, at]) => at), 0]);

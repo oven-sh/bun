@@ -41,13 +41,17 @@ export const assembleUnlinked = (text: Blob) =>
   runBun(["--static-tier", "--assemble", "--unlinked", "--live-words"], text);
 
 export const HUGE_PAGE = 2 << 20;
-export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array> & { live?: Uint8Array };
+export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array> & {
+  kinds?: Uint8Array;
+  live?: Uint8Array;
+};
 /** "fields" are those of `Program` in layout.h. The first of the result is the header. */
-export function imageOf(fields: Record<string, number>, { data, code, notes, live, quotes, frames }: Sections) {
+export function imageOf(fields: Record<string, number>, { data, code, notes, kinds, live, quotes, frames }: Sections) {
   progress(`assembled ${code.length} bytes`);
   if (code.length > RUNTIME.CARDS - RUNTIME.CODE) throw new Error("unsupported: this much machine code");
   // An offset of 0 means that there is no table.
-  const table = Buffer.concat(live ? [Buffer.alloc(4 - (notes.length & 3)), live] : []);
+  const table = Buffer.concat([Buffer.alloc(4 - (notes.length & 3)), kinds, live].filter(bytes => !!bytes));
+  const start = (notes.length + 4) & ~3;
   const header: Record<string, number> = {
     ...fields,
     interface: RUNTIME.INTERFACE,
@@ -55,7 +59,8 @@ export function imageOf(fields: Record<string, number>, { data, code, notes, liv
     data_size: data.length,
     code_size: code.length,
     notes_size: notes.length + table.length + quotes.length + frames.length,
-    live_words: live ? (notes.length + 4) & ~3 : 0,
+    word_kinds: kinds ? start : 0,
+    live_words: live ? start + (kinds?.length ?? 0) : 0,
     quotes: notes.length + table.length,
     frames: notes.length + table.length + quotes.length,
   };

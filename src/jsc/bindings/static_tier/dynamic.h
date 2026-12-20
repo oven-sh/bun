@@ -324,8 +324,10 @@ INLINE i64 find_unless_next(Shape* s, Key key) { return !(s->flags & UNIQUE) && 
 INLINE void dealloc_unless_image(R p) {
   if (p >= HEAP) dealloc(R_P(p));
 }
+// For storage that the image or a cache may point at. The collector does not know how much of it is in use.
+OUTLINE P alloc_blank(u64 size) { return (P)memset(alloc(size), 0, FENCING ? size : usable_size(size)); }
 static R copy_properties(const Shape* s, u64 capacity) {
-  return P_R((P)memcpy(memset(alloc(8 * capacity), 0, 8 * capacity), PROPERTIES(s), 8ul * s->count));
+  return P_R((P)memcpy(alloc_blank(8 * capacity), PROPERTIES(s), 8ul * s->count));
 }
 // As in src/open/image.ts.
 INLINE u32 name_of_key(Key key) { return key & 1 || !key ? key : key < HEAP && TAG(R_P(key)) != SYMBOL_TAG ? EXTRA(R_P(key)) >> 3 : 0; }
@@ -470,12 +472,11 @@ template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Cha
     if (p->key) forget_key(s, p->key), p->flags = change(*p);
 }
 INLINE void set_slots(Body* b, P slots, u64 capacity) { b->slots = P_R(slots), b->room = capacity << 1 | 1, note_store(&b->slots); }
+INLINE P alloc_slots(Body* b, u64 capacity) { return UNLIKELY((u64)b < STACK_BOTTOM) ? alloc_blank(8 * capacity) : alloc(8 * capacity); }
 OUTLINE void grow_slots(Body* b) {
   Shape* s = SHAPE(b);
   u64 capacity = s->count + i64_max(s->count / 2, 3);
-  P slots = alloc(8 * capacity);
-  // The collector does not know how many of these are in use.
-  if ((u64)b < STACK_BOTTOM) unfence(slots), memset(slots, 0, usable_size(8 * capacity));
+  P slots = alloc_slots(b, capacity);
   copy_bytes(slots, R_P(b->slots), 8ul * s->count);
   if (b->room & 1) dealloc(R_P(b->slots));
   set_slots(b, slots, capacity);
@@ -642,6 +643,8 @@ OUTLINE void destroy_shape(Shape* s) {
   dealloc_unless_image(s->properties);
   dealloc_unless_image(s->index);
   if (!(s->flags & WATCHED) || (u64)s < HEAP) return dealloc_unless_image(P_R((P)s));
+  // A cache may point at it for good, and these would keep whatever gets their addresses.
+  if ((u64)s >= HEAP + program.heap_size) s->properties = s->index = 0;
   vector_push(&retired_shapes, P_R((P)s));
 }
 
@@ -1412,7 +1415,7 @@ static B dyn_spread(P to, V from) {
   }
   if (flags & ACCESSOR) return false;
   if (!flags && !s->flags && !s->declared && b->shape == REALM->empty_shape && !(b->room & 1)) {
-    if (b->room >> 1 < s->count) set_slots(b, alloc(8 * (s->count + 2)), s->count + 2);
+    if (b->room >> 1 < s->count) set_slots(b, alloc_slots(b, s->count + 2), s->count + 2);
     copy_bytes(R_P(b->slots), R_P(source->slots), 8 * s->count), note_stores(R_P(b->slots), 8 * s->count);
     return set_shape(b, source->shape), true;
   }

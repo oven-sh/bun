@@ -2396,6 +2396,7 @@ export class Emitter {
       this.typed(load(this.#thrown), thrown.type, "V"),
     ]);
     define("uncaught", [], [store(this.throwing, NO), withReserve(report), native("sys_exit", 1)]);
+    for (const { at } of stored) image.holds(Number(at.base.x), at.rep);
     const [main] = this.#invoke(roots.main, []);
     define("set_globals", [], stored.map(({ g, at }) => g.initialized && store(at, as(this.literal(g.value), at.rep))));
     define("run", [], [

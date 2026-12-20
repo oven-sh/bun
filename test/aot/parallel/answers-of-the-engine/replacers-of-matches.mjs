@@ -7,7 +7,8 @@ const holder = {
     return (this ? "h" + this.count++ : "u") + match;
   },
 };
-const texts = ["some words here", "", "12 34", "日本 some \u{1f600} words", "ab cd ".repeat(40), "xy zw ".repeat(1500), "a$1 $& b"];
+// The last four have one match: in a long text, at its end and at its start, and a long match in a short text.
+const texts = ["some words here", "", "12 34", "日本 some \u{1f600} words", "ab cd ".repeat(40), "xy zw ".repeat(1500), "a$1 $& b", "-".repeat(300) + "w" + "-".repeat(300), "-".repeat(300) + "w", "w" + "-".repeat(300), "-" + "w".repeat(290) + "-"];
 const patterns = [/\w+/g, /\w+/, /(\w)(\w)?/g, /(\w)(\s)?(x)?/g, /(\w)(\s)?(x)?(y)?/g, /(?<first>\w)(?<rest>\w*)/g, /x*/g, /\S*/gu, /\w/gy, /S(O)/gi, /(?=o)/g, indexed];
 const replacers = [
   match => match.length,
@@ -37,6 +38,9 @@ const replacers = [
   String,
   new Proxy(match => "p" + match, {}),
   () => "$&$1$$",
+  () => "",
+  match => "日".repeat(300) + match,
+  match => "r".repeat(200) + match + "s".repeat(100),
 ];
 for (const [at, text] of texts.entries())
   for (const pattern of patterns) {

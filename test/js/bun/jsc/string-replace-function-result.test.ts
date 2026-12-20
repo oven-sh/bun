@@ -2,9 +2,9 @@ import { jscDescribe } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 
 // String.prototype.replace and replaceAll with a function write what the function returns into the answer once.
-// A string that the function returns stays the string it is: a rope is not made flat for the copy. A number gets no
-// string object. The loops that call the function are: a global regexp, a bound function or a regexp that is not
-// global, a string search, and a text of 4096 characters or more with and without a group in the regexp.
+// A rope that the function makes for a match stays a rope: it is not made flat for the copy. A number gets no string
+// object. The loops that call the function are: a global regexp, a bound function or a regexp that is not global, a
+// string search, and a text of 4096 characters or more with and without a group in the regexp.
 
 const rope = (a: string, b: string) => a + b;
 const isRope = (text: string) => jscDescribe(text).includes("(rope)");
@@ -50,18 +50,26 @@ describe("what a replacer returns is written into the answer once", () => {
     }
   });
 
-  test("a rope that is returned again, is old, or is deep is made flat", () => {
+  test("a rope that is likely to be copied again is made flat when it is returned", () => {
+    const chain = (count: number) => {
+      let result = rope("s", "0");
+      for (let i = 1; i < count; ++i) result = rope(result, String(i % 10));
+      return result;
+    };
     for (const [, loop] of loops) {
-      // The same rope for two matches in a row, and two ropes in turn.
+      // The same rope for every match, and three ropes in turn for five matches.
       const same = rope("<", "same>");
-      const first = rope("<", "first>");
-      const second = rope("<", "second>");
       expect(loop("a-b-c", () => same)).toBe("a<same>b<same>c");
       expect(isRope(same)).toBe(false);
+      const three = [rope("<", "one>"), rope("<", "two>"), rope("<", "three>")];
       let turn = 0;
-      expect(loop("a-b-c-d-e", () => (turn++ % 2 ? second : first))).toBe("a<first>b<second>c<first>d<second>e");
-      expect(isRope(first)).toBe(false);
-      expect(isRope(second)).toBe(false);
+      expect(loop("a-b-c-d-e-f", () => three[turn++ % 3])).toBe("a<one>b<two>c<three>d<one>e<two>f");
+      expect([isRope(three[0]), isRope(three[1])]).toEqual([false, false]);
+
+      // A substring that is returned again, as a replacer does that looks the match up in the pieces of a split().
+      const piece = "<the substring>, and more".slice(0, 15);
+      expect(loop("a-b-c", () => piece)).toBe("a<the substring>b<the substring>c");
+      expect(isRope(piece)).toBe(false);
 
       // A rope that a collection has seen was not made for the match.
       const old = rope("<", "old>");
@@ -70,16 +78,51 @@ describe("what a replacer returns is written into the answer once", () => {
       expect(loop("a-b", () => old)).toBe("a<old>b");
       expect(isRope(old)).toBe(false);
 
-      // A rope of many strings, as a replacer makes that adds to its last result.
-      let last = "";
-      const results: string[] = [];
-      expect(loop(repeat("-", 40), match => (results.push((last = last + match + "+")), last))).toBe(
-        Array.from({ length: 40 }, (_, i) => repeat("-+", i + 1)).join(""),
+      // A rope of 8 strings stays a rope. One of 9 strings is made flat.
+      let results: string[] = [];
+      loop("a-b-c", () => (results.push(chain(7)), results.at(-1)));
+      expect(results.map(isRope)).toEqual([true, true]);
+      results = [];
+      loop("a-b-c", () => (results.push(chain(8)), results.at(-1)));
+      expect(results.map(isRope)).toEqual([false, false]);
+
+      // A replacer that adds to its last result: the result before is a part of every second one.
+      let last = "x";
+      results = [];
+      expect(loop("a-b-c-d-e-f", match => (results.push((last = rope(last, match))), last))).toBe(
+        "ax-bx--cx---dx----ex-----f",
       );
-      // Each is the one before plus two strings. The ones that were left as ropes were read in few steps.
-      expect(results.filter(isRope).length).toBeLessThan(40);
-      expect(isRope(results[0])).toBe(true);
+      expect(results.map(isRope)).toEqual([true, false, true, false, true]);
     }
+  });
+
+  test.each(loops)("more results than are held at once: %s", (name, loop) => {
+    // The results of a call are written out 4096 at a time.
+    const makers: (() => (match: string, offset: number, all: string) => any)[] = [
+      () => () => "%",
+      () => (match, offset) => rope("<" + offset, match),
+      () => (match, offset) => offset + 0.5,
+      () => (match, offset) => (offset % 3 ? offset : rope("s", match)),
+      () => {
+        // The first piece is 8-bit and a later one is 16-bit.
+        let calls = 0;
+        return () => (++calls > 5000 ? "\u2603" : "n");
+      },
+      () => {
+        const ropes = Array.from({ length: 40 }, (_, i) => rope("<" + i, ">"));
+        let turn = 0;
+        return () => ropes[turn++ % 40];
+      },
+    ];
+    const texts = [repeat("-", 4095), repeat("a-", 4096), repeat("-", 4097), repeat("\u3042-", 8200)];
+    for (const make of makers) {
+      for (const text of texts) expect(loop(text, make()) === reference(text, make())).toBe(true);
+    }
+    // An answer that is longer than a string can be is an error after the last call, as for a short list of results.
+    const large = repeat("x", 1 << 20);
+    let calls = 0;
+    expect(() => loop(repeat("-", 5000), () => (++calls, large))).toThrow(RangeError);
+    expect(calls).toBe(5000);
   });
 
   test.each(loops)("every kind of result: %s", (name, loop) => {
@@ -147,26 +190,32 @@ describe("what a replacer returns is written into the answer once", () => {
 
   test.each(loops)("a result that changes its width in a later call: %s", (name, loop) => {
     // A string that is used as a key takes the characters of the name that the key already has, and those can have
-    // another width. A rope keeps the width it was made with when that happens to one of its parts.
+    // another width. A rope or a substring keeps the width it was made with when that happens to a string below it.
     const shelf: Record<string, number> = Object.create(null);
+    const shapes: Record<string, (key: string) => [string, string]> = {
+      flat: key => [key, key],
+      rope: key => [rope(key, "!"), key + "!"],
+      substring: key => [key.slice(1), key.slice(1)],
+    };
     let count = 0;
     for (const filler of ["", repeat(".", 8), repeat(".", 2048)]) {
       for (const [nameOf, keyOf] of [
         [wideTwin, untouched],
         [untouched, wideTwin],
       ]) {
-        for (const asRope of [false, true]) {
+        for (const shape of Object.values(shapes)) {
           const name = "plum-tree-number-" + count++;
           shelf[nameOf(name)] = 1;
           const key = keyOf(name);
-          const result = asRope ? rope(key, "!") : key;
+          const [result] = shape(key);
+          const [, expected] = shape(name);
           let calls = 0;
           const answer = loop("-" + filler + "-" + filler + "-", () => {
             if (++calls === 1) return result;
             shelf[key] = 2;
             return calls;
           });
-          expect(answer).toBe(name + (asRope ? "!" : "") + filler + "2" + filler + "3");
+          expect(answer).toBe(expected + filler + "2" + filler + "3");
         }
       }
     }

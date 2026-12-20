@@ -91,7 +91,16 @@ export const AbortSignal = b.class({
   construct: "illegal",
   thisValue: "this_value",
   memoryCost: true,
-  internalFields: { reason: b.any, asyncContext: b.any },
+  internalFields: {
+    reason: b.any,
+    asyncContext: b.any,
+    // Of a dependent signal: the sources that have an `asyncContext`.
+    sourcesWithContext: b.cell(
+      "JSC::JSCellButterfly",
+      "JavaScriptCore/JSCellButterfly.h",
+      "bindgen::JsHidden<'a, bindgen::Slots<JSValue>>",
+    ),
+  },
   proto: {
     aborted: { getter: b.bool, pure: true },
     reason: { getter: b.any, capability: "heap" },

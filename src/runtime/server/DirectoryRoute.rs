@@ -355,7 +355,7 @@ fn path_and_query(url: &[u8]) -> (&[u8], &[u8]) {
         Some(i) => (&url[..i as usize], &url[i as usize..]),
         None => (url, &b""[..]),
     };
-    let path = if !path.is_empty() && path[0] != b'/' {
+    let path = if path.first().is_some_and(|&first| first != b'/') {
         let skip = if strings::has_prefix_case_insensitive(path, b"http://") {
             7
         } else if strings::has_prefix_case_insensitive(path, b"https://") {

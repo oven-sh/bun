@@ -39,6 +39,7 @@ const {
   stopPerf,
   isStoppedModuleGraphRunning,
   builtinChannel,
+  reportUncaughtException,
 } = require("internal/shared");
 import type { Socket, SocketHandler, SocketListener } from "bun";
 import type { Server as NetServer, Socket as NetSocket, ServerOpts } from "node:net";
@@ -50,6 +51,7 @@ const {
   kArmHandshakeTimeout,
   kDestroyOnRead,
   kSharesWrites,
+  kCarriesHttp2,
   kForeignListener,
   kHandleClosed,
   kPreHandshakeWrite,
@@ -196,7 +198,7 @@ const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypePush = Array.prototype.push;
 const MathMax = Math.max;
 const MathMin = Math.min;
-const reportError = globalThis.reportError;
+const ObjectHasOwn = Object.hasOwn;
 
 let uvBinding;
 function uv() {
@@ -714,7 +716,7 @@ function onClientHandshake(self, socket, success, verifyError) {
   self.servername ||= false;
   self.alpnProtocol = socket.alpnProtocol;
   // Node has no try/catch around these emits; a listener throw reaches
-  // InternalCallbackScope as uncaughtException. reportError mirrors that
+  // InternalCallbackScope as uncaughtException. reportUncaughtException mirrors that
   // without changing Bun.connect's handshake-throw-to-error-handler contract.
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1107
   try {
@@ -777,7 +779,7 @@ function onClientHandshake(self, socket, success, verifyError) {
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1810
     self.emit("secure", self);
   } catch (err) {
-    reportError(err);
+    reportUncaughtException(err);
   }
 }
 // Unlike node, a wrap rejects a bad certificate: node leaves that check to the app, and a forgotten check accepts anything.
@@ -918,6 +920,22 @@ function onReadEnd(self, err?) {
   }
 }
 
+// Node stops reading at the peer's end, so it hears of a reset behind that only from a write: the one in flight, or the next.
+// Without a listener that error would be an uncaught exception, so the socket closes quietly. No write of the stream's would tell a
+// socket whose handle node:http2 writes to, or node:http, which puts a _final of its own on the socket for as long.
+function isResetBehindEnd(self) {
+  return (
+    self[kended] &&
+    !self.destroyed &&
+    !self.writableFinished &&
+    self[kHandleClosed] === undefined &&
+    !self[kCarriesHttp2] &&
+    !ObjectHasOwn(self, "_final") &&
+    self.listenerCount("error") > 0 &&
+    self.listenerCount(kReadError) === 0
+  );
+}
+
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
@@ -925,6 +943,7 @@ function onHandleClose(self, handle, err) {
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
+  if (err && isResetBehindEnd(self)) return void onWriteComplete(self, handle, err.errno);
   onReadEnd(self, err);
   self[kHandleClosed]?.();
   // Node destroys the socket with this error. Where it isn't reported, a half-open socket ends its writable side at 'end' like any other.
@@ -1008,7 +1027,7 @@ const SocketHandlers = {
       full = self.push(buffer) === false;
     } catch (e) {
       // Node reports a throwing 'data' listener as uncaughtException and keeps reading.
-      reportError(e);
+      reportUncaughtException(e);
     }
     readInProgress.socket = readInProgress.chunk = undefined;
     if (full) readStop(self, socket);
@@ -1289,7 +1308,7 @@ const SocketHandlers = {
       try {
         onUpgradedConnect(self, self[kupgraded]);
       } catch (err) {
-        reportError(err);
+        reportUncaughtException(err);
       }
     }
     const pauseOnConnect = server?.pauseOnConnect;
@@ -1335,7 +1354,7 @@ const SocketHandlers = {
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1810
       if (!server) self.emit("secure", self);
     } catch (err) {
-      reportError(err);
+      reportUncaughtException(err);
     }
   },
   error(socket: Socket<TLSSocketInstance>, error) {
@@ -1509,7 +1528,7 @@ function onconnection(err, clientHandle) {
   } catch (e) {
     // Thrown on, it would end at a TLSSocket's own 'error' listener.
     clientHandle.end();
-    reportError(e);
+    reportUncaughtException(e);
     return;
   }
 
@@ -1543,7 +1562,7 @@ function onconnection(err, clientHandle) {
     options[kOnAccepted]?.(self, _socket);
     self.emit("connection", _socket);
   } catch (e) {
-    reportError(e);
+    reportUncaughtException(e);
   }
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: _socket });
   startPsk(_socket, clientHandle);
@@ -1872,7 +1891,7 @@ function Socket(options?): void {
             // The native data dispatch would otherwise route a throw to the
             // socket error handler; hand it to the uncaught-exception path
             // synchronously the way node's bare call does.
-            reportError(e);
+            reportUncaughtException(e);
           }
           if (self.destroyed) return;
           if (ret === false || self.isPaused()) {
@@ -1902,7 +1921,7 @@ function Socket(options?): void {
         } catch (e) {
           // Same as above: report then fall through so the next slice is
           // delivered, matching node's per-onStreamRead behavior.
-          reportError(e);
+          reportUncaughtException(e);
         }
         if (self.destroyed) return;
         if (ret === false || self.isPaused()) {
@@ -3214,7 +3233,7 @@ function afterOpenFd(_status, handle) {
     self.emit("connect", self);
     self.emit("ready");
   } catch (e) {
-    reportError(e);
+    reportUncaughtException(e);
   }
 }
 
@@ -3261,7 +3280,7 @@ function afterConnect(status, handle, req, readable, writable) {
       self.emit("connect");
       self.emit("ready");
     } catch (e) {
-      reportError(e);
+      reportUncaughtException(e);
     }
 
     if (self[kPerfHooksNetConnectContext] && hasObserver("net")) {

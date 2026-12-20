@@ -138,6 +138,15 @@ pub enum OwnerLoop {
 }
 
 #[cfg(unix)]
+impl OwnerLoop {
+    fn add_awaited_exits(&self, delta: i32) {
+        if let Self::Js { owner, .. } = self {
+            owner.add_awaited_exits(delta);
+        }
+    }
+}
+
+#[cfg(unix)]
 impl From<EventLoopHandle> for OwnerLoop {
     fn from(handle: EventLoopHandle) -> Self {
         match handle {
@@ -336,7 +345,9 @@ impl Process {
             return Ok(());
         }
         self.leave_to_waiter_thread();
-        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
+        waiter_thread_posix::reap_on_thread(self.clone())
+            .inspect(|_| self.event_loop.add_awaited_exits(1))
+            .inspect_err(|_| self.detach_poller())
     }
 
     /// As [`Self::watch_or_reap`], with its error as the exit.
@@ -860,15 +871,12 @@ pub mod waiter_thread_posix {
 
     pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
-        /// Entries in `queue` plus the waiter thread's `active`. Decremented only after the entry's exit is posted.
-        pub(crate) watched: AtomicU32,
     }
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 queue: ConcurrentQueue::new(),
-                watched: AtomicU32::new(0),
             }
         }
     }
@@ -957,6 +965,7 @@ pub mod waiter_thread_posix {
             result: &bun_sys::Result<WaitPidResult>,
             rusage: &mut Rusage,
         ) {
+            self.event_loop.add_awaited_exits(-1);
             if self.is_on_waiter_thread() {
                 self.detach_poller();
             }
@@ -969,7 +978,6 @@ pub mod waiter_thread_posix {
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) fn append(&self, process: RefPtr<T>) {
-            self.watched.fetch_add(1, Ordering::SeqCst);
             self.queue.push(Box::new(TaskQueueEntry {
                 process: SendPtr(process),
                 next: bun_threading::Link::new(),
@@ -996,7 +1004,6 @@ pub mod waiter_thread_posix {
                     }
                     post_wait_result(active.remove(i), result, &rusage);
                 }
-                self.watched.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -1078,11 +1085,6 @@ pub mod waiter_thread_posix {
             bun_spawn_sys::waiter_thread_flag::get()
         }
 
-        /// True while any thread's child has an exit still to post. After `false`, the caller must still check its task queue.
-        pub fn is_watching() -> bool {
-            INSTANCE.js_process.watched.load(Ordering::SeqCst) > 0
-        }
-
         #[cfg(any(target_os = "linux", target_os = "android"))]
         fn eventfd(&self) -> Fd {
             Fd::from_native(self.eventfd.load(Ordering::Relaxed))
@@ -1122,6 +1124,7 @@ pub mod waiter_thread_posix {
 
         /// Only call this after `start()` returns `Ok`.
         pub(crate) fn append(process: RefPtr<Process>) {
+            process.event_loop.add_awaited_exits(1);
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 

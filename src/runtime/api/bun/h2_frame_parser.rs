@@ -4355,6 +4355,7 @@ impl H2FrameParser {
     /// (and through it the handlers and their context object) alive.
     fn release_from_js(&self, keep_output: bool) {
         let this = self;
+        let _guard = this.ref_guard();
         this.abort_handle.leave();
         for stream in this.engine.streams.snapshot() {
             this.drop_queued_data(&stream);

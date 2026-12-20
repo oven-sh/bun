@@ -1,7 +1,7 @@
 // fetch and Bun.FetchSession: which requests are static, and with what settings. exchange.js sends them.
 // Spelled: \bfetch\b|FetchSession
 
-const { constructInEngine, asInterface, hide, isDictionary, codedTypeError } = require("./interfaces");
+const { constructInEngine, asInterface, hide, isDictionary, codedTypeError, bytesIn } = require("./interfaces");
 
 /** The engine has to have a request that one of these has a say in. */
 const VARIABLES = [
@@ -129,6 +129,11 @@ class Call {
     const value = this.#init?.[key];
     return value === undefined ? this.#input?.[key] : value;
   }
+  /** Whether both arguments say how to connect. Which one counts then depends on the values. */
+  get isAmbiguous() {
+    if (!this.#input || !this.#init) return false;
+    return ["tls", "proxy", "unix", "session"].some(key => key in this.#init && key in this.#input);
+  }
   get method() {
     let given = this.#init?.method;
     if (given == null || given === "") given = this.#input?.method;
@@ -250,7 +255,7 @@ function send(args, session) {
       args.length && !isWatched() && !require("./bodies").isMessageOfEngine(args[0]) && new Call(args[0], args[1]);
     const local = call && !isWeb(call.url) && require("./localfetch").localResponse(call);
     if (local) return Promise.resolve(local);
-    if (call && isWeb(call.url)) plan = planOf(call, session);
+    if (call && isWeb(call.url) && !call.isAmbiguous) plan = planOf(call, session);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -268,8 +273,15 @@ fetch.preconnect = {
   },
 }.preconnect;
 
-const copyOf = o =>
-  Object.fromEntries(Reflect.ownKeys(o).map(key => [key, Array.isArray(o[key]) ? [...o[key]] : o[key]]));
+function copyOfItem(x) {
+  const bytes = bytesIn(x);
+  return bytes ? Buffer.from(bytes) : Array.isArray(x) ? x.map(copyOfItem) : x;
+}
+const copyOf = o => Object.fromEntries(Reflect.ownKeys(o).map(key => [key, copyOfItem(o[key])]));
+function copyOfProxy(proxy) {
+  const { url, headers, respectNoProxy } = proxy instanceof URL ? { __proto__: null, url: proxy } : $optionsIn(proxy);
+  return { url: `${url}`, headers: headers && new (require("./headers").Headers)(headers), respectNoProxy };
+}
 let settingsIn;
 const closeIdle = pool => [...pool.idle].forEach(link => link.close());
 /** What is still under way then finds no room in it. */
@@ -293,7 +305,12 @@ $provideLazily(
           (unix == null || (typeof unix === "string" && unix && !proxy)) &&
           (proxy == null || proxiesFrom(proxy));
         if (!isUsual) return newRealSession(FetchSession, new.target, options);
-        const kept = { tls: tls ? copyOf(tls) : undefined, proxy, unix, keepAlive };
+        const kept = {
+          tls: tls ? copyOf(tls) : undefined,
+          proxy: $isObject(proxy) ? copyOfProxy(proxy) : proxy,
+          unix,
+          keepAlive,
+        };
         this.#settings = { ...kept, pool: { ...sharedPool, idle: [] } };
         this.#token = $prelude.whenUnused(releaserOf(this.#settings.pool));
         $prelude.crossesAs(this, () => newRealSession(FetchSession, FetchSession, kept));

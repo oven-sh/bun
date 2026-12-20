@@ -268,36 +268,62 @@ impl<'a> P<'a, '_> {
         }
     }
 
-    /// `yes` or `no`, if `test` is "module", "!module" or "typeof module === 'object'", in the CommonJS wrapper.
+    /// `yes` or `no`, if `test` checks for `module`, in the CommonJS wrapper.
     fn choose_by_module<T>(&self, test: Expr, yes: T, no: T) -> Option<T> {
-        let is_type = |it| {
-            bun_ast::simplify::operand_of(it, OpCode::UnTypeof)
-                .is_some_and(|it| self.is_named_module(it))
-        };
-        match test.data {
-            ExprData::EUnary(e) if e.op == OpCode::UnNot => {
-                self.is_named_module(e.value).then_some(no)
-            }
-            ExprData::EBinary(e) => {
-                let name = if is_type(e.left) {
-                    e.right
-                } else if is_type(e.right) {
-                    e.left
-                } else {
-                    return None;
-                };
-                let is_object = name.data.e_string()?.eql_comptime(b"object");
+        self.choose_by_check((b"module", b"object"), test, yes, no)
+    }
+
+    /// `yes` or `no`, if `test` checks for a variable that is there and has this type: "module", "!module", "module !== void 0",
+    /// "typeof module === 'object'" or "typeof module < 'u'".
+    pub(crate) fn choose_by_check<T>(
+        &self,
+        (name, type_name): (&[u8], &[u8]),
+        test: Expr,
+        yes: T,
+        no: T,
+    ) -> Option<T> {
+        let is_variable = |it: Expr| matches!(it.data, ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == name);
+        let is_type =
+            |it| bun_ast::simplify::operand_of(it, OpCode::UnTypeof).is_some_and(is_variable);
+        let is_true = match test.data {
+            ExprData::EUnary(e) if e.op == OpCode::UnNot && is_variable(e.value) => false,
+            ExprData::EBinary(e) if is_type(e.left) || is_type(e.right) => {
+                let is_left = is_type(e.left);
+                let other = if is_left { e.right } else { e.left };
+                let order = type_name.cmp(other.data.e_string()?.string(self.arena));
+                let order = if is_left { order } else { order.reverse() };
                 match e.op {
-                    OpCode::BinLooseEq | OpCode::BinStrictEq => {
-                        Some(if is_object { yes } else { no })
-                    }
-                    OpCode::BinLooseNe | OpCode::BinStrictNe => {
-                        Some(if is_object { no } else { yes })
-                    }
-                    _ => None,
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => order.is_eq(),
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => order.is_ne(),
+                    OpCode::BinLt => order.is_lt(),
+                    OpCode::BinLe => order.is_le(),
+                    OpCode::BinGt => order.is_gt(),
+                    OpCode::BinGe => order.is_ge(),
+                    _ => return None,
                 }
             }
-            _ => self.is_named_module(test).then_some(yes),
+            ExprData::EBinary(e)
+                if (is_variable(e.left) && self.is_undefined_or_null(e.right))
+                    || (is_variable(e.right) && self.is_undefined_or_null(e.left)) =>
+            {
+                match e.op {
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => false,
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => true,
+                    _ => return None,
+                }
+            }
+            _ if is_variable(test) => true,
+            _ => return None,
+        };
+        Some(if is_true { yes } else { no })
+    }
+
+    fn is_undefined_or_null(&self, expr: Expr) -> bool {
+        match expr.data {
+            ExprData::ENull(_) | ExprData::EUndefined(_) => true,
+            ExprData::EUnary(e) => e.op == OpCode::UnVoid && e.value.is_primitive_literal(),
+            ExprData::EIdentifier(id) => self.load_name_from_ref(id.ref_) == b"undefined",
+            _ => false,
         }
     }
 

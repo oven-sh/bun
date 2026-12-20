@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readdirSync } from "node:fs";
 import { Readable } from "node:stream";
 import { checkpoint } from "./common.js";
 
@@ -65,7 +66,7 @@ await show(plain, { method: "HEAD" });
 await show(plain.replace("//", "//u%20:p@"), { method: "DELETE", decompress: false });
 const request = new Request(plain, { method, body: "of a request", headers: { a: "1" } });
 (await show(request), log(request.bodyUsed));
-for (const compress of [true, "deflate", { encoding: "zstd", level: 2 }])
+for (const compress of [true, "deflate", "br", { encoding: "br", level: 0 }, { encoding: "zstd", level: 2 }])
   for (const size of [0, 100, 1e6]) await show(plain, { method, body: "x".repeat(size), compress });
 await show(plain, { keepalive: false });
 await show(plain, { headers: { connection: "close" } });
@@ -147,6 +148,11 @@ await show(redirect(302, secure), { tls: { ca }, headers });
 const session = new Bun.FetchSession({ tls: { ca } });
 for (const init of [{}, {}, { tls: {} }]) await show(secure, init, session.fetch);
 (session.close(), await show(secure, { session }));
+{
+  const before = readdirSync("/proc/self/fd").length;
+  for (let n = 0; n < 60; n++) await (await fetch(plain, { session: new Bun.FetchSession() })).text();
+  while (readdirSync("/proc/self/fd").length > before + 30) (Bun.gc(true), await new Promise(setImmediate));
+}
 for (const proxy of [
   other,
   other,
@@ -192,7 +198,44 @@ for (const list of [
 process.env.HTTP_PROXY = "";
 log((await Promise.all(Array.from({ length: 300 }, async () => (await fetch(plain)).json()))).length);
 
+// An upload without an end waits for the server, and lets timers run.
+const endless = size =>
+  new Readable({
+    read() {
+      this.push(Buffer.alloc(size, 97));
+    },
+  });
+for (const body of [endless(1), endless(1e5), new ReadableStream({ pull: c => c.enqueue("a") })])
+  await show(plain, { method, body, signal: AbortSignal.timeout(30) });
+
+const checks = [
+  (name, { subject, fingerprint256, issuerCertificate }) => log(name, subject, fingerprint256, issuerCertificate),
+  () => new Error("refused"),
+  () => {
+    throw new RangeError("thrown");
+  },
+  () => false,
+];
+for (const checkServerIdentity of checks) {
+  const tls = { ca, checkServerIdentity, serverName: "other" };
+  const checked = new Bun.FetchSession({ tls });
+  for (const send of [checked.fetch, checked.fetch]) await show(secure, {}, send);
+  for (const url of [secure, secure, redirect(302, secure)]) await show(url, { tls });
+  for (const proxy of [other, secureProxy]) await show(secure, { tls, proxy });
+  await show(secure, { tls: { checkServerIdentity } });
+  await show(secure, { tls: { ca, serverName: "other" } });
+}
+await show(`${plain}/upgrade`, {
+  headers: { connection: "upgrade", upgrade: "echo" },
+  body: ReadableStream.from(["a", "b"]),
+});
+for (const upgrade of ["a", "h2c"]) await show(raw(head(101), "rest", null), { headers: { upgrade } });
+for (const url of [plain, secure, "http://127.0.0.1:1"]) log(fetch.preconnect(url));
+await Bun.sleep(50);
+
 if (process.env.ENGINE_AT) {
+  for (const checkServerIdentity of [async () => {}, () => true])
+    await show(secure, { tls: { ca, checkServerIdentity } });
   const form = new FormData();
   form.append("a", "b");
   const routes = {
@@ -217,6 +260,5 @@ if (process.env.ENGINE_AT) {
   await show("data:,a");
   await show(plain, { body: "a" });
   await show(secure, { protocol: "h1", keepalive: false }, session.fetch);
-  await show(secure, { tls: { ca, checkServerIdentity: () => new Error("refused") } });
 }
 peer.stdin.end();

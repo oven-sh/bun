@@ -7,6 +7,27 @@ $provide("answer_jsc.bind.ts:canonicalizeIP", text =>
   $sys.addressText($sys.addressBytes(text.includes(":") ? text.split("%")[0] : text)),
 );
 
+/** Who else waits for each lookup that is under way. */
+const joined = new Map();
+/** As in Bun, equal lookups share an answer, and their promises are settled before any callback runs. */
+function askSystem(finish, name, family, flags, isPromise) {
+  const key = `${family | 0} ${flags | 0} ${name}`;
+  if (joined.has(key)) return void joined.get(key).push({ finish, isPromise, context: $sys.context() });
+  const others = [];
+  function finishAll(found) {
+    const context = $sys.context();
+    joined.delete(key);
+    for (const other of others) {
+      const copy = found.length ? [...found] : found;
+      $sys.setContext(other.context);
+      other.isPromise ? other.finish(copy) : $prelude.soon(other.finish, copy);
+    }
+    ($sys.setContext(context), finish(found));
+  }
+  require("./loop").inThread(finishAll, $sys.lookUpHost, name, family, flags);
+  joined.set(key, others);
+}
+
 /** By the error of getaddrinfo, that of libuv. */
 const nameError = error => -([0, 3002, 3008, 3001, 3004, 3007, 3005, 3011, 3010, 3000, 3006][-error] ?? 3004);
 $provide("dns_internals.bind.ts:getaddrinfo", (request, name, family, hints, order) => {
@@ -20,7 +41,7 @@ $provide("dns_internals.bind.ts:getaddrinfo", (request, name, family, hints, ord
           found.sort((a, b) => rank(a) - rank(b)),
         )
       : request.oncomplete(nameError(found));
-  require("./loop").inThread(finish, $sys.lookUpHost, name, family, hints);
+  askSystem(finish, name, family, hints, false);
 });
 const firstOrder = () => $optionValue("--dns-result-order") ?? "verbatim";
 $provide("dns_internals.bind.ts:getRuntimeDefaultResultOrderOption", firstOrder);
@@ -36,6 +57,11 @@ function keyOf(address, family = "ipv4") {
   const bytes = typeof address === "string" && $sys.addressBytes(address);
   if (family === "ipv4" && bytes?.length === 4) return MAPPED + bytes.toString("latin1");
   if (family === "ipv6" && bytes?.length === 16) return bytes.toString("latin1");
+}
+/** Whether it has no key because it is a name, or an address of the other family. */
+function isOfOtherKind(address, family = "ipv4") {
+  if (typeof address !== "string" || (family !== "ipv4" && family !== "ipv6")) return false;
+  return /^[a-z][\w.-]*$/i.test(address) || !!$sys.addressBytes(address);
 }
 function filled(key, prefix, bit) {
   let out = key.slice(0, prefix >> 3);
@@ -87,6 +113,7 @@ class BlockList {
   }
   check(address, family) {
     const key = keyOf(address, family);
+    if (!key && isOfOtherKind(address, family)) return false;
     if (!key || $prelude.crossed(this)) return onReal(this, "check", address, family);
     return this.#rules.some(({ from, to }) => from <= key && key <= to);
   }
@@ -102,4 +129,13 @@ class BlockList {
 }
 $provide("BlockList.bind.ts:BlockList", $standsFor(BlockList, "node:net.BlockList"));
 
-module.exports = { nameError, order: firstOrder };
+/** The error of Bun's own sockets for a status of getaddrinfo. */
+function nameFailure(status, hostname) {
+  const errno = nameError(status);
+  const code = require("./errors")
+    .errnoName(errno)
+    .replace(/EAI_NO(NAME|DATA)/, "ENOTFOUND");
+  return Object.assign(new Error(`getaddrinfo ${code} ${hostname}`), { code, syscall: "getaddrinfo", hostname, errno });
+}
+
+module.exports = { askSystem, nameFailure, nameError, order: firstOrder };

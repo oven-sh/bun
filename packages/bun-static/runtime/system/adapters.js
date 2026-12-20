@@ -2,6 +2,10 @@
 
 const ENCODINGS = { "utf-8": "utf8", "ucs2": "utf16le", "ucs-2": "utf16le", "utf-16le": "utf16le", "binary": "latin1" };
 module.exports = {
+  isNativeStream(stream) {
+    const source = $readableStateOf?.(stream);
+    return source?.facts & require("./contents").NATIVE_STREAM && !source.hasFailedToOpen;
+  },
   SafePromiseAllReturnVoid: (items, f) => Promise.all(f ? items.map(f) : items).then(() => {}),
   SafeSet: Set,
   TypedArrayPrototypeGetBuffer: view => view.buffer,

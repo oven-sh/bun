@@ -90,7 +90,7 @@ pub(crate) struct Response {
     body: Body,
     init: JsCell<Init>,
     url: JsCell<BunString>,
-    redirected: Cell<bool>,
+    pub(crate) redirected: Cell<bool>,
     /// The JS wrapper, fetch (so a discarded JS Response can still resolve
     /// its body) and HTMLRewriter each hold a ref.
     ref_count: Cell<u32>,

@@ -1,6 +1,7 @@
 // fetch and Bun.FetchSession: which requests are static, and with what settings. exchange.js sends them.
+// Spelled: \bfetch\b|FetchSession
 
-const { constructInEngine, asInterface, hide, isDictionary } = require("./interfaces");
+const { constructInEngine, asInterface, hide, isDictionary, codedTypeError } = require("./interfaces");
 
 /** The engine has to have a request that one of these has a say in. */
 const VARIABLES = [
@@ -14,14 +15,29 @@ const VARIABLES = [
   "BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP3_CLIENT",
 ];
 const CHANNELS =
-  "request:create request:bodySent request:bodyChunkSent request:bodyChunkReceived request:headers request:trailers request:error client:sendHeaders";
+  "request:create request:bodySent request:bodyChunkSent request:bodyChunkReceived request:headers request:trailers request:error client:sendHeaders websocket:open websocket:close websocket:socket_error websocket:ping websocket:pong";
 let hasOptions;
-function isWatched({ env } = process) {
+function isPipe(path) {
+  const reply = path && $sys.fileCall("stat", path, "", true);
+  return !!reply && !reply.pop() && reply[2] >> 12 === 1;
+}
+/** Bun reads the authorities on another thread, so the program runs on until they come. */
+const mayWaitForTrust = env => isPipe(env.SSL_CERT_FILE) || isPipe(env.NODE_EXTRA_CA_CERTS);
+/** Takes more names of diagnostics channels. */
+function isWatched(more = "") {
+  const { env } = process;
   // Bun reads neither a replaced process.env nor Object.prototype.
   if (env !== $firstEnv || $prelude.isPolluted()) return true;
-  if ((hasOptions ??= $hasEngineOptions()) || VARIABLES.some(name => env[name])) return true;
+  if ($prelude.isInGraph()) return true;
+  if ((hasOptions ??= $hasEngineOptions() || mayWaitForTrust(env)) || VARIABLES.some(name => env[name])) return true;
   const channels = $prelude.engineLeads() && $prelude.knownModule(["diagnostics", "channel"].join("_"));
-  return channels && CHANNELS.split(" ").some(name => channels.hasSubscribers(`undici:${name}`));
+  return (
+    channels &&
+    `${CHANNELS} ${more}`
+      .trim()
+      .split(" ")
+      .some(name => channels.hasSubscribers(`undici:${name}`))
+  );
 }
 
 // Each of these returns undefined for what it leaves to the engine.
@@ -31,7 +47,7 @@ const isWeb = url => url?.protocol === "http:" || url?.protocol === "https:";
 function tlsFrom(options = {}) {
   const given = $optionsIn(options);
   const {
-    rejectUnauthorized = process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0",
+    rejectUnauthorized = $optionsIn(process.env).NODE_TLS_REJECT_UNAUTHORIZED !== "0",
     checkServerIdentity,
     ALPNProtocols,
   } = given;
@@ -40,17 +56,20 @@ function tlsFrom(options = {}) {
     typeof rejectUnauthorized !== "boolean" ||
     typeof servername !== "string" ||
     servername.includes("\0") ||
-    (checkServerIdentity ?? ALPNProtocols) != null
+    ALPNProtocols != null ||
+    (checkServerIdentity != null && !(typeof checkServerIdentity === "function" && rejectUnauthorized))
   )
     return;
   const context = require("./sockets").contextFor(given);
-  return context && { context, servername, rejectUnauthorized };
+  return context && { context, servername, rejectUnauthorized, checkServerIdentity };
 }
 const variable = name =>
   [process.env[name] || process.env[name.toUpperCase()]].find(x => x && x !== '""' && x !== "''");
+const noProxyList = () => variable("no_proxy") ?? variable("NO_PROXY") ?? "";
 const NO_PROXIES = { __proto__: null };
 function proxiesFrom(given) {
   if (given === false) return NO_PROXIES;
+  if (typeof given === "symbol") return;
   const isOwn = given != null && given !== "";
   const { url, headers, respectNoProxy = true } = $isObject(given) && !(given instanceof URL) ? given : { url: given };
   const all = !isOwn && !/^socks\w*:\/\//i.test(variable("all_proxy")) ? variable("all_proxy") : undefined;
@@ -58,58 +77,125 @@ function proxiesFrom(given) {
   if (!isOwn && !texts[0] && !texts[1]) return NO_PROXIES;
   if (texts.some(text => text?.includes("\\"))) return;
   const [plain, secure] = texts.map(text => (text === undefined ? text : URL.parse(text)));
-  const fields = require("./headers").fieldsFrom(headers ?? undefined);
+  const { Fields, fieldsFrom } = require("./headers");
+  const fields = headers == null ? new Fields() : $isObject(headers) && fieldsFrom(headers);
   if (!fields || typeof respectNoProxy !== "boolean" || [plain, secure].some(x => x !== undefined && !isWeb(x))) return;
   return {
     isOwn,
     plain,
     secure,
     fields,
-    exceptions: (respectNoProxy && (variable("no_proxy") ?? variable("NO_PROXY"))) || "",
+    exceptions: respectNoProxy ? noProxyList() : "",
   };
 }
 function compressionFrom(given = false) {
   if (given === false || given === null) return {};
   const { encoding, level } = $isObject(given) ? given : { encoding: given === true ? "gzip" : given };
   const [least, usual, most] =
-    encoding === "zstd" ? [1, 3, 22] : encoding === "gzip" || encoding === "deflate" ? [0, 6, 9] : [];
+    encoding === "zstd"
+      ? [1, 3, 22]
+      : encoding === "br"
+        ? [0, 6, 11]
+        : encoding === "gzip" || encoding === "deflate"
+          ? [0, 6, 9]
+          : [];
   if (usual && (level == null || (Number.isInteger(level) && level >= least && level <= most)))
     return { encoding, level: level ?? usual };
 }
 
-/** Bun also looks for these among the properties of a request. */
-const OPTION =
-  /^(url|method|headers|body|redirect|signal|(de)?compress|maxRedirects|session|tls|protocol|timeout|keepalive|verbose|unix|proxy)$/;
-const hasOwnOption = input => $isObject(input) && Object.getOwnPropertyNames(input).some(key => OPTION.test(key));
+const invalidURL = message => codedTypeError("ERR_INVALID_URL", message);
+/** The arguments of a call, as InitSources in src/runtime/webcore/fetch/RequestInit.rs. */
+class Call {
+  /** The state of the first argument, if it is a Request that the program has not changed. */
+  request;
+  /** The first argument, if it is any other object with options. */
+  #input;
+  #init;
+  constructor(input, init) {
+    const { stateOfRequest, pristineState } = require("./bodies");
+    const isRequest = stateOfRequest(input);
+    if ($isObject(init)) this.#init = init;
+    if (isRequest) this.request = pristineState(input);
+    let text = this.request ? this.request.url : isRequest ? undefined : `${input}`;
+    this.url = text && URL.parse(text);
+    if (!this.url && !this.request && $isObject(input) && !(input instanceof String)) {
+      const { url } = (this.#input = input);
+      this.url = url !== undefined && URL.parse((text = `${url}`));
+    }
+    if (!this.url) throw invalidURL(text === "" ? "fetch() URL must not be a blank string." : "fetch() URL is invalid");
+    if (this.url.href.includes("#")) this.url.hash = "";
+  }
+  option(key) {
+    const value = this.#init?.[key];
+    return value === undefined ? this.#input?.[key] : value;
+  }
+  get method() {
+    let given = this.#init?.method;
+    if (given == null || given === "") given = this.#input?.method;
+    return given == null || given === "" ? (this.request?.method ?? "GET") : require("./bodies").methodFrom(given);
+  }
+  get redirect() {
+    return (
+      require("./bodies").choiceOf("redirect", this.#init?.redirect ?? this.#input?.redirect) ??
+      this.request?.redirect ??
+      "follow"
+    );
+  }
+  get signal() {
+    const signal = this.option("signal");
+    if (signal === undefined) return this.request?.signal;
+    if (signal === null || signal instanceof AbortSignal) return signal ?? undefined;
+    throw codedTypeError("ERR_INVALID_ARG_TYPE", "signal is not of type AbortSignal.");
+  }
+  /** For the option "body". */
+  bodyOf(given) {
+    const [{ bodyFrom, alreadyUsed }, { request }] = [require("./body"), this];
+    if (given !== undefined || !request)
+      return $formEntriesOf?.(given) ? require("./uploads").withTypeErrors(() => bodyFrom(given)) : bodyFrom(given);
+    if (!request.body.isUsable) throw alreadyUsed("Request body already used");
+    if (request.body.type) request.ensureFields();
+    return request.body;
+  }
+  /** For the option "headers". */
+  fieldsOf(given) {
+    const fields = given === undefined ? this.request?.copyOfFields() : require("./bodies").fieldsOfOption(given);
+    return fields ?? new (require("./headers").Fields)();
+  }
+}
 
 const sharedPool = { idle: [], lifetime: 300e3, size: 64 };
-function planOf(input, init, bound) {
-  if (!isDictionary(init) || isWatched()) return;
-  const {
-    decompress,
-    compress,
-    maxRedirects = 126,
-    session: named,
-    tls: ownTLS,
-    protocol,
-    timeout,
-    keepalive,
-    verbose,
-  } = init ?? {};
-  const session = (bound ?? named) == null ? { pool: sharedPool } : settingsIn?.(bound ?? named);
-  if (!session || verbose || protocol !== undefined || !(Number.isInteger(maxRedirects) && maxRedirects >= 0)) return;
-  if (Array.isArray(ownTLS) || hasOwnOption(input)) return;
-  let { unix, proxy } = init ?? {};
+function planOf(call, bound) {
+  const { url, method } = call;
+  const [decompress, compress, maxRedirects] = [
+    call.option("decompress"),
+    call.option("compress"),
+    call.option("maxRedirects") ?? 126,
+  ];
+  const [named, ownTLS] = [bound ?? call.option("session"), call.option("tls")];
+  let unix = call.option("unix");
+  const [protocol, timeout, { redirect }, keepalive] = [
+    call.option("protocol"),
+    call.option("timeout"),
+    call,
+    call.option("keepalive"),
+  ];
+  const session = named == null ? { pool: sharedPool } : settingsIn?.(named);
+  if (!session || call.option("verbose") || !(Number.isInteger(maxRedirects) && maxRedirects >= 0)) return;
+  if (Array.isArray(ownTLS) || (protocol != null && protocol !== "http1.1" && protocol !== "h1")) return;
+  let proxy = call.option("proxy");
   if (!unix && !proxy) [unix, proxy] = [session.unix, proxy === false ? proxy : session.proxy];
   if (typeof unix === "string" && /^[^/\0]/.test(unix)) unix = process.cwd() + "/" + unix;
   if (unix && (proxy || typeof unix !== "string" || unix.length > 100 || unix.includes("\0", 1))) return;
   const [proxies, compression] = [proxiesFrom(proxy), compressionFrom(compress)];
-  const parts = proxies && compression && require("./bodies").requestParts(input, init);
-  if (!parts || !isWeb(parts.url) || parts.fields.map.has("upgrade")) return;
-  const { method, body, fields, url } = parts;
-  const streams = !!body.stream && body.content === undefined;
-  if ((streams || body.content?.length) && (method === "GET" || method === "HEAD")) return;
-  if (streams && (fields.map.has("content-length") || fields.map.has("transfer-encoding"))) return;
+  if (!proxies || !compression) return;
+  const { signal } = call;
+  const content = call.option("body");
+  if (require("./body").isBodyForEngine(content)) return;
+  // The engine sends what it has without a copy.
+  const headers = call.option("headers");
+  if ($prelude.isHost(headers)) return;
+  if ($prelude.isHost(content) ? $inheritsReadableStream(content) : $prelude.isHost($hasBlobBrand?.(content)?.bytes))
+    return;
 
   // Plain HTTP only needs the usual settings after a redirect.
   const options = $isObject(ownTLS) ? ownTLS : session.tls;
@@ -125,8 +211,20 @@ function planOf(input, init, bound) {
   let tls = !isLazy && tlsFrom(options);
   if (!isLazy && !tls) return;
   const isUnlimited = typeof timeout === "number" ? !Number.isFinite(timeout) || !(timeout | 0) : timeout === false;
-  return Object.assign(parts, {
-    streams,
+  const body = call.bodyOf(content);
+  const fields = call.fieldsOf(headers);
+  const upgrades = !!fields
+    .get("upgrade")
+    ?.split(",")
+    .some(name => !/^[ \t]*(h2c?[ \t]*)?$/i.test(name));
+  return {
+    url,
+    method,
+    redirect,
+    signal,
+    fields,
+    upgrades,
+    load: body.kind ? require("./uploads").loadOf(body, upgrades ? "" : method, !!compression.encoding) : undefined,
     proxies,
     compression,
     unix: unix || undefined,
@@ -134,19 +232,25 @@ function planOf(input, init, bound) {
     pool: session.pool,
     redirectsLeft: Math.min(maxRedirects, 126),
     decompresses: flagOf(decompress) ?? true,
+    // No other request may have a connection that the callback of this one has accepted.
     keepsAlive: flagOf(keepalive) ?? session.keepAlive !== false,
+    hasOwnCheck: !!tls?.checkServerIdentity && options === ownTLS,
     timeout: isUnlimited
       ? 0
       : typeof timeout === "number" && timeout > 0
         ? Math.min(Math.ceil(timeout / 1e3), 2e6) * 1e3
         : 300e3,
-  });
+  };
 }
 const isTextual = x => typeof x === "string" || (Array.isArray(x) && x.every(item => typeof item === "string"));
 function send(args, session) {
   let plan;
   try {
-    plan = planOf(args[0], args[1], session);
+    const call =
+      args.length && !isWatched() && !require("./bodies").isMessageOfEngine(args[0]) && new Call(args[0], args[1]);
+    const local = call && !isWeb(call.url) && require("./localfetch").localResponse(call);
+    if (local) return Promise.resolve(local);
+    if (call && isWeb(call.url)) plan = planOf(call, session);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -156,11 +260,20 @@ function send(args, session) {
 const fetcher = (name, session) =>
   Object.defineProperty({ [name]: (...args) => send(args, session) }[name], "length", { value: 1 });
 const fetch = fetcher("fetch");
-fetch.preconnect = (...args) => $inEngine("fetch.preconnect")(...args);
+fetch.preconnect = {
+  preconnect(given) {
+    const url = (typeof given === "string" || given instanceof URL) && !isWatched() && URL.parse(given);
+    const plan = isWeb(url) && url.port !== "0" && planOf(new Call(url));
+    plan ? require("./exchange").preconnect(plan) : $inEngine("fetch.preconnect")(...arguments);
+  },
+}.preconnect;
 
 const copyOf = o =>
   Object.fromEntries(Reflect.ownKeys(o).map(key => [key, Array.isArray(o[key]) ? [...o[key]] : o[key]]));
 let settingsIn;
+const closeIdle = pool => [...pool.idle].forEach(link => link.close());
+/** What is still under way then finds no room in it. */
+const releaserOf = pool => () => ((pool.size = 0), closeIdle(pool));
 const newRealSession = (C, target, options) => constructInEngine(C, target, [options], "Bun.FetchSession");
 $provideLazily(
   "Bun.FetchSession",
@@ -168,21 +281,25 @@ $provideLazily(
     class FetchSession {
       #settings;
       #fetch;
+      #token;
       constructor(options = undefined) {
         const { tls, proxy, unix, keepAlive } = $optionsIn(options ?? {});
         const isUsual =
           isDictionary(options) &&
-          (tls == null || Object.getPrototypeOf(tls) === Object.prototype) &&
+          (tls == null ||
+            (Object.getPrototypeOf(tls) === Object.prototype &&
+              typeof (tls.checkServerIdentity ?? Object) === "function")) &&
           (keepAlive === undefined || typeof keepAlive === "boolean") &&
           (unix == null || (typeof unix === "string" && unix && !proxy)) &&
           (proxy == null || proxiesFrom(proxy));
         if (!isUsual) return newRealSession(FetchSession, new.target, options);
         const kept = { tls: tls ? copyOf(tls) : undefined, proxy, unix, keepAlive };
         this.#settings = { ...kept, pool: { ...sharedPool, idle: [] } };
+        this.#token = $prelude.whenUnused(releaserOf(this.#settings.pool));
         $prelude.crossesAs(this, () => newRealSession(FetchSession, FetchSession, kept));
       }
       close() {
-        for (const link of [...this.#settings.pool.idle]) link.close();
+        closeIdle(this.#settings.pool);
         if ($prelude.crossed(this)) $prelude.crossed(this).close();
       }
       get fetch() {
@@ -196,4 +313,4 @@ $provideLazily(
 );
 $provide("fetch", fetch);
 $provide("Bun.fetch", fetch);
-module.exports = { isWatched, tlsFrom };
+module.exports = { isWatched, tlsFrom, noProxyList };

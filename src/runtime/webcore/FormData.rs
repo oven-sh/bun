@@ -31,6 +31,28 @@ pub(crate) struct Field<'a> {
     pub(crate) zero_count: u8,
 }
 
+impl Field<'_> {
+    /// The type of a file, and whether that counts as set by the sender.
+    pub(crate) fn type_of_file(&self, filename: &[u8], buf: &[u8]) -> (BlobContentType, bool) {
+        let mut declared = self.content_type.slice(buf).to_ascii_lowercase();
+        // A browser takes the last type of `image/png;, text/html`. `codecs=vp8,opus` is one type.
+        if strings::index_of_char_usize(&declared, b',')
+            .is_some_and(|comma| strings::contains_char(&declared[comma..], b'/'))
+        {
+            declared.clear();
+        }
+        if let Some(mime) = type_over_declared(filename, &declared, self.value) {
+            let was_set =
+                essence(&mime.value) == b"text/javascript" && is_utf8_javascript(&declared);
+            (BlobContentType::from(mime), was_set)
+        } else if declared.is_empty() {
+            (BlobContentType::default(), false)
+        } else {
+            (BlobContentType::owned(declared), true)
+        }
+    }
+}
+
 impl Default for Field<'_> {
     fn default() -> Self {
         Field {
@@ -222,22 +244,9 @@ pub(crate) fn to_js_from_multipart_data(
                 let blob = Blob::try_create(value_str, false)
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
 
-                let mut declared = field.content_type.slice(buf).to_ascii_lowercase();
-                // A browser takes the last type of `image/png;, text/html`. `codecs=vp8,opus` is one type.
-                if strings::index_of_char_usize(&declared, b',')
-                    .is_some_and(|comma| strings::contains_char(&declared[comma..], b'/'))
-                {
-                    declared.clear();
-                }
-                if let Some(mime) = type_over_declared(filename_str, &declared, value_str) {
-                    blob.content_type_was_set.set(
-                        essence(&mime.value) == b"text/javascript" && is_utf8_javascript(&declared),
-                    );
-                    blob.content_type.set(BlobContentType::from(mime));
-                } else if !declared.is_empty() {
-                    blob.content_type.set(BlobContentType::owned(declared));
-                    blob.content_type_was_set.set(true);
-                }
+                let (content_type, was_set) = field.type_of_file(filename_str, buf);
+                blob.content_type.set(content_type);
+                blob.content_type_was_set.set(was_set);
 
                 Value::file(blob, decode_utf8(wrap.global, filename_str)?)
             } else {

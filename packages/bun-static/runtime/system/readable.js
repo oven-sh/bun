@@ -1,36 +1,50 @@
-// ReadableStream, by the steps of the standard. The engine has those of the types "bytes" and "direct".
+// ReadableStream, by the steps of the standard and of src/jsc/bindings/webcore/streams.
+// The types "bytes" and "direct" are in bytestreams.js and direct.js, and what reads a whole stream is in consumers.js and drain.js.
+// Spelled: ReadableStream|WebStream|\b(to|from)Web\b|stream/web
 
-const {
-  IN_ENGINE,
-  nothing,
-  constructInEngine,
-  asInterface,
-  tag,
-  hide,
-  invalidState,
-  isDictionary,
-  joinBytes,
-  joinText,
-} = require("./interfaces");
+// prettier-ignore
+const { IN_ENGINE, OURS, nothing, amended, constructInEngine, callInEngine, readInEngine, asInterface, asBareInterface, listStatics, inspectsAs, hide,
+  invalidState, isDictionary, enforcedSize } = require("./interfaces");
 
-const { then } = Promise.prototype;
-const upon = (promise, fulfilled, rejected) => then.call(promise, fulfilled, rejected);
+const upon = (promise, fulfilled, rejected) => $prelude.promiseThen.call(promise, fulfilled, rejected);
+const DONE = Promise.resolve();
 const promiseOf = x => ($isObject(x) ? new Promise(resolve => resolve(x)) : Promise.resolve(x));
+/** A static promise for one of either tier. Otherwise undefined. */
+const asPromise = x => (x instanceof Promise ? ($prelude.isHost(x) ? promiseOf(x) : x) : undefined);
+const quietly = promise => void upon(promise, undefined, nothing);
+/** Calls a function in the asynchronous context of a stream, if that has one. */
+function callIn(context, f, self, args) {
+  const outer = $sys.context();
+  try {
+    return ($sys.setContext(context ?? outer), Reflect.apply(f, self, args));
+  } finally {
+    $sys.setContext(outer);
+  }
+}
+/** The same, with the outcome as a promise. */
+function attempt(context, f, self, args) {
+  try {
+    const result = f && callIn(context, f, self, args);
+    return !$isObject(result) ? DONE : $prelude.isHost(result) ? promiseOf(result) : Promise.resolve(result);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+const doNothing = () => DONE;
 /** Calls a method of a source, a sink or a transformer, and returns a promise. */
 function algorithm(f, self) {
   const context = $sys.context();
-  return (...args) => {
-    const outer = $sys.context();
-    try {
-      $sys.setContext(context ?? outer);
-      const result = f && Reflect.apply(f, self, args);
-      return $prelude.isHost(result) ? promiseOf(result) : Promise.resolve(result);
-    } catch (error) {
-      return Promise.reject(error);
-    } finally {
-      $sys.setContext(outer);
-    }
-  };
+  return f ? (...args) => attempt(context, f, self, args) : doNothing;
+}
+let linkDepth = 0;
+/** For a step from one stream to another. A long chain of those goes on in a microtask, to spare the stack. */
+function linked(step) {
+  if (linkDepth > 64) return void upon(DONE, step);
+  try {
+    (linkDepth++, step());
+  } finally {
+    linkDepth--;
+  }
 }
 const areCallbacks = (...all) => all.every(f => f === undefined || typeof f === "function");
 /** Undefined if it is not valid. */
@@ -90,23 +104,62 @@ class Source {
   error;
   lock;
   queue = new Queue();
-  ending = new Outcome();
+  #ending;
   isDisturbed = false;
+  /** Something other than a reader has locked it. */
+  isHeld = false;
+  /** As a body. It stays locked. */
+  isConsumed = false;
   isClosing = false;
   hasStarted = false;
   isPulling = false;
   pullsAgain = false;
+  /**
+   * What a lazy stream is of, until it has a reader. It has "open(source)" and "cancel(reason)", and it may have
+   * "lift()" for all of it as a Part or as bytes, "read(how)" for a promise of all of it, and "makeReal()" for the engine's own stream.
+   */
+  feed;
+  /** Those of contents.js. */
+  facts = 0;
+  mirror;
+  /** The engine has taken the feed, and this state is no longer that of the stream. */
+  hasMoved = false;
+  onLock;
+  onRelease;
   /** Both functions return promises. */
   constructor(pull, cancel, limit, size) {
-    [this.onPull, this.onCancel, this.limit, this.size] = [pull, cancel, limit, size];
+    this.onPull = pull;
+    this.onCancel = cancel;
+    this.limit = limit;
+    this.size = size;
   }
   start(result) {
-    upon(
-      promiseOf(result),
-      () => ((this.hasStarted = true), this.pull()),
-      error => this.fail(error),
-    );
+    const begin = () => ((this.hasStarted = true), this.pull());
+    $isObject(result) ? upon(promiseOf(result), begin, error => this.fail(error)) : upon(DONE, begin);
     return this;
+  }
+  takeFeed() {
+    const { feed } = this;
+    return ((this.feed = undefined), feed);
+  }
+  get ending() {
+    if (this.#ending) return this.#ending;
+    this.#ending = new Outcome();
+    return this.state === OPEN ? this.#ending : this.#ending.settle(this.state === ERRORED && (() => this.error));
+  }
+  get isLocked() {
+    return !!this.lock || this.isHeld || this.isConsumed || (!!this.mirror && this.mirror.isLocked());
+  }
+  get isOfBytes() {
+    return false;
+  }
+  /** The underlying source of a stream of the type "direct" that nothing has read. */
+  get direct() {
+    return undefined;
+  }
+  markConsumed() {
+    this.isDisturbed = this.isConsumed = true;
+    this.mirror?.update();
   }
   get desiredSize() {
     return this.state === OPEN ? this.limit - this.queue.total : this.state === CLOSED ? 0 : null;
@@ -117,15 +170,17 @@ class Source {
   wantsMore() {
     return this.hasStarted && this.accepts() && (this.lock?.requests.length > 0 || this.limit > this.queue.total);
   }
+  #pulled;
+  #failed;
   pull() {
     if (!this.wantsMore()) return;
     if (this.isPulling) return void (this.pullsAgain = true);
     this.isPulling = true;
-    const next = () => {
+    this.#pulled ??= () => {
       this.isPulling = false;
       if (this.pullsAgain) ((this.pullsAgain = false), this.pull());
     };
-    upon(this.onPull(), next, error => this.fail(error));
+    upon(this.onPull(), this.#pulled, (this.#failed ??= error => this.fail(error)));
   }
   enqueue(chunk) {
     if (!this.accepts()) return;
@@ -140,64 +195,126 @@ class Source {
     this.pull();
   }
   close() {
-    if (this.accepts() && (this.isClosing = true) && !this.queue.items.length) this.#end(CLOSED);
+    if (this.accepts() && (this.isClosing = true) && !this.queue.items.length) this.finish();
+  }
+  /** Closes it at once, if it is open. */
+  finish() {
+    if (this.state === OPEN) this.#end(CLOSED);
+  }
+  get isWatched() {
+    return !!this.#ending;
   }
   fail(error) {
     if (this.state === OPEN) ((this.error = error), this.#end(ERRORED, () => error));
   }
   #end(state, makeError) {
+    const { lock } = this;
     this.state = state;
-    this.onPull = this.onCancel = this.size = undefined;
-    (this.queue.clear(), this.ending.settle(makeError), this.lock?.closed.settle(makeError));
-    for (const request of this.lock?.requests.splice(0) ?? []) this.read(request);
+    this.onPull = this.onCancel = this.size = this.feed = undefined;
+    (this.queue.clear(), this.#ending?.settle(makeError), lock?.closed.settle(makeError));
+    if (!lock?.requests.length || (lock.isBYOB && state === CLOSED)) return;
+    for (const request of lock.requests.splice(0)) this.answerEnded(request);
+  }
+  answerEnded(request) {
+    this.state === CLOSED ? request.resolve({ value: undefined, done: true }) : request.reject(this.error);
   }
   cancel(reason) {
     this.isDisturbed = true;
-    if (this.state !== OPEN) return this.state === CLOSED ? Promise.resolve() : Promise.reject(this.error);
-    const { onCancel } = this;
-    return (this.#end(CLOSED), upon(onCancel(reason), nothing));
+    this.mirror?.update();
+    if (this.state !== OPEN)
+      return this.state === CLOSED || this.hasFailedToOpen ? Promise.resolve() : Promise.reject(this.error);
+    const { onCancel, feed } = this;
+    this.#end(CLOSED);
+    if (this.lock?.isBYOB) for (const request of this.lock.requests.splice(0)) this.answerEnded(request);
+    return upon((feed ? feed.cancel(reason) : onCancel(reason)) ?? DONE, nothing);
   }
   /** The request has "resolve" and "reject". */
   read(request) {
     this.isDisturbed = true;
-    if (this.state !== OPEN)
-      return this.state === CLOSED ? request.resolve({ value: undefined, done: true }) : request.reject(this.error);
+    if (this.state !== OPEN) return this.answerEnded(request);
     if (!this.queue.items.length) return (this.lock.requests.push(request), this.pull());
-    const value = this.queue.take();
-    this.isClosing && !this.queue.items.length ? this.#end(CLOSED) : this.pull();
-    request.resolve({ value, done: false });
+    request.resolve({ value: this.takeChunk(), done: false });
+  }
+  takeChunk() {
+    const chunk = this.queue.take();
+    return (this.isClosing && !this.queue.items.length ? this.finish() : this.pull(), chunk);
+  }
+  /** Adds the whole queue to the list, and returns the size that it had. */
+  takeChunks(list) {
+    const { items, total } = this.queue;
+    for (let n = 0; n < items.length; n += 2) list.push(items[n]);
+    this.queue.clear();
+    if (this.isClosing) this.finish();
+    else if (this.limit > total) this.pull();
+    return total;
   }
 }
 /** The state of a reader. */
 class Lock {
   requests = [];
   closed = new Outcome();
-  constructor(source, isOfBody) {
-    if (source.lock) throw invalidState("ReadableStream is locked");
+  constructor(source, isBYOB = false) {
+    if (source.isLocked) throw invalidState("ReadableStream is locked");
+    if (source.feed) openFeed(source);
+    this.isBYOB = isBYOB;
     (this.source = source).lock = this;
-    source.onLock?.(isOfBody);
+    (source.onLock?.(), source.mirror?.update());
     if (source.state !== OPEN) this.closed.settle(source.state === ERRORED && (() => source.error));
   }
   read() {
-    return new Promise((resolve, reject) => this.source.read({ resolve, reject }));
+    const { source } = this;
+    if (source.queue.items.length)
+      return ((source.isDisturbed = true), Promise.resolve({ value: source.takeChunk(), done: false }));
+    const request = Promise.withResolvers();
+    return (source.read(request), request.promise);
+  }
+  /** The result, or a promise of it. */
+  readMany() {
+    const { source } = this;
+    source.isDisturbed = true;
+    if (source.state === ERRORED) throw source.error;
+    if (source.state === CLOSED) return { value: [], size: 0, done: true };
+    const withRest = value => ({ value, size: this.source ? source.takeChunks(value) : 1, done: false });
+    if (source.queue.items.length) return withRest([]);
+    return upon(this.read(), step => (step.done ? { value: [], size: 0, done: true } : withRest([step.value])));
   }
   release() {
-    if (!this.source) return;
-    this.source.onRelease?.();
-    this.source = this.source.lock = undefined;
-    this.closed = this.closed.settle(() => invalidState("Reader released"));
-    const error = this.requests.length && invalidState("Releasing reader");
+    const { source } = this;
+    if (!source) return;
+    source.onRelease?.();
+    this.source = source.lock = undefined;
+    source.mirror?.update();
+    this.closed = this.closed.settle(readerReleased);
+    if (!this.requests.length) return;
+    const error = invalidState("Releasing reader");
     for (const request of this.requests.splice(0)) request.reject(error);
   }
 }
-const streamOf = source => new ReadableStream(source);
+const readerReleased = () => invalidState("Reader released");
+function openFeed(source) {
+  try {
+    source.takeFeed().open(source);
+  } catch (error) {
+    source.isDisturbed = source.hasFailedToOpen = true;
+    throw (source.fail(error), error);
+  }
+}
+const streamOf = source => new ReadableStream(OURS, source);
+function lazySource(feed, facts = 0) {
+  const source = new Source(doNothing, doNothing, 1);
+  return ((source.feed = feed), (source.facts = facts), source);
+}
+function emptySource() {
+  const source = lazySource();
+  return (source.finish(), source);
+}
 const refusal = what => Promise.reject(invalidState(what));
 
 /** Of a stream of either tier. */
 function sourceOf(stream) {
   const ours = $readableStateOf(stream);
   if (ours) return ours;
-  const reader = stream.getReader();
+  const reader = callInEngine("ReadableStream", "getReader", stream, []);
   const pull = async () => {
     const { value, done } = await reader.read();
     done ? source.close() : source.enqueue(value);
@@ -205,82 +322,183 @@ function sourceOf(stream) {
   const source = new Source(pull, async reason => reader.cancel(reason), 0);
   return source.start();
 }
-async function chunksOf(source, staysLocked) {
-  if (source.isUsed) throw invalidState("ReadableStream has already been used");
-  const [lock, chunks] = [new Lock(source, staysLocked), []];
-  try {
-    for (let step; !(step = await lock.read()).done;)
-      if (chunks.push(step.value) > 8 && $prelude.isHeapNearlyFull()) {
-        chunks.length = 0;
-        const error = new RangeError("Out of memory");
-        throw (upon(source.cancel(error), undefined, nothing), error);
-      }
-    return chunks;
-  } finally {
-    if (!staysLocked) (lock.release(), (source.isUsed = true));
+/** What the two branches of a stream of any type do about cancellation and errors. */
+class Fork {
+  #cancelled = Promise.withResolvers();
+  #reasons = [undefined, undefined];
+  #left = 2;
+  branches;
+  constructor(source) {
+    [this.source, this.lock] = [source, new Lock(source)];
+  }
+  cancel(n, reason) {
+    const { source } = this;
+    this.#reasons[n] = reason;
+    if (!--this.#left) linked(() => this.#cancelled.resolve(source.cancel(this.#reasons)));
+    return this.#cancelled.promise;
+  }
+  settle() {
+    if (this.#left) this.#cancelled.resolve();
+  }
+  /** Of the present lock. */
+  passErrorOn() {
+    const { lock } = this;
+    upon(lock.closed.promise, undefined, error => {
+      if (lock === this.lock) (this.branches.forEach(branch => branch.fail(error)), this.settle());
+    });
   }
 }
-function tee(source) {
-  const [lock, cancelled, reasons] = [new Lock(source), Promise.withResolvers(), [undefined, undefined]];
-  let [isReading, readsAgain, left] = [false, false, 2];
+function teeOfValues(fork) {
+  let [isReading, readsAgain] = [false, false];
   function resolve({ value, done }) {
-    if (done) return (branches.forEach(branch => branch.close()), left && cancelled.resolve());
-    queueMicrotask(() => {
+    if (done) return linked(() => (branches.forEach(branch => branch.close()), fork.settle()));
+    upon(DONE, () => {
       readsAgain = false;
       for (const branch of branches) branch.enqueue(value);
       isReading = false;
       if (readsAgain) pull();
     });
   }
-  function pull() {
-    isReading ? (readsAgain = true) : ((isReading = true), source.read({ resolve, reject: nothing }));
-    return Promise.resolve();
-  }
-  const cancel = n => reason => {
-    reasons[n] = reason;
-    return (--left || cancelled.resolve(source.cancel(reasons)), cancelled.promise);
-  };
-  const branches = [0, 1].map(n => new Source(pull, cancel(n), 1).start());
-  if (source.decoded) for (const branch of branches) branch.decoded = source.decoded;
-  upon(
-    lock.closed.promise,
-    undefined,
-    error => (branches.forEach(branch => branch.fail(error)), left && cancelled.resolve()),
-  );
-  return branches.map(streamOf);
+  const read = () => fork.source.read({ resolve, reject: nothing });
+  const pull = () => (isReading ? (readsAgain = true) : ((isReading = true), linked(read)), DONE);
+  const branches = [0, 1].map(n => new Source(pull, reason => fork.cancel(n, reason), 1).start());
+  return branches;
 }
-/** The engine's stream reads from this one, and only locks it then. */
-function makeRealStream() {
-  const source = $readableStateOf(this);
-  let lock;
-  return constructInEngine(ReadableStream, ReadableStream, [
-    {
-      async pull(controller) {
-        const { value, done } = await (lock ??= new Lock(source)).read();
-        done ? controller.close() : controller.enqueue(value);
-      },
-      cancel: reason => (lock ??= new Lock(source)).source.cancel(reason),
-    },
-    { highWaterMark: 0 },
-  ]);
+/** The branches get those facts. */
+function tee(source, facts) {
+  const fork = new Fork(source);
+  fork.branches = source.isOfBytes ? source.branches(fork) : teeOfValues(fork);
+  fork.passErrorOn();
+  return fork.branches.map(branch => ((branch.facts = facts), streamOf(branch)));
 }
 
-/** For serve.js. */
-const directSources = new WeakMap();
+/** The engine's stream for a static one. That reads from this, and shows whether this is locked or disturbed. */
+class Mirror {
+  #source;
+  #controller;
+  /** Of the engine's stream, while static code has locked this one. */
+  #reader;
+  #isReading = false;
+  #isDisturbed = false;
+  #hasEnded = false;
+  constructor(source) {
+    this.#source = source;
+    const steps = {
+      __proto__: null,
+      type: source.isOfBytes ? "bytes" : undefined,
+      start: controller => void (this.#controller = controller),
+      pull: () => this.#pull(),
+      cancel: reason => ((this.#hasEnded = this.#isDisturbed = true), source.cancel(reason)),
+    };
+    this.real = constructInEngine(ReadableStream, ReadableStream, [steps, { __proto__: null, highWaterMark: 0 }]);
+    this.update();
+    const end = () => this.#end();
+    source.state === OPEN ? upon(source.ending.promise, end, end) : end();
+  }
+  #end() {
+    if (this.#hasEnded) return;
+    this.#hasEnded = true;
+    if (this.#source.state === ERRORED) return this.#controller.error(this.#source.error);
+    (this.#controller.close(), this.#controller.byobRequest?.respond(0));
+  }
+  #pull() {
+    this.#isReading = this.#isDisturbed = true;
+    const lock = new Lock(this.#source);
+    const { promise, resolve } = Promise.withResolvers();
+    this.#source.read({
+      resolve: ({ value, done }) => resolve(done ? this.#end() : this.#controller.enqueue(value)),
+      reject: () => resolve(this.#end()),
+    });
+    return upon(promise, () => (lock.release(), void (this.#isReading = false)));
+  }
+  /** By something in the engine. */
+  isLocked() {
+    return !this.#reader && !this.#isReading && readInEngine("ReadableStream", "locked", this.real);
+  }
+  update() {
+    const source = this.#source;
+    if (this.#isReading || source === unclaimed || this.isLocked()) return;
+    const isLocked = source.lock || source.isHeld || source.isConsumed;
+    const disturbs = source.isDisturbed && !this.#isDisturbed;
+    if (isLocked || disturbs) this.#reader ??= callInEngine("ReadableStream", "getReader", this.real, []);
+    if (disturbs) {
+      this.#isDisturbed = true;
+      if (!this.#hasEnded) this.#controller.enqueue(new Uint8Array(1));
+      this.#reader.read().catch(nothing);
+    }
+    if (!isLocked) this.#reader = this.#reader?.releaseLock();
+  }
+}
+let unclaimed;
+/** Calls the first function while a stream that is in use looks fresh to the engine. If it is too late for that, calls the second. */
+function whileUnclaimed(stream, f, otherwise) {
+  const source = $readableStateOf(stream);
+  if (source.mirror) return otherwise();
+  try {
+    return ((unclaimed = source), f());
+  } finally {
+    unclaimed = undefined;
+    source.mirror?.update();
+  }
+}
+function makeRealStream() {
+  const source = $readableStateOf(this);
+  const moved = !source.isLocked && !source.isWatched && source.feed?.makeReal?.();
+  const real = moved || (source.mirror = new Mirror(source)).real;
+  source.hasMoved = !!moved;
+  return source.facts ? amended(real, source.facts) : real;
+}
+
+/** The text is for the error. */
+function callbackOf(f, owner, key) {
+  if (f === undefined || typeof f === "function") return f;
+  throw new TypeError(`The ${owner}'s '${key}' property must be a function`);
+}
+function validLimit(limit) {
+  if (limit >= 0) return limit;
+  // This throws.
+  constructInEngine(ReadableStream, ReadableStream, [undefined, { highWaterMark: limit }]);
+}
+const NO_MEMBERS = { __proto__: null };
 class ReadableStream {
   #source;
-  constructor(given = {}, rules) {
-    if (given instanceof Source) return ((this.#source = given), $prelude.crossesAs(this, makeRealStream));
-    const strategy = $isObject(given) && strategyOf(rules, 1);
-    const { autoAllocateChunkSize, cancel, pull, start, type } = strategy ? given : {};
-    if (!strategy || type !== undefined || autoAllocateChunkSize !== undefined || !areCallbacks(cancel, pull, start)) {
-      const real = constructInEngine(ReadableStream, new.target, [given, rules]);
-      return (type === "direct" && pull && directSources.set(real, given), real);
-    }
-    const onPull = algorithm(pull, given);
-    this.#source = new Source(() => onPull(controller), algorithm(cancel, given), strategy.limit, strategy.size);
-    const controller = new ReadableStreamDefaultController(this.#source);
+  constructor(given = NO_MEMBERS, rules) {
+    if (given === OURS) return ((this.#source = rules), $prelude.crossesAs(this, makeRealStream));
+    if (!$isObject(given)) throw new TypeError("ReadableStream constructor takes an object as first argument");
+    if (!isDictionary(rules))
+      throw new TypeError("ReadableStream constructor takes an object as second argument, if any");
+    const mark = rules?.highWaterMark;
+    const limit = mark === undefined ? mark : +mark;
+    const size = callbackOf(rules?.size, "queuing strategy", "size");
+    const room = given.autoAllocateChunkSize;
+    const chunkSize = room === undefined ? room : enforcedSize(room);
+    const cancel = callbackOf(given.cancel, "underlying source", "cancel");
+    const pull = callbackOf(given.pull, "underlying source", "pull");
+    const start = callbackOf(given.start, "underlying source", "start");
+    const named = given.type;
+    const type = named === undefined ? named : `${named}`;
     $prelude.crossesAs(this, makeRealStream);
+    if (type === "direct") {
+      const close = callbackOf(given.close, "underlying source", "close");
+      return void (this.#source = require("./direct").directSource(given, pull, cancel, close, limit));
+    }
+    const context = $sys.context();
+    const onPull = pull ? () => attempt(context, pull, given, [controller]) : doNothing;
+    let controller;
+    if (type === undefined) {
+      this.#source = new Source(onPull, algorithm(cancel, given), validLimit(limit ?? 1), size);
+      controller = new ReadableStreamDefaultController(OURS, this.#source);
+    } else if (type === "bytes") {
+      if (size) throw new RangeError("The queuing strategy of a readable byte stream cannot have a size function");
+      validLimit(limit ?? 0);
+      if (chunkSize === 0) throw new TypeError("autoAllocateChunkSize must be greater than 0");
+      const { ByteSource, ReadableByteStreamController } = require("./bytestreams");
+      this.#source = new ByteSource(onPull, algorithm(cancel, given), limit ?? 0, chunkSize);
+      controller = new ReadableByteStreamController(OURS, this.#source);
+    } else
+      throw new TypeError(
+        `'${type}' is not a valid underlying source 'type'; expected "bytes", "direct", or undefined`,
+      );
     this.#source.start(start && Reflect.apply(start, given, [controller]));
   }
   static from(items) {
@@ -303,18 +521,22 @@ class ReadableStream {
     return streamOf(source.start());
   }
   get locked() {
-    return !!this.#source.lock || (!!$prelude.crossed(this) && IN_ENGINE);
+    return this.#source.isLocked;
   }
   cancel(reason = undefined) {
-    return this.#source.lock ? refusal("ReadableStream is locked") : this.#source.cancel(reason);
+    return this.#source.isLocked ? refusal("ReadableStream is locked") : this.#source.cancel(reason);
   }
   getReader(options = undefined) {
-    return isDictionary(options) && options?.mode === undefined ? new ReadableStreamDefaultReader(this) : IN_ENGINE;
+    if (!isDictionary(options)) return IN_ENGINE;
+    const mode = options?.mode;
+    if (mode === undefined) return new ReadableStreamDefaultReader(this);
+    return `${mode}` === "byob" ? new (require("./bytestreams").ReadableStreamBYOBReader)(this) : IN_ENGINE;
   }
   pipeThrough(pair, options = undefined) {
     const readable = pair?.readable;
-    const piped = $inheritsReadableStream(readable) && require("./writable").pipe(this.#source, pair.writable, options);
-    return piped ? (upon(piped, undefined, nothing), readable) : IN_ENGINE;
+    const piped =
+      $inheritsReadableStream(readable) && require("./writable").pipe(this.#source, pair.writable, options, true);
+    return piped ? (quietly(piped), readable) : IN_ENGINE;
   }
   pipeTo(writable, options = undefined) {
     try {
@@ -324,161 +546,177 @@ class ReadableStream {
     }
   }
   tee() {
-    return tee(this.#source);
+    const { facts } = this.#source;
+    return tee(this.#source, facts && facts & ~require("./contents").NATIVE_STREAM);
   }
   values(options = undefined) {
     return isDictionary(options) ? new Chunks(!!options?.preventCancel, new Lock(this.#source)) : IN_ENGINE;
   }
   blob() {
-    return upon(chunksOf(this.#source), chunks => new (require("./bodies").Blob)(chunks));
+    return require("./consumers").consume(this.#source, "blob");
   }
   bytes() {
-    return upon(chunksOf(this.#source), joinBytes);
+    return require("./consumers").consume(this.#source, "bytes");
   }
   json() {
-    return upon(chunksOf(this.#source), chunks => JSON.parse(joinText(chunks)));
+    return require("./consumers").consume(this.#source, "json");
   }
   text() {
-    return upon(chunksOf(this.#source), joinText);
-  }
-  get [Symbol.for("nodejs.stream.readable")]() {
-    return $readableStateOf(this)?.state === OPEN;
-  }
-  get [Symbol.for("nodejs.stream.errored")]() {
-    return $readableStateOf(this)?.state === ERRORED;
-  }
-  get [Symbol.for("nodejs.stream.disturbed")]() {
-    return $readableStateOf(this)?.isDisturbed;
+    return require("./consumers").consume(this.#source, "text");
   }
   static {
-    asInterface(this, ($readableStateOf = o => ($isObject(o) && #source in o ? o.#source : undefined)));
+    $hasReadableBrand = o => $isObject(o) && #source in o;
+    $readableStateOf = o => ($isObject(o) && #source in o && !o.#source.hasMoved ? o.#source : undefined);
+    listStatics(asInterface(this, $readableStateOf), "from");
     hide(this.prototype, Symbol.asyncIterator, this.prototype.values);
+    const forNode = {
+      readable: source => source.state === OPEN,
+      errored: source => source.state === ERRORED,
+      disturbed: source => source.isDisturbed,
+    };
+    for (const [name, read] of Object.entries(forNode)) {
+      const key = Symbol.for(`nodejs.stream.${name}`);
+      Object.defineProperty(this.prototype, key, {
+        get() {
+          const source = $readableStateOf(this);
+          return source
+            ? read(source)
+            : $inheritsReadableStream(this)
+              ? readInEngine("ReadableStream", key, this)
+              : undefined;
+        },
+        configurable: true,
+      });
+    }
+    inspectsAs(this, (o, source = $readableStateOf(o)) => {
+      const state = ["readable", "closed", "errored"][source?.state];
+      return source && { locked: source.isLocked, state, supportsBYOB: source.isOfBytes };
+    });
   }
 }
 
+const CONTROLLER = "ReadableStreamDefaultController";
 class ReadableStreamDefaultController {
   #source;
-  constructor(source = undefined) {
-    if (!(source instanceof Source)) return constructInEngine(ReadableStreamDefaultController, new.target, []);
+  constructor(key = undefined, source) {
+    if (key !== OURS) return constructInEngine(ReadableStreamDefaultController, new.target, []);
     this.#source = source;
   }
-  #open() {
-    if (this.#source.accepts()) return this.#source;
-    throw invalidState("Controller is already closed");
-  }
   get desiredSize() {
-    return this.#source.desiredSize;
+    return $isObject(this) && #source in this
+      ? this.#source.desiredSize
+      : readInEngine(CONTROLLER, "desiredSize", this);
   }
   close() {
-    this.#open().close();
+    $isObject(this) && #source in this ? stillOpen(this.#source).close() : callInEngine(CONTROLLER, "close", this, []);
   }
   enqueue(chunk = undefined) {
-    this.#open().enqueue(chunk);
+    if ($isObject(this) && #source in this) stillOpen(this.#source).enqueue(chunk);
+    else callInEngine(CONTROLLER, "enqueue", this, [chunk]);
   }
   error(error = undefined) {
-    this.#source.fail(error);
+    $isObject(this) && #source in this ? this.#source.fail(error) : callInEngine(CONTROLLER, "error", this, [error]);
   }
   static {
-    asInterface(this, o => $isObject(o) && #source in o);
+    inspectsAs(asBareInterface(this), o => $isObject(o) && #source in o && {});
   }
 }
+function stillOpen(source) {
+  if (source.accepts()) return source;
+  throw invalidState("Controller is already closed");
+}
 
+const READER = "ReadableStreamDefaultReader";
 const detached = () => refusal("The reader is not attached to a stream");
+const dataOfLock = (lock, stream, key) => ({
+  stream: lock.source && stream,
+  [key]: lock.requests.length,
+  close: lock.closed.promise,
+});
 class ReadableStreamDefaultReader {
   #lock;
+  #stream;
   constructor(stream) {
     const source = $readableStateOf(stream);
     if (!source) return constructInEngine(ReadableStreamDefaultReader, new.target, [stream]);
     this.#lock = new Lock(source);
+    this.#stream = stream;
   }
   get closed() {
-    return this.#lock.closed.promise;
+    return $isObject(this) && #lock in this ? this.#lock.closed.promise : readInEngine(READER, "closed", this);
   }
   cancel(reason = undefined) {
+    if (!($isObject(this) && #lock in this)) return callInEngine(READER, "cancel", this, [reason]);
     return this.#lock.source?.cancel(reason) ?? detached();
   }
   read() {
+    if (!($isObject(this) && #lock in this)) return callInEngine(READER, "read", this, []);
     return this.#lock.source ? this.#lock.read() : detached();
   }
   readMany() {
-    const { source } = this.#lock;
-    if (!source) throw invalidState("The reader is not attached to a stream");
-    if (source.state === ERRORED) throw source.error;
-    function drain(value) {
-      const size = source.queue.total;
-      for (let n = source.queue.items.length; n > 0; n -= 2)
-        source.read({ resolve: step => value.push(step.value), reject: nothing });
-      return { value, size, done: !value.length };
-    }
-    if (source.state === CLOSED || source.queue.items.length) return drain([]);
-    return upon(this.#lock.read(), step => drain(step.done ? [] : [step.value]));
+    if (!($isObject(this) && #lock in this)) return callInEngine(READER, "readMany", this, []);
+    if (!this.#lock.source) throw invalidState("The reader is not attached to a stream");
+    return this.#lock.readMany();
   }
   releaseLock() {
-    this.#lock.release();
+    if (!($isObject(this) && #lock in this)) return callInEngine(READER, "releaseLock", this, []);
+    this.#stream = this.#lock.release();
   }
   static {
-    asInterface(this, o => $isObject(o) && #lock in o);
+    inspectsAs(
+      asBareInterface(this),
+      o => $isObject(o) && #lock in o && dataOfLock(o.#lock, o.#stream, "readRequests"),
+    );
   }
 }
 
+const ITERATOR = "ReadableStreamAsyncIterator";
 class Chunks {
   #staysOpen;
   #lock;
   #latest;
-  #waiting = 0;
   constructor(staysOpen, lock) {
     [this.#staysOpen, this.#lock] = [staysOpen, lock];
   }
-  #inTurn(run) {
-    return (this.#latest = this.#waiting++ && this.#latest ? upon(this.#latest, run, run) : run());
+  /** The step gets the functions that settle its promise. It may run a "pull" that calls the iterator. */
+  static #inTurn(iterator, method, step) {
+    if (!($isObject(iterator) && #lock in iterator))
+      return Promise.reject(new TypeError(`Can only call ${ITERATOR}.${method} on instances of ${ITERATOR}`));
+    const before = iterator.#latest;
+    const { promise, resolve, reject } = Promise.withResolvers();
+    iterator.#latest = promise;
+    const later = settle => x =>
+      void upon(DONE, () => (iterator.#latest === promise && (iterator.#latest = undefined), settle(x)));
+    const run = () => void step(iterator.#lock, later(resolve), later(reject));
+    return (before ? upon(before, run, run) : run(), promise);
   }
   next() {
-    const lock = this.#lock;
-    const read = (resolve, reject) =>
-      lock.source
-        ? lock.source.read({
-            resolve: step => (step.done ? lock.release() : this.#waiting--, resolve(step)),
-            reject: error => (lock.release(), reject(error)),
-          })
-        : resolve({ value: undefined, done: true });
-    return this.#inTurn(() => new Promise(read));
+    return Chunks.#inTurn(this, "next", readNext);
   }
   return(value) {
-    return this.#inTurn(() => {
-      const cancelled = !this.#staysOpen && this.#lock.source?.cancel(value);
-      return (this.#lock.release(), upon(Promise.resolve(cancelled), () => ({ value, done: true })));
+    return Chunks.#inTurn(this, "return", (lock, resolve, reject) => {
+      const cancelled = !this.#staysOpen && lock.source?.cancel(value);
+      lock.release();
+      cancelled ? upon(cancelled, () => resolve({ value, done: true }), reject) : resolve({ value, done: true });
     });
   }
-  [Symbol.asyncIterator]() {
-    return this;
-  }
-  [Symbol.asyncDispose]() {
-    return upon(this.return(), nothing);
-  }
 }
-delete tag(Chunks.prototype, "ReadableStream AsyncIterator").constructor;
+function readNext(lock, resolve, reject) {
+  if (!lock.source) return resolve({ value: undefined, done: true });
+  lock.source.read({
+    resolve: step => (step.done && lock.release(), resolve(step)),
+    reject: error => (lock.release(), reject(error)),
+  });
+}
+delete Chunks.prototype.constructor;
+for (const key of ["next", "return"]) Object.defineProperty(Chunks.prototype, key, { enumerable: true });
+Object.setPrototypeOf(Chunks.prototype, Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype));
 
-const consumer = (name, convert) => stream =>
-  $readableStateOf(stream)
-    ? upon(chunksOf($readableStateOf(stream)), convert)
-    : $inEngine(`Bun.readableStreamTo${name}`)(stream);
-$provide("Bun.readableStreamToArray", consumer("Array"));
-$provide(
-  "Bun.readableStreamToArrayBuffer",
-  consumer("ArrayBuffer", chunks => joinBytes(chunks).buffer),
-);
-$provide(
-  "Bun.readableStreamToBlob",
-  consumer("Blob", chunks => new (require("./bodies").Blob)(chunks)),
-);
-$provide("Bun.readableStreamToBytes", consumer("Bytes", joinBytes));
-$provide(
-  "Bun.readableStreamToJSON",
-  consumer("JSON", chunks => JSON.parse(joinText(chunks))),
-);
-$provide("Bun.readableStreamToText", consumer("Text", joinText));
+const drain = (source, sink) => require("./drain").drain(source, sink);
+
 $provide("ReadableStream", ReadableStream);
 $provide("ReadableStreamDefaultController", ReadableStreamDefaultController);
 $provide("ReadableStreamDefaultReader", ReadableStreamDefaultReader);
 // prettier-ignore
-module.exports = { OPEN, CLOSED, ERRORED, upon, promiseOf, algorithm, areCallbacks, strategyOf, refusal, Outcome, Queue, Source, Lock, ReadableStream, streamOf, sourceOf, chunksOf, tee, directSources };
+module.exports = { OPEN, CLOSED, ERRORED, DONE, upon, promiseOf, asPromise, quietly, callIn, attempt, algorithm, doNothing, linked, areCallbacks, strategyOf, refusal,
+  detached, dataOfLock, Outcome, Queue, Source, Lock, ReadableStream, streamOf, sourceOf, lazySource, emptySource, openFeed, tee, drain, whileUnclaimed };

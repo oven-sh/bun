@@ -1,0 +1,394 @@
+//! What `static_tier/natives/StaticWeb.cpp` needs for the types of blobs and for forms, without the engine.
+//! The functions that take a global object are for `static_tier/bridge.h`.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use bun_core::form_data::Encoding;
+use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, strings};
+use bun_http_types::ETag::HeaderEntryColumns as _;
+use bun_http_types::MimeType::{self, MimeType as Mime};
+use bun_jsc::webcore_types::{Blob, BlobContentType, BodyFacts, MAX_SIZE};
+use bun_jsc::{EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, bun_string_jsc};
+use bun_resolver::data_url::DataURL;
+use bun_url::form_urlencoded;
+
+use super::blob::store::{Data, mime_from_path_ext};
+use super::body::Value;
+use super::form_data::for_each_multipart_entry;
+use super::node_types::PathOrFileDescriptor;
+use super::{BlobExt as _, EncodingLabel, ReadableStream, Response, TextDecoder};
+
+/// Bytes that outlive the call, and that nothing changes during it.
+#[repr(C)]
+pub(crate) struct Lent {
+    data: NonNull<u8>,
+    length: usize,
+}
+
+impl Lent {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: C++ makes one from a live span of this many bytes.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.length) }
+    }
+}
+
+/// A flat list of results. Texts are UTF-8.
+#[repr(C)]
+pub(crate) struct Results {
+    list: *mut c_void,
+    number: extern "C" fn(*mut c_void, usize),
+    text: extern "C" fn(*mut c_void, *const u8, usize),
+    bytes: extern "C" fn(*mut c_void, *const u8, usize),
+    units: extern "C" fn(*mut c_void, *const u16, usize),
+}
+
+impl Results {
+    pub(crate) fn buffer(&self, bytes: &[u8]) {
+        (self.bytes)(self.list, bytes.as_ptr(), bytes.len());
+    }
+
+    fn number(&self, number: impl Into<usize>) {
+        (self.number)(self.list, number.into());
+    }
+    pub(crate) fn text(&self, text: &[u8]) {
+        (self.text)(self.list, text.as_ptr(), text.len());
+    }
+    fn content_type(&self, content_type: &BlobContentType) {
+        self.text(content_type.given());
+        self.text(content_type.as_slice());
+        self.number(content_type.is_owned());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__typeOfText(text: &Lent, is_header: bool, out: &Results) {
+    out.content_type(&match is_header {
+        true => BlobContentType::from_mime(&Mime::init(text.bytes())),
+        false => BlobContentType::from_script(text.bytes()),
+    });
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__typeOfPath(path: &Lent, out: &Results) {
+    let mime = mime_from_path_ext(path.bytes()).unwrap_or(MimeType::OTHER);
+    out.text(&mime.value);
+}
+
+/// Whether the type is that of a form. One with parts has its boundary as the result.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__formEncoding(content_type: &Lent, out: &Results) -> bool {
+    let encoding = Encoding::get(content_type.bytes());
+    if let Some(Encoding::Multipart(boundary)) = &encoding {
+        out.text(boundary);
+    }
+    encoding.is_some()
+}
+
+/// Names and values. False if there is no memory.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__formPairs(input: &Lent, out: &Results) -> bool {
+    let Ok(query) = WTFString::try_from_utf8(strings::without_utf8_bom(input.bytes())) else {
+        return false;
+    };
+    form_urlencoded::parse(query.to_encoded_slice(), |name, value| {
+        out.text(name.to_encoded_slice().to_utf8().slice());
+        out.text(value.to_encoded_slice().to_utf8().slice());
+        Ok(())
+    })
+    .is_ok()
+}
+
+/// For each entry: its name, the start and the length of its value, and whether it is a file.
+/// For a file, also its name, its type and whether that was set. If false, the last result says what is wrong.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__formParts(input: &Lent, boundary: &Lent, out: &Results) -> bool {
+    for_each_multipart_entry(
+        input.bytes(),
+        boundary.bytes(),
+        &mut (),
+        |(), name, field, input| {
+            out.text(name.slice(input));
+            out.number(field.value.as_ptr().addr() - input.as_ptr().addr());
+            out.number(field.value.len());
+            out.number(field.filename.is_some());
+            if let Some(filename) = &field.filename {
+                let filename = filename.slice(input);
+                let (content_type, was_set) = field.type_of_file(filename, input);
+                out.text(filename);
+                out.content_type(&content_type);
+                out.number(was_set);
+            }
+            Ok(())
+        },
+    )
+    .inspect_err(|error| out.text(error.name().as_bytes()))
+    .is_ok()
+}
+
+/// Nothing if a TextDecoder cannot have it.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__encodingOfLabel(label: &Lent, out: &Results) {
+    use bun_removable_features::{Feature, is_removed};
+    if let Some(encoding) = EncodingLabel::which(label.bytes())
+        && encoding != EncodingLabel::Replacement
+        && !is_removed(Feature::LegacyEncodings)
+    {
+        out.text(encoding.get_label());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__decoderOpen(label: &Lent) -> Option<Box<encoding_rs::Decoder>> {
+    let encoding = EncodingLabel::which(label.bytes())?.encoding_rs();
+    Some(Box::new(encoding.new_decoder_without_bom_handling()))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__decoderClose(decoder: Option<Box<encoding_rs::Decoder>>) {
+    drop(decoder);
+}
+
+/// Gives nothing for invalid data.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__decoderStep(
+    decoder: &mut encoding_rs::Decoder,
+    input: &Lent,
+    is_fatal: bool,
+    is_last: bool,
+    out: &Results,
+) {
+    let units = if is_last {
+        TextDecoder::decode_with_encoding_rs::<true>(is_fatal, decoder, input.bytes())
+    } else {
+        TextDecoder::decode_with_encoding_rs::<false>(is_fatal, decoder, input.bytes())
+    };
+    if let Ok(units) = units {
+        (out.units)(out.list, units.as_ptr(), units.len());
+    }
+}
+
+/// Its type and its bytes, or nothing.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__contentOfDataURL(href: &Lent, out: &Results) {
+    if let Some(content) = DataURL::process_for_fetch(href.bytes()) {
+        out.text(&content.mime_type);
+        out.buffer(&content.body);
+    }
+}
+
+/// What a server needs to know of a Response of the engine, as `runtime/system/enginebodies.js` reads it.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__describeResponse(global: &JSGlobalObject, value: JSValue) -> JSValue {
+    bun_jsc::to_js_host_call(global, || describe_response(global, value))
+}
+
+/// When a server sends the head of a stream. Until then, a failure reaches `error()`. The same as in `answers.js`.
+enum Head {
+    AtOnce,
+    WithBody,
+    Never,
+}
+
+fn head_of_stream(response: &Response) -> Head {
+    use super::{readable_stream::Source, streams::SourceHandle};
+    if matches!(response.get_body_value(), Value::Error(_)) {
+        return Head::Never;
+    }
+    let Some(stream) = response.get_body_readable_stream() else {
+        return match response.get_body_value() {
+            Value::Locked(it)
+                if it
+                    .body_source
+                    .is_some_and(|it| it.to_source_handle().has_all_input()) =>
+            {
+                Head::WithBody
+            }
+            _ => Head::AtOnce,
+        };
+    };
+    let source = stream.source();
+    let Source::Bytes(bytes) = source.get() else {
+        return Head::AtOnce;
+    };
+    match bytes.producer.get() {
+        _ if bytes.has_pending_error() => Head::Never,
+        SourceHandle::HTMLRewriter(_) | SourceHandle::S3DownloadBody(_) => Head::WithBody,
+        _ => Head::AtOnce,
+    }
+}
+
+fn is_embedded_file(blob: &Blob) -> bool {
+    let Some(Data::Bytes(bytes)) = blob.store().map(|store| &store.data) else {
+        return false;
+    };
+    blob.size.get() == bytes.len()
+        && bun_standalone_graph::Graph::get_ref()
+            .is_some_and(|graph| graph.contains_file(&bytes.stored_name))
+}
+
+fn describe_response(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValue> {
+    let Some(response) = value.as_class_ref::<Response>() else {
+        return Ok(JSValue::UNDEFINED);
+    };
+    response.prepare_headers_for_send(global)?;
+    let out = JSValue::create_empty_array(global, 0)?;
+    let push_number = |number: f64| out.push(global, JSValue::js_number(number));
+    let push_latin1 = |text: &[u8]| out.push(global, EncodedSlice::latin1(text).to_js(global));
+
+    let mut lines = Vec::new();
+    if let Some(headers) = response.get_init_headers() {
+        let mut list = bun_http_types::ETag::Headers::default();
+        headers.append_to(&mut list);
+        for (name, value) in (list.entries.items_name().iter()).zip(list.entries.items_value()) {
+            for text in [list.as_str(*name), b"\n", list.as_str(*value), b"\n"] {
+                lines.extend_from_slice(text);
+            }
+        }
+    }
+    push_latin1(&lines)?;
+    let headers = response.get_init_headers();
+    push_number(headers.map_or(0, |it| it.body_facts().bits()).into())?;
+
+    push_number((head_of_stream(&response) as u8).into())?;
+
+    let body = response.get_body_value();
+    // A server does not download a Blob of S3.
+    if matches!(body, Value::Empty) || matches!(body, Value::Blob(blob) if blob.is_s3()) {
+        push_latin1(b"")?;
+    }
+    if matches!(body, Value::InternalBlob(_) | Value::WTFStringImpl(_)) {
+        *body = Value::Blob(body.use_());
+    }
+    let blob = match body {
+        Value::Blob(blob) if !blob.is_s3() => blob.dupe(),
+        _ => return Ok(out),
+    };
+    out.push(global, blob.dupe().into_js(global))?;
+    push_latin1(blob.content_type_slice())?;
+    push_number(u8::from(blob.content_type_was_set.get()).into())?;
+    push_number(blob.body_facts.get().bits().into())?;
+    push_number(u8::from(is_embedded_file(&blob)).into())?;
+    if let Some(Data::File(file)) = blob.store().map(|store| &store.data) {
+        match &file.pathlike {
+            PathOrFileDescriptor::Fd(fd) => push_number(fd.native().into())?,
+            PathOrFileDescriptor::Path(path) => out.push(
+                global,
+                bun_string_jsc::create_utf8_for_js(global, path.slice())?,
+            )?,
+        }
+        if blob.is_file_slice.get() {
+            push_number(blob.offset.get() as f64)?;
+            push_number(blob.size.get() as f64)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Gives a new Blob, Response or stream what its constructor does not take. The list is from `runtime/system`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__amend(
+    global: &JSGlobalObject,
+    value: JSValue,
+    list: JSValue,
+) -> JSValue {
+    let list = Amendments { global, list };
+    bun_jsc::to_js_host_call(global, || {
+        if let Some(response) = value.as_class_ref::<Response>() {
+            list.apply_to_response(&response)?;
+        } else if let Some(blob) = value.as_class_ref::<Blob>() {
+            list.apply_to_blob(&blob)?;
+        } else {
+            ReadableStream::set_body_facts(value, list.facts(0)?);
+        }
+        Ok(value)
+    })
+}
+
+struct Amendments<'a> {
+    global: &'a JSGlobalObject,
+    list: JSValue,
+}
+
+impl Amendments<'_> {
+    fn at(&self, index: u32) -> JsResult<JSValue> {
+        self.list.get_index(self.global, index)
+    }
+    fn flag(&self, index: u32) -> JsResult<bool> {
+        Ok(self.at(index)?.to_boolean())
+    }
+    fn number(&self, index: u32) -> JsResult<u64> {
+        Ok((self.at(index)?.get_number().unwrap_or(0.0) as u64).min(MAX_SIZE))
+    }
+    fn facts(&self, index: u32) -> JsResult<BodyFacts> {
+        Ok(BodyFacts::from_bits_truncate(self.number(index)? as u8))
+    }
+
+    fn apply_to_response(&self, response: &Response) -> JsResult<()> {
+        let text = response.get_init_status_text().clone();
+        response.set_init(response.get_method(), self.number(0)? as u16, text);
+        response.set_url(self.at(1)?.to_bun_string(self.global)?);
+        response.redirected.set(self.flag(2)?);
+        let (of_headers, of_body) = (self.facts(3)?, self.facts(4)?);
+        if let Some(headers) = response.get_init_headers() {
+            headers.set_body_facts(headers.body_facts() | of_headers);
+        }
+        let size_hint = self.number(5)?;
+        match response.get_body_value() {
+            Value::InternalBlob(bytes) => bytes.facts |= of_body,
+            Value::Locked(pending) => pending.size_hint = size_hint,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn apply_to_blob(&self, blob: &Blob) -> JsResult<()> {
+        let given = self.at(0)?.to_utf8(self.global)?;
+        let (given, is_header) = (given.slice(), self.flag(1)?);
+        let known = BlobContentType::from_mime(&Mime::init(given));
+        blob.content_type.set(if given.is_empty() {
+            BlobContentType::default()
+        } else if self.flag(2)? {
+            BlobContentType::owned(given)
+        } else if is_header && known.as_slice() == given && !known.is_owned() {
+            known
+        } else if blob.content_type.get().given() == given && is_header {
+            blob.content_type.get().clone()
+        } else {
+            BlobContentType::from_clone(given)
+        });
+        blob.content_type_was_set.set(self.flag(3)?);
+        blob.body_facts.set(self.facts(4)?);
+        let (offset, size, is_slice) = (self.number(5)?, self.number(6)?, self.flag(7)?);
+        let (ends_like_stream, mode, file_size) =
+            (self.flag(8)?, self.number(9)?, self.number(10)?);
+        if let Some(Data::File(file)) = blob.store().map(|store| &store.data) {
+            blob.offset.set(offset);
+            blob.size.set(size);
+            blob.is_file_slice.set(is_slice);
+            blob.ends_like_stream.set(ends_like_stream);
+            if mode != 0 {
+                file.set_stat(mode as bun_sys::Mode, file_size);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many bytes in memory a Blob has, or the files of a form. Zero for anything else.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__contentSize(value: JSValue) -> usize {
+    use super::dom_form_data::Value;
+    use crate::generated_bindgen::{blob::js_Blob, form_data::js_FormData};
+    if let Some(blob) = js_Blob::from_js(&value) {
+        return blob.shared_view().len();
+    }
+    js_FormData::from_js(&value).map_or(0, |form| {
+        let entries = form.entry_list();
+        let sizes = entries.iter().map(|(_, value)| match value {
+            Value::File(file) => file.blob.shared_view().len(),
+            Value::String(_) => 0,
+        });
+        sizes.sum()
+    })
+}

@@ -1,9 +1,11 @@
-// Headers. Once the engine has seen one, it has its state.
+// Headers, as src/jsc/webcore/FetchHeaders.rs. Once the engine has seen one, it has its state.
+// Spelled: \b(set)?Headers\b
 
-const { IN_ENGINE, constructInEngine, asInterface, tag, hide } = require("./interfaces");
+const { OURS, constructInEngine, callInEngine, readInEngine, asBareInterface, hide } = require("./interfaces");
+const { flatPairs, iteratorClass, forEachEntry } = require("./records");
 
 const KNOWN = $data.knownHeaders;
-const KNOWN_KEYS = KNOWN.toLowerCase();
+const KNOWN_KEYS = $data.knownHeaderKeys;
 const COOKIES = "set-cookie";
 const recentNames = new Map();
 /** Undefined if it is not valid. */
@@ -12,12 +14,13 @@ function nameOf(given) {
   if (name || !/^[\w!#$%&'*+.^`|~-]+$/.test(given)) return name;
   const key = given.toLowerCase();
   const at = KNOWN_KEYS.indexOf(` ${key} `) + 1;
+  name = { key, spelling: at ? KNOWN.substr(at, key.length) : given, isKnown: at > 0 };
   if (recentNames.size > 255) recentNames.clear();
-  recentNames.set(given, (name = { key, spelling: at ? KNOWN.substr(at, key.length) : given, isKnown: at > 0 }));
+  if (given.length < 128) recentNames.set(given, name);
   return name;
 }
 function validName(given) {
-  const name = nameOf(`${given}`);
+  const name = nameOf(given);
   if (name) return name;
   throw new TypeError(`Invalid header name: '${given}'`);
 }
@@ -26,153 +29,273 @@ function trimmed(text) {
   let [from, to] = [0, text.length];
   while (from < to && isSpace(text.charCodeAt(from))) from++;
   while (from < to && isSpace(text.charCodeAt(to - 1))) to--;
-  return text.slice(from, to);
+  return to - from < text.length ? text.slice(from, to) : text;
 }
+const NAME_OF_COOKIES = { key: COOKIES, spelling: COOKIES, isKnown: true };
+// prettier-ignore
+const IN_REQUESTS = { "__proto__": null, "icy-metaint": "Icy-Metaint", "last-event-id": "Last-Event-Id", "sourcemap": "Sourcemap", "x-sourcemap": "X-Sourcemap" };
 
 class Fields {
-  /** By key, the name and the value, which is a list for cookies. An entry does not change. */
-  map = new Map();
-  #sorted;
+  /** Names and values in turn, in the order of their arrival. */
+  #list = [];
+  /** Of a long list, by key. Searching it has to have cost more than this does. */
+  #positions;
+  #searches = 0;
+  #cookies;
+  /** Keys and values in turn, as they are iterated. */
+  #listing;
+  /** What a server or a client has read, until more than a few lookups need it. It has "headerLines()", and may have "headerValue(key)". */
+  #arrival;
+  #lookups = 0;
+  /** The codings that "fetch" has taken off the body, while the fields still describe the encoded bytes. */
+  facts = 0;
+  /** The Headers that has taken them to the engine. */
+  movedWith;
+  constructor(arrival) {
+    this.#arrival = arrival;
+  }
+  #takeLines() {
+    const lines = this.#arrival.headerLines();
+    this.#arrival = undefined;
+    for (let n = 0; n < lines.length; n += 2) {
+      const given = lines[n];
+      this.#store(nameOf(given) ?? { key: given.toLowerCase(), spelling: given, isKnown: false }, lines[n + 1], true);
+    }
+  }
+  #positionOf(key) {
+    const list = this.#list;
+    if (list.length > 64 && ++this.#searches > 16) return (this.#positions ??= this.#index()).get(key) ?? -1;
+    for (let n = 0; n < list.length; n += 2) if (list[n].key === key) return n;
+    return -1;
+  }
+  #index() {
+    const positions = new Map();
+    for (let n = 0; n < this.#list.length; n += 2) positions.set(this.#list[n].key, n);
+    return positions;
+  }
+  #forgetPositions() {
+    this.#listing = this.#positions = undefined;
+    this.#searches = 0;
+  }
+  #store(name, text, appends) {
+    const [{ key }, list] = [name, this.#list];
+    this.#listing = undefined;
+    if (key === COOKIES) return void (appends && this.#cookies ? this.#cookies.push(text) : (this.#cookies = [text]));
+    const at = this.#positionOf(key);
+    if (at < 0) (this.#positions?.set(key, list.length), list.push(name, text));
+    else list[at + 1] = appends ? `${list[at + 1]}${key === "cookie" ? "; " : ", "}${text}` : text;
+  }
+  /** Of a valid name and value. */
   put(name, text, appends) {
-    const old = this.map.get(name.key);
-    const value =
-      name.key === COOKIES
-        ? [...(appends && old ? old.value : []), text]
-        : appends && old
-          ? `${old.value}${name.key === "cookie" ? "; " : ", "}${text}`
-          : text;
-    this.map.set(name.key, { name: old?.name ?? name, value });
-    this.#sorted = undefined;
+    if (this.#arrival) this.#takeLines();
+    if (this.facts && (name.key === "content-encoding" || name.key === "content-length")) this.facts = 0;
+    this.#store(name, text, appends);
   }
   add(given, value, appends) {
-    const [name, text] = [validName(given), trimmed(`${value}`)];
-    if (/[\0\n\r\u0100-\uffff]/.test(text)) throw new TypeError(`Header '${name.spelling}' has invalid value`);
+    const [spelling, text] = [`${given}`, trimmed(`${value}`)];
+    const name = validName(spelling);
+    if (/[\0\n\r\u0100-\uffff]/.test(text))
+      throw new TypeError(`Header '${appends ? name.spelling : spelling}' has invalid value`);
     this.put(name, text, appends);
   }
   get(key) {
-    const value = this.map.get(key)?.value;
-    return key === COOKIES ? value?.join(", ") : value;
+    if (this.#arrival) {
+      const value = this.#arrival.headerValue && this.#lookups++ < 8 ? this.#arrival.headerValue(key) : null;
+      if (value !== null) return value;
+      this.#takeLines();
+    }
+    const at = this.#positionOf(key);
+    return at >= 0 ? this.#list[at + 1] : key === COOKIES ? this.#cookies?.join(", ") : undefined;
+  }
+  has(key) {
+    return this.get(key) !== undefined;
   }
   remove(key) {
-    if (this.map.delete(key)) this.#sorted = undefined;
+    if (this.#arrival) this.#takeLines();
+    const at = this.#positionOf(key);
+    if (at >= 0) (this.#list.splice(at, 2), this.#forgetPositions());
+    else if (key === COOKIES) this.#cookies = this.#listing = undefined;
+  }
+  /** Removes it behind the back of the program, whose iterators then skip nothing else. */
+  withdraw(key) {
+    if (this.#listing && this.has(key)) this.#listing.isOutdated = true;
+    this.remove(key);
+  }
+  cookies() {
+    if (this.#arrival) this.#takeLines();
+    return this.#cookies?.slice() ?? [];
+  }
+  get count() {
+    if (this.#arrival) this.#takeLines();
+    return this.#list.length / 2 + (this.#cookies?.length ?? 0);
   }
   copy() {
+    if (this.#arrival) this.#takeLines();
     const out = new Fields();
-    for (const entry of this.map.values()) out.map.set(entry.name.key, entry);
+    [out.#list, out.#cookies, out.facts] = [this.#list.slice(), this.#cookies?.slice(), this.facts];
     return out;
   }
-  /** As they are iterated and sent. */
-  sorted() {
-    if (this.#sorted) return this.#sorted;
-    const [out, cookies] = [[], this.map.get(COOKIES)];
-    for (const key of [...this.map.keys()].sort()) if (key !== COOKIES) out.push(this.map.get(key));
-    for (const value of cookies?.value ?? []) out.push({ name: cookies.name, value });
-    return (this.#sorted = out);
+  /** Themselves, or else a copy of what the engine has now. */
+  current() {
+    return this.movedWith ? fieldsOfEngine(this.movedWith) : this;
+  }
+  /** Names and values in turn, as a server sends them. */
+  forResponse() {
+    if (this.#arrival) this.#takeLines();
+    const [out, list] = [[], this.#list];
+    if (this.#cookies) for (const cookie of this.#cookies) out.push(NAME_OF_COOKIES, cookie);
+    for (let n = 0; n < list.length; n += 2) if (list[n].isKnown) out.push(list[n], list[n + 1]);
+    for (let n = 0; n < list.length; n += 2) if (!list[n].isKnown) out.push(list[n], list[n + 1]);
+    return out;
+  }
+  /** Puts them in the order of these keys. */
+  arrange(keys) {
+    if (this.#arrival) this.#takeLines();
+    const [list, positions] = [this.#list, this.#index()];
+    const order = new Set([...keys.filter(key => positions.has(key)), ...positions.keys()]);
+    this.#list = [...order].flatMap(key => list.slice(positions.get(key), positions.get(key) + 2));
+    this.#forgetPositions();
+  }
+  #sortedBy(textOf) {
+    if (this.#arrival) this.#takeLines();
+    const [out, pairs, list] = [[], [], this.#list];
+    for (let n = 0; n < list.length; n += 2) pairs.push([textOf(list[n]), list[n + 1]]);
+    for (const pair of pairs.sort(byFirst)) out.push(pair[0], pair[1]);
+    if (this.#cookies) for (const cookie of this.#cookies) out.push(COOKIES, cookie);
+    return out;
+  }
+  /** Spellings and values in turn, as a client sends them. */
+  forRequest() {
+    return this.#sortedBy(name => IN_REQUESTS[name.key] ?? name.spelling);
+  }
+  /** Only to be read. */
+  listing() {
+    return (this.#listing ??= this.#sortedBy(name => name.key));
+  }
+  toJSON() {
+    if (this.#arrival) this.#takeLines();
+    const [known, others, list] = [[], [], this.#list];
+    for (let n = 0; n < list.length; n += 2) (list[n].isKnown ? known : others).push([list[n].key, list[n + 1]]);
+    if (this.#cookies) known.push([COOKIES, this.cookies()]);
+    return Object.fromEntries([...known, ...others]);
   }
 }
+const byFirst = (a, b) => (a[0] < b[0] ? -1 : 1);
 
-/** New ones for what the constructor takes. Undefined if that is the engine's business. */
+/** A copy of those of a Headers that the engine has. */
+const fieldsOfEngine = headers => require("./enginebodies").fieldsOfEngine(headers);
+const toText = x => `${x}`;
+/** New ones for an object that the constructor takes. */
 function fieldsFrom(init) {
-  const out = new Fields();
-  if (init === undefined) return out;
-  if (!$isObject(init) || $prelude.isHost(init) || $prelude.crossed(init)) return;
   const iterate = init[Symbol.iterator];
-  if (iterate === entries && fieldsIn(init)) return fieldsIn(init).copy();
-  if (iterate == null) {
-    if (Object.getOwnPropertySymbols(init).some(key => Object.getOwnPropertyDescriptor(init, key).enumerable)) return;
-    for (const key of Object.keys(init)) out.add(key, init[key], true);
-  } else
-    for (const item of init) {
-      const isIterable = $isObject(item) && item[Symbol.iterator];
-      const pair = !isIterable ? item : Array.isArray(item) ? [...item] : Array.from(item, x => `${x}`);
-      // This throws.
-      if (!Array.isArray(pair) || pair.length !== 2) constructInEngine(Headers, Headers, [[pair]]);
-      out.add(pair[0], pair[1], true);
-    }
+  const other = iterate === entries && isHeaders(init) && (fieldsIn(init)?.copy() ?? fieldsOfEngine(init));
+  if (other) return other;
+  if ($isEngineInstance(init, "Headers") && iterate === readInEngine("Headers", "entries", init))
+    return fieldsOfEngine(init);
+  const [out, list] = [new Fields(), flatPairs(init, iterate, toText)];
+  for (let n = 0; n < list.length; n += 2) {
+    if (list[n] === undefined) throw new TypeError("Header sub-sequence must contain exactly two items");
+    out.add(list[n], list[n + 1], true);
+  }
   return out;
 }
-const pairsOf = fields =>
-  [...fields.map.values()].flatMap(({ name, value }) => [value].flat().map(text => [name.spelling, text]));
+function pairsOf(fields) {
+  const [pairs, list] = [[], fields.forResponse()];
+  for (let n = 0; n < list.length; n += 2) pairs.push([list[n].spelling, list[n + 1]]);
+  return pairs;
+}
+/** What the engine's constructors take. */
+function initOf(fields) {
+  if (fields.movedWith) return fields.movedWith;
+  const lines = pairsOf(fields).map(pair => pair.join("\n"));
+  // It would ask for each item of a static list.
+  return lines.length ? $prelude.engine("pairsInLines", lines.join("\0")) : lines;
+}
+
+const Cursor = iteratorClass("Headers", o => fieldsIn(o)?.listing());
+const { next } = Cursor.prototype;
+const leave = (o, key, ...args) => callInEngine("Headers", key, o, args);
+/** For the members that need the count of their arguments, which is only asked for when one is undefined. */
+const leaveFirst = (o, key, count, ...args) => callInEngine("Headers", key, o, args.slice(0, count));
+let fieldsIn, isHeaders, moveHeaders;
 function makeRealHeaders() {
-  return constructInEngine(Headers, Headers, [pairsOf(fieldsIn(this))]);
+  return moveHeaders(this, constructInEngine(Headers, Headers, [initOf(fieldsIn(this))]));
 }
-
-class Cursor {
-  #fields;
-  #pick;
-  #at = 0;
-  constructor(fields, pick) {
-    [this.#fields, this.#pick] = [fields, pick];
-  }
-  next() {
-    const entry = this.#fields?.sorted()[this.#at++];
-    if (!entry) this.#fields = undefined;
-    return { value: entry && this.#pick(entry), done: !entry };
-  }
-}
-delete Object.setPrototypeOf(tag(Cursor.prototype, "Headers Iterator"), Iterator.prototype).constructor;
-
-let fieldsIn;
 class Headers {
   #fields;
-  constructor(init = undefined) {
-    if (!(this.#fields = init instanceof Fields ? init : fieldsFrom(init)))
-      return constructInEngine(Headers, new.target, [init]);
+  constructor(init = undefined, fields) {
+    if (init === OURS) this.#fields = fields;
+    else if (init === undefined) this.#fields = new Fields();
+    else if ($isObject(init)) this.#fields = fieldsFrom(init);
+    else return constructInEngine(Headers, new.target, [init]);
     $prelude.crossesAs(this, makeRealHeaders);
   }
   append(name, value) {
-    this.#fields.add(name, value, true);
+    const fields = arguments.length > 1 && fieldsIn(this);
+    fields ? fields.add(name, value, true) : leaveFirst(this, "append", arguments.length, name, value);
   }
   delete(name) {
-    this.#fields.remove(validName(name).key);
+    const fields = arguments.length && fieldsIn(this);
+    fields ? fields.remove(validName(`${name}`).key) : leaveFirst(this, "delete", arguments.length, name);
   }
   get(name) {
-    return this.#fields.get(validName(name).key) ?? null;
+    const fields = arguments.length && fieldsIn(this);
+    return fields ? (fields.get(validName(`${name}`).key) ?? null) : leaveFirst(this, "get", arguments.length, name);
   }
   getAll(name) {
-    return nameOf(`${name}`)?.key === COOKIES ? this.#cookies() : IN_ENGINE;
+    const fields = typeof name === "string" && nameOf(name)?.key === COOKIES && fieldsIn(this);
+    return fields ? fields.cookies() : leaveFirst(this, "getAll", arguments.length, name);
   }
   has(name) {
-    return this.#fields.map.has(validName(name).key);
+    const fields = arguments.length && fieldsIn(this);
+    return fields ? fields.has(validName(`${name}`).key) : leaveFirst(this, "has", arguments.length, name);
   }
   set(name, value) {
-    this.#fields.add(name, value, false);
+    const fields = arguments.length > 1 && fieldsIn(this);
+    fields ? fields.add(name, value, false) : leaveFirst(this, "set", arguments.length, name, value);
   }
   entries() {
-    return new Cursor(this.#fields, entry => [entry.name.key, entry.value]);
+    return fieldsIn(this) ? new Cursor(this, "entries") : leave(this, "entries");
   }
   keys() {
-    return new Cursor(this.#fields, entry => entry.name.key);
+    return fieldsIn(this) ? new Cursor(this, "keys") : leave(this, "keys");
   }
   values() {
-    return new Cursor(this.#fields, entry => entry.value);
+    return fieldsIn(this) ? new Cursor(this, "values") : leave(this, "values");
   }
   forEach(f, self = undefined) {
-    if (typeof f !== "function") return IN_ENGINE;
-    for (let n = 0, entry; (entry = this.#fields.sorted()[n]); n++) f.call(self, entry.value, entry.name.key, this);
+    fieldsIn(this) ? forEachEntry(new Cursor(this, "entries"), next, this, f, self) : leave(this, "forEach", f, self);
   }
   toJSON() {
-    const rank = ({ name }) => (name.key === COOKIES ? 1 : name.isKnown ? 0 : 2);
-    const all = [...this.#fields.map.values()].sort((a, b) => rank(a) - rank(b));
-    return Object.fromEntries(all.map(({ name, value }) => [name.key, value.slice()]));
+    return fieldsIn(this)?.toJSON() ?? leave(this, "toJSON");
   }
   get count() {
-    return this.#fields.sorted().length;
+    return (
+      fieldsIn(this)?.count ??
+      (isHeaders(this) || $prelude.isHost(this) ? readInEngine("Headers", "count", this) : undefined)
+    );
   }
   getSetCookie() {
-    return this.#cookies();
-  }
-  #cookies() {
-    return this.#fields.map.get(COOKIES)?.value.slice() ?? [];
+    return fieldsIn(this)?.cookies() ?? leave(this, "getSetCookie");
   }
   static {
-    fieldsIn = o =>
-      $isObject(o) && #fields in o && !($prelude.engineLeads() && $prelude.crossed(o)) ? o.#fields : undefined;
-    asInterface(this, fieldsIn);
+    isHeaders = o => $isObject(o) && #fields in o;
+    fieldsIn = o => ($isObject(o) && #fields in o ? o.#fields : undefined);
+    moveHeaders = (o, real) => (
+      (o.#fields.listing().isOutdated = true),
+      (o.#fields.movedWith = o),
+      (o.#fields = undefined),
+      real
+    );
+    Object.defineProperty(asBareInterface(this).prototype, "count", { configurable: false });
   }
 }
 const { entries } = Headers.prototype;
 hide(Headers.prototype, Symbol.iterator, entries);
+/** Those of a Headers of either tier, only to be read. Otherwise undefined. */
+const fieldsOf = o => fieldsIn(o) ?? (isHeaders(o) || $isEngineInstance(o, "Headers") ? fieldsOfEngine(o) : undefined);
+const headersOf = fields => new Headers(OURS, fields);
 
 $provide("Headers", Headers);
-module.exports = { Headers, Fields, nameOf, trimmed, fieldsFrom, fieldsIn, pairsOf };
+// prettier-ignore
+module.exports = { Headers, Fields, nameOf, trimmed, fieldsFrom, fieldsIn, fieldsOf, fieldsOfEngine, headersOf, moveHeaders, pairsOf, initOf };

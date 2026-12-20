@@ -1,9 +1,14 @@
 // Intrinsics for the classes of the web. Each test is set when its class is loaded, since there is no object of it before.
 
 var $hasBlobBrand;
+/** Undefined also for a form whose entries the engine has taken. */
+var $formEntriesOf;
+var $hasReadableBrand;
+/** Undefined also for a stream whose state the engine has taken. */
 var $readableStateOf;
 var $writableStateOf;
 var $hasTransformBrand;
+var $hasPortBrand;
 function $isEngineInstance(x, name) {
   return $prelude.isHost(x) && $prelude.engine("instanceof", x, $prelude.original(name));
 }
@@ -11,7 +16,7 @@ function $inheritsBlob(x) {
   return !!$hasBlobBrand?.(x) || $isEngineInstance(x, "Blob");
 }
 function $inheritsReadableStream(x) {
-  return !!$readableStateOf?.(x) || $isEngineInstance(x, "ReadableStream");
+  return !!$hasReadableBrand?.(x) || $isEngineInstance(x, "ReadableStream");
 }
 function $inheritsWritableStream(x) {
   return !!$writableStateOf?.(x) || $isEngineInstance(x, "WritableStream");

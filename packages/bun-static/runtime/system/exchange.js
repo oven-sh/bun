@@ -1,10 +1,21 @@
 // A request of fetch over HTTP/1.1, with its redirects. It follows src/http/lib.rs.
 
-const { nothing, joinBytes } = require("./interfaces");
-const { Headers, Fields, nameOf, trimmed } = require("./headers");
-const { Source, Lock, streamOf } = require("./readable");
-const { responseOf } = require("./bodies");
+const { joinBytes } = require("./interfaces");
+const { Fields, headersOf, nameOf, trimmed } = require("./headers");
+const { Source, DONE: SETTLED } = require("./readable");
+const { NATIVE_STREAM, DECODED_FROM } = require("./contents");
+const { NO_BODY, Body } = require("./body");
+const { receivedResponse, knownMethod } = require("./bodies");
 const { connect } = require("./sockets");
+const {
+  credentialsOf,
+  linesOf,
+  missingLines,
+  connectRequest,
+  cannotStartHead,
+  parseHead,
+  isExempt,
+} = require("./heads");
 
 const [MAX_HEAD, MAX_FIELDS, MAX_UNREAD, MAX_CHUNK, MAX_INLINE_COMPRESSION, MAX_WAITING] = [
   2 ** 20,
@@ -34,7 +45,11 @@ const CODINGS = {
 
 /** Hexadecimal, or -1. */
 const digitOf = c => (c >= 48 && c <= 57 ? c - 48 : (c | 32) >= 97 && (c | 32) <= 102 ? (c | 32) - 87 : -1);
-const isIdempotent = method => method !== "POST" && method !== "PATCH";
+/** Some servers send it twice. */
+const isLastChunk = (bytes, at) => bytes.length - at === 5 && bytes.toString("latin1", at) === "0\r\n\r\n";
+const isZlib = encoding => encoding === "gzip" || encoding === "deflate";
+const isIdempotent = method => ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "QUERY"].includes(method);
+const expectsBody = method => method !== "GET" && method !== "HEAD" && method !== "TRACE" && !!knownMethod(method);
 const portOf = url => +url.port || (url.port ? 0 : url.protocol === "https:" ? 443 : 80);
 /** As in Bun, it starts with one slash, even if a base that ends with one was joined to a path. */
 function targetOf({ href }) {
@@ -43,59 +58,6 @@ function targetOf({ href }) {
   return href.slice(at);
 }
 const tokensIn = (value = "") => value.toLowerCase().split(",").map(trimmed).filter(Boolean);
-function credentialsOf({ username, password }) {
-  const text = `${username}:${password}`;
-  if (text !== ":" && !/%(?![\da-f]{2})/i.test(text))
-    return `Basic ${Buffer.from(
-      text.replace(/%../g, x => String.fromCharCode(parseInt(x.slice(1), 16))),
-      "latin1",
-    ).toString("base64")}`;
-}
-function linesOf(fields, defaults) {
-  let text = "";
-  for (const { name, value } of fields.sorted()) text += `${name.spelling}: ${value}\r\n`;
-  return text + missingLines(fields, defaults);
-}
-function missingLines(fields, defaults) {
-  let text = "";
-  for (const name of Object.keys(defaults ?? {}))
-    if (defaults[name] && !fields.map.has(nameOf(name).key)) text += `${name}: ${defaults[name]}\r\n`;
-  return text;
-}
-
-/** A peer that has sent nonsense may never send the rest. This looks at the first line and at the latest input. */
-const cannotStartHead = text =>
-  /^.{7}(\D|.[^ ]|. +([^ \d]|\d{1,2}\D|\d{3}[^ \r\n]))/s.test(text.slice(0, 32)) ||
-  /[\0-\x08\v\f\x0e-\x1f\x7f]|\r[^\n]|\n(?![\w!#$%&'*+.^\x60|~-]+(:|$)|\r?$)/.test(text.slice(-4224));
-
-/** As src/dotenv/no_proxy.rs. */
-function isExempt(list, url) {
-  const bare = name => name.replace(/^\[(.*)\]$|\.$/, "$1");
-  const written = text => $sys.addressBytes(text)?.reduce((bits, byte) => bits + byte.toString(2).padStart(8, "0"), "");
-  const bitsOf = text => written(text)?.replace(/^0{80}1{16}/, "");
-  const host = bare(url.hostname);
-  const address = bitsOf(host);
-  return list
-    .toLowerCase()
-    .split(/[, \t\r\n]/)
-    .some(entry => {
-      const range = /^([^/]*)\/(\d+)$/.exec(entry);
-      if (range) {
-        const network = bitsOf(bare(range[1]));
-        const count = network && range[2] - written(bare(range[1])).length + network.length;
-        return (
-          count >= 0 &&
-          count <= network.length &&
-          network.length === address?.length &&
-          address.startsWith(network.slice(0, count))
-        );
-      }
-      const [, given = entry, port] = /^\[(.*?)\](?::(.*))?/.exec(entry) ?? /^([^:]*):([^:]*)$/.exec(entry) ?? [];
-      const name = given.replace(/^\*?\.|\.$/g, "");
-      if (!name || (port !== undefined && !(/^\d+$/.test(port) && +port === portOf(url)))) return false;
-      return entry === "*" || (address ? bitsOf(name) === address : `.${host}`.endsWith(`.${name}`));
-    });
-}
 
 /** The room of a long body that has been sent. It has often got old by then, so the next one would come long before it is collected. */
 let spare;
@@ -176,13 +138,13 @@ class Link {
   /** What arrives while a body waits for its reader. */
   missed;
   constructor(key, options) {
-    this.key = key;
+    [this.key, this.isUnix] = [key, !!options.path];
     const pass = name => value =>
       this.user
         ? this.user.hear(name, value)
         : this.missed
           ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
-          : this.close();
+          : (name === "data" && isLastChunk(value, 0)) || this.close();
     this.socket = connect(options, {
       open: pass("open"),
       data: pass("data"),
@@ -199,7 +161,9 @@ class Link {
     this.timer = setTimeout(closerOf(this), lifetime).unref();
     $sys.setContext(context);
     this.until = performance.now() + lifetime;
-    if (pool.idle.push(this) > pool.size) pool.idle[0].close();
+    if (pool.idle.push(this) <= pool.size) return;
+    const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
+    if (alike.length > (this.isUnix ? 2 : 1) * pool.size) alike[0].close();
   }
   #leave() {
     this.pool?.idle.splice(this.pool.idle.indexOf(this), 1);
@@ -210,11 +174,52 @@ class Link {
     if (performance.now() > this.until || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
     return (this.#leave(), this.socket.hold(true), this);
   }
-  close() {
-    (this.#leave(), links.delete(this), this.socket.close());
+  close(resets) {
+    (this.#leave(), links.delete(this), this.socket.close(resets));
   }
 }
 const closerOf = link => () => link.close();
+
+/** Connections with the same key can stand in for each other. */
+const keyOf = ({ url, unix }, tls, proxy, proxyLines = "") =>
+  JSON.stringify([
+    url.origin,
+    unix,
+    proxy?.origin,
+    proxyLines,
+    tls?.context.id,
+    tls?.servername,
+    tls?.rejectUnauthorized,
+    !tls?.checkServerIdentity,
+  ]);
+function proxyFor({ url, unix, proxies }) {
+  const named = !unix && (url.protocol === "https:" ? proxies.secure : proxies.plain);
+  return named && !isExempt(proxies.exceptions, url, portOf(url)) ? named : undefined;
+}
+/** Its "checkServerIdentity" returns the error to reject with, if any. */
+function withStrictCheck(tls, context) {
+  const check = tls.checkServerIdentity;
+  function checkServerIdentity(name, certificate) {
+    const verdict = ($sys.setContext(context), check(name, certificate));
+    return !verdict || ($isObject(verdict) && !(verdict instanceof Promise))
+      ? verdict
+      : $ERR_INVALID_RETURN_VALUE("undefined or an Error", "tls.checkServerIdentity", verdict);
+  }
+  return check ? { ...tls, checkServerIdentity } : tls;
+}
+function preconnect(plan) {
+  const { url, pool } = plan;
+  const tls = url.protocol === "https:" ? plan.tls() : null;
+  if (tls === undefined || proxyFor(plan)) return;
+  const link = new Link(keyOf(plan, tls), { host: url.hostname, port: portOf(url), tls });
+  const timer = setTimeout(closerOf(link), pool.lifetime).unref();
+  function hear(event) {
+    clearTimeout(timer);
+    event === "open" ? link.rest(pool, pool.lifetime) : link.close();
+  }
+  link.user = { hear: event => event === "drain" || hear(event), doze() {} };
+  link.socket.hold(false);
+}
 
 /** What a signal and a connection have of an exchange that only its stream keeps. */
 class Trace {
@@ -242,8 +247,34 @@ let waiting = 0;
 const queued = [];
 
 const [TUNNEL, HEAD, DATA, SIZE_LINE, END_OF_CHUNK, TRAILER, DONE] = [0, 1, 2, 3, 4, 5, 6];
+/** The feed of the stream of a response. */
+class Download {
+  /** Only the reader gets them. */
+  ownsChunks = true;
+  #exchange;
+  constructor(exchange) {
+    this.#exchange = exchange;
+  }
+  open(source) {
+    source.start();
+  }
+  cancel(reason) {
+    this.#exchange.fail(reason, true);
+  }
+  get sizeHint() {
+    const { received, left, isChunked } = this.#exchange;
+    return received + (isChunked || left === Infinity ? 0 : left);
+  }
+  lift() {
+    const { stage, failure, coding, plan, unread } = this.#exchange;
+    if (stage !== DONE || failure || coding || plan.signal?.aborted) return;
+    this.#exchange.unreadSize = 0;
+    return unread.length === 1 ? unread.pop() : joinBytes(unread.splice(0));
+  }
+}
 class Exchange {
   result = Promise.withResolvers();
+  context = $sys.context();
   link;
   stage = HEAD;
   /** An incomplete head or line. */
@@ -251,32 +282,38 @@ class Exchange {
   /** Of the body, as it was sent. */
   unread = [];
   unreadSize = 0;
+  received = 0;
   source;
   decoder;
   failure;
   /** What has the content, if that is for "leaveRoom". */
   room;
+  /** The body of the request, if it is a stream or a large file, and the Sink that is sending it. */
+  load;
+  upload;
   /** After a redirect. */
   firstURL;
   abort = () => this.fail(this.plan.signal.reason, true);
 
   constructor(plan) {
-    const { url, fields, body, signal, compression } = (this.plan = plan);
-    if (plan.streams) this.upload = new Lock(body.source);
-    else this.content = body.take();
+    const { url, fields, load, signal, compression } = (this.plan = plan);
+    this.streams = !!load?.source;
+    if (load?.source || load?.file) this.load = load;
+    [this.content, plan.load] = [load?.content];
     if (signal?.aborted) return void this.abort();
+    try {
+      if (this.streams) load.frameBy(fields, plan.upgrades);
+    } catch (error) {
+      return void this.fail(error);
+    }
     signal?.addEventListener("abort", this.abort, { $kResistStopPropagation: true });
-    if (url.href.includes("#")) url.hash = "";
-    const compresses = compression.encoding && this.content?.length && !fields.map.has("content-encoding");
+    const compresses = compression.encoding && this.content?.length && !fields.has("content-encoding");
     const staysText =
-      compresses &&
-      compression.encoding !== "zstd" &&
-      compression.level &&
-      this.content.length > MAX_INLINE_COMPRESSION;
+      compresses && isZlib(compression.encoding) && compression.level && this.content.length > MAX_INLINE_COMPRESSION;
     if (typeof this.content === "string" && !staysText)
       this.content = compresses ? Buffer.from(this.content) : this.encode(this.content);
     this.added = {
-      "Content-Type": body.type,
+      "Content-Type": load?.type,
       "Authorization": credentialsOf(url),
       "Content-Encoding": compresses && compression.encoding,
     };
@@ -296,14 +333,16 @@ class Exchange {
     const id =
       encoding === "zstd"
         ? $sys.codecOpen(10, new Int32Array(101).fill(-1).fill(level, 100), content.length)
-        : $sys.codecOpen(encoding === "gzip" ? 3 : 1, new Int32Array([15, level, 8, 0]));
+        : encoding === "br"
+          ? $sys.codecOpen(9, new Int32Array([-1, level]), -1)
+          : $sys.codecOpen(encoding === "gzip" ? 3 : 1, new Int32Array([15, level, 8, 0]));
     const finish = result => {
       $sys.codecClose(id);
       (this.content = result?.[0]) ? this.hear("turn") : this.fail(this.error("CompressionFailed"));
     };
     // Level 0 is only done in steps, and its output depends on the room for it.
     const room = Math.min(1.01 * content.length + 64, 2 ** 27);
-    const inSteps = () => finish([$sys.codecDrain(id, content, encoding === "zstd" ? 2 : FINISH, room, 2 ** 29)]);
+    const inSteps = () => finish([$sys.codecDrain(id, content, isZlib(encoding) ? FINISH : 2, room, 2 ** 29)]);
     // A number says that there is no thread.
     const takeWhole = made => (Array.isArray(made) ? finish(made) : inSteps());
     if (typeof content === "string") this.deflate(new Deflation(id, content), finish);
@@ -356,25 +395,16 @@ class Exchange {
     while (queued.length && waiting < MAX_WAITING) queued.shift().hear("turn");
   }
   connect(mayReuse) {
-    const { url, unix, proxies, pool, keepsAlive } = this.plan;
+    const [{ url, unix, proxies, pool }, { keepsAlive }] = [this.plan, this];
     const isSecure = url.protocol === "https:";
-    const named = !unix && (isSecure ? proxies.secure : proxies.plain);
-    const proxy = (this.proxy = named && !isExempt(proxies.exceptions, url) ? named : undefined);
+    const proxy = (this.proxy = proxyFor(this.plan));
     const peer = proxy ?? url;
     const tls = isSecure || peer.protocol === "https:" ? this.plan.tls() : null;
     if (tls === undefined) throw this.error("FailedToOpenSocket");
     this.proxyLines = proxy
       ? missingLines(proxies.fields, { "Proxy-Authorization": credentialsOf(proxy) }) + linesOf(proxies.fields)
       : "";
-    const key = JSON.stringify([
-      url.origin,
-      unix,
-      proxy?.origin,
-      this.proxyLines,
-      tls?.context.id,
-      tls?.servername,
-      tls?.rejectUnauthorized,
-    ]);
+    const key = keyOf(this.plan, tls, proxy, this.proxyLines);
     let link;
     for (let old; mayReuse && keepsAlive && !link && (old = pool.idle.findLast(other => other.key === key));)
       link = old.revive();
@@ -384,20 +414,23 @@ class Exchange {
       !!link,
       false,
     ];
-    const outer = peer.protocol !== "https:" ? undefined : proxy ? { ...tls, servername: "" } : tls;
+    const outer =
+      peer.protocol !== "https:"
+        ? undefined
+        : proxy
+          ? { ...tls, servername: "", checkServerIdentity: undefined }
+          : withStrictCheck(tls, this.context);
     (this.link = link ?? new Link(key, { host: peer.hostname, port: portOf(peer), path: unix, tls: outer })).user =
       this;
     if (link) this.open();
   }
   open() {
-    const { url, method, fields, keepsAlive, decompresses, proxies } = this.plan;
-    const { content, upload, link } = this;
+    const [{ url, method, fields, decompresses, proxies }, { keepsAlive }] = [this.plan, this];
+    const { content, load, link } = this;
     this.timer?.refresh();
-    if (this.stage === TUNNEL) {
-      const Host = `${url.hostname}:${portOf(url)}`;
-      const lines = missingLines(proxies.fields, { Host, "Proxy-Connection": "Keep-Alive" }) + this.proxyLines;
-      return link.socket.write(Buffer.from(`CONNECT ${Host} HTTP/1.1\r\n${lines}\r\n`, "latin1"));
-    }
+    if (!keepsAlive && !link.isUnix) $sys.socketKeepAlive(link.socket.fd, false, 0);
+    if (this.stage === TUNNEL)
+      return link.socket.write(connectRequest(`${url.hostname}:${portOf(url)}`, proxies.fields, this.proxyLines));
     const first =
       this.proxy && url.protocol === "http:"
         ? `${url.origin}${targetOf(url)} HTTP/1.1\r\nProxy-Connection: Keep-Alive\r\n${this.proxyLines}`
@@ -409,9 +442,10 @@ class Exchange {
       "Accept": "*/*",
       "Host": url.host,
       "Accept-Encoding": decompresses && "gzip, deflate, br, zstd",
-      "Transfer-Encoding": upload && "chunked",
-      "Content-Length":
-        !upload && (this.claimsEmpty || (method !== "GET" && method !== "HEAD")) && `${content?.length ?? 0}`,
+      "Transfer-Encoding": load && load.size === undefined && load.framing,
+      "Content-Length": load
+        ? load.size?.toFixed()
+        : (this.claimsEmpty || content?.length || expectsBody(method)) && `${content?.length ?? 0}`,
     });
     const head = Buffer.from(`${method} ${first}${lines}\r\n`, "latin1");
     const pieces = !content?.length
@@ -419,32 +453,27 @@ class Exchange {
       : content.length < 16384
         ? [Buffer.concat([head, content])]
         : [head, content];
-    this.isSent = false;
-    if (pieces.map(piece => link.socket.write(piece)).pop()) this.drain();
+    [this.isSent, this.hasBody] = [false, !!load || content?.length > 0];
+    const hasRoom = pieces.map(piece => link.socket.write(piece)).pop();
+    if (!load) return hasRoom && this.drain();
+    if (!this.plan.upgrades || !this.streams) this.startUpload();
+  }
+  startUpload() {
+    const { load, link } = this;
+    const end = hasRoom => ((this.upload = undefined), hasRoom && this.drain());
+    (this.upload = load.sinkTo(link.socket, end, error => this.fail(error))).begin();
   }
   drain() {
-    const { upload, link } = this;
     this.timer?.refresh();
-    if (this.stage === TUNNEL || this.isReading) return;
-    if (!upload) return void (this.isSent = true);
-    this.isReading = true;
-    const write = ({ value, done }) => {
-      if (((this.isReading = false), this.upload !== upload)) return;
-      const bytes = joinBytes(done ? ((this.upload = undefined), []) : [value]);
-      const framed = (done || bytes.length) && joinBytes([`${bytes.length.toString(16)}\r\n`, bytes, "\r\n"]);
-      if (!framed || link.socket.write(framed)) this.drain();
-    };
-    upload
-      .read()
-      .then(write)
-      .catch(error => this.upload === upload && this.fail(error));
+    if (this.upload) this.upload.resume();
+    else if (this.stage !== TUNNEL) this.isSent = true;
   }
 
   // Receiving
 
   data(bytes) {
     if (this.stage > HEAD) this.timer?.refresh();
-    const { link } = this;
+    const { link, unreadSize } = this;
     let at = 0;
     while (at < bytes.length && this.stage !== DONE && this.link === link)
       at =
@@ -453,7 +482,8 @@ class Exchange {
           : this.stage === DATA
             ? this.readData(bytes, at)
             : this.readUsualLine(bytes, at) || this.readLine(bytes, at);
-    if (this.stage === DONE) this.finish(at === bytes.length);
+    this.received += this.unreadSize - unreadSize;
+    if (this.stage === DONE) this.finish(at === bytes.length || isLastChunk(bytes, at));
     if (this.source) this.deliver();
     if (this.link?.user && this.unreadSize > MAX_UNREAD) (this.letGo(), link.socket.pause());
   }
@@ -489,34 +519,33 @@ class Exchange {
     const text = (this.text += bytes.toString("latin1", at, to));
     const from = Math.max(before - 2, 0);
     const end = /\n\r?\n/.exec(text.slice(from));
+    // If the connection ends after so little, the request is sent again.
+    if (this.isReused && isIdempotent(this.plan.method) && !end && text.length < 16) return to;
     if (!"HTTP/1.".startsWith(text.slice(0, 7))) throw this.error("Malformed_HTTP_Response");
     if (text.length > MAX_HEAD) throw this.error("ResponseHeadersTooLarge");
     if (!end && cannotStartHead(text)) throw this.error("Malformed_HTTP_Response");
     if (!end) return to;
-    const [first, ...lines] = text.slice(0, from + end.index + 1).split(/\r?\n/);
-    const [, minor, status, statusText = ""] =
-      /^HTTP\/1\.(\d) +([1-9]\d\d)(?: +(?! )([^\0-\x08\n-\x1f\x7f]*))?$/.exec(first) ?? [];
-    if (!status) throw this.error("Malformed_HTTP_Response");
-    if ((lines.pop(), lines.length > MAX_FIELDS)) throw this.error("ResponseHeadersTooLarge");
+    const parsed = parseHead(text.slice(0, from + end.index + 1));
+    if (!parsed) throw this.error("Malformed_HTTP_Response");
+    const { isOld, status, statusText, lines } = parsed;
+    if (lines.length > 2 * MAX_FIELDS) throw this.error("ResponseHeadersTooLarge");
     const fields = new Fields();
     let location;
-    for (const line of lines) {
-      const colon = line.indexOf(":");
-      const [name, value] = [colon > 0 && nameOf(line.slice(0, colon)), trimmed(line.slice(colon + 1))];
-      if (!name || /[\0-\x08\n-\x1f\x7f]/.test(line)) throw this.error("Malformed_HTTP_Response");
-      if (name.key === "content-length" && status[0] !== "1" && !/^0*\d{1,19}$/.test(value))
+    for (let n = 0; n < lines.length; n += 2) {
+      const [name, value] = [nameOf(lines[n]), lines[n + 1]];
+      if (name.key === "content-length" && status >= 200 && !/^0*\d{1,19}$/.test(value))
         throw this.error("InvalidContentLength");
       if (name.key === "location") location = value;
       fields.put(name, value, true);
     }
     const next = at + from + end.index + end[0].length - before;
     this.text = "";
-    if (status === "101" && this.stage === HEAD) throw this.error("UnrequestedUpgrade");
-    if (status[0] === "1" && status !== "101") return next;
+    if (status === 101 && this.stage === HEAD && !this.plan.upgrades) throw this.error("UnrequestedUpgrade");
+    if (status < 200 && status !== 101) return next;
     this.timer?.refresh();
     const head = {
-      isOld: minor === "0",
-      status: +status,
+      isOld,
+      status,
       statusText: /[^\0-\x7f]/.test(statusText) ? Buffer.from(statusText, "latin1").toString() : statusText,
       fields,
       location,
@@ -531,13 +560,16 @@ class Exchange {
         "ERR_PROXY_TUNNEL",
         `Proxy refused to open a tunnel: ${status} ${statusText}`,
       );
-      throw Object.assign(error, { status, statusText, headers: new Headers(fields) });
+      throw Object.assign(error, { status, statusText, headers: headersOf(fields) });
     }
     // Nothing that the proxy sends in the clear may be taken for the response.
     if (!isAlone) throw this.error("EPROTO");
     const tls = this.plan.tls();
     this.stage = HEAD;
-    this.link.socket.startTLS({ ...tls, servername: tls.servername || this.plan.url.hostname });
+    this.link.socket.startTLS({
+      ...withStrictCheck(tls, this.context),
+      servername: tls.servername || this.plan.url.hostname,
+    });
   }
   respond({ isOld, status, statusText, fields, location, isAlone }) {
     const { plan } = this;
@@ -549,17 +581,22 @@ class Exchange {
     if (framing.slice(0, framing.length - isChunked).some(name => !CODINGS[name] && name !== "identity"))
       throw this.error("UnsupportedTransferEncoding");
     const [isEmpty, isHead] = [status === 204 || status === 304, plan.method === "HEAD"];
-    this.left = isEmpty || isHead ? 0 : isChunked || !lengths.length ? Infinity : +lengths[0];
+    this.left = isEmpty || isHead ? 0 : isChunked || !lengths.length || status === 101 ? Infinity : +lengths[0];
     const isDoubtful =
       (status === 204 && lengths[0] > 0) ||
-      (fields.map.has("transfer-encoding") && !isHead && (isEmpty || lengths.length || isOld));
+      (fields.has("transfer-encoding") && !isHead && (isEmpty || lengths.length || isOld));
     const needsWord = isOld || (!isEmpty && !isChunked && !lengths.length);
     const closes =
-      isDoubtful || status === 407 || connection.includes("close") || (needsWord && !connection.includes("keep-alive"));
-    const offered = 1e3 * (/\btimeout *= *(\d+)/i.exec(fields.get("keep-alive"))?.[1] ?? Infinity);
+      isDoubtful ||
+      status === 407 ||
+      status === 101 ||
+      connection.includes("close") ||
+      (needsWord && !connection.includes("keep-alive"));
+    const timeouts = fields.get("keep-alive")?.match(/\btimeout *= *\d+/gi) ?? [];
+    const offered = timeouts.reduce((least, text) => Math.min(least, 1e3 * text.split("=")[1]), Infinity);
     const isLast = tokensIn(plan.fields.get("connection")).includes("close");
     this.lifetime =
-      closes || isLast || !plan.keepsAlive ? 0 : Math.min(Math.max(offered - 2e3, offered / 2), plan.pool.lifetime);
+      closes || isLast || !this.keepsAlive ? 0 : Math.min(Math.max(offered - 2e3, offered / 2), plan.pool.lifetime);
 
     if ([301, 302, 303, 307, 308].includes(status)) {
       if (plan.redirect === "error") throw this.error("UnexpectedRedirect");
@@ -571,29 +608,40 @@ class Exchange {
       : [];
     this.coding = codings.length === 1 && CODINGS[codings[0]];
     if (this.room && this.isSent) leaveRoom(this.room);
-    this.content = this.room = plan.body = undefined;
+    this.content = this.room = undefined;
+    const feed = new Download(this);
     this.source = new Source(
-      async () => this.deliver(),
-      async reason => this.fail(reason, true),
+      () => (this.deliver(true), SETTLED),
+      reason => feed.cancel(reason),
       0,
-    ).start();
-    if (this.coding) this.source.decoded = codings[0].replace("x-", "");
+    );
+    this.source.feed = feed;
+    this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => this.link?.socket.hold(!!this.upload);
-    const facts = { status, statusText, url: plan.url.href, redirected: !!this.firstURL };
     const hasBody = !isEmpty && !isHead && status !== 205;
-    this.result = this.result.resolve(responseOf(facts, fields, hasBody ? streamOf(this.source) : undefined));
+    this.result = this.result.resolve(
+      receivedResponse(
+        status,
+        statusText,
+        fields,
+        hasBody ? Body.ofSource(this.source) : NO_BODY,
+        plan.url.href,
+        !!this.firstURL,
+      ),
+    );
     this.endTurn();
+    if (status === 101 && this.streams) this.startUpload();
   }
   follow(status, location, isClean) {
     const { plan } = this;
-    if (plan.streams && status !== 303)
+    if (this.streams && status !== 303)
       throw new TypeError("Request body is a ReadableStream and cannot be replayed for this redirect");
     const url = URL.parse(Buffer.from(location, "latin1").toString(), plan.url.href);
     if (!url || !/^https?:$/.test(url.protocol))
       throw this.error(url ? "UnsupportedRedirectProtocol" : "RedirectURLInvalid");
     const drop = (...names) => names.forEach(name => (plan.fields.remove(name.toLowerCase()), delete this.added[name]));
     if (status === 303 ? plan.method !== "GET" && plan.method !== "HEAD" : status < 303 && plan.method === "POST") {
-      [plan.method, plan.streams, this.content] = ["GET", false];
+      [plan.method, this.streams, this.content, this.load] = ["GET", false];
       drop("Content-Encoding", "Content-Language", "Content-Location", "Content-Type");
     }
     if (url.origin !== plan.url.origin)
@@ -668,8 +716,10 @@ class Exchange {
     return end;
   }
   /** Gives a waiting reader all that has arrived. */
-  deliver() {
+  deliver(isAsked) {
     const { source, link } = this;
+    // The signal can still fail the next read.
+    const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
     if (this.stage === DONE && source.accepts() && this.plan.signal?.aborted) return this.abort();
     try {
       while (source.lock?.requests.length && (this.unreadSize || this.decoder?.hasMore)) {
@@ -689,9 +739,14 @@ class Exchange {
     if (this.stage === DONE) {
       if (this.failure) return this.fail(this.failure.error, true);
       if (this.isCutShort && this.decoder?.isFinished === false) return this.fail(this.error("ECONNRESET"), true);
+      if (endsLater && !source.lock?.requests.length) return;
       return (this.decoder?.close(), source.close());
     }
     if (link?.missed) this.wake();
+  }
+  /** What one request's callback has approved is not for others. */
+  get keepsAlive() {
+    return this.plan.keepsAlive && !(this.plan.hasOwnCheck && this.plan.url.protocol === "https:");
   }
   watchTime() {
     const expire = () => this.fail(new (require("./signals").DOMException)("The operation timed out.", "TimeoutError"));
@@ -705,7 +760,7 @@ class Exchange {
 
   close(cause) {
     const { stage, plan } = this;
-    if (stage === HEAD && this.isReused && !plan.streams && isIdempotent(plan.method))
+    if (stage === HEAD && this.isReused && !this.streams && isIdempotent(plan.method))
       return (this.release(false), this.connect(false));
     if (cause?.code === "EPROTO") throw this.error("EPROTO");
     this.isCutShort = stage === TRAILER || (stage === DATA && (!!cause || !this.isSent));
@@ -727,15 +782,18 @@ class Exchange {
       throw this.error(code, `${code}: ${text}`, { syscall: "connect" });
     }
     if (cause?.stage !== "tls" || cause.syscall || code === "ECONNRESET") throw this.error("ECONNRESET");
-    if (code === "ERR_TLS_CERT_ALTNAME_INVALID") throw this.error(code);
+    if (code === "ERR_TLS_CERT_ALTNAME_INVALID") throw Object.hasOwn(cause, "cause") ? cause.cause : this.error(code);
     if (!code || /^(ERR_|E[A-Z]+$)/.test(code)) throw this.error("EPROTO");
     throw Object.assign(this.error(code, message), { cause: this.error(code, message, undefined, Error) });
   }
   release(isClean, reason) {
     const { link, upload } = this;
-    this.link = this.upload = this.isReading = undefined;
-    isClean && this.isSent && this.lifetime ? link?.rest(this.plan.pool, this.lifetime) : link?.close();
-    upload?.source.cancel(reason).catch(nothing);
+    this.link = this.upload = undefined;
+    // A proxy that has stopped reading notices the end at once, but a reset only when it writes.
+    const isTunnel = this.proxy && this.plan.url.protocol === "https:";
+    if (this.failure && this.plan.signal?.aborted && this.hasBody && this.isSent && !isTunnel) link?.socket.end();
+    isClean && this.isSent && this.lifetime ? link?.rest(this.plan.pool, this.lifetime) : link?.close(!!this.failure);
+    upload ? upload.abort(reason) : this.load?.cancel(reason);
   }
   finish(isClean, reason) {
     this.stage = DONE;
@@ -754,4 +812,4 @@ class Exchange {
   }
 }
 
-module.exports = { exchange: plan => new Exchange(plan).result.promise };
+module.exports = { exchange: plan => new Exchange(plan).result.promise, preconnect };

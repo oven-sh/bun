@@ -1,6 +1,6 @@
 // The handle that a request and its response share. It follows NodeHTTPResponse.rs, NodeHTTP.cpp and HttpResponse.h of bun-uws.
 
-const [CLOSED, COMPLETED, ENDED, IN_LISTENER, CURRENT, HOLDS, THREW] = [1, 2, 4, 8, 16, 64, 256];
+const [CLOSED, COMPLETED, ENDED, IN_LISTENER, CURRENT, PENDING, HOLDS, THREW] = [1, 2, 4, 8, 16, 32, 64, 256];
 const DONE = CLOSED | COMPLETED | ENDED;
 const [NO_BODY, BODY_PENDING, BODY_DONE, BODY_ABORTED] = [0, 2, 4, 8];
 const [PLAIN, READ_PARSED] = [0, 3];
@@ -34,6 +34,17 @@ function currentDateLine() {
   if (second !== dateSecond)
     [dateSecond, dateLine] = [second, `Date: ${toUTCString.call(new Time(second * 1000))}\r\n`];
   return dateLine;
+}
+
+const [MAX_KEYS, MAX_KEY_LENGTH] = [256, 64];
+const recentKeys = new Map();
+/** The name in lower case, as an object lists it. Such a string is a faster key than a new one. */
+function keyOfField(name) {
+  let key = recentKeys.get(name);
+  if (key || name.length > MAX_KEY_LENGTH) return key ?? name.toLowerCase();
+  if (recentKeys.size === MAX_KEYS) recentKeys.clear();
+  [key] = Object.keys({ [name.toLowerCase()]: 0 });
+  return (recentKeys.set(name, key), key);
 }
 
 function dataOf(chunk, encoding) {
@@ -90,9 +101,16 @@ class NodeHTTPResponse {
   /** As on_node_http_request. The listener returns this in the place of a promise, and calls "settle". */
   dispatch(context, listener) {
     this.#flags |= IN_LISTENER;
-    const returned = guarded(context, () => (this.#isAwaited = !!listener()));
-    this.#flags &= ~IN_LISTENER;
-    if (!returned) this.#afterThrow();
+    const outer = $sys.context();
+    let hasThrown = false;
+    try {
+      ($sys.setContext(context), (this.#isAwaited = !!listener()));
+    } catch (error) {
+      // The response is ended even if the process is.
+      ($prelude.reportAndGoOn(error), (hasThrown = true));
+    }
+    ($sys.setContext(outer), (this.#flags &= ~IN_LISTENER));
+    if (hasThrown) this.#afterThrow();
     if (!this.#isAwaited) this.#stopUnreadBody();
     $prelude.runJobs();
   }
@@ -213,7 +231,7 @@ class NodeHTTPResponse {
     const [fields, headers] = [this.#fields, {}];
     if (!fields?.length) return;
     for (let n = 0; n < fields.length; n += 2) {
-      const name = fields[n].toLowerCase();
+      const name = keyOfField(fields[n]);
       if (name in headers || name === "set-cookie") return;
       headers[name] = fields[n + 1];
     }
@@ -227,7 +245,8 @@ class NodeHTTPResponse {
   // The response
 
   get flags() {
-    return this.#flags & DONE || !this.#connection?.isClosing ? this.#flags : this.#flags | CLOSED;
+    const flags = this.#flags & (CLOSED | COMPLETED) ? this.#flags : this.#flags | PENDING;
+    return flags & DONE || !this.#connection?.isClosing ? flags : flags | CLOSED;
   }
   get finished() {
     return !!(this.#flags & COMPLETED);
@@ -305,7 +324,7 @@ class NodeHTTPResponse {
       );
   }
   /** Returns the number of bytes, or less than 0 if they wait. */
-  #send(data, strictLength, isEnd) {
+  #send(data, strictLength, isEnd, isFirst) {
     if (this.#flags & (COMPLETED | ENDED)) throw codedError("ERR_STREAM_WRITE_AFTER_END", "Stream already ended");
     if (this.flags & CLOSED) return isEnd ? undefined : 0;
     this.#checkLength(data, strictLength, isEnd);
@@ -319,7 +338,7 @@ class NodeHTTPResponse {
     if (this.#flags & HOLDS) return -length - 1;
     this.#connection.countWritten(length);
     if (isEnd) return this.#finish() ? length : -length - 1;
-    this.#connection.uncorkSoon(!!head);
+    this.#connection.uncorkSoon(isFirst);
     return this.#connection.unsent ? -(length || 1) : length;
   }
   /** Returns whether everything has been sent. */
@@ -340,7 +359,7 @@ class NodeHTTPResponse {
     const data = dataOf(chunk, encoding);
     if (this.#flags & (CLOSED | COMPLETED)) throw codedError("ERR_STREAM_ALREADY_FINISHED", "Stream is already ended");
     (this.#checkLength(data, strictLength, isEnd), this.writeHead(code, message, fields, bits, seconds));
-    return this.#send(data, undefined, isEnd);
+    return this.#send(data, undefined, isEnd, true);
   }
   writeHeadAndWrite(code, message, fields, chunk, encoding, _, strictLength, bits, seconds) {
     return this.#sendFirst(code, message, fields, chunk, encoding, strictLength, bits, seconds, false);
@@ -370,5 +389,7 @@ class NodeHTTPResponse {
     (connection.pauseBody(false), this.onClosed(), connection.finishResponse(true), this.#complete(0));
   }
 }
+// Bun's class has none, and the constructors of the program's requests are given the handle.
+delete NodeHTTPResponse.prototype.constructor;
 
 module.exports = { NodeHTTPResponse, guarded };

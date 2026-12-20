@@ -1,449 +1,603 @@
-// Blob, Request and Response. Whatever has a part of the engine, such as a FormData, is made there.
+// Request and Response, as src/runtime/webcore/Request.rs and Response.rs. Once the engine has seen one, it has its body and its headers.
+// Spelled: \b(Request|Response)\b
 
+// prettier-ignore
+const { OURS, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
+const { Fields, nameOf, fieldsFrom, fieldsIn, fieldsOfEngine, headersOf, moveHeaders, initOf } = require("./headers");
+const { DECODED, DECODED_FROM, NO_TYPE, typeOfHeader, isString } = require("./contents");
 const {
-  IN_ENGINE,
-  constructInEngine,
-  asInterface,
-  codedTypeError,
-  isDictionary,
-  viewOf,
-  withOwnProperties,
-  joinBytes,
-  joinText,
-} = require("./interfaces");
-const { Headers, fieldsFrom, fieldsIn, pairsOf } = require("./headers");
+  NULL,
+  EMPTY,
+  TEXT,
+  BYTES,
+  BLOB,
+  STREAM,
+  USED,
+  FAILED,
+  NO_BODY,
+  Body,
+  bodyFrom,
+  isBodyForEngine,
+} = require("./body");
 
-const TEXT = "text/plain;charset=utf-8";
-function streamOfContent(content) {
-  const { Source, streamOf } = require("./readable");
-  const source = new Source(undefined, async () => {}, 0);
-  if (content.length) source.enqueue(joinBytes([content]));
-  if (decodedBlobs) source.decoded = decodedBlobs.get(content.buffer);
-  return (source.close(), streamOf(source));
+const CONTENT_TYPE = { key: "content-type", spelling: "Content-Type", isKnown: true };
+function withType(fields, type) {
+  if (type && !fields.has("content-type")) fields.put(CONTENT_TYPE, type, false);
+  return fields;
 }
-/** Unlike a body, it heeds the mark of UTF-16. */
-const textOfBlob = bytes =>
-  bytes.length > 2 && bytes[0] === 0xff && bytes[1] === 0xfe
-    ? Buffer.from(bytes).toString("utf16le", 2)
-    : joinText([bytes]);
-function jsonOf(text) {
-  if (!text) throw new SyntaxError("Unexpected end of JSON input");
-  return JSON.parse(text);
-}
-const isOfEngine = x => $prelude.isHost(x) || ($isObject(x) && $prelude.canCross(x));
-
-// Blob
-
-/** Undefined unless all parts are in memory. */
-function bytesOfParts(parts = []) {
-  if (!Array.isArray(parts)) return;
-  const chunks = [];
-  for (let n = 0; n < parts.length; n++) {
-    const x = parts[n];
-    if ((chunks[n] = typeof x === "string" ? x : (bytesInBlob(x) ?? viewOf(x))) === undefined) return;
-  }
-  return joinBytes(chunks);
-}
-const printable = (given = "") => (/[^ -~]/.test(given) ? "" : given);
-const typeOf = given => printable(given).toLowerCase();
-function makeRealBlob() {
-  const [bytes, type] = [bytesInBlob(this), printable(this.type)];
-  if (type === type.toLowerCase()) return constructInEngine(Blob, Blob, [[bytes], { type }]);
-  // Only a type from a header keeps its case, as the boundary of a form has to.
-  return $inEngine("Bun.peek")(
-    constructInEngine(Response, Response, [bytes, { headers: { "content-type": type } }]).blob(),
-  );
-}
-let bytesInBlob, blobOf;
-class Blob {
-  #bytes;
-  #type;
-  constructor(parts = undefined, options) {
-    const { type = "", endings } = $optionsIn(options ?? {});
-    if (
-      !isDictionary(options) ||
-      typeof type !== "string" ||
-      endings !== undefined ||
-      !(this.#bytes = bytesOfParts(parts))
-    )
-      return constructInEngine(Blob, new.target, [parts, options]);
-    this.#type = typeOf(type);
-    $prelude.crossesAs(this, makeRealBlob);
-  }
-  async arrayBuffer() {
-    return this.#bytes.slice().buffer;
-  }
-  async bytes() {
-    return this.#bytes.slice();
-  }
-  async json() {
-    return jsonOf(textOfBlob(this.#bytes));
-  }
-  get lastModified() {
-    return IN_ENGINE;
-  }
-  get size() {
-    return this.#bytes.length;
-  }
-  slice(from = 0, to = this.#bytes.length, type) {
-    if (!Number.isInteger(from) || !Number.isInteger(to) || (type !== undefined && typeof type !== "string"))
-      return IN_ENGINE;
-    return blobOf(this.#bytes.subarray(from, to), typeOf(type));
-  }
-  stream(size = undefined) {
-    return size === undefined ? streamOfContent(this.#bytes) : IN_ENGINE;
-  }
-  async text() {
-    return textOfBlob(this.#bytes);
-  }
-  get type() {
-    return this.#type;
-  }
-  static {
-    bytesInBlob = $hasBlobBrand = o => ($isObject(o) && #bytes in o ? o.#bytes : undefined);
-    blobOf = (bytes, type, blob = new Blob()) => (([blob.#bytes, blob.#type] = [bytes, type]), blob);
-    asInterface(this, bytesInBlob, "delete", "exists", "formData", "image", "stat", "unlink", "write", "writer");
-  }
+/** New ones for the option "headers". Undefined if there are none. */
+function fieldsOfOption(given) {
+  // This throws.
+  if (!$isObject(given)) constructInEngine(Response, Response, [null, { headers: given }]);
+  const fields = fieldsFrom(given);
+  return fields.count ? fields : undefined;
 }
 
-// Bodies
-
-let decodedBlobs;
-const noteDecoded = (bytes, { source }) => (
-  source?.decoded && (decodedBlobs ??= new WeakMap()).set(bytes.buffer, source.decoded),
-  bytes
-);
-const codingIn = value => value.toLowerCase().replace(/\bidentity\b|\bx-|[\s,]/g, "");
-const alreadyUsed = message => codedTypeError("ERR_BODY_ALREADY_USED", message);
-class Body {
-  isTaken = false;
-  /** The engine's version of the message has the same stream. */
-  isShared = false;
-  /** The content is a string or bytes. Once there is a stream, that has it. */
-  constructor(content, type, stream) {
-    [this.content, this.type, this.stream] = [content, type, stream];
+/** What both classes have. */
+class Message {
+  body;
+  /** Undefined while there are none, and nothing has asked for them. */
+  fields;
+  headers;
+  method = "GET";
+  /** The engine's object. */
+  real;
+  constructor(body, fields) {
+    this.body = body;
+    this.fields = fields;
   }
-  get source() {
-    return this.stream && $readableStateOf(this.stream);
+  get usualType() {
+    return this.body.type;
   }
-  get isUsed() {
-    return this.isTaken || !!this.source?.isDisturbed;
+  ensureFields() {
+    return (this.fields ??= withType(new Fields(), this.usualType));
   }
-  get isUsable() {
-    return !this.isUsed && !this.source?.lock;
+  /** Only to be read. */
+  currentFields() {
+    if (!this.real || this.headers) return this.fields?.current();
+    return fieldsOfEngine(this.real.headers);
   }
-  /** Bun does not pass on the encoding of what fetch has decoded. */
-  describedBy(pairs) {
-    const coding = this.source?.decoded ?? decodedBlobs?.get(this.content?.buffer);
-    const isDecoded =
-      coding && pairs.some(([name, value]) => /^content-encoding$/i.test(name) && codingIn(value) === coding);
-    return isDecoded ? pairs.filter(([name]) => !/^content-(encoding|length)$/i.test(name)) : pairs;
+  get contentType() {
+    return this.currentFields()?.get("content-type") ?? this.body.type;
   }
-  asStream() {
-    if (!this.stream && this.content !== undefined) {
-      this.stream = streamOfContent(this.content);
-      if (this.isTaken) require("./readable").chunksOf(this.source, true);
+  read(how) {
+    const { body } = this;
+    const refusal = body.refusal();
+    if (refusal) return refusal;
+    const { type } = body;
+    body.lift();
+    const header = (how === "blob" || how === "formData") && this.contentType;
+    if (how === "formData") {
+      const form = require("./forms").formOfBody(body, header);
+      // A body of another type is left as it is.
+      if (type && !body.type) this.fields ??= withType(new Fields(), type);
+      return form;
     }
-    return this.stream ?? null;
+    if (type) this.ensureFields();
+    return body.read(how, header ? typeOfHeader(header) : NO_TYPE);
   }
-  /** Returns the content. */
-  take() {
-    const { content } = this;
-    if (content === undefined) return "";
-    [this.content, this.isTaken] = ["", true];
-    if (this.stream) require("./readable").chunksOf(this.source, true);
-    return content;
+  /** Makes the engine's object with the function, which takes the body and the headers. */
+  move(o, make) {
+    const { body, fields, headers } = this;
+    const [{ kind, isDisturbed }, isHeld] = [body, !body.isUsable];
+    const file = !fields && !isHeld && body.movableFile;
+    if (file) {
+      // A server treats a file differently once there are headers.
+      const real = (this.real = make(require("./blobs").realBlobOf(file.part)));
+      file.feed.makeReal = () => real.body;
+      if (body.stream) $prelude.engine("list", body.stream);
+      return withOwnProperties(real, o);
+    }
+    // The engine takes no stream that is in use, and none has a type.
+    const pairs = kind === STREAM && body.type ? initOf(this.ensureFields()) : fields && initOf(fields);
+    const { stream, type } = body;
+    const real = (this.real =
+      isHeld && stream && !body.isForeign
+        ? require("./readable").whileUnclaimed(
+            stream,
+            () => make(stream, pairs),
+            () => usedUp(make("", pairs)),
+          )
+        : isHeld || isDisturbed
+          ? usedUp(make("", pairs))
+          : make(contentForEngine(body), pairs));
+    if (fields && type && !fields.has("content-type")) real.headers.delete("content-type");
+    // The engine has a copy, and the two objects may be collected much later.
+    if (kind === TEXT || kind === BYTES || kind === BLOB)
+      this.body = Object.assign(new Body(USED), { mime: body.mime });
+    // The engine then keeps showing this stream, even after it has taken its content.
+    if (stream) Reflect.get(real, "body");
+    if (fieldsIn(headers))
+      ($prelude.crossesAs(headers, () => moveHeaders(headers, real.headers)), $prelude.engine("list", headers));
+    return withOwnProperties(real, o);
   }
-  async consume(convert) {
-    if (this.isUsed) throw alreadyUsed("Body already used");
-    if (this.isShared && this.isUsable) this.isShared = false;
-    return convert(this.stream ? await require("./readable").chunksOf(this.source, true) : [this.take()]);
+}
+const usedUp = real => (real.text(), real);
+function contentForEngine(body) {
+  const { kind, content } = body;
+  if (kind === STREAM || kind === FAILED) return body.asStream();
+  return kind === EMPTY ? "" : kind === BLOB ? require("./blobs").realBlobOf(content) : content;
+}
+
+function addBodyMembers(C, stateOf) {
+  const { name, prototype } = C;
+  /** Undefined unless the body is here. */
+  function ownState(o) {
+    const state = stateOf(o);
+    return state?.real ? undefined : state;
   }
-  clone() {
-    if (!this.isUsable) throw alreadyUsed("Body is disturbed or locked");
-    const copy = new Body(this.content, this.type);
-    const file = this.source?.file;
-    if (this.stream) [this.stream, copy.stream] = require("./readable").tee(this.source);
-    if (file) this.source.file = copy.source.file = file;
-    return copy;
-  }
-}
-const headerOfType = type =>
-  /^(text\/(plain|html|css|javascript)|application\/(json|javascript))$/.test(type)
-    ? type.replace("application/java", "text/java") + ";charset=utf-8"
-    : type;
-/** Undefined if the engine has to take it. */
-function bodyFrom(x) {
-  if (x == null) return new Body();
-  if (!$isObject(x)) return new Body(`${x}`.toWellFormed());
-  if (viewOf(x)) return new Body(joinBytes([x]));
-  if (bytesInBlob(x)) return new Body(bytesInBlob(x), headerOfType(printable(x.type)));
-  if (x instanceof URLSearchParams) return new Body(`${x}`, "application/x-www-form-urlencoded;charset=UTF-8");
-  const isIterable = !isOfEngine(x) && typeof x[Symbol.asyncIterator] === "function" && x._readableState;
-  const body = new Body(undefined, undefined, isIterable ? streamOfNodeStream(x) : $readableStateOf?.(x) && x);
-  if (!body.isUsable) throw new TypeError("Body object should not be disturbed or locked");
-  if (body.stream) return body;
-}
-const streamOfNodeStream = stream =>
-  require("./readable").ReadableStream.from(
-    (async function* () {
-      for await (const chunk of stream) yield joinBytes([chunk]);
-    })(),
-  );
-function headersFor(fields, { type }) {
-  if (type && !fields.map.has("content-type")) fields.add("content-type", type);
-  return new Headers(fields);
-}
-/** The engine gets the headers, and a copy of the content. A stream stays here. */
-function makeReal(o, state, make) {
-  const { headers, body } = state;
-  const fields = fieldsIn(headers);
-  // A reader of the engine only locks the stream here once it reads.
-  const isUsable = body.isUsable && !body.stream?.locked;
-  const pairs = fields && (state.status && isUsable ? body.describedBy(pairsOf(fields)) : pairsOf(fields));
-  const real = make(isUsable ? (body.stream ?? body.content) : "", pairs ?? headers);
-  if (!isUsable) real.text();
-  // Reading the headers of the engine's object is not free of effects, so that waits for their next use.
-  if (fields && state.hasLentHeaders)
-    ($prelude.crossesAs(headers, () => real.headers), $prelude.engine("list", headers));
-  [state.hasMoved, body.isShared] = [!body.stream, isUsable && !!body.stream];
-  state.hasMovedHeaders = !state.hasLentHeaders;
-  return withOwnProperties(real, o);
-}
-/** A clone leaves the original with another stream. Only the engine can give its version one. */
-const hasMoved = (o, state) =>
-  (state.hasMoved ||= state.body.isShared && $prelude.crossed(o).body !== state.body.stream);
-function cloneOfShared(o, body) {
-  const { sourceOf, streamOf } = require("./readable");
-  const source = sourceOf($prelude.crossed(o).clone().body);
-  return ((source.decoded = body.source.decoded), new Body(undefined, body.type, streamOf(source)));
-}
-function withBody(C, stateOf) {
-  const using = (o, f) => (hasMoved(o, stateOf(o)) ? IN_ENGINE : f(stateOf(o).body));
-  const consume = (o, convert) => using(o, body => body.consume(convert));
+  const read = (o, how) => ownState(o)?.read(how) ?? callInEngine(name, how, o, []);
   const members = {
     arrayBuffer() {
-      return consume(this, chunks => joinBytes(chunks).buffer);
+      return read(this, "arrayBuffer");
     },
     blob() {
-      return consume(this, chunks =>
-        blobOf(
-          noteDecoded(joinBytes(chunks), stateOf(this).body),
-          headerOfType(this.headers.get("content-type")) ??
-            (stateOf(this).body.isTaken && chunks[0].length ? TEXT : ""),
-        ),
-      );
+      return read(this, "blob");
     },
     get body() {
-      return using(this, body => body.asStream());
+      const state = ownState(this);
+      return state ? state.body.asStream() : readInEngine(name, "body", this);
     },
     get bodyUsed() {
-      return using(this, body => body.isUsed);
+      return ownState(this)?.body.isDisturbed ?? readInEngine(name, "bodyUsed", this);
     },
     bytes() {
-      return consume(this, joinBytes);
+      return read(this, "bytes");
     },
-    clone() {
-      const state = stateOf(this);
-      const fields = !state.hasMoved && !state.hasMovedHeaders ? fieldsIn(state.headers) : undefined;
-      const { body } = state;
-      if (state.hasMoved && !body.isShared) return IN_ENGINE;
-      const copy = new State(
-        state,
-        body.isShared && (hasMoved(this, state) || body.isUsable) ? cloneOfShared(this, body) : body.clone(),
-        new Headers(fields?.copy() ?? [...this.headers].map(pair => [...pair])),
-      );
-      return new C(copy);
+    clone(_) {
+      const state = ownState(this);
+      if (!state) return callInEngine(name, "clone", this, []);
+      return (state.body.checkUsable(), new C(OURS, state.clone(state.body.clone())));
+    },
+    formData() {
+      return read(this, "formData");
     },
     get headers() {
       const state = stateOf(this);
-      return state.hasMovedHeaders ? IN_ENGINE : ((state.hasLentHeaders = true), state.headers);
+      if (state?.headers) return state.headers;
+      return state && !state.real
+        ? (state.headers = headersOf(state.ensureFields()))
+        : readInEngine(name, "headers", this);
     },
     json() {
-      return consume(this, chunks => jsonOf(joinText(chunks)));
+      return read(this, "json");
     },
     text() {
-      return consume(this, joinText);
+      return read(this, "text");
+    },
+    textStream() {
+      const state = ownState(this);
+      if (!state) return callInEngine(name, "textStream", this, []);
+      state.body.checkUsable();
+      if (state.body.type) state.ensureFields();
+      return state.body.textStream();
     },
   };
-  Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(members));
-  return asInterface(C, stateOf, "formData", "textStream");
+  const all = { ...Object.getOwnPropertyDescriptors(prototype), ...Object.getOwnPropertyDescriptors(members) };
+  for (const key of Object.keys(all).sort())
+    if (key !== "constructor") (delete prototype[key], Object.defineProperty(prototype, key, all[key]));
+  return asBareInterface(C);
 }
-class State {
-  constructor(facts, body, headers) {
-    Object.assign(this, facts, { body, headers, hasMoved: false, hasLentHeaders: false, hasMovedHeaders: false });
-  }
+/** The state of an object that is neither of a subclass nor changed, which Bun copies without asking it. */
+function pristineState(o) {
+  const state = stateOfResponse(o) ?? stateOfRequest(o);
+  if (!state || state.real) return;
+  const C = state instanceof Reply ? Response : state.Class;
+  return Object.getPrototypeOf(o) === C.prototype && !Reflect.ownKeys(o).length ? state : undefined;
 }
 
 // Response
 
-const isStatus = n => Number.isInteger(n) && (n === 101 || (n >= 200 && n <= 599));
-function responseState(body, init) {
-  if (!body || !isDictionary(init)) return;
-  const { headers, status = 200, statusText = "" } = $optionsIn(init ?? {});
-  const fields =
-    isStatus(status) && typeof statusText === "string" && !/[^\t -~\x80-\xff]/.test(statusText) && fieldsFrom(headers);
-  if (fields) return new State({ status, statusText, url: "", redirected: false }, body, headersFor(fields, body));
+class Reply extends Message {
+  status = 200;
+  statusText = "";
+  url = "";
+  redirected = false;
+  /** Only an answer of the engine has one. */
+  get head() {
+    return undefined;
+  }
+  withInit(body) {
+    const out = new Reply(body, this.currentFields()?.copy());
+    [out.status, out.statusText, out.method] = [this.status, this.statusText, this.method];
+    return out;
+  }
+  clone(body) {
+    const out = this.withInit(body);
+    return (([out.url, out.redirected] = [this.url, this.redirected]), out);
+  }
+  /** Removes what describes the encoded bytes of a body that "fetch" has decoded. */
+  dropEncoding() {
+    const { body } = this;
+    const decoded = DECODED & (body.kind <= EMPTY || body.kind === USED ? this.fields?.facts : body.facts);
+    const header = decoded && this.fields?.get("content-encoding");
+    if (!header) return;
+    const codings = header
+      .toLowerCase()
+      .split(/[ \t]*,[ \t]*/)
+      .filter(name => name && name !== "identity");
+    if (codings.length !== 1 || DECODED_FROM[codings[0]] !== decoded) return;
+    const { fields } = this;
+    (fields.withdraw("content-encoding"), fields.withdraw("content-length"));
+    const range = this.status === 206 && /^bytes 0-(\d+)\/(\d+)$/.exec(fields.get("content-range"));
+    if (range && +range[1] === range[2] - 1)
+      (fields.withdraw("content-range"), ([this.status, this.statusText] = [200, ""]));
+  }
+}
+const isStatus = n => n === 101 || (n >= 200 && n <= 599);
+function validStatus(given) {
+  const n = Math.trunc(typeof given === "bigint" ? Number(given) : +given) || 0;
+  if (isStatus(n)) return n;
+  const text = Math.abs(n) < 2 ** 63 ? n.toFixed() : n > 0 ? "9223372036854775807" : "-9223372036854775808";
+  throw new RangeError(`The status provided (${text}) must be 101 or in the range of [200, 599]`);
+}
+/** Without a body, for an object with the options. */
+function replyFrom(init, usualStatus) {
+  const other = pristineState(init);
+  if (other instanceof Reply) return other.withInit(NO_BODY);
+  const reply = new Reply(NO_BODY, other?.copyOfFields());
+  reply.status = usualStatus;
+  if (other) return ((reply.method = knownMethod(other.method) ?? "GET"), reply);
+  const given = $optionsIn(init);
+  const { headers } = given;
+  if (headers !== undefined) reply.fields = fieldsOfOption(headers);
+  const { status } = given;
+  if (status !== undefined) reply.status = validStatus(status);
+  reply.statusText = `${given.statusText ?? ""}`;
+  const { method } = given;
+  if (method != null) reply.method = knownMethod(`${method}`) ?? "GET";
+  return reply;
+}
+function newReply(content, init) {
+  if (init == null) return new Reply(bodyFrom(content));
+  const reply = replyFrom(init, 200);
+  const body = (reply.body = bodyFrom(content));
+  if (reply.fields) return (withType(reply.fields, body.type), reply);
+  const mime = (stateOfResponse(init) ?? stateOfRequest(init))?.body.mime;
+  if (mime?.header && !body.type)
+    body.kind === STREAM ? (body.mime = mime) : (reply.fields = withType(new Fields(), mime.header));
+  return reply;
+}
+const isRedirect = n => n === 301 || n === 302 || n === 303 || n === 307 || n === 308;
+function checkRedirect(status) {
+  if (isRedirect(status)) return status;
+  throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
 }
 function makeRealResponse() {
-  const { status, statusText } = stateOfResponse(this);
-  return makeReal(this, stateOfResponse(this), (body, headers) =>
-    constructInEngine(Response, Response, [body, { status: isStatus(status) ? status : 500, statusText, headers }]),
-  );
+  const state = stateOfResponse(this);
+  if (state.real) return state.real;
+  const { status, statusText, method, url, redirected } = state;
+  const { facts, sizeHint } = state.body;
+  return state.move(this, (body, headers) => {
+    const real = newInEngine("Response", body, { __proto__: null, statusText, headers, method });
+    return amended(real, status, url, redirected, state.fields?.facts, facts, sizeHint);
+  });
 }
-/** The file that a response of the engine was made of, for serve.js. */
-let files;
-function noteFile(response, body) {
-  if (body instanceof Blob && !bytesInBlob(body)) (files ??= new WeakMap()).set(response, body);
-  return response;
-}
-const fileIn = response => files?.get(response);
+const { stringify } = JSON;
 let stateOfResponse;
 class Response {
   #state;
   constructor(body = undefined, init) {
-    if (!(this.#state = body instanceof State ? body : responseState(bodyFrom(body), init)))
-      return noteFile(constructInEngine(Response, new.target, [body, init]), body);
+    if (body === OURS) this.#state = init;
+    else if (isBodyForEngine(body) || (init != null && !$isObject(init)))
+      return constructInEngine(Response, new.target, [body, init]);
+    else this.#state = newReply(body, init);
     $prelude.crossesAs(this, makeRealResponse);
   }
   static error() {
-    return $inEngine("Response.error")();
+    const reply = new Reply(NO_BODY);
+    return ((reply.status = 0), new Response(OURS, reply));
   }
-  static json(...args) {
-    const text = typeof args[0] === "bigint" ? undefined : JSON.stringify(args[0]);
-    const state = text && responseState(new Body(text, "application/json;charset=utf-8"), args[1]);
-    return state ? new Response(state) : $inEngine("Response.json")(...args);
+  static json(value = undefined, init) {
+    if (typeof value === "bigint" && typeof value.toJSON !== "function")
+      throw new TypeError("Do not know how to serialize a BigInt");
+    const text = arguments.length ? stringify(value) : "";
+    if (text === undefined) throw new TypeError("Value is not JSON serializable");
+    const reply = $isObject(init) ? replyFrom(init, 200) : new Reply();
+    if (typeof init === "number") reply.status = Math.min(Math.max(Math.trunc(init) || 0, 0), 65535);
+    reply.body = bodyFrom(text);
+    withType((reply.fields ??= new Fields()), "application/json;charset=utf-8");
+    return new Response(OURS, reply);
   }
-  static redirect(...args) {
-    return $inEngine("Response.redirect")(...args);
+  static redirect(url = undefined, init) {
+    const text = arguments.length ? `${url}` : "";
+    const reply = $isObject(init) ? replyFrom(init, 302) : new Reply(NO_BODY);
+    if (typeof init === "number") reply.status = checkRedirect(Math.trunc(init));
+    else if (!$isObject(init)) reply.status = typeof init === "string" && isRedirect(init | 0) ? init | 0 : 302;
+    else if (reply.status !== 200) checkRedirect(reply.status);
+    reply.ensureFields().add("Location", hrefOf(text) ?? text, false);
+    return new Response(OURS, reply);
   }
   get ok() {
-    return this.#state.status >= 200 && this.#state.status < 300;
+    const state = stateOfResponse(this);
+    return state ? state.status >= 200 && state.status < 300 : readInEngine("Response", "ok", this);
   }
   get redirected() {
-    return this.#state.redirected;
+    return stateOfResponse(this)?.redirected ?? readInEngine("Response", "redirected", this);
   }
   get status() {
-    return this.#state.status;
+    return stateOfResponse(this)?.status ?? readInEngine("Response", "status", this);
   }
   get statusText() {
-    return this.#state.statusText;
+    return stateOfResponse(this)?.statusText ?? readInEngine("Response", "statusText", this);
   }
   get type() {
-    return this.#state.url ? "basic" : "default";
+    const state = stateOfResponse(this);
+    return !state ? readInEngine("Response", "type", this) : !state.status ? "error" : state.url ? "basic" : "default";
   }
   get url() {
-    return this.#state.url;
+    return stateOfResponse(this)?.url ?? readInEngine("Response", "url", this);
   }
   static {
-    withBody(this, (stateOfResponse = o => ($isObject(o) && #state in o ? o.#state : undefined)));
+    stateOfResponse = o => ($isObject(o) && #state in o ? o.#state : undefined);
+    listStatics(addBodyMembers(this, stateOfResponse), "error", "json", "redirect");
   }
 }
-const responseOf = (facts, fields, stream) =>
-  new Response(new State(facts, new Body(undefined, undefined, stream), new Headers(fields)));
+/** What a client has read. */
+function receivedResponse(status, statusText, fields, body, url, redirected) {
+  const reply = new Reply(body, fields);
+  [reply.status, reply.statusText, reply.url, reply.redirected] = [status, statusText, url, redirected];
+  return new Response(OURS, reply);
+}
+/** What a server is to send: "status", "statusText", "fields" and "body". Undefined for what is no Response. */
+function answerOf(response) {
+  const state = stateOfResponse(response);
+  if (state ? state.real || state.body.isForeign : $isEngineInstance(response, "Response"))
+    return require("./enginebodies").answerOfEngine(response);
+  if (!state) return;
+  const { body } = state;
+  const reply = state.fields?.movedWith ? state.withInit(body) : state;
+  (reply.dropEncoding(), body.lift());
+  if (body.kind === STREAM && body.type) reply.ensureFields();
+  return reply;
+}
 
 // Request
 
-const METHOD = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|get|head|post|put|patch|delete|options)$/;
-const isOneOf = (x, choices) => typeof x === "string" && choices.split(" ").includes(x);
-/** What the constructor and fetch both read. The body may still be that of the input. Undefined if the engine has to do that. */
-function requestParts(input, given) {
-  const [first, second] = [stateOfRequest?.(input), stateOfRequest?.(given)];
-  if (first ? second || $prelude.crossed(input) : typeof input !== "string" && !(input instanceof URL)) return;
-  const [base, init] = second && !$prelude.crossed(given) ? [second] : [first, given];
-  if (!isDictionary(init) || (isOfEngine(init) && "bodyUsed" in init)) return;
-  const url = URL.parse(first?.url ?? `${input}`);
-  const {
-    method: verb,
-    redirect = base?.redirect ?? "follow",
-    signal = base?.signal,
-    body: content,
-    headers = base?.headers,
-  } = $optionsIn(init ?? {});
-  const method = verb || base?.method || "GET";
-  if (!url || typeof method !== "string" || !METHOD.test(method) || !isOneOf(redirect, "follow manual error")) return;
-  if (signal != null && !(signal instanceof AbortSignal)) return;
-  const body = content === undefined && base ? base.body : bodyFrom(content);
-  // An iterator could not be read again.
-  const fields = body?.isUsable && typeof headers?.next !== "function" && fieldsFrom(headers);
-  if (fields) return { base, url, method: method.toUpperCase(), redirect, signal, body, fields };
+const METHODS =
+  " ACL BIND CHECKOUT CONNECT COPY DELETE GET HEAD LINK LOCK M-SEARCH MERGE MKACTIVITY MKADDRESSBOOK MKCALENDAR MKCOL MOVE NOTIFY OPTIONS PATCH POST PROPFIND PROPPATCH PURGE PUT QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE TRACE UNBIND UNLINK UNLOCK UNSUBSCRIBE ";
+/** As src/http_types/Method.rs, which takes them in upper or in lower case. */
+function knownMethod(text) {
+  if (text === "GET" || text === "POST") return text;
+  const upper = /^([A-Z-]+|[a-z-]+)$/.test(text) && text.toUpperCase();
+  if (upper && METHODS.includes(` ${upper} `)) return upper;
+}
+function methodFrom(given) {
+  const text = `${given}`;
+  const known = knownMethod(text);
+  if (known || !isString(given)) return known ?? "GET";
+  if (/^(connect|trace|track)$/i.test(text)) throw new TypeError(`'${text}' HTTP method is unsupported.`);
+  return /^(delete|get|head|options|post|put)$/i.test(text) ? text.toUpperCase() : nameOf(text) ? text : "GET";
+}
+/** Undefined if it is not valid. */
+const hrefOf = text => URL.parse(text)?.href;
+
+class Query extends Message {
+  #url;
+  #signal;
+  redirect = "follow";
+  cache = "default";
+  mode = "cors";
+  /** What a server has read. It has "url()" and "signal()", what Fields needs, and perhaps "afterCrossing(real, request)". */
+  arrival;
+  Class = Request;
+  constructor(body, fields, url, signal) {
+    super(body, fields);
+    this.#url = url;
+    this.#signal = signal;
+  }
+  get url() {
+    return (this.#url ??= this.arrival.url());
+  }
+  /** Undefined unless it was given one or has been asked for it. */
+  get signal() {
+    return (this.#signal ??= this.arrival?.signal());
+  }
+  ensureSignal() {
+    return this.signal ?? (this.#signal = new AbortController().signal);
+  }
+  get usualType() {
+    return this.body.type || this.body.typeOfFeed;
+  }
+  copyOfFields() {
+    const fields = this.currentFields();
+    return fields?.count ? fields.copy() : undefined;
+  }
+  clone(body, url = this.url) {
+    const out = new Query(body, this.copyOfFields(), url, this.signal);
+    [out.method, out.redirect, out.cache, out.mode] = [this.method, this.redirect, this.cache, this.mode];
+    return out;
+  }
+}
+const CHOICES = {
+  redirect: ["follow", "manual", "error"],
+  cache: ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"],
+  mode: ["cors", "no-cors", "same-origin", "navigate"],
+};
+function choiceOf(key, value) {
+  if (value == null) return;
+  return CHOICES[key].includes(value)
+    ? value
+    : constructInEngine(Request, Request, ["http://localhost/", { [key]: value }])[key];
+}
+/** Whether it is a Request or a Response whose body the engine has. */
+function isMessageOfEngine(o) {
+  if (!$isObject(o)) return false;
+  if ($prelude.isHost(o)) return $isEngineInstance(o, "Request") || $isEngineInstance(o, "Response");
+  return !!(stateOfRequest(o) ?? stateOfResponse(o))?.real;
+}
+/** An argument that has options. Each method gives undefined if it does not have that one. */
+class Options {
+  constructor(object, isInput) {
+    this.object = object;
+    this.isInput = isInput;
+    this.state = pristineState(object);
+    this.given = $optionsIn(object);
+  }
+  /** Null if it is for the engine. */
+  body() {
+    const own = this.state?.body;
+    if (own && own.kind !== NULL && own.kind !== USED) return own.clone();
+    const { body } = this.given;
+    if (body === undefined) return;
+    if ($inheritsReadableStream(body) && this.given.keepalive) throw new TypeError("keepalive");
+    return isBodyForEngine(body) ? null : bodyFrom(body);
+  }
+  url() {
+    const { url } = this.given;
+    if (url !== undefined) return `${url}`;
+    const { toString } = this.isInput && this.object;
+    if (this.isInput && typeof toString === "function" && toString !== Object.prototype.toString)
+      return `${this.object}`;
+  }
+  /** False for none. */
+  signal() {
+    const { signal } = this.given;
+    if (signal === undefined || signal instanceof AbortSignal) return signal;
+    if (signal === null) return false;
+    throw new TypeError("Failed to construct 'Request': signal is not of type AbortSignal.");
+  }
+  /** False for none. */
+  fields() {
+    const { state } = this;
+    if (state) return (state instanceof Query ? state.copyOfFields() : state.currentFields()?.copy()) ?? false;
+    const { headers } = this.given;
+    if (headers !== undefined) return fieldsOfOption(headers) ?? false;
+  }
+  method() {
+    const { state } = this;
+    if (state) return state instanceof Query || this.isInput ? state.method : undefined;
+    const { method } = this.given;
+    if (method !== undefined) return methodFrom(method);
+  }
+  choice(key) {
+    return this.state instanceof Query ? this.state[key] : choiceOf(key, this.given[key]);
+  }
+}
+/** Undefined if the engine has to make it. */
+function newQuery(input, init) {
+  const isAddress = isString(input) || input instanceof URL;
+  if (!(isAddress || $isObject(input)) || isMessageOfEngine(input) || isMessageOfEngine(init)) return;
+  const address = isAddress ? `${input}` : "";
+  const first = $isObject(init) ? new Options(init, false) : undefined;
+  const second = isAddress ? undefined : new Options(input, true);
+  const only = first && second ? undefined : (first ?? second)?.state;
+  if (only instanceof Query) return only.clone(only.body.clone(), address || only.url);
+  let body = first?.body();
+  if (body === undefined) body = second?.body();
+  if (body === null) return;
+  const text = address || first?.url() || second?.url();
+  const signal = (first?.signal() ?? second?.signal()) || undefined;
+  const fields = (first?.fields() ?? second?.fields()) || undefined;
+  const url = text && hrefOf(text);
+  const query = new Query(body ?? NO_BODY, fields, url, signal);
+  query.method = first?.method() ?? second?.method() ?? "GET";
+  query.redirect = first?.choice("redirect") ?? second?.choice("redirect") ?? "follow";
+  query.cache = first?.choice("cache") ?? second?.choice("cache") ?? "default";
+  query.mode = first?.choice("mode") ?? second?.choice("mode") ?? "cors";
+  if (!text) throw new TypeError("Failed to construct 'Request': url is required.");
+  if (!url) throw codedTypeError("ERR_INVALID_URL", `Failed to construct 'Request': Invalid URL "${text}"`);
+  if (fields) withType(fields, query.body.type);
+  return query;
 }
 function makeRealRequest() {
-  const { url: given, method, redirect, signal, cache, mode } = stateOfRequest(this);
-  // A server may have got no host.
-  const url = URL.canParse(given) ? given : "http://localhost/";
-  return makeReal(this, stateOfRequest(this), (body, headers) =>
-    constructInEngine(requestClass(), requestClass(), [url, { method, redirect, signal, cache, mode, body, headers }]),
+  const state = stateOfRequest(this);
+  if (state.real) return state.real;
+  const { url, method, redirect, signal, cache, mode, arrival } = state;
+  const real = state.move(this, (body, headers) => {
+    const make = (...args) => newInEngine("Request", ...args);
+    const options = { __proto__: null, method, redirect, signal, cache, mode, body, headers };
+    // A server may have got no host. An address is not checked if all else is from another request.
+    return hrefOf(url) === url ? make(url, options) : make(url, make("http://localhost/", options));
+  });
+  return (arrival?.afterCrossing?.(real, this), real);
+}
+const constantOf = (o, key, value) => (stateOfRequest(o) ? value : readInEngine("Request", key, o));
+let stateOfRequest;
+class Request {
+  #state;
+  constructor(input = undefined, init) {
+    if (!(this.#state = input === OURS ? init : newQuery(input, init)))
+      return constructInEngine(Request, new.target, [input, init]);
+    $prelude.crossesAs(this, makeRealRequest);
+  }
+  get cache() {
+    return stateOfRequest(this)?.cache ?? readInEngine("Request", "cache", this);
+  }
+  get credentials() {
+    return constantOf(this, "credentials", "include");
+  }
+  get destination() {
+    return constantOf(this, "destination", "");
+  }
+  get integrity() {
+    return constantOf(this, "integrity", "");
+  }
+  get method() {
+    return stateOfRequest(this)?.method ?? readInEngine("Request", "method", this);
+  }
+  get mode() {
+    return stateOfRequest(this)?.mode ?? readInEngine("Request", "mode", this);
+  }
+  get redirect() {
+    return stateOfRequest(this)?.redirect ?? readInEngine("Request", "redirect", this);
+  }
+  get referrer() {
+    return constantOf(this, "referrer", stateOfRequest(this)?.currentFields()?.get("referrer") ?? "");
+  }
+  get referrerPolicy() {
+    return constantOf(this, "referrerPolicy", "");
+  }
+  get signal() {
+    return stateOfRequest(this)?.ensureSignal() ?? readInEngine("Request", "signal", this);
+  }
+  get url() {
+    return stateOfRequest(this)?.url ?? readInEngine("Request", "url", this);
+  }
+  static {
+    stateOfRequest = o => ($isObject(o) && #state in o ? o.#state : undefined);
+    addBodyMembers(this, stateOfRequest);
+  }
+}
+/** What a server has read. The content is undefined, an Inflow, or bytes that it gives away. */
+function receivedRequest(arrival, method, content, C = Request) {
+  const body = !content ? NO_BODY : content instanceof Uint8Array ? new Body(BYTES, content) : Body.ofInflow(content);
+  const query = new Query(body, new Fields(arrival));
+  query.method = method;
+  query.arrival = arrival;
+  query.Class = C;
+  return new C(OURS, query);
+}
+/** As "clone", for a subclass of a server. Undefined if the engine has the body. */
+function cloneAs(request, C) {
+  const state = stateOfRequest(request);
+  if (!state || state.real) return;
+  state.body.checkUsable();
+  const query = state.clone(state.body.clone());
+  return ((query.Class = C), new C(OURS, query));
+}
+/** With an address that is not checked. */
+const requestWithAnyURL = (url, init) => new Request(url, new Request("http://localhost/", init));
+function setURLOfResponse(response, url) {
+  const state = stateOfResponse(response);
+  if (state) state.url = url;
+  if (state ? !state.real : !$isEngineInstance(response, "Response")) return;
+  amended(
+    response,
+    readInEngine("Response", "status", response),
+    url,
+    readInEngine("Response", "redirected", response),
   );
 }
-let stateOfRequest, madeRequestClass;
-const requestClass = () =>
-  (madeRequestClass ??= class Request {
-    #state;
-    constructor(input = undefined, init) {
-      if (input instanceof State) return ((this.#state = input), $prelude.crossesAs(this, makeRealRequest));
-      const { base, url, method, redirect, signal, body, fields } = requestParts(input, init) ?? {};
-      const { cache = base?.cache ?? "default", mode = base?.mode ?? "cors" } = $optionsIn(init ?? {});
-      const isUsual =
-        isOneOf(cache, "default no-store reload no-cache force-cache only-if-cached") &&
-        isOneOf(mode, "cors no-cors same-origin navigate");
-      if (!url || !isUsual || (body.stream && init?.keepalive))
-        return constructInEngine(Request, new.target, [...arguments]);
-      const own = body === base?.body ? body.clone() : body;
-      this.#state = new State({ url: url.href, method, redirect, signal, cache, mode }, own, headersFor(fields, own));
-      $prelude.crossesAs(this, makeRealRequest);
-    }
-    get signal() {
-      return (this.#state.signal ??= new AbortController().signal);
-    }
-    static {
-      for (const key of "cache credentials destination integrity method mode redirect referrer referrerPolicy url".split(
-        " ",
-      ))
-        Object.defineProperty(this.prototype, key, {
-          get() {
-            if (key === "referrer") return this.headers.get("referrer") ?? "";
-            return this.#state[key] ?? (key === "credentials" ? "include" : "");
-          },
-          configurable: true,
-        });
-      withBody(this, (stateOfRequest = o => ($isObject(o) && #state in o ? o.#state : undefined)));
-    }
-  });
+const arrivalOf = request => stateOfRequest(request)?.arrival;
+/** Undefined unless it is a static Request or Response that has its body here. */
+function bodyOf(o) {
+  const state = stateOfResponse(o) ?? stateOfRequest(o);
+  return state?.real ? undefined : state?.body;
+}
 
-$provide("Blob", Blob);
-$provide("node:buffer.Blob", Blob);
-$provideLazily("Request", requestClass);
+$provide("Request", Request);
 $provide("Response", Response);
-/** What a server has read. Names and values alternate. */
-function receivedRequest(facts, lines, stream) {
-  const headers = new Headers();
-  for (let n = 0; n < lines.length; n += 2) headers.append(lines[n], lines[n + 1]);
-  const usual = { redirect: "follow", cache: "default", mode: "cors" };
-  return new (requestClass())(new State({ ...usual, ...facts }, new Body(undefined, undefined, stream), headers));
-}
-/** Bun copies the file itself if a body is its unread stream. Streaming would empty a file that is written to itself. */
-function writeWith(data, write) {
-  const body = (stateOfResponse(data) ?? stateOfRequest?.(data))?.body;
-  const file = body?.source?.file && body.isUsable && !body.isShared && !body.stream.locked && body.source.file();
-  // Invalid arguments throw here, and leave the body unused.
-  const result = write(file || data);
-  if (file)
-    body.stream
-      .getReader()
-      .cancel()
-      .catch(() => {});
-  return result;
-}
-module.exports = {
-  writeWith,
-  Blob,
-  Response,
-  textOfBlob,
-  bytesInBlob,
-  responseOf,
-  requestParts,
-  receivedRequest,
-  stateOfResponse,
-  fileIn,
-};
+// prettier-ignore
+module.exports = { NULL, EMPTY, TEXT, BYTES, BLOB, STREAM, USED, FAILED, Request, Response, stateOfRequest, stateOfResponse, pristineState, isMessageOfEngine,
+  receivedRequest, receivedResponse, cloneAs, requestWithAnyURL, setURLOfResponse, arrivalOf, answerOf, bodyOf, knownMethod, methodFrom, choiceOf, fieldsOfOption };

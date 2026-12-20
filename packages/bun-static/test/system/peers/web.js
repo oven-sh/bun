@@ -30,6 +30,10 @@ async function answer(socket, head, body, uses) {
     return socket.pipe(connect(+target.split(":")[1], "127.0.0.1").on("error", () => {})).pipe(socket);
   }
   const [path, query] = target.split("?");
+  if (path === "/upgrade") {
+    socket.removeAllListeners("data").write(`HTTP/1.1 101 Switching\r\nUpgrade: echo\r\n\r\n${head}`);
+    return socket.pipe(socket);
+  }
   if (path === "/closed") return send(await onClose);
   if (path === "/fresh") return uses > 1 ? socket.destroy() : send("fresh");
   if (path === "/coded" || path === "/cut")
@@ -38,9 +42,12 @@ async function answer(socket, head, body, uses) {
       `Content-Encoding: ${query === "raw" ? "deflate" : query}\r\n`,
     );
   if (path !== "/raw") {
-    const decode = { gzip: zlib.gunzipSync, deflate: zlib.inflateSync, zstd: zlib.zstdDecompressSync }[
-      /^content-encoding: (\w+)/im.exec(head)?.[1]
-    ];
+    const decode = {
+      gzip: zlib.gunzipSync,
+      deflate: zlib.inflateSync,
+      zstd: zlib.zstdDecompressSync,
+      br: zlib.brotliDecompressSync,
+    }[/^content-encoding: (\w+)/im.exec(head)?.[1]];
     if (decode) [head, body] = [head.replace(/Length: \d+/, ""), `${decode(Buffer.from(body, "latin1"))}`];
     if (/chunked/.test(head)) body = body.replace(/[\da-f]+\r\n(.*)\r\n/g, "$1");
     return send(JSON.stringify([uses, ...tunnels.splice(0), head, body.length, body.slice(0, 40)]));

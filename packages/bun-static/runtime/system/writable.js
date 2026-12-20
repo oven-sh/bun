@@ -1,4 +1,5 @@
 // WritableStream, TransformStream and pipes, by the steps of the standard.
+// Spelled: (Writable|Transform|coder)Stream|QueuingStrategy
 
 const {
   nothing,
@@ -6,13 +7,24 @@ const {
   asInterface,
   invalidState,
   isDictionary,
-  viewOf,
-  joinBytes,
-  codedTypeError,
+  inspectsAs,
+  encodeText,
   IN_ENGINE,
 } = require("./interfaces");
-const { OPEN, CLOSED, ERRORED, upon, promiseOf, algorithm, areCallbacks, strategyOf, refusal } = require("./readable");
-const { Outcome, Queue, Source, Lock, streamOf } = require("./readable");
+const {
+  OPEN,
+  CLOSED,
+  ERRORED,
+  DONE,
+  upon,
+  promiseOf,
+  algorithm,
+  areCallbacks,
+  strategyOf,
+  refusal,
+  linked,
+} = require("./readable");
+const { Outcome, Queue, Source, Lock, streamOf, openFeed } = require("./readable");
 
 const ERRORING = 3;
 const END = {};
@@ -23,13 +35,14 @@ class Sink {
   pen;
   queue = new Queue();
   ending = new Outcome();
-  aborter = new AbortController();
+  #aborter;
   writes = [];
   closing;
   aborting;
   /** The write or the close that the sink is working on. */
   current;
   hasStarted = false;
+  onErroringInWrite;
   constructor(write, close, abort, { limit, size }) {
     [this.onWrite, this.onClose, this.onAbort, this.limit, this.size] = [write, close, abort, limit, size];
     this.isFull = limit <= 0;
@@ -41,6 +54,9 @@ class Sink {
       error => ((this.hasStarted = true), this.#rejected(error)),
     );
     return this;
+  }
+  get aborter() {
+    return (this.#aborter ??= new AbortController());
   }
   hasEnded() {
     return this.state === CLOSED || this.state === ERRORED;
@@ -80,6 +96,7 @@ class Sink {
     if (this.state !== OPEN) return;
     [this.state, this.error] = [ERRORING, error];
     if (this.pen) this.pen.ready = this.pen.ready.settle(() => error);
+    if (this.current && this.current !== this.closing) this.onErroringInWrite?.();
     this.#advance();
   }
   #finishErroring() {
@@ -159,16 +176,23 @@ class Pen {
 }
 
 /** Undefined if the engine has the destination, or has to word an error. */
-function pipe(source, destination, options) {
+function pipe(source, destination, options, throwsAtOnce) {
   const sink = $writableStateOf(destination);
   if (!sink || !isDictionary(options)) return;
   const { preventAbort, preventCancel, preventClose, signal } = options ?? {};
   if (signal !== undefined && !(signal instanceof AbortSignal)) return;
-  if (source.lock || sink.pen) throw invalidState(`The ${source.lock ? "Readable" : "Writable"}Stream is locked`);
+  if (source.isLocked || sink.pen)
+    throw invalidState(`The ${source.isLocked ? "Readable" : "Writable"}Stream is locked`);
+  try {
+    if (source.feed) openFeed(source);
+  } catch (error) {
+    // The stream has it too.
+    if (throwsAtOnce) throw error;
+  }
   const isAborted = signal?.aborted;
   const [lock, pen, result] = [new Lock(source), new Pen(sink), Promise.withResolvers()];
   source.isDisturbed = true;
-  let [isEnding, written] = [false, Promise.resolve()];
+  let [isEnding, isReading, written] = [false, false, DONE];
   function finish(...errors) {
     (pen.release(), lock.release(), signal?.removeEventListener("abort", abort));
     errors.length ? result.reject(errors[0]) : result.resolve();
@@ -205,15 +229,30 @@ function pipe(source, destination, options) {
   else if (sink.closing || sink.state === CLOSED)
     sinkFailed(new TypeError("The destination WritableStream closed before all of the data could be piped to it"));
   (upon(lock.closed.promise, sourceClosed, sourceFailed), upon(pen.closed.promise, undefined, sinkFailed));
-  function resolve({ value, done }) {
-    if (done) return;
-    written = upon(Promise.resolve(), () => {
-      const promise = pen.sink && upon(sink.write(value), undefined, nothing);
-      return (step(), promise);
-    });
+  const hasRoom = () => !isEnding && sink.state === OPEN && sink.limit > sink.queue.total;
+  function write(chunk) {
+    if (!pen.sink) return;
+    const promise = upon(sink.write(chunk), undefined, nothing);
+    while (hasRoom() && !isReading && source.queue.items.length) {
+      const next = source.takeChunk();
+      if (pen.sink) written = upon(sink.write(next), undefined, nothing);
+    }
+    return promise;
   }
-  const read = () => void (isEnding || source.read({ resolve, reject: nothing }));
-  const step = () => void (isEnding || upon(pen.ready.promise, read, nothing));
+  const request = {
+    resolve({ value, done }) {
+      isReading = false;
+      if (done) return linked(sourceClosed);
+      written = upon(DONE, () => write(value));
+      if (!isEnding) upon(pen.ready.promise, step, nothing);
+    },
+    reject: error => linked(() => pen.sink && source.state === ERRORED && sourceFailed(error)),
+  };
+  function step() {
+    if (isEnding || isReading || sink.state !== OPEN) return;
+    if (hasRoom()) ((isReading = true), source.read(request));
+    else if (pen.ready.isPending) upon(pen.ready.promise, step, nothing);
+  }
   return (step(), result.promise);
 }
 
@@ -247,7 +286,7 @@ class WritableStream {
       algorithm(abort, given),
       strategy,
     );
-    const controller = new WritableStreamDefaultController(this.#sink);
+    const controller = new WritableStreamDefaultController(this.#sink, this);
     $prelude.crossesAs(this, makeRealStream);
     this.#sink.start(start && Reflect.apply(start, given, [controller]));
   }
@@ -265,13 +304,22 @@ class WritableStream {
   }
   static {
     asInterface(this, ($writableStateOf = o => ($isObject(o) && #sink in o ? o.#sink : undefined)));
+    inspectsAs(
+      this,
+      o =>
+        $writableStateOf(o) && {
+          locked: o.locked,
+          state: ["writable", "closed", "errored", "erroring"][o.#sink.state],
+        },
+    );
   }
 }
 class WritableStreamDefaultController {
   #sink;
-  constructor(sink = undefined) {
+  #stream;
+  constructor(sink = undefined, stream) {
     if (!(sink instanceof Sink)) return constructInEngine(WritableStreamDefaultController, new.target, []);
-    this.#sink = sink;
+    [this.#sink, this.#stream] = [sink, stream];
   }
   get signal() {
     return this.#sink.aborter.signal;
@@ -281,15 +329,17 @@ class WritableStreamDefaultController {
   }
   static {
     asInterface(this, o => $isObject(o) && #sink in o);
+    inspectsAs(this, o => $isObject(o) && #sink in o && { stream: o.#stream });
   }
 }
 const UNBOUND = "Writer is not bound to a WritableStream";
 class WritableStreamDefaultWriter {
   #pen;
+  #stream;
   constructor(stream) {
     const sink = $writableStateOf(stream);
     if (!sink) return constructInEngine(WritableStreamDefaultWriter, new.target, [stream]);
-    this.#pen = new Pen(sink);
+    [this.#pen, this.#stream] = [new Pen(sink), stream];
   }
   get closed() {
     return this.#pen.closed.promise;
@@ -309,19 +359,31 @@ class WritableStreamDefaultWriter {
     return this.#pen.sink?.close() ?? refusal(UNBOUND);
   }
   releaseLock() {
-    this.#pen.release();
+    this.#stream = this.#pen.release();
   }
   write(chunk = undefined) {
     return this.#pen.sink?.write(chunk) ?? refusal(UNBOUND);
   }
   static {
     asInterface(this, o => $isObject(o) && #pen in o);
+    inspectsAs(
+      this,
+      o =>
+        $isObject(o) &&
+        #pen in o && {
+          stream: o.#stream,
+          close: o.closed,
+          ready: o.ready,
+          desiredSize: o.#stream ? o.desiredSize : null,
+        },
+    );
   }
 }
 
 class Transformer {
   /** While the readable side has enough. */
   blocked = Promise.withResolvers();
+  stream;
   constructor(given, { cancel, flush, start, transform }, inward = { limit: 1 }, outward = { limit: 0 }) {
     const [started, controller] = [Promise.withResolvers(), new TransformStreamDefaultController(this)];
     const onChunk = algorithm(transform ?? (chunk => this.enqueue(chunk)), given);
@@ -363,20 +425,25 @@ class Transformer {
       inward,
     ).start(started.promise));
     const source = (this.source = new Source(
-      () => (this.#unblock(), (this.pulled = Promise.withResolvers()).promise),
-      reason =>
+      () => (this.#unblock(), (this.pulled = Promise.withResolvers()), this.proceed(), this.pulled.promise),
+      reason => (
+        this.abandon(),
         finish(
           () => onCancel(reason),
           sink,
           () => failSink(reason),
           failSink,
-        ),
+        )
+      ),
       outward.limit,
       outward.size,
     ).start(started.promise));
     [this.readable, this.writable] = [streamOf(source), new WritableStream(sink)];
     started.resolve(start && Reflect.apply(start, given, [controller]));
   }
+  // These two are for a chunk whose output comes in pieces.
+  proceed() {}
+  abandon() {}
   #unblock() {
     this.blocked = this.blocked?.resolve();
   }
@@ -399,27 +466,38 @@ class Transformer {
     if (!this.blocked && !this.source.wantsMore()) (this.pulled?.resolve(), (this.blocked = Promise.withResolvers()));
   }
 }
-const transformers = new WeakMap();
-const isTransform = ($hasTransformBrand = o => transformers.has(o));
-/** A class whose objects are in that map. */
-function asPair(C) {
+/** Takes a function that gives the Transformer of an object, and the other members that it shows. */
+function asPair(C, transformerOf, ...shown) {
   for (const side of ["readable", "writable"])
     Object.defineProperty(C.prototype, side, {
       get() {
-        return transformers.get(this)[side];
+        return transformerOf(this)[side];
       },
       configurable: true,
     });
-  return asInterface(C, isTransform);
+  const isOther = $hasTransformBrand;
+  $hasTransformBrand = o => !!transformerOf(o) || !!isOther?.(o);
+  inspectsAs(C, o => {
+    const { readable, writable, blocked, stream } = transformerOf(o) || {};
+    if (stream) return { readable, writable, backpressure: !!blocked };
+    if (readable) return { ...Object.fromEntries(shown.map(key => [key, o[key]])), readable, writable };
+    if (C.name !== "TransformStream" && !$prelude.isHost(o)) throw $ERR_INVALID_THIS(C.name);
+  });
+  return asInterface(C, transformerOf);
 }
 class TransformStream {
+  #transformer;
   constructor(given = {}, first, second) {
     const [inward, outward] = [strategyOf(first, 1), strategyOf(second, 0)];
     const { cancel, flush, readableType, start, transform, writableType } = given ?? {};
     const isValid = $isObject(given) && inward && outward && areCallbacks(cancel, flush, start, transform);
     if (!isValid || readableType !== undefined || writableType !== undefined)
       return constructInEngine(TransformStream, new.target, [given, first, second]);
-    transformers.set(this, new Transformer(given, { cancel, flush, start, transform }, inward, outward));
+    this.#transformer = new Transformer(given, { cancel, flush, start, transform }, inward, outward);
+    this.#transformer.stream = this;
+  }
+  static {
+    asPair(this, o => $isObject(o) && #transformer in o && o.#transformer);
   }
 }
 class TransformStreamDefaultController {
@@ -444,6 +522,7 @@ class TransformStreamDefaultController {
   }
   static {
     asInterface(this, o => $isObject(o) && #transformer in o);
+    inspectsAs(this, o => $isObject(o) && #transformer in o && { stream: o.#transformer.stream });
   }
 }
 
@@ -460,17 +539,20 @@ function converter(convert, finish) {
     { limit: 1 },
   );
 }
+const { decode } = TextDecoder.prototype;
+const STREAMING = { __proto__: null, stream: true };
 class TextDecoderStream {
   #decoder;
+  #transformer;
   constructor(label = undefined, options) {
     const decoder = (this.#decoder = new TextDecoder(label, options));
-    transformers.set(
-      this,
-      converter(
-        chunk => decoder.decode(chunk ?? null, { stream: true }),
-        () => decoder.decode(),
-      ),
+    this.#transformer = converter(
+      chunk => decode.call(decoder, chunk ?? null, STREAMING),
+      () => decode.call(decoder),
     );
+  }
+  static {
+    asPair(this, o => $isObject(o) && #decoder in o && o.#transformer, "encoding", "fatal", "ignoreBOM");
   }
   get encoding() {
     return this.#decoder.encoding;
@@ -483,61 +565,21 @@ class TextDecoderStream {
   }
 }
 class TextEncoderStream {
+  #transformer;
   constructor() {
-    const encoder = new TextEncoder();
     let half = "";
     function convert(chunk) {
       const text = `${half}${chunk}`;
       half = text.charCodeAt(text.length - 1) >> 10 === 0x36 ? text.slice(-1) : "";
-      return encoder.encode(half ? text.slice(0, -1) : text);
+      return encodeText(half ? text.slice(0, -1) : text);
     }
-    transformers.set(
-      this,
-      converter(convert, () => encoder.encode(half)),
-    );
+    this.#transformer = converter(convert, () => encodeText(half));
+  }
+  static {
+    asPair(this, o => $isObject(o) && #transformer in o && o.#transformer, "encoding");
   }
   get encoding() {
     return "utf-8";
-  }
-}
-
-/** As in compression.js. */
-const DECODERS = { "__proto__": null, "deflate": 2, "gzip": 4, "deflate-raw": 6 };
-class DecompressionStream {
-  constructor(format, ...rest) {
-    if (typeof format !== "string" || !DECODERS[format] || rest.length)
-      return constructInEngine(DecompressionStream, new.target, [format, ...rest]);
-    const id = $sys.codecOpen(DECODERS[format], new Int32Array([15, -1, 8, 0]), -1);
-    const [token, scratch] = [require("./compression").tokenFor(id), new Uint8Array(65536)];
-    const close = () => (token.release &&= $sys.codecClose(id));
-    async function decode(chunk, flush) {
-      if (typeof chunk !== "string" && !viewOf(chunk)) {
-        // This throws.
-        const { readable, writable } = constructInEngine(DecompressionStream, DecompressionStream, [format]);
-        await Promise.all([readable.getReader().read(), writable.getWriter().write(chunk)]);
-      }
-      const input = joinBytes([chunk]);
-      let [room, left] = [0, input.length];
-      while (!room && transformer.source.accepts()) {
-        const result = $sys.codecStep(id, flush, input, input.length - left, left, scratch, 0, scratch.length);
-        if (result.length !== 2 || (format === "gzip" && result[0] && result[1]))
-          throw (close(), new TypeError(flush ? "unexpected end of file" : "inflate failed"));
-        [room, left] = result;
-        if (room < scratch.length) transformer.enqueue(scratch.slice(0, scratch.length - room));
-        if (!room && !flush) await transformer.blocked?.promise;
-      }
-      if (room && left)
-        throw (
-          close(),
-          codedTypeError(
-            "ERR_TRAILING_JUNK_AFTER_STREAM_END",
-            "Trailing junk found after the end of the compressed stream",
-          )
-        );
-    }
-    const steps = { transform: chunk => decode(chunk, 0), flush: () => decode("", 4).then(close), cancel: close };
-    const transformer = new Transformer(undefined, steps, { limit: 1 }, { limit: 1 });
-    transformers.set(this, transformer);
   }
 }
 
@@ -556,19 +598,20 @@ function queuingStrategy(name, { size }) {
       return size;
     }
   }
-  return asInterface(Object.defineProperty(Strategy, "name", { value: name }), o => limits.has(o));
+  Object.defineProperty(Strategy, "name", { value: name });
+  inspectsAs(Strategy, o => limits.has(o) && { highWaterMark: limits.get(o) });
+  return asInterface(Strategy, o => limits.has(o));
 }
 
 $provide("WritableStream", WritableStream);
 $provide("WritableStreamDefaultController", WritableStreamDefaultController);
 $provide("WritableStreamDefaultWriter", WritableStreamDefaultWriter);
-$provide("TransformStream", asPair(TransformStream));
+$provide("TransformStream", TransformStream);
 $provide("TransformStreamDefaultController", TransformStreamDefaultController);
-$provideLazily("DecompressionStream", () => asPair(DecompressionStream));
-$provideLazily("TextDecoderStream", () => asPair(TextDecoderStream));
-$provideLazily("TextEncoderStream", () => asPair(TextEncoderStream));
+$provide("TextDecoderStream", TextDecoderStream);
+$provide("TextEncoderStream", TextEncoderStream);
 $provideLazily("CountQueuingStrategy", () => queuingStrategy("CountQueuingStrategy", { size: () => 1 }));
 $provideLazily("ByteLengthQueuingStrategy", () =>
   queuingStrategy("ByteLengthQueuingStrategy", { size: chunk => chunk.byteLength }),
 );
-module.exports = { pipe };
+module.exports = { pipe, Transformer, asPair };

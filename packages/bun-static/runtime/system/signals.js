@@ -8,6 +8,7 @@ const NAMES =
 function makeRealException() {
   return withOwnProperties(constructInEngine(DOMException, DOMException, [this.message, this.name]), this);
 }
+let cloneOfException;
 class DOMException {
   #message;
   #name;
@@ -27,12 +28,24 @@ class DOMException {
     return this.#message;
   }
   static {
+    cloneOfException = o => #name in o && new DOMException(o.#message, o.#name);
     Object.setPrototypeOf(asInterface(this, o => $isObject(o) && #name in o).prototype, Error.prototype);
     for (const [n, key] of $data.exceptionConstants.split(" ").entries())
       for (const o of [this, this.prototype]) Object.defineProperty(o, key, { value: n + 1, enumerable: true });
   }
 }
 $provide("DOMException", DOMException);
+/** Unlike one that a program makes, one that a built-in throws has a stack, in the format of JavaScriptCore. */
+function thrownException(message, name) {
+  const [error, { stack }] = [new DOMException(message, name), new Error()];
+  const frames = typeof stack === "string" ? stack.split("\n    at ").slice(1) : [];
+  const converted = frames.map(frame =>
+    frame.endsWith(")") ? frame.slice(0, -1).replace(/^(async )?<anonymous> \(| \(/, "@") : `@${frame}`,
+  );
+  const [, sourceURL, line, column] = /@(.*):(\d+):(\d+)$/m.exec(converted.join("\n")) ?? [];
+  if (sourceURL) Object.assign(error, { line: +line, column: +column, sourceURL });
+  return (hide(error, "stack", converted.join("\n")), error);
+}
 
 $provideLazily("node:events.on", () => require("node/events").on);
 $provideLazily("node:events.once", () => require("node/events").once);
@@ -44,5 +57,7 @@ $provide("node:events.getEventListeners", function getEventListeners(emitter, ty
 
 module.exports = {
   DOMException,
+  cloneOfException,
+  thrownException,
   timers: { setTimeout, setInterval, setImmediate, clearTimeout, clearInterval, clearImmediate },
 };

@@ -15,6 +15,11 @@ export const patches: Area["patches"] = {
     [/\$(resolve|reject)Promise\w*\(promise, /g, "$1("],
     [/function checkListener[^]*/, "module.exports = { on, once };\n"],
   ],
+  // Only what it adds to MessagePort.
+  "node/worker_threads": [
+    [/^[^]*(?=function injectFakeEmitter)/, "const SafeMap = Map;\n"],
+    [/(?<=\n\})\n[^]*/, "\nmodule.exports = { injectFakeEmitter };\n"],
+  ],
   "internal/fixed_queue": [[/\$newArrayWithSize/g, "new Array"]],
   "node:timers/promises": [[/globalThis\.(\w+)/g, `require("./signals").timers.$1`]],
   "internal/webstreams_adapters": [
@@ -25,13 +30,16 @@ export const patches: Area["patches"] = {
       JSON.stringify(Object.fromEntries(Object.entries(constants).filter(([, value]) => value < 0))),
     ],
     [/const nativeReadable = .*/, "const nativeReadable = undefined;"],
+    ["readableStream.$bunNativePtr !== undefined", `require("./adapters").isNativeStream(readableStream)`],
   ],
 };
 
 const headerNames = readFileSync(join(import.meta.dir, "../../../../src/jsc/webcore/FetchHeaders.bind.ts"), "utf8");
+const knownHeaders = ` ${headerNames.match(/(?<=^  ")[\w-]+(?=",$)/gm)!.join(" ")} `;
 export const data = {
   /** With the spelling that they are sent in. */
-  knownHeaders: ` ${headerNames.match(/(?<=^  ")[\w-]+(?=",$)/gm)!.join(" ")} `,
+  knownHeaders,
+  knownHeaderKeys: knownHeaders.toLowerCase(),
   userAgent: navigator.userAgent,
   exceptionConstants: Object.keys(DOMException).join(" "),
 };

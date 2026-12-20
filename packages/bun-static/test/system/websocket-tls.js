@@ -24,6 +24,13 @@ for (const tls of [
   undefined,
   {},
   { ca: other },
+  { ca: other, checkServerIdentity() {} },
+  { ca: root, checkServerIdentity: () => new Error("refused") },
+  {
+    ca: root,
+    serverName: "b.test",
+    checkServerIdentity: (name, { subjectaltname }) => console.log(name, subjectaltname),
+  },
   { ca: root, serverName: "b.test" },
   { ca: root, servername: "c.b.a.test" },
   { ca: root, serverName: "127.0.0.2" },

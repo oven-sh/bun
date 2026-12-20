@@ -2,27 +2,38 @@
 
 /** A member returns this to leave the call to the engine, which then gets the object. */
 const IN_ENGINE = Symbol();
+/** The first argument of a constructor that the library calls, with the state as the second. */
+const OURS = Symbol();
 const nothing = () => {};
 
 const enginePrototype = name => $prelude.original(name).prototype;
 const readInEngine = (name, key, o) => $prelude.engine("reflect", "get", enginePrototype(name), key, o);
 const callInEngine = (name, key, o, args) => $prelude.engine("call", readInEngine(name, key, o), o, ...args);
+/** "$inEngine" would give the library's class. */
+const newInEngine = (name, ...args) =>
+  $prelude.engine("construct", $prelude.original(name), $prelude.original(name), ...args);
+/** See src/runtime/webcore/static_tier.rs. */
+const amended = (real, ...values) => ($prelude.engine("amend", real, ...values), real);
 /** For a constructor that does not take its arguments. */
 function constructInEngine(C, target, args, name = C.name) {
   const real = $prelude.original(name);
   return $prelude.engine("construct", target === C ? real : target, real, ...args);
 }
 
+const nameInEngine = C => (/^(ArrayBufferSink|FetchSession|Image|Terminal)$/.test(C.name) ? `Bun.${C.name}` : C.name);
+const [interfaceTests, testedPrototypes] = [[], []];
+const addInterfaceTest = isOurs => interfaceTests.push(isOurs);
+const isOfInterface = x => interfaceTests.some(test => test(x));
 /** Gives a class the looks of an interface. Its members only run on what passes the test, and the engine has the listed methods. */
 function asInterface(C, isOurs, ...others) {
   const { prototype } = C;
-  const name = /^(FetchSession|Image|Terminal)$/.test(C.name) ? `Bun.${C.name}` : C.name;
+  const name = nameInEngine(C);
+  (interfaceTests.push(isOurs), testedPrototypes.push(prototype));
   for (const key of others) prototype[key] = () => IN_ENGINE;
   for (const key of Object.getOwnPropertyNames(prototype)) {
     if (key === "constructor") continue;
     const d = Object.getOwnPropertyDescriptor(prototype, key);
     const { value, get } = d;
-    d.enumerable = true;
     if (get)
       d.get = function () {
         const result = isOurs(this) ? get.call(this) : IN_ENGINE;
@@ -40,13 +51,41 @@ function asInterface(C, isOurs, ...others) {
     }
     Object.defineProperty(prototype, key, d);
   }
+  return asBareInterface(C);
+}
+/** The same for a class whose members test their receiver and call the engine themselves, which is faster. */
+function asBareInterface(C) {
+  const { prototype } = C;
+  const name = nameInEngine(C);
+  for (const key of Object.getOwnPropertyNames(prototype))
+    if (key !== "constructor") Object.defineProperty(prototype, key, LISTED);
   tag(prototype, C.name);
+  $noteInterface(prototype);
   // File has the prototype of Blob.
   if (name !== C.name || name === "Blob") return $standsFor(C, name);
   ($prelude.arrivesAs($prelude.original(name), C), $prelude.arrivesAs(enginePrototype(name), prototype));
   return hide(C, Symbol.hasInstance, function (o) {
     return this === C && $prelude.isHost(o) && $isEngineInstance(o, name) ? true : hasInstance.call(this, o);
   });
+}
+const LISTED = { __proto__: null, enumerable: true };
+const listStatics = (C, ...keys) => keys.forEach(key => Object.defineProperty(C, key, LISTED));
+/** As WebStreamsInspectCustom.cpp. The function gives undefined for an object of another class. */
+function inspectsAs(C, dataOf, whenTooDeep) {
+  const [{ name }, key] = [C, Symbol.for("nodejs.util.inspect.custom")];
+  const methods = {
+    [key](depth, options) {
+      const data = dataOf(this);
+      if (!data)
+        return $prelude.isHost(this) || ($isObject(this) && $prelude.crossed(this))
+          ? callInEngine(name, key, this, [depth, options])
+          : this;
+      if (+depth < 0) return whenTooDeep ?? this;
+      const inner = $isObject(options) && options.depth != null ? options.depth - 1 : null;
+      return `${name} ${require("internal/util/inspect").inspect(data, { ...options, depth: inner })}`;
+    },
+  };
+  hide(C.prototype, key, Object.defineProperty(methods[key], "name", { value: "anonymous" }));
 }
 const hasInstance = Function.prototype[Symbol.hasInstance];
 /** Shows the engine what the program has added to an object. A value may lead back to that, so it is only read later. */
@@ -60,16 +99,112 @@ function withOwnProperties(real, o) {
 const tag = (o, value) => Object.defineProperty(o, Symbol.toStringTag, { value, configurable: true });
 const hide = (o, key, value) => Object.defineProperty(o, key, { value, writable: true, configurable: true });
 
-const prototypes = {};
-function codedTypeError(code, message) {
-  if (!prototypes[code])
-    hide((prototypes[code] = { __proto__: TypeError.prototype, code }), "toString", function toString() {
+const prototypes = { __proto__: null };
+function codedError(C, code, message) {
+  const key = C.name + code;
+  if (!prototypes[key])
+    hide((prototypes[key] = { __proto__: C.prototype, code }), "toString", function toString() {
       return `${this.name} [${this.code}]: ${this.message}`;
     });
-  return Object.setPrototypeOf(new TypeError(message), prototypes[code]);
+  return Object.setPrototypeOf(new C(message), prototypes[key]);
 }
+const codedTypeError = (code, message) => codedError(TypeError, code, message);
 const invalidState = what => codedTypeError("ERR_INVALID_STATE", `Invalid state: ${what}`);
 const isDictionary = x => x == null || $isObject(x);
+
+/** Converts to "[EnforceRange] unsigned long long". */
+function enforcedSize(x) {
+  const n = Math.trunc(+x);
+  if (n >= 0 && n <= Number.MAX_SAFE_INTEGER) return n;
+  throw new TypeError(`Value ${n} is outside the range [0, ${Number.MAX_SAFE_INTEGER}]`);
+}
+
+/** The static bytes of a view or a buffer, only to be read, and none of a detached one. Otherwise undefined. */
+function bytesIn(x) {
+  if (typeof x !== "object" || x === null) return;
+  if (ArrayBuffer.isView(x)) {
+    const isOwn = x instanceof Uint8Array && !$prelude.isHost(x);
+    return isOwn || x.buffer.byteLength ? $steadyBytes(x) : new Uint8Array(0);
+  }
+  if (x instanceof ArrayBuffer && !x.byteLength) return new Uint8Array(0);
+  if ($prelude.isHost(x)) return $readableBytes(x);
+  if (x instanceof ArrayBuffer) return new Uint8Array(x);
+  if (require("node:util/types").isSharedArrayBuffer(x)) return copyOf(new Uint8Array(x));
+}
+/** The same, or else the engine's own if only that has room for them. No native can read those. */
+const anyBytesIn = x => bytesIn(x) ?? $hugeBytes(x);
+const PIECE = 2 ** 24;
+/** Static copies of one piece of such bytes after another, or the pieces of a text that has as many. */
+function* piecesOf(data) {
+  for (let at = 0, end; at < data.length; at = end) {
+    // A sink would keep a small rest for later.
+    end = data.length - at < 2 * PIECE ? data.length : at + PIECE;
+    if (typeof data !== "string") yield copyOf(data.subarray(at, end));
+    else yield data.slice(at, data.codePointAt(end - 1) > 0xffff ? ++end : end);
+  }
+}
+const { utf8Slice, utf8Write } = Buffer.prototype;
+const decodeText = (bytes, from = 0, to = bytes.length) => utf8Slice.call(bytes, from, to);
+function encodeText(text) {
+  if ($isHugeText(text)) return joinAnything([...piecesOf(text)]);
+  const bytes = new Uint8Array(Buffer.byteLength(text));
+  return (utf8Write.call(bytes, text), bytes);
+}
+function copyOf(bytes) {
+  const copy = new Uint8Array(bytes.length);
+  return (bytes.length && copy.set(bytes), copy);
+}
+const [MAX_STATIC, STEP] = [2 ** 29, 2 ** 22];
+/** Gives their pages back on the way. Returns where they end. */
+function moveBytes(bytes, count, out, start) {
+  for (let at = 0; at < count; at += STEP) {
+    out.set(bytes.subarray(at, Math.min(at + STEP, count)), start + at);
+    if (out.length > STEP && !$prelude.isHost(bytes)) $sys.discardBytes(bytes, at, at + STEP);
+  }
+  return start + count;
+}
+/** Gathers texts and bytes, which it copies at once. */
+class ByteBuffer {
+  /** It doubles up to a step. After that, new ones follow it. */
+  #room;
+  #used = 0;
+  /** The earlier rooms with their counts, and the sum of their lengths. */
+  #earlier;
+  #reserved = 0;
+  size = 0;
+  /** Returns the count of bytes. */
+  add(chunk) {
+    const count = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+    if (!count) return 0;
+    if (this.size + count > 2 ** 32) throw new RangeError("Out of memory");
+    if (!(this.#used + count <= this.#room?.length)) this.#makeRoom(count);
+    typeof chunk === "string" ? utf8Write.call(this.#room, chunk, this.#used) : this.#room.set(chunk, this.#used);
+    return ((this.#used += count), (this.size += count), count);
+  }
+  #makeRoom(count) {
+    const [old, used] = [this.#room, this.#used];
+    if (!used || (!this.#earlier && used + count <= STEP)) {
+      this.#room = new Uint8Array(Math.max(used + count, Math.min(2 * used, STEP), 64));
+      return void moveBytes(old, used, this.#room, 0);
+    }
+    const reserved = this.#reserved + old.length;
+    // The static heap cannot hold much more, and a larger room is the engine's. A large chunk would leave much of a step unused.
+    const least = reserved >= 2 * MAX_STATIC ? MAX_STATIC + STEP : count < STEP / 16 ? STEP : 0;
+    this.#room = new Uint8Array(Math.max(count, least));
+    (this.#earlier ??= []).push([old, used]);
+    [this.#used, this.#reserved] = [0, reserved];
+  }
+  /** Nothing else has the result or its buffer. */
+  take() {
+    const [room, used, earlier, size] = [this.#room, this.#used, this.#earlier, this.size];
+    [this.size, this.#used, this.#reserved, this.#earlier] = [0, 0, 0, undefined];
+    if (size === room?.length || size > 65536) this.#room = undefined;
+    if (!earlier && size === room?.length) return room;
+    const out = new Uint8Array(size);
+    moveBytes(room, used, out, earlier?.reduce((at, [bytes, count]) => moveBytes(bytes, count, out, at), 0) ?? 0);
+    return out;
+  }
+}
 
 /** A view of an ArrayBuffer or of another view. Otherwise undefined. */
 function viewOf(x) {
@@ -77,23 +212,58 @@ function viewOf(x) {
   if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
   if (x instanceof ArrayBuffer) return new Uint8Array(x.byteLength && x);
 }
-/** A new static Uint8Array. */
+/** A new Uint8Array, which is static unless it is huge. */
 const joinBytes = chunks => $sys.joinBytes(chunks) ?? joinAnything(chunks);
-function joinAnything(chunks) {
-  const views = chunks.map(x => (typeof x === "string" ? Buffer.from(x) : (viewOf(x) ?? $readableBytes(x))));
-  if (views.includes(undefined)) throw new TypeError("Expected an ArrayBuffer, ArrayBufferView, or string chunk");
-  const out = new Uint8Array(views.reduce((size, view) => size + view.length, 0));
-  views.reduce((at, view) => (out.set(view, at), at + view.length), 0);
+/** For bytes that nothing else has. Their pages are given back on the way, so that a large body is not in memory twice. */
+function joinOwned(chunks) {
+  const size = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  if (size < 2 ** 22) return joinBytes(chunks);
+  const out = new Uint8Array(size);
+  chunks.reduce((at, chunk) => (out.set(chunk, at), $sys.discardBytes(chunk, 0, chunk.length), at + chunk.length), 0);
   return out;
 }
+/** After a chunk was added. Only large ones have pages to give back. */
+function compactOwned(chunks) {
+  if (chunks.length < 32) return;
+  const sizes = chunks.slice(-32).map(chunk => chunk.length);
+  const total = sizes.reduce((sum, size) => sum + size);
+  // A heap that is not nearly full has room for no more than that.
+  if (total >= 2 ** 20 && total <= 2 ** 21 && sizes.every(size => size < 2 ** 20))
+    chunks.push(joinBytes(chunks.splice(-32)));
+}
+function joinAnything(chunks) {
+  const views = chunks.map(x => (typeof x === "string" ? Buffer.from(x) : anyBytesIn(x)));
+  if (views.includes(undefined)) throw new TypeError("Expected an ArrayBuffer, ArrayBufferView, or string chunk");
+  const out = new Uint8Array(views.reduce((size, view) => size + view.length, 0));
+  views.reduce((at, view) => (view.length && out.set(view, at), at + view.length), 0);
+  return out;
+}
+/** It may empty the list. */
 function joinText(chunks) {
-  if (chunks.some(x => typeof x !== "string" && !viewOf(x) && !$readableBytes(x)))
-    throw new TypeError("Expected text, ArrayBuffer or ArrayBufferView");
-  const text = chunks.every(x => typeof x === "string")
-    ? chunks.join("")
-    : Buffer.from(joinBytes(chunks).buffer).toString();
+  if (chunks.reduce((size, chunk) => size + (ArrayBuffer.isView(chunk) ? chunk.byteLength : 0), 0) >= 2 ** 31)
+    throw new RangeError("Out of memory");
+  // Texts in a row are joined first, since a pair of surrogates may be split between them.
+  let [pieces, text] = [[], ""];
+  for (const chunk of chunks) {
+    if (typeof chunk === "string") {
+      text += chunk;
+      continue;
+    }
+    const bytes = anyBytesIn(chunk);
+    if (!bytes) throw new TypeError("Expected text, ArrayBuffer or ArrayBufferView");
+    if (!bytes.length) continue;
+    if (text) (pieces.push(text), (text = ""));
+    pieces.push(bytes);
+  }
+  if (pieces.length) {
+    if (text) pieces.push(text);
+    const bytes = pieces.length > 1 ? joinBytes(pieces) : pieces[0];
+    chunks.length = pieces.length = 0;
+    text = decodeText(bytes);
+  }
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
 // prettier-ignore
-module.exports = { IN_ENGINE, nothing, constructInEngine, readInEngine, withOwnProperties, asInterface, tag, hide, codedTypeError, invalidState, isDictionary, viewOf, joinBytes, joinText };
+module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
+  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, compactOwned, joinText };

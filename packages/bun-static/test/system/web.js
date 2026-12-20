@@ -43,7 +43,7 @@ for (const sends of [[], [0], [2], [3]]) {
   const signals = [a.signal, b.signal, first, AbortSignal.any(new Set([first]))];
   const quiet = AbortSignal.any([b.signal, a.signal]);
   signals.forEach((signal, n) => (signal.onabort = event => order.push([n, event.type, first.aborted, quiet.aborted])));
-  if (process.env.ENGINE_AT) for (const n of sends) new Function("class A {}")(signals[n]);
+  if (process.env.ENGINE_AT) for (const n of sends) new Function("/* bun:jsc */")(signals[n]);
   (a.abort(), b.abort("later"));
   log(
     sends.length ? order.sort() : order,
@@ -236,7 +236,7 @@ await each(
 );
 
 if (process.env.ENGINE_AT) {
-  const inEngine = (code, x) => new Function("x", `class A {} return ${code}`)(x);
+  const inEngine = (code, x) => new Function("x", `/* bun:jsc */ return ${code}`)(x);
   const bytes = () => new ReadableStream({ type: "bytes", start: c => (c.enqueue(new Uint8Array([97])), c.close()) });
   await each(
     () => (

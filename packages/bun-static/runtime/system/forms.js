@@ -1,0 +1,232 @@
+// FormData, as src/runtime/webcore/DOMFormData.rs and FormData.rs. Once the engine has seen one, it has its entries.
+// Spelled: FormData\b
+
+// prettier-ignore
+const { IN_ENGINE, OURS, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, anyBytesIn, copyOf, decodeText, encodeText, joinBytes } = require("./interfaces");
+const { usvString, iteratorClass, forEachEntry } = require("./records");
+const { newType, Part, partOfBytes } = require("./contents");
+
+/** The value of an entry that is no text. */
+class Upload {
+  constructor(part, name, file) {
+    [this.part, this.name, this.file] = [part, name, file];
+  }
+}
+function shown(value) {
+  if (typeof value === "string") return value;
+  if (value.file) return value.file;
+  const part = value.part.copy();
+  [part.isFile, part.name] = [true, value.name || part.name];
+  return (value.file = require("./blobs").blobOf(part));
+}
+/** Whether the engine has to store it. */
+const isForeign = value => $prelude.isHost(value) && $inheritsBlob(value);
+/** The list has the name of the file, if that was passed. */
+function stored(value, rest) {
+  const part = $hasBlobBrand?.(value) && require("./blobs").partOf(value).copy();
+  if (!part && rest.length) throw new TypeError("Expected argument to be a Blob.");
+  if (!part) return usvString(value);
+  if (rest[0] !== undefined) return new Upload(part, usvString(rest[0]));
+  return new Upload(part, usvString(part.shownName ?? ""), part.isFile ? value : undefined);
+}
+function removeFrom(list, from, name) {
+  let end = from;
+  for (let n = from; n < list.length; n += 2)
+    if (list[n] !== name) ((list[end++] = list[n]), (list[end++] = list[n + 1]));
+  list.length = end;
+}
+const positionsIn = list => Map.groupBy(allPositions(list), n => list[n]);
+const allPositions = list => Array.from({ __proto__: null, length: list.length / 2 }, (_, n) => 2 * n);
+
+const Cursor = iteratorClass("FormData", o => $formEntriesOf(o), shown);
+const { next } = Cursor.prototype;
+const LOCKED = { __proto__: null, enumerable: true, writable: false, configurable: false };
+class FormData {
+  /** Names and values in turn. */
+  #list;
+  /** Of a long list, by name. Searching it has to have cost more than this does. */
+  #positions;
+  #searches = 0;
+  constructor(key = undefined, list) {
+    this.#list = key === OURS ? list : [];
+    $prelude.crossesAs(this, this.#makeReal);
+  }
+  /** The positions of a name, which are only to be read. There may be more than are asked for. */
+  #find(name, count) {
+    const [list, found] = [this.#list, []];
+    if (list.length > 64 && ++this.#searches > 64) return (this.#positions ??= positionsIn(list)).get(name) ?? found;
+    if (count < 0) return allPositions(list).filter(n => list[n] === name);
+    for (let n = 0; n < list.length; n += 2) if (list[n] === name && found.push(n) === count) break;
+    return found;
+  }
+  #add(name, value) {
+    const at = this.#list.push(name, value) - 2;
+    this.#positions?.get(name)?.push(at) ?? this.#positions?.set(name, [at]);
+  }
+  #remove(name, from) {
+    removeFrom(this.#list, from, name);
+    [this.#positions, this.#searches] = [undefined, 0];
+  }
+  #makeReal() {
+    const [real, list] = [constructInEngine(FormData, FormData, []), this.#list];
+    for (let n = 0; n < list.length; n += 2) {
+      const value = list[n + 1];
+      if (typeof value === "string" || value.file) real.append(list[n], shown(value));
+      else real.append(list[n], require("./blobs").realBlobOf(value.part), value.name);
+    }
+    return ((this.#list = this.#positions = undefined), withOwnProperties(real, this));
+  }
+  static from(input, boundary = undefined) {
+    const bytesOf = x => (typeof x === "string" ? encodeText(x) : bytesIn(x));
+    const [bytes, mark] = [$hasBlobBrand?.(input)?.bytes ?? bytesOf(input), bytesOf(boundary ?? "")];
+    if (!bytes || !mark?.every(byte => byte < 128)) return $inEngine("FormData.from")(...arguments);
+    return formOfBytes(bytes, decodeText(mark) || true);
+  }
+  append(name, value, ...rest) {
+    if (isForeign(value)) return IN_ENGINE;
+    this.#add(usvString(name), stored(value, rest));
+  }
+  delete(name) {
+    const found = this.#find((name = usvString(name)), 1);
+    if (found.length) this.#remove(name, found[0]);
+  }
+  get(name) {
+    const found = this.#find(usvString(name), 1);
+    return found.length ? shown(this.#list[found[0] + 1]) : null;
+  }
+  getAll(name) {
+    return this.#find(usvString(name), -1).map(n => shown(this.#list[n + 1]));
+  }
+  has(name) {
+    return this.#find(usvString(name), 1).length > 0;
+  }
+  set(name, value, ...rest) {
+    if (isForeign(value)) return IN_ENGINE;
+    const [list, key, entry] = [this.#list, usvString(name), stored(value, rest)];
+    const found = this.#find(key, 2);
+    if (!found.length) return this.#add(key, entry);
+    list[found[0] + 1] = entry;
+    if (found.length > 1) this.#remove(key, found[1]);
+  }
+  entries() {
+    return new Cursor(this, "entries");
+  }
+  keys() {
+    return new Cursor(this, "keys");
+  }
+  values() {
+    return new Cursor(this, "values");
+  }
+  forEach(f, self = undefined) {
+    forEachEntry(new Cursor(this, "entries"), next, this, f, self);
+  }
+  toJSON() {
+    const list = this.#list;
+    if (!list.length) return {};
+    const valueOf = ([name, places]) => {
+      const all = places.map(n => shown(list[n + 1]));
+      return [name, all.length > 1 ? all : all[0]];
+    };
+    const out = Object.fromEntries(Array.from(positionsIn(list), valueOf));
+    return Object.defineProperty(out, Symbol.toStringTag, { value: "FormData", configurable: true });
+  }
+  get length() {
+    return this.#list.length / 2;
+  }
+  static {
+    $formEntriesOf = o => ($isObject(o) && #list in o ? o.#list : undefined);
+    const { prototype } = asInterface(this, $formEntriesOf);
+    Object.defineProperty(prototype.toJSON, "length", { value: 1 });
+    Object.defineProperty(prototype, "toJSON", LOCKED);
+    Object.defineProperty(prototype, "length", { enumerable: false, configurable: false });
+    Object.defineProperty(this, "from", LOCKED);
+    hide(prototype, Symbol.iterator, prototype.entries);
+  }
+}
+
+// Bodies
+
+const withLineEnds = text => text.replace(/\r\n?|\n/g, "\r\n");
+const escaped = text => text.replace(/["\r\n]/g, c => (c === '"' ? "%22" : c === "\r" ? "%0D" : "%0A"));
+/** As from_dom_form_data in Blob.rs. */
+function partOfForm(form) {
+  const [list, boundary, chunks] = [$formEntriesOf(form), $sys.formBoundary(), []];
+  for (let n = 0; n < list.length; n += 2) {
+    const value = list[n + 1];
+    const start = `--${boundary}\r\nContent-Disposition: form-data; name="${escaped(withLineEnds(list[n]))}"`;
+    if (typeof value === "string") {
+      chunks.push(`${start}\r\n\r\n${withLineEnds(value)}\r\n`);
+      continue;
+    }
+    const { type, bytes, range } = value.part;
+    const named = type && !/[\r\n]/.test(type) ? type : "application/octet-stream";
+    chunks.push(
+      `${start}; filename="${escaped(value.name)}"\r\nContent-Type: ${named}\r\n\r\n`,
+      bytes ?? range.readNow(),
+      "\r\n",
+    );
+  }
+  chunks.push(`--${boundary}--\r\n`);
+  const type = `multipart/form-data; boundary=${boundary}`;
+  return new Part(joinBytes(chunks)).typed(newType(type, type, true));
+}
+const parseError = message => codedTypeError("ERR_FORMDATA_PARSE_ERROR", message);
+const [AMPERSAND, PIECE] = [38, 2 ** 16];
+/** A piece at a time, since a native list takes far more room than this one. */
+function pairsIn(bytes) {
+  const list = [];
+  for (let from = 0, to; from < bytes.length; from = to) {
+    to = bytes.indexOf(AMPERSAND, from + PIECE) >>> 0;
+    const found = !(from && $prelude.isHeapNearlyFull()) && $sys.formPairs(bytes.subarray(from, to));
+    if (!found) throw new RangeError("Out of memory");
+    if (!from && to > bytes.length) return found;
+    for (const text of found) list.push(text);
+  }
+  return list;
+}
+/** The encoding is a boundary, or true for that of an address. A file that is most of bytes that are "own" needs no copy. */
+function formOfBytes(bytes, encoding, isOwn) {
+  if ($prelude.isHost(bytes)) return $inEngine("FormData.from")(bytes, encoding === true ? undefined : encoding);
+  if (encoding === true) return new FormData(OURS, pairsIn(bytes));
+  const found = $sys.formParts(bytes, encoding);
+  if (!found) throw new RangeError("Out of memory");
+  if (typeof found === "string") throw parseError(`FormData parse error ${found}`);
+  const list = [];
+  for (let n = 0; n < found.length;) {
+    const [name, from, size, isFile] = [found[n++], found[n++], found[n++], found[n++]];
+    if (!isFile) {
+      list.push(name, decodeText(bytes, from, from + size));
+      continue;
+    }
+    const [filename, mime, wasSet] = [found[n++], newType(found[n++], found[n++], found[n++]), found[n++]];
+    const content = bytes.subarray(from, from + size);
+    const part = partOfBytes(isOwn && size > 0.8 * bytes.length ? content : copyOf(content));
+    list.push(name, new Upload(part.typed(mime, !!wasSet), filename));
+  }
+  return new FormData(OURS, list);
+}
+const formOfPromise = (promise, encoding) =>
+  require("./consumers").converted(promise, bytes => formOfBytes(anyBytesIn(bytes), encoding, true));
+function formOfBody(body, type) {
+  const encoding = $sys.formEncoding(type);
+  if (encoding !== false) return formOfPromise(body.read("bytes"), encoding);
+  return Promise.reject(parseError("Can't decode form data from body because of incorrect MIME type/boundary"));
+}
+function formOfBlob(part) {
+  if (part.bytes?.length === 0) return Promise.resolve(new FormData());
+  const encoding = $sys.formEncoding(part.type);
+  return require("./consumers").converted(part.read("bytes"), bytes => {
+    if (encoding === false) throw new Error("Invalid encoding");
+    return formOfBytes(bytes, encoding, true);
+  });
+}
+
+$provide("FormData", FormData);
+$provide("Bun.readableStreamToFormData", function readableStreamToFormData(stream, boundary = undefined) {
+  const source = $readableStateOf?.(stream);
+  if (!source) return $inEngine("Bun.readableStreamToFormData")(stream, boundary);
+  return require("./consumers")
+    .consume(source, "blob")
+    .then(blob => FormData.from(blob, boundary));
+});
+module.exports = { FormData, partOfForm, formOfBody, formOfBlob };

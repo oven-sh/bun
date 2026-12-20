@@ -1,0 +1,265 @@
+// MessageChannel within one thread, as src/jsc/webcore/MessagePort.rs. When a port crosses, the engine takes over both.
+// Spelled: \bMessageChannel\b
+
+const { IN_ENGINE, OURS, asInterface, callInEngine, constructInEngine, withOwnProperties } = require("./interfaces");
+const { messageEvent, defineHandler } = require("./events");
+const { clone, transferList, refusal } = require("./cloning");
+
+const [MESSAGES_PER_TURN, MIN_MESSAGES_BEFORE_CLOSE] = [1024, 1000];
+const inEngine = (port, key, ...args) => callInEngine("MessagePort", key, port, args);
+
+/** One end of a channel. A transfer gives it to another port. */
+class End {
+  /** Each has "data" and "ports". */
+  messages = [];
+  other;
+  /** A State. */
+  owner;
+  isClosed = false;
+}
+class State {
+  context = $sys.context();
+  handlers = { __proto__: null };
+  /** Undefined once it has been transferred. */
+  end;
+  isStarted = false;
+  isClosing = false;
+  isDetached = false;
+  hasMoved = false;
+  /** It is in a message that has yet to be received. */
+  #isOnItsWay = false;
+  #isDispatching = false;
+  #isDrainDue = false;
+  #hasListener = false;
+  #hasToldOfClose = false;
+  /** What was last asked for, if anything. */
+  #wantsRef;
+  isHeld = false;
+  constructor(port) {
+    this.port = port;
+  }
+  adopt(end) {
+    (this.end = end).owner = this;
+  }
+  listenersChanged() {
+    if (this.hasMoved) return;
+    this.#hasListener = $prelude.listenersOf(this.port, "message").length > 0;
+    if (this.#hasListener) this.start();
+    this.#updateHold();
+  }
+  #updateHold() {
+    const isHeld = !this.hasMoved && (this.#wantsRef ?? this.#hasListener);
+    if (isHeld !== this.isHeld) $prelude.hold((this.isHeld = isHeld) ? 1 : -1);
+  }
+  ref(isWanted) {
+    if (this.hasMoved) return inEngine(this.port, isWanted ? "ref" : "unref");
+    if (isWanted && (this.isDetached || this.end.other.isClosed)) return;
+    this.#wantsRef = isWanted;
+    this.#updateHold();
+  }
+  start() {
+    if (!this.isDetached) ((this.isStarted = true), this.drainSoon());
+  }
+  get #canTake() {
+    return (
+      !this.isDetached &&
+      !this.hasMoved &&
+      (this.isClosing || (this.isStarted && this.#hasListener)) &&
+      this.end.messages.length > 0
+    );
+  }
+  drainSoon() {
+    if (this.#isDrainDue || !this.#canTake) return;
+    this.#isDrainDue = true;
+    $prelude.post(() => (this.#dispatch(MESSAGES_PER_TURN), (this.#isDrainDue = false), this.drainSoon()));
+  }
+  #fire(event) {
+    const outer = $sys.context();
+    ($sys.setContext(this.context), $prelude.fire(this.port, event), $sys.setContext(outer));
+  }
+  #dispatch(most) {
+    while (most-- && this.#canTake) {
+      const [{ data, ports }, wasDispatching] = [this.receive(), this.#isDispatching];
+      this.#isDispatching = true;
+      this.#fire(messageEvent("message", data, "", ports));
+      this.#isDispatching = wasDispatching;
+      $prelude.runJobs();
+    }
+  }
+  receive() {
+    const message = this.end?.messages.shift();
+    message?.ports?.map(stateOf).forEach(state => {
+      state.#isOnItsWay = false;
+      if (state.end.other.isClosed) $prelude.post(() => state.#hearOfClose());
+    });
+    return message;
+  }
+  /** Of the other port. */
+  #hearOfClose() {
+    if (!this.hasMoved && !this.#isOnItsWay) (this.#dispatchRest(), this.#tellOfClose(), this.ref(false));
+  }
+  #dispatchRest() {
+    if (this.#canTake) this.#dispatch(Math.max(this.end.messages.length, MIN_MESSAGES_BEFORE_CLOSE));
+  }
+  #tellOfClose() {
+    if (!this.#hasToldOfClose && !this.hasMoved) ((this.#hasToldOfClose = true), this.#fire(new Event("close")));
+  }
+  #removeListeners() {
+    if (!this.hasMoved) ((this.handlers = { __proto__: null }), $prelude.removeListeners(this.port));
+  }
+  /** Returns whether that could be done here. */
+  post(message, options) {
+    const isPlain = $isObject(options) && !(Symbol.iterator in options);
+    const list = transferList(isPlain ? options.transfer : (options ?? undefined));
+    const states = list?.map(stateOf).filter(Boolean);
+    if (!states?.every(state => state !== this && !(this.end && state.end?.other === this.end))) return false;
+    function check() {
+      if (states.some(state => state.isClosing || state.isDetached))
+        throw refusal("MessagePort in transfer list is already detached");
+    }
+    check();
+    const ports = states.length ? Object.freeze(states.map(() => new MessagePort(OURS))) : undefined;
+    const copy = clone(message, list, ports, check);
+    if (!copy) return false;
+    // A getter may have done anything.
+    if (this.hasMoved) return (inEngine(this.port, "postMessage", copy[0]), true);
+    states.forEach((state, n) => {
+      stateOf(ports[n]).adopt(state.end);
+      stateOf(ports[n]).#isOnItsWay = true;
+      [state.isDetached, state.end] = [true];
+      (state.ref(false), state.#removeListeners());
+    });
+    const to = this.end?.other;
+    if (this.isDetached || to.isClosed) discard({ ports });
+    else (to.messages.push({ data: copy[0], ports }), to.owner.drainSoon());
+    return true;
+  }
+  close() {
+    if (this.isClosing || this.isDetached) return;
+    this.isClosing = true;
+    if (this.#isDispatching) this.#dispatchRest();
+    if (this.hasMoved) return inEngine(this.port, "close");
+    const { end } = this;
+    this.isDetached = end.isClosed = true;
+    end.messages.splice(0).forEach(discard);
+    $prelude.post(() => end.other.owner.#hearOfClose());
+    this.ref(false);
+    $prelude.post(() => (this.#tellOfClose(), this.#removeListeners()));
+  }
+  move() {
+    const { port1, port2 } = constructInEngine(MessageChannel, MessageChannel, []);
+    const other = this.end?.other.owner;
+    (this.#moveTo(port1), other?.#moveTo(port2));
+    for (const [state, sender] of [
+      [this, other?.port],
+      [other, this.port],
+    ])
+      for (const { data, ports } of state?.end?.messages.splice(0) ?? []) inEngine(sender, "postMessage", data, ports);
+    for (const state of [this, other]) if (state?.isDetached || state?.isClosing) inEngine(state.port, "close");
+  }
+  #moveTo(real) {
+    this.hasMoved = true;
+    this.#updateHold();
+    if (this.#hasToldOfClose) $prelude.removeListeners(this.port, "close");
+    $prelude.moveListeners(this.port, real, MessagePort.prototype);
+    if (this.isStarted) inEngine(this.port, "start");
+    if (this.#wantsRef !== undefined) this.ref(this.#wantsRef);
+  }
+}
+const discard = ({ ports }) => ports?.forEach(port => stateOf(port).close());
+
+/** The constructor that the program sees. Unlike a class, it can leave the error for a call without "new" to the engine. */
+function constructorFor(C) {
+  function F() {
+    if (!new.target) return $prelude.original(C.name)();
+    return new.target === F ? new C() : Object.setPrototypeOf(new C(), Object.getPrototypeOf(this));
+  }
+  Object.defineProperties(F, { name: { value: C.name }, prototype: { value: C.prototype, writable: false } });
+  return (C.prototype.constructor = Object.setPrototypeOf(F, Object.getPrototypeOf(C)));
+}
+let stateOf;
+function makeRealPort() {
+  stateOf(this).move();
+}
+class MessagePort extends EventTarget {
+  #state = new State(this);
+  constructor(key = undefined) {
+    if (key !== OURS) return constructInEngine(MessagePort, new.target, []);
+    super();
+    $prelude.crossesAs(this, makeRealPort);
+    $prelude.watchListeners(this, this.#state);
+  }
+  postMessage(message, options = undefined) {
+    if (this.#state.hasMoved || !this.#state.post(message, options)) return IN_ENGINE;
+  }
+  start() {
+    return this.#state.hasMoved ? IN_ENGINE : this.#state.start();
+  }
+  close(callback = undefined) {
+    if (typeof callback === "function") this.once("close", callback);
+    return this.#state.hasMoved ? inEngine(this, "close") : this.#state.close();
+  }
+  ref() {
+    this.#state.ref(true);
+  }
+  unref() {
+    this.#state.ref(false);
+  }
+  hasRef() {
+    return this.#state.hasMoved ? IN_ENGINE : this.#state.isHeld;
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options) {
+    const state = stateOf(this);
+    if (!state || state.hasMoved)
+      return (
+        $inEngine("node:worker_threads.Worker"),
+        inEngine(this, Symbol.for("nodejs.util.inspect.custom"), depth, options)
+      );
+    return `MessagePort [EventTarget] { active: ${!state.isDetached && !state.end.other.isClosed}, refed: ${state.isHeld} }`;
+  }
+  static {
+    stateOf = o => ($isObject(o) && #state in o ? o.#state : undefined);
+    const handlersOf = o => stateOf(o)?.handlers;
+    defineHandler(this, "message", handlersOf, (o, f) => o.#state.ref(typeof f === "function"));
+    defineHandler(this, "messageerror", handlersOf);
+    asInterface(constructorFor(this), ($hasPortBrand = o => !!stateOf(o)));
+    Object.defineProperty(this.prototype.close, "length", { value: 1 });
+    require("node/worker_threads").injectFakeEmitter(this);
+  }
+}
+/** So that the engine refuses to clone it. */
+function makeRealChannel() {
+  const real = constructInEngine(MessageChannel, MessageChannel, []);
+  for (const key of ["port1", "port2"]) Object.defineProperty(real, key, { value: this[key], configurable: true });
+  return withOwnProperties(real, this);
+}
+class MessageChannel {
+  #port1 = new MessagePort(OURS);
+  #port2 = new MessagePort(OURS);
+  constructor() {
+    const [first, second] = [new End(), new End()];
+    [first.other, second.other] = [second, first];
+    (stateOf(this.#port1).adopt(first), stateOf(this.#port2).adopt(second));
+    $prelude.crossesAs(this, makeRealChannel);
+  }
+  get port1() {
+    return this.#port1;
+  }
+  get port2() {
+    return this.#port2;
+  }
+  static {
+    asInterface(constructorFor(this), o => $isObject(o) && #port1 in o);
+  }
+}
+
+$provide("MessageChannel", MessageChannel.prototype.constructor);
+$provide("MessagePort", MessagePort.prototype.constructor);
+$provide("node:worker_threads.MessageChannel", MessageChannel.prototype.constructor);
+$provide("node:worker_threads.MessagePort", MessagePort.prototype.constructor);
+$provide("node:worker_threads.receiveMessageOnPort", function receiveMessageOnPort(port) {
+  const state = stateOf(port);
+  if (!state || state.hasMoved) return $inEngine("node:worker_threads.receiveMessageOnPort")(port);
+  const found = state.receive();
+  return found && { message: found.data };
+});

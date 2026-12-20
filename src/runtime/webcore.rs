@@ -270,6 +270,9 @@ pub(crate) mod prompt;
 
 #[path = "webcore/FormData.rs"]
 pub(crate) mod form_data;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "webcore/static_tier.rs"]
+mod static_tier;
 
 #[path = "webcore/ScriptExecutionContext.rs"]
 pub(crate) mod script_execution_context;

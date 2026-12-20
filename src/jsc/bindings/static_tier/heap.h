@@ -594,6 +594,22 @@ OUTLINE B array_slide(P a, u64 count, u64 size) {
   }
   return count <= EXTRA(a) >> 2;
 }
+PROCESS_VARIABLES
+// Some of the arrays that have given up their room, with the capacity that they had until they get it back.
+// The last is a sample, which stays for longer. Collections take out the dead.
+struct Trimmed { R array; u32 capacity; };
+static std::array<Trimmed, 512 + 1> trimmed_arrays;
+static B has_trimmed_arrays;
+// Since the sample was taken, and until the next is. And so many short arrays keep their room.
+static struct { u32 count, period, pause; } trimming;
+KEPT_VARIABLES
+INLINE Trimmed& trimmed_at(P a) { return trimmed_arrays[P_R(a) * 0x9e3779b1u >> 23]; }
+// One that is being filled again gets what it had, since doubling would end above that. The next few are likely to be filled again too.
+INLINE u64 regained_capacity(P a, u64 wanted) {
+  Trimmed& known = trimmed_at(a);
+  if (LIKELY(!has_trimmed_arrays || known.array != P_R(a)) || known.capacity > 16 * wanted || known.capacity < wanted) return wanted;
+  return trimming.pause = std::min(trimming.pause + 32, std::max(trimming.pause, 1u << 14)), std::exchange(known.capacity, 0);
+}
 OUTLINE void array_move(P a, u64 count, u32 size) {
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
@@ -601,7 +617,7 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
     if (!page->size && state.pages[page->head].outgrown && (state.pages[page->head].outgrown = false, array_slide(a, count, size))) return;
   // A short queue would move every few steps.
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
-  u64 bytes = usable_size(i64_max(i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul)) * size, least));
+  u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
     copy_bytes(data, DATA(a), (u64)LEN(a) * size);
@@ -620,6 +636,30 @@ OUTLINE void array_grow(P a, u64 count, u32 size) {
 }
 INLINE void array_reserve(P a, u64 count, u32 size) {
   if (UNLIKELY(count > EXTRA(a) >> 2)) array_grow(a, count, size);
+}
+static B is_marked_cell(R);
+OUTLINE void give_up_room(P a, u64 size, Trimmed& known) {
+  u64 capacity = i64_max(LEN(a), 4);
+  R old = P_R(DATA(a)) - !!(EXTRA(a) & SHIFTED);
+  if (!(EXTRA(a) & OWNS_DATA) || EXTRA(a) >> 2 < 8 * capacity || old < first_own_page * PAGE || is_framed(P_V(a)) || is_prebuilding) return;
+  // A small cell that has survived a collection is not free before another, so an array that is filled again would have two.
+  if ((PAGE_OF(old)->size && is_marked_cell(start_of_cell(old))) || lacks_pages_for(with_fence(capacity * size))) return;
+  auto& [count, period, pause] = trimming;
+  // More are taking turns than the table holds.
+  if (trimmed_arrays.back().array == P_R(a)) pause = 32 * std::exchange(count, 0);
+  if (++count > period) trimmed_arrays.back().array = P_R(a), count = 0, period = period < 1 << 18 ? 2 * period + 1024 : 0;
+  known = { P_R(a), EXTRA(a) >> 2 }, has_trimmed_arrays = true;
+  P data = alloc_elements(a, capacity * size, false);
+  // Nothing else may ever write to it, and the inspector takes a cell that is all poison for a free one.
+  HEADER(data) = 0, copy_bytes(data, DATA(a), LEN(a) * size), array_free(a);
+  set_data(a, data), EXTRA(a) = capacity << 2 | OWNS_DATA;
+}
+// After a new length has cut off many elements. An array that has been filled again keeps its room from then on. It does not collect.
+OUTLINE void array_trim(P a, u64 size) {
+  Trimmed& known = trimmed_at(a);
+  if (known.array == P_R(a)) return;
+  if (trimming.pause && EXTRA(a) >> 2 <= 2048) trimming.pause--;
+  else give_up_room(a, size, known);
 }
 // For long arrays of R or V.
 static void array_pad(P a, u64 count, u64 size) {

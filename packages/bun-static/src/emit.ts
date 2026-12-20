@@ -1197,6 +1197,18 @@ export class Emitter {
       drop !== NOTHING && when(this.#holdsUnique(c), loop(below(INDEX, OTHER), set(OTHER, sub(OTHER, 1)), drop)),
     ]);
   }
+  /** For a new length. Built-ins mostly fill the room again, but this may give it up. */
+  #shorten(array: Value, c: Class) {
+    const before = variable("length before");
+    return [
+      set(before, lengthOf(array.code)),
+      this.#truncate(array, c),
+      when(
+        unlikely(gt(sub(before, INDEX), RUNTIME.MIN_TRIMMED - 1)),
+        native("array_trim", array.code, this.#elementSize(c)),
+      ),
+    ];
+  }
   /** Yields a value from storage, or runs `otherwise` if it is a hole. */
   #unlessHole(v: Value, otherwise: Code, owned = false, isLikely = true): Code {
     if (!(v.type.bits & T.HOLE)) return this.result(v, owned);
@@ -1719,7 +1731,7 @@ export class Emitter {
           if (arm.how === "computed") return this.#unlessRefused(this.#reflect("set", o, b, as(c, "V"), +!!i.x));
           const isSparse = () => ne(load(this.#farLength(o, cls)), 0);
           if (arm.how === "length") {
-            const resize = [this.#truncate(o, cls), this.#padWithHoles(o, cls)];
+            const resize = [this.#shorten(o, cls), this.#padWithHoles(o, cls)];
             if (!cls.sparse) return [index(c), resize, this.giveUp(c)];
             return [
               index(c),

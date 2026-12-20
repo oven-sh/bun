@@ -885,7 +885,10 @@ static void resize(P a, u64 length) {
   array_reserve(a, length, 8);
   while (LEN(a) < length) ELEMENT(a, LEN(a)++) = HOLE;
   // While the stack has the array, all of its storage is searched for references.
-  if (LEN(a) > length) memset(DATA(a) + 8 * length, 0, 8 * (LEN(a) - length)), LEN(a) = length;
+  if (u64 lost = LEN(a) - length) {
+    memset(DATA(a) + 8 * length, 0, 8 * lost), LEN(a) = length;
+    if (UNLIKELY(lost >= MIN_TRIMMED)) array_trim(a, 8);
+  }
 }
 INLINE u32 length_flags(P a) { return UNLISTED | (TAG(a) == ARRAY_TAG ? PERMANENT : shape_of(a)->flags & PERMANENT) | (shape_of(a)->flags & FIXED_LENGTH ? READ_ONLY : 0); }
 RARE void spill(P a) {

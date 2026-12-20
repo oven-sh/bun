@@ -1069,6 +1069,8 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (doubts) settle_doubts(m);
   if (has_recent_texts)
     for (auto& recent : recent_texts) if (recent.string >= HEAP && (reason & MOVING || m.is_dead(recent.string))) recent = {};
+  if (has_trimmed_arrays)
+    for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;

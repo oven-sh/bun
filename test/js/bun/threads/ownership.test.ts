@@ -38,6 +38,7 @@ const cases = [
   "a server hears of an abandoned rewrite on its own Thread",
   "an abandoned rewrite does not interrupt the end of its Thread",
   "an abandoned rewrite wakes its Thread while that ends",
+  "a Thread ends when its abandoned S3 writer is collected",
   "a download is aborted when its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",

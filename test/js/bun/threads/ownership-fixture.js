@@ -194,6 +194,9 @@ async function whileEnding(port, close) {
   (await Bun.connect({ hostname: "127.0.0.1", port, socket: { data: ignore, close } })).unref();
 }
 
+const s3File = server =>
+  new Bun.S3Client({ endpoint: server.url.href, bucket: "b", accessKeyId: "a", secretAccessKey: "s" }).file("file");
+
 const cases = {
   "a Thread cannot use the objects of its joiner": () =>
     expectAllRefused((make, use, end = ignore) =>
@@ -662,6 +665,11 @@ const cases = {
       text.catch(() => child.kill());
     };
     await onThreadBesideCollectors(() => whileEnding(port, close));
+  },
+
+  async "a Thread ends when its abandoned S3 writer is collected"() {
+    using server = Bun.serve({ port: 0, fetch: () => new Response() });
+    await onThreadBesideCollectors(() => void s3File(server).writer().write("a"));
   },
 
   async "a download is aborted when its Thread ends"() {

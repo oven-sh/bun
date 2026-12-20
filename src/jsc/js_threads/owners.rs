@@ -47,7 +47,7 @@ impl Owner {
     }
 
     /// None outside a Thread.
-    pub(crate) fn of_current_thread(vm: &VirtualMachine) -> Option<Self> {
+    pub fn of_current_thread(vm: &VirtualMachine) -> Option<Self> {
         super::runner::will_use_event_loop();
         let id = seats::owner();
         (id != 0).then(|| Self {

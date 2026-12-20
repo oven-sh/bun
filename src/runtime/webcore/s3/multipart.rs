@@ -42,6 +42,7 @@ pub(crate) struct NetworkSink {
     /// Fails the upload when the context of its script stops.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     context: bun_jsc::ContextId,
+    owner: Option<bun_jsc::js_threads::Owner>,
     /// Not a root: read it only in a host call, or with a promise of this realm in hand.
     global: GlobalRef,
     pub(crate) source: Cell<SourceHandle>,
@@ -121,6 +122,7 @@ impl NetworkSink {
             poll_ref: JsKeepAlive::active(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
             context: cx.context().id(),
+            owner: bun_jsc::js_threads::Owner::of_current_thread(cx.global().bun_vm()),
             global: GlobalRef::from(cx.global()),
             source: Cell::default(),
             pending: WritablePending::default(),
@@ -410,6 +412,9 @@ impl WrappedSink for NetworkSink {
     fn wrapper_detached(this: &RefPtr<Self>) {
         // Not `Upload::end`: a part answered before the task runs would commit what there is.
         if !this.is_ended() {
+            if let Some(owner) = &this.owner {
+                return owner.post_from_finalizer::<WriterCollected>(this.clone());
+            }
             let task = bun_event_loop::Task::new::<WriterCollected>(this.clone());
             VirtualMachine::get().event_loop().enqueue_task(task);
         }

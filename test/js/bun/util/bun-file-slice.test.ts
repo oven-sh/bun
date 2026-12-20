@@ -140,14 +140,26 @@ describe("a kept slice from the end of a file that was shorter than it gets what
     ["empty", ""],
     ["9 bytes long", "starting\n"],
   ])("a file that was %s", (_, start) => {
-    describe.each(["nothing", "exists()", "lastModified"])("%s asked before", asked => {
+    describe.each([
+      ["nothing", "before"],
+      ["exists()", "before"],
+      ["lastModified", "before"],
+      ["exists()", "after"],
+      ["lastModified", "after"],
+      ["size", "after"],
+    ])("%s asked %s the slice was made", (question, when) => {
+      const ask = async (file: Bun.BunFile) => {
+        if (question === "exists()") expect(await file.exists()).toBe(true);
+        if (question === "lastModified") expect(file.lastModified).toBeGreaterThan(0);
+        if (question === "size") expect(file.size).toBe(start.length);
+      };
       it.each(Object.entries(reads))("%s", async (_, read) => {
         using dir = tempDir("bun-file-tail", { log: start });
         const path = join(String(dir), "log");
         const file = Bun.file(path);
-        if (asked === "exists()") expect(await file.exists()).toBe(true);
-        if (asked === "lastModified") expect(file.lastModified).toBeGreaterThan(0);
+        if (when === "before") await ask(file);
         const tail = file.slice(-20);
+        if (when === "after") await ask(file);
         let log = start;
         for (const line of ["line 1 of the log\n", "line 2 of the log\n", "line 3 of the log\n"]) {
           appendFileSync(path, line);
@@ -690,6 +702,30 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       expect(lengths).toEqual(Object.fromEntries(Object.keys(makers).map(name => [name, expected])));
     });
 
+    it.concurrent.each<[string, (part: Blob) => ReadableStream | Response]>([
+      ["Response.body", part => new Response(part).body!],
+      [
+        "a Response whose body was looked at",
+        part => {
+          const response = new Response(part);
+          expect(response.body).toBeInstanceOf(ReadableStream);
+          return response;
+        },
+      ],
+    ])("a slice whose stream was made before, as the stdin of a child: %s", async (_, make) => {
+      using dir = tempDir("bun-file-slice-stdin", {});
+      const path = join(String(dir), "source");
+      const lengths: number[] = [];
+      for (const range of [[10], [10, 4000], [10, 20]]) {
+        writeFileSync(path, Buffer.alloc(3000, "a"));
+        const stdin = make(Bun.file(path).slice(...range));
+        appendFileSync(path, Buffer.alloc(3000, "b"));
+        await using proc = Bun.spawn({ ...options, stdin, stdout: "pipe" });
+        lengths.push(Number(await proc.stdout.text()));
+      }
+      expect(lengths).toEqual([5990, 3990, 10]);
+    });
+
     it.each<[string, (blob: Blob) => Blob]>([
       ["itself", blob => blob],
       ["its slice()", blob => blob.slice()],
@@ -987,6 +1023,7 @@ describe("what HTMLRewriter makes of a file is appended to that file", () => {
     ["a slice without an end", file => file.slice(line.length)],
     ["a slice with an end behind that of the file", file => file.slice(line.length, 2 ** 40)],
     ["a slice from the end", file => file.slice(-(2 ** 20))],
+    ["a slice from the end that is longer than the file", file => file.slice(-(2 ** 40))],
   ])("%s", async (_, input) => {
     // More than one read, so that some of it is there before the last one.
     const lines = 32 * 1024;

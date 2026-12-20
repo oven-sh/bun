@@ -160,6 +160,7 @@ pub(crate) fn decode_binary_value(
             Ok(SQLDataCell::string(&buffer[..buffer.len() - remaining]))
         }
         FieldType::MYSQL_TYPE_DATE
+        | FieldType::MYSQL_TYPE_NEWDATE
         | FieldType::MYSQL_TYPE_TIMESTAMP
         | FieldType::MYSQL_TYPE_DATETIME => {
             let length = reader.byte()?;
@@ -237,9 +238,12 @@ pub(crate) fn decode_binary_value(
                 Ok(SQLDataCell::raw(data))
             }
         }
-        _ => {
-            let data = reader.read(column.column_length as usize)?;
-            Ok(SQLDataCell::raw(data))
-        }
+        // A NULL column has no bytes in a row, with or without its bit in the NULL bitmap.
+        FieldType::MYSQL_TYPE_NULL => Ok(SQLDataCell::null()),
+        // The server uses these for storage only, so the protocol defines no value for
+        // them. Without the length of the value, the columns after it cannot be read.
+        FieldType::MYSQL_TYPE_TIMESTAMP2
+        | FieldType::MYSQL_TYPE_DATETIME2
+        | FieldType::MYSQL_TYPE_TIME2 => Err(AnyMySQLError::UnsupportedColumnType),
     }
 }

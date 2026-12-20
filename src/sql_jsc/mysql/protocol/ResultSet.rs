@@ -102,7 +102,7 @@ impl<'a> Row<'a> {
                 // -838:59:50 to 838:59:59 is valid
                 SQLDataCell::string(value)
             }
-            MYSQL_TYPE_DATE | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+            MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE | MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
                 // MySQL's DATE/DATETIME/TIMESTAMP text has no timezone, so parse
                 // the components directly and convert them as UTC — matching the
                 // binary path. Routing through JS Date.parse here would instead

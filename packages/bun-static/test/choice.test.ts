@@ -334,6 +334,16 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       console.log((await import(new URL("node:path"))).sep);
       await import({ toString() { throw n; } }).catch(console.log);`,
     ],
+    [
+      "the first import() of any module sees what has been replaced",
+      "main.mjs",
+      `import { join } from "node:path/posix";
+      const [os, util, path] = [require("os"), require("util"), require("path")];
+      os.homedir = util.format = path.join = function first() {};
+      const [ofOS, { format }] = [await import("os"), await import("node:util"), await import("node:path")];
+      os.homedir = function second() {};
+      console.log(ofOS.homedir.name, (await import("node:os")).homedir.name, format.name, join === path.join);`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

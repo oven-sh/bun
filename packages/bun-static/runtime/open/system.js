@@ -80,7 +80,7 @@ __native(__module, name => {
   "use generic";
   return $fold(builtinModule, name) ?? knownModule(name) ?? loadInEngine(name);
 });
-/** The compiler lists the library's modules that a statement imports. Any other exports what it has at its first `import()`. */
+/** The compiler lists the modules that a statement imports. Any other exports what it has at its first `import()`. */
 const IS_IMPORTED = Object.create(null);
 function importModule(name, options) {
   try {
@@ -90,8 +90,9 @@ function importModule(name, options) {
   }
   const module = knownModule(name);
   if (!module) return engine("import", name, options);
-  const id = SYSTEM_MODULES[name];
-  if (id && !IS_IMPORTED[id]) [IS_IMPORTED[id], module.$$imports] = [true, presentExports(objectOnly(module))];
+  const id = textOnly(name).replace("node:", "");
+  if (!IS_IMPORTED[id])
+    [IS_IMPORTED[id], module.$$imports] = [true, SYSTEM_MODULES[name] ? presentExports(objectOnly(module)) : undefined];
   return Promise.resolve(namespaceOf(name));
 }
 /** The compiler fills in the names that Bun's modules export. */

@@ -119,14 +119,17 @@ function supplyMembers({ prelude, realm, suppliedGlobals, sharedCode }: Snapshot
 }
 async function supply(snapshot: Snapshot, { system }: Order, { members, ...needs }: Needs, namespaces: string[]) {
   const [{ prelude, realm }, modules] = [snapshot, new Set(needs.modules)];
-  const stated = new Set(system && snapshot.text.all(/=__module\("([^"]+)"/g));
+  const stated = new Set(system && snapshot.text.own.all(/=__module\("([^"]+)"/g));
   for (const id of system?.modules ?? [])
     for (const name of [id, id.replace("node:", "")]) {
-      if (stated.has(name)) prelude("IS_IMPORTED")[id] = true;
       prelude("SYSTEM_MODULES")[name] = id;
       modules.delete(name);
     }
   for (const name of modules) prelude("MODULES")[name] = realm.__module(name);
+  // Some have several names, as node:path.
+  const objects = [...stated.intersection(modules)].map(name => realm.__module(name));
+  for (const name of [...stated, ...[...modules].filter(name => objects.includes(realm.__module(name)))])
+    prelude("IS_IMPORTED")[name.replace("node:", "")] = true;
   supplyMembers(snapshot, system?.members ?? []);
   for (const name of namespaces) {
     const keys = Object.getOwnPropertyNames(await import(name));

@@ -205,6 +205,11 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       console.log((await import("node:crypto")).randomBytes(n).length);
       console.log("ab"["pad" + ["Start", "End"][n - 1]](4, "c"), [n]["findLast" + ["", "Index"][n - 1]](Boolean));`,
     ],
+    [
+      "the getter of an interface has its name",
+      "main.mjs",
+      `console.log(Object.getOwnPropertyDescriptor(Intl.Locale.prototype, "language").get.name);`,
+    ],
   ])("%s", async (_, name, source, startsEngine = false) => {
     expect(await compare(name, source, "--without", "inference,system")).toMatchObject({ startsEngine });
   });

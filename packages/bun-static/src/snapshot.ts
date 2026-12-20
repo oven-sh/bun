@@ -1134,6 +1134,7 @@ export class Snapshot {
               : { get: unsupported(name), set: unsupported(name) };
           const isOfInterface = described?.get && o === real && path.endsWith(".prototype");
           if (isOfInterface && !described.set && member.set) member.set = undefined;
+          if (isOfInterface && member.get) Object.defineProperty(member.get, "name", { value: described.get!.name });
           if ((isOfInterface || (own && own.get && own.configurable)) && member.get)
             Object.defineProperty(member.get, HIDDEN + "isLazy", { value: true });
           Object.defineProperty(out, key, { ...member, enumerable: enumerable && o === real, configurable: true });

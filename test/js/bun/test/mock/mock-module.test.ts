@@ -4109,14 +4109,18 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
             const impl = await import("./impl");
             await mock.module("./wrapper", () => impl);
             const barrel = await import("./barrel");
-            for (const [first, second] of [["./barrel", "./impl"], ["./impl", "./barrel"]]) {
-              mock.module("./barrel", () => ({ b: "B" }));
-              expect(impl.a).toBe("B");
-              mock.module("./impl", () => ({ a: "C" }));
-              expect([impl.a, barrel.b]).toEqual(["C", "C"]);
-              jest.unmock(first);
-              jest.unmock(second);
-              expect([impl.a, barrel.b]).toEqual(["real", "real"]);
+            // The two mocks may store the same value: which of them is the later one is not told by the value.
+            for (const [b, a] of [["B", "C"], [1, 1]]) {
+              for (const [first, second] of [["./barrel", "./impl"], ["./impl", "./barrel"]]) {
+                mock.module("./barrel", () => ({ b }));
+                expect(impl.a).toBe(b);
+                mock.module("./impl", () => ({ a }));
+                expect([impl.a, barrel.b]).toEqual([a, a]);
+                jest.unmock(first);
+                expect(impl.a).toBe(first === "./barrel" ? a : b);
+                jest.unmock(second);
+                expect([impl.a, barrel.b]).toEqual(["real", "real"]);
+              }
             }
           });
         `,
@@ -4136,18 +4140,54 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
             const returned = { value: "mocked source" };
             mock.module("./source", () => returned);
             const [named, other] = [await import("./named"), await import("./other")];
-            for (const [first, second] of [["./named", "./other"], ["./other", "./named"]]) {
-              mock.module("./named", () => ({ value: "first" }));
-              mock.module("./other", () => ({ value: "second" }));
-              expect([named.value, other.value]).toEqual(["second", "second"]);
-              jest.unmock(first);
-              jest.unmock(second);
-              expect([returned, named.value, other.value]).toEqual([{ value: "mocked source" }, "mocked source", "mocked source"]);
+            // The two mocks may store the same value: which of them is the later one is not told by the value.
+            for (const [ofNamed, ofOther] of [["first", "second"], [1, 1]]) {
+              for (const [first, second] of [["./named", "./other"], ["./other", "./named"]]) {
+                mock.module("./named", () => ({ value: ofNamed }));
+                mock.module("./other", () => ({ value: ofOther }));
+                expect([named.value, other.value]).toEqual([ofOther, ofOther]);
+                jest.unmock(first);
+                expect(returned.value).toBe(first === "./named" ? ofOther : ofNamed);
+                jest.unmock(second);
+                expect([returned, named.value, other.value]).toEqual([{ value: "mocked source" }, "mocked source", "mocked source"]);
+              }
             }
           });
         `,
       },
       1,
+    );
+  });
+
+  test("a lazy export of a builtin module, behind a mock that reads the namespace object of the module, has its value back", async () => {
+    await expectFixturesToPass(
+      {
+        "wrapper.ts": `export * from "node:fs";`,
+        "barrel.ts": `export { promises, ReadStream } from "./wrapper";`,
+        "a.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+          test("when the patch ends", async () => {
+            mock.module("./wrapper", () => ({ promises: "mocked", ReadStream: "mocked" }));
+            const barrel = await import("./barrel");
+            // Nothing has read the exports of node:fs that are made at their first read.
+            await mock.module("./wrapper", () => import("node:fs"));
+            const fake = { fake: true };
+            mock.module("./barrel", () => ({ promises: fake, ReadStream: fake }));
+            expect([barrel.promises, barrel.ReadStream]).toEqual([fake, fake]);
+            jest.unmock("./barrel");
+            const fs = await import("node:fs");
+            expect([typeof fs.promises.readFile, typeof fs.ReadStream, fs.promises === fake]).toEqual(["function", "function", false]);
+          });
+        `,
+        "b.test.ts": `
+          import { expect, test } from "bun:test";
+          import { promises, ReadStream } from "node:fs";
+          test("and in the next test file", () => {
+            expect([typeof promises.readFile, typeof ReadStream]).toEqual(["function", "function"]);
+          });
+        `,
+      },
+      2,
     );
   });
 

@@ -474,7 +474,9 @@ impl VmHandle {
         loop {
             service();
             let mut g = s.drained.0.lock();
-            if !s.event_loop().concurrent_tasks.is_empty() {
+            if !s.event_loop().concurrent_tasks.is_empty()
+                || !s.event_loop().concurrent_after_poll_tasks.is_empty()
+            {
                 continue;
             }
             if s.tickets.load(Ordering::SeqCst) == 0 {
@@ -933,6 +935,7 @@ impl IsolatedPoster {
 
 impl bun_event_loop::PostToJs for IsolatedPoster {
     fn post(&self, task: OwnedConcurrentTask) -> Posted {
+        debug_assert!(!task.tag().runs_after_poll());
         self.active.fetch_add(1, Ordering::SeqCst);
         let posted = if self.open.load(Ordering::SeqCst) {
             // SAFETY: gate held and open ⇒ the isolated loop is alive.

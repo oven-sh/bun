@@ -86,6 +86,7 @@ This is called when the event loop is active and needs to wait for I/O:
 │  3. Poll I/O via uSockets            │ ← epoll_wait/kevent with timeout
 │     (epoll_kqueue.c:251-320)        │
 │     - Dispatch ready polls          │
+│     - Run after-poll tasks          │ ← exits that a thread noticed (Linux without pidfd)
 │     - Each I/O event treated as task│
 └──────────────┬──────────────────────┘
                │

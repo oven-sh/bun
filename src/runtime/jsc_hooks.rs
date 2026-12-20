@@ -849,9 +849,9 @@ fn poll_and_drain_timers(
             longest_wait_ms.map(|ms| bun_core::Timespec::EPOCH.add_ms(ms))
         };
         let timeout = timer::All::soonest(have_timeout.then_some(timespec), longest_wait);
-        loop_.tick_with_timeout(timeout.as_ref(), now_ns);
+        el.poll(timeout.as_ref(), now_ns);
     } else {
-        loop_.tick_without_idle();
+        el.poll(Some(&bun_core::Timespec::EPOCH), bun_uws::NOW_NS_UNKNOWN);
     }
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────

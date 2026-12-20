@@ -631,6 +631,28 @@ pub mod posix_spawn {
     pub static LARGEST_REAPED_CHILD: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
 
+    /// Whether [`wait4`] would reap this child now.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn is_zombie(pid: pid_t) -> sys::Result<bool> {
+        let mut info: system::siginfo_t = bun_core::ffi::zeroed();
+        let flags = system::WEXITED | system::WNOHANG | system::WNOWAIT;
+        loop {
+            // SAFETY: `info` is a valid out-pointer.
+            let rc = unsafe { system::waitid(system::P_PID, pid as _, &raw mut info, flags) };
+            match errno(rc) {
+                // Not `CLD_TRAPPED`, which a tracer gets without asking.
+                Errno::SUCCESS => {
+                    return Ok(matches!(
+                        info.si_code,
+                        system::CLD_EXITED | system::CLD_KILLED | system::CLD_DUMPED
+                    ));
+                }
+                Errno::INTR => continue,
+                e => return Err(sys::Error::from_code_int(e.0, SYSCALL_WAITPID)),
+            }
+        }
+    }
+
     /// Same as waitpid, but also returns resource usage information.
     pub fn wait4(
         pid: pid_t,

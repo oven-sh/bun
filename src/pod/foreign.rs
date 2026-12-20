@@ -31,7 +31,12 @@ mod unix {
     #[cfg(not(target_vendor = "apple"))]
     impl_zeroable!(libc::sigset_t);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    impl_zeroable!(libc::sysinfo, libc::epoll_event, libc::signalfd_siginfo);
+    impl_zeroable!(
+        libc::sysinfo,
+        libc::epoll_event,
+        libc::signalfd_siginfo,
+        libc::siginfo_t
+    );
     #[cfg(any(
         target_os = "linux",
         target_os = "android",

@@ -2,11 +2,11 @@ use core::cell::{Cell, OnceCell};
 use core::ffi::c_int;
 #[cfg(target_os = "macos")]
 use core::ffi::c_void;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use core::sync::atomic::AtomicI32;
 #[cfg(unix)]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use core::sync::atomic::{AtomicBool, AtomicI32};
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 
@@ -107,6 +107,9 @@ pub struct Process {
     pub pid: PidT,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pidfd: Cell<Option<bun_sys::File>>,
+    /// See [`Self::reap_after_poll`].
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    is_reaped_after_poll: AtomicBool,
     /// Empty while it runs.
     status: OnceCell<Status>,
     #[cfg(unix)]
@@ -429,6 +432,12 @@ impl Process {
             self.poller.set(Poller::Fd(poll));
             registered
         }
+    }
+
+    /// Has the waiter thread leave the zombie to the loop, which reports the exit behind the polls that are ready by then.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn reap_after_poll(&self) {
+        self.is_reaped_after_poll.store(true, Ordering::SeqCst);
     }
 
     /// As [`Self::watch`], but the next poll also reports a child that is gone already, behind the polls that are ready by now.
@@ -922,6 +931,58 @@ pub mod waiter_thread_posix {
         }
     }
 
+    /// Posted to the JS event loop from the waiter thread in place of the event of a pidfd.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub struct ZombieTask<T: ProcessLike> {
+        zombie: Option<Zombie>,
+        subprocess: RefPtr<T>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl<T: ProcessLike> bun_event_loop::BoxedTask for ZombieTask<T> {
+        const TAG: TaskTag = task_tag::ProcessZombieTask;
+        fn release_unrun(self: Box<Self>) {}
+        fn context(&self) -> bun_event_loop::ContextId {
+            bun_event_loop::ContextId::NONE
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl<T: ProcessLike> ZombieTask<T> {
+        pub fn run_from_js_thread(mut self: Box<Self>) {
+            let Some(zombie) = self.zombie.take() else {
+                return;
+            };
+            let subprocess = self.subprocess.clone();
+            // Once more with nothing to do, so that a `tick()` follows. It reports what the exit handlers reject.
+            if let OwnerLoop::Js { owner, .. } = subprocess.event_loop() {
+                owner.enqueue_task(bun_event_loop::Task::from_boxed(self));
+            }
+            let mut rusage = rusage_zeroed();
+            let result = zombie.reap(&mut rusage);
+            T::on_wait_pid_from_waiter_thread(subprocess, &result, &mut rusage);
+        }
+    }
+
+    /// Reaped when it is dropped, at the latest: its loop may have ended.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    struct Zombie(PidT);
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl Zombie {
+        fn reap(self, rusage: &mut Rusage) -> bun_sys::Result<WaitPidResult> {
+            let pid = core::mem::ManuallyDrop::new(self).0;
+            posix_spawn::wait4(pid, libc::WNOHANG, Some(rusage))
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl Drop for Zombie {
+        fn drop(&mut self) {
+            let _ = posix_spawn::wait4(self.0, libc::WNOHANG, Some(&mut rusage_zeroed()));
+        }
+    }
+
     /// Posted to `MiniEventLoop` from the waiter thread.
     pub(crate) struct ResultTaskMini<T: ProcessLike> {
         pub(crate) result: bun_sys::Result<WaitPidResult>,
@@ -943,6 +1004,8 @@ pub mod waiter_thread_posix {
         const TASK_TAG: TaskTag;
         fn pid(&self) -> PidT;
         fn event_loop(&self) -> &OwnerLoop;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn is_reaped_after_poll(&self) -> bool;
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
@@ -959,6 +1022,10 @@ pub mod waiter_thread_posix {
         #[inline]
         fn event_loop(&self) -> &OwnerLoop {
             &self.event_loop
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn is_reaped_after_poll(&self) -> bool {
+            self.is_reaped_after_poll.load(Ordering::SeqCst)
         }
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
@@ -984,7 +1051,7 @@ pub mod waiter_thread_posix {
             }));
         }
 
-        /// `active` is the waiter thread's list of the processes it has taken off the queue and not reaped yet.
+        /// `active` is the waiter thread's list of the processes it has taken off the queue and not reported yet.
         fn loop_(&self, active: &mut Vec<RefPtr<T>>) {
             active.extend(self.queue.pop_batch().map(|task| task.process.get()));
 
@@ -996,6 +1063,22 @@ pub mod waiter_thread_posix {
                     // Leaked: the process may be attached to a loop that this thread cannot touch.
                     let _ = active.remove(i).into_raw();
                 } else {
+                    // After an error `wait4` decides: it has the same one to report, or only `waitid` is filtered.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if active[i].is_reaped_after_poll()
+                        && let OwnerLoop::Js { poster, .. } = active[i].event_loop()
+                        && let Ok(is_zombie) = posix_spawn::is_zombie(pid)
+                    {
+                        if is_zombie {
+                            std::sync::Arc::clone(poster).post_boxed(Box::new(ZombieTask {
+                                zombie: Some(Zombie(pid)),
+                                subprocess: active.remove(i),
+                            }));
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
                     let mut rusage = rusage_zeroed();
                     let result = posix_spawn::wait4(pid, libc::WNOHANG, Some(&mut rusage));
                     if matches!(&result, Ok(r) if r.pid != pid) {
@@ -1037,7 +1120,7 @@ pub mod waiter_thread_posix {
 
     /// The ref that moves to a thread that waits for the process.
     struct SendPtr<T: ProcessLike>(RefPtr<T>);
-    // SAFETY: the pointee is refcounted (`ThreadSafeRefCount`). The thread reads what never changes, and
+    // SAFETY: the pointee is refcounted (`ThreadSafeRefCount`). The thread reads what never changes or is atomic, and
     // drops the ref only if there is no loop to post to.
     unsafe impl Send for SendPtr<Process> {}
 
@@ -1233,6 +1316,8 @@ impl SpawnResultExt for SpawnResult {
             pid: self.pid,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             pidfd: Cell::new(self.pidfd),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            is_reaped_after_poll: AtomicBool::new(false),
             #[cfg(unix)]
             event_loop: event_loop.into(),
             #[cfg(windows)]

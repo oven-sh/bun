@@ -156,6 +156,8 @@ use bun_install::{LifecycleScriptSubprocess, SecurityScanSubprocess};
 use crate::api::bun_process::Process;
 #[cfg(unix)]
 use crate::api::bun_process::waiter_thread_posix::ResultTask as ProcessWaiterThreadTask;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::api::bun_process::waiter_thread_posix::ZombieTask as ProcessZombieTask;
 
 use bun_bundler::DeferredBatchTask::DeferredBatch;
 type BundleV2ParseTaskResult = bun_bundler::parse_task::Result<'static>;
@@ -600,6 +602,16 @@ pub(crate) fn run_task(
             #[cfg(windows)]
             unreachable!("posix-only");
         }
+        task_tag::ProcessZombieTask => {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            task_arm!(task, [ChildProcess], |zombie: ProcessZombieTask<
+                Process,
+            >| {
+                zombie.run_from_js_thread();
+            });
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            unreachable!("Linux-only");
+        }
         task_tag::PosixSignalTask => {
             PosixSignalTask::run_from_js_thread(payload!(task, PosixSignalTask), global);
         }
@@ -707,7 +719,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 85,
+    task_tag::COUNT == 86,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1389,6 +1401,12 @@ fn __bun_tick_queue_with_count(
     tick_queue_with_count(el, vm, counter)
 }
 
+#[bun_core::define_linked(bun_jsc)]
+fn __bun_run_task_after_poll(task: Task, el: &EventLoop, vm: &VirtualMachine) {
+    debug_assert!(task.context() == bun_event_loop::ContextId::NONE);
+    fold(run_task(task, el, vm, el.global_ref()).map(drop));
+}
+
 // (former duplicate `__bun_run_tasks` removed r6 — `bun_jsc::task::run_tasks`
 // had no callers; `__bun_tick_queue_with_count` above is the sole entry point.)
 
@@ -1518,6 +1536,12 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
             release_in!([ChildProcess], ProcessWaiterThreadTask<Process>);
             #[cfg(windows)]
             unreachable!("posix-only tag");
+        }
+        task_tag::ProcessZombieTask => {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            release_in!([ChildProcess], ProcessZombieTask<Process>);
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            unreachable!("Linux-only tag");
         }
         task_tag::FlushPendingFileSinkTask => release_in!([FileSink, Spawn, Shell], FileSink),
         task_tag::RuntimeTranspilerStore => {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a5465ffb017a6c0fcf44267ea8edd9229cd3ce33e0b881fcace58ec8c1641629.
+// Written against that file with the SHA-256 c4e47162e11e5473e95a08228b629b2a809cb429a6867d453f843ddb0fe6f90d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5363,7 +5363,7 @@ class ClientHttp2Session extends Http2Session {
   #parser: $Node.H2FrameParser | null;
   #defaultScheme: string;
   #authority: string;
-  #alpnProtocol: string | undefined = undefined;
+  #alpnProtocol: string | false | null | undefined = undefined;
   #localSettings: Settings | null = null;
   #encrypted: boolean = false;
   #maxOutstandingSettings: number = 10;
@@ -5727,18 +5727,8 @@ class ClientHttp2Session extends Http2Session {
     const socket = this[bunHTTP2Socket];
     if (!socket) return;
     this.#connected = true;
-    // check if h2 is supported only for TLSSocket
-    if (socket instanceof TLSSocket) {
-      // client must check alpnProtocol
-      if (socket.alpnProtocol !== "h2") {
-        socket.end();
-        const error = $ERR_HTTP2_ERROR("h2 is not supported");
-        this.emit("error", error);
-      }
-      this.#alpnProtocol = "h2";
-    } else {
-      this.#alpnProtocol = "h2c";
-    }
+    // Like Node, also if the server has selected none: it can speak HTTP/2 all the same.
+    this.#alpnProtocol = socket instanceof TLSSocket ? socket.alpnProtocol : "h2c";
     const nativeSocket = socket._handle;
     if (nativeSocket) {
       this.#parser!.setNativeSocket(nativeSocket);

@@ -5240,7 +5240,7 @@ class ClientHttp2Session extends Http2Session {
   #parser: $Bindgen.H2FrameParser | null;
   #defaultScheme: string;
   #authority: string;
-  #alpnProtocol: string | undefined = undefined;
+  #alpnProtocol: string | false | null | undefined = undefined;
   #localSettings: Settings | null = null;
   #encrypted: boolean = false;
   #maxOutstandingSettings: number = 10;
@@ -5603,18 +5603,8 @@ class ClientHttp2Session extends Http2Session {
     const socket = this[bunHTTP2Socket];
     if (!socket) return;
     this.#connected = true;
-    // check if h2 is supported only for TLSSocket
-    if (socket instanceof TLSSocket) {
-      // client must check alpnProtocol
-      if (socket.alpnProtocol !== "h2") {
-        socket.end();
-        const error = $ERR_HTTP2_ERROR("h2 is not supported");
-        this.emit("error", error);
-      }
-      this.#alpnProtocol = "h2";
-    } else {
-      this.#alpnProtocol = "h2c";
-    }
+    // Like Node, also if the server has selected none: it can speak HTTP/2 all the same.
+    this.#alpnProtocol = socket instanceof TLSSocket ? socket.alpnProtocol : "h2c";
     const nativeSocket = socket._handle;
     if (nativeSocket) {
       this.#parser!.setNativeSocket(nativeSocket);

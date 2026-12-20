@@ -13,6 +13,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -170,6 +171,32 @@ describe("a kept slice from the end of a file that was shorter than it gets what
         }
       });
     });
+  });
+});
+
+describe("a Bun.file() looks at the file when it's asked, also after a slice from the end of it that was shorter", () => {
+  const slices: Record<string, (file: Bun.BunFile) => unknown> = {
+    "was made": file => file.slice(-4096),
+    "was read": file => file.slice(-4096).text(),
+  };
+  it.each(Object.entries(slices))("%s: exists()", async (_, slice) => {
+    using dir = tempDir("bun-file-tail-exists", { log: "0123456789" });
+    const path = join(String(dir), "log");
+    const file = Bun.file(path);
+    await slice(file);
+    unlinkSync(path);
+    expect(await file.exists()).toBe(false);
+  });
+
+  it("was made: lastModified", () => {
+    using dir = tempDir("bun-file-tail-modified", { log: "0123456789" });
+    const path = join(String(dir), "log");
+    utimesSync(path, 1_600_000_000, 1_600_000_000);
+    const file = Bun.file(path);
+    file.slice(-4096);
+    writeFileSync(path, "other length");
+    utimesSync(path, 1_700_000_000, 1_700_000_000);
+    expect([file.lastModified, file.size]).toEqual([1_700_000_000_000, 12]);
   });
 });
 

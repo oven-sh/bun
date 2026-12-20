@@ -489,6 +489,7 @@ function serveKey(request, count, given, name, value, last) {
     case Op.ACCESSOR:
       return $c_dyn_own(o, key)[+!!value];
     case Op.DELETE:
+      if (isWatched(o)) refuseIfSealed(o, key, undefined);
       return $c_dyn_remove(o, key);
   }
 }

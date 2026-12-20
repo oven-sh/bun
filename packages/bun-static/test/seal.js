@@ -59,7 +59,9 @@ class Base {
     return o;
   }
 }
-const inEngine = code => (o, key) => new Function("o", "key", "f", code)(o, key, f);
+/** By the evaluator, and by the engine. */
+const evaluated = code =>
+  [code, "/* bun:jsc */" + code].map(text => (o, key) => new Function("o", "key", "f", text)(o, key, f));
 const WAYS = [
   (o, key) => (o[key] = f),
   o => (o.added = f),
@@ -98,10 +100,10 @@ const WAYS = [
   o => EventEmitter.call(o),
   o => util.inherits({ prototype: o }, f),
   o => Object.freeze(o),
-  inEngine("o[key] = f"),
-  inEngine("delete o[key]"),
-  inEngine("Object.defineProperty(o, key, { get: f })"),
-  inEngine("Object.setPrototypeOf(o, { __proto__: null, added: f })"),
+  ...evaluated("o[key] = f"),
+  ...evaluated("delete o[key]"),
+  ...evaluated("Object.defineProperty(o, key, { get: f })"),
+  ...evaluated("Object.setPrototypeOf(o, { __proto__: null, added: f })"),
   (o, key) => vm.runInNewContext("o[key] = f", { o, key, f }),
   o => vm.runInContext("var added = 1; function toString() {}", vm.createContext(o)),
 ];

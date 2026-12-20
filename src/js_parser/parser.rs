@@ -1762,12 +1762,6 @@ pub struct ReactRefresh {
     /// and then it will insert `var _s = ...`, add the `_s()` call at
     /// the start of the function, and then add the call to `_s(func, ...)`.
     pub(crate) hook_calls: HookCalls,
-
-    /// This is the most recently generated `_s` call. This is used to compare
-    /// against seen calls to plain identifiers when in "export default" and in
-    /// "const Component =" to know if an expression had been wrapped in a hook
-    /// signature function.
-    pub(crate) latest_signature_ref: Ref,
 }
 
 impl Default for ReactRefresh {
@@ -1780,7 +1774,6 @@ impl Default for ReactRefresh {
             force_reset: false,
             last_hook_seen: None,
             hook_calls: HookCalls::Ignored,
-            latest_signature_ref: Ref::NONE,
         }
     }
 }

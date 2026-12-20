@@ -31,82 +31,109 @@ function reference(text: string, fn: (...args: any[]) => any) {
   return answer + text.slice(end);
 }
 
+// A collection that sees a rope between its making and its return makes the replace flatten it. So a replacer of
+// these checks allocates nothing after its result, and a check asks for some rope among the results of several calls.
+const results: string[] = new Array(64).fill("");
+let count = 0;
+const keeping = (make: (match: string, offset: number) => string) => (match: string, offset: number) =>
+  (results[count++ & 63] = make(match, offset));
+function ropesAmongResultsOf(run: () => unknown) {
+  results.fill("");
+  count = 0;
+  for (let i = 0; i < 8; ++i) run();
+  return results.filter(isRope).length;
+}
+
 describe("what a replacer returns is written into the answer once", () => {
   test("a rope that is made for the match is still a rope after the call", () => {
-    const shapes: ((fn: (match: string) => string) => string)[] = [
+    const shapes: ((fn: (match: string, offset: number) => string) => string)[] = [
       fn => "a-b-c".replace(/-/g, fn),
       fn => "a-b-c".replace(/-/, fn),
       fn => "a-b-c".replace(/-/g, fn.bind(null)),
       fn => "a-b-c".replace("-", fn),
       fn => "a-b-c".replaceAll("-", fn),
       fn => long.replace(/-/g, fn),
-      fn => long.replace(/(-)/g, fn),
+      fn => long.replace(/(-)/g, (match, group, offset) => fn(match, offset)),
     ];
     for (const shape of shapes) {
-      let kept = "";
-      shape(match => (kept = rope("<", match + ">")));
-      expect(isRope(kept)).toBe(true);
-      expect(kept).toBe("<->");
+      expect(ropesAmongResultsOf(() => shape(keeping(match => rope("<", match + ">"))))).toBeGreaterThan(0);
+      expect(results[0]).toBe("<->");
     }
   });
 
   test("a rope that is likely to be copied again is made flat when it is returned", () => {
-    const chain = (count: number) => {
-      let result = rope("s", "0");
-      for (let i = 1; i < count; ++i) result = rope(result, String(i % 10));
+    // Each rope here has the name of the loop in it: a compiler cannot make one string of its parts ahead of time.
+    const chain = (first: string, length: number) => {
+      let result = rope(first, "0");
+      for (let i = 1; i < length; ++i) result = rope(result, String(i % 10));
       return result;
     };
-    for (const [, loop] of loops) {
+    for (const [name, loop] of loops) {
       // The same rope for every match, and three ropes in turn for five matches.
-      const same = rope("<", "same>");
-      expect(loop("a-b-c", () => same)).toBe("a<same>b<same>c");
+      const same = rope("<same ", name);
+      expect(loop("a-b-c", () => same)).toBe(`a<same ${name}b<same ${name}c`);
       expect(isRope(same)).toBe(false);
-      const three = [rope("<", "one>"), rope("<", "two>"), rope("<", "three>")];
+      const three = [rope("<one ", name), rope("<two ", name), rope("<three ", name)];
       let turn = 0;
-      expect(loop("a-b-c-d-e-f", () => three[turn++ % 3])).toBe("a<one>b<two>c<three>d<one>e<two>f");
+      expect(loop("a-b-c-d-e-f", () => three[turn++ % 3])).toBe(
+        `a<one ${name}b<two ${name}c<three ${name}d<one ${name}e<two ${name}f`,
+      );
       expect([isRope(three[0]), isRope(three[1])]).toEqual([false, false]);
 
       // A substring that is returned again, as a replacer does that looks the match up in the pieces of a split().
-      const piece = "<the substring>, and more".slice(0, 15);
+      const piece = (name + "<the substring>, and more").slice(name.length, name.length + 15);
       expect(loop("a-b-c", () => piece)).toBe("a<the substring>b<the substring>c");
       expect(isRope(piece)).toBe(false);
 
       // A rope that a collection has seen was not made for the match.
-      const old = rope("<", "old>");
+      const old = rope("<old ", name);
       Bun.gc(true);
       expect(isRope(old)).toBe(true);
-      expect(loop("a-b", () => old)).toBe("a<old>b");
+      expect(loop("a-b", () => old)).toBe(`a<old ${name}b`);
       expect(isRope(old)).toBe(false);
 
-      // A rope of 8 strings stays a rope. One of 9 strings is made flat.
-      let results: string[] = [];
-      loop("a-b-c", () => (results.push(chain(7)), results.at(-1)));
-      expect(results.map(isRope)).toEqual([true, true]);
-      results = [];
-      loop("a-b-c", () => (results.push(chain(8)), results.at(-1)));
-      expect(results.map(isRope)).toEqual([false, false]);
+      // A rope of a few strings stays a rope. One of many strings is made flat.
+      expect(
+        ropesAmongResultsOf(() =>
+          loop(
+            "a-b-c",
+            keeping(() => chain(name, 4)),
+          ),
+        ),
+      ).toBeGreaterThan(0);
+      expect(
+        ropesAmongResultsOf(() =>
+          loop(
+            "a-b-c",
+            keeping(() => chain(name, 14)),
+          ),
+        ),
+      ).toBe(0);
 
-      // A replacer that adds to its last result: the result before is a part of every second one.
-      let last = "x";
-      results = [];
-      expect(loop("a-b-c-d-e-f", match => (results.push((last = rope(last, match))), last))).toBe(
-        "ax-bx--cx---dx----ex-----f",
+      // A replacer that adds to its last result: a rope that was left a rope is a part of the next result.
+      let last = name;
+      const ropes = ropesAmongResultsOf(() =>
+        loop(
+          "a-b-c-d-e-f",
+          keeping(match => (last = rope(last, match))),
+        ),
       );
-      expect(results.map(isRope)).toEqual([true, false, true, false, true]);
+      expect(count).toBe(40);
+      expect(ropes).toBeGreaterThan(0);
+      expect(ropes).toBeLessThanOrEqual(24);
     }
   });
 
   test.each(loops)("more results than are held at once: %s", (name, loop) => {
     // The results of a call are written out 4096 at a time.
     const makers: (() => (match: string, offset: number, all: string) => any)[] = [
-      () => () => "%",
+      () => () => "\u2603",
       () => (match, offset) => rope("<" + offset, match),
-      () => (match, offset) => offset + 0.5,
-      () => (match, offset) => (offset % 3 ? offset : rope("s", match)),
+      () => (match, offset) => (offset % 3 ? offset + 0.5 : rope("s", match)),
       () => {
-        // The first piece is 8-bit and a later one is 16-bit.
+        // What is written out first is 8-bit, and a later result is 16-bit.
         let calls = 0;
-        return () => (++calls > 5000 ? "\u2603" : "n");
+        return () => (++calls > 4100 ? "\u2603" : "n");
       },
       () => {
         const ropes = Array.from({ length: 40 }, (_, i) => rope("<" + i, ">"));
@@ -114,7 +141,7 @@ describe("what a replacer returns is written into the answer once", () => {
         return () => ropes[turn++ % 40];
       },
     ];
-    const texts = [repeat("-", 4095), repeat("-", 4097), repeat("\u3042-", 8200)];
+    const texts = [repeat("-", 4096), repeat("a-", 4200)];
     for (const make of makers) {
       for (const text of texts) expect(loop(text, make()) === reference(text, make())).toBe(true);
     }

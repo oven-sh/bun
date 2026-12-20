@@ -1717,7 +1717,8 @@ describe("bundler", () => {
 
     describe.each([
       ["onStart", [], ""],
-      ["onResolve", [{ filter: /dep/ }], "entry.js:1:8 "],
+      // Not /dep/: mkdtemp() can spell that in the name of the folder, and then the entry point's path matches too.
+      ["onResolve", [{ filter: /dep\.js$/ }], "entry.js:1:8 "],
       ["onLoad", [{ filter: /dep\.js$/ }], "dep.js:0:0 "],
       ["onEnd", [], ""],
     ] as const)("messages from %s", (hook, options, at) => {

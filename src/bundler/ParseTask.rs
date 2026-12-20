@@ -482,6 +482,13 @@ export var __callDispose = (stack, error, hasError) => {
 }
 ";
 
+// An exports object that `import()` resolves to says that it is a module namespace, as the engine's would.
+// It is the last statement of the runtime: the hash in the name of a chunk has the place of each helper
+// that the chunk prints, so a helper that is added ahead of another renames every chunk that prints the other.
+const RUNTIME_MODULE_TAG: &str = "
+export var __moduleTag = /* @__PURE__ */ target => __defProp(target, Symbol.toStringTag, { value: 'Module' });
+";
+
 // Other platforms may or may not have the symbol or errors
 // The definitions of __dispose and __asyncDispose match what esbuild's __wellKnownSymbol() helper does
 const RUNTIME_USING_OTHER: &str = "\
@@ -586,6 +593,7 @@ pub mod parse_worker {
                 using,
                 preload,
                 &import_source,
+                RUNTIME_MODULE_TAG,
             ]
             .concat()
             .into_bytes()

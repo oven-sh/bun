@@ -117,6 +117,9 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) inits_already_done: Option<AutoBitSet>,
     /// The part `scan_imports_and_exports` adds to each entry point file (`u32::MAX` elsewhere).
     pub(crate) entry_point_part_indices: Vec<u32>,
+    /// The `import()`ed ES modules whose chunk exports only their namespace object, as `default`. Until tree
+    /// shaking, those that can have such a chunk. See `chunks_that_can_export_only_namespace`.
+    pub(crate) namespace_only_chunks: Option<AutoBitSet>,
     /// Async modules that import each other, directly or through others, have the same number.
     import_cycle_of_async_file: std::sync::OnceLock<Vec<u32>>,
 }
@@ -405,6 +408,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             copied_css_stubs: Default::default(),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
+            namespace_only_chunks: None,
             import_cycle_of_async_file: Default::default(),
         };
 
@@ -715,6 +719,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         self.tree_shaking_and_code_splitting()?;
+        self.find_namespace_only_chunks()?;
         if self.options.input_source_maps {
             self.start_loading_input_source_maps();
         }
@@ -4285,6 +4290,117 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             );
         }
         false
+    }
+
+    /// The files of `star_imported` (`import()`ed files that an `import * as` names) whose `import()` can resolve
+    /// to their exports object. A static `import * as` of a bundled module is the exports object that the linker
+    /// makes for it, and the engine's namespace of the chunk that `import()` loads is another object. So the chunk
+    /// of such a file exports the exports object as `default` and nothing else (`generate_entry_point_tail_js`),
+    /// and each `import()` of it reads `default` (`compute_cross_chunk_dependencies`). `create_exports_for_file`
+    /// gives the object the tag of a module namespace.
+    ///
+    /// A file stays out, with a chunk that exports its names, if the chunk has more than the object has
+    /// (`export *` of an external module, which a library prints as it is, or a made-up `default`), or if a split
+    /// `require()` loads the chunk: it returns the namespace of the chunk, which has `__esModule`.
+    pub(crate) fn chunks_that_can_export_only_namespace(
+        &self,
+        mut star_imported: AutoBitSet,
+    ) -> Option<AutoBitSet> {
+        let graph = &self.graph;
+        let (ast_flags, exports_kind) = (graph.ast.items_flags(), graph.ast.items_exports_kind());
+        let flags = graph.meta.items_flags();
+        for &source_index in graph.entry_points.items_source_index() {
+            let id = source_index as usize;
+            if star_imported.is_set(id)
+                && (self.options.is_library
+                    || exports_kind[id] != ExportsKind::Esm
+                    || flags[id].needs_synthetic_default_export
+                    || ast_flags[id]
+                        .intersects(AstFlags::HAS_LAZY_EXPORT | AstFlags::COMMONJS_LIFTED_TO_ESM))
+            {
+                star_imported.unset(id);
+            }
+        }
+        star_imported.find_first_set()?;
+
+        for (source_index, records) in graph.ast.items_import_records().iter().enumerate() {
+            for record in records.iter() {
+                if record.kind == ImportKind::Require
+                    && record.source_index.is_valid()
+                    && self.is_external_dynamic_import(record, source_index as u32)
+                {
+                    star_imported.unset(record.source_index.get() as usize);
+                }
+            }
+        }
+        star_imported.find_first_set().map(|_| star_imported)
+    }
+
+    /// Narrows `namespace_only_chunks` to the files whose exports object an import holds: a live part reads the
+    /// binding of an `import * as`, or an entry point exports it. The part of the exports object can be live for
+    /// another reason (a `require()` of the file, its own `module.exports`), and `import()` then stays as it is.
+    fn find_namespace_only_chunks(&mut self) -> Result<(), AllocError> {
+        let Some(candidates) = self.namespace_only_chunks.take() else {
+            return Ok(());
+        };
+        let graph = &self.graph;
+        let exports_refs = graph.ast.items_exports_ref();
+        let named_imports = graph.ast.items_named_imports();
+        let imports_to_bind = graph.meta.items_imports_to_bind();
+        // The candidate whose exports object a binding resolves to.
+        let candidate_of = |binding: &ImportTracker| {
+            let id = binding.source_index.get() as usize;
+            (candidates.is_set(id) && binding.import_ref.eql(exports_refs[id])).then_some(id)
+        };
+        let mut held = AutoBitSet::init_empty(graph.files.len())?;
+
+        for source_index in graph.reachable_files.iter() {
+            let id = source_index.get() as usize;
+            if !graph.files_live.is_set(id) || id >= named_imports.len() {
+                continue;
+            }
+            let parts_live = &graph.parts_live[id];
+            let bindings = &imports_to_bind[id];
+            for (ref_, binding) in bindings.keys().iter().zip(bindings.values()) {
+                if let Some(target) = candidate_of(&binding.data)
+                    && let Some(import) = named_imports[id].get(ref_)
+                    && (import.local_parts_with_uses.iter())
+                        .any(|&part| parts_live.is_set(part as usize))
+                {
+                    held.set(target);
+                }
+            }
+        }
+
+        let export_aliases = graph.meta.items_sorted_and_filtered_export_aliases();
+        let resolved_exports = graph.meta.items_resolved_exports();
+        for &source_index in graph.entry_points.items_source_index() {
+            let id = source_index as usize;
+            if !graph.files_live.is_set(id) || id >= export_aliases.len() {
+                continue;
+            }
+            for alias in export_aliases[id].iter() {
+                let Some(export) = resolved_exports[id].get(alias) else {
+                    continue;
+                };
+                let binding = imports_to_bind[export.data.source_index.get() as usize]
+                    .get(&export.data.import_ref)
+                    .map_or(export.data, |it| it.data);
+                if let Some(target) = candidate_of(&binding) {
+                    held.set(target);
+                }
+            }
+        }
+
+        self.namespace_only_chunks = held.find_first_set().map(|_| held);
+        Ok(())
+    }
+
+    /// Whether the chunk of this `import()`ed file exports only the namespace object of the file, as `default`.
+    #[inline]
+    pub(crate) fn chunk_exports_only_namespace(&self, source_index: crate::IndexInt) -> bool {
+        (self.namespace_only_chunks.as_ref())
+            .is_some_and(|files| files.is_set(source_index as usize))
     }
 
     /// The chunk of a lifted CommonJS module, or of an `import()`ed file with exports of one, exports its namespace object as `default`.

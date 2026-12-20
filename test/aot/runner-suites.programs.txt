@@ -376,6 +376,7 @@ test/bundler/bundler_compile_prelinked.test.ts: bundler > compile/prelinked/VarR
 test/bundler/bundler_compile_prelinked.test.ts: bundler > compile/prelinked/VarReadBeforeStore+splitting
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > Bun.build: import() and require() of the main entry point from another entry point
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ChunkNamesAreHashed
+test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ImportResolvesToHeldNamespace-bytecode
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ModuleRecordNamesMatchBytecode
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ModulesLaidOutInLoadOrder
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/NamespaceObjectsOnlyForImportedChunks

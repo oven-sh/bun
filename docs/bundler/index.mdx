@@ -611,6 +611,8 @@ With `target: "bun"`, a `require()` of a bundled ES module gets its own chunk to
 
 In a `require()` cycle between such chunks, a module that is required again while its chunk is still loading gets a placeholder object that isn't filled in yet (`{}`), as with Bun's runtime `require()` of an ES module.
 
+When code also keeps `import * as ns` of an ES module that `import()` loads, Bun makes the `import()` resolve to `ns` where it can, so `ns === (await import("./module"))` is `true` as it is without a bundler.
+
 #### Tree-shaking `import()` and `require()` results
 
 When you only read specific exports from the result of a string-literal `import()` or `require()` of an ES module, the bundler drops the other exports, and the code that only they use. This works with and without `splitting`, and the module still loads lazily, where the call is written.

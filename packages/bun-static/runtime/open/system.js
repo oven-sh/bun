@@ -11,6 +11,7 @@
  * - isQuiet() says whether warnings are turned off.
  * - loosen() comes before a collection that the program asks for, or that a rest begins with, and afterCollection() after it.
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
+ * - tick(f, args) comes before a tick is queued.
  * - handOver() and shareChannels() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);
@@ -221,6 +222,7 @@ function report(error, origin, goesOn) {
 }
 /** The engine would only tell the listeners when it next wakes up. */
 const beforeRejection = () => void (SYSTEM_HOOKS.hearsRejections?.() && newTimer(() => {}, -1, false));
+const announceTick = (f, args) => void SYSTEM_HOOKS.tick?.(f, args);
 const noteLateHandler = promise => void (promise.$$isReported && SYSTEM.soon(SYSTEM_HOOKS.handled, promise));
 const rejectModule = (_, error) => report(error, __mentions.commonJSEntry ? undefined : "unhandledRejection");
 function runTopLevel() {

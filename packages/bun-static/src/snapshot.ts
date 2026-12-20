@@ -190,6 +190,7 @@ const SPELLINGS = {
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
   returnThis: /"return this"/,
   context: /"(node:)?(async_hooks|domain)"/,
+  tickHooks: (text: ProgramText) => text.own.has(/\bcreateHook\b/),
   importsStreams: new RegExp(RegExp.escape(IMPORTS_STREAMS)),
   loadsStreams: (text: ProgramText) => text.own.has(LOADS_STREAMS),
   commonJSEntry: new RegExp(RegExp.escape(COMMON_JS_ENTRY)),

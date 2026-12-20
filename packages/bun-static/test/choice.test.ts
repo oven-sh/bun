@@ -227,6 +227,14 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       const fail = name => storage.run(name, () => queueMicrotask(() => { throw new Error(name); }));
       fail("first"), setTimeout(fail, 1, "second");`,
     ],
+    [
+      "an init hook hears of ticks",
+      "main.mjs",
+      `import { createHook } from "node:async_hooks";
+      const hook = createHook({ init: (id, type, trigger, { callback, args }) => console.log(id, type, trigger, callback.name, args) }).enable();
+      process.nextTick(function first(x) { console.log(x); }, n), process.nextTick(function second() {});
+      hook.disable(), process.nextTick(function third() {});`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

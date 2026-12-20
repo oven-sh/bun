@@ -26,6 +26,7 @@ export const patches: Area["patches"] = {
   "node:async_hooks": [
     // The queue of ticks is the prelude's.
     [/^ *require\("internal\/process\/.*/gm, ";"],
+    [/require\("internal\/async_hooks_tick"\)(?=\.tickInitHooks\.push)/, 'require("./ticks")'],
     ["const asyncContext = $asyncContext;", ""],
     [/(?<=InternalField\()asyncContext/g, "$$asyncContext"],
   ],

@@ -458,8 +458,10 @@ provide("node:timers/promises", {
     return options === undefined ? later(-1, value) : fallBack(wait, undefined, value, options);
   },
 });
+const announceTick = (f, args) => {};
 HOST["process.nextTick"] = (given, ...args) => {
   const f = callbackOnly(given, "node:process", "nextTick");
+  if (__mentions.tickHooks) announceTick(f, args);
   $push(
     ticks,
     inCurrentContext(() => void f(...args)),

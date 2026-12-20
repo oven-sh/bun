@@ -53,11 +53,38 @@ function gaps() {
     second = 2;
     third = 3;
   }
-  return Array.from({ length: 1_000_000 }, () => {
-    const node = new Node();
+  return Array.from({ length: 1_000_000 }, (_, n) => {
+    const node = n & 1 ? new Node() : { first: n, second: 2, third: 3 };
     delete node.first;
     return node;
   });
+}
+/** Keys of the image in every order, after a delete. */
+function orders() {
+  const names = [..."abcdefghijklmnopqrstuvwxyz"];
+  let seed = 1;
+  for (let n = 0; n < 300_000; n++) {
+    const o = { first: n, second: 2, third: 3 };
+    delete o.first;
+    for (let left = 8; left--;) o[names[(seed = (seed * 48271) % 2147483647) % 26]] = n;
+    globalThis.latest = o;
+  }
+  return records(500_000);
+}
+/** Many keys, or any of a few, after a delete. */
+function grown(count, isAdded) {
+  const names = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&()*+,-./:;<=>"];
+  return Array.from({ length: count }, (_, n) => {
+    const o = { first: n, second: 2, third: 3 };
+    delete o.first;
+    for (let at = 0; at < names.length; at++) if (isAdded(n, at)) o[names[at]] = n;
+    return o;
+  });
+}
+function hidden() {
+  const text = JSON.stringify(Object.fromEntries(Array.from({ length: 12 }, (_, n) => [column(n), n])));
+  const key = column(1);
+  return Array.from({ length: 300_000 }, () => Object.defineProperty(JSON.parse(text), key, { enumerable: false }));
 }
 const cases = {
   records: () => records(500_000),
@@ -67,6 +94,10 @@ const cases = {
   prototypes,
   empty,
   gaps,
+  orders,
+  wide: () => grown(50_000, () => true),
+  optional: () => grown(300_000, (n, at) => at < 12 && (n >> at) & 1),
+  hidden,
 };
 
 const before = process.memoryUsage.rss();

@@ -35,7 +35,7 @@ enum {
 };
 typedef struct Property { Key key; u32 flags; } Property;
 // `expected` is the room that objects with this one as their prototype start with.
-// A shape that is not unique has no index, and keeps its latest successor there. Its `credit` has IS_IN_TABLE and IS_PRIVATE.
+// A shape that is not unique has no index, and keeps its latest successor there. Its `credit` has IS_IN_TABLE, IS_PRIVATE and IS_AFTER_GAP.
 // Its `name` is the same in every run and every build. See src/parts/shapes.ts.
 // `declared` is its struct, or for a prototype that of the instances. Not every object may have a shape with one. See structs.h.
 // Without `has_heap_keys`, no key is a string of the heap. That bit is low enough for its word not to look like an address.
@@ -110,7 +110,7 @@ INLINE B may_have_unseen(const Shape* s, Key key) {
 }
 INLINE P next_holder(P o, Key key) { return is_private(key) ? 0 : R_P(body_of(o)->proto); }
 INLINE P as_private_name(P symbol) { return HEADER(symbol) = IMMORTAL | HIDDEN_TAG, LEN(symbol) = PRIVATE_FIELD, symbol; }
-// A private name that no code has. See "shape_without".
+// A private name that no code has. See "shape_with_gap".
 INLINE Key gap_key(void) { return REALM->private_names; }
 // Only a key of the image can be cached, so that has room for the first ones.
 static P symbol_hide(P symbol) {
@@ -416,7 +416,7 @@ static Shape* place_for(Shape* s) {
 }
 static u32 shapes_made;
 // A write to a shape of the image or of the build costs a page. Such a one keeps no successor, until it has been asked for many.
-enum { IS_IN_TABLE = 1, IS_PRIVATE = 2 };
+enum { IS_IN_TABLE = 1, IS_PRIVATE = 2, IS_AFTER_GAP = 4 };
 constexpr u32 SEARCHES_PER_PAGE = 509;
 // The list of a shape with room for more keys. The first successor goes on in the same list, and the latest list can grow where it is.
 static void extend_properties(Shape* s, B may_go_on, u32 more = 1) {
@@ -461,11 +461,22 @@ static B is_passing_symbol(Key);
 INLINE B earns_shape(Shape* from, Key, u32 flags);
 OUTLINE Shape* transition_by_text(Shape* from, Key, u32 flags);
 static void charge_for_shape(u64 bytes);
+// Steps with such a key, and all that follow them, do not count toward MAX_SHAPES.
+INLINE B is_late_key(Key key) { return key_on_heap(key) || (key && key == gap_key()); }
+INLINE B is_late(const Shape* shared) { return shared->has_heap_keys || shared->credit & IS_AFTER_GAP; }
+// They have to be earned and are charged for. Only those with no key on the heap are free at first.
+constexpr u64 FREE_BYTES_AFTER_GAPS = 2 << 20;
+static u64 bytes_after_gaps;
+INLINE B has_price(const Shape* from, Key key) { return from->has_heap_keys || key_on_heap(key) || (bytes_after_gaps >= FREE_BYTES_AFTER_GAPS && (is_late(from) || is_late_key(key))); }
 static Shape* new_successor(Shape* from, Key key, u32 flags, B may_go_on) {
   u32 name = name_after(from->name + (key_on_heap(key) ? entry_hash(key) : 0), key, flags);
   Shape made { key ? from->flags : flags, from->count, from->capacity, from->has_heap_keys || key_on_heap(key), from->properties, 0, key ? P_R((P)from) : 0, 0, 0, 0, key && from->declared >= FIRST_STRUCT ? from->declared : 0, name };
   if (key) extend_properties(&made, may_go_on), PROPERTIES(&made)[made.count++] = Property { key, flags };
-  made.has_heap_keys ? charge_for_shape(2 * sizeof(Shape) + (made.properties == from->properties ? 0 : made.capacity * sizeof(Property))) : (void)shapes_made++;
+  made.credit = key && key == gap_key() ? IS_AFTER_GAP : from->credit & IS_AFTER_GAP;
+  u64 bytes = 2 * sizeof(Shape) + (made.properties == from->properties ? 0 : made.capacity * sizeof(Property));
+  if (has_price(from, key)) charge_for_shape(bytes);
+  else if (is_late(&made)) bytes_after_gaps += bytes;
+  else shapes_made++;
   return settle_shape(made);
 }
 // With a key of 0, the same properties and other flags of the shape. Null once there are too many shapes.
@@ -477,7 +488,7 @@ OUTLINE Shape* find_transition(Shape* from, Key key, u32 flags) {
   B keeps = key && (is_private || (s && ++searches % SEARCHES_PER_PAGE == 0));
   if (!s) {
     if ((shapes_made >= MAX_SHAPES && (key || !from->declared)) || is_passing_symbol(key)) return 0;
-    if (key && (from->has_heap_keys || key_on_heap(key)) && !earns_shape(from, key, flags)) return 0;
+    if (key && has_price(from, key) && !earns_shape(from, key, flags)) return 0;
     s = new_successor(from, key, flags, is_private && !latest && from->parent);
     if (!keeps) transitions.add(from, key, flags, s);
   }
@@ -498,7 +509,7 @@ constexpr u32 MIN_LEAP = 4, MIN_KEYS_AFTER_LEAP = 16, LEAP = 1u << 31;
 static Shape* transition(Shape* from, std::span<const Property> added) {
   u32 count = from->count + added.size(), hash = 0;
   // The claims about a struct go by its parents.
-  if (added.size() >= MIN_LEAP && count >= MIN_KEYS_AFTER_LEAP && count <= MAX_SHARED_KEYS && from->declared < FIRST_STRUCT && !from->has_heap_keys && std::ranges::none_of(added, key_on_heap, &Property::key)) {
+  if (added.size() >= MIN_LEAP && count >= MIN_KEYS_AFTER_LEAP && count <= MAX_SHARED_KEYS && from->declared < FIRST_STRUCT && !is_late(from) && std::ranges::none_of(added, is_late_key, &Property::key)) {
     for (Property p : added) hash = std::rotl(hash, 9) ^ (p.key + (p.flags << 26)) * 0x9e3779b1;
     Shape* s = transitions.find(from, hash, LEAP | count);
     if (s && !memcmp(PROPERTIES(s) + from->count, added.data(), added.size_bytes())) return s;
@@ -530,13 +541,23 @@ static void add_shape_flags(Body* b, u32 flags) {
   if (next) b->shape = P_R((P)next);
   else make_unique(b)->flags |= flags;
 }
+// Where new flags for one key have led. Code mostly goes on to the other keys, and each change would take a step for every key.
+static struct Reconfigured { R from; u16 position, flags; R to; } reconfigured[128];
 // Gives each property the flags that `change` returns for its position and flags.
 template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Change change) {
   Shape *s = SHAPE(b), *next = s->flags & UNIQUE || s->count > MAX_SHARED_KEYS ? 0 : (Shape*)R_P(REALM->empty_shape);
+  Reconfigured* known = next && to == from + 1 && s->count > MAX_UNINDEXED_KEYS && !is_prebuilding ? &reconfigured[(from + key_hash(PROPERTIES(s)[s->count - 1].key)) % std::size(reconfigured)] : 0;
+  if (known && known->from == b->shape && known->position == from && known->flags == change(PROPERTIES(s)[from])) return (void)(b->shape = known->to);
+  // A large object that has lost a key, and goes on to change one after another, is better off with an index.
+  auto has_attributes = [](Property p) { return p.flags && !is_hidden(p.key); };
+  if (known && s->credit & IS_AFTER_GAP && s->count > 24 && std::ranges::any_of(std::span(PROPERTIES(s), s->count), has_attributes)) next = 0;
   if (next && s->flags) next = transition(next, 0, s->flags);
   Property changed[MAX_SHARED_KEYS];
   for (u32 n = 0; next && n < s->count; n++) changed[n] = { PROPERTIES(s)[n].key, n >= from && n < to ? change(PROPERTIES(s)[n]) : PROPERTIES(s)[n].flags };
-  if (next && (next = transition(next, { changed, s->count }))) return (void)(b->shape = P_R((P)next));
+  if (next && (next = transition(next, { changed, s->count }))) {
+    if (known) *known = { b->shape, (u16)from, (u16)changed[from].flags, P_R((P)next) };
+    return (void)(b->shape = P_R((P)next));
+  }
   forget_tally(s = make_unique(b));
   for (Property* p = PROPERTIES(s) + from; p < PROPERTIES(s) + to; p++)
     if (p->key) forget_key(s, p->key), p->flags = change(*p);
@@ -615,25 +636,40 @@ static void add_property(Body* b, Key key, V value, u32 flags) {
   if (s->flags & WATCHED && b->proto && shape_of(R_P(b->proto))->flags & (EXOTIC ^ DECOY) && !is_hidden(key)) forget_listing(s);
   else forget_key(s, key);
 }
-// Deleting from a dictionary could lead to every order of its keys, so only so many shapes are made for this.
-// The shortcuts of parts expect slots to stay put. There, an instance may have a few gaps.
-static Shape* shape_without(const Body* b, u32 n) {
+// Deleting from a dictionary could lead to every order of its keys, so only so many shapes are made for this. The shortcuts of parts expect slots to stay put.
+static Shape* shape_without(Shape* s, u32 n) {
   static u64 made;
-  constexpr i64 MAX_GAPS = 3;
-  Shape* s = SHAPE(b);
-  B leaves_gap = HAS_PARTS && n + 1 < s->count;
-  if (s->flags || made > 2048 || (n + 1 < s->count ? s->count > 24 : n > MAX_SHARED_KEYS)) return 0;
-  if (leaves_gap) {
-    if (b->proto < HEAP || is_hidden(PROPERTIES(s)[n].key) || std::ranges::count(std::span(PROPERTIES(s), s->count), gap_key(), &Property::key) == MAX_GAPS) return 0;
-    as_private_name(R_P(gap_key()));
-  }
+  if (s->flags || made > 2048 || (n + 1 < s->count ? HAS_PARTS || s->count > 24 : n > MAX_SHARED_KEYS)) return 0;
   u64 before = shapes_made;
   Shape* next = (Shape*)R_P(REALM->empty_shape);
-  for (u32 at = 0; next && at < s->count; at++) {
-    if (Property p = PROPERTIES(s)[at]; at != n) next = at > n && !leaves_gap && is_hidden(p.key) ? 0 : transition(next, p.key, p.flags);
-    else if (leaves_gap) next = transition(next, gap_key(), UNLISTED);
-  }
+  for (u32 at = 0; next && at < s->count; at++)
+    if (Property p = PROPERTIES(s)[at]; at != n) next = at > n && is_hidden(p.key) ? 0 : transition(next, p.key, p.flags);
   return made += shapes_made - before, next;
+}
+// So there the slot stays empty. That step has to be earned like one to a key on the heap. The table knows it by flags that no other has.
+constexpr u32 MAX_GAPS = 8, GAP = 1 << 30;
+static Shape* shape_with_gap(Shape* from, u32 n) {
+  if (!HAS_PARTS || from->flags || from->count > MAX_SHARED_KEYS || is_hidden(PROPERTIES(from)[n].key)) return 0;
+  Key position = 2 * n + 1;
+  if (Shape* known = transitions.find(from, position, GAP)) return known;
+  std::span all(PROPERTIES(from), from->count);
+  if (!earns_shape(from, position, GAP) || std::ranges::count(all, gap_key(), &Property::key) == MAX_GAPS) return 0;
+  Shape made { .has_heap_keys = from->has_heap_keys, .properties = from->properties, .credit = IS_AFTER_GAP, .name = name_after(~from->name, position, 0) };
+  extend_properties(&made, false, all.size());
+  std::ranges::copy(all, PROPERTIES(&made)), made.count = all.size();
+  PROPERTIES(&made)[n] = { P_R(as_private_name(R_P(gap_key()))), UNLISTED };
+  charge_for_shape(2 * sizeof(Shape) + all.size_bytes());
+  Shape* s = settle_shape(made);
+  return transitions.add(from, position, GAP, s), s;
+}
+// What a delete does to any ordinary object of a shared shape.
+static struct Removal { R from; Key key; R to; u32 position; } removals[64];
+INLINE Removal& removal_for(R from, Key key) { return removals[(from * 0x85ebca6b + key) * 0x9e3779b1 >> 26]; }
+INLINE void finish_removal(Body* b, u32 n, Shape* next) {
+  Key key = PROPERTIES(SHAPE(b))[n].key;
+  B is_plain = !SHAPE(b)->flags && !next->declared && !(key & 1) && !is_hidden(key) && !(PROPERTIES(SHAPE(b))[n].flags & PERMANENT);
+  if (HAS_PARTS && is_plain && !fact_rows && !is_prebuilding) removal_for(b->shape, key) = { b->shape, key, P_R((P)next), n };
+  set_shape(b, P_R((P)next));
 }
 static void remove_property(Body* b, u32 n) {
   if (UNLIKELY(fact_rows)) note_change(SHAPE(b));
@@ -643,12 +679,13 @@ static void remove_property(Body* b, u32 n) {
   SLOT(b, n) = 0;
   if (SHAPE(b)->parent && n + 1 == SHAPE(b)->count) {
     Shape* parent = (Shape*)R_P(SHAPE(b)->parent);
-    return set_shape(b, may_have_shape(b, parent) ? P_R((P)parent) : undeclared(parent));
+    return may_have_shape(b, parent) ? finish_removal(b, n, parent) : set_shape(b, undeclared(parent));
   }
-  if (Shape* next = shape_without(b, n)) {
-    for (; n < next->count && next->count < SHAPE(b)->count; n++) SLOT(b, n) = SLOT(b, n + 1);
-    return set_shape(b, P_R((P)next));
+  if (Shape* next = shape_without(SHAPE(b), n)) {
+    for (u32 at = n; at < next->count; at++) SLOT(b, at) = SLOT(b, at + 1);
+    return finish_removal(b, n, next);
   }
+  if (Shape* next = shape_with_gap(SHAPE(b), n)) return finish_removal(b, n, next);
   Shape* s = make_unique(b);
   forget_key(s, PROPERTIES(s)[n].key);
   if (tally.of == s && n < tally.walked) tally.listed -= is_listed_name(PROPERTIES(s)[n]);
@@ -1050,7 +1087,7 @@ static P dyn_keys(P o, u32 mode) {
 }
 static B dyn_has_slots(P o) {
   Shape* s = shape_of(o);
-  return std::any_of(PROPERTIES(s), PROPERTIES(s) + s->count, [](const Property& p) { return p.key && is_hidden(p.key); });
+  return std::any_of(PROPERTIES(s), PROPERTIES(s) + s->count, [](const Property& p) { return p.key && is_hidden(p.key) && p.key != gap_key(); });
 }
 // In the order in which they were added, and without elements.
 static P dyn_added_keys(P o) {
@@ -1103,8 +1140,17 @@ OUTLINE V call_getter(V pair, V receiver) {
 }
 // A dictionary is not worth watching until it has been used for a while.
 INLINE u32 uses_until_watched(const Shape* s) { return s->flags & BUILTIN ? 0 : 64; }
-// Counts a use of a dictionary, unless it is time to watch it.
-INLINE B stays_unwatched(Shape* s) { return (s->flags & (UNIQUE | WATCHED)) == UNIQUE && s->uses < uses_until_watched(s) && ++s->uses; }
+// For an access that has found no memo: whether to do without. It counts as a use of a dictionary.
+// Even a watched one only gets a memo for an access that it has just had, or now and then. Otherwise many of them would do nothing but push each other's out.
+INLINE B goes_without_memo(Access access, Shape* s, Key key) {
+  if (s->flags & WATCHED) {
+    static u32 latest[64];
+    static u8 turn;
+    u32 hash = ((P_R((P)s) + access) * 0x85ebca6b + key / 8) * 0x9e3779b1 >> 4;
+    return !(s->flags & BUILTIN) && std::exchange(latest[hash >> 22], hash) != hash && ++turn % 16;
+  }
+  return s->flags & UNIQUE && s->uses < uses_until_watched(s) && ++s->uses;
+}
 static B is_cacheable(P o, Key key) {
   Shape* s = shape_of(o);
   if (!is_atom(key) || (s->flags & UNIQUE && !(s->flags & WATCHED) && ++s->uses < uses_until_watched(s))) return false;
@@ -1456,7 +1502,7 @@ OUTLINE B set_unremembered(Body* b, Key key, V value, B defines) {
   Shape* s = SHAPE(b);
   if (!is_changeable(s) || is_hidden(key)) return false;
   i64 n = find_unless_next(s, key);
-  return n < 0 ? add_plainly(b, key, value, defines) : (!is_atom(key) || stays_unwatched(s)) && replace_plainly(b, n, value);
+  return n < 0 ? add_plainly(b, key, value, defines) : (!is_atom(key) || goes_without_memo(STORES, s, key)) && replace_plainly(b, n, value);
 }
 // The same under a string of the heap. If the image has the same, it only sets "atom" to that.
 INLINE B set_by_text(Body* b, P name, V value, B defines, Key& atom) {
@@ -1653,7 +1699,7 @@ static i64 dyn_used_pages(void) { return (HAS_PARTS ? state.used_pages * PAGE : 
 static P dyn_private_fields(P o) {
   P out = dyn_array(2 * shape_of(o)->count);
   for (u32 n = 0; n < shape_of(o)->count; n++)
-    if (Key key = PROPERTIES(shape_of(o))[n].key; key && is_private(key))
+    if (Key key = PROPERTIES(shape_of(o))[n].key; key && is_private(key) && key != gap_key())
       ELEMENT(out, LEN(out)++) = i64_V(LEN(R_P(key)) == PRIVATE_BRAND ? -(i64)key : key), ELEMENT(out, LEN(out)++) = dyn_own(o, key);
   return out;
 }

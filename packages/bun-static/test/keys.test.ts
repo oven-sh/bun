@@ -23,7 +23,7 @@ const MODES = {
 
 describe.concurrent.skipIf(!hasTier)("keys", () => {
   for (const [mode, flags] of Object.entries(MODES))
-    test.each(["objects", "loops", "tables", "names", "memos", "evaluated"])(
+    test.each(["objects", "loops", "tables", "names", "memos", "evaluated", "deletes"])(
       `%s, ${mode}`,
       async name => {
         using directory = tempDir("bun-static-keys", {});
@@ -57,7 +57,14 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
       // About 45. With room for 40 keys each, they would take 400.
       expect(await megabytes("empty")).toBeLessThan(80);
       // About 55. With a shape each, they would take 150.
-      expect(await megabytes("gaps")).toBeLessThan(100);
+      expect(await megabytes("gaps")).toBeLessThan(75);
+      // About 65. With a shape for each order, and then none left for the records, they would take 240.
+      expect(await megabytes("orders")).toBeLessThan(120);
+      // About 45. With a shape each, they would take 95.
+      expect(await megabytes("hidden")).toBeLessThan(70);
+      // Both about 45. With a shape each, they would take 215 and 100.
+      expect(await megabytes("wide")).toBeLessThan(70);
+      expect(await megabytes("optional")).toBeLessThan(70);
       // A new list for each loop would take 290 collections.
       const { stderr } = await run([exe, "loops"], { BUN_STATIC_STATS: "1" });
       expect(stderr).toMatch(/^collections: \d$/m);

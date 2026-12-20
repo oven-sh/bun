@@ -459,7 +459,7 @@ INLINE B inherits_nothing(const Body* b, Key key) { return b->proto == object_pr
 INLINE B may_search_twice(const Body* b) { return SHAPE(b)->count <= 32 || (b->proto == object_prototype && is_sealed); }
 COUNTED(get_inherited, V v, V key, SPARE) { return get_key(R_P(((Body*)(v + 4))->proto), key, v, 0); }
 // Of a dictionary that is not worth memos. All with the same prototype share those of the prototype.
-OUTLINE V get_unwatched(V v, V key, SPARE) {
+OUTLINE V get_without_memo(V v, V key, SPARE) {
   Body* b = (Body*)(v + 4);
   if (i64 n = shape_search(SHAPE(b), key); n >= 0) {
     if (V found = plain_value(b, n); LIKELY(found != HOLE)) return keep(v), found;
@@ -476,7 +476,7 @@ OUTLINE V get_unwatched(V v, V key, SPARE) {
 OUTLINE V get_first(V v, V key, V site, V, V, V) {
   Body* b = (Body*)(v + 4);
   Shape* s = SHAPE(b);
-  if (!(s->flags & EXOTIC) && stays_unwatched(s)) TAIL get_unwatched(v, key, 0, 0, 0, 0);
+  if (!(s->flags & EXOTIC) && goes_without_memo(READS, s, key)) TAIL get_without_memo(v, key, 0, 0, 0, 0);
   if (s->flags & (EXOTIC | UNIQUE) || !may_search_twice(b)) TAIL through<get_counted>(v, key, site, 0, 0, 0);
   i64 n = search_by_address(s, key);
   if (n < 0 ? !inherits_nothing(b, key) : PROPERTIES(s)[n].flags & (+ACCESSOR | LAZY)) TAIL through<get_counted>(v, key, site, 0, 0, 0);
@@ -770,6 +770,7 @@ OUTLINE V get_by_atom(V v, V name, SPARE) {
 }
 // The same for a string of the heap.
 OUTLINE V get_by_heap_text(V v, V name, SPARE) {
+  if (UNLIKELY(SHAPE((Body*)(v + 4))->flags & (EXOTIC ^ DECOY)) && v != environment) TAIL through<get_computed_counted>(v, name, 0, 0, 0, 0);
   Key atom = 0;
   if (V found = get_by_text(V_P(v), V_P(name), [&](Key key) { return atom = key, (V)HOLE; }); found != HOLE) return keep(v), found;
   if (!atom) TAIL through<get_computed_counted>(v, name, 0, 0, 0, 0);
@@ -802,7 +803,7 @@ OUTLINE V get_by_integer(V v, V name, u64 integer, V, V, V) {
 }
 OUTLINE V search_numbered(V v, V name, u64 index, V, V, V) {
   Shape* s = shape_of(V_P(v));
-  i64 at = shape_find(s, 2 * index + 1);
+  i64 at = s->has_heap_keys && !(s->flags & UNIQUE) && !(kept_summary(s) & WATCHED) ? -1 : shape_find(s, 2 * index + 1);
   // The collector would take two larger positions for an address.
   if (at >= 0 && s->count <= std::size(index_positions)) last_position(s, index) = at;
   if (at >= 0 && !PROPERTIES(s)[at].flags) return SLOT(body_of(V_P(v)), at);
@@ -1010,11 +1011,14 @@ constexpr auto part_noting_set_computed = noting_store<part_set_computed>, part_
 ONLY_COUNTED(define_computed, V v, V name, V value) { return dyn_set(v, name, value, true), 0; }
 // Whether a memo would tell if "v" has this name of the image.
 INLINE B suits_memo(V v, V name) { return is_tagged(v, OBJECT_TAG, OBJECT_TAG) || is_tagged(v, FUNCTION_TAG, FUNCTION_TAG) || (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && name != parts.length_key); }
-COUNTED(has, V v, V name, SPARE) {
-  if (name - IMAGE < CODE - IMAGE && V_is_ref(v) && !parts.observations && field_of(V_P(v), name)) return true;
+INLINE void remember_if_suited(V v, V name) {
   // A lookup would make the name or the prototype of a function.
   B may_be_lazy = is_function(v) && (name == parts.name_key || name == REALM->prototype_key);
   if (suits_memo(v, name) && name < HEAP && name != parts.length_key && !may_be_lazy && (is_text(name) ? *DATA(name) > '9' || *DATA(name) == '$' : is_tagged(name, SYMBOL_TAG, SYMBOL_TAG))) look_up(v, name);
+}
+COUNTED(has, V v, V name, SPARE) {
+  if (name - IMAGE < CODE - IMAGE && V_is_ref(v) && !parts.observations && field_of(V_P(v), name)) return true;
+  remember_if_suited(v, name);
   return dyn_has(v, name, false);
 }
 static V part_has(V v, V name, SPARE);
@@ -1022,7 +1026,7 @@ static V part_has(V v, V name, SPARE);
 OUTLINE V has_unremembered(V v, V name, SPARE) {
   Key key = key_of(name);
   if (is_atom(key) && key != name) TAIL part_has(v, key, 0, 0, 0, 0);
-  if (!is_atom(key) || stays_unwatched(SHAPE((Body*)(v + 4))))
+  if (!is_atom(key) || goes_without_memo(READS, SHAPE((Body*)(v + 4)), key))
     if (V answer = search_chain(V_P(v), key, [](Body*, u32) { return 1ul; }, [] { return 0ul; }, [] { return (V)HOLE; }); LIKELY(answer != HOLE)) return keep(v), answer;
   TAIL through<has_counted>(v, name, 0, 0, 0, 0);
 }
@@ -1041,7 +1045,13 @@ static V part_noting_has(V v, V name, SPARE) {
   if (Facts* facts = name < HEAP && is_text(name) ? facts_at((u64)__builtin_return_address(0), name) : 0) note_shape(facts, v, name, false, inherits_no(v, name)), note_field(0, v, 0, HOLE);
   TAIL part_has(v, name, 0, 0, 0, 0);
 }
-ONLY_COUNTED(delete, V v, V name) { return dyn_delete(v, name), 0; }
+COUNTED(delete, V v, V name) { return dyn_delete(v, name), 0; }
+static V part_delete(V v, V name) {
+  if (Body* b = (Body*)(v + 4); is_tagged(v, OBJECT_TAG, OBJECT_TAG) && !is_packed(V_P(v)))
+    if (Removal known = removal_for(b->shape, name); known.from == b->shape && known.key == name && known.position < b->room >> 1)
+      return SLOT(b, known.position) = 0, set_shape(b, known.to), 0;
+  TAIL through<delete_counted>(v, name);
+}
 COUNTED(instanceof, V v, V f) { return dyn_instanceof(v, f); }
 // Or a hole. Only the last of a chain can be exotic.
 INLINE V has_above(V v, V wanted) {

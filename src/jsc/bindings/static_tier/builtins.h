@@ -550,7 +550,7 @@ SHORTCUT(reduce) {
 INLINE B is_in_order(V o, u32 refused) {
   if (!is_record(o)) return false;
   Shape* s = SHAPE(BODY(o));
-  u32 found = s->flags & UNIQUE ? summary_of(s) : s->uses ?: s->uses = summary_of(s);
+  u32 found = s->flags & UNIQUE ? summary_of(s) : kept_summary(s);
   if (CHECKING && found != summary_of(s)) die("a shape has a wrong summary");
   if (refused && UNLIKELY(fact_rows)) note_detours(s, s->count);
   return !(found & (refused | WATCHED));
@@ -561,7 +561,7 @@ template<B keys, B values, Home home, Home inner> static V list_properties(SIX) 
   NEED(is_in_order(a, values ? ACCESSOR : 0));
   Shape* s = SHAPE(BODY(a));
   V out = new_list<home>(s->count);
-  if (!values && !(s->flags & UNIQUE) && !(s->uses & UNLISTED)) {
+  if (!values && !(s->flags & UNIQUE) && !(s->uses & (UNLISTED | HAS_GAPS))) {
     V* to = (V*)DATA(out);
 #pragma clang loop vectorize(disable) unroll(disable)
     for (Property p : std::span(PROPERTIES(s), LEN(out) = s->count)) UNTYPED(V, to++) = p.key;
@@ -617,6 +617,8 @@ template<B is_method> OUTLINE V search_own(SIX) {
   Key key = own_key(name);
   B is_found = LIKELY(SHORT_TAG(o) < ARRAY_TAG) ? has_key(o, key) : own_flags(V_P(o), key) >= 0;
   NEED(is_found || !may_be_unseen(key));
+  // A long search that comes again and again is worth a memo.
+  if (static u8 turn; SHORT_TAG(o) == OBJECT_TAG && is_atom(key) && !SHAPE(BODY(o))->flags && SHAPE(BODY(o))->count > MAX_UNINDEXED_KEYS && !++turn) remember_if_suited(is_method ? self : a, key);
   return keep(o), boolean(is_found);
 }
 template<B is_method> static V has_own(SIX) {
@@ -666,6 +668,7 @@ SHORTCUT(assign) {
   Shape* s = SHAPE(BODY(keys));
   for (u32 n = 0; n < s->count && !*throwing; n++) {
     Key key = PROPERTIES(s)[n].key;
+    if (key == gap_key()) continue;
     // A setter may have changed the source.
     if (shape_of(V_P(b)) != s && own_flags(V_P(b), key) & UNLISTED) continue;
     const Field* f = field_of(V_P(b), key);
@@ -850,7 +853,7 @@ OUTLINE V clone_instance(V from, V spare) {
 }
 // A literal that begins with a spread.
 template<Home home> static V clone_in(V from, V spare) {
-  Shape* s = is_in_order(from, UNIQUE - 1) ? SHAPE(BODY(from)) : 0;
+  Shape* s = is_in_order(from, (UNIQUE - 1) | HAS_GAPS) ? SHAPE(BODY(from)) : 0;
   if (UNLIKELY(!s) && V_is_ref(from) && has_plain_copy(V_P(from))) TAIL copy_of_packed<home>(from, spare);
   if (UNLIKELY(!s || s->flags)) TAIL counted<clone_counted>(from, spare);
   if (UNLIKELY(is_of_struct(s))) TAIL clone_instance(from, spare);

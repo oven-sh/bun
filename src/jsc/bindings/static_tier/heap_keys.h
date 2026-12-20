@@ -92,12 +92,12 @@ static struct { u32 step, count; } votes_for_steps[256];
 KEPT_VARIABLES
 static void charge_for_shape(u64 bytes) { bytes_of_late_shapes += bytes; }
 INLINE B earns_shape(Shape* from, Key key, u32 flags) {
-  if (from->count >= MAX_LATE_KEYS) return false;
+  if (from->count >= MAX_LATE_KEYS && flags != GAP && (from->has_heap_keys || key_on_heap(key))) return false;
   u32 step = ((P_R((P)from) + flags) * 0x85ebca6b + entry_hash(key)) * 0x9e3779b1 >> 4, doublings = bytes_of_late_shapes / BYTES_PER_DOUBLING;
   auto& votes = votes_for_steps[step >> 20];
   if (votes.step != step && votes.count) return votes.count--, false;
   // Where a step has only just been granted, the next one is most likely as regular.
-  u32 price = STRESSING ? 1 + step % 2 : from->has_heap_keys && !from->index ? FIRST_PRICE / 8 : FIRST_PRICE;
+  u32 price = STRESSING ? 1 + step % 2 : is_late(from) && !from->index ? FIRST_PRICE / 8 : FIRST_PRICE;
   if (votes.step = step; doublings > MAX_DOUBLINGS || ++votes.count < price << doublings) return false;
   return votes.count = 0, true;
 }

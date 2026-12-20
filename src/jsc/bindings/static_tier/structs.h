@@ -84,14 +84,17 @@ static B lives_up_to(Shape* s, R claims) {
   return true;
 }
 // The flags of all properties, with WATCHED for a position and UNLISTED for what is no name. A shape that never changes keeps this in its `uses`.
+// What a delete has left only counts as HAS_GAPS.
+constexpr u32 HAS_GAPS = 1 << 16;
 static u32 summary_of(const Shape* s) {
   u32 found = UNIQUE;
-  for (Property p : std::span(PROPERTIES(s), s->count)) found |= !p.key ? UNLISTED : p.key & 1 || key_position(p.key) < UINT32_MAX ? WATCHED : p.flags | (is_text(p.key) ? 0 : UNLISTED);
+  for (Property p : std::span(PROPERTIES(s), s->count)) found |= !p.key || p.key == gap_key() ? HAS_GAPS : p.key & 1 || key_position(p.key) < UINT32_MAX ? WATCHED : p.flags | (is_text(p.key) ? 0 : UNLISTED);
   return found;
 }
+INLINE u32 kept_summary(Shape* shared) { return shared->uses ?: shared->uses = summary_of(shared); }
 static Shape* settle_shape(Shape made) {
   if (is_prebuilding) made.uses = summary_of(&made);
-  else made.credit = IS_PRIVATE;
+  else made.credit |= IS_PRIVATE;
   Shape* s = &(*place_for(&made) = made);
   if (s->declared) vector_push(&struct_shapes, P_R((P)s));
   return s;

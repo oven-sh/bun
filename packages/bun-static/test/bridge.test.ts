@@ -47,4 +47,18 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
     expect(await run(exe)).toEqual(expected);
   });
+
+  test.each(["open", "parts"] as const)("cycles are freed early while the heaps are small, %s", async mode => {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "bridge/cycles.js"), `${directory}/main`];
+    const { flags, note } = MODES[mode];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
+    const { stdout, ...rest } = await run(exe);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    const { untraced, small, large } = JSON.parse(stdout);
+    expect(untraced).toBe(40);
+    expect(small).toBeLessThan(3000);
+    expect(large).toBeGreaterThan(3000);
+  });
 });

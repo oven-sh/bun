@@ -327,6 +327,20 @@ function bridge(roots, units, open) {
     (edges.set(edges, nodes.get(0)), nodes.clear());
     return 64 * words[addresses - 1];
   }
+  const { nanoseconds } = Bun;
+  /** When the program will have run for long enough to pay for the last full collection. */
+  let paidAt = 0;
+  /** In an open program, this also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
+  function collectBoth(atOnce) {
+    const [edges, linked] = [new WeakMap(), []];
+    const visited = (open ? mirror(request(Op.TRACE), edges, linked) : 0) + collect(true, edges);
+    for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
+    request(Op.SWEEP, atOnce);
+    fullLimit = (lastingWeight = weight()) + ALLOWANCE + visited / 2;
+    // A megabyte that stays takes about a millisecond. The more there are, the longer the pause, and the less some garbage matters.
+    const megabytes = 1 + (visited + lastingWeight) / 1e6;
+    paidAt = nanoseconds() + 1e6 * megabytes * (10 + megabytes);
+  }
   /** Signs that the heap grows for other reasons: wrappers were dropped on the way, or collecting it has freed little. */
   let doubts = 0;
   /** Looking for wrappers whose objects have no other owner is put off this often, once it has found few. */
@@ -343,18 +357,30 @@ function bridge(roots, units, open) {
     if (looks && weight() > before - (before - lastingWeight) / 4) pauses = 16;
     // A few dozen new objects in the tables may be why the heap has grown.
     if (weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
-      // In an open program, this also frees cycles through both heaps.
-      const [edges, linked] = [new WeakMap(), []];
-      const visited = (open ? mirror(request(Op.TRACE), edges, linked) : 0) + collect(true, edges);
-      for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
-      request(Op.SWEEP, true);
-      fullLimit = (lastingWeight = weight()) + ALLOWANCE + visited / 2;
+      collectBoth(true);
     } else if (hasHeapGrown && 8 * pages > 5 * pagesBefore && weight() < before - ALLOWANCE / 128) {
       // Otherwise the cycles that wrappers have held would count for the next limit.
       doubts = doubts > 1 || request(Op.SWEEP, true) ? 0 : 2;
     }
     if (!hasHeapGrown) doubts++;
     return 1.25 * weight() + ALLOWANCE + (looks ? 4096 * pages : 0);
+  }
+  const EARLY_ALLOWANCE = 3 << 19;
+  const SMALL_HEAPS = 64 << 20;
+  let reliefLimit = ALLOWANCE;
+  /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
+  function pace(hasHeapGrown, sizeOfHeaps) {
+    const mayBeEarly = open && !hasRealms && sizeOfHeaps < SMALL_HEAPS;
+    if (mayBeEarly && !hasHeapGrown && nanoseconds() > paidAt) {
+      // Tracing copies all that only the bridge holds, which may be most of the program's state. Without cycles, this is enough.
+      (collect(false), request(Op.SWEEP));
+      if (weight() > lastingWeight + EARLY_ALLOWANCE / 2) collectBoth(false);
+      reliefLimit = 1.25 * weight() + ALLOWANCE;
+      return weight() + EARLY_ALLOWANCE;
+    }
+    if (hasHeapGrown || weight() > reliefLimit) reliefLimit = relieve(hasHeapGrown);
+    const next = weight() + EARLY_ALLOWANCE / 4;
+    return mayBeEarly && next < reliefLimit ? next : reliefLimit;
   }
   const refuseLength = follower => request(Op.SETTLED, follower, false, new RangeError("Out of memory"));
   const unsubscribed = [];
@@ -1497,9 +1523,9 @@ function bridge(roots, units, open) {
   traps.isClosure = traps.closed = traps.edges = traps.shell = undefined;
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
-  binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, relieve,
+  binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, reclaim, giveBack, update, expectRealms, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    ALLOWANCE, isTracing);
+    open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();
   releaseTicks();

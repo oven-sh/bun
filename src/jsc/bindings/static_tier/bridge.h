@@ -428,7 +428,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown) || flags & IS_QUESTION || BRIDGE.start) return;
   u64 next = 2 * std::exchange(BRIDGE.limit, UINT64_MAX);
   u64 page_limit = std::exchange(BRIDGE.page_limit, UINT64_MAX);
-  JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown) });
+  JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown), JSC::jsNumber(engine_size() + state.used_pages * PAGE) });
   if (has_grown) BRIDGE.relieved_bytes = engine_size();
   BRIDGE.page_limit = has_grown ? 2 * state.used_pages + SPARE_PAGES : page_limit;
   BRIDGE.limit = scope.exception() ? next : limit.asNumber();

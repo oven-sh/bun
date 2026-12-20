@@ -1678,13 +1678,21 @@ pub struct AsRequire<'a> {
 pub enum LinterResolver<'a> {
     /// eslint-import-resolver-node
     EslintNode,
-    /// eslint-import-resolver-typescript: `compilerOptions.paths` are tried before any directory, and a package's
-    /// `exports` are honored.
-    EslintTypeScript,
-    /// oxc-resolver under oxlint: as `EslintTypeScript`, but the condition `import` matches and `types` doesn't, `a.js`
-    /// also finds `a.ts`, `a/` is a directory, and a package's entry is its `module` or its `main`, or its `index` if
-    /// those resolve to nothing. If a package has `exports`, nothing else is tried, in that package or in one further
-    /// up. `imports` and the name of the file's own package are honored.
+    /// unrs-resolver 1.13 with the options of eslint-import-resolver-typescript 4. It is a fork of oxc-resolver, so
+    /// what [`LinterResolver::Oxc`] says holds here too, with other tables: a package's entry is the first of `types`,
+    /// `typings`, `fesm2020`, `fesm2015`, `esm2020`, `es2020`, `module`, `jsnext:main` and `main` that resolves to a
+    /// file. A condition matches if it is `types`, `import`, `esm2020`, `es2020`, `es2015`, `require`, `node`,
+    /// `node-addons`, `browser` or `default`, and a target that names no file ends the search. `a.js` finds `a.ts`,
+    /// `a.tsx` and `a.d.ts` before `a.js`. `compilerOptions.paths`, `baseUrl` and `rootDirs` don't apply to a file in
+    /// a `node_modules`, and no other option of the `tsconfig.json` applies at all.
+    EslintTypeScript {
+        /// `baseUrl`, absolute: where it looks after `paths`, before any package.
+        base_url: Option<&'a [u8]>,
+    },
+    /// oxc-resolver under oxlint: `compilerOptions.paths` are tried before any directory. The condition `import`
+    /// matches and `types` doesn't, `a.js` also finds `a.ts`, `a/` is a directory, and a package's entry is its
+    /// `module` or its `main`, or its `index` if those resolve to nothing. If a package has `exports`, nothing else is
+    /// tried, in that package or in one further up. `imports` and the name of the file's own package are honored.
     Oxc {
         /// `baseUrl`, absolute: where it looks after `paths`, before any package.
         base_url: Option<&'a [u8]>,
@@ -2227,7 +2235,71 @@ enum Rules {
     Resolve,
     /// [`LinterResolver::Oxc`]
     Oxc,
+    /// [`LinterResolver::EslintTypeScript`]
+    Unrs,
 }
+
+impl Rules {
+    /// oxc-resolver and its fork unrs-resolver, which differ in their options only.
+    fn is_oxc_like(self) -> bool {
+        matches!(self, Rules::Oxc | Rules::Unrs)
+    }
+
+    /// `extensionAlias`: the extensions tried in place of the one a name ends with, in order.
+    fn extension_aliases(self) -> &'static [(&'static [u8], &'static [&'static [u8]])] {
+        match self {
+            Rules::TypeScript | Rules::Resolve => &[],
+            Rules::Oxc => &[
+                (b".js", &[b".js", b".ts"]),
+                (b".mjs", &[b".mjs", b".mts"]),
+                (b".cjs", &[b".cjs", b".cts"]),
+            ],
+            Rules::Unrs => &[
+                (b".js", &[b".ts", b".tsx", b".d.ts", b".js"]),
+                (b".ts", &[b".ts", b".d.ts", b".js"]),
+                (b".jsx", &[b".tsx", b".d.ts", b".jsx"]),
+                (b".tsx", &[b".tsx", b".d.ts", b".jsx", b".js"]),
+                (b".cjs", &[b".cts", b".d.cts", b".cjs"]),
+                (b".cts", &[b".cts", b".d.cts", b".cjs"]),
+                (b".mjs", &[b".mts", b".d.mts", b".mjs"]),
+                (b".mts", &[b".mts", b".d.mts", b".mjs"]),
+            ],
+        }
+    }
+
+    /// `mainFields`: the fields of a `package.json` that name the package's entry, in order.
+    fn main_fields(self) -> &'static [&'static [u8]] {
+        match self {
+            Rules::TypeScript | Rules::Resolve => &[],
+            Rules::Oxc => &[b"module", b"main"],
+            Rules::Unrs => &[
+                b"types",
+                b"typings",
+                b"fesm2020",
+                b"fesm2015",
+                b"esm2020",
+                b"es2020",
+                b"module",
+                b"jsnext:main",
+                b"main",
+            ],
+        }
+    }
+}
+
+/// `conditionNames` of eslint-import-resolver-typescript. `default` always matches.
+const UNRS_CONDITIONS: [&[u8]; 10] = [
+    b"types",
+    b"import",
+    b"esm2020",
+    b"es2020",
+    b"es2015",
+    b"require",
+    b"node",
+    b"node-addons",
+    b"browser",
+    b"default",
+];
 
 /// `resolutionState`: the parameters of a lookup.
 #[derive(Copy, Clone)]
@@ -3551,9 +3623,9 @@ impl<'h> Resolver<'h> {
             ..Outcome::default()
         };
         let (rules, condition) = match how.like {
-            LinterResolver::EslintNode | LinterResolver::EslintTypeScript => {
-                (Rules::Resolve, ModeCondition::Require)
-            }
+            LinterResolver::EslintNode => (Rules::Resolve, ModeCondition::Require),
+            // Its conditions are a set: see `condition_matches`.
+            LinterResolver::EslintTypeScript { .. } => (Rules::Unrs, ModeCondition::Import),
             LinterResolver::Oxc { .. } => (Rules::Oxc, ModeCondition::Import),
         };
         let through_paths = !matches!(how.like, LinterResolver::EslintNode);
@@ -3573,6 +3645,9 @@ impl<'h> Resolver<'h> {
             )
         };
         let from_dir = parent_directory(from);
+        if let LinterResolver::EslintTypeScript { base_url } = how.like {
+            return Some((self.require_as_unrs(spec, from_dir, base_url, look)?, None));
+        }
         match is_relative(spec) {
             true => {
                 // `resolve`: only `.`, `..` and a specifier that ends in `/` have to be a
@@ -3619,6 +3694,50 @@ impl<'h> Resolver<'h> {
                 Some((found.file()?, at))
             }
         }
+    }
+
+    /// unrs-resolver's `require_without_parse` for [`LinterResolver::EslintTypeScript`].
+    fn require_as_unrs(
+        &self,
+        spec: &[u8],
+        from_dir: &[u8],
+        base_url: Option<&[u8]>,
+        look: Look,
+    ) -> Option<Vec<u8>> {
+        // `resolve_tsconfig_compiler_options`: nothing in the config applies to a file in a package.
+        let is_in_package =
+            strings::contains(from_dir, b"/node_modules/") || from_dir.ends_with(b"/node_modules");
+        if !is_in_package {
+            let through_config = match spec.starts_with(b".") {
+                true => self.through_root_dirs(spec, from_dir, look),
+                false => self
+                    .through_paths(spec, look)
+                    .or_else(|| self.file_or_directory(&join(base_url?, spec), look)),
+            };
+            if through_config.is_some() {
+                return through_config;
+            }
+        }
+        if is_relative(spec) {
+            // Only `.` and a specifier that ends in `/` have to be a directory. `..` can also be `../b.js`.
+            let mut candidate = resolve_path(from_dir, spec);
+            if spec == b"." && !candidate.ends_with(b"/") {
+                candidate.push(b'/');
+            }
+            return self.file_or_directory(&candidate, look);
+        }
+        if spec.starts_with(b"#") {
+            return self.package_imports(spec, from_dir, look).file();
+        }
+        match self.self_name(spec, from_dir, look) {
+            Found::No => {}
+            found => return found.file(),
+        }
+        let modules = ancestors(from_dir).map(|dir| inside(dir, b"node_modules"));
+        let mut found = (modules.filter(|it| self.is_dir(it)))
+            .map(|it| self.in_modules(&it, spec, look))
+            .filter(|it| !matches!(it, Found::No));
+        found.next()?.file()
     }
 
     /// `resolveNodeLikeWorker`
@@ -3733,7 +3852,9 @@ impl<'h> Resolver<'h> {
         let Some((dir, package)) = self.get_package_scope_for_path(from_dir, look) else {
             return Found::No;
         };
-        let Some(exports) = package.json.get(b"exports").filter(|e| !is_falsy(e)) else {
+        let is_unrs = look.rules == Rules::Unrs;
+        let exports = package.json.get(b"exports");
+        let Some(exports) = exports.filter(|e| is_unrs || !is_falsy(e)) else {
             return Found::No;
         };
         let Some(name) = package.json.get(b"name").and_then(Json::as_str) else {
@@ -3747,6 +3868,13 @@ impl<'h> Resolver<'h> {
         // `CombinePaths(".", trailingParts...)`
         let key = (trailing_parts.iter())
             .fold(b".".to_vec(), |subpath, part| combine_paths(&subpath, part));
+        // What the package doesn't export under its own name isn't searched for in a `node_modules`.
+        if is_unrs {
+            return match self.exports(dir, exports, &key, look) {
+                Found::No => Found::Blocked,
+                found => found,
+            };
+        }
         // With `allowJs`, a project's exports may be its own JavaScript sources, which then take
         // priority over the declarations emitted from them.
         if self.options.allow_js && !strings::contains(from_dir, b"/node_modules/") {
@@ -4025,8 +4153,14 @@ impl<'h> Resolver<'h> {
                 ending_from_config: look.ending_from_config || !known_extension(target).is_empty(),
                 ..look
             };
-            self.exact_file(target, &candidate, look)
-                .or_else(|| self.file_or_directory(&candidate, look))
+            // unrs-resolver reads the extension of a target as it reads that of a specifier.
+            let exact = match look.rules {
+                Rules::Unrs => None,
+                Rules::TypeScript | Rules::Resolve | Rules::Oxc => {
+                    self.exact_file(target, &candidate, look)
+                }
+            };
+            exact.or_else(|| self.file_or_directory(&candidate, look))
         })
     }
 
@@ -4049,7 +4183,11 @@ impl<'h> Resolver<'h> {
             return None;
         }
         look.trace(6107, &[Arg::Bytes(spec)]);
-        let candidate = resolve_path(from_dir, spec);
+        let candidate = match look.rules {
+            // unrs-resolver drops a separator at the end here, so `./a/` can be `a.ts`.
+            Rules::Unrs => join(from_dir, spec),
+            Rules::TypeScript | Rules::Resolve | Rules::Oxc => resolve_path(from_dir, spec),
+        };
         // The longest root that contains the candidate. Ties go to the first.
         let mut matched: Option<&[u8]> = None;
         for root in roots {
@@ -4391,12 +4529,17 @@ impl<'h> Resolver<'h> {
             let named = |path: Vec<u8>| self.is_file(&path).then_some(path);
             let extensions = look.outcome.require_extensions.iter();
             let mut extended = extensions.map(|it| [path, *it].concat());
-            let aliases: [(&[u8], &[u8]); 3] =
-                [(b".js", b".ts"), (b".mjs", b".mts"), (b".cjs", b".cts")];
-            let mut aliased = (aliases.iter().filter(|_| look.rules == Rules::Oxc))
-                .filter_map(|it| Some([path.strip_suffix(it.0)?, it.1].concat()));
-            return named(path.to_vec())
-                .or_else(|| aliased.find_map(named))
+            // `Path::extension`: a name that only starts with a `.` has none.
+            let name = basename(path);
+            let dot = strings::last_index_of_char(name, b'.').filter(|&at| at > 0);
+            let (stem, extension) = path.split_at(path.len() - dot.map_or(0, |at| name.len() - at));
+            let mut aliases = look.rules.extension_aliases().iter();
+            let aliases = aliases.find(|it| it.0 == extension).map_or(&[][..], |it| it.1);
+            let mut aliased = aliases.iter().map(|it| [stem, *it].concat());
+            // An alias comes before the name itself.
+            return aliased
+                .find_map(named)
+                .or_else(|| named(path.to_vec()))
                 .or_else(|| extended.find_map(named));
         }
         if let Some(found) = self.load_module_from_file_no_implicit_extensions(candidate, look) {
@@ -4603,12 +4746,13 @@ impl<'h> Resolver<'h> {
                 self.node_load_module_by_relative_name(entry, ConsiderPackageJson::No, look)
             };
             let index = || self.file(&inside(candidate, b"index"), look);
-            if look.rules == Rules::Oxc {
+            if look.rules.is_oxc_like() {
                 // A `package.json` that can't be parsed ends the search.
                 look.outcome.is_blocked.set(json == Some(&Json::Null));
+                let mut fields = look.rules.main_fields().iter();
                 return match look.outcome.is_blocked.get() {
                     true => None,
-                    false => named(b"module").or_else(|| named(b"main")).or_else(index),
+                    false => fields.find_map(|it| named(it)).or_else(index),
                 };
             }
             // Only the type of a `main` that isn't a string is known (`Host::parse_package_json`), so a number
@@ -4777,9 +4921,11 @@ impl<'h> Resolver<'h> {
             };
         }
         let package = self.package(&package_dir);
-        let is_directory = look.rules == Rules::Oxc && spec.ends_with(b"/");
+        let is_directory = look.rules.is_oxc_like() && spec.ends_with(b"/");
         let has_exports_feature = look.all_features || self.options.has_exports_feature();
-        let respects_exports = has_exports_feature && !look.ignores_exports;
+        // unrs-resolver reads `exports` whatever the `tsconfig.json` says.
+        let respects_exports =
+            look.rules == Rules::Unrs || has_exports_feature && !look.ignores_exports;
         let exports = package
             .and_then(|p| p.json.get(b"exports"))
             .filter(|_| respects_exports);
@@ -4816,10 +4962,10 @@ impl<'h> Resolver<'h> {
         // The `exports` of a package are exhaustive: no file lookup, no directory lookup, no
         // `typesVersions`. `"exports": null` counts as absent.
         if let Some(exports) = exports
-            && (look.rules == Rules::Oxc || !is_falsy(exports))
+            && (look.rules.is_oxc_like() || !is_falsy(exports))
         {
             return match self.exports(&package_dir, exports, &combine_paths(b".", rest), look) {
-                Found::No if look.rules == Rules::Oxc => Found::Blocked,
+                Found::No if look.rules.is_oxc_like() => Found::Blocked,
                 found => found,
             };
         }
@@ -5193,7 +5339,11 @@ impl<'h> Resolver<'h> {
                 }
                 let input = self.input_file_for(&named, subpath, package_dir, is_imports, look);
                 let found = match input {
-                    Found::No => Found::of(self.named_file(&named, target_string, look)),
+                    // unrs-resolver takes the first target that a condition selects, whether the file exists or not.
+                    Found::No => match self.named_file(&named, target_string, look) {
+                        None if look.rules == Rules::Unrs => Found::Blocked,
+                        found => Found::of(found),
+                    },
                     found => found,
                 };
                 let path: Option<&[u8]> = match &found {
@@ -5206,6 +5356,8 @@ impl<'h> Resolver<'h> {
                 }
                 found
             }
+            // For unrs-resolver a `null` is a target that selects nothing, so the next condition is tried.
+            Json::Null if look.rules == Rules::Unrs => Found::No,
             Json::Null => {
                 look.trace(6274, &[Arg::Path(package_dir), Arg::Bytes(module_name)]);
                 Found::Blocked
@@ -5231,7 +5383,7 @@ impl<'h> Resolver<'h> {
     ) -> Found {
         let options = self.options;
         let case_sensitivity = self.host.case_sensitivity();
-        if look.rules == Rules::Oxc
+        if look.rules.is_oxc_like()
             || options.out_dir.is_empty() && options.declaration_dir.is_empty()
             || strings::contains(path, b"/node_modules/")
             || options.has_config_file
@@ -5314,6 +5466,9 @@ impl<'h> Resolver<'h> {
 
     /// `conditionMatches` against the conditions `GetConditions` returns, which include `types`.
     fn condition_matches(&self, condition: &[u8], look: Look) -> bool {
+        if look.rules == Rules::Unrs {
+            return UNRS_CONDITIONS.contains(&condition);
+        }
         condition == b"default"
             || condition == look.condition.name()
             || condition == b"node" && (self.options.resolves_like_node() || look.all_features)
@@ -5331,6 +5486,7 @@ impl<'h> Resolver<'h> {
         if spec == b"#"
             || spec.starts_with(b"#/")
                 && self.options.module_resolution == ModuleResolutionKind::Node16
+                && look.rules != Rules::Unrs
         {
             look.trace(6272, &[Arg::Bytes(spec)]);
             return Found::No;

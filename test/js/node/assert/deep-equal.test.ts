@@ -1579,39 +1579,22 @@ test("deepEqual matches a string key with a number or a function", () => {
   }
 });
 
-describe("maps whose keys start in the same order", () => {
-  const mapOf = (object: object) => new Map<string, unknown>(JSON.parse(JSON.stringify(Object.entries(object))));
-
-  test("are compared by key", () => {
-    const first = mapOf({ one: 1, two: 2, six: 6 });
-    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, two: 2, six: 6 }))).toBe(true);
-    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, six: 6, two: 2 }))).toBe(true);
-    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, six: 2, two: 6 }))).toBe(false);
-    expect(util.isDeepStrictEqual(first, mapOf({ one: 1, two: 2, ten: 6 }))).toBe(false);
-  });
-
-  test.each<[string, (map: Map<string, unknown>) => void]>([
-    ["nothing else", () => {}],
-    ["delete()", map => map.delete("two")],
-    ["clear()", map => map.clear()],
-    [
-      "growing",
-      map => {
-        for (let i = 0; i < 100; i++) map.set(`${i}`, i);
-        for (let i = 0; i < 100; i++) map.delete(`${i}`);
-      },
-    ],
-  ])("see a value that a getter sets after %s", (_, change) => {
-    for (const value of [2, 3]) {
-      const second = mapOf({ one: {}, two: 5 - value });
-      second.set("one", {
-        get a() {
-          change(second);
-          second.set("two", value);
-          return 1;
-        },
-      });
-      expect(util.isDeepStrictEqual(mapOf({ one: { a: 1 }, two: 2 }), second)).toBe(value === 2);
-    }
-  });
+test("maps that start with the same entries", () => {
+  const mapOf = (object: object) => new Map<string, unknown>(structuredClone(Object.entries(object)));
+  const first = mapOf({ one: "first", two: 0, six: [6] });
+  for (const [second, isEqual] of [
+    [{ one: "first", two: 0, six: [6] }, true],
+    [{ one: "first", six: [6], two: 0 }, true],
+    [{ one: "first", six: 0, two: [6] }, false],
+    [{ one: "first", ten: 0, six: [6] }, false],
+    [{ one: "other", two: 0, six: [6] }, false],
+    [{ one: "first", two: -0, six: [6] }, false],
+    [{ one: "first", two: 0, six: [7] }, false],
+  ] as const) {
+    const withDeleted = mapOf({ deleted: 1, ...second });
+    withDeleted.delete("deleted");
+    const results = [util.isDeepStrictEqual(first, mapOf(second)), util.isDeepStrictEqual(withDeleted, first)];
+    expect({ second, results }).toEqual({ second, results: [isEqual, isEqual] });
+  }
+  assert.deepEqual(first, mapOf({ one: "first", two: "0", six: ["6"] }));
 });

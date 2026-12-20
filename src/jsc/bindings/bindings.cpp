@@ -1317,7 +1317,7 @@ static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     return mayBeEqual && nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, onlyInFirst, onlyInSecond, 1);
 }
 
-static ALWAYS_INLINE bool isKnownToBeSameKey(JSValue first, JSValue second)
+static ALWAYS_INLINE bool isKnownToBeSameValue(JSValue first, JSValue second)
 {
     if (first == second)
         return true;
@@ -1335,25 +1335,21 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     MarkedArgumentBuffer onlyInSecond;
     if (!map1->storage())
         return true;
+    auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0);
+    if (map2->storage()) {
+        auto next2 = JSMap::Helper::transitAndNext(vm, *map2->storage(), 0);
+        while (next.storage && next2.storage && isKnownToBeSameValue(next.key, next2.key) && isKnownToBeSameValue(next.value, next2.value)) {
+            next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1);
+            next2 = JSMap::Helper::transitAndNext(vm, *next2.storage, next2.entry + 1);
+        }
+    }
     bool hasFunctionKey = false;
-    // While the keys are in the same order, the next entry of `map2` is the one that a lookup would find.
-    auto* storage2 = map2->storage();
-    JSMap::Helper::Entry entry2 = 0;
     // This follows changes to the map as an iterator object does.
-    for (auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0); next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
+    for (; next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
         JSValue key = next.key;
         JSValue value = next.value;
-        JSValue other;
-        if (storage2) {
-            auto next2 = JSMap::Helper::transitAndNext(vm, *storage2, entry2);
-            storage2 = next2.storage && isKnownToBeSameKey(key, next2.key) ? next2.storage : nullptr;
-            entry2 = next2.entry + 1;
-            other = next2.value;
-        }
-        if (!storage2) {
-            other = map2->get(globalObject, key);
-            RETURN_IF_EXCEPTION(scope, false);
-        }
+        JSValue other = map2->get(globalObject, key);
+        RETURN_IF_EXCEPTION(scope, false);
         bool has = !other.isUndefined() || map2->has(globalObject, key);
         RETURN_IF_EXCEPTION(scope, false);
         bool isEqual = has && mode.deepEquals(globalObject, value, other, gcBuffer, stack, scope, true);

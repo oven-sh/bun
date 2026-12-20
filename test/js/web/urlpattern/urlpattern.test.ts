@@ -475,3 +475,22 @@ describe("URLPattern", () => {
     });
   });
 });
+
+describe("a component that is only a wildcard", () => {
+  const components = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"] as const;
+
+  test.each(components)("matches a %s as its regular expression does", component => {
+    const wildcard = new URLPattern({ [component]: "*" });
+    const regExp = new URLPattern({ [component]: "(.{0,})" });
+    for (const text of ["", "a", "81", "a b", "é", "日"]) {
+      for (const input of [{ [component]: text }, `https://${text}:${text}@example.com:81/${text}?${text}#${text}`]) {
+        expect([wildcard.test(input), wildcard.exec(input)]).toEqual([regExp.test(input), regExp.exec(input)]);
+      }
+    }
+  });
+
+  test("is not an escaped asterisk", () => {
+    const pattern = new URLPattern({ hash: "\\*" });
+    expect([pattern.test({ hash: "*" }), pattern.test({ hash: "a" })]).toEqual([true, false]);
+  });
+});

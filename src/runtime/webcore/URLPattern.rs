@@ -353,6 +353,7 @@ impl URLPattern {
     }
 
     fn matches<'a>(
+        &self,
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         url: &Components<Text<'_>>,
@@ -371,7 +372,12 @@ impl URLPattern {
         for (kind, reg_exp) in reg_exps {
             let reg_exp = reg_exp.expect("set by the constructor");
             let captures = captures.as_deref_mut().map(|captures| &mut captures[kind]);
-            if !reg_exp.exec(heap, url[kind].get(), captures)? {
+            let text = url[kind].get();
+            if self.patterns[kind].eq_ascii(b"*") && is_one_ascii_line(text) {
+                if let Some(captures) = captures {
+                    captures.push([0, text.slice().len() as i32]);
+                }
+            } else if !reg_exp.exec(heap, text, captures)? {
                 return Ok(false);
             }
         }
@@ -390,7 +396,7 @@ impl URLPattern {
         let (mut storage, mut texts) = (None, None);
         inputs.parse_url(heap, &mut storage, &mut texts)?;
         match &texts {
-            Some(url) => Self::matches(this, heap, url, None),
+            Some(url) => self.matches(this, heap, url, None),
             None => Ok(false),
         }
     }
@@ -411,7 +417,7 @@ impl URLPattern {
             return Ok(None);
         };
         let mut captures = Components::default();
-        if !Self::matches(this, heap, url, Some(&mut captures))? {
+        if !self.matches(this, heap, url, Some(&mut captures))? {
             return Ok(None);
         }
         let result = |kind: Kind| {
@@ -434,6 +440,14 @@ impl URLPattern {
             },
         }))
     }
+}
+
+/// `true` implies that `^(.*)$`, the regular expression of `*`, matches.
+#[inline(always)]
+fn is_one_ascii_line(text: EncodedSlice<'_>) -> bool {
+    // A loop without an early exit is vectorized.
+    !text.is_16bit()
+        && (text.slice().iter()).fold(true, |all, byte| all & matches!(byte, b' '..=b'~'))
 }
 
 /// <https://urlpattern.spec.whatwg.org/#create-a-component-match-result>

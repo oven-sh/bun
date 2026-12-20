@@ -514,6 +514,19 @@ INLINE void check_guard(Body* b, Key key) {
   for (R* pair = (R*)R_P(REALM->guards); *pair; pair += 2)
     if (pair[1] == key && body_of(R_P(*pair)) == b) disturb_arrays();
 }
+// A name often outlives the long text that it was sliced from. Like the storage of its object, the copy never collects.
+OUTLINE P name_without_owner(P s) {
+  u64 size = 16 + ((u64)LEN(s) << IS_WIDE(s));
+  // Each lookup by the slice has to compare it with the copy, so a long name stays.
+  if (is_rope(s) || LEN(s) > MAX_COPIED || OWNER(s) < HEAP + program.heap_size) return s;
+  // Each row of a table may get the same slices. So the copies from one text take an eighth of its length at most.
+  Page* pages = PAGE_OF(OWNER(s));
+  if (pages->size || pages->count < 2 || pages[1].copied + size > LEN(R_P(OWNER(s))) / 8) return s;
+  pages[1].copied += size;
+  if (u32 bin = bin_of(with_fence(size)); !has_cell(bin)) next_run(bin, NEVER);
+  P copy = str_new(LEN(s), IS_WIDE(s));
+  return str_copy(copy, 0, s), EXTRA(copy) = EXTRA(s) & ~VIEW, copy;
+}
 static void add_property(Body* b, Key key, V value, u32 flags) {
   Shape* s = SHAPE(b);
   Shape* next = !(s->flags & UNIQUE) && (is_atom(key) || key < 2 * 16) && s->count < MAX_SHARED_KEYS ? transition(s, key, flags) : 0;
@@ -521,6 +534,7 @@ static void add_property(Body* b, Key key, V value, u32 flags) {
   if (b->room >> 1 <= s->count) grow_slots(b);
   SLOT(b, s->count) = value;
   if (next) return set_shape(b, P_R((P)next));
+  if (key_on_heap(key) && TAG(R_P(key)) == STRING_TAG && UNLIKELY(EXTRA(R_P(key)) & VIEW)) key = P_R(name_without_owner(R_P(key)));
   note_store(&(PROPERTIES(s)[s->count++] = Property { key, flags }));
   if (s->index) shape_index(s, s->count - 1);
   check_guard(b, key);

@@ -314,7 +314,8 @@ typedef struct Page {
   // Marked cells.
   i16 used;
   union { u32 carved, head; };
-  union { u32 next, count; };
+  // The second page of a string has "copied". See "name_without_owner".
+  union { u32 next, count, copied; };
 } Page;
 // A byte for each so many. A store of a reference sets the bit for its 16 bytes, or all eight. See tracing.h.
 constexpr u64 CARD = 128, CARDS = STATE - (1ul << 32) / CARD;

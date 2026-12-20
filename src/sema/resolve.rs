@@ -3710,9 +3710,10 @@ impl<'h> Resolver<'h> {
         if !is_in_package {
             let through_config = match spec.starts_with(b".") {
                 true => self.through_root_dirs(spec, from_dir, look),
-                false => self
-                    .through_paths(spec, look)
-                    .or_else(|| self.file_or_directory(&join(base_url?, spec), look)),
+                false => self.through_paths(spec, look).or_else(|| {
+                    let base_url = base_url.filter(|_| !is_rooted_disk_path(spec))?;
+                    self.file_or_directory(&join(base_url, spec), look)
+                }),
             };
             if through_config.is_some() {
                 return through_config;
@@ -3733,11 +3734,8 @@ impl<'h> Resolver<'h> {
             Found::No => {}
             found => return found.file(),
         }
-        let modules = ancestors(from_dir).map(|dir| inside(dir, b"node_modules"));
-        let mut found = (modules.filter(|it| self.is_dir(it)))
-            .map(|it| self.in_modules(&it, spec, look))
-            .filter(|it| !matches!(it, Found::No));
-        found.next()?.file()
+        // `look` asks for no declarations, so this is one walk, the nearest `node_modules` first.
+        self.node_modules_once(spec, from_dir, look).file()
     }
 
     /// `resolveNodeLikeWorker`
@@ -4951,6 +4949,9 @@ impl<'h> Resolver<'h> {
                     self.get_package_id(&found, candidate_directory, Some(nested), look);
                     return Found::File(found);
                 }
+                if look.rules == Rules::Unrs && look.outcome.is_blocked.get() {
+                    return Found::Blocked;
+                }
             }
         }
         if !is_package_logged {
@@ -4964,6 +4965,10 @@ impl<'h> Resolver<'h> {
         if let Some(exports) = exports
             && (look.rules.is_oxc_like() || !is_falsy(exports))
         {
+            // For unrs-resolver no key of `exports` matches a directory.
+            if look.rules == Rules::Unrs && is_directory {
+                return Found::Blocked;
+            }
             return match self.exports(&package_dir, exports, &combine_paths(b".", rest), look) {
                 Found::No if look.rules.is_oxc_like() => Found::Blocked,
                 found => found,
@@ -5021,6 +5026,13 @@ impl<'h> Resolver<'h> {
     /// `loadModuleFromExports`: resolves `key`, which is `.` or `./sub/path`, through the `exports`
     /// of the package in `package_dir`.
     fn exports(&self, package_dir: &[u8], exports: &Json, key: &[u8], look: Look) -> Found {
+        // unrs-resolver reads nothing from `exports` that has both subpaths and conditions as keys.
+        if look.rules == Rules::Unrs
+            && let Json::Object(entries) = exports
+            && object_kind(entries) == ObjectKind::Invalid
+        {
+            return Found::Blocked;
+        }
         if key == b"." {
             let main = match exports {
                 Json::String(_) | Json::Array(_) => Some(exports),
@@ -5213,7 +5225,7 @@ impl<'h> Resolver<'h> {
                     }
                     Json::Array(targets) => Entered::Targets(targets.iter()),
                     _ => {
-                        break self.plain_export_target(
+                        let found = self.plain_export_target(
                             package_dir,
                             module_name,
                             target,
@@ -5223,6 +5235,14 @@ impl<'h> Resolver<'h> {
                             is_imports,
                             look,
                         );
+                        // For unrs-resolver a string that resolves to nothing ends the search, except in an array.
+                        let is_last_word = look.rules == Rules::Unrs
+                            && matches!(target, Json::String(_))
+                            && !matches!(entered.last(), Some(Entered::Targets(_)));
+                        break match found {
+                            Found::No if is_last_word => Found::Blocked,
+                            found => found,
+                        };
                     }
                 };
                 match next_target(&mut inner) {
@@ -5306,6 +5326,10 @@ impl<'h> Resolver<'h> {
                             look.trace(6404, &[Arg::Bytes(field), Arg::Bytes(key), name]);
                             look.trace(6086, &[name, Arg::Path(&from)]);
                         }
+                        // unrs-resolver's `package_resolve`: nothing in the `tsconfig.json` applies to the target.
+                        if look.rules == Rules::Unrs {
+                            return self.node_modules_once(&filled, package_dir, look);
+                        }
                         let from = inside(package_dir, b"package.json");
                         return match self.resolve_node_like(&filled, &from, look) {
                             Some(found) => Found::File(found.0),
@@ -5332,7 +5356,13 @@ impl<'h> Resolver<'h> {
                     6404,
                     &[Arg::Bytes(field), Arg::Bytes(key), Arg::Bytes(&filled)],
                 );
-                let named = resolve_path(package_dir, &filled);
+                let named = match look.rules {
+                    // unrs-resolver drops a separator at the end, so the target can be a file or a directory.
+                    Rules::Unrs => join(package_dir, &filled),
+                    Rules::TypeScript | Rules::Resolve | Rules::Oxc => {
+                        resolve_path(package_dir, &filled)
+                    }
+                };
                 // A separator at the end: a directory, which is no file.
                 if named.ends_with(b"/") {
                     return Found::No;

@@ -915,7 +915,7 @@ test.concurrent.each([
 
 // Recorded with eslint-import-resolver-typescript 4.4.5 and eslint-plugin-import 2.32.0.
 describe.concurrent("import/resolver: typescript follows re-exports through the nearest dependency", () => {
-  const files = {
+  const app = {
     "eslint.config.mjs": `export default [{
       plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
       settings: {
@@ -926,29 +926,66 @@ describe.concurrent("import/resolver: typescript follows re-exports through the 
       rules: { "import/named": "error" },
     }];`,
     "app.js": 'import { useOld, useNope } from "dom-lib";\nconsole.log(useOld, useNope);\n',
-    "node_modules/dom-lib/package.json": JSON.stringify({ name: "dom-lib", main: "index.js" }),
-    "node_modules/dom-lib/index.js": 'export { useOld } from "core-lib";\n',
-    "node_modules/core-lib/package.json": JSON.stringify({ name: "core-lib", main: "index.js", types: "index.d.ts" }),
-    "node_modules/core-lib/index.js": "export function useNew() {}\n",
-    "node_modules/core-lib/index.d.ts": "export declare function useNew(): void;\n",
   };
-  const nested = {
-    "node_modules/dom-lib/node_modules/core-lib/package.json": JSON.stringify({ name: "core-lib", main: "index.js" }),
-    "node_modules/dom-lib/node_modules/core-lib/index.js": "export function useOld() {}\n",
-  };
+  const domLib = (dir: string) => ({
+    [`${dir}/package.json`]: JSON.stringify({ name: "dom-lib", main: "index.js" }),
+    [`${dir}/index.js`]: 'export { useOld } from "core-lib";\n',
+  });
+  const untyped = (dir: string) => ({
+    [`${dir}/package.json`]: JSON.stringify({ name: "core-lib", main: "index.js" }),
+    [`${dir}/index.js`]: "export function useOld() {}\n",
+  });
+  const typed = (dir: string) => ({
+    [`${dir}/package.json`]: JSON.stringify({ name: "core-lib", main: "index.js", types: "index.d.ts" }),
+    [`${dir}/index.js`]: "export function useNew() {}\n",
+    [`${dir}/index.d.ts`]: "export declare function useNew(): void;\n",
+  });
+  const files = { ...app, ...domLib("node_modules/dom-lib"), ...typed("node_modules/core-lib") };
+  const nested = untyped("node_modules/dom-lib/node_modules/core-lib");
 
   test("a nearer JavaScript copy wins over a different version with types", async () => {
-    const { problems } = await lint({ ...files, ...nested }, ["app.js"]);
+    const { problems, exitCode } = await lint({ ...files, ...nested }, ["app.js"]);
     expect(problems).toEqual(["app.js:1:18 import/named"]);
+    expect(exitCode).toBe(1);
   });
 
   test("the outer copy is used when it is the only one", async () => {
-    const { problems } = await lint(files, ["app.js"]);
+    const { problems, exitCode } = await lint(files, ["app.js"]);
     expect(problems).toEqual(["app.js:1:10 import/named", "app.js:1:18 import/named"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([1, 2])("pnpm links dom-lib to core-lib@%i with core-lib@2 hoisted", async version => {
+    const store = "node_modules/.pnpm";
+    const dom = `${store}/dom-lib@1/node_modules`;
+    const core = (v: number) => `${store}/core-lib@${v}/node_modules/core-lib`;
+    const { problems, exitCode } = await lint(
+      {
+        ...app,
+        ...domLib(`${dom}/dom-lib`),
+        ...untyped(core(1)),
+        ...typed(core(2)),
+        // Only the declarations omit useOld, so following two links to the same package must preserve them.
+        [`${core(2)}/index.js`]: "export function useOld() {}\n",
+      },
+      ["app.js"],
+      {
+        before(dir) {
+          mkdirSync(join(dir, store, "node_modules"));
+          symlinkSync(join(dir, dom, "dom-lib"), join(dir, "node_modules/dom-lib"), "junction");
+          symlinkSync(join(dir, core(version)), join(dir, dom, "core-lib"), "junction");
+          symlinkSync(join(dir, core(2)), join(dir, store, "node_modules/core-lib"), "junction");
+        },
+      },
+    );
+    expect(problems).toEqual(
+      version === 1 ? ["app.js:1:18 import/named"] : ["app.js:1:10 import/named", "app.js:1:18 import/named"],
+    );
+    expect(exitCode).toBe(1);
   });
 
   test("the nearer JavaScript copy can have separate declarations", async () => {
-    const { problems } = await lint(
+    const { problems, exitCode } = await lint(
       {
         ...files,
         ...nested,
@@ -960,6 +997,7 @@ describe.concurrent("import/resolver: typescript follows re-exports through the 
       ["app.js"],
     );
     expect(problems).toEqual(["app.js:1:10 import/named"]);
+    expect(exitCode).toBe(1);
   });
 });
 

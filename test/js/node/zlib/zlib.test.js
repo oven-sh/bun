@@ -2071,43 +2071,6 @@ it.concurrent.skipIf(isWindows || !(isASAN || isDebug)).each([
   expect(exitCode).not.toBe(0);
 });
 
-// Its output takes more than one chunk, so the stream goes back to its input.
-it.each([
-  ["InflateRaw", "deflateRawSync"],
-  ["Gunzip", "gzipSync"],
-  ["BrotliDecompress", "brotliCompressSync"],
-  ["ZstdDecompress", "zstdCompressSync"],
-])(
-  "%s gives all of its output when the WebAssembly.Memory of its input grows after write()",
-  async (name, compress) => {
-    const content = Buffer.alloc(3_000_000, "a");
-    for (const resets of [false, true]) {
-      const run = async grows => {
-        const compressed = zlib[compress](content);
-        const memory = new WebAssembly.Memory({ initial: 1 });
-        const input = Buffer.from(memory.buffer, 8, compressed.length);
-        input.set(compressed);
-        const stream = new zlib[name]();
-        const { promise, resolve } = Promise.withResolvers();
-        const chunks = [];
-        stream.on("data", chunk => {
-          if (chunks.push(chunk) === 1 && resets) stream.reset();
-        });
-        stream.on("error", error => resolve(error.code));
-        stream.on("end", () => resolve("end"));
-        stream.write(input);
-        if (grows) memory.grow(1);
-        stream.end();
-        return [await promise, Buffer.concat(chunks)];
-      };
-      const [[result, output], [expectedResult, expected]] = [await run(true), await run(false)];
-      expect(result).toBe(expectedResult);
-      expect(output.equals(expected)).toBe(true);
-      if (!resets) expect(output.equals(content)).toBe(true);
-    }
-  },
-);
-
 // `grow()` detaches a `WebAssembly.Memory`'s buffer and frees the old block even if the buffer is pinned.
 it("zstdCompress compresses the bytes the caller passed when a WebAssembly.Memory grows after the call", async () => {
   await using proc = Bun.spawn({

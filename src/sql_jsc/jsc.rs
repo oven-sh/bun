@@ -200,16 +200,24 @@ impl RareData {
         let crate::mysql::MySQLContext {
             on_query_resolve_fn,
             on_query_reject_fn,
+            on_cursor_fn,
+            on_cursor_reject_fn,
         } = &self.mysql_context;
         on_query_resolve_fn.clear();
         on_query_reject_fn.clear();
+        on_cursor_fn.clear();
+        on_cursor_reject_fn.clear();
         let crate::postgres::PostgresSQLContext {
             on_query_resolve_fn,
             on_query_reject_fn,
+            on_cursor_fn,
+            on_cursor_reject_fn,
             array_literal_fn,
         } = &self.postgresql_context;
         on_query_resolve_fn.clear();
         on_query_reject_fn.clear();
+        on_cursor_fn.clear();
+        on_cursor_reject_fn.clear();
         array_literal_fn.clear();
     }
 }

@@ -1,7 +1,7 @@
 //! The query's one callback, `copy(chunk)`, is called when the server enters copy mode, then with
 //! each chunk (out) or each time the socket has drained (in).
 
-use super::{PostgresSQLConnection, Seat, Socket};
+use super::{PostgresSQLConnection, Seat};
 use crate::jsc::{AutoFlush as _, JSValue, JsResult, js_error_to_postgres};
 use crate::postgres::PostgresSQLQuery;
 use crate::postgres::error_jsc::postgres_error_to_js;
@@ -180,11 +180,11 @@ impl PostgresSQLConnection {
             return;
         }
         self.update_flags(|f| f.toggle(ConnectionFlags::COPY_OUT_PAUSED));
-        let _ = match self.socket.get() {
-            Socket::SocketTcp(socket) if reading => socket.resume_stream(),
-            Socket::SocketTcp(socket) => socket.pause_stream(),
-            Socket::SocketTls(socket) if reading => socket.resume_stream(),
-            Socket::SocketTls(socket) => socket.pause_stream(),
+        let socket = self.socket.get();
+        let _ = if reading {
+            socket.resume_stream()
+        } else {
+            socket.pause_stream()
         };
         self.update_poll_ref();
     }

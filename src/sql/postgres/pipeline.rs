@@ -101,7 +101,20 @@ pub enum Protocol {
     Extended {
         /// Parse and Describe go out first, and Bind waits for the server's parameter types.
         describe_first: bool,
+        /// For a cursor. Its Execute has a row limit and a Flush behind it: see `Portal`.
+        portal: bool,
     },
+}
+
+/// A portal is read one Execute at a time, and the server keeps it until a Sync. The host writes that Sync when
+/// the portal ends, whichever way it ends, and nothing else is written before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Portal {
+    /// Not one, or its Sync is written.
+    Synced,
+    Open,
+    /// User code wants no more rows. The Close goes out when the Execute that is under way is answered.
+    Closing,
 }
 
 /// `describing`: the batch has a Describe that is not answered yet.
@@ -117,6 +130,8 @@ enum Stage {
         describing: bool,
     },
     Running,
+    /// Of a portal: the rows that its Execute asked for are read, and the server waits for the next one.
+    Suspended,
     /// It has a result, and the next ReadyForQuery ends it.
     Answered,
 }
@@ -148,6 +163,7 @@ pub struct Entry<R, E, C> {
     protocol: Protocol,
     stage: Stage,
     reply: Reply,
+    portal: Portal,
     /// The server refused its Bind because the named statement was lost or stale.
     retried: bool,
 }
@@ -167,6 +183,14 @@ impl<R, E, C> Entry<R, E, C> {
 
     pub fn is_simple(&self) -> bool {
         matches!(self.protocol, Protocol::Simple)
+    }
+
+    /// Nothing is written behind it.
+    fn is_alone(&self) -> bool {
+        matches!(
+            self.protocol,
+            Protocol::Simple | Protocol::Extended { portal: true, .. }
+        )
     }
 
     /// Its response is skipped until ReadyForQuery.
@@ -226,6 +250,27 @@ pub enum Cached {
     Close,
 }
 
+/// What a PortalSuspended asks of the host.
+pub enum OnSuspended<'a, R> {
+    /// The request gets the rows that were read for it.
+    Deliver(&'a R),
+    /// Close and Sync go out.
+    Close,
+    /// The Sync is written.
+    Nothing,
+}
+
+pub enum OnClose {
+    /// Close and Sync go out.
+    Now,
+    /// When the Execute that is under way is answered.
+    Later,
+    /// Its Bind is not written: the host cancels it.
+    Unwritten,
+    /// Its Sync is written, or it is no portal.
+    Nothing,
+}
+
 pub enum OnCancel<T> {
     Unqueued(T),
     /// `may_run`: its Bind or its Query is written.
@@ -280,6 +325,7 @@ impl<R, E, C> Pipeline<R, E, C> {
             protocol,
             stage: Stage::Queued,
             reply: Reply::Deliver,
+            portal: Portal::Synced,
             retried: false,
         });
         turn
@@ -355,8 +401,11 @@ impl<R, E, C> Pipeline<R, E, C> {
             (_, State::Failed(_)) => return Some((next, None)),
             (Protocol::Simple, _) => idle.then_some(Step::Query)?,
             (_, State::Parsing { .. }) => return None,
+            (Protocol::Extended { portal: true, .. }, State::Prepared) => {
+                idle.then_some(Step::Bind)?
+            }
             (_, State::Prepared) => (idle || self.has_room(buffered)).then_some(Step::Bind)?,
-            (Protocol::Extended { describe_first }, &State::Unparsed { stored }) => idle
+            (Protocol::Extended { describe_first, .. }, &State::Unparsed { stored }) => idle
                 .then_some(Step::Parse {
                     close: stored,
                     bind: !describe_first,
@@ -369,7 +418,7 @@ impl<R, E, C> Pipeline<R, E, C> {
         self.pipelining
             && !self.parsing
             && buffered < MAX_PIPELINE_SIZE
-            && !self.head().is_ok_and(Entry::is_simple)
+            && !self.head().is_ok_and(Entry::is_alone)
     }
 
     /// `false`: user code ran meanwhile and it is not its turn any more. What was written has to go.
@@ -389,6 +438,11 @@ impl<R, E, C> Pipeline<R, E, C> {
             Step::Parse { bind: false, .. } => Stage::Preparing { describing: true },
         };
         self.written += usize::from(!matches!(entry.stage, Stage::Preparing { .. }));
+        if let (Protocol::Extended { portal: true, .. }, Stage::Binding { .. }) =
+            (entry.protocol, entry.stage)
+        {
+            entry.portal = Portal::Open;
+        }
         true
     }
 
@@ -422,6 +476,68 @@ impl<R, E, C> Pipeline<R, E, C> {
         let head = self.head_mut()?;
         head.stage = Stage::Answered;
         Ok(head)
+    }
+
+    /// `true`: `turn` is a portal without a Sync, and the host writes one now.
+    pub fn sync_portal(&mut self, turn: Turn) -> bool {
+        let head = self.queue.front_mut().filter(|head| head.turn == turn);
+        head.is_some_and(|head| {
+            core::mem::replace(&mut head.portal, Portal::Synced) != Portal::Synced
+        })
+    }
+
+    pub fn on_portal_suspended(&mut self) -> Result<OnSuspended<'_, R>, AnyPostgresError> {
+        if self.written == 0 {
+            return Err(AnyPostgresError::UnexpectedMessage);
+        }
+        let head = self.head_mut()?;
+        Ok(match head.portal {
+            Portal::Synced => OnSuspended::Nothing,
+            Portal::Open if !head.is_rejected() => {
+                head.stage = Stage::Suspended;
+                OnSuspended::Deliver(&head.request)
+            }
+            Portal::Open | Portal::Closing => {
+                head.portal = Portal::Synced;
+                head.stage = Stage::Answered;
+                OnSuspended::Close
+            }
+        })
+    }
+
+    /// `true`: the host writes the next Execute of the portal.
+    pub fn resume_portal(&mut self, turn: Turn) -> bool {
+        let head = self.queue.front_mut().filter(|head| head.turn == turn);
+        head.is_some_and(|head| {
+            let suspended = matches!(head.stage, Stage::Suspended);
+            if suspended {
+                head.stage = Stage::Running;
+            }
+            suspended
+        })
+    }
+
+    /// User code wants no more rows of the portal. It still ends as a request that was answered.
+    pub fn close_portal(&mut self, turn: Turn) -> OnClose {
+        let written = self.written;
+        let Some((position, entry)) = self.find(turn) else {
+            return OnClose::Nothing;
+        };
+        if position >= written {
+            return OnClose::Unwritten;
+        }
+        match (entry.portal, entry.stage) {
+            (Portal::Synced, _) => OnClose::Nothing,
+            (_, Stage::Suspended) => {
+                entry.portal = Portal::Synced;
+                entry.stage = Stage::Answered;
+                OnClose::Now
+            }
+            _ => {
+                entry.portal = Portal::Closing;
+                OnClose::Later
+            }
+        }
     }
 
     pub fn on_parse_complete(&mut self) -> Result<(), AnyPostgresError> {
@@ -479,7 +595,7 @@ impl<R, E, C> Pipeline<R, E, C> {
                 None
             }
             // A pooler can send one that answers nothing.
-            Stage::Queued | Stage::Binding { .. } | Stage::Running => None,
+            Stage::Queued | Stage::Binding { .. } | Stage::Running | Stage::Suspended => None,
         }
     }
 

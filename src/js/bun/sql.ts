@@ -7,7 +7,7 @@ type Query = import("internal/sql/query").Query<any, any>;
 type Adapter = DatabaseAdapter<any, any, any>;
 type Pool = Adapter | (Adapter & Pick<InstanceType<typeof PostgresAdapter>, "listen">);
 type QueryHandle = BaseQueryHandle<any>;
-type QueryHandler = (query: Query, handle: QueryHandle) => void;
+type QueryHandler = import("internal/sql/query").QueryHandler;
 type TransactionCallback = (sql: Bun.SQL) => unknown;
 type CloseOptions = { timeout?: number };
 
@@ -20,9 +20,10 @@ interface PooledConnection {
 
 const {
   Query,
+  CLOSE,
   SQLQueryFlags,
   onQuerySettled,
-  symbols: { _flags, _strings, _waiter, _copy },
+  symbols: { _flags, _strings, _waiter, _stream, _exclusive },
 } = require("internal/sql/query");
 const { PostgresAdapter } = require("internal/sql/postgres");
 const { MySQLAdapter } = require("internal/sql/mysql");
@@ -80,6 +81,7 @@ class Client implements Target {
     this.pool = pool;
     this.options = options;
     this.flags = options.bigint ? SQLQueryFlags.bigint : SQLQueryFlags.none;
+    this.handler[_exclusive] = dispatchCursorToPool.bind(this);
   }
 }
 
@@ -179,7 +181,8 @@ function rejectQuery(this: Query, err: Error) {
 function onFileRead(this: Target, query: Query, text: string) {
   const handle = query.setText(text);
   if (handle !== null) {
-    this.handler(query, handle);
+    const handler = this.handler;
+    ((query[_flags] & SQLQueryFlags.cursor && handler[_exclusive]) || handler)(query, handle);
   }
 }
 
@@ -226,6 +229,16 @@ function dispatchToPool(this: Client, query: Query, handle: QueryHandle) {
     return query.reject(pool.connectionClosedError());
   }
   pool.connect((query[_waiter] = onQueryConnected.bind(pool, query, handle)));
+}
+
+/// For a cursor: the pool gives the connection to nothing else until the query settles.
+function dispatchCursorToPool(this: Client, query: Query, handle: QueryHandle) {
+  const pool = this.pool;
+  if (pool.closed) {
+    return query.reject(pool.connectionClosedError());
+  }
+  query[_stream].exclusive = true;
+  pool.connect((query[_waiter] = onQueryConnected.bind(pool, query, handle)), pool.supportsReservedConnections);
 }
 
 function refusal(scope: Scope): Error {
@@ -346,11 +359,14 @@ function cancelRunning(scope: Scope, reason?: Error) {
 
 const kindNames = ["reservation", "transaction", "savepoint"];
 
-/// A COPY stream that is open when its scope ends would hold the connection for ever. Returns the queries it told so.
+/// A COPY stream or a cursor that is open when its scope ends would hold the connection for ever. Returns the
+/// queries it told so.
 function abandonCopies(scope: Scope, ended: Scope, copies: Query[] = []) {
   for (const query of scope.running) {
-    if (query[_flags] & SQLQueryFlags.copy) {
-      query[_copy].abandon(`the ${kindNames[ended.kind]} ended before the COPY stream did`);
+    const flags = query[_flags];
+    if (flags & (SQLQueryFlags.copy | SQLQueryFlags.cursor)) {
+      const what = flags & SQLQueryFlags.copy ? "COPY stream" : "cursor";
+      query[_stream].abandon(`the ${kindNames[ended.kind]} ended before the ${what} did`);
       copies.push(query);
     }
   }
@@ -1057,6 +1073,8 @@ function SQL(
 // A builtin function has no `prototype`, and `instanceof` throws without one. A client is a function.
 const SQLPrototype = Object.create(Function.prototype, {
   constructor: { value: SQL, writable: true, configurable: true },
+  CLOSE: { value: CLOSE },
+  END: { value: CLOSE },
 });
 defineProperty(SQL, "prototype", { value: SQLPrototype });
 
@@ -1064,6 +1082,7 @@ SQL.SQLError = SQLError;
 SQL.PostgresError = PostgresError;
 SQL.SQLiteError = SQLiteError;
 SQL.MySQLError = MySQLError;
+SQL.CLOSE = SQL.END = CLOSE;
 Object.assign(SQL, transforms);
 
 let lazyDefaultSQL: any;

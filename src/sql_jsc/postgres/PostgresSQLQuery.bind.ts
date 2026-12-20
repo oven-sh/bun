@@ -15,9 +15,12 @@ export const PostgresSQLQuery = b.class({
     copyFail: { args: { message: b.string.loose.utf8 }, capability: "js" },
     copyResume: {},
     copyWrite: { ...js, args: { chunk: b.any }, returns: b.bool },
+    cursorClose: { capability: "js" },
+    cursorRead: { args: { rows: b.u32 }, capability: "js" },
     describeResult: { ...js, args: { number: b.any }, returns: b.any.returning("object", "null") },
     run: { ...js, args: { connection: PostgresSQLConnection, query: b.any }, passThis: true },
     setCopy: { args: { callback: b.any, writable: b.bool.loose }, capability: "js", passThis: true },
+    setCursor: { args: { rows: b.u32 } },
     setMode: { ...js, args: { mode: b.any } },
     setPendingValue: {
       args: { value: b.any },

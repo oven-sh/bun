@@ -31,7 +31,7 @@ use bun_sql::postgres::socket_monitor as SocketMonitor;
 use bun_sql::shared::SSLMode;
 use bun_uws::{self as uws, AnySocket, AnySocketCell, NewSocketHandler};
 
-use super::js_my_sql_query::JSMySQLQuery;
+use super::js_my_sql_query::{JSMySQLQuery, Row};
 use super::my_sql_request_queue::MySQLRequestQueue;
 use super::my_sql_statement::{MySQLStatement, StatementCache};
 use super::my_sql_value::Value;
@@ -65,11 +65,23 @@ pub struct JSMySQLConnection {
     has_backpressure: Cell<bool>,
     read_buffer: Cell<OffsetByteList>,
     is_reading: Cell<bool>,
+    pace: Cell<Pace>,
     /// The handshake finished during this read; `onconnect` runs at the end of it.
     on_connect_pending: Cell<bool>,
 
     auto_flush_registered: Cell<bool>,
     timers: ConnectionTimers,
+}
+
+/// Who decides when the next row is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Every packet is handled as it arrives.
+    Server,
+    /// The head request can be a cursor: `read_for_cursor` reads a row when its consumer has asked for it.
+    Consumer,
+    /// And the socket is paused until it asks.
+    Paused,
 }
 
 bun_event_loop::impl_timer_owner!(JSMySQLConnection;
@@ -311,7 +323,8 @@ impl JSMySQLConnection {
                 self.js_value.upgrade(&self.global_object);
             }
             let ctx = self.vm_ctx();
-            if self.is_connected() && self.is_idle() {
+            // What a paused cursor waits for is its consumer, which is in this process.
+            if self.is_connected() && (self.is_idle() || self.pace.get() == Pace::Paused) {
                 self.poll_ref.unref(ctx);
             } else {
                 self.poll_ref.r#ref(ctx);
@@ -414,6 +427,7 @@ impl JSMySQLConnection {
             has_backpressure: Cell::new(false),
             read_buffer: Cell::default(),
             is_reading: Cell::new(false),
+            pace: Cell::new(Pace::Server),
             on_connect_pending: Cell::new(false),
             auto_flush_registered: Cell::new(false),
             timers: ConnectionTimers::new(
@@ -609,6 +623,9 @@ impl JSMySQLConnection {
         let _reading = self.is_reading.raise_for_scope();
 
         let mut buffer = self.read_buffer.take();
+        if self.pace.get() != Pace::Server {
+            return self.read_for_cursor(buffer, data);
+        }
         if buffer.is_empty() {
             let rest = self.handle_packets(data);
             buffer.byte_list.extend_from_slice(rest);
@@ -618,6 +635,111 @@ impl JSMySQLConnection {
             buffer.consume(buffer.len() - rest.len());
         }
         self.read_buffer.set(buffer);
+    }
+
+    /// `read` while the head request can be a cursor. `data` is empty when its consumer asks for what is buffered.
+    #[cold]
+    #[inline(never)]
+    fn read_for_cursor(&self, mut buffer: OffsetByteList, data: &[u8]) {
+        if buffer.is_empty() {
+            let rest = self.handle_cursor_packets(data);
+            buffer.byte_list.extend_from_slice(rest);
+        } else {
+            buffer.byte_list.extend_from_slice(data);
+            let rest = self.handle_cursor_packets(buffer.remaining());
+            buffer.consume(buffer.len() - rest.len());
+        }
+        self.read_buffer.set(buffer);
+    }
+
+    /// `handle_packets` for the reply to a cursor: a row that nobody has asked for is not read. It and what is
+    /// behind it wait in the read buffer, and the socket is paused, so the server stops sending once its own
+    /// buffers and the kernel's are full.
+    fn handle_cursor_packets<'a>(&self, mut rest: &'a [u8]) -> &'a [u8] {
+        loop {
+            // Nothing is written behind a cursor, so what is left of this read is not for another request.
+            let Some(request) = self.queue.current().filter(|head| head.is_cursor()) else {
+                self.set_pace(Pace::Server);
+                return self.handle_packets(rest);
+            };
+            let mut behind = rest;
+            let is_row = match self.session.get().next_is_row(rest) {
+                Some(is_row) => is_row,
+                None => break,
+            };
+            match self.session.get().next_packet(&mut behind) {
+                Ok(Some(_)) => {}
+                Ok(None) if is_row && matches!(request.next_cursor_row(0), Row::Wait) => {
+                    self.set_pace(Pace::Paused);
+                    return rest;
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    self.on_error(err);
+                    return b"";
+                }
+            }
+            let (packet, behind) = rest.split_at(rest.len() - behind.len());
+            if is_row {
+                match request.next_cursor_row(packet.len()) {
+                    Row::Read | Row::Drop(true) => {}
+                    Row::Drop(false) => {
+                        self.fail(b"Connection closed", AnyMySQLErrorT::ConnectionClosed);
+                        return b"";
+                    }
+                    Row::Wait => {
+                        self.set_pace(Pace::Paused);
+                        return rest;
+                    }
+                }
+            }
+            self.handle_packets(packet);
+            if !self.is_active() {
+                return b"";
+            }
+            if is_row {
+                // Gives user code a batch, which can close the connection.
+                request.on_cursor_row();
+                if !self.is_active() {
+                    return b"";
+                }
+            }
+            rest = behind;
+        }
+        self.set_pace(Pace::Consumer);
+        rest
+    }
+
+    /// Pauses the socket for `Pace::Paused`, and resumes it for the others.
+    fn set_pace(&self, pace: Pace) {
+        let was = self.pace.replace(pace);
+        if (was == Pace::Paused) == (pace == Pace::Paused) {
+            return;
+        }
+        let socket = self.socket.get();
+        let _ = match pace {
+            Pace::Paused => socket.pause_stream(),
+            Pace::Server | Pace::Consumer => socket.resume_stream(),
+        };
+    }
+
+    pub(crate) fn on_cursor_written(&self) {
+        self.set_pace(Pace::Consumer);
+    }
+
+    /// The consumer of the cursor at the head asked for rows, or left: they may be in the read buffer.
+    pub(crate) fn on_cursor_demand(self: RefPtr<Self>) {
+        // The loop that runs sees what the request wants now.
+        if self.is_reading.get() || !self.is_active() {
+            return;
+        }
+        {
+            let _loop_guard = self.event_loop().enter_scope();
+            self.ensure_js_value_is_alive();
+            self.read(b"");
+            self.retire_if_idle();
+        }
+        self.on_queue_changed();
     }
 
     /// Returns what has to wait for more bytes.

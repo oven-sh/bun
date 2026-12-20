@@ -1,5 +1,5 @@
 import type { NativeCreateConnection, NativeCreateQuery } from "./pool";
-import type { Query } from "./query";
+import type { Cursor, Query } from "./query";
 import type { ArrayType, SQLStatementDescription, TransactionCommands } from "./shared";
 
 type SQLArrayParameter = import("./shared").SQLArrayParameter;
@@ -10,13 +10,14 @@ const {
   BaseSQLAdapter,
   addResult,
   onRejectQuery,
+  onRejectCursor,
   createPooledConnectionHandle,
   sameSettings,
   tryOtherPassword,
   // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 } = require("internal/sql/pool") as typeof import("./pool").default;
 const {
-  symbols: { _results, _handle, _copy },
+  symbols: { _results, _handle, _stream },
 } = require("internal/sql/query");
 
 const { PostgresError } = require("internal/sql/errors");
@@ -217,8 +218,47 @@ initPostgres(
     addResult(query, result);
   },
   onRejectQuery,
+  onPostgresCursor,
+  onRejectCursor,
   arrayLiteral,
 );
+
+/// For a query with a cursor. With only `query` and `result`: the batch that an Execute of its portal asked for.
+/// With the arguments of onResolvePostgresQuery(): the rows that the portal ends with, then the end of the query.
+function onPostgresCursor(
+  query: Query<any, any>,
+  result: SQLResultArray<unknown>,
+  commandTag?: string | number,
+  count?: number,
+  is_last?: boolean,
+  statement?: SQLStatementDescription | number | null,
+) {
+  const cursor = query[_stream] as unknown as Cursor;
+  if (is_last) {
+    return cursor.end(cursor.result);
+  }
+  // For the rows that follow.
+  query[_handle].setPendingValue(new SQLResultArray());
+  if (commandTag === undefined) {
+    return cursor.batch(result);
+  }
+  const summary = new SQLResultArray();
+  if (typeof commandTag === "string") {
+    if (commandTag.length > 0) {
+      summary.command = commandTag;
+    }
+    summary.affectedRows = 0;
+  } else {
+    summary.command = cmds[commandTag];
+    summary.affectedRows = commandTag >= 1 && commandTag <= 4 ? count! : 0;
+  }
+  summary.count = count || 0;
+  SQLResultArray.describe(summary, query[_handle], statement!);
+  cursor.result = summary;
+  if (result.length > 0) {
+    cursor.batch(result);
+  }
+}
 
 interface PostgresDotZig {
   init: (
@@ -231,6 +271,8 @@ interface PostgresDotZig {
       statement: SQLStatementDescription | number | null,
     ) => void,
     onRejectQuery: (query: Query<any, any>, err: Error) => void,
+    onCursor: typeof onPostgresCursor,
+    onRejectCursor: (query: Query<any, any>, err: Error) => void,
     arrayLiteral: (values: ArrayLike<unknown>, kind: ArrayKind) => string,
   ) => void;
   createConnection: NativeCreateConnection<$Bindgen.PostgresSQLConnection>;
@@ -702,7 +744,7 @@ class CopySource {
 
   constructor(query: Query<any, any>) {
     this.query = query;
-    query[_copy] = this;
+    query[_stream] = this;
   }
 
   attach(handle: CopyHandle) {
@@ -777,7 +819,7 @@ class CopySink {
 
   constructor(query: Query<any, any>) {
     this.query = query;
-    query[_copy] = this;
+    query[_stream] = this;
   }
 
   attach(handle: CopyHandle) {

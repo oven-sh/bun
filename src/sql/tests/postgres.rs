@@ -323,6 +323,7 @@ mod requests {
     fn push(pipeline: &mut Pipeline, name: char, statement: &Statement) -> Turn {
         let protocol = Protocol::Extended {
             describe_first: !statement.declared.is_empty(),
+            portal: false,
         };
         pipeline.push(name, statement.clone(), protocol)
     }

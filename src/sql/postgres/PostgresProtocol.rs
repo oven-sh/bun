@@ -21,6 +21,8 @@ pub const PARSE_COMPLETE: [u8; 5] = tag_len(b'1', 4);
 
 pub const NO_DATA: [u8; 5] = tag_len(b'n', 4);
 
+pub const PORTAL_SUSPENDED: [u8; 5] = tag_len(b's', 4);
+
 pub use crate::postgres::protocol::backend_key_data::BackendKeyData;
 pub use crate::postgres::protocol::command_complete::CommandComplete;
 pub use crate::postgres::protocol::data_row as DataRow;

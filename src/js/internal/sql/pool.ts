@@ -3,12 +3,13 @@ import type { Query as QueryType } from "./query";
 import type { ArrayType, DatabaseAdapter, SQLArrayParameter, TransactionCommands } from "./shared";
 
 type SQLResultArray<T> = import("./shared").SQLResultArray<T>;
+type Cursor = import("./query").Cursor;
 type AsyncContext = import("../../node/async_hooks").Frame | undefined;
 
 const {
   SQLQueryFlags,
   onQuerySettled,
-  symbols: { _results },
+  symbols: { _results, _stream },
 } = require("internal/sql/query");
 // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 const { SQLDialect, SQLResultArray, isUnsafeTransactionStart } =
@@ -480,6 +481,11 @@ function addResult(query: QueryType<any, any>, result: SQLResultArray<unknown>) 
 
 function onRejectQuery(query: QueryType<any, any>, err: Error) {
   query.reject(err);
+}
+
+/// In its place for a query with a cursor.
+function onRejectCursor(query: QueryType<any, any>, err: Error) {
+  (query[_stream] as unknown as Cursor).fail(err);
 }
 
 abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHandle>
@@ -994,6 +1000,7 @@ export default {
   BaseSQLAdapter,
   addResult,
   onRejectQuery,
+  onRejectCursor,
   closeTimeoutMs,
   createPooledConnectionHandle,
   sameSettings,

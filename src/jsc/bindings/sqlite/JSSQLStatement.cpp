@@ -330,6 +330,8 @@ JSC_DECLARE_CUSTOM_GETTER(jsSqlStatementGetSafeIntegers);
 JSC_DECLARE_CUSTOM_SETTER(jsSqlStatementSetSafeIntegers);
 JSC_DECLARE_HOST_FUNCTION(jsSQLStatementSetColumnNameTransformFunction);
 JSC_DECLARE_HOST_FUNCTION(jsSQLStatementRunTailFunction);
+JSC_DECLARE_HOST_FUNCTION(jsSQLStatementIterateArrayFunction);
+JSC_DECLARE_HOST_FUNCTION(jsSQLStatementIterateArrayNextFunction);
 
 static JSValue createSQLiteError(JSC::JSGlobalObject* globalObject, int code, const char* msg, int64_t byteOffset)
 {
@@ -759,6 +761,8 @@ private:
         // Only builtin modules can name these: statement.native is public.
         putDirectNativeFunction(vm, globalObject, WebCore::builtinNames(vm).setColumnNameTransformPrivateName(), 1, jsSQLStatementSetColumnNameTransformFunction, ImplementationVisibility::Private, NoIntrinsic, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
         putDirectNativeFunction(vm, globalObject, WebCore::builtinNames(vm).runTailPrivateName(), 1, jsSQLStatementRunTailFunction, ImplementationVisibility::Private, NoIntrinsic, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
+        putDirectNativeFunction(vm, globalObject, WebCore::builtinNames(vm).iterateArrayPrivateName(), 2, jsSQLStatementIterateArrayFunction, ImplementationVisibility::Private, NoIntrinsic, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
+        putDirectNativeFunction(vm, globalObject, WebCore::builtinNames(vm).iterateArrayNextPrivateName(), 2, jsSQLStatementIterateArrayNextFunction, ImplementationVisibility::Private, NoIntrinsic, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
     }
 };
 
@@ -2243,6 +2247,69 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateNext, (JSC::JSGlobalObject
 
     StatementRun run { stmt };
     JSC::EncodedJSValue row = stepIterator<false>(lexicalGlobalObject, scope, castedThis);
+    RETURN_IF_EXCEPTION(scope, {});
+    run.stmt = nullptr;
+    return row;
+}
+
+// For the cursor of a Bun.sql query: the next row as values() has it, or as raw() does. Null at the end.
+static JSC::EncodedJSValue stepArrayIterator(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis, bool raw)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto* stmt = castedThis->stmt.get();
+    int status = step(lexicalGlobalObject, scope, stmt);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (status == SQLITE_DONE)
+        return JSValue::encode(jsNull());
+
+    const int columnCount = sqlite3_column_count(stmt);
+    MarkedArgumentBuffer arguments;
+    arguments.ensureCapacity(columnCount);
+    for (int i = 0; i < columnCount; i++) {
+        Bun::SqliteColumn column { stmt, i };
+        JSValue value = raw ? toJSAsBuffer(vm, lexicalGlobalObject, column)
+            : castedThis->useBigInt64 ? toJS<true, Bun::SqliteColumn>(vm, lexicalGlobalObject, column)
+                                      : toJS<false, Bun::SqliteColumn>(vm, lexicalGlobalObject, column);
+        RETURN_IF_EXCEPTION(scope, {});
+        arguments.append(value);
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), arguments)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsSQLStatementIterateArrayFunction, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* castedThis = resetAndBind(lexicalGlobalObject, scope, callFrame->thisValue(), callFrame->argument(0));
+    if (!castedThis)
+        return {};
+
+    StatementRun run { castedThis->stmt.get() };
+    JSC::EncodedJSValue row = stepArrayIterator(lexicalGlobalObject, scope, castedThis, callFrame->argument(1).isTrue());
+    RETURN_IF_EXCEPTION(scope, {});
+    // $iterateArrayNext() goes on from this row.
+    run.stmt = nullptr;
+    return row;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsSQLStatementIterateArrayNextFunction, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* castedThis = dynamicDowncast<JSSQLStatement>(callFrame->thisValue());
+
+    CHECK_THIS
+    CHECK_PREPARED
+
+    auto* stmt = castedThis->stmt.get();
+    // As in iterateNext().
+    if (callFrame->argument(0) != jsNumber(runCount(stmt)) || !sqlite3_stmt_busy(stmt)) {
+        throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "This cursor was invalidated: its statement was run again."_s));
+        return {};
+    }
+
+    StatementRun run { stmt };
+    JSC::EncodedJSValue row = stepArrayIterator(lexicalGlobalObject, scope, castedThis, callFrame->argument(1).isTrue());
     RETURN_IF_EXCEPTION(scope, {});
     run.stmt = nullptr;
     return row;

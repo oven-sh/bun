@@ -10,6 +10,8 @@ bitflags! {
         const KEEP_ALIVE_REQUESTED            = 1 << 5;
         /// PostgreSQL: the socket is not read until the consumer of a COPY TO STDOUT wants more.
         const COPY_OUT_PAUSED                 = 1 << 10;
+        /// PostgreSQL: the server sends no row until the consumer of a cursor asks for the next batch.
+        const PORTAL_SUSPENDED                = 1 << 11;
     }
 }
 

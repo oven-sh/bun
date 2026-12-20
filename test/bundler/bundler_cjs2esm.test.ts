@@ -1961,9 +1961,12 @@ describe("bundler", () => {
             .join("\n"),
         },
       });
-      // In a CommonJS bundle, the `module` of the entry point is that of Node.js, which has a `require`.
+      // In a CommonJS bundle, the `module` of the entry point is that of the runtime, which has a `require`. The bundle isn't
+      // beside the files, so that `require` doesn't find them.
       for (const [name, code, stdout] of [
         ["Bundled", `var module = module || {}`, "b"],
+        ["BundledAnd", `var module = typeof module === "object" && module || { require: () => "own" }`, "b"],
+        ["BundledIf", `if (typeof module === "undefined") { var module = { require: () => "own" } }`, "b"],
         ["SetLater", `var module = module || {}; const later = () => { module.require = () => "own" }`, "b"],
         ["Set", `var module = module || {}; module.require = () => "own"`, "own"],
         ["SetByAssign", `var module = module || {}; Object.assign(module, { require: () => "own" })`, "own"],
@@ -1972,8 +1975,8 @@ describe("bundler", () => {
       ]) {
         itBundled(`cjs2esm/RequireOfVarModuleInEntryPoint${name}-${format}${minify ? "-minify" : ""}`, {
           files: {
-            "/entry.cjs": `${code}; console.log(module.require("./b.cjs"), typeof module.require(globalThis.x ?? "node:path").join)`,
-            "/b.cjs": `module.exports = "b"`,
+            "/src/entry.cjs": `${code}; console.log(module.require("./b.cjs"), typeof module.require(globalThis.x ?? "node:path").join)`,
+            "/src/b.cjs": `module.exports = "b"`,
           },
           format,
           target: "bun",

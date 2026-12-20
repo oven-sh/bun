@@ -164,7 +164,8 @@ impl<'a> P<'a, '_> {
     }
 
     /// The `module` of a bundled file has no `require`. If there is one, the file or a function that it passed `module` to has set
-    /// it. The entry point of a CommonJS bundle has the `module` of Node.js, whose `require` is in the prototype.
+    /// it. The entry point of a CommonJS bundle has the `module` of the runtime: the `require` of Node.js is in the prototype, and
+    /// that of Bun is the module's own and the same function as the variable `require`.
     fn has_own_module_require(&mut self, loc: Loc) -> Expr {
         if self.options.output_format != Format::Cjs || !self.options.is_entry_point {
             return self.own_module_require(loc);
@@ -185,7 +186,17 @@ impl<'a> P<'a, '_> {
             args: ExprNodeList::init_one(self.new_expr(name, loc)),
             ..Default::default()
         };
-        self.new_expr(call, loc)
+        let is_other = E::Binary {
+            left: self.own_module_require(loc),
+            right: self.value_for_require(loc),
+            op: OpCode::BinStrictNe,
+        };
+        let both = E::Binary {
+            left: self.new_expr(call, loc),
+            right: self.new_expr(is_other, loc),
+            op: OpCode::BinLogicalAnd,
+        };
+        self.new_expr(both, loc)
     }
 
     /// "module.require ? module.require(path) : require(path)", for a path that is bundled.

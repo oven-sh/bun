@@ -198,6 +198,8 @@ const SPELLINGS = {
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
 /** In characters. */
 export const SMALL_SOURCE = 1.5e6;
+/** What the compiler writes into the source. These are constants, and evaluated text must not find them on the global object. */
+export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 /** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
 const SMALL_SPELLINGS = {
   timeLimits: /^(?=[^]*"(node:)?vm")[^]*\b(timeout|breakOnSigint)( ?[:,}])/,
@@ -833,7 +835,7 @@ export class Snapshot {
     return names.length < 2 ? undefined : names.join("\n") + (inherits ? "\n" : "");
   }
   hasGlobal(name: string) {
-    const isCompilers = /^(__|\$)/.test(name) && !/^__(module|later|annotations|evalIn|parts)$/.test(name);
+    const isCompilers = /^(__|\$)/.test(name) && !LINKED_GLOBAL.test(name);
     return name in this.realm && !isCompilers && !this.missingGlobals.has(name);
   }
   /** As a dynamic object has it. What a few objects lack is asked of the engine. */
@@ -853,7 +855,10 @@ export class Snapshot {
   #globalProperties() {
     const names = Object.getOwnPropertyNames(this.realm).filter(
       name =>
-        this.words.has(name) && this.hasGlobal(name) && !(this.#mentions!.fakeTime && /^(set|clear)[TI]/.test(name)),
+        this.words.has(name) &&
+        this.hasGlobal(name) &&
+        (!LINKED_GLOBAL.test(name) || this.text.has("globalThis." + name)) &&
+        !(this.#mentions!.fakeTime && /^(set|clear)[TI]/.test(name)),
     );
     return Object.create(
       null,
@@ -864,7 +869,10 @@ export class Snapshot {
             enumerable,
             configurable = true,
           } = Object.getOwnPropertyDescriptor(globalThis, name) ?? {};
-          const found = this.suppliedGlobals.get(name) ?? { value: this.realm[name], writable };
+          const found = this.suppliedGlobals.get(name) ?? {
+            value: name === "__annotations" ? this.prelude("PUBLIC_ANNOTATIONS") : this.realm[name],
+            writable,
+          };
           return [name, { ...found, enumerable, configurable }];
         }),
       ),

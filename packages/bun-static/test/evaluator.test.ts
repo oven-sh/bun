@@ -78,6 +78,27 @@ describe.concurrent.skipIf(!hasTier).each([
     await compare(entry, exe, local("evaluator/valid.txt"));
   });
 
+  test("a text does not find the global variables of the compiler", async () => {
+    using directory = tempDir("bun-static-evaluator", {
+      "main.js": `import { Readable } from "node:stream";
+        console.log(typeof Readable);
+        for (const name of process.argv.slice(2))
+          console.log(name, Function("return typeof " + name)(), eval("typeof " + name), name in globalThis);`,
+    });
+    const exe = `${directory}/main`;
+    await build(`${exe}.js`, exe, ...flags);
+    await compare(`${exe}.js`, exe, "__module", "__annotations", "__evalIn", "__later", "__parts");
+  });
+
+  test("a program can have a global variable named __parts", async () => {
+    using directory = tempDir("bun-static-evaluator", {
+      "main.js": "globalThis.__parts = [process.argv.length]; console.log(__parts);",
+    });
+    const exe = `${directory}/main`;
+    await build(`${exe}.js`, exe, ...flags);
+    await compare(`${exe}.js`, exe);
+  });
+
   test("a stack trace after the strings of its text have been compressed", async () => {
     using directory = tempDir("bun-static-evaluator", {
       "main.js": `const f = Function("//\\n".repeat(1500 * process.argv.length) + "return new Error().stack");

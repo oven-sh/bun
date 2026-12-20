@@ -28,7 +28,7 @@ import {
   type Scope,
   type Var,
 } from "../scope";
-import { NeedsRunTime } from "../snapshot";
+import { LINKED_GLOBAL, NeedsRunTime } from "../snapshot";
 import type { RegBlock } from "../ssa";
 import { refusalOfCall } from "../wording";
 import { guessKind } from "./guess";
@@ -355,7 +355,9 @@ export class OpenLowering extends Lowering {
     if (!this.#isGlobalProperty(id)) return super.read(id);
     if (id.name === "require") return this.const(snapshot.realm.__module);
     if (snapshot.hasGlobal(id.name))
-      return snapshot.seesGlobalObject ? this.get(this.const(snapshot.realm), this.const(id.name)) : super.read(id);
+      return snapshot.seesGlobalObject && !LINKED_GLOBAL.test(id.name)
+        ? this.get(this.const(snapshot.realm), this.const(id.name))
+        : super.read(id);
     return snapshot.seesGlobalObject
       ? this.helper("readGlobal", this.const(id.name))
       : this.helper("throwReferenceError", this.const(`${id.name} is not defined`));

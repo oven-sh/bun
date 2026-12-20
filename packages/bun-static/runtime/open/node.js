@@ -83,6 +83,8 @@ __native(
   markTwin,
   (o, module, path) => void ((o.$$twinIn = `${module}`), (o.$$twinAt = `${path}`), $c_dyn_watch(objectOnly(o))),
 );
+/** What index.ts finds on the global object at run time. */
+const PUBLIC_ANNOTATIONS = { region: __annotations.region, noHeap: __annotations.noHeap };
 Object.assign(__annotations, {
   twin: (o, module, path) => void (markTwin(o, module, path), twins.push(o)),
   realm: () => globalThis,

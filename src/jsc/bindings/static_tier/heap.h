@@ -349,7 +349,7 @@ INLINE B is_short_of(u64 bytes) { return (std::max(first_own_page, FIRST_PAGE) +
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
   auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
-  return is_short() && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short());
+  return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short());
 }
 OUTLINE P take_pages(u64 bytes, B zeroed) {
   if (UNLIKELY(lacks_pages_for(bytes)) || (STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_EVICT)) evict_strings();

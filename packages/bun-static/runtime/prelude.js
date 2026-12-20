@@ -2413,7 +2413,18 @@ const lastOfJSON = () => $c_re_capture(1);
 function refuseJSON(text) {
   "use shared";
   "use rare";
-  throw new SyntaxError($c_json_problem(text));
+  const problem = $c_json_problem(text);
+  // A valid text has a string that has found no room.
+  if (__inParts && !problem) throwTooLong();
+  throw new SyntaxError(problem);
+}
+/** As "next_look" in json.h. */
+let nextLookInJSON = 0;
+function needRoomForJSON(growth) {
+  "use shared";
+  "use rare";
+  nextLookInJSON = $c_re_capture(0) + 2 ** 16;
+  isHeapNearlyFull() ? throwTooLong() : needRoom($min(growth + HUGE, 2 ** 32 - 1));
 }
 /** Takes a value and the character behind it. */
 function readJSON(text) {
@@ -2425,15 +2436,20 @@ function readMembers(text) {
   if (lastOfJSON() === 91) {
     const list = [];
     if (!$c_json_take(text, 93))
-      do $push(list, readJSON(text));
-      while (lastOfJSON() === 44);
+      do {
+        if (__inParts && $c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
+        $push(list, readJSON(text));
+      } while (lastOfJSON() === 44);
     return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);
   }
   if (lastOfJSON() !== 123) refuseJSON(text);
   const object = {};
+  let count = 0;
   if (!$c_json_take(text, 125))
-    do $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
-    while (lastOfJSON() === 44);
+    do {
+      if (__inParts && (count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
+      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
+    } while (lastOfJSON() === 44);
   return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
 }
 implement(JSON, {
@@ -2455,6 +2471,7 @@ implement(JSON, {
   },
   parse(given, reviver) {
     const text = `${given}`;
+    if (__inParts) nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
     const value = ($c_re_set(0, 0), readJSON(text));
     if (lastOfJSON() >= 0) refuseJSON(text);
     return typeof reviver === "function" ? reviveAll(value, reviver, text) : value;

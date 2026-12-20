@@ -47,6 +47,46 @@ const cases = {
     const kept = Array.from({ length: 200 }, (_, n) => JSON.parse(JSON.stringify({ text: textOf(n, MB) })));
     for (let n = 0; n < 200; n++) assert(kept[n].text === textOf(n, MB));
   },
+  "JSON without room"() {
+    const json = (start, item, count, end) => Buffer.from(start + item.repeat(count) + end).toString();
+    const texts = [
+      json("[", '{"a":[1]},', 2 * MB, "1]"),
+      json("[", "1,", 12 * MB, "1]"),
+      json('"', "a", 96 * MB, '\\n"'),
+      json("[", Array.from({ length: MB / 2 }, (_, n) => `"${n}`.padEnd(200) + '"').join(), 1, "]"),
+      json("{", Array.from({ length: 2 * MB }, (_, n) => `"k${n}":1`).join(), 1, "}"),
+    ];
+    const plain = json('"', "a", 96 * MB, '"');
+    Bun.gc(true);
+    leave(32);
+    // Gaps would take small cells.
+    const room = ballast.findIndex(Boolean);
+    assert.throws(() => {
+      for (;;) ballast.push(new Uint8Array(2 * MB));
+    }, RangeError);
+    ballast.fill(null, room, room + 2);
+    for (const reviver of [undefined, (_, value) => value])
+      refuses(...texts.map(text => () => JSON.parse(text, reviver)));
+    assert.equal(JSON.parse(plain).length, 96 * MB);
+    ballast.fill(null);
+    assert.equal(JSON.parse(texts[0]).length + JSON.parse(texts[2]).length, 98 * MB + 2);
+  },
+  "sources of JSON without room"() {
+    const long = JSON.stringify("a".repeat(90 * MB) + "\n");
+    const texts = ["[" + long + "]", "{" + long + ":1}"].map(text => Buffer.from(text).toString());
+    Bun.gc(true);
+    leave(128);
+    for (const text of texts) refuses(() => JSON.parse(text, (key, value, { source }) => source));
+  },
+  "JSON in the gaps of the heap"() {
+    const text = Buffer.from(JSON.stringify(Array.from({ length: 12 }, (_, n) => textOf(2 * n + 1, 1e5)))).toString();
+    Bun.gc(true);
+    assert.throws(() => {
+      for (;;) ballast.push(new Uint8Array(3 * MB));
+    }, RangeError);
+    for (let n = 16; n < ballast.length - 16; n += 2) ballast[n] = null;
+    for (const reviver of [undefined, (_, value) => value]) assert.equal(JSON.parse(text, reviver).length, 12);
+  },
   "sums with one long operand"() {
     leave(512);
     const [name, kept] = [textOf(1, 8000), []];

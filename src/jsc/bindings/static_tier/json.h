@@ -208,11 +208,21 @@ template<typename Unit> INLINE V shared_text(const Unit* units, u64 length, auto
   return recent = { P_R(s), hash }, has_recent_texts = true, P_V(s);
 }
 // With "is_utf8", the source only looks like a string, so nothing may become a view of it.
-template<typename Unit, B is_utf8 = false> struct JSONReader {
+// With "is_tight", the result might not fit, so it looks at the heap after each stretch of the text.
+template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader {
   // The values of the objects and arrays that are open.
   V source, stack;
   u64 at { 0 };
-  B has_changed { false };
+  B has_changed { false }, is_refused { false };
+  u32 next_look { 0 };
+  static constexpr u64 STRETCH = 1 << 16, MARGIN = 4 << 20;
+  [[gnu::noinline, gnu::cold]] B finds_room(u64 bytes) {
+    is_refused = is_refused || is_nearly_full() || !has_room(bytes + std::min(bytes / 4, MARGIN));
+    return next_look = is_refused ? 0 : at + STRETCH, !is_refused;
+  }
+  ALWAYS_INLINE B may_go_on() { return !is_tight || LIKELY(at <= next_look) || finds_room(0); }
+  ALWAYS_INLINE B fits(u64 bytes) { return !is_tight || LIKELY(bytes <= STRETCH) || finds_room(bytes); }
+  ALWAYS_INLINE B push(V list, V v) { return (!is_tight || LIKELY(LEN(list) < EXTRA(list) >> 2) || fits(16ul * LEN(list))) && part_push(list, v) != HOLE; }
   i32 unit() { return at < LEN(source) ? ((Unit*)DATA(source))[at] : -1; }
   static Unit once(const Unit* unit) { return is_utf8 ? read_once<Unit>(unit) : *unit; }
   i32 peek() {
@@ -265,11 +275,13 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
     return shared_text(units, length, [&] __attribute__((always_inline)) { return new_string(units, length); });
   }
   [[gnu::noinline]] P new_string(const Unit* units, u64 length) {
+    if (!fits(length * sizeof(Unit))) return EMPTY;
     P s = is_utf8 ? checked_copy((u8*)units, length) : sizeof(Unit) == 1 ? str_latin1((P)units, length) : str_narrowed(units, length);
     return length <= 24 ? interned(s) : s;
   }
   // These return a hole for an error.
   V string() {
+    if (!may_go_on()) return HOLE;
     u64 from = std::exchange(at, plain_end());
     return unit() == '"' ? plain_string(from, at++ - from) : (at = from, escaped_string());
   }
@@ -288,6 +300,7 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
   }
   // As "string", for a caller that has its own position, which is at the quote.
   ALWAYS_INLINE V string_at(const Unit* units, u64& n, u64 end) {
+    if (is_tight && (at = n, !may_go_on())) return HOLE;
     u64 from = n + 1, to = from;
     if (LIKELY(from + 16 * (sizeof(Unit) - 1) < end)) {
       Chunk c = is_utf8 ? chunk_once((u8*)units + from) : saturated(units + from);
@@ -363,7 +376,7 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
         if (to += count; count) continue;
         return text_reset(start), HOLE;
       }
-      auto make = [&] { return text_end(start, to) ?: (die("out of memory"), EMPTY); };
+      auto make = [&] { return !fits((to - start) << text_wide) ? EMPTY : text_end(start, to) ?: (die("out of memory"), EMPTY); };
       if (at++; c == '"') return text_reset(start), text_wide ? shared_text((u16*)text + start, to - start, make) : shared_text((u8*)text + start, to - start, make);
       if (c == '\\') {
         c = unit(), at++;
@@ -388,7 +401,7 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
   V value(u32 depth) {
     i32 c = peek();
     if (c == '"') return at++, string();
-    if (c == '{' || c == '[') return at++, depth > MAX_JSON_DEPTH ? HOLE : c == '[' ? array(depth) : depth < 8 ? record(depth) : object(depth, REALM->empty_shape, true);
+    if (c == '{' || c == '[') return at++, depth > MAX_JSON_DEPTH || !may_go_on() ? HOLE : c == '[' ? array(depth) : depth < 8 ? record(depth) : object(depth, REALM->empty_shape, true);
     if (c == 't') return word("true", boolean(true));
     if (c == 'f') return word("false", boolean(false));
     if (c == 'n') return word("null", 1);
@@ -435,7 +448,11 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
   [[gnu::noinline]] static V read_in_frame(V source) { return JSONReader { source, new_list(28) }.whole(); }
   // Much of the reader's frames is never written. What earlier calls have left there would keep the last document alive while this one grows.
   ALWAYS_INLINE static V read(V source) {
-    if (UNLIKELY(LEN(source) > LONG_SOURCE)) scrub_stack();
+    if (UNLIKELY(LEN(source) > LONG_SOURCE)) {
+      scrub_stack();
+      // No text takes that much for each character.
+      if (LEN(source) > 1 << 20 && (lacks_pages_for(64ul * LEN(source)) || STRESSING)) return JSONReader<Unit, is_utf8, true>::read_in_frame(source);
+    }
     return read_in_frame(source);
   }
   // They have just been stored, so a wider read would have to wait.
@@ -445,13 +462,13 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
     const Unit* units = (Unit*)DATA(source);
     if (peek() != ']')
       for (u64 n = at, end = LEN(source);;) {
-        if (part_push(stack, value_at(units, n, end, depth + 1)) == HOLE) return HOLE;
+        if (!push(stack, value_at(units, n, end, depth + 1))) return HOLE;
         if (n < end && units[n] == ',') n++;
         else if (at = n; eat(',')) n = at;
         else break;
         if (n < end && units[n] <= ' ') at = n, peek(), n = at;
       }
-    if (!eat(']')) return HOLE;
+    if (!eat(']') || !fits(8ul * (LEN(stack) - bottom))) return HOLE;
     V out = new_list(LEN(stack) - bottom);
     V *from = (V*)DATA(stack) + bottom, *to = (V*)DATA(out);
     if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) memcpy(to, from, 8 * count);
@@ -522,7 +539,7 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
       V out = new_object(shape, count, with());
       return copy_stored((V*)R_P(BODY(out)->slots), values, count), at = n + 1, out;
     }
-    for (V v : std::span(values, count)) part_push(stack, v);
+    for (V v : std::span(values, count)) if (!push(stack, v) && is_tight) return HOLE;
     return at = n, object(depth, shape, count == std::size(values));
   }
   // The stack gets the values of the shape, and then any other keys with their values. If it has some already, a comma has been read.
@@ -532,19 +549,24 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
     if (shape->count || peek() != '}') do {
       if (!eat('"')) return HOLE;
       if (next && (next = follow(shape))) shape = next;
-      else if (part_push(stack, string()) == HOLE) return HOLE;
-      if (!eat(':') || part_push(stack, value(depth + 1)) == HOLE) return HOLE;
+      else if (!push(stack, string())) return HOLE;
+      if (!eat(':') || !push(stack, value(depth + 1))) return HOLE;
     } while (eat(','));
     if (!eat('}')) return HOLE;
     u32 others = bottom + shape->count;
     V out = new_object(P_R((P)shape), i64_min(shape->count + (LEN(stack) - others) / 2 ?: 2, 96), with());
     copy_bytes(R_P(BODY(out)->slots), DATA(stack) + 8ul * bottom, 8ul * shape->count);
-    for (u32 n = others; n < LEN(stack); n += 2) put_member(out, ELEMENT(stack, n), ELEMENT(stack, n + 1));
+    for (u32 n = others; n < LEN(stack); n += 2) {
+      // Its slots, its keys and their index may all double.
+      if (u64 count = (n - others) / 2 + 1; UNLIKELY(!(count % 8192)) && !fits(64 * count)) return HOLE;
+      put_member(out, ELEMENT(stack, n), ELEMENT(stack, n + 1));
+    }
     return LEN(stack) = bottom, out;
   }
+  // Without room it gives up too. The prelude needs less for a long string, and otherwise throws.
   V whole() {
     V result = value(0);
-    return peek() < 0 && !has_changed ? result : HOLE;
+    return peek() < 0 && !has_changed && !(is_tight && is_refused) ? result : HOLE;
   }
 };
 // Apart from "part_parse", whose own frame has room for a reader.

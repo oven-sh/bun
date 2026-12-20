@@ -137,7 +137,7 @@ struct JSONChecker {
       } else if (token == NAME) return fail("Unexpected identifier \""_s, text.substring(start, std::min(at - start, 200u)), at - start > 200 ? "...\""_s : "\""_s);
       else if (token != STRING && token != VALUE) return token == END ? fail("Unexpected EOF"_s) : fail("Unexpected token '"_s, text.substring(start, 1), "'"_s);
       for (; token = next(), token != ',' || ends.isEmpty(); ends.removeLast()) {
-        if (ends.isEmpty()) return fail("Unable to parse JSON string"_s);
+        if (ends.isEmpty()) return token == END ? END : fail("Unable to parse JSON string"_s);
         if (token != ends.last()) return fail(ends.last() == ']' ? "Expected ']'"_s : "Expected '}'"_s);
       }
       if ((token = next()) == ']' && ends.last() == ']') return fail("Unexpected comma at the end of array expression"_s);
@@ -151,5 +151,5 @@ struct JSONChecker {
 };
 static P json_problem(P text) {
   JSONChecker checker { view_of(text) };
-  return checker.check(), checker.problem;
+  return checker.check(), checker.problem ?: EMPTY;
 }

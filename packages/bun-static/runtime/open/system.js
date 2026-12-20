@@ -76,6 +76,12 @@ function presentExports(module) {
     if ($c_dyn_flags(module, key) < ACCESSOR) values[key] = $c_dyn_own(module, key);
   return values;
 }
+/** A method that `process` inherits is exported bound to it. */
+function presentExport(o, key) {
+  const value = o[key];
+  if (o !== process || typeof value !== "function" || $hasOwn(o, key)) return value;
+  return ((o.$$imports ??= $create(null))[key] = value.bind(o));
+}
 /** It would bring in the prelude's versions of the modules that the library replaces. */
 const spelledModule = name => undefined;
 __native(__module, name => {

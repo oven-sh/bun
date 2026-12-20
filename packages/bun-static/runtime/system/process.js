@@ -40,7 +40,7 @@ const adder = (method, isOnce, isFirst) =>
     if (typeof listener !== "function") return $leaveToEngine(`process.${method}`, ...arguments);
     emit("newListener", name, listener);
     const entry = { listener, isOnce };
-    return (replaceList(name, isFirst ? [entry, ...listOf(name)] : [...listOf(name), entry]), this ?? process);
+    return (replaceList(name, isFirst ? [entry, ...listOf(name)] : [...listOf(name), entry]), process);
   };
 function removeListener(name, listener) {
   if (typeof listener !== "function") return $leaveToEngine("process.off", ...arguments);
@@ -49,32 +49,54 @@ function removeListener(name, listener) {
       name,
       listOf(name).findLast(entry => entry.listener === listener),
     ),
-    this ?? process
+    process
   );
 }
 const listeners = name => listOf(name).map(entry => entry.listener);
 let listenerLimit = 10;
-$provide("process.on", adder("on", false, false));
-$provide("process.addListener", adder("addListener", false, false));
-$provide("process.once", adder("once", true, false));
-$provide("process.prependListener", adder("prependListener", false, true));
-$provide("process.prependOnceListener", adder("prependOnceListener", true, true));
-$provide("process.off", removeListener);
-$provide("process.removeListener", removeListener);
-$provide("process.removeAllListeners", function removeAllListeners(name) {
-  for (const each of arguments.length ? [name] : [...events.keys()]) replaceList(each, []);
-  return this ?? process;
-});
-$provide("process.emit", emit);
-$provide("process.listeners", listeners);
-$provide("process.rawListeners", listeners);
-$provide("process.listenerCount", name => listOf(name).length);
-$provide("process.eventNames", () => [...events.keys()]);
-$provide("process.getMaxListeners", () => listenerLimit);
-$provide("process.setMaxListeners", function setMaxListeners(n) {
+function removeAllListeners(...names) {
+  for (const name of names.length ? [names[0]] : [...events.keys()]) replaceList(name, []);
+  return process;
+}
+function setMaxListeners(n) {
   if (typeof n !== "number" || !(n >= 0)) return $leaveToEngine("process.setMaxListeners", ...arguments);
   listenerLimit = n >>> 0;
-});
+}
+const listenerCount = name => listOf(name).length;
+const eventNames = () => [...events.keys()];
+const getMaxListeners = () => listenerLimit;
+
+/** For any other receiver, the engine makes an emitter and keeps it in `_events`. */
+const onOther = (name, receiver, args) => $prelude.engine("call", $inEngine(`process.${name}`), receiver, ...args);
+function asMethod(name, f, length = f.length) {
+  const { [name]: method } = {
+    [name](...args) {
+      return this === process ? f(...args) : onOther(name, this, args);
+    },
+  };
+  return Object.defineProperty(method, "length", { value: length });
+}
+// A stack trace only shows a name that is written out.
+const { emit: emitAsMethod } = {
+  emit(name, ...args) {
+    return this === process ? emit(name, ...args) : onOther("emit", this, [name, ...args]);
+  },
+};
+$provide("process.on", asMethod("on", adder("on", false, false)));
+$provide("process.addListener", asMethod("addListener", adder("addListener", false, false)));
+$provide("process.once", asMethod("once", adder("once", true, false)));
+$provide("process.prependListener", asMethod("prependListener", adder("prependListener", false, true)));
+$provide("process.prependOnceListener", asMethod("prependOnceListener", adder("prependOnceListener", true, true)));
+$provide("process.off", asMethod("off", removeListener));
+$provide("process.removeListener", asMethod("removeListener", removeListener));
+$provide("process.removeAllListeners", asMethod("removeAllListeners", removeAllListeners, 1));
+$provide("process.emit", emitAsMethod);
+$provide("process.listeners", asMethod("listeners", listeners));
+$provide("process.rawListeners", asMethod("rawListeners", listeners));
+$provide("process.listenerCount", asMethod("listenerCount", listenerCount));
+$provide("process.eventNames", asMethod("eventNames", eventNames));
+$provide("process.getMaxListeners", asMethod("getMaxListeners", getMaxListeners));
+$provide("process.setMaxListeners", asMethod("setMaxListeners", setMaxListeners));
 
 // The engine
 

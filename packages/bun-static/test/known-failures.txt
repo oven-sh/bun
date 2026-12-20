@@ -1,4 +1,4 @@
-# The 438 programs that abort or differ, of 16,437 of test/aot/parallel, by the cause of their first difference.
+# The 433 programs that abort or differ, of 16,437 of test/aot/parallel, by the cause of their first difference.
 # Unless it says otherwise, that was read off the output and not confirmed. The rest of the corpus was set aside, and has more.
 
 # By design: the static stack is deeper than Bun's, so a million calls that return finish where Bun throws RangeError. Only that row differs, and matching would need Bun's frame sizes.
@@ -571,10 +571,3 @@ what-stands-above-the-socket-of-an-http-server/a-number.cjs
 builtins/the-first-key-of-bun-behind-a-require-of-bun-test.cjs
 the-environment-is-only-compared-in-a-loop/a-worker-that-shares-the-environment-is-started-between-two-loops.cjs
 the-environment-may-be-replaced-and-is-read-in-a-loop/a-worker-that-shares-the-environment-is-started-between-two-loops.cjs
-
-# Not fixed in parts, where an open program agrees: the emitter methods of the system library's process ignore their receiver. Those that node:process exports have to.
-a-function-laid-above-a-built-in-by-a-road-that-nobody-follows/a-list-that-it-is-handed-holds-a-fraction-behind-the-call.js
-a-function-laid-above-a-built-in-by-a-road-that-nobody-follows/a-record-that-it-is-handed-gains-a-name.mjs
-objects/methods-of-process-as-conversions.mjs
-objects/methods-of-process-in-fields.mjs
-objects/methods-of-process-in-lists.mjs

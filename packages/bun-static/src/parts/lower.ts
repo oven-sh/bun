@@ -970,6 +970,11 @@ export class PartLowering extends OpenLowering {
     if (top && top.onlyIn === undefined) return false;
     return !this.part.outline.systemEnd && super.importsMembers(n);
   }
+  /** Whether it is for an import that may differ from the present member: a lazy one, or a bound method of `process`. */
+  #isImport({ arguments: [name] }: Node) {
+    const { isLazy, parent } = this.fn.node;
+    return isLazy || (parent?.callee?.name === "__later" && /^(node:)?process$/.test(name.value));
+  }
   override evaluate(n: Node): Reg {
     if (n.type === "ImportExpression" && this.importsMembers(n)) return this.helper("__module", this.expr(n.source));
     if (this.#unlisted && n.object?.v === this.#unlisted.v) return this.#readUnlisted(n);
@@ -980,7 +985,7 @@ export class PartLowering extends OpenLowering {
     if (this.part.isSystem && n.object?.name === "$prelude") return this.const(ofPrelude("SYSTEM." + n.property.name));
     if (this.#isKept(n)) return this.const(ofPrelude("Math." + n.property.name));
     if (this.part.isSystem && n.object?.name === "$sys") return this.const(numberOfNative(n.property.name));
-    if (this.fn.node.isLazy && n.object?.callee?.name === "__module")
+    if (n.object?.callee?.name === "__module" && this.#isImport(n.object))
       return n.property.name === "__namespace"
         ? this.helper("namespaceOf", this.expr(n.object.arguments[0]))
         : this.helper("imported", this.expr(n.object), this.key(n));

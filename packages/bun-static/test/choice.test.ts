@@ -404,6 +404,18 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       process.on("exit", () => console.log(Object.getPrototypeOf(process).on === process.on));`,
     ],
     [
+      "those methods give another receiver an emitter of its own",
+      "main.mjs",
+      `const above = Object.getPrototypeOf(process);
+      for (const receiver of [{}, Object.create(process), new Proxy({}, {})]) {
+        console.log(above.on.call(receiver, "a", x => console.log("heard", x)) === receiver, Object.hasOwn(receiver, "_events"));
+        console.log(above.listenerCount.call({ _events: receiver._events }, "a"), above.emit.call(receiver, "a", n), process.emit("a"));
+      }
+      for (const name of Object.keys(above))
+        for (const receiver of [{ get _events() { throw new Error("read"); } }, undefined, n])
+          try { console.log(name, above[name].call(receiver, "a", () => {})); } catch (error) { console.log(error.message); }`,
+    ],
+    [
       "events.on inherits from the asynchronous iterators",
       "main.mjs",
       `import { EventEmitter, on } from "node:events";
@@ -525,6 +537,17 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
     ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
+  });
+
+  test.each(["inference", "inference,bundler"])("node:process exports bound methods, without %s", async without => {
+    const source = `import * as all from "node:process"; import { on, emit } from "node:process";
+    const { once } = await import("node:process");
+    const listener = () => console.log(/at emit/.test(new Error().stack));
+    const results = [on("a", listener), { on }.on("a", listener), all.on("a", listener), once("a", listener)];
+    console.log(results.map(x => x === process), on === all.on, on === process.on, on.name, emit("a"));
+    process.emit = () => "replaced";
+    console.log(emit("a"), process.listenerCount("a"));`;
+    expect(await compare("main.mjs", source, "--without", without)).toMatchObject({ startsEngine: false });
   });
 
   test.each(["inference", "inference,system"])("fake timers, without %s", async without => {

@@ -4,14 +4,15 @@ import { run } from "./harness/run";
 import { test } from "./supported";
 
 // `bun test --isolate` gives each test file a fresh realm of one VM, and each realm runs an instance of the compiled program of its own.
-// `Bun.s3` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
+// `objectOfThisVM()` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
 // A method called on an object of the earlier file runs with that file's variables: what it throws is an instance of that file's class.
 // A call whose callee never returns is resolved late, behind a test of the receiver's shape, which the objects of every instance pass. The call
 // then went straight to the code with this file's instance. A method read off such an object was a closure of this file's.
 const asks = `import { test } from "bun:test";
+import { objectOfThisVM } from "bun:internal-for-testing";
 import * as ours from "./kit.mjs";
 test("asks", () => {
-  const theirs = Bun.s3.kept;
+  const theirs = objectOfThisVM().kept;
   const side = e => (e instanceof ours.Fault ? "ours" : e instanceof theirs.Fault ? "theirs" : "neither");
   const tell = (label, run) => {
     let said;
@@ -46,7 +47,7 @@ test("asks", () => {
       return new theirs.Fault("counted");
     });
   }
-  Bun.s3.kept = ours;
+  objectOfThisVM().kept = ours;
 });
 `;
 

@@ -1027,6 +1027,13 @@ export const isMemoryPressureWatcherInstalled: () => boolean = $newCppFunction(
   0,
 );
 
+// The same object in every realm of this VM. With `bun test --isolate` each test file has a realm of its own, and what a file hangs on this object is there for the files after it.
+export const objectOfThisVM: () => Record<string, any> = $newCppFunction(
+  "InternalForTesting.cpp",
+  "jsFunction_objectOfThisVM",
+  0,
+);
+
 // `parallelism` threads each spawn `iterations` no-op threads through bun's own pthread_create,
 // writing every failure to `fd`. Returns the first failing errno, or with `detach` 0 as soon as
 // every loop runs; a detached loop also writes to `fd` when it runs out of iterations.

@@ -973,6 +973,30 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([...isolateFlags, "--parallel=1"])("with %s, Bun.s3 answers in every file", async flag => {
+    using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("stored") });
+    const file = `
+      import { test, expect } from "bun:test";
+
+      test("Bun.s3 answers", async () => {
+        expect(Bun.s3).toBe(Bun.s3);
+        expect(await Bun.s3.file("key").text()).toBe("stored");
+      });
+    `;
+    using dir = tempDir("isolate-s3", { "a.test.ts": file, "b.test.ts": file });
+
+    const { stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"], {
+      ...bunEnv,
+      S3_ENDPOINT: `http://127.0.0.1:${server.port}`,
+      S3_BUCKET: "bucket",
+      S3_ACCESS_KEY_ID: "id",
+      S3_SECRET_ACCESS_KEY: "secret",
+    });
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("0 fail");
+    expect(exitCode).toBe(0);
+  });
+
   // Windows has no way to preload a library.
   test.skipIf(isWindows || !cc).each(isolateFlags)(
     "with %s, a DNS lookup that joins the previous file's in-flight lookup resolves",

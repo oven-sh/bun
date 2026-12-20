@@ -5,14 +5,15 @@ import { run } from "./harness/run";
 import { testOneByOne as test } from "./supported";
 
 // `bun test --isolate` gives each test file a fresh realm of one VM, and each realm runs an instance of the compiled program of its own.
-// `Bun.s3` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
+// `objectOfThisVM()` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
 // The objects of every instance have the same shapes. A test of a declared type asked for the shape alone, so an object of the earlier file passed for
 // an object of this file's class: its methods ran with this file's variables, and this file's private names were read off it.
 // A store into a field of a declared type asked the same way, in a stub, in the run time and in the cache of kinds that a type has accepted.
 const asks = `import { test } from "bun:test";
+import { objectOfThisVM } from "bun:internal-for-testing";
 import * as ours from "./kit";
 test("asks", () => {
-  const theirs = (Bun.s3 as any).keptTyped as typeof ours | undefined;
+  const theirs = objectOfThisVM().keptTyped as typeof ours | undefined;
   const side = (f: unknown): string => (f === ours.Fault ? "ours" : f === theirs!.Fault ? "theirs" : f instanceof ours.Fault ? "an instance of ours" : f instanceof theirs!.Fault ? "an instance of theirs" : f instanceof TypeError ? "a TypeError" : String(f));
   const tell = (label: string, run: () => unknown) => { let said; try { said = "returns " + side(run()); } catch (e) { said = "throws " + side(e); } console.log("SEEN", label, said); };
   const counted = (run: () => unknown) => { const before = [theirs!.readCount(), ours.readCount()]; run(); return [theirs!.readCount() - before[0], ours.readCount() - before[1]].join(); };
@@ -60,7 +61,7 @@ test("asks", () => {
     tell("either in a loop:", () => { let n = 0; for (let i = 0; i < 3000; i++) n += ours.askMethod(new (i & 1 ? theirs : ours).Holder()) === (i & 1 ? theirs : ours).Fault ? 1 : 1000; return n; });
     tell("ours:", () => ours.askMethod(new ours.Holder()));
   }
-  (Bun.s3 as any).keptTyped = ours;
+  objectOfThisVM().keptTyped = ours;
 });
 `;
 

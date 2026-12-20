@@ -1371,6 +1371,28 @@ describe.concurrent("bun fmt", () => {
         ],
       ],
     ],
+    [
+      "Prettier 3.9.9 joins a `...` to the line above it if the last YAML document ends with a scalar that keeps its line breaks",
+      {},
+      [
+        ["yaml", "a: 1\n...\nb: |+\n  c\n\n", "a: 1\n...\nb: |+\n  c\n\n", "a: 1...\nb: |+\n  c\n\n"],
+        ["yaml", "# a\n...\nb: >+\n  c\n\n", "# a\n...\nb: >+\n  c\n\n", "# a...\nb: >+\n  c\n\n"],
+        ["yaml", "a:\n... # b\nc: |+\n  d\n", "a:\n... # b\nc: |+\n  d\n", "a:... # b\nc: |+\n  d\n"],
+      ],
+    ],
+    [
+      "Prettier 3.9.9 makes a YAML comment a part of the scalar above it if that keeps its line breaks",
+      {},
+      [
+        ["yaml", "a: |+\n  b\n\n# c\n---\nd: 1\n", "a: |+\n  b\n\n# c\n---\nd: 1\n", "a: |+\n  b\n  # c\n---\nd: 1\n"],
+        [
+          "yaml",
+          "- >+\n  a\n# b\n...\nc: |+\n  d\n",
+          "- >+\n  a\n# b\n...\nc: |+\n  d\n",
+          "- >+\n  a# b...\nc: |+\n  d\n",
+        ],
+      ],
+    ],
   ])("%s", (_, config, rows) => {
     test("`bun fmt` doesn't", async () => {
       const names = rows.map(([extension], index) => `${index}.${extension}`);

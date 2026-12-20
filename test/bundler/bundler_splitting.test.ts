@@ -91,50 +91,6 @@ describe("bundler", () => {
     },
   });
 
-  itBundled("splitting/SharedExportOfLazyFileKeepsItsName", {
-    files: {
-      "/entry.js": `
-        import { User, load } from "./user.js";
-        console.log(User.name, load.name);
-        import("./user.js").then(m => console.log(Object.keys(m).join(), m.User === User));
-      `,
-      "/user.js": `export class User {} export function load() {}`,
-    },
-    splitting: true,
-    outdir: "/out",
-    run: { file: "/out/entry.js", stdout: "User load\nUser,load true" },
-  });
-
-  itBundled("splitting/SharedExportOfEntryPointsKeepsItsName", {
-    files: {
-      "/a.js": `export { User } from "./user.js";`,
-      "/b.js": `export * from "./user.js";`,
-      "/c.js": `import { User } from "./user.js"; class Admin extends User {} export { Admin as User };`,
-      "/user.js": `export class User {}`,
-    },
-    entryPoints: ["/a.js", "/b.js", "/c.js"],
-    splitting: true,
-    outdir: "/out",
-    runtimeFiles: {
-      "/test.js": `for (const name of "abc") console.log((await import("./out/" + name + ".js")).User.name);`,
-    },
-    run: { file: "/test.js", stdout: "User\nUser\nAdmin" },
-  });
-
-  for (const [kind, keyword] of Object.entries({ Named: "export", Default: "export default" })) {
-    itBundled(`splitting/Own${kind}ExportKeepsItsNameBesideSharedBinding`, {
-      files: {
-        "/a.js": `import { User as Base } from "./user.js"; ${keyword} class User extends Base {} console.log(User.name);`,
-        "/b.js": `export { User } from "./user.js";`,
-        "/user.js": `export class User {}`,
-      },
-      entryPoints: ["/a.js", "/b.js"],
-      splitting: true,
-      outdir: "/out",
-      run: { file: "/out/a.js", stdout: "User" },
-    });
-  }
-
   itBundled("splitting/NestedDynamicImportWithCSS", {
     files: {
       "/entry.js": `
@@ -399,6 +355,10 @@ describe("bundler", () => {
     readdirSync(api.outdir)
       .filter(f => f.endsWith(".js"))
       .sort();
+
+  // Every `import {}` / `export {}` clause of every output file.
+  const clausesIn = (api: BundlerTestBundleAPI) =>
+    jsFilesIn(api).flatMap(f => api.readFile("/out/" + f).match(/(?:import|export)\s*\{[^}]*\}/g) ?? []);
 
   // The non-entry chunk whose code contains `marker`.
   const chunkContaining = (api: BundlerTestBundleAPI, marker: string) => {
@@ -807,6 +767,346 @@ describe("bundler", () => {
       { file: "/out/b.js", stdout: "321" },
     ],
   });
+
+  itBundled("splitting/SharedExportOfLazyFileKeepsItsName", {
+    files: {
+      "/entry.js": `
+        import { User, load } from "./user.js";
+        console.log(User.name, load.name);
+        import("./user.js").then(m => console.log(Object.keys(m).join(), m.User === User));
+      `,
+      "/user.js": `export class User {} export function load() {}`,
+    },
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "User load\nUser,load true" },
+  });
+
+  itBundled("splitting/SharedExportOfEntryPointsKeepsItsName", {
+    files: {
+      "/a.js": `export { User } from "./user.js";`,
+      "/b.js": `export * from "./user.js";`,
+      "/c.js": `import { User } from "./user.js"; class Admin extends User {} export { Admin as User };`,
+      "/user.js": `export class User {}`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    outdir: "/out",
+    runtimeFiles: {
+      "/test.js": `for (const name of "abc") console.log((await import("./out/" + name + ".js")).User.name);`,
+    },
+    run: { file: "/test.js", stdout: "User\nUser\nAdmin" },
+  });
+
+  itBundled("splitting/SharedBindingKeepsItsNameBesideOwnExport", {
+    files: {
+      "/a.js": `
+        import { User as Base } from "./user.js";
+        export class User extends Base {}
+      `,
+      "/b.js": `export { User } from "./user.js";`,
+      "/user.js": `export class User {}`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    outdir: "/out",
+    runtimeFiles: {
+      "/test.js": `
+        import * as a from "./out/a.js";
+        import * as b from "./out/b.js";
+        console.log(b.User.name, Object.getPrototypeOf(a.User) === b.User);
+      `,
+    },
+    run: { file: "/test.js", stdout: "User true" },
+  });
+
+  itBundled("splitting/SharedBindingDoesNotShadowPrintedGlobal", {
+    files: {
+      "/a.js": `
+        import { version } from "bun";
+        import { Error as component, globalThis as scope } from "./ui.js";
+        import "./optional.cjs";
+        console.log(component(), scope.name, typeof version);
+      `,
+      "/b.js": `export * from "./ui.js";`,
+      "/ui.js": `export const Error = () => "component"; export const globalThis = { name: "scope" };`,
+      "/optional.cjs": `try { require("missing"); } catch (error) { console.log(error.message); }`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    run: { file: "/out/a.js", stdout: "Cannot require module missing\ncomponent scope string" },
+  });
+
+  itBundled("splitting/SharedErrorKeepsItsName", {
+    files: {
+      "/a.js": `import { Error as Component } from "./ui.js"; console.log(Component.name);`,
+      "/b.js": `export * from "./ui.js";`,
+      "/ui.js": `export class Error {}`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/a.js", stdout: "Error" },
+  });
+
+  for (const [kind, [name, star, joined]] of Object.entries({
+    ExternalStar: ["join", `export * from "node:path/posix";`, "a/b"],
+    IndirectExternalStar: ["join", `export * from "./path.js";`, "a/b"],
+    Then: ["then", "", "undefined"],
+  })) {
+    itBundled(`splitting/BindingOfLazyChunkKeepsItsNameWith${kind}`, {
+      files: {
+        "/entry.js": `
+          globalThis.lazy = await import("./lazy.js");
+          console.log(lazy.join?.("a", "b"));
+          await loadInner();
+        `,
+        "/lazy.js": `
+          ${star}
+          import { ${name} } from "./util.js";
+          console.log(${name}.name);
+          globalThis.loadInner = () => import("./inner.js");
+        `,
+        "/inner.js": `import { ${name} } from "./util.js"; console.log(${name}());`,
+        "/path.js": `export * from "node:path/posix";`,
+        "/util.js": `export function ${name}() { return "util"; }`,
+      },
+      splitting: true,
+      target: "node",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: `${name}\n${joined}\nutil` },
+    });
+  }
+
+  // An entry point's export names are not bindings. A binding shared across
+  // chunks keeps its name when an entry point exports something under that
+  // name: the same binding (index.js) or one of its own (other.js).
+  itBundled("splitting/CrossChunkNameMatchesEntryExportName", {
+    files: {
+      "/index.js": /* js */ `
+        export { ValidationError } from './errors.js'
+      `,
+      "/cli.js": /* js */ `
+        import { ValidationError, helper } from './errors.js'
+        console.log(new ValidationError('x').constructor.name, helper.name, helper())
+      `,
+      "/other.js": /* js */ `
+        export function helper() { return 'own' }
+      `,
+      "/errors.js": /* js */ `
+        export class ValidationError extends Error {}
+        export function helper() { return 'shared' }
+      `,
+      "/run.js": /* js */ `
+        const index = await import('./out/index.js')
+        const other = await import('./out/other.js')
+        console.log(Object.keys(index).join(), index.ValidationError.name)
+        console.log(Object.keys(other).join(), other.helper.name, other.helper())
+      `,
+    },
+    entryPoints: ["/index.js", "/cli.js", "/other.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      const shared = api.readFile(
+        "/out/" + jsFilesIn(api).find(f => api.readFile("/out/" + f).includes("extends Error"))!,
+      );
+      expect(shared).toContain("class ValidationError extends Error");
+      expect(shared).toContain("function helper()");
+      expect(clausesIn(api).filter(clause => clause.includes(" as "))).toEqual([]);
+    },
+    run: [
+      { file: "/out/cli.js", stdout: "ValidationError helper shared" },
+      { file: "/run.js", stdout: "ValidationError ValidationError\nhelper helper own" },
+    ],
+  });
+
+  // The export names of an import() target are not bindings either.
+  itBundled("splitting/CrossChunkNameMatchesDynamicEntryExportName", {
+    files: {
+      "/entry.js": /* js */ `
+        import { helper } from './shared.js'
+        const lazy = await import('./lazy.js')
+        console.log(helper.name, helper(), lazy.helper.name, lazy.helper())
+      `,
+      "/second.js": /* js */ `
+        import { helper } from './shared.js'
+        console.log(helper.name, helper())
+      `,
+      "/lazy.js": /* js */ `
+        export function helper() { return 'lazy' }
+      `,
+      "/shared.js": /* js */ `
+        export function helper() { return 'shared' }
+      `,
+    },
+    entryPoints: ["/entry.js", "/second.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      expect(clausesIn(api).filter(clause => clause.includes(" as "))).toEqual([]);
+    },
+    run: [
+      { file: "/out/entry.js", stdout: "helper shared helper lazy" },
+      { file: "/out/second.js", stdout: "helper shared" },
+    ],
+  });
+
+  // An entry point that another entry point imports is in a shared chunk. Its
+  // own chunk re-exports the bindings under the names they already have.
+  itBundled("splitting/CrossChunkNameOfEntryImportedByEntry", {
+    files: {
+      "/lib.js": /* js */ `
+        export function helper() { return 'lib' }
+        export class Thing {}
+      `,
+      "/cli.js": /* js */ `
+        import { helper, Thing } from './lib.js'
+        console.log(helper.name, helper(), Thing.name)
+      `,
+      "/run.js": /* js */ `
+        const lib = await import('./out/lib.js')
+        console.log(Object.keys(lib).join(), lib.helper.name, lib.Thing.name)
+      `,
+    },
+    entryPoints: ["/lib.js", "/cli.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      expect(clausesIn(api).filter(clause => clause.includes(" as "))).toEqual([]);
+    },
+    run: [
+      { file: "/out/cli.js", stdout: "helper lib Thing" },
+      { file: "/run.js", stdout: "Thing,helper helper Thing" },
+    ],
+  });
+
+  // Same under --minify-identifiers. index.js exports every one-letter name
+  // (listed in module namespace key order); the two shared bindings still get
+  // one-letter names, and each export of index.js is the function it names.
+  const oneLetterNames = [..."$ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"];
+  itBundled("splitting/CrossChunkNameMatchesEntryExportNameMinified", {
+    files: {
+      "/index.js": `export { ${oneLetterNames.map((name, i) => `${i % 2 ? "second" : "first"} as ${name}`).join(", ")} } from './lib.js'`,
+      "/cli.js": /* js */ `
+        import { first, second } from './lib.js'
+        console.log(first(), second())
+      `,
+      "/lib.js": /* js */ `
+        export function first() { return 'first' }
+        export function second() { return 'second' }
+      `,
+      "/run.js": /* js */ `
+        const index = await import('./out/index.js')
+        console.log(Object.keys(index).join(''))
+        console.log(Object.values(index).map(fn => fn()[0]).join(''))
+      `,
+    },
+    entryPoints: ["/index.js", "/cli.js"],
+    splitting: true,
+    minifyIdentifiers: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      const shared = jsFilesIn(api).find(f => api.readFile("/out/" + f).includes('"first"'))!;
+      api.expectFile("/out/" + shared).toMatch(/export\s*\{\s*[\w$],\s*[\w$]\s*\}/);
+    },
+    run: [
+      { file: "/out/cli.js", stdout: "first second" },
+      { file: "/run.js", stdout: oneLetterNames.join("") + "\n" + oneLetterNames.map((_, i) => "fs"[i % 2]).join("") },
+    ],
+  });
+
+  // Nothing renames a cross-chunk binding that an entry chunk would export
+  // beside an export name of its entry point, so such a chunk must not exist.
+  // b.js reads `foo` off the exports object of d.js: that object must be in a
+  // shared chunk, not in the chunk of a.js (where #18008 put it), and a.js
+  // exports its own names only.
+  for (const minifyIdentifiers of [false, true]) {
+    const suffix = minifyIdentifiers ? "Minified" : "";
+    const barrel = {
+      "/pkg/d.js": `export * from './c.cjs'`,
+      "/pkg/c.cjs": `module.exports['f' + 'oo'] = 123`,
+      "/pkg/package.json": `{ "name": "pkg", "sideEffects": false }`,
+    };
+    const expectExportsObjectInSharedChunk = (api: BundlerTestBundleAPI) => {
+      // No chunk imports a binding from the chunk of a.js.
+      expect(jsFilesIn(api).filter(f => /from\s*"\.\/a\.js"/.test(api.readFile("/out/" + f)))).toEqual([]);
+      if (minifyIdentifiers) return;
+      api.expectFile("/out/a.js").not.toContain("var exports_d");
+      expect(jsFilesIn(api).filter(f => api.readFile("/out/" + f).includes("var exports_d = {}"))).toHaveLength(1);
+    };
+
+    itBundled(`splitting/EntryExportNamesAreNotJoinedByCrossChunkExports${suffix}`, {
+      files: {
+        "/a.js": /* js */ `
+          import * as ns from './pkg/d.js'
+          const own = ns
+          export { own as exports_d, own as helper, ${oneLetterNames.map(name => `own as ${name}`).join(", ")} }
+        `,
+        "/b.js": /* js */ `
+          import { foo } from './pkg/d.js'
+          import { helper } from './shared.js'
+          console.log(foo, helper()${minifyIdentifiers ? "" : ", helper.name"})
+        `,
+        "/c.js": /* js */ `
+          import { helper } from './shared.js'
+          console.log(helper())
+        `,
+        "/shared.js": `export function helper() { return 'shared' }`,
+        ...barrel,
+        "/run.js": /* js */ `
+          const a = await import('./out/a.js')
+          console.log(Object.keys(a).join(), a.exports_d.foo, a.helper.foo, a.s.foo, a.$.foo)
+        `,
+      },
+      entryPoints: ["/a.js", "/b.js", "/c.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      format: "esm",
+      onAfterBundle: expectExportsObjectInSharedChunk,
+      run: [
+        { file: "/out/b.js", stdout: minifyIdentifiers ? "123 shared" : "123 shared helper" },
+        { file: "/out/c.js", stdout: "shared" },
+        { file: "/run.js", stdout: [...oneLetterNames, "exports_d", "helper"].sort().join() + " 123 123 123 123" },
+      ],
+    });
+
+    // The same, but every export of a.js is the exports object itself.
+    itBundled(`splitting/EntryExportOfBindingAnotherChunkImports${suffix}`, {
+      files: {
+        "/a.js": /* js */ `
+          import * as ns from './pkg/d.js'
+          export { ns as exports_d, ${oneLetterNames.map(name => `ns as ${name}`).join(", ")} }
+        `,
+        "/b.js": /* js */ `
+          import { foo } from './pkg/d.js'
+          console.log(foo)
+        `,
+        ...barrel,
+        "/run.js": /* js */ `
+          const a = await import('./out/a.js')
+          console.log(Object.keys(a).join(), a.exports_d.foo, a.s.foo)
+        `,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      format: "esm",
+      onAfterBundle: expectExportsObjectInSharedChunk,
+      run: [
+        { file: "/out/b.js", stdout: "123" },
+        { file: "/run.js", stdout: [...oneLetterNames, "exports_d"].sort().join() + " 123 123" },
+      ],
+    });
+  }
 
   // Direct eval keeps every name in its scope chain as written — including a
   // CommonJS-wrapped file's top level — so the bundle-wide namer must route

@@ -7,16 +7,18 @@
 //! the shortest free names going to the most used bindings when minifying,
 //! otherwise its own name made unique among them — and every chunk's renamer
 //! pins that name before naming anything else. Exporter, alias and importer
-//! then agree, so both clauses print bare names.
+//! then agree, so both clauses print bare names (but see `alias_overrides`).
 
 use crate::mal_prelude::*;
-use bun_ast::Ref;
+use bun_ast::{ImportRecordFlags, Ref};
 use bun_collections::StringHashMap;
+use bun_hash::FxHashMap;
 use bun_sort::SortByNumber;
 
 use crate::bun_renamer as renamer;
 use crate::bun_renamer::ChunkRenamer;
 use crate::chunk::{ChunkOutput, Content};
+use crate::linker_context::post_process_js_chunk::external_export_stars;
 use crate::{Chunk, LinkerContext};
 use std::io::Write as _;
 
@@ -33,52 +35,30 @@ fn cross_chunk_refs(chunks: &[Chunk]) -> Vec<Ref> {
 }
 
 /// Names no chunk may use for a cross-chunk binding: keywords and the like,
-/// every unbound or must-not-be-renamed name in any module scope of the
-/// bundle, and the export names that an entry point's chunk needs for itself.
-/// A per-chunk renamer only avoids its own chunk's; a bundle-wide name has to
-/// avoid all of them.
+/// plus every unbound or must-not-be-renamed name in any module scope of the
+/// bundle. A per-chunk renamer only avoids its own chunk's; a bundle-wide
+/// name has to avoid all of them.
 fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
     let mut reserved =
         renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
-    let scopes = c.graph.ast.items_module_scope();
-    let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
-    let resolved_exports = c.graph.meta.items_resolved_exports();
-    let mut aliases: bun_hash::FxHashSet<&[u8]> = Default::default();
-    let mut own_names: Vec<&[u8]> = Vec::new();
-    for (chunk_index, chunk) in chunks.iter().enumerate() {
-        let Content::Javascript(js) = &chunk.content else {
-            continue;
-        };
-        for &source_index in js.files_in_chunk_order.iter() {
-            renamer::compute_reserved_names_for_scope(
-                &scopes[source_index as usize],
-                &c.graph.symbols,
-                &mut reserved,
-            );
-        }
-        if !chunk.entry_point.is_entry_point() {
-            continue;
-        }
-        let entry_point = chunk.entry_point.source_index() as usize;
-        for alias in export_aliases[entry_point].iter() {
-            // An entry point's own `export {}` names share its export namespace
-            // with the cross-chunk exports it may carry.
-            if js.exports_to_other_chunks.count() > 0 {
-                reserved.put(alias, 1);
-            }
-            aliases.insert(alias);
-            if let Some(export) = resolved_exports[entry_point].get(alias) {
-                let ref_ = c.graph.symbols.follow(export.data.import_ref);
-                let symbol = c.graph.symbol(ref_);
-                if symbol.chunk_index() == Some(chunk_index as u32) {
-                    own_names.push(symbol.original_name);
-                }
-            }
-        }
+    // The printer writes `globalThis.Bun` and the `new Error` of `print_require_error` without a symbol.
+    reserved.put(b"globalThis", 1);
+    let throws = ImportRecordFlags::HANDLES_IMPORT_ERRORS | ImportRecordFlags::WAS_UNRESOLVED;
+    let mut records = (c.graph.ast.items_import_records().iter()).flat_map(|it| it.iter());
+    if records.any(|it| it.path.is_disabled && it.flags.contains(throws)) {
+        reserved.put(b"Error", 1);
     }
-    // An export that an entry point's chunk declares wins an exported name over a shared binding.
-    for name in own_names.into_iter().filter(|it| aliases.contains(it)) {
-        reserved.put(name, 1);
+    let scopes = c.graph.ast.items_module_scope();
+    for chunk in chunks {
+        if let Content::Javascript(js) = &chunk.content {
+            for &source_index in js.files_in_chunk_order.iter() {
+                renamer::compute_reserved_names_for_scope(
+                    &scopes[source_index as usize],
+                    &c.graph.symbols,
+                    &mut reserved,
+                );
+            }
+        }
     }
     reserved
 }
@@ -143,16 +123,10 @@ pub(crate) fn assign_minified(
     // Every chunk's renamer already reserved the keywords plus its own module
     // scopes' unbound / pinned names; a bundle-wide name avoids all of them.
     let mut reserved = StringHashMap::<u32>::default();
-    let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
-    for (chunk, output) in chunks.iter().zip(&*outputs) {
+    for output in outputs.iter() {
         if let ChunkRenamer::Minify(r) = &output.renamer {
             for (name, _) in r.reserved_names().iter() {
                 reserved.put(name, 1);
-            }
-        }
-        if chunk.entry_point.is_entry_point() {
-            for alias in export_aliases[chunk.entry_point.source_index() as usize].iter() {
-                reserved.put(alias, 1);
             }
         }
     }
@@ -250,11 +224,35 @@ pub(crate) fn assign_minified(
     }
 }
 
+/// An entry point's chunk exports its cross-chunk bindings from the entry point's module namespace.
+/// There, a name can hide one of an external `export *`, and `import()` calls a `then`.
+fn alias_overrides<'c>(c: &'c LinkerContext, chunks: &[Chunk]) -> FxHashMap<Ref, &'c [u8]> {
+    let name_of = |ref_: &Ref| *c.cross_chunk_names.get(ref_).unwrap();
+    let mut aliases = FxHashMap::<Ref, &[u8]>::default();
+    for chunk in chunks.iter().filter(|it| it.is_entry_point()) {
+        let Content::Javascript(js) = &chunk.content else {
+            continue;
+        };
+        let refs = js.exports_to_other_chunks.keys();
+        if !refs.is_empty()
+            && (refs.iter().any(|it| name_of(it) == b"then")
+                || !external_export_stars(c, chunk.entry_point.source_index(), true).is_empty())
+        {
+            for ref_ in refs {
+                let alias = [name_of(ref_), b"$chunk"].concat();
+                aliases.insert(*ref_, c.arena().alloc_slice_copy(&alias));
+            }
+        }
+    }
+    aliases
+}
+
 /// Writes the names into the cross-chunk `export {}` / `import {}` clause items.
 pub(crate) fn apply_to_clauses(c: &LinkerContext, chunks: &mut [Chunk]) {
     if c.cross_chunk_names.is_empty() {
         return;
     }
+    let overrides = alias_overrides(c, chunks);
     for chunk in chunks.iter_mut() {
         let Content::Javascript(js) = &mut chunk.content else {
             continue;
@@ -270,8 +268,9 @@ pub(crate) fn apply_to_clauses(c: &LinkerContext, chunks: &mut [Chunk]) {
                 _ => continue,
             };
             for item in items {
-                item.alias =
-                    bun_ast::StoreStr::new(*c.cross_chunk_names.get(&item.name.ref_).unwrap());
+                let name = *c.cross_chunk_names.get(&item.name.ref_).unwrap();
+                let alias = overrides.get(&item.name.ref_).copied().unwrap_or(name);
+                item.alias = bun_ast::StoreStr::new(alias);
             }
         }
     }

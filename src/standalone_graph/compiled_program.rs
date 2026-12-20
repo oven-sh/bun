@@ -3934,6 +3934,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn files_of_one_hash_and_other_bytes_share_no_region() {
+        let folder = TemporaryFolder::create("same-hash");
+        // wyhash multiplies this word, 16 bytes before the end, to zero. The hash is then that of the length.
+        let zeroing = 0xe703_7ed1_a0b4_28db_u64.to_le_bytes();
+        let [first, second] = [0x5A, 0xA5].map(|fill| {
+            let mut bytes = vec![fill; bun_sys::private_copy::MIN_MAPPED_BYTES + 1];
+            let at = bytes.len() - 16;
+            bytes[at..at + 8].copy_from_slice(&zeroing);
+            bytes
+        });
+        assert!(content_hash(&first) == content_hash(&second) && first != second);
+        let assets: [(&str, &[u8]); 2] = [("lib/liba.so", &first), ("lib/libb.so", &second)];
+        let graph = with_assets(&folder, false, [Some(0), Some(1)], &assets, read_graph);
+        let [a, b] = ["lib/liba.so", "lib/libb.so"].map(|name| contents_of(&graph, name));
+        assert!(a == &first[..] && b == &second[..]);
+        assert_eq!(graph.content_hashes.len(), 2 * CONTENT_HASH_ENTRY_SIZE);
+        for contents in [a, b] {
+            let hash = Some(content_hash(contents));
+            assert_eq!(graph.recorded_content_hash(contents), hash);
+        }
+    }
+
+    #[test]
     fn a_graph_without_binary_contents_has_no_record_of_hashes() {
         let folder = TemporaryFolder::create("no-binary-contents");
         let graph = with_assets(&folder, false, [Some(0), Some(1)], &[], read_graph);

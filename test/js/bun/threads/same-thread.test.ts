@@ -346,27 +346,43 @@ describe.skipIf(!isLinux)("Threads that await for good", () => {
   const leave = (work: string) => `
     await Promise.all([1, 2, 3, 4].map(() => new Promise(started => new Thread(() => (${work}, new Promise(started))))));
     await Bun.sleep(10);`;
-  test.concurrent.each([
-    [
-      "alone",
-      `for (const past of [Object, Bun.sleep]) expect(() => new Thread(async () => (await past(1), await new Promise(() => {}))).join()).toThrow("Deadlock");`,
-      0,
-    ],
-    ["with a timeout", leave("AbortSignal.timeout(1e6)"), 0],
-    ["beside a blocked one", `new Thread(() => Atomics.wait({ word: 0 }, "word", 0)); ${leave("0")}`, 30],
-  ])("leave their native threads to the next file under --isolate, %s", async (_, body, terminated) => {
-    const source = `test("awaits", async () => {
-      ${body}
-      console.log("tasks", require("node:fs").readdirSync("/proc/self/task").length);
-    });`;
+  async function runIsolatedFiles(body: string, carriers: number) {
+    const source = `test("awaits", async () => { ${body} });`;
     using dir = tempDir(
       "threads-same-thread",
       Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`${i}.test.js`, source])),
     );
-    const env = { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_numberOfGCMarkers: "1", UV_THREADPOOL_SIZE: "2" };
-    const { stdout, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--isolate", String(dir)], env);
+    const env = { BUN_JSC_jsThreadCarriers: `${carriers}`, BUN_JSC_numberOfGCMarkers: "1", UV_THREADPOOL_SIZE: "2" };
+    return await run([bunExe(), "test", "--useJSThreads", "--isolate", String(dir)], env);
+  }
+
+  test.concurrent.each([
+    [
+      "alone",
+      `for (const past of [Object, Bun.sleep]) expect(() => new Thread(async () => (await past(1), await new Promise(() => {}))).join()).toThrow("Deadlock");`,
+    ],
+    ["with a timeout", leave("AbortSignal.timeout(1e6)")],
+  ])("leave their native threads to the next file under --isolate, %s", async (_, body) => {
+    const count = `console.log("tasks", require("node:fs").readdirSync("/proc/self/task").length);`;
+    const { stdout, exitCode } = await runIsolatedFiles(body + count, 2);
     const counts = stdout.match(/(?<=tasks )\d+/g)!.map(Number);
-    expect(counts[39] - counts[9]).toBeLessThan(terminated + 15);
+    expect(counts[39] - counts[9]).toBeLessThan(15);
+    expect(exitCode).toBe(0);
+  });
+
+  // Terminating the blocked one also retires any carrier that is not idle yet, so the number of native threads varies.
+  test.concurrent("leave their native threads to the next file under --isolate, beside a blocked one", async () => {
+    const body = `
+      const { readlinkSync } = require("node:fs");
+      const ids = new Set();
+      new Thread(() => Atomics.wait({ word: 0 }, "word", 0));
+      ${leave(`ids.add(readlinkSync("/proc/thread-self"))`)}
+      console.log(...ids);`;
+    const { stdout, exitCode } = await runIsolatedFiles(body, 8);
+    const ids = stdout.match(/(?<=task\/)\d+/g)!;
+    // Usually about three in each file. None if they are terminated.
+    const timesReused = ids.length - new Set(ids).size;
+    expect(timesReused).toBeGreaterThan(10);
     expect(exitCode).toBe(0);
   });
 });

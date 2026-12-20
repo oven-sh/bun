@@ -159,6 +159,16 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
   });
 
+  test("a string of almost 2^31 characters does not fail the build", async () => {
+    using cwd = tempDir("bun-static-building", {
+      "main.mjs": `
+        let text = "";
+        for (let n = 0; n < 30; n++) text += text + "ab";
+        console.log(text[process.argv.length]);`,
+    });
+    expect((await build(cwd)).stdout).toContain("this much data");
+  });
+
   test("a statement that makes much data in no time is left to run time", async () => {
     using cwd = tempDir("bun-static-building", {
       "main.mjs": `

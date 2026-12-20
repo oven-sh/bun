@@ -196,7 +196,7 @@ export class Image {
     if (at) return at;
     if (typeof value === "string") {
       const wide = +/[^\0-\xff]/.test(value);
-      const size = 16 + (((value.length << wide) + 3) & -4);
+      const size = 16 + 4 * Math.ceil(value.length / (wide ? 2 : 4));
       at = this.holdsNumbers(this.#reserveBytes(size), size);
       this.words(at, IMMORTAL | STRING_TAG, value.length, at + 16, wide);
     } else {

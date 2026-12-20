@@ -30,7 +30,10 @@ INLINE Resumed resume_generator(V g, V sent, u32 mode = 0) {
   FIELD(g, GENERATOR_IS_RUNNING) = 3;
   V yields = call<2>(frame, 0, f64_V(mode), sent);
   FIELD(g, GENERATOR_IS_RUNNING) = 2;
-  if (!*throwing && yields == 3) return { CAPTURE(frame, FRAME_VALUE), false };
+  if (!*throwing && yields == 3) {
+    V value = CAPTURE(frame, FRAME_VALUE);
+    return CAPTURE(frame, FRAME_VALUE) = 0, Resumed { value, false };
+  }
   V result = CAPTURE(frame, FRAME_RESULT);
   FIELD(g, GENERATOR_IS_DONE) = 3, FIELD(g, GENERATOR_FRAME) = 0;
   if (IS_OWNED(frame)) drop_box(g, 20 + 8 * 3);

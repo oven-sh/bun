@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 type Options = {
@@ -931,28 +931,33 @@ describe("Workers", () => {
 
   prints("terminate()", parent, ["exit 1"], worker(`${busyThreads} parentPort.postMessage("terminate");`));
 
-  prints(
-    "terminate() while threads list the properties of an object",
-    `const { once } = require("node:events");
-     (async () => {
-       for (let i = 0; i < 8; i++) {
-         const worker = new (require("node:worker_threads").Worker)("./worker.js");
-         await once(worker, "message");
-         await worker.terminate();
-       }
-       console.log("ended");
-     })();`,
-    ["ended"],
-    worker(`const state = { started: 0 };
-            for (let i = 0; i < 8; i++)
-              new Thread(() => {
-                const objects = Array.from({ length: 100 }, () => ({ a: undefined }));
-                Atomics.add(state, "started", 1), Atomics.notify(state, "started");
-                for (;;) Bun.JSON5.stringify(objects);
-              });
-            for (let seen; (seen = Atomics.load(state, "started")) < 8; ) Atomics.wait(state, "started", seen);
-            parentPort.postMessage(0);`),
-  );
+  const terminateRepeatedly = `
+    const { once } = require("node:events");
+    (async () => {
+      for (let i = 0; i < 8; i++) {
+        const worker = new (require("node:worker_threads").Worker)("./worker.js");
+        await once(worker, "message");
+        await worker.terminate();
+      }
+      console.log("ended");
+    })();`;
+  const listsProperties = worker(`
+    const state = { started: 0 };
+    for (let i = 0; i < 8; i++)
+      new Thread(() => {
+        const objects = Array.from({ length: 100 }, () => ({ a: undefined }));
+        Atomics.add(state, "started", 1), Atomics.notify(state, "started");
+        for (;;) Bun.JSON5.stringify(objects);
+      });
+    for (let seen; (seen = Atomics.load(state, "started")) < 8; ) Atomics.wait(state, "started", seen);
+    parentPort.postMessage(0);`);
+  prints("terminate() while threads list the properties of an object", terminateRepeatedly, ["ended"], listsProperties);
+  // LeakSanitizer does not see into libpas.
+  if (isASAN)
+    prints("terminate() frees a list of properties", terminateRepeatedly, ["ended"], {
+      ...listsProperties,
+      env: { Malloc: "1" },
+    });
 
   for (const [name, source, code] of [
     [

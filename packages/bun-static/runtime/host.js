@@ -1142,14 +1142,18 @@ async function collectAsync(C, items, f, self) {
   const length = iterates ? 0 : arrayLength(lengthOfAny(items));
   const other = __open && C !== Array && $c_dyn_is_constructor(C) && (iterates ? new C() : new C(length));
   const out = [];
-  if (iterates) for await (const item of items) $push(out, f ? await $call(f, self, item, out.length) : item);
+  if (iterates)
+    for await (const item of items) {
+      $push(out, f ? await $call(f, self, item, out.length) : item);
+      if (other) $define(other, out.length - 1, $at(out, out.length - 1));
+    }
   else
     for (let i = 0; i < length; i++) {
       const item = await items[i];
       $push(out, f ? await $call(f, self, item, i) : item);
+      if (other) $define(other, i, $at(out, i));
     }
   if (!other) return out;
-  for (let i = 0; i < out.length; i++) $define(other, i, $at(out, i));
   return ((other.length = out.length), other);
 }
 // During the build, the real one would make a promise that is not the prelude's.

@@ -1193,6 +1193,10 @@ describe("uv stubs", () => {
     expect(result.freeMemory).toBeWithin(1024 * 1024, os.totalmem());
   });
 
+  test.concurrent("uv_os_uname copies nothing from after the end of the strings", async () => {
+    expect(await evaluate("addon.testUnameJunk()")).toEqual({ rc: 0, sysname: 0, release: 0, version: 0, machine: 0 });
+  });
+
   test.concurrent("uv_getrusage and uv_getrusage_thread agree with process.resourceUsage", async () => {
     const [, before, result, after] = await evaluate(
       "[addon.testRusage(100_000), process.resourceUsage(), addon.testRusage(0), process.resourceUsage()]",

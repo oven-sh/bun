@@ -2323,6 +2323,7 @@ static napi_value test_clocks(napi_env env, napi_callback_info info) {
 static napi_value test_system(napi_env env, napi_callback_info info) {
   napi_value result = make_object(env);
   uv_utsname_t uname;
+  memset(&uname, 0xAA, sizeof(uname));
   set_int32(env, result, "rc", uv_os_uname(&uname));
   set_int32(env, result, "nullUname", uv_os_uname(NULL));
   set_string(env, result, "sysname", uname.sysname);
@@ -2330,6 +2331,34 @@ static napi_value test_system(napi_env env, napi_callback_info info) {
   set_string(env, result, "version", uname.version);
   set_string(env, result, "machine", uname.machine);
   set_double(env, result, "freeMemory", uv_get_free_memory());
+  return result;
+}
+
+// Leaves junk where the locals of the caller's next call will be.
+static void fill_stack(void) {
+  volatile char junk[4 * sizeof(uv_utsname_t)];
+  for (size_t i = 0; i < sizeof(junk); i++)
+    junk[i] = 'x';
+}
+
+static int32_t count_junk_after_string(const char *field, size_t size) {
+  int32_t count = 0;
+  for (size_t i = strnlen(field, size); i < size; i++)
+    count += field[i] != 0;
+  return count;
+}
+
+static napi_value test_uname_junk(napi_env env, napi_callback_info info) {
+  napi_value result = make_object(env);
+  uv_utsname_t uname = {0};
+  void (*volatile fill_stack_not_inlined)(void) = fill_stack;
+  fill_stack_not_inlined();
+  set_int32(env, result, "rc", uv_os_uname(&uname));
+#define X(name)                                                                \
+  set_int32(env, result, #name,                                                \
+            count_junk_after_string(uname.name, sizeof(uname.name)));
+  X(sysname) X(release) X(version) X(machine)
+#undef X
   return result;
 }
 
@@ -2417,6 +2446,7 @@ napi_value Init(napi_env env, napi_value exports) {
       {"guessHandle", call_guess_handle},
       {"testClocks", test_clocks},
       {"testSystem", test_system},
+      {"testUnameJunk", test_uname_junk},
       {"testRusage", test_rusage},
       {"testSleepZero", test_sleep_zero},
       {"testSmallHelpers", test_small_helpers},

@@ -10,6 +10,7 @@
 #define UV_EXTERN __attribute__((visibility("default"))) __attribute__((used))
 #endif
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
@@ -560,9 +561,10 @@ UV_EXTERN int uv_os_uname(uv_utsname_t* buffer)
     if (uname(&buf) == -1)
         return UV__ERR(errno);
 
+    /* macOS and FreeBSD do not write the bytes after the terminator. */
 #define COPY_FIELD(name)                                          \
     _Static_assert(sizeof(buf.name) <= sizeof(buffer->name), ""); \
-    memcpy(buffer->name, buf.name, sizeof(buf.name))
+    snprintf(buffer->name, sizeof(buffer->name), "%s", buf.name)
 
     COPY_FIELD(sysname);
     COPY_FIELD(release);

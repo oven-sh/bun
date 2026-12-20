@@ -54,6 +54,13 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
     expect(await growth("digest")).toBeLessThan(64);
     expect(await growth("sign")).toBeLessThan(128 + 64);
   });
+  // With ASAN, the collector may be under stress.
+  test.skipIf(isASAN)("frees many unfinished ciphers with each collection", async () => {
+    using directory = tempDir("bun-static-crypto", {});
+    await build("unfinished.js", `${directory}/main`, []);
+    await using proc = Bun.spawn([`${directory}/main`], { env: { ...bunEnv, BUN_STATIC_STATS: "1" }, stderr: "pipe" });
+    expect(+/collections: (\d+)/.exec(await proc.stderr.text())![1]).toBeWithin(20, 200);
+  });
   test("a sealed build keeps nothing random", async () => {
     using directory = tempDir("bun-static-crypto", {});
     const output = `${directory}/main`;

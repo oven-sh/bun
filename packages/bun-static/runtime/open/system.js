@@ -793,7 +793,9 @@ const SYSTEM = {
    * One that only frees memory does not wait for a turn of the loop, which may never come.
    */
   whenUnused(release, onlyFrees) {
-    if (tokens.length >= tokenLimit && (dropReleased(), 2 * tokens.length > tokenLimit)) releaseUnused();
+    // Descriptors are scarcer than memory.
+    const limit = onlyFrees ? tokenLimit + 96 : tokenLimit;
+    if (tokens.length >= limit && (dropReleased(), 2 * tokens.length > limit)) releaseUnused();
     const token = $any({ release, onlyFrees });
     return ($push(tokens, token), token);
   },

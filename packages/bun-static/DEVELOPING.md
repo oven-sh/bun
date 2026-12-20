@@ -33,6 +33,8 @@ These add a test to a path that such programs take, and are not meant to change 
 
 Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
 
+The queue of immediates may have entries that stand for those of static code (`QueuedImmediate::STATIC`), so running or cancelling any immediate tests for that.
+
 `util.inspect` and the search for buffers call `jsFunctionLikenessOf` for that, the latter for every object, so `native-functions.builtins.ts` tells AOT what it does.
 
 ## Build
@@ -68,6 +70,7 @@ Changes to this package need no rebuild. Changes to C++ do.
 `bun test/run.ts` runs every `*.test.ts`, or those that it is given, as in `bun test/run.ts static system`. CI runs them all on x64 and ARM64 for a pull request that changes the tier, or has `[static tests]` in its commit's subject. `main` runs five of them on x64, which fail no build.
 
 After a change to `src/js` or to the bundler's helpers, `bun test/links.ts` says within seconds which names, bindings and helpers this package no longer finds. `system.test.ts` runs it.
+After a larger change to the system library, or a new program in `bench/training`, `bun src/train.ts` makes `runtime/system.profile` anew. That also settles a conflict in that file.
 
 Unset `BUN_OPTIONS` before any other test, or a measurement. With an option, a program starts by another path.
 
@@ -81,18 +84,22 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test --timeout 120000 ./test/library.test.ts`                     | Messages of errors, the steps of built-ins, and changes to those                | Under a minute         |
 | `bun test --timeout 400000 ./test/spelled.test.ts`                     | `runtime/spelled`, with usual arguments and with those for the engine           | 2 minutes              |
 | `bun test --timeout 400000 ./test/compute.test.ts`                     | Code from strings, WebAssembly, jobs, fast paths and large inputs               | Under a minute         |
+| `bun test ./test/webassembly.test.ts`                                  | WebAssembly in parts: `src/webassembly`, `webassembly.js` and `webassembly.h`   | Under a minute         |
 | `bun test --timeout 300000 ./test/modules.test.ts`                     | The linker and its loader, in three modes                                       | A minute               |
 | `bun test ./test/entries.test.ts`                                      | An unsettled top-level `await`, and `fork()`                                    | A minute               |
 | `bun test --timeout 300000 ./test/language.test.ts`                    | Classes, generators, sloppy code and modules, in three modes                    | A minute               |
 | `bun test --timeout 120000 ./test/closed.test.ts`                      | Renamed closures, and the `closed` rule                                         | Under a minute         |
 | `bun test --timeout 120000 ./test/aliases.test.ts`                     | Other spellings of what the build looks for                                     | Under a minute         |
 | `bun test --timeout 120000 ./test/parts.test.ts`                       | Compilation in parts                                                            | Under a minute         |
+| `bun test --timeout 900000 ./test/training.test.ts`                    | What a program gets of the system library, and whether its profile fits         | 1 minute               |
+| `bun test --timeout 900000 ./test/hand-over.test.ts`                   | The order of turns and the identity of built-ins, with the engine               | 1 minute               |
 | `bun test --timeout 900000 ./test/system.test.ts`                      | The system library, without the engine and with it starting midway              | 2 minutes              |
 | `bun test --timeout 900000 ./test/engine.test.ts`                      | `node:vm`, workers and addons in parts                                          | Under a minute         |
 | `bun test --timeout 300000 ./test/traces.test.ts`                      | Stack traces, names and tail calls                                              | A minute               |
 | `bun test --timeout 300000 ./test/safety.test.ts`                      | Ways out of a context, trusted instructions, a full stack and leaks             | A minute               |
 | `bun test/fuzz.ts 0 200 graph`                                         | Random programs. Also each of the names in `test/generators.ts`                 | Under a minute each    |
 | `bun test/fuzzers/modules/run.ts 0 200`                                | Random scopes, module graphs, evaluated texts, spellings and sizes              | Ten minutes            |
+| `bun test/fuzzers/evaluator/run.ts 0 100`                              | Code from strings, valid and damaged                                            | A minute               |
 | `bun test/fuzzers/system/run.ts 0 20`                                  | Files, streams, HTTP, children and timers. `TAME=1` mostly needs no engine      | Fifteen minutes        |
 | `bun test/fuzzers/parts/run.ts 0 29`                                   | Programs in parts, with inputs that their profiles have not seen                | Ten minutes            |
 | `bun test/fuzzers/annotations.ts 1 3`                                  | Declared structs, with annotations that are often false                         | Five minutes           |
@@ -104,10 +111,14 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test/corpus.ts out.json $(grep -v '^#' test/known-failures.txt)`  | Programs that abort or differ today                                             | 8 minutes              |
 | `bun test/corpus.ts out.json odd`                                      | Half of `test/aot/parallel`, with `.cjs` and folders. Also `even`               | Tens of minutes        |
 | `bun test/corpus.ts out.json $(bun test/libraries.ts <directory> odd)` | npm packages                                                                    | 5 minutes              |
+| `bun test/conformance/run.ts <directory> sqlite`                       | Bun's and Node's tests of an API, in parts. The names are in `families.ts`      | Minutes for each name  |
+| `bun test/conformance/controls.ts <directory>`                         | Whether that sees a failure, and a start of the engine                          | Under a minute         |
 | `bun test/packages.ts <directory>`                                     | More packages                                                                   |                        |
 | `bun test/inputs.ts <directory> odd`                                   | Signatures, on inputs that they were not written for                            |                        |
 | `TEST262=<WebKit>/JSTests/test262 bun test/test262.ts out.json 0`      | An eighth of test262. With `SLOPPY=1`, its sloppy tests                         | 25 minutes             |
 
+- After a change to `runtime/system`, give `test/conformance/run.ts` a `--base <checkout> --base-bun <executable>`. It then lists only the tests that newly fail, start the engine or are far slower. It needs `bwrap` 0.11, and `bun install` in `test`.
+- A test that needs the engine to evaluate a text puts `/* bun:jsc */` into it.
 - `bun test/harden/run.ts 1 180` takes a seed, and runs the fuzzers that check invariants for that many seconds each. It exits with 1 for a finding, and with 2 if it could not check.
   What they and the reviews beside them found is in `test/harden-*.test.ts`.
 - The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory.

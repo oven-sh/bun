@@ -416,6 +416,7 @@ It has the inlined frames of each call, and what each is doing, so that those th
 - **Jobs** in parts run from a loop in `steps.h`, which also follows plain promises and gathers them for `Promise.all` and `race`. A `yield` goes on at once if its job would be the next.
 - **Async frames** in parts are found by following the running job's promise to the frames that await it. Elsewhere those have no known layout, so an open program that spells `.stack` links a small record to each promise.
 - **A shortcut that calls back**, such as `map` in parts, has an instruction that does nothing behind that call. The walk of the stack finds the frame's key in it.
+- **An evaluated function** notes its instruction in a list of its own, which is merged with the return addresses. The trace then keeps that function (`static_tier/evaluator_source.h`).
 - **An error of the engine** gets the return addresses when it crosses the bridge. When Bun formats its stack, they replace the bridge's frames, and Bun prints errors from that text.
   A static error gets the engine's frames that led to the latest request, in parts and in an open program that spells `.stack`.
 - **An error of the build** has its text mended. If the program takes traces apart, reading one ends the snapshot.
@@ -533,16 +534,36 @@ They are traced. `static_tier/dynamic.h` has the common operations, and calls `H
 
 Such code mostly works on the program's objects, so in the engine it would make a request for each access. It goes to the first of these that can take it:
 
-| Text                                                                         | Becomes                                                                            | In                                             |
-| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------- |
-| What `Function` is given during the build                                    | Part of the source. The initialization runs again, and the program can stay closed | `src/made.ts`                                  |
-| Ordinary functions, statements and expressions                               | Instructions for an interpreter whose values are dynamic objects                   | `runtime/evaluator`, `static_tier/evaluator.h` |
-| Classes, generators, async functions, accessors, and whatever may be invalid | A request. So the engine words every syntax error                                  |                                                |
+| Text                                                                 | Becomes                                                                            | In                                             |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------- |
+| What `Function` is given during the build                            | Part of the source. The initialization runs again, and the program can stay closed | `src/made.ts`                                  |
+| Nearly all of the language                                           | Instructions for an interpreter whose values are dynamic objects                   | `runtime/evaluator`, `static_tier/evaluator.h` |
+| Whatever may be invalid, and what the evaluator gives up on (`need`) | A request. So the engine words every syntax error                                  |                                                |
 
-The evaluator is only linked if the source seems to evaluate something (`evaluates` in `src/library.ts`). A direct `eval` gets accessors for the variables around it (`src/open/eval.ts`).
+It gives up on a direct `eval`, `import()`, `using`, an escape in a name, old octal and HTML syntax, a `var` that would outlive the text, a sloppy `arguments` that might be changed, and names that are declared in doubtful ways. That leaves one file of npm in 400. It also leaves a large text with many functions, one that spells what the program's built-ins lack, and one that looks like a script of its own (`texts.js`).
+
+- **A text is compiled as a whole, before any of it runs.** `parser.js` makes a tree, `scopes.js` resolves its names, and each function becomes a _unit_: an array with its instructions and constants. The instructions are words of 16 bits for a register machine, and are trusted. Handlers and the quotes for errors are in tables behind them.
+- **A variable is a register,** unless an inner function uses it or it may be read before its declaration. Then it is in the _record_ of its scope, an array in which a hole is not initialized.
+- **All but the simplest operations call the prelude** (`support.js`), as compiled code does. A coroutine copies its registers into a frame like that of a compiled one, so generators, promises and contexts need no second implementation.
+- **A name that the program does not spell** is in no memo, and makes a dictionary of each object that gets it. An instruction with such a name remembers where it has last found that.
+- **The tree must not become dynamic,** which halves the speed of the compiler and doubles its size. That happens if a node meets any value of the program, as in an array that a nested pattern takes apart.
+
+The evaluator is only linked if the source seems to evaluate something (`evaluates` in `src/library.ts`), or in parts, to get hold of a constructor of functions (`mayEvaluate`). A direct `eval` gets accessors for the variables around it (`src/open/eval.ts`).
 With `--disallow-code-generation-from-strings`, all text goes to the engine, which refuses it.
 
-A WebAssembly module whose bytes are in the source is compiled with the program if it imports nothing, only computes with integers and does not grow its memory itself (`src/wasm.ts`). Each access to memory is checked.
+The build looks for WebAssembly modules in the program's literals, its assets and the files that it names (`src/webassembly`), and has AOT compile them.
+With the system library, that code runs without the engine (`webassembly.h`, `runtime/open/webassembly.js`), for bytes that are exactly those of such a module:
+
+- An instance or a table is a block with JSC's layout, from the offsets in its headers. The code calls out through pointers in that block, which lead to our operations.
+- The code does not check addresses. A memory reserves 8 GB, and a fault there is a trap. Its pages are mapped a second time, in the heap, for its buffer.
+  Those buffers may take 1 GB of the heap's addresses. The engine makes further ones.
+- The collector does not count these pages. Before a new memory, table or instance, it runs if the process has had enough page faults. The engine's runs too if much has survived.
+- `describe.ts` lists the types and instructions that are supported. The engine gets other modules, and imports that do not match.
+  Its version of a memory has the same addresses, so it never moves. Its version of a table or a global has the contents from then on, and ours follows it.
+- Pages that are mapped twice have to be shared ones. Those count twice in RSS, and reading one allocates it. So the engine makes a `new Memory` if the build has found no module,
+  or one that only the engine can run, unless one of ours imports a memory.
+
+Without the system library, a module whose bytes are in the source is compiled with the program if it imports nothing, only computes with integers and does not grow its memory itself (`src/wasm.ts`). Each access to memory is checked.
 
 ### Large programs
 
@@ -650,7 +671,7 @@ Each live cell is read by exactly one of two paths: a pinned one word by word in
 
 Only the page says whether a cell can go unread, since numbers can spell any header.
 
-A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. So **a full collection of over 4 MB first clears the dead words** of the outermost 256 frames (`stale.h`). `--check` and the inspector do that at every collection.
+A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. So **a full collection of over 4 MB first clears the dead words** of the outermost 256 frames (`stale.h`). So does a smaller one that was asked for, as by `Bun.gc(true)`. `--check` and the inspector do that at every collection.
 
 - For each call, the back end says which words of the frame and which saved registers may still be read, by a handler too. `stale.ts` packs that into a table. A frame whose return address is not in it is left alone.
 - A word that is read again stays, whatever it holds, so the table need not know what points where.
@@ -919,6 +940,7 @@ evaluator to agree with. Each top-level statement is a step, with a variable tha
 
 A large program nearly always uses files, processes or the network, and its first request costs it the whole engine. So a program in parts gets `runtime/system`,
 which `src/system.ts` puts in front of it. That is ordinary JavaScript, compiled in parts too, and each file runs when something that it provides is first used.
+A module that the program does not name is left to the engine, and so is a file with a `Spelled` pattern that it does not match (`core.top.js`).
 
 | Layer                    | Has                                                                                                                                                              |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -929,18 +951,45 @@ which `src/system.ts` puts in front of it. That is ordinary JavaScript, compiled
 
 - **The engine can still start at any time.** What the library lacks, and most invalid arguments, go there. Descriptors stay in the library's `epoll`, which the engine's loop watches as one of its own (`Natives::Guest`).
   So an open socket or a child goes on as it was, and later ones are static too.
+- **The library has a profile of its own,** for programs that have none (`--without training`). `src/train.ts` records the programs of `bench/training`, and saves what is about the library as `runtime/system.profile`. That serves both architectures.
+  Like any saved profile it only has guesses, so an edit of the library cannot make it wrong. A function that it does not know is compiled as without it. `training.test.ts` fails once it lacks a fifth of what a new one would have.
 - **The asynchronous context is a static value.** The engine gets a frame that stands for it, and a callback from the engine finds it by that frame. What such a callback enters holds for the static caller too.
 - **An asynchronous call on a local file runs at once, and answers in a later turn.** That is several times cheaper than a thread, but a slow disk blocks the loop.
   `fsync`, large or recursive work, pipes, devices and other kinds of mounts go to a thread. If the machine has such a mount, each path is first followed through the kernel's cache of names, and from there only within one local mount.
 - **`fetch` is a second HTTP/1.1 client** (`exchange.js`), on the main thread.
+- **The classes of the web are thin, over states that the library uses directly:** `Fields` for `Headers`, `Body`, `Part` for `Blob`, and `Source` for `ReadableStream`. The public object of a state is only made when the program asks for it. A stream of known content stays a _feed_ until it has a reader, so whatever wants all of it takes it whole.
+  Types, forms, `data:` URLs, decoders and compression streams use Bun's native code (`src/runtime/webcore/static_tier.rs`).
+- **The engine gets its own object for one of those,** once. A `Blob` is copied. An unread body, a feed, a form and both ports of a channel move, and their members then call the engine. A stream that has begun stays, and the engine's reads from it (`Mirror`). `test/system/web-members.js` compares the lists of members with Bun's.
 - **A server of `node:http` takes Bun's own path through its module.** `connections.js` and `responses.js` stand for uWS and the native handles, over the same parser of requests. So they have to follow changes to those.
   The parser lists the events of one request at a time, and never calls back. `serve.js` is on top of that server.
-- **`websocket.js` is a second client,** for the loopback and for `wss:` with the connections of `fetch` (`--without wss`). It leaves proxies, credentials in the URL, `checkServerIdentity` and any connection that would not be verified to the engine, and all of `wss:` once that leads.
+- **`ws.js` is under Bun's own `ws`,** with Bun's reader of frames (`frames.js`, `static_frames.rs`).
+- **TLS reads from and writes to memory** (`channels.js`), so it works over any stream. A server's callbacks for names, protocols and keys run inside the handshake (`StaticTLSServers.h`).
+- **`node:http2` and DNS have Bun's own protocol code** (`static_h2.rs`, `static_dns.rs`). That returns a list of events and never calls back. `sessions.js` and `resolvers.js` stand for the Rust that gives them to the engine.
+- **`Bun.listen`, `Bun.connect` and `Bun.udpSocket` are second versions** (`endpoints.js`, `datagrams.js`). Options that they do not know go to the engine before any socket exists, and `upgradeTLS` gives it the descriptor.
+- **The channels of `diagnostics_channel` are static.** For each that has a subscriber, the engine gets one that passes on what it publishes.
+- **`websocket.js` is a second client,** with the connections of `fetch` (`--without wss`). `handshake.js` leaves invalid arguments to the engine, and all of `wss:` once that leads.
+- **`printer.js` is a second version of the formatter of `console` and `Bun.inspect`,** and `equality.js` one of `deepEquals`. Bun's own are written against the engine's objects, so they cannot be shared. Frames and the differences of assertions come from Bun's code. A class counts as native, with getters that are printed as their values and objects that cannot be cloned, if its functions are in `runtime/system` (`$isOfLibrary`).
+  A message is put together before any of it is written. A value that only the engine can print throws `NEEDS_ENGINE`, and the engine gets the whole call. The report of an uncaught error abridges such a value instead.
+- **Looking at a built-in does not start the engine.** The snapshot has the keys of the global object and of modules, and a function for each that the engine's has, which makes a request only when it is called.
+  `loading.js` fails to find a package by itself where no directory could have it.
+- **An invalid argument gets its error from the library** if `refusals.js` knows both the function and the fault. It looks at a call only once that is on its way to the engine, so a valid call pays nothing.
+- **`Intl` gives ICU the skeletons that JavaScriptCore would.** Any locale or option that it does not know makes the engine's object, which also has the members that the library lacks.
 - **`files.h` answers `stat`, `lstat`, `readlink` and `realpath`** of an ASCII path with the system call and nothing else (`--without paths`). No answer is kept.
   Opening a path without following links would confirm it as its own real one in half the time of asking `/proc`, but would miss its spelling in a directory that ignores case.
-- **A signature that does not verify is tried again in the engine**, which knows the errors. Whatever Bun refuses beyond BoringSSL, `keyVerify` has to refuse too.
 - **Patterns that the build could not compile go to Yarr's interpreter**, which needs no VM (`static_tier/patterns.h`).
 - Such a program starts after Bun has set up the process and parsed its options, not before the initializers. So an option that native code reads holds without the engine. With no options, it starts before Bun reads its payload.
+
+#### Cryptography
+
+The library checks the shapes of the arguments, and leaves any that Bun would convert or refuse to the engine. Whether a key, a signature or a tag is valid is decided by Bun's own code:
+ncrypto and `KeyObject::parse` for `node:crypto`, WebCore's algorithms for `crypto.subtle`, and Rust for passwords and tokens. Such failures need no engine.
+
+- **No key needs a finalizer.** A `CryptoKey` or an asymmetric `KeyObject` is a Buffer that is encrypted with a key of the process, since the heap does not wipe what it frees or moves (`SealedKeys.h`).
+  The 64 that were used last stay parsed. The state of a digest is a Buffer too, so only a cipher has native state.
+- **A key or a cipher that gets to the engine becomes the engine's own**, by `Natives::offer`. A key that is not extractable stays so.
+- **Asynchronous work goes to a thread** if it has an asymmetric key, a password or more than 32 KB. The rest runs at once and answers in a later turn.
+- **The classes that are streams come from `src/js/node/crypto.ts`.** They only load `node:stream` when something looks beyond their own prototypes.
+- **The engine has** `DiffieHellman`, primes, SHAKE, BLAKE2s, DSA, the raw formats and the post-quantum kinds of `KeyObject`, encapsulation, `getPublicKey`, what is deprecated, and cloning or printing a key.
 
 ### Units
 
@@ -971,6 +1020,9 @@ Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than e
 Bun's printers, its deep equality and its serializer read an object's internals, so they ask for a wrapper's **likeness** (`BunStaticTierLikeness.h`): a shallow copy of the right class, which keeps its identity and crosses back as the original.
 That of a plain object takes one request (`literalSender` in `runtime/host.js`). Its size counts towards the next collection.
 
+A built-in that static code has too must be recognized when the engine sends it. Looking up all of them at the start would load most of Bun's modules. So each has a **mark**, which is the name of its class or else its longest key, and is looked up when something with that mark first crosses (`identify`).
+All are looked up before the program changes one or gets another realm, and before the engine can run any code but Bun's own, which might put a polyfill in the place of one.
+
 A global variable of the program is told to the engine at each store. One that is set often becomes an accessor there, and one that evaluated text seems to set moves there.
 
 Each side keeps what it has sent in a table. An exposed object is released when its wrapper is collected, and the bridge forces a collection when the tables or the static heap have grown.
@@ -981,9 +1033,16 @@ While the heaps are small, this happens much sooner, if a young collection leave
 A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`), so a closed program frees neither.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
 
-Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and immediate. Timeouts stay in the static heap, and the engine only knows when the first is due.
-With the system library, `AbortSignal.timeout` only leaves its time with the loop, and the signal asks whether that has had its turn. The loop keeps the signal itself while something listens to it or once the engine has it.
+Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and timer.
 While it has no other microtasks, static jobs run one after another without a switch.
+
+With the system library, the engine hears of less:
+
+- **Timeouts** stay in the static heap, and the engine only knows when the first is due.
+  `AbortSignal.timeout` only leaves its time with the loop, and the signal asks whether that has had its turn. The loop keeps the signal itself while something listens to it or once the engine has it.
+- **Immediates** stay in the static queue. One entry of the engine's stands for all that were made between two switches, so both kinds keep their order.
+- **When the engine gives static code a turn,** it says whether it has ticks or jobs. If not, static code runs its own, and goes on with its next timer or event, up to its first request (`finishAlone`). The engine then ends the turn. If the request came from a job, it begins with the other jobs.
+- **The turn in which the engine starts** goes on where it was. Static code fires the rest of its timeouts itself, and the rest of its immediates are all that the engine's first turn has.
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
 In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on.

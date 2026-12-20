@@ -55,7 +55,7 @@ A script that mostly uses file streams, `node:readline`, sockets or child proces
 Where the tiers meet:
 
 - The engine gets a copy of a date, a pattern or a URL. Its changes come back only in an open program, and only at the end of the call that it got the copy in. Properties that it adds to those, to a promise or to a buffer are lost.
-- Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. A stream of bytes does not detach the static buffer that it is given to enqueue or to read into.
+- Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. A stream of bytes does not detach the static buffer that it is given to enqueue. `Bun.serve` sends bytes above 512 MB in chunks.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
 - Each tier has its own memory of the size of a `Bun.file`. The stream of one that has grown since may go on to its new end.
@@ -106,8 +106,10 @@ bun cli.ts app.ts -o app --profile app.profile
 - With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call keeps the arguments of its caller and uses stack, so a few hundred thousand to a few million in a row throw a `RangeError`.
 - The limits are 128 MB of data and 216 MB of machine code. A build that records has more code.
 
-Such a program has [the system library](DESIGN.md#the-system-library), so files, child processes, signals, terminals, sockets, TLS clients, `node:http`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
+Such a program has [the system library](DESIGN.md#the-system-library), so files, child processes, signals, terminals, TCP, UDP, DNS, TLS, `node:http`, `node:http2`, `ws`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
 `--without system` leaves it out.
+
+The build compiles each WebAssembly module that it finds in the program's literals, its assets and the files that it names, also a variant that a package never loads. That can add tens of megabytes to the executable. `--without wasm` leaves them to the engine.
 
 `--exec-argv=<option>` builds in one of Bun's options, as `--compile-exec-argv` does. `runtime/system/options.build.ts` lists those that hold for static code, and the build refuses the rest.
 One of the rest in `BUN_OPTIONS` starts the engine at once and gives it `fetch`, but the library may still ignore it.
@@ -115,28 +117,32 @@ With `--disallow-code-generation-from-strings`, `Function("return this")` and wh
 
 `--no-function-source` leaves the source out of the executable, which then loads no code from the disk. Every function and class prints as a native function, and errors quote no expression. Names are not obfuscated. Static frames name their files below `/$bunfs/root`, as `import.meta` does, and not from the directory of the build. Those of workers stay as AOT has them.
 
-An entry that reads `isMainThread` and its own path may be its own worker, so the executable also has all of it in AOT, and the build says so. Further entries are workers and addons, as with `bun compile`, and `--root` and `--asset-naming` decide the names in the executable. `--allow-code-from-disk` lets the engine import other files.
+An entry that reads `isMainThread` and its own path may be its own worker, so the executable also has all of it in AOT, and the build says so. Further entries are workers and addons, as with `bun compile`, and `--root` and `--asset-naming` decide the names in the executable. `--allow-code-from-disk` lets the engine import other files. Those get the engine's built-in modules. So that the program can share objects with them, it then also has the engine's servers of TLS, `http2`, `ws` and `dgram`, and its servers of HTTP too if it first looks at their classes. `--without sharing` keeps them static. Their subscribers of `diagnostics_channel`, defaults of `tls` and servers of `dns` count for static code.
 
-These still start the engine: evaluated text with classes, generators or async functions, `node:vm`, most WebAssembly, workers, TLS servers, HTTP/2, `Bun.serve` and `ws:` beyond their plain use on the loopback, `wss:` through a proxy, `FormData`, byte streams, IPC, ciphers and most of `crypto.subtle`, `node:assert`,
-most members of `Bun`, and most invalid arguments. The library differs from Bun in these ways:
+These still start the engine: evaluated text that is invalid, is very large, looks like a script of its own or has `eval` or `import()`, `node:vm`, WebAssembly that the build has not found or that has exceptions, GC types or shared memory, workers, the sockets of a `cluster` worker, `Bun.listen` and `Bun.connect` with TLS, `Bun.serve` with HTTP/2, HTTP/3 or HTML routes, `blob:` URLs, IPC, [some cryptography](DESIGN.md#cryptography), `assert.partialDeepStrictEqual`,
+ranges, durations and `-u-` tags in `Intl`, most members of `Bun`, and the rarer invalid arguments. The library differs from Bun in these ways:
 
 - It uses the methods and iterators of arrays as the program has left them.
+- A printed error has no lines of source. A custom `inspect` runs twice if a later value of the same message takes the engine.
 - Most asynchronous calls on local files block. `fetch` makes no progress while the program is busy, and resumes no TLS session.
 - A change to `http.STATUS_CODES` or to the prototype of `Request`, `Response`, `Headers` or `ReadableStream` does not reach the engine's servers. One to that of `IncomingMessage` does not reach a client.
-- `http.createServer` makes a static server unless the program has read a class such as `http.ServerResponse` before. Those classes then do not fit the requests of `node:https`, and `listen({ tls })` fails.
-  A static `Bun.serve` closes on `CONNECT`. A response that emits `close` before its end closes the connection, where Bun goes on to the next request.
+- In a `cluster` worker, classes such as `http.IncomingMessage` are the engine's, so a change to them does not reach a client.
+  A response that emits `close` before its end closes the connection, where Bun goes on to the next request.
   Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
 - A response copies what it cannot send at once, where Bun keeps a large buffer from being detached. `fetch` keeps the connection of a complete body that it cannot decompress.
-- A static `Bun.serve` gives no default `Content-Type` to the stream of a `Blob`, or to a `Response` that the engine has seen.
-- A static `Bun.serve` sends a fetched body in chunks, and keeps the 206 of one that `fetch` has decoded. It refuses an empty `Transfer-Encoding`, and skips empty lines before a request.
-- `node:http2` and Bun's own `ws` are the engine's. They use a function that the program stores in `dns.lookup`, `net.connect`, `tls.connect` or `tls.createSecureContext`.
-  **No other change to those modules reaches them**, such as to `net.Socket.prototype.connect`, and none to `https.request`. So a restriction that is made in that way does not hold for them.
+- A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. Its `error` handler and the source of a body see the `AsyncLocalStorage` stores that the handler of the request has entered.
+  A `reload` that needs the engine closes the listening socket and lets the engine open it again, so a connection may be refused meanwhile.
+- Code that the engine evaluates has its own `node:http2` and `ws`. They use a function that the program stores in `dns.lookup`, `net.connect`, `tls.connect` or `tls.createSecureContext`.
+  **No other change to those modules reaches them**, such as to `net.Socket.prototype.connect`, and none to `https.request`. So a restriction that is made in that way does not hold for them. Its `dns.setServers` does not reach static code.
+- The `timeout` of a socket of `Bun.listen` or `Bun.connect` is exact, where Bun's may be four seconds late. `Bun.dns.prefetch` does nothing without the engine.
 - A body or the output of a child that is collected whole throws a `RangeError` when the heap is nearly full, and `zlib` fails with `Z_MEM_ERROR`. If the program collects the chunks itself, a full heap ends the process.
 - A server's `new tls.TLSSocket(socket)` removes the `data` and `readable` listeners that `socket` has. One that is added later hears the encrypted bytes, and so do all after `server.emit("connection", socket)`.
 - A property such as `get`, `value` or `length` on `Object.prototype` makes calls of the library throw. One that is defined there as not enumerable may be taken for an option.
-- `crypto.sign` and `crypto.verify` ignore an option such as `padding` if it is not enumerable, or is stored on a `KeyObject` itself.
-- `WebSocket` has no `handshake` event, and `ws:` offers no compression on the loopback. `Bun.serve` has no error page there, and an error in its handler leaves the exit code alone.
-- There are no entries for `PerformanceObserver`, no trace events and no domains for sockets. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
+- A getter among the arguments of `crypto.subtle` or `node:crypto` may run twice. An error of `crypto.subtle` has an empty stack, and a `Bun.CryptoHasher` prints with `[Getter]` in place of its values.
+- If the engine has got both a `Request` or a `Response` and its `Headers`, later changes to those do not reach its copy of the owner.
+- A `MessagePort` has the methods of Node.js, such as `on`, even before `node:worker_threads` is loaded. One with a listener keeps the process alive even if nothing refers to the other port. A `BroadcastChannel` is only collected once it is closed.
+- There are no trace events and no domains for sockets. A `PerformanceObserver` of their entries starts the engine. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
+- A timer or a promise job of static code does not keep the `Bun.ModuleGraph` that it was made in. It runs in the one that the engine is in.
 - In a stack trace, the library's functions may have other names than Bun's native ones.
 - Code that the engine evaluates has its own `https.globalAgent`, and its `tls.setDefaultCACertificates` does not reach static code.
 - `beforeExit` comes twice if its listener starts the engine. Once the engine has one of its signals, the listeners of `AbortSignal.any` come before those of its source.
@@ -144,7 +150,7 @@ most members of `Bun`, and most invalid arguments. The library differs from Bun 
 - Only a collection clears a `WeakRef`. A `FinalizationRegistry` calls back when the number of registered targets has doubled, or after `Bun.gc(true)`. A busy program in parts also looks once a second at most.
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
 - As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
-- What has arrived of a body can be read after its connection has failed. A static `Bun.serve` refuses the requests that `node:http` does, and drops a `Trailer` field.
+- What has arrived of a body can be read after its connection has failed.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
 
 ### Starting from the build's memory
@@ -604,7 +610,9 @@ In an open program:
 - An array with a fixed layout, or a typed array of a known kind, only sees those changes to its prototypes or its `length` that the build has foreseen. None sees a replaced `length` of a built-in prototype.
 - **Does not build:** more than 216 MB of machine code.
   With `--without parts`, a build needs about 1.6 GB of memory and makes about 3 MB of code for each MB of source.
-- Evaluated text has no frames in a stack trace, and some of its errors are worded differently. So are the traps of WebAssembly that the build has compiled.
+- In a stack trace, evaluated text has other columns, and may have the line of an earlier operation. Some of its errors are worded differently. So are the traps of WebAssembly that the build has compiled.
+- In parts, WebAssembly has no frames in a stack trace, and a NaN loses its payload on the way to or from a module of the engine. A page of its memory is allocated when it is first read, and RSS counts it twice if JavaScript has touched it too.
+  To the engine, an instance is an ordinary object, and a memory has another `buffer` with the same bytes.
 - A computed `require` or `import()` finds the files that `bun compile` would include, so pass others as further entries. A `require` also finds those addons, with their libraries. So does a worker, in which a type error fails the build. An imported class named `Worker` may be taken for the host's, so that the file which it is given is embedded and gets another name. Above 1 MB, a package only finds another one that the program loads, or that the asking file spells. Above 16 MB, both are only found by their usual spellings. What is missed fails at run time.
 - `fork()` of the program itself starts static code again. Another module runs in AOT, as a worker does, and its `import.meta` has the path from the output to its source. Pass it as a further entry if the program also imports it, is above 16 MB or is built with `--no-bundle`. In the last two cases, it is not `import.meta.main`.
 - The warning about an unsettled top-level `await` names the entry, even if an import is what waits. Timers of the runtime, such as that for a collection at rest, can delay it. `--no-warnings` only hides it with the system library or once the engine runs.
@@ -627,7 +635,8 @@ Known bugs:
 - The build refuses a function that keeps more than about 1,000 values across a suspension, or captures that many from the head of a loop.
 - Bun's bundler takes exponential time for modules that all `export *` from each other, and with sixteen the build does not end.
 - Without the linker, a top-level `let` may lack its dead zone if it is declared beside another, by a pattern or without a value, and so may a class. The checks would double the time of a loop over such variables. A function in a sloppy block is hoisted as Bun's bundler does it, and one that the bundler has renamed may keep its number.
-- In evaluated text, the constructor of a class that extends a static one cannot use `super.name`. Until `super()` has returned, `this` in a direct `eval` is `undefined` instead of a `ReferenceError`. A static block that reaches its class by the outer name gets no `ReferenceError`.
+- Evaluated text that does not go to the engine is static code, with its limits, its built-ins and the differences that are listed here. Its frames are larger, so tail calls use up the stack sooner. `caller` and `arguments` of its sloppy functions are always `null`. It may be nested more deeply than the engine allows.
+- In text that the engine evaluates, the constructor of a class that extends a static one cannot use `super.name`. Until `super()` has returned, `this` in a direct `eval` is `undefined` instead of a `ReferenceError`. A static block that reaches its class by the outer name gets no `ReferenceError`.
 - As in any bundle of Bun, a function that is imported from a CommonJS package is called with an object for `this`. The namespace of `stream` or `assert` may be a function, and `new.target` at the top of a CommonJS file fails the build.
 - Names such as `__module`, `__later` and `__outside` inside a function or in a program above 1 MB, those that begin with `__build_` or `__slot_`, and the directive `"use sloppy"` are the compiler's. `for (using in o)` does not parse, and `using` at the top level may fail a sealed build.
 - In `with`, a strict `eval` does not see the object, a sloppy one may miss an inherited `toString` or the like and runs a constant text as a block if a variable in it is named like a member, a method is read after its arguments, one named like `require_x` or `__name` is not called, and a store does not ask again whether the object has the name. A sloppy parameter stays tied to an element of `arguments` that is frozen, defined again or shifted away. The keys and the base of a class are as sloppy as the code around it.
@@ -657,7 +666,7 @@ Known bugs:
 - Local time comes from the system's zone files where they exist, which may be of another age than the engine's. Setting `TZ` to an invalid zone may bring back the first one that the program has set. `Etc/GMT` has another long name.
 - As in Node.js, an unhandled rejection is reported in its own turn and nothing runs after a fatal error, where Bun may go on for a turn. Timeouts that are due as the engine starts are a millisecond late, and an interval that is refreshed in its callback may fire behind a timeout made there. A timeout loses its number once its callback returns without refreshing it. Pipes of web streams take a job more than Bun's.
 - If the engine takes an `EventTarget`, a signal, a `Headers` or the stream of a body while it is in use, listeners may be missed or reordered, an iterator may miss a change, and a used body may seem fresh. The global `captureRejections` misses an emitter whose constructor has not run.
-- A reader of an unfinished response that is dropped with its lock keeps the connection until that is idle or has much unread, and so does a dropped response until the program rests or calls `Bun.gc`. A paused socket does not notice a reset. `Bun.serve` on the loopback closes a connection for `CONNECT`. Entries of `perf_hooks` for `node:http` are missing.
+- A reader of an unfinished response that is dropped with its lock keeps the connection until that is idle or has much unread, and so does a dropped response until the program rests or calls `Bun.gc`. A paused socket does not notice a reset. Entries of `perf_hooks` for `node:http` are missing.
   [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences: types of blobs, fields of errors, options of a wrong type, and which fault of a broken message is reported.
 - `fetch` compresses a body of less than about 500 KB to other bytes than Bun, which decode to the same. It compresses a large body at a high level of zstd on the main thread, and refuses one of 300 MB at level 0 of gzip.
 - A literal pattern that is nested tens of thousands deep may fail the build, and in parts so may a chain of more than 8,000 operators.

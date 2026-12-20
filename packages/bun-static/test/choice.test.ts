@@ -278,6 +278,13 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       Bare.prototype = undefined;
       console.log([DisposableStack, AsyncDisposableStack].map(C => Reflect.construct(C, [], Bare) instanceof C));`,
     ],
+    [
+      "a child process is printed as in Bun",
+      "main.mjs",
+      `const child = Bun.spawn(["true"], { stdout: "ignore" });
+      await child.exited;
+      console.log(Object.defineProperty(child, "pid", { value: 0 }));`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

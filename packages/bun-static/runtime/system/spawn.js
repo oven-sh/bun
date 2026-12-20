@@ -260,40 +260,13 @@ class Subprocess {
     this.#waiter instanceof Watch ? this.#waiter.hold(isHeld) : this.#waiter?.[method]();
     for (const n of [1, 2]) if (!this.#ends[n]?.isTaken) this.#ends[n]?.source.hold(isHeld);
   }
-  get pid() {
-    return this.#pid;
-  }
-  get stdin() {
-    return this.#standard(0);
-  }
-  get writable() {
-    return this.#standard(0);
-  }
-  get stdout() {
-    return this.#standard(1);
-  }
-  get readable() {
-    return this.#standard(1);
-  }
-  get stderr() {
-    return this.#standard(2);
-  }
-  get stdio() {
-    for (const guard of this.#guards) guard.release = undefined;
-    return this.#slots.map((slot, n) => (n < 3 ? null : slot >= 0 ? slot : (this.#ends[n] ?? null)));
-  }
-  get terminal() {}
+  // In the order in which Bun prints them.
   get connected() {
     return false;
   }
-  get killed() {
-    return this.#status !== undefined;
-  }
+  disconnect() {}
   get exitCode() {
     return exitCodeOf(this.#status);
-  }
-  get signalCode() {
-    return signalCodeOf(this.#status);
   }
   get exited() {
     if (!this.#exited && (this.#exited = Promise.withResolvers()) && this.killed) this.#settle();
@@ -306,16 +279,21 @@ class Subprocess {
     const errno = !this.killed && $sys.sendSignal(this.#pid, number);
     if (errno && errno !== ESRCH) throw systemError(-errno, "kill");
   }
+  get killed() {
+    return this.#status !== undefined;
+  }
+  get pid() {
+    return this.#pid;
+  }
+  get readable() {
+    return this.#standard(1);
+  }
   ref() {
     this.#hold(true);
-  }
-  unref() {
-    this.#hold(false);
   }
   resourceUsage() {
     return this.#usage && new ResourceUsage(this.#usage);
   }
-  disconnect() {}
   send(...args) {
     const reason = this.killed
       ? "cannot be used after the process has exited"
@@ -325,6 +303,29 @@ class Subprocess {
     if (!callback) throw error;
     return (process.nextTick(callback, error), false);
   }
+  get signalCode() {
+    return signalCodeOf(this.#status);
+  }
+  get stderr() {
+    return this.#standard(2);
+  }
+  get stdin() {
+    return this.#standard(0);
+  }
+  get stdio() {
+    for (const guard of this.#guards) guard.release = undefined;
+    return this.#slots.map((slot, n) => (n < 3 ? null : slot >= 0 ? slot : (this.#ends[n] ?? null)));
+  }
+  get stdout() {
+    return this.#standard(1);
+  }
+  get terminal() {}
+  unref() {
+    this.#hold(false);
+  }
+  get writable() {
+    return this.#standard(0);
+  }
   [Symbol.asyncDispose]() {
     if (!this.killed) return (this.kill(this.#killSignal), this.exited);
   }
@@ -332,6 +333,8 @@ class Subprocess {
     return "Subprocess";
   }
 }
+// A method with a computed key is printed without its name.
+Object.defineProperty(Subprocess.prototype[Symbol.asyncDispose], "displayName", { value: "[Symbol.asyncDispose]" });
 
 /** Gives the child descriptors in place of what the program has named. The result reads as it does with those. */
 function spawnWith(first, options, stdio, members) {

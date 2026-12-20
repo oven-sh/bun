@@ -2,6 +2,7 @@
 //! https://github.com/nodejs/node/blob/v26.12.1/lib/internal/source_map/source_map.js
 
 use bun_base64::zig_base64::STANDARD_ALPHABET_CHARS;
+use bun_core::strings::CodeUnits;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_sort::SharedSort;
@@ -223,11 +224,18 @@ fn parse_map(
         return Ok(());
     }
     let mappings = mappings.to_bun_string(global)?;
-    let mappings = mappings.to_utf8();
-    let mut mappings = Mappings {
-        text: mappings.slice(),
-        position: 0,
+    let narrowed: Vec<u8>;
+    let text = match mappings.to_encoded_slice().code_units() {
+        CodeUnits::U8(units) => units,
+        CodeUnits::U16(units) => {
+            // Each code unit is one digit, and `u8::MAX` is not in the alphabet.
+            narrowed = (units.iter())
+                .map(|&unit| u8::try_from(unit).unwrap_or(u8::MAX))
+                .collect();
+            &narrowed
+        }
     };
+    let mut mappings = Mappings { text, position: 0 };
     // The count is too high for malformed text.
     const MAX_RESERVED_ENTRIES: usize = 1 << 20;
     entries.reserve(mappings.count_segments().min(MAX_RESERVED_ENTRIES));

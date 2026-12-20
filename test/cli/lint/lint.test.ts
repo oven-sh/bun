@@ -8701,6 +8701,37 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         expect(result.files["a.ts"]).toBe(file(1));
       };
 
+      // Every rule's fix gets the space and the `;`.
+      test.each([
+        ["no-unneeded-ternary", "function f() { return(a == b) ? false : true }", "function f() { return a != b }"],
+        ["unicorn/prefer-date-now", "function f() { return+new Date() }", "function f() { return Date.now() }"],
+        ["unicorn/throw-new-error", "throw(Error)()", "throw new (Error)()"],
+        [
+          "unicorn/no-instanceof-array",
+          "function f() { return[a] instanceof Array }",
+          "function f() { return Array.isArray([a]) }",
+        ],
+        ["unicorn/no-useless-spread", "function f() { return[...a.map(b)] }", "function f() { return a.map(b) }"],
+        ["no-extra-boolean-cast", "a()\n!!(a || b) ? a() : b()", "a()\n;(a || b) ? a() : b()"],
+        ["no-extra-boolean-cast", "a();\n!!(a || b) ? a() : b()", "a();\n(a || b) ? a() : b()"],
+        ["no-extra-boolean-cast", "if (a)\n!!(a || b) ? a() : b()", "if (a)\n(a || b) ? a() : b()"],
+        ["unicorn/no-zero-fractions", "a()\n1.0.toFixed(2)", "a()\n;(1).toFixed(2)"],
+        ["unicorn/no-negated-condition", "a()\n!(a || b) ? a() : b()", "a()\n;(a || b) ? b() : a()"],
+        ["logical-assignment-operators", "a()\na || (a = b)", "a()\na ||= b"],
+        ["prefer-exponentiation-operator", "const f = () => Math.pow({}, a)", "const f = () => ({}**a)"],
+      ])("%s: %j", async (rule, before, after) => {
+        const config = { "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` };
+        const result = await lint({ ...config, "a.js": `${before}\n` }, ["--fix", "a.js"], { reads: ["a.js"] });
+        expect(result.files["a.js"]).toBe(`${after}\n`);
+      });
+
+      test("typescript/no-useless-empty-export doesn't remove the `;` of the next line", async () => {
+        const config = { "bunfig.toml": `[lint.rules]\n"typescript/no-useless-empty-export" = "error"\n` };
+        const text = "export const a = b\nexport {}\n;(a || b).c()\n";
+        const result = await lint({ ...config, "a.ts": text }, ["--fix", "a.ts"], { reads: ["a.ts"] });
+        expect(result.files["a.ts"].replace(/\s+/g, " ")).toBe("export const a = b ;(a || b).c() ");
+      });
+
       // ESLint's fix writes `returna != b`. oxlint's starts with a `!`.
       test.each(configs("no-unneeded-ternary").slice(0, 1))("no-unneeded-ternary, with %s", async (_, config) => {
         await fix(config, [

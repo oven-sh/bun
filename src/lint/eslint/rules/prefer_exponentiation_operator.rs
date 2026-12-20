@@ -3,6 +3,7 @@ use bun_lint_oxlint::ast_util::{
     PRECEDENCE_EXPONENTIATION, as_member_expression, get_precedence_without_parentheses, parent_node,
 };
 use bun_lint::utils::eslint_utils::{ReferenceTracker, TraceMap};
+use bun_lint::utils::ts_utils::is_start_of_arrow_function_body_needing_parentheses;
 
 /// Disallow the use of `Math.pow` in favor of the `**` operator.
 pub struct PreferExponentiationOperator;
@@ -65,10 +66,6 @@ fn fix_as_oxlint<'a>(fixer: Fixer<'a>, node: Expr<'a>, base: Expr<'a>, exponent:
     push_parenthesized_if(&mut expression, file.slice(exponent.outer_span()), exponent_needs_parens);
     let mut replacement = Vec::new();
     push_parenthesized_if(&mut replacement, &expression, needs_parens_for_parent(node));
-    // Not in oxlint 1.87.
-    if needs_semicolon_before(node, &replacement) {
-        replacement.insert(0, b';');
-    }
     fixer.replace(node, replacement)
 }
 
@@ -120,13 +117,6 @@ fn push_parenthesized_if(out: &mut Vec<u8>, text: &[u8], should_parenthesize: bo
     }
 }
 
-/// True if `replacement` in place of `node` would continue the line before it.
-fn needs_semicolon_before(node: Expr, replacement: &[u8]) -> bool {
-    matches!(replacement.first(), Some(b'(' | b'[' | b'/' | b'`'))
-        && ast_utils::is_start_of_expression_statement(node)
-        && ast_utils::needs_preceding_semicolon(node)
-}
-
 fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, call: Call<'a>) -> Option<Fix> {
     let file = fixer.file();
     let args = call.args();
@@ -158,6 +148,9 @@ fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, call: Call<'a>) -> Option<Fix> {
                 && first.is("async")
                 && file.token_after(first).is_some_and(|second| second.is_keyword("function"));
     }
+    // The body of `() => Math.pow({}, a)` would be a block. ESLint's fix doesn't handle that.
+    should_parenthesize_all |= !should_parenthesize_base
+        && is_start_of_arrow_function_body_needing_parentheses(node, &first_token_of_base);
 
     let (mut prefix, mut suffix) = ("", "");
     if !should_parenthesize_all {

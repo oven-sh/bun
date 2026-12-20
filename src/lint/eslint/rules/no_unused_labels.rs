@@ -130,16 +130,12 @@ impl Rule for NoUnusedLabels {
                 continue;
             };
             cx.report(label, UNUSED).data("name", label).fix(|fixer| {
-                // oxlint replaces the statement with its body, even if that continues the line before or is a directive.
+                // oxlint replaces the statement with its body, even if that's a directive.
                 if fixer.file().language().is_oxlint() {
                     if becomes_directive(statement, body, &mut known) {
                         return None;
                     }
-                    let file = fixer.file();
-                    let continues_line = (file.token_before(statement).zip(file.first_token(body)))
-                        .is_some_and(|(before, first)| ast_utils::continues_statement(file, before, first));
-                    let semicolon: &[u8] = if continues_line { b";" } else { b"" };
-                    return Some(fixer.replace(statement, [semicolon, body.text()].concat()));
+                    return Some(fixer.replace(statement, body.text()));
                 }
                 is_fixable(statement, label, body, &mut known)
                     .then(|| fixer.remove(Span::new(statement.span().start, body.span().start)))

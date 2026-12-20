@@ -1,5 +1,6 @@
 //! The context passed to a rule's listeners along with the node: the file, the rule's state, and the reporting API.
 
+use crate::utils::ast_utils::keep_apart;
 use crate::ast::{File, Ident, Name, Node, Packed};
 use crate::fix::{Fix, Fixer, IntoFix, SuggestionKind};
 use crate::language::Tool;
@@ -711,16 +712,16 @@ impl<'a> Report<'a> {
         help.is_some_and(Help::is_fix_description)
     }
 
-    /// [`IntoFix::into_fix`], plus the help that oxlint derives from the fix.
+    /// [`IntoFix::into_fix`] with [`keep_apart`], plus the help that oxlint derives from the fix.
     #[inline(never)]
     fn merged<F: IntoFix>(&mut self, fix: F) -> Option<Fix> {
         if !self.derives_help_from_fix() {
-            return fix.into_fix(self.file);
+            return fix.into_fix(self.file).map(|it| keep_apart(self.file, it));
         }
         self.set_help_from_fix(fix.first_fix(), Edits::First);
         let fix = fix.into_fix(self.file);
         self.set_help_from_fix(fix.as_ref(), Edits::All);
-        fix
+        fix.map(|it| keep_apart(self.file, it))
     }
 
     /// oxlint's `LintContext::finish_create_fix`: a diagnostic without a help gets `RuleFixer`'s description of the

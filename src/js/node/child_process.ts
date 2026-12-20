@@ -1193,6 +1193,8 @@ class ChildProcess extends EventEmitter {
   #isHandleClosed = false;
   #closesNeeded = 1;
   #closesGot = 0;
+  /** The pipes that may not read yet. Undefined once they may. */
+  #heldOutput: OutputPipe[] | undefined = [];
 
   declare send?: (message, handle?, options?, callback?) => boolean;
   declare disconnect?: () => void;
@@ -1218,8 +1220,27 @@ class ChildProcess extends EventEmitter {
     }
   }
 
+  // Node has no output before its loop polls, so every reader added up to `await once(child, "spawn")` gets all of it.
+  // A later read is not put off: by then Node has read ahead, and read() returns that at once.
+  #releaseOutputAfterMicrotasks() {
+    // Not process.nextTick, which fake timers replace. There is no ring if they did so before the first tick.
+    const { ring, enqueueTick1 } = require("internal/process/next_tick_queue");
+    if (ring.write === undefined) return this.#releaseOutput();
+    const release = () => this.#releaseOutput();
+    enqueueTick1(() => Promise.$resolve().$then(() => enqueueTick1(release, undefined)), undefined);
+  }
+
+  #releaseOutput() {
+    const pipes = this.#heldOutput;
+    if (pipes === undefined) return;
+    this.#heldOutput = undefined;
+    for (let i = 0; i < pipes.length; i++) OutputPipe.release(pipes[i]);
+  }
+
   #handleOnExit(exitCode, signalCode, err) {
     if (this.#isHandleClosed) return;
+    // Bun.spawn() itself reports a child that exits before it can be watched.
+    this.#releaseOutput();
     if (typeof signalCode === "string") {
       this.signalCode = signalCode;
     } else {
@@ -1358,7 +1379,9 @@ class ChildProcess extends EventEmitter {
                 // Most children write a few lines, or nothing.
                 2048,
               );
-            pipe._handle = new OutputPipe(pipe);
+            const held = this.#heldOutput;
+            pipe._handle = new OutputPipe(pipe, held !== undefined);
+            if (held !== undefined) $arrayPush(held, pipe._handle);
             pipe._read = readOutputPipe;
             pipe.read = readAndKeepFlowing;
             pipe[require("internal/streams/native-readable").kOnListenerThrow] = reportAndKeepFlowing;
@@ -1626,6 +1649,7 @@ class ChildProcess extends EventEmitter {
       process.nextTick(() => {
         this.emit("spawn");
       });
+      if (this.#stdioOptions[1] === "pipe" || this.#stdioOptions[2] === "pipe") this.#releaseOutputAfterMicrotasks();
 
       if (has_ipc) {
         this.send = this.#send;
@@ -1898,10 +1922,18 @@ const kIsUsedAsStdio = Symbol("kIsUsedAsStdio");
 class OutputPipe {
   #stream;
   #read;
+  #isHeld: boolean;
+  #wantsRead = false;
 
-  constructor(stream) {
+  constructor(stream, isHeld: boolean) {
     this.#stream = stream;
     this.#read = stream._read;
+    this.#isHeld = isHeld;
+  }
+
+  static release(pipe: OutputPipe) {
+    pipe.#isHeld = false;
+    if (pipe.#wantsRead) require("internal/streams/native-readable").repeatRead(pipe.#stream);
   }
 
   get fd() {
@@ -1909,11 +1941,13 @@ class OutputPipe {
   }
 
   readStart(size?: number) {
-    this.#read.$call(this.#stream, size);
+    if (this.#isHeld) this.#wantsRead = true;
+    else this.#read.$call(this.#stream, size);
     return 0;
   }
 
   readStop() {
+    this.#wantsRead = false;
     this.#stream.$bunNativePtr?.setFlowing?.(false);
     return 0;
   }

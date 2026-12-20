@@ -502,6 +502,15 @@ ${howToList("some-sdk")}
       `export declare const user: import("some-sdk").User;\n`,
     ],
     [
+      "a comment of many lines with /* in it and @ts-ignore at its end, and a type that is inferred",
+      {
+        "src/index.ts": `/**\n * Like src/*.ts\n * @ts-ignore */\nimport type { Api } from "some-sdk";\nimport { getApi } from "./helper";\nconst inner: Api = getApi();\nexport const user = inner.user;\n`,
+        "src/helper.ts": helper("some-sdk"),
+      },
+      [],
+      `export declare const user: import("some-sdk").User;\n`,
+    ],
+    [
       "/** @ts-ignore */ above an import of another file of the package, and a type that is inferred",
       {
         "src/index.ts": `/** @ts-ignore */\nimport type { Sub } from "some-sdk/sub";\nimport { getApi } from "./helper";\nexport const user = getApi().user;\nexport const sub: Sub = 1;\n`,

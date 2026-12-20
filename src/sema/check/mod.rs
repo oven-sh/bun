@@ -111,6 +111,7 @@ use bun_threading::Guarded;
 use errors_aliases::{SpecifierSite, SpecifierUsage};
 pub use errors_declaration_emit::{
     DeclaredImport, Dependency, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
+    should_write_comment,
 };
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_small::SymbolAtLocation;

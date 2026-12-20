@@ -10,6 +10,7 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::check::spans::skip_trivia;
 use bun_sema::check::{
     Checker, DeclaredImport, Dependency, Linkage, NamedGlobal, Untyped, names_declared_by,
+    should_write_comment,
 };
 use bun_sema::hir::{
     ExprId, ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind,
@@ -598,15 +599,17 @@ fn is_statement_under_directive(pos: u32, source: &File<'_>, statements: &[StmtI
     let holder = started.last().filter(|&&it| pos < source[it].loc.end);
     let start = holder.map_or(pos, |&it| source[it].start);
     let directive = source.comment_directives.iter().rfind(|it| it.end <= start);
+    // The end of a directive is the end of its comment.
     let is_kept = directive.is_some_and(|it| {
-        let (line, before) = (
-            &source.text[it.start as usize..],
-            &source.text[..it.end as usize],
-        );
-        let comment = strings::last_index_of(before, b"/*").map(|opening| &before[opening..]);
-        let is_jsdoc = matches!(comment, Some([_, _, b'*', next, _, ..]) if *next != b'/');
-        let is_pinned = matches!(comment, Some([_, _, b'!', _, _, _, ..]));
-        !line.trim_ascii_start().starts_with(b"//") && (is_jsdoc || is_pinned)
+        let at = source
+            .comments
+            .partition_point(|comment| comment.end < it.end);
+        let comment = source
+            .comments
+            .get(at)
+            .filter(|comment| comment.end == it.end);
+        let text = comment.and_then(|it| source.text.get(it.pos as usize..it.end as usize));
+        text.is_some_and(should_write_comment)
     });
     is_kept && is_under_directive(start, (source, &source.text))
 }

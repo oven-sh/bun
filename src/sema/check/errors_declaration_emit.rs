@@ -402,7 +402,7 @@ pub(super) fn comments_text(text: &[u8], comments: Vec<(usize, usize)>, indent: 
 }
 
 /// `shouldWriteComment`, under `OnlyPrintJSDocStyle`: `isJSDocLikeText`, `IsPinnedComment`.
-fn should_write_comment(comment: &[u8]) -> bool {
+pub fn should_write_comment(comment: &[u8]) -> bool {
     comment.starts_with(b"/*") && comment.len() >= 5 && comment[2] == b'*' && comment[3] != b'/'
         || is_pinned_comment(comment)
 }

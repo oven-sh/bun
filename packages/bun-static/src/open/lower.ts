@@ -367,9 +367,9 @@ export class OpenLowering extends Lowering {
     if (!this.fn.isSloppy) this.read(id);
     return this.emit("set", [this.const(this.snapshot.realm), this.const(id.name), value]);
   }
-  override parameters(args: Args) {
+  override parameters(args: Args, named?: Reg[]) {
     this.#stopIfAsked();
-    return super.parameters(args);
+    return super.parameters(args, named);
   }
   #stopIfAsked() {
     if (!this.fn.prelude && this.snapshot.realm?.__mentions?.timeLimits) this.helper("stopIfAsked");

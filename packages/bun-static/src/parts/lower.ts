@@ -638,7 +638,7 @@ export class PartLowering extends OpenLowering {
     }
     if (this.part.sealed && says(fn.node, "use run time")) this.#atRunTime("<directive>");
     if (implicitVar(fn, "arguments")?.refs.length && !this.#peeked && !this.#unlisted)
-      return super.parameters({ regs: this.#incoming.slice(-1), spread: true });
+      return super.parameters({ regs: this.#incoming.slice(-1), spread: true }, this.#incoming);
     fn.node.params.forEach((p: Node, n: number) => {
       if (p.type !== "RestElement") this.bind(p, this.#incoming[n], true);
       else if (!this.#unlisted) this.bind(p.argument, this.#incoming[n], true);

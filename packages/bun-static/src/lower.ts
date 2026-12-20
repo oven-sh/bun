@@ -1191,7 +1191,8 @@ export class Lowering {
     if (ends.length) statements.sort((a, b) => a.start - b.start);
     this.statements(statements, { ...this.fn.scope, functions: [] });
   }
-  parameters({ regs, spread }: Args) {
+  /** `named` has the first elements of a spread list, which would inherit those that it lacks. */
+  parameters({ regs, spread }: Args, named?: Reg[]) {
     const list = (target: Node, from: number) => {
       const v: Var | undefined = target.v;
       const onlyRead = ({ node }: Var["refs"][0]) => {
@@ -1256,6 +1257,7 @@ export class Lowering {
     else if (all?.refs.length) (list({ v: all }, 0), this.listArguments(all));
     this.fn.node.params.forEach((p: Node, i: number) => {
       if (p.type === "RestElement") list(p.argument, i);
+      else if (named) this.bind(p, named[i], true);
       else this.bind(p, spread ? this.get(regs[0], this.const(i)) : (regs[i] ?? this.const(undefined)), true);
     });
   }

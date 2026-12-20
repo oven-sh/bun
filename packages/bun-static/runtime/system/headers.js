@@ -11,7 +11,8 @@ const recentNames = new Map();
 /** Undefined if it is not valid. */
 function nameOf(given) {
   let name = recentNames.get(given);
-  if (name || !/^[\w!#$%&'*+.^`|~-]+$/.test(given)) return name;
+  // A pattern that matches would change RegExp.$1 for the program.
+  if (name || !given || /[^\w!#$%&'*+.^`|~-]/.test(given)) return name;
   const key = given.toLowerCase();
   const at = KNOWN_KEYS.indexOf(` ${key} `) + 1;
   name = { key, spelling: at ? KNOWN.substr(at, key.length) : given, isKnown: at > 0, inRequests: IN_REQUESTS[key] };

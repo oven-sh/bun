@@ -8,9 +8,10 @@ let zone;
 /** Undefined if the engine has to be asked. */
 function hostZone() {
   if (zone === undefined) {
-    const name = $sys.icuHostZone() ?? "";
-    zone = /^(UTC$|[A-Z]\w+\/)/.test(name) ? name : "";
-    if (zone) $prelude.namesZone();
+    zone = $sys.icuHostZone() ?? "";
+    // A pattern that matches would change RegExp.$1 for the program.
+    if (/^(?!UTC$|[A-Z]\w+\/)/.test(zone)) zone = "";
+    else $prelude.namesZone();
   }
   if (zone && !$prelude.hasOtherZone()) return zone;
 }
@@ -41,10 +42,10 @@ function makeDate(how, first, ...rest) {
 }
 function callMethod(time, name, ...given) {
   if (name.startsWith("toLocale")) return require("./intl").dateInLocale(time, name);
-  const isLocal = !/UTC|ISO|GMT/.test(name);
+  const isLocal = !name.includes("UTC") && !name.includes("ISO") && !name.includes("GMT");
   if (isLocal && !hostZone()) return;
   const offset = isLocal ? offsetAt(time, false) : 0;
-  const field = FIELDS.indexOf(name.replace(/^[gs]et(UTC)?/, ""));
+  const field = FIELDS.indexOf(name.slice(isLocal ? "get".length : "getUTC".length));
   if (name === "getTimezoneOffset") return -Math.trunc(offset / 6e4);
   if (time !== time && name === "toISOString") throw new RangeError("Invalid Date");
   if (time !== time && name.startsWith("to")) return "Invalid Date";

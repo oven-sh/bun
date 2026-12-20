@@ -3199,6 +3199,22 @@ describe.concurrent("loading and callbacks", () => {
       },
       "false x\n",
     ],
+    [
+      "import() of a data: URL resolves before an immediate",
+      "node",
+      {
+        "main.cjs": `setTimeout(async () => {
+            let late = 0;
+            for (let i = 0; i < 20; i++) {
+              const immediate = setImmediate(() => late++);
+              await import("data:text/javascript," + i);
+              clearImmediate(immediate);
+            }
+            console.log("late " + late);
+          });`,
+      },
+      "late 0\n",
+    ],
   ];
   test.each(cases)("%s", async (_name, argv0, files, expected) => {
     using dir = tempDir("as-node-loading", files);

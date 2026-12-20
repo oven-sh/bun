@@ -27,6 +27,15 @@ const programs: Record<
       })();`,
     output: "undefined undefined undefined\nfunction\nfunction function\nfunction",
   },
+  "module.require() of a file that declares module and sets its own": {
+    file: "entry.cjs",
+    code: `
+      var module = module || {};
+      module.require = path => "own " + path;
+      console.log(module.require("./missing"));`,
+    output: "own ./missing",
+    runs: ["run"],
+  },
   "a function in a block below a catch parameter of its name": {
     code: `
       function test() {

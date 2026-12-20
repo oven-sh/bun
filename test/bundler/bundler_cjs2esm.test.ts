@@ -1911,6 +1911,18 @@ describe("bundler", () => {
         ownRequire: `var module = typeof module === "object" && module || {}; module.require = () => "b"; exports.a = module.require("./missing")`,
         ownRequireLater: `var module = typeof module === "object" && module || {}; function f() { return module.require("./missing") } module.require = () => "b"; exports.a = f()`,
         ownRequireInPattern: `if (module) {} else { var module = {} } function f() { return module.require("./missing") } [module["require"]] = [() => "b"]; exports.a = f()`,
+        ownRequireOfOr: `var module = module || {}; module.require = () => "b"; exports.a = module.require("./missing")`,
+        ownRequireByAssign: `var module = module || {}; Object.assign(module, { require: () => "b" }); exports.a = module.require("./missing")`,
+        ownRequireByAlias: `var module = typeof module === "object" && module || {}; const own = module; own.require = () => "b"; exports.a = module.require("./missing")`,
+        ownRequireByFunction: `if (module) {} else { var module = {} } ((it) => { it.require = function () { return this === module && "b" } })(module); exports.a = module.require("./missing")`,
+        ownRequireBeforeVar: `Object.defineProperty(module, "require", { value: () => "b" }); exports.a = module.require("./missing"); var module = {}`,
+        ownRequireOfPath: `var module = module || {}; Object.assign(module, { require(path) { return this === module && path } }); exports.a = module.require(globalThis.x ?? "b")`,
+        ownRequireOfChoice: `var module = module || {}; Object.assign(module, { require: path => path }); exports.a = module.require(globalThis.x ? "./missing" : "b")`,
+        ownRequireOfConstant: `const q = "require"; var module = { [q]: () => "b" }; exports.a = module[q]("./missing")`,
+        ownRequireByConstant: `const q = "require"; var module = module || {}; Object.assign(module, { [q]: () => "b" }); exports.a = module[q]("./missing")`,
+        // These pass `module` on, but nothing sets its `require`.
+        passedOn: `var module = module || {}; (it => it.exports)(module); exports.a = module.require("./b.cjs")`,
+        isMain: `var module = typeof module === "object" && module || {}; globalThis.x = require.main === module; delete globalThis.x; exports.a = module.require("./b.cjs")`,
         ownInField: `class A { x = module.require("./missing") } var module = { require: () => "b" }; exports.a = new A().x`,
         // These did not fail the build before either.
         missing: `var module = module || {}; exports.a = globalThis.x ? module.require("./missing") : "b"`,
@@ -1935,6 +1947,27 @@ describe("bundler", () => {
             .join("\n"),
         },
       });
+      // In a CommonJS bundle, the `module` of the entry point is that of Node.js, which has a `require`.
+      for (const [name, code, stdout] of [
+        ["Bundled", `var module = module || {}`, "b"],
+        ["SetLater", `var module = module || {}; const later = () => { module.require = () => "own" }`, "b"],
+        ["Set", `var module = module || {}; module.require = () => "own"`, "own"],
+        ["SetByAssign", `var module = module || {}; Object.assign(module, { require: () => "own" })`, "own"],
+        ["SetByAlias", `var module = module || {}; const it = module; it.require = () => "own"`, "own"],
+      ]) {
+        itBundled(`cjs2esm/RequireOfVarModuleInEntryPoint${name}-${format}${minify ? "-minify" : ""}`, {
+          files: {
+            "/entry.cjs": `${code}; console.log(module.require("./b.cjs"), typeof module.require(globalThis.x ?? "node:path").join)`,
+            "/b.cjs": `module.exports = "b"`,
+          },
+          format,
+          target: "bun",
+          minifySyntax: minify,
+          minifyIdentifiers: minify,
+          minifyWhitespace: minify,
+          run: { stdout: `${stdout} ${stdout === "b" ? "function" : "undefined"}` },
+        });
+      }
     }
   }
   // This was too deep for a function that calls itself for each operator. Running it would need too much memory.

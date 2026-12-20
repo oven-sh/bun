@@ -3,10 +3,12 @@
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
 use bun_ast::symbol::{Kind, follow_symbols};
-use bun_ast::{Expr, ExprData, Loc, OpCode, Range, Ref, Stmt, StmtData};
+use bun_ast::{E, Expr, ExprData, ExprNodeList, Loc, OpCode, Range, Ref, Stmt, StmtData};
+use bun_collections::VecExt as _;
 use bun_core::strings;
 
 use crate::p::P;
+use crate::parser::options::Format;
 
 impl<'a> P<'a, '_> {
     pub(crate) fn declare_exports_and_module(&mut self) {
@@ -97,31 +99,33 @@ impl<'a> P<'a, '_> {
             harmless > linked
         };
         let is_hidden = !has_only_harmless(false);
-        let require_hidden_from =
-            if !is_hidden || !self.options.bundle || self.reassignments.assigns_module_require {
-                Loc::EMPTY
-            } else if has_only_harmless(true) {
-                Loc { start: i32::MAX }
-            } else {
-                let keeps_module = |stmt: &&Stmt| match stmt.data {
-                    StmtData::SLocal(local) => local.decls.iter().all(|it| match it.binding.data {
-                        BData::BIdentifier(id) if is_module(id.r#ref) => {
-                            (it.value).is_none_or(|value| self.evaluates_to_module(value, true))
-                        }
-                        BData::BIdentifier(_) => true,
-                        _ => false,
-                    }),
-                    StmtData::SExpr(_)
-                    | StmtData::SFunction(_)
-                    | StmtData::SClass(_)
-                    | StmtData::SComment(_)
-                    | StmtData::SDirective(_)
-                    | StmtData::SEmpty(_) => true,
+        // There, each module has a `require` of its own, so that it has one does not tell whose it is.
+        let is_own_in_dev_server = self.reassignments.assigns_module_require
+            && self.options.output_format == Format::InternalBakeDev;
+        let require_hidden_from = if !self.options.bundle || is_own_in_dev_server {
+            Loc::EMPTY
+        } else if has_only_harmless(true) {
+            Loc { start: i32::MAX }
+        } else {
+            let keeps_module = |stmt: &&Stmt| match stmt.data {
+                StmtData::SLocal(local) => local.decls.iter().all(|it| match it.binding.data {
+                    BData::BIdentifier(id) if is_module(id.r#ref) => {
+                        (it.value).is_none_or(|value| self.evaluates_to_module(value, true))
+                    }
+                    BData::BIdentifier(_) => true,
                     _ => false,
-                };
-                let end = stmts.iter().take_while(keeps_module).count();
-                stmts.get(end).map_or(Loc::EMPTY, |it| it.loc)
+                }),
+                StmtData::SExpr(_)
+                | StmtData::SFunction(_)
+                | StmtData::SClass(_)
+                | StmtData::SComment(_)
+                | StmtData::SDirective(_)
+                | StmtData::SEmpty(_) => true,
+                _ => false,
             };
+            let end = stmts.iter().take_while(keeps_module).count();
+            stmts.get(end).map_or(Loc::EMPTY, |it| it.loc)
+        };
         self.is_module_hidden = is_hidden;
         self.module_require_hidden_from = require_hidden_from;
     }
@@ -133,7 +137,103 @@ impl<'a> P<'a, '_> {
         let runs_before = loc.start < end
             && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
             && self.field_init_class_bodies.is_empty();
-        self.is_module_hidden && end != i32::MAX && !runs_before
+        self.is_module_initialized && end != i32::MAX && !runs_before
+    }
+
+    /// Whether this can be "module.require" in a bundled file that gives its own `module` a value.
+    pub(crate) fn is_require_of_declared_module(&self, expr: Expr) -> bool {
+        self.options.bundle
+            && self.is_module_initialized
+            && match expr.data {
+                ExprData::EDot(e) => self.is_named_module(e.target),
+                // "module[q]" can become it when `q` is replaced by its value.
+                ExprData::EIndex(e) => self.is_named_module(e.target),
+                _ => false,
+            }
+    }
+
+    fn own_module_require(&mut self, loc: Loc) -> Expr {
+        self.record_usage(self.module_ref);
+        let require = E::Dot {
+            target: Expr::init_identifier(self.module_ref, loc),
+            name: b"require".as_slice().into(),
+            name_loc: loc,
+            ..Default::default()
+        };
+        self.new_expr(require, loc)
+    }
+
+    /// The `module` of a bundled file has no `require`. If there is one, the file or a function that it passed `module` to has set
+    /// it. The entry point of a CommonJS bundle has the `module` of Node.js, whose `require` is in the prototype.
+    fn has_own_module_require(&mut self, loc: Loc) -> Expr {
+        if self.options.output_format != Format::Cjs || !self.options.is_entry_point {
+            return self.own_module_require(loc);
+        }
+        self.record_usage(self.module_ref);
+        let has_own_property = E::Dot {
+            target: Expr::init_identifier(self.module_ref, loc),
+            name: b"hasOwnProperty".as_slice().into(),
+            name_loc: loc,
+            ..Default::default()
+        };
+        let name = E::String {
+            data: b"require".as_slice().into(),
+            ..Default::default()
+        };
+        let call = E::Call {
+            target: self.new_expr(has_own_property, loc),
+            args: ExprNodeList::init_one(self.new_expr(name, loc)),
+            ..Default::default()
+        };
+        self.new_expr(call, loc)
+    }
+
+    /// "module.require ? module.require(path) : require(path)", for a path that is bundled.
+    pub(crate) fn prefer_own_module_require(
+        &mut self,
+        path: Expr,
+        bundled: Expr,
+        loc: Loc,
+    ) -> Expr {
+        let test = self.has_own_module_require(loc);
+        let own = E::Call {
+            target: self.own_module_require(loc),
+            args: ExprNodeList::init_one(path),
+            ..Default::default()
+        };
+        let yes = self.new_expr(own, loc);
+        self.new_expr(
+            E::If {
+                test,
+                yes,
+                no: bundled,
+            },
+            loc,
+        )
+    }
+
+    /// "(module.require ? module.require : require).call(module, ...args)", for a path that is only known at run time.
+    pub(crate) fn call_own_module_require_or(&mut self, require: Expr, args: &[Expr]) -> E::Call {
+        let loc = require.loc;
+        let either = E::If {
+            test: self.has_own_module_require(loc),
+            yes: self.own_module_require(loc),
+            no: require,
+        };
+        let call = E::Dot {
+            target: self.new_expr(either, loc),
+            name: b"call".as_slice().into(),
+            name_loc: loc,
+            ..Default::default()
+        };
+        self.record_usage(self.module_ref);
+        let mut all = vec![Expr::init_identifier(self.module_ref, loc)];
+        all.extend_from_slice(args);
+        E::Call {
+            target: self.new_expr(call, loc),
+            args: ExprNodeList::from_slice(&all),
+            ..Default::default()
+        }
     }
 
     pub(crate) fn is_named_module(&self, expr: Expr) -> bool {

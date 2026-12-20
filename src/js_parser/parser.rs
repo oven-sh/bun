@@ -721,6 +721,7 @@ pub(crate) enum Consumer {
 pub struct TransposeState {
     pub(crate) consumer: Consumer,
     pub(crate) was_aliased_require: bool,
+    pub(crate) may_be_own_module_require: bool,
     pub(crate) loc: bun_ast::Loc,
     pub(crate) import_options: Expr,
     pub(crate) import_phase: bun_ast::ImportPhase,
@@ -731,6 +732,7 @@ impl Default for TransposeState {
         Self {
             consumer: Consumer::Other,
             was_aliased_require: false,
+            may_be_own_module_require: false,
             loc: bun_ast::Loc::EMPTY,
             import_options: Expr::EMPTY,
             import_phase: bun_ast::ImportPhase::Evaluation,

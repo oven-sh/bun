@@ -1591,8 +1591,9 @@ impl<'a> P<'a, '_> {
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
         // "var module = module || {}" is for a file that also runs where `module.require` does not exist.
         // It can check for that, so a path that is not found is left to run time.
-        let was_aliased_require =
-            p.options.bundle && p.is_module_initialized && !target_was_identifier_before_visit;
+        let is_require_of_declared_module = p.is_require_of_declared_module(e_.target);
+        let may_be_own_module_require = is_require_of_declared_module
+            && p.options.output_format != crate::parser::options::Format::InternalBakeDev;
         let call = &mut *e_;
         let mut target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
         end_substituted_optional_chain(&mut call.optional_chain, &call.target, &mut target_out);
@@ -1908,7 +1909,8 @@ impl<'a> P<'a, '_> {
                         Data::EString(..) if used_as.is_initializer() => Consumer::Declaration,
                         _ => Consumer::Other,
                     },
-                    was_aliased_require,
+                    was_aliased_require: is_require_of_declared_module,
+                    may_be_own_module_require,
                     loc: expr.loc,
                     ..Default::default()
                 };
@@ -1954,6 +1956,12 @@ impl<'a> P<'a, '_> {
 
             if p.options.features.allow_runtime {
                 p.record_usage_of_runtime_require();
+            }
+
+            if may_be_own_module_require {
+                let call = p.call_own_module_require_or(e_.target, e_.args.slice());
+                e_.target = call.target;
+                e_.args = call.args;
             }
 
             return;

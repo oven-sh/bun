@@ -334,7 +334,7 @@ pub struct P<'a, 'log> {
     pub(crate) is_module_hidden: bool,
     /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
     pub(crate) is_module_initialized: bool,
-    /// In a bundle, where `is_module_hidden` begins to hold for `module.require`.
+    /// If `is_module_initialized`, where `module.require` can begin to be another than that of the wrapper.
     pub(crate) module_require_hidden_from: bun_ast::Loc,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
@@ -1696,6 +1696,16 @@ impl<'a> P<'a, '_> {
         }
 
         match arg.data {
+            js_ast::ExprData::EString(_)
+                if state.may_be_own_module_require && !self.is_control_flow_dead =>
+            {
+                let without_own = TransposeState {
+                    may_be_own_module_require: false,
+                    ..*state
+                };
+                let bundled = self.transpose_require(arg, &without_own);
+                self.prefer_own_module_require(arg, bundled, state.loc)
+            }
             js_ast::ExprData::EString(mut str_) => {
                 // Ignore calls to require() if the control flow is provably dead here.
                 // We don't want to spend time scanning the required files if they will
@@ -1826,6 +1836,11 @@ impl<'a> P<'a, '_> {
             _ => {
                 self.check_dynamic_specifier(arg, arg.loc, "require()");
                 self.record_usage_of_runtime_require();
+                if state.may_be_own_module_require {
+                    let require = self.value_for_require(arg.loc);
+                    let call = self.call_own_module_require_or(require, &[arg]);
+                    return self.new_expr(call, arg.loc);
+                }
                 self.new_expr(
                     E::Call {
                         target: self.value_for_require(arg.loc),

@@ -12,6 +12,7 @@ import { addMember, noteMembers, type Member, type Members } from "./members";
 import { nameOfArray } from "./numbers";
 import { positionOfId, type Callee } from "./outline";
 import type { Counts } from "./profile";
+import { isTailPlace } from "./tails";
 import type { Description } from "./worker";
 
 /** Of a function. It has to survive JSON, and so has the "x" of an instruction that is no link. */
@@ -23,6 +24,7 @@ export interface Label {
   /** It never looks at its closure. */
   ignoresSelf: boolean;
   makesCalls: boolean;
+  makesTailCalls: boolean;
   /** Of its source. */
   size: number;
 }
@@ -65,7 +67,16 @@ export function newShelf(hasMembers = false) {
     const callee = !fn.classNode && isFunction(fn.node) ? calleeOf(fn) : undefined;
     const ignoresSelf = !!callee && !uses[lowering.self];
     const makesCalls = blocks.some(b => b.instrs.some(i => i.op === "call" || i.op === "new"));
-    words[at++] = addJSON({ name, description, callee, ignoresSelf, makesCalls, size: fn.node.end - fn.node.start });
+    const makesTailCalls = blocks.some(b => b.instrs.some(i => i.op === "call" && isTailPlace(places[i.site])));
+    words[at++] = addJSON({
+      name,
+      description,
+      callee,
+      ignoresSelf,
+      makesCalls,
+      makesTailCalls,
+      size: fn.node.end - fn.node.start,
+    });
     const scans = [];
     for (const b of blocks)
       if (b.scan?.blocks[0] === b)

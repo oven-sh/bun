@@ -6,6 +6,7 @@ import { EXOTIC, INFO, IRREGULAR, KIND, nameAfter, TAG } from "../open/image";
 import { FUNCTIONS, RUNTIME, sanitized, SHORTCUTS } from "../runtime";
 import { HIDDEN, type Node } from "../scope";
 import { reversePostorder, type RegInstr } from "../ssa";
+import { DEEP } from "../tails";
 import { BITWISE, TYPEOF } from "../types";
 import {
   annotations,
@@ -66,7 +67,7 @@ import { CAPTURES, HOLE, idOf, Link } from "./lower";
 import { SEVERAL, type Member } from "./members";
 import { casesFrom, INDEX, mathCalledBy, nameOfArray, numbersOf, SHORT, type Views } from "./numbers";
 import { CARDS, CONTENTS, LAYOUTS, optimize, RECHECK } from "./optimize";
-import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, RESUME, type Callee } from "./outline";
+import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, positionOfId, RESUME, type Callee } from "./outline";
 import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
 import { guessed, guessedAs, guessedWith, guessedWithKeys, isWholeLiteral, mayBePacked } from "./packing";
 import {
@@ -98,6 +99,7 @@ import {
 import { fieldsOf, findScalars, isCopy, isLiteral, keyReadBy, keysOf, returnsLiteral, type Key } from "./scalars";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
+import { areTailCalls, markFalseTailCalls } from "./tails";
 
 import { commonKinds, SEEN } from "./seen";
 
@@ -142,7 +144,16 @@ export interface Surroundings {
   otherFunction(id: number): Flow | undefined;
   /** Only without a profile. */
   memberOf(key: string): Member | undefined;
-  sourceOf(id: number): { callee?: Callee; ignoresSelf: boolean; makesCalls: boolean; classNode: boolean } | undefined;
+  sourceOf(id: number):
+    | {
+        callee?: Callee;
+        ignoresSelf: boolean;
+        makesCalls: boolean;
+        makesTailCalls: boolean;
+        size: number;
+        classNode: boolean;
+      }
+    | undefined;
   planOf(id: number, depth: Depth): Plan;
   /** The id of a copy that makes its result in the region, or the same one. */
   variantOf(id: number, depth: Depth): number;
@@ -486,6 +497,7 @@ export class PartEmitter {
       for (let n = check; !this.lines[n].startsWith("Branch"); n++) this.lines[n] = "Const w 0";
     // As `listSlot` of lir.ts.
     if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch} 1`;
+    if (!flow.lowering.part.sealed) markFalseTailCalls(this.lines, this.frames);
     if (RECHECK) (this.frames.push(this.frames[0]), this.calls.push(2 * this.#group), this.notes.push(undefined));
   }
   /** One for the audit, and one for BUN_STATIC_RECHECK. Neither does any harm if the first argument is an object. */
@@ -3116,8 +3128,30 @@ export class PartEmitter {
     const call = target ? this.#op("Add", this.#op("Shl", this.#as(target, "V"), this.#word(32)), count) : count;
     this.#store(call, this.#state("call"), 0, CONTENTS);
   }
+  /** For a call, `second` is "this". For "new", it is the target. */
+  #callAny(op: string, f: Value, second: Value, args: Value[]) {
+    return this.#stub(args.length > 4 ? (this.#announce(args), op) : op + args.length, f, second, ...args.slice(0, 4));
+  }
+  /**
+   * As any cycle, a ring of tail calls has one of a function that is no earlier in the source.
+   * That may be a closure in the frame of its caller, which has to stay. So the way back from that counts too.
+   */
+  #mayCloseRing(id: number) {
+    if (this.flow.lowering.part.sealed || !areTailCalls(this.#frames)) return false;
+    if (id < FIRST_FUNCTION) return !id || id === STUBS.get("function_call")!.id;
+    const callee = this.around.sourceOf(id);
+    return !!callee?.makesTailCalls && positionOfId(id) + callee.size >= positionOfId(parseInt(this.#id));
+  }
   /** Calls a function with no more than it looks at. Without an id, it may be any. */
   #enter(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
+    if (!this.#mayCloseRing(id)) return this.#enterDirectly(id, f, self, args, known);
+    const directly = (need: Need) => {
+      need(this.#not(this.#op("Below", this.#line("Frame"), this.#int(DEEP))));
+      return this.#enterDirectly(id, f, self, args, known);
+    };
+    return this.#either("i", directly, () => this.#callAny("call", f, self, args));
+  }
+  #enterDirectly(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
     if (id >= FIRST_FUNCTION && this.#isWarm) known ??= this.around.sourceOf(id)?.callee;
     const address = id ? [] : [this.#field(this.#field(this.#as(f, "V"), 20), INFO.direct)];
     const given = known && known.params >= 0 ? padded(args, known.params) : (this.#announce(args), padded(args));
@@ -3152,8 +3186,7 @@ export class PartEmitter {
       return this.#made(this.#stub("call", f, self, ...args.slice(0, 4)));
     }
     const directly = (name?: string) => this.#enter(name ? STUBS.get(this.#maker(name))!.id : 0, f, self, args);
-    const slowly = () =>
-      this.#stub(args.length > 4 ? (this.#announce(args), i.op) : i.op + args.length, f, second, ...args.slice(0, 4));
+    const slowly = () => this.#callAny(i.op, f, second, args);
     const callee = f.known ?? this.flow.proofs?.known[i.args[0]];
     const only = !i.x.known && !f.lent && !this.around.records && onlyFunction(callee);
     const source = typeof only === "number" && this.around.sourceOf(only);

@@ -91,17 +91,19 @@ bun cli.ts app.ts -o app --profile app.profile
 - A recording only fits the bundle and the runtime that it was made with. It keeps up to 128 runs apart, and their order does not matter.
 - After 2 to 30 seconds of mostly waiting, a program whose heap has grown collects, moves its objects together, compresses its long strings and gives free memory back. It also compresses old long strings while it works, and expands those that it reads much. A job that expands many at once holds both forms until the next full collection, so its peak is higher by their compressed size (at most 32 MB, unless the program has rested).
 - A constant of a module, such as a literal, a `Set` or a pattern, may be made at its first use. It then sees a constructor that reflection has replaced, and a bad pattern that is put together from constants throws there.
-- A stack trace does not show a name that a closure is given at run time, and lacks a few built-ins, such as a generator's `next`. A tail call uses stack, so a few hundred thousand to a few million in a row throw a `RangeError`, depending on the size of the frames.
+- A stack trace does not show a name that a closure is given at run time, and lacks a few built-ins, such as a generator's `next`. A few columns differ.
 - The error for a method of `undefined` or `null` may have the place of the call, not that of the receiver.
 - The `BigIntStats` of a synchronous call has another constructor than that of an asynchronous one.
-- A getter that runs before the program's first call sees top-level constants that are not yet declared.
+- A getter of a class that is read on its `prototype` before the program's first call sees top-level constants that are not yet declared.
+- The error for a private method of the wrong object is worded as for a field.
+- What a function that runs once has in its captured variables is not freed, unless that function gives one of them to a `WeakRef` or a `FinalizationRegistry`.
 - The members of the namespace of a built-in module are accessors until they are read.
 - A named import of a built-in accessor is read at its first use, so it sees a store through a computed key.
 - A replaced `RegExp.prototype.test` or `exec` may get the same object from each evaluation of a literal. What inherits from a frozen pattern can get its own `lastIndex`.
 - The system library and `with` call a replaced iterator of arrays, and `with` a replaced `call`.
 - `delete globalThis.Map` has no effect. With `--without system`, the namespace of `path` lacks a key.
 - `instanceof` may use the own `prototype` of a bound function, and a spread misses a key that one of its getters makes enumerable.
-- With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call keeps the arguments of its caller.
+- With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call keeps the arguments of its caller and uses stack, so a few hundred thousand to a few million in a row throw a `RangeError`.
 - The limits are 128 MB of data and 216 MB of machine code. A build that records has more code.
 
 Such a program has [the system library](DESIGN.md#the-system-library), so files, child processes, signals, terminals, sockets, TLS clients, `node:http`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
@@ -555,7 +557,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - `JSON.parse` of a text that is nested a million deep, and a match of a pattern with more than 2,048 groups, throw a `RangeError`.
 - The segments of `Intl.Segmenter` are the same objects each time they are iterated, so a change to one stays.
 - Tail calls in a function that can never return use stack, so about a million in a row throw a `RangeError`.
-- **Stack traces** have the original files, lines and names. Taking one apart makes a program open, and a closed one has no async frames. An error is printed without an excerpt of its source.
+- **Stack traces** have the original files, lines and names. Taking one apart keeps a program from being closed, and a closed one has no async frames. An error is printed without an excerpt of its source.
   Frames of some built-ins are missing, and the column may differ in a report, or for an implicit operation such as a conversion.
 - **The text of a function** is as the bundler prints it, with the original names of its variables.
 - An error message quotes the source as the bundler has printed it. One that the engine makes may quote the bridge.

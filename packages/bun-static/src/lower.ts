@@ -100,8 +100,8 @@ function coercesThis(fn: Fn) {
   const first = fn.isSloppy && fn.parent && !fn.prelude && implicitVar(fn, "this")?.refs[0]?.node.parent;
   return !!first && !(first.operator === "instanceof" && first.right.v);
 }
-function isSloppyFunction({ v, isCallee }: Node) {
-  const node: Node = v?.kind === "self" ? v.fn.node : !v?.reassigned && v?.value;
+function isSloppyFunction({ v, isCallee }: Node, lowering: Lowering) {
+  const node: Node = v?.kind === "self" ? v.fn.node : v && lowering.keepsFunction(v) && v.value;
   return isCallee || (!!node && node.fn.isSloppy && /^Function/.test(node.type) && !node.async && !node.generator);
 }
 /** Whether a method looks like a part of a constructor. */
@@ -700,6 +700,9 @@ export class Lowering {
   newCell(v: Var, key: string, value: Reg) {
     this.move(this.reg(v), this.emit("cell", [value], { v, keys: [key] }));
   }
+  keepsFunction(v: Var) {
+    return !v.reassigned;
+  }
   scoped(scope: Scope | undefined, body: () => void) {
     if (!scope) return body();
     this.scopes.push(scope);
@@ -1101,9 +1104,7 @@ export class Lowering {
   }
   /** Whether it is `await import()` of a built-in module, only for members that the module itself has too. */
   importsMembers({ source, options, parent: awaited }: Node) {
-    // A part has no modules during the build.
-    if (options || awaited.type !== "AwaitExpression" || !this.snapshot.realm.__module || !isMostlyStatic(source.value))
-      return false;
+    if (options || awaited.type !== "AwaitExpression" || !isMostlyStatic(source.value)) return false;
     const isNamed = (n: Node, key?: Node) =>
       !n.computed && Object.hasOwn(require(source.value), key?.name) && key!.name !== "default";
     const isRead = (n: Node) =>
@@ -1232,6 +1233,8 @@ export class Lowering {
         ? given[0].v !== all && (callee.object.name !== "Reflect" || given[1]?.v !== all)
         : callee.property?.name === "call"
           ? given[0].v === all &&
+            // A callback gets the list after the index.
+            !(given[1]?.params?.length > (/reduce/i.test(callee.object.property?.name) ? 3 : 2)) &&
             /sp?lice|shift|pop|push|join|map|each|reduce|filter|index|some|every/i.test(
               (callee.object.property ?? callee.object).name,
             )
@@ -2240,7 +2243,7 @@ export class Lowering {
           return this.const(this.snapshot.realm.__module);
         if (n.isCallee && n.object.v.kind === "arguments") return this.callee();
         // As in AOT.
-        if (!n.computed && /^(caller|arguments)$/.test(n.property.name) && isSloppyFunction(n.object))
+        if (!n.computed && /^(caller|arguments)$/.test(n.property.name) && isSloppyFunction(n.object, this))
           return this.const(null);
         if (n.object.type === "Super") return this.superMember(n);
         const list = this.lists.get(n.object.v);

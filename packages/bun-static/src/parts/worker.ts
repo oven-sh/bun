@@ -8,7 +8,7 @@ import { forgetSites } from "../lower";
 import { isConstructor, isMethod } from "../open/lower";
 import { lastUpTo } from "../origins";
 import { statementsOf } from "../parse";
-import { awaits, functions, isClass, resolve, useNames, type Fn, type Node } from "../scope";
+import { awaits, functions, isClass, prefixOfName, resolve, useNames, type Fn, type Node } from "../scope";
 import { OWN_BODY, SYSTEM_BODY, SYSTEM_PREFIX } from "../system";
 import { giveWay, textOfError } from "../tools";
 import { annotations, TYPES, useAnnotations } from "./annotations";
@@ -232,8 +232,7 @@ function describe(flow: Flow) {
     turn: profile?.turnOf(idOf(fn)) ?? 0,
     named: profile?.namedGroupOf(idOf(fn)) ?? UNUSED,
   };
-  const prefix = (isMember && /^[gs]et$/.test(parent.kind) ? `${parent.kind} ` : "") + (parent?.key?.slot ? "#" : "");
-  return { description, name: fn.node.shownName ?? prefix + fn.name };
+  return { description, name: fn.node.shownName ?? prefixOfName(fn.classNode ?? fn.node) + fn.name };
 }
 
 function load(start: number, end: number) {
@@ -344,7 +343,10 @@ function takeFlow(id: number) {
 /** Functions of any part, for inlining. */
 const others = new Map<
   number,
-  | { fn: Pick<Label, "callee" | "size" | "ignoresSelf" | "makesCalls"> & { classNode: boolean }; flow?: Flow }
+  | {
+      fn: Pick<Label, "callee" | "size" | "ignoresSelf" | "makesCalls" | "makesTailCalls"> & { classNode: boolean };
+      flow?: Flow;
+    }
   | undefined
 >();
 function consult(id: number) {
@@ -356,6 +358,7 @@ function consult(id: number) {
           callee: label.callee,
           ignoresSelf: label.ignoresSelf,
           makesCalls: label.makesCalls,
+          makesTailCalls: label.makesTailCalls,
           size: label.size,
           classNode: label.description.constructs === 1,
         },

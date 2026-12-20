@@ -2,7 +2,7 @@
 
 import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { FrameTable, linkProcedures, SHORTCUT_FRAMES } from "../frames";
+import { FrameTable, linkProcedures, NO_TAIL_CALL, SHORTCUT_FRAMES } from "../frames";
 import { Address, hashOf, HOLE } from "../image";
 import { ACCESSOR, IMMORTAL, INFO, KIND, LAZY, PERMANENT, READ_ONLY, ShapedImage, TAG, UNLISTED } from "../open/image";
 import type { Origins } from "../origins";
@@ -49,6 +49,7 @@ import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
 import { FIRST_PIECE } from "./split";
 import { wordsOfStores } from "./stores";
+import { isTailPlace } from "./tails";
 import type { Description, Withdrawal } from "./worker";
 
 /** The name of a longer string is rarely a key. */
@@ -924,11 +925,18 @@ export class Linker {
     }
     function addFrames(n: number) {
       const [{ pieces, frames }, known] = [assembled[partOf[n]], functions[partOf[n]]];
+      // The last addresses with a tail call, and with another frame that is left out. What remains of both is no tail call.
+      let [tail, cut] = [0, 0];
       for (let frame = pieces[rows[n] + FRAMES], end = pieces[rows[n] + COLUMNS + FRAMES]; frame < end; frame += 3) {
         const [address, number] = [RUNTIME.CODE + starts[n] + frames[frame], frames[frame + 1]];
         const owner = number >= FIRST_FUNCTION && known[number - FIRST_FUNCTION]?.owner;
-        if (owner) traces.addFrame(address, owner, frames[frame + 2]);
-        else if (number < FIRST_FUNCTION) traces.addFrame(address, ...SHORTCUT_FRAMES[number - 1]);
+        const isAdded = owner
+          ? traces.addFrame(address, owner, frames[frame + 2])
+          : number < FIRST_FUNCTION && traces.addFrame(address, ...SHORTCUT_FRAMES[number - 1]);
+        if (isTailPlace(frames[frame + 2])) tail = address;
+        else if (isAdded) continue;
+        else cut = address;
+        if (tail === cut) traces.addFrame(address, ...SHORTCUT_FRAMES[NO_TAIL_CALL - 1]);
       }
     }
     this.#frames = async () => {

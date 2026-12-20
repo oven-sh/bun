@@ -186,7 +186,9 @@ const SPELLINGS = {
   commonJSEntry: new RegExp(RegExp.escape(COMMON_JS_ENTRY)),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
-/** Only an open program that is not in parts has these. A large one spells too much. */
+/** In characters. */
+export const SMALL_SOURCE = 1.5e6;
+/** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
 const SMALL_SPELLINGS = {
   timeLimits: /^(?=[^]*"(node:)?vm")[^]*\b(timeout|breakOnSigint)( ?[:,}])/,
   entersContext: /\.enterWith\(/,
@@ -743,13 +745,21 @@ export class Snapshot {
   get text() {
     return this.parts?.text ?? new ProgramText(this.source);
   }
+  /** A large program in parts spells too much for some guesses. */
+  get isSmall() {
+    return !this.parts || this.text.own.source.length <= SMALL_SOURCE;
+  }
+  /** What those guesses go by. It is without the system library. */
+  get smallSource() {
+    return this.isSmall ? this.text.own.source : "";
+  }
   get words() {
     return (this.#words ??= (this.parts?.words ?? new Set(this.source.match(/[\w$]+/g))).add("__later"));
   }
   #pieces?: { starts: string[]; ends: string[]; joined: Set<string> };
   /** Whether the program may put this name together, or has it inside one such as `ArrayPrototypeMap`. */
   mayAssemble(name: string) {
-    const all = (pattern: RegExp) => [...new Set(this.parts ? [] : this.source.match(pattern))];
+    const all = (pattern: RegExp) => [...new Set(this.smallSource.match(pattern))];
     const { starts, ends, joined } = (this.#pieces ??= {
       starts: all(/(?<=")[a-zA-Z]\w+(?=" \+)|(?<=`)[a-zA-Z]\w+(?=\$\{)/g),
       ends: all(/(?<=\+ ")\w{3,}(?=")|(?<=\})\w{3,}(?=`)/g),
@@ -948,8 +958,9 @@ export class Snapshot {
     let overrides: Record<string, object> = {};
     let homes = new Map<unknown, string>();
     const standIns = new Map<unknown, object>();
-    const changedByText =
-      this.open && !this.parts ? [...this.source.matchAll(CHANGES_MODULE)].map(([, a, b]) => a ?? b) : [];
+    const changedByText = this.open ? [...this.smallSource.matchAll(CHANGES_MODULE)].map(([, a, b]) => a ?? b) : [];
+    // With the system library, that supplies them when they are read.
+    const copiesLazyMembers = !this.parts?.hasSystem;
     // Has the names of a host object's members, so that feature tests work, but none of its data.
     const mirror = (real: any, path: string, into?: object): object => {
       path = homes.get(real) ?? path;
@@ -997,7 +1008,7 @@ export class Snapshot {
           counterparts.get(parent) ?? (this.builtins.has(parent) ? parent : mirror(parent, `${path}.__proto__`)),
         );
       // Packages read it while they initialize.
-      if (real === crypto && this.words.has("subtle") && !this.parts && !this.source.includes("rypto.subtle = "))
+      if (real === crypto && this.words.has("subtle") && copiesLazyMembers && !this.text.has("rypto.subtle = "))
         Object.defineProperty(out, "subtle", { value: mirror(crypto.subtle, "crypto.subtle"), configurable: true });
       const base = callable && Object.getPrototypeOf(real);
       if (base?.prototype && !counterparts.has(base.prototype) && !this.builtins.has(base.prototype))
@@ -1036,7 +1047,7 @@ export class Snapshot {
             /^node:([\w/]+|events\.prototype)$/.test(path) && o === real && Object.getOwnPropertyDescriptor(o, key),
             this.words.has(key as string),
           ];
-          if (key === Symbol.toStringTag && typeof value === "string" && !this.parts) {
+          if (key === Symbol.toStringTag && typeof value === "string" && copiesLazyMembers) {
             Object.defineProperty(out, key, { value, configurable: true });
             continue;
           }
@@ -1045,9 +1056,9 @@ export class Snapshot {
             own &&
             own.get &&
             (isSpelled || path === "node:assert") &&
-            !this.parts &&
+            copiesLazyMembers &&
             /^[A-Z][a-z]|^TLS/.test(String(key)) &&
-            !this.source.includes(`, "${String(key)}")`)
+            !this.text.has(`, "${String(key)}")`)
           )
             value = real[key];
           if (
@@ -1060,7 +1071,7 @@ export class Snapshot {
             Object.defineProperty(out, key, own);
             continue;
           }
-          if (CONSTANTS.test(name) || (isSpelled && !this.parts && SPELLED_CONSTANTS.test(name))) {
+          if (CONSTANTS.test(name) || (isSpelled && copiesLazyMembers && SPELLED_CONSTANTS.test(name))) {
             out[key] = realm.JSON.parse(
               JSON.stringify(real[key], (_, x) => (x === Infinity ? (JSON as any).rawJSON("1e999") : x)),
             );
@@ -1117,8 +1128,11 @@ export class Snapshot {
       __mentions: (this.#mentions ??= Object.fromEntries(
         Object.entries({ ...SPELLINGS, ...SMALL_SPELLINGS }).map(([what, pattern]) => [
           what,
-          (what in SPELLINGS || (this.open && !this.parts)) &&
-            (typeof pattern === "function" ? pattern(this.text) : this.text.has(pattern)),
+          typeof pattern === "function"
+            ? pattern(this.text)
+            : what in SPELLINGS
+              ? this.text.has(pattern)
+              : this.open && !this.parts?.hasSystem && pattern.test(this.smallSource),
         ]),
       )),
       __inspects: (native: unknown, ...positions: number[]) => (this.closure(native)!.inspects = positions),

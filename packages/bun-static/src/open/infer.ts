@@ -114,14 +114,16 @@ export class OpenInference extends Inference {
     const { realm } = snapshot;
     this.isCoarse = coarse || snapshot.source.length > FINE_SOURCE;
     this.#iterators = new Set(snapshot.prelude("UNNAMED_PROTOTYPES"));
-    if (!snapshot.parts && evaluates(snapshot.text))
+    if (snapshot.isSmall && evaluates(snapshot.text.own))
       this.#changedByText = new Set(
-        snapshot.source
+        snapshot.smallSource
           .matchAll(/\b(\w+)(?:\.prototype)?\.(\w+) *=[^=]/g)
           .flatMap(([, root, key]) => (root in realm ? [key] : [])),
       ).union(
         new Set(
-          [DEFINED_IN_TEXT, DELETED_IN_TEXT].flatMap(p => Array.from(snapshot.source.matchAll(p), ([, key]) => key)),
+          [DEFINED_IN_TEXT, DELETED_IN_TEXT].flatMap(p =>
+            Array.from(snapshot.smallSource.matchAll(p), ([, key]) => key),
+          ),
         ),
       );
     if (snapshot.text.has(HIDDEN)) throw new Error(`unsupported: a name that begins with ${HIDDEN}`);

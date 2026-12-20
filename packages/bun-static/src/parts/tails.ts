@@ -1,0 +1,36 @@
+// Tail calls in parts, which go through a loop as those of ../tails.ts do. The runtime's functions for calls check the stack anyway,
+// and static_tier/tails.h takes over once that is deep. So a direct call that may close a ring of tail calls leaves it to them too.
+
+import { NO_TAIL_CALL } from "../frames";
+import { ACTIONS, TAIL_CALL } from "../places";
+
+export const isTailPlace = (place: number) => place % ACTIONS === TAIL_CALL;
+/** Takes a function and a place in it, and so on for what is inlined there. */
+export const areTailCalls = (frames: number[]) =>
+  frames.length > 0 && frames.every((place, n) => n % 2 === 0 || isTailPlace(place));
+
+/** Whether nothing but copies and jumps is between a line and the return of its value. */
+function isReturned(lines: string[], from: number, blocks: Map<string, number>) {
+  const [values, variables, seen] = [new Set([from]), new Set<string>(), new Set<string>()];
+  for (let n = from + 1; ; n++) {
+    const [op, a, b] = lines[n].split(" ", 3);
+    if (op === "Set") values.has(+a) ? variables.add(b) : variables.delete(b);
+    else if (op === "Get" && variables.has(b)) values.add(n);
+    else if (op === "Jump" && seen.size < seen.add(a).size) n = blocks.get(`Block ${a}`)!;
+    else if (op !== "Get" && op !== "Const" && op !== "Mark") return op === "Return" && values.has(+a);
+  }
+}
+
+/**
+ * The loop finds tail calls by their frames, and returns through them before it has their results.
+ * So an invocation that is only a step of such a call gets another frame.
+ */
+export function markFalseTailCalls(lines: string[], frames: number[][]) {
+  if (!frames.some(areTailCalls)) return;
+  const blocks = new Map<string, number>();
+  lines.forEach((line, n) => line.startsWith("Block") && blocks.set(line, n));
+  lines.forEach((line, n) => {
+    const note = line.startsWith("Invoke") ? +line.split(" ", 4)[3] : 0;
+    if (areTailCalls(frames[note]) && !isReturned(lines, n, blocks)) frames[note] = [...frames[note], NO_TAIL_CALL, 0];
+  });
+}

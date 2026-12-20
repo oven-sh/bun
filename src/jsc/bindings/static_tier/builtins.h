@@ -53,17 +53,24 @@ INLINE B same_value_zero(V a, V b) { return a == b || part_seq(a, b) || (V_is_nu
 
 // Functions
 
+#include "tails.h"
 SHORTCUT(function_call) {
   NEED(is_callable(self) && state.call);
   V fifth = --state.call >= 4 ? UNTYPED(V, ++state.arguments + 3) : 0;
   TAIL DIRECT(self)(self, a, b, c, d, fifth);
 }
-template<B is_method, B is_long = false> static V apply_to(SIX) {
+// A long list is rare, and so is a deep stack.
+template<B is_method, B is_rare = false> static V apply_to(SIX) {
+  if (!is_rare && is_stack_deep()) TAIL apply_to<is_method, true>(f, self, a, b, c, d);
   V callee = is_method ? self : a, list = is_method ? b : c;
-  NEED(can_call(callee) && is_tagged(list, ARRAY_TAG, ARGUMENTS_TAG) && !list_flags(V_P(list)));
+  NEED(is_rare ? can_call(callee) : is_callable(callee));
+  B is_list = is_tagged(list, ARRAY_TAG, ARGUMENTS_TAG) && !list_flags(V_P(list));
+  if (is_rare && is_stack_deep() && (is_list ? LEN(list) < 1024 : is_method && list < 2) && may_loop(OWN_FRAME, callee, is_method ? a : b))
+    TAIL counted<tail_apply_counted>(callee, is_method ? a : b, list, 0ul, 0ul, 0ul);
+  NEED(is_list);
   // Code of a part reads its arguments before anything can change them.
   if (LEN(list) > 4) {
-    if constexpr (is_long) {
+    if constexpr (is_rare) {
       // The prelude would copy the list twice before it refuses.
       refuses_arguments(LEN(list));
       PROPAGATE;
@@ -72,7 +79,7 @@ template<B is_method, B is_long = false> static V apply_to(SIX) {
     u64 holes = 0;
     for (u64 n = 0, length = LEN(list); n < length; n++) holes += ELEMENT(list, n) == HOLE;
     NEED(!holes);
-    if constexpr (is_long) {
+    if constexpr (is_rare) {
       V result = call_on_many(callee, is_method ? a : b, list, 0);
       keep(list);
       PROPAGATE;

@@ -4,7 +4,7 @@ export class ProgramText {
   #answers = new Map<string, unknown>();
   #own?: ProgramText;
   constructor(
-    private source: string,
+    readonly source: string,
     private systemEnd = 0,
   ) {}
   /** Without the system library. */

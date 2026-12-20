@@ -49,8 +49,9 @@ export function spelledPrelude(program: ProgramText, hasSystem: boolean) {
     .sort()
     .map(name => {
       const text = readFileSync(join(SPELLED, name), "utf8");
-      const [, unless, pattern] = /^\/\/ Spelled(, without the system library)?: (.*)/m.exec(text)!;
-      return !(unless && hasSystem) && program.has(new RegExp(pattern))
+      const [, unless, isOwn, pattern] =
+        /^\/\/ Spelled(, without the system library)?( by the program itself)?: (.*)/m.exec(text)!;
+      return !(unless && hasSystem) && (isOwn ? program.own : program).has(new RegExp(pattern))
         ? `\n{\n${text.replace(INCLUDE, (_, id) => included(id))}}\n`
         : "";
     })
@@ -110,6 +111,7 @@ export function homesOfOverrides(paths: string[]) {
 
 const COMPILED_MODULES =
   /(?<![\w$]|(?<!\.\.)\.)(?:__module|__require|process\.getBuiltinModule)\("(?:node:)?(stream|stream\/promises|querystring|url|zlib)"\)/g;
+export const isCompiledWithProgram = (id: string) => `__module("${id}")`.search(COMPILED_MODULES) >= 0;
 /** Code that drives a stream of node:zlib through its internals would take a trip to the engine for each field. */
 const DRIVES_CODECS = /\b_processChunk\b|\b_handle\.writeSync\b/;
 /** runtime/modules.cjs stands for the other internal modules. */

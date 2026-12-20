@@ -81,6 +81,9 @@ await showLater(outer);
 await showLater(async function all() {
   await Promise.all([outer()]);
 });
+await showLater(async function allSettled() {
+  throw ((await Promise.allSettled([outer()]))[0] as PromiseRejectedResult).reason;
+});
 await showLater(async function native() {
   await readFile(`missing${count}`);
 });

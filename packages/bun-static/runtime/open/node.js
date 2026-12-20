@@ -290,7 +290,7 @@ const hasSlotsOfBuiltin = x =>
 function cloneOf(x, copies, depth) {
   "use shared";
   // Each mention of it gets a copy, so a long one stays shared.
-  if (!__inParts && typeof x === "string" && x.length <= 256) return $c_str_excerpt(x, 0, x.length);
+  if (typeof x === "string" && x.length <= 256) return $c_str_excerpt(x, 0, x.length);
   if (!$is(x, "object")) return typeof x === "symbol" ? copies : x;
   const known = $call(MAP_GET, copies, x);
   if (known) return known;

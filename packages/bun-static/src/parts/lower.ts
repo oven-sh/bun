@@ -284,7 +284,16 @@ export class PartLowering extends OpenLowering {
       this.part.outline.wrappers.has(call.callee.name) &&
       !call.callee.v.fn.parent &&
       !n.body.body?.some((s: Node) => s.expression?.value === RUNS_AGAIN);
-    return (n.runsOnce ??= !!call && (call.callee === n || isWrapped()) && this.#isReachedOnce(n, parent));
+    return (n.runsOnce ??=
+      !!call && (call.callee === n ? !this.#watchesForDeath(fn) : isWrapped()) && this.#isReachedOnce(n, parent));
+  }
+  /** Whether it gives a captured variable to a `WeakRef` or a registry. The value of a global one would never die. */
+  #watchesForDeath(fn: Fn) {
+    const isTarget = ({ node }: Var["refs"][0]) => {
+      const { callee, arguments: given } = node.parent ?? {};
+      return given?.[0] === node && (callee.name === "WeakRef" || callee.property?.name === "register");
+    };
+    return this.seesDeaths && fn.scope.vars.values().some(v => v.captured && v.refs.some(isTarget));
   }
   #isReachedOnce(n: Node, fn: Fn): boolean {
     if (!this.runsOnce(fn)) return false;
@@ -294,6 +303,9 @@ export class PartLowering extends OpenLowering {
   #isStatic = (fn: Fn) => !fn.parent || (fn.node.isStatic ??= this.#isReachedOnce(fn.node, fn.parent));
   #topLevel(v: Var): TopLevel | undefined {
     return !v.fn.parent && v.scope === v.fn.scope ? this.part.outline.variables.get(v.name) : undefined;
+  }
+  override keepsFunction(v: Var) {
+    return !v.reassigned || this.#topLevel(v)?.kind === "function";
   }
   /** The function that a variable has whenever it can be read. */
   #functionIn(v: Var): Fn | undefined {
@@ -511,6 +523,9 @@ export class PartLowering extends OpenLowering {
       );
     }
     super.bindThis();
+    // Only a flag keeps it from being read before `super()`, and the audit does not follow flags.
+    const bound = this.superDone === undefined ? undefined : implicitVar(this.fn, "this");
+    if (bound && !bound.record) this.move(this.reg(bound), this.const(undefined));
   }
   protected checkThis() {
     return this.receiver;
@@ -615,7 +630,12 @@ export class PartLowering extends OpenLowering {
     if (this.part.sealed && !this.part.isSystem)
       this.helper("sealBuiltins", this.const(process.env.BUN_STATIC_FUNCTION_TEXT ?? ""), this.const(unsealed.join()));
     this.statements(this.fn.node.run, { ...this.fn.scope, functions: [] });
-    if (this.fn.node.async) this.#step(this.fn.node, UNTRIED, () => this.helper("runParts"));
+    if (!this.fn.node.async) return;
+    // To a stack trace, the next part is the same top level.
+    const outer = this.placer.fixed;
+    this.placer.fixed = 0;
+    this.#step(this.fn.node, UNTRIED, () => this.helper("runParts"));
+    this.placer.fixed = outer;
   }
   override statements(list: Node[], scope: Scope) {
     const isOfModule = this.part.sealed && !this.#isInStep && (!this.fn.parent || this.fn.node.module);
@@ -904,7 +924,16 @@ export class PartLowering extends OpenLowering {
     return this.runtime("close", taker);
   }
 
+  /** The system library has namespaces. */
+  override importsMembers(n: Node) {
+    const v: Var | undefined = n.parent.parent?.id?.v;
+    const top = v && this.#topLevel(v);
+    // The uses in other parts are unknown.
+    if (top && top.onlyIn === undefined) return false;
+    return !this.part.outline.systemEnd && super.importsMembers(n);
+  }
   override evaluate(n: Node): Reg {
+    if (n.type === "ImportExpression" && this.importsMembers(n)) return this.helper("__module", this.expr(n.source));
     if (this.#unlisted && n.object?.v === this.#unlisted.v) return this.#readUnlisted(n);
     // As a minifier writes `true`, `false` and `undefined`.
     if (typeof n.argument?.value === "number" && (n.operator === "!" || n.operator === "void"))

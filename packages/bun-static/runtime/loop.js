@@ -26,11 +26,12 @@ function finishTopLevel() {
 const leaveToEngine = () => engine("return", (engineAwaits = topLevels > 0));
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
+const runJob = job => void job();
 
 function runInOwnContext(job) {
-  if (!__open || !__mentions.context) return void job();
+  if (!__open || !__mentions.context) return runJob(job);
   try {
-    ($c_host_enter(0), job());
+    ($c_host_enter(0), runJob(job));
   } finally {
     $c_host_enter(0);
   }
@@ -110,7 +111,7 @@ function finishTurn() {
     while (ticks.length && !engineLeads) ((hasTicked = true), $shift(ticks)());
     if (engineLeads) return;
     isInJob = true;
-    while (jobs.length && !engineLeads && !hasFirstTick()) $shift(jobs)();
+    while (jobs.length && !engineLeads && !hasFirstTick()) runJob($shift(jobs));
     isInJob = false;
     if (engineLeads) return runJobsEarly(loaderJobs);
   } while (ticks.length);

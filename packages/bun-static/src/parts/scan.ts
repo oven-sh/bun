@@ -1,6 +1,7 @@
 // What one part has to tell outline.ts. It has to survive JSON.
 
 import { isBuiltin } from "node:module";
+import { isMostlyStatic } from "../library";
 import { statementsOf } from "../parse";
 import {
   boundNames,
@@ -77,6 +78,20 @@ function isInert(n: Node): boolean {
     n.body.body.every((m: Node) => m.key && !m.computed && (!m.static || isInert(m.value)))
   );
 }
+/** Whether some part of it, outside of its functions, passes the test. */
+const evaluates = (n: Node, test: (part: Node) => boolean): boolean =>
+  !isFunction(n) && (test(n) || children(n).some(child => evaluates(child, test)));
+/** A member that runs without a call, and whose object is there without `new`. */
+function isHook(n: Node) {
+  const member = n.type === "AssignmentExpression" ? n.left : (n.type === "Property" || n.static) && n;
+  const { computed, kind, property, key = property } = member || {};
+  return computed || /^[gs]et$/.test(kind) || /^(toString|valueOf)$/.test(key?.name);
+}
+const mayCallHook = (n: Node) =>
+  /^(Member|Binary|Update|TemplateLiteral)|Pattern$/.test(n.type) ||
+  n.computed ||
+  (n.type === "AssignmentExpression" && n.operator !== "=") ||
+  (n.prefix && !literal(n));
 const returns = (n: Node): boolean => n.type === "ReturnStatement" || (!isFunction(n) && children(n).some(returns));
 
 /** The statements of a module, with those that the bundler has joined taken apart. */
@@ -152,6 +167,9 @@ export function scan(source: string, from: number, to: number, impostors: string
         if (isTopLevel && n.kind === "var")
           for (const d of n.declarations) for (const { name } of boundNames(d.id)) declare(name, "var", d);
         break;
+      case "ImportExpression":
+        if (isMostlyStatic(n.source.value)) modules.add(n.source.value);
+        break;
       case "CallExpression": {
         callsEval ||= n.callee.name === "eval" && !n.optional;
         const name = n.arguments[0]?.value;
@@ -171,7 +189,10 @@ export function scan(source: string, from: number, to: number, impostors: string
     return (!isHarmless && /^(Call|New|Tagged|Await|ForOf|Spread|Import)/.test(n.type)) || children(n).some(runsCode);
   }
   function noteRunning(n: Node) {
-    if (!hasRun && (hasRun = runsCode(n))) tell("run");
+    if (hasRun) return;
+    if ((hasRun = runsCode(n))) return tell("run");
+    if (evaluates(n, isHook)) tell("hook");
+    if (evaluates(n, mayCallHook)) tell("operation");
   }
   function declare(name: string, kind: string, { end }: Node) {
     mentioned.add(name);

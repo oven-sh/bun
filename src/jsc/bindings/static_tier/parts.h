@@ -1010,11 +1010,17 @@ static V part_check_stack(SIX) {
   if (LIKELY((u64)currentStackPointer() >= state.stack_limit)) return 0;
   TAIL counted<overflow_in_call>(f, self, a, b, c, d);
 }
+// From here on, tail calls go through a loop. See tails.h, and frames.h for other code.
+constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
+INLINE B is_stack_deep(void) { return UNLIKELY((u64)currentStackPointer() < DEEP); }
+#define OWN_FRAME ((u64*)__builtin_frame_address(0))
+static B may_loop(u64* fp, V f, V self, u32 count = 0, const V* args = nullptr);
+OUTLINE V loop_tail_call(u64* fp, V f, V self, V list), call_deeply(SIX);
 // Its caller need not check the stack.
 template<u32 n> static V call_with(SIX) {
   if (UNLIKELY(!is_callable(f))) TAIL counted<refuse_callee<NOT_A_FUNCTION>>(f, self, a, b, c, d);
-  if (UNLIKELY((u64)currentStackPointer() < STACK_BOTTOM + STACK_GUARD)) TAIL counted<overflow_in_call>(f, self, a, b, c, d);
   if (n <= 4) state.call = n;
+  if (is_stack_deep()) TAIL call_deeply(f, self, FIRST(n));
   TAIL DIRECT(f)(f, self, FIRST(n));
 }
 INLINE V has_thrown(SIX) { return 0; }
@@ -1056,6 +1062,7 @@ INLINE V call_on_list(V f, V self, V list, V target) {
 }
 ONLY_COUNTED(apply, V f, V self, V list, V is_new) {
   if (is_new ? !dyn_is_constructor(f) : !is_callable(f)) return complain(is_new ? NOT_A_CONSTRUCTOR : NOT_A_FUNCTION, f);
+  if (is_stack_deep() && !is_new && may_loop(OWN_FRAME, f, self)) return loop_tail_call(OWN_FRAME, f, self, list);
   return call_on_list(f, is_new ? 0 : self, list, is_new ? self : 0);
 }
 // A function that only reads or forwards its arguments leaves four of them in registers. It has their number or else their list.

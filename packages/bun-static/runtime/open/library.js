@@ -300,7 +300,8 @@ function combine(C, items, kind) {
       if (__mentions.stack && C === Promise) noteFollower(next, promise);
       if (kind === "allSettled")
         next.then(
-          value => keep({ status: "fulfilled", value }),
+          // In parts, a stack trace finds the promise among the captures.
+          value => promise && keep({ status: "fulfilled", value }),
           reason => keep({ status: "rejected", reason }),
         );
       else next.then(kind === "all" ? keep : resolve, kind === "any" ? keep : reject);

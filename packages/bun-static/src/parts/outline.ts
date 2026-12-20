@@ -104,6 +104,8 @@ export function outliner(system?: SystemLibrary) {
   const imported = new Set<string>();
   /** Until the program's own code has run, nothing has seen a variable before its declaration. */
   let hasRun = false;
+  /** Whether there is an accessor or a conversion, by which a mere operation can run such code. */
+  let hasHooks = false;
   let isWhole = false;
   /** By the hash of a name, the end of the part that mentions it, or 0 if several do. */
   const mentions = new Map<number, number>();
@@ -124,6 +126,8 @@ export function outliner(system?: SystemLibrary) {
   const listeners = {
     declare,
     run: () => void (hasRun = true),
+    hook: () => void (hasHooks = true),
+    operation: () => void (hasRun ||= hasHooks),
     file: () => void (ofFile.length = 0),
     /** Its resource is disposed of at the end of its part. */
     using: () => void (isWhole = true),
@@ -150,6 +154,8 @@ export function outliner(system?: SystemLibrary) {
       hopes.set(name, () => (treatments.set(start, "lazy"), { ...lazyAt(start), at: -1 }));
     },
     exports(name: string, declarator: number, start: number) {
+      // Only the namespace of a module is there from the start.
+      if (hasRun && start >= found.sloppyFrom!) return;
       hopes.set(
         name,
         () => (treatments.set(declarator, "dropped").set(start, "lazy"), { ...lazyAt(start), takes: "exports" }),
@@ -233,7 +239,7 @@ export function outliner(system?: SystemLibrary) {
     // The program starts afresh.
     for (const [name, facts] of hopes) if (!assigned.has(name)) Object.assign(variables.get(name)!, facts());
     for (const known of [hopes, assigned, assignedMembers, mentions]) known.clear();
-    hasRun = false;
+    hasRun = hasHooks = false;
   }
   function finish() {
     settleModules();

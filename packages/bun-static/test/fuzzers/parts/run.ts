@@ -44,6 +44,7 @@ const MODES: Mode[] = [
   { flags: ["--sealed", "--with", "records", "--check"], profile: "fresh" },
   { flags: [], profile: "fresh", from: "guesses", cases: 1000, isSloppy: true },
   { flags: ["--without", "closed"], from: "guesses", cases: 150 },
+  { flags: ["--without", "inference,system", "--check"], isSloppy: true },
   { flags: ["--sealed"], profile: "fresh", from: "hunches" },
   { flags: [], from: "hunches" },
 ];

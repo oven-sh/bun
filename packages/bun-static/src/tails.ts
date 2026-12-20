@@ -7,7 +7,7 @@ import { targets } from "./plan";
 import { RUNTIME } from "./runtime";
 import { base, type Instr } from "./ssa";
 
-/** As in frames.h. */
+/** As in parts.h. */
 export const DEEP = RUNTIME.STACK_BOTTOM + (56 << 20);
 
 /** Nothing but drops is between it and the return of its result. */

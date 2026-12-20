@@ -718,7 +718,7 @@ function openSource(snapshot: Snapshot) {
   // The system library leaves some members of its modules to the engine.
   if (snapshot.parts?.hasSystem) imported.push(...snapshot.text.all(/["`](node:[\w/]+)/g).filter(isBuiltin));
   used.push(`imports: () => [${imported.map(name => `import("${name}")`)}]`);
-  return `{ named: ${JSON.stringify(named)}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
+  return `{ named: ${JSON.stringify(named)}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts?.hasSystem && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
 }
 
 /** In a string or as a key. */

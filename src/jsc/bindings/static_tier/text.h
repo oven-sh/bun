@@ -195,9 +195,11 @@ static P str_slice(P s, i64 from, i64 to) {
   if (UNLIKELY(!has_cell(bin_of(VIEW_SIZE)))) return str_slice_any(s, from, to);
   return str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, data, length);
 }
+INLINE P without_owner(P s);
 // A slice that keeps little else alive, for where the engine makes a new string. A field often outlives its document.
 static P str_excerpt(P s, u64 from, u64 to) {
   u64 length = to - from;
+  if (HAS_PARTS && !from && to == LEN(s)) return without_owner(unowned(s));
   if (HAS_PARTS || length <= 24 || from > to || to > LEN(s)) return str_slice(s, from, to);
   flatten(s);
   P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
@@ -788,7 +790,7 @@ static i64 text_replace(u64 at, P s, i64 from, i64 to, P piece) {
   P out = text + at;
   return copy_chunks(out, DATA(s) + from, length), copy_chunks(out + length, DATA(piece), more), text_top = at + length + more;
 }
-// A copy, if it would keep a much longer text alive. Unlike "str_excerpt", also in parts.
+// A copy, if it would keep a much longer text alive.
 INLINE P without_owner(P s) {
   if (LIKELY(!(EXTRA(s) & VIEW)) || is_rope(s)) return s;
   P owner = R_P(OWNER(s));

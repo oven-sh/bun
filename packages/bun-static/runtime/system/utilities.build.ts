@@ -22,6 +22,8 @@ export const patches: Area["patches"] = {
     // The intrinsic only takes two here.
     ["columns = $min(", "columns = Math.min("],
     [/\$requireMap\.\$get\("buffer"\).*INSPECT_MAX_BYTES;/, "50;"],
+    // With this word, the build would take the program for one that changes the setting.
+    [/INSPECT_MAX_BYTES/g, "maxBytes"],
     [
       /^function formatValue\(ctx, value, recurseTimes.*/m,
       "$& if (primordials.isForeign(value)) return primordials.formatInEngine(ctx, value, recurseTimes);",

@@ -15,11 +15,13 @@ async function run(cmd: string[], env = {}) {
   return { stdout, stderr, exitCode };
 }
 
+const WITHOUT: Record<string, string> = { open: "closed", parts: "inference", small: "inference,system" };
+
 describe.skipIf(!hasTier).each(readdirSync(join(import.meta.dir, "spelled")))("%s", name => {
-  const kinds = name.startsWith("open-") ? ["open"] : ["closed", "open"];
+  const kinds = name.startsWith("open-") ? ["open", "small"] : ["closed", "open"];
   test.concurrent.each(/^(indirect|gifts|buffers)/.test(name) ? [...kinds, "parts"] : kinds)("%s", async kind => {
     const [path, exe] = [join(import.meta.dir, "spelled", name), join(directory, `${kind}-${name}.exe`)];
-    const flags = kind === "closed" ? [] : ["--without", kind === "open" ? "closed" : "inference"];
+    const flags = kind === "closed" ? [] : ["--without", WITHOUT[kind]];
     const build = await run([
       process.execPath,
       join(import.meta.dir, "../cli.ts"),
@@ -31,7 +33,7 @@ describe.skipIf(!hasTier).each(readdirSync(join(import.meta.dir, "spelled")))("%
     ]);
     expect(build).toMatchObject({
       stdout: expect.stringMatching(
-        kind === "parts" ? /in parts/ : kind === "open" ? /^some objects are dynamic/ : /^\d+ functions;/,
+        kind === "closed" ? /^\d+ functions;/ : kind === "open" ? /^some objects are dynamic/ : /in parts/,
       ),
       exitCode: 0,
     });

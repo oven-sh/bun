@@ -382,7 +382,7 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
 - **The message of an error** is put together when it is thrown (`static_tier/wording.h`). Code only has its form, and the source that it quotes is found by return address (`src/wording.ts`).
   The build asks the real built-in how it refuses a receiver.
 - **Stack overflow** is checked at one call on each cycle of the call graph.
-- **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). Code in parts has no such loop.
+- **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). In parts, the runtime's functions for calls enter that loop from the check of the stack that they make anyway, and find tail calls in the table of frames (`src/parts/tails.ts`). Only a direct call that may close a ring has a test of its own. A sealed program has no such loop.
 - **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An open program guesses in the same way that the operands of arithmetic are numbers.
 - **A literal of constants** that is only looked into is made once, during the build (`src/tables.ts`).
 - **Regular expressions** are compiled to instructions by `runtime/regexp.js`. Those that the build knows become machine code (`src/patterns.ts`), once for Latin-1 and once for UTF-16, which a pattern made at run time with the same instructions uses too. `static_tier/text.h` interprets the rest. Neither remembers what has failed, so a search has a budget of about half a millisecond, plus up to a microsecond for each character of the text. Rounds of groups and runs that may be read again spend it, over all attempts. Then Yarr finishes the search (`re_hand_over`), so the tier never gives up where the engine finds a match. The budget grows with the whole text because Yarr's table does, and nothing is kept between searches.
@@ -593,6 +593,12 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 - **A loop that only copies elements** (`copies.ts`) is one move if both sides are typed arrays of one kind, and runs as written otherwise.
 - **Modules are a table.** A statement that `pure.ts` accepts runs at the first use of its variable, provided that its module has got that far.
 - **A weak entry holds its value only while its key is held.** `rest.h` gives free pages back to the system while the program waits, and those of `malloc` whenever the heap has grown by an eighth, or up to five times a second while it works. The engine of a static program collects after 2 MB instead of 8.
+
+### Small programs
+
+A small program in parts would mostly consist of [the system library](#the-system-library): that doubles the time of its build, and its resident memory.
+So `needs.ts` says whether the text seems to use something that only the library has. It asks a prelude without the library, and so has no list of its own.
+A program without the library has the [host APIs](#host-apis) of an inferred one, and the engine for the rest. A wrong answer costs time and memory, but changes no result.
 
 ### Tracing
 

@@ -45,6 +45,8 @@ export const SHORTCUT_FRAMES = "forEach some every find findIndex findLast findL
     { name, flags: BUILTIN | WRITTEN_IN_JS | (name === "Promise" ? CONSTRUCTS : 0), end: 0 },
     placeAt(0, CALLBACK),
   ]);
+/** The number of a frame that is never shown. See parts/tails.ts. */
+export const NO_TAIL_CALL = SHORTCUT_FRAMES.push([{ name: "", flags: UNSEEN | BUILTIN, end: 0 }, placeAt(0)]);
 const ADDED = "internal:system";
 const IN_JAVASCRIPT =
   /^(forEach|map|filter|some|every|find\w*|reduce\w*|flatMap|at|from|fromAsync|fromEntries|groupBy|try|Promise)$/;
@@ -79,6 +81,8 @@ export function ownerOfCode({ code, singleton }: Class, snapshot: Snapshot): Fra
   }
   if (fn.prelude && ROLES.has(fn.name)) return { name: "", flags: UNSEEN | ROLES.get(fn.name)!, end: 0 };
   if (fn.prelude) return builtinOwner((root.fn === fn && (root.native ?? singleton)) as Function, snapshot);
+  // It only starts the parts, and is not in their source.
+  if (snapshot.parts) return { name: "", flags: UNSEEN, end: 0 };
   const owner = ownerOf(fn);
   // The build may have renamed it.
   for (const key of typeof singleton === "function" ? ["displayName", "name"] : []) {
@@ -195,9 +199,10 @@ export class FrameTable {
   add(key: number, frames: Frame[]) {
     for (const [owner, place] of frames) this.addFrame(key, owner, place);
   }
+  /** False if it is left out, as the bundler's helpers are. */
   addFrame(key: number, owner: FrameOwner, place: number) {
     const origin = place && this.#originOf(owner, place);
-    if (!origin) return;
+    if (!origin) return false;
     const [out, last] = [this.#calls, this.#last];
     if (key !== last.key && this.#count++ % CALLS_PER_BLOCK === 0) {
       this.#firstKeys.push(key);
@@ -213,6 +218,7 @@ export class FrameTable {
     last.key = key;
     last.owner = record;
     last.line = origin.line;
+    return true;
   }
   /** The number of blocks, the first key of each, the bit at which each starts and the last ends, the blocks, then the owners. */
   finish() {

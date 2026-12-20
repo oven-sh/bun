@@ -56,6 +56,7 @@ function settleMember(o, key) {
 }
 function knownModule(name) {
   "use shared";
+  if (typeof name !== "string") return;
   const id = SYSTEM_MODULES[name];
   if (id === undefined)
     return MODULES[name] ?? MODULES[textOnly(name).startsWith("node:") ? name.slice(5) : `node:${name}`];
@@ -72,7 +73,7 @@ __native(__module, name => {
   return $fold(builtinModule, name) ?? knownModule(name) ?? loadInEngine(name);
 });
 const importModule = (name, options) =>
-  typeof name === "string" && knownModule(name) ? Promise.resolve(namespaceOf(name)) : engine("import", name, options);
+  knownModule(name) ? Promise.resolve(namespaceOf(name)) : engine("import", name, options);
 /** The compiler fills in the names that Bun's modules export. */
 const EXPORTS = Object.create(null);
 function namespaceOf(name) {

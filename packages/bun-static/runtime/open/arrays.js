@@ -474,13 +474,19 @@ function binarySpecies(o, otherwise) {
   const C = constructor?.[Symbol.species] ?? otherwise;
   return $c_dyn_is_constructor(C) ? C : throwTypeError("species is not a constructor");
 }
-function checkedView(made, length) {
+function checkedView(made, length, name = "prototype.slice") {
   "use shared";
   if (!$is(made, "typed") && !($is(made, "host") && ArrayBuffer.isView(made)))
-    throwTypeError("species constructor did not return a TypedArray View");
+    throwTypeError(
+      name === "from"
+        ? "Receiver should be a typed array view"
+        : name === "of"
+          ? "Argument needs to be a typed array."
+          : "species constructor did not return a TypedArray View",
+    );
   checkAttached(made);
   return made.length < length
-    ? throwTypeError("TypedArray.prototype.slice constructed typed array of insufficient length")
+    ? throwTypeError(`TypedArray.${name} constructed typed array of insufficient length`)
     : made;
 }
 const speciesOfView = view => binarySpecies(view, VIEWS[view.$$kindOfArray]);
@@ -526,10 +532,10 @@ const ANY_VIEW = {
     return out;
   },
 };
-function viewFrom(C, items, f, self) {
+function viewFrom(name, C, items, f, self) {
   "use shared";
   const length = lengthOfAny(items);
-  const out = checkedView(new C(length), length);
+  const out = checkedView(new C(length), length, name);
   for (let i = 0; i < length; i++) out[i] = f ? $call(f, self, items[i], i) : items[i];
   return out;
 }
@@ -565,14 +571,20 @@ implement(TypedArray, {
       return viewOfItems(this, Array.from(source, f, self));
     const method = source[Symbol.iterator];
     if ($fold(isViewClass, this) && method != null) return mappedView(this, itemsBy(source, method), f, self);
-    const made = viewFrom($any(this), $any(method == null ? source : itemsBy(source, method)), $any(f), $any(self));
+    const made = viewFrom(
+      "from",
+      $any(this),
+      $any(method == null ? source : itemsBy(source, method)),
+      $any(f),
+      $any(self),
+    );
     return $fold(isViewClass, this) ? new this(viewOnly(made)) : made;
   },
   of(...items) {
     if (!$c_dyn_is_constructor(this)) throwTypeError("TypedArray.of requires |this| to be a constructor");
     return $fold(isViewClass, this)
       ? viewOfItems(this, items)
-      : viewFrom($any(this), $any(items), undefined, undefined);
+      : viewFrom("of", $any(this), $any(items), undefined, undefined);
   },
 });
 implement(TypedArray.prototype, {

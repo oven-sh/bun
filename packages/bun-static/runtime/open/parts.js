@@ -19,7 +19,11 @@ function keepImport(o, key) {
 const imported = (o, key) => (o.$$imports && key in o.$$imports ? o.$$imports : o)[key];
 __native(__module, name => {
   "use generic";
-  return $fold(builtinModule, name) ?? MODULES[name] ?? loadInEngine(name);
+  return (
+    $fold(builtinModule, name) ??
+    (typeof name === "string" ? (MODULES[name] ?? spelledModule(name)) : undefined) ??
+    loadInEngine(name)
+  );
 });
 /** The linker's code of a pattern is a copy of this. */
 const NO_CODE = new Int32Array(0);
@@ -419,6 +423,14 @@ const gatherPlainly = (C, items, isRace) => (
   C === Promise && !speciesChanged ? $c_dyn_gather(items, isRace) : undefined
 );
 let runningJob;
+function runJob(job) {
+  const outer = runningJob;
+  try {
+    ((runningJob = job), job());
+  } finally {
+    runningJob = outer;
+  }
+}
 const awaitersOf = (promise, limit) => $c_dyn_awaits(promise, limit);
 function awaitingPositions(limit) {
   const positions = awaitersOf(runningJob, limit);

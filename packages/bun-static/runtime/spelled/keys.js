@@ -1,5 +1,5 @@
-// Secret keys, in an open program. Packages tell a secret from a key of a pair by trying to read it as one.
-// Spelled, without the system library: ^(?![^]*(\bstructuredClone\b|[dD]eep(Strict)?Equal|\bisKeyObject\b))[^]*\bcreateSecretKey\b
+// Secret keys, unless the program is closed. Packages tell a secret from a key of a pair by trying to read it as one.
+// Spelled by the program itself: ^(?![^]*(\bstructuredClone\b|[dD]eep(Strict)?Equal|\bisKeyObject\b))[^]*\bcreateSecretKey\b
 
 const isInput = x => typeof x === "string" || isBytes(x);
 const secretIn = key =>

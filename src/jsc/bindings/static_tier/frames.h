@@ -348,7 +348,6 @@ static String with_static_frames(JSC::JSObject* error, const String& stack, u32 
 
 // Tail calls on a deep stack. See src/tails.ts.
 
-constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
 // The first frame above that of the caller which `is_loop` accepts, provided that only tail calls lead from there to here.
 template<typename Test> INLINE u64 find_loop(Test is_loop) {
   for (u64* fp = *(u64**)__builtin_frame_address(0); *fp > (u64)fp && *fp < DEEP; fp = (u64*)*fp) {

@@ -20,10 +20,11 @@ async function run(...cmd: string[]) {
 const hasTier = !(await run(process.execPath, "--static-tier", "--describe")).exitCode;
 
 for (const [name, modes, exitCode] of [
-  ["frames.ts", ["closed", "closed,layouts", "inference"], 0],
-  ["uncaught.mjs", ["", "inference"], 1],
-  ["reports.mjs", ["", "closed", "inference"], 1],
-  ["tails.mjs", ["", "closed,layouts"], 0],
+  ["frames.ts", ["closed", "closed,layouts", "inference", "inference,system"], 0],
+  ["uncaught.mjs", ["", "inference", "inference,system"], 1],
+  ["reports.mjs", ["", "closed", "inference", "inference,system"], 1],
+  ["tails.mjs", ["", "closed,layouts", "inference"], 0],
+  ["dynamic-tails.mjs", ["inference", "inference,system"], 0],
 ] as const)
   for (const without of modes)
     test.concurrent.skipIf(!hasTier)(`${name}${without && ` without ${without}`}`, async () => {
@@ -31,7 +32,8 @@ for (const [name, modes, exitCode] of [
       const exe = join(directory.path, "program");
       const flags = without ? ["--without", without] : [];
       const build = await run(process.execPath, "../../cli.ts", name, "-o", exe, "--check", ...flags);
-      expect(build).toMatchObject({ stderr: [], exitCode: 0 });
+      const warnings = without.includes("system") ? ["warning: there is no system library"] : [];
+      expect(build).toMatchObject({ stderr: warnings, exitCode: 0 });
       if (!without) expect(build.stdout[0]).not.toContain("dynamic");
       const { stdout, stderr } = await run(process.execPath, name);
       expect(await run(exe)).toEqual({ stdout, stderr, exitCode });

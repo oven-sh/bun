@@ -1,0 +1,168 @@
+// How a program is compiled if no flag says, and what has to hold in parts because it does in an open program.
+
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { run, scratch } from "./fuzzers/parts/batch";
+import { hasTier } from "./tier";
+
+/** It has to print what it does in Bun. Returns the output of the build, and whether the engine has started. */
+async function compare(name: string, source: string, ...flags: string[]) {
+  using directory = scratch();
+  const [main, exe] = [name, "exe"].map(directory.file);
+  await Bun.write(main, `const n = process.argv.length;\n${source}`);
+  const command = [process.execPath, join(import.meta.dir, "../cli.ts"), main, "-o", exe, ...flags];
+  const built = await run(command, { BUN_STATIC_AUDIT: "1" }, 600);
+  expect(built).toMatchObject({ code: 0 });
+  const [actual, expected] = await Promise.all([run([exe], { BUN_STATIC_STATS: "1" }), run([process.execPath, main])]);
+  expect(actual).toMatchObject({ out: expected.out, code: 0 });
+  return { ...built, startsEngine: actual.errors.includes("starting the engine") };
+}
+
+const COLLECT = "for (let k = 0; k < 3; k++) (await new Promise(resolve => setTimeout(resolve)), Bun.gc(true));";
+const READ_LATER = "{ try { return later; } catch (error) { return error.name; } }";
+
+describe.concurrent.skipIf(!hasTier)("in parts", () => {
+  test.each<[string, string, string, boolean?]>([
+    ...[
+      [`const o = { get x() ${READ_LATER} };`, "o.x"],
+      [`const o = {}; o.toString = function () ${READ_LATER};`, "o + ''"],
+      [`let text = ""; const o = { toString() ${READ_LATER} };`, "text += o"],
+      [`const o = { toString() ${READ_LATER} };`, "{ [o]: 1 }"],
+    ].map(([hook, use]): [string, string, string] => [
+      `${use} cannot see a later constant`,
+      "main.mjs",
+      `${hook} const seen = ${use}; const later = 5; console.log(seen);`,
+    ]),
+    [
+      "from and of say what is wrong with a constructor's result",
+      "main.mjs",
+      `for (const C of [function (n) { return new Uint8Array(n - 1); }, function () { return []; }])
+        for (const f of [() => Uint8Array.of.call(C, 1, 2), () => Uint8Array.from.call(C, [1, 2])])
+          try { f(); } catch (error) { console.log(error.message); }`,
+    ],
+    [
+      "a written helper fills the exports where it stands, and a callback gets the arguments object",
+      "main.cjs",
+      `var __defProp = Object.defineProperty;
+      var __export = (target, all) => { for (var name in all) __defProp(target, name, { get: all[name], enumerable: true }); };
+      const early = () => typeof members;
+      console.log(early());
+      var members = {};
+      __export(members, { n: () => n });
+      function f() { return [].map.call(arguments, (item, index, all) => all.callee === f); }
+      console.log(early(), members.n, f(n), f.caller, f.arguments);`,
+    ],
+    [
+      "an imported module is a namespace to another part",
+      "main.mjs",
+      `const path = await import("node:path");
+      console.log(path.join("a", "b" + n));
+      ${Array.from({ length: 300 }, (_, k) => `function f${k}(x) { return [x, "a text that fills the part"].join(); } globalThis.last = f${k}(n);`).join("\n")}
+      console.log(path.default.join("c", "d"));`,
+      true,
+    ],
+    [
+      "the audit accepts super() in a loop",
+      "main.mjs",
+      `class Late extends Object {
+        constructor() { for (let k = 0; k <= n; k++) if (k === 1) super(); else if (k) this.a = k; }
+      }
+      console.log(new Late().a);`,
+    ],
+    [
+      "a decoded or cloned text does not keep its document alive",
+      "main.mjs",
+      `import { readFileSync } from "node:fs";
+      const rest = "y".repeat(5e5 + n), read = id => Buffer.from(String(id).padEnd(36, "x") + "&" + rest).toString();
+      const size = () => +/VmRSS:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1], before = size();
+      const kept = [
+        id => new URLSearchParams("a=" + read(id)).get("a"),
+        id => decodeURIComponent(read(id).split("&")[0]),
+        id => structuredClone(read(id).split("&")[0]),
+      ].map(field => Array.from({ length: 1000 }, (_, id) => field(id)));
+      console.log(!import.meta.path.includes("$bunfs") || size() - before < 250_000, kept.join().length);`,
+    ],
+    [
+      "a function in a private field keeps its own name",
+      "main.mjs",
+      `class A {
+        #named = function own() {}; #unnamed = () => n; #made = class {}; #method() {}
+        names() { return [this.#named, this.#unnamed, this.#made, this.#method].map(f => f.name); }
+      }
+      console.log(new A().names());`,
+    ],
+    [
+      "require does not convert its argument",
+      "main.cjs",
+      `try { require([{ toString: () => console.log("converted") }][n - 2]); } catch (error) { console.log(error.code); }`,
+      true,
+    ],
+    [
+      "what was yielded or captured can die",
+      "main.mjs",
+      `const [yielded, readers, watched] = [[], [], []];
+      const watch = target => (yielded.push(new WeakRef(target)), target);
+      const suspended = Array.from({ length: n }, function* () { for (;;) yield watch({}); });
+      for (const generator of suspended) generator.next();
+      (function () {
+        const table = [n];
+        watched.push(new WeakRef(table));
+        readers.push(() => table);
+      })();
+      readers.pop()();
+      ${COLLECT}
+      console.log([...yielded, ...watched].map(ref => ref.deref()), suspended.length);`,
+    ],
+    [
+      "members of the host need no engine",
+      "main.mjs",
+      `import { builtinModules } from "node:module";
+      import { devNull } from "node:os";
+      console.log(typeof crypto.subtle, crypto[Symbol.toStringTag], process.isBun, devNull, builtinModules.length);
+      console.log((await import("node:crypto")).randomBytes(n).length);
+      console.log("ab"["pad" + ["Start", "End"][n - 1]](4, "c"), [n]["findLast" + ["", "Index"][n - 1]](Boolean));`,
+    ],
+  ])("%s", async (_, name, source, startsEngine = false) => {
+    expect(await compare(name, source, "--without", "inference,system")).toMatchObject({ startsEngine });
+  });
+
+  test.each(["inference", "inference,system"])("fake timers, without %s", async without => {
+    const source = `const { jest } = Bun.jest();
+      jest.useFakeTimers();
+      setTimeout(() => console.log(n), 1e6);
+      jest.advanceTimersByTime(2e6);`;
+    await compare("main.mjs", source, "--without", without);
+  });
+
+  test("a deep tail call returns to a helper of the bundler that is inlined", async () => {
+    using directory = scratch();
+    const [main, exe, profile] = ["main.cjs", "exe", "profile"].map(directory.file);
+    await Bun.write(directory.file("module.mjs"), "export const x = process.argv.length;");
+    await Bun.write(
+      main,
+      `"use strict";
+      const deeply = (k, f) => (k ? deeply(k - 1, f) : f());
+      function load() { return require("./module.mjs"); }
+      console.log(deeply(+process.argv[2], load)?.x);
+      for (let k = 0; k < 1e5; k++) load();`,
+    );
+    const build = [process.execPath, join(import.meta.dir, "../cli.ts"), main, "-o", exe, "--without", "inference"];
+    for (const command of [
+      [...build, "--record", profile],
+      [exe, "0"],
+      [...build, "--profile", profile],
+    ])
+      expect(await run(command, {}, 600)).toMatchObject({ code: 0 });
+    // Only one call in several hundred goes back to the loop.
+    for (let depth = 5e5; depth < 5e5 + 600; depth++) expect((await run([exe, `${depth}`])).out).toBe("3\n");
+  });
+
+  test("a secret key needs no engine with the system library", async () => {
+    const source = `import { createHmac, createPrivateKey, createPublicKey, createSecretKey, KeyObject } from "node:crypto";
+      for (const read of [createPrivateKey, createPublicKey])
+        try { read("secret" + n); } catch (error) { console.log(error.code); }
+      const key = createSecretKey(Buffer.from("secret" + n));
+      console.log(key instanceof KeyObject, key.type, createHmac("sha256", key).update("a").digest("hex"));`;
+    expect(await compare("main.mjs", source, "--without", "inference")).toMatchObject({ startsEngine: false });
+  });
+});

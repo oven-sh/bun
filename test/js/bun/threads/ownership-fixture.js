@@ -424,6 +424,23 @@ const cases = {
       while (state.left) await Bun.sleep(1);
     }),
 
+  async "a child process gets the rest of its input after its Thread has ended"() {
+    const state = { left: 20, hasExited: false };
+    const pid = await onThread(async () => {
+      const pull = it => (it.enqueue(new Uint8Array(1 << 20)), --state.left || it.close());
+      const onExit = () => (state.hasExited = true);
+      const child = Bun.spawn(["cat"], { stdio: [new ReadableStream({ pull }), "ignore", "ignore"], onExit });
+      process.kill(child.pid, "SIGSTOP");
+      await Bun.sleep(1);
+      child.unref();
+      return child.pid;
+    });
+    await onThread(async () => {
+      for (process.kill(pid, "SIGCONT"); !state.hasExited;) await new Promise(setImmediate);
+    });
+    assert.strictEqual(state.left, 0);
+  },
+
   async "a body that a Thread has claimed is not read behind its back"() {
     const claim = response => (new Response("", response), response);
     const [isMade, hasAsked, state] = [barrier(2), barrier(2), {}];

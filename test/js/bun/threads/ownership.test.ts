@@ -45,6 +45,8 @@ const cases = [
   "VMs are destroyed while their Threads have timers",
 ];
 
+const casesThatNeedSIGSTOP = ["a child process gets the rest of its input after its Thread has ended"];
+
 const envOfCase: Record<string, object> = {
   "SQLite tells each thread its own changes and rowid": { BUN_JSC_jsThreadsPreemptAtPolls: "37" },
   "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
@@ -56,10 +58,12 @@ function testCases(command: () => string[]) {
     ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],
     ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
   ])("%s", (_, env) => {
-    test.concurrent.each(cases)("%s", async name => {
+    async function check(name: string) {
       const result = await run([...command(), name], { ...env, ...envOfCase[name] });
       expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
-    });
+    }
+    test.concurrent.each(cases)("%s", check);
+    test.concurrent.skipIf(isWindows).each(casesThatNeedSIGSTOP)("%s", check);
   });
 }
 

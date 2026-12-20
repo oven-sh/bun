@@ -515,6 +515,11 @@ impl FileSink {
         if !self.writer.has_pending_data() {
             self.did_drain();
         }
+        // The next Thread gets this queue. The poll goes to the heir, which writes the rest.
+        if is_registered && self.js_vm().is_some_and(|vm| vm.is_ending_js_thread.get()) {
+            self.auto_flusher.registered.set(false);
+            return false;
+        }
         is_registered
     }
 

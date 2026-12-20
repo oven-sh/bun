@@ -459,7 +459,7 @@ pub mod zig_base64 {
         pub decoder: Base64Decoder,
     }
 
-    pub(crate) const STANDARD_ALPHABET_CHARS: [u8; 64] =
+    pub const STANDARD_ALPHABET_CHARS: [u8; 64] =
         *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub(crate) const fn standard_base64_decoder_with_ignore(

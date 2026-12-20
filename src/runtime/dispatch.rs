@@ -213,6 +213,9 @@ pub(crate) fn run_task(
         task_tag::SendQueueDeferred => task_arm!(task, [Ipc], |queue: crate::ipc::SendQueue| {
             queue.run_deferred();
         }),
+        task_tag::TerminalResume => task_arm!(task, [Terminal], |terminal: Terminal| {
+            terminal.resume_reading();
+        }),
         task_tag::H2HeldInput => task_arm!(
             task,
             [Sockets],
@@ -707,7 +710,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 85,
+    task_tag::COUNT == 86,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1531,6 +1534,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::S3UploadWriterCollected => release_in!([S3Client], S3UploadWriterCollected),
         task_tag::H2HeldInput => release_in!([Sockets], crate::api::H2FrameParser),
         task_tag::SendQueueDeferred => release_in!([Ipc], crate::ipc::SendQueue),
+        task_tag::TerminalResume => release_in!([Terminal], Terminal),
         task_tag::ServerAllConnectionsClosedTask => {
             release_in!([Serve], ServerAllConnectionsClosedTask)
         }

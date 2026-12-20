@@ -9969,6 +9969,7 @@ declare module "bun" {
     data?: (terminal: Terminal, data: Uint8Array<ArrayBuffer>) => void;
     /**
      * Callback invoked when the PTY stream closes (EOF or read error).
+     * If you pause output, resume it to drain pending data before this callback runs.
      * `exitCode` is a PTY lifecycle status (0 = clean EOF, 1 = error), NOT the subprocess exit code.
      * Use {@link Subprocess.exited} or the `onExit` callback for the process exit information.
      * @param terminal The terminal instance
@@ -10028,6 +10029,21 @@ declare module "bun" {
      * @returns The number of bytes accepted (the byte length of `data`)
      */
     write(data: string | BufferSource): number;
+
+    /**
+     * Stop reading PTY output and calling `data`, even from inside a `data` callback.
+     * The child can block on writes once the PTY buffer fills. You can still write
+     * input and resize the terminal. Pausing preserves the terminal's ref/unref state.
+     * Has no effect if already paused, closed, or at EOF.
+     */
+    pause(): void;
+
+    /**
+     * Resume PTY reads on a later event loop turn. Pending output precedes `exit`.
+     * The child may need you to resume before {@link Subprocess.exited} settles.
+     * Has no effect unless the terminal is open and paused.
+     */
+    resume(): void;
 
     /**
      * Resize the terminal.

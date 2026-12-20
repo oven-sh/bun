@@ -1,7 +1,187 @@
 import { dlopen, FFIType, type Library } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMusl, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMusl, isWindows, tempDir } from "harness";
 import fs from "node:fs";
+import { join } from "node:path";
+
+describe("Bun.Terminal output backpressure", () => {
+  // ConPTY renders a screen, so only a POSIX PTY forwards the exact sequence of bytes.
+  test.skipIf(isWindows)("pausing in data blocks the writer but leaves input live", async () => {
+    using dir = tempDir("terminal-flow", { progress: "" });
+    const progress = join(String(dir), "progress");
+    const blocks = 256;
+    const ready = Promise.withResolvers<void>();
+    const eof = Promise.withResolvers<void>();
+    const chunks: Uint8Array[] = [];
+    let chunksBeforeSecondResume = 0;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const fs = require("node:fs");
+        const fd = fs.openSync(${JSON.stringify(progress)}, "a");
+        process.stdin.once("data", input => {
+          fs.writeSync(fd, input);
+          for (let i = 0; i < ${blocks}; i++) {
+            const block = Buffer.alloc(4096, 65 + i % 26);
+            for (let n = 0; n < block.length;) n += fs.writeSync(1, block.subarray(n));
+            fs.writeSync(fd, ".");
+          }
+          process.exit(0);
+        });
+        fs.writeSync(1, ">");
+        `,
+      ],
+      env: bunEnv,
+      terminal: {
+        data(term, data) {
+          chunks.push(data);
+          if (chunks.length === 1) {
+            term.pause();
+            ready.resolve();
+          } else if (chunks.length === 2) {
+            term.pause();
+            setImmediate(() => {
+              term.resume();
+              chunksBeforeSecondResume = chunks.length;
+            });
+          }
+        },
+        exit() {
+          ready.reject(new Error("PTY closed before the prompt"));
+          eof.resolve();
+        },
+      },
+    });
+    await using terminal = proc.terminal!;
+    expect(typeof terminal.pause).toBe("function");
+    await ready.promise;
+    terminal.pause();
+    terminal.setRawMode(true);
+    expect(terminal.write("g")).toBe(1);
+
+    // A blocked write has no notification. Count completed writes over a bounded quiet window.
+    const deadline = performance.now() + 3000;
+    let size = 0;
+    let changed = performance.now();
+    while (!size || performance.now() - changed < 50) {
+      expect(performance.now()).toBeLessThan(deadline);
+      expect(proc.exitCode).toBeNull();
+      const current = fs.statSync(progress).size;
+      if (current !== size) {
+        size = current;
+        changed = performance.now();
+      }
+      await Bun.sleep(1);
+    }
+    expect(fs.readFileSync(progress, "utf8")[0]).toBe("g");
+    expect(size).toBeLessThan(blocks / 2);
+    expect(chunks).toHaveLength(1);
+    terminal.resume();
+    terminal.resume();
+    expect(chunks).toHaveLength(1);
+    await eof.promise;
+    expect(chunksBeforeSecondResume).toBe(2);
+    const expected = Array.from({ length: blocks }, (_, i) => Buffer.alloc(4096, 65 + (i % 26)));
+    expect(Buffer.concat(chunks).equals(Buffer.concat([Buffer.from(">"), ...expected]))).toBe(true);
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.concurrent("resume delivers the child's tail asynchronously before PTY exit", async () => {
+    using dir = tempDir("terminal-tail", {});
+    const written = join(String(dir), "written");
+    const tail = Promise.withResolvers<void>();
+    const eof = Promise.withResolvers<void>();
+    let sawTail = false;
+    let output = "";
+    let exits = 0;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const fs = require("node:fs"); fs.writeSync(1, "TAIL"); fs.writeFileSync(${JSON.stringify(written)}, "");`,
+      ],
+      env: bunEnv,
+      terminal: {
+        data(term, data) {
+          output += Buffer.from(data).toString();
+          if (!sawTail && output.includes("TAIL")) {
+            sawTail = true;
+            term.pause();
+            tail.resolve();
+          }
+        },
+        exit() {
+          exits++;
+          tail.reject(new Error("PTY closed before the tail: " + output));
+          eof.resolve();
+        },
+      },
+    });
+    await using terminal = proc.terminal!;
+    terminal.pause();
+    terminal.resume();
+    terminal.pause();
+    // On macOS the child itself may be waiting for the PTY to drain in exit().
+    if (isLinux) {
+      expect(await proc.exited).toBe(0);
+    } else {
+      const deadline = performance.now() + 3000;
+      while (!fs.existsSync(written)) {
+        expect(performance.now()).toBeLessThan(deadline);
+        if (proc.exitCode !== null) expect(proc.exitCode).toBe(0);
+        await Bun.sleep(1);
+      }
+    }
+    expect(output).toBe("");
+    expect(exits).toBe(0);
+    terminal.resume();
+    expect(output).toBe("");
+    await tail.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(exits).toBe(0);
+    terminal.resume();
+    expect(exits).toBe(0);
+    await eof.promise;
+    expect(isWindows ? Bun.stripANSI(output).trim() : output).toBe("TAIL");
+    expect(exits).toBe(1);
+    expect(terminal.pause()).toBeUndefined();
+    expect(terminal.resume()).toBeUndefined();
+    expect(await proc.exited).toBe(0);
+  });
+
+  // An unreferenced timer runs only if the paused terminal still holds the loop open.
+  const checkRef = 'setTimeout(() => { console.log("alive"); t.close(); }, 20).unref();';
+  test.concurrent.each([
+    ["close while paused", "t.pause(); t.close(); t.pause(); t.resume(); if (!t.closed) throw Error();", "exit\n"],
+    ["dispose while paused", "t.pause(); await t[Symbol.asyncDispose](); console.log(t.closed);", "true\n"],
+    [
+      "dispose with a queued resume",
+      "t.pause(); t.resume(); await t[Symbol.asyncDispose](); console.log(t.closed);",
+      "true\n",
+    ],
+    ["unref before pause", "t.unref(); t.pause();", ""],
+    ["unref while paused", "t.pause(); t.unref();", ""],
+    ["pause keeps the default ref", "t.pause();" + checkRef, "alive\nexit\n"],
+    ["ref while paused", "t.pause(); t.unref(); t.ref();" + checkRef, "alive\nexit\n"],
+  ])("%s", async (_, script, expected) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `const t = new Bun.Terminal({ exit() { console.log("exit"); } }); ${script}`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 3000,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode, signal: proc.signalCode }).toEqual({
+      stdout: expected,
+      stderr: "",
+      exitCode: 0,
+      signal: null,
+    });
+  });
+});
 
 // Cross-platform Bun.Terminal + Bun.spawn integration tests that don't rely
 // on POSIX-only behaviour (termios echo, SIGWINCH, cat/echo binaries). The

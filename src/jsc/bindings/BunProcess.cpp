@@ -1107,12 +1107,17 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTime, (JSC::JSGlobalObject * globalOb
 
     auto arg0 = callFrame->argument(0);
     if (callFrame->argumentCount() > 0 && !arg0.isUndefined()) {
-        JSArray* relativeArray = dynamicDowncast<JSC::JSArray>(arg0);
-        if (!relativeArray) {
-            return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, globalObject, "time"_s, "Array"_s, arg0);
+        auto* array = dynamicDowncast<JSC::JSArray>(arg0);
+        if (!array || array->length() != 2) [[unlikely]] {
+            bool isArray = JSC::isArray(globalObject, arg0);
+            RETURN_IF_EXCEPTION(throwScope, {});
+            if (!isArray) return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, globalObject, "time"_s, "Array"_s, arg0);
+            JSValue length = arg0.get(globalObject, vm.propertyNames->length);
+            RETURN_IF_EXCEPTION(throwScope, {});
+            if (!length.isNumber() || length.asNumber() != 2) return Bun::ERR::OUT_OF_RANGE(throwScope, globalObject_, "time"_s, "2"_s, length);
         }
-        if (relativeArray->length() != 2) return Bun::ERR::OUT_OF_RANGE(throwScope, globalObject_, "time"_s, "2"_s, jsNumber(relativeArray->length()));
 
+        JSObject* relativeArray = asObject(arg0);
         JSValue relativeSecondsValue = relativeArray->getIndex(globalObject, 0);
         RETURN_IF_EXCEPTION(throwScope, {});
         JSValue relativeNanosecondsValue = relativeArray->getIndex(globalObject, 1);

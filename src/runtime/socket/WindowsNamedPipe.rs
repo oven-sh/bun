@@ -747,6 +747,7 @@ impl WriteHandler for WindowsNamedPipe {
     fn on_close(&self) {
         bun_output::scoped_log!(WindowsNamedPipe, "onClose");
         self.reader.deinit();
+        let _pending_connect = self.pending_connect.take();
         if !self.flags.get().is_closed() {
             self.update_flags(|f| f.set(Flags::IS_CLOSED, true)); // only call onClose once
             match_socket!(self, |s| if let Some(owner) = s.owner().take() {

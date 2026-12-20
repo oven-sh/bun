@@ -334,10 +334,21 @@ describe("opts", () => {
     await text(url, { ...init, dispatcher });
     return dispatcher.hops[0].opts;
   }
+  /** What fetch() adds when it sends by itself, but for what belongs to the connection. */
+  async function defaultHeaders() {
+    using echo = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: request => Response.json(request.headers) });
+    const { host, connection, ...defaults } = await (await fetch(echo.url, { proxy: false })).json();
+    return defaults;
+  }
 
   test("without a body", async () => {
     const dropped = ["Host", "Expect", "Upgrade", "Keep-Alive", "Transfer-Encoding", "Connection"];
-    const defaults = { "user-agent": navigator.userAgent, "accept-encoding": "gzip, deflate, br, zstd" };
+    const defaults = await defaultHeaders();
+    expect(defaults).toMatchObject({
+      "user-agent": navigator.userAgent,
+      "accept": "*/*",
+      "accept-encoding": "gzip, deflate, br, zstd",
+    });
     const headers = [["Accept", "a/b"], ["X-Case", "\xe9"], ...dropped.map(name => [name, "websocket"])];
     expect(await optsOf({ headers }, {}, `http://u:p@${server.url.host}/a b?#fragment`)).toStrictEqual({
       path: "/a%20b?",
@@ -346,7 +357,7 @@ describe("opts", () => {
       body: null,
       __mockAgentBodyForDispatch: null,
       __bunFetch: true,
-      headers: { "accept": "a/b", "X-Case": "\xe9", "authorization": "Basic dTpw", ...defaults },
+      headers: { ...defaults, "accept": "a/b", "X-Case": "\xe9", "authorization": "Basic dTpw" },
       maxRedirections: 0,
     });
     expect(await optsOf({ timeout: 1500 })).toMatchObject({ headersTimeout: 1500, bodyTimeout: 1500 });
@@ -367,7 +378,7 @@ describe("opts", () => {
     }
     const chunks = ["\xe9", new Uint8Array([97]), new Uint16Array([98]), new Uint8Array([99]).buffer];
     const streamed = await optsOf({ method: "PUT", body: ReadableStream.from(chunks) });
-    expect(Object.keys(streamed.headers)).toEqual(["user-agent", "accept", "accept-encoding"]);
+    expect(streamed.headers).toStrictEqual(await defaultHeaders());
     expect(await latin1(streamed.body)).toBe("\xc3\xa9ab\0c");
   });
 

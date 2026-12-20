@@ -401,6 +401,11 @@ class NativeClient {
     // node:tls reads an own `undefined` as true, whatever NODE_TLS_REJECT_UNAUTHORIZED says.
     if ("rejectUnauthorized" in this.#connect)
       this.#connect.rejectUnauthorized = this.#connect.rejectUnauthorized !== false;
+    // Bun's client would send `undefined` and `null` as text. An iterator is read in place of the names.
+    const headers: any = proxy && own(proxy.headers);
+    if (!headers || headers[Symbol.iterator]) return;
+    for (const name in headers) if (headers[name] == null) delete headers[name];
+    proxy.headers = headers;
   }
 
   isWatched() {

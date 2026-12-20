@@ -923,7 +923,7 @@ describe("undici dispatchers", () => {
       relay(socket, ask.readUInt16BE(ask.length - 2), Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
     });
 
-  const upgraded = "HTTP/1.1 101 OK\r\nconnection: upgrade\r\nupgrade: x\r\n\r\nup";
+  const upgraded = "HTTP/1.1 101 OK\r\nconnection: upgrade\r\nupgrade: x\r\n\r\nup ";
 
   type Server = Awaited<ReturnType<typeof listen>>;
   let tunnels: unknown[] = [];
@@ -931,7 +931,7 @@ describe("undici dispatchers", () => {
   let plain: Server, secure: Server, proxy: Server, secureProxy: Server, socks: Server, secureSocks: Server, h2c: Server; // prettier-ignore
   beforeAll(async () => {
     [plain, secure, proxy, secureProxy, socks, secureSocks, h2c] = servers = await Promise.all([
-      listen(withTunnel(http.createServer(echo)).on("upgrade", (_, socket) => socket.end(upgraded))),
+      listen(withTunnel(http.createServer(echo)).on("upgrade", (req, socket) => socket.end(upgraded + req.method))),
       listen(https.createServer(tlsCert, echo), "https"),
       listen(withTunnel(http.createServer(echo))),
       listen(withTunnel(https.createServer(tlsCert, echo)), "https"),
@@ -1080,7 +1080,20 @@ describe("undici dispatchers", () => {
         JSON.parse(await text(Readable.from(["in"]).pipe(pipeline))).body,
         tunnel.statusCode,
         await text((await undici.upgrade(plain.origin, { protocol: "x" })).socket),
-      ]).toEqual(["/stream", "in", 200, "up"]);
+      ]).toEqual(["/stream", "in", 200, "up GET"]);
+    });
+
+    it.each<[string, (options: object) => object]>([
+      ["own", options => ({ ...options, method: "POST" })],
+      ["inherited", options => Object.assign(Object.create({ method: "POST" }), options)],
+    ])("stream(), pipeline() and upgrade() send an %s method", async (_, post) => {
+      const streamed = new PassThrough();
+      await undici.stream(plain.origin, post({}), () => streamed);
+      expect([
+        JSON.parse(await text(streamed)).method,
+        JSON.parse(await text(undici.pipeline(plain.origin, post({}), (res: any) => res.body).end())).method,
+        await text((await undici.upgrade(plain.origin, post({ protocol: "x" }))).socket),
+      ]).toEqual(["POST", "POST", "up POST"]);
     });
 
     it("a program's dispatcher can call the callbacks of any version", async () => {
@@ -1719,10 +1732,18 @@ describe("undici dispatchers", () => {
           await dispatcher.destroy();
           return new WeakRef(dispatcher);
         }
-        const used = await use(make.${name}(require("undici").${name}));
         // A connect timeout lets go at the next tick of the timers, after 499 ms at most.
-        for (let i = 0; i < 20 && used.deref(); i++) (await Bun.sleep(100), Bun.gc(true));
-        console.log(used.deref() ? "kept" : "collected");`;
+        let used, left = 20;
+        // First: Bun__JSTimeout__call() saves its address with a bool in the low byte, which hits the timer before it.
+        const pace = setInterval(() => {
+          if (!used) return;
+          Bun.gc(true);
+          if (used.deref() && --left) return;
+          console.log(left ? "collected" : "kept");
+          clearInterval(pace);
+        }, 100).unref();
+        used = await use(make.${name}(require("undici").${name}));
+        pace.ref();`;
       expect(await run(script, { NODE_NO_WARNINGS: "1" })).toEqual({ lines: ["collected"], exitCode: 0 });
     });
 
@@ -1994,6 +2015,52 @@ describe("undici dispatchers", () => {
       Object.assign(process.env, proxies());
       const sent = fetch({ url: plain.origin, proxy: false } as any, { dispatcher: new EnvHttpProxyAgent() } as object);
       expect(await (await sent.finally(clearProxies)).json()).toMatchObject({ via: "proxy" });
+    });
+
+    it.each<[string, unknown, (options: object) => any]>([
+      ["a ProxyAgent", undefined, options => new ProxyAgent({ uri: proxy.origin, ...options })],
+      ["a ProxyAgent", null, options => new ProxyAgent({ uri: proxy.origin, ...options })],
+      ["an EnvHttpProxyAgent", undefined, options => new EnvHttpProxyAgent({ httpProxy: proxy.origin, ...options })],
+    ])("Bun's client leaves out the headers of %s that are %j", async (_, value, make) => {
+      const headers = { "a": value, "b": "", "c": 1, "Proxy-Authorization": value };
+      const dispatcher = make({ headers, token: "t", requestTls: { ca } });
+      await using _dispatcher = disposable(dispatcher);
+      tunnels = [];
+      const sent = [
+        await fetch(plain.origin, { dispatcher }),
+        (await request(plain.origin, { dispatcher })).body,
+        await fetch(plain.origin, { dispatcher: wrap(dispatcher) }),
+        await fetch(secure.origin, { dispatcher }),
+        (await get(dispatcher)).body,
+      ];
+      const received = await Promise.all(sent.map(it => it.json()));
+      expect([
+        received.map(({ by, via, headers: it }) => [by, via, it.a, it.b, it.c, it["proxy-authorization"]]),
+        tunnels,
+        headers,
+      ]).toStrictEqual([
+        [
+          ...Array(3).fill(["bun", "proxy", undefined, "", "1", "t"]),
+          ["bun", "proxy", undefined, undefined, undefined, undefined],
+          value === null ? ["undici", "proxy", "", "", "1", ""] : ["undici", "proxy", undefined, "", "1", "t"],
+        ],
+        ["t"],
+        { "a": value, "b": "", "c": 1, "Proxy-Authorization": value },
+      ]);
+    });
+
+    it.concurrent("a ProxyAgent reads the iterator of its headers, not one of Object.prototype", async () => {
+      const script = `
+        const make = headers => new (require("undici").ProxyAgent)({ uri: "${proxy.origin}", token: "t", headers });
+        const agents = [make({ a: null, *[Symbol.iterator]() { yield ["a", this.hasOwnProperty("a")]; } }), make()];
+        Object.prototype[Symbol.iterator] = function* () { yield ["a", "polluted"]; };
+        const sent = agents.map(dispatcher => fetch("${plain.origin}", { dispatcher }));
+        delete Object.prototype[Symbol.iterator];
+        for (const it of sent) {
+          const { headers } = await (await it).json();
+          console.log(headers.a, headers["proxy-authorization"]);
+        }`;
+      expect(await run(script)).toEqual({ lines: ["true undefined", "undefined t"], exitCode: 0 });
     });
 
     it("Proxy-Authorization does not go through a tunnel", async () => {
@@ -2319,6 +2386,7 @@ describe("undici dispatchers", () => {
       const [form, url] = [new FormData(), new URL(plain.origin)];
       form.set("a", "1");
       const multipart = await sent({ body: form });
+      const heir = (own: object) => Object.assign(Object.create({ method: "POST" }), { body: "x" }, own);
       expect([
         await sent({ method: "post" }),
         await sent({ method: "connect" }).catch(named),
@@ -2326,6 +2394,9 @@ describe("undici dispatchers", () => {
         ...(await Promise.all([[["a", "1"]], new Headers({ a: "1" }), new Map([["a", "1"]])].map(headers => sent({ headers })))), // prettier-ignore
         await sent({ headers: false }),
         await sent(Object.create({ body: "x" })),
+        await sent(heir({ path: "/a" })),
+        await sent(heir({}), { origin: plain.origin, path: "/a" }),
+        await (await undici.request(heir({ origin: plain.origin, path: "/a", dispatcher: make() }))).body.json(),
         await sent({ body: new URLSearchParams("a=1") }),
         [...(await new Response(multipart.body, multipart).formData())],
         ...(await Promise.all(["a=1", new URLSearchParams("a=1"), { a: 1 }].map(query => sent({ query }, url + "?b")))),
@@ -2344,6 +2415,7 @@ describe("undici dispatchers", () => {
         ...Array(3).fill({ headers: { a: "1" } }),
         { url: "/" },
         { method: "PUT", body: "x" },
+        ...Array(3).fill({ method: "POST", url: "/a", body: "x" }),
         { headers: { "content-type": "application/x-www-form-urlencoded;charset=UTF-8" }, body: "a=1" },
         [["a", "1"]],
         ...Array(3).fill({ url: "/?a=1" }),

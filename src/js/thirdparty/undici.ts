@@ -46,7 +46,7 @@ function resolve(url: any, opts: any) {
   const { agent: _agent, dispatcher: _dispatcher, ...rest } = opts;
   rest.origin = url.origin;
   rest.path = url.pathname + url.search;
-  rest.method ||= rest.body ? "PUT" : "GET";
+  rest.method ||= opts.method || (rest.body ? "PUT" : "GET");
   return rest;
 }
 

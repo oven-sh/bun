@@ -237,3 +237,15 @@ tsd.expectType(Bun.spawnSync({ cmd: ["sleep", "10"], timeout: 1 }).exitCode).is<
   tsd.expectType(usage.cpuTime.system).is<bigint>();
   tsd.expectType(usage.cpuTime.total).is<bigint>();
 }
+
+{
+  const proc = Bun.spawn(["echo", "hello"], {
+    terminal: {
+      data(terminal, bytes) {
+        tsd.expectType(terminal.pause()).is<void>();
+        tsd.expectType(bytes).is<Uint8Array<ArrayBuffer>>();
+      },
+    },
+  });
+  tsd.expectType(proc.terminal!.resume()).is<void>();
+}

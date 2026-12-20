@@ -407,6 +407,30 @@ proc.terminal.unref();
 proc.terminal.close();
 ```
 
+### Pausing terminal output
+
+Call `terminal.pause()` inside `data` when your consumer falls behind. Bun stops reading the PTY and stops calling `data`. Once the PTY buffer fills, the child can block on writes. You can still send input with `write()` and resize the terminal.
+
+Call `terminal.resume()` when the consumer catches up. Bun delivers pending output on a later event loop turn. Repeated calls to either method have no effect. Pausing preserves your `ref()` or `unref()` choice.
+
+Here the terminal waits for `process.stdout` to drain before reading more output.
+
+```ts
+const proc = Bun.spawn([process.execPath, "-e", 'console.log("hello")'], {
+  terminal: {
+    data(terminal, bytes) {
+      if (!process.stdout.write(bytes)) {
+        terminal.pause();
+        process.stdout.once("drain", () => terminal.resume());
+      }
+    },
+  },
+});
+await proc.exited;
+```
+
+For an inline terminal, Bun calls `exit` after you resume and drain the output. Call `resume()` as soon as the consumer is ready, even if `proc.exited` is still pending. On macOS, a child can wait for the PTY to drain during exit.
+
 ### Reusable Terminal
 
 To run multiple commands in sequence through the same terminal session, create a terminal independently and reuse it across subprocesses:
@@ -621,6 +645,8 @@ interface Terminal extends AsyncDisposable {
   localFlags: number; // termios c_lflag
   controlFlags: number; // termios c_cflag
   write(data: string | BufferSource): number;
+  pause(): void;
+  resume(): void;
   resize(cols: number, rows: number): void;
   setRawMode(enabled: boolean): void;
   ref(): void;

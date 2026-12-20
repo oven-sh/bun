@@ -12,19 +12,18 @@ test("stubs", () => {
   expect(perf.performance.eventLoopUtilization()).toBeObject();
 });
 
-describe.concurrent("eventLoopUtilization() counts the time before node:perf_hooks was loaded", () => {
+describe.concurrent("as node, eventLoopUtilization() counts the time before node:perf_hooks was loaded", () => {
   // Several timers, since on a slow machine one can be due before the loop waits.
   const source = `(async () => {
     for (let i = 0; i < 5; i++) await Bun.sleep(10);
-    const { idle, utilization } = require("node:perf_hooks").eventLoopUtilization();
+    const { idle, utilization } = process.getBuiltinModule("perf_hooks").eventLoopUtilization();
     console.log(idle > 0, utilization < 1);
   })()`;
   test.each([
     ["on the main thread", source],
     ["in a top-level await", `await ${source}`],
-    ["in a Web Worker", `new Worker(URL.createObjectURL(new Blob([${JSON.stringify(source)}])))`],
   ])("%s", async (_, program) => {
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", program], env: bunEnv, stderr: "pipe" });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", program], argv0: "node", env: bunEnv, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
   });
@@ -666,9 +665,14 @@ test.concurrent("gc({ type: 'minor' }) is reported as forced", async () => {
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
 });
 
-describe.concurrent.each(["bun", "node"])("performance before node:perf_hooks is loaded, as %s", argv0 => {
+describe.concurrent("as node, performance before node:perf_hooks is loaded", () => {
   async function run(source: string, ...flags: string[]) {
-    await using proc = Bun.spawn({ cmd: [bunExe(), ...flags, "-e", source], argv0, env: bunEnv, stderr: "pipe" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "-e", source],
+      argv0: "node",
+      env: bunEnv,
+      stderr: "pipe",
+    });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout, stderr, exitCode };
   }
@@ -728,16 +732,45 @@ describe.concurrent.each(["bun", "node"])("performance before node:perf_hooks is
     expect(await run(source)).toEqual(ok);
   });
 
-  test("toJSON()", async () => {
+  test("has Node's toJSON()", async () => {
+    const source = `${prelude}
+      const { toJSON } = performance;
+      assert.deepStrictEqual(Object.keys(performance.toJSON()), ["nodeTiming", "timeOrigin", "eventLoopUtilization"]);
+      assert.strictEqual(require("node:perf_hooks").performance.toJSON, toJSON);
+      console.log("ok");`;
+    expect(await run(source)).toEqual(ok);
+  });
+
+  test("the first read calls no built-in that a program can replace", async () => {
     const source = `
-      performance.eventLoopUtilization();
-      console.log(Object.keys(performance.toJSON()).join());
+      let calls = 0;
+      const saved = [Object, Reflect, Symbol, Function.prototype, Array.prototype, Set.prototype, Map.prototype]
+        .flatMap(holder => Reflect.ownKeys(holder).map(key => ({ holder, key, ...Object.getOwnPropertyDescriptor(holder, key) })))
+        .filter(({ value, writable }) => writable && typeof value === "function");
+      for (let i = 0; i < saved.length; i++) saved[i].holder[saved[i].key] = () => calls++;
+      const { name } = performance.toJSON().nodeTiming;
+      for (let i = 0; i < saved.length; i++) saved[i].holder[saved[i].key] = saved[i].value;
+      console.log(calls + " " + name);`;
+    expect(await run(source)).toEqual({ ...ok, stdout: "0 node\n" });
+  });
+
+  test("node:test can mock a member that nobody has read", async () => {
+    const source = `${prelude}
+      const { mock } = require("node:test").mock.method(performance, "eventLoopUtilization", () => 7);
+      const hooks = require("node:perf_hooks");
+      assert.strictEqual(performance.eventLoopUtilization(), 7);
+      mock.restore();
+      assert.strictEqual(performance.eventLoopUtilization, hooks.eventLoopUtilization);
+      console.log("ok");`;
+    expect(await run(source)).toEqual(ok);
+  });
+
+  test("loading it leaves plain values for spyOn()", async () => {
+    const source = `${prelude}
       require("node:perf_hooks");
-      console.log(Object.keys(performance.toJSON()).join());`;
-    const stdout =
-      argv0 === "node"
-        ? "nodeTiming,timeOrigin,eventLoopUtilization\nnodeTiming,timeOrigin,eventLoopUtilization\n"
-        : "timeOrigin,timing\nnodeTiming,timeOrigin,timing,eventLoopUtilization\n";
-    expect(await run(source)).toEqual({ ...ok, stdout });
+      const spy = require("bun:test").spyOn(performance, "timerify");
+      assert.strictEqual(Object.getOwnPropertyDescriptor(performance, "timerify").value, spy);
+      console.log("ok");`;
+    expect(await run(source)).toEqual(ok);
   });
 });

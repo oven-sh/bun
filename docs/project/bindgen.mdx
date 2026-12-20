@@ -762,7 +762,7 @@ Code that has the global object and no capability makes one with `payload.to_js(
 `JSValue`, or `payload.into_js_wrapper(global)`, which returns the `JsWrapper`.
 
 With `prototypeFinishedIn: "File.h"`, a `webIDL` class passes its new prototype to `Bun::finishNamePrototype(vm, prototype)`,
-which that header declares. List the properties it adds in `src/codegen/builtins/data/own-properties.txt`.
+which that header declares. The table of built-ins does not see what it adds.
 
 A class that JavaScript names but cannot make, like `Crypto`, declares `construct: "illegal"`:
 `new Crypto()` throws `Illegal constructor`, and there is no `constructor` in Rust.

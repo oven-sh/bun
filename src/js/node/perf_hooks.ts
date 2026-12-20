@@ -265,16 +265,62 @@ function monitorEventLoopDelay(
   );
 }
 
-// Started as `node`, toJSON() has these from the start (NodePerformance.cpp).
-if (!$bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
-  const PerformancePrototypeToJSON = Performance.prototype.toJSON;
-  Object.defineProperty(Performance.prototype, "toJSON", {
+if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
+  // NodePerformance.cpp has added them. This makes plain values of those that nobody has read or replaced.
+  $Object.$getOwnPropertyDescriptor(Performance.prototype, "nodeTiming");
+  $Object.$getOwnPropertyDescriptor(Performance.prototype, "timerify");
+  $Object.$getOwnPropertyDescriptor(Performance.prototype, "eventLoopUtilization");
+} else {
+  const kInspect = Symbol.for("nodejs.util.inspect.custom");
+  Object.defineProperty(PerformanceNodeTiming.prototype, kInspect, {
     __proto__: null,
     configurable: true,
-    enumerable: true,
     writable: true,
-    value: function toJSON(this: Performance) {
-      return { nodeTiming, ...PerformancePrototypeToJSON.$call(this), eventLoopUtilization: eventLoopUtilization() };
+    value: {
+      [kInspect](this: typeof nodeTiming, depth: number, options: import("node:util").InspectOptions) {
+        if (depth < 0) return this;
+        const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
+        const { inspect } = require("node:util");
+        return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
+      },
+    }[kInspect],
+  });
+
+  const PerformancePrototypeToJSON = Performance.prototype.toJSON;
+
+  // Node augments the real `performance` object (not a forwarding shim), so
+  // timerify/eventLoopUtilization/nodeTiming go on Performance.prototype,
+  // non-enumerable, per lib/internal/perf/performance.js.
+  Object.defineProperties(Performance.prototype, {
+    nodeTiming: {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: nodeTiming,
+    },
+    timerify: {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: timerify,
+    },
+    eventLoopUtilization: {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: eventLoopUtilization,
+    },
+    toJSON: {
+      __proto__: null,
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: function toJSON(this: Performance) {
+        return { nodeTiming, ...PerformancePrototypeToJSON.$call(this), eventLoopUtilization: eventLoopUtilization() };
+      },
     },
   });
 }

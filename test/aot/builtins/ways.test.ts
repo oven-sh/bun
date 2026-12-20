@@ -44,12 +44,15 @@ const held = [
   "self: is an accessor, and the table says Namespace",
 ];
 const engine = [
-  // What the library adds when node:net, node:zlib, node:worker_threads and node:domain are loaded.
+  // What the library adds when node:net, node:zlib, node:perf_hooks, node:worker_threads and node:domain are loaded.
   "%BlockList%.PRIVATE_RANGES: is not in the table",
   "%NativeZlib%.prototype.jsref: is not in the table",
   // Two paths lead to the class.
   "MessagePort.prototype[nodejs.util.inspect.custom]: is not in the table",
   "MessagePort.prototype[nodejs.util.inspect.custom]: is not in the table",
+  "Performance.prototype.eventLoopUtilization: is not in the table",
+  "Performance.prototype.nodeTiming: is not in the table",
+  "Performance.prototype.timerify: is not in the table",
   "process.domain: is not in the table",
   "Bun.FFI.callback: is missing",
   "Bun.FFI.cfunction: is missing",

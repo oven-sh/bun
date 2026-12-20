@@ -3441,10 +3441,7 @@ impl VirtualMachine {
             argv: opts.argv,
             origin_timer,
             origin_timestamp,
-            node_timing: NodeTiming::new(
-                !matches!(opts.thread, VmThread::Auxiliary),
-                loop_utilization,
-            ),
+            node_timing: NodeTiming::new(opts.thread, loop_utilization),
             has_pending_gc_performance_entries: Cell::new(false),
             overridden_performance_now: Cell::new(None),
             overridden_time_origin: Cell::new(None),

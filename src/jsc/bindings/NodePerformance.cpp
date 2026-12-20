@@ -13,15 +13,6 @@ namespace Bun {
 
 using namespace JSC;
 
-static JSValue requirePerformanceMember(Zig::GlobalObject* globalObject, PropertyName name)
-{
-    if (WTF::equal(name.uid(), "nodeTiming"_s))
-        return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "%NodePerformance%", "nodeTiming"_s);
-    if (WTF::equal(name.uid(), "timerify"_s))
-        return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "%NodePerformance%", "timerify"_s);
-    return BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalPerfPerformance, "%NodePerformance%", "eventLoopUtilization"_s);
-}
-
 static JSC_DECLARE_CUSTOM_GETTER(loadPerformanceMember);
 JSC_DEFINE_CUSTOM_GETTER(loadPerformanceMember, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue holder, PropertyName name))
 {
@@ -29,23 +20,15 @@ JSC_DEFINE_CUSTOM_GETTER(loadPerformanceMember, (JSGlobalObject * lexicalGlobalO
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* prototype = asObject(JSValue::decode(holder));
     auto* globalObject = defaultGlobalObject(prototype->globalObject());
-    if (!DeclaredModuleLoad::canLoad(globalObject, InternalModuleRegistry::InternalPerfPerformance))
-        return JSValue::encode(jsUndefined());
-    JSValue value = requirePerformanceMember(globalObject, name);
+    JSValue module = DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalPerfPerformance);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue value = module.get(globalObject, name);
     RETURN_IF_EXCEPTION(scope, {});
 
     unsigned attributes = 0;
-    if (prototype->getDirect(vm, name, attributes) && attributes & PropertyAttribute::CustomValue) {
-        AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
+    if (prototype->getDirect(vm, name, attributes) && attributes & PropertyAttribute::CustomValue)
         prototype->putDirect(vm, name, value, attributes & ~static_cast<unsigned>(PropertyAttribute::CustomValue));
-    }
     return JSValue::encode(value);
-}
-
-bool isUnloadedPerformanceMember(const PropertySlot& slot)
-{
-    return slot.isCustom() && slot.customGetter() == GetValueFunc(loadPerformanceMember)
-        && !Bindgen::Generated::JSPerformance::hasLoadedPerfHooks(slot.slotBase()->globalObject());
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/performance.js
@@ -74,11 +57,12 @@ JSC_DEFINE_HOST_FUNCTION(nodePerformanceToJSON, (JSGlobalObject * globalObject, 
 
 void finishPerformancePrototype(VM& vm, JSObject* prototype)
 {
+    if (!Bun__pretendsToBeNode)
+        return;
     auto* lazy = CustomGetterSetter::create(vm, loadPerformanceMember, nullptr);
     for (auto name : { "nodeTiming"_s, "timerify"_s, "eventLoopUtilization"_s })
         prototype->putDirectCustomAccessor(vm, Identifier::fromString(vm, name), lazy, PropertyAttribute::CustomValue | PropertyAttribute::DontEnum);
-    if (Bun__pretendsToBeNode)
-        prototype->putDirect(vm, vm.propertyNames->toJSON, JSFunction::create(vm, prototype->globalObject(), 0, "toJSON"_s, nodePerformanceToJSON, ImplementationVisibility::Public));
+    prototype->putDirect(vm, vm.propertyNames->toJSON, JSFunction::create(vm, prototype->globalObject(), 0, "toJSON"_s, nodePerformanceToJSON, ImplementationVisibility::Public));
 }
 
 } // namespace Bun

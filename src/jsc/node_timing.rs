@@ -5,10 +5,11 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use bun_core::node_module_flags::pretends_to_be_node;
 use bun_uws::LoopMetrics;
 
 use crate::JSGlobalObject;
-use crate::virtual_machine::VirtualMachine;
+use crate::virtual_machine::{VirtualMachine, VmThread};
 
 #[derive(Clone, Copy)]
 pub enum Milestone {
@@ -60,14 +61,12 @@ pub struct NodeTiming {
 }
 
 impl NodeTiming {
-    pub(crate) fn new(
-        wants_metrics: bool,
-        shared_with_parent: Option<Arc<LoopUtilization>>,
-    ) -> Self {
+    pub(crate) fn new(thread: VmThread, shared_with_parent: Option<Arc<LoopUtilization>>) -> Self {
+        let is_node = pretends_to_be_node() && !matches!(thread, VmThread::Auxiliary);
         Self {
             milestones: [const { Cell::new(NOT_REACHED) }; 6],
             loop_count: Cell::new(0),
-            wants_metrics: Cell::new(wants_metrics),
+            wants_metrics: Cell::new(is_node || shared_with_parent.is_some()),
             is_observed: Cell::new(false),
             utilization: shared_with_parent.unwrap_or_default(),
         }
@@ -157,10 +156,11 @@ impl VirtualMachine {
 
     pub fn did_load_perf_hooks(&self) {
         self.node_timing.is_observed.set(true);
+        self.enable_loop_metrics();
     }
 
     /// From now on, or from the start of the loop if that is later.
-    pub fn enable_loop_metrics(&self) {
+    fn enable_loop_metrics(&self) {
         let timing = &self.node_timing;
         let was_wanted_before_start = timing.wants_metrics.replace(true);
         let since = &timing.utilization.measured_since_ns;

@@ -483,7 +483,6 @@ export default b.declarations(
       "Bindgen",
       "node_timing.bind.ts",
       "didLoadPerfHooks",
-      "enableLoopMetrics",
       "loopCounter",
       "loopCounterBigInt",
       "loopTimes",

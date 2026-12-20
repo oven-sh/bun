@@ -6,10 +6,6 @@ pub(crate) fn did_load_perf_hooks() {
     VirtualMachine::get().did_load_perf_hooks();
 }
 
-pub(crate) fn enable_loop_metrics() {
-    VirtualMachine::get().enable_loop_metrics();
-}
-
 pub(crate) fn milestone(index: u32) -> f64 {
     VirtualMachine::get().node_timing.milestone(index)
 }

@@ -21,7 +21,6 @@ import {
   needsWholeInputStreamCell,
   needsWholeOutputStreamCell,
   nextTickQueueCell,
-  nodePerformanceCells,
   onWarningCell,
   randomIntCallbackCell,
   readsWindowSizeCell,
@@ -67,16 +66,8 @@ const standardStreamModulesThatTestsCanWatch = standardStreamModules.map(load =>
   when: b.whenTestsReplaceBuiltins,
 }));
 
-// Any event target leads to Performance.prototype, so its members cannot load a module. The build names this entry for a program that may read one of them.
-const nodePerformance = "%NodePerformance%";
-const nodePerformanceModule: b.ModuleLoadSpec = {
-  module: "internal/perf/performance",
-  exports: Object.entries(nodePerformanceCells).map(([name, cell]) => b.exportRead(name, b.keptIn(cell))),
-};
-
 const loadedModulesByPath: Readonly<Record<b.BuiltinPath, readonly b.ModuleLoadSpec[]>> = {
   "node:fs/promises": evaluates("internal/fifo"),
-  "node:perf_hooks": [nodePerformanceModule],
   "node:repl": standardStreamModules,
   "node:worker_threads": evaluates("internal/worker/stdio"),
   "process.channel": evaluates("node:events"),
@@ -897,7 +888,6 @@ const undeclaredNativeCode = "%UndeclaredNativeCode%";
 export default b.declarations(
   b.namespace(undeclaredNativeCode, {}, { callsFunctions: warningFunctionsOfUndeclaredCode }),
   b.namespace(warningsOfRejections, {}, { listsAllMembers: true }),
-  b.namespace(nodePerformance, {}, { loads: [nodePerformanceModule] }),
   b.namespace(interpretedFiles, {}, { callsFunctions: functionsOfInterpreter }),
   b.namespace(interpretedAsyncFiles, {}, { callsFunctions: asyncFunctionsOfInterpreter }),
   b.namespace(

@@ -239,9 +239,8 @@ static uint32_t us_internal_idle_sweeps(struct us_loop_t *loop) {
 }
 
 /* Counts the idle sweeps that the poll slept through as if they had run on time. */
-static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_sweeps, long long wait_end_ns) {
+static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_sweeps, long long wait_end_ns, long long now) {
     struct us_internal_loop_data_t *data = &loop->data;
-    const long long now = (long long) us_internal_monotonic_ns();
     const long long since_first = us_internal_sooner(now, wait_end_ns) - data->sweep_next_tick_ns;
     if (since_first < 0) {
         return;
@@ -707,22 +706,8 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 
-static void us_internal_loop_wait_measured(struct us_loop_t *loop, const struct timespec *timeout, uint64_t now_ns, int will_idle) {
-    struct us_loop_metrics_t *metrics = loop->data.metrics;
-    if (will_idle) {
-        const int64_t idle_minus_start = metrics->idle / 2 - (int64_t) us_internal_monotonic_ns();
-        __atomic_store_n(&metrics->idle, idle_minus_start * 2 + 1, __ATOMIC_RELAXED);
-        us_internal_loop_wait(loop, timeout, now_ns, will_idle);
-        __atomic_store_n(&metrics->idle, (idle_minus_start + (int64_t) us_internal_monotonic_ns()) * 2, __ATOMIC_RELAXED);
-    } else {
-        us_internal_loop_wait(loop, timeout, now_ns, will_idle);
-    }
-    if (loop->num_ready_polls > 0) {
-        __atomic_fetch_add(&metrics->events, (uint64_t) loop->num_ready_polls, __ATOMIC_RELAXED);
-        if (!will_idle)
-            __atomic_fetch_add(&metrics->events_waiting, (uint64_t) loop->num_ready_polls, __ATOMIC_RELAXED);
-    }
-}
+/* Only the thread of the loop writes a metric, so this needs no locked instruction. */
+#define US_ADD_TO_METRIC(metric, amount) __atomic_store_n(&(metric), (metric) + (amount), __ATOMIC_RELAXED)
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
@@ -770,17 +755,27 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     }
 
     const struct timespec wait_ts = {(time_t) (wait_ns / 1000000000LL), (long) (wait_ns % 1000000000LL)};
-    if (UNLIKELY(loop->data.metrics != NULL))
-        us_internal_loop_wait_measured(loop, wait_ns < 0 ? NULL : &wait_ts, now_ns, will_idle_inside_event_loop);
-    else
-        us_internal_loop_wait(loop, wait_ns < 0 ? NULL : &wait_ts, now_ns, will_idle_inside_event_loop);
+    struct us_loop_metrics_t *const metrics = loop->data.metrics;
+    const int measures_idle = metrics && will_idle_inside_event_loop;
+    const uint64_t entered_ns = measures_idle ? us_internal_monotonic_ns() : 0;
+    if (measures_idle)
+        US_ADD_TO_METRIC(metrics->idle, 1 - 2 * (int64_t) entered_ns);
+    us_internal_loop_wait(loop, wait_ns < 0 ? NULL : &wait_ts, now_ns, entered_ns, will_idle_inside_event_loop);
 
     /* Before anything can allocate again. */
     if (handed_off)
         mi_on_thread_idle_end();
+    const long long woke_ns = measures_idle || idle_sweeps ? (long long) us_internal_monotonic_ns() : 0;
+    if (measures_idle)
+        US_ADD_TO_METRIC(metrics->idle, 2 * woke_ns - 1);
+    if (metrics && loop->num_ready_polls > 0) {
+        US_ADD_TO_METRIC(metrics->events, (uint64_t) loop->num_ready_polls);
+        if (!measures_idle)
+            US_ADD_TO_METRIC(metrics->events_waiting, (uint64_t) loop->num_ready_polls);
+    }
     /* Before anything can set a timeout, which counts from sweep_tick. */
     if (idle_sweeps)
-        us_internal_skip_idle_sweeps(loop, idle_sweeps, wait_start_ns + wait_ns);
+        us_internal_skip_idle_sweeps(loop, idle_sweeps, wait_start_ns + wait_ns, woke_ns);
     /* Before anything touches the JS heap again (this may run a finished collection's epilogue, i.e. destructors). */
     if (released_heap_access)
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);

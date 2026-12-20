@@ -1,13 +1,10 @@
-// What Node.js adds to Performance.prototype. NodePerformance.cpp loads this at the first read of one of them.
-const { enqueueNodeEntry, hasObserver, PerformanceNodeEntry, kEmptyObject } = require("internal/shared");
-const { validateFunction, validateObject } = require("internal/validators");
-
+// What Node.js adds to Performance.prototype. Started as `node`, reading one of them loads this (NodePerformance.cpp),
+// so the top level must not call anything that a program can replace.
 const isHistogram = $bindgen("histogram.bind.ts", "isHistogram");
 const milestone = $bindgen("node_timing.bind.ts", "milestone");
 const loopCounter = $bindgen("node_timing.bind.ts", "loopCounter");
 const loopCounterBigInt = $bindgen("node_timing.bind.ts", "loopCounterBigInt");
 const loopTimes = $bindgen("node_timing.bind.ts", "loopTimes");
-$bindgen("node_timing.bind.ts", "enableLoopMetrics")();
 
 const getterDescriptor = (get: () => unknown, enumerable = true) => ({
   __proto__: null,
@@ -26,7 +23,7 @@ function uvMetricsInfoBigInt() {
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/nodetiming.js
-class PerformanceNodeTiming {
+class PerformanceNodeTiming extends PerformanceEntry {
   declare startTime: number;
   declare duration: number;
   declare nodeStart: number;
@@ -37,8 +34,9 @@ class PerformanceNodeTiming {
   declare loopExit: number;
   declare idleTime: number;
 
+  // @ts-expect-error super() would throw "Illegal constructor".
   constructor() {
-    Object.defineProperties(this, {
+    return $Object.$create(new.target.prototype, {
       name: valueDescriptor("node"),
       entryType: valueDescriptor("node"),
       startTime: valueDescriptor(0),
@@ -54,13 +52,6 @@ class PerformanceNodeTiming {
       uvMetricsInfo: getterDescriptor(uvMetricsInfo),
       uvMetricsInfoBigInt: getterDescriptor(uvMetricsInfoBigInt, false),
     });
-  }
-
-  [Symbol.for("nodejs.util.inspect.custom")](depth: number, options: import("node:util").InspectOptions) {
-    if (depth < 0) return this;
-    const opts = { ...options, depth: options.depth == null ? null : options.depth - 1 };
-    const { inspect } = require("node:util");
-    return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
   }
 
   toJSON() {
@@ -79,8 +70,6 @@ class PerformanceNodeTiming {
     };
   }
 }
-Object.setPrototypeOf(PerformanceNodeTiming.prototype, PerformanceEntry.prototype);
-Object.setPrototypeOf(PerformanceNodeTiming, PerformanceEntry);
 
 function eventLoopUtilization(utilization1?, utilization2?) {
   const { internalEventLoopUtilization } = require("internal/perf/event_loop_utilization");
@@ -95,8 +84,9 @@ interface Histogram {
 
 function timerify(
   fn: (this: unknown, ...args: unknown[]) => unknown,
-  options: { histogram?: Histogram } = kEmptyObject,
+  options: { histogram?: Histogram } = require("internal/shared").kEmptyObject,
 ) {
+  const { validateFunction, validateObject } = require("internal/validators");
   validateFunction(fn, "fn");
   validateObject(options, "options");
   const { histogram } = options;
@@ -140,6 +130,7 @@ function processTimerifyComplete(name: string, start: number, args: unknown[], h
   if (histogram !== undefined) {
     histogram.record(Math.ceil(duration * 1e6));
   }
+  const { enqueueNodeEntry, hasObserver, PerformanceNodeEntry } = require("internal/shared");
   if (hasObserver("function")) {
     const entry = new PerformanceNodeEntry(name, "function", start, duration, args);
     for (let n = 0; n < args.length; n++) entry[n] = args[n];

@@ -11,6 +11,8 @@ const MAX_DYNAMIC_SHARE = 0.1;
 const MIN_SITES = 10;
 /** With fewer, a long source is mostly data, or code that is resolved or never reached. */
 const MANY_DYNAMIC_SITES = 2000;
+/** With fewer outside of packages, it may only call one to print what it has computed. */
+const MANY_OWN_DYNAMIC_SITES = 50;
 const READS_ARGUMENTS = /(?: of | < |while \()[\w$.]*\barg[sv]\d*(?:\.slice\(\d\)|\.length(?: > 0)?)?[;)]/;
 const STARTS_CHILD = /\b(exec|execFile|spawn|fork)(Sync|Async)?\d*\(/;
 
@@ -30,9 +32,11 @@ function outsideOfPackages(plan: Plan) {
   return writtenIn(plan).filter(i => i.node && find(i.node.start)?.file.includes("/node_modules/") === false);
 }
 
+const countDynamic = (instrs: Instr[]) => countSites(instrs.filter(i => i.dynamic));
 /** Parts guess layouts, kinds and callees at such sites, and inline those. An open program only has caches there. */
 export const hasMuchDynamicCode = (plan: Plan) =>
-  countSites(writtenIn(plan).filter(i => i.dynamic)) >= MANY_DYNAMIC_SITES;
+  countDynamic(writtenIn(plan)) >= MANY_DYNAMIC_SITES &&
+  countDynamic(outsideOfPackages(plan)) >= MANY_OWN_DYNAMIC_SITES;
 
 /** Whether inference has resolved nearly all accesses and calls that an open program's own code repeats. */
 export function mostlyComputes(plan: Plan, mayNeedLibraryOften: boolean) {

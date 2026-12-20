@@ -263,6 +263,14 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     expect((await compare("main.mjs", `import rare from ${JSON.stringify(path)}; rare();`)).out).toMatch(CLOSED);
   });
 
+  test("whose dynamic code is nearly all in a package stays open", async () => {
+    using directory = scratch();
+    const path = directory.file("node_modules/large/index.mjs");
+    await Bun.write(path, `export default n => { ${LONG_TEXT + MANY_READS} };`);
+    const source = `import large from ${JSON.stringify(path)}; ${DYNAMIC} large(n);`;
+    expect((await compare("main.mjs", source)).out).toMatch(/^some objects are dynamic/);
+  });
+
   test("in parts says that it ignores rules about types", async () => {
     using directory = scratch();
     await Bun.write(directory.file("rules"), "n: number");

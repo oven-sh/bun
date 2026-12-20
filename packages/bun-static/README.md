@@ -26,7 +26,7 @@ A file that the program reads relative to `import.meta` needs `--asset <file or 
 Static code runs on a stack of its own. The engine starts the first time that it is needed, and the two then take turns.
 
 No program goes to AOT whole. One in which every object has a fixed layout is **closed**, unless it computes little and always uses an API that takes the system library or else the engine. For any other, the build prints why not.
-That is compiled [**in parts**](#programs-in-parts) if it has more than 1.5 MB, or if it does not mostly compute with fixed layouts and either seems to need the system library, or has more than 100 KB and thousands of dynamic operations.
+That is compiled [**in parts**](#programs-in-parts) if it has more than 1.5 MB, or if it does not mostly compute with fixed layouts and either seems to need the system library, or has more than 100 KB and thousands of dynamic operations, dozens of them outside of packages.
 Otherwise it is **open**: its types are inferred as for a closed one, and only some objects are dynamic. So is one with an `aot` rule, or of up to 1.5 MB with a use of `noHeap`.
 
 | What has no fixed layout or direct call                                                                        | Where it runs                     |

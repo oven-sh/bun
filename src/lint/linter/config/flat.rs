@@ -112,6 +112,17 @@ fn installed_version(located: Option<&Json>) -> Option<&[u8]> {
     located?.get(b"version")?.as_str()
 }
 
+/// [`LanguageOptions::next_plugin`](crate::language::LanguageOptions::next_plugin) of the plugin at `location`, an
+/// entry of `js_locations`, if that's `@next/next` and its version is known.
+pub(super) fn next_plugin_at(location: &(Box<[u8]>, Json)) -> Option<(u32, u32, u32)> {
+    if *location.0 != *Plugin::Nextjs.prefix().as_bytes() {
+        return None;
+    }
+    // A prerelease that the built-in rules replace has every change of its release.
+    let (major, minor, patch, _) = release_of(installed_version(Some(&location.1))?)?;
+    Some((major, minor, patch))
+}
+
 /// Adds the names of the plugins in `json` that aren't [built in](is_built_in). `json` is a config file's export or
 /// part of it. An object can configure rules of a plugin that a later object registers.
 fn add_foreign_prefixes(registry: &Registry, json: &Json, into: &mut Vec<Box<[u8]>>) {
@@ -1161,13 +1172,9 @@ impl Reader<'_> {
     }
 
     pub(super) fn finish(self) -> Config {
-        let next = Plugin::Nextjs.prefix().as_bytes();
-        let versions_of_next = (self.js_locations.iter())
-            .filter(|it| *it.0 == *next)
-            .filter_map(|it| release_of(installed_version(Some(&it.1))?))
-            // A prerelease that the built-in rules replace has every change of its release.
-            .map(|(major, minor, patch, _)| (major, minor, patch));
-        // Of several, the oldest: its rules do what they did in that version.
+        // Objects for different files can register different versions. Then a file has that of its own object, and
+        // this is only for one without: the oldest.
+        let versions_of_next = self.js_locations.iter().filter_map(next_plugin_at);
         let next_plugin = versions_of_next.min().unwrap_or(NEXT_PLUGIN);
         Config {
             base_path: self.base_path,

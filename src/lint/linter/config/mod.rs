@@ -1693,7 +1693,11 @@ impl Config {
         config.language.has_oxc_scopes = self.flavor == ConfigFlavor::Oxlint;
         config.language.eslint_8 = eslint_8;
         config.language.eslint_major = self.eslint_major;
-        config.language.next_plugin = self.next_plugin;
+        // `plugin_indices` has the file's own `@next/next` where objects for other files register another.
+        let own_next_plugin =
+            |index: &u32| flat::next_plugin_at(self.js_locations.get(*index as usize)?);
+        let next_plugin = plugin_indices.iter().find_map(own_next_plugin);
+        config.language.next_plugin = next_plugin.unwrap_or(self.next_plugin);
         config.language.without_modules = self.without_modules;
         config.language.infers_globals = self.infers_globals;
         let decides_by_syntax = self.flavor == ConfigFlavor::BuiltIn

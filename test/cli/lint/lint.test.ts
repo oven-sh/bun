@@ -15142,6 +15142,41 @@ describe.concurrent("nativePluginRules", () => {
       );
     });
 
+    // A monorepo can have a copy of the plugin for each package. ESLint lets the objects for different files register
+    // different plugins under one name.
+    test(
+      "a file gets the rules of the version that its own config object registers",
+      async () => {
+        const directories = ["before-15-1", "current", "too-old"];
+        const object = (directory: string) => `{
+          files: ["${directory}/**"],
+          languageOptions: { parserOptions: ${JSON.stringify(jsx)} },
+          plugins: { "@next/next": require("./${directory}/node_modules/@next/eslint-plugin-next") },
+          rules: { "@next/next/no-img-element": "error" },
+        }`;
+        const files = {
+          ...next("15.0.8", "before-15-1/"),
+          ...next("16.5.3", "current/"),
+          ...next("14.2.35", "too-old/"),
+          "eslint.config.js": `module.exports = [${directories.map(object).join(", ")}];`,
+          ...Object.fromEntries(directories.map(it => [`${it}/a.js`, code["a.js"]])),
+        };
+        const { raw, exitCode } = await lint(files, ["-f", "json", ...directories.map(it => `${it}/a.js`)]);
+        const results: { filePath: string; messages: { message: string }[] }[] = JSON.parse(raw);
+        const messages = results.map(it => [
+          /([^\\/]+)[\\/]a\.js$/.exec(it.filePath)![1],
+          it.messages.map(it => it.message),
+        ]);
+        expect(Object.fromEntries(messages)).toEqual({
+          "before-15-1": [noImgElement("")],
+          current: [noImgElement(" or a custom image loader")],
+          "too-old": ["the package ran"],
+        });
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
     // The rules are also ports of oxlint's, and stay so where no ESLint config is involved.
     test("with an .oxlintrc.json the same rules report oxlint's messages", async () => {
       const oxlintrc = {

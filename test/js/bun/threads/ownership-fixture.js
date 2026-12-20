@@ -558,6 +558,32 @@ const cases = {
     await serve();
   },
 
+  // Only ASAN notices.
+  async "a closed server is not freed while its Thread blocks in its callback"() {
+    const [isListening, isBlocked, hasCollected, state] = [barrier(2), barrier(2), barrier(2), {}];
+    const close = (_, socket) => {
+      socket.destroy();
+      state.server.closeAllConnections();
+      state.server.close();
+      state.server = null;
+      queueMicrotask(block);
+    };
+    const block = () => (isBlocked(), hasCollected());
+    const owner = onThread(() => {
+      state.server = http.createServer().on("clientError", close).listen(0);
+      state.port = state.server.address().port;
+      isListening();
+    });
+    isListening();
+    quiet(net.connect(state.port, "127.0.0.1")).resume().write("\0\r\n\r\n");
+    await onThread(async () => {
+      isBlocked();
+      for (let i = 0; i < 3; i++) await (Bun.gc(true), Bun.sleep(1));
+      hasCollected();
+    });
+    await owner;
+  },
+
   async "a read of a body whose owner joins the reader is rejected"() {
     const deadlock = name =>
       `Deadlock: the thread that has this ${name} is waiting for this thread to end. Use asyncJoin() instead of join()`;

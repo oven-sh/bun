@@ -31,6 +31,7 @@ const cases = [
   "the Date header advances while the Thread of another server is blocked",
   "an HTTP server refuses connections that it could not time out",
   "an HTTP server takes the connections of any thread while it does not listen",
+  "a closed server is not freed while its Thread blocks in its callback",
   "a read of a body whose owner joins the reader is rejected",
   "a rewrite goes on as its Thread after that has ended",
   "an abandoned rewrite fails as its Thread after that has ended",

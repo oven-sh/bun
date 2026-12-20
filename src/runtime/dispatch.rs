@@ -144,7 +144,9 @@ use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::node::node_fs_watcher::FSWatchTask;
 
 use crate::dns_jsc::Resolver as DNSResolver;
-use crate::server::{FileResponseStream, HTTPSServer, HTTPServer, ServerAllConnectionsClosedTask};
+use crate::server::{
+    FileResponseStream, HTTPSServer, HTTPServer, ServerAllConnectionsClosedTask, ServerReleaseTask,
+};
 
 use crate::cli::content_mapper_process::Child as ContentMapperChild;
 use crate::cli::test::parallel::worker::Worker as TestParallelWorker;
@@ -624,6 +626,7 @@ pub(crate) fn run_task(
                 closed.run_from_js_thread()
             }
         )?,
+        task_tag::ServerReleaseTask => drop(payload!(task, ServerReleaseTask)),
         task_tag::BundleV2DeferredBatchTask => in_features!(
             [Bundler],
             (
@@ -708,7 +711,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 86,
+    task_tag::COUNT == 87,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1536,6 +1539,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::ServerAllConnectionsClosedTask => {
             release_in!([Serve], ServerAllConnectionsClosedTask)
         }
+        task_tag::ServerReleaseTask => release!(ServerReleaseTask),
         task_tag::ShellAsync => release_in!([Shell], ShellAsyncTask),
         task_tag::ShellCondExprStatTask => release_in!([Shell], PoolTask<ShellCondExprStatTask>),
         task_tag::ShellCpTask => release_in!([Shell], ShellCpTask),

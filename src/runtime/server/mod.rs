@@ -1184,7 +1184,17 @@ impl<const SSL: bool> NewServer<SSL> {
                 drop(dev);
             }
 
-            drop(self.open_ref.take());
+            // Not for every server: a Thread that only blocks would keep them all.
+            if let Some(server) = self.open_ref.take()
+                && self.vm().is_js_thread()
+                && self.vm().script_allowed()
+                && self.may_have_called_back()
+            {
+                let task = Box::new(ServerReleaseTask {
+                    _server: Box::new(server),
+                });
+                (self.vm()).enqueue_task(bun_event_loop::Task::from_boxed(task));
+            }
         }
     }
 
@@ -2844,6 +2854,20 @@ impl<const SSL: bool> bun_event_loop::Taskable for NewServer<SSL> {
     }
     /// Enters no context.
     fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
+/// Holds a ref. A Thread can block in a callback that returns into its server, while another Thread of the VM collects that.
+pub(crate) struct ServerReleaseTask {
+    _server: Box<dyn core::any::Any>,
+}
+
+impl bun_event_loop::BoxedTask for ServerReleaseTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ServerReleaseTask;
+    fn release_unrun(self: Box<Self>) {}
+    /// Calls no script.
+    fn context(&self) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }

@@ -105,6 +105,7 @@ pub mod task_tag {
         S3UploadWriterCollected,  // NetworkSink (its `writer()` was collected before `end()`)
         SendQueueDeferred,        // bun_runtime::ipc::SendQueue (close / after-close hop)
         ServerAllConnectionsClosedTask,
+        ServerReleaseTask,
         HTTPServerDeinit,
         HTTPSServerDeinit,
         ShellAsync,

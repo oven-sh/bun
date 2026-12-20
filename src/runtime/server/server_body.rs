@@ -1792,7 +1792,18 @@ impl<const SSL: bool> NewServer<SSL> {
             url: self.get_url_as_string().to_owned_slice(),
             hostname: self.hostname(),
             port: self.get_port(),
+            turn: self.current_turn(),
         }));
+    }
+
+    /// Script can run both after a checkpoint and before the polls of an iteration.
+    fn current_turn(&self) -> (u32, u64) {
+        let checkpoints = self.vm().event_loop().deferred_tasks.passes();
+        (checkpoints, self.vm().uws_loop().iteration_number())
+    }
+
+    pub(super) fn may_have_called_back(&self) -> bool {
+        (self.shared_location.get()).is_some_and(|it| it.turn != self.current_turn())
     }
 
     fn location_if_of_another_thread(&self) -> Option<&Location> {
@@ -2413,9 +2424,10 @@ unsafe extern "C" {
     ) -> JSValue;
 }
 
-/// Where a server began to listen.
+/// Where and when a server began to listen.
 pub(super) struct Location {
     url: Vec<u8>,
     hostname: Option<Vec<u8>>,
     port: Option<u16>,
+    turn: (u32, u64),
 }

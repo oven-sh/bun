@@ -117,6 +117,16 @@ describe.skipIf(!hasTier)("small programs", () => {
     );
   });
 
+  test.concurrent.each(["closed", "inference"])("what a secret key lists, without %s", async without => {
+    await compareOutput(
+      `import { createSecretKey } from "node:crypto";
+      const [short, long] = [1, 2].map(n => createSecretKey("k".repeat(n * process.argv.length)));
+      for (const name in short) console.log(name, short[name]);
+      console.log(Object.keys(short), Bun.deepMatch({ key: short }, { key: long }));`,
+      `--without=${without}`,
+    );
+  });
+
   test.concurrent.each(["parts", "closed", "inference,system"])("the setters of a date, without %s", async without => {
     await compare(
       `const show = (date, result) => console.log(result, date.getTime(), date.getHours(), date.getUTCDay(), date.toJSON());

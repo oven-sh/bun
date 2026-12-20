@@ -6,11 +6,11 @@ const secretIn = key =>
   $is(key, "object") && !$is(key, "host") && $hasOwn(key, "$$secret") ? bytesOf(key.$$secret) : undefined;
 const copyOf = bytes => resized(bytes, bytes.length);
 class SecretKeyObject {
-  get type() {
-    return "secret";
-  }
   get symmetricKeySize() {
     return secretIn(this)?.length;
+  }
+  get type() {
+    return "secret";
   }
   export(options) {
     const secret = secretIn(this);
@@ -20,6 +20,10 @@ class SecretKeyObject {
     return realOf(this).toCryptoKey(...args);
   }
 }
+Object.defineProperties(SecretKeyObject.prototype, {
+  symmetricKeySize: { enumerable: true },
+  type: { enumerable: true },
+});
 let isLinked = false;
 function createSecretKey(data, encoding) {
   if (($runtimeOnly(), !isInput(data) || !isUTF8(encoding ?? "utf8")))

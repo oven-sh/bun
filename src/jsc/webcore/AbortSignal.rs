@@ -772,10 +772,8 @@ fn run_algorithm<'a>(
 
 impl Drop for AbortSignal {
     fn drop(&mut self) {
-        if self.links.get().is_some() {
-            self.leave_sources();
-            self.leave_dependents();
-        }
+        self.leave_sources();
+        self.leave_dependents();
     }
 }
 

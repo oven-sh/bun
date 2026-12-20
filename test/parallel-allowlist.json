@@ -2025,6 +2025,7 @@
     "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts",
     "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts",
     "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts",
-    "aot/an-import-call-below-a-refused-require-settles.test.ts"
+    "aot/an-import-call-below-a-refused-require-settles.test.ts",
+    "aot/a-made-require-that-a-function-answers-with-is-warned-of-where-a-call-goes-out-of-sight.test.ts"
   ]
 }

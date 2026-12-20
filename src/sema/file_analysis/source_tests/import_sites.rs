@@ -218,6 +218,106 @@ const MADE_REQUIRES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = () => made; return made; } get()("a");"#,
+        &["a"],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function r(){let e=createRequire(import.meta.url);return r=()=>e,e} r()("a");"#,
+        &["a"],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; let get = function () { const made = createRequire(import.meta.url); get = () => made; return made; }; get()("a");"#,
+        &["a"],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; const made = createRequire(import.meta.url); function get() { log(); return made; } get()("a");"#,
+        &["a"],
+    ),
+    (
+        "a.cjs",
+        r#"function get() { get = () => require; return require; } get()("a");"#,
+        &["a"],
+    ),
+    (
+        "a.cjs",
+        r#"const { createRequire } = require("module"); function get() { get = () => require; return createRequire(__filename); } get()("a");"#,
+        &["module"],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = () => other; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get ||= () => made; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); [get] = [() => made]; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); held = get = () => made; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = function* () { return made; }; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = function again() { held = again; return made; }; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = () => made; eval(text); return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = () => made; return arguments.callee; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; let get; get = function () { const made = createRequire(import.meta.url); get = () => made; return made; }; get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; export function get() { const made = createRequire(import.meta.url); get = () => made; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = () => made; return made; } held = get; get()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = () => made; return made; } get?.()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
+        r#"import { createRequire } from "node:module"; function get() { const made = createRequire(import.meta.url); get = () => made; if (early) return other; return made; } get()("a");"#,
+        &[],
+    ),
+    (
+        "a.cjs",
+        r#"(function () { log(); return require; })()("a");"#,
+        &[],
+    ),
+    (
+        "a.mts",
         r#"import { createRequire } from "node:module"; const get = async () => createRequire(import.meta.url); get()("a");"#,
         &[],
     ),

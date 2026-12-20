@@ -267,6 +267,9 @@ pub(crate) struct All {
     /// `bun test`: see `EventLoopTimer::is_due_when_idle`. Testing Library and user-event await a `setTimeout()`
     /// without a delay after every step.
     pub(crate) zero_delay_is_due_when_idle: Cell<bool>,
+    /// Set during a drain that may run timers ahead of the clock: the latest deadline it can reach. A script timer that is
+    /// set meanwhile isn't due sooner, or it would come ahead of the timers that were set before the drain.
+    idle_drain_end: Cell<Option<Timespec>>,
     /// The latest `EventLoopTimer::epoch`.
     epoch: Cell<u32>,
     /// See `delay_next_drain`. `None` from the start of a drain until it sets a timer or ends.
@@ -291,6 +294,7 @@ impl All {
             warned_negative_number: Cell::new(false),
             warned_not_number: Cell::new(false),
             zero_delay_is_due_when_idle: Cell::new(false),
+            idle_drain_end: Cell::new(None),
             epoch: Cell::new(0),
             delayed_at_ms: Cell::new(None),
             immediate_ref_count: Cell::new(0),
@@ -340,6 +344,13 @@ impl All {
                 self.fake_timers.post_auto_step();
             });
         } else {
+            if let Some(end) = self.idle_drain_end.get()
+                && node.tag.is_js_timer()
+                && end.greater(&node.next.get())
+            {
+                node.next.set(end);
+                node.is_due_when_idle.set(true);
+            }
             // SAFETY: see fn contract
             unsafe { self.timers.insert(timer) };
             node.state.set(EventLoopTimerState::ACTIVE);
@@ -497,7 +508,8 @@ impl All {
     /// keeps it alive. A read, a request or a child process that is under way may well end within 1 ms, and tests count on that.
     fn is_idle(&self, vm: &VirtualMachine) -> bool {
         let own = u32::from(self.active_timer_count.get() > 0)
-            + u32::from(self.immediate_ref_count.get() > 0);
+            + u32::from(self.immediate_ref_count.get() > 0)
+            + u32::from(vm.event_loop().is_kept_alive_to_sleep());
         !vm.has_queued_work() && vm.uws_loop().active_count() <= own
     }
 
@@ -516,6 +528,9 @@ impl All {
         let started = *drain.started.get_or_insert_with(|| {
             // Real clock: this heap is the opt-out-of-fake-timers set.
             drain.now = Timespec::now(TimespecMockMode::ForceRealTime);
+            if drain.is_idle {
+                self.idle_drain_end.set(Some(drain.now.add_ms(1)));
+            }
             drain.now
         });
         let deadline = first.next.get();
@@ -557,6 +572,8 @@ impl All {
             is_idle: self.zero_delay_is_due_when_idle.get() && self.is_idle(vm),
             is_past_delay: false,
         };
+        // A callback can run the event loop, and so a drain inside this one.
+        let outer_end = self.idle_drain_end.get();
         while let Some(t) = self.next(&mut drain) {
             // SAFETY: `t` was just popped from the intrusive heap and is live.
             let fired = unsafe { crate::dispatch::fire_timer(t, &drain.now, vm) };
@@ -564,6 +581,7 @@ impl All {
                 break;
             }
         }
+        self.idle_drain_end.set(outer_end);
         self.delay_next_drain();
     }
 

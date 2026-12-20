@@ -212,17 +212,23 @@ impl JSPropertyIteratorImpl {
         include_symbols: bool,
     ) -> JsResult<Option<NonNull<JSPropertyIteratorImpl>>> {
         // may return null without an exception
-        let raw = from_js_host_call_generic(global_object, || {
-            Bun__JSPropertyIterator__create(
+        let mut iter = None;
+        let result = from_js_host_call_generic(global_object, || {
+            iter = NonNull::new(Bun__JSPropertyIterator__create(
                 global_object,
                 object.to_js(),
                 count,
                 own_properties_only,
                 only_non_index_properties,
                 include_symbols,
-            )
-        })?;
-        Ok(NonNull::new(raw))
+            ));
+        });
+        // A termination can arrive after the iterator has been made.
+        if let (Err(_), Some(iter)) = (&result, iter) {
+            // SAFETY: from `Bun__JSPropertyIterator__create`, and nothing else has it.
+            unsafe { Bun__JSPropertyIterator__deinit(iter.as_ptr()) };
+        }
+        result.map(|()| iter)
     }
 
     fn get_name_and_value<'a>(

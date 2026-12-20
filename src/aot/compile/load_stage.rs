@@ -44,7 +44,8 @@ use bun_sema::check::aot::FileOrigin;
 use bun_sema::fold::{Constant, FoldInputs, FoldedValue};
 use bun_sema::hir::{ExprId, ExprKind, ImportPhase, MemberKey};
 use bun_sema::import_sites::{
-    ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight, is_load_found_late,
+    ImportSite, ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight,
+    is_load_found_late,
 };
 use bun_sema::node::NodeData;
 use bun_sema::program::Run;
@@ -230,22 +231,12 @@ fn warn_of_files_left_out_by_patterns(
 }
 
 /// The call of a load that the build finds late stays an ordinary call, so it alone keeps no file in the executable.
-fn find_site_found_late(files: &Files<'_>, file: FileId, argument: ExprId) -> Option<usize> {
-    let analysis = files.analysis(file);
-    let mut sites = analysis.import_sites.iter();
-    let site = sites.position(|site| site.specifier_node == argument)?;
-    let (ImportSiteKind::Require(call) | ImportSiteKind::RequireResolve(call)) =
-        analysis.import_sites[site].kind
-    else {
-        return None;
+fn is_site_found_late(files: &Files<'_>, file: FileId, site: &ImportSite) -> bool {
+    let (ImportSiteKind::Require(call) | ImportSiteKind::RequireResolve(call)) = site.kind else {
+        return false;
     };
-    is_load_found_late(
-        files.hir(file),
-        files.bound(file),
-        &analysis.decisions,
-        call,
-    )
-    .then_some(site)
+    let decisions = &files.analysis(file).decisions;
+    is_load_found_late(files.hir(file), files.bound(file), decisions, call)
 }
 
 /// The files that the entry points lead to otherwise than by a load that the build finds late.
@@ -262,7 +253,7 @@ fn find_files_kept_without_loads_found_late(files: &Files<'_>) -> Vec<bool> {
         let sites = compiled.analysis.import_sites.iter();
         let answers = sites
             .zip(compiled.code_answers)
-            .filter(|(site, _)| find_site_found_late(files, file, site.specifier_node).is_none());
+            .filter(|(site, _)| !is_site_found_late(files, file, site));
         for answer in answers.map(|it| it.1).chain(compiled.implied_answers) {
             match *answer {
                 CodeAnswer::File(target) => left.push(target),
@@ -295,23 +286,29 @@ fn warn_of_guesses_left_out(
     };
     let files = view.files();
     let compiled = files.compiled_files().iter();
-    let held: FxHashSet<&[u8]> = compiled.map(|&it| files.file_name(it)).collect();
+    let held: FxHashMap<&[u8], FileId> = compiled.map(|&it| (files.file_name(it), it)).collect();
     let is_kept = find_files_kept_without_loads_found_late(files);
     for &file in files.compiled_files() {
         let folder = host.directory_of(files.file_name(file));
-        let is_held = |name: &[u8]| {
-            let found = host.find_file_that_require_finds(&folder, name);
-            found.is_some_and(|path| held.contains(&path[..]))
-        };
-        // Such a load has a site, and its answer says what the written name leads to: a file, which the guess alone
-        // would have kept, or a module that every executable has.
+        let analysis = files.analysis(file);
         let answers = files.compiled(file).map_or(&[][..], |it| it.code_answers);
-        let is_left_out_at_site = |argument: ExprId| {
-            let site = find_site_found_late(files, file, argument);
-            site.and_then(|site| answers.get(site))
-                .map(|answer| matches!(*answer, CodeAnswer::File(target) if !is_kept[target.idx()]))
+        // A load that the build finds late has a site. A file that is compiled is one that the executable can load
+        // only if something other than such a load keeps it. A built-in or external module is no file to embed.
+        let is_left_out = |argument: ExprId, name: &[u8]| {
+            let mut sites = analysis.import_sites.iter().zip(answers);
+            let site = sites.find(|(site, _)| site.specifier_node == argument);
+            let found_late = site.filter(|(site, _)| is_site_found_late(files, file, site));
+            match found_late.map(|it| *it.1) {
+                Some(CodeAnswer::File(target)) => !is_kept[target.idx()],
+                Some(CodeAnswer::HostModule(_) | CodeAnswer::External { .. }) => false,
+                answer => {
+                    let found = host.find_file_that_require_finds(&folder, name);
+                    let found = found.and_then(|path| held.get(&path[..]));
+                    !found.is_some_and(|found| answer.is_none() || is_kept[found.idx()])
+                }
+            }
         };
-        let guessed = files.analysis(file).names_from_data_files.iter();
+        let guessed = analysis.names_from_data_files.iter();
         let guessed = guessed.filter(|it| it.2).map(|it| (it.1, it.0));
         let source = parsed_source(files, file);
         let arms = source.map_or(&[][..], |it| &it.contents.names.guessed_arms);
@@ -320,9 +317,7 @@ fn warn_of_guesses_left_out(
         let arms = arms.iter().map(|&(name, argument)| (argument, name));
         let arms = arms.filter(|it| names_file(files.atoms().bytes(it.1)));
         let guessed = guessed.chain(arms);
-        let guessed = guessed.filter(|it| {
-            is_left_out_at_site(it.0).unwrap_or_else(|| !is_held(files.atoms().bytes(it.1)))
-        });
+        let guessed = guessed.filter(|it| is_left_out(it.0, files.atoms().bytes(it.1)));
         let guessed: Vec<(ExprId, Atom)> = guessed.collect();
         for of_site in guessed.chunk_by(|one, next| one.0 == next.0) {
             let names: Vec<&[u8]> = of_site.iter().map(|it| files.atoms().bytes(it.1)).collect();

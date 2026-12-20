@@ -1,22 +1,25 @@
-// DIAGNOSTIC: TS100096 main.mjs:33
 // DIAGNOSTIC: TS100096 main.mjs:36
 // DIAGNOSTIC: TS100096 main.mjs:39
-// DIAGNOSTIC: TS100096 main.mjs:41
-// DIAGNOSTIC: TS100096 main.mjs:45
+// DIAGNOSTIC: TS100096 main.mjs:42
+// DIAGNOSTIC: TS100096 main.mjs:44
 // DIAGNOSTIC: TS100096 main.mjs:48
 // DIAGNOSTIC: TS100096 main.mjs:51
-// DIAGNOSTIC: TS100096 main.mjs:56
+// DIAGNOSTIC: TS100096 main.mjs:54
 // DIAGNOSTIC: TS100096 main.mjs:59
 // DIAGNOSTIC: TS100096 main.mjs:62
 // DIAGNOSTIC: TS100096 main.mjs:65
 // DIAGNOSTIC: TS100096 main.mjs:68
 // DIAGNOSTIC: TS100096 main.mjs:71
-// DIAGNOSTIC: TS100096 main.mjs:76
+// DIAGNOSTIC: TS100096 main.mjs:74
 // DIAGNOSTIC: TS100096 main.mjs:79
-// DIAGNOSTIC: TS100096 main.mjs:81
-// DIAGNOSTIC: TS100096 main.mjs:83
-// DIAGNOSTIC: TS100096 main.mjs:87
+// DIAGNOSTIC: TS100096 main.mjs:82
+// DIAGNOSTIC: TS100096 main.mjs:84
+// DIAGNOSTIC: TS100096 main.mjs:86
 // DIAGNOSTIC: TS100096 main.mjs:90
+// DIAGNOSTIC: TS100096 main.mjs:93
+// DIAGNOSTIC: TS100096 main.mjs:100
+// DIAGNOSTIC: TS100096 main.mjs:105
+// DIAGNOSTIC: TS100096 main.mjs:109
 // DIAGNOSTIC: TS100096 beside.mjs:3
 // DIAGNOSTIC: TS100096 beside.mjs:5
 // DIAGNOSTIC: TS100096 typed.ts:4
@@ -38,6 +41,7 @@
 // CHECK: module {{*}}path="/$bunfs/root/after.cjs"
 // CHECK: module {{*}}path="/$bunfs/root/stored.cjs"
 // CHECK: module {{*}}path="/$bunfs/root/live.cjs"
+// CHECK: module {{*}}path="/$bunfs/root/taker-called.cjs"
 
 // FILE: main.mjs
 // A function that answers with the settled name keeps the require in sight, where the file reaches the function by one name alone, only calls that name, and the build follows each call.
@@ -70,8 +74,11 @@ const liveSide = false ? globalThis.nope : createRequire(import.meta.url);
 const getLiveSide = () => liveSide;
 const neverCalled = createRequire(import.meta.url);
 const getNeverCalled = () => neverCalled;
+const takenAndCalled = createRequire(import.meta.url);
+const takerCalled = takenAndCalled;
+const getTakerCalled = () => takerCalled;
 console.log(getArrow()("./arrow.cjs"), getDeclared()("./declared.cjs"), getExpression()("./expression.cjs"), both("./direct.cjs"), getBoth()("./both.cjs"));
-console.log(getAfterAStatement()("./after.cjs"), getStored()("./stored.cjs"), getLiveSide()("./live.cjs"));
+console.log(getAfterAStatement()("./after.cjs"), getStored()("./stored.cjs"), getLiveSide()("./live.cjs"), getTakerCalled()("./taker-called.cjs"));
 const handedOn = createRequire(import.meta.url);
 const getHandedOn = () => handedOn;
 globalThis.held = getHandedOn;
@@ -129,6 +136,22 @@ console.log(getStoredAnother()("./stored-another.cjs"));
 const forAnotherFolder = createRequire(new URL("./sub/", import.meta.url));
 const getForAnotherFolder = () => forAnotherFolder;
 console.log(getForAnotherFolder()("./in-sub.cjs"));
+const takenAndHandedOn = createRequire(import.meta.url);
+function getTakenAndHandedOn() {
+  const taken = takenAndHandedOn;
+  globalThis.held = taken;
+  return takenAndHandedOn;
+}
+console.log(getTakenAndHandedOn()("./taken-and-handed-on.cjs"));
+const takenTwice = createRequire(import.meta.url);
+const takenOnce = takenTwice;
+const takenAgain = takenOnce;
+globalThis.held = [takenAgain];
+console.log(takenTwice("./taken-twice.cjs"));
+const takerAnswered = createRequire(import.meta.url);
+const taker = takerAnswered;
+const getTaker = () => taker;
+globalThis.held = getTaker;
 const storedAndTaken = createRequire(import.meta.url);
 let getStoredAndTaken = () => storedAndTaken;
 globalThis.held = getStoredAndTaken = () => storedAndTaken;
@@ -226,6 +249,15 @@ exports.value = "stored";
 
 // FILE: live.cjs
 exports.value = "live";
+
+// FILE: taker-called.cjs
+exports.value = "taker-called";
+
+// FILE: taken-and-handed-on.cjs
+exports.value = "taken-and-handed-on";
+
+// FILE: taken-twice.cjs
+exports.value = "taken-twice";
 
 // FILE: sub/in-sub.cjs
 exports.value = "sub/in-sub";

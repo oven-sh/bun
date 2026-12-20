@@ -1212,10 +1212,10 @@ fn is_used_otherwise_than_called(hir: &File<'_>, bound: &Bound<'_>, name: Symbol
     (names[start..].first()).is_some_and(|it| it.0 == name && it.1 != OtherUse::OfCallResult)
 }
 
-fn has_escaping_use(hir: &File<'_>, bound: &Bound<'_>, name: SymbolId) -> bool {
+fn has_other_use(hir: &File<'_>, bound: &Bound<'_>, name: SymbolId, other_use: OtherUse) -> bool {
     let names = &hir.lazy.cells.names_used_otherwise_than_called;
     let names = names.get_or_init(|| list_names_used_otherwise_than_called(hir, bound));
-    names.binary_search(&(name, OtherUse::Escaped)).is_ok()
+    names.binary_search(&(name, other_use)).is_ok()
 }
 
 fn is_answer_used_otherwise_than_called(
@@ -1320,24 +1320,42 @@ fn is_followed_at_every_call_of(
         })
 }
 
-/// `holder` is a settled name that holds a made require, and no mention hands it on but as the answer of a function.
-/// Returns true if the build follows every call of each such function.
-fn is_followed_through_functions_that_answer_with(
+/// `holder` is a settled name that holds a made require. Returns true if the build follows the require to every call:
+/// no mention hands the name on, the build follows every call of each function that answers with it, and the same
+/// holds for each settled name that takes it.
+fn is_settled_holder_in_sight(
     text: Text<'_, '_, '_, '_>,
     decisions: &Decisions<'_>,
     holder: SymbolId,
+    names_left: usize,
 ) -> bool {
     let Text { hir, bound, .. } = text;
-    let names = &hir.lazy.cells.names_used_otherwise_than_called;
-    let names = names.get_or_init(|| list_names_used_otherwise_than_called(hir, bound));
-    if names.binary_search(&(holder, OtherUse::Answered)).is_err() {
+    if is_exported(bound, holder) {
+        return true;
+    }
+    let has = |other_use: OtherUse| has_other_use(hir, bound, holder, other_use);
+    if has(OtherUse::Escaped) {
+        return false;
+    }
+    if !has(OtherUse::Answered) && !has(OtherUse::Tracked) {
         return true;
     }
     let mentions = find_mentions_of(hir, bound, holder, bound.symbol(holder).name);
-    let mut functions = mentions.into_iter().filter_map(|mention| {
-        find_function_answered_by(hir, bound, outermost_cast(hir, bound, mention))
-    });
-    functions.all(|function| is_followed_at_every_call_of(text, decisions, function))
+    mentions.into_iter().all(|mention| {
+        let written = outermost_cast(hir, bound, mention);
+        if let Some(function) = find_function_answered_by(hir, bound, written) {
+            return is_followed_at_every_call_of(text, decisions, function);
+        }
+        let Parent::VarInit(declaration) = bound.parent_of_expr(written) else {
+            return true;
+        };
+        match bound.initialized_binding(hir[declaration].pat) {
+            Binding::Symbol(taker) if bound.is_stable_binding(taker) => {
+                names_left > 0 && is_settled_holder_in_sight(text, decisions, taker, names_left - 1)
+            }
+            _ => true,
+        }
+    })
 }
 
 thread_local! {
@@ -1500,10 +1518,8 @@ fn is_followed_to_every_call(
                 if matches!(hir[statement].kind, StmtKind::Expr(_)));
     };
     if bound.is_stable_binding(holder) {
-        return is_base_read
-            && (is_exported(bound, holder)
-                || !has_escaping_use(hir, bound, holder)
-                    && is_followed_through_functions_that_answer_with(text, decisions, holder));
+        let names_left = LONGEST_CHAIN_OF_BINDINGS;
+        return is_base_read && is_settled_holder_in_sight(text, decisions, holder, names_left);
     }
     if IS_ASKING_WHOLE_FILE.replace(true) {
         return true;

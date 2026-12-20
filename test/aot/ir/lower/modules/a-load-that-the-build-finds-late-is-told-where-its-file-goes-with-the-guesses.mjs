@@ -2,6 +2,8 @@
 // DIAGNOSTIC: TS100089 answered.mjs:5
 // DIAGNOSTIC: TS100089 answered.mjs:6
 // DIAGNOSTIC: TS100089 stored.mjs:4
+// DIAGNOSTIC: TS100089 listed.mjs:7
+// DIAGNOSTIC: TS100094 listed.mjs:7
 // RUN: link
 // CHECK: module {{*}}path="/$bunfs/root/kept.cjs"
 
@@ -11,6 +13,7 @@
 import "./written-by-rolldown.mjs";
 import "./answered.mjs";
 import "./stored.mjs";
+import "./listed.mjs";
 import "./unknown.mjs";
 
 // FILE: written-by-rolldown.mjs
@@ -42,6 +45,15 @@ let load;
 load = createRequire(import.meta.url);
 console.log(typeof load("node:path").sep, load("./stored.cjs").value);
 
+// FILE: listed.mjs
+// The name comes out of a list, so the call has no one file: the build names what the list holds.
+import { createRequire } from "node:module";
+let load;
+load = createRequire(import.meta.url);
+const names = ["./listed-first.cjs", "./listed-second.cjs"];
+export const seen = JSON.stringify(names);
+for (const name of names) console.log(load(name).value);
+
 // FILE: unknown.mjs
 import { createRequire } from "node:module";
 const load = createRequire(import.meta.url);
@@ -61,3 +73,9 @@ exports.value = "settled";
 
 // FILE: stored.cjs
 exports.value = "stored";
+
+// FILE: listed-first.cjs
+exports.value = "listed-first";
+
+// FILE: listed-second.cjs
+exports.value = "listed-second";

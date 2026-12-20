@@ -400,7 +400,6 @@ describe("a cookie changed after req.cookies.set(cookie)", () => {
           req.cookies.set(first);
           req.cookies.set(second);
           first.domain = undefined;
-          // @ts-expect-error The declared type of `domain` has no `null`.
           second.domain = null;
           return new Response("ok");
         },

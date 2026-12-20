@@ -274,6 +274,17 @@ cookie.maxAge; // number | undefined - Max age in seconds
 cookie.httpOnly; // boolean - Accessible only via HTTP (not JavaScript)
 ```
 
+To remove the `Domain` attribute, assign `null` or `undefined` to `domain`.
+
+```ts title="cookie-remove-domain.ts" icon="/icons/typescript.svg"
+const cookie = new Bun.Cookie("session", "abc123", { domain: "example.com" });
+
+cookie.domain = null;
+
+console.log(cookie.domain); // null
+console.log(cookie.toString()); // "session=abc123; Path=/; SameSite=Lax"
+```
+
 ### Methods
 
 #### `isExpired(): boolean`
@@ -335,9 +346,9 @@ console.log(cookie.toString());
 
 There is one exception. A cookie that was made from a cookie string (`Cookie.parse` or `new Bun.Cookie(cookieString)`), and whose `value` was not assigned since, keeps the value text of that string. This applies when the text is a `cookie-value` of [RFC 6265 section 4.1.1](https://datatracker.ietf.org/doc/html/rfc6265#section-4.1.1). A `cookie-value` is printable ASCII other than space, `"`, `,`, `;` and `\`, optionally inside one pair of double quotes. `toString()` percent-encodes every other value.
 
-#### `toJSON(): CookieInit`
+#### `toJSON(): CookieInit & { domain?: string }`
 
-Converts the cookie to a plain object suitable for JSON serialization.
+Converts the cookie to a plain object suitable for JSON serialization. The object has no `domain` key when the cookie has no `Domain` attribute.
 
 ```ts title="cookie-json.ts" icon="/icons/typescript.svg"
 const cookie = new Bun.Cookie("session", "abc123", {
@@ -421,7 +432,8 @@ const cookie = Bun.Cookie.from("session", "abc123", {
 interface CookieInit {
   name?: string;
   value?: string;
-  domain?: string;
+  /** `null` means no `Domain` attribute, the same as `undefined`. */
+  domain?: string | null | undefined;
   /** Defaults to '/'. To allow the browser to set the path, use an empty string. */
   path?: string;
   expires?: number | Date | string;
@@ -435,7 +447,7 @@ interface CookieInit {
 
 interface CookieStoreDeleteOptions {
   name: string;
-  domain?: string | null;
+  domain?: string | null | undefined;
   path?: string;
 }
 
@@ -453,7 +465,8 @@ class Cookie {
 
   readonly name: string;
   value: string;
-  domain: string | null;
+  get domain(): string | null;
+  set domain(value: string | null | undefined);
   path: string;
   expires?: Date;
   secure: boolean;
@@ -466,7 +479,7 @@ class Cookie {
 
   serialize(): string;
   toString(): string;
-  toJSON(): CookieInit;
+  toJSON(): CookieInit & { domain?: string };
 
   static parse(cookieString: string): Cookie;
   static from(name: string, value: string, options?: CookieInit): Cookie;

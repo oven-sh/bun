@@ -515,6 +515,9 @@ function promisesTheSchemaBreaks(checker: ts.TypeChecker, published: ts.Type, sc
   const isGenerated = (type: ts.Type) =>
     !!type.symbol?.declarations?.some(declaration => declaration.getSourceFile() === generated);
   const parts = (type: ts.Type) => (type.isUnion() ? type.types : [type]);
+  /** An intersection of object types has the members of each of them. */
+  const isObject = (type: ts.Type): boolean =>
+    type.isIntersection() ? type.types.every(isObject) : !!(type.flags & ts.TypeFlags.Object);
   /** `getPropertyOfType` does not find a member that a well-known symbol names. */
   const findMember = (type: ts.Type, member: ts.Symbol) =>
     checker.getPropertyOfType(type, member.name) ??
@@ -529,9 +532,7 @@ function promisesTheSchemaBreaks(checker: ts.TypeChecker, published: ts.Type, sc
     );
     if (listed.length === 0) return [];
     const names = parts(published)
-      .filter(
-        part => part.flags & ts.TypeFlags.Object && !others.some(other => checker.isTypeAssignableTo(part, other)),
-      )
+      .filter(part => isObject(part) && !others.some(other => checker.isTypeAssignableTo(part, other)))
       .flatMap(part => part.getProperties())
       .filter(member => !listed.some(part => findMember(part, member)))
       .map(nameOf);
@@ -1420,6 +1421,32 @@ describe("@types/bun integration test", () => {
       emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
       diagnostics: diagnostics => {
         expect(diagnostics.filter(d => d.line?.startsWith("sqlite-options.ts"))).toEqual([]);
+      },
+    });
+  });
+
+  describe("Cookie domain options", () => {
+    typeTest("accept a value that is not set with exactOptionalPropertyTypes", {
+      options: { exactOptionalPropertyTypes: true },
+      files: {
+        "cookie-domain.ts": `
+          declare const cookie: Bun.Cookie;
+          declare const map: Bun.CookieMap;
+          declare const domain: string | undefined;
+
+          new Bun.Cookie("name", "value", { domain });
+          new Bun.Cookie({ name: "name", value: "value", domain: cookie.toJSON().domain });
+          Bun.Cookie.from("name", "value", { domain });
+          map.set("name", "value", { domain });
+          map.set({ name: "name", value: "value", domain });
+          map.delete({ name: "name", domain });
+          map.delete("name", { domain });
+          cookie.domain = domain;
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: diagnostics => {
+        expect(diagnostics.filter(d => d.line?.startsWith("cookie-domain.ts"))).toEqual([]);
       },
     });
   });

@@ -798,6 +798,10 @@ impl Seat {
         self.session.cancel(self.turn);
     }
 
+    pub(crate) fn is_written(&self) -> bool {
+        self.session.pipeline.get().is_written(self.turn)
+    }
+
     /// The consumer of a cursor asks for its next `rows` rows.
     pub(crate) fn read_portal(&self, rows: u32) {
         let session = &*self.session;
@@ -1180,7 +1184,7 @@ impl PostgresSQLConnection {
         protocol: Protocol,
     ) -> Seat {
         let statement = match protocol {
-            Protocol::Extended { .. } if self.names_statements() => self
+            Protocol::Extended { .. } if self.names_statements() && !request.wants_text() => self
                 .statements
                 .with_mut(|cache| cache.get_or_add(request.query.to_utf8().slice(), types)),
             _ => PostgresSQLStatement::new(None, declared(types), JsCell::default()),

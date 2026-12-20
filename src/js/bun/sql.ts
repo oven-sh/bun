@@ -23,7 +23,7 @@ const {
   CLOSE,
   SQLQueryFlags,
   onQuerySettled,
-  symbols: { _flags, _strings, _waiter, _stream, _exclusive },
+  symbols: { _flags, _strings, _waiter, _stream },
 } = require("internal/sql/query");
 const { PostgresAdapter } = require("internal/sql/postgres");
 const { MySQLAdapter } = require("internal/sql/mysql");
@@ -81,7 +81,6 @@ class Client implements Target {
     this.pool = pool;
     this.options = options;
     this.flags = options.bigint ? SQLQueryFlags.bigint : SQLQueryFlags.none;
-    this.handler[_exclusive] = dispatchCursorToPool.bind(this);
   }
 }
 
@@ -181,8 +180,7 @@ function rejectQuery(this: Query, err: Error) {
 function onFileRead(this: Target, query: Query, text: string) {
   const handle = query.setText(text);
   if (handle !== null) {
-    const handler = this.handler;
-    ((query[_flags] & SQLQueryFlags.cursor && handler[_exclusive]) || handler)(query, handle);
+    this.handler(query, handle);
   }
 }
 
@@ -228,17 +226,14 @@ function dispatchToPool(this: Client, query: Query, handle: QueryHandle) {
   if (pool.closed) {
     return query.reject(pool.connectionClosedError());
   }
-  pool.connect((query[_waiter] = onQueryConnected.bind(pool, query, handle)));
-}
-
-/// For a cursor: the pool gives the connection to nothing else until the query settles.
-function dispatchCursorToPool(this: Client, query: Query, handle: QueryHandle) {
-  const pool = this.pool;
-  if (pool.closed) {
-    return query.reject(pool.connectionClosedError());
+  const waiter = (query[_waiter] = onQueryConnected.bind(pool, query, handle));
+  if (query[_flags] & SQLQueryFlags.cursor) {
+    // The pool gives the connection to nothing else until the query settles.
+    query[_stream].exclusive = true;
+    pool.connect(waiter, false, true);
+  } else {
+    pool.connect(waiter);
   }
-  query[_stream].exclusive = true;
-  pool.connect((query[_waiter] = onQueryConnected.bind(pool, query, handle)), pool.supportsReservedConnections);
 }
 
 function refusal(scope: Scope): Error {

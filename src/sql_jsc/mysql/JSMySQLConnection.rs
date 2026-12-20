@@ -22,6 +22,7 @@ use bun_core::strings;
 use bun_jsc::rare_data::SocketGroups;
 use bun_ptr::{BackRef, RefPtr};
 use bun_sql::mysql::auth_method::Transport;
+use bun_sql::mysql::cursor::Row;
 use bun_sql::mysql::mysql_request;
 use bun_sql::mysql::protocol::any_mysql_error::Error as AnyMySQLErrorT;
 use bun_sql::mysql::protocol::error_packet::ErrorPacket;
@@ -31,7 +32,7 @@ use bun_sql::postgres::socket_monitor as SocketMonitor;
 use bun_sql::shared::SSLMode;
 use bun_uws::{self as uws, AnySocket, AnySocketCell, NewSocketHandler};
 
-use super::js_my_sql_query::{JSMySQLQuery, Row};
+use super::js_my_sql_query::JSMySQLQuery;
 use super::my_sql_request_queue::MySQLRequestQueue;
 use super::my_sql_statement::{MySQLStatement, StatementCache};
 use super::my_sql_value::Value;
@@ -662,49 +663,37 @@ impl JSMySQLConnection {
                 self.set_pace(Pace::Server);
                 return self.handle_packets(rest);
             };
+            let is_row = self.session.get().next_is_row(rest);
+            // Before the row has all arrived: it can be of any size.
+            let row = is_row.unwrap_or(false).then(|| request.next_cursor_row());
+            if row == Some(Row::Wait) {
+                self.set_pace(Pace::Paused);
+                return rest;
+            }
             let mut behind = rest;
-            let is_row = match self.session.get().next_is_row(rest) {
-                Some(is_row) => is_row,
-                None => break,
-            };
             match self.session.get().next_packet(&mut behind) {
-                Ok(Some(_)) => {}
-                Ok(None) if is_row && matches!(request.next_cursor_row(0), Row::Wait) => {
-                    self.set_pace(Pace::Paused);
-                    return rest;
-                }
-                Ok(None) => break,
+                Ok(Some(_)) if is_row.is_some() => {}
+                Ok(_) => break,
                 Err(err) => {
                     self.on_error(err);
                     return b"";
                 }
             }
             let (packet, behind) = rest.split_at(rest.len() - behind.len());
-            if is_row {
-                match request.next_cursor_row(packet.len()) {
-                    Row::Read | Row::Drop(true) => {}
-                    Row::Drop(false) => {
-                        self.fail(b"Connection closed", AnyMySQLErrorT::ConnectionClosed);
-                        return b"";
-                    }
-                    Row::Wait => {
-                        self.set_pace(Pace::Paused);
-                        return rest;
-                    }
-                }
-            }
+            // Gives user code the result, which can close the connection.
             self.handle_packets(packet);
+            if row == Some(Row::Read) && self.is_active() {
+                request.on_cursor_row();
+            }
             if !self.is_active() {
                 return b"";
             }
-            if is_row {
-                // Gives user code a batch, which can close the connection.
-                request.on_cursor_row();
-                if !self.is_active() {
-                    return b"";
-                }
-            }
             rest = behind;
+        }
+        // The consumer left a result that is not all here: its end may be far away, in bytes or in time.
+        if (self.queue.current()).is_some_and(|head| head.cursor().is_some_and(|it| it.retires())) {
+            self.fail(b"Connection closed", AnyMySQLErrorT::ConnectionClosed);
+            return b"";
         }
         self.set_pace(Pace::Consumer);
         rest

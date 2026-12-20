@@ -8,7 +8,7 @@ const milliseconds = b.f64.loose;
 
 export const binding = b.namespace({
   init: {
-    args: { onResolveQuery: b.callable, onRejectQuery: b.callable, onCursor: b.callable, onRejectCursor: b.callable },
+    args: { onResolveQuery: b.callable, onRejectQuery: b.callable },
     capability: "heap",
     length: 0,
     rustPath: "crate::mysql::my_sql_context::init",

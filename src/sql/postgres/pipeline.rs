@@ -375,6 +375,14 @@ impl<R, E, C> Pipeline<R, E, C> {
         (!entry.is_rejected()).then_some(&entry.request)
     }
 
+    /// Its Bind or its Query is written, and it has not left the queue.
+    pub fn is_written(&self, turn: Turn) -> bool {
+        let written = self.queue.iter().take(self.written);
+        written
+            .take_while(|it| it.turn.0 <= turn.0)
+            .any(|it| it.turn == turn)
+    }
+
     /// What the backend is at work on.
     pub fn running(&self, turn: Turn) -> Option<&Entry<R, E, C>> {
         let head = self.queue.front();
@@ -627,8 +635,13 @@ impl<R, E, C> Pipeline<R, E, C> {
             (State::Prepared, Stage::Binding { .. })
                 if kind == ErrorKind::StaleStatement && statement.is_named() =>
             {
-                // A retry would run after what is written behind it, or get 25P02 in a transaction block.
-                if self.written == 1 && self.transaction_status == b'I' && !head.retried {
+                // A retry would run after what is written behind it, or get 25P02 in a transaction block. The
+                // consumer of a portal that is closing has left: nobody would close the portal of the retry.
+                if self.written == 1
+                    && self.transaction_status == b'I'
+                    && !head.retried
+                    && head.portal != Portal::Closing
+                {
                     head.statement = replace(head);
                     head.stage = Stage::Preparing { describing: false };
                     head.retried = true;

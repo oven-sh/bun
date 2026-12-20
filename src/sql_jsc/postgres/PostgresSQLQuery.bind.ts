@@ -17,6 +17,7 @@ export const PostgresSQLQuery = b.class({
     copyWrite: { ...js, args: { chunk: b.any }, returns: b.bool },
     cursorClose: { capability: "js" },
     cursorRead: { args: { rows: b.u32 }, capability: "js" },
+    cursorSent: { getter: b.bool },
     describeResult: { ...js, args: { number: b.any }, returns: b.any.returning("object", "null") },
     run: { ...js, args: { connection: PostgresSQLConnection, query: b.any }, passThis: true },
     setCopy: { args: { callback: b.any, writable: b.bool.loose }, capability: "js", passThis: true },

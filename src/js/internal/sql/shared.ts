@@ -323,6 +323,10 @@ abstract class SQLDialect {
   queryCancelledError() {
     return this.error("QUERY_CANCELLED", "Query cancelled");
   }
+  /// For a cursor that ends before its rows do. `sent`: the server has the query.
+  cursorCancelledError(message: string, _sent: boolean) {
+    return this.error("QUERY_CANCELLED", message);
+  }
   invalidTransactionStateError(message: string) {
     return this.error("INVALID_TRANSACTION_STATE", message);
   }
@@ -600,7 +604,8 @@ export interface TransactionCommands {
 
 export interface DatabaseAdapter<Connection, ConnectionHandle, QueryHandle> extends SQLDialect {
   createQueryHandle(sql: string, values: unknown[], flags: number): QueryHandle;
-  connect(onConnected: OnConnected<Connection>, reserved?: boolean): void;
+  /** `cursor`: for a query with a cursor. Where a connection runs several queries, it gets one for itself. */
+  connect(onConnected: OnConnected<Connection>, reserved?: boolean, cursor?: boolean): void;
   release(connection: Connection, prepared?: boolean): void;
   close(options?: { timeout?: number }): Promise<void>;
   flush(): void;

@@ -2166,26 +2166,33 @@ static JSC::EncodedJSValue collectRows(JSC::JSGlobalObject* lexicalGlobalObject,
     return JSValue::encode(rows);
 }
 
-// values() and raw(): a row is the array of what `toValue` makes of each column.
+// The row that `stmt` is on, as the array of what `toValue` makes of each column. Empty with an exception pending.
+template<JSValue (*toValue)(JSC::VM&, JSC::JSGlobalObject*, Bun::SqliteColumn)>
+static JSC::JSValue constructArrayRow(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, sqlite3_stmt* stmt, int columnCount)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    MarkedArgumentBuffer arguments;
+    arguments.ensureCapacity(columnCount);
+    for (int i = 0; i < columnCount; i++) {
+        JSValue value = toValue(vm, lexicalGlobalObject, { stmt, i });
+        if (scope.exception()) [[unlikely]]
+            return {};
+        arguments.append(value);
+    }
+    return JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), arguments);
+}
+
+// values() and raw()
 template<JSValue (*toValue)(JSC::VM&, JSC::JSGlobalObject*, Bun::SqliteColumn)>
 static JSC::EncodedJSValue collectArrays(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis)
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
     auto* stmt = castedThis->stmt.get();
     int status = step(lexicalGlobalObject, scope, stmt);
     RETURN_IF_EXCEPTION(scope, {});
 
     const int columnCount = sqlite3_column_count(stmt);
     return collectRows(lexicalGlobalObject, scope, castedThis, status, [&]() -> JSC::JSValue {
-        MarkedArgumentBuffer arguments;
-        arguments.ensureCapacity(columnCount);
-        for (int i = 0; i < columnCount; i++) {
-            JSValue value = toValue(vm, lexicalGlobalObject, { stmt, i });
-            if (scope.exception()) [[unlikely]]
-                return {};
-            arguments.append(value);
-        }
-        return JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), arguments);
+        return constructArrayRow<toValue>(lexicalGlobalObject, scope, stmt, columnCount);
     });
 }
 
@@ -2255,7 +2262,6 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateNext, (JSC::JSGlobalObject
 // For the cursor of a Bun.sql query: the next row as values() has it, or as raw() does. Null at the end.
 static JSC::EncodedJSValue stepArrayIterator(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis, bool raw)
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
     auto* stmt = castedThis->stmt.get();
     int status = step(lexicalGlobalObject, scope, stmt);
     RETURN_IF_EXCEPTION(scope, {});
@@ -2263,17 +2269,11 @@ static JSC::EncodedJSValue stepArrayIterator(JSC::JSGlobalObject* lexicalGlobalO
         return JSValue::encode(jsNull());
 
     const int columnCount = sqlite3_column_count(stmt);
-    MarkedArgumentBuffer arguments;
-    arguments.ensureCapacity(columnCount);
-    for (int i = 0; i < columnCount; i++) {
-        Bun::SqliteColumn column { stmt, i };
-        JSValue value = raw           ? toJSAsBuffer(vm, lexicalGlobalObject, column)
-            : castedThis->useBigInt64 ? toJS<true, Bun::SqliteColumn>(vm, lexicalGlobalObject, column)
-                                      : toJS<false, Bun::SqliteColumn>(vm, lexicalGlobalObject, column);
-        RETURN_IF_EXCEPTION(scope, {});
-        arguments.append(value);
-    }
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), arguments)));
+    if (raw)
+        RELEASE_AND_RETURN(scope, JSValue::encode(constructArrayRow<toJSAsBuffer>(lexicalGlobalObject, scope, stmt, columnCount)));
+    if (castedThis->useBigInt64)
+        RELEASE_AND_RETURN(scope, JSValue::encode(constructArrayRow<toJS<true, Bun::SqliteColumn>>(lexicalGlobalObject, scope, stmt, columnCount)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(constructArrayRow<toJS<false, Bun::SqliteColumn>>(lexicalGlobalObject, scope, stmt, columnCount)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementIterateArrayFunction, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))

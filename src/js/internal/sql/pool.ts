@@ -9,7 +9,7 @@ type AsyncContext = import("../../node/async_hooks").Frame | undefined;
 const {
   SQLQueryFlags,
   onQuerySettled,
-  symbols: { _results, _stream },
+  symbols: { _results, _stream, _flags },
 } = require("internal/sql/query");
 // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 const { SQLDialect, SQLResultArray, isUnsafeTransactionStart } =
@@ -32,6 +32,8 @@ const enum PooledConnectionFlags {
   retiring = 1 << 1,
   /// It has a prepared distributed transaction. MariaDB reports a transaction until that is committed or rolled back.
   prepared = 1 << 2,
+  /// With `reserved`: for one query with a cursor, which is no scope of its own for a transaction.
+  cursor = 1 << 3,
 }
 export type { PooledConnection };
 
@@ -76,8 +78,11 @@ type OnConnected = (err: Error | null, connection: any) => void;
 /// In the pool's queue: a caller that wants a connection for itself. A query is queued as its bare callback.
 class Reservation {
   onConnected: OnConnected;
-  constructor(onConnected: OnConnected) {
+  /// PooledConnectionFlags.cursor, or 0
+  cursor: number;
+  constructor(onConnected: OnConnected, cursor: boolean) {
     this.onConnected = onConnected;
+    this.cursor = cursor ? PooledConnectionFlags.cursor : 0;
   }
 }
 
@@ -480,12 +485,10 @@ function addResult(query: QueryType<any, any>, result: SQLResultArray<unknown>) 
 }
 
 function onRejectQuery(query: QueryType<any, any>, err: Error) {
+  if (query[_flags] & SQLQueryFlags.cursor) {
+    return (query[_stream] as unknown as Cursor).fail(err);
+  }
   query.reject(err);
-}
-
-/// In its place for a query with a cursor.
-function onRejectCursor(query: QueryType<any, any>, err: Error) {
-  (query[_stream] as unknown as Cursor).fail(err);
 }
 
 abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHandle>
@@ -794,7 +797,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
       const connection = reservationsAhead++ === 0 ? this.#leastBusy(1, 0) : null;
       if (connection !== null) {
         queue.splice(i, 1);
-        connection.flags |= PooledConnectionFlags.reserved;
+        connection.flags |= PooledConnectionFlags.reserved | waiter.cursor;
         connection.queryCount++;
         this.totalQueries++;
         this.readyConnections.delete(connection);
@@ -815,8 +818,9 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     connection.queryCount--;
     this.totalQueries--;
     const reserved = connection.flags & PooledConnectionFlags.reserved;
+    const scope = reserved && !(connection.flags & PooledConnectionFlags.cursor);
     if (reserved) {
-      connection.flags &= ~PooledConnectionFlags.reserved;
+      connection.flags &= ~(PooledConnectionFlags.reserved | PooledConnectionFlags.cursor);
       // closes a connection whose maxLifetime ran out
       (connection.connection as NativeConnection).unhold();
     }
@@ -827,7 +831,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
       connection.flags |= PooledConnectionFlags.prepared;
     }
     // On a pool of one connection a transaction by hand is in order, see createQueryHandle().
-    if (reserved || this.connectionInfo.max !== 1) {
+    if (scope || this.connectionInfo.max !== 1) {
       if (connection.connection.inTransaction !== true) {
         connection.flags &= ~PooledConnectionFlags.prepared;
       } else if (!(connection.flags & PooledConnectionFlags.prepared)) {
@@ -984,13 +988,14 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   /**
    * @param {function} onConnected - The callback function to be called when the connection is established.
    * @param {boolean} reserved - Whether the connection is reserved, if is reserved the connection will not be released until release is called, if not release will only decrement the queryCount counter
+   * @param {boolean} cursor - For a query with a cursor: reserved until the query settles, which releases it as any other query
    */
-  connect(onConnected: OnConnected, reserved: boolean = false) {
+  connect(onConnected: OnConnected, reserved: boolean = false, cursor: boolean = false) {
     if (this.#closing !== null) {
       return onConnected(this.connectionClosedError(), null);
     }
     this.asked = true;
-    this.queue.push(reserved ? new Reservation(onConnected) : onConnected);
+    this.queue.push(reserved || cursor ? new Reservation(onConnected, cursor) : onConnected);
     this.#serve();
     this.#dialForQueued();
   }
@@ -1000,7 +1005,6 @@ export default {
   BaseSQLAdapter,
   addResult,
   onRejectQuery,
-  onRejectCursor,
   closeTimeoutMs,
   createPooledConnectionHandle,
   sameSettings,

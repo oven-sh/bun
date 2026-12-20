@@ -1,4 +1,5 @@
 use bun_sql::mysql::auth_method::Transport;
+use bun_sql::mysql::cursor::{Cursor, Row};
 use bun_sql::mysql::mysql_request::execute_query;
 use bun_sql::mysql::mysql_types::FieldType;
 use bun_sql::mysql::protocol::any_mysql_error::Error;
@@ -745,4 +746,93 @@ fn the_parts_of_a_row_are_joined() {
         assert!(matches!(event, Ok(ReplyEvent::Row(reader)) if reader.peek() == parts.concat()));
         assert_eq!(peer.feed(bytes, Some(Command::Execute)), [Seen::Row]);
     }
+}
+
+#[test]
+fn only_a_row_of_the_result_is_a_row() {
+    let (a, row) = (&column("a"), b"\x01x");
+    let (end, more) = (b"\xfe\0\0\x02\0\0\0", b"\xfe\0\0\x0a\0\0\0");
+    for (capabilities, before_rows) in [
+        (MODERN, &[&b"\x01"[..], a][..]),
+        (LEGACY, &[b"\x01", a, EOF]),
+    ] {
+        let mut peer = Peer::ready(capabilities);
+        let next_is_row =
+            |peer: &Peer, payload: &[u8]| peer.session.next_is_row(&packet(9, payload));
+        assert_eq!(
+            next_is_row(&peer, row),
+            Some(false),
+            "no reply is under way"
+        );
+        for (id, payload) in (1..).zip(before_rows) {
+            assert_eq!(next_is_row(&peer, payload), Some(false));
+            peer.feed(&packet(id, payload), Some(Command::Execute));
+        }
+        let terminator: &[u8] = if capabilities == LEGACY { EOF } else { more };
+        assert_eq!(next_is_row(&peer, row), Some(true));
+        assert_eq!(next_is_row(&peer, ERR), Some(false));
+        assert_eq!(next_is_row(&peer, terminator), Some(false));
+        assert_eq!(next_is_row(&peer, end), Some(false));
+        assert_eq!(next_is_row(&peer, b""), Some(false));
+        // Known from the header and one byte, whatever the size of the row.
+        let long_row = packet(9, &[b'x'; 300]);
+        assert_eq!(peer.session.next_is_row(&long_row[..5]), Some(true));
+        assert_eq!(peer.session.next_is_row(&long_row[..4]), None);
+        assert_eq!(peer.session.next_is_row(b""), None);
+        // A row that starts with 0xfe is a value of 16 MB or more.
+        let long_value = [&[0xff, 0xff, 0xff, 0, 0xfe][..], &[0; 8]].concat();
+        assert_eq!(peer.session.next_is_row(&long_value), Some(true));
+
+        let id = before_rows.len() as u8 + 1;
+        peer.feed(&packet(id, row), Some(Command::Execute));
+        assert_eq!(next_is_row(&peer, row), Some(true));
+        peer.feed(&packet(id + 1, terminator), Some(Command::Execute));
+        assert_eq!(next_is_row(&peer, row), Some(false), "the result is over");
+    }
+}
+
+#[test]
+fn a_cursor_reads_the_rows_that_its_consumer_asked_for() {
+    let mut cursor = Cursor::new(2);
+    assert_eq!(cursor.next_row(false), Row::Read);
+    assert!(!cursor.on_row());
+    assert_eq!(cursor, Cursor::Open { wanted: 1, held: 1 });
+    assert!(cursor.on_row(), "the batch is complete");
+    assert_eq!(cursor.next_row(false), Row::Wait);
+    assert!(!cursor.retires());
+
+    assert!(cursor.ask(3));
+    assert_eq!(cursor.next_row(false), Row::Read);
+    assert!(!cursor.on_row());
+    // The result ends: its last batch is the row that was read, and the next result waits for the consumer.
+    cursor.on_result();
+    assert_eq!(cursor, Cursor::Open { wanted: 0, held: 0 });
+    assert_eq!(cursor.next_row(false), Row::Wait);
+
+    // A result that ends where a batch does leaves what the consumer asked for.
+    assert!(cursor.ask(1));
+    cursor.on_result();
+    assert_eq!(cursor.next_row(false), Row::Read);
+    // User code has seen the request fail: no more rows are kept, and none waits.
+    assert_eq!(cursor.next_row(true), Row::Drop);
+    assert!(cursor.ask(0));
+    assert_eq!(cursor.next_row(true), Row::Drop);
+}
+
+#[test]
+fn a_cursor_that_is_closed_drops_its_rows() {
+    for retire in [false, true] {
+        let mut cursor = Cursor::new(1);
+        assert!(cursor.on_row());
+        assert!(cursor.close(retire) && !cursor.close(!retire));
+        assert_eq!(cursor, Cursor::Closed { retire });
+        assert_eq!(cursor.retires(), retire);
+        assert_eq!(cursor.next_row(false), Row::Drop);
+        assert!(!cursor.ask(5) && !cursor.on_row());
+        cursor.on_result();
+        assert_eq!(cursor, Cursor::Closed { retire });
+    }
+    let mut ended = Cursor::Ended;
+    assert!(!ended.close(true) && !ended.ask(1) && !ended.on_row() && !ended.retires());
+    assert_eq!(ended.next_row(false), Row::Drop);
 }

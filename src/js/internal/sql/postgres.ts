@@ -10,14 +10,14 @@ const {
   BaseSQLAdapter,
   addResult,
   onRejectQuery,
-  onRejectCursor,
   createPooledConnectionHandle,
   sameSettings,
   tryOtherPassword,
   // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 } = require("internal/sql/pool") as typeof import("./pool").default;
 const {
-  symbols: { _results, _handle, _stream },
+  SQLQueryFlags,
+  symbols: { _results, _handle, _stream, _flags },
 } = require("internal/sql/query");
 
 const { PostgresError } = require("internal/sql/errors");
@@ -194,6 +194,9 @@ function getArrayType(typeNameOrID: number | ArrayType | undefined): ArrayType |
 
 initPostgres(
   function onResolvePostgresQuery(query, result, commandTag, count, is_last, statement) {
+    if (query[_flags] & SQLQueryFlags.cursor) {
+      return onPostgresCursor(query, result, commandTag, count, is_last, statement);
+    }
     if (is_last) {
       query.resolve(query[_results]);
       return;
@@ -218,13 +221,12 @@ initPostgres(
     addResult(query, result);
   },
   onRejectQuery,
-  onPostgresCursor,
-  onRejectCursor,
   arrayLiteral,
 );
 
-/// For a query with a cursor. With only `query` and `result`: the batch that an Execute of its portal asked for.
-/// With the arguments of onResolvePostgresQuery(): the rows that the portal ends with, then the end of the query.
+/// For a query with a cursor. The native query gives the batch that an Execute of its portal asked for as `result`,
+/// with no argument behind it. The rows that the portal ends with come with the arguments of
+/// onResolvePostgresQuery(), and the end of the query does.
 function onPostgresCursor(
   query: Query<any, any>,
   result: SQLResultArray<unknown>,
@@ -250,7 +252,10 @@ function onPostgresCursor(
     summary.affectedRows = 0;
   } else {
     summary.command = cmds[commandTag];
-    summary.affectedRows = commandTag >= 1 && commandTag <= 4 ? count! : 0;
+    // The tag of a portal counts the rows of its last Execute. A statement that writes returns a row for each
+    // row that it wrote, or none.
+    const returned = cursor.count + result.length;
+    summary.affectedRows = commandTag >= 1 && commandTag <= 4 ? returned || count! : 0;
   }
   summary.count = count || 0;
   SQLResultArray.describe(summary, query[_handle], statement!);
@@ -271,8 +276,6 @@ interface PostgresDotZig {
       statement: SQLStatementDescription | number | null,
     ) => void,
     onRejectQuery: (query: Query<any, any>, err: Error) => void,
-    onCursor: typeof onPostgresCursor,
-    onRejectCursor: (query: Query<any, any>, err: Error) => void,
     arrayLiteral: (values: ArrayLike<unknown>, kind: ArrayKind) => string,
   ) => void;
   createConnection: NativeCreateConnection<$Bindgen.PostgresSQLConnection>;
@@ -297,6 +300,13 @@ class PostgresAdapter extends BaseSQLAdapter<$Bindgen.PostgresSQLConnection, $Bi
 
   json(value: unknown) {
     return new SQLJSONParameter(value);
+  }
+
+  cursorCancelledError(message: string, sent: boolean) {
+    return new PostgresError(message, {
+      code: "ERR_POSTGRES_QUERY_CANCELLED",
+      hint: sent ? "The server has received the query and may still run it. Its result is discarded." : undefined,
+    });
   }
 
   getDistributedTransactionCommands(name: string): TransactionCommands | null {

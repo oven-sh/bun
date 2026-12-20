@@ -1,6 +1,7 @@
 // query.cursor() on MySQL. The server sends the whole result: Bun reads a row of it when the consumer has asked
 // for one, and stops reading the socket in between. See sql-cursor.test.ts for what every adapter does.
 import { SQL } from "bun";
+import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, describeWithContainer } from "harness";
 import { existsSync, readFileSync } from "node:fs";
@@ -9,14 +10,20 @@ import path from "node:path";
 import {
   listeningServer,
   loopbackFence,
+  MYSQL_CLIENT_DEPRECATE_EOF,
+  MYSQL_DEFAULT_CAPABILITIES,
   mysqlAckSessionSetup,
+  mysqlBinaryLong,
+  mysqlBinaryResultSetRow,
   mysqlColumnDefinition,
+  mysqlEofPacket,
   mysqlHandshakeV10,
   mysqlLenencInt,
   mysqlLenencStr,
   mysqlOkPacket,
   mysqlRawPacket,
   mysqlReadPackets,
+  mysqlStmtPrepareOk,
 } from "./wire-frames";
 
 const outcome = (promise: PromiseLike<unknown>) =>
@@ -24,7 +31,6 @@ const outcome = (promise: PromiseLike<unknown>) =>
     () => "fulfilled",
     e => e,
   );
-
 /** The batch, the end of the iteration or the error. */
 const next = (iterator: AsyncIterator<unknown>): Promise<any> =>
   iterator.next().then(
@@ -39,15 +45,15 @@ async function batchesOf(batches: AsyncIterable<any[]>, pick: (row: any) => unkn
 }
 
 const digits = Array.from({ length: 10 }, (_, d) => `select ${d} d`).join(" union all ");
-/** `select n`, for n from 1 to 10 ** power, on MySQL and MariaDB. In that order if `ordered`. */
-function series(power: number, ordered = false, more = "") {
+/** `select n`, for n from 1 to 10 ** power, on MySQL and MariaDB. */
+function series(power: number, more = "") {
   const tables = Array.from({ length: power }, (_, i) => `(${digits}) d${i}`).join(", ");
   const n = Array.from({ length: power }, (_, i) => `d${i}.d * ${10 ** i}`).join(" + ");
-  return `select ${n} + 1 as n${more} from ${tables}${ordered ? " order by n" : ""}`;
+  return `select ${n} + 1 as n${more} from ${tables}`;
 }
 const upTo = (rows: number) => `select n from (${series(2)}) t where n <= ${rows} order by n`;
-/** More than Bun reads and drops before it closes a connection that it has for itself. */
-const tenMegabytes = series(5, false, ", repeat('x', 100) as pad");
+/** More than a read of the socket has of it. */
+const tenMegabytes = series(5, ", repeat('x', 100) as pad");
 
 const images = [
   { name: "MySQL", image: "mysql_plain" },
@@ -74,7 +80,8 @@ for (const image of images) {
     const connectionOf = async (sql: SQL) => (await sql`select connection_id() as id`)[0].id as number;
 
     describe.each([
-      ["the binary protocol", (sql: SQL, text: string) => sql.unsafe(text, [])],
+      // A statement with a parameter is prepared, and its rows come in the binary protocol.
+      ["the binary protocol", (sql: SQL, text: string) => sql.unsafe(`${text} limit ?`, [1_000_000_000])],
       ["the text protocol", (sql: SQL, text: string) => sql.unsafe(text)],
     ])("%s", (_, query) => {
       test.each([
@@ -91,22 +98,6 @@ for (const image of images) {
         }
       });
 
-      test("the callback gets the batches, and is awaited between two of them", async () => {
-        await using sql = await connect();
-        const order: string[] = [];
-        const result = await query(sql, upTo(3)).cursor(async ([row]) => {
-          order.push(row.n + "a");
-          await Promise.resolve();
-          order.push(row.n + "b");
-        });
-        expect(order.join("")).toBe("1a1b2a2b3a3b");
-        expect({ rows: [...result], count: result.count }).toEqual({ rows: [], count: 3 });
-
-        let calls = 0;
-        const empty = await query(sql, upTo(0)).cursor(() => void calls++);
-        expect({ calls, count: empty.count }).toEqual({ calls: 0, count: 0 });
-      });
-
       // oven-sh/bun#51421
       test("after a break at the first row of a large result, the next query of a pool of one gets only its own row", async () => {
         await using sql = await connect();
@@ -118,32 +109,21 @@ for (const image of images) {
         }
         expect(seen).toEqual([1]);
         expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
-        // The server cannot be told to stop. Bun did not read ten megabytes for one row: it has another connection.
+        // The server cannot be told to stop. Bun did not wait for ten megabytes: it has another connection.
         expect(await connectionOf(sql)).not.toBe(before);
       });
 
-      test("after a break in a small result, the connection runs the next query", async () => {
+      test("sql.CLOSE and an error of the callback in a large result leave a pool of one usable", async () => {
         await using sql = await connect();
-        const before = await connectionOf(sql);
-        for await (const rows of query(sql, upTo(20)).cursor(2)) {
-          expect(rows.map(row => Number(row.n))).toEqual([1, 2]);
-          break;
-        }
-        expect(await sql`select 42 as x, connection_id() as id`).toEqual([{ x: 42, id: before }]);
-      });
-
-      test("sql.CLOSE and an error of the callback leave the connection usable", async () => {
-        await using sql = await connect();
-        const closed = await query(sql, upTo(20)).cursor(3, () => sql.CLOSE);
+        const closed = await query(sql, tenMegabytes).cursor(3, () => sql.CLOSE);
         expect(closed.count).toBe(3);
+        expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
+
         const thrown = new Error("watty");
-        expect(
-          await outcome(
-            query(sql, upTo(20)).cursor(() => {
-              throw thrown;
-            }),
-          ),
-        ).toBe(thrown);
+        const threw = query(sql, tenMegabytes).cursor(() => {
+          throw thrown;
+        });
+        expect(await outcome(threw)).toBe(thrown);
         expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
       });
 
@@ -177,20 +157,6 @@ for (const image of images) {
         expect(await connectionOf(reserved)).toBe(before);
       });
 
-      test("a query behind a cursor on the same connection waits for the cursor to end", async () => {
-        await using sql = await connect();
-        await using reserved = await sql.reserve();
-        const order: string[] = [];
-        const iterator = query(reserved, upTo(3)).cursor()[Symbol.asyncIterator]();
-        expect((await iterator.next()).value.map((row: any) => Number(row.n))).toEqual([1]);
-        const behind = reserved`select 42 as x`.then(rows => (order.push("behind"), rows));
-        for (let batch = await iterator.next(); !batch.done; batch = await iterator.next()) {
-          order.push("batch");
-        }
-        expect(await behind).toEqual([{ x: 42 }]);
-        expect(order).toEqual(["batch", "batch", "behind"]);
-      });
-
       test("an error of the server in the middle of the result rejects the query", async () => {
         await using sql = await connect();
         const sizes: number[] = [];
@@ -216,55 +182,44 @@ for (const image of images) {
         expect(batch).toMatchObject({ code: "ERR_MYSQL_CONNECTION_CLOSED" });
       });
 
-      test(".values() and .raw() give the rows of a batch as arrays", async () => {
-        await using sql = await connect();
-        const values = await batchesOf(
-          query(sql, "select 1 as a, 'b' as a union all select 2, 'c'").values().cursor(2),
-          r => r,
-        );
-        expect(values.map(batch => batch.map((row: any) => [Number(row[0]), row[1]]))).toEqual([
-          [
-            [1, "b"],
-            [2, "c"],
-          ],
-        ]);
-        const [[raw]] = await batchesOf(query(sql, "select 'ab' as a").raw().cursor(), r => r);
-        expect(raw).toEqual([new Uint8Array([0x61, 0x62])]);
-      });
-
-      test("next() rejects while the batch of the call before it has not arrived", async () => {
-        await using sql = await connect();
-        const iterator = query(sql, upTo(3)).cursor()[Symbol.asyncIterator]();
-        const first = iterator.next();
-        expect(await outcome(iterator.next())).toMatchObject({ code: "ERR_INVALID_STATE" });
-        expect((await first).value.map((row: any) => Number(row.n))).toEqual([1]);
-        expect(await iterator.return!()).toEqual({ value: undefined, done: true });
-        expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
-      });
-
-      test("cancel() ends a cursor whose consumer waits, and the connection runs the next query", async () => {
-        await using sql = await connect();
+      // The callback runs inside the read of the socket that brought its batch.
+      test("a callback that closes the client rejects the query", async () => {
+        const sql = await connect();
         let calls = 0;
-        const cancelled = query(sql, upTo(20)).cursor(() => {
+        const query_ = query(sql, upTo(20)).cursor(() => {
           calls++;
-          cancelled.cancel();
+          sql.close({ timeout: 0 });
         });
-        expect(await outcome(cancelled)).toMatchObject({ code: "ERR_MYSQL_QUERY_CANCELLED" });
+        expect(await outcome(query_)).toMatchObject({ code: "ERR_MYSQL_CONNECTION_CLOSED" });
+        expect(calls).toBe(1);
+      });
+
+      test("a callback that releases the reservation of its cursor ends the cursor", async () => {
+        await using sql = await connect();
+        const reserved = await sql.reserve();
+        let calls = 0;
+        const released = query(reserved, upTo(20)).cursor(() => {
+          calls++;
+          reserved.release();
+        });
+        expect(await outcome(released)).toMatchObject({
+          code: "ERR_MYSQL_QUERY_CANCELLED",
+          message: "the reservation ended before the cursor did",
+        });
         expect(calls).toBe(1);
         expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
       });
 
-      test("a cursor that is open when its transaction ends is closed, and the transaction rolls back", async () => {
+      test("a second cursor on a connection starts when the first one has ended", async () => {
         await using sql = await connect();
-        let iterator!: AsyncIterator<any[]>;
-        const transaction = sql.begin(async tx => {
-          iterator = query(tx, upTo(20)).cursor()[Symbol.asyncIterator]();
-          await iterator.next();
-        });
-        const expected = { code: "ERR_MYSQL_QUERY_CANCELLED", message: "the transaction ended before the cursor did" };
-        expect(await outcome(transaction)).toMatchObject(expected);
-        expect(await outcome(iterator.next())).toMatchObject(expected);
-        expect(await sql`select 42 as x`).toEqual([{ x: 42 }]);
+        await using reserved = await sql.reserve();
+        const order: string[] = [];
+        const cursor = (name: string) =>
+          query(reserved, upTo(3))
+            .cursor(2, rows => void order.push(name + rows.map(row => Number(row.n)).join("")))
+            .execute();
+        await Promise.all([cursor("a"), cursor("b"), reserved`select 42 as x`.then(() => order.push("behind"))]);
+        expect(order).toEqual(["a12", "a3", "b12", "b3", "behind"]);
       });
     });
 
@@ -279,55 +234,27 @@ for (const image of images) {
       expect(result.count).toBe(9);
       expect(await batchesOf(sql.unsafe(text).cursor(4))).toEqual([[1, 2, 3, 4], [5], [1, 2, 3], [7]]);
     });
-
-    test("two pooled cursors have a connection each, and a third query waits for one of them", async () => {
-      await using sql = await connect({ max: 2 });
-      const first = sql.unsafe(upTo(4)).cursor(2)[Symbol.asyncIterator]();
-      const second = sql.unsafe(upTo(4)).cursor(2)[Symbol.asyncIterator]();
-      expect([(await first.next()).value.length, (await second.next()).value.length]).toEqual([2, 2]);
-
-      let settled = false;
-      const third = sql`select 42 as x`.then(rows => ((settled = true), rows));
-      // A round trip on each connection: the third query would have been answered behind either batch.
-      expect([(await first.next()).value.length, (await second.next()).value.length]).toEqual([2, 2]);
-      expect(settled).toBe(false);
-
-      expect(await first.next()).toEqual({ value: undefined, done: true });
-      expect(await third).toEqual([{ x: 42 }]);
-      expect(await second.return!()).toEqual({ value: undefined, done: true });
-    });
-
-    test("an iterator that is dropped gives its connection back when it is collected", async () => {
-      await using sql = await connect();
-      await (async () => {
-        const iterator = sql.unsafe(tenMegabytes).cursor()[Symbol.asyncIterator]();
-        await iterator.next();
-      })();
-      let settled = false;
-      const query = sql`select 42 as x`.then(rows => ((settled = true), rows));
-      while (!settled) {
-        Bun.gc(true);
-        await new Promise(resolve => setImmediate(resolve));
-      }
-      expect(await query).toEqual([{ x: 42 }]);
-    });
   });
 }
 
 const COM_QUERY = 0x03;
+const COM_STMT_PREPARE = 0x16;
+const COM_STMT_EXECUTE = 0x17;
+const MYSQL_TYPE_LONG = 0x03;
 const MYSQL_TYPE_VAR_STRING = 0xfd;
-const KiB = 1024;
-const MiB = KiB * KiB;
+const MiB = 1024 * 1024;
 
-/**
- * A server that speaks the text protocol. `onQuery` gets each COM_QUERY after the one of the session setup.
- * `header` is what a result of one column `s` starts with, and the first row has the sequence id 3.
- */
-async function mysqlMock(onQuery: (socket: Socket, text: string) => void) {
+/** A server for the text protocol. `onQuery` gets each COM_QUERY after the one of the session setup. */
+async function mysqlMock(
+  onQuery: (socket: Socket, text: string) => void,
+  handshake: Parameters<typeof mysqlHandshakeV10>[0] = {},
+) {
+  let connections = 0;
   const { server, port } = await listeningServer(socket => {
+    connections++;
     let buffered = Buffer.alloc(0);
     let authed = false;
-    socket.write(mysqlHandshakeV10());
+    socket.write(mysqlHandshakeV10(handshake));
     socket.on("data", (chunk: Buffer) => {
       buffered = mysqlReadPackets(Buffer.concat([buffered, chunk]), (seq, payload) => {
         if (!authed) {
@@ -343,14 +270,17 @@ async function mysqlMock(onQuery: (socket: Socket, text: string) => void) {
   return {
     server,
     port,
+    connections: () => connections,
     sql: () => new SQL({ url: `mysql://root@127.0.0.1:${port}/db`, max: 1 }),
   };
 }
+/** What a result of one column `s` starts with. Its first row has the sequence id 3. */
 const header = Buffer.concat([
   mysqlRawPacket(1, mysqlLenencInt(1)),
   mysqlColumnDefinition(2, { name: "s", type: MYSQL_TYPE_VAR_STRING }),
 ]);
 const row = (seq: number, value: string | Buffer) => mysqlRawPacket(seq, mysqlLenencStr(value));
+const end = (seq: number) => mysqlOkPacket(seq, 0xfe);
 
 describe("with a server that the test scripts", () => {
   test("a connection that ends in the middle of a result never ends the iteration", async () => {
@@ -379,7 +309,7 @@ describe("with a server that the test scripts", () => {
         socket.write(Buffer.concat([header, row(3, "a"), row(4, "b")]));
         gotSocket(socket);
       } else {
-        socket.write(Buffer.concat([header, row(3, "behind"), mysqlOkPacket(4, 0xfe)]));
+        socket.write(Buffer.concat([header, row(3, "behind"), end(4)]));
       }
     });
     try {
@@ -398,10 +328,154 @@ describe("with a server that the test scripts", () => {
       await loopbackFence();
       expect(queries).toEqual(["select s"]);
 
-      (await firstQuery).write(mysqlOkPacket(5, 0xfe));
+      (await firstQuery).write(end(5));
       expect(await last).toEqual({ value: undefined, done: true });
       expect(await behind).toEqual([{ s: "behind" }]);
       expect(queries).toEqual(["select s", "select behind"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a consumer that leaves a result that has all arrived keeps its connection", async () => {
+    const mock = await mysqlMock(socket => {
+      socket.write(Buffer.concat([header, row(3, "a"), row(4, "b"), row(5, "c"), end(6)]));
+    });
+    try {
+      await using sql = mock.sql();
+      for (const leave of [
+        async () => {
+          for await (const rows of sql.unsafe("select s").cursor()) {
+            expect(rows).toEqual([{ s: "a" }]);
+            break;
+          }
+        },
+        async () => void expect((await sql.unsafe("select s").cursor(2, () => sql.CLOSE)).count).toBe(2),
+      ]) {
+        await leave();
+        expect(await sql.unsafe("select s")).toEqual([{ s: "a" }, { s: "b" }, { s: "c" }]);
+      }
+      expect(mock.connections()).toBe(1);
+    } finally {
+      mock.server.close();
+    }
+  });
+
+  // The rest of the result can be far away, in bytes or in time, and the server cannot be told to stop.
+  test("a consumer that leaves a result that has not all arrived gets another connection at once", async () => {
+    const closed = Promise.withResolvers<void>();
+    let queries = 0;
+    const mock = await mysqlMock(socket => {
+      if (queries++ > 0) return void socket.write(Buffer.concat([header, row(3, "next"), end(4)]));
+      // The third row is a megabyte, and only its start comes.
+      socket.write(Buffer.concat([header, row(3, "a"), row(4, "b"), row(5, Buffer.alloc(MiB, "x")).subarray(0, 64)]));
+      socket.on("close", closed.resolve);
+    });
+    try {
+      await using sql = mock.sql();
+      for await (const rows of sql.unsafe("select s").cursor()) {
+        expect(rows).toEqual([{ s: "a" }]);
+        break;
+      }
+      await closed.promise;
+      expect(await sql.unsafe("select s")).toEqual([{ s: "next" }]);
+      expect(mock.connections()).toBe(2);
+    } finally {
+      mock.server.close();
+    }
+  });
+
+  test("a row that nobody has asked for is not made", async () => {
+    const rows = 20_000;
+    const { server, sql: connect } = await mysqlMock(socket => {
+      const packets = [header];
+      for (let i = 0; i < rows; i++) packets.push(row((3 + i) & 0xff, "row"));
+      socket.write(Buffer.concat(packets));
+    });
+    try {
+      await using sql = connect();
+      expect(await sql.unsafe("select s").cursor(() => sql.CLOSE)).toHaveLength(0);
+      Bun.gc(true);
+      const before = heapStats().objectCount;
+      const iterator = sql.unsafe("select s").cursor(10)[Symbol.asyncIterator]();
+      expect((await iterator.next()).value).toHaveLength(10);
+      // What the client has read of the result is bytes in its buffer.
+      await loopbackFence();
+      Bun.gc(true);
+      expect(heapStats().objectCount - before).toBeLessThan(rows / 4);
+    } finally {
+      server.close();
+    }
+  });
+
+  // A server without CLIENT_DEPRECATE_EOF ends the columns and the rows with an EOF packet. StarRocks is one.
+  test("the rows of a server with EOF packets come in batches, and a break keeps the connection", async () => {
+    const mock = await mysqlMock(
+      socket => {
+        socket.write(
+          Buffer.concat([header, mysqlEofPacket(3), row(4, "a"), row(5, "b"), row(6, "c"), mysqlEofPacket(7)]),
+        );
+      },
+      { capabilities: MYSQL_DEFAULT_CAPABILITIES & ~MYSQL_CLIENT_DEPRECATE_EOF },
+    );
+    try {
+      await using sql = mock.sql();
+      expect(await batchesOf(sql.unsafe("select s").cursor(2), r => r.s)).toEqual([["a", "b"], ["c"]]);
+      for await (const rows of sql.unsafe("select s").cursor()) {
+        expect(rows).toEqual([{ s: "a" }]);
+        break;
+      }
+      expect(await sql.unsafe("select s")).toEqual([{ s: "a" }, { s: "b" }, { s: "c" }]);
+      expect(mock.connections()).toBe(1);
+    } finally {
+      mock.server.close();
+    }
+  });
+
+  test("the rows of a prepared statement come in batches", async () => {
+    const commands: number[] = [];
+    const column = { name: "n", type: MYSQL_TYPE_LONG };
+    const { server, port } = await listeningServer(socket => {
+      let buffered = Buffer.alloc(0);
+      let authed = false;
+      socket.write(mysqlHandshakeV10());
+      socket.on("data", (chunk: Buffer) => {
+        buffered = mysqlReadPackets(Buffer.concat([buffered, chunk]), (seq, payload) => {
+          if (!authed) {
+            authed = true;
+            return void socket.write(mysqlOkPacket(seq + 1));
+          }
+          if (mysqlAckSessionSetup(socket, payload)) return;
+          commands.push(payload[0]);
+          if (payload[0] === COM_STMT_PREPARE) {
+            // One parameter and one column, each with its definition.
+            socket.write(
+              Buffer.concat([
+                mysqlStmtPrepareOk(1, 1, 1, 1),
+                mysqlColumnDefinition(2, { name: "?", type: MYSQL_TYPE_LONG }),
+                mysqlColumnDefinition(3, column),
+              ]),
+            );
+          } else if (payload[0] === COM_STMT_EXECUTE) {
+            const packets = [mysqlRawPacket(1, mysqlLenencInt(1)), mysqlColumnDefinition(2, column)];
+            for (let n = 1; n <= 5; n++)
+              packets.push(mysqlBinaryResultSetRow(2 + n, [n === 4 ? null : mysqlBinaryLong(n)]));
+            socket.write(Buffer.concat([...packets, end(8)]));
+          }
+        });
+      });
+      socket.on("error", () => {});
+    });
+    try {
+      await using sql = new SQL({ url: `mysql://root@127.0.0.1:${port}/db`, max: 1 });
+      for (let run = 0; run < 2; run++) {
+        expect(await batchesOf(sql`select n from t where ${1} = 1`.cursor(2), r => r.n)).toEqual([
+          [1, 2],
+          [3, null],
+          [5],
+        ]);
+      }
+      expect(commands).toEqual([COM_STMT_PREPARE, COM_STMT_EXECUTE, COM_STMT_EXECUTE]);
     } finally {
       server.close();
     }
@@ -420,7 +494,7 @@ describe("with a server that the test scripts", () => {
     const { server, sql: connect } = await mysqlMock(socket => {
       socket.write(header);
       for (let i = 0; i < moreThanTheSocketsHold; i++) socket.write(row((3 + i) & 0xff, megabyte));
-      socket.write(mysqlOkPacket((3 + moreThanTheSocketsHold) & 0xff, 0xfe));
+      socket.write(end((3 + moreThanTheSocketsHold) & 0xff));
       gotSocket(socket);
     });
     try {

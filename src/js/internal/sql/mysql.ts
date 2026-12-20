@@ -7,10 +7,10 @@ type Cursor = import("./query").Cursor;
 
 const { SQLResultArray } = require("internal/sql/shared");
 // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
-const { BaseSQLAdapter, addResult, onRejectQuery, onRejectCursor } =
-  require("internal/sql/pool") as typeof import("./pool").default;
+const { BaseSQLAdapter, addResult, onRejectQuery } = require("internal/sql/pool") as typeof import("./pool").default;
 const {
-  symbols: { _results, _handle, _stream },
+  SQLQueryFlags,
+  symbols: { _results, _handle, _stream, _flags },
 } = require("internal/sql/query");
 const { MySQLError } = require("internal/sql/errors");
 
@@ -20,39 +20,36 @@ const {
   init: initMySQL,
 } = $bindgen("mysql.bind.ts", "binding") as MySQLDotZig;
 
-initMySQL(
-  function onResolveMySQLQuery(query, result, count, is_last, last_insert_rowid, affected_rows, statement) {
-    $assert(result instanceof SQLResultArray, "Invalid result array");
+initMySQL(function onResolveMySQLQuery(query, result, count, is_last, last_insert_rowid, affected_rows, statement) {
+  if (query[_flags] & SQLQueryFlags.cursor) {
+    return onMySQLCursor(query, result, is_last, last_insert_rowid, affected_rows, statement);
+  }
+  $assert(result instanceof SQLResultArray, "Invalid result array");
 
-    result.count = count || affected_rows || 0;
-    result.lastInsertRowid = last_insert_rowid;
-    result.affectedRows = affected_rows || 0;
-    SQLResultArray.describe(result, query[_handle], statement);
-    addResult(query, result);
+  result.count = count || affected_rows || 0;
+  result.lastInsertRowid = last_insert_rowid;
+  result.affectedRows = affected_rows || 0;
+  SQLResultArray.describe(result, query[_handle], statement);
+  addResult(query, result);
 
-    // until the server clears SERVER_MORE_RESULTS_EXISTS
-    if (!is_last) {
-      // The native side swaps the pending value out for js_undefined before
-      // invoking this callback; re-prime so the follow-up result set lands in
-      // a fresh array.
-      query[_handle].setPendingValue(new SQLResultArray());
-      return;
-    }
+  // until the server clears SERVER_MORE_RESULTS_EXISTS
+  if (!is_last) {
+    // The native side swaps the pending value out for js_undefined before
+    // invoking this callback; re-prime so the follow-up result set lands in
+    // a fresh array.
+    query[_handle].setPendingValue(new SQLResultArray());
+    return;
+  }
 
-    query.resolve(query[_results]);
-  },
-  onRejectQuery,
-  onMySQLCursor,
-  onRejectCursor,
-);
+  query.resolve(query[_results]);
+}, onRejectQuery);
 
-/// For a query with a cursor. `result`: the batch that its consumer asked for, with only `query` before it. With
-/// the arguments of onResolveMySQLQuery(): the rows that a result ends with. null: the consumer left, and the
-/// reply is read to its end.
+/// For a query with a cursor. The native query gives the batch that the consumer asked for as `result`, with no
+/// argument behind it. The rows that a result ends with come with the arguments of onResolveMySQLQuery(). null:
+/// the consumer left, and the reply is read to its end.
 function onMySQLCursor(
   query: Query<any, any>,
   result: SQLResultArray<unknown> | null,
-  _count?: number,
   is_last?: boolean,
   last_insert_rowid?: number | string | bigint,
   affected_rows?: number,
@@ -93,8 +90,6 @@ interface MySQLDotZig {
       statement: SQLStatementDescription | number | null,
     ) => void,
     onRejectQuery: (query: Query<any, any>, err: Error) => void,
-    onCursor: typeof onMySQLCursor,
-    onRejectCursor: (query: Query<any, any>, err: Error) => void,
   ) => void;
   createConnection: NativeCreateConnection<$Bindgen.MySQLConnection>;
   createQuery: NativeCreateQuery<$Bindgen.MySQLQuery>;

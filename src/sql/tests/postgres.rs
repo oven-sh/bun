@@ -713,6 +713,18 @@ mod requests {
         assert_eq!(advance(&mut pipeline), [('p', ParseBind)]);
         assert!(pipeline.sync_portal(portal));
 
+        // A stale statement whose consumer has left is not retried.
+        let (mut pipeline, statement) = prepared(true);
+        let portal = push_portal(&mut pipeline, 'p', &statement);
+        advance(&mut pipeline);
+        assert!(pipeline.is_written(portal));
+        assert!(matches!(pipeline.close_portal(portal), OnClose::Later));
+        let outcome = error(&mut pipeline, StaleStatement);
+        assert!(matches!(outcome, OnError::Fail { .. }));
+        assert!(pipeline.sync_portal(portal));
+        assert_eq!(ready(&mut pipeline), Some('p'));
+        assert!(!pipeline.is_written(portal));
+
         // Only the request at the head, and no request that is not a portal.
         let (mut pipeline, statement) = prepared(true);
         let request = push(&mut pipeline, 'a', &statement);

@@ -27,6 +27,8 @@ pub mod mysql {
     pub mod auth_method;
     #[path = "Capabilities.rs"]
     pub(crate) mod capabilities;
+    #[path = "Cursor.rs"]
+    pub mod cursor;
     #[path = "MySQLQueryResult.rs"]
     pub mod mysql_query_result;
     #[path = "MySQLRequest.rs"]

@@ -35,7 +35,7 @@ pub struct PostgresSQLQuery {
     ref_count: Cell<u32>,
 
     pub(crate) bigint: bool,
-    simple: Cell<bool>,
+    simple: bool,
     /// For `query.cursor()`: how many rows its first Execute asks for. 0: it is not one.
     pub(crate) cursor_rows: Cell<u32>,
     /// See `PostgresRequest::stage_parameters`.
@@ -113,12 +113,7 @@ impl PostgresSQLQuery {
         };
 
         let vm = crate::jsc::VirtualMachine::get();
-        let context = &vm.sql_state().postgresql_context;
-        let function = match self.cursor_rows.get() {
-            0 => &context.on_query_reject_fn,
-            _ => &context.on_cursor_reject_fn,
-        };
-        let Some(function) = function.get() else {
+        let Some(function) = vm.sql_state().postgresql_context.on_query_reject_fn.get() else {
             return;
         };
         let event_loop = vm.event_loop();
@@ -140,7 +135,7 @@ impl PostgresSQLQuery {
             return;
         };
         let vm = crate::jsc::VirtualMachine::get();
-        let Some(function) = vm.sql_state().postgresql_context.on_cursor_fn.get() else {
+        let Some(function) = vm.sql_state().postgresql_context.on_query_resolve_fn.get() else {
             return;
         };
         let rows =
@@ -203,12 +198,7 @@ impl PostgresSQLQuery {
         };
 
         let vm = crate::jsc::VirtualMachine::get();
-        let context = &vm.sql_state().postgresql_context;
-        let function = match self.cursor_rows.get() {
-            0 => &context.on_query_resolve_fn,
-            _ => &context.on_cursor_fn,
-        };
-        let Some(function) = function.get() else {
+        let Some(function) = vm.sql_state().postgresql_context.on_query_resolve_fn.get() else {
             return Ok(());
         };
         let event_loop = vm.event_loop();
@@ -266,7 +256,7 @@ impl PostgresSQLQuery {
             this_value: JsRef::empty(),
             ref_count: Cell::new(1),
             bigint,
-            simple: Cell::new(simple),
+            simple,
             cursor_rows: Cell::new(0),
             staged: Cell::new(false),
             formats: Cell::new(ResultFormats::Text),
@@ -333,7 +323,9 @@ impl PostgresSQLQuery {
         // Reading the values can run user code, so it comes before any look at the connection's state.
         let mut declared = Vec::new();
         let mut protocol = Protocol::Simple;
-        if !self.simple.get() {
+        // A portal is of the extended protocol.
+        let is_cursor = self.cursor_rows.get() != 0;
+        if !self.simple || is_cursor {
             declared = PostgresRequest::declared_types(global_object, binding_value)?;
             let describe_first = connection.names_statements()
                 || PostgresRequest::needs_parameter_types(global_object, binding_value)?;
@@ -343,7 +335,7 @@ impl PostgresSQLQuery {
             } else {
                 protocol = Protocol::Extended {
                     describe_first: describe_first && !declared.is_empty(),
-                    portal: self.cursor_rows.get() != 0,
+                    portal: is_cursor,
                 };
             }
         }
@@ -384,12 +376,21 @@ impl PostgresSQLQuery {
         Ok(())
     }
 
-    /// A portal is of the extended protocol: the text of several statements that `simple()` is for is refused.
     pub fn set_cursor(&self, rows: u32) {
         if let Place::New = self.place.get() {
             self.cursor_rows.set(rows);
-            self.simple.set(false);
         }
+    }
+
+    /// A query that asked for the simple protocol gets its values as that protocol gives them: in text, from a
+    /// statement that is parsed for each run.
+    pub(crate) fn wants_text(&self) -> bool {
+        self.simple
+    }
+
+    /// Whether the server has the query. Not once it has ended: the cursor was told how.
+    pub fn get_cursor_sent(&self) -> bool {
+        self.seat().is_some_and(|seat| seat.is_written())
     }
 
     pub fn cursor_read(&self, _: &mut JsScope<'_>, rows: u32) {

@@ -821,6 +821,12 @@ export function mysqlOkPacket(
   );
 }
 
+// MySQL EOF_Packet — page_protocol_basic_eof_packet.html: Int<1>(0xfe) Int<2>(warnings) Int<2>(status)
+// A server sends it behind the column definitions and behind the rows to a client without CLIENT_DEPRECATE_EOF.
+export function mysqlEofPacket(seq: number, statusFlags: number = MYSQL_SERVER_STATUS_AUTOCOMMIT): Buffer {
+  return mysqlRawPacket(seq, Buffer.from([0xfe, 0x00, 0x00, statusFlags & 0xff, (statusFlags >> 8) & 0xff]));
+}
+
 // MySQL ERR_Packet — page_protocol_basic_err_packet.html:
 //   Int<1>(0xff) Int<2>(error_code) '#' String<5>(sql_state) String<EOF>(message)
 export function mysqlErrPacket(seq: number, code: number, sqlState: string, message: string): Buffer {

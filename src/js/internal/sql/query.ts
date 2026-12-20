@@ -15,7 +15,6 @@ const _adapter = Symbol("adapter");
 const _waiter = Symbol("waiter");
 const _settled = Symbol("settled");
 const _stream = Symbol("stream");
-const _exclusive = Symbol("exclusive");
 
 const PublicPromise = Promise;
 const AsyncContextFrame = require("internal/async_context_frame");
@@ -35,11 +34,11 @@ export interface BaseQueryHandle<Connection> {
   /// No more rows are wanted. `exclusive`: no other query waits for the connection, which may close instead of
   /// reading the rest. The query still ends as it would have.
   cursorClose(exclusive: boolean): void;
+  /// PostgreSQL: whether the server has the query of a cursor. See SQLDialect.cursorCancelledError().
+  readonly cursorSent?: boolean;
 }
 
-/// Gives a query a connection. `[_exclusive]`, where it is there, does the same for a cursor: nothing else runs
-/// on the connection until the query settles.
-export type QueryHandler = ((query: Query<any, any>, handle: any) => unknown) & { [_exclusive]?: QueryHandler };
+export type QueryHandler = (query: Query<any, any>, handle: any) => unknown;
 
 export type { Cursor, Query, SQLQueryResultMode };
 export type QueryStrings = string | TemplateStringsArray | SQLHelper<any> | Query<any, any>;
@@ -153,6 +152,12 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
       // as in onQuerySettled()
       $pokePromiseAsHandled(this);
       this.reject(this[_adapter].queryCancelledError());
+      return;
+    }
+
+    // then() would take the rows that the iterator is for.
+    if (flags & SQLQueryFlags.cursor && (this[_stream] as unknown as Cursor).awaitsIterator()) {
+      this.reject($ERR_INVALID_STATE("The query of cursor() without a callback starts when its rows are iterated"));
       return;
     }
 
@@ -334,10 +339,6 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     }
     this[_flags] |= SQLQueryFlags.cursor;
     const cursor = new Cursor(this, rows as number, fn);
-    const exclusive = this[_handler]?.[_exclusive];
-    if (exclusive !== undefined) {
-      this[_handler] = exclusive;
-    }
     return fn !== undefined ? this : new CursorIterator(cursor);
   }
 
@@ -395,10 +396,12 @@ class Cursor {
   /// How many rows `sink` got.
   count = 0;
 
-  // Of a CursorIterator, which is not referenced from here: one that is dropped closes the cursor.
+  // Of a CursorIterator. It is referenced from here only while a next() waits: one that is dropped closes the cursor.
+  iterated: boolean;
   started = false;
   done = false;
   waiting: PromiseWithResolvers<IteratorResult<any[], undefined>> | null = null;
+  iterator: CursorIterator | null = null;
   /// Answers `sink` for the batch that the iterator gave out.
   release: ((answer?: typeof CLOSE) => void) | null = null;
   /// What the query failed with while nobody waited. The next next() rejects with it.
@@ -410,8 +413,13 @@ class Cursor {
   constructor(query: Query<any, any>, rows: number, sink: ((rows: any[]) => unknown) | undefined) {
     this.query = query;
     this.rows = rows;
+    this.iterated = sink === undefined;
     this.sink = sink ?? nextOfIterator.bind(this);
     query[_stream] = this;
+  }
+
+  awaitsIterator() {
+    return this.iterated && !this.started;
   }
 
   attach(handle: BaseQueryHandle<any>) {
@@ -422,7 +430,8 @@ class Cursor {
   /// The query is cancelled, or what it was made on ends.
   abandon(why: string) {
     if (!this.closed) {
-      this.failure ??= { error: this.query[_adapter].error("QUERY_CANCELLED", why) };
+      const sent = this.count > 0 || this.ended || this.handle?.cursorSent === true;
+      this.failure ??= { error: this.query[_adapter].cursorCancelledError(why, sent) };
       this.close();
     }
   }
@@ -442,9 +451,12 @@ class Cursor {
   }
 
   batch(rows: any[]) {
-    // It was on its way when the consumer left.
-    if (this.closed || this.settled) {
+    if (this.settled) {
       return;
+    }
+    // It was on its way when the consumer left. The server may wait for the next question.
+    if (this.closed) {
+      return this.handle!.cursorClose(this.exclusive);
     }
     this.busy = true;
     this.count += (rows as SQLResultArray).count = rows.length;
@@ -506,7 +518,12 @@ class Cursor {
     if (failure !== null) {
       return query.reject(failure.error as Error);
     }
-    const result = (this.result ??= new (require("internal/sql/shared").SQLResultArray)())!;
+    let result = this.result;
+    if (result === null) {
+      // The consumer left before the server said what it says at the end of a result.
+      result = this.result = new (require("internal/sql/shared").SQLResultArray)() as SQLResultArray;
+      result.affectedRows = 0;
+    }
     // Of a statement without rows, the adapter has the count.
     if (this.count > 0 || result.count === null) {
       result.count = this.count;
@@ -521,7 +538,7 @@ function nextOfIterator(this: Cursor, rows: any[]) {
   if (waiting === null) {
     return CLOSE;
   }
-  this.waiting = null;
+  this.waiting = this.iterator = null;
   const held = PublicPromise.withResolvers<typeof CLOSE | undefined>();
   this.release = held.resolve;
   waiting.resolve({ value: rows, done: false });
@@ -532,7 +549,7 @@ function onIterated(this: Cursor) {
   this.done = true;
   const waiting = this.waiting;
   if (waiting !== null) {
-    this.waiting = null;
+    this.waiting = this.iterator = null;
     waiting.resolve({ value: undefined, done: true });
   }
 }
@@ -545,7 +562,7 @@ function onIterationFailed(this: Cursor, error: unknown) {
   this.done = true;
   const waiting = this.waiting;
   if (waiting !== null) {
-    this.waiting = null;
+    this.waiting = this.iterator = null;
     waiting.reject(error);
   } else {
     this.error = { error };
@@ -602,6 +619,8 @@ class CursorIterator {
       );
     }
     const waiting = (cursor.waiting = PublicPromise.withResolvers());
+    // The connection keeps the cursor: a next() that waits is not one that was dropped.
+    cursor.iterator = this;
     const release = cursor.release;
     if (release !== null) {
       cursor.release = null;
@@ -691,6 +710,5 @@ export default {
     _results,
     _waiter,
     _stream,
-    _exclusive,
   },
 };

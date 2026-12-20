@@ -2,6 +2,9 @@
 
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { chunksOf, useChunks } from "../src/parts/chunks";
+import { outliner } from "../src/parts/outline";
+import { scan } from "../src/parts/scan";
 import { run, scratch } from "./fuzzers/parts/batch";
 import { hasTier } from "./tier";
 
@@ -21,6 +24,83 @@ async function compare(name: string, source: string, ...flags: string[]) {
 const COLLECT = "for (let k = 0; k < 3; k++) (await new Promise(resolve => setTimeout(resolve)), Bun.gc(true));";
 const READ_LATER = "{ try { return later; } catch (error) { return error.name; } }";
 
+describe("a later constant", () => {
+  function staysConstant(statements: string) {
+    const source = `${statements}; var later = 5;`;
+    useChunks(chunksOf(source, [0]));
+    const { add, finish } = outliner();
+    add(JSON.parse(JSON.stringify(scan(source, 0, source.length, []))), source.length, true);
+    return finish().variables.get("later")!.kind === "constant";
+  }
+  const harmless = [
+    "void 0",
+    "`a`",
+    "`${1 + 2}`",
+    "-(60 * 1000) >> 1",
+    "!o",
+    "o === p",
+    "typeof o < 'u'",
+    "({ ['a']: 1, __proto__: null })",
+    "(class { a = o.x; ['b'] = +o })",
+  ];
+  const conversions = [
+    "+o",
+    "o++",
+    "1 + o",
+    "o == 1",
+    "p += o",
+    "`${o}`",
+    "o in p",
+    "1 instanceof o",
+    "/a/ + ''",
+    "1n + 1",
+    "({ [o]: 1 })",
+    "(class { [o]; })",
+  ];
+  const otherMembers = ["o.y", "o.y = 1", "Symbol.for('a')", "(class { [Symbol.iterator]() {} })"];
+  const uses = [
+    "o.x",
+    "o?.x",
+    "o.x = 1",
+    "o[p]",
+    "void o.x",
+    "o.x === 1",
+    "p.y = o",
+    "var { x } = o",
+    "var [x] = o",
+    "(class { static a = o.x })",
+    "(class { static { o.x } })",
+    "(class { [o.x]; })",
+  ];
+  const all = [...harmless, ...conversions, ...otherMembers, ...uses];
+  const keptAfter = (first: string) => all.filter(second => staysConstant(`${first}; ${second}`));
+
+  test.each([
+    "class o { get x() {} toString() {} a = { get x() {} } }",
+    "class o { static [p] = 'a' }",
+    "var { toString } = Object.prototype",
+  ])("stays one after %s", first => expect(keptAfter(first)).toEqual(all));
+
+  test.each(["class o { static get x() {} }", "var o = { set 'x'(value) {} }"])(
+    "stays one unless the accessor of %s may run",
+    first => expect(keptAfter(first)).toEqual([...harmless, ...conversions, ...otherMembers]),
+  );
+
+  test.each([
+    "class o { static toString() {} }",
+    "var o = { 'valueOf': f }",
+    "var o = { __proto__: /a/, get source() {} }",
+    "var o = { get ['x']() {} }",
+  ])("stays one only if nothing may run %s", first => expect(keptAfter(first)).toEqual(harmless));
+
+  test.each([
+    "RegExp.prototype.toString = f",
+    "[o.valueOf] = [f]",
+    "o.__proto__ = p",
+    "for (;;) o.x, o = { get x() {} }",
+  ])("is a variable after %s", first => expect(keptAfter(first)).toEqual([]));
+});
+
 describe.concurrent.skipIf(!hasTier)("in parts", () => {
   test.each<[string, string, string, boolean?]>([
     ...[
@@ -28,6 +108,9 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       [`const o = {}; o.toString = function () ${READ_LATER};`, "o + ''"],
       [`let text = ""; const o = { toString() ${READ_LATER} };`, "text += o"],
       [`const o = { toString() ${READ_LATER} };`, "{ [o]: 1 }"],
+      [`const o = { __proto__: /a/, flags: "", get source() ${READ_LATER} };`, "[o] + ''"],
+      [`RegExp.prototype.toString = function () ${READ_LATER};`, "[/a/] + ''"],
+      [`const o = {}; [o.valueOf] = [() => ${READ_LATER}];`, "o + 1"],
     ].map(([hook, use]): [string, string, string] => [
       `${use} cannot see a later constant`,
       "main.mjs",

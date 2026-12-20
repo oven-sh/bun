@@ -18,6 +18,7 @@ import {
 import { mayBeDeclared } from "./annotations";
 import { chunkAt, chunks } from "./chunks";
 import {
+  ANY_MEMBER,
   hashOfName,
   idAt,
   INITIALIZER,
@@ -82,20 +83,51 @@ function isInert(n: Node): boolean {
     n.body.body.every((m: Node) => m.key && !m.computed && (!m.static || isInert(m.value)))
   );
 }
-/** Whether some part of it, outside of its functions, passes the test. */
-const evaluates = (n: Node, test: (part: Node) => boolean): boolean =>
-  !isFunction(n) && (test(n) || children(n).some(child => evaluates(child, test)));
-/** A member that runs without a call, and whose object is there without `new`. */
-function isHook(n: Node) {
-  const member = n.type === "AssignmentExpression" ? n.left : (n.type === "Property" || n.static) && n;
-  const { computed, kind, property, key = property } = member || {};
-  return computed || /^[gs]et$/.test(kind) || /^(toString|valueOf)$/.test(key?.name);
+/** Its parts, but for those that wait for a call or a `new`. */
+function eachEvaluated(n: Node, visit: (part: Node) => void) {
+  if (isFunction(n)) return;
+  visit(n);
+  for (const child of n.type === "PropertyDefinition" && !n.static ? [n.key] : children(n)) eachEvaluated(child, visit);
 }
-const mayCallHook = (n: Node) =>
-  /^(Member|Binary|Update|TemplateLiteral)|Pattern$/.test(n.type) ||
-  n.computed ||
-  (n.type === "AssignmentExpression" && n.operator !== "=") ||
-  (n.prefix && !literal(n));
+const isPrimitive = (n: Node) => !n || !!literal(n) || /^(Unary|Binary|Update|TemplateLiteral)/.test(n.type);
+function hookOf({ computed, kind, property, key = property }: Node, value: Node): string[] {
+  if (!key || isPrimitive(value)) return [];
+  const name = key.name ?? `${key.value}`;
+  // The built-ins of another prototype read members of their own choice.
+  if (computed || /^(toString|valueOf|__proto__)$/.test(name)) return [ANY_MEMBER];
+  return kind === "get" || kind === "set" ? [name] : [];
+}
+const hasMember = (n: Node): boolean => n.type === "MemberExpression" || children(n).some(hasMember);
+/** The members that it defines which run without a call, and whose object is there without `new`. */
+function hooksOf(n: Node): string[] {
+  if (n.type === "ObjectExpression") return n.properties.flatMap((p: Node) => hookOf(p, p.value));
+  if (n.type !== "AssignmentExpression") return n.static ? hookOf(n, n.value) : [];
+  return n.left.type.endsWith("Pattern") && hasMember(n.left) ? [ANY_MEMBER] : hookOf(n.left, n.right);
+}
+const converts = (...operands: Node[]) => (operands.every(isPrimitive) ? undefined : "valueOf");
+/** The member that it may run by itself, apart from what its operands do. */
+function memberUsedBy(n: Node): string | undefined {
+  switch (n.type) {
+    case "MemberExpression":
+      return n.computed ? ANY_MEMBER : n.property.name;
+    case "ArrayPattern":
+    case "ObjectPattern":
+    case "WithStatement":
+      return ANY_MEMBER;
+    case "AssignmentExpression":
+      // A setter of the host may look into what it is given.
+      if (n.left.property && !isPrimitive(n.right) && !isFunction(n.right)) return ANY_MEMBER;
+      return n.operator === "=" ? undefined : converts(n.left);
+    case "BinaryExpression":
+      return /^[!=]==$/.test(n.operator) ? undefined : converts(n.left, n.right);
+    case "UnaryExpression":
+    case "UpdateExpression":
+      return /^[-+~]/.test(n.operator) ? converts(n.argument) : undefined;
+    case "TemplateLiteral":
+      return converts(...n.expressions);
+  }
+  return n.computed ? converts(n.key) : undefined;
+}
 const returns = (n: Node): boolean => n.type === "ReturnStatement" || (!isFunction(n) && children(n).some(returns));
 
 /** The statements of a module, with those that the bundler has joined taken apart. */
@@ -208,8 +240,12 @@ export function scan(source: string, from: number, to: number, impostors: string
   function noteRunning(n: Node) {
     if (hasRun) return;
     if ((hasRun = runsCode(n))) return tell("run");
-    if (evaluates(n, isHook)) tell("hook");
-    if (evaluates(n, mayCallHook)) tell("operation");
+    const used = new Set<string | undefined>();
+    eachEvaluated(n, part => {
+      for (const member of hooksOf(part)) tell("hook", member);
+      used.add(memberUsedBy(part));
+    });
+    for (const member of used) if (member) tell("operation", member);
   }
   function declare(name: string, kind: string, { end }: Node) {
     mentioned.add(name);

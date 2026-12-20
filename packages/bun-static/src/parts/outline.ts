@@ -71,6 +71,8 @@ export const positionOfId = (id: number) => (id - FIRST_FUNCTION) >>> 3;
 
 /** What a statement of a module calls without arguments, or sets to something that may be pure. */
 export type Step = { calls?: string; start?: number; sets?: string; unpacks?: string[]; claim?: Claim };
+/** In place of the name of a member that an operation uses or may run. */
+export const ANY_MEMBER = "*";
 type Listeners = ReturnType<typeof outliner>["listeners"];
 export type Event = { [Name in keyof Listeners]: [Name, ...Parameters<Listeners[Name]>] }[keyof Listeners];
 
@@ -104,8 +106,8 @@ export function outliner(system?: SystemLibrary) {
   const imported = new Set<string>();
   /** Until the program's own code has run, nothing has seen a variable before its declaration. */
   let hasRun = false;
-  /** Whether there is an accessor or a conversion, by which a mere operation can run such code. */
-  let hasHooks = false;
+  /** The names of the accessors, by which a mere operation can run such code. A conversion counts as ANY_MEMBER. */
+  const hooks = new Set<string>();
   let isWhole = false;
   /** By the hash of a name, the end of the part that mentions it, or 0 if several do. */
   const mentions = new Map<number, number>();
@@ -126,8 +128,10 @@ export function outliner(system?: SystemLibrary) {
   const listeners = {
     declare,
     run: () => void (hasRun = true),
-    hook: () => void (hasHooks = true),
-    operation: () => void (hasRun ||= hasHooks),
+    hook: (member: string) => void hooks.add(member),
+    operation(member: string) {
+      hasRun ||= member === ANY_MEMBER ? hooks.size > 0 : hooks.has(member) || hooks.has(ANY_MEMBER);
+    },
     file: () => void (ofFile.length = 0),
     /** Its resource is disposed of at the end of its part. */
     using: () => void (isWhole = true),
@@ -238,8 +242,8 @@ export function outliner(system?: SystemLibrary) {
     if (end !== found.systemEnd) return;
     // The program starts afresh.
     for (const [name, facts] of hopes) if (!assigned.has(name)) Object.assign(variables.get(name)!, facts());
-    for (const known of [hopes, assigned, assignedMembers, mentions]) known.clear();
-    hasRun = hasHooks = false;
+    for (const known of [hopes, assigned, assignedMembers, mentions, hooks]) known.clear();
+    hasRun = false;
   }
   function finish() {
     settleModules();

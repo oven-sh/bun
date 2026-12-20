@@ -1790,4 +1790,117 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       }
     }
   });
+
+  // The descriptor of the page is closed, and its number is another file's when the rewriter is done.
+  it("a Bun.ModuleGraph that is disposed in the middle leaves the page and other files as they are", async () => {
+    const script = `
+      import fs from "node:fs";
+      const page = fs.readFileSync("page.html", "utf8");
+      const results = [];
+      for (const way of [response => response, response => response.clone()]) {
+        for (const fails of [false, true]) {
+          const { promise: isAtEnd, resolve: atEnd } = Promise.withResolvers();
+          const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers();
+          const rewriter = new HTMLRewriter()
+            .on("p", { element: p => void p.setAttribute("a", "b") })
+            .onDocument({
+              async end() {
+                atEnd();
+                await mayGoOn;
+                if (fails) throw new Error("late");
+              },
+            });
+          const response = way(rewriter.transform(new Response(Bun.file("page.html"))));
+          const graph = new Bun.ModuleGraph();
+          graph.run(() => Bun.write("page.html", response)).catch(() => {});
+          await isAtEnd;
+          const next = fs.openSync("next", "w");
+          fs.closeSync(next);
+          graph.dispose();
+          // A thread closes the descriptor.
+          const others = [];
+          while (!others.some(fd => fd < next) && others.length < 500) {
+            const fd = fs.openSync("other" + others.length, "w");
+            fs.writeSync(fd, "other");
+            others.push(fd);
+            await Bun.sleep(1);
+          }
+          goOn();
+          await Bun.sleep(20);
+          results.push(
+            others.some(fd => fd < next),
+            others.every((fd, i) => fs.readFileSync("other" + i, "utf8") === "other"),
+            fs.readFileSync("page.html", "utf8") === page,
+          );
+          for (const fd of others) fs.closeSync(fd);
+        }
+      }
+      console.log(results.join());
+      process.exit(0);
+    `;
+    using dir = tempDir("disposed-graph", { "page.html": pageOf(8), "main.mjs": script });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // On Windows, a number need not be used again.
+    const expected = Array(4)
+      .fill([isWindows ? expect.any(String) : "true", "true", "true"])
+      .flat();
+    expect({ results: stdout.trim().split(","), stderr, exitCode }).toEqual({
+      results: expected,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("a file of bun test --isolate that ends in the middle leaves the page and other files as they are", async () => {
+    using dir = tempDir("ended-test-file", {
+      "page.html": pageOf(8),
+      "first.test.ts": `
+        import { test } from "bun:test";
+        import fs from "node:fs";
+        test("starts to write", async () => {
+          const { promise: isAtEnd, resolve: atEnd } = Promise.withResolvers<void>();
+          const rewriter = new HTMLRewriter().on("p", { element: p => void p.setAttribute("a", "b") }).onDocument({
+            async end() {
+              atEnd();
+              await Bun.sleep(50);
+            },
+          });
+          const next = fs.openSync("next", "w");
+          fs.closeSync(next);
+          fs.writeFileSync("number", String(next));
+          Bun.write("page.html", rewriter.transform(new Response(Bun.file("page.html")))).catch(() => {});
+          await isAtEnd;
+        });
+      `,
+      "second.test.ts": `
+        import { expect, test } from "bun:test";
+        import fs from "node:fs";
+        test("opens files", async () => {
+          const others = Array.from({ length: 20 }, (_, i) => fs.openSync("other" + i, "w"));
+          for (const fd of others) fs.writeSync(fd, "other");
+          expect(others.some(fd => fd <= Number(fs.readFileSync("number", "utf8")) + 2)).toBe(true);
+          await Bun.sleep(100);
+          for (const i of others.keys()) expect(fs.readFileSync("other" + i, "utf8")).toBe("other");
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--isolate", "./first.test.ts", "./second.test.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("2 pass");
+    expect(readFileSync(join(String(dir), "page.html"), "utf8") === pageOf(8)).toBe(true);
+    expect(exitCode).toBe(0);
+  });
 });

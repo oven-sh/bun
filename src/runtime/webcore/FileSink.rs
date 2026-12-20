@@ -363,6 +363,8 @@ impl WriteHandler for FileSink {
 
     fn on_close(&self) {
         bun_core::scoped_log!(FileSink, "onClose()");
+        // Its descriptor is closed, and the number can be another file's from now on.
+        self.held.set(None);
         let _entered = self.completion_scope();
 
         self.abort_handle.leave();

@@ -4734,7 +4734,7 @@ pub mod linux {
         }
     }
 
-    pub use super::linux_syscall::CopyOffsets;
+    pub use super::linux_syscall::{CopyOffsets, copy_file_range_from};
 
     /// `copy_file_range` raw syscall.
     #[inline]
@@ -8562,9 +8562,9 @@ mod normalize_path_windows_tests {
 
     /// pid-suffixed temp dir removed on drop (declare before handle guards so
     /// handles close first).
-    struct TempTree(std::path::PathBuf);
+    pub(crate) struct TempTree(pub(crate) std::path::PathBuf);
     impl TempTree {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let root = std::env::temp_dir().join(format!("bun_sys_{name}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();

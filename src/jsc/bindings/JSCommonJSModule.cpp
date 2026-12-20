@@ -486,15 +486,6 @@ bool hasRunAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, c
     return module && module->hasBegunToRun;
 }
 
-bool hasFileRunAsCommonJS(Zig::GlobalObject* globalObject, const WTF::String& path)
-{
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    auto* module = findInRequireMap(globalObject, globalObject->moduleLoader(), Identifier::fromString(vm, path));
-    scope.assertNoExceptionExceptTermination();
-    return module && module->hasBegunToRun;
-}
-
 bool isRunningAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
@@ -2168,7 +2159,6 @@ static JSObject* generateCommonJSModuleExports(JSC::JSGlobalObject* lexicalGloba
     if (runsAnew) [[unlikely]] {
         JSString* filename = keyValue.toString(globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        Zig::addCodeCoverageSourceID(vm, *provider);
         auto* moduleObject = createModuleObjectForImport(globalObject, graph, entry, filename, filename, provider.releaseNonNull());
         RETURN_IF_EXCEPTION(scope, nullptr);
         moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;

@@ -848,7 +848,6 @@ impl<'a> Printer<'a, '_> {
         self.sink.end_group();
     }
 
-    /// `printTrailingComma`: true if the source has a comma after the last item in the parentheses of `node`.
     /// True if `node` and `next` touch in a JavaScript template literal and mean something else apart: `${a}${b}`, `${f}(1)`
     /// and the sign in `+${n}`. Prettier prints `${a} ${b}` in `grid`, can break the line before the `(`, and prints `+ ${n}`.
     fn is_glued_to_placeholder(
@@ -866,6 +865,7 @@ impl<'a> Printer<'a, '_> {
         is_sign && is_at_word_placeholder(next) && has_empty_raw_before(next)
     }
 
+    /// `printTrailingComma`: true if the source has a comma after the last item in the parentheses of `node`.
     fn has_comma_before_closing_parenthesis(&self, node: ValueRef<'_>) -> bool {
         let (Some(start), Some(end)) = (
             node.groups()

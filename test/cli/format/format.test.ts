@@ -2706,6 +2706,27 @@ describe.concurrent("bun fmt", () => {
         ],
         ["<A b={[\n\nd   e\n", "<A b={[\n\nd e\n", null],
         ["{/*\n\nd   e\n", "{/\\*\n\nd e\n", null],
+        // And they make no difference to the block after them.
+        [
+          "<A b={(]} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={(]} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={(]} />\n\n<A b={[\n  1,\n\n2,\n]} />\n",
+        ],
+        [
+          '<A b={\n\nimport c from "c"\n\n<A b={[\n  1,\n\n  2,\n]} />\n',
+          '<A b={\n\nimport c from "c";\n\n<A b={[\n  1,\n\n  2,\n]} />\n',
+          '<A b={\n\nimport c from "c";\n\n<A b={[\n  1,\n\n2,\n]} />\n',
+        ],
+        [
+          "<A b={/* c} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={/* c} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={/* c} />\n\n<A b={[\n  1,\n\n2,\n]} />\n",
+        ],
+        [
+          "<A b={\n\nc   d\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={\n\nc d\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
+          "<A b={\n\nc d\n\n<A b={[\n  1,\n\n2,\n]} />\n",
+        ],
       ])("%j", async (before, after, byPrettier) => {
         expect(after).not.toBe(byPrettier);
         const result = await format({ "a.mdx": before, "b.mdx": after }, [], { reads: ["a.mdx", "b.mdx"] });
@@ -7825,6 +7846,16 @@ try {
       {},
       300_000,
       (list: (item: (i: number) => string) => string) => [`www.a${list(() => ".")}b\n`, `www.a${list(() => ".")}b\n`],
+    ],
+    [
+      "comments that aren't closed after an `import` in MDX",
+      "a.mdx",
+      {},
+      100_000,
+      (list: (item: (i: number) => string) => string) => {
+        const text = list(() => `import /* ${Buffer.alloc(100, "a")}\n\n`);
+        return [text, text.slice(0, -1)];
+      },
     ],
   ] as const)("many %s don't take quadratic time", async (_, name, options, count, texts) => {
     const length = isDebug || isASAN ? count / 10 : count;

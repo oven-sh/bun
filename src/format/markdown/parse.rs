@@ -152,10 +152,11 @@ fn liquid_end(start: &LeafStart<'_>, memo: &Cell<LeafMemo>) -> Option<OFF> {
     Some(end as OFF)
 }
 
-/// What the searches for the ends of MDX blocks have found out, so that none is made again in the rest of the file.
+/// What the searches for the ends of MDX blocks have found out, so that they don't take quadratic time.
 #[derive(Copy, Clone, Default)]
 struct MdxMemo {
-    has_unclosed_jsx: bool,
+    /// How many bytes `code_end` has read in vain.
+    read_in_vain: usize,
     has_unclosed_comment: bool,
 }
 
@@ -165,8 +166,26 @@ fn mdx_block_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
     match start.text[start.off as usize] {
         b'<' => jsx_end(start, memo),
         b'{' => comment_block_end(start, memo),
-        _ => es_syntax_end(start),
+        _ => es_syntax_end(start, memo),
     }
+}
+
+/// `end_outside_brackets` for `rest`, the end of `text`. Returns `None` if there's no such end, or if earlier searches have
+/// read the length of the text many times without finding one.
+fn code_end(text: &[u8], rest: &[u8], is_jsx: bool, memo: &Cell<MdxMemo>) -> Option<usize> {
+    const MOST_READ_IN_VAIN: usize = 16;
+    let known = memo.get();
+    if known.read_in_vain / MOST_READ_IN_VAIN > text.len() {
+        return None;
+    }
+    let end = end_outside_brackets(rest, is_jsx);
+    if let Err(read) = end {
+        memo.set(MdxMemo {
+            read_in_vain: known.read_in_vain + read,
+            ..known
+        });
+    }
+    end.ok()
 }
 
 /// JSX at the start of a line that isn't in a container, if it has an empty line in brackets. Any other JSX is HTML.
@@ -176,7 +195,6 @@ fn jsx_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
     let name = &rest[1..];
     if start.is_in_container
         || start.interrupts_paragraph
-        || memo.get().has_unclosed_jsx
         || !name
             .first()
             .is_some_and(|it| it.is_ascii_alphabetic() || matches!(it, b'>' | b'_' | b'$'))
@@ -195,13 +213,7 @@ fn jsx_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
         return None;
     }
     let first_empty_line = (0..rest.len()).find(|&at| is_before_empty_line(rest, at))?;
-    let Some(end) = end_outside_brackets(rest, true) else {
-        memo.set(MdxMemo {
-            has_unclosed_jsx: true,
-            ..memo.get()
-        });
-        return None;
-    };
+    let end = code_end(start.text, rest, true, memo)?;
     (end > first_empty_line).then_some((off + end) as OFF)
 }
 
@@ -243,11 +255,12 @@ fn is_before_empty_line(text: &[u8], at: usize) -> bool {
 }
 
 /// Where the `import`, `export` or JSX at the start of `text` ends: at the first empty line that isn't in brackets, in a
-/// template literal or in a comment, or at the end of the text. `None` if one of them isn't closed.
+/// template literal or in a comment, or at the end of the text. If one of them isn't closed, or a bracket doesn't match, it's
+/// an error that has the number of bytes read.
 ///
 /// It doesn't parse. Where it takes a character for something else, the brackets don't match in most cases, and the block
 /// ends at the first empty line, as in Prettier.
-fn end_outside_brackets(text: &[u8], is_jsx: bool) -> Option<usize> {
+fn end_outside_brackets(text: &[u8], is_jsx: bool) -> Result<usize, usize> {
     let mut open: Vec<u8> = Vec::new();
     let mut at = 0;
     // The last byte that isn't white space.
@@ -264,10 +277,10 @@ fn end_outside_brackets(text: &[u8], is_jsx: bool) -> Option<usize> {
                     after == Some(b'\n')
                 };
                 if ends {
-                    return Some(at);
+                    return Ok(at);
                 }
             } else if after == Some(b'\n') && starts_es_syntax(&text[at + 2..]) {
-                return None;
+                return Err(at);
             }
         }
         if open.last() == Some(&b'`') {
@@ -293,7 +306,7 @@ fn end_outside_brackets(text: &[u8], is_jsx: bool) -> Option<usize> {
                 continue;
             }
             b'/' if is_code && after == Some(b'*') => {
-                at += 3 + bun_core::strings::index_of(&text[at + 2..], b"*/")?;
+                at += 3 + bun_core::strings::index_of(&text[at + 2..], b"*/").ok_or(text.len())?;
             }
             // A regular expression.
             b'/' if is_code && b"(,=:[!&|?{};\n".contains(&previous) => {
@@ -304,7 +317,7 @@ fn end_outside_brackets(text: &[u8], is_jsx: bool) -> Option<usize> {
             b'[' if is_code => open.push(b']'),
             b')' | b']' | b'}' if is_code => {
                 if open.pop() != Some(byte) {
-                    return None;
+                    return Err(at);
                 }
             }
             _ => {}
@@ -314,7 +327,10 @@ fn end_outside_brackets(text: &[u8], is_jsx: bool) -> Option<usize> {
         }
         at += 1;
     }
-    open.is_empty().then_some(text.len())
+    match open.is_empty() {
+        true => Ok(text.len()),
+        false => Err(text.len()),
+    }
 }
 
 /// The next `quote` on the line after the one at `start`, if there is one that isn't escaped.
@@ -337,7 +353,7 @@ fn starts_es_syntax(text: &[u8]) -> bool {
 
 /// Prettier's `tokenizeEsSyntax`: `import` or `export` at the start of a line that isn't in a container, up to the next
 /// empty line.
-fn es_syntax_end(start: &LeafStart<'_>) -> Option<OFF> {
+fn es_syntax_end(start: &LeafStart<'_>, memo: &Cell<MdxMemo>) -> Option<OFF> {
     if start.is_in_container || start.indent > 0 || start.interrupts_paragraph {
         return None;
     }
@@ -345,7 +361,7 @@ fn es_syntax_end(start: &LeafStart<'_>) -> Option<OFF> {
     if !starts_es_syntax(rest) {
         return None;
     }
-    let len = end_outside_brackets(rest, false)
+    let len = code_end(start.text, rest, false, memo)
         .or_else(|| bun_core::strings::index_of(rest, b"\n\n"))
         .unwrap_or(rest.len());
     Some(start.off + len as OFF)

@@ -674,9 +674,10 @@ impl<'h> Graph<'h> {
         let paths: SmallVec<[&[u8]; 2]> = paths.iter().map(Vec::as_slice).collect();
         let how = AsRequire {
             extensions,
-            module_directories,
-            paths: &paths,
-            like: LinterResolver::EslintNode,
+            like: LinterResolver::EslintNode {
+                module_directories,
+                paths: &paths,
+            },
         };
         // No TypeScript config applies here.
         let plain = self.resolver_of(b"", cwd);
@@ -704,8 +705,6 @@ impl<'h> Graph<'h> {
         } = self.resolver_of(config, directory_of(from));
         let how = AsRequire {
             extensions,
-            module_directories: &[b"node_modules"],
-            paths: &[],
             like: LinterResolver::BesideTypeScript,
         };
         let from_base_url = || {
@@ -798,8 +797,6 @@ impl<'h> Graph<'h> {
         } = self.resolver_of(config, directory);
         let how = |own_paths: OwnPaths| AsRequire {
             extensions: &TYPESCRIPT_RESOLVER_EXTENSIONS,
-            module_directories: &[],
-            paths: &[],
             like: LinterResolver::EslintTypeScript {
                 base_url: base_url.as_deref(),
                 own_paths,
@@ -1049,8 +1046,6 @@ impl<'h> Graph<'h> {
         if self.flavor().resolves_as_node() {
             let how = AsRequire {
                 extensions: &EXTENSIONS,
-                module_directories: &[b"node_modules"],
-                paths: &[],
                 like: LinterResolver::Oxc {
                     base_url: base_url.map(Vec::as_slice),
                 },

@@ -1666,23 +1666,24 @@ pub(crate) fn ensure_path_is_non_module_name(path: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// eslint-import-resolver-node's options, for [`Resolver::resolve_as_require`].
+/// How [`Resolver::resolve_as_require`] resolves.
 pub struct AsRequire<'a> {
     /// The extensions to try appending to a name.
     pub extensions: &'a [&'a [u8]],
-    /// `moduleDirectory`: the directory names to look for in each ancestor directory.
-    /// `node_modules` unless configured.
-    pub module_directories: &'a [&'a [u8]],
-    /// Absolute directories to search for a package after those.
-    pub paths: &'a [&'a [u8]],
     pub like: LinterResolver<'a>,
 }
 
 /// The resolver that [`Resolver::resolve_as_require`] follows.
 #[derive(Copy, Clone)]
 pub enum LinterResolver<'a> {
-    /// eslint-import-resolver-node
-    EslintNode,
+    /// eslint-import-resolver-node, with two of its options.
+    EslintNode {
+        /// `moduleDirectory`: the directory names to look for in each ancestor directory. `node_modules` unless
+        /// configured.
+        module_directories: &'a [&'a [u8]],
+        /// Absolute directories to search for a package after those.
+        paths: &'a [&'a [u8]],
+    },
     /// With no config of ESLint or oxlint, for what TypeScript resolves to nothing: as `EslintNode`, but
     /// `compilerOptions.paths` are tried before any directory, and a package's `exports` are honored.
     BesideTypeScript,
@@ -1692,8 +1693,7 @@ pub enum LinterResolver<'a> {
     /// file. A condition matches if it is `types`, `import`, `esm2020`, `es2020`, `es2015`, `require`, `node`,
     /// `node-addons`, `browser` or `default`, and a target that names no file ends the search. `a.js` finds `a.ts`,
     /// `a.tsx` and `a.d.ts` before `a.js`. `compilerOptions.paths`, `baseUrl` and `rootDirs` don't apply to a file in
-    /// a `node_modules`, and no other option of the `tsconfig.json` applies at all. Of [`AsRequire`], only `extensions`
-    /// applies.
+    /// a `node_modules`, and no other option of the `tsconfig.json` applies at all.
     EslintTypeScript {
         /// `baseUrl`, absolute: where it looks after `paths`, before any package.
         base_url: Option<&'a [u8]>,
@@ -3637,7 +3637,7 @@ impl<'h> Resolver<'h> {
     /// The parameters of a lookup by [`Resolver::resolve_as_require`].
     fn look_as_require<'a>(&self, how: &AsRequire, outcome: &'a Outcome<'a>) -> Look<'a> {
         let (rules, condition) = match how.like {
-            LinterResolver::EslintNode | LinterResolver::BesideTypeScript => {
+            LinterResolver::EslintNode { .. } | LinterResolver::BesideTypeScript => {
                 (Rules::Resolve, ModeCondition::Require)
             }
             // Its conditions are a set: see `condition_matches`.
@@ -3650,7 +3650,7 @@ impl<'h> Resolver<'h> {
             // This also skips the lookup in `@types`.
             typescript: false,
             declarations: false,
-            ignores_exports: matches!(how.like, LinterResolver::EslintNode),
+            ignores_exports: matches!(how.like, LinterResolver::EslintNode { .. }),
             all_features: false,
             rules,
             ..self.look(
@@ -3669,7 +3669,8 @@ impl<'h> Resolver<'h> {
     /// `typesVersions` and `paths` are ignored, and symlinks aren't resolved. A directory that an
     /// entry points to isn't treated as a package itself.
     ///
-    /// Also returns the index in `how.paths` where the file was found, if it was found there.
+    /// Also returns the index in the `paths` of [`LinterResolver::EslintNode`] where the file was found, if it was found
+    /// there.
     pub fn resolve_as_require(
         &self,
         spec: &[u8],
@@ -3681,16 +3682,24 @@ impl<'h> Resolver<'h> {
             ..Outcome::default()
         };
         let look = self.look_as_require(how, &outcome);
-        let through_paths = !matches!(how.like, LinterResolver::EslintNode);
         let from_dir = parent_directory(from);
-        if let LinterResolver::EslintTypeScript {
-            base_url,
-            own_paths,
-        } = how.like
-        {
-            let found = self.require_as_unrs(spec, from_dir, base_url, own_paths, look)?;
-            return Some((found, None));
-        }
+        let (module_directories, paths): (&[&[u8]], &[&[u8]]) = match how.like {
+            LinterResolver::EslintTypeScript {
+                base_url,
+                own_paths,
+            } => {
+                let found = self.require_as_unrs(spec, from_dir, base_url, own_paths, look)?;
+                return Some((found, None));
+            }
+            LinterResolver::EslintNode {
+                module_directories,
+                paths,
+            } => (module_directories, paths),
+            LinterResolver::BesideTypeScript | LinterResolver::Oxc { .. } => {
+                (&[b"node_modules"], &[])
+            }
+        };
+        let through_paths = !matches!(how.like, LinterResolver::EslintNode { .. });
         match is_relative(spec) {
             true => {
                 // `resolve`: only `.`, `..` and a specifier that ends in `/` have to be a
@@ -3726,10 +3735,10 @@ impl<'h> Resolver<'h> {
                     }
                 }
                 // `nodeModulesPaths` of `resolve`
-                let names = how.module_directories.iter();
+                let names = module_directories.iter();
                 let upwards = ancestors(from_dir)
                     .flat_map(|dir| names.clone().map(move |it| (join(dir, it), None)));
-                let after = (how.paths.iter().enumerate()).map(|(at, it)| (it.to_vec(), Some(at)));
+                let after = (paths.iter().enumerate()).map(|(at, it)| (it.to_vec(), Some(at)));
                 let (found, at) = upwards.chain(after).find_map(|(it, at)| {
                     let found = self.is_dir(&it).then(|| self.in_modules(&it, spec, look))?;
                     (!matches!(found, Found::No)).then_some((found, at))

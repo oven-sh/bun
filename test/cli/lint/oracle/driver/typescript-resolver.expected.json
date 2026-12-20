@@ -257,9 +257,7 @@
         "./jd.json": "src/jd.json",
         "./jd": "src/jd.json",
         "./idx": "src/idx/index.json",
-        "./idx2": "src/idx2/index.jsx",
-        "./up": "<not found>",
-        "./up.ts": "<not found>"
+        "./idx2": "src/idx2/index.jsx"
       }
     },
     "moduleSuffixes and rootDirs": {

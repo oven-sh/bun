@@ -25,6 +25,8 @@ pub(crate) struct PipeReader {
     start_ref: Cell<Option<RefPtr<PipeReader>>>,
     /// Taken by `start()`.
     stdio_result: Cell<StdioResult>,
+    /// Becomes `FileReader::spawn_turn`.
+    pub(crate) spawn_turn: Cell<Option<u64>>,
 }
 
 // The end of the read releases `start_ref` and the ref in `Readable::Pipe`.
@@ -50,6 +52,7 @@ impl PipeReader {
             reader,
             event_loop: event_loop.event_loop_ctx(),
             stdio_result: Cell::new(result),
+            spawn_turn: Cell::new(None),
         });
         let owner = Owner::new(PollTag::SubprocessPipeReader, this.as_ptr().cast());
         // SAFETY: `owner` points to the heap allocation that holds this reader.
@@ -136,7 +139,7 @@ impl PipeReader {
     }
 
     pub(crate) fn to_js(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
-        let stream = ReadableStream::from_pipe(cx, &self.reader);
+        let stream = ReadableStream::from_pipe(cx, &self.reader, self.spawn_turn.get());
         self.start_ref.set(None);
         stream
     }

@@ -1421,6 +1421,10 @@ fn spawn_maybe_sync(
         if flavor == Flavor::Async && !lazy {
             pipe.read_all();
         }
+        // On Windows every read of a pipe completes in the event loop.
+        if cfg!(unix) && lazy && is_node_child_process {
+            pipe.spawn_turn.set(Some(loop_handle.iteration_number()));
+        }
     }
 
     let mut setup_err = match subprocess.stdin.get() {

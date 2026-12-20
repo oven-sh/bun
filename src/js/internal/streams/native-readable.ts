@@ -18,14 +18,15 @@ const { reportUncaughtException } = require("internal/shared");
 const kRefCount = Symbol("refCount");
 const kCloseState = Symbol("closeState");
 const kConstructed = Symbol("constructed");
+const kStartChunk = Symbol("startChunk");
+const kDefersFirstRead = Symbol("defersFirstRead");
 const kHighWaterMark = Symbol("highWaterMark");
 const kPendingRead = Symbol("pendingRead");
 const kHasResized = Symbol("hasResized");
 const kRemainingChunk = Symbol("remainingChunk");
 const kFirstChunkSize = Symbol("firstChunkSize");
-const kStartChunk = Symbol("startChunk");
-const kDefersFirstRead = Symbol("defersFirstRead");
 const kOnListenerThrow = Symbol("onListenerThrow");
+const kAfterPush = Symbol("afterPush");
 
 const MIN_BUFFER_SIZE = 512;
 let dynamicallyAdjustChunkSize = (_?) => (
@@ -40,16 +41,17 @@ interface NativeReadable extends $Node.Readable {
   [kRefCount]: number;
   [kCloseState]: [boolean];
   [kConstructed]: boolean;
+  /** What the source already had when it was started, until that is pushed. */
+  [kStartChunk]: ArrayBufferView | undefined;
+  [kDefersFirstRead]?: true;
   [kPendingRead]: boolean;
   [kHighWaterMark]: number;
   [kHasResized]: boolean;
   [kRemainingChunk]: Buffer | undefined;
   [kFirstChunkSize]: number;
-  /** What the source already had when it was started, until that is pushed. */
-  [kStartChunk]: ArrayBufferView | undefined;
-  [kDefersFirstRead]?: true;
   /** Takes what a listener throws at a chunk that was waited for. Without it that is a rejection, as in Node's fromWeb(). */
   [kOnListenerThrow]?: (error: unknown) => void;
+  [kAfterPush]?: () => void;
   debugId: number;
 }
 
@@ -106,11 +108,11 @@ function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal, 
   $putByIdDirectPrivate(stream, "bunNativePtr", bunNativePtr);
   stream[kRefCount] = 0;
   stream[kConstructed] = false;
+  stream[kStartChunk] = undefined;
   stream[kPendingRead] = false;
   stream[kHasResized] = !dynamicallyAdjustChunkSize();
   stream[kCloseState] = [false];
   stream[kFirstChunkSize] = firstChunkSize;
-  stream[kStartChunk] = undefined;
 
   const highWaterMark = options.highWaterMark;
   stream[kHighWaterMark] = typeof highWaterMark === "number" ? highWaterMark : 256 * 1024;
@@ -169,7 +171,7 @@ function read(this: NativeReadable, maxToRead: number) {
     this[kConstructed] = true;
     if (this[kDefersFirstRead]) {
       // Node's fromWeb() waits for reader.read(), so a reader added right after this one gets the first chunk too.
-      Promise.$resolve().$then(() => repeatRead(this));
+      Promise.$resolve().$then(() => repeatFirstRead(this));
       return;
     }
   }
@@ -209,14 +211,20 @@ function read(this: NativeReadable, maxToRead: number) {
   }
 }
 
-/** Goes on after a `_read()` that returned without asking the source for data. */
-function repeatRead(stream: $Node.Readable) {
-  stream._readableState.reading = false;
+function repeatFirstRead(stream: NativeReadable) {
+  const state = stream._readableState;
+  state.reading = false;
+  stream.read(0);
+  // Readers can be added until the tick of resume(), which flows by itself. Once it has run, it found nothing to flow.
+  if (!state.resumeScheduled) flow(stream);
+}
+
+function flow(stream: NativeReadable) {
   try {
-    stream.read(0);
     while (stream.readableFlowing && stream.read() !== null);
   } catch (error) {
     reportUncaughtException(error);
+    process.nextTick(flow, stream);
   }
 }
 
@@ -253,6 +261,7 @@ function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);
   }
+  stream[kAfterPush]?.();
 }
 
 function handleNumberResult(stream: NativeReadable, result: number, chunk: Buffer | undefined, isClosed: boolean) {
@@ -327,4 +336,4 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable, tryConstructNativeReadable, repeatRead, kOnListenerThrow };
+export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow, kAfterPush };

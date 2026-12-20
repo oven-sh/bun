@@ -17,6 +17,7 @@ import {
 import { mkfifo } from "mkfifo";
 import { once } from "node:events";
 import http from "node:http";
+import os from "node:os";
 import { finished } from "node:stream/promises";
 import path, { join } from "path";
 import { asyncIterableBodyShapes, settled as settledBody } from "../../web/streams/async-iterable-body-shapes";
@@ -1511,6 +1512,81 @@ const IS_UV_FS_COPYFILE_DISABLED =
         }
       });
     });
+
+    it.skipIf(!(Bun.which("cc") || Bun.which("gcc") || Bun.which("clang")))(
+      "copies a file of which copy_file_range() copies nothing, or only a part",
+      async () => {
+        const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+        const content = Buffer.alloc(3_000_000, "0123456789").toString();
+        using dir = tempDir("bun-write-copy-file-range", {
+          "shim.c": `
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+static long (*real)(long, ...);
+static int calls;
+long syscall(long n, ...) {
+  va_list args;
+  va_start(args, n);
+  long a[6];
+  for (int i = 0; i < 6; i++) a[i] = va_arg(args, long);
+  va_end(args);
+  if (!real) real = dlsym(RTLD_NEXT, "syscall");
+  if (n == SYS_copy_file_range) {
+    fprintf(stderr, "[copy_file_range]");
+    int refused = atoi(getenv("REFUSED"));
+    if (!refused) return 0;
+    if (calls++) return errno = refused, -1;
+    if (a[4] > 1000000) a[4] = 1000000;
+  }
+  return real(n, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+`,
+          "source": content,
+        });
+        const shim = join(String(dir), "shim.so");
+        await using ccProc = Bun.spawn({
+          cmd: [cc, "-shared", "-fPIC", "-o", shim, join(String(dir), "shim.c"), "-ldl"],
+          env: bunEnv,
+          stderr: "pipe",
+        });
+        const [ccErr, ccExit] = await Promise.all([ccProc.stderr.text(), ccProc.exited]);
+        if (ccExit !== 0) throw new Error(`shim compile failed: ${ccErr}`);
+
+        const script = `
+          const source = Bun.file("source");
+          process.stdout.write(String(await Bun.write("target", +process.env.START ? source.slice(+process.env.START) : source)));
+        `;
+        const { EXDEV, EOPNOTSUPP } = os.constants.errno;
+        for (const refused of [0, EXDEV, EOPNOTSUPP]) {
+          for (const start of [0, 5]) {
+            await using proc = Bun.spawn({
+              cmd: [bunExe(), "-e", script],
+              cwd: String(dir),
+              env: {
+                ...bunEnv,
+                REFUSED: String(refused),
+                START: String(start),
+                LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim,
+              },
+              stderr: "pipe",
+              stdout: "pipe",
+            });
+            const [stderr, stdout, exitCode] = await Promise.all([proc.stderr.text(), proc.stdout.text(), proc.exited]);
+            expect({ stderr, stdout }).toEqual({
+              stderr: expect.stringContaining("[copy_file_range]"),
+              stdout: String(content.length - start),
+            });
+            expect(fs.readFileSync(join(String(dir), "target"), "utf8") === content.slice(start)).toBe(true);
+            expect(exitCode).toBe(0);
+          }
+        }
+      },
+    );
 
     it.skipIf(!(Bun.which("cc") || Bun.which("gcc") || Bun.which("clang")))(
       "read/write fallback hints POSIX_FADV_SEQUENTIAL on the source fd",

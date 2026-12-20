@@ -544,6 +544,14 @@ impl Transfer {
             };
 
             match bun_sys::get_errno(written) {
+                // Some kernels say so of files that aren't empty, such as those in /proc. read() knows.
+                E::SUCCESS
+                    if written == 0
+                        && self.copied == 0
+                        && matches!(syscall, TryWith::CopyFileRange) =>
+                {
+                    return Ok(None);
+                }
                 E::SUCCESS => {
                     self.count_read(written as SizeType);
                     self.copied += written as SizeType;

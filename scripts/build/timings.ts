@@ -543,6 +543,7 @@ const ruleLane: Record<RuleName, Lane> = {
   npm_install: "codegen",
   rust_build_script: "Rust",
   rust_generated_inputs: "Rust",
+  rust_sema_profile: "Rust",
   rust_plan: "Rust",
   rust_rustc: "Rust",
   cc: "C and C++",

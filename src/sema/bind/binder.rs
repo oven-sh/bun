@@ -5103,10 +5103,10 @@ impl<'f, 's> Binder<'f, 's> {
 
     #[inline(never)]
     fn expr_under(&mut self, id: ExprId, parent: PackedParent) {
-        let kind = self.f.checked_kind(id);
         if self.is_unchecked {
-            return self.expr_of_kind(id, parent, kind);
+            return self.expr_of_kind(id, parent);
         }
+        let kind = self.f.checked_kind(id);
         match kind {
             ExprKind::Missing
             | ExprKind::Null
@@ -5126,7 +5126,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.expr_parent[id.idx()] = parent;
                 self.this_or_super(id, kind)
             }
-            _ => self.expr_of_kind(id, parent, kind),
+            _ => self.expr_of_kind(id, parent),
         }
     }
 
@@ -5147,11 +5147,13 @@ impl<'f, 's> Binder<'f, 's> {
         self.b.expr_flow[id.idx()] = self.flow;
     }
 
+    /// FOR STACK: it reads the kind again. An argument would live in the frame of `expr_under`, and prevent the tail call.
     #[inline(never)]
-    fn expr_of_kind(&mut self, id: ExprId, parent: PackedParent, kind: ExprKind) {
+    fn expr_of_kind(&mut self, id: ExprId, parent: PackedParent) {
         if self.is_out_of_stack() {
             return;
         }
+        let kind = self.f.checked_kind(id);
         self.enter_expr_of_kind(id, parent, kind);
         let outer_is_reached = std::mem::replace(&mut self.is_reached, self.flow != UNREACHABLE);
         let me = Parent::Expr(id);

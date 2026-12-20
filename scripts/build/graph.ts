@@ -54,6 +54,7 @@ const ruleVars = {
   // rust/emit.ts
   rust_build_script: ["manifest", "crate"],
   rust_generated_inputs: [],
+  rust_sema_profile: [],
   rust_plan: ["planinput", "plan"],
   rust_rustc: ["manifest", "crate", "what"],
   // shims.ts

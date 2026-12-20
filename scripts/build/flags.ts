@@ -1113,6 +1113,11 @@ export const linkerFlags: Flag[] = [
     when: c => c.unix && !!c.pgoUse,
     desc: "IR PGO: LTO+PGO at link time",
   },
+  {
+    flag: "-fprofile-generate",
+    when: c => c.unix && c.semaPgo === "generate",
+    desc: "Link the profiling runtime for the instrumented type checker (rust/sema-pgo.ts)",
+  },
 
   // ─── Windows ───
   {

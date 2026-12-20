@@ -20,12 +20,14 @@ import { assert } from "../error.ts";
 import type { Graph } from "../graph.ts";
 import { quote } from "../shell.ts";
 import { type PlanInput, planInputPath, planPath } from "./plan.ts";
+import { semaPgoOf, semaProfilePath } from "./sema-pgo.ts";
 import { type ManifestContext, externDeps, externPaths, transitiveLinkInputs, unitManifest } from "./units.ts";
 
 const here = import.meta.dirname;
 const runScript = resolve(here, "run.ts");
 const planScript = resolve(here, "plan.ts");
 const generatedInputsScript = resolve(here, "check-generated-inputs.ts");
+const semaProfileScript = resolve(here, "sema-pgo.ts");
 /**
  * The scripts whose edit reruns an edge. A rustc edge names run.ts alone: what run.ts imports (fs.ts, cargo-env.ts,
  * error.ts) it uses for build scripts and for reporting, not for what rustc writes, and fs.ts is shared by the whole
@@ -73,6 +75,10 @@ export function registerRustUnitRules(n: Graph, cfg: Config): void {
     description: "check the generated files each crate waits for",
     stamp: true,
     stream: { name: "check" },
+  });
+  n.rule("rust_sema_profile", {
+    command: `${cfg.jsRuntime} ${q(semaProfileScript)} $in $out`,
+    description: "decompress $out",
   });
 }
 
@@ -153,6 +159,7 @@ export function emitRustUnits(n: Graph, ctx: ManifestContext, inputs: RustEdgeIn
           ];
     const packageInputs = inputs.implicitInputs[unit.pkg.name] ?? [];
     const common = [...scriptOutputs, ...rustcScriptDeps, ...packageInputs];
+    if (semaPgoOf(cfg, unit) === "use") common.push(semaProfilePath(cfg));
     const orderOnly = [inputs.plan, ...(unit.isLocal ? inputs.generatedInputs(unit.pkg.name) : [])];
     const validations = unit === graph.root && inputs.rootValidations.length > 0 ? inputs.rootValidations : undefined;
 

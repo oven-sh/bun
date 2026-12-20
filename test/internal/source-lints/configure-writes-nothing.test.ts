@@ -22,6 +22,7 @@ const allowed: Record<string, string> = {
   "build/graph.ts": "writeFiles()",
   "build/macos-sdk.ts": "ensureMacosSdk(), for provision()",
   "build/rust/plan.ts": "its command line",
+  "build/rust/sema-pgo.ts": "its command line",
   "build/winsysroot.ts": "ensureWindowsSysroot(), for provision()",
 };
 

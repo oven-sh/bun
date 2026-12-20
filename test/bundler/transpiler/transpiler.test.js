@@ -1,5 +1,14 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, bunRun, hideFromStackTrace, integersThatNeedRounding, isDebug, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  hideFromStackTrace,
+  integersThatNeedRounding,
+  isDebug,
+  processorUse,
+  tempDir,
+} from "harness";
 import { join } from "path";
 
 describe("Bun.Transpiler", () => {
@@ -6248,13 +6257,13 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
     [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
   }
 
-  async function timeOfBuild(line, step, flags) {
+  async function useOfBuild(line, step, flags) {
     using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
     await using proc = Bun.spawn({ cmd: [bunExe(), "build", ...flags, "entry.ts"], env: bunEnv, cwd: String(dir) });
+    const use = processorUse(proc);
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect({ keepsAlias: stdout.includes(".b"), exitCode }).toEqual({ keepsAlias: false, exitCode: 0 });
-    // Windows counts in ticks of 15.6 ms.
-    return Number(proc.resourceUsage().cpuTime.total) + 15_600;
+    return use();
   }
 
   it.each([
@@ -6267,7 +6276,7 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
     ],
     ["shuffled", (i, step) => alias(shuffled[i], step), []],
   ])("%s", async (_, line, flags) => {
-    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => timeOfBuild(line, step, flags)));
+    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => useOfBuild(line, step, flags)));
     expect(chain / unrelated).toBeLessThan(5);
   });
 });

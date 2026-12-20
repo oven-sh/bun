@@ -5,6 +5,7 @@ import {
   isASAN,
   isDebug,
   normalizeBunSnapshot,
+  processorUse,
   runCommandMaxRSS,
   tempDir,
   withoutAsanQuarantine,
@@ -3892,7 +3893,7 @@ test("runtime transpiler does not collapse single-return arrow bodies", async ()
 
 describe.concurrent("generated code", () => {
   const repeat = (count: number, text: string) => Buffer.alloc(count * text.length, text).toString();
-  async function timeOfBuild(code: string, ...flags: string[]) {
+  async function useOfBuild(code: string, ...flags: string[]) {
     using dir = tempDir("generated-code", { "entry.ts": code });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "build", "--minify", ...flags, "entry.ts"],
@@ -3900,9 +3901,9 @@ describe.concurrent("generated code", () => {
       cwd: String(dir),
       stdout: "ignore",
     });
+    const use = processorUse(proc);
     expect(await proc.exited).toBe(0);
-    // Windows counts in ticks of 15.6 ms.
-    return Number(proc.resourceUsage()!.cpuTime.total) + 15_600;
+    return use();
   }
 
   async function maxRSSOfBuild(code: string) {
@@ -3933,13 +3934,13 @@ describe.concurrent("generated code", () => {
 
   test("a nested condition is not searched for a constant at each level", async () => {
     const code = repeat(5, `if (${repeat(300, "a && !(")}b${repeat(300, ")")}) f();`);
-    const [plain, restructured] = await Promise.all([timeOfBuild(code), timeOfBuild(code, "--minify-restructure")]);
+    const [plain, restructured] = await Promise.all([useOfBuild(code), useOfBuild(code, "--minify-restructure")]);
     expect(restructured / plain).toBeLessThan(8);
   });
 
   test("many calls that can end a script take linear time", async () => {
     const calls = repeat(isDebug ? 10_000 : 100_000, "{ f() }");
-    const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));
+    const [last, other] = await Promise.all([calls, calls + "f()"].map(it => useOfBuild(it, "--minify-restructure")));
     expect(last / other).toBeLessThan(3);
   });
 });

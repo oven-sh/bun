@@ -31,6 +31,7 @@ import {
   isWindows,
   normalizeBunSnapshot,
   pathWithGit,
+  processorUse,
   tempDir,
   testsAtOnce,
 } from "harness";
@@ -4418,7 +4419,7 @@ test.concurrent(
     using dir = tempDir("git-dep-link-chain", {});
     const root = String(dir);
     const count = 1000;
-    // Parts that lead nowhere make a link dear to follow, so following one again shows in the CPU time.
+    // Parts that lead nowhere make a link dear to follow, so following one again shows in what the process costs.
     const detour = Buffer.alloc(100, "./").toString();
     const linksTo = (target: (link: number) => string) =>
       Object.fromEntries(Array.from({ length: count }, (_, link) => [`link-${link + 1}`, detour + target(link)]));
@@ -4426,7 +4427,7 @@ test.concurrent(
       { name: "dep", branch: "star", files: { "link-0": "end" }, links: linksTo(() => "link-0") },
       { name: "dep", branch: "chain", files: { "link-0": "end" }, links: linksTo(link => `link-${link}`) },
     ]);
-    const cpuTime: Record<string, number> = {};
+    const uses: Record<string, number> = {};
     for (const branch of ["star", "chain"]) {
       const project = writeProject(join(root, branch), { dep: `git+${pathToFileURL(bare)}#${branch}` });
       await using proc = Bun.spawn({
@@ -4436,13 +4437,14 @@ test.concurrent(
         stdout: "ignore",
         stderr: "pipe",
       });
+      const use = processorUse(proc);
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
       expect(diagnostics(stderr)).toEqual([]);
       expect(readFileSync(join(project, "node_modules", "dep", `link-${count}`), "utf8")).toBe("end");
       expect(exitCode).toBe(0);
-      cpuTime[branch] = Number(proc.resourceUsage()!.cpuTime.total);
+      uses[branch] = use();
     }
-    expect(cpuTime.chain).toBeLessThan(3 * cpuTime.star);
+    expect(uses.chain / uses.star).toBeLessThan(3);
   },
   timeout,
 );

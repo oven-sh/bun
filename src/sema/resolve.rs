@@ -2202,7 +2202,7 @@ struct Outcome<'a> {
     /// `PackageDirectory` and `resolved.path`, both before symlinks are resolved. `None`: it's
     /// empty, as in every `resolved` whose file `tryFile` found.
     package_id: RefCell<Option<(Vec<u8>, Vec<u8>)>>,
-    is_source_of_build_output: Cell<bool>,
+    skipped_output: RefCell<Option<SkippedOutput>>,
     /// `resolved.originalPath != ""`
     has_original_path: Cell<bool>,
     /// Targets of `imports` refer to each other deeper than the stack allows. typescript-go crashes
@@ -2211,6 +2211,14 @@ struct Outcome<'a> {
     /// `unclaimedCandidate`: the first file that the search skipped because it has a content mapper's extension and no
     /// mapper reads it, under the name it would be loaded with.
     unclaimed_candidate: RefCell<Option<Vec<u8>>>,
+}
+
+/// The first target that is one of `BuildFiles::outputs`. The search goes on as if `outdir` were empty.
+struct SkippedOutput {
+    /// The result, if there is no other.
+    source: Vec<u8>,
+    /// For the targets of `imports` that are names. They can lead to each other, and grow, without end.
+    bytes_left: usize,
 }
 
 /// The first of the conditions that `GetConditions` returns.
@@ -2276,8 +2284,8 @@ struct Look<'a> {
     /// isn't a path. A file that such a name resolves to in a `node_modules` is loaded under its real path.
     resolves_symlinks: bool,
     rules: Rules,
-    /// See `source_of_build_output`. The importer decides, also if a target of `imports` is another name.
-    build_outputs: Option<&'a [BuildOutput]>,
+    /// See `skip_build_output`.
+    build_outputs: &'a [BuildOutput],
 }
 
 impl Look<'_> {
@@ -2447,7 +2455,7 @@ pub struct ResolvedModule<'h> {
     pub alternate_result: Option<&'h [u8]>,
     /// `file_name` replaces a declaration file, and `Extension` is that of the declaration file.
     pub is_project_reference_redirect: bool,
-    /// `file_name` replaces one of `BuildFiles::outputs`.
+    /// `file_name` replaces one of `BuildFiles::outputs`, and the name has no other way to it.
     pub is_source_of_build_output: bool,
     pub package_id: Option<PackageId<'h>>,
 }
@@ -3344,7 +3352,11 @@ impl<'h> Resolver<'h> {
         outcome: &Outcome,
     ) -> Option<ResolvedModule<'h>> {
         let look = self.look(mode, RequestedName::ModuleSpecifier, outcome);
-        let look = Look { tracer, ..look };
+        let look = Look {
+            tracer,
+            build_outputs: &self.options.build_files.outputs,
+            ..look
+        };
         look.trace(6086, &[Arg::Bytes(spec), Arg::Path(from)]);
         self.trace_resolution_using_project_reference(look);
         let options = self.options;
@@ -3352,6 +3364,16 @@ impl<'h> Resolver<'h> {
         let is_specified = options.specifies_module_resolution;
         look.trace(if is_specified { 6087 } else { 6088 }, &[Arg::Bytes(kind)]);
         let found = self.resolve_node_like(spec, from, look);
+        let is_source_of_build_output = found.is_none();
+        let found = found.or_else(|| Some((outcome.skipped_output.take()?.source, None)));
+        // The search can have dropped a result.
+        let empty = Outcome::default();
+        let outcome = if is_source_of_build_output {
+            &empty
+        } else {
+            outcome
+        };
+        let look = Look { outcome, ..look };
         let found = found.map(|(path, alternate_result)| {
             let package_id = self.package_id_of(look);
             if tracer.is_some() {
@@ -3367,7 +3389,7 @@ impl<'h> Resolver<'h> {
             let is_project_reference_redirect = source.is_some();
             ResolvedModule {
                 is_project_reference_redirect,
-                is_source_of_build_output: outcome.is_source_of_build_output.get(),
+                is_source_of_build_output,
                 file_name: self.keep(&source.unwrap_or(path)),
                 using_ts_extension: outcome.using_ts_extension.get(),
                 using_extra_extension: outcome.using_extra_extension.get(),
@@ -3543,7 +3565,7 @@ impl<'h> Resolver<'h> {
             resolve_package_directory_only: false,
             resolves_symlinks: false,
             rules: Rules::TypeScript,
-            build_outputs: None,
+            build_outputs: &[],
         }
     }
 
@@ -3687,19 +3709,14 @@ impl<'h> Resolver<'h> {
         }
         // Tries each location in turn until one produces a result.
         let mut found = Found::No;
-        let (build, case) = (&self.options.build_files, self.host.case_sensitivity());
-        let in_package = Look {
-            build_outputs: (look.build_outputs).or_else(|| Some(build.outputs_for(from_dir, case))),
-            ..look
-        };
         if (look.all_features || self.options.has_imports_feature()) && spec.starts_with(b"#") {
-            found = self.package_imports(spec, from_dir, in_package);
+            found = self.package_imports(spec, from_dir, look);
         }
         if let Found::No = found
             && (look.all_features
                 || self.options.removed_module_resolution != Some(RemovedModuleResolution::Node10))
         {
-            found = self.self_name(spec, from_dir, in_package);
+            found = self.self_name(spec, from_dir, look);
         }
         if let Found::No = found {
             // A specifier that looks like a URI isn't in a package.
@@ -4228,8 +4245,8 @@ impl<'h> Resolver<'h> {
         }
         // `tryFileLookup`. A file that no content mapper reads is skipped, and the search goes on.
         let lookup = |path: &[u8]| {
-            let exists =
-                self.is_file(path) || self.source_of_project_reference_redirect(path).is_some();
+            let exists = self.is_file(path) && self.may_answer_after_build_output(path, look)
+                || self.source_of_project_reference_redirect(path).is_some();
             if exists && let Some(unclaimed) = self.unclaimed_content_mapper_file(path, look) {
                 // Otherwise only another project registers the extension.
                 if (self.options.content_mapper_file_matcher).has_registered_extension(&unclaimed) {
@@ -5079,6 +5096,7 @@ impl<'h> Resolver<'h> {
         // handles by growing its stack.
         let mut entered: SmallVec<[Entered<'j>; 4]> = SmallVec::new();
         loop {
+            let had_skipped = look.outcome.skipped_output.borrow().is_some();
             // Descend to a target that has no nested targets.
             let found = loop {
                 let mut inner = match target {
@@ -5111,10 +5129,11 @@ impl<'h> Resolver<'h> {
                     matches!(it, Entered::Conditions(condition, _) if *condition == AOT_CONDITION)
                 })
             };
-            if aot_targets == AotTargets::Only && matches!(found, Found::File(_)) && !is_below_aot()
-            {
-                look.outcome.is_source_of_build_output.set(false);
-                return Found::No;
+            if aot_targets == AotTargets::Only && !is_below_aot() {
+                (look.outcome.skipped_output.borrow_mut()).take_if(|_| !had_skipped);
+                if let Found::File(_) = found {
+                    return Found::No;
+                }
             }
             // Back out to the innermost entry that has another target to try. A result ends the search.
             loop {
@@ -5177,6 +5196,12 @@ impl<'h> Resolver<'h> {
                             look.outcome.is_out_of_stack.set(true);
                             return Found::Blocked;
                         }
+                        if let Some(skipped) = &mut *look.outcome.skipped_output.borrow_mut() {
+                            let Some(left) = skipped.bytes_left.checked_sub(filled.len()) else {
+                                return Found::No;
+                            };
+                            skipped.bytes_left = left;
+                        }
                         if look.tracer.is_some() {
                             let (name, from) = (Arg::Bytes(&filled), inside(package_dir, b""));
                             look.trace(6404, &[Arg::Bytes(field), Arg::Bytes(key), name]);
@@ -5216,9 +5241,11 @@ impl<'h> Resolver<'h> {
                 let input = self.input_file_for(&named, subpath, package_dir, is_imports, look);
                 let found = match input {
                     Found::No => {
-                        let source = self.source_of_build_output(&named, look);
-                        (look.outcome.is_source_of_build_output).set(source.is_some());
-                        Found::of(source.or_else(|| self.named_file(&named, target_string, look)))
+                        let skipped = &look.outcome.skipped_output;
+                        if skipped.borrow().is_none() {
+                            skipped.replace(self.skip_build_output(&named, look));
+                        }
+                        Found::of(self.named_file(&named, target_string, look))
                     }
                     found => found,
                 };
@@ -5319,8 +5346,10 @@ impl<'h> Resolver<'h> {
     }
 
     /// `input_file_for`, for what `bun build` is about to write to `outdir`.
-    fn source_of_build_output(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
-        let outputs = look.build_outputs.filter(|it| !it.is_empty())?;
+    fn skip_build_output(&self, path: &[u8], look: Look) -> Option<SkippedOutput> {
+        let outputs = Some(look.build_outputs).filter(|it| !it.is_empty())?;
+        let script = javascript_path_beside(path);
+        let path = script.as_deref().unwrap_or(path);
         let types = is_javascript(path).then(|| output_declaration_file_name(path, None));
         let types = types.flatten();
         let path = types.as_deref().unwrap_or(path);
@@ -5337,7 +5366,25 @@ impl<'h> Resolver<'h> {
             && (!self.options.resolves_like_node() || is_esm(path) == is_esm(source))
             && (self.options.allow_js || !is_javascript(source))
             && (self.options.jsx != JsxEmit::None || !needs_jsx))
-            .then(|| source.to_vec())
+            .then(|| SkippedOutput {
+                source: source.to_vec(),
+                bytes_left: 4096,
+            })
+    }
+
+    /// After `SkippedOutput`, only a source answers: no output, no wrapper around one, and no installed copy.
+    fn may_answer_after_build_output(&self, path: &[u8], look: Look) -> bool {
+        let skipped = look.outcome.skipped_output.borrow();
+        let Some(skipped) = skipped.as_ref() else {
+            return true;
+        };
+        let path = self.host.realpath(path);
+        let depth = |it: &[u8]| strings::count(it, b"/node_modules/");
+        is_same_path(&path, &skipped.source, self.host.case_sensitivity())
+            || has_ts_implementation_extension(&path)
+                && !is_declaration_file_name(&path)
+                && javascript_path_beside(&path).is_none()
+                && depth(&path) <= depth(&skipped.source)
     }
 
     /// `ResolutionDiagnostics` of all lookups, deduplicated: 2209 2210.

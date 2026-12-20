@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bstr::BStr;
 use bun_bundler::options::{DeclaredExports, TypeChecked};
@@ -109,16 +110,14 @@ pub(crate) enum Origin {
 // `BundleOptions::type_check` only answers whether the build goes on, so what it emits waits here.
 static EMITTED_FILES: Guarded<Vec<DeclarationFile>> = Guarded::new(Vec::new());
 
-static MODULE_TYPES: Guarded<Vec<ModuleTypes>> = Guarded::new(Vec::new());
-
-/// `BuildFiles::outputs`
-pub(super) static OUTPUTS: Guarded<Vec<BuildOutput>> = Guarded::new(Vec::new());
+static MODULE_TYPES: Guarded<(Vec<ModuleTypes>, Option<BuildFiles>)> =
+    Guarded::new((Vec::new(), None));
 
 pub(crate) fn take_declaration_files() -> Vec<DeclarationFile> {
     std::mem::take(&mut *EMITTED_FILES.lock())
 }
 
-pub(crate) fn take_module_types() -> Vec<ModuleTypes> {
+pub(crate) fn take_module_types() -> (Vec<ModuleTypes>, Option<BuildFiles>) {
     std::mem::take(&mut *MODULE_TYPES.lock())
 }
 
@@ -258,16 +257,27 @@ fn emit_declarations(
             Some(_) => declaration_path_beside(&output),
             None => declaration_path(&output)?,
         };
+        let has_hand_written_types = Arc::default();
         let inside = |dir: &[u8]| BuildOutput {
             path: from_native(&Path::resolve(&[dir, &path])),
             source: from_native(&it.source),
             hand_written: it.hand_written.as_deref().map(from_native),
-            has_hand_written_types: Default::default(),
+            has_hand_written_types: Arc::clone(&has_hand_written_types),
         };
         Some(dirs.map(inside))
     };
-    let outputs = (entry_points.iter()).filter(|it| it.kind == EntryKind::Source);
-    let outputs: Vec<_> = outputs.filter_map(outputs_of).flatten().collect();
+    let typed = (entry_points.iter()).filter(|it| it.kind == EntryKind::Source);
+    let hand_written = entry_points
+        .iter()
+        .filter_map(|it| it.hand_written.as_ref());
+    let build_files = BuildFiles {
+        publishes_types: true,
+        roots: (typed.clone().map(|it| &it.source).chain(hand_written))
+            .map(|it| from_native(it))
+            .collect(),
+        outputs: typed.filter_map(outputs_of).flatten().collect(),
+        ..build_files
+    };
 
     // A task of the checker can run again: the last time counts.
     let emitted: Guarded<BTreeMap<Vec<u8>, Emitted>> = Guarded::new(BTreeMap::new());
@@ -324,8 +334,7 @@ fn emit_declarations(
             already_read: already_read(cwd, &mut sources.iter().copied()),
             content_mappers: provided_content_mappers(content_mappers.cloned()),
             build_files: BuildFiles {
-                publishes_types: true,
-                outputs: outputs.iter().filter(is_in_project).cloned().collect(),
+                outputs: (build_files.outputs.iter().filter(is_in_project).cloned()).collect(),
                 ..build_files.clone()
             },
             ..Default::default()
@@ -394,8 +403,7 @@ fn emit_declarations(
             module.emitted_declarations = emitted.text[..].into();
         }
     }
-    *MODULE_TYPES.lock() = module_types;
-    *OUTPUTS.lock() = outputs;
+    *MODULE_TYPES.lock() = (module_types, Some(build_files));
     let mut files: Vec<DeclarationFile> = Vec::with_capacity(emitted.len());
     for (path, Emitted { mut file, .. }) in emitted {
         file.is_in_bundle = bundled.contains(&file.source[..]);

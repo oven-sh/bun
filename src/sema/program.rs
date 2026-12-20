@@ -31,6 +31,7 @@ pub use self::code_imports::{
     has_unread_options, may_name_type_at_run_time, writes_out_options_without_type,
 };
 pub use self::code_load::CompileInputs;
+use self::earlier_outputs::PassedOn;
 pub use self::earlier_outputs::{BuildFiles, BuildOutput, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
@@ -1124,8 +1125,11 @@ pub struct Files<'s> {
     earlier_outputs: ArenaHashSet<'s, FileId>,
     /// What `unlink_files_outside_of_build` has taken out of `Module::imports`.
     unlinked_imports: ArenaHashMap<'s, (FileId, Atom, ResolutionMode), FileId>,
+    /// Their augmentations aren't merged into what they reach by `Module::build_output_imports`.
+    files_that_may_not_add: ArenaHashSet<'s, FileId>,
     /// An alias without a target, for each name that an `export *` of `unlinked_imports` passes on.
-    unlinked_export: Sym,
+    pub(crate) unlinked_export: Sym,
+    passed_on: Option<&'s PassedOn>,
     /// `symbol.Parent` of a transient symbol, where `mergeSymbolTable` has set it to a symbol of
     /// another file.
     parents_in_other_files: ArenaHashMap<'s, Sym, Sym>,
@@ -1425,6 +1429,8 @@ struct ModuleSummary<'s> {
     is_unread_unless_reached: bool,
     /// It declares globals or ambient modules, or augments them.
     declares_globals: bool,
+    /// All of that is `declare module "name"` in a module.
+    only_augments_modules: bool,
     /// How many of `targets` a declaration of it can refer to: all but the code that its import sites load. All of them in a
     /// file outside the types program, whose imports get their types from that code.
     targets_of_declarations: usize,
@@ -5412,6 +5418,10 @@ impl<'s> Included<'_, 's> {
             let Some(&target) = module.imports.get(&(spec, mode)) else {
                 continue;
             };
+            // It may have no edge.
+            if module.build_output_imports.contains(&(spec, mode)) {
+                continue;
+            }
             // Use the file's own name unless the target is in `is_requested`.
             let requested_resolution = is_requested[target.idx()].then(|| {
                 resolver.resolve_module_name_with_package_id(atoms.bytes(spec), from, mode)
@@ -7131,6 +7141,8 @@ impl<'s> Files<'s> {
         let mut is_parse_taken: Vec<bool> = Vec::new();
         // `Module::edges` of one file. Reused for the next.
         let mut edges: Vec<FileId> = Vec::new();
+        let mut edges_to_build_outputs: Vec<(usize, FileId)> = Vec::new();
+        let mut edges_if_built: FxHashMap<FileId, &'s [FileId]> = FxHashMap::default();
         let mut traces: Vec<Vec<DiagAndArgs>> = Vec::new();
         // `rootTasks`: the root files, the libraries, the automatic type directives (`None`) and
         // what they resolve to.
@@ -7181,6 +7193,7 @@ impl<'s> Files<'s> {
             }
             *files_by_number[at].get_or_insert_with(|| add(path, is_lib, modules, depths, found))
         };
+        let last_root = starts[..roots_end].iter().max().copied();
         // Runs on this thread while the other threads load. See `prefetch_files`.
         let mut put_in_order = |all_are_loaded: &mut dyn FnMut()| {
             // Loading has already finished, so nothing runs concurrently. Report that before
@@ -7200,8 +7213,15 @@ impl<'s> Files<'s> {
                     };
                     let data = all_found.files[task.file.idx()].first;
                     // "Propagate packageId to data if we have one and data doesn't yet"
-                    let package = &mut all_found.files[data.idx()].package;
-                    *package = package.or(task.package);
+                    let found = &mut all_found.files[data.idx()];
+                    found.package = found.package.or(task.package);
+                    // A copy of the package doesn't take the place of what is being built.
+                    if let Some(package) = found.package
+                        && options.build_files.own_inputs.contains(found.path.pretty)
+                    {
+                        let named = *found.named.get_or_insert(data);
+                        all_found.retained_copies[package as usize].get_or_insert(named);
+                    }
                     let depth = depth + task.step.levels();
                     // "If we're seeing this task at a lower depth than before, reprocess its subtasks to
                     // ensure they are loaded."
@@ -7372,6 +7392,12 @@ impl<'s> Files<'s> {
                             if is_importable {
                                 loaded.module.imports.insert((spec, mode), file);
                             }
+                            if Some(all_found.files[file.idx()].first) <= last_root
+                                && loaded.module.build_output_imports.contains(&(spec, mode))
+                            {
+                                edges_to_build_outputs.push((sub_tasks.len(), file));
+                                continue;
+                            }
                             sub_tasks.push(SubTask {
                                 file,
                                 step: DepthStep::of_import(host, path, increases_depth),
@@ -7395,6 +7421,12 @@ impl<'s> Files<'s> {
                         edges.clear();
                         edges.extend(sub_tasks.iter().map(|task| task.file));
                         loaded.module.edges = slice_in(&edges, arena);
+                        if !edges_to_build_outputs.is_empty() {
+                            for (at, file) in edges_to_build_outputs.drain(..).rev() {
+                                edges.insert(at, file);
+                            }
+                            edges_if_built.insert(*id, slice_in(&edges, arena));
+                        }
                         if options.trace_resolution {
                             // A library gets its `SourceFileMetaData` without a lookup.
                             if !is_lib {
@@ -7446,6 +7478,22 @@ impl<'s> Files<'s> {
                 all_are_loaded();
                 if !std::mem::replace(&mut are_found, true) {
                     files_are_found(resolving.allocated_bytes());
+                }
+                // Tests and examples don't change the order, which decides between overloads and between copies.
+                if !edges_if_built.is_empty() {
+                    let files = (0u32..).zip(&all_found.files);
+                    let built =
+                        files.filter(|it| options.build_files.built.contains(it.1.path.text));
+                    let mut pending: Vec<FileId> = built.map(|it| FileId(it.0)).collect();
+                    let mut is_built = vec![false; modules.len()];
+                    while let Some(file) = pending.pop() {
+                        if !std::mem::replace(&mut is_built[file.idx()], true)
+                            && let Some(module) = &mut modules[file.idx()]
+                        {
+                            module.edges = edges_if_built.remove(&file).unwrap_or(module.edges);
+                            pending.extend(module.edges);
+                        }
+                    }
                 }
                 // The part of `collectFiles` that logs and picks which copy of a package file is in the program.
                 // `declaration_order` does the ordering.
@@ -7712,6 +7760,9 @@ impl<'s> Files<'s> {
             for &(path, id) in &package_copies {
                 duplicates.entry(id).or_default().push(path);
             }
+            // What is being built is named by its own path.
+            let is_built = |it: &Module| options.build_files.own_inputs.contains(it.file_name());
+            duplicates.retain(|id, _| !modules[id.idx()].as_ref().is_some_and(|it| is_built(it)));
             for (id, mut paths) in duplicates {
                 paths.shared_sort();
                 redirect_targets.insert(id, slice_in(&paths, arena));
@@ -7858,6 +7909,11 @@ impl<'s> Files<'s> {
                 && code_files.is_some()
                 && module.compiled.is_none()
                 && matches!(hir.kind, FileKind::Code(_));
+            let declares_globals = !module.is_module()
+                || hir.script_for_project == Some(ScriptContent::CodeAndDeclarations)
+                || !bound.global_augmentations.is_empty()
+                || !bound.umd_globals.is_empty()
+                || !bound.pattern_ambient_modules.is_empty();
             *summaries[at].lock() = Some(ModuleSummary {
                 file_name: module.file_name(),
                 package_json_directory: module.package_json_directory,
@@ -7878,12 +7934,8 @@ impl<'s> Files<'s> {
                     && BuiltinTypeSymbols::can_list_declarations_of(hir),
                 may_be_unread,
                 is_unread_unless_reached: false,
-                declares_globals: !module.is_module()
-                    || hir.script_for_project == Some(ScriptContent::CodeAndDeclarations)
-                    || !bound.global_augmentations.is_empty()
-                    || !bound.umd_globals.is_empty()
-                    || !bound.pattern_ambient_modules.is_empty()
-                    || !bound.ambient_modules.is_empty(),
+                declares_globals: declares_globals || !bound.ambient_modules.is_empty(),
+                only_augments_modules: !declares_globals,
                 targets_of_declarations,
             });
             // `Files::settle_text`
@@ -8237,7 +8289,9 @@ impl<'s> Files<'s> {
             files_with_rejected_merges: set_in(arena),
             earlier_outputs: set_in(arena),
             unlinked_imports: map_in(arena),
+            files_that_may_not_add: set_in(arena),
             unlinked_export: no_symbol,
+            passed_on: None,
             circular_at_merge: ArenaVec::new_in(arena),
             export_collisions_at_merge: ArenaVec::new_in(arena),
             resolved_at_merge: ArenaVec::new_in(arena),
@@ -9897,7 +9951,17 @@ impl<'s> Files<'s> {
         }
         self.merge_pattern_ambient_modules();
         for (file, name, sym) in augmentations {
-            match self.module_of_specifier_as(file, name, self.module(file).default_mode) {
+            let (module, may_add) = (
+                self.module(file),
+                !self.files_that_may_not_add.contains(&file),
+            );
+            if !may_add
+                && (module.build_output_imports).contains(&(name, module.default_mode))
+                && !self.ambient_modules.contains_key(&name)
+            {
+                continue;
+            }
+            match self.module_of_specifier_as(file, name, module.default_mode) {
                 // An augmentation of a module that is `export = ns` is merged into `ns`.
                 Some(main_module) => {
                     let main_module = self.external_module_symbol_to_augment(main_module);
@@ -9948,6 +10012,11 @@ impl<'s> Files<'s> {
                                 self.record_circular_aliases(found);
                                 continue;
                             };
+                            if !may_add
+                                && self.exports_only_by_build_outputs(main_module.file, resolved)
+                            {
+                                continue;
+                            }
                             // `mergeSymbol`: symbols that can't merge stay separate, and the
                             // module has the augmentation's symbol under the name.
                             if self

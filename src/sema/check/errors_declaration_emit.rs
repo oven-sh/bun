@@ -2334,6 +2334,10 @@ impl<'p, 's> Checker<'p, 's> {
                 results.push(module);
             }
         }
+        // A file that is named joins the build, with imports that may not be built yet.
+        let target = self.target_of_module_clone(symbol);
+        let may_be_named = |it: &Sym| !files.exports_only_by_build_outputs(it.file, target);
+        results.retain(may_be_named);
         let missed_in = results.is_empty().then_some(mode);
         if results.is_empty() {
             // In a build the trees of a module go behind the last file that imports it.
@@ -2341,6 +2345,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return Rc::default();
             }
             results = self.modules_that_export(symbol);
+            results.retain(may_be_named);
         }
         let results = Rc::new(results);
         let known = ContainingModules {
@@ -2490,7 +2495,9 @@ impl<'p, 's> Checker<'p, 's> {
             .iter()
             .map(|&(name, exported)| (Some(name), exported));
         for (name, exported) in equals.map(|it| (None, it)).into_iter().chain(named) {
-            if name.is_none_or(|name| self.is_identifier_export_name(name))
+            // It has no target, and there can be one for each export in each test.
+            if exported != files.unlinked_export
+                && name.is_none_or(|name| self.is_identifier_export_name(name))
                 && let AliasTarget::Symbol(target) = self.merged_resolved_symbol(exported)
             {
                 let positions = index.by_target.entry(target).or_default();

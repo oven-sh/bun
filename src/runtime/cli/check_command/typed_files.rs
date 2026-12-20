@@ -7,7 +7,7 @@ use bun_sema::config::{
     load_for_aot_package, load_options_for_build,
 };
 use bun_sema::json::Json;
-use bun_sema::program::FileId;
+use bun_sema::program::{BuildFiles, FileId};
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::{Disk, Provided, from_native, to_native};
@@ -18,7 +18,7 @@ use bun_sema_driver::typed_files::{
 use bun_sema_driver::{Diagnostic, PlanOptions, Report, Request};
 use bun_threading::Guarded;
 
-use super::declarations::{LIBS_WITHOUT_CONFIGURATION, OUTPUTS, build_files, bundler_path};
+use super::declarations::{LIBS_WITHOUT_CONFIGURATION, build_files, bundler_path};
 use super::{Entries, Paths, already_read, request, script_kinds_by_extension, with_pages};
 
 const SKIPPED_TYPED_FILES: &str =
@@ -39,6 +39,8 @@ pub(crate) struct TypedFilesRequest<'a> {
     pub(crate) outdir: &'a [u8],
     pub(crate) written: &'a [WrittenJavaScript<'a>],
     pub(crate) modules: &'a [ModuleTypes],
+    /// Of the check that has found `modules`
+    pub(crate) checked: &'a BuildFiles,
 }
 
 pub(crate) struct TypedFile {
@@ -229,6 +231,7 @@ pub(crate) fn typed_files_for_build(
         outdir,
         written,
         modules,
+        checked,
     } = asked;
     let (bundler_outdir, outdir) = (outdir, &from_native(outdir)[..]);
     let paths: Vec<(Vec<u8>, Option<Vec<u8>>)> = written
@@ -348,7 +351,8 @@ pub(crate) fn typed_files_for_build(
             &mut written.iter().filter_map(|it| it.entry_point),
             &mut inputs.filter(|it| javascript_path_beside(it).is_none()),
         );
-        build_files.outputs = std::mem::take(&mut *OUTPUTS.lock());
+        build_files.roots.clone_from(&checked.roots);
+        build_files.outputs.clone_from(&checked.outputs);
         let provided = Provided {
             already_read: already_read(cwd, &mut texts),
             build_files,

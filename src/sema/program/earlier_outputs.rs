@@ -1,17 +1,18 @@
-use super::{FileId, Files, Module, ModuleSummary};
+use super::{FileId, Files, Module, ModuleSummary, Sym};
 use crate::atom::{Atom, Interner, known};
-use crate::bind::{SymFlags, bind};
-use crate::hir::FileKind;
+use crate::bind::{Decl, SymFlags, bind};
+use crate::hir::{FileKind, ResolutionMode, StmtKind};
 use crate::json::Json;
 use crate::resolve::{
-    CaseSensitivity, Host, ParseOptions, ancestors, contains_path, inside,
-    is_declaration_file_name, join, output_declaration_file_name, parent_directory,
-    typed_path_beside,
+    Host, ParseOptions, ancestors, contains_path, inside, is_declaration_file_name, join,
+    output_declaration_file_name, parent_directory, typed_path_beside,
 };
 use crate::session::Session;
 use crate::util::{FxHashMap, FxHashSet};
+use bun_collections::DynamicBitSet;
 use bun_core::strings;
-use std::sync::OnceLock;
+use std::iter::successors;
+use std::sync::{Arc, OnceLock};
 
 const WRITTEN_BY_BUILD: &[u8] = b"// Written by bun build";
 const WRITTEN_WITH_BUNDLE: &[u8] = b"// Written by bun build, like the JavaScript beside it,";
@@ -26,24 +27,14 @@ pub struct BuildFiles {
     pub packages: Vec<Vec<u8>>,
     /// `--dts` or `--library`
     pub publishes_types: bool,
+    /// The entry points that have types, and their hand-written types
+    pub roots: Vec<Vec<u8>>,
     /// In `Options` they are sorted by `path`.
     pub outputs: Vec<BuildOutput>,
-    /// Of `BuildOutput::inputs`. A file of another project needs the options of that project.
+    /// Of `roots`. A file of another project needs the options of that project.
     pub own_inputs: FxHashSet<Vec<u8>>,
-    /// The `output_directories` that have none of the files to check
-    pub only_outputs: Vec<Vec<u8>>,
-    /// The files to check, if there are `own_inputs`
-    pub to_check: Vec<Vec<u8>>,
-}
-
-impl BuildFiles {
-    /// What an earlier build has left goes on seeing what it has left, or it would change the next one.
-    pub(crate) fn outputs_for(&self, from_dir: &[u8], case: CaseSensitivity) -> &[BuildOutput] {
-        match (self.only_outputs.iter()).any(|it| contains_path(it, from_dir, case)) {
-            true => &[],
-            false => &self.outputs,
-        }
-    }
+    /// The files to check and `inputs`, if there are `own_inputs`. Each is a `tspath.Path`.
+    pub built: FxHashSet<Vec<u8>>,
 }
 
 /// The declaration file that a build writes for an entry point.
@@ -54,7 +45,7 @@ pub struct BuildOutput {
     pub source: Vec<u8>,
     pub hand_written: Option<Vec<u8>>,
     /// Only found out if an import leads to `path`.
-    pub has_hand_written_types: OnceLock<bool>,
+    pub has_hand_written_types: Arc<OnceLock<bool>>,
 }
 
 impl BuildOutput {
@@ -64,25 +55,20 @@ impl BuildOutput {
 
     /// The file to read in its place. `index.d.ts` can be where the project has its globals.
     pub(crate) fn types(&self, host: &dyn Host, options: ParseOptions) -> &[u8] {
-        // `None`: it's a script.
-        let count_exports = |path: &[u8]| {
+        let has_types = |hand_written: &[u8]| {
             let session = Session::new();
             let (atoms, arena) = (Interner::new_in(&session), session.arena());
-            let file = host.parse(arena, path, &host.read(path)?, &atoms, options);
-            let bound = bind(&file, options.bind, &atoms, arena);
-            let names = || bound.table(bound.symbol(bound.file_symbol).exports).len();
-            (file.has_module_syntax || bound.commonjs_indicator.is_some())
-                .then(|| names() + bound.export_stars.len())
+            let parse = |it: &[u8]| Some(host.parse(arena, it, &host.read(it)?, &atoms, options));
+            let has_exports = |file| {
+                let bound = bind(&file, options.bind, &atoms, arena);
+                let names = || bound.table(bound.symbol(bound.file_symbol).exports).len();
+                (file.has_module_syntax || bound.commonjs_indicator.is_some())
+                    && names() + bound.export_stars.len() != 0
+            };
+            parse(hand_written).is_some_and(|it| it.has_module_syntax)
+                || !parse(&self.source).is_some_and(has_exports)
         };
-        let has_types = |it: &&Vec<u8>| match self.has_hand_written_types.get() {
-            Some(&known) => known,
-            // Not inside of `get_or_init`: the parser can wait for the threads that would wait there.
-            None => {
-                let found =
-                    count_exports(it).is_some() || count_exports(&self.source).unwrap_or(0) == 0;
-                *self.has_hand_written_types.get_or_init(|| found)
-            }
-        };
+        let has_types = |it: &&Vec<u8>| *self.has_hand_written_types.get_or_init(|| has_types(it));
         (self.hand_written.as_ref().filter(has_types)).unwrap_or(&self.source)
     }
 }
@@ -113,6 +99,26 @@ pub fn package_around<'a>(host: &dyn Host, path: &'a [u8]) -> Option<(&'a [u8], 
     let json = text.and_then(|it| host.parse_package_json(session.arena(), &it));
     let name = (json.as_ref()).and_then(|it| it.get(b"name").and_then(Json::as_str));
     Some((directory, name.unwrap_or_default().to_vec()))
+}
+
+/// Who passes on what a file declares. The file after the last one stands for `Module::build_output_imports`.
+pub(super) struct PassedOn {
+    by: Vec<Vec<FileId>>,
+    /// For each file, all that `by` leads to.
+    by_all: Vec<OnceLock<DynamicBitSet>>,
+    /// The files outside of the build that can pass such an import on.
+    users: DynamicBitSet,
+}
+
+fn follow(mut pending: Vec<FileId>, edges: &[Vec<FileId>]) -> DynamicBitSet {
+    let mut reached = DynamicBitSet::collect_empty(edges.len());
+    while let Some(file) = pending.pop() {
+        if !reached.is_set(file.idx()) {
+            reached.set(file.idx());
+            pending.extend(&edges[file.idx()]);
+        }
+    }
+    reached
 }
 
 impl Files<'_> {
@@ -185,28 +191,93 @@ impl Files<'_> {
         declaring.retain(|&file| !self.is_earlier_output(file));
     }
 
-    /// Files that neither `to_check` nor `declaring` leads to lose `build_output_imports`, which let them name types.
+    /// Tests and examples have no say in the build: they lose `build_output_imports`, as if `outdir` were empty.
     pub(super) fn unlink_files_outside_of_build(
         &mut self,
         host: &dyn Host,
         declaring: &[FileId],
         summaries: &[ModuleSummary],
     ) {
-        let build = &self.options.build_files;
-        if build.own_inputs.is_empty() {
+        if (self.modules.iter()).all(|it| it.build_output_imports.is_empty()) {
             return;
         }
+        let build = &self.options.build_files;
         let find = |path: &Vec<u8>| self.by_path.get(path);
-        let mut pending = declaring.to_vec();
-        pending.extend(build.to_check.iter().filter_map(find));
-        let mut is_seen = vec![false; summaries.len()];
-        while let Some(file) = pending.pop() {
-            if !std::mem::replace(&mut is_seen[file.idx()], true) {
-                pending.extend(&summaries[file.idx()].targets);
-                pending.extend(self.scripts_of_pages(host, file).iter().filter_map(find));
+        let reach = |mut pending: Vec<FileId>, is_reached: &mut [bool]| {
+            while let Some(file) = pending.pop() {
+                if !std::mem::replace(&mut is_reached[file.idx()], true) {
+                    pending.extend(&summaries[file.idx()].targets);
+                    pending.extend(self.scripts_of_pages(host, file).iter().filter_map(find));
+                }
+            }
+        };
+        let mut is_built = vec![false; summaries.len()];
+        reach(build.built.iter().filter_map(find).collect(), &mut is_built);
+        let files = || (0..summaries.len() as u32).map(FileId);
+        let built = || files().filter(|it| is_built[it.idx()]);
+
+        let modules_in = |file: FileId| self.bound(file).ambient_modules.iter();
+        let ambient = declaring.iter().flat_map(|&it| modules_in(it));
+        let ambient: FxHashSet<Atom> = ambient.filter(|it| it.2).map(|it| it.0).collect();
+        let names_of_outputs = |file: FileId| {
+            let imports = self.module(file).build_output_imports.iter();
+            imports.filter(|it| !ambient.contains(&it.0))
+        };
+        let is_name_needed = built().any(|it| {
+            names_of_outputs(it).next().is_some()
+                && (!self.module(it).facts.kind.is_js() || self.is_check_js(it))
+        });
+        // What such an output declares comes from its source.
+        let outputs = built().filter(|&it| self.is_earlier_output(it));
+        let sources = outputs.filter_map(|it| self.source_in_this_project(host, it, declaring));
+        let sources: FxHashSet<FileId> = sources.filter_map(|it| find(&it)).collect();
+        let contains = |dir: &[u8], path: &[u8]| contains_path(dir, path, self.case_sensitivity);
+        let only_outputs = (build.output_directories.iter())
+            .filter(|dir| !build.own_inputs.iter().any(|it| contains(dir, it)));
+        let only_outputs: Vec<_> = only_outputs.collect();
+        let (mut may_not_add, mut pending) = (Vec::new(), Vec::new());
+        for &file in declaring {
+            let module = self.module(file);
+            let may_add = is_built[file.idx()]
+                || is_name_needed
+                    && (sources.contains(&file)
+                        || module.facts.kind == FileKind::Declaration
+                            && !(only_outputs.iter()).any(|it| contains(it, module.file_name())));
+            let is_output =
+                |name: Atom| names_of_outputs(file).any(|it| *it == (name, module.default_mode));
+            if may_add
+                || !summaries[file.idx()].only_augments_modules
+                || !modules_in(file).all(|it| is_output(it.0))
+            {
+                pending.push(file);
+            }
+            may_not_add.extend((!may_add).then_some(file));
+        }
+        let mut takes_part = is_built.clone();
+        reach(pending, &mut takes_part);
+
+        let (mut by, mut users) = (vec![Vec::new(); summaries.len() + 1], Vec::new());
+        for file in files() {
+            for (import, target) in self.imports_passed_on(file) {
+                if !names_of_outputs(file).any(|it| it == import) {
+                    by[target.idx()].push(file);
+                } else if takes_part[file.idx()] {
+                    by[target.idx()].push(FileId(summaries.len() as u32));
+                    users.push(file);
+                }
             }
         }
-        for file in (0..summaries.len()).filter(|&it| !is_seen[it]) {
+        let mut users = follow(users, &by);
+        // A global or an ambient module can be an alias, and needs no import.
+        if declaring.iter().any(|it| users.is_set(it.idx())) {
+            users.set_all(true);
+        }
+        built().for_each(|it| users.unset(it.idx()));
+        let by_all = files().map(|_| OnceLock::new()).collect();
+        self.passed_on = Some(self.session.keep(PassedOn { by, by_all, users }));
+        self.files_that_may_not_add.extend(may_not_add);
+
+        for file in (0..summaries.len()).filter(|&it| !takes_part[it]) {
             let module: &mut Module = &mut self.modules[file];
             for &(spec, mode) in module.build_output_imports.iter() {
                 let target = module.imports.remove(&(spec, mode));
@@ -217,6 +288,41 @@ impl Files<'_> {
         if !self.unlinked_imports.is_empty() {
             self.unlinked_export = self.new_symbol(SymFlags::ALIAS, known::unknown);
         }
+    }
+
+    /// The `Module::imports` that an export of `file` can be an alias of.
+    fn imports_passed_on(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = (&(Atom, ResolutionMode), &FileId)> {
+        let hir = self.hir(file);
+        let names = hir.stmts.iter().filter_map(|it| match it.kind {
+            StmtKind::ExportStar { spec, .. } => Some(spec),
+            StmtKind::ExportNamed(it) => Some(hir[it].spec),
+            _ => None,
+        });
+        let names: FxHashSet<Atom> = names.collect();
+        let aliases = self.bound(file).symbols.with_flags(SymFlags::ALIAS);
+        let exported = aliases.filter(|it| it.parent.is_some());
+        let exports_locals = exported.flat_map(|it| it.decls).any(|it| match *it {
+            Decl::ExportSpec(it) => !hir[hir[it].export].has_module_specifier,
+            Decl::ExportStarAs(_) => false,
+            _ => true,
+        });
+        (self.module(file).imports.iter())
+            .filter(move |it| exports_locals || names.contains(&it.0.0))
+    }
+
+    /// True if `user` isn't built, and needs `build_output_imports` to export `symbol`.
+    pub(crate) fn exports_only_by_build_outputs(&self, user: FileId, symbol: Sym) -> bool {
+        let Some(it) = self.passed_on.filter(|it| it.users.is_set(user.idx())) else {
+            return false;
+        };
+        // A merge can make another module the parent of what it clones.
+        let parent = |&it: &Sym| self.parent_of_symbol(*self.parts(it).first()?);
+        let file = successors(Some(symbol), parent).fold(symbol.file, |_, it| it.file);
+        let by_all = it.by_all[file.idx()].get_or_init(|| follow(vec![file], &it.by));
+        by_all.is_set(it.by_all.len()) && !by_all.is_set(user.idx())
     }
 
     /// `source`, or the JavaScript that it declares.

@@ -1341,6 +1341,36 @@ describe.concurrent("bun fmt", () => {
         ],
       ],
     ],
+    [
+      "Prettier 3.9.9 cuts off a multi-line comment after a multi-line string",
+      {},
+      [
+        [
+          "css",
+          'a { --b: "c \\\nd" /* e\nf */; g: h }\ni { j: k }\n',
+          'a {\n  --b: "c \\\nd" /* e\nf */;\n  g: h;\n}\ni {\n  j: k;\n}\n',
+          'a {\n  --b: "c \\\nd" /;\n  g: h;\n}\ni {\n  j: k;\n}\n',
+        ],
+        [
+          "scss",
+          "@include a('b \\\nc', /* d\ne */ $f);\ng { h: i }\n",
+          '@include a("b \\\nc", /* d\ne */ $f);\ng {\n  h: i;\n}\n',
+          '@include a("b \\\nc",  $f);\ng {\n  h: i;\n}\n',
+        ],
+        [
+          "less",
+          'a { b: "c \\\nd" /* e\nf */, "g"; h: i }\n',
+          'a {\n  b:\n    "c \\\nd" /* e\nf */,\n    "g";\n  h: i;\n}\n',
+          'a {\n  b:\n    "c \\\nd" /,\n    "g";\n  h: i;\n}\n',
+        ],
+        [
+          "css",
+          'a { b: url("c \\\nd") /* e\nf */ "g"; }\n',
+          'a {\n  b: url("c \\\nd") /* e\nf */ "g";\n}\n',
+          'a {\n  b: url("c \\\nd")  "g";\n}\n',
+        ],
+      ],
+    ],
   ])("%s", (_, config, rows) => {
     test("`bun fmt` doesn't", async () => {
       const names = rows.map(([extension], index) => `${index}.${extension}`);
@@ -1349,6 +1379,23 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual(Object.fromEntries(rows.map(([, , printed], index) => [names[index], printed])));
       expect(result.exitCode).toBe(0);
     });
+  });
+
+  test("comments after a multi-line string in a Less file with a quote in a `//` comment", async () => {
+    const rows = [
+      ['// "\na { b: "c \\\nd"; /* e */ }\n', '// "\na {\n  b: "c \\\nd"; /* e */\n}\n'],
+      ["// it's\na { b: 'c \\\nd'; } // e\n@f: g; // h\n", '// it\'s\na {\n  b: "c \\\nd";\n} // e\n@f: g; // h\n'],
+      [
+        'a {\n  // "b" "\n  c: "d \\\ne" /* f */;\n}\n/* g */\nh { i: j }\n',
+        'a {\n  // "b" "\n  c: "d \\\ne" /* f */;\n}\n/* g */\nh {\n  i: j;\n}\n',
+      ],
+      ['// "\na { b: "c"; /* d */ }\n', '// "\na {\n  b: "c"; /* d */\n}\n'],
+    ];
+    const names = rows.map((_, index) => `${index}.less`);
+    const texts = Object.fromEntries(rows.map(([text], index) => [names[index], text]));
+    const result = await format(texts, [], { reads: names });
+    expect(result.files).toEqual(Object.fromEntries(rows.map(([, printed], index) => [names[index], printed])));
+    expect(result.exitCode).toBe(0);
   });
 
   // An object type that doesn't fit breaks, and one that's broken in the source stays broken. Prettier 3.9.9 and oxfmt

@@ -918,7 +918,7 @@ An open TLS connection is reset when its thread ends, so the peer can lose the l
 
 If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out. An unref'd socket doesn't keep it alive, so its peer can lose that output.
 
-A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it when the thread is done.
+A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it before the thread ends. Using or closing it later, such as in a stream's callback, can hang or throw an uncaught `ConcurrentAccessError`.
 
 A timer that a `"close"` or `"error"` listener starts while its thread is ending usually doesn't fire. Nor does one in code that such a listener resumes, so if `fn` awaits the event and then a timer, `asyncJoin()` can hang. A connection that it opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done. The `connect()` of a `RedisClient` rejects while its thread is ending, and doesn't call `onclose`. Retrying at once when it rejects still keeps the thread from ending.
 

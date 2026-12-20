@@ -45,6 +45,22 @@ static i64 sys_transfer(B writes, i64 fd, P bytes, u64 from, u64 count, f64 posi
   P at = DATA(bytes) + from;
   return checked_call([&] { return position < 0 ? (writes ? write(fd, at, count) : read(fd, at, count)) : writes ? pwrite(fd, at, count, position) : pread(fd, at, count, position); });
 }
+// Whether a file has had just so many bytes. Its position stays, so it can be read again in another way.
+static B read_exactly(int fd, P to, u64 size) {
+  char more;
+  iovec pieces[] = { { to, size }, { &more, 1 } };
+  return checked_call([&] { return preadv(fd, pieces, 2, 0); }) == (i64)size;
+}
+INLINE B is_read_at_once(u64 size) { return size >= 16 && size < MAX_LENGTH && !lacks_pages_for(4 * size); }
+// Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
+// In parts, invalid ones are left to Bun's own code, whose result has no spare room.
+static P sys_file_text(i64 fd, u64 size) {
+  if (!is_read_at_once(size)) return 0;
+  P bytes = str_new(size, 0), s = 0;
+  if (read_exactly(fd, DATA(bytes), size)) s = is_ascii(DATA(bytes), size) ? bytes : decode_exactly((u8*)DATA(bytes), size, !HAS_PARTS);
+  if (s != bytes && !PAGE_OF(bytes)->size) dealloc(bytes);
+  return s;
+}
 // Behind the fields of a Stats are the halves of those that a double may round.
 static f64 status[24];
 static f64 sys_status_field(u64 n) { return status[n % std::size(status)]; }

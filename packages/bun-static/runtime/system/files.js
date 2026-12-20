@@ -301,6 +301,9 @@ for (const key in OPERATIONS) {
   const run = (...args) => {
     const call = parsed(parse, args);
     if (!call || call.signal?.aborted) return realBinding()[`${key}Sync`](...args);
+    const isPlainRead = key === "readFile" && !call.a && (call.other === "utf8" || call.other === "buffer");
+    const content = isPlainRead && $sys.fileContent(call.file, call.other === "utf8");
+    if (content) return content;
     const reply = $sys.fileCall(name, call.file, call.other, call.a, call.b, call.c, call.d);
     const errno = reply.pop();
     if (errno) throw errorOf(errno, reply, call, key);

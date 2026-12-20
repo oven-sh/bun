@@ -116,7 +116,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, cast) Y(X, doubt_struct) Y(X, doubt_origins) Y(X, doubt_same) Y(X, final) Y(X, packed) Y(X, packed_instance) Y(X, owned_packed) Y(X, owned_packed_instance) Y(X, get_rare) Y(X, put_rare) Y(X, get_declared) Y(X, set_declared) Y(X, offer_declared) Y(X, observed_init) Y(X, observed_this) Y(X, in_own_method) \
   Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, get_column_at) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
   Y(X, between_steps) Y(X, count_block) Y(X, count_call) Y(X, initialized) Y(X, noting_reveal) Y(X, noting_value) Y(X, noting_callee) Y(X, noting_made) Y(X, noting_instance_made) Y(X, pack) Y(X, noting_has) Y(X, noting_fields) Y(X, instanceof_builtin) Y(X, has_column) Y(X, walk_item) Y(X, sealed_reduce2) Y(X, flatten) Y(X, escaped) Y(X, list) Y(X, lend_keys) \
-  Y(X, native) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, encode_piece) Y(X, file_status) Y(X, file_link) Y(X, file_real_path) Y(X, follower) Y(X, arrival) Y(X, stepped) \
+  Y(X, native) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, encode_piece) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, follower) Y(X, arrival) Y(X, stepped) \
   Y(X, frame) Y(X, box) Y(X, drop_boxes) Y(X, drop_frame) Y(X, offer_frame) Y(X, sink) Y(X, deliver) Y(X, deliver_error) Y(X, own_generator) Y(X, iterate_own) \
   \
   Y(X, guard) Y(X, census) Y(X, holds) Y(X, doubt) Y(X, doubt_function) Y(X, doubt_key) Y(X, doubt_site) Y(X, doubt_made) Y(X, doubt_calls) Y(X, doubt_entry) Y(X, doubt_frame) Y(X, doubt_exit) \
@@ -239,7 +239,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(num_precision, writes) X(num_digits, writes) X(str_escape_uri, writes) X(bytes_digits, writes) X(str_undigits, writes) X(host_byte, writes) X(date_field, none) X(date_parse, writes) \
   X(math_asinh, none) X(math_acosh, none) X(math_atanh, none) X(math_hypot3, none) X(str_concat_onto, writes) X(str_piece, writes) X(str_count, reads) X(str_split, writes) X(re_skip, reads) X(re_seek, reads) X(re_adopt, writes) \
   X(re_expand, writes) X(text_replace, writes) X(str_splice, writes) X(json_leaf, writes) X(json_key, writes) X(json_take, writes) X(text_number, writes) X(text_unit, writes) X(text_key, writes) \
-  X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
+  X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_is_plain, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
   X(str_append, writes) X(str_extend, writes) X(str_extend_all, writes) X(str_rehash, writes) X(str_case, writes) X(str_integer, writes) X(str_float, writes) \
   X(num_fixed, writes) X(num_exponential, writes) X(text_begin, writes) X(text_reset, writes) X(text_copy, writes) X(text_end, writes) \
   X(text_quote, writes) X(vector_grow, writes) X(match_again, writes) X(re_search, writes) X(re_require, writes) X(re_hand_over, writes) X(array_pad, writes) X(other_to_number, writes) X(to_string, writes) \
@@ -265,7 +265,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(host_wake, writes) X(host_has_other_zone, writes) \
   X(host_is_promise, writes) X(host_view_size, writes) X(host_view_copy, writes) X(big_operate, writes) X(big_compare, reads) X(big_truncate, writes) \
   X(big_of_number, writes) X(big_number, reads) X(big_text, writes) X(big_parse, writes) X(sys_file, writes) X(sys_transfer, writes) \
-  X(sys_status, writes) X(sys_status_field, writes) X(sys_entries, writes) X(sys_link, writes) X(sys_real_path, writes) X(sys_fact, writes) X(sys_sleep, writes) X(sys_until_rest, writes) X(sys_rest, writes) \
+  X(sys_status, writes) X(sys_status_field, writes) X(sys_entries, writes) X(sys_link, writes) X(sys_file_text, writes) X(sys_real_path, writes) X(sys_fact, writes) X(sys_sleep, writes) X(sys_until_rest, writes) X(sys_rest, writes) \
   X(bytes_hash_key, writes) X(bytes_hash_text, writes) X(sys_uuid, writes) X(date_text, writes) X(re_skip_wide, reads) X(re_seek_wide, reads) \
   X(bytes_random, writes) X(num_radix, writes) X(bytes_find, reads) X(str_utf16, writes) X(bytes_utf16, writes) X(str_normalize, writes) X(str_collate, writes) \
   X(native_number, writes) X(native_text, writes) X(native_bytes, writes) X(native_call, writes) X(native_take_number, writes) X(native_take_text, writes) \

@@ -80,6 +80,46 @@ console.log(blocks.every((b, n) => b.every(x => x === 20 * n + 20)), fresh.every
     300_000,
   );
 
+  test("a file with an invalid byte takes no more room than its text", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "in": Buffer.alloc(3e3 + 1, "あ"),
+      "main.mjs": `${PEAK}
+const before = peak(), all = Array.from({ length: 1e4 }, () => readFileSync("in", "utf8"));
+console.log(all.at(-1).slice(999) === "あ\\ufffd", peak() - before < 48);`,
+    });
+    await build(cwd, "--without", "inference");
+    expect(await run(cwd, "./main")).toBe("true true\n");
+  }, 300_000);
+
+  test.each([
+    ["closed", "parts", /^\d+ functions;/, "read buffer join wide log write output"],
+    ["open", "closed,parts", /^some objects are dynamic/, "read buffer join wide log write output"],
+    ["in parts", "inference", /in parts/, "read buffer join wide log"],
+  ])(
+    "a long text is in memory once: %s",
+    async (_, without, summary, ways) => {
+      using cwd = tempDir("bun-static-peaks", {
+        "in": Buffer.alloc(32e6, "a line\n"),
+        "main.mjs": `${PEAK}
+import { writeFileSync } from "node:fs";
+const [way, before] = [process.argv[2], peak()];
+const joined = line => Array.from({ length: 32e3 }, () => line).join("\\n");
+const text = way === "buffer" ? "" : way === "read" ? readFileSync("in", "utf8") : joined(way === "wide" ? "あ".repeat(499) : "x".repeat(999));
+const size = way === "buffer" ? readFileSync("in").length : text.length;
+if (way === "write") writeFileSync("out", text);
+if (way === "log") console.log(text);
+if (way === "output") process.stdout.write(text + "\\n");
+console.log(way, size > 15e6, peak() - before < 48);`,
+      });
+      // "build" seals the program, which would put it in parts.
+      const cli = join(import.meta.dir, "../cli.ts");
+      expect(await run(cwd, bunExe(), cli, "main.mjs", "-o", "main", "--without", without)).toMatch(summary);
+      for (const way of ways.split(" "))
+        expect((await run(cwd, "./main", way)).split("\n").at(-2)).toBe(`${way} true true`);
+    },
+    300_000,
+  );
+
   test("a profile orders the code of workers", async () => {
     const names = ["never", "sometimes", "always"];
     using cwd = tempDir("bun-static-peaks", {

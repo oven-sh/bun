@@ -413,7 +413,33 @@ static i64 write_all(int fd, const char* bytes, u64 length) {
   }
   return 0;
 }
+// A long text in ASCII is written from where it is. It may be the sum of a few pieces, as a line and its end are.
+struct PlainText {
+  static constexpr u32 MAX_DEPTH = 3;
+  iovec pieces[1 << MAX_DEPTH];
+  u32 count = 0;
+  B add(P s, u32 length, u32 depth) {
+    if (!is_rope(s)) return pieces[count++] = { DATA(s), length }, !IS_WIDE(s) && is_ascii(DATA(s), length);
+    Rope r = *ROPE(s);
+    return !is_draft(s) && depth < MAX_DEPTH && add(R_P(r.left), r.split, depth + 1) && add(R_P(r.right), length - r.split, depth + 1);
+  }
+  B takes(P s) { return LEN(s) > 1 << 16 && add(s, LEN(s), 0); }
+  // One call, so that nothing of another process gets between the pieces.
+  i64 write_to(int fd) {
+    i64 result = writev(fd, pieces, count);
+    if (result < 0 && errno != EAGAIN && errno != EINTR) return -errno;
+    u64 written = i64_max(result, 0);
+    for (auto [start, size] : std::span(pieces, count)) {
+      u64 done = std::min(written, size);
+      if (i64 error = write_all(fd, (P)start + done, size - done)) return error;
+      written -= done;
+    }
+    return 0;
+  }
+};
+static B str_is_plain(P s) { return PlainText().takes(s); }
 static i64 sys_write_text(int fd, P s) {
+  if (PlainText plain; plain.takes(s)) return plain.write_to(fd);
   u64 length;
   char* bytes = str_encode(s, &length);
   i64 result = write_all(fd, bytes, length);

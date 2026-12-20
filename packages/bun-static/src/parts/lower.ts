@@ -77,6 +77,7 @@ const OF_RUNTIME: Record<string, string> = {
   encodePiece: "encode_piece",
   joinBytes: "join_bytes",
   fileStatus: "file_status",
+  fileContent: "file_content",
   fileLink: "file_link",
   fileRealPath: "file_real_path",
 };

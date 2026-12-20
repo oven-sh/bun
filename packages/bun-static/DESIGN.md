@@ -293,6 +293,15 @@ Any use that could keep the string clears that variable, and an append only qual
 
 In parts, a JSON text of more than 128 KB that is written out at once has a margin behind it, so adding a line end does not copy it.
 
+### Long texts
+
+The input or the output of a program is often the largest thing in its memory, so these avoid a second copy:
+
+- **`readFileSync` of a path reads ASCII into the string itself** (`sys_file_text`). It asks for one byte more than the size of the file, without moving the position. With any other count, it starts over in the usual way.
+  In parts, a buffer is read like that too (`files.h`, `--without paths`), but only from a regular file that has blocks, since opening or reading another kind may have an effect.
+- **More than 64 KB of ASCII are written from where they are** (`PlainText`), with one `writev` for a sum of a few pieces. In parts, that only holds for the console. Its other writes and its asynchronous reads still copy.
+- **The stack of `text.h` becomes a mapping of its own,** which grows without a copy, and gives up its pages while a result of 512 KB or more is copied out. Getting them again is limited to 2% of the time, so a loop of such results keeps them.
+
 ## 6. Representation
 
 ### Address space

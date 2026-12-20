@@ -72,10 +72,20 @@ function refuseLargeFile() {
     "Out of memory: text ends at 512 MB, a pipe at 1 GB, and a file at 2 GB unless the build is --without closed",
   );
 }
-/** Undefined if no static buffer can be as large. */
-function readAll(fd) {
+const sizeOfFile = fd => ($c_sys_status(fd, "", 1) ? 0 : $c_sys_status_field(SIZE_FIELD));
+/** Of a file that was just opened. */
+function readText(fd) {
   "use shared";
-  const size = $c_sys_status(fd, "", 1) ? 0 : $c_sys_status_field(SIZE_FIELD);
+  const size = sizeOfFile(fd);
+  // The files of the kernel claim to have a page at most, and some of them change by being read.
+  const text = size > 2 ** 16 && size < 2 ** 29 ? $c_sys_file_text(fd, size | 0) : undefined;
+  if (text !== undefined) return text;
+  const bytes = readAll(fd, size) ?? refuseLargeFile();
+  return textOfBytes(bytes, 0, bytes.length, "utf8");
+}
+/** Undefined if no static buffer can be as large. */
+function readAll(fd, size = sizeOfFile(fd)) {
+  "use shared";
   if (size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return;
   let bytes = $typed("Buffer", size >>> 0);
   const next = $typed("Buffer", 1);
@@ -95,7 +105,9 @@ function resized(bytes, wanted) {
   const out = $typed("Buffer", length >>> 0);
   return ($c_bytes_move(out, 0, bytes, 0, bytes.length), out);
 }
+/** A string has to be ASCII. */
 function writeAll(fd, bytes) {
+  if (typeof bytes === "string") return void succeeded($c_sys_write_text(fd, bytes), "write");
   for (let at = 0; at < bytes.length;)
     at = (at + succeeded($c_sys_transfer(1, fd, bytes, at, bytes.length - at, -1), "write")) | 0;
 }
@@ -185,7 +197,9 @@ const writer = usual => [
         (openFlags(flagIn(options, usual)) & 3) === 1 &&
         isUpTo(modeIn(options), 0o777))),
   (path, data, options) => {
-    const [flag, bytes] = [flagIn(options, usual) ?? usual, bytesOf(data, encodingIn(options))];
+    const [flag, encoding] = [flagIn(options, usual) ?? usual, encodingIn(options)];
+    const isPlain = typeof data === "string" && isUTF8(encoding ?? "utf8") && $c_str_is_plain(data);
+    const bytes = isPlain ? data : bytesOf(data, encoding);
     const write = fd => (flag === "w" ? overwrite(fd, bytes) : writeAll(fd, bytes));
     withFile(
       path,
@@ -226,7 +240,9 @@ const FILE_FUNCTIONS = {
       (isOnDisk(file) || ((file === 0 || isOpenFile(file)) && !(__open && inheritsOptions()))) &&
       hasOnlyEncoding(options),
     (file, options) => {
-      const [bytes, encoding] = [withFile(file, 0, "open", readAll), encodingIn(options)];
+      const encoding = encodingIn(options);
+      if (encoding != null && typeof file === "string" && isUTF8(encoding)) return withFile(file, 0, "open", readText);
+      const bytes = withFile(file, 0, "open", readAll);
       if (!bytes)
         return encoding == null && leavesBytes()
           ? hostOnly(onBytes($fold(fileFunction, "readFileSync"), undefined, file))

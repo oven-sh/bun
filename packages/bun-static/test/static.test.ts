@@ -720,7 +720,7 @@ suite("tiers", () => {
       "import { readFileSync } from 'node:fs'; console.log(readFileSync(process.argv[2], 'utf8').split('\\n').length);",
     );
     // The bridge alone has hundreds.
-    expect(+/(\d+) functions/.exec(stdout)![1]).toBeLessThan(100);
+    expect(+/(\d+) functions/.exec(stdout)![1]).toBeLessThan(120);
     await Bun.file(exe).delete();
   });
 

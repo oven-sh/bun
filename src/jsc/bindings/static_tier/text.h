@@ -727,12 +727,21 @@ static P str_case(P s, B upper) {
 // A stack of strings under construction. It is Latin-1 until something needs more, and again once it is empty.
 static char* text;
 static u64 text_top, text_capacity;
-static B text_wide;
-INLINE void start_text(void) { text = DESK.text, text_capacity = (HAS_PARTS ? FIRST_STORAGE : sizeof DESK.text) / 2; }
+static B text_wide, is_text_mapped;
+INLINE void start_text(void) { is_text_mapped = false, text = DESK.text, text_capacity = (HAS_PARTS ? FIRST_STORAGE : sizeof DESK.text) / 2; }
 RARE void text_grow(u64 length) {
   if (FENCING && length < MAX_LENGTH) return fence_text(length);
-  u64 before = 2 * text_capacity;
-  if (length >= MAX_LENGTH || !(text = (P)grow_storage(text, before, 2 * (text_capacity = i64_min(2 * length + 64, MAX_LENGTH - 1))))) die("out of memory");
+  if (length >= MAX_LENGTH) die("out of memory");
+  u64 before = 2 * text_capacity, size = 2 * (text_capacity = i64_min(2 * length + 64, MAX_LENGTH - 1));
+  if (!is_text_mapped && (size < 4 * SEGMENT || is_prebuilding)) {
+    if (!(text = (P)grow_storage(text, before, size))) die("out of memory");
+    return;
+  }
+  // A mapping of its own grows without a copy, and has no pages for the half that Latin-1 leaves empty. A vector may be read past the end.
+  P old = text;
+  text = (P)(is_text_mapped ? mremap(old, before + SEGMENT, size + SEGMENT, MREMAP_MAYMOVE) : mmap(0, size + SEGMENT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+  if (text == MAP_FAILED) die("out of memory");
+  if (!std::exchange(is_text_mapped, true)) madvise(text, size + SEGMENT, MADV_NOHUGEPAGE), memcpy(text, old, before), release_storage(old, before);
 }
 OUTLINE void text_widen(u64 length) {
   P all = text;
@@ -815,6 +824,28 @@ static P str_splice(P s, u64 from, u64 to, P piece) {
 RARE B text_fits(u64 from, u64 to) {
   return !lacks_pages_for(16 + 2 * (to - from)) || str_fits(to - from, text_wide && std::any_of((u16*)text + from, (u16*)text + to, [](u16 c) { return c > 255; }));
 }
+constexpr u64 MIN_HANDED_OVER = 512 << 10;
+PROCESS_VARIABLES
+static f64 next_handover;
+KEPT_VARIABLES
+// The stack may need those pages again, which takes about half a millisecond for each MB. That gets 2% of the time.
+static B may_hand_over(u64 bytes) {
+  f64 now = MonotonicTime::now().secondsSinceEpoch().milliseconds();
+  if (now < next_handover) return false;
+  return next_handover = std::max(next_handover, now - 100) + bytes / 40e3, true;
+}
+// Gives up the pages of the stack as it copies them, so that the text is never in memory twice. Null if it is to be copied as usual.
+RARE P text_hand_over(u64 from, u64 to) {
+  u64 size = (to - from) << text_wide;
+  if (!is_text_mapped || !may_hand_over(size) || (text_wide && WTF::charactersAreAllLatin1(std::span((const char16_t*)text + from, to - from)))) return 0;
+  P s = str_new(to - from, text_wide), out = DATA(s);
+  for (u64 at = (u64)text + (from << text_wide), end = at + size, next; at < end; out += next - at, at = next) {
+    next = std::min(end, (at + MIN_HANDED_OVER) & -SEGMENT);
+    memcpy(out, (P)at, next - at);
+    if (u64 first = (at + SEGMENT - 1) & -SEGMENT, last = next & -SEGMENT; first < last) madvise((P)first, last - first, MADV_DONTNEED);
+  }
+  return s;
+}
 // Null if the heap has no room for it, or if it got too long, for which the position is MAX_LENGTH.
 OUTLINE P text_end(u64 from, u64 to) {
   text_top = from;
@@ -825,6 +856,7 @@ OUTLINE P text_end(u64 from, u64 to) {
     return copy_chunks(s + 16, text + from, length), s;
   }
   if (UNLIKELY(to - from > HUGE_TEXT) && !text_fits(from, to)) return 0;
+  if (P s = UNLIKELY((to - from) << text_wide >= MIN_HANDED_OVER) ? text_hand_over(from, to) : 0) return s;
   if (!text_wide) return str_latin1(text + from, to - from);
   return str_narrowed((u16*)text + from, to - from);
 }

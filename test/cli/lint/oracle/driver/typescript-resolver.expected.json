@@ -576,6 +576,27 @@
         "@/only": "<not found>"
       }
     },
+    "two files of one directory that two listed projects include": {
+      "src/foo.ts": {
+        "@/x": "app/x.ts",
+        "@/only-app": "app/only-app.ts",
+        "@/only-test": "<not found>"
+      },
+      "src/foo.spec.ts": {
+        "@/x": "test/x.ts",
+        "@/only-app": "<not found>",
+        "@/only-test": "test/only-test.ts"
+      }
+    },
+    "a fragment after the name of a package": {
+      "src/main.ts": {
+        "main#frag": "node_modules/main/e.js#frag",
+        "exports#frag": "node_modules/exports/e.js#frag",
+        "exports/sub#frag": "node_modules/exports/s.js#frag",
+        "myself#frag": "src/q.js#frag",
+        "exports?query#frag": "node_modules/exports/e.js"
+      }
+    },
     "absolute specifiers": {
       "src/main.ts": {
         "<dir>/src/x.js": "src/x.ts",

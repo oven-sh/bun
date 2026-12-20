@@ -156,8 +156,8 @@ struct Caches<'h> {
     configs: ShardedMap<Vec<u8>, Vec<u8>>,
     /// Caches [`Graph::scopes_in`] and [`Graph::scopes_of`].
     scopes: ShardedMap<Vec<u8>, Vec<Scope>>,
-    /// Caches [`Graph::configs_of_typescript_resolver`], keyed by the directory and the projects, and
-    /// [`Graph::listed_projects`], keyed by the projects.
+    /// Caches [`Graph::configs_of_typescript_resolver`], keyed by the directory and the projects, or by the file if the
+    /// projects can be several configs, and [`Graph::listed_projects`], keyed by the projects.
     typescript_configs: ShardedMap<Vec<u8>, Vec<Vec<u8>>>,
     /// The resolution of a non-relative specifier, keyed by the `tsconfig.json`, the directory, the kind of import and
     /// the specifier.
@@ -324,6 +324,11 @@ fn directory_of(path: &[u8]) -> &[u8] {
     }
 }
 
+/// tinyglobby's `isDynamicPattern`, as far as a `project` of eslint-import-resolver-typescript goes.
+fn is_dynamic_pattern(project: &[u8]) -> bool {
+    strings::contains_any(project, b"*?[{(!")
+}
+
 fn is_in_package(path: &[u8]) -> bool {
     strings::contains(path, b"/node_modules/")
 }
@@ -466,7 +471,7 @@ impl<'h> Graph<'h> {
         let (cwd, disk) = (&self.store.cwd[..], self.store.disk());
         let mut named: Vec<Vec<u8>> = Vec::new();
         for project in projects {
-            if !strings::contains_any(project, b"*?[{(!") {
+            if !is_dynamic_pattern(project) {
                 named.push(join(cwd, project));
                 continue;
             }
@@ -504,7 +509,10 @@ impl<'h> Graph<'h> {
     /// config comes after the one it references for `from`, whose `paths` are tried first.
     fn configs_of_typescript_resolver(&self, projects: &[&[u8]], from: &[u8]) -> &[Vec<u8>] {
         let directory = directory_of(from);
-        let key = [directory, b"\0", &projects.join(&b"\0"[..])[..]].concat();
+        // Among several configs, the one that includes the file is chosen. So two files of a directory can differ.
+        let lists_several = projects.len() > 1 || projects.iter().any(|it| is_dynamic_pattern(it));
+        let chosen_for = if lists_several { from } else { directory };
+        let key = [chosen_for, b"\0", &projects.join(&b"\0"[..])[..]].concat();
         if let Some(configs) = self.caches().typescript_configs.get_ref(&key[..]) {
             return configs;
         }

@@ -1661,6 +1661,32 @@ export const projects = [
     },
   },
   {
+    name: "two files of one directory that two listed projects include",
+    options: { "project": ["tsconfig.json", "tsconfig.spec.json"], "noWarnOnMultipleProjects": true },
+    files: ["app/x.ts", "app/only-app.ts", "test/x.ts", "test/only-test.ts"],
+    json: {
+      "package.json": {},
+      "tsconfig.json": { "compilerOptions": { "paths": { "@/*": ["./app/*"] } }, "exclude": ["**/*.spec.ts"] },
+      "tsconfig.spec.json": { "compilerOptions": { "paths": { "@/*": ["./test/*"] } }, "include": ["**/*.spec.ts"] },
+    },
+    rows: {
+      "src/foo.ts": ["@/x", "@/only-app", "@/only-test"],
+      "src/foo.spec.ts": ["@/x", "@/only-app", "@/only-test"],
+    },
+  },
+  {
+    name: "a fragment after the name of a package",
+    files: ["node_modules/main/e.js", "node_modules/exports/e.js", "node_modules/exports/s.js", "src/q.js"],
+    json: {
+      "package.json": { "name": "myself", "exports": { ".": "./src/q.js" } },
+      "node_modules/main/package.json": { "name": "main", "main": "e.js" },
+      "node_modules/exports/package.json": { "name": "exports", "exports": { ".": "./e.js", "./sub": "./s.js" } },
+    },
+    rows: {
+      "src/main.ts": ["main#frag", "exports#frag", "exports/sub#frag", "myself#frag", "exports?query#frag"],
+    },
+  },
+  {
     name: "absolute specifiers",
     posix: true,
     files: [

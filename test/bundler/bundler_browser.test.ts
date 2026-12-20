@@ -183,6 +183,19 @@ describe("bundler", () => {
       stdout: "PASS",
     },
   });
+  itBundled("browser/NodeUrlQueryParsingToleratesMalformedInput", {
+    files: {
+      "/entry.js": /* js */ `
+        import { parse } from "node:url";
+        const { query } = parse("http://example.com/?a=%zz&b=%E4&c=x=y", true);
+        console.log(JSON.stringify(query));
+      `,
+    },
+    target: "browser",
+    run: {
+      stdout: '{"a":"%zz","b":"\uFFFD","c":"x=y"}',
+    },
+  });
   // TODO: use nodePolyfillList to generate the code in here.
   const NodePolyfills = itBundled("browser/NodePolyfills", {
     files: {

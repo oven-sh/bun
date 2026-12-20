@@ -553,33 +553,49 @@ describe("on the wire", () => {
     }
   });
 
-  test("a program that awaits a query behind its cursor does not end without a word", async () => {
+  // The cursor waits for the loop body, and the query in it waits for the cursor. Nothing ends that wait but the
+  // loss of the connection, and the program waits for it.
+  test.each([
+    ["the reserved connection of the cursor", "await sql.reserve()", "behind ERR_POSTGRES_CONNECTION_CLOSED"],
+    ["a pool of one connection, which then dials again", "sql", "behind 20"],
+  ])("a program that awaits a query behind its cursor waits: on %s", async (_, client, behind) => {
     const { server, port, sockets } = await portalServer(20);
     try {
-      // The cursor waits for the loop body, and the query in it waits for the cursor. Nothing ends that wait but
-      // the end of the connection.
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
           "-e",
           `const sql = new Bun.SQL("postgres://u@127.0.0.1:${port}/db", { max: 1, prepare: false });
-           const reserved = await sql.reserve();
-           try {
-             for await (const rows of reserved\`select x\`.cursor(2)) {
-               console.log("waits");
-               await reserved\`select y\`.catch(e => console.log("behind", e.code));
+           // Not awaited: a module that waits is not what keeps the program here.
+           (async () => {
+             const client = ${client};
+             try {
+               for await (const rows of client\`select x\`.cursor(2)) {
+                 console.log("waits");
+                 await client\`select y\`.then(
+                   rows => console.log("behind", rows.length),
+                   e => console.log("behind", e.code),
+                 );
+               }
+             } catch (e) {
+               console.log("cursor", e.code);
              }
-           } catch (e) {
-             console.log("cursor", e.code);
-           }`,
+           })();`,
         ],
         env: bunEnv,
         stdout: "pipe",
         stderr: "pipe",
       });
-      const stdout = await outputAround(proc.stdout, "waits", () => sockets.forEach(socket => socket.destroy()));
-      expect(stdout).toBe("waits\nbehind ERR_POSTGRES_CONNECTION_CLOSED\ncursor ERR_POSTGRES_CONNECTION_CLOSED\n");
-      expect(await proc.exited).toBe(0);
+      const [stdout, stderr, exitCode] = await Promise.all([
+        outputAround(proc.stdout, "waits", () => sockets.forEach(socket => socket.destroy())),
+        proc.stderr.text(),
+        proc.exited,
+      ]);
+      expect({ stdout, stderr }).toEqual({
+        stdout: `waits\n${behind}\ncursor ERR_POSTGRES_CONNECTION_CLOSED\n`,
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
     } finally {
       server.close();
     }

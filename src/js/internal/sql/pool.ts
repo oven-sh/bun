@@ -265,6 +265,12 @@ function closeTimeoutMs(options?: { timeout?: number }): number | undefined {
   return Math.min(seconds * 1000, 2 ** 31 - 1);
 }
 
+function noop() {}
+
+function keepEventLoopAlive() {
+  return setInterval(noop, 2 ** 31 - 1);
+}
+
 function idleFirst(a: PooledConnection, b: PooledConnection) {
   return a.queryCount - b.queryCount;
 }
@@ -526,6 +532,10 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   /// see retireUnusedPools()
   public asked: boolean = false;
   #closing: PromiseWithResolvers<void> | null = null;
+  /// Keeps the event loop alive while a caller waits for a connection that a cursor has. Nothing else does: a cursor
+  /// that waits for its consumer holds no reference on the loop, and a program whose consumer awaits that caller
+  /// would end without a word.
+  #waitsBehindCursor: ReturnType<typeof setInterval> | null = null;
   #tornDown: boolean = false;
   #closeTimers: ReturnType<typeof setTimeout>[] = [];
   /// AsyncLocalStorage context the SQL instance was created in. onconnect/onclose run
@@ -811,6 +821,26 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
 
   #serve() {
     while (this.#serveNext());
+    if (this.queue.length !== 0 || this.#waitsBehindCursor !== null) {
+      this.#holdLoopBehindCursor();
+    }
+  }
+
+  #holdLoopBehindCursor() {
+    let waits = false;
+    if (this.queue.length !== 0) {
+      const connections = this.connections;
+      for (let i = 0; i < connections.length && !waits; i++) {
+        waits = (connections[i].flags & PooledConnectionFlags.cursor) !== 0;
+      }
+    }
+    const timer = this.#waitsBehindCursor;
+    if (waits && timer === null) {
+      this.#waitsBehindCursor = this.runAsOwner(keepEventLoopAlive, undefined);
+    } else if (!waits && timer !== null) {
+      this.#waitsBehindCursor = null;
+      clearInterval(timer);
+    }
   }
 
   /// `prepared`: a distributed transaction ended with its PREPARE.
@@ -910,6 +940,9 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
 
   #failQueued(err: Error) {
     const failed = this.queue.splice(0);
+    if (this.#waitsBehindCursor !== null) {
+      this.#holdLoopBehindCursor();
+    }
     for (let i = 0; i < failed.length; i++) {
       const waiter = failed[i];
       (typeof waiter === "function" ? waiter : waiter.onConnected)(err, null);

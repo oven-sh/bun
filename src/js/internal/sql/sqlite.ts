@@ -242,8 +242,9 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
 
     this.storedError = new Error("Connection closed");
 
-    if (this.openCursors !== null) {
-      for (const cursor of Array.from(this.openCursors)) {
+    const openCursors = this.openCursors;
+    if (openCursors !== null) {
+      for (const cursor of Array.from(openCursors)) {
         cursor.abort(this.connectionClosedError());
       }
     }

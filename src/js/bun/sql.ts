@@ -359,8 +359,9 @@ const kindNames = ["reservation", "transaction", "savepoint"];
 function abandonCopies(scope: Scope, ended: Scope, copies: Query[] = []) {
   for (const query of scope.running) {
     const flags = query[_flags];
-    if (flags & (SQLQueryFlags.copy | SQLQueryFlags.cursor)) {
-      const what = flags & SQLQueryFlags.copy ? "COPY stream" : "cursor";
+    const { copy, cursor } = SQLQueryFlags;
+    if (flags & (copy | cursor)) {
+      const what = flags & copy ? "COPY stream" : "cursor";
       query[_stream].abandon(`the ${kindNames[ended.kind]} ended before the ${what} did`);
       copies.push(query);
     }

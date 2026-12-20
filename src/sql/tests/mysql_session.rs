@@ -838,19 +838,22 @@ fn a_cursor_that_is_closed_drops_its_rows() {
 }
 
 #[test]
-fn a_statement_that_reads_is_known_by_its_first_keyword() {
+fn a_statement_is_known_to_read_by_its_keywords() {
     for text in [
         &b"select 1"[..],
         b"  SELECT 1;  \n",
-        b"With c as (select 1) select * from c",
+        b"select replace(a, 'x', 'y'), 'delete' from t",
         b"(select 1) union (select 2)",
         b"-- why\n# how\n/* what */ select 1",
         b"show tables",
         b"table t",
         b"values (1)",
+        b"With c as (select 1) select * from c",
+        b"with c as (select deleted_at, updates from t) select * from c",
         b"desc t",
         b"DESCRIBE t",
         b"explain select 1",
+        b"explain analyze select 1",
     ] {
         assert!(only_reads(text), "{}", bstr::BStr::new(text));
     }
@@ -869,6 +872,15 @@ fn a_statement_that_reads_is_known_by_its_first_keyword() {
         b"/* open",
         b"-- only a comment",
         b"update t set x = 1",
+        b"analyze table t",
+        // A statement that writes can follow WITH and EXPLAIN.
+        b"with old as (select x from t) delete from t where x in (select x from old) returning x",
+        b"WITH c AS (SELECT 1) UPDATE t SET x = 1",
+        b"explain analyze delete from t",
+        b"desc analyze\nUPDATE t set x = 1",
+        // Not known to read: the word is enough, wherever it is.
+        b"with c as (select replace(a, 'x', 'y') from t) select * from c",
+        b"with c as (select 'delete' from t) select * from c",
     ] {
         assert!(!only_reads(text), "{}", bstr::BStr::new(text));
     }

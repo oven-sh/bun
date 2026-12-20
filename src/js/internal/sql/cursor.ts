@@ -190,8 +190,9 @@ class Cursor {
       result.affectedRows = 0;
     }
     // Of a statement without rows, the adapter has the count.
-    if (this.count > 0 || result.count === null) {
-      result.count = this.count;
+    const count = this.count;
+    if (count > 0 || result.count === null) {
+      result.count = count;
     }
     query.resolve(result);
   }
@@ -543,8 +544,9 @@ class SQLiteCursorHandle extends SQLiteQueryHandle implements CursorQueryHandle 
     const sql = this.sql;
     const native = stmt.native;
     const result = new SQLResultArray();
-    if (this.runCount !== -1) {
-      native.iterateEnd(this.runCount);
+    const runCount = this.runCount;
+    if (runCount !== -1) {
+      native.iterateEnd(runCount);
     }
     if (ended) {
       native.$runTail(sql);

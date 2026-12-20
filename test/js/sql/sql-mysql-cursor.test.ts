@@ -562,37 +562,55 @@ describe("with a server that the test scripts", () => {
     }
   });
 
-  test("a program that awaits a query behind its cursor does not end without a word", async () => {
+  // The cursor waits for the loop body, and the query in it waits for the cursor. Nothing ends that wait but the
+  // loss of the connection, and the program waits for it. A socket that is not read sees a reset, and not that
+  // the server has closed.
+  test.each([
+    ["the reserved connection of the cursor", "await sql.reserve()", "behind ERR_MYSQL_CONNECTION_CLOSED"],
+    ["a pool of one connection, which then dials again", "sql", "behind next"],
+  ])("a program that awaits a query behind its cursor waits: on %s", async (_, client, behind) => {
     const { promise: serverSocket, resolve: gotSocket } = Promise.withResolvers<Socket>();
-    const { server, port } = await mysqlMock(socket => {
+    const { server, port } = await mysqlMock((socket, text) => {
+      if (text === "select behind") return void socket.write(Buffer.concat([header, row(3, "next"), end(4)]));
       socket.write(Buffer.concat([header, row(3, "a"), row(4, "b")]));
       gotSocket(socket);
     });
     try {
-      // The cursor waits for the loop body, and the query in it waits for the cursor. Nothing ends that wait but
-      // the loss of the connection. A socket that is not read sees a reset, and not that the server has closed.
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
           "-e",
           `const sql = new Bun.SQL({ url: "mysql://root@127.0.0.1:${port}/db", max: 1 });
-           const reserved = await sql.reserve();
-           try {
-             for await (const rows of reserved.unsafe("select s").cursor()) {
-               console.log("waits");
-               await reserved.unsafe("select behind").catch(e => console.log("behind", e.code));
+           // Not awaited: a module that waits is not what keeps the program here.
+           (async () => {
+             const client = ${client};
+             try {
+               for await (const rows of client.unsafe("select s").cursor()) {
+                 console.log("waits");
+                 await client.unsafe("select behind").then(
+                   rows => console.log("behind", rows[0].s),
+                   e => console.log("behind", e.code),
+                 );
+               }
+             } catch (e) {
+               console.log("cursor", e.code);
              }
-           } catch (e) {
-             console.log("cursor", e.code);
-           }`,
+           })();`,
         ],
         env: bunEnv,
         stdout: "pipe",
         stderr: "pipe",
       });
-      const stdout = await outputAround(proc.stdout, "waits", async () => (await serverSocket).resetAndDestroy());
-      expect(stdout).toBe("waits\nbehind ERR_MYSQL_CONNECTION_CLOSED\ncursor ERR_MYSQL_CONNECTION_CLOSED\n");
-      expect(await proc.exited).toBe(0);
+      const [stdout, stderr, exitCode] = await Promise.all([
+        outputAround(proc.stdout, "waits", async () => (await serverSocket).resetAndDestroy()),
+        proc.stderr.text(),
+        proc.exited,
+      ]);
+      expect({ stdout, stderr }).toEqual({
+        stdout: `waits\n${behind}\ncursor ERR_MYSQL_CONNECTION_CLOSED\n`,
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
     } finally {
       server.close();
     }

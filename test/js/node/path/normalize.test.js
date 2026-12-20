@@ -188,3 +188,8 @@ describe("path.normalize", () => {
     }
   });
 });
+
+test("posix.normalize of the shortest paths", () => {
+  const paths = ["", ".", "..", "./", "/", "/.", "a"];
+  assert.deepStrictEqual(paths.map(path.posix.normalize), [".", ".", "..", "./", "/", "/", "a"]);
+});

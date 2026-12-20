@@ -408,3 +408,20 @@ describe("path.resolve", () => {
     });
   });
 });
+
+test.skipIf(isWindows)("resolving to the cwd follows chdir() and a replaced process.cwd", () => {
+  const { cwd } = process;
+  const start = cwd();
+  const resolved = () => [path.resolve(), path.resolve(""), path.resolve(".")];
+  expect(resolved()).toEqual([start, start, start]);
+  try {
+    process.chdir("/");
+    expect(resolved()).toEqual(["/", "/", "/"]);
+    process.cwd = () => "/other";
+    expect(resolved()).toEqual(["/other", "/other", "/other"]);
+  } finally {
+    process.cwd = cwd;
+    process.chdir(start);
+  }
+  expect(resolved()).toEqual([start, start, start]);
+});

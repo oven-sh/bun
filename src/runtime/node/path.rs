@@ -301,6 +301,9 @@ fn normalize<'a, const WIN32: bool>(heap: &JsHeap<'a>, path: JsStr<'a>) -> StrRe
     )) {
         return Ok(path);
     }
+    if !WIN32 && matches!(text, CodeUnits::U8([] | [b'.'])) {
+        return Ok(heap.create_latin1_string(b"."));
+    }
     out_of_line(|| {
         let mut scratch = Scratch::new();
         let output = match_code_units!(text, |text| platform_call!(
@@ -478,6 +481,14 @@ pub(crate) fn removed_initial_cwd<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, 
 
 #[inline(always)]
 fn process_cwd<'a>(cx: &mut JsScope<'a>) -> ValueResult<'a> {
+    if let Some(cwd) = path_ffi::cached_cwd(&cx.heap) {
+        // `undefined` if `process.cwd` has been replaced.
+        return if cwd.is_undefined() {
+            path_ffi::call_cwd(cx)
+        } else {
+            Ok(cwd)
+        };
+    }
     match removed_initial_cwd(&cx.heap)? {
         Some(cwd) => Ok(cwd.as_value()),
         None => path_ffi::call_cwd(cx),

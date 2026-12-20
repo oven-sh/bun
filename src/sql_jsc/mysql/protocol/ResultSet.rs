@@ -10,7 +10,7 @@ use bun_sql::mysql::protocol::packet_reader::PacketReader;
 
 use crate::shared::sql_data_cell::SQLDataCell;
 
-use super::decode_binary_value::{self, decode_binary_value};
+use super::decode_binary_value::decode_binary_value;
 
 bun_core::declare_scope!(MySQLResultSet, visible);
 
@@ -115,11 +115,9 @@ impl<'a> Row<'a> {
                 };
                 SQLDataCell::date(date)
             }
-            // NEWDECIMAL is always sent as an ASCII decimal string regardless of the
-            // column's BINARY flag / charset. Computed decimals (SUM/AVG/arithmetic/CAST)
-            // carry the BINARY flag and charset 63, so the catch-all arm's binary-charset
-            // heuristic would wrongly return them as a Buffer.
-            MYSQL_TYPE_NEWDECIMAL => SQLDataCell::string(value),
+            // A decimal is always an ASCII string. Computed decimals (SUM/AVG/arithmetic/CAST)
+            // have charset 63, so the catch-all arm would return them as a Buffer.
+            MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => SQLDataCell::string(value),
             MYSQL_TYPE_BIT => {
                 // BIT(1) is a special case, it's a boolean
                 if column.column_length == 1 {
@@ -129,13 +127,7 @@ impl<'a> Row<'a> {
                 }
             }
             _ => {
-                // Only treat as binary if character_set indicates the binary pseudo-charset.
-                // The BINARY flag alone is insufficient because VARCHAR/CHAR columns
-                // with _bin collations (e.g., utf8mb4_bin) also have the BINARY flag set,
-                // but should return strings, not buffers.
-                if column.flags.contains(ColumnFlags::BINARY)
-                    && column.character_set == decode_binary_value::BINARY_CHARSET
-                {
+                if column.has_binary_charset() {
                     SQLDataCell::raw(value)
                 } else {
                     SQLDataCell::string(value)

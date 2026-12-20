@@ -103,7 +103,22 @@ fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
     changed
 }
 
+/// The id of the `binary` pseudo character set.
+pub const BINARY_CHARSET: u16 = 63;
+
 impl ColumnDefinition41 {
+    /// Whether a string or blob value of this column is bytes, not text. The
+    /// character set decides, as in `is_binary_field()` of the `mysql` client.
+    /// `ColumnFlags::BINARY` does not: a text column with a `_bin` collation
+    /// has it, and StarRocks sends no flags at all.
+    ///
+    /// Numeric, temporal, JSON and DECIMAL columns also have this character
+    /// set, so only the decoder arms for string and blob types ask.
+    #[inline]
+    pub fn has_binary_charset(&self) -> bool {
+        self.character_set == BINARY_CHARSET
+    }
+
     /// The next definition counts as `Changed::Name`.
     pub fn forget_name(&mut self) {
         self.name = None;

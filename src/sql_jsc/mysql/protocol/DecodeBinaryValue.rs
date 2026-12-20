@@ -9,11 +9,6 @@ use bun_sql::mysql::protocol::packet_reader::PacketReader;
 
 bun_core::declare_scope!(MySQLDecodeBinaryValue, visible);
 
-/// MySQL's "binary" pseudo-charset ID. Columns with this character_set value
-/// are true binary types (BINARY, VARBINARY, BLOB), as opposed to string columns
-/// with binary collations (e.g., utf8mb4_bin) which have different character_set values.
-pub(crate) const BINARY_CHARSET: u16 = 63;
-
 pub(crate) fn decode_binary_value(
     global_object: &JSGlobalObject,
     column: &ColumnDefinition41,
@@ -192,11 +187,9 @@ pub(crate) fn decode_binary_value(
             Ok(SQLDataCell::date(ts))
         }
 
-        // NEWDECIMAL is always sent as an ASCII decimal string regardless of the
-        // column's BINARY flag / charset. Computed decimals (SUM/AVG/arithmetic/CAST)
-        // carry the BINARY flag and charset 63, so the binary-charset heuristic in the
-        // string/blob arm below would wrongly return them as a Buffer.
-        FieldType::MYSQL_TYPE_NEWDECIMAL => {
+        // A decimal is always an ASCII string. Computed decimals (SUM/AVG/arithmetic/CAST)
+        // have charset 63, so the string/blob arm below would return them as a Buffer.
+        FieldType::MYSQL_TYPE_DECIMAL | FieldType::MYSQL_TYPE_NEWDECIMAL => {
             if raw {
                 let data = reader.encode_len_string()?;
                 return Ok(SQLDataCell::raw(data));
@@ -221,12 +214,7 @@ pub(crate) fn decode_binary_value(
                 return Ok(SQLDataCell::raw(data));
             }
             let string_data = reader.encode_len_string()?;
-            // Only treat as binary if character_set indicates the binary pseudo-charset.
-            // The BINARY flag alone is insufficient because VARCHAR/CHAR columns
-            // with _bin collations (e.g., utf8mb4_bin) also have the BINARY flag set,
-            // but should return strings, not buffers.
-            if column.flags.contains(ColumnFlags::BINARY) && column.character_set == BINARY_CHARSET
-            {
+            if column.has_binary_charset() {
                 return Ok(SQLDataCell::raw(string_data));
             }
             Ok(SQLDataCell::string(string_data))

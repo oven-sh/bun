@@ -102,11 +102,9 @@ function run$N(n) { try { kept.push(f$N(n)); } catch (error) { kept.push(error);
       }
       return lines;
     }
-    const [plain, ...others] = await Promise.all([
-      linesOf("plain", ["--without", "ownership,solver"]),
-      linesOf("owned", []),
-      linesOf("checked", ["--check"]),
-    ]);
+    // One after the other, since each of these builds takes several GB.
+    const plain = await linesOf("plain", ["--without", "ownership,solver"]);
+    const others = [await linesOf("owned", []), await linesOf("checked", ["--check"])];
     const wrong = codes.filter((_, n) => others.some(lines => lines[n] !== plain[n]));
     expect(wrong).toEqual([]);
   },

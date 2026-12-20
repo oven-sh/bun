@@ -2,7 +2,7 @@
 // bun test/run.ts [--shard 1/4] [static system ...]
 
 import { readdirSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { availableParallelism, totalmem } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import * as ci from "../../../scripts/buildkite.ts";
@@ -34,8 +34,8 @@ for (const file of all.sort().sort((a, b) => minutesOf(b) - minutesOf(a))) {
 if (!files.length) throw new Error(`there are no tests in shard ${values.shard}`);
 if (!hasTier) throw new Error("this Bun has no static tier, so its tests would all be skipped");
 
-// A build has threads of its own, and some tests measure time.
-const concurrency = Math.min(Math.ceil(availableParallelism() / 2), 20);
+// A build has threads of its own, and some tests measure time. A build takes about 2 GB, and a test may have three at once.
+const concurrency = Math.ceil(Math.min(availableParallelism() / 2, totalmem() / (8 * 2 ** 30), 20));
 
 /** The output, if it fails. */
 async function failureOf(file: string) {

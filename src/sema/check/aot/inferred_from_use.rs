@@ -172,8 +172,14 @@ pub(super) struct ReferenceIndex<'c> {
 
 fn references_to<K: Copy + Ord>(references: &[(K, ExprId)], subject: K) -> &[(K, ExprId)] {
     let start = references.partition_point(|reference| reference.0 < subject);
-    let len = references[start..].partition_point(|reference| reference.0 == subject);
-    &references[start..start + len]
+    let rest = &references[start..];
+    // Most subjects have a few references, and a search through all the rest would miss the cache at each step.
+    let mut limit = 4;
+    while rest.get(limit).is_some_and(|it| it.0 == subject) {
+        limit *= 2;
+    }
+    let near = &rest[..limit.min(rest.len())];
+    &near[..near.partition_point(|reference| reference.0 == subject)]
 }
 
 fn grouped_by_symbol(references: &[(SymbolId, ExprId)]) -> Vec<(SymbolId, ExprId)> {
@@ -5786,6 +5792,15 @@ mod tests {
         assert_eq!(references_to(&references, SymbolId(3)), &references[1..3]);
         assert!(references_to(&references, SymbolId(2)).is_empty());
         assert!(references_to(&references, SymbolId(8)).is_empty());
+
+        let run_of = |len: u32| (0..len).map(move |place| (SymbolId(len), ExprId(place)));
+        for longest in 0..35 {
+            let runs: Vec<_> = (0..=longest).flat_map(run_of).collect();
+            for len in 0..=longest {
+                let expected: Vec<_> = run_of(len).collect();
+                assert_eq!(references_to(&runs, SymbolId(len)), expected);
+            }
+        }
     }
 
     #[test]

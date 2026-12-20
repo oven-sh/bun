@@ -260,6 +260,17 @@ const cases = {
       server.close();
     }
   },
+  "garbage after a cell that takes most of the room"() {
+    ballast.push(new Uint8Array(64 * MB));
+    for (const size of [64 * MB, 8 * MB, MB + 1])
+      assert.throws(() => {
+        for (;;) ballast.push(new Uint8Array(size));
+      }, RangeError);
+    ballast[2] = null;
+    Bun.gc(true);
+    ballast[2] = new Uint8Array(63 * MB);
+    for (let n = 0; n < 2e6; n++) ballast[ballast.length - 1].last = { n, text: "n" + n };
+  },
   "stores to a buffer of the engine"() {
     const values = [0, -0, 1.5, 2.5, -1, 255.5, 70000, 2 ** 31, -(2 ** 40) - 3, 1e300, NaN, "7", true];
     const huge = new Uint8Array(600 * MB);

@@ -47,8 +47,16 @@ static B unmark(R cell) {
 // In a small program, each size keeps its first page. If it is seldom used, most of that is never touched.
 static u32 home_pages[ALL_BINS];
 static u16 home_extents[ALL_BINS];
+// A bulky cell may have taken the room that the last collection has counted on.
+RARE void collect_before_last_page(void) {
+  constexpr i64 enough = (1 << 20) / PAGE;
+  i64 left = 0;
+  for (u64 n = find_pages(1); n < PAGE_LIMIT - 1 && left < enough; n++) left += page_state[n] != USED;
+  if (left < enough) until_collection = i64_min(until_collection, left * PAGE / 2);
+}
 static Page* new_page(u32 bin) {
   u32 size = cell_size(bin);
+  if (UNLIKELY(page_top * PAGE + (1 << 20) > HEAP_END) && is_short_of(1 << 20)) collect_before_last_page();
   return &(*PAGE_OF(take_pages(PAGE, false)) = Page { .bin = bin, .size = size, .carved = PAGE / size * size });
 }
 // Out of 256: how far a program in parts collects more often for a smaller heap. See "choose_thrift".

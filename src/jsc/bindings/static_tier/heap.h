@@ -343,10 +343,12 @@ RARE void evict_strings(void);
 RARE B makes_room(u64 bytes) { return (collect(AMID_OBJECT | FULLY), !lacks_pages_for(bytes)) || (evict_strings(), !lacks_pages_for(bytes)); }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !lacks_pages_for(bytes) || makes_room(bytes); }
+// Whether all free pages together may be fewer than that.
+INLINE B is_short_of(u64 bytes) { return (std::max(first_own_page, FIRST_PAGE) + state.used_pages) * PAGE + bytes > HEAP_END; }
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
-  auto is_short = [] { return lacks_pages_for((std::max(first_own_page, FIRST_PAGE) + state.used_pages) * PAGE + spare > HEAP_END ? spare : spare / 8); };
+  auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
   return is_short() && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short());
 }
 OUTLINE P take_pages(u64 bytes, B zeroed) {

@@ -6893,8 +6893,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__getProperty(
 // control returns to JS (an in-flight async I/O). The caller must balance
 // every pinned element with `JSC__JSValue__unpinArrayBuffer`. SharedArrayBuffer
 // is never detachable and never moves, so it is left unpinned.
-// `canBeFreed` marks a pinned element whose bytes can go despite the pin: see
-// `JSC__JSValue__canBeFreedWhilePinned`.
+// `isWasmMemory` marks a pinned element over a non-shared WebAssembly.Memory,
+// whose block `grow()` can free despite the pin.
 //
 // Returns 0 on success, 1 if the value is not a JSArray or an element is not
 // an ArrayBufferView, 2 on allocation failure, -1 if an exception is pending.
@@ -6903,7 +6903,7 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     JSC::EncodedJSValue encodedValue,
     bool pinBuffers,
     void* ctx,
-    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool canBeFreed))
+    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -6930,7 +6930,7 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(values.at(i));
         if (!view)
             return 1;
-        bool canBeFreed = false;
+        bool isWasmMemory = false;
         if (pinBuffers) {
             // possiblySharedBuffer() converts a FastTypedArray (GC-movable
             // storage, no ArrayBuffer yet) into a malloc-backed one and can
@@ -6940,10 +6940,10 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
                 return 2;
             if (!buf->isShared()) {
                 buf->pin();
-                canBeFreed = buf->isWasmMemory() || buf->isResizableOrGrowableShared();
+                isWasmMemory = buf->isWasmMemory();
             }
         }
-        append(ctx, JSC::JSValue::encode(view), view->vector(), view->byteLength(), canBeFreed);
+        append(ctx, JSC::JSValue::encode(view), view->vector(), view->byteLength(), isWasmMemory);
     }
     return 0;
 }

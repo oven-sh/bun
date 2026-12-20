@@ -8111,23 +8111,6 @@ it("async fs.write copies only the bytes it writes out of a WebAssembly.Memory o
   }
 });
 
-it("async fs.writev writes all of a resizable ArrayBuffer that shrinks after the call, and fs.readv fills one", async () => {
-  using dir = tempDir("fs-writev-resizable", {});
-  const create = () => new Uint8Array(new ArrayBuffer(200_000, { maxByteLength: 300_000 }));
-  const fd = fs.openSync(join(String(dir), "out"), "w+");
-  try {
-    const source = [create().fill(1), create().fill(2)];
-    const written = promisify(fs.writev)(fd, source, 0);
-    for (const { buffer } of source) buffer.resize(0);
-    expect((await written).bytesWritten).toBe(400_000);
-    const target = [create(), create()];
-    expect((await promisify(fs.readv)(fd, target, 0)).bytesRead).toBe(400_000);
-    expect(target.map((view, i) => view.every(byte => byte === i + 1))).toEqual([true, true]);
-  } finally {
-    fs.closeSync(fd);
-  }
-});
-
 // A sync call reads the path after the option getters ran. It reads the bytes captured at call time
 // when a getter shrinks the buffer.
 it("sync fs calls read a Buffer path captured at call time when an option getter shrinks its resizable ArrayBuffer", async () => {

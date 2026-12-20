@@ -727,8 +727,9 @@ impl PmPkgCommand {
             Output::flush();
             return;
         }
-        let path_z = bun_core::ZBox::from_bytes(&pkg.path);
-        if let Err(e) = bun_sys::File::replace_text(path_z.as_zstr(), content) {
+        let result =
+            bun_sys::File::replace_text(bun_core::ZBox::from_bytes(&pkg.path).as_zstr(), content);
+        if let Err(e) = result {
             Output::err_generic(
                 "Failed to write package.json: {s}",
                 (bstr::BStr::new(e.name()),),

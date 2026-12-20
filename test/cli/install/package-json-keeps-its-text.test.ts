@@ -143,7 +143,7 @@ describe.concurrent.each(commands.slice(0, 2))("%s", (_, args, expected) => {
       expect(read(path) === large).toBe(true);
       expect(stderr).toContain("EFBIG");
       expect(readdirSync(String(dir)).filter(name => name.endsWith(".tmp"))).toEqual([]);
-      expect(exitCode).toBe(1);
+      expect(exitCode, stderr).toBe(1);
     },
   );
 });

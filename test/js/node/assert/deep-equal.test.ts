@@ -1578,3 +1578,23 @@ test("deepEqual matches a string key with a number or a function", () => {
     assert.deepEqual(new Set([text, "z"]), new Set(["z", other]));
   }
 });
+
+test("maps that start with the same entries", () => {
+  const mapOf = (object: object) => new Map<string, unknown>(structuredClone(Object.entries(object)));
+  const first = mapOf({ one: "first", two: 0, six: [6] });
+  for (const [second, isEqual] of [
+    [{ one: "first", two: 0, six: [6] }, true],
+    [{ one: "first", six: [6], two: 0 }, true],
+    [{ one: "first", six: 0, two: [6] }, false],
+    [{ one: "first", ten: 0, six: [6] }, false],
+    [{ one: "other", two: 0, six: [6] }, false],
+    [{ one: "first", two: -0, six: [6] }, false],
+    [{ one: "first", two: 0, six: [7] }, false],
+  ] as const) {
+    const withDeleted = mapOf({ deleted: 1, ...second });
+    withDeleted.delete("deleted");
+    const results = [util.isDeepStrictEqual(first, mapOf(second)), util.isDeepStrictEqual(withDeleted, first)];
+    expect({ second, results }).toEqual({ second, results: [isEqual, isEqual] });
+  }
+  assert.deepEqual(first, mapOf({ one: "first", two: "0", six: ["6"] }));
+});

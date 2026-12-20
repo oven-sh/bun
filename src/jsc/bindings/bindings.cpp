@@ -1317,6 +1317,17 @@ static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     return mayBeEqual && nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, onlyInFirst, onlyInSecond, 1);
 }
 
+static ALWAYS_INLINE bool isKnownToBeSameValue(JSValue first, JSValue second)
+{
+    if (first == second)
+        return true;
+    if (!first.isString() || !second.isString())
+        return false;
+    auto* text1 = asString(first)->tryGetValueImpl();
+    auto* text2 = asString(second)->tryGetValueImpl();
+    return text1 && text2 && WTF::equal(*text1, *text2);
+}
+
 static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSMap* map1, JSMap* map2)
 {
     VM& vm = globalObject->vm();
@@ -1324,9 +1335,17 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     MarkedArgumentBuffer onlyInSecond;
     if (!map1->storage())
         return true;
+    auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0);
+    if (map2->storage()) {
+        auto next2 = JSMap::Helper::transitAndNext(vm, *map2->storage(), 0);
+        while (next.storage && next2.storage && isKnownToBeSameValue(next.key, next2.key) && isKnownToBeSameValue(next.value, next2.value)) {
+            next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1);
+            next2 = JSMap::Helper::transitAndNext(vm, *next2.storage, next2.entry + 1);
+        }
+    }
     bool hasFunctionKey = false;
     // This follows changes to the map as an iterator object does.
-    for (auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0); next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
+    for (; next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
         JSValue key = next.key;
         JSValue value = next.value;
         JSValue other = map2->get(globalObject, key);

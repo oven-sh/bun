@@ -42,6 +42,7 @@ for (const [name, flags, profiles] of BUILDS)
 test.concurrent.skipIf(!hasTier).each([
   ["an await at the top level", "const count = await process.argv.length; console.log(count);"],
   ["deleting a stack", "const error = new Error(); delete error.stack; console.log(error.stack);"],
+  ["a direct eval", "console.log((text => eval(text))(process.argv[2]));"],
   ["import.meta", "console.log(typeof import.meta[process.argv[2]]);"],
 ])(
   "%s does not compile the prelude twice",

@@ -137,6 +137,7 @@ export function scan(source: string, from: number, to: number, impostors: string
     if (isAwait(n) && !around.some(isFunction)) for (const code of TOP_LEVEL_AWAIT) values.add(code);
     switch (n.type) {
       case "Identifier":
+        if (n.name === "__evalIn") values.add(n.name);
         return void (mentioned.add(n.name), (isGeneral ||= n.name === "arguments"));
       case "Literal":
         return void (n.bigint && values.add(`${n.value}n`));

@@ -2,7 +2,7 @@
 // start, and a few single steps by themselves. CI prints what a file says only where the file fails. So on macOS and Windows the first
 // attempt prints the numbers and fails on purpose, and every later attempt skips everything. The next commit removes this file.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMacOS, isPosix, isWindows } from "harness";
+import { bunEnv, bunExe, isCI, isMacOS, isPosix, isWindows } from "harness";
 import { chmodSync, copyFileSync, existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -32,10 +32,10 @@ import {
 } from "./compile-trim-options";
 
 // The first attempt leaves this file behind before it does anything else. Whatever becomes of that attempt, the next one skips.
-const job = process.env.BUILDKITE_JOB_ID ?? process.env.PROBE_FAILS_ONCE;
-const marker = join(import.meta.dir, `.compile-trim-exec-argv-probe.${job}`);
-const wants = job !== undefined && (isMacOS || isWindows || process.env.PROBE_FAILS_ONCE !== undefined);
-const isLaterAttempt = wants && existsSync(marker);
+// The harness takes every BUILDKITE variable out of the environment, so the file has one name, and counts for two hours.
+const marker = join(import.meta.dir, ".compile-trim-exec-argv-probe.attempted");
+const wants = process.env.PROBE_FAILS_ONCE !== undefined || (isCI && (isMacOS || isWindows));
+const isLaterAttempt = wants && existsSync(marker) && Date.now() - statSync(marker).mtimeMs < 2 * 60 * 60 * 1000;
 let failsOnce = false;
 if (wants && !isLaterAttempt) {
   try {

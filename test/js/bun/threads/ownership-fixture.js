@@ -793,6 +793,17 @@ const cases = {
     assert.ok(heapStats().objectTypeCounts.AbortSignal < 100 && !signal.aborted);
   },
 
+  async "a collected channel keeps its own Thread alive, and no other"() {
+    const [isMade, state] = [barrier(2), { hasEnded: false }];
+    const owner = onThread(() => void ((state.channel = new BroadcastChannel("a")), setImmediate(isMade)));
+    owner.then(() => (state.hasEnded = true));
+    isMade();
+    state.channel = null;
+    for (let i = 0; i < 3; i++) await onThread(() => (Bun.gc(true), Bun.sleep(1)));
+    assert.ok(!state.hasEnded);
+    setImmediate(process.exit);
+  },
+
   async "VMs are destroyed while their Threads have timers"() {
     const haveStarted = barrier(4);
     const turn = () => void setImmediate(turn);

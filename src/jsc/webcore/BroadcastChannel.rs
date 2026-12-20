@@ -241,7 +241,7 @@ impl Drop for BroadcastChannel {
     fn drop(&mut self) {
         // As in Node, whether or not script can reach the channel.
         if self.keep_alive.is_active() {
-            self.context.keep_event_loop_alive_until_stopped();
+            (self.context).keep_event_loop_alive_until_stopped(&self.keep_alive);
         }
         self.do_close();
     }

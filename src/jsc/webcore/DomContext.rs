@@ -495,8 +495,12 @@ impl WeakDomContext {
     }
 
     /// For an active object that is collected while it keeps the event loop alive.
-    pub(super) fn keep_event_loop_alive_until_stopped(&self) {
-        self.with(|it| (it.keep_alive_until_stopped).set_active(!it.active_objects.has_stopped()));
+    pub(super) fn keep_event_loop_alive_until_stopped(&self, of_object: &EventLoopKeepAlive) {
+        self.with(|it| {
+            if !it.active_objects.has_stopped() {
+                it.keep_alive_until_stopped.take_over(of_object);
+            }
+        });
     }
 
     pub(super) fn set_global_scope_awaits_messages(&self, awaits_messages: bool) {

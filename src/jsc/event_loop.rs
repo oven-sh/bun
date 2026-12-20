@@ -243,6 +243,13 @@ impl EventLoopKeepAlive {
             Some(seat) => seat.visit(move || event_loop.unref_keep_alive()),
         }
     }
+
+    /// Unless it is active already. The ref stays on its event loop, which need not be that of the current Thread.
+    pub(crate) fn take_over(&self, other: &Self) {
+        if !self.is_active() {
+            self.0.swap(&other.0);
+        }
+    }
 }
 
 impl Drop for EventLoopKeepAlive {

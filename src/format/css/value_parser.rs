@@ -200,6 +200,14 @@ fn tokenize(
                 {
                     last = find(last + 2, true).map_or(length - 1, |at| at - 1);
                 }
+                // `.5em/var(--a)`. Prettier takes `em/var` for the unit, and prints `0.5em/var (--a)`.
+                let word = &css[pos..=last];
+                if css.get(last + 1) == Some(&b'(')
+                    && number_prefix_len(word).is_some()
+                    && let Some(slash) = bun_core::strings::index_of_char_usize(word, b'/')
+                {
+                    last = pos + slash - 1;
+                }
                 (kind, end, next) = (TokenKind::Word, last + 1, last);
             }
         }

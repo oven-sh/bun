@@ -447,6 +447,9 @@ impl<'a> Printer<'a, '_> {
             {
                 continue;
             }
+            if self.is_glued_to_placeholder(prev_node, i_node, next_node) {
+                continue;
+            }
 
             // `"#{my-fn("_")}"`
             if let Some(value) = i_node
@@ -789,18 +792,6 @@ impl<'a> Printer<'a, '_> {
             if next_node.value() == Some(b"...") {
                 continue;
             }
-            if is_at_word_placeholder(i_node)
-                && is_at_word_placeholder(next_node)
-                && ends_where_starts(i_node, next_node)
-            {
-                continue;
-            }
-            if is_at_word_placeholder(i_node)
-                && paren_group_open(next_node).is_some_and(|open| ends_where_starts(i_node, open))
-            {
-                self.sink.fill_separator(Separator::SoftLine);
-                continue;
-            }
             if i_node.value() == Some(b"with") && paren_group_open(next_node).is_some() {
                 self.sink.nest_fill();
                 self.sink.token(" ");
@@ -858,6 +849,23 @@ impl<'a> Printer<'a, '_> {
     }
 
     /// `printTrailingComma`: true if the source has a comma after the last item in the parentheses of `node`.
+    /// True if `node` and `next` touch in a JavaScript template literal and mean something else apart: `${a}${b}`, `${f}(1)`
+    /// and the sign in `+${n}`. Prettier prints `${a} ${b}` in `grid`, can break the line before the `(`, and prints `+ ${n}`.
+    fn is_glued_to_placeholder(
+        &self,
+        previous: Option<ValueRef<'_>>,
+        node: ValueRef<'_>,
+        next: ValueRef<'_>,
+    ) -> bool {
+        if is_at_word_placeholder(node) {
+            let start = paren_group_open(next)
+                .or_else(|| Some(next).filter(|it| is_at_word_placeholder(*it)));
+            return start.is_some_and(|start| ends_where_starts(node, start));
+        }
+        let is_sign = is_addition(node) && (previous.is_none() || !has_empty_raw_before(node));
+        is_sign && is_at_word_placeholder(next) && has_empty_raw_before(next)
+    }
+
     fn has_comma_before_closing_parenthesis(&self, node: ValueRef<'_>) -> bool {
         let (Some(start), Some(end)) = (
             node.groups()

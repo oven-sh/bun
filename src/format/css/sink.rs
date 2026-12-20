@@ -15,7 +15,6 @@ use crate::options::LineEnding;
 #[derive(Copy, Clone)]
 pub(crate) enum Separator {
     Line,
-    SoftLine,
     HardLine,
     /// `dedent(line)`
     DedentedLine,
@@ -422,7 +421,6 @@ impl<'o> Sink<'o> {
         if self.writes_directly() {
             return match separator {
                 Separator::Line | Separator::DedentedLine => self.token(" "),
-                Separator::SoftLine => {}
                 Separator::HardLine | Separator::DedentedHardLine => self.needs_document = true,
             };
         }
@@ -438,7 +436,6 @@ impl<'o> Sink<'o> {
         }
         match separator {
             Separator::Line | Separator::DedentedLine => elements.line(Line::Space),
-            Separator::SoftLine => elements.line(Line::Soft),
             Separator::HardLine | Separator::DedentedHardLine => elements.hard_line(),
         }
         if is_dedented {

@@ -2843,6 +2843,57 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  describe("a number before a function in a CSS value", () => {
+    // Each row is the value, Bun's output and Prettier 3.9.9's output. Prettier takes `em/var` for the number's unit, so `var`
+    // is no function any more.
+    test.each([
+      [".5em/var(--a) b", "0.5em/var(--a) b", "0.5em/var (--a) b"],
+      ["-.5em/calc(1px + 2px)", "-0.5em/calc(1px + 2px)", "-0.5em/calc (1px + 2px)"],
+      [".5/f(1)", "0.5/f(1)", "0.5/f (1)"],
+      // Prettier is right about these.
+      ["5em/var(--a) b", "5em/var(--a) b", null],
+      [".5em/1.5 b", "0.5em/1.5 b", null],
+    ])("%j", async (before, after, byPrettier) => {
+      expect(after).not.toBe(byPrettier);
+      const files = Object.fromEntries(["a.css", "b.scss", "c.less"].map(name => [name, `a{font:${before}}\n`]));
+      const result = await format(files, [], { reads: Object.keys(files) });
+      const written = `a {\n  font: ${after};\n}\n`;
+      expect(result.files).toEqual({ "a.css": written, "b.scss": written, "c.less": written });
+      expect(result.exitCode).toBe(0);
+      expect(await different({ "a.css": written }, [])).toEqual([]);
+    });
+  });
+
+  describe("what touches a substitution in a CSS template", () => {
+    const long = Buffer.alloc(66, "a").toString();
+    // Each row is the declaration, Bun's output and Prettier 3.9.9's output. `${a}${b}` can be one word or one number once
+    // it's evaluated, `${f}(1)` a call and `+${a}` a number.
+    test.each([
+      [
+        "grid-template-columns: ${a}${b} 1fr",
+        "grid-template-columns: ${a}${b} 1fr",
+        "grid-template-columns: ${a} ${b} 1fr",
+      ],
+      ["grid: ${a}${b} / ${f}(1)", "grid: ${a}${b} / ${f}(1)", "grid: ${a} ${b} / ${f} (1)"],
+      [`mask: ${long} \${f}(1) c`, `mask: ${long}\n    \${f}(1) c`, `mask: ${long} \${f}\n    (1) c`],
+      ["margin: +${a} 1px +${b}px", "margin: +${a} 1px +${b}px", "margin: + ${a} 1px + ${b}px"],
+      ["width: f(+${a})", "width: f(+${a})", "width: f(+ ${a})"],
+      // Prettier is right about these.
+      ["grid-template-columns: ${a} ${b}", "grid-template-columns: ${a} ${b}", null],
+      ["margin: -${a} ${b}${c}", "margin: -${a} ${b}${c}", null],
+      ["margin: 1px+${a}", "margin: 1px + ${a}", null],
+      ["margin: 1px + ${a}", "margin: 1px + ${a}", null],
+      ["width: calc(1px + ${a})", "width: calc(1px + ${a})", null],
+    ])("%j", async (before, after, byPrettier) => {
+      expect(after).not.toBe(byPrettier);
+      const written = `x = styled.div\`\n  ${after};\n\`;\n`;
+      const files = { "a.js": `x = styled.div\`${before};\`;\n`, "b.js": written };
+      const result = await format(files, [], { reads: Object.keys(files) });
+      expect(result.files).toEqual({ "a.js": written, "b.js": written });
+      expect(result.exitCode).toBe(0);
+    });
+  });
+
   describe("YAML whose values Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output, which has a key with an extra line break, a
     // scalar that became a marker, a byte order mark that was the start of a key, or a key that can't be parsed.

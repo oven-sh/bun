@@ -1454,7 +1454,8 @@ impl Modules for Graph<'_> {
                 let directory = directory_of(&from);
                 // Each config ends in a NUL. Another one separates them from the directory.
                 let configs_len = configs.iter().map(|it| it.len() + 1).sum::<usize>();
-                let mut key = Vec::with_capacity(configs_len + directory.len() + specifier.len() + 2);
+                let mut key =
+                    Vec::with_capacity(configs_len + directory.len() + specifier.len() + 2);
                 for part in configs.iter().map(Vec::as_slice).chain([b"", directory]) {
                     key.extend_from_slice(part);
                     key.push(0);

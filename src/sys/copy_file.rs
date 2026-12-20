@@ -127,8 +127,7 @@ pub fn copy_file_with_state(
                 // Don't worry about EINTR here.
                 E::EINTR => {}
 
-                // On Linux EOPNOTSUPP == ENOTSUP.
-                E::EACCES | E::EBADF | E::EINVAL | E::ENOTSUP | E::ENOSYS | E::EPERM => {
+                errno if is_ficlone_unsupported(errno) => {
                     bun_core::scoped_log!(debug, "ioctl_ficlonerange is NOT supported");
                     CAN_USE_IOCTL_FICLONE_.store(-1, Ordering::Relaxed);
                     copy_file_state.insert(LinuxCopyFileState::HAS_IOCTL_FICLONE_FAILED);
@@ -298,6 +297,14 @@ pub fn can_use_copy_file_range_syscall() -> bool {
 }
 
 pub(crate) static CAN_USE_IOCTL_FICLONE_: AtomicI32 = AtomicI32::new(0);
+
+/// Whether the file system or the kernel has no `FICLONE`. Any other error is about the two files: they are on different mounts
+/// (`EXDEV`), the same file (`EINVAL`), or one is immutable (`EPERM`) or used for swapping (`ETXTBSY`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn is_ficlone_unsupported(errno: E) -> bool {
+    // On Linux EOPNOTSUPP == ENOTSUP.
+    matches!(errno, E::ENOTTY | E::ENOTSUP | E::ENOSYS)
+}
 
 #[inline]
 pub fn disable_ioctl_ficlone() {

@@ -5148,7 +5148,7 @@ impl NodeFS {
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                turn_cloning_off_unless_file_is_refused(rc);
+                turn_cloning_off_if_unsupported(rc);
             }
 
             let mut out = CopyDest::new(dest_file, &stat_);
@@ -7748,7 +7748,7 @@ impl NodeFS {
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                turn_cloning_off_unless_file_is_refused(rc);
+                turn_cloning_off_if_unsupported(rc);
             }
 
             let mut out = CopyDest::new(dest_file, &stat_);
@@ -8567,11 +8567,10 @@ fn clone_over(dest: FD, src: FD, dest_size: i64, source_size: i64) -> Maybe<(isi
     }
 }
 
-/// Most file systems have no `FICLONE`, and are asked once. `EINVAL` is about the two files, for example when they are the
-/// same one.
+/// Most file systems have no `FICLONE`, and are asked once.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn turn_cloning_off_unless_file_is_refused(result: isize) {
-    if sys::get_errno(result) != E::EINVAL {
+fn turn_cloning_off_if_unsupported(result: isize) {
+    if sys::copy_file::is_ficlone_unsupported(sys::get_errno(result)) {
         sys::copy_file::disable_ioctl_ficlone();
     }
 }

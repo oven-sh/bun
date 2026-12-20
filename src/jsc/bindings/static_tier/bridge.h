@@ -216,6 +216,8 @@ RARE void find_collected(void) {
   BRIDGE.collected.shrink(0);
   for (auto& [key, wrapper] : BRIDGE.wrappers) if (!wrapper.object) BRIDGE.collected.append(key);
 }
+// See weak.h.
+static void drop_loose_targets(std::span<const u8> is_alive);
 // See webassembly.h.
 struct Marker;
 namespace WebAssembly {
@@ -899,6 +901,8 @@ BINDING(weaken) {
   if (u32 id = ARGUMENT(0).asNumber(); BRIDGE.hosts[id]) BRIDGE.weakened.append({ id, ARGUMENT(1).isTrue(), nullptr, {} });
   return JSC::jsUndefined();
 }
+// Takes for each node of the last trace whether it has survived.
+BINDING(dropTargets) { return drop_loose_targets(downcast<JSC::JSArrayBufferView>(ARGUMENT(0))->span()), JSC::jsUndefined(); }
 // Takes whether it has to look at old objects too, the edges of `mirror` if any, and whether sweeping can wait. In the first case, it returns the size of the heap.
 BINDING(collect) {
   auto& vm = realm->vm();
@@ -933,7 +937,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(ageTickQueue) X(loosen) X(wasmMemory)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
   return binding;

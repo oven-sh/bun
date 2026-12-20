@@ -40,6 +40,7 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
       }
   });
   test("ignores what the program replaces", () => compare("replaced.js", [], [environments[0]]));
+  test("takes no defaults from Object.prototype", () => compare("inherited.js", [], [environments[0]]));
   // With ASAN, the whole heap is smaller than that.
   test.skipIf(isASAN)("encrypts 512 MB", () => compare("huge.js", [], [{}]));
   // ASAN keeps what has been freed.

@@ -34,7 +34,8 @@ function randomBelow(end) {
   }
 }
 function randomInt(...args) {
-  const [least, end, callback] = args[1] === undefined || typeof args[1] === "function" ? [0, ...args] : args;
+  const [least, end, callback] =
+    args.length < 2 || args[1] === undefined || typeof args[1] === "function" ? [0, ...args] : args;
   const range = Number.isSafeInteger(least) && Number.isSafeInteger(end) ? end - least : 0;
   if (range <= 0 || range >= 2 ** 48 || (callback !== undefined && typeof callback !== "function")) return;
   const result = least + randomBelow(range);
@@ -44,17 +45,19 @@ function randomInt(...args) {
 }
 $provide("node:crypto.randomInt", cryptoFunction(randomInt, 2));
 
+const sizeOf = x => $prelude.sizeOfView(bytesOf(x));
 function randomFill(target, ...rest) {
   const callback = rest.pop();
-  if (typeof callback !== "function" || rest.length > 2 || $prelude.isHost(target) || !bytesOf(target)) return;
-  if (!rest.every(n => isBetween(n, 0, 2 ** 26)) || target.byteLength > 2 ** 26) return;
-  const unit = target.BYTES_PER_ELEMENT ?? 1;
-  const offset = (rest[0] ?? 0) * unit;
-  const size = rest.length === 2 ? rest[1] * unit : target.byteLength - offset;
-  if (size <= 0 || offset + size > target.byteLength) return;
+  if (typeof callback !== "function" || rest.length > 2 || $prelude.isHost(target)) return;
+  const room = sizeOf(target);
+  if (!rest.every(n => isBetween(n, 0, 2 ** 26)) || !room || room > 2 ** 26) return;
+  const unit = rest.length && require("node:util/types").isTypedArray(target) ? target.BYTES_PER_ELEMENT : 1;
+  const offset = rest.length ? rest[0] * unit : 0;
+  const size = rest.length === 2 ? rest[1] * unit : room - offset;
+  if (!isBetween(size, 1, room - offset)) return;
   const follow = $prelude.followWasmBytes(writableBytesOf(target));
   function deliver(bytes) {
-    if (!follow && offset + size > target.byteLength) {
+    if (!follow && offset + size > sizeOf(target)) {
       const message = "The buffer was detached or resized before it was filled";
       return callback(require("./errors").codedError(Error, "ERR_CRYPTO_OPERATION_FAILED", message), undefined);
     }

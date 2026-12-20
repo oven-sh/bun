@@ -4,6 +4,7 @@ const { checked, chunkOf, engineBinding, fail, isBetween, isHugeText, viewOrText
 const { secretOf } = require("./digests");
 const { tag } = require("./interfaces");
 
+const NO_OPTIONS = { __proto__: null };
 const releaser = id => () => $sys.cipherRelease(id);
 
 /** All that have ended refuse the same. */
@@ -71,7 +72,7 @@ class Cipher {
       fail(TypeError, "ERR_CRYPTO_INVALID_AUTH_TAG", `Invalid authentication tag length: ${bytes.byteLength}`);
   }
   setAAD(data, options) {
-    const { encoding, plaintextLength = 0 } = options ?? {};
+    const { encoding, plaintextLength = 0 } = options ?? NO_OPTIONS;
     const isPlain = (encoding === undefined || typeof encoding === "string") && isBetween(plaintextLength, 0, 2 ** 30);
     const bytes = isPlain && viewOrText(data, encoding);
     if (!bytes || !$sys.cipherAddAssociated(this.#id, bytes)) this.#inEngine().setAAD(data, options);

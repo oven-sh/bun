@@ -1,4 +1,6 @@
 import * as Bun from "bun";
+import type { FdSocketOptions } from "bun";
+import { expectType } from "./utilities";
 
 await Bun.connect({
   data: { arg: "asdf" },
@@ -177,3 +179,72 @@ await Bun.connect({
   hostname: "localhost",
   port: 1,
 });
+
+// Bun.connect() with FdSocketOptions (issue #48846)
+{
+  const fd = 3;
+
+  const options: FdSocketOptions = {
+    fd,
+    socket: {
+      data(_socket, _data) {},
+    },
+  };
+  expectType(Bun.connect(options)).is<Promise<Bun.Socket<undefined>>>();
+
+  const defaultSocket = await Bun.connect({
+    fd,
+    socket: {
+      data(_socket, _data) {},
+    },
+  });
+  expectType(defaultSocket).is<Bun.Socket<undefined>>();
+  expectType(defaultSocket.data).is<undefined>();
+
+  const typedSocket = await Bun.connect({
+    fd,
+    data: { arg: "asdf" },
+    tls: true,
+    allowHalfOpen: true,
+    socket: {
+      data(socket) {
+        socket.data.arg.toLowerCase();
+      },
+      open() {},
+    },
+  });
+  expectType(typedSocket).is<Bun.Socket<{ arg: string }>>();
+  typedSocket.data.arg = "qwer";
+  // @ts-expect-error arg is string
+  typedSocket.data.arg = 234;
+
+  const explicitOptions: Bun.FdSocketOptions<{ arg: string }> = {
+    fd,
+    data: { arg: "asdf" },
+    tls: { rejectUnauthorized: false },
+    socket: {
+      data(socket) {
+        socket.data.arg.toLowerCase();
+      },
+    },
+  };
+  expectType(Bun.connect(explicitOptions)).is<Promise<Bun.Socket<{ arg: string }>>>();
+
+  const explicitGenericSocket = await Bun.connect<{ arg: string }>({
+    fd,
+    data: { arg: "asdf" },
+    tls: false,
+    socket: {
+      data(socket) {
+        socket.data.arg.toLowerCase();
+      },
+    },
+  });
+  expectType(explicitGenericSocket).is<Bun.Socket<{ arg: string }>>();
+
+  // @ts-expect-error fd must be a number
+  Bun.connect({ fd: "3", socket: { data() {} } });
+
+  // @ts-expect-error socket handler is required
+  Bun.connect({ fd });
+}

@@ -300,6 +300,22 @@ pub(super) fn end_substituted_optional_chain(
     }
 }
 
+/// "import.meta.env.KEY" => "import.meta.env?.KEY"
+#[cold]
+pub(super) fn allow_missing_import_meta_env(
+    chain: &mut Option<OptionalChain>,
+    target: &Expr,
+    used_as: UsedAs,
+) {
+    if chain.is_none()
+        && !used_as.is_assigned_or_deleted()
+        && !used_as.is_callee()
+        && matches!(target.data, Data::EDot(env) if *env.name == *b"env" && matches!(env.target.data, Data::EImportMeta(_)))
+    {
+        *chain = Some(OptionalChain::Start);
+    }
+}
+
 /// The names end up in the AST, which outlives the options they come from.
 pub(super) fn copy_parts<'a, 'p>(
     arena: &'a bun_alloc::Arena,

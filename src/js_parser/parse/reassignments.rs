@@ -15,6 +15,10 @@ pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
     pub(crate) calls_eval: bool,
     gives_var_require_value: bool,
+    /// Whether anything in the file assigns to `module.require`.
+    pub(crate) assigns_module_require: bool,
+    /// For "var require = require || fn", which is `fn` where the file is no CommonJS module.
+    pub(crate) has_var_require_with_fallback: bool,
     names: Vec<&'a [u8]>,
     /// `may_assign` moves `names` here. Most files never call it.
     unique_names: HashMap<&'a [u8], ()>,
@@ -74,6 +78,17 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 self.reassignments.names.push(name);
             }
             ExprData::EArray(_) | ExprData::EObject(_) => self.note_assignment_to_pattern(target),
+            ExprData::EDot(e) if e.name.slice() == b"require" => {
+                self.reassignments.assigns_module_require |= self.is_named_module(e.target);
+            }
+            ExprData::EIndex(e)
+                if e.index
+                    .data
+                    .e_string()
+                    .is_some_and(|it| it.eql_comptime(b"require")) =>
+            {
+                self.reassignments.assigns_module_require |= self.is_named_module(e.target);
+            }
             _ => {}
         }
     }
@@ -91,6 +106,18 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 }
                 _ => self.note_assignment_to(&target),
             }
+        }
+    }
+
+    pub(crate) fn note_var_with_value(&mut self, binding: &Binding, value: Expr) {
+        if matches!(&binding.data, B::BIdentifier(id) if self.load_name_from_ref(id.r#ref) == b"require")
+            // The head of a loop keeps its declaration
+            && self.allow_in
+            && self.keeps_require(value)
+        {
+            self.reassignments.has_var_require_with_fallback = true;
+        } else {
+            self.note_value_of_var(binding);
         }
     }
 
@@ -113,6 +140,67 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 }
             }
         }
+    }
+
+    /// Whether "var require = <value>" leaves `require` as it is: "require || fn", "typeof require === 'function' ? require : fn".
+    fn keeps_require(&self, mut value: Expr) -> bool {
+        loop {
+            value = match value.data {
+                ExprData::EBinary(e)
+                    if matches!(e.op, OpCode::BinLogicalOr | OpCode::BinNullishCoalescing) =>
+                {
+                    e.left
+                }
+                ExprData::EBinary(e) if e.op == OpCode::BinLogicalAnd => {
+                    match self.choose_by_require(e.left, e.right, e.left) {
+                        Some(value) => value,
+                        None => return false,
+                    }
+                }
+                ExprData::EIf(e) => match self.choose_by_require(e.test, e.yes, e.no) {
+                    Some(value) => value,
+                    None => return false,
+                },
+                _ => return self.is_named_require(value),
+            }
+        }
+    }
+
+    /// `yes` or `no`, if `test` is "require", "!require" or "typeof require === 'function'", where `require` is a function.
+    fn choose_by_require(&self, test: Expr, yes: Expr, no: Expr) -> Option<Expr> {
+        let is_type = |it| {
+            bun_ast::simplify::operand_of(it, OpCode::UnTypeof)
+                .is_some_and(|it| self.is_named_require(it))
+        };
+        match test.data {
+            ExprData::EUnary(e) if e.op == OpCode::UnNot => {
+                self.is_named_require(e.value).then_some(no)
+            }
+            ExprData::EBinary(e) => {
+                let name = if is_type(e.left) {
+                    e.right
+                } else if is_type(e.right) {
+                    e.left
+                } else {
+                    return None;
+                };
+                let is_function = name.data.e_string()?.eql_comptime(b"function");
+                match e.op {
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => {
+                        Some(if is_function { yes } else { no })
+                    }
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => {
+                        Some(if is_function { no } else { yes })
+                    }
+                    _ => None,
+                }
+            }
+            _ => self.is_named_require(test).then_some(yes),
+        }
+    }
+
+    fn is_named_require(&self, expr: Expr) -> bool {
+        matches!(expr.data, ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == b"require")
     }
 
     /// Whether a CommonJS module overwrites the parameter of this name before it reads it. A name in a comment counts as a read.

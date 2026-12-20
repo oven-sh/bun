@@ -685,6 +685,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn yield_expression(&mut self) -> ExprId {
         let start = self.pos();
         self.next();
+        self.lx.note_operator(start);
         let (mut value, mut star) = (ExprId::NONE, false);
         if !self.newline_before() && (self.token() == T::Asterisk || self.is_start_of_expression())
         {
@@ -854,15 +855,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             {
                 return left;
             }
-            if self.options.compiles
-                && matches!(token, T::LessThan | T::LessThanLessThan)
-                && self.has_type_arguments_behind_operand(left)
-            {
-                self.error_at_token(1005, &[b";"]);
-                if self.has_failed() {
-                    return left;
-                }
-            }
             match token {
                 T::In if self.has_context(ctx::DISALLOW_IN) => return left,
                 T::As | T::Satisfies => {
@@ -894,6 +886,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                                 _ => ExprKind::Satisfies { expr: left, ty },
                             }
                         };
+                    self.lx.note_end_of_type();
                     left = self.finish_expr(kind, start);
                     if self.token() == T::GreaterThan {
                         self.lx.rescan_greater_than();
@@ -967,25 +960,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
             }
         }
-    }
-
-    /// At a `<` behind `left`. True if `left` ends with a type or with `++` or `--`, and type arguments begin at the `<`.
-    /// `bun run` reads them as such behind every operand, and TypeScript compares there.
-    #[cold]
-    #[inline(never)]
-    fn has_type_arguments_behind_operand(&mut self, left: ExprId) -> bool {
-        let before = self.lx.src.get(..self.prev_end() as usize);
-        let before = before.unwrap_or_default();
-        let is_read_differently = before.ends_with(b"++")
-            || before.ends_with(b"--")
-            || matches!(
-                self.f.exprs.get(left.idx()).map(|it| it.kind),
-                Some(ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. })
-            );
-        let less_than = self.pos();
-        is_read_differently
-            && self.has_type_arguments_in_expressions()
-            && self.look_ahead_parsing(|p| p.type_arguments_in_expression(less_than).is_some())
     }
 
     /// True if `e` is an unparenthesized `a || b` or `a && b`, which can't be an operand of `??`.
@@ -1272,6 +1246,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     self.has_plain_top_level_await = had_plain;
                 }
                 self.next();
+                self.lx.note_operator(start);
                 let operand = match self.has_context(ctx::AWAIT) || !self.options.dialect.is_oxc() {
                     true => self.simple_unary_expression(),
                     false => self.operand_of_await_outside_async(start),
@@ -2231,8 +2206,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let insert_at = self.not_type_arguments.partition_point(|it| *it < at);
             self.not_type_arguments.insert(insert_at, at);
         }
-        if type_arguments.is_none() {
-            self.reject_type_arguments_with_an_error(less_than);
+        match type_arguments {
+            Some(_) => self.lx.note_type_arguments(at.0),
+            None => self.reject_type_arguments_with_an_error(less_than),
         }
         type_arguments
     }
@@ -2326,9 +2302,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.import_expression()
             }
             _ if self.is_identifier() => {
-                if self.options.compiles && matches!(self.token(), T::Await | T::Yield) {
-                    self.refuse_name_of_operator();
-                }
                 if self.token() == T::Await {
                     self.note_await_as_a_name();
                 }

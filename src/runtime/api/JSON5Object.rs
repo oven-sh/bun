@@ -1,7 +1,6 @@
 use bun_collections::HashMap;
 use bun_core::StackCheck;
 use bun_core::String as BunString;
-use bun_js_parser::lexer;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, wtf};
 use bun_parsers::json5;
@@ -321,11 +320,11 @@ impl Stringifier {
             if name.length() == 0 {
                 break 'is_identifier false;
             }
-            if !lexer::is_identifier_start(i32::from(name.char_at(0))) {
+            if !json5::identifier::is_identifier_start(u32::from(name.char_at(0))) {
                 break 'is_identifier false;
             }
             for i in 1..name.length() {
-                if !lexer::is_identifier_continue(i32::from(name.char_at(i))) {
+                if !json5::identifier::is_identifier_part(u32::from(name.char_at(i))) {
                     break 'is_identifier false;
                 }
             }

@@ -118,7 +118,11 @@ static f64 sys_fact(u64 which, i64 fd) {
 }
 static void sys_sleep(f64 ms) {
   timespec time { ms / 1e3, fmod(ms, 1e3) * 1e6 };
+  // Bun's loop waits with no signal blocked, whatever the process has inherited.
+  u64 none = 0, blocked = 0;
+  syscall(SYS_rt_sigprocmask, SIG_SETMASK, &none, &blocked, sizeof none);
   nanosleep(&time, 0);
+  if (blocked) syscall(SYS_rt_sigprocmask, SIG_SETMASK, &blocked, nullptr, sizeof blocked);
 }
 static void bytes_random(P bytes) {
   static u8 pool[2048];

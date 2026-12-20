@@ -635,6 +635,9 @@ static B sys_start_wasm(P serve) {
   if (made->vm == MAP_FAILED) return false;
   UNTYPED(P, made->vm + JSC::VM::topEntryFrameOffset()) = made->vm + sizeof(JSC::VM) + PAGE;
   world = made.release(), world->serve = P_V(serve), world->thread = pthread_self();
+  // The process may have inherited a mask that has it.
+  sigset_t faults {};
+  sigaddset(&faults, SIGSEGV), pthread_sigmask(SIG_UNBLOCK, &faults, nullptr);
   return Bun::handleAccessFaultsFirstWith(handle_fault), true;
 }
 static P wasm_read_text(P path) {

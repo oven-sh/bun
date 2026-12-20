@@ -123,7 +123,9 @@ static double nextEvent(int timeout, bool onlyOfBatch)
         if (now.events && poll(&now, 1, 0) == 1 && !(now.revents & ~now.events))
             return now.fd * 65536.0 + now.revents;
     }
-    int count = onlyOfBatch ? 0 : epoll_wait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout);
+    // As in Bun, whatever mask the process has inherited.
+    sigset_t noSignals {};
+    int count = onlyOfBatch ? 0 : epoll_pwait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout, &noSignals);
     if (count <= 0)
         return -1;
     unserved = std::span(batch).subspan(1, count - 1);

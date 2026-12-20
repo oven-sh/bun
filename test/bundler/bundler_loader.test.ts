@@ -5,6 +5,14 @@ import { join } from "path";
 import { itBundled } from "./expectBundled";
 
 describe("bundler", async () => {
+  itBundled("loader/ImportKeyThatCannotBeDeclared", {
+    files: {
+      "/entry.js": `import { arguments as a, await as b, eval as c } from "./data.json"; console.log(a, b, c);`,
+      "/data.json": `{ "arguments": 1, "await": 2, "eval": 3 }`,
+    },
+    outfile: "/out.mjs",
+    run: { stdout: "1 2 3" },
+  });
   describe("export * from a data file", () => {
     for (const [extension, contents] of [
       ["json", `{ "a": [1], "b-c": 2, "default": 3, "own": 4 }`],

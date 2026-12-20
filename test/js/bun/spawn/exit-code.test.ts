@@ -27,9 +27,17 @@ it("process.exit(0) works", () => {
   expect(exitCode).toBe(0);
 });
 
-it.skipIf(!isWindows)("reports a Windows exit code above 255 whole", async () => {
-  const child = Bun.spawn(["cmd", "/d", "/c", "exit 256"]);
-  expect(await child.exited).toBe(256);
-  expect(child.exitCode).toBe(256);
+it.skipIf(!isWindows)("preserves the full unsigned Windows exit code", async () => {
+  const onExit = Promise.withResolvers<number | null>();
+  const child = Bun.spawn(["cmd", "/d", "/c", "exit -196608"], {
+    onExit(_, code) {
+      onExit.resolve(code);
+    },
+  });
+  const expected = 0xfffd0000;
+  expect(await child.exited).toBe(expected);
+  expect(child.exitCode).toBe(expected);
+  expect(await onExit.promise).toBe(expected);
+  expect(spawnSync(["cmd", "/d", "/c", "exit 256"]).exitCode).toBe(256);
   expect(spawnSync(["cmd", "/d", "/c", "exit 257"]).exitCode).toBe(257);
 });

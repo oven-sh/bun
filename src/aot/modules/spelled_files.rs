@@ -7,12 +7,15 @@ use bun_core::strings::{last_index_of_char, split};
 use bun_sema::bind::{Binding, CommonJsVariable, Parent};
 use bun_sema::fold::{Constant, Decision};
 use bun_sema::hir::{BinOp, ExprId, ExprKind, File};
-use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
+use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, may_call_replaced_require};
 use bun_sema::program::{CodeAnswer, FileId, Files};
 use bun_sema::resolve::join;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
+
+#[cfg(test)]
+mod tests;
 
 fn without_extension(path: &[u8]) -> &[u8] {
     let name = last_index_of_char(path, b'/').map_or(0, |slash| slash + 1);
@@ -138,18 +141,23 @@ fn find_files_spelled_by(
         bound.binding(target) == Binding::CommonJs(CommonJsVariable::Require)
             && !decisions.is_dead_expr(target)
     });
+    let hir = files.hir(file);
     let sites = files.analysis(file).import_sites.iter();
-    let sites =
-        sites.filter(|site| !stores_require || !matches!(site.kind, ImportSiteKind::Require(_)));
+    let sites = sites.filter(|site| match site.kind {
+        ImportSiteKind::Require(call) => {
+            !stores_require && !may_call_replaced_require(hir, bound, call)
+        }
+        _ => true,
+    });
     let mut resolved = FxHashSet::default();
     for site in sites {
         resolved.insert(site.specifier_node);
         let mut alternatives = files.analysis(file).alternatives_of(&site.specifier).iter();
         if alternatives.all(|it| matches!(it, ImportSpecifier::Constant(_))) {
-            add_parts_of_specifier(files.hir(file), site.specifier_node, &mut resolved);
+            add_parts_of_specifier(hir, site.specifier_node, &mut resolved);
         }
     }
-    for (index, expression) in files.hir(file).exprs.iter().enumerate() {
+    for (index, expression) in hir.exprs.iter().enumerate() {
         // The React Compiler leaves the expressions of a function that it has compiled in the list.
         if matches!(bound.parent_of_expr(ExprId(index as u32)), Parent::None) {
             continue;

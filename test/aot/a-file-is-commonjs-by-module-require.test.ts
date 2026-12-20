@@ -41,6 +41,8 @@ test("a file whose only CommonJS syntax is module.require() is a CommonJS module
 
 test("module.require() after 'var module' loads its file", async () => {
   const own = `{ require: name => ({ x: "own " + name }) }`;
+  const wrapped = `const load = module.require; module.require = name => load.call(module, name);`;
+  const choice = `const choose = isFirst => module.require(isFirst ? "./b.js" : "./c.js"); console.log(choose(true).x, choose(false).x);`;
   const bodies = [
     [`var module; console.log(module.require("./b.js").x);`, "7"],
     [`console.log(module.require("./b.js").x); var module;`, "7"],
@@ -56,10 +58,18 @@ test("module.require() after 'var module' loads its file", async () => {
       "own ./b.js",
     ],
     [`var module = ${own}; console.log(module.require("./b.js").x);`, "own ./b.js"],
+    [`var module; ${wrapped} console.log(module.require("./b.js").x);`, "7"],
+    [`var module; ${wrapped} ${choice}`, "7 8"],
+    [`var module = module || {}; ${wrapped} ${choice}`, "7 8"],
+    [`${wrapped} ${choice}`, "7 8"],
   ];
   const found = await Promise.all(
     bodies.map(async ([body]) => {
-      using dir = tempDir("aot-module-require-var", { "b.js": `exports.x = 7;\n`, "main.cjs": `${body}\n` });
+      using dir = tempDir("aot-module-require-var", {
+        "b.js": `exports.x = 7;\n`,
+        "c.js": `exports.x = 8;\n`,
+        "main.cjs": `${body}\n`,
+      });
       const folder = String(dir);
       const executable = join(folder, isWindows ? "program.exe" : "program");
       const built = await run([bunExe(), ...compileCommand, "main.cjs", "--outfile", executable], folder, bunEnv);

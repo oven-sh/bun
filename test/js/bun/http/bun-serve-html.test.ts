@@ -761,6 +761,28 @@ async function runServeFixture(dir: { toString(): string }, env: Record<string, 
   return { stdout: stdout.trim(), stderr, exitCode };
 }
 
+// https://github.com/oven-sh/bun/issues/51182
+test.concurrent("production html route bundles a ?raw import as the text of the file", async () => {
+  using dir = tempDir("bun-serve-html-raw-suffix", {
+    "index.html": `<!doctype html><script type="module" src="./main.ts"></script>`,
+    "main.ts": `import svg from "./icon.svg?raw"; console.log(svg);`,
+    "icon.svg": `<svg>raw text</svg>`,
+    "serve.ts": /*ts*/ `
+      import html from "./index.html";
+      using server = Bun.serve({ port: 0, development: false, routes: { "/": html } });
+      const page = await fetch(server.url);
+      const src = (await page.text()).match(/<script[^>]*\\ssrc="([^"]+)"/)?.[1];
+      const script = src ? await (await fetch(new URL(src, server.url))).text() : "";
+      console.log(JSON.stringify({ status: page.status, hasText: script.includes("<svg>raw text</svg>") }));
+    `,
+  });
+  const { stdout, stderr, exitCode } = await runServeFixture(dir);
+  expect({ result: stdout === "" ? null : JSON.parse(stdout), exitCode }, stderr).toEqual({
+    result: { status: 200, hasText: true },
+    exitCode: 0,
+  });
+});
+
 // The runtime turns a module into an HTMLBundle when its loader is html, and
 // the loader can come from an import attribute or from a bunfig [loader] entry
 // as well as from the .html extension. The dev server and the production build

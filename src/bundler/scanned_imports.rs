@@ -153,19 +153,37 @@ impl BundleV2<'_> {
         let log = self.transpiler.log();
         let format = self.transpiler.options.output_format;
         let sources = self.graph.input_files.items_source();
+        let loaders = self.graph.input_files.items_loader();
         for importer in reachable {
             let importer = importer.get() as usize;
             for record in self.graph.ast.items_import_records()[importer].iter() {
                 if !record.flags.contains(ImportRecordFlags::IS_UNUSED) {
                     report_explicit_phase_import(log, &sources[importer], record, format);
                 }
+                if record.attributes.entries.is_empty() {
+                    continue;
+                }
+                let file = record.source_index.get() as usize;
+                // `bun run` gives the text of "./a.svelte?raw", whatever an `onLoad` plugin makes of the file.
+                if record.flags.contains(ImportRecordFlags::HAS_TYPE_OF_SUFFIX)
+                    && let Some(&loader) = loaders.get(file)
+                    && let Some(asked) = record.attributes.loader()
+                    && loader != asked
+                    && !crate::resolve_import::stands_for_disabled_file(&sources[file].path)
+                {
+                    log.add_range_error_fmt(
+                        Some(&sources[importer]),
+                        record.range,
+                        format_args!(
+                            "Cannot import {} as {} because the file is loaded with the {} loader",
+                            bun_core::fmt::quote(record.original_path),
+                            asked.type_attribute(),
+                            bun_core::fmt::quote(<&str>::from(loader).as_bytes()),
+                        ),
+                    );
+                }
                 // A plugin, or whatever loads an external file, gives the attributes its own meaning.
-                if !record.attributes.entries.is_empty()
-                    && let Some(flags) = self
-                        .graph
-                        .input_files
-                        .items_flags()
-                        .get(record.source_index.get() as usize)
+                if let Some(flags) = self.graph.input_files.items_flags().get(file)
                     && !flags.contains(InputFileFlags::IS_LOADED_BY_PLUGIN)
                     && !sources[importer].path.is_node_module()
                 {
@@ -199,7 +217,11 @@ impl BundleV2<'_> {
             }
             for record in import_records[importer].iter_mut() {
                 let copied = record.source_index.get() as usize;
-                if loaders.get(copied) != Some(&Loader::Copy) || record.kind == ImportKind::Url {
+                if loaders.get(copied) != Some(&Loader::Copy)
+                    || record.kind == ImportKind::Url
+                    // `validate_imports` reports it.
+                    || record.flags.contains(ImportRecordFlags::HAS_TYPE_OF_SUFFIX)
+                {
                     continue;
                 }
                 self.imports_of_copies

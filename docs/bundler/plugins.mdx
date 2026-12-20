@@ -420,6 +420,8 @@ Only a `type` that names another loader makes a second module of a file. Its oth
 
 In the development server and with `--aot`, `onLoad` runs once for the file. If its imports have different attributes, `onLoad` can get those of any of them.
 
+An import of `./icon.svg?raw` is the import of `./icon.svg` with `{ type: "text" }`. An `onResolve` callback gets the path as written and no `type`. An `onLoad` callback gets the path of the file, an empty `suffix`, and `"text"` as `args.with.type`. It must return the `text` loader, or nothing to let Bun read the file. The build fails for any other loader. `build.resolve()` reports an error for such a path, because its result has no loader.
+
 ### resolve
 
 `build.resolve(path, options)` resolves a path as the build would: with the `onResolve` callbacks first, then with Bun's resolver and the build's options. Call it while an `onResolve` or `onLoad` callback is running.

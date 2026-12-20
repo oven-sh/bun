@@ -141,6 +141,10 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
+        /// The bundler read the `type` of this record from a suffix such as `?raw`.
+        /// An `onLoad` plugin or the "copy" loader must not load the file another way.
+        const HAS_TYPE_OF_SUFFIX = 1 << 14;
+
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.
         const IMPORTS_CHUNK = 1 << 15;

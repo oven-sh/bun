@@ -1869,15 +1869,82 @@ describe("bundler", () => {
       expect(code).toBe(`dep(${JSON.stringify(suffix)},1);`);
     });
 
-    test("a suffix does not pick a loader", async () => {
-      const setup = (build: Bun.PluginBuilder, root: string) => {
+    test("a suffix from onResolve does not pick a loader", async () => {
+      const { code } = await build({ "entry.js": `import "to"`, "dep.js": `dep()` }, (build, root) => {
         build.onResolve({ filter: /^to$/ }, () => ({ path: join(root, "dep.js"), suffix: "?raw" }));
-        build.onLoad({ filter: /\.lang$/ }, () => ({ contents: `compiled()`, loader: "js" }));
-      };
-      expect((await build({ "entry.js": `import "to"`, "dep.js": `dep()` }, setup)).code).toBe(`dep();`);
-      expect((await build({ "entry.js": `import "./a.lang?raw"`, "a.lang": `` }, setup)).logs).toEqual([
-        `entry.js:1:8 error Could not resolve: "./a.lang?raw"`,
+      });
+      expect(code).toBe(`dep();`);
+    });
+
+    test("a ?raw import is the import with { type: 'text' }", async () => {
+      const entry = `
+        import a from "./a.lang?raw";
+        import b from "./a.lang" with { type: "text" };
+        import c from "./a.lang?raw" with { type: "text" };
+        import d from "./b.lang?raw";
+        done([a, b, c, d, import.meta.glob("./a.lang", { query: "?raw", import: "default", eager: true })])`;
+      const resolved: unknown[] = [];
+      const loaded: unknown[] = [];
+      const files = { "entry.js": entry, "a.lang": `text of a`, "b.lang": `text of b` };
+      const { code, logs } = await build(files, build => {
+        build.onResolve({ filter: /\.lang/ }, args => void resolved.push([args.path, args.with]));
+        build.onLoad({ filter: /a\.lang$/ }, args => {
+          loaded.push([path.basename(args.path), args.suffix, args.with]);
+          return { contents: `compiled a`, loader: "text" };
+        });
+      });
+      expect(logs).toEqual([]);
+      expect(resolved).toContainEqual(["./a.lang?raw", {}]);
+      expect(loaded).toEqual([["a.lang", "", { type: "text" }]]);
+      expect(await new Promise(done => new Function("done", code!)(done))).toEqual([
+        "compiled a",
+        "compiled a",
+        "compiled a",
+        "text of b",
+        { "./a.lang": "compiled a" },
       ]);
+    });
+
+    // `bun run` gives the text of the file, whatever a plugin makes of it.
+    test.each([
+      [`import "./a.lang?raw"`, { loader: "js" }],
+      [`import "./a.lang?raw"`, {}],
+      [`import "./a.lang"; import "./a.lang?raw" with { type: "text" }`, { loader: "js" }],
+      [`import "./a.lang" with { type: "text" }; import "./late.js"`, { loader: "json" }],
+    ] as const)(
+      "an onLoad callback that compiles the file of a ?raw import is an error: %s %j",
+      async (entry, result) => {
+        const files = { "entry.js": entry, "late.js": `import "./a.lang?raw"`, "a.lang": `source` };
+        const { success, logs } = await build(files, build => {
+          build.onLoad({ filter: /late\.js$/ }, async ({ defer }) => void (await defer()));
+          build.onLoad({ filter: /\.lang$/ }, () => ({ contents: `"compiled"`, ...result }));
+        });
+        const loader = "loader" in result ? result.loader : "js";
+        expect({ success, logs }).toEqual({
+          success: false,
+          logs: [
+            expect.stringMatching(
+              new RegExp(
+                `^(entry|late).js:1:\\d+ error Cannot import "./a.lang\\?raw" as text because the file is loaded with the "${loader}" loader$`,
+              ),
+            ),
+          ],
+        });
+      },
+    );
+
+    test("an onLoad callback can leave the text of a ?raw import to Bun", async () => {
+      const files = {
+        "entry.js": `import a from "./a.lang?raw"; import b from "./a.lang"; done([a, b])`,
+        "a.lang": `source`,
+      };
+      const { code, logs } = await build(files, build => {
+        build.onLoad({ filter: /\.lang$/ }, args =>
+          args.with?.type === "text" ? undefined : { contents: `export default "compiled"`, loader: "js" },
+        );
+      });
+      expect(logs).toEqual([]);
+      expect(await new Promise(done => new Function("done", code!)(done))).toEqual(["source", "compiled"]);
     });
 
     test.each([
@@ -2284,6 +2351,32 @@ describe("bundler", () => {
         const expected = await build(files, () => {}, config);
         expect(expected.success).toBe(true);
         expect(await build(files, resolveEverything, config)).toEqual(expected);
+      });
+
+      test("does not resolve a ?raw path, because the answer has no loader", async () => {
+        const files = { "entry.js": `import a from "./a.json?raw"; done(a)`, "a.json": `{"a":1}` };
+        const answers: Record<string, unknown> = {};
+        const resolves = (build: Bun.PluginBuilder, root: string) =>
+          build.onLoad({ filter: /entry\.js$/ }, async () => {
+            for (const specifier of ["./a.json?raw", "./a.json?v=1&raw", "./a.json?v=1", "./a.json?url"]) {
+              const { path: file, suffix, errors } = await build.resolve(specifier, { kind, resolveDir: root });
+              answers[specifier] = [path.basename(file), suffix, errors.map(error => error.text)];
+            }
+          });
+        const { code, logs } = await build(files, resolves);
+        expect(logs).toEqual([]);
+        expect(await new Promise(done => new Function("done", code!)(done))).toBe(`{"a":1}`);
+        expect(answers).toEqual({
+          "./a.json?raw": ["", "", [`Could not resolve: "./a.json?raw"`]],
+          "./a.json?v=1&raw": ["", "", [`Could not resolve: "./a.json?v=1&raw"`]],
+          "./a.json?v=1": ["a.json", "?v=1", []],
+          "./a.json?url": ["", "", [`Could not resolve: "./a.json?url"`]],
+        });
+        // A callback that returned the path of the file would get the data and not the text.
+        expect(await build(files, resolveEverything)).toMatchObject({
+          success: false,
+          logs: [expect.stringContaining(`Could not resolve: "./a.json?raw"`)],
+        });
       });
 
       test("a disabled file has no exports, whichever name is imported", async () => {

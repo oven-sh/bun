@@ -2254,10 +2254,12 @@ describe("default Accept-Language", () => {
   async function recordHeads(heads: string[][]) {
     const server = net.createServer(socket => {
       let buffered = "";
-      socket.on("data", chunk => {
+      socket.on("data", function onData(chunk) {
         buffered += chunk;
         const end = buffered.indexOf("\r\n\r\n");
         if (end === -1) return;
+        // A body can arrive in a later chunk. The head is recorded and answered once.
+        socket.off("data", onData).resume();
         const [requestLine, ...lines] = buffered.slice(0, end).split("\r\n");
         heads.push(lines);
         const target = requestLine.split(" ")[1];

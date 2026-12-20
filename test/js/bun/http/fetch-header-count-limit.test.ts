@@ -7,10 +7,12 @@ import { type AddressInfo, createServer } from "node:net";
 function makeRawHttpServer() {
   const server = createServer(socket => {
     let data = "";
-    socket.on("data", chunk => {
+    socket.on("data", function onData(chunk) {
       data += chunk.toString();
       // Wait for the end of the HTTP headers (double CRLF).
       if (data.includes("\r\n\r\n")) {
+        // A body can arrive in a later chunk. The request is answered once.
+        socket.off("data", onData).resume();
         const headerSection = data.split("\r\n\r\n")[0];
         const lines = headerSection.split("\r\n");
         // First line is the request line, rest are headers.

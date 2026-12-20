@@ -72,3 +72,15 @@ if (process.env.ENGINE_AT) {
   await ask(server, "GET /", { key, cert });
   show(brief(await open(server, head("GET /", "Connection: close")).closed));
 }
+if (process.env.ENGINE_AT) {
+  // An option counts even if it is not listed.
+  const plain = { key, cert, ca: root };
+  for (const tls of [
+    Object.defineProperty({ ...plain }, "requestCert", { value: true }),
+    new Proxy({ ...plain, requestCert: true }, { ownKeys: () => Object.keys(plain) }),
+  ]) {
+    using server = serve({ tls, routes });
+    await ask(server, "GET /");
+    await ask(server, "GET /", { key, cert });
+  }
+}

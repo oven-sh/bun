@@ -38,6 +38,8 @@ function snapshotOf(x) {
 function certificatesOf(tls) {
   const certificates = (Array.isArray(tls) ? Array.from(tls) : tls ? [tls] : []).map((given, n) => {
     if (!$isObject(given) || Object.getPrototypeOf(given) !== Object.prototype) return;
+    // A copy would lack the options that are not listed.
+    if ($prelude.partsOfProxy(given) || Object.getOwnPropertyNames(given).length > Object.keys(given).length) return;
     const options = { __proto__: null, ...given };
     const name = options.serverName ?? options.servername ?? "";
     if (!Object.keys(options).every(key => OF_TLS.includes(key)) || !(options.cert || options.certFile)) return;

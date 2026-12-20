@@ -222,7 +222,6 @@ export const Performance = b.class({
   memoryCost: true,
   internalFields: { timing: b.instance(() => PerformanceTiming) },
   ownClocks: ["now"],
-  prototypeFinishedIn: "NodePerformance.h",
   proto: {
     timeOrigin: { getter: b.f64 },
     timing: { getter: b.instance(() => PerformanceTiming), capability: "heap", passThis: true },

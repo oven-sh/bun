@@ -550,9 +550,12 @@ __attribute__((constructor)) static void arm(void) {
   }
 
   it.skipIf(!built).each([
-    ["epoll_pwait2", {}],
-    ["epoll_pwait fallback", { BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2: "1" }],
-  ])("%s: setTimeout fires on time under signal storm", async (_name, extraEnv) => {
+    ["epoll_pwait2", {}, {}],
+    ["epoll_pwait fallback", { BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2: "1" }, {}],
+    // As node the loop measures idle time, and the deadline comes from that clock reading.
+    ["epoll_pwait2 as node", {}, { argv0: "node" }],
+    ["epoll_pwait fallback as node", { BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2: "1" }, { argv0: "node" }],
+  ])("%s: setTimeout fires on time under signal storm", async (_name, extraEnv, options) => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -563,6 +566,7 @@ __attribute__((constructor)) static void arm(void) {
            process.exit(0);
          }, 200);`,
       ],
+      ...options,
       env: { ...bunEnv, ...extraEnv, LD_PRELOAD: soPath },
       stdout: "pipe",
       stderr: "pipe",

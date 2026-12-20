@@ -44,7 +44,9 @@ function planOf(first, second, isSync) {
   const [uid, gid, killSignal] = [idOf(options.uid), idOf(options.gid), numberOf(options.killSignal)];
   const timeout = options.timeout === Infinity ? 0 : (options.timeout ?? 0);
   if (uid === undefined || gid === undefined || !killSignal || !Number.isSafeInteger(timeout) || timeout < 0) return;
-  if (signal && (isSync || !(signal instanceof AbortSignal) || signal.aborted)) return;
+  // The engine would not know when that signal is due.
+  if (signal && isSync && !$prelude.timeLeftOf(signal)) return;
+  if (signal && (!(signal instanceof AbortSignal) || signal.aborted)) return;
   if ((onExit && (isSync || typeof onExit !== "function")) || (env && !$isObject(env)) || !Array.isArray(stdio)) return;
   if (cgroup != null && (!$isCString(cgroup) || cgroup[0] !== "/" || mayBeFrozen(cgroup))) return;
   // Bun passes on the variables of its start, but these as they are now.
@@ -393,29 +395,25 @@ function spawnSync(first, second) {
   if (!plan) return $leaveToEngine("Bun.spawnSync", first, second);
   const [pid, ends] = start(plan);
   const close = n => ends[n] >= 0 && ($sys.closeDescriptor(ends[n]), (ends[n] = -1));
-  const deadline = plan.timeout ? process.uptime() * 1e3 + plan.timeout : Infinity;
+  const timeout = plan.signal ? Math.min($prelude.timeLeftOf(plan.signal), plan.timeout || Infinity) : plan.timeout;
+  const deadline = timeout ? process.uptime() * 1e3 + timeout : Infinity;
   const [chunks, sizes] = [
     [[], [], []],
     [0, 0, 0],
   ];
   let [isLate, isFull] = [false, false];
   let result;
-  if (plan.timeout) ends[0] = $sys.childDescriptor(pid);
-  while (!isLate && !isFull && (ends[1] >= 0 || ends[2] >= 0 || (plan.timeout && !result))) {
+  if (timeout) ends[0] = $sys.childDescriptor(pid);
+  while (!isLate && !isFull && (ends[1] >= 0 || ends[2] >= 0 || (timeout && !result))) {
     const left = Math.max(Math.ceil(deadline - process.uptime() * 1e3), 0);
-    const ready = $sys.awaitChild(
-      !plan.timeout ? -1 : ends[0] < 0 ? Math.min(left, 10) : left,
-      ends[0],
-      ends[1],
-      ends[2],
-    );
+    const ready = $sys.awaitChild(!timeout ? -1 : ends[0] < 0 ? Math.min(left, 10) : left, ends[0], ends[1], ends[2]);
     for (const n of [1, 2]) {
       const bytes = ready & (1 << n) ? $sys.readSome(ends[n]) : EAGAIN;
       if (bytes.length)
         (chunks[n].push(bytes), (isFull ||= (sizes[n] += bytes.length) > plan.limit || sizes[n] > MAX_OUTPUT));
       else if (bytes !== EAGAIN) close(n);
     }
-    if (plan.timeout && (result ??= $sys.reapChild(pid, false))) close(0);
+    if (timeout && (result ??= $sys.reapChild(pid, false))) close(0);
     isLate = !left;
   }
   if (!result && (isLate || isFull)) $sys.sendSignal(pid, plan.killSignal);

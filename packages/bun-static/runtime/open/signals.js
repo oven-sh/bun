@@ -182,6 +182,9 @@ HOST["AbortSignal.timeout"] = function timeout(delay) {
   [signal.$$deadline, signal.$$timeoutContext, signal.$$isAwaited] = [time, $c_dyn_context(), false];
   return (addDeadline(time), signal);
 };
+/** In milliseconds, for what blocks the loop. It is 0 unless that is the signal of a timeout. */
+SYSTEM.timeLeftOf = signal =>
+  signalOnly(signal)?.$$deadline ? $max(numberOnly(signal.$$deadline) + lostTime - $c_sys_clock(1), 1) : 0;
 
 // The classes of the web
 

@@ -93,5 +93,21 @@ if (process.env.ENGINE_AT) {
   await wait(1);
   log(dependent.reason === source.reason);
 }
+// Bun.spawnSync ends its child when the signal is due, though no timer can run.
+for (const [seconds, delay, timeout] of [
+  ["5", 20, undefined],
+  ["5", 20, 1e6],
+  ["5", 1e6, 20],
+  ["0", 1e6, undefined],
+]) {
+  const signal = AbortSignal.timeout(delay);
+  const { signalCode, exitedDueToTimeout } = Bun.spawnSync(["sleep", seconds], { signal, timeout });
+  log(signalCode, exitedDueToTimeout, signal.aborted);
+}
+try {
+  Bun.spawnSync(["true"], { signal: process.env.ENGINE_AT && Object.create(AbortSignal.prototype) });
+} catch (error) {
+  log(error.code);
+}
 // None of these keeps the process alive.
 AbortSignal.timeout(1e8).onabort = () => log("never");

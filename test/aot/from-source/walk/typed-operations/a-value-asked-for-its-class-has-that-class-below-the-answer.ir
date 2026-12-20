@@ -1,5 +1,6 @@
 # `if (op instanceof Step) return op.run;`: where the walk answers the question by one test of the shape, the test has told what `op` is, and the read behind it asked again: by name through a stub, or, where Link had seen what arrives, by a second test of the same shape.
-# Below the edge that says yes the value has the class; below the edge that says no it has what is left. Behind the place where both meet it has its wide type again.
+# Below the edge that says yes the value has the class; below the edge that says no it has what is left. Behind the place where both meet it has its wide type again:
+# the read there is the one operation off all three classes, behind the check that the value is an object, and not the read of the class that was asked for.
 # f1 = weigh, f2 = refuse, f3 = behind
 # -- source: a-value-asked-for-its-class-has-that-class-below-the-answer.cjs
 # class Step { constructor(run) { this.run = run; } }
@@ -32,7 +33,9 @@
 # RUN(BEHIND): walk f3 mechanisms=all
 # BEHIND-LABEL: code f3:Body
 # BEHIND: = GetSlot {{*}}key="target" receivers=[L2] level=Proven
-# BEHIND: = PropGet {{*}}key="value"
+# BEHIND: = RequireObjectCoercible {{*}}name="value"
+# BEHIND: = GetSlotOrUndefined {{*}}key="value" receivers=[L0, L1, L2] level=Proven
+# BEHIND-NOT: key="value" receivers=[L2]
 # RUN(ANSWERS): run-in-shell
 # ANSWERS: 1 4 9 8
 # ANSWERS: -1 2 -1 4

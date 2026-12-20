@@ -464,6 +464,21 @@ function clonePlainly(x, copies, depth) {
 // A promise keeps its shape, by which steps.h knows it: the reason is in place of the value, and several reactions are in a list.
 const rejectionOf = promise => promise.$$value;
 const setRejection = (promise, reason) => void $store(promise, "value", reason);
+/** Rejected promises, each with its context behind it. Most get a handler while they are here, and so keep their shape. */
+const rejectionContexts = [];
+function keepRejectionContext(promise) {
+  const context = currentContext();
+  if (!context || promise.$$handled === true) return;
+  ($push(rejectionContexts, $any(promise)), $push(rejectionContexts, $any(context)));
+}
+function attachRejectionContexts() {
+  for (let n = 0; n < rejectionContexts.length; n += 2) {
+    const promise = $at(rejectionContexts, n);
+    if (promise.$$handled !== true)
+      [promise.$$rejectedIn, hasRejectionContexts] = [$at(rejectionContexts, n + 1), true];
+  }
+  $truncate(rejectionContexts, 0);
+}
 function addReaction(promise, reaction) {
   const others = promise.$$first;
   if ($is(others, "array")) $push(others, $any(reaction));

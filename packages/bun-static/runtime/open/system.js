@@ -159,14 +159,13 @@ const enterContext = context => $c_dyn_enter(context);
 function noteContext(promise) {
   if (promise.$$first) $c_dyn_pass_context(promise);
 }
-const frameOfEngine = () => ($c_host_context() ? handleFor($c_host_context(), false) : undefined);
-const enterFrame = frame => $c_host_enter(frame ? frame.$$id | 0 : 0);
 /** The context that the innermost call has given the engine a frame for. */
 let lentContext;
 let [waitingCalls, contextEntries] = [0, 0];
 function lend(context) {
   if (context && !context.$$lent) (context.$$lent = engine("frame", context)).$$lender = context;
 }
+const frameOfContext = context => (lend(context), context.$$lent);
 function beginSetup() {
   if (!$c_begin_setup()) throw newStackOverflow();
 }
@@ -352,9 +351,11 @@ function drainQueues(keepsRejections, wasDraining) {
       n--
     ) {
       const promise = $shift(rejections);
+      const context = takeRejectionContext(promise);
       if (promise.$$handled) continue;
       promise.$$isReported = true;
       sealRejected(promise);
+      if (context) $c_dyn_enter(context);
       runReporting(() => (SYSTEM_HOOKS.rejected ?? SYSTEM.report)(rejectionOf(promise), promise));
     }
     if (hasDeferred && !ticks.length) runReporting(runDeferred);

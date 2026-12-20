@@ -672,11 +672,14 @@ function serve(request, values) {
       // The first tick of all does not wait for the jobs. The engine asks again.
       if ($c_host_microtasks() > 0) return;
       for (const promise of rejections.splice(0)) {
+        if (__open && promise.$$handled) takeRejectionContext(promise);
         if (promise.$$handled) continue;
         beforeRejection();
         if (__open) sealRejected(promise);
         // A listener gets the promise too. The engine's copy of it is rejected in turn, and comes back as this one.
         if (__mentions.unhandled && $prototypeOf(promise) === Promise.prototype) engine("list", promise);
+        else if (__open && __mentions.unhandled && __mentions.context)
+          inRejectionContext(promise, () => engine("reject", rejectionOf(promise)));
         else engine("reject", rejectionOf(promise));
       }
       return;
@@ -692,7 +695,7 @@ function serve(request, values) {
   if (request === Op.THEN && o instanceof Promise) {
     // Unless the program subscribes too, a rejection is for the engine's promise to report.
     const handled = o.$$handled || 1;
-    const tell = () =>
+    const settleCopy = () =>
       engine(
         "settle",
         name,
@@ -700,6 +703,8 @@ function serve(request, values) {
         o.$$state === FULFILLED,
         o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
       );
+    const tell =
+      __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
     if (o.$$state === PENDING) subscribe(o, tell);
     o.$$handled = handled;
     return void (o.$$state === PENDING || tell());

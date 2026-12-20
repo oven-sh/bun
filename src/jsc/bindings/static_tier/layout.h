@@ -259,7 +259,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(emitter_prototype, "pEventEmitter.prototype") X(events_key, "s_events") X(events_count_key, "s_eventsCount") X(shape_mode_key, "pSHAPE_MODE") \
   X(error_event, "serror") X(addition_event, "snewListener") X(removal_event, "sremoveListener") X(tick, "qtick 7 0") \
   X(listener_key, "slistener") X(max_listeners_key, "s_maxListeners") X(listener_limit, "plistenerLimit") \
-  X(refusals, "pREFUSALS") X(rejections, "prejections") X(immediates, "pimmediates") X(tasks, "ptasks") \
+  X(refusals, "pREFUSALS") X(rejections, "prejections") X(rejection_contexts, "prejectionContexts") X(immediates, "pimmediates") X(tasks, "ptasks") \
   X(iterator_symbol, "pSymbol.iterator") X(match_symbol, "pSymbol.match") X(replace_symbol, "pSymbol.replace") X(utf8_text, "sutf8") X(bound_text, "sbound ") X(length_key, "slength") \
   X(name_key, "sname") X(last_index_key, "slastIndex") X(get_key, "sget") X(set_key, "sset") X(value_key, "svalue") X(writable_key, "swritable") \
   X(enumerable_key, "senumerable") X(configurable_key, "sconfigurable") X(add_key, "sadd") X(next_key, "snext") X(then_key, "sthen") X(to_json_key, "stoJSON") \

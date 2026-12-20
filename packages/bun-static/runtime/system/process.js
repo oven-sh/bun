@@ -246,7 +246,7 @@ hooks.hearsRejections = () => events.has("unhandledRejection");
 hooks.handled = promise => void emit("rejectionHandled", promise);
 hooks.rejected = (reason, promise) => {
   if (emit("unhandledRejection", reason, promise) || outlasts(reason)) return;
-  (printReport(reason), endAsFailed());
+  ($sys.setContext(undefined), printReport(reason), endAsFailed());
 };
 
 // Warnings

@@ -24,6 +24,7 @@ announceTick loop.js open/system.js
 applyOptions node.js open/events.js
 ask host.js open/utilities.js
 askAbout host.js open/host.js
+attachRejectionContexts open/host.js open/parts.js
 awaitersOf open/parts.js open/traces.js
 awaitingPositions open/parts.js open/traces.js
 beforeHandOver loop.js open/system.js
@@ -75,6 +76,7 @@ flagsToSend host.js open/host.js
 flattenedSteps collections.js open/parts.js
 flavorOf host.js open/host.js
 followsProtocol open/parts.js open/patterns.js regexp.js
+frameOfContext open/host.js open/system.js
 framesOf open/parts.js open/traces.js prelude.js
 functionOfText evaluator/entry.js open/host.js
 hasMovedToEngine crypto.js open/node.js
@@ -118,6 +120,7 @@ iterate open/library.js prelude.js
 iterates open/utilities.js spelled/types.js
 keepImport open/host.js open/parts.js
 keepMatch open/parts.js regexp.js
+keepRejectionContext open/host.js open/parts.js
 keepRequests open/generators.js open/parts.js
 keepsImmediates loop.js open/system.js
 keepsInputOfHashes crypto.js open/node.js open/parts.js

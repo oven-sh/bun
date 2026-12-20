@@ -2491,6 +2491,7 @@ function rejectPromise(promise, reason) {
   if (__open) noteRejection(promise, reason);
   setRejection(promise, reason);
   if (!promise.$$handled) $push(rejections, promise);
+  if (__open && __mentions.unhandled && __mentions.context) keepRejectionContext(promise);
   settle(promise, REJECTED);
 }
 function resolvePromise(promise, value) {

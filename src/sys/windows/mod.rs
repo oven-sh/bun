@@ -2168,6 +2168,7 @@ mod tests {
         DeleteFileBun, DeleteFileOptions, E, EnvironmentStrings, Win32Error, Win32ErrorExt as _,
         check_len, full_nt_path, move_opened_file_at, system_volume_device, win32,
     };
+    use crate::normalize_path_windows_tests::TempTree;
     use crate::{Error, Fd, Tag};
 
     /// A Win32 code with no entry in `SystemErrno::init_win32_error`.
@@ -2206,10 +2207,10 @@ mod tests {
                 .open(path)
                 .unwrap()
         };
-        let root = std::env::temp_dir().join(format!("bun_sys_full_path_{}", std::process::id()));
-        let short = root.join("short");
+        let tree = TempTree::new("full_path");
+        let short = tree.0.join("short");
         // Longer than MAX_PATH.
-        let long = root.join("d".repeat(200)).join("e".repeat(200));
+        let long = tree.0.join("d".repeat(200)).join("e".repeat(200));
         let name: Vec<u16> = "to".encode_utf16().collect();
 
         for folder in [short, long] {
@@ -2233,7 +2234,6 @@ mod tests {
             rename("third", true).unwrap();
             assert_eq!(read(), "third");
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Outside an AppContainer this exercises the same open + NT/NONE split

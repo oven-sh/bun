@@ -49,6 +49,7 @@ const cases = [
   "a resolver keeps its settings after its Thread has ended",
   "Threads that have used a signal leave nothing behind",
   "a collected channel keeps its own Thread alive, and no other",
+  "a Thread ends though a channel of its close handler is collected",
   "VMs are destroyed while their Threads have timers",
 ];
 

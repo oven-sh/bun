@@ -848,6 +848,16 @@ const cases = {
     setImmediate(process.exit);
   },
 
+  async "a Thread ends though a channel of its close handler is collected"() {
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: ignore } });
+    const port = server.port;
+    const close = () => {
+      for (let i = 0; i < 10; i++) new BroadcastChannel("a");
+      Bun.gc(true);
+    };
+    await onThread(() => whileEnding(port, close));
+  },
+
   async "VMs are destroyed while their Threads have timers"() {
     const haveStarted = barrier(4);
     const turn = () => void setImmediate(turn);

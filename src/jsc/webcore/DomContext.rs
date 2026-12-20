@@ -168,6 +168,7 @@ impl DomContext {
     /// A `Thread` ends. The next one on its native thread has the same context.
     pub(crate) fn stop_active_objects_of_thread(&self) {
         self.active_objects.stop_those_so_far();
+        self.keep_alive_until_stopped.set_active(false);
     }
 
     // ── tasks of C++ ──

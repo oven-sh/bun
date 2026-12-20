@@ -36,7 +36,9 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     counting(/^(get|set|offer|define|invoke|call)/),
   ];
   test("that come true leave nothing to look up", async () => {
-    expect(await inParts("forecasts/right.js", {}, [], ...COUNTING)).toEqual(await inBun("forecasts/right.js"));
+    // Stress ends all structs early.
+    const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, [], ...COUNTING);
+    expect(result).toEqual(await inBun("forecasts/right.js"));
   });
   test("can be turned off", async () => {
     const { stdout } = await inParts("forecasts/right.js", {}, ["--without", "inference,predictions"], ...COUNTING);

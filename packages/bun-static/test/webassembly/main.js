@@ -381,6 +381,20 @@ const cases = {
 
   // These need the engine.
 
+  // Native code trusts the records, so the program must not get hold of one.
+  records() {
+    const [module, global, { map }] = [new Module(bytes), new Global({ value: "i32" }), Array.prototype];
+    const seen = [];
+    Array.prototype.map = function (...given) {
+      return (seen.push("description"), map.apply(this, given));
+    };
+    const lists = [Module.imports(module), Module.exports(module)];
+    Array.prototype.map = map;
+    Object.defineProperty(Object.prototype, "real", { configurable: true, set: () => seen.push("global") });
+    show(() => Module.customSections(global, ""));
+    delete Object.prototype.real;
+    log(seen, lists);
+  },
   sharedGarbage() {
     const [module, before] = [unseen(), process.memoryUsage.rss()];
     let most = 0;

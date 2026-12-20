@@ -32,7 +32,7 @@ describe.concurrent.skipIf(!hasTier)("WebAssembly in parts", () => {
     compare([name], false),
   );
   test.each(shared)("%s, once the engine has the objects", name => compare([name, "mixed"], true));
-  test.each(["mistakes", "unseen", "others", "crowd", "changes", "scripts", "targets"])(
+  test.each(["mistakes", "unseen", "others", "crowd", "changes", "scripts", "targets", "records"])(
     "%s, with the engine",
     name => compare([name], true),
     60_000,

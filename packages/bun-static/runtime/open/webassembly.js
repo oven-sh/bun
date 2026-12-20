@@ -402,7 +402,7 @@ const converted = (kind, value) =>
   kind === "j" ? toBigInt(typeof value === "symbol" ? 0 : (value ?? 0)) : kind === "a" ? checkFunction(value) : +value;
 /** The value may be given as a BigInt of its bits. */
 function newGlobal({ kind, isMutable }, value) {
-  const global = $any({ address: 0, kind, isMutable, object: undefined });
+  const global = $any({ address: 0, kind, isMutable, object: undefined, real: undefined });
   $c_wasm_new_global(global);
   return ($c_wasm_set_global(global, codeOf(typeof value === "bigint" ? "j" : kind), value), global);
 }
@@ -500,11 +500,16 @@ function Module(source, options) {
 const MODULE = {
   imports(o) {
     if (!moduleIn(o)) return forward(MODULE.imports, this, o);
-    return listOnly(o.$$wasmModule.imports).map(({ module, name, kind }) => ({ module, name, kind }));
+    // The program may have replaced `map`, which would get the description.
+    const list = [];
+    for (const { module, name, kind } of listOnly(o.$$wasmModule.imports)) $push(list, { module, name, kind });
+    return list;
   },
   exports(o) {
     if (!moduleIn(o)) return forward(MODULE.exports, this, o);
-    return listOnly(o.$$wasmModule.exports).map(({ name, kind }) => ({ name, kind }));
+    const list = [];
+    for (const { name, kind } of listOnly(o.$$wasmModule.exports)) $push(list, { name, kind });
+    return list;
   },
 };
 

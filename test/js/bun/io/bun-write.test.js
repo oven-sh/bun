@@ -3218,6 +3218,71 @@ describe.skipIf(isWindows).concurrent("Bun.write() of more than a pipe holds", (
   });
 });
 
+// Closing a file on a network drive can take long, so it must not keep the JS thread. Nothing here goes back to the event loop until
+// the file is closed.
+describe.skipIf(isWindows)("a copy that had to wait closes its files while the program is busy", () => {
+  const large = Buffer.alloc(1 << 20, "a");
+
+  function isOpen(path) {
+    const { dev, ino } = fs.statSync(path);
+    return fs.readdirSync("/dev/fd").some(fd => {
+      try {
+        const stat = fs.fstatSync(Number(fd));
+        return stat.dev === dev && stat.ino === ino;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  function becomes(condition) {
+    for (const end = performance.now() + 10_000; !condition();) if (performance.now() > end) return false;
+    return true;
+  }
+
+  it("after the last byte", async () => {
+    using dir = tempDir("bun-write-closes", { large });
+    using fifo = openFifo(String(dir));
+    const source = join(String(dir), "large");
+    const copy = Bun.write(Bun.file(fifo.writer), Bun.file(source));
+    if (isLinux) await untilWatched(fifo.writer);
+    let arrived = 0;
+    expect(becomes(() => (arrived += drain(fifo.reader)) >= large.length)).toBe(true);
+    expect(becomes(() => !isOpen(source))).toBe(true);
+    expect(await copy).toBe(large.length);
+  });
+
+  it("after an error", async () => {
+    using dir = tempDir("bun-write-closes", { large });
+    using fifo = openFifo(String(dir));
+    const source = join(String(dir), "large");
+    const copy = Bun.write(Bun.file(fifo.writer), Bun.file(source)).catch(error => error.code);
+    if (isLinux) await untilWatched(fifo.writer);
+    else expect(becomes(() => isOpen(source))).toBe(true);
+    fifo.close(fifo.reader);
+    expect(becomes(() => !isOpen(source))).toBe(true);
+    expect(await copy).toBe("EPIPE");
+  });
+
+  it.skipIf(!isLinux)("after a wait for the source", async () => {
+    using dir = tempDir("bun-write-closes", {});
+    using fifo = openFifo(String(dir));
+    const source = join(String(dir), "source");
+    mkfifo(source);
+    const writer = fs.openSync(source, "r+");
+    const target = Bun.file(fifo.writer);
+    // The copy has to know that it is a pipe.
+    target.size;
+    const copy = Bun.write(target, Bun.file(source));
+    await untilWatched(writer);
+    fs.writeSync(writer, "first");
+    fs.closeSync(writer);
+    expect(becomes(() => !isOpen(source))).toBe(true);
+    expect(await copy).toBe(5);
+    expect(drain(fifo.reader)).toBe(5);
+  });
+});
+
 // Windows does not allow a colon in the name of a directory.
 it
   .skipIf(isWindows)

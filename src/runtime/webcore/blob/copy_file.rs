@@ -56,9 +56,14 @@ impl FdOp for CopyFile {
             return Ok(Step::Done);
         };
         let step = self.advance(&mut transfer, ready);
-        // Its files stay open for now: the kernel may still have one of them from a wait.
+        // Its files stay open until `close`: the kernel may still have one of them from a wait.
         self.transfer = Some(transfer);
         step
+    }
+
+    /// Here and not on the JS thread: closing a file on a network drive can take long.
+    fn close(&mut self) {
+        self.transfer = None;
     }
 
     fn then(

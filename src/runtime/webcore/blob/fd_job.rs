@@ -28,6 +28,8 @@ pub(crate) trait FdOp: Send + Sized + 'static {
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>>;
     /// Pool thread. `ready`: the wait has just ended.
     fn step(&mut self, fd: Fd, ready: bool) -> Result<Step, Box<SystemError>>;
+    /// Pool thread, after the last step. The kernel has none of the op's descriptors from a wait any more, so it can close them.
+    fn close(&mut self) {}
     /// JS thread.
     fn then(self, result: Result<(), Box<SystemError>>, js: Self::Js) -> JsResult<()>;
 }
@@ -110,6 +112,7 @@ impl<Op: FdOp> FdJob<Op> {
             };
         };
         drop(wait);
+        job.off().op.close();
         Self::finish(job, result);
     }
 

@@ -38,9 +38,9 @@ const optionsOf = (first, second) => $optionsIn((Array.isArray(first) ? second :
 function planOf(first, second, isSync) {
   const options = optionsOf(first, second);
   const command = Array.isArray(first) ? first : options.cmd;
-  if (!Array.isArray(command) || !command.length || options.ipc || options.terminal || options.onDisconnect) return;
-  if (command.length > 1e6) return;
+  if (!Array.isArray(command) || !command.length || command.length > 1e6) return;
   const { argv0, cwd, env, signal, onExit, cgroup, stdio = [options.stdin, options.stdout, options.stderr] } = options;
+  if (options.ipc || options.terminal || options.onDisconnect) return;
   const [uid, gid, killSignal] = [idOf(options.uid), idOf(options.gid), numberOf(options.killSignal)];
   const timeout = options.timeout === Infinity ? 0 : (options.timeout ?? 0);
   if (uid === undefined || gid === undefined || !killSignal || !Number.isSafeInteger(timeout) || timeout < 0) return;

@@ -285,6 +285,12 @@ describe.concurrent.skipIf(!hasTier)("in parts", () => {
       await child.exited;
       console.log(Object.defineProperty(child, "pid", { value: 0 }));`,
     ],
+    [
+      "a getter of an option of Bun.spawn may add a channel",
+      "main.mjs",
+      `const child = Bun.spawn(["cat"], { stdin: "pipe", get argv0() { this.ipc = () => {}; } });
+      console.log(child.connected), child.kill();`,
+    ],
   ])("with the system library, %s", async (_, name, source) => {
     await compare(name, source, "--without", "inference");
   });

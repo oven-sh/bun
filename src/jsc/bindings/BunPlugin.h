@@ -130,6 +130,8 @@ public:
             unsigned rank { 0 };
         };
         Vector<WaitingModuleMock> waitingModuleMocks = {};
+        // What mock.module() and the like returned for the async factories that the running test file started over loaded modules.
+        Vector<JSC::Strong<JSC::JSPromise>> modulePatches = {};
         struct ModuleMockWithTurn {
             JSC::Strong<JSC::JSObject> mock;
             String load;
@@ -284,6 +286,7 @@ public:
             displacedPreloadModuleMocks.clear();
             runningModuleMocks.clear();
             waitingModuleMocks.clear();
+            modulePatches.clear();
             moduleMocksWithTurn.clear();
             modulesGivenTimeToRequestImports.clear();
             loadRoots.clear();

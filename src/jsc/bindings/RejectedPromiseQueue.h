@@ -27,6 +27,7 @@ public:
     void release(JSC::JSCell* owner, size_t mark);
     // Right before a drained promise is reported as unhandled.
     void markReported(JSC::JSGlobalObject* owner, JSC::JSPromise*);
+    bool isReported(JSC::JSPromise* promise) { return m_reported && wasReported(promise); }
     template<typename Visitor> void visit(JSC::JSCell* owner, Visitor&);
     bool isEmpty() const { return m_entries.isEmpty(); }
 
@@ -68,7 +69,7 @@ ALWAYS_INLINE bool RejectedPromiseQueue::didHandle(JSC::JSCell* owner, JSC::JSPr
             m_entries.removeLast();
         return false;
     }
-    return m_reported && wasReported(promise);
+    return isReported(promise);
 }
 
 } // namespace Bun

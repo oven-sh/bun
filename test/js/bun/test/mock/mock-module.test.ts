@@ -534,10 +534,45 @@ test.concurrent(
     });
     const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toContain("error: factory failed");
-    expect(stderr).toContain(" 1 error");
+    expect(stderr).toContain(" 0 pass\n 0 fail\n 1 error");
     expect(exitCode).toBe(1);
   },
 );
+
+test.concurrent.each([
+  ["vi.mock", `vi.mock("./a", FACTORY);`, 2, 1],
+  ["jest.mock", `jest.mock("./a", FACTORY);`, 2, 1],
+  ["mock.module", `mock.module("./a", FACTORY);`, 2, 1],
+  ["an imported vi.mock", `import "./mocks-a";`, 2, 1],
+  ["a mock.module with a rejection handler", `mock.module("./a", FACTORY).catch(() => {});`, 3, 0],
+  ["a replaced vi.mock", `vi.mock("./a", FACTORY); vi.mock("./a", () => ({ a: () => "real-a" }));`, 3, 0],
+])("the tests of a file only run if it handles the rejected factory of %s", async (_, call, pass, errors) => {
+  const factory = `async () => { await Bun.sleep(1); throw new Error("factory failed"); }`;
+  const test = `test("a", () => { expect(a()).toBe("real-a"); });`;
+  using dir = tempDir("mock-module-rejected-factory", {
+    "a.ts": `export function a() { return "real-a"; }`,
+    "mocks-a.ts": `import { vi } from "bun:test"; vi.mock("./a", ${factory});`,
+    "1.test.ts": `import { expect, test } from "bun:test"; import { a } from "./a"; ${test}`,
+    "2.test.ts": `
+      import { expect, jest, mock, test, vi } from "bun:test";
+      import { a } from "./a";
+      ${call.replaceAll("FACTORY", factory)}
+      ${test}
+    `,
+    "3.test.ts": `import { expect, test } from "bun:test"; import { a } from "./a"; ${test}`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "./1.test.ts", "./2.test.ts", "./3.test.ts"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr.split("error: factory failed")).toHaveLength(errors + 1);
+  expect(stderr).toContain(` ${pass} pass\n 0 fail\n`);
+  expect(exitCode).toBe(errors);
+});
 
 test.concurrent(
   "a mock.module patch that a test leaves pending or that was replaced does not hold up a file",

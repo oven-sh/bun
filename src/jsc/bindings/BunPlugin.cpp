@@ -7720,6 +7720,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     JSObject* returned = nullptr;
     if (pendingFactory && isCurrent) {
         JSC::JSPromise* patched = patchWhenFactorySettles(globalObject, mock, pendingFactory);
+        plugins.modulePatches.append(JSC::Strong<JSC::JSPromise> { vm, patched });
         returned = patched;
 #if ENABLE(AOT)
         if (fileWithRequiredMock)
@@ -8426,6 +8427,15 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasPendingModulePatches(Zig::Glo
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__forgetPendingModulePatches(Zig::GlobalObject* globalObject)
 {
     forEachPendingModulePatch(globalObject, [](JSModuleMock* mock) { mock->hasPendingPatch = false; });
+    globalObject->onLoadPlugins.modulePatches.clear();
+}
+
+// Whether a factory was rejected, and the program didn't handle the promise that mock.module() returned. Reporting a rejection marks its promise as handled.
+extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasUnhandledPatchFailure(Zig::GlobalObject* globalObject)
+{
+    return globalObject->onLoadPlugins.modulePatches.containsIf([&](auto& patch) {
+        return patch->status() == JSC::JSPromise::Status::Rejected && (!patch->isHandled() || globalObject->wasReportedAsUnhandled(patch.get()));
+    });
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__clearPendingVitestPatches(Zig::GlobalObject* globalObject)

@@ -3915,7 +3915,8 @@ impl TestCommand {
                 };
                 buntest.is_loading.set(false);
                 // Skips this file's tests, but preload hooks due with this file still run.
-                if failed_to_load {
+                // Without the mock of a factory that was rejected, they would use the real module.
+                if failed_to_load || bun_jsc::cpp::JSMock__hasUnhandledPatchFailure(global) {
                     buntest.scope(bun_test::ScopeId::ROOT).failed.set(true);
                 }
 

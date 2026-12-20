@@ -106,6 +106,84 @@ it.if(isWindows)("a write larger than 64 KiB round-trips over a TLS named pipe",
   }
 });
 
+describe("an answer after the client's end()", () => {
+  // More than a pipe holds, so most of it is still to be written when the client's close_notify arrives.
+  const answer = Buffer.alloc(4 * 1024 * 1024, "answer ");
+  const newPath = (dir: string) => (isWindows ? `\\\\.\\pipe\\test\\${randomUUID()}` : join(dir, "answer.sock"));
+
+  it("arrives in full, also at a client that pauses", async () => {
+    using dir = tempDir("tls-pipe-answer", {});
+    const path = newPath(String(dir));
+    const { promise: failed, reject } = Promise.withResolvers<never>();
+    const answered = Promise.withResolvers<void>();
+    await using server = createServer(tls, socket => {
+      socket.on("error", reject);
+      socket.on("data", () => {
+        socket.end(answer);
+        answered.resolve();
+      });
+    });
+    server.on("tlsClientError", reject);
+    await once(server.listen(path), "listening");
+
+    const chunks: Buffer[] = [];
+    const client = connect({ path, ca: tls.cert }, () => {
+      client.pause();
+      client.end("question");
+    });
+    client.on("error", reject);
+    client.on("data", chunk => chunks.push(chunk));
+    await Promise.race([answered.promise, failed]);
+    await new Promise(resolve => setImmediate(resolve));
+    client.resume();
+    await Promise.race([once(client, "close"), failed]);
+    const received = Buffer.concat(chunks);
+    expect({ length: received.length, isSame: received.equals(answer) }).toEqual({
+      length: answer.length,
+      isSame: true,
+    });
+  });
+
+  it("does not keep the process after destroy()", async () => {
+    using dir = tempDir("tls-pipe-destroy", {
+      "server.js": `
+        const { createServer } = require("node:tls");
+        const server = createServer(JSON.parse(process.env.TLS), socket => {
+          socket.on("close", () => console.log("closed"));
+          socket.on("data", () => {
+            socket.end(Buffer.alloc(${answer.length}));
+            server.close();
+            setTimeout(() => socket.destroy(), 100);
+          });
+        });
+        server.listen(process.argv[2], () => console.log("listening"));
+      `,
+    });
+    const path = newPath(String(dir));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(String(dir), "server.js"), path],
+      env: { ...bunEnv, TLS: JSON.stringify({ key: tls.key, cert: tls.cert }) },
+      stderr: "inherit",
+    });
+    const output = proc.stdout.getReader();
+    const { value: first } = await output.read();
+    expect(new TextDecoder().decode(first)).toBe("listening\n");
+    // It never reads.
+    const client = connect({ path, ca: tls.cert }, () => {
+      client.pause();
+      client.end("question");
+    });
+    client.on("error", () => {});
+    try {
+      expect(await proc.exited).toBe(0);
+      const { value: rest } = await output.read();
+      expect(new TextDecoder().decode(rest)).toBe("closed\n");
+    } finally {
+      client.destroy();
+    }
+  });
+});
+
 describe.each(["TLSv1.2", "TLSv1.3"] as const)(
   "%s over a named pipe: write() issued before the handshake completes",
   version => {

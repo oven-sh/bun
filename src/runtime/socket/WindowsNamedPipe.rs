@@ -30,7 +30,7 @@ use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport,
+    self as uws, CloseCode, SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport,
     us_bun_verify_error_t,
 };
 
@@ -79,7 +79,7 @@ pub(crate) struct WindowsNamedPipe {
 // `close` re-enters `on_close`, which may queue the free of `this`.
 bun_jsc::impl_abort_handle_owner!(WindowsNamedPipe, abort_handle, |this, _cause| {
     // SAFETY: trait contract: `this` is live.
-    unsafe { &*this }.close()
+    unsafe { &*this }.close(CloseCode::Failure)
 });
 
 /// What a new pipe is opened over.
@@ -134,6 +134,8 @@ bitflags::bitflags! {
         /// `shutdown()` ran on a plain pipe. The write side ends once queued data drains, and reads continue.
         const SHUTDOWN_REQUESTED = 1 << 2;
         const SHUTDOWN_SENT = 1 << 3;
+        /// After a forceful close. What is not written yet is dropped once the peer has ended the connection.
+        const DROPS_WRITES = 1 << 4;
     }
 }
 
@@ -229,6 +231,9 @@ impl WindowsNamedPipe {
 
     fn on_read(&self, data: &[u8]) {
         bun_output::scoped_log!(WindowsNamedPipe, "onRead ({})", data.len());
+        if self.is_waiting_for_writes() {
+            return;
+        }
         self.reset_timeout();
         match self.wrapper_ref() {
             Some(w) => w.receive_data(&mut &*self, data),
@@ -273,6 +278,10 @@ impl ssl_wrapper::Handler for &WindowsNamedPipe {
     }
 
     fn on_close(&mut self) {
+        // The peer's close_notify ends what it sends. It can still read what was written before ours.
+        if self.writer.has_pending_data() && self.is_waiting_for_writes() {
+            return self.writer.end(*self);
+        }
         WriteHandler::on_close(*self)
     }
 
@@ -492,6 +501,16 @@ impl WindowsNamedPipe {
         }
     }
 
+    /// The close_notify of both sides is through, and the pipe closes once everything is written. No error is reported until then.
+    fn is_waiting_for_writes(&self) -> bool {
+        self.wrapper_ref()
+            .is_some_and(|wrapper| wrapper.is_closed())
+            && !self
+                .flags
+                .get()
+                .intersects(Flags::IS_CLOSED | Flags::DROPS_WRITES)
+    }
+
     fn close_pipe(&self) {
         if let Some(w) = self.wrapper_ref() {
             let _ = w.shutdown(&mut &*self, false);
@@ -558,7 +577,7 @@ impl WindowsNamedPipe {
 impl Transport for WindowsNamedPipe {
     fn is_closed(&self) -> bool {
         if let Some(wrapper) = self.wrapper_ref() {
-            return wrapper.is_closed();
+            return wrapper.is_closed() && !self.writer.has_pending_data();
         }
         self.flags.get().disconnected()
     }
@@ -569,7 +588,7 @@ impl Transport for WindowsNamedPipe {
 
     fn is_shutdown(&self) -> bool {
         if let Some(wrapper) = self.wrapper_ref() {
-            return wrapper.is_shutdown();
+            return wrapper.is_write_shutdown();
         }
 
         let flags = self.flags.get();
@@ -610,8 +629,14 @@ impl Transport for WindowsNamedPipe {
     }
 
     /// Cancels a pending connect, which `on_connect` reports as `ECANCELED`, or else closes the pipe.
-    fn close(&self) {
+    fn close(&self, code: CloseCode) {
         let Some(pending_connect) = self.pending_connect.take() else {
+            if code != CloseCode::Normal {
+                if self.is_waiting_for_writes() {
+                    return self.writer.close(self);
+                }
+                self.update_flags(|f| f.insert(Flags::DROPS_WRITES));
+            }
             return self.close_pipe();
         };
         let _keep_alive = self.keep_alive();
@@ -709,12 +734,12 @@ impl WriteHandler for WindowsNamedPipe {
     fn on_error(&self, err: bun_sys::Error) {
         bun_output::scoped_log!(WindowsNamedPipe, "onError");
         let _keep_alive = self.keep_alive();
-        if self.is_open.get() {
+        if !self.is_open.get() {
+            self.fail_connect(SystemErrno::from_raw(err.errno));
+        } else if !self.is_waiting_for_writes() {
             match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
                 fold(owner.handle_error(err.to_js(&self.global_this)));
             });
-        } else {
-            self.fail_connect(SystemErrno::from_raw(err.errno));
         }
         self.close_pipe();
     }

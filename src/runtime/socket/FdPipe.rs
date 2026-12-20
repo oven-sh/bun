@@ -8,7 +8,7 @@ use bun_jsc::JsResult;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_sys::{self as sys, Fd, FdExt as _};
-use bun_uws::{SocketOwnerRef, SocketTCP, SocketWithOwner, Transport};
+use bun_uws::{CloseCode, SocketOwnerRef, SocketTCP, SocketWithOwner, Transport};
 
 use super::TCPSocket;
 use crate::dispatch::fold;
@@ -32,7 +32,7 @@ pub(crate) struct FdPipe {
 
 bun_jsc::impl_abort_handle_owner!(FdPipe, abort_handle, |this, _cause| {
     // SAFETY: trait contract: `this` is live (armed, so `Drop` has not run).
-    unsafe { &*this }.close()
+    unsafe { &*this }.close(CloseCode::Failure)
 });
 
 impl FdPipe {
@@ -107,7 +107,7 @@ impl FdPipe {
     }
 
     pub(crate) fn close_and_free(this: AliasableBox<Self>) {
-        this.close();
+        this.close(CloseCode::Failure);
         // A closed pipe's socket holds no handle to it.
         drop(this);
     }
@@ -147,7 +147,7 @@ impl Transport for FdPipe {
         self.is_shutdown.set(true);
     }
 
-    fn close(&self) {
+    fn close(&self, _: CloseCode) {
         let Some(socket) = self.socket.take() else {
             return;
         };

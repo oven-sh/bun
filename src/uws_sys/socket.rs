@@ -86,7 +86,7 @@ pub trait Transport {
     /// Writes below the TLS layer, if there is one.
     fn raw_write(&self, data: &[u8]) -> i32;
     fn shutdown(&self);
-    fn close(&self);
+    fn close(&self, code: CloseCode);
     fn pause_stream(&self) -> bool;
     fn resume_stream(&self) -> bool;
     fn shutdown_read(&self) {}
@@ -374,7 +374,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
                 if IS_SSL && code != CloseCode::Normal {
                     t.shutdown_read();
                 }
-                t.close()
+                t.close(code)
             },
         )
     }

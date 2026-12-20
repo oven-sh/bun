@@ -118,6 +118,28 @@ describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
     expect(await outcome(plant(`${directory}`, mistake), env, "--profile", profile, ...flags)).toMatch(finding);
   });
 
+  test("is found by --check, in a barrier for an object of the image", async () => {
+    using directory = tempDir("bun-static-checkers", {
+      "main.mjs": `const holders = Array.from({ length: 64 }, () => ({ list: null, text: "" })), kept = [];
+      function main(count) {
+        for (const holder of holders) holder.list = [count];
+        // A small heap only gets full collections.
+        for (let n = 0; n < count; n++) kept.push([n]);
+        for (let n = 0; n < count; n++) holders[n & 63].text = "n" + kept[n][0];
+        console.log(holders.every(({ list, text }) => +text.slice(1) >= list[0] - 64) ? "right" : "wrong");
+      }
+      main(50_000 * process.argv.length);`,
+    });
+    const exe = `${directory}/main`;
+    async function outcome(cli: string) {
+      const built = await run({}, bunExe(), cli, exe + ".mjs", "-o", exe, "--strict", "--check");
+      return (built.exitCode ? built : await run({}, exe)).text;
+    }
+    expect(await outcome(join(PACKAGE, "cli.ts"))).toBe("right\n");
+    const mistake: Mistake = ["../emit.ts", /isFresh \|\| (?=!this.plan.isTraced)/, "$&!v.type.cls.length || "];
+    expect(await outcome(plant(`${directory}`, mistake))).toContain("a store has no barrier");
+  });
+
   const FILLS = /this.#replace\((this.#op\("Add", this.#field\(o, 12\), this.#op\("ZExt32", offset\)\)), 0, value\);/;
   test.each<[string, RegExp, string]>([
     ["nothing wrong", FILLS, "$&"],

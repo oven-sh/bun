@@ -846,7 +846,8 @@ static void mark_roots(Marker& m) {
   mark_variables(m);
   if (the_bridge) mark_bridge(m);
   if (prebuild && !has_finished) mark_prebuild(m);
-  if (!HAS_PARTS && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
+  // In a young collection of a check, this would hide a missing barrier.
+  if (!HAS_PARTS && !m.is_young() && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
 }
 
 // Collections

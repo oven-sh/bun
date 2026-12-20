@@ -381,13 +381,18 @@ bool replaceOwnProperty(JSGlobalObject* globalObject, JSObject* object, Property
     return true;
 }
 
-void restoreOwnProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue replaced, unsigned replacedAttributes)
+void restoreOwnProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue replaced, unsigned replacedAttributes, JSValue stored)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool isOpaque = isOpaqueProperty(globalObject, object, key);
     RETURN_IF_EXCEPTION(scope, );
     if (isOpaque)
+        return;
+    unsigned attributes = 0;
+    JSValue current = getOwnPropertyStorage(globalObject, object, key, attributes);
+    RETURN_IF_EXCEPTION(scope, );
+    if (current != stored)
         return;
     ThroughLockOfBuiltins throughLock(vm, false);
     scope.release();

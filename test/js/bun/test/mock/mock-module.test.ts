@@ -4013,13 +4013,53 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
           });
           test("an accessor of a built-in object, which is no function of JavaScript", async () => {
             const title = process.title;
-            expect(await patched(process, 6)).toEqual([title, "replaced", title]);
+            await mock.module("./source6", () => process);
+            const named = await import("./named6");
+            mock.module("./named6", () => ({ value: "replaced" }));
+            let original;
+            await mock.module("./named6", async importOriginal => ((original = (await importOriginal()).value), { value: "replaced again" }));
+            expect([original, named.value]).toEqual([title, "replaced again"]);
+            jest.unmock("./named6");
             const { get, set } = Object.getOwnPropertyDescriptor(process, "title");
-            expect([typeof get, typeof set, process.title]).toEqual(["function", "function", title]);
+            expect([named.value, typeof get, typeof set, process.title]).toEqual([title, "function", "function", title]);
           });
         `,
       },
       7,
+    );
+  });
+
+  test("a variable that the patched module exports by itself, and through a mock that reads the namespace object of its module", async () => {
+    await expectFixturesToPass(
+      {
+        "impl.ts": `export const a = "real";`,
+        "wrapper.ts": `export * from "./impl";`,
+        "barrel.ts": `export { a } from "./impl"; export { a as b } from "./wrapper";`,
+        "variable.test.ts": `
+          import { expect, jest, mock, test, vi } from "bun:test";
+          test("has its value back when the mock ends", async () => {
+            const impl = await import("./impl");
+            await mock.module("./wrapper", () => impl);
+            const barrel = await import("./barrel");
+            const original = async () => ({ ...(await vi.importActual("./barrel")) });
+            const ended = () => (jest.unmock("./barrel"), [impl.a, barrel.a, barrel.b]);
+            // Both names in one mock: the last one is stored.
+            for (const [both, stored] of [[{ a: "A", b: "B" }, "B"], [{ b: "B", a: "A" }, "A"]]) {
+              mock.module("./barrel", () => both);
+              expect([impl.a, await original()]).toEqual([stored, { a: "real", b: "real" }]);
+              expect(ended()).toEqual(["real", "real", "real"]);
+            }
+            // One name in the first mock, and the other or both in the second.
+            for (const [first, second] of [[{ a: "A" }, { a: "A2", b: "B2" }], [{ b: "B" }, { a: "A2", b: "B2" }], [{ a: "A" }, { b: "B2" }]]) {
+              mock.module("./barrel", () => first);
+              mock.module("./barrel", () => second);
+              expect([impl.a, await original()]).toEqual(["B2", { a: "real", b: "real" }]);
+              expect(ended()).toEqual(["real", "real", "real"]);
+            }
+          });
+        `,
+      },
+      1,
     );
   });
 
@@ -4182,6 +4222,30 @@ describe.concurrent("a mock of a loaded module that re-exports from a mocked mod
             expect([renamed.renamed(), returned.value === spy, Object.keys(returned)]).toEqual(["spied", true, ["value"]]);
             spy.mockRestore();
             expect([renamed.renamed(), Object.keys(returned)]).toEqual(["mocked source", ["value"]]);
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test("a spy that was laid before the patch and ends before it is not put back by the end of the patch", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "spy.test.ts": `
+          import { expect, jest, mock, spyOn, test } from "bun:test";
+          test("and the object of the source has its function", async () => {
+            const fn = () => "mocked source";
+            const returned = { value: fn };
+            mock.module("./source", () => returned);
+            const named = await import("./named");
+            const spy = spyOn(named, "value");
+            mock.module("./named", () => ({ value: () => "replaced" }));
+            expect(named.value()).toBe("replaced");
+            mock.restore();
+            jest.unmock("./named");
+            expect([named.value(), returned.value === fn, spy.mock.calls.length]).toEqual(["mocked source", true, 0]);
           });
         `,
       },

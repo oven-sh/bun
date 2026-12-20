@@ -114,6 +114,7 @@ test/js/bun/test/mock/mock-module.test.ts: a module that is linked, but not eval
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a default import that a Jest mock answers with its object
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a name that has no value yet, of the module whose namespace object the factory returned
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a source that is mocked again keeps its new values when the patch ends
+test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > a spy that was laid before the patch and ends before it is not put back by the end of the patch
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > importOriginal() has the values of the mock, before and after a patch
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > jest.resetModules() leaves the patch to its end
 test/js/bun/test/mock/mock-module.test.ts: a mock of a loaded module that re-exports from a mocked module > replaces a name of a chain of export * from, and its end puts the value of the mock back

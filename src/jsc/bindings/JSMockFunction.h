@@ -25,7 +25,8 @@ JSC::JSValue mockObject(Zig::GlobalObject*, JSC::JSValue exports, bool spy, bool
 // takes to put it back: the value, the cell of an accessor, or empty if there was no own property.
 // Runs no JavaScript. Returns false, and stores nothing, for a property that only JavaScript can store: one of a Proxy, for one.
 bool replaceOwnProperty(JSC::JSGlobalObject*, JSC::JSObject*, JSC::PropertyName, JSC::JSValue, JSC::JSValue& replaced, unsigned& replacedAttributes);
-void restoreOwnProperty(JSC::JSGlobalObject*, JSC::JSObject*, JSC::PropertyName, JSC::JSValue replaced, unsigned replacedAttributes);
+// Does nothing if the property no longer is `stored`, the value that replaceOwnProperty() put there: what has written it since puts back its own.
+void restoreOwnProperty(JSC::JSGlobalObject*, JSC::JSObject*, JSC::PropertyName, JSC::JSValue replaced, unsigned replacedAttributes, JSC::JSValue stored);
 
 // For `vi.dynamicImportSettled()`. `import` is the module loader's own promise for an `import()`, not the one script gets.
 // `key` is null unless there are module mocks.

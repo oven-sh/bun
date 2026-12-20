@@ -45,6 +45,7 @@ const cases = [
   "an upload is cancelled before its Thread ends, though the response is dropped meanwhile",
   "an S3 download fails before its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
+  "a resolver keeps its settings after its Thread has ended",
   "Threads that have used a signal leave nothing behind",
   "a collected channel keeps its own Thread alive, and no other",
   "VMs are destroyed while their Threads have timers",

@@ -806,6 +806,12 @@ impl Resolver {
     ) -> bun_jsc::virtual_machine::SweepResult {
         use bun_jsc::virtual_machine::SweepResult;
         let client = self.client.take();
+        if let Some(client) = &client
+            && self.vm.is_js_thread()
+            && self.made_in.is_some()
+        {
+            self.settings_for_heir.set(Some(client.settings()));
+        }
         self.realm_servers.set(None);
         let result = if client.is_some() {
             SweepResult::Stopped
@@ -1824,6 +1830,8 @@ pub(crate) struct Resolver {
     made_in: Option<bun_jsc::ContextId>,
     /// The `RealmState::dns_servers` that the default resolver of a thread has applied.
     realm_servers: Cell<Option<bun_jsc::realm_state::DnsServers>>,
+    /// The client closes when its Thread ends.
+    settings_for_heir: Cell<Option<bun_dns_client::Settings>>,
     pub(crate) vm: bun_ptr::BackRef<VirtualMachine>, // JSC_BORROW (BACKREF — VirtualMachine outlives the resolver; read-only after init)
     options: bun_dns_client::Options,
 
@@ -1976,6 +1984,7 @@ impl Resolver {
             client: JsCell::new(None),
             made_in,
             realm_servers: Cell::new(None),
+            settings_for_heir: Cell::new(None),
             vm: bun_ptr::BackRef::new(vm),
             options,
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DNSResolver),
@@ -2095,7 +2104,11 @@ impl Resolver {
         };
         // SAFETY: it stays in its box, and the handle is disarmed when it drops.
         unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ptr(), context) };
-        Client::new(Os::new(PollOwner(self.as_ptr())), self.options)
+        let mut client = Client::new(Os::new(PollOwner(self.as_ptr())), self.options);
+        if let Some(settings) = self.settings_for_heir.take() {
+            client.restore(settings);
+        }
+        client
     }
 
     // ───────────── poll callbacks ─────────────

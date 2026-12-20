@@ -23,7 +23,7 @@ mod sort;
 mod system;
 mod transport;
 
-pub use client::{Answer, Answers, Client, Options, Reply};
+pub use client::{Answer, Answers, Client, Options, Reply, Settings};
 pub use config::Config;
 pub use error::Error;
 pub use lookup::Family;

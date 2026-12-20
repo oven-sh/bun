@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import assert from "node:assert";
 import { spawn } from "node:child_process";
 import dgram from "node:dgram";
+import dns from "node:dns";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -783,6 +784,31 @@ const cases = {
     Atomics.store(state, "isDone", 1);
     Atomics.notify(state, "isDone");
     while (!state.wasCalled) await Bun.sleep(1);
+  },
+
+  async "a resolver keeps its settings after its Thread has ended"() {
+    const answerNotFound = (socket, query, port, address) => {
+      query.writeUInt16BE(0x8183, 2);
+      socket.send(query, port, address);
+    };
+    const bind = data => Bun.udpSocket({ hostname: "127.0.0.1", socket: { data, error: ignore } });
+    const sockets = await Promise.all([ignore, answerNotFound].map(bind));
+    const servers = sockets.map(socket => `127.0.0.1:${socket.port}`);
+    const response = await onThread(async () => {
+      const resolver = new dns.promises.Resolver({ timeout: 250 });
+      resolver.setServers(servers);
+      await assert.rejects(resolver.resolve4("a.test"), { code: "ENOTFOUND" });
+      // No socket can be bound to it.
+      resolver.setLocalAddress("192.0.2.1");
+      const pull = async controller => {
+        assert.deepStrictEqual(resolver.getServers(), servers);
+        await assert.rejects(resolver.resolve4("b.test"), { code: "ECONNREFUSED" });
+        controller.close();
+      };
+      return new Response(new ReadableStream({ pull }, { highWaterMark: 0 }));
+    });
+    await response.text();
+    for (const socket of sockets) socket.close();
   },
 
   async "Threads that have used a signal leave nothing behind"() {

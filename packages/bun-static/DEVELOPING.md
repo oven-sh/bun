@@ -105,6 +105,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test/fuzzers/annotations.ts 1 3`                                  | Declared structs, with annotations that are often false                         | Five minutes           |
 | `bun test/fuzzers/builtins/meddle.ts 0 150`                            | Callbacks and conversions that change what a built-in works on                  | 4 minutes              |
 | `bun test/scaling.ts`                                                  | Whether each phase of a build in parts grows with the program, and no faster    | 7 minutes              |
+| `bun test/fuzz-forecasts.ts 0 3`                                       | Random programs that break what is predicted of them                            | A minute for each seed |
 | `bun test/fuzz-structs.ts 0 3`                                         | Random classes whose instances and prototypes change after the profile          | A minute for each seed |
 | `bun test/fuzz-records.ts 0 3`                                         | Random moves, borrows and leaks of objects that may be embedded                 | A minute for each seed |
 | `bun test/fuzz-layouts.ts 0 3`                                         | Random literals, classes and accesses, on objects that the profile has not seen | A minute for each seed |
@@ -181,6 +182,8 @@ Half of that code also tests each proven type, and that no exception is left pen
 `bun test/chaos.ts program.js 0 6 --sealed` tries six seeds on one program, and bisects a difference to a function.
 
 `BUN_STATIC_FICKLE=1` keeps the profile, and lets the check of a fast path fail at random as the program runs. So a workload meets the slow paths that other input would.
+
+`BUN_STATIC_SCRAMBLE=<seed>:<n>` during a build without a profile falsifies one in `n` predictions (`src/parts/forecast/scramble.ts`). It works with any test or fuzzer.
 
 `BUN_STATIC_FREQUENT_LEAD=0` gives each call that may have a lead its longest one, and `2` makes them vary, also in a small program.
 `SURPRISES=1 bun test/fuzzers/proofs/run.ts 2 1` puts each kind of effect in front of each kind of check, and then changes the input. With `ESCAPES=1`, an object only escapes on a way that the profile has hardly seen.

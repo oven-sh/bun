@@ -166,6 +166,8 @@ export class OpenEmitter extends Emitter {
   /** Fast paths are calls too. That is for exceptions, and in a large program for all but short loops. */
   #isCompact = false;
   #hot = new Set<Block>();
+  /** What such loops call, in any function. */
+  #repeated = new Set<Instance>();
   #heat: ReturnType<typeof guessHeat>;
   /** The message of the check in front of the current instruction, which is left to its slow path. */
   #message = 0;
@@ -194,6 +196,12 @@ export class OpenEmitter extends Emitter {
     const own = this.inference.entries.values().filter(f => !f.fn.prelude);
     return { first: [...ENTRIES, ...own.map(nameOf)], last };
   }
+  /** The names of those that no short loop calls, directly or through one other. */
+  protected idleProcedures() {
+    const behind = [...this.#repeated].flatMap(f => f.instrs().flatMap(targets));
+    const busy = this.#repeated.union(this.#heat.likely.intersection(new Set(behind)));
+    return new Set(this.plan.instances.filter(f => !busy.has(f)).map(nameOf));
+  }
   protected override function(f: Instance): Procedure {
     this.#exits.clear();
     this.#hot.clear();
@@ -204,6 +212,7 @@ export class OpenEmitter extends Emitter {
       return body.size ? body : [];
     });
     for (const body of this.#loops) if (body.size <= HOT_BLOCKS) for (const b of body) this.#hot.add(b);
+    for (const b of this.#hot) for (const i of b.instrs) for (const target of targets(i)) this.#repeated.add(target);
     const made = super.function(f);
     this.#isCompact = false;
     // Only a guessed call names an entry.

@@ -46,6 +46,7 @@ import {
   type Block,
   type Flow,
 } from "./flow";
+import type { Forecast } from "./forecast";
 import {
   FOR_SINKS,
   IS_UNSEALED,
@@ -58,6 +59,7 @@ import {
 } from "./futures";
 import { ANY_NUMBER, Hints, REFERENCE, type Hunch } from "./graph";
 import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
+import { GRADE } from "./heat";
 import { replacesWith, spreadOf, testOf } from "./idioms";
 import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
 import type { IrInstr } from "./ir";
@@ -96,6 +98,7 @@ import {
   runsNoCode,
   SMALL as SPECIAL,
 } from "./proven";
+import { linksOf, type Roster } from "./rosters";
 import { fieldsOf, findScalars, isCopy, isLiteral, keyReadBy, keysOf, returnsLiteral, type Key } from "./scalars";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
@@ -140,6 +143,8 @@ export interface Surroundings {
   /** An id is too long for the back end. */
   numberOf(id: number): number;
   profile?: Profile;
+  /** What stands in for the facts of a profile. */
+  forecast?: Forecast;
   /** If it is short. */
   otherFunction(id: number): Flow | undefined;
   /** Only without a profile. */
@@ -158,8 +163,10 @@ export interface Surroundings {
   /** The id of a copy that makes its result in the region, or the same one. */
   variantOf(id: number, depth: Depth): number;
   viewsNear(position: number): Views;
-  /** Without a profile, whether all of it is taken to be hot. */
+  /** Without a profile, whether it is taken to be hot. */
   isHot: boolean;
+  /** Which of its blocks are, if not all. See heat.ts. */
+  grades?: Uint8Array;
   /** Count how often each block runs. */
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
@@ -209,6 +216,7 @@ interface Body {
     rep: Rep;
     taker: Taker;
     isInLoop: boolean;
+    grade: number;
   };
 }
 /** What gets the result of an inlined function. */
@@ -291,6 +299,7 @@ const VIEWS = table(
     "28 w 2 ZExt32, 29 f 2, 30 d 3, 31 Load8Z 0 ZExt32",
 );
 const [FIRST_VIEW, CLAMPED, BUFFER] = [22, 24, 31];
+const tagOf = (view: number) => (((FIRST_VIEW + view) | 8) === BUFFER ? BUFFER : FIRST_VIEW + view);
 /** Without a profile, the kinds of arrays that one access has ways for, and the ways of all accesses in a function. */
 const [MAX_TAGS, MAX_WAYS] = [6, 256];
 /** The functions of Math that are one operation. */
@@ -345,7 +354,7 @@ const KEEP_LAYOUTS = new Set(
 const stubsLike = (pattern: RegExp) => new Set([...STUBS].flatMap(([name, { id }]) => (pattern.test(name) ? id : [])));
 /** They check the stack before they run code of the program. */
 const CHECKING_STUBS = stubsLike(
-  /^((call|invoke)\d|overflow|check_stack|walk_item|(all_)?(owned_)?sealed_(?!.*(sort|replace|each|reduce|computed)).*)$/i,
+  /^((call|invoke|invoke_unlisted)\d|overflow|check_stack|walk_item|(all_)?(owned_)?sealed_(?!.*(sort|replace|each|reduce|computed)).*)$/i,
 );
 /** Only these also stop it for node:vm, or run none. */
 const STOPPING_STUBS = stubsLike(/^(overflow|check_stack|walk_item)$/);
@@ -448,7 +457,7 @@ export class PartEmitter {
   #notTaken = 0;
   /** The last instruction that fills a cache, or whose check the profile has seen fail. */
   #mayFail?: RegInstr;
-  /** No run has repeated any of it. Only such a function has leads: what a busy one has not done yet, it may do very often for another input. */
+  /** No run has repeated any of it, or so it is guessed. With a profile, only such a function has leads: what a busy one has not done yet, it may do very often for another input. */
   #runsSeldom = false;
   #scratch = 0;
   #framedBytes = 0;
@@ -471,7 +480,9 @@ export class PartEmitter {
     this.#isWeighed = !!this.#body.counts?.[entry.id];
     const repeats = ({ id, instrs }: Block) =>
       this.#body.counts?.[id]! > 1 || instrs.some(i => i.op === "call" && i.x.known?.id === flow.code.id);
-    this.#runsSeldom = !!around.profile && !around.without.includes("leads") && !blocks.some(repeats);
+    this.#runsSeldom =
+      !around.without.includes("leads") &&
+      (around.profile ? !blocks.some(repeats) : !!around.grades?.every(grade => grade === GRADE.idle));
     this.lines.push("Block 0", "Parameters i i i i i i", "Const i 0");
     this.#parameters = [0, 1, 2, 3, 4, 5].map(n => this.#line(`Get i ${n}`));
     [this.#block, this.#instr] = [entry, entry.instrs[0]];
@@ -528,7 +539,8 @@ export class PartEmitter {
       (4 * this.#warmLines > this.lines.length || this.#hints.hunches.size + this.#hints.rounds.size > 0) &&
       !this.around.without.includes("versions");
     const comparer = RECHECK ? `Invoke i ${STUBS.get("doubt_same")!.id} ${this.notes.length - 1}` : undefined;
-    return pays ? optimize(this.lines, KEEP_LAYOUTS, BUDGETS[+this.#hasHot], comparer, this.#hints) : this.lines;
+    const isBusy = this.#hasHot && this.flow.blocks.some(b => this.#isBusy(b));
+    return pays ? optimize(this.lines, KEEP_LAYOUTS, BUDGETS[+isBusy], comparer, this.#hints) : this.lines;
   }
   get flow() {
     return this.#body.flow;
@@ -541,6 +553,36 @@ export class PartEmitter {
   }
   get #isWarm() {
     return this.#isHot || this.#count >= WARM;
+  }
+  get #grade() {
+    return this.#gradeOf(this.#block);
+  }
+  /** What is inlined has that of its call. */
+  #gradeOf(b: Block) {
+    return this.#body.call?.grade ?? this.around.grades?.[b.id] ?? GRADE.busy;
+  }
+  /** Of a hot block, whether it is worth many bytes to save a little. Code that mostly computes gains more than a little. */
+  #isBusy(b: Block) {
+    return this.#gradeOf(b) === GRADE.busy || !!b.isTight || !!this.#usesIn(b)?.dense.has(b);
+  }
+  /** Whether a call from here may have a lead. */
+  get #isSeldom() {
+    if (this.#rarely && this.around.grades) return true;
+    return (this.#runsSeldom || this.#grade === GRADE.idle) && !this.#isHot && !this.#block.inShortLoop;
+  }
+  /** Whether the block has run so often, or without a profile is taken to. */
+  #reaches(count: number) {
+    return this.around.profile ? this.#count >= count : this.#isWarm;
+  }
+  /** What the profile has seen there, or else what is predicted. */
+  #factsOf(i: RegInstr, key: string | typeof CALLEE): Facts | undefined {
+    const { profile, forecast } = this.around;
+    if (profile) return this.#count ? profile.factsOf(i, key) : undefined;
+    return this.#isWarm ? forecast?.factsOf(this.flow, i, key) : undefined;
+  }
+  /** In a loop, a wrong kind of value must not cost a call in each round. So the fast paths for the others stay. */
+  get #hedges() {
+    return !!this.around.forecast && this.#isInLoop;
   }
   get #isInLoop() {
     return !!this.#block.inShortLoop || !!this.#body.call?.isInLoop;
@@ -570,6 +612,7 @@ export class PartEmitter {
   }
   #heat(b: Block, isTight = b.isTight) {
     const [isHot, records, counts] = [this.around.isHot, this.around.records, this.#body.counts];
+    if (this.#gradeOf(b) < GRADE.hot) return false;
     if (isTight && !records && !this.around.without.includes("loops")) return true;
     // A loop may run far longer on another input.
     return (
@@ -588,12 +631,16 @@ export class PartEmitter {
     if (call && !labels.has(b.scan?.blocks[0] ?? b)) return;
     const [scan, first] = [b.scan, this.lines.length];
     const isVersioned =
-      !!scan && !this.around.records && !this.around.without.includes("loops") && !this.#roundsOf(scan.blocks[0]);
+      !!scan &&
+      !this.around.records &&
+      !this.around.without.includes("loops") &&
+      this.#gradeOf(scan.blocks[0]) >= GRADE.hot &&
+      !this.#roundsOf(scan.blocks[0]);
     if (!isVersioned && call && !labels.has(b)) return;
     if (!isVersioned || scan.blocks[0].isRemoved) this.#emitInstructions(b, this.#heat(b));
     else if (b === scan.blocks[0]) this.#emitScan(scan);
     if (this.#usesIn(b)?.dense.has(b)) this.#hints.dense.push([first, this.lines.length]);
-    if (!this.#body.call && (this.#count >= WARM || b.isTight || this.around.isHot))
+    if (!this.#body.call && (this.#count >= WARM || b.isTight || (this.around.isHot && this.#gradeOf(b) >= GRADE.hot)))
       this.#warmLines += (this.lines.length - first) * (this.#heat(b) ? 4 : 1);
   }
   /** Once for counters that start as integers, and once as any other loop. */
@@ -1070,7 +1117,7 @@ export class PartEmitter {
     first: (need: (condition: Line) => void) => Line | void,
     second: () => Line | void,
     isRare = true,
-    isFickle = FICKLE && isRare && !!this.#count,
+    isFickle = FICKLE && isRare && this.#reaches(1),
   ): Line {
     let other = 0;
     const need = (condition: Line) => {
@@ -1163,8 +1210,7 @@ export class PartEmitter {
     const handler = throws && this.#handler;
     const next = handler ? this.#nextBlock++ : 0;
     this.frames.push(throws ? this.#frames : this.frames[0]);
-    const isSeldom = this.#runsSeldom && !this.#isHot && !this.#block.inShortLoop;
-    this.calls.push(2 * (this.#group + (this.#notTaken && NOT_TAKEN) + (isSeldom ? SELDOM : 0)) + +throws);
+    this.calls.push(2 * (this.#group + (this.#notTaken && NOT_TAKEN) + (this.#isSeldom ? SELDOM : 0)) + +throws);
     const result = this.#line(
       `Invoke i ${this.around.numberOf(id)} ${this.notes.push(throws ? this.#instr.node : undefined) - 1} ${next} ${handler ? -handler : 0}${operands}`,
     );
@@ -1309,7 +1355,10 @@ export class PartEmitter {
     const facts = this.#count && this.around.profile!.factsOf(this.#instr, key);
     if (!facts || commonKinds(facts.kinds) !== commonKinds(facts.kinds, 16)) this.#mayFail = this.#instr;
     const possible = v.known ? provenKinds(v.known) : 255;
-    const seen = (facts ? commonKinds(facts.kinds) & possible : 0) || (possible === 255 ? 0 : possible);
+    const usual = facts
+      ? commonKinds(facts.kinds)
+      : this.#isWarm && this.around.forecast?.kindsOf(this.flow, this.#instr, r, this.#hedges);
+    const seen = (usual || 0) & possible || (possible === 255 ? 0 : possible);
     return seen ? { ...v, seen } : v;
   }
   #operands(i: RegInstr) {
@@ -1350,7 +1399,8 @@ export class PartEmitter {
     v.unmade?.fill();
     const { line, constant: x } = v;
     if (line === undefined) {
-      if (rep === "B") return this.#word(+x);
+      // It is no boolean if a callee has been guessed that is proven not to be called.
+      if (rep === "B") return this.#word(+!!x);
       if (rep === "D") return this.#line(`Const d ${bitsOf(typeof x === "number" ? x : NaN)}`);
       // As for DToI, the caller has to test whether that is the same number.
       if (typeof x === "number" && rep === "I" && !(Number.isInteger(x) && Math.abs(x) < 2 ** 63)) return this.#int(0);
@@ -1470,7 +1520,7 @@ export class PartEmitter {
       return this.#choose("w", this.#below(line, 3), () => this.#word(0), rest, 1 - share);
     }
     if (!this.#isWarm) return this.#test("truthy", line);
-    if (!this.#isHot)
+    if (!this.#isHot || !this.#isBusy(this.#block))
       return this.#and(this.#not(this.#below(line, 3)), () =>
         this.#or(this.#is(line, 3), () => this.#test("truthy", line)),
       );
@@ -1831,18 +1881,22 @@ export class PartEmitter {
     return this.#address(`S${name}`);
   }
   /** The method or the getter of a struct, or undefined for a key that it lacks. */
-  #inherited(object: Value, key: string, { shape, claims, callee = 0, kinds }: Facts, need: Need): Value {
+  #inherited(object: Value, key: string, { shape, claims, callee = 0, kinds, roster }: Facts, need: Need): Value {
     const kind = claims! & CLAIMS_ABOVE;
     const id = kind !== CLAIMS_NOTHING_ABOVE && callee >= FIRST_FUNCTION && !(kinds & FINDS_CLOSURE) ? callee : 0;
-    this.#needShape(object, this.#shape(shape, ABSENT, kind, key, id), need);
+    if (roster) this.#needListed(object, roster, need);
+    else this.#needShape(object, this.#shape(shape, ABSENT, kind, key, id), need);
     if (kind === CLAIMS_NOTHING_ABOVE) return UNDEFINED;
     if (id) return (this.#link(`f${id}`), { type: OBJECT, rep: "V", constant: new Link(`f${id}`) });
-    const line = this.#load(this.#address(claimOf(shape, ABSENT, kind | CLAIMS_ANSWER, key)), 0);
+    const line = this.#load(
+      this.#address(roster ? `R${roster}` : claimOf(shape, ABSENT, kind | CLAIMS_ANSWER, key)),
+      0,
+    );
     return (this.claims?.framed.set(line, TAG.function), { type: OBJECT, rep: "V", line });
   }
-  #callInherited(f: Value, { callee = 0 }: Facts, self: Value, args: Value[], need: Need) {
+  #callInherited(f: Value, { callee = 0, roster }: Facts, self: Value, args: Value[], need: Need) {
     const id = callee >= FIRST_FUNCTION ? callee : 0;
-    if (id && f.line) need(this.#hasWord(f.line, 20, this.#address(`i${id}`)));
+    if (id && f.line && !roster) need(this.#hasWord(f.line, 20, this.#address(`i${id}`)));
     const flow = id && this.#inlinable(id);
     if (!this.#checksStack && (!flow || makesCalls(flow.blocks))) need(this.#not(this.#isStackLow()));
     return flow ? this.#as(this.#inline(flow, [f, self, ...args]), "V") : this.#enter(id, f, self, args);
@@ -1871,7 +1925,7 @@ export class PartEmitter {
         .slice(instrs.indexOf(i), n + 1)
         .every(({ fact, guards }) => fact?.isReached !== false && !guards?.isUnreached);
     const key = goesOn && this.flow.constants[next.args[1]] && nameIn(this.#contents(next.args[1]));
-    const then = key && this.around.profile!.factsOf(next, key);
+    const then = key && this.#factsOf(next, key);
     if (
       then &&
       then.shape === nameAfter(facts.shape, [args[1].constant, 0]) &&
@@ -1925,6 +1979,17 @@ export class PartEmitter {
     this.#needReference(v, need);
     need(this.#op("Equal", this.#load(this.#as(v, "V"), 4, "w", LAYOUTS), this.#op("Trunc", shape)));
   }
+  #needListed(v: Value, roster: Roster, need: Need) {
+    const { keys, code } = linksOf(roster);
+    for (const link of keys.map(linkOf).concat(code ?? [])) this.#link(link);
+    const [shape, row] = this.#rowOf(v, need);
+    const entry = this.#load(this.#op("Add", row, this.#address(`Q${roster}`)), 0, "w", LAYOUTS);
+    need(this.#op("Equal", shape, entry));
+  }
+  /** The slow way of a read or a store whose shape is not as expected. */
+  #missed(verb: string, { roster }: Facts, ...args: Operand[]) {
+    return roster ? this.#stub(`${verb}_unlisted`, ...args, this.#address(`R${roster}`)) : this.#stub(verb, ...args);
+  }
   /** If they are inside the object, a value need not wait for their address. */
   #slots(o: Line, facts: Facts, need: Need) {
     if (facts.claims! & CLAIMS_INSIDE) return this.#op("Add", o, this.#int(20));
@@ -1958,7 +2023,7 @@ export class PartEmitter {
     }
     if (facts.claims! & CLAIMS_ABOVE) {
       if (
-        this.#count < WARM ||
+        !this.#reaches(WARM) ||
         key.startsWith(HIDDEN) ||
         (asks && (facts.claims! & CLAIMS_ABOVE) !== CLAIMS_NOTHING_ABOVE)
       )
@@ -1969,12 +2034,19 @@ export class PartEmitter {
           ? this.#callInherited(f, facts, object, [], need)
           : this.#as(f, "V");
       };
-      return this.#either("i", quickly, () => this.#stub(verb, o, index));
+      return this.#either("i", quickly, () => this.#missed(verb, facts, o, index));
+    }
+    if (facts.roster) {
+      const quickly = (need: Need) => {
+        this.#needListed(object, facts.roster!, need);
+        return this.#load(this.#slots(o, facts, need), 8 * slot);
+      };
+      return this.#either("i", quickly, () => this.#missed(verb, facts, o, index));
     }
     if (slot < 0 || !whereabouts || (lacks && !mayLack)) return;
     if (facts.shape) {
       const shape = this.#shape(facts.shape, slot, facts.claims!, key);
-      if (this.#count < WARM)
+      if (!this.#reaches(WARM))
         return lacks
           ? this.#stub("get_absent", o, index, shape)
           : this.#stub("get_slot", o, index, shape, this.#int(slot));
@@ -1988,7 +2060,7 @@ export class PartEmitter {
       };
       return this.#either("i", quickly, () => this.#stub(verb, o, index));
     }
-    if (this.#count < COLUMNED) return;
+    if (!this.#reaches(COLUMNED) || !(object.type & OBJECT)) return;
     const column = this.#address(`K${key}`);
     const quickly = (need: Need) => {
       const position = this.#positionIn(column, object, need);
@@ -2009,19 +2081,23 @@ export class PartEmitter {
     };
     return this.#either("i", quickly, () => this.#stub(`${verb}_column`, o, index, column));
   }
-  #positionIn(column: Line, object: Value, need: Need) {
+  /** Its shape, and where a column or a roster has the entry for that. */
+  #rowOf(object: Value, need: Need) {
     const shape = (this.#needReference(object, need), this.#load(this.#as(object, "V"), 4, "w", LAYOUTS));
-    const row = this.#op("ZExt32", this.#op("BitAnd", shape, this.#word(4 * RUNTIME.COLUMN - 4)));
+    return [shape, this.#op("ZExt32", this.#op("BitAnd", shape, this.#word(4 * RUNTIME.COLUMN - 4)))];
+  }
+  #positionIn(column: Line, object: Value, need: Need) {
+    const [shape, row] = this.#rowOf(object, need);
     return this.#op("BitXor", this.#load(this.#op("Add", row, column), 0, "w"), shape);
   }
-  /** Returns whether the profile knows the shape. */
+  /** Returns whether a shape is expected. */
   #setByLayout(i: RegInstr, object: Value, index: Value, v: Value, verb: string) {
     const key: string = index.constant;
-    const facts = this.#count ? this.around.profile?.factsOf(i, key) : undefined;
+    const facts = this.#factsOf(i, key);
     if (facts?.changes! > 1 || facts?.slot! >= ABSENT) this.#mayFail = i;
     // Closures share the slots of these.
     if (
-      !facts?.shape ||
+      !(facts?.shape || facts?.roster) ||
       facts.slot < 0 ||
       !key ||
       (!(facts.claims! & CLAIMS_INSIDE) && /^(length|name|prototype)$/.test(key))
@@ -2035,15 +2111,16 @@ export class PartEmitter {
       const next = this.#shape(nameAfter(facts.shape, [key, 0]), slot - ABSENT, CLAIMS_WRITES, key);
       return (this.#stub("extend", o, index, v, next, this.#int(slot - RUNTIME.ABSENT)), true);
     }
-    const shape = this.#shape(facts.shape, slot, CLAIMS_WRITES | (facts.claims! & CLAIMS_INSIDE), key);
+    if (this.#hedges && this.#mayLink(i, this.#block.instrs.indexOf(i), v)) return false;
+    const shape = facts.shape && this.#shape(facts.shape, slot, CLAIMS_WRITES | (facts.claims! & CLAIMS_INSIDE), key);
     if (!this.#isWarm && verb === "set") return (this.#stub("set_slot", o, index, v, shape, this.#int(slot)), true);
     const quickly = (need: (condition: Line) => void) => {
-      this.#needShape(object, shape, need);
+      facts.roster ? this.#needListed(object, facts.roster, need) : this.#needShape(object, shape, need);
       facts.claims! & CLAIMS_INSIDE
         ? this.#replace(o, 20 + 8 * slot, v)
         : this.#replace(this.#field(o, 12, LAYOUTS), 8 * slot, v);
     };
-    return (this.#either("v", quickly, () => this.#stub(verb, o, index, v)), true);
+    return (this.#either("v", quickly, () => this.#missed(verb, facts, o, index, v)), true);
   }
   #index(list: Line, index: Value, need: (condition: Line) => void) {
     const isInteger = within(index.type, INTEGER);
@@ -2095,7 +2172,7 @@ export class PartEmitter {
     return this.#either("i", quickly, () => this.#stub("get_builtin", o, cell));
   }
   #varies(facts: Facts) {
-    const counts = this.around.profile!.countsOf(idOf(this.flow.lowering.fn), this.flow.blocks.length);
+    const counts = this.around.profile?.countsOf(idOf(this.flow.lowering.fn), this.flow.blocks.length);
     return facts.changes > (counts?.[this.#block.id] ?? 0) / 20;
   }
   #bySite(object: Value, site: Line, body: number, need: (condition: Line) => void) {
@@ -2165,7 +2242,6 @@ export class PartEmitter {
     const numbers = this.#usesIn(this.#block);
     if (!numbers) return;
     const isIndex = within(index.type, NUMBER) || numbers.isNumber(i.args[1]);
-    const tagOf = (kind: number) => (((FIRST_VIEW + kind) | 8) === BUFFER ? BUFFER : FIRST_VIEW + kind);
     const name = numbers.isOther(r) || !numbers.views.named.size ? "" : (nameOfArray(i.node) ?? "");
     const named = Array.from(numbers.views.named.get(name) ?? [], tagOf);
     const isOfView = numbers.views.kinds.length > 0 && (numbers.isNumber(r) || within(this.flow.types[r], NUMBER));
@@ -2180,6 +2256,16 @@ export class PartEmitter {
     const tags = [...new Set([TAG.array, ...views, ...(hasBytes ? [BUFFER] : [])])].slice(0, most);
     const first = named[0] ?? (isOfView && tags.includes(BUFFER) ? BUFFER : TAG.array);
     return [...new Set([first, TAG.array, ...tags])];
+  }
+  /** The tags that are predicted, if any, and the others that its slow path has ways for. */
+  #forecastTags(i: RegInstr, r: Reg, index: Value) {
+    const { isArray, views = [] } = this.around.forecast?.listsOf(this.flow, i) ?? {};
+    const first = [...(isArray ? [TAG.array] : []), ...views.map(tagOf)].slice(0, MAX_TAGS);
+    const likely = first.length && this.#hedges ? (this.#likelyTags(i, r, index) ?? [TAG.array]) : [];
+    const others = likely.filter(tag => !first.includes(tag));
+    // Much of what takes an array also takes bytes from somewhere else.
+    if (isArray && this.#hedges) return [views.length ? [...first, ...others].slice(0, MAX_TAGS) : [], []];
+    return [first, others];
   }
   #asIndex(i: RegInstr, index: Value) {
     return index.rep !== "I" && this.#numbers?.isInteger(i.args[1]) ? this.#hunch(index, INDEX) : index;
@@ -2225,11 +2311,11 @@ export class PartEmitter {
   #setComputed(i: RegInstr, object: Value, index: Value, v: Value, verb: string) {
     const slowly = () => this.#stub(`${verb}_computed`, object, index, v);
     if (!this.#isWarm || !(index.type & NUMBER)) return slowly();
-    const facts = this.around.profile?.factsOf(i, "");
+    const facts = this.#factsOf(i, "");
     const guessed = () => this.#likelyTags(i, i.args[2], index) ?? (this.#block.isTight ? [TAG.array, BUFFER] : []);
-    const tags = (facts?.position === undefined ? guessed() : [facts.position]).filter(
-      tag => tag === TAG.array || (VIEWS.has(`${tag}`) && v.type & NUMBER),
-    );
+    const fits = (tag: number) => tag === TAG.array || (VIEWS.has(`${tag}`) && v.type & NUMBER);
+    const [first, others] = this.#forecastTags(i, i.args[2], index).map(tags => tags.filter(fits));
+    const tags = first.length ? first : (facts?.position === undefined ? guessed() : [facts.position]).filter(fits);
     if (!tags.length) return slowly();
     if (facts?.kinds) this.#mayFail = i;
     index = this.#asIndex(i, index);
@@ -2239,13 +2325,15 @@ export class PartEmitter {
       if (v.rep !== "V" || !(v.type & NUMBER) || !this.#numbers?.isNumber(i.args[2])) return this.#replace(at, 0, v);
       (need(this.#isNumber(v)), this.#store(this.#as(v, "V"), at, 0, CONTENTS));
     };
-    const quickly = (need: Need) =>
+    const toTags = (tags: number[]) => (need: Need) =>
       this.#byTag("v", object, index, tags, need, (tag, at) =>
         tag === TAG.array ? toList(at, need) : this.#storeToView(tag, at, v, need),
       );
     // It may add an element.
     const mayGrow = facts ? this.#numbers && facts.kinds : this.#numbers?.fills.has(i);
-    this.#either("v", quickly, () => (mayGrow && this.#hints.detours.push(this.#currentLabel), slowly()));
+    const detour = () => mayGrow && this.#hints.detours.push(this.#currentLabel);
+    const otherwise = others.length ? () => this.#either("v", toTags(others), () => (detour(), slowly())) : slowly;
+    this.#either("v", toTags(tags), () => (detour(), otherwise()));
   }
 
   // Facts that are not trusted. See guards.ts.
@@ -2526,7 +2614,7 @@ export class PartEmitter {
     const o = this.#as(object, "V");
     const slowly = () => this.#stub("get_computed", o, index);
     if (!this.#isWarm || !(index.type & NUMBER)) return slowly();
-    const facts = this.around.profile?.factsOf(i, "");
+    const facts = this.#factsOf(i, "");
     const tag = facts?.position;
     if (facts?.kinds) this.#mayFail = i;
     index = this.#asIndex(i, index);
@@ -2552,7 +2640,15 @@ export class PartEmitter {
       );
     };
     const isList = tag === TAG.array || tag === TAG.arguments;
-    if (tag === STRING_TAG) return this.#either("i", ofString, slowly);
+    const tryTags = (tags: number[], otherwise: () => Line) =>
+      tags.length ? this.#either("i", need => ofTags(tags, need), otherwise) : otherwise();
+    if (tag === STRING_TAG) {
+      const others = !this.#hedges ? [] : this.#block.isTight ? [TAG.array, BUFFER] : [TAG.array];
+      const otherwise = () => (others.length && this.#hints.detours.push(this.#currentLabel), tryTags(others, slowly));
+      return this.#either("i", ofString, otherwise);
+    }
+    const [first, others] = this.#forecastTags(i, i.dst, index);
+    if (first.length) return tryTags(first, () => tryTags(others, slowly));
     const tags = VIEWS.has(`${tag}`) ? [tag!] : tag === undefined && this.#likelyTags(i, i.dst, index);
     const mayBeText = tag === undefined && this.#block.isTight && !this.#numbers?.isNumber(i.dst);
     if (tags && tags.some(tag => tag !== TAG.array)) {
@@ -2602,7 +2698,7 @@ export class PartEmitter {
     const [key, o] = [nameIn(index), this.#as(object, "V")];
     if (key === undefined) return this.#getComputed(i, object, index);
     const isNamed = key !== "length";
-    const facts = key && this.#count ? this.around.profile?.factsOf(i, key) : undefined;
+    const facts = key ? this.#factsOf(i, key) : undefined;
     if (!facts || (isNamed ? facts.changes > 1 : facts.kinds & OF_OTHER)) this.#mayFail = i;
     if (key === "lastIndex") return this.#stub("last_index", o, index);
     const inherited = isNamed && facts?.claims! & CLAIMS_ABOVE && this.#getByLayout(object, index, facts!);
@@ -2713,7 +2809,7 @@ export class PartEmitter {
     if (this.#body.slots && (this.#count || !this.around.profile) && isAwaitedMethod(this.flow, this.#block, read))
       return false;
     if (this.#count && typeof onlyFunction(factOf(read).result) === "number") return false;
-    const facts = this.#count ? this.around.profile?.factsOf(read, this.#value(read.args[1]).constant) : undefined;
+    const facts = this.#factsOf(read, this.#value(read.args[1]).constant);
     if ((facts?.claims! & CLAIMS_ABOVE) === CLAIMS_METHOD && !BUILTINS.has(facts!.callee!))
       return this.#isCalledAtOnce(read, position);
     if (this.#isHot) return false;
@@ -3174,6 +3270,7 @@ export class PartEmitter {
       rep: this.#repOf(type),
       taker,
       isInLoop: this.#isInLoop,
+      grade: this.#grade,
     };
     [this.#outerFrames, this.#builtinFrame] = [this.#frames, []];
     const [site, depth] = [this.#owned!, this.#depthOf(idOf(flow.lowering.fn))];
@@ -3250,13 +3347,15 @@ export class PartEmitter {
       );
     if (this.#method) {
       const key = this.#value(this.#method.args[1]);
-      const facts = this.#count >= WARM && this.around.profile!.factsOf(this.#method, key.constant);
+      const facts = this.#reaches(WARM) && this.#factsOf(this.#method, key.constant);
       this.#method = undefined;
       const slowly = () => this.#stub(`invoke${args.length}`, key, self, ...args);
       if (!facts || (facts.claims! & CLAIMS_ABOVE) !== CLAIMS_METHOD) return this.#made(slowly());
       const quickly = (need: Need) =>
         this.#callInherited(this.#inherited(self, key.constant, facts, need), facts, self, args, need);
-      return this.#made(this.#either("i", quickly, slowly));
+      const enrolling = () =>
+        this.#stub(`invoke_unlisted${args.length}`, this.#address(`R${facts.roster}`), self, ...args);
+      return this.#made(this.#either("i", quickly, facts.roster ? enrolling : slowly));
     }
     const f = this.#value(i.args[0]);
     const second = i.op === "new" && !i.x.hasTarget ? f : self;
@@ -3317,7 +3416,7 @@ export class PartEmitter {
       return (this.#announce(args, f), this.#made(this.#make(helper, f, UNDEFINED, ...padded(args))));
     }
     if (this.around.records && !code) this.#stub("noting_callee", f, this.#int(CALLEE));
-    const facts = this.#count && !code ? this.around.profile!.factsOf(i, CALLEE) : undefined;
+    const facts = code ? undefined : this.#factsOf(i, CALLEE);
     if (!this.#isWarm) return this.#made(slowly());
     if (i.op === "new") {
       if (!(facts?.callee! >= FIRST_FUNCTION && this.around.sourceOf(facts!.callee!)?.classNode))
@@ -3692,8 +3791,10 @@ export class PartEmitter {
         return this.#made(this.#make(i.op, this.#int(i.x), "-", ...parameters.slice(2)));
       case "undisturbed":
         return this.#made(this.#not(this.#load(this.#state("list_flags"), 0, "w")), "B");
-      case "target":
-        return this.#made(this.#field(this.#state("call"), 4));
+      case "target": {
+        const target = this.#field(this.#state("call"), 4);
+        return (this.claims?.halves.add(target), this.#made(target));
+      }
 
       case "jmp":
         return void this.#line(`Jump ${this.#label(succs[0])}`);
@@ -3917,7 +4018,7 @@ export class PartEmitter {
         const [first] = i.x.keys;
         if (!this.flow.lowering.fn.classNode || i.x.keys.some(Array.isArray)) return slowly();
         if (this.around.records) this.#stub("noting_fields", a, this.#address(linkOf(first)), shape);
-        const facts = this.#isWarm && this.around.profile?.factsOf(i, first);
+        const facts = this.#isWarm && this.#factsOf(i, first);
         if (!facts || !facts.claims || facts.slot < ABSENT) return slowly();
         return void this.#fill(
           a,
@@ -3976,8 +4077,8 @@ export class PartEmitter {
         );
       }
       case "has": {
-        const key = !i.x && this.#count >= WARM && nameIn(b);
-        const facts = key && key !== "length" && key !== "lastIndex" && this.around.profile!.factsOf(i, key);
+        const key = !i.x && this.#reaches(WARM) && nameIn(b);
+        const facts = key && key !== "length" && key !== "lastIndex" && this.#factsOf(i, key);
         const found = facts && facts.whereabouts && this.#getByLayout(a, b, facts, "has");
         if (found) return this.#made(this.#op("Trunc", found), "B");
       }

@@ -134,14 +134,14 @@ export function countLeads(functions: Translated, leads: Leads) {
 }
 export function assemble(functions: Translated, runs?: Uint8Array, shared?: Leads): Assembled {
   const piecesOf = ({ group, calls }: Procedure, whole: Piece) =>
-    runs && (group !== UNUSED || shared) ? split(whole, note => calls[note] >> 1, runs, MACHINE, shared) : [whole];
+    (runs && group !== UNUSED) || shared ? split(whole, note => calls[note] >> 1, runs, MACHINE, shared) : [whole];
   const [rows, calls, leadOfCall, notes, frames, packed]: number[][] = [[], [], [], [], [], []];
   const [numbers, distinct] = [new Map<number, Map<string, number>>(), [] as Lead[]];
   function numberOf(bytes: string | undefined, callee: number, group: number) {
     if (!bytes) return 0;
     const known = numbers.get(callee) ?? numbers.getOrInsert(callee, new Map());
     const n = known.get(bytes) ?? known.getOrInsert(bytes, distinct.push({ bytes, callee, weight: 0 }));
-    return ((distinct[n - 1].weight += 1 + 64 * runs![group]), n);
+    return ((distinct[n - 1].weight += 1 + 64 * (runs?.[group] ?? 0)), n);
   }
   const codes: Uint8Array[] = [];
   let size = 0;

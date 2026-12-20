@@ -32,9 +32,13 @@ export function structOf(fn: Fn) {
   };
   if (node.body) visit(node.body);
   const [first] = keys;
-  const flags = 256 | (keys.size > 1 && hidesThis(fn) ? RUNTIME.HIDES_THIS : 0);
+  const flags = RUNTIME.INHERITS_ROOM | (keys.size > 1 && hidesThis(fn) ? RUNTIME.HIDES_THIS : 0);
   return (Bun.hash.crc32(`${name} ${first}`) << 10) | flags | Math.min(keys.size + (classNode?.moreFields ?? 0), 240);
 }
+
+/** The same where the room counts the keys of its base classes too. No other constructor is likely to have this name. */
+export const wholeStruct = (id: number, room: number, flags: number) =>
+  ((Bun.hash.crc32(`${id}`) || 1) << 10) | flags | room;
 
 /** The address that each claim stands for, and the table of empty places. */
 export function placeShapes(image: ShapedImage, claims: string[], addressOf: (link: string) => number) {

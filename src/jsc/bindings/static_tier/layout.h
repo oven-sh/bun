@@ -56,7 +56,7 @@ constexpr u64 MAX_ARGUMENTS = 1 << 20;
 // No index up to the first, and no length up to the second, makes an array sparse.
 constexpr u64 MIN_FAR = 1 << 10, MAX_PADDED = 1 << 27;
 // The size of a jump to the runtime, and the numbers of reads, of runs and of hashes that a profile can tell apart.
-constexpr u32 VENEER = 16, FACT_ROWS = 1 << 20, SHAPE_BITS = 11, HIDES_THIS = 512, LANES = 128, MARKS = 1 << 19;
+constexpr u32 VENEER = 16, FACT_ROWS = 1 << 20, SHAPE_BITS = 11, INHERITS_ROOM = 256, HIDES_THIS = 512, LANES = 128, MARKS = 1 << 19;
 // The position of a key that a shape lacks, and the number of entries in a column. See "part_get_column".
 constexpr u32 ABSENT = 255, COLUMN = 2048, COLUMN_ABSENT = 127;
 // Where the header of a packed object has the number of its struct, and whether it has no Body of its own. See declared.h.
@@ -114,6 +114,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
   Y(X, shared_pattern) Y(X, noting_set_computed) Y(X, native_with) Y(X, get_builtin) \
   Y(X, cast) Y(X, doubt_struct) Y(X, doubt_origins) Y(X, doubt_same) Y(X, final) Y(X, packed) Y(X, packed_instance) Y(X, owned_packed) Y(X, owned_packed_instance) Y(X, get_rare) Y(X, put_rare) Y(X, get_declared) Y(X, set_declared) Y(X, offer_declared) Y(X, observed_init) Y(X, observed_this) Y(X, in_own_method) \
+  Y(X, get_unlisted) Y(X, set_unlisted) Y(X, offer_unlisted) Y(X, invoke_unlisted0) Y(X, invoke_unlisted1) Y(X, invoke_unlisted2) Y(X, invoke_unlisted3) Y(X, invoke_unlisted4) \
   Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, get_column_at) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
   Y(X, between_steps) Y(X, count_block) Y(X, count_call) Y(X, initialized) Y(X, noting_reveal) Y(X, noting_value) Y(X, noting_callee) Y(X, noting_made) Y(X, noting_instance_made) Y(X, pack) Y(X, noting_has) Y(X, noting_fields) Y(X, instanceof_builtin) Y(X, has_column) Y(X, walk_item) Y(X, sealed_reduce2) Y(X, flatten) Y(X, escaped) Y(X, list) Y(X, lend_keys) \
   Y(X, native) Y(X, calling_back) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, encode_piece) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, follower) Y(X, arrival) Y(X, stepped) \
@@ -308,7 +309,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
   X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
-  X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) \
+  X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
   X(MIN_FAR) X(MAX_PADDED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.

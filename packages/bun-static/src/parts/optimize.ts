@@ -24,6 +24,8 @@ const MAX_COMPARED = 4000;
 const MAX_SEARCH = 16;
 /** In steps of a search for each line. Every way out of a lane looks at all that has changed there, so a long one does without its hints. */
 const MAX_WORK = 400;
+/** After so many in all, a function stays as it is. Real ones take a few million, but a switch of 10,000 cases takes billions. */
+const MAX_TOTAL_WORK = 2 ** 26;
 /** With BUN_STATIC_RECHECK=1, the program still does each load, operation and test that is taken out, and ends if that gives something else. */
 export const RECHECK = !!process.env.BUN_STATIC_RECHECK;
 const [LOAD, REWRITE, RANGE] = ["0", "1", "2"];
@@ -145,6 +147,7 @@ class Optimizer {
         this.#visit(b);
         while (this.#leaving.length) this.#leave(...this.#leaving.pop()!);
         if (this.hints && this.#isTooLong) return;
+        if (this.#work > MAX_TOTAL_WORK) return this.texts;
       }
     }
     for (const [first, second] of this.#implied.reverse()) this.#hoist(first, second);

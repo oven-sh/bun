@@ -45,6 +45,7 @@ import { allStructs } from "./packing";
 import type { Plan } from "./prebuilt";
 import type { Stages } from "./prelude";
 import { CLOCK, emptyProfile, mismatchesBeside, patternsBeside, saveProfile, shapesBeside } from "./profile";
+import { rosterPlacers } from "./rosters";
 import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
 import { FIRST_PIECE } from "./split";
@@ -213,7 +214,8 @@ export class Linker {
   async collect(cuts?: number[]) {
     const { front } = this;
     const [first, second] = await front.rounds(cuts);
-    if (this.#profile && !front.options.without?.includes("leads")) this.#counters = countersFor(front.source.length);
+    if ((this.#profile || front.guessesHeat) && !front.options.without?.includes("leads"))
+      this.#counters = countersFor(front.source.length);
     for (const name of FIXED_LINKS) this.#need(name.replaceAll("$$", HIDDEN), 0);
     for (const id of front.starts) this.#need(`f${id}`, 0);
     this.#expected = this.#profile ? (this.#profile.patterns ?? []) : this.#guessedPatterns();
@@ -523,6 +525,7 @@ export class Linker {
         image.array(Array(image.reserve(0) === endOfColumns ? stride : RUNTIME.COLUMN).fill(-1));
         return (endOfColumns = image.reserve(0)) - 4 * RUNTIME.COLUMN;
       },
+      ...rosterPlacers(image, link => place(this.#numbers.get(link)!)),
       g: () => variable(0),
       G: () => variable(4),
       F: id => variable(place(this.#numbers.get(`f${id}`)!)),
@@ -842,9 +845,11 @@ export class Linker {
         places[n] = group === BUILT - 1 ? group : this.#placeOf(group);
       }
     // What no run has needed is in the order of the source, where a branch tends to be near what only it calls.
+    // Where only the system library has run, the rest keeps the turns of heat.ts.
+    const endOfProfiled = this.front.training ? this.front.system!.source.length : Infinity;
     for (let n = 0; this.#grouping && n < count; n++)
       if (column(n, GROUP) === SPARE) [places[n], turns[n]] = [BUILT, places[n - column(n, PIECE)]];
-      else if (places[n] >= BUILT)
+      else if (places[n] >= BUILT && described[n].from < endOfProfiled)
         ((places[n] = UNUSED), (turns[n] = (described[n].from / this.front.source.length) * UNUSED));
     const order = sortedBy(places, sortedBy(turns, upTo(count)));
     /** By the number of a function of the runtime. */

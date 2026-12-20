@@ -202,7 +202,16 @@ template<typename Cache> INLINE void set_answer(Cache* to, Cache from) {
   if (UNLIKELY(to->proto != from.proto) && from.proto >= HEAP) std::is_same_v<Cache, Memo> ? note_prototype(from.proto) : note_store(&to->proto);
   *to = from;
 }
+// The entries of rosters that have a watched shape, and the buckets of their keys. See rosters.h.
+constexpr R NO_ENTRY = -1, REFUSED_ENTRY = -2;
+static Vector watched_entries;
+static std::bitset<BUCKETS> buckets_of_entries;
+RARE void forget_entries(void) {
+  while (watched_entries.length) UNTYPED(R, R_P(watched_entries.items[--watched_entries.length])) = REFUSED_ENTRY;
+  buckets_of_entries.reset();
+}
 static void clear_bucket(u32 n) {
+  if (UNLIKELY(buckets_of_entries[n])) forget_entries();
   for (u32 at = std::exchange(buckets[n].rows, 0); at; at = std::exchange(dependents[at].next, std::exchange(free_dependent, at)))
     for (Memo& m : std::span(memos + 4 * dependents[at].row, 4))
       if (key_hash(m.key & ~UNUSUAL) % BUCKETS == n) set_answer(&m, {});
@@ -231,6 +240,7 @@ static void forget_keys(Shape* s) {
 RARE void forget_everything(void) {
   listing_changes++;
   if (environment) std::ranges::fill(unset_variables, 0);
+  if (watched_entries.length) forget_entries();
   for (u32 n = 0; n < BUCKETS; n++) if (buckets[n].sites | buckets[n].rows) clear_bucket(n);
   while (retired_shapes.length) dealloc(R_P(retired_shapes.items[--retired_shapes.length]));
 }

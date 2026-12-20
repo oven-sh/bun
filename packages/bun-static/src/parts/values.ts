@@ -7,6 +7,7 @@ import type { Known, Version } from "./optimize";
 const HUGE = 2 ** 52;
 const WORD = 2 ** 32;
 const MAX_DEPTH = 200;
+const MAX_LISTED_USERS = 32;
 export interface Range {
   min: number;
   max: number;
@@ -31,6 +32,8 @@ export class Value {
   /** The expressions whose first operand it is. */
   firstUser?: Value = undefined;
   nextUser?: Value = undefined;
+  /** Those that do not fit that list, by their second operand or their text. */
+  moreUsers?: Map<Value | string, Value[]> = undefined;
   /** Where it was last written out. */
   line = 0;
   writtenIn?: Version = undefined;
@@ -45,9 +48,13 @@ export class Value {
     if (kind === "w") ((this.low = -WORD / 2), (this.high = WORD / 2 - 1));
   }
   user(op: string, kind: string, b?: Value, text = "") {
-    for (let v = this.firstUser; v; v = v.nextUser) if (v.b === b && v.op === op && v.text === text) return v;
+    let count = 0;
+    for (let v = this.firstUser; v; v = v.nextUser, count++) if (v.b === b && v.op === op && v.text === text) return v;
+    const more = count < MAX_LISTED_USERS ? undefined : (this.moreUsers ??= new Map()).getOrInsert(b ?? text, []);
+    if (more) for (const v of more) if (v.op === op && v.text === text) return v as Value;
     const v = new Value(op, kind, this, b);
     v.text = text;
+    if (more) return (more.push(v), v);
     v.nextUser = this.firstUser;
     return (this.firstUser = v);
   }

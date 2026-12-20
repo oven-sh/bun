@@ -89,7 +89,10 @@ class PreludeEmitter extends OpenEmitter {
       const hasRun = this.profile?.marked.has(markOf(hash));
       return hasRun ? this.profile!.leanings.weigh(name, lines, hash) : lines;
     };
-    return { ...super.arrangement(patterns), prologue, rewrite };
+    // Without a profile to set them apart, the copies in what never runs would take memory too.
+    const idle =
+      this.lane || this.profile || this.plan.options.without.includes("heat") ? undefined : this.idleProcedures();
+    return { ...super.arrangement(patterns), idle, prologue, rewrite };
   }
   get thrownAddress() {
     return Number(this.global("thrown", "V").base.x);

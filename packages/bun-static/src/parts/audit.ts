@@ -16,6 +16,7 @@ import { MAY, type Known as Proven } from "./facts";
 import * as types from "./flow";
 import { CAPTURES } from "./lower";
 import { guessed, guessedIn } from "./packing";
+import { claimsOf } from "./rosters";
 import { Terms, valueOf, type Known, type Term } from "./terms";
 
 export class Claims {
@@ -131,6 +132,12 @@ function addends(term: Term): Term[] {
 /** Of an offset. */
 const indexOf = (term: Term, size: number) =>
   term.op === "Shl" && isConstant(term.args[1], Math.log2(size)) ? term.args[0] : size === 1 ? term : undefined;
+/** The link of the roster, if the term is its entry for that shape. */
+function rosterOf(entry: Term, shape: Term) {
+  const [link, row, ...rest] = entry.op === "Load" && !+entry.x ? addends(entry.args[0]) : [];
+  const isRow = row && !rest.length && bare(row).op === "BitAnd" && bare(row).args[0] === shape;
+  return isRow && link.op === "Link" && link.x[0] === "Q" ? link.x : undefined;
+}
 /** Whether it is the address of a shape, or one and a prototype. An empty cache has neither that nor a length. */
 const isLayout = (term: Term) =>
   term.op === "Link"
@@ -142,7 +149,7 @@ const outcomes = new Map<string, number[]>();
 function kindsAfter(test: Term, outcome: boolean, subject: Term): number {
   const [a, b] = test.args;
   if (test.op === (outcome ? "Equal" : "NotEqual")) {
-    if (fieldOf(a, subject, 4) && isLayout(bare(b))) return SHAPED;
+    if (fieldOf(a, subject, 4) && (isLayout(bare(b)) || rosterOf(b, a))) return SHAPED;
     if (a === subject && b.op === "Link") return BY_LINK[b.x[0]] ?? ALL;
   }
   const asks = (term: Term) =>
@@ -311,6 +318,16 @@ class Audit extends Terms {
       fieldOf(a, o, 4);
     return this.#is(list, tagged(TAG.array)) && this.#holds("Below", [list], fits);
   }
+  /** Whether its shape is in a roster that claims that slot. */
+  #isListed(object: Term, offset: number, writes: boolean) {
+    return this.#holds("Equal", [object], (a, b, [o]) => {
+      const link = rosterOf(b, a);
+      if (!link) return;
+      const [callee, ...claims] = claimsOf(link.slice(1));
+      const claim = claims.find(([, position]) => 8 * position === offset);
+      return !callee && claim && (!writes || !!(claim[2] & RUNTIME.CLAIMS_WRITES)) && fieldOf(a, o, 4);
+    });
+  }
   #hasSlot(object: Term, offset: number, writes: boolean) {
     if (this.#hasProven(object, ({ slot }) => slot === offset / 8)) return this.#is(object, tagged(TAG.object));
     const isClaimed = (shape: string) =>
@@ -324,7 +341,8 @@ class Audit extends Terms {
     };
     return (
       (offset !== 8 * RUNTIME.ABSENT && this.#holds("Equal", [object], byClaim)) ||
-      this.#holds("Equal", [object], byKey)
+      this.#holds("Equal", [object], byKey) ||
+      this.#isListed(object, offset, writes)
     );
   }
   /** Whether its shape has that slot inside, or is the origin of one that has. Then the shape may be replaced too. */
@@ -456,7 +474,7 @@ class Audit extends Terms {
     // What closure_at of parts.h reads.
     if (fixed?.x[0] === "i" && !rest.length && !writes) return offset + size > INFO.name && "a description";
     if (fixed && rest.length) {
-      const row = rest.length === 1 && fixed.x[0] === "K" && size === 4 && rest[0];
+      const row = rest.length === 1 && "KQ".includes(fixed.x[0]) && size === 4 && rest[0];
       return !(row && bare(row).op === "BitAnd" && isConstant(bare(row).args[1], 4 * RUNTIME.COLUMN - 4)) && "a row";
     }
     if (fixed && (fixed.op === "Slot" ? size < 8 : !BY_LINK[fixed.x[0]])) return false;

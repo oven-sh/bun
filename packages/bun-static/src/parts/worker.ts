@@ -31,7 +31,9 @@ import { checkDrops, UNDECIDED } from "./drops";
 import { PartEmitter, readAllFacts } from "./emit";
 import { unreachedBlocksOf, useFacts } from "./facts";
 import { Flow, type Block } from "./flow";
+import { forecast } from "./forecast";
 import { UNUSED } from "./groups";
+import { guessHeat, heatOf, Survey, useHeat } from "./heat";
 import { forgetTexts, useParts } from "./ir";
 import { Leads } from "./leads";
 import { checkLoans } from "./loans";
@@ -43,6 +45,8 @@ import { boxesOf, type Depth } from "./owned";
 import { explainPlans, finishPlans, MIN_RUNS, planOf, startPlans, usePlans, type Hints, type Plans } from "./ownership";
 import { useGuesses, type Guess } from "./packing";
 import { applyFacts, exportPart } from "./phases";
+import { forgetPredictions, predict, summarize, usePredictions } from "./predict";
+import { explainPredictions } from "./predict/explain";
 import { readProfile, readTraining, Recording, SavedProfile, type Profile, type Summary } from "./profile";
 import { candidatesIn } from "./proposals";
 import { settleIdle } from "./proven";
@@ -65,6 +69,8 @@ export interface Setup {
   unsealed: string[];
   /** There is room for fast paths everywhere. */
   isSmall: boolean;
+  /** See heat.ts. */
+  guessesHeat: boolean;
   savesProfile: boolean;
   provesAll: boolean;
   hasTimeLimits: boolean;
@@ -286,7 +292,8 @@ function lower(from: number, to: number) {
   forgetSites();
   const { program, main, part } = load(from, to);
   const start = program.run.length ? (part.functions.add(main), idOf(main)) : undefined;
-  const shelf = newShelf(setup.isSmall && !profile && !part.isSystem);
+  const shelf = newShelf((setup.isSmall || setup.guessesHeat) && !profile && !part.isSystem);
+  const survey = guessesHeat(part) ? new Survey() : undefined;
   const sightings: Sighting[] = [];
   // The early ones do not wait for the facts, and only the last wait for the plans.
   const [early, late, last]: Batch[][] = [[], [], []];
@@ -302,6 +309,7 @@ function lower(from: number, to: number) {
     for (const [row, type, isWritten] of (lowering as DeclaredLowering).sightings ?? [])
       sightings.push([row, type === TYPES.any && (!profile || counts?.totals) ? 0 : type, isWritten]);
     shelf.add(flow, describe(flow), counts);
+    survey?.add(flow);
     const batches = waitsForPlans(counts) ? last : counts?.totals ? late : early;
     const cost = lowering.nextReg * (counts?.totals ? 4 : 1);
     if (!batches.length || batches.at(-1)!.cost + cost > MAX_COST) batches.push({ key: idOf(fn), ids: [], cost: 0 });
@@ -320,6 +328,7 @@ function lower(from: number, to: number) {
     loans: part.loans,
     sightings,
     shelf: shelf.finish(),
+    survey: survey?.finish(),
     early,
     late,
     last,
@@ -329,6 +338,7 @@ function lower(from: number, to: number) {
   };
 }
 
+const guessesHeat = (part: Part) => setup.guessesHeat && !part.isSystem;
 function waitsForPlans(counts?: { peaks?: Uint32Array }) {
   // The plans tell which facts need guards.
   const always = setup.isSmall || setup.without.includes("trust");
@@ -410,9 +420,13 @@ function emit(key: number, order: string, isDraft: boolean) {
       .filter(depth => !depth || (!(id % 8) && variantOf(id, depth) !== id))
       .map(depth => [id, depth] as const),
   );
+  const forecasts = !profile && !records && !setup.without.includes("predictions");
   for (const [id, depth] of queue) {
+    // With fast paths, a batch leaves a hundred times as much garbage as text.
+    if (performance.now() > collected + TIDY_EVERY) collect();
     const flow = takeFlow(id);
     const [{ fn, part }, { description, name }] = [flow.lowering, labelOf(id)!];
+    if (forecasts && description.struct) description.struct = forecast.structOf(id) || description.struct;
     if (flow.blocks.some(b => b.isRemoved)) description.removed = [...unreachedBlocksOf(id)];
     const refuse = (fault: string) => {
       const [text, log] = [
@@ -422,6 +436,8 @@ function emit(key: number, order: string, isDraft: boolean) {
       if (!log || log === "1") throw new Error(text);
       appendFileSync(log, text + "\n\n");
     };
+    const heat = guessesHeat(part) ? heatOf(flow) : undefined;
+    if (heat) description.turn = heat.turn;
     const add = (entry: Block, facts: Description, without = setup.without): void => {
       needed.clear();
       const emitter = new PartEmitter(
@@ -432,6 +448,7 @@ function emit(key: number, order: string, isDraft: boolean) {
           numberOf,
           // A function that the training has not run is not known to be cold. It may be newer.
           profile: isDraft ? WITHOUT_HEAT : training && shelvedCounts(id) ? training : profile,
+          forecast: forecasts && !(training && shelvedCounts(id)) ? forecast : undefined,
           otherFunction,
           memberOf,
           sourceOf: id => consult(id)?.fn,
@@ -444,7 +461,8 @@ function emit(key: number, order: string, isDraft: boolean) {
           passesStops: setup.hasTimeLimits,
           checks: setup.checks,
           without,
-          isHot: setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn),
+          isHot: heat?.isHot ?? (setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn)),
+          grades: heat?.grades,
         },
         depth,
       );
@@ -513,14 +531,18 @@ function withdraw() {
   return all;
 }
 
-let [tidied, kept] = [0, 0];
-/** Between two items hardly anything is alive. The engine would collect later, as it counts all shared memory for each thread. */
+let [tidied, collected, kept] = [0, 0, 0];
+/** The engine would only do so after hundreds of megabytes, as it counts all shared memory for each thread. */
+function collect() {
+  if (edenGC() > kept + MAX_GARBAGE) kept = fullGC();
+  return (collected = performance.now());
+}
+/** Between two items hardly anything is alive. */
 function tidyUp() {
   if (performance.now() < tidied + TIDY_EVERY) return;
-  for (const known of [facts, profile, training, others]) known?.clear();
-  (forgetSites(), forgetTexts(), (functions.length = 0));
-  if (edenGC() > kept + MAX_GARBAGE) kept = fullGC();
-  tidied = performance.now();
+  for (const known of [facts, profile, training, others, forecast]) known?.clear();
+  (forgetSites(), forgetTexts(), forgetPredictions(), (functions.length = 0));
+  tidied = collect();
 }
 
 export const REQUESTS = {
@@ -561,7 +583,13 @@ export const REQUESTS = {
   useCode: (parts: Int32Array[], shelves: Uint32Array[]) => (useParts(parts), useShelves(shelves)),
   /** Only this thread, and the processes that it starts. */
   giveWay: () => giveWay(0),
+  summarize,
+  predict,
+  usePredictions,
+  explainPredictions,
   useFacts,
+  guessHeat,
+  useHeat,
   useHints: (unsealed: string[], hints: Hints[], trusts: boolean) => (unseal(unsealed), startPlans(hints, trusts)),
   plan: finishPlans,
   explainPlans,

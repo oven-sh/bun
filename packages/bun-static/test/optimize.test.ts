@@ -186,6 +186,15 @@ test.skipIf(!hasTier)("random functions", () => {
   }
 });
 
+test.skipIf(!hasTier)("a function with very many cases stays as it is", () => {
+  const cases = Array.from({ length: 20_000 }, (_, n) => [
+    ...[`Const i ${n}`, `Equal 2 ${7 * n + 3}`, `Branch ${7 * n + 4} ${2 * n + 1} ${2 * n + 2}`],
+    ...[`Block ${2 * n + 1}`, "Load i 2 0 0", `Return ${7 * n + 7}`, `Block ${2 * n + 2}`],
+  ]);
+  const lines = ["Block 0", "Parameters i i i i i i", "Get i 0", ...cases.flat(), "Return 2"];
+  expect(optimize(lines, new Set(), 20) === lines).toBe(true);
+});
+
 test.skipIf(!hasTier)("the likely way checks a value once", () => {
   const read = (n: number) =>
     `Branch 4 ${n} -${n + 1}, Block ${n}, Jump ${n + 2}, Block ${n + 1}, Invoke i 2 0 0 0 2, Jump ${n + 2}, Block ${n + 2}, Store 2 2 0 0`;

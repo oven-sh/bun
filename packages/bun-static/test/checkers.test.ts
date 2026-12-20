@@ -1,12 +1,12 @@
 // A checker that finds nothing may be checking nothing. Each one gets a copy of the compiler with a planted mistake.
 
 import { describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { plant, type Mistake } from "./plant";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
-const [PACKAGE, ROOT] = ["..", "../../.."].map(path => join(import.meta.dir, path));
+const PACKAGE = join(import.meta.dir, "..");
 
 async function run(env: object, ...cmd: string[]) {
   if (isASAN) cmd.unshift("setarch", "-R");
@@ -15,7 +15,6 @@ async function run(env: object, ...cmd: string[]) {
   return { text: stdout + stderr, exitCode };
 }
 
-type Mistake = [file: string, right: RegExp, wrong: string];
 const WRONG_TYPE: Mistake = ["models.txt", /(isWellFormed\(\).*r = )boolean/, "$1undefined | string"];
 const LOST_FLOW: Mistake = ["models.txt", /(\n  slice\(.*r = new array); r\[\] = this\[\]/, "$1"];
 const NO_BOUNDS: Mistake = ["emit.ts", /need\(.*\(length, affix.length\)\)\);/, ""];
@@ -56,23 +55,6 @@ const NEVER_SENDS: Mistake = [
 ];
 const LOST_TEXT: Mistake = ["borrows.ts", /const made = this.sortMadeBy\(i\);/, "if (sort === TEXT) return; $&"];
 const NEVER_RUNS: Mistake = ["borrows.ts", / && !body.facts.at\(i.index\).isReached/, ""];
-
-/** Returns the copy's cli.ts. */
-function plant(directory: string, ...mistakes: Mistake[]) {
-  const copy = join(directory, "packages/bun-static");
-  mkdirSync(copy, { recursive: true });
-  for (const name of ["src", "node_modules"]) symlinkSync(join(ROOT, name), join(directory, name));
-  for (const name of readdirSync(PACKAGE).filter(name => !/^(test|bench|tsconfig)/.test(name)))
-    if (name === "node_modules") symlinkSync(join(PACKAGE, name), join(copy, name));
-    else cpSync(join(PACKAGE, name), join(copy, name), { recursive: true });
-  for (const [file, right, wrong] of mistakes) {
-    const path = join(copy, "src/parts", file);
-    const text = readFileSync(path, "utf8");
-    if (!right.test(text)) throw new Error(`${file} no longer has ${right}`);
-    writeFileSync(path, text.replace(right, wrong));
-  }
-  return join(copy, "cli.ts");
-}
 
 const TYPES = `${Array.from("abcdefgh", (f, n) => `function ${f.repeat(n + 1)}(s) { const x = s.isWellFormed(); globalThis.x = x; }\n${f.repeat(n + 1)}("" + process.pid);`).join("\n")}
 console.log("right");`;

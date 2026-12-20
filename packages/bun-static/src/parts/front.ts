@@ -12,6 +12,7 @@ import { chunks, chunksOf, partEnds, shared, useChunks } from "./chunks";
 import { DOUBTS } from "./doubts";
 import { UNUSED } from "./groups";
 import { distribute, Helper, PreludeCompiler } from "./helpers";
+import { idsOf, inOrder } from "./ir";
 import { likelyValues, LOWERED_KEYS } from "./lower";
 import { outliner, TREATMENTS, type Outline } from "./outline";
 import { explainGuesses, useGuesses } from "./packing";
@@ -54,7 +55,7 @@ export interface PartOptions {
   prepared?: { cuts?: number[]; forked?: string[]; system: SystemLibrary };
 }
 
-/** Without a profile, a larger program only has fast paths in short loops. */
+/** Without a profile, a larger program only has fast paths in short loops and in what heat.ts takes to run most. */
 const MAX_SMALL_SOURCE = 16e6;
 const [MIN_PARTS, PART_SIZE, LONG_BATCH] = [4, 2 ** 17, 2 ** 15];
 /** What the runtime and the linker need of the prelude. */
@@ -68,6 +69,10 @@ export type CompiledPart = Lowered & { helper: Helper; key: number; cost: number
 const rangesOf = (ends: number[]) => ends.map((to, n) => [ends[n - 1] ?? 0, to]);
 /** The long ones go first. The others keep their order, in which their results are needed. */
 const costOf = ([from, to]: number[]) => Math.floor((to - from) / (8 * PART_SIZE));
+
+const SUMMARIZED_AT_ONCE = 256;
+const groupsOf = (ids: Int32Array, size: number) =>
+  Array.from({ length: Math.ceil(ids.length / size) }, (_, n) => ids.subarray(size * n, size * (n + 1)));
 
 export class Front {
   helpers: Helper[];
@@ -85,6 +90,7 @@ export class Front {
   stores!: Promise<ResolvedStores>;
   /** From the first of two rounds. The second has those functions again. */
   withdrawals!: Promise<Withdrawal[]>;
+  #predictor?: Helper;
   #needs!: Needs;
   #values = new Set<string>();
   #unsealed = new Set<string>();
@@ -112,12 +118,21 @@ export class Front {
     const { profile, record, check, without } = this.options;
     return !profile || !!(record || check || DOUBTS === 1 || CENSUS || without?.includes("overlap"));
   }
+  get guessesHeat() {
+    const { profile, record, without } = this.options;
+    return !profile && !record && !without?.includes("heat");
+  }
   /** Otherwise the solver's facts have guards. See guards.ts. */
   get trusts() {
     return !this.options.without?.includes("trust");
   }
+  /** See predict/index.ts. */
+  get predicts() {
+    const { profile, record, without } = this.options;
+    return !profile && !record && !without?.includes("predictions");
+  }
   [Symbol.dispose]() {
-    for (const helper of [...this.helpers, this.assistant, this.planner, this.prelude]) helper.stop();
+    for (const helper of [...this.helpers, this.assistant, this.planner, this.#predictor, this.prelude]) helper?.stop();
   }
 
   /** Returns nothing if the cuts are wrong. */
@@ -218,6 +233,7 @@ export class Front {
       infersRecords: !!options.withRecords && !options.without?.includes("records"),
       unsealed: unseal([...this.#unsealed]),
       isSmall: source.length < MAX_SMALL_SOURCE,
+      guessesHeat: this.guessesHeat,
       savesProfile: !!options.saveProfile,
       provesAll: this.provesAll,
       checks: !!this.options.check,
@@ -236,6 +252,8 @@ export class Front {
       const found = await Promise.all(distribute(helpers, "candidates", ranges as [number, number][], () => 0));
       return this.rounds(cuts, signaturesOf(found.flatMap(part => part.value)));
     }
+    // It loads the compiler meanwhile.
+    const predictor = (this.#predictor = this.predicts ? new Helper("") : undefined);
     // All may end up waiting for the longest part, so its helper only gives way after that.
     const longest = ranges.reduce((best, range, n) => (costOf(range) > costOf(ranges[best]) ? n : best), 0);
     const ahead = helpers[0].ask("lower", ranges[longest][0], ranges[longest][1]);
@@ -261,13 +279,20 @@ export class Front {
     const { planner } = this;
     const all = [...new Set([planner, ...helpers])];
     await Promise.all(all.map(helper => helper.ask("useCode", codes, shelves)));
+    const surveys = lowered.flatMap(part => part.survey ?? []);
     const stores = lowered.flatMap(part => part.stores ?? []);
-    for (const part of lowered) part.stores = undefined;
+    for (const part of lowered) part.stores = part.survey = undefined;
     (this.stores = helpers.at(-1)!.ask("resolveStores", stores)).catch(() => {});
     const [early, late, last] = (["early", "late", "last"] as const).map(key => lowered.flatMap(part => part[key]));
     const drafts = [...late, ...last]
       .sort((a, b) => a.key - b.key)
       .map(batch => ({ ...batch, cost: batch.cost / 8, isDraft: true }));
+    if (predictor) await this.#predict(predictor, codes);
+    if (this.guessesHeat) {
+      const heat = await helpers[0].ask("guessHeat", surveys.splice(0), setup.isSmall);
+      for (const helper of helpers) helper.tell("useHeat", heat);
+      progress(`guessed the heat of ${heat.total} operations`);
+    }
     const first = this.provesAll ? [] : [this.#emit([...drafts, ...early])];
     planner.tell(
       "useHints",
@@ -304,6 +329,33 @@ export class Front {
         yield* await withPlans;
       })(),
     ];
+  }
+  /** The predictor is a thread of its own, so that all its memory is freed before the code is emitted. */
+  async #predict(predictor: Helper, codes: Int32Array[]) {
+    const { helpers } = this;
+    const groups = inOrder(codes).flatMap(part => groupsOf(idsOf(part), SUMMARIZED_AT_ONCE));
+    const summarized = await Promise.all(
+      distribute(
+        helpers,
+        "summarize",
+        groups.map(ids => [ids]),
+        () => 0,
+      ),
+    );
+    progress("summarized the functions");
+    const modules = this.outline.graph.map(([id]) => id);
+    const results = await predictor.ask(
+      "predict",
+      summarized.map(({ value }) => value),
+      modules,
+    );
+    predictor.stop();
+    for (const helper of helpers) helper.tell("usePredictions", results);
+    progress("has the predictions");
+    const shown = process.env.BUN_STATIC_PREDICTIONS;
+    if (shown)
+      for (const ids of groups)
+        for (const line of await helpers[0].ask("explainPredictions", ids, shown)) console.log(line);
   }
   /** The helpers start at once. */
   #emit(batches: (Batch & { isDraft?: boolean })[]) {

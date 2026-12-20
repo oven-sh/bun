@@ -13,11 +13,12 @@ import { Dice, times } from "./machine/dice";
 import { giantsOf } from "./machine/giants";
 import { programOf } from "./machine/programs";
 
-/** With these, small programs get the islands and the leads of a large one. */
+/** With these, small programs get the islands, the leads and the cold code of a large one. */
 const settingsOf = ({ pick }: Dice) => ({
   BUN_STATIC_VERIFY: "1",
   BUN_STATIC_REACH: String(pick([256, 4096, 2 ** 16, 2 ** 27])),
   BUN_STATIC_FREQUENT_LEAD: String(pick([1, 2, 8, 64])),
+  BUN_STATIC_HEAT_BUDGET: String(pick([0, 2000, 8000, 1e6])),
 });
 const spelled = (env: object, cmd: string[]) => [...Object.entries(env).map(pair => pair.join("=")), ...cmd].join(" ");
 

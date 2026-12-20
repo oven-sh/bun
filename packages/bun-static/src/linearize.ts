@@ -15,7 +15,7 @@ interface Frame {
   /** The operand of the last `atFrame`. */
   at?: number;
 }
-const CALLED_ONCE = 1500;
+const [SHORT, CALLED_ONCE] = [30, 1500];
 const MAX_LINES = 20000;
 const LINES_PER_SIZE = 6;
 const rare = (block: number) => -Math.abs(block);
@@ -25,6 +25,8 @@ export interface Arrangement {
   first?: string[];
   /** Those that are unlikely to run. They go at the end with whatever only they call, and the others are followed by their callees. */
   last?: Set<string>;
+  /** Those that are only inlined up to a size of SHORT, unless they have one caller. */
+  idle?: Set<string>;
   /** What one does first where it is not inlined. */
   prologue?(name: string): Node;
   /** Has the last word on its lines. */
@@ -80,7 +82,7 @@ export function linearize(
   flags: Set<string>,
   scratch: number,
   small: number,
-  { first = [], last, prologue, rewrite }: Arrangement,
+  { first = [], last, idle, prologue, rewrite }: Arrangement,
 ) {
   const byName = new Map(all.map(p => [p.name, p]));
   const sites = new Map<string, number>();
@@ -125,9 +127,8 @@ export function linearize(
     if (p.inline === false) return false;
     if (sizes.get(p) === Infinity) recursive.add(p);
     if (!sizes.has(p)) sizes.set(p, Infinity).set(p, sizeOf(p.body));
-    return (
-      !recursive.has(p) && (p.inline || sizes.get(p)! <= (p.small ?? (sites.get(p.name) === 1 ? CALLED_ONCE : small)))
-    );
+    const most = p.small ?? (sites.get(p.name) === 1 ? CALLED_ONCE : idle?.has(p.name) ? SHORT : small);
+    return !recursive.has(p) && (p.inline || sizes.get(p)! <= most);
   }
   /** A large one that does not fit as a whole is better off by itself, where its own calls are still inlined. */
   const lastLineFor = (p: Procedure) =>

@@ -10,7 +10,7 @@ constexpr u32 MAX_STRUCTS = 2048, NO_STRUCT = MAX_STRUCTS;
 // "filled" is the root with the keys of "fields". The root is 0 once the struct has been revoked. Only a class is noted as the constructor.
 static struct Struct { R root, proto, constructor, fields, filled; u32 room, name; } structs[MAX_STRUCTS];
 static u32 struct_count = FIRST_STRUCT;
-// Pairs of a key and the struct whose prototypes must not change it.
+// Pairs of a key and the struct whose prototypes must not change it. They are in order.
 static Vector relied_keys, struct_shapes;
 // By the address of a constructor, plus 1 if that can get another prototype. It only lasts for so many instances, as they may come to need more room,
 // and until the next collection.
@@ -67,10 +67,18 @@ static B holds(const Claim& c, Shape* s) {
   auto [kind, f] = inherited_by(s, c.key, c.kind & CLAIMS_ANSWER ? 0 : c.where);
   return kind == (c.kind & CLAIMS_ABOVE) && (!c.where || c.kind & CLAIMS_ANSWER || f == c.where);
 }
+static void rely_on(Key key, u32 declared) {
+  auto pairs = [] { return std::span((std::array<R, 2>*)relied_keys.items, relied_keys.length / 2); };
+  std::array<R, 2> pair { key, declared };
+  u64 n = std::ranges::lower_bound(pairs(), pair) - pairs().begin();
+  if (n < pairs().size() && pairs()[n] == pair) return;
+  vector_push(&relied_keys, key), vector_push(&relied_keys, declared);
+  std::shift_right(pairs().begin() + n, pairs().end(), 1), pairs()[n] = pair;
+}
 static B lives_up_to(Shape* s, R claims) {
   for (const Claim* c = (Claim*)R_P(claims); c->key; c++) if (!holds(*c, s)) return false;
   for (const Claim* c = (Claim*)R_P(claims); c->key && s->declared; c++) {
-    if (c->kind & CLAIMS_ABOVE) vector_push(&relied_keys, c->key), vector_push(&relied_keys, s->declared);
+    if (c->kind & CLAIMS_ABOVE) rely_on(c->key, s->declared);
     if (c->kind & CLAIMS_ANSWER) UNTYPED(R, R_P(c->where)) = c->kind & CLAIMS_ORIGIN ? P_R((P)with_first_keys(s, c->position)) : inherited_by(s, c->key).function, note_store(R_P(c->where));
   }
   return true;
@@ -99,9 +107,11 @@ OUTLINE u32 declare_struct(V target, P proto) {
   u32 name = declaration_of(target), room = name & 255, at = name >> 8, depth = 0;
   for (; structs_by_name[at %= std::size(structs_by_name)]; at++) if (structs[structs_by_name[at]].name == name) return NO_STRUCT;
   if (!name || struct_count == MAX_STRUCTS || shape_of(proto)->flags & BUILTIN) return NO_STRUCT;
+  B inherits_room = name & INHERITS_ROOM;
   for (P o = proto; o; o = R_P(body_of(o)->proto)) {
     if (TAG(o) != OBJECT_TAG || shape_of(o)->flags & EXOTIC || is_packed(o) || is_framed(P_V(o)) || ++depth > 16) return NO_STRUCT;
-    if (i64 n = find_atom(shape_of(o), REALM->constructor_key); n >= 0 && SLOT(body_of(o), n) != target) room += declaration_of(SLOT(body_of(o), n)) & 255;
+    if (i64 n = find_atom(shape_of(o), REALM->constructor_key); inherits_room && n >= 0 && SLOT(body_of(o), n) != target)
+      if (u32 base = declaration_of(SLOT(body_of(o), n))) room += base & 255, inherits_room = base & INHERITS_ROOM;
   }
   for (P o = proto; o; o = R_P(body_of(o)->proto)) make_unique(body_of(o))->flags |= ABOVE_STRUCT;
   release_region();

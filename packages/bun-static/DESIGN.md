@@ -598,6 +598,9 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 - **A call** passes the callee, `this` and four arguments in registers. `FunctionInfo` has the entry for that, and a shared `FunctionKind` has the one for inferred code.
 - **Code that runs once**, such as a module's body, has its captured variables and its closures in the image.
 - **Cold code is one call for each operation.** Hot code has fast paths in line. A profile says which blocks are hot, by the most that one run has counted.
+- **Without a profile, heat is guessed** (`heat.ts`). A block has a share of each call, by its branches and loops, and a function has the heat of the blocks that call it by name.
+  The hottest seventh of the operations by that guess has more than half of what a typical program runs. Up to 16 MB of source all of them get fast paths, if those fit in the range of code. Beyond that, the short loops and another eighth do.
+  Only the hotter of those get the longest forms. What runs once, a block that throws, the slow paths and the coldest half of a large program have leads, and the prelude inlines little outside of loops. `--without heat` turns all of this off.
 - **What the same runs have needed is laid out together** (`groups.ts`): code, strings, caches, notes and the prelude's procedures.
   Within such a group, functions are in the order of their last calls.
   What has only run for declarations that the build evaluates is behind all of those, and so is a function whose calls are all inlined.
@@ -612,7 +615,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
   `split.ts` also cuts the machine code of a function into pieces. The calls in a block say which runs it belongs to, and each piece has a note of its own. A function with an instruction that `x64.ts` or `arm64.ts` does not know stays whole. The weight of a block is in a `Mark`, an instruction that does nothing.
   Short branches that no run has taken, and the slow paths of checks that have always held, form a _spare_ piece. Those are laid out together, in the order of their functions. So it is in the prelude.
   `split.ts` puts the blocks in order too, so that the likely way falls through. The weights pass through the back end as stores, which it removes.
-- **Calls share the moves in front of them** (`leads.ts`, `--without leads`), outside of loops in functions of which no run has repeated anything. Such a call goes to a _lead_, which has the moves and jumps to the callee.
+- **Calls share the moves in front of them** (`leads.ts`, `--without leads`), outside of loops in functions of which no run has repeated anything, or else where the guess says so. Such a call goes to a _lead_, which has the moves and jumps to the callee.
   That makes such code smaller, and slower if it turns out to be hot. A lead never touches the stack pointer, the frame pointer or the return address, so it is in no trace, and the unwinder and the collector do not know of it.
 - **The profile gives the kinds of operands** (`seen.ts`), so a test, a comparison or a loop has only the path that it has needed, behind a guard.
 - **The profile picks the patterns that get machine code** (`matchers.ts`). The shortest of the others fill what is left of the budget.
@@ -903,6 +906,19 @@ A recording notes for the shape of each finished literal or instance the types o
 - **A literal that is only taken apart is never made** (`scalars.ts`), also as the result of an inlined function or of `filter` before `length`. Its fields are variables, and a flag says whether the register has a real value instead.
 - **The profile orders the blocks of the prelude too** (`leanings.ts`, `--without leanings`). A branch that the processor has forgotten is expected to fall through. The prelude's calls to the runtime have to stay indirect: a sealed build shuts out the world through that table.
 - **Only some functions check the stack** (`--without recursion`). Each cycle of calls has one that goes forward in the source or through the runtime, and only those need it. The back end can then leave out the frame.
+
+### Forecasts
+
+Without a profile, `src/parts/forecast` says what one would probably have recorded, by what is predicted of the values. The emitter asks
+either through `#factsOf`, and checks both alike, so a wrong forecast costs only time. With a profile there are none.
+
+- **The keys of an instance are found by following it through its constructor** (`instances.ts`), its base classes and the functions that it is given to. Its struct has room for the keys that every instance gets.
+- **An instance under construction is expected to have one shape.** An access is then a comparison with a constant, as with a profile, and a run of stores has one check.
+- **Other objects are looked up in a _roster_** (`rosters.ts`, `rosters.h`), since subclasses and later keys give them shapes that nobody can name in advance. A roster claims that a shape has certain keys in certain slots, or that it inherits a certain method or getter. Like a column, it has an entry for the low bits of a shape's address. The slow path tests the claim and then enters the shape. All accesses of a function to such an object share one check, and have constant offsets.
+  Unlike the claims about a named shape, those of different rosters do not fail together. A roster takes about 50 bytes. A unique shape is entered once it is watched, and forgotten with the memos of its keys.
+- **A read whose shapes have the key in different places uses its column.** Where nothing is predicted, it has a site. So has one that also meets objects of unknown origin, such as JSON, beside a literal.
+- **An access to an element has a way for the kinds of arrays that are predicted.** In a short loop, its slow path still has those that it would have had otherwise.
+- **A miss is a call,** which costs what a site that meets many shapes does.
 
 ### Futures
 

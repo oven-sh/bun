@@ -164,7 +164,7 @@ class PartReader {
     /** The number of its first function in the program. */
     public first: number,
   ) {
-    this.ids = words.subarray(words[2], words[2] + words[0]);
+    this.ids = idsOf(words);
   }
   #read = (n: number) => {
     const { words } = this;
@@ -258,6 +258,8 @@ class PartReader {
 }
 
 let [readers, firstIds]: [PartReader[], Int32Array] = [[], new Int32Array(0)];
+/** Of the functions of a part. */
+export const idsOf = (part: Int32Array) => part.subarray(part[2], part[2] + part[0]);
 /** In the order that numbers the functions. */
 export const inOrder = (parts: Int32Array[]) => parts.filter(part => part[0]).sort((a, b) => a[a[2]] - b[b[2]]);
 export function useParts(parts: Int32Array[]) {

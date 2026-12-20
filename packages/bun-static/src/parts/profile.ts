@@ -60,6 +60,8 @@ export interface Facts {
   claims?: number;
   /** One for each shape that it had, by name. They are saved above the whereabouts. */
   shapeBits?: number;
+  /** In place of a shape, if it has been predicted. See rosters.ts. */
+  roster?: string;
 }
 
 const inSegments = (words: number) => ((4 * words + RUNTIME.SEGMENT) & -RUNTIME.SEGMENT) / 4;

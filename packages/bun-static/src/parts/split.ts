@@ -281,7 +281,9 @@ export function split(
   for (const b of leads ? blocks : [])
     for (const i of b.instructions) {
       const callee = i.call !== undefined && groupAt(i.call) & SELDOM && calls[i.call + CALLEE];
-      if (callee) b.size -= leads!.take(code, found.isBoundary, i, callee);
+      if (!callee) continue;
+      b.size -= leads!.take(code, found.isBoundary, i, callee);
+      if (!runs) b.isCold = true;
     }
   let groups = [UNUSED];
   if (whole.group !== UNUSED) {
@@ -318,7 +320,7 @@ export function split(
       return { b, jumps };
     });
     for (const b of all) b.size = b.instructions.reduce((size, i) => size + sizeOf(i), 0);
-    for (let isChained = !machine.implies || whole.group === UNUSED; ;) {
+    for (let isChained = !machine.implies || (!!runs && whole.group === UNUSED); ;) {
       let size = 0;
       for (const { b, jumps } of steps) {
         b.offset = size;

@@ -279,7 +279,7 @@ export const numbersOf = (flow: Flow, viewsNear: (position: number) => Views) =>
   found.get(flow) ?? found.getOrInsert(flow, new Numbers(flow, viewsNear(flow.lowering.fn.node.start)));
 
 /** In the order of their tags. */
-const VIEWS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64".split(" ");
+export const VIEWS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64".split(" ");
 /** The typed arrays that a text seems to make, as positions in VIEWS. */
 export interface Views {
   /** The most common first. */

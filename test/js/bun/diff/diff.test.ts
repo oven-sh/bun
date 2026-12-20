@@ -179,7 +179,8 @@ test("words splits every code unit", () => {
   const word = String.raw`[[\p{ID_Continue}\xAD\u0100-\u02FF\u200C\u200D]--[${scripts.join("")}${hangul}${others}\u{10000}-\u{10FFFF}]]`;
   const token = new RegExp(String.raw`(\r?\n)|${word}+|[${hangul}]+|[^\S\n\r]+|[^${word}]`, "vg");
   // Newer than the table of identifiers.
-  const isNew = /[\u088F\u0897\u0C5C\u0CDC\u1ACF-\u1AEB\u1C89\u1C8A\uA7CB-\uA7DC\uA7F1]/v;
+  const isNew =
+    /[\u0558\u058B\u058C\u05C8\u05C9\u088F\u0897\u0B53\u0B54\u0C5C\u0CDC\u1ACF-\u1AF0\u1C89\u1C8A\u208F\u209D-\u209F\uA7CB-\uA7DD\uA7E2\uA7F1\uAB6C\uAB6D]/v;
   const wrong: number[] = [];
   const step = (unit: number) =>
     (unit > 0x3400 && unit < 0xa400) || (unit > 0xac00 && unit < 0xd700) ? 0x100 : isDebug && unit > 0x300 ? 0x61 : 1;

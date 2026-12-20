@@ -6,13 +6,13 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-98ba5155977261a0fdb17431816ab17b7fff031b";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1221-336cb200";
 
 /**
  * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
  * first 8 characters. Undefined for every other version.
  */
-export const WEBKIT_PREVIEW_COMMIT: string | undefined = undefined;
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = "336cb20040541fe21115fcf6add080d8165fe3fd";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -1368,6 +1368,19 @@ function jscCodegenSteps(wk: WebKitBuild, lists: LibraryLists): { headers: strin
       cmd: [python, script, ucd, out],
       inputs: [script, join(JSC, "yarr", "hasher.py"), ...filesIn(ucd)],
       desc: "UnicodePatternTables.h",
+    });
+    headers.push(out);
+  }
+  {
+    // What bun_icu_decompress.cpp compares ICU's version of Unicode with.
+    const script = join(JSC, "yarr", "generateYarrUnicodeDataVersion.py");
+    const out = join(DS, "yarr", "YarrUnicodeDataVersion.h");
+    const ucd = join(JSC, "ucd");
+    gen(wk, {
+      outputs: [out],
+      cmd: [python, script, ucd, out],
+      inputs: [script, ...filesIn(ucd)],
+      desc: "YarrUnicodeDataVersion.h",
     });
     headers.push(out);
   }

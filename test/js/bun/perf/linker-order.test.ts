@@ -21,6 +21,7 @@ import {
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
+  clustersOf,
   demangleRust,
   gatherNames,
   generateOrderFile,
@@ -29,6 +30,7 @@ import {
   readFeatures,
   readHintList,
   readNameList,
+  readParagraphs,
   readTextSymbols,
   readTrace,
   resolveHints,
@@ -444,6 +446,13 @@ describe("order file hints", () => {
     const later = ["x", "y", "z"];
     expect(gatherNames(startup, later, ["c", "x", "own", "b", "z"])).toEqual(["z", "x", "c", "b", "a", "y"]);
     expect(gatherNames(startup, later, [])).toEqual([...startup, ...later]);
+  });
+
+  it("makes clusters of the paragraphs of a list, and keeps startup in one piece", () => {
+    using dir = tempDir("orderfile-clusters", { "list.hints": "# format: elf\na\nb\n\nc\nd\ne\n" });
+    const paragraphs = readParagraphs(join(String(dir), "list.hints"));
+    const clusters = clustersOf(["x", "f", "c", "a"], ["y", "g", "d"], paragraphs, ["f", "h", "g"]);
+    expect(clusters.map(names => names.join(" "))).toEqual(["b a c", "f x", "d e", "g h y"]);
   });
 
   // Stands in for c++filt: what matters here is what happens to its output.

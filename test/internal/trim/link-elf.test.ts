@@ -4,12 +4,15 @@ import { isCI, tempDir } from "harness";
 import { closeSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { constants } from "node:os";
 import { join } from "node:path";
+import { linesOfClusters, maxConstantBytes } from "../../../scripts/build/trim/clusters.ts";
 import { openElf } from "../../../scripts/build/trim/elf-file.ts";
 import type { FeatureName } from "../../../scripts/build/trim/features.ts";
+import { withSimilarGroupsTogether } from "../../../scripts/build/trim/group-order.ts";
 import { classOfIcuItem } from "../../../scripts/build/trim/icu-data.ts";
 import { elfImage } from "../../../scripts/build/trim/linked-image.ts";
-import { unnamedSectionPrefix } from "../../../scripts/build/trim/linker-elf.ts";
+import { namesOfClusters, unnamedSectionPrefix } from "../../../scripts/build/trim/linker-elf.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
+import { featureIndexLimit } from "../../../scripts/build/trim/types.ts";
 import { findHolders, parseRetained } from "../../../scripts/build/trim/why.ts";
 import { packageOf, removedItemsOf } from "../icu-data-package.ts";
 import {
@@ -451,6 +454,99 @@ describeLink("a trimmable link", () => {
     expect(new Set(addresses).size).toBe(4);
     expect(["entered", "feature_code"].map(result.featuresOf)).toEqual([[Extra], [Extra]]);
     expectRetained(result, ["retained", "main"]);
+    expectCleanRuns(result);
+  });
+
+  test("puts the clusters of the order file in front, each with its features first", async () => {
+    const clusters = linesOfClusters([
+      ["main", "unknown", "feature_code.llvm.123"],
+      ["retained", "main"],
+    ]);
+    using dir = tempDir("trim-elf", { ...sources, "mine.txt": ["entered", "retained", ...clusters, ""].join("\n") });
+    const result = await linked(String(dir), { linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"] });
+    const names = ["feature_code", "main", "retained", "entered"];
+    expect(names.toSorted((a, b) => result.addressOf(a) - result.addressOf(b))).toEqual(names);
+    expect(["entered", "feature_code"].map(result.featuresOf)).toEqual([[Extra], [Extra]]);
+    expectRetained(result, ["retained", "main"]);
+    expectCleanRuns(result);
+  });
+
+  test("keeps what programs lack of all clusters in one piece", () => {
+    const names = [0, 1].flatMap(cluster =>
+      ["retained", "outside", "inside"].map((name, n) => ({ cluster, rank: 0, group: n - 1, name: name + cluster })),
+    );
+    const groups = [1, 2].map(set => ({ set, names: [], afterRetained: [] }));
+    const order = { retainedFirst: [], groups, groupsOutsidePrograms: 1, nodes: [], unnamed: new Map() };
+    expect(namesOfClusters({ ...order, clustered: { names, unnamed: new Map() } }).join(" ")).toBe(
+      "outside1 outside0 inside0 retained0 inside1 retained1",
+    );
+  });
+
+  test("puts groups that tend to leave together next to each other", () => {
+    const features = [0, 1, 2, 3].map(index => ({
+      index,
+      name: `Feature${index}` as FeatureName,
+      enteredFrom: index === 0 ? ("command-line" as const) : ("program" as const),
+    }));
+    const sets = [[0], [1], [2], [3], [0, 1], [1, featureIndexLimit]];
+    const groups = sets.map((_, set) => ({ set, bytes: 1 }));
+    const orderWith = (isFollowed: boolean) => {
+      const edges = [{ from: 1, to: 3, strength: "Reference" as const, isFollowed }];
+      const partition = { sets, groups, edges, groupOfSet: new Map<number, number>(), groupsOutsidePrograms: 1 };
+      const result = withSimilarGroupsTogether(partition, features);
+      expect(result.groups.map(({ set }) => result.groupOfSet.get(set))).toEqual([...sets.keys()]);
+      return result.groups.map(({ set }) => set);
+    };
+    expect(orderWith(false)).toEqual([0, 4, 1, 2, 3, 5]);
+    expect(orderWith(true)).toEqual([0, 3, 4, 1, 2, 5]);
+  });
+
+  test("puts the small constants of a cluster in front, with or without a name", async () => {
+    const constants = (name: string) => `
+      const char ${name}_large[${maxConstantBytes + 1}] = "${name} large";
+      const char ${name}_small[] = "${name} small";
+      const char* const ${name}_table[] = { "${name} listed", "" };
+      __attribute__((noinline)) int ${name}(int x) {
+        return ${name}_large[x] + ${name}_small[x] + *${name}_table[x & 1] + "${name} literal"[x];
+      }`;
+    using dir = tempDir("trim-elf", {
+      ...sources,
+      "entry.c": entryCalling("more"),
+      "more.c": constants("more"),
+      "main.c": `${start} ${constants("rare")} ${constants("common")} ${mainReturning("!(rare(argc) + common(argc))")}`,
+      "mine.txt": linesOfClusters([["common"], ["more"]]).join("\n"),
+    });
+    const folder = String(dir);
+    const result = await linked(folder, {
+      objects: objectsWithMore,
+      linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"],
+    });
+    const program = readFileSync(join(folder, "program"), "latin1");
+    const found = program.match(/(common|more|rare) (large|small|listed|literal)/g)!;
+    expect(found.slice(0, 3).sort()).toEqual(["common listed", "common literal", "common small"]);
+    expect(found.slice(3, 6).sort()).toEqual(["more listed", "more literal", "more small"]);
+    expect(found).toHaveLength(12);
+    expect(["more_small", "more_table", "more_large"].map(result.featuresOf)).toEqual([[Extra], [Extra], [Extra]]);
+    expectRetained(result, ["common_small", "common_table"]);
+    expectCleanRuns(result);
+  });
+
+  test("leaves a name out of a cluster that a retained and a removable function share", async () => {
+    using dir = tempDir("trim-elf", {
+      ...sources,
+      "entry.c": entryCalling("more"),
+      "more.c": `static ${mixingFunction("same_name", 3)} int more(int x) { return same_name(x); }`,
+      "main.c": `${start} static ${mixingFunction("same_name", 5)} ${mainReturning("same_name(argc) == 129 ? 0 : 1")}`,
+      "mine.txt": linesOfClusters([["same_name"]]).join("\n"),
+    });
+    const folder = String(dir);
+    const result = await linked(folder, {
+      objects: objectsWithMore,
+      linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"],
+    });
+    const orderedNames = readFileSync(join(folder, "work/order.txt"), "latin1").split("\n");
+    expect(orderedNames).not.toContain("same_name");
+    for (const name of orderedNames.slice(0, 2)) expect(name).toStartWith(unnamedSectionPrefix);
     expectCleanRuns(result);
   });
 

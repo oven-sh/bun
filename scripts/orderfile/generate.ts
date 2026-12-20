@@ -81,6 +81,7 @@ import {
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { linesOfClusters } from "../build/trim/clusters.ts";
 import { selfSignedCertificate } from "./self-signed.ts";
 import { readWindowsTextSymbols } from "./windows-symbols.ts";
 
@@ -572,7 +573,7 @@ export function readHintList(path: string, fallback: ObjectFormat = hostObjectFo
 export const STATIC_TIER_HINTS = join(here, "static-tier.hints");
 export const STATIC_TIER_ENGINE_HINTS = join(here, "static-tier-engine.hints");
 /** Starts the line of an order file's header that says how many of its last names no workload entered. */
-export const STATIC_TIER_NOTE = "# Added at the end for the static tier: ";
+const STATIC_TIER_NOTE = "# Added at the end for the static tier: ";
 
 /**
  * Moves the `wanted` names of `startup` and `later` together, to the front.
@@ -583,6 +584,30 @@ export const STATIC_TIER_NOTE = "# Added at the end for the static tier: ";
 export function gatherNames(startup: string[], later: string[], wanted: string[]): string[] {
   const among = (names: Set<string>) => wanted.filter(name => names.has(name));
   return [...new Set([...among(new Set(later)).reverse(), ...among(new Set(startup)), ...startup, ...later])];
+}
+
+/** The names of a list, by the paragraphs that empty lines divide it into. */
+export function readParagraphs(path: string): string[][] {
+  return readFileSync(path, "utf8")
+    .split("\n\n")
+    .map(paragraph => paragraph.split("\n").filter(line => line && !line.startsWith("#")));
+}
+
+/**
+ * See scripts/build/trim/clusters.ts. Startup stays in one piece, with the little
+ * that nearly all static programs add to it. More clusters would save hardly any
+ * memory, and each splits the features further, which makes trimmed executables larger.
+ */
+export function clustersOf(startup: string[], later: string[], alone: string[][], withEngine: string[]): string[][] {
+  const [ofStartup, ofLater, seen] = [new Set(startup), new Set(later), new Set<string>()];
+  // What the workloads enter would otherwise be diluted.
+  const tracedFirst = (names: string[]) => [...names.filter(name => ofLater.has(name)), ...names];
+  return [
+    [...alone[0]!.filter(name => !ofStartup.has(name)), ...alone.flat().filter(name => ofStartup.has(name))],
+    [...withEngine.filter(name => ofStartup.has(name)), ...startup],
+    tracedFirst(alone.flat()),
+    [...tracedFirst(withEngine), ...later],
+  ].map(names => names.filter(name => seen.size < seen.add(name).size));
 }
 
 /** The list's names as `format` spells them. A Mach-O name with no underscore has no ELF spelling and stays as it is. */
@@ -1250,9 +1275,12 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     }
 
     const notes: string[] = [];
+    let clusters: string[][] = [];
     if (process.platform === "linux") {
-      const namesOf = (path: string) => resolveHints(readNameList(path), [...symbols.values()].flat()).names;
-      const [alone, withEngine] = [namesOf(STATIC_TIER_HINTS), namesOf(STATIC_TIER_ENGINE_HINTS)];
+      const namesOf = (hints: string[]) => resolveHints(hints, [...symbols.values()].flat()).names;
+      const paragraphs = [STATIC_TIER_HINTS, STATIC_TIER_ENGINE_HINTS].map(path => readParagraphs(path).map(namesOf));
+      const [alone, withEngine] = [paragraphs[0]!.flat(), paragraphs[1]!.flat()];
+      clusters = clustersOf(order.slice(0, endOfStartup), order.slice(endOfStartup), paragraphs[0]!, withEngine);
       const later = order.splice(endOfStartup);
       order.push(...gatherNames(order.splice(hinted), later, alone));
       // Last, out of the way of any other program.
@@ -1270,7 +1298,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       ...notes,
     ];
     await checkpoint(interrupted);
-    writeFileSync(outPath, header.join("\n") + "\n" + order.join("\n") + "\n");
+    writeFileSync(outPath, [...header, ...order, ...linesOfClusters(clusters)].join("\n") + "\n");
     return { count: order.length, outPath };
   });
 }

@@ -667,6 +667,7 @@ The build infers a program of up to 100 KB to find out. `computes.ts` looks at t
 If the program needs the library for more than child processes and signals, none may be dynamic, and it may only have a listener if it has nested loops or recursion, since either can mean a trip to the engine for each line, row or request.
 
 - **The kernel maps 64 KB around each page that is read.** So the image has the variables together, and the symbols too. Behind the other objects come the members of built-ins that only the engine has, and the paths by which that knows them.
+- **Bun's own code and constants are in clusters** for the same reason (`scripts/build/trim/clusters.ts`): what most static programs use, what starts the engine, and so on. That takes a trimmable link, and an order file that names them. Clusters use up cuts of `--trim`, which `group-order.ts` mostly makes up for.
 - **Each closure that the prelude makes during the build is compiled by itself,** and one with a list of arguments three times. Where a loop makes many, they leave the work to a shared function, say `"use list"`, or share all of their code (`sharedCode`).
 - **Buffers that are mostly unwritten get no huge pages,** as in an inferred program. Each time the heap reaches another huge page, it looks at samples of the last (`has_blank_buffers`).
 

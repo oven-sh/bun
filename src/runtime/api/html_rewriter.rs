@@ -453,20 +453,26 @@ impl RewriterPipe {
             .filter(|err| !err.is_undefined_or_null())
     }
 
-    /// With `cancel`, the source is told that its consumer is gone. That re-enters: call [`Self::stop`] first.
-    fn detach_input_source(&self, cancel: Option<JSValue>) -> SourceHandle {
+    fn detach_input_source(&self) -> SourceHandle {
         let upstream = self.input_source.take();
-        if let (Some(reason), SourceHandle::JSController(_)) = (cancel, upstream) {
+        upstream.detach(&self.global);
+        upstream
+    }
+
+    /// Tells the source that its consumer is gone. That re-enters: call [`Self::stop`] first.
+    ///
+    /// Only a source of JavaScript gets the `reason`. Without one none is made: the realm can be gone then, see
+    /// [`Self::abandon_suspension`].
+    fn cancel_input_source(&self, reason: impl FnOnce(&JSGlobalObject) -> JSValue) -> SourceHandle {
+        let is_js = matches!(self.input_source.get(), SourceHandle::JSController(_));
+        let reason = is_js.then(|| reason(&self.global));
+        let upstream = self.input_source.take();
+        if let Some(reason) = reason {
             upstream.cancel(reason);
         }
         upstream.detach(&self.global);
-        if cancel.is_some() {
-            match upstream {
-                SourceHandle::ByteStream(_) | SourceHandle::FileReader(_) => {
-                    upstream.close(None);
-                }
-                _ => {}
-            }
+        if let SourceHandle::ByteStream(_) | SourceHandle::FileReader(_) = upstream {
+            upstream.close(None);
         }
         upstream
     }
@@ -863,7 +869,7 @@ impl RewriterPipe {
     /// The input ended or failed.
     pub fn end_from_stream(&self, err: Option<StreamError>) {
         let _pin = self.pin();
-        let src = self.detach_input_source(None);
+        let src = self.detach_input_source();
 
         if self.input_end.get() == InputEnd::PumpReactionOwed {
             return;
@@ -906,7 +912,7 @@ impl RewriterPipe {
         let _alive = self.keep_cell_and_input_alive();
         self.stop();
         // The reader's own reason does not travel through the output `ByteStream`.
-        let src = self.detach_input_source(Some(CommonAbortReason::UserAbort.to_js(&self.global)));
+        let src = self.cancel_input_source(|global| CommonAbortReason::UserAbort.to_js(global));
         self.release_flush();
         // After the input's close: the reader that cancels may reach the cell only through `owner`.
         self.detach_output();
@@ -1292,7 +1298,7 @@ impl RewriterPipe {
         let _pin = self.pin();
         let _alive = self.keep_cell_and_input_alive();
         self.stop();
-        let src = self.detach_input_source(Some(err.to_js(&self.global)));
+        let src = self.cancel_input_source(|global| err.to_js(global));
         self.release_flush();
         if let Output::Stream(out) = self.output.get() {
             // Output emitted before the failure still precedes the error.

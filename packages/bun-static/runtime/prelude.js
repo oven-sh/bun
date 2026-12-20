@@ -1899,12 +1899,13 @@ Function.prototype.toString = {
     return __source(this) || nativeSource.call(this);
   },
 }.toString;
+const isSloppyText = f => false;
 implement(Function.prototype, {
   get arguments() {
-    return ARGUMENTS.callee;
+    return isSloppyText(this) ? null : ARGUMENTS.callee;
   },
   get caller() {
-    return ARGUMENTS.callee;
+    return isSloppyText(this) ? null : ARGUMENTS.callee;
   },
   call(self, ...args) {
     $callable(this, "\0 is not a function" + QUOTES_APPLIED);
@@ -2766,17 +2767,17 @@ function iterateAsync(source) {
       if (!closes && method == null) return toPromise({ value: sent[0], done: true });
       if (method == null) closeIfPossible(iterator);
       const { done, value } = iteratorResult($call(method, iterator, ...sent));
-      return $call(
-        Promise.prototype.then,
-        toPromise(value),
-        value => ({ value, done: !!done }),
-        error => {
-          try {
-            if (closes && !done) iterator.return?.();
-          } catch {}
-          throw error;
-        },
-      );
+      const abandon = error => {
+        try {
+          if (closes && !done) iterator.return?.();
+        } catch {}
+        throw error;
+      };
+      try {
+        return $call(Promise.prototype.then, toPromise(value), value => ({ value, done: !!done }), abandon);
+      } catch (error) {
+        return abandon(error);
+      }
     } catch (error) {
       return Promise.reject(error);
     }

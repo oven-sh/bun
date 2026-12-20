@@ -1,19 +1,25 @@
 // The static tier runs a program before JavaScriptCore starts. Its compiler is packages/bun-static.
 #include "root.h"
 #include "static_tier/natives/Natives.h"
+#include "static_tier/natives/Databases.h"
 
 #ifdef HAS_STATIC_TIER
 
 #include "BunStaticTierArray.h"
 #include "BunStaticTierGuard.h"
 #include "RemovableFeatures.h"
+#include "BunSignalActions.h"
 #include "BunString.h"
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
 #include "JS2Native.h"
 #include <bitset>
 #include <wtf/HashCountedSet.h>
+#include <wtf/Box.h>
+#include <JavaScriptCore/AOTImage.h>
+#include <JavaScriptCore/AOTObject.h>
 #include <JavaScriptCore/AOTStaticCode.h>
+#include <JavaScriptCore/AOTWasmInterface.h>
 #include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/HeapIterationScope.h>
@@ -21,6 +27,7 @@
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/JSWeakSet.h>
+#include <JavaScriptCore/JSWebAssemblyInstance.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/IntlObjectInlines.h>
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
@@ -28,6 +35,7 @@
 #include <JavaScriptCore/NumberPrototype.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/TypedArrayController.h>
 #include <JavaScriptCore/VMEntryRecord.h>
 #include <JavaScriptCore/VMInlines.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
@@ -45,6 +53,7 @@
 #include <unicode/unorm2.h>
 #include <wtf/FastFloat.h>
 #include <wtf/SIMDUTF.h>
+#include <wtf/Scope.h>
 #include <wtf/StackPointer.h>
 #include <wtf/dtoa.h>
 #include <wtf/text/ExternalStringImpl.h>
@@ -99,6 +108,8 @@ extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" WTF::StringImpl* Bun__StaticTier__parseURL(WTF::StringImpl* input, WTF::StringImpl* base);
 extern "C" WTF::StringImpl* Bun__StaticTier__partOfURL(uint64_t part);
 extern "C" WTF::StringImpl* Bun__StaticTier__changeURL(uint64_t part, WTF::StringImpl* value);
+extern "C" void Bun__StaticWasm__image(std::pair<const uint8_t*, size_t>* found);
+extern "C" void Bun__StaticWasm__file(const uint8_t* path, size_t length, std::pair<const uint8_t*, size_t>* found);
 extern "C" void mi_on_thread_idle() noexcept;
 extern "C" void mi_collect(bool force) noexcept;
 extern "C" char* mi_heap_dump_json(bool withBlocks, bool hideAddresses) noexcept;
@@ -328,6 +339,7 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
 #endif
     if (header.has_system)
         Natives::Processes::beforeEngine();
+    Bun::suspendFirstFaultHandler();
     awaitsEngine = true;
     return nullptr;
 }
@@ -369,6 +381,11 @@ extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
 {
     if (auto value = JSC::JSValue::decode(encoded); likenessOf && value && value.isObject())
         OF_RUNTIME(anchor_wrapper)(JSC::asObject(value));
+}
+
+extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer* buffer)
+{
+    return JSC::JSValue::encode(likenessOf ? OF_RUNTIME(lasting_wasm_buffer)(buffer) : JSC::JSValue());
 }
 
 extern "C" bool Bun__StaticTier__isRunning()
@@ -558,11 +575,14 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::En
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms() {}
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
+extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return 0; }
 extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }
 extern "C" bool Bun__StaticTier__hasPoll() { return false; }
-extern "C" void Bun__StaticTier__fireTimeout() {}
+extern "C" bool Bun__StaticTier__watches(int) { return false; }
+extern "C" void Bun__StaticTier__fireTimeouts(uint64_t) {}
+extern "C" bool Bun__StaticTier__runImmediates(bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}

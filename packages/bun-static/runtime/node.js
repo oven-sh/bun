@@ -792,13 +792,11 @@ Object.assign(EventEmitter.prototype, {
   on: EventEmitter.prototype.addListener,
   off: EventEmitter.prototype.removeListener,
 });
+const inspectedEvent = x => textOnly(showTo(__module("node:util").inspect, undefined, x));
 function unhandledEvent(context) {
   "use rare";
   if ($is(context, "host") ? forward(Error.isError, undefined, context) : context instanceof Error) throw context;
-  const text =
-    $is(context, "object") && __mixed
-      ? textOnly(showTo(__module("node:util").inspect, undefined, context))
-      : askModule("node:util", "inspect", context);
+  const text = $is(context, "object") && __mixed ? inspectedEvent(context) : askModule("node:util", "inspect", context);
   const error = withCode(new Error(`Unhandled error. (${text})`), "ERR_UNHANDLED_ERROR");
   error.context = context;
   throw error;

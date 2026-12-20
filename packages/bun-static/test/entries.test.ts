@@ -118,6 +118,42 @@ describe.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
       await program.agrees(args, { stdout: `true,${args[0]}\n`, stderr: "", exitCode: 0 });
   });
 
+  check("a worker of a cluster serves ws", async () => {
+    const source = `import cluster from "node:cluster";
+      import { once } from "node:events";
+      import http from "node:http";
+      import WebSocket, { WebSocketServer } from "ws";
+      if (cluster.isPrimary) {
+        const worker = cluster.fork();
+        const [{ port }] = await once(worker, "listening");
+        const client = new WebSocket("ws://127.0.0.1:" + port);
+        console.log(String((await once(client, "message"))[0]));
+        client.terminate(), worker.kill();
+      } else
+        new WebSocketServer(process.argv.at(-1) === "port" ? { port: 0 } : { server: http.createServer().listen(0) })
+          .on("connection", socket => socket.send(String(socket instanceof WebSocket)));`;
+    using program = await build({ "main.mjs": source }, flags.length ? flags : ["--without", "inference"]);
+    for (const how of ["port", "server"]) await program.agrees([how], { stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  check("a worker of a cluster has HTTP/2 over a TLS socket of its own", async () => {
+    const { key, leaf } = require("./system/peers/network.json");
+    const source = `import cluster from "node:cluster";
+      import http2 from "node:http2";
+      import tls from "node:tls";
+      if (cluster.isPrimary) cluster.fork();
+      else {
+        const server = http2.createSecureServer(${JSON.stringify({ key, cert: leaf })}, (_, response) => response.end("ok"));
+        server.listen(0, "127.0.0.1", () => {
+          const options = { host: "127.0.0.1", port: server.address().port, ALPNProtocols: ["h2"], rejectUnauthorized: false };
+          const session = http2.connect("https://localhost", { createConnection: () => tls.connect(options) });
+          session.request().on("data", data => (console.log(session.alpnProtocol, String(data)), process.exit()));
+        });
+      }`;
+    using program = await build({ "main.mjs": source }, flags.length ? flags : ["--without", "inference"]);
+    await program.agrees([], { stdout: "h2 ok\n", stderr: "", exitCode: 0 });
+  });
+
   check("fork() takes the paths of CommonJS", async () => {
     const source = `const { fork } = require("node:child_process");
       const how = process.argv[2];

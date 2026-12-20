@@ -124,6 +124,18 @@ pub(crate) mod node_http_parser;
 #[path = "node/static_http_parser.rs"]
 mod static_http_parser;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/static_frames.rs"]
+mod static_frames;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/static_h2.rs"]
+mod static_h2;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "node/static_results.rs"]
+pub(crate) mod static_results;
+
 #[path = "node/MIMEType.rs"]
 pub(crate) mod mime_type;
 

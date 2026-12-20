@@ -4,9 +4,10 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { basename, join } from "node:path";
 import { ownFile } from "./home";
-import { callForError, ERROR_CALL, replaceInCode, SUPPORT, TWINS } from "./library";
+import { callForError, COMPUTES_MODULES, ERROR_CALL, NAMES_MODULE, replaceInCode, SUPPORT, TWINS } from "./library";
 import { matchesInCode } from "./skim";
 import { applyEdits, type Edit } from "./sloppy";
+import { ProgramText } from "./text";
 
 export interface SystemLibrary {
   /** It goes in front of the program. Neither sees the variables of the other. */
@@ -45,15 +46,17 @@ const transpiler = new Bun.Transpiler({
 type Patch = [from: string | RegExp, to: string];
 /** What a file named *.build.ts in runtime/system exports. */
 export interface Area {
-  /** Public modules of src/js. The internal ones that they require come with them. */
+  /** Public modules of src/js, for a program that names them. The internal ones that they require come with them. */
   compiles?: string[];
+  /** Modules whose objects the engine's module of the same name does not take. A program that may load code from the disk gets that one. */
+  unshared?: string[];
   patches?: Record<string, Patch[]>;
   /** Each is "$data.name" in the library. */
   data?: Record<string, unknown>;
 }
 
 function fileOf(id: string) {
-  const stem = id.startsWith("node:") ? `node/${id.slice(5).replace("/", ".")}` : id;
+  const stem = id.includes(":") ? id.replace("/", ".").replace(":", "/") : id;
   const file = [".ts", ".js"].map(ending => join(SOURCES, stem + ending)).find(existsSync);
   if (!file) throw new Error(`the system library has no module ${id}`);
   return file;
@@ -88,8 +91,16 @@ function fromBun(id: string, patches: Patch[]) {
     .replace(/\$(?=(Promise|Object|Map|Set|Array|Buffer)\b)/g, "");
 }
 
-const COPIES_EXPORT =
-  /\bObject\.getOwnPropertyDescriptor(?=\([\w$]+, [\w$]+\);\s*(?:if )?\(![\w$]+ \|\| \("get" in [\w$]+ \? ![\w$]+\.__esModule)/g;
+/** What follows it in those helpers of TypeScript, Rollup, esbuild and Rolldown that copy a module. The last two have it in a variable. */
+const COPIERS = [
+  /(?=\([\w$]+, [\w$]+\);\s*(?:if )?\(![\w$]+ \|\| \("get" in [\w$]+ \? ![\w$]+\.__esModule)/,
+  /(?=\([\w$]+, [\w$]+\);\s*Object\.defineProperty\([\w$]+, [\w$]+, [\w$]+\.get \? [\w$]+ : \{)/,
+  /(?=[;,])(?<=([\w$]+) = [\w.]+)(?=[^]{0,3000}?get: \(.{0,80},\s+enumerable: !\([\w$]+ = \1\()/,
+];
+const COPIES_EXPORT = new RegExp(
+  `\\bObject\\.getOwnPropertyDescriptor(?:${COPIERS.map(after => after.source).join("|")})`,
+  "g",
+);
 /** With `cuts`, nothing of the program moves. */
 export function withSystemLibrary(program: string, system: SystemLibrary, cuts?: number[]) {
   const helper = `${SYSTEM_PREFIX}describeExport`;
@@ -102,32 +113,55 @@ export function withSystemLibrary(program: string, system: SystemLibrary, cuts?:
   return system.source + applyEdits(program, edits);
 }
 
-export function systemLibrary(): SystemLibrary {
+const withPrefix = (name: string) => (isBuiltin(name) && !name.includes(":") ? `node:${name}` : name);
+function modulesNamedBy(program: ProgramText) {
+  const patterns = program.has(COMPUTES_MODULES) ? NAMES_MODULE : NAMES_MODULE.slice(0, 1);
+  const names = new Set(patterns.flatMap(pattern => program.all(pattern)).map(withPrefix));
+  // The engine's channels would not hear what the library publishes.
+  if (program.has(COMPUTES_MODULES) && program.has(/\b(subscribe|bindStore)\b/)) names.add("node:diagnostics_channel");
+  return names;
+}
+
+/** As much of the library as the program may reach, or else all of it. The rest is left to the engine. */
+export function systemLibrary(
+  text?: string,
+  options?: { allowCodeFromDisk?: boolean; without?: string[] },
+): SystemLibrary {
+  const shares = options?.allowCodeFromDisk && !options.without?.includes("sharing");
+  const marks = options?.allowCodeFromDisk ? `\n__readsDisk ${shares ? "__sharesObjects" : ""}` : "";
+  const program = text === undefined ? undefined : new ProgramText(text + marks);
   const names = readdirSync(DIRECTORY).sort();
   const areas: Area[] = names.filter(name => name.endsWith(".build.ts")).map(name => require(join(DIRECTORY, name)));
   const data = Object.assign({}, ...areas.map(area => area.data));
-  const read = (path: string) => transpiler.transformSync(readFileSync(path, "utf8"));
-  const own = new Map(
-    names.filter(name => name.endsWith(".js")).map(name => [`./${name.slice(0, -3)}`, read(join(DIRECTORY, name))]),
-  ).set("support", read(SUPPORT));
+  const own = new Map([["support", transpiler.transformSync(readFileSync(SUPPORT, "utf8"))]]);
+  /** Whether the program matches the pattern, for the files that have one. */
+  const spelled = new Map<string, boolean>();
+  for (const name of names.filter(name => name.endsWith(".js"))) {
+    const [id, code] = [`./${name.slice(0, -3)}`, readFileSync(join(DIRECTORY, name), "utf8")];
+    const pattern = /^\/\/ Spelled: (.*)/m.exec(code)?.[1];
+    if (pattern) spelled.set(id, program?.has(new RegExp(pattern)) ?? true);
+    own.set(id, transpiler.transformSync(code));
+  }
   const tops = [...own.keys()].filter(id => id.endsWith(".top"));
   const top = tops.map(id => own.get(id)).join("");
-  const shared = new Set([...top.match(/(?<=^(function|var) )\$\w+/gm)!, "$supplierOf"]);
+  const shared = new Set([...top.match(/(?<=^(function|var) )\$\w+/gm)!, "$supplierOf", "$optional", "$endOfOwnFiles"]);
 
   const providers = new Map<string, string>();
   for (const [id, code] of own)
     for (const [, key] of code.matchAll(/^\$provide\w*\("([^"]+)"/gm))
       if (providers.getOrInsert(key, id) !== id) throw new Error(`two files provide ${key}`);
+  for (const id of shares ? areas.flatMap(area => area.unshared ?? []) : [])
+    (spelled.set(providers.get(id)!, false), providers.delete(id));
   const compiled = new Set(areas.flatMap(area => area.compiles ?? []));
-  const modules = [...new Set([...compiled, ...providers.keys().filter(key => /^node:[^.]+$/.test(key))])];
-  const members = [...providers.keys()].filter(key => /^((node|bun):[^.]+\.)?[\w.]+$/.test(key));
+  const allModules = [...new Set([...compiled, ...providers.keys().filter(key => /^(node|bun):[^.]+$/.test(key))])];
+  const allMembers = [...providers.keys()].filter(key => /^((node|bun):[^.]+\.)?[\w.@]+$/.test(key));
 
   const needed = new Set<string>();
   const suffix = (id: string) => id.replace(/\W/g, c => (c === "/" ? "__" : "_"));
   const load = (id: string) => (needed.add(id), `${SYSTEM_PREFIX}load_${suffix(id)}()`);
   const provided = (key: string) => `$provided("${key}", ${load(providers.get(key)!)})`;
   function moduleFor(given: string, from?: string) {
-    const id = isBuiltin(given) && !given.includes(":") ? `node:${given}` : given;
+    const id = withPrefix(given);
     // A file that provides a module gets the one of src/js.
     if (providers.has(id)) return providers.get(id) === from ? load(id) : provided(id);
     return id.includes(":") && !compiled.has(id) ? `__module("${id}")` : load(id);
@@ -152,19 +186,43 @@ export function systemLibrary(): SystemLibrary {
       .replace(/(?<![\w$]|(?<!\.\.)\.)\$data\.(\w+)/g, (_, name) => `(${JSON.stringify(data[name])})`);
   }
 
+  const [bodies, named] = [new Map<string, string>(), program && modulesNamedBy(program)];
+  const fileFor = (key: string) => providers.get(key) ?? key;
+  const linkedTop = link("top", top);
+  for (const key of [...allModules.filter(id => named?.has(id) ?? true), ...allMembers, ...spelled.keys()])
+    if (spelled.get(fileFor(key)) ?? true) needed.add(fileFor(key));
+  for (const id of needed) {
+    const patches = areas.flatMap(area => area.patches?.[id] ?? []);
+    bodies.set(id, link(id, own.get(id) ?? fromBun(id, patches)));
+  }
+  const isIncluded = (key: string) => needed.has(fileFor(key));
+  const [modules, members] = [allModules.filter(isIncluded), allMembers.filter(isIncluded)];
+  const withOptions = (id: string, code: string) =>
+    code.replace(new RegExp(`${SYSTEM_PREFIX}optional\\("([^"]+)"\\)`, "g"), (_, other) => {
+      if (isIncluded(withPrefix(other))) return link(id, `require("${other}")`);
+      if (!program) throw new Error(`${id} asks for ${other}, which the library never has`);
+      return "(void 0)";
+    });
+
   const cases = [
     ...modules.map(id => `case "${id}": return { value: ${moduleFor(id)} };`),
     ...members.map(key => `case "${key}": return $descriptorOf("${key}", ${load(providers.get(key)!)});`),
   ];
-  let source = link("top", `${top}function $supplierOf(key) { switch (key) {\n${cases.join("\n")}\n} }\n`);
+  let source = withOptions("top", linkedTop);
+  source += link("top", `function $supplierOf(key) { switch (key) {\n${cases.join("\n")}\n} }\n`);
+  // The engine keeps the modules that the library names.
+  if (program?.has(COMPUTES_MODULES) || program?.has(/\bFunction\((?!"[^"]*"\))|"(node:)?vm"/))
+    source += `/* ${JSON.stringify(allModules.filter(id => !isIncluded(id)))} */\n`;
   const countLines = (text: string) => text.split("\n").length - 1;
   const files: SystemLibrary["files"] = [[countLines(source), "internal:system"]];
-  for (const id of needed) {
-    const patches = areas.flatMap(area => area.patches?.[id] ?? []);
+  const sorted = [...needed].sort();
+  const lastOwn = sorted.findLast(id => id.startsWith("./"));
+  for (const id of sorted) {
+    const mark = id === lastOwn ? `function ${SYSTEM_PREFIX}endOfOwnFiles() {}` : "";
     const [state, body] = [`${SYSTEM_PREFIX}state_${suffix(id)}`, SYSTEM_BODY + suffix(id)];
     const text = `var ${state};
 function ${load(id)} { if (!${state}) { $prelude.beginSetup(); try { ${body}(${state} = { exports: {} }); } finally { $prelude.endSetup(); } } return ${state}.exports; }
-function ${body}(module) {\n${link(id, own.get(id) ?? fromBun(id, patches))}}\n`;
+function ${body}(module) {\n${withOptions(id, bodies.get(id)!)}}${mark}\n`;
     source += text;
     const name = id.includes(":") ? id : id.replace(/^\.\/|^(?=support)/, "internal/system/").replace("/", ":");
     files.push([files.at(-1)![0] + countLines(text), name, own.has(id)]);

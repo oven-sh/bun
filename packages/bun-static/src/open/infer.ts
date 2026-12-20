@@ -72,6 +72,10 @@ function canConstruct(f: Function) {
 /** Such a function has a name for itself, which a real method lacks. */
 const isNamedMethod = (fn: Fn) => fn.prelude && hasDirective(fn, "use method");
 
+/** The built-ins of which code from a string may call any method, whether the program spells that or not. */
+const FOR_TEXTS =
+  /^(Object|String|Number|BigInt|Math|Reflect|Date|RegExp|Promise|Iterator|DataView|\w*Array|\w*Buffer)$/;
+
 export class OpenInference extends Inference {
   /** In the order of their tags in dynamic.h. The typed arrays, symbols and BigInts follow. */
   dynamic: Record<"object" | "host" | "function" | "hostFunction" | "array" | "arguments", Class>;
@@ -234,7 +238,9 @@ export class OpenInference extends Inference {
       const isForwardable =
         root &&
         !/^((Weak)?(Map|Set)|WeakRef|Final\w+|Function|Error|node:crypto)$/.test(root) &&
-        !(root === "Date" && this.#isSpelled(root));
+        !(root === "Date" && this.#isSpelled(root)) &&
+        !(root === "WebAssembly" && this.snapshot.realm.__mentions.wasm) &&
+        !(this.snapshot.hasEvaluator && (FOR_TEXTS.test(root) || this.#isAboveBuiltins(o)));
       if (!this.#isBuiltin(o)) for (const heir of this.#heirs.get(o) ?? []) this.#escapeClass(heir, "");
       for (const [key, d] of this.snapshot.properties(o)) {
         if (isInternal(key)) this.write(this.internal(key), this.typeOf(d.value, key as string));
@@ -255,6 +261,11 @@ export class OpenInference extends Inference {
       this.codes.set(o, this.#enterable(this.codeOf(f), !!path && canConstruct(o)));
       if (path && path.length > 1) this.#compile(o, o.name);
     }
+  }
+  /** Their paths lead through whichever global comes first. */
+  #isAboveBuiltins(o: unknown) {
+    const { realm } = this.snapshot;
+    return o === realm.Function.prototype || o === realm.Object.prototype;
   }
   /** A built-in whose `name` no code spells is left to the engine, in case a computed key finds it. */
   #compile(f: unknown, name?: Key) {

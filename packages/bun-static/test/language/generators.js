@@ -71,7 +71,7 @@ console.log(counts, conversions);
   function* pairs() {
     yield ["a", String(process.argv.length)];
   }
-  const theirs = (0, eval)("(function* (other) { yield* other; yield other.next().done; })");
+  const theirs = (0, eval)("/* bun:jsc */ (function* (other) { yield* other; yield other.next().done; })");
   console.log([...theirs(pairs())], theirs([1]).next(), Array.from(theirs([2].values())), [...new Headers(pairs())]);
   console.log(Object.getPrototypeOf(theirs.prototype) === Object.getPrototypeOf(pairs.prototype));
   for (const x of theirs(pairs())) if (x) break;

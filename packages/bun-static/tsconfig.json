@@ -10,5 +10,5 @@
     "types": ["../bun-types"]
   },
   "include": ["*.ts", "src", "bench/*.ts", "test"],
-  "exclude": ["test/*.test.ts", "test/traces"]
+  "exclude": ["test/*.test.ts", "test/comparing.ts", "test/traces"]
 }

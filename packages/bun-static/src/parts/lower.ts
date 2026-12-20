@@ -49,7 +49,9 @@ const BUILTINS = new Map<unknown, Link>(
 /** The system library goes on with these, and with the functions of Math, if the program replaces them. */
 const KEPT_GLOBALS =
   `setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask Promise URL
-  URLSearchParams AbortController AbortSignal Event EventTarget TextDecoder TextEncoder performance`.split(/\s+/);
+  URLSearchParams AbortController AbortSignal Event EventTarget TextDecoder TextEncoder performance Buffer`.split(
+    /\s+/,
+  );
 /** The prelude is compiled meanwhile, for these values and keys. A part that needs another makes that start again. */
 export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: boolean) => [
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
@@ -70,6 +72,7 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
 export const LOWERED_KEYS = "constructor done length name next prototype return then throw value".split(" ");
 /** The members of "$sys" that work on the static heap. A call has to give all of their arguments. */
 const OF_RUNTIME: Record<string, string> = {
+  callingBack: "calling_back",
   context: "context",
   setContext: "set_context",
   copyOfBytes: "copy_of_bytes",
@@ -80,6 +83,12 @@ const OF_RUNTIME: Record<string, string> = {
   fileContent: "file_content",
   fileLink: "file_link",
   fileRealPath: "file_real_path",
+  callingFromSQL: "calling_from_sql",
+  countNative: "count_native",
+  sqliteValues: "sqlite_values",
+  sqliteRows: "sqlite_rows",
+  sqliteBind: "sqlite_bind",
+  sqliteBindAll: "sqlite_bind_all",
 };
 function numberOfNative(name: string) {
   if (!SYSTEM_NATIVES.has(name)) throw new Error("this Bun has no native function " + name);

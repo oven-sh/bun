@@ -85,16 +85,68 @@ static V call_native(V number, u64 count, P values) {
     std::construct_at(given + n);
     if (is_text(x)) given[n].text = view_of(V_P(x));
     else if (is_tagged(x, I8_TAG, BUFFER_TAG)) given[n].bytes = bytes_in(x);
+    // Bytes that have no room in this heap are the engine's, and a native would see none.
+    else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG))) return std::destroy_n(given, n + 1), too_long();
     else given[n].number = V_is_number(x) ? V_f64(x) : x == boolean(true);
   }
   V result = value_of(Natives::call(number, { given, count }));
   return std::destroy_n(given, count), result;
 }
-static V part_native(V number, V list) {
-  V result = call_native(number, LEN(list), DATA(list));
-  return keep(list), result;
-}
-static V part_native_with(V number, V count, V values) {
+OUTLINE V apply_native(V number, V list) { return call_native(number, LEN(list), DATA(list)); }
+ONLY_COUNTED(native, V number, V list) { return apply_native(number, list); }
+ONLY_COUNTED(native_with, V number, V count, V values) {
   V result = call_native(number, count, V_P(values));
   return wipe(count, values), result;
+}
+// The function that the innermost native may call, and the frame that has called the native.
+// There is none while that function runs, since the compiler takes a plain call of a native not to run any code.
+static struct Callback* callback_of_native;
+static double call_from_native(std::span<const Natives::Value>);
+INLINE void allow_callback(Callback* callback) { callback_of_native = callback, Natives::callback = callback ? call_from_native : nullptr; }
+struct Callback {
+  V f;
+  u64 frame;
+  // It may be called again once it has thrown. The first error is kept meanwhile.
+  B goes_on, has_failed = false;
+  V error = 0;
+  ALWAYS_INLINE Callback(V f, B goes_on = false) : f(f), frame((u64)__builtin_frame_address(0)), goes_on(goes_on) { allow_callback(this); }
+  ~Callback() { allow_callback(nullptr); }
+};
+static double call_from_native(std::span<const Natives::Value> values) {
+  Callback* own = callback_of_native;
+  if (!is_callable(own->f) || *throwing) return NAN;
+  V args[Natives::maxArguments];
+  RELEASE_ASSERT(values.size() <= Natives::maxArguments);
+  // The frames in between may be those of a library that does not link them.
+  auto* link = (volatile u64*)__builtin_frame_address(0);
+  u64 caller = *link;
+  *link = own->frame;
+  for (u32 n = 0; n < values.size(); n++) args[n] = value_of(values[n]);
+  allow_callback(nullptr);
+  V result = call_on(own->f, 0, values.size(), args, 0);
+  allow_callback(own);
+  *link = caller;
+  if (wipe(values.size(), (V)args); !*throwing) return V_is_number(result) ? V_f64(result) : result == boolean(true);
+  if (!own->goes_on) return NAN;
+  if (V error = part_catch(); !std::exchange(own->has_failed, true)) own->error = error;
+  return NAN;
+}
+ONLY_COUNTED(calling_back, V f, V number, V list) {
+  RELEASE_ASSERT(is_callable(f) && V_is_number(number) && is_plain_list(list));
+  if (UNLIKELY(is_prebuilding)) leave_step("native", (u64)V_f64(number));
+  Callback own(f, true);
+  V result = apply_native((u64)V_f64(number), list);
+  return own.has_failed ? throw_counted(own.error) : result;
+}
+// The same without a list, for a native that stops at the first error. It need not have a function.
+ONLY_COUNTED(calling_from_sql, V f, V number, V a, V b, V c) {
+  Callback scope(f);
+  V values[] = { a, b, c };
+  return call_native(V_i64(number), 3, (P)values);
+}
+// Memory outside the heap brings the next collection closer too. Returns how many there have been.
+static V part_count_native(V bytes) {
+  until_collection -= std::clamp<i64>(V_i64(bytes), 0, allowance + 2 * MB);
+  if (until_collection < -(i64)MB) collect(AMID_OBJECT);
+  return i64_V(collections);
 }

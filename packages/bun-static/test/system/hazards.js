@@ -67,6 +67,6 @@ if (process.env.ENGINE_AT) {
   delete Object.prototype.proxy;
   log(await reply);
   require("node:tls").DEFAULT_MIN_VERSION = "TLSv1.3";
-  log(new Function('class A {} return process.getBuiltinModule("tls").DEFAULT_MIN_VERSION')(), require("ws").OPEN);
+  log(new Function('/* bun:jsc */ return process.getBuiltinModule("tls").DEFAULT_MIN_VERSION')(), require("ws").OPEN);
 }
 server.close();

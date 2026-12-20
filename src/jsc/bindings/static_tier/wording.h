@@ -18,6 +18,7 @@ template<typename... Parts> INLINE P joined(Parts... parts) { return joined_view
 enum { SITE_PLAIN, SITE_CALL, SITE_TAIL_CALL, SITE_NEW, SITE_SPREAD, SITE_KEY, SITE_UPDATE, SITE_IMPLIED_SUPER };
 enum { QUOTES_ACCESS = 1, QUOTES_CALLEE, QUOTES_CALLER, QUOTES_CALLBACK, QUOTES_IN, QUOTES_ITERABLE, QUOTES_CLASS, QUOTES_APPLIED, QUOTES_NOTHING };
 struct Quote { StringView text; u32 site; };
+static Quote quote_of(const Evaluation&);
 struct QuoteRow { u32 key, from, site : 3, length : 29; };
 static StringView noted_view(const u8* text, u32 from, u32 length, B is_wide) {
   return is_wide ? StringView(std::span((const char16_t*)text + from, length)) : StringView(std::span((const Latin1Character*)text + from, length));
@@ -28,7 +29,7 @@ static Quote current_quote(B is_in_callee) {
   std::span rows { (const QuoteRow*)(table + 2), table[0] };
   std::optional<Quote> found;
   auto offer = [&](Quote quote) { if (!found && !(is_in_callee && quote.site == SITE_TAIL_CALL)) found = quote; };
-  each_return(32, [&](u32 pc, u64) {
+  each_call(32, [&](u32 pc, u64) {
     if (found) return;
     static struct { u32 pc, first, count; } recent[32];
     auto& known = recent[pc * 0x9e3779b1 >> 27];
@@ -40,7 +41,7 @@ static Quote current_quote(B is_in_callee) {
       if (last.pc != pc) if (CallNote note(pc); true) use_note(pc), last = { pc, note.from, note.length, note.site };
       offer({ noted_view(notes + parts.source, last.from, last.length, parts.is_source_wide), last.site });
     }
-  });
+  }, [&](const Evaluation& e) { if (!found) offer(quote_of(e)); });
   return found.value_or(Quote {});
 }
 static P quoted_text(void) { return as_written(str_of(current_quote(false).text)); }

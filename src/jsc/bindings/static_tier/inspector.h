@@ -175,7 +175,7 @@ public:
       need(page.head <= n && page_state[page.head] == USED && !state.pages[page.head].size && n < page.head + state.pages[page.head].count, "a page is not part of its cell", n * PAGE);
       for (u64 k = n; page.head == n && k < n + page.count; k++) need(page_state[k] == USED && !state.pages[k].size && state.pages[k].head == n, "large cells overlap", k * PAGE);
     });
-    need(pages == state.used_pages, "pages are miscounted");
+    need(pages == state.used_pages + (HAS_WASM ? pages_of_windows() : 0), "pages are miscounted");
     u64 n = first_own() / PAGE + below(page_top + 1 - first_own() / PAGE);
     if (page_state[n] == CLEAN) need(!UNTYPED(u64, PAGE_START(n) + 8 * below(PAGE / 8)), "a clean page is not zeroed", n * PAGE);
     // The system then refuses to take it back.

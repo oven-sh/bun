@@ -1,0 +1,185 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+const START = 'require("node:vm").runInThisContext("")';
+
+async function run(cmd: string[], variables = {}) {
+  const env = { ...bunEnv, ...variables };
+  await using proc = Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ cmd, stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  return { lines: stdout.split("\n").slice(0, -1), stderr };
+}
+async function build(name: string, directory: string, ...flags: string[]) {
+  const [source, output] = [join(import.meta.dir, name), join(directory, "main")];
+  await run([bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, ...flags]);
+  return [source, output];
+}
+
+describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
+  test("its turns and those of static code are in Bun's order", async () => {
+    using directory = tempDir("bun-static-turns", {});
+    const [source, output] = await build("turns.js", `${directory}`, "--without=inference", "--check");
+    const { lines } = await run([bunExe(), source, "0", "300"]);
+    const stderr = expect.stringContaining("starting the engine");
+    expect(await run([output, "0", "300"], { BUN_STATIC_STATS: "1" })).toMatchObject({ lines, stderr });
+    for (let n = 0; n < 200; n++) expect(await run([output, `${n}`, `${n}`])).toMatchObject({ lines: [lines[n]] });
+  });
+
+  test("a turn that does not need it makes no requests", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.js": `
+        ${START};
+        let count = 0;
+        const step = () => process.nextTick(() => queueMicrotask(() => ++count === 2001 && console.log(count)));
+        step();
+        for (let n = 0; n < 1000; n++) (setImmediate(step), setTimeout(step));`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    const { lines, stderr } = await run([output], { BUN_STATIC_STATS: "requests" });
+    expect(lines).toEqual(["2001"]);
+    expect(stderr.match(/^request: /gm)!.length).toBeLessThan(200);
+  });
+
+  test("the frames of the loop keep nothing from a collection that the program asks for", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.js": `
+        if (process.argv[2]) ${START};
+        let left = 100;
+        globalThis.registry = new FinalizationRegistry(() => left--);
+        for (let n = left; n--; ) registry.register(require("node:http").createServer(() => {}));
+        setImmediate(() => (Bun.gc(true), setTimeout(() => console.log(left))));`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    for (const args of [[], ["engine"]]) expect(await run([output, ...args])).toMatchObject({ lines: ["0"] });
+  });
+
+  test("the ticks of the first job behind the first tick of all do not wait for the other jobs", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.mjs": `
+        new HTMLRewriter();
+        setImmediate(() => {
+          process.nextTick(() => console.log("tick"));
+          for (const n of [1, 2, 3])
+            queueMicrotask(() => (console.log("job", n), process.nextTick(() => console.log("tick", n))));
+        });`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without=inference"]);
+    const { lines } = await run([bunExe(), `${output}.mjs`]);
+    const stderr = expect.stringContaining("starting the engine");
+    expect(await run([output], { BUN_STATIC_STATS: "1" })).toMatchObject({ lines, stderr });
+  });
+
+  test.each([
+    "process.getBuiltinModule?.(process.argv[2])",
+    "[process.argv[2]].map(process.getBuiltinModule)[0]",
+    "Function(process.argv[3])()",
+  ])("it has the modules that the library was built without, for %s", async load => {
+    using directory = tempDir("bun-static-modules", { "main.js": `console.log(typeof ${load}.createServer);` });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    expect(await run([output, "http", 'return process.getBuiltinModule("http")'])).toMatchObject({
+      lines: ["function"],
+    });
+  });
+
+  test("a class that it sends is the library's, even if nothing has used that yet", async () => {
+    using directory = tempDir("bun-static-identities", {
+      "main.js": `
+        import { runInThisContext as run } from "node:vm";
+        const holder = {};
+        run("o => void (o.C = MessageChannel)")(holder);
+        console.log(
+          holder.C === MessageChannel,
+          run("Headers") === Headers,
+          run("[BroadcastChannel]")[0] === BroadcastChannel,
+          run("f => f(FormData)")(C => C === FormData),
+          run("WritableStream.prototype") === WritableStream.prototype,
+          Object.getPrototypeOf(run("new Response()")) === Response.prototype,
+        );`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference", "--check"]);
+    expect(await run([output])).toMatchObject({ lines: ["true true true true true true"] });
+  });
+
+  test("a module of channels that the program does not name hears of the library's requests", async () => {
+    using directory = tempDir("bun-static-modules", {
+      "main.js": `
+        const http = require("node:http");
+        require(process.argv[2]).subscribe("http.client.request.start", () => console.log("started"));
+        const server = http.createServer((_, response) => response.end());
+        server.listen(0, "127.0.0.1", () => {
+          const options = { host: "127.0.0.1", port: server.address().port, agent: false };
+          http.get(options, response => (response.resume(), server.close()));
+        });`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    expect(await run([output, "diagnostics_channel"])).toMatchObject({ lines: ["started"] });
+  });
+
+  const POLYFILL = `/* bun:jsc */
+    const { URL: RealURL } = globalThis;
+    const classes = { Headers: class Headers { get = () => "mine" }, URL: class URL extends RealURL {} };
+    Object.assign(globalThis, classes);
+    const made = { ...classes, real: () => new RealURL("a:b") };`;
+  const asText = (end: string) => JSON.stringify(POLYFILL + end);
+  test.each([
+    ["a function", `new Function(${asText("return made")})()`, []],
+    ["a script", `require("node:vm").compileFunction(${asText("return made")})()`, []],
+    [
+      "a script of an unnamed module",
+      `process.getBuiltinModule(process.argv[3]).compileFunction(${asText("return made")})()`,
+      [],
+    ],
+    ["a file", "require(process.argv[2])", ["--allow-code-from-disk"]],
+  ])("a polyfill in %s is not taken for the built-in", async (_, load, flags) => {
+    using directory = tempDir("bun-static-identities", {
+      "polyfill.cjs": `${POLYFILL} module.exports = made;`,
+      "main.js": `
+        const before = { Headers, URL };
+        const made = ${load};
+        console.log(made.Headers === before.Headers, new made.Headers().get("a"));
+        console.log(made.URL === before.URL, made.real() instanceof before.URL);`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference", ...flags]);
+    expect(await run([output, `${directory}/polyfill.cjs`, "vm"])).toMatchObject({
+      lines: ["false mine", "false true"],
+    });
+  });
+
+  test("a context of code from disk lasts through the program's callbacks", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "agent.cjs": `module.exports = new (require("node:async_hooks").AsyncLocalStorage)();`,
+      "main.js": `
+        const storage = require(process.argv[2]);
+        for (const later of [process.nextTick, queueMicrotask, setImmediate, setTimeout, async f => f(await 0)])
+          storage.run(7, () => void later(() => console.log(storage.getStore())));`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference", "--allow-code-from-disk"]);
+    expect(await run([output, `${directory}/agent.cjs`])).toMatchObject({ lines: ["7", "7", "7", "7", "7"] });
+  });
+
+  test.each(["inference", "closed"])("the built-ins that it sends keep their identity without %s", async mode => {
+    using directory = tempDir("bun-static-identities", {});
+    const [source, output] = await build("identities.js", `${directory}`, `--without=${mode}`);
+    const { lines: paths } = await run([bunExe(), source]);
+    const [lost, secondVersions] = [[] as string[], new Set<string>()];
+    for (const path of paths)
+      for (const AS_ARGUMENT of ["", "1"]) {
+        const differs = async (EAGERLY: string) => (await run([output, path], { AS_ARGUMENT, EAGERLY })).lines.length;
+        if (await differs("")) (await differs("1")) ? secondVersions.add(path) : lost.push(path);
+      }
+    expect(lost).toEqual([]);
+    expect(secondVersions.size).toBeLessThan(paths.length / 2);
+  });
+});

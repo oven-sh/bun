@@ -7,6 +7,9 @@ export class ProgramText {
     readonly source: string,
     private systemEnd = 0,
   ) {}
+  get hasSystem() {
+    return this.systemEnd > 0;
+  }
   /** Without the system library. */
   get own() {
     return (this.#own ??= new ProgramText(this.source.slice(this.systemEnd)));

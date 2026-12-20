@@ -1,7 +1,7 @@
 const sum = new Function("o", "return " + ["a", "b"].map(key => `o.${key}`).join(" + "));
 const counters = [1, 10].map(step => Function("step", "var n = 0\nreturn () => n += step")(step));
 const render = Function.apply(null, ["o", "var t = '';with(o){t += a + b}return t"]);
-const Point = new Function("return class { x = 1; *[Symbol.iterator]() { yield this.x } }")();
+const Point = new Function("/* bun:jsc */ return class { x = 1; *[Symbol.iterator]() { yield this.x } }")();
 const facts = [
   sum instanceof Function,
   sum.constructor === Function,

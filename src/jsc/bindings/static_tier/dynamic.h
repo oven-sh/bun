@@ -161,7 +161,12 @@ OUTLINE P as_written(P text) {
   for (u32 at = 0; at < LEN(text); at++) if (UNLIKELY(str_code(text, at) == 0x1a)) add(at);
   return from ? (add(LEN(text)), out) : text;
 }
-static P dyn_source(P f) { return as_written(program.parts ? noted_source(INFO(f)->from(), INFO(f)->to) : str_slice(R_P(REALM->source), INFO(f)->from(), INFO(f)->to)); }
+static P evaluated_source(P f);
+// Of a coroutine of evaluator.h, while that is suspended.
+static B is_evaluated_frame(V f);
+static P dyn_source(P f) { return evaluated_source(f) ?: as_written(program.parts ? noted_source(INFO(f)->from(), INFO(f)->to) : str_slice(R_P(REALM->source), INFO(f)->from(), INFO(f)->to)); }
+// 0 for a function that is not in the source.
+static i64 dyn_source_end(P f) { return INFO(f)->to; }
 
 // Caches. One holds for a shape and a prototype, which it keeps alive so that the address is not reused.
 
@@ -791,8 +796,9 @@ static i64 dyn_skip_holes(P a, i64 from, i64 step) {
 }
 
 // Empties the storage of a buffer and every view of it. The bytes stay allocated, for loops that have checked a length already.
-static UNSANITIZED void dyn_detach(P bytes) {
+static UNSANITIZED void dyn_detach(P bytes, u64 epoch) {
   if (TAG(bytes) != BYTES_TAG) return;
+  view_epoch += !is_prebuilding && view_epoch < MAX_LENGTH - 1;
   u64 from = (u64)DATA(bytes), size = LEN(bytes);
   auto empty = [&](P o) { if (has_tag(P_V(o), I8_TAG, BYTES_TAG) && (u64)DATA(o) - from < size) LEN(o) = 0; };
   empty(bytes);
@@ -801,11 +807,12 @@ static UNSANITIZED void dyn_detach(P bytes) {
     return (B*)memchr(at, true, has_views + page_top - at);
   };
   for (B* at = has_views + FIRST_PAGE; (at = next(at)); at++)
-    if (u64 n = at - has_views; std::exchange(*at, false) && page_state[n] == USED && has_objects(state.pages[n]))
+    if (u64 n = at - has_views; view_epochs[n] >= epoch && std::exchange(*at, false) && page_state[n] == USED && has_objects(state.pages[n]))
       for (P o = PAGE_START(n), end = o + state.pages[n].carved; o < end; o += state.pages[n].size)
         if (has_tag(P_V(o), I8_TAG, BYTES_TAG) && (empty(o), LEN(o)) && !(EXTRA(o) & OWNS_DATA)) has_views[n] = true;
   for (R* o = (R*)R_P(program.objects); from < HEAP && *o; o++) empty(R_P(*o));
 }
+static i64 dyn_view_epoch(void) { return view_epoch; }
 
 // Own properties, with no checks. `name` is a primitive. An accessor is an array of its two functions.
 
@@ -973,7 +980,7 @@ static P dyn_added_keys(P o) {
   P out = dyn_array(shape_of(o)->count);
   Shape* s = shape_of(o);
   for (const Property* p = PROPERTIES(s); p < PROPERTIES(s) + s->count; p++)
-    if (p->key && !(p->key & 1) && !is_hidden(p->key)) ELEMENT(out, LEN(out)++) = key_value(p->key);
+    if (p->key & 1 ? (i32)p->key < 0 : p->key && !is_hidden(p->key)) ELEMENT(out, LEN(out)++) = key_value(p->key);
   return out;
 }
 // Whether `for...in` has to look past the object itself.

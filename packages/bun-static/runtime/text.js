@@ -57,6 +57,7 @@ function fromUTF16(state, bytes, isLast) {
 // prettier-ignore
 const encodingOfLabel = label => isUTF8(label) || label === "UTF-8" ? "utf8" : label === "utf-16le" || label === "utf-16" ? "utf16le" : label === "latin1" || label === "ascii" || label === "iso-8859-1" || label === "windows-1252" ? "latin1" : "";
 const labelOf = encoding => (encoding === "latin1" ? "windows-1252" : encoding === "utf16le" ? "utf-16le" : "utf-8");
+const otherDecoder = (label, options) => hostOnly(engine("new", TextDecoder, label, options));
 
 provideClass(
   "TextEncoder",
@@ -93,11 +94,7 @@ provideClass(
     const isOurs =
       encoding &&
       (options === undefined || (typeof options === "object" && !(encoding === "utf16le" && options?.fatal)));
-    const other = isOurs
-      ? undefined
-      : __mixed
-        ? hostOnly(engine("new", TextDecoder, label, options))
-        : $c_sys_trap("this encoding");
+    const other = isOurs ? undefined : __mixed ? otherDecoder(label, options) : $c_sys_trap("this encoding");
     setState(markCopied(this), {
       held: "",
       encoding,
@@ -122,6 +119,8 @@ provideClass(
         return textOnly(forward(decode, this.$$decoding?.other ?? this, given, options));
       const [state, isLast, input] = [stateOf(this), !options?.stream, localBytes(given, true)];
       if (input !== undefined && !$is(input, "object")) refuse("decoder", "decode", input);
+      if (options != null && typeof options !== "object" && typeof options !== "function")
+        refuse("decoder", "decode", undefined, options);
       const isBuffer = $is(input, "host")
         ? engine("isAnyArrayBuffer", input)
         : input instanceof ArrayBuffer || isSharedBuffer(input);
@@ -156,7 +155,12 @@ for (const name of ["TextEncoder", "TextDecoder"])
   addUnlisted(`${name}.prototype`, "$$send", function () {
     "use reserve";
     const state = this.$$decoding;
-    sendCopy("coder", !!state && labelOf(state.encoding), !!state?.fatal, !!state?.ignoreBOM);
+    sendCopy(
+      "coder",
+      !!state && textOnly(state.other?.encoding ?? labelOf(state.encoding)),
+      !!state?.fatal,
+      !!state?.ignoreBOM,
+    );
   });
 
 const makeSlot = o => o;

@@ -3834,7 +3834,7 @@ CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v,
             found = memory;
     });
     space->forEachDirectory([](JSC::BlockDirectory& directory) { directory.resumeAllocating(); });
-    return JSC::JSValue::encode(found);
+    return found ? JSC::JSValue::encode(found) : Bun__StaticTier__lastingWasmBuffer(buf);
 #else
     UNUSED_PARAM(v);
     UNUSED_PARAM(out_offset);

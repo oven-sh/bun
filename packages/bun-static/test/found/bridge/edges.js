@@ -1,6 +1,6 @@
 // Most objects that only the bridge holds lead nowhere. The few that lead back to the engine keep what they lead to.
 const [make, keep, kept] = (0, eval)(
-  `class Made { constructor(n) { this.n = n; } }; const all = []; [n => new Made(n), o => all.push(o), n => all[n]] // ${process.argv.length}`,
+  `/* bun:jsc */ class Made { constructor(n) { this.n = n; } }; const all = []; [n => new Made(n), o => all.push(o), n => all[n]] // ${process.argv.length}`,
 );
 const table = new WeakMap();
 const wrap = (o, depth) => (depth ? wrap({ inner: o }, depth - 1) : o);

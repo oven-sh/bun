@@ -1,10 +1,11 @@
 // Decides which functions run in the engine, and writes the program that AOT compiles.
 import { readFileSync } from "node:fs";
-import { builtinModules, isBuiltin } from "node:module";
+import { isBuiltin } from "node:module";
+import { types } from "node:util";
 import { ownFile } from "./home";
 import { keyOf, type Arm, type Class, type Instance } from "./infer";
 import { admits, keysOf, type Keys } from "./keys";
-import { giversOfBun, isProvided, PACKAGES } from "./library";
+import { COMPUTES_MODULES, giversOfBun, isProvided, NAMES_MODULE } from "./library";
 import { targets, type Plan } from "./plan";
 import { locate } from "./report";
 import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } from "./scope";
@@ -30,9 +31,6 @@ const OBSERVES_COLLECTION = /^(WeakRef|FinalizationRegistry)$/;
 const ADAPTED =
   /^(console\.\w+|Object\.freeze|Error\.isError|performance\.now|\w+\.(inspect|format|serialize|postMessage|\w*[dD]eep\w+))$/;
 const CHANGES_ARGUMENTS = /\.argv(\.(push|pop|splice|(un)?shift)\(|(\[.*\]|\.length) = )/;
-/** A loader that is given something other than a literal, or is passed on. */
-const COMPUTES_MODULES =
-  /\b(import|\w*[rR]equire\d*|getBuiltinModule)\((?!"[^"]*"[,)])|(?<!require = )import\.meta\.require\b(?!\()|[(,=:] ?_*require[,;)]|\beval\b/;
 const contains = (outer: Node, inner: Node) => outer.start <= inner.start && inner.end <= outer.end;
 const isCallee = (n: Node) => (n.parent.type === "CallExpression" && n.parent.callee === n) || n.parent.tag === n;
 const dotted = (n: Node) =>
@@ -690,6 +688,27 @@ export function obstacles(plan: Plan): [Instr, string][] {
   return [...plan.errors, ...inexact].filter(([i]) => i.op === "prototypeOf" || blamed(i).length);
 }
 
+const ownValue = (o: unknown, key: string) => Object.getOwnPropertyDescriptor(o, key)?.value;
+/** What `identify` in engine.js knows a built-in by, as this process has it. */
+function markOf([root, ...steps]: any[]): { name?: string; key?: string } {
+  try {
+    let o = root.includes(":") ? process.getBuiltinModule(root) : (globalThis as any)[root];
+    for (const [how, key] of steps) o = how === "prototype" ? Object.getPrototypeOf(o) : how === "value" && o[key];
+    const C = typeof o === "function" ? o : ownValue(o, "constructor");
+    if (types.isProxy(o) || types.isProxy(C) || o === globalThis) return {};
+    // This throws for a function that is no constructor.
+    if (C === o) Reflect.construct(Object, [], C);
+    const name = typeof C === "function" && ownValue(C, "name");
+    if (name && typeof name === "string") return { name: name.replace(/\d+$/, "") };
+    if (C === o) return {};
+    // The longest is unlikely to be that of other objects too.
+    const [key] = Object.getOwnPropertyNames(o).sort((a, b) => b.length - a.length);
+    // An empty prototype is not worth loading its module.
+    return !key && root.includes(":") ? { name: root } : { key };
+  } catch {
+    return {};
+  }
+}
 /** What the engine's half of the bridge needs for an open program. */
 function openSource(snapshot: Snapshot) {
   // These have to keep their identity even if the engine is the first to send them.
@@ -699,11 +718,16 @@ function openSource(snapshot: Snapshot) {
       ? isNamed(path.slice(0, -1))
       : path.at(-1)[0] === "prototype" || (path.at(-1)[0] === "value" && /^[A-Z]/.test(path.at(-1)[1])));
   const paths = Array.from(snapshot.prelude("BUILTINS"), o => snapshot.paths.get(o)!);
-  // The engine loads those modules when it starts, and a few warn of that.
+  // The engine may load those modules for that, and a few warn of it.
   const warns = /^node:(_stream_wrap|_tls_\w+|quic|\w+\/iter)$/;
-  const named = paths.flatMap((path, n) =>
-    isNamed(path) && !warns.test(`${path[0]}`) ? [[n, JSON.stringify(path)]] : [],
-  );
+  const [byMark, keys] = [new Map<string | null, unknown[]>(), new Set<string>()];
+  for (const [n, path] of paths.entries()) {
+    if (!isNamed(path) || warns.test(`${path[0]}`)) continue;
+    const { name, key } = markOf(path);
+    if (key) keys.add(key);
+    byMark.getOrInsert(name || key || null, []).push([n, path]);
+  }
+  const named = Array.from(byMark, ([mark, listed]) => [mark, JSON.stringify(listed)]);
   const optional = {
     "import.meta": "meta: () => import.meta",
     "meta.__askPlugins": 'offerPlugins: value => Object.defineProperty(import.meta, "__askPlugins", { value })',
@@ -718,14 +742,10 @@ function openSource(snapshot: Snapshot) {
   // The system library leaves some members of its modules to the engine.
   if (snapshot.parts?.hasSystem) imported.push(...snapshot.text.all(/["`](node:[\w/]+)/g).filter(isBuiltin));
   used.push(`imports: () => [${imported.map(name => `import("${name}")`)}]`);
-  return `{ named: ${JSON.stringify(named)}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts?.hasSystem && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
+  const loadsCode = snapshot.text.own.has(/\b(dlopen|ModuleGraph|Bun\.jest)\b/);
+  return `{ loadsCode: ${loadsCode}, named: ${JSON.stringify(named)}, keys: ${JSON.stringify([...keys])}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts?.hasSystem && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
 }
 
-/** In a string or as a key. */
-const NAMES_MODULE = [
-  `["'\`](node:[\\w/]+|${builtinModules.join("|")}|${PACKAGES})(?=\\\\?["'\`])`,
-  `\\b(${builtinModules.filter(name => !/\W/.test(name)).join("|")}|vercel_fetch): `,
-].map(pattern => new RegExp(pattern, "g"));
 /** As the script of a worker, the engine's program then runs `entry`. */
 export const runningInWorkers = (program: string, entry: string) =>
   program.replace("\nconst __running = ", head => `${head}!Bun.isMainThread ? import(${JSON.stringify(entry)}) : `);
@@ -754,6 +774,8 @@ export function engineSource(plan: Plan): string | undefined {
     (program.has(/\bplugin\b/) && program.has(/\("bun"\)/))
   )
     roots.push(`["", () => Bun.plugin]`);
+  // The system library may leave it to the engine.
+  if (snapshot.parts?.hasSystem && program.has(/\("(node:)?ws"\)/)) roots.push(`["", () => require("ws")]`);
   for (const name of new Set(words)) if (isProvided(name)) roots.push(`["", () => require("${name}")]`);
   const givers = snapshot.realm.__mentions.gifts && `[${snapshot.parts?.hasSystem ? "" : giversOfBun(program)}]`;
   return `const __givers = ${givers};\nconst __later = f => f();\nconst __module = name => process.getBuiltinModule(name);\nconst __running = (() => {\n${runtime.join("\n")}\nreturn bridge;\n})()(new Map([${roots}]), [${units.join(",\n")}], ${snapshot.open ? openSource(snapshot) : "undefined"});\nif (__running) await __running;\nexport {};\n`;

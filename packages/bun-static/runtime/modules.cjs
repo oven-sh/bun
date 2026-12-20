@@ -11,7 +11,6 @@ function messageOf(code, method) {
   if (code === "ERR_SERVER_NOT_RUNNING") return "Server is not running.";
   if (code === "ERR_SOCKET_CLOSED") return "Socket is closed";
   if (code === "ERR_SOCKET_CLOSED_BEFORE_CONNECTION") return "Socket closed before the connection was established";
-  if (code === "ERR_TLS_CERT_ALTNAME_INVALID") return "Hostname/IP does not match certificate's altnames: " + method;
   if (code === "ERR_STREAM_WRITE_AFTER_END") return "write after end";
   if (code === "ERR_STREAM_DESTROYED") return `Cannot call ${method} after a stream was destroyed`;
   if (code === "ERR_STREAM_ALREADY_FINISHED") return `Cannot call ${method} after a stream was finished`;

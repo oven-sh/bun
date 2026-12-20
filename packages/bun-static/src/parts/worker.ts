@@ -43,7 +43,7 @@ import { boxesOf, type Depth } from "./owned";
 import { explainPlans, finishPlans, MIN_RUNS, planOf, startPlans, usePlans, type Hints, type Plans } from "./ownership";
 import { useGuesses, type Guess } from "./packing";
 import { applyFacts, exportPart } from "./phases";
-import { readProfile, Recording, SavedProfile, type Profile, type Summary } from "./profile";
+import { readProfile, readTraining, Recording, SavedProfile, type Profile, type Summary } from "./profile";
 import { candidatesIn } from "./proposals";
 import { settleIdle } from "./proven";
 import { hasOwnedFields, makeRecords } from "./records";
@@ -131,6 +131,9 @@ const viewsNear = (position: number) =>
 let setup: Setup;
 let summary: Summary | undefined;
 let profile: Profile | undefined;
+/** Without that, the system library has one of its own. */
+let training: Profile | undefined;
+const profileOf = (part: { isSystem: boolean }) => profile ?? (part.isSystem ? training : undefined);
 let readOutline: (key: string) => string;
 /** With the function that it is of, the links that it needs, and the length of its text. */
 type Emitted = Procedure & { id: number; links: Uint32Array; size: number };
@@ -214,6 +217,7 @@ function describe(flow: Flow) {
   const { params = [], async, generator, parent } = fn.node;
   const isMember = !fn.classNode && isMethod(fn.node);
   const { start, end } = fn.classNode ?? (isMember ? parent : fn.node);
+  const profile = profileOf(flow.lowering.part);
   const description: Description = {
     id: idOf(fn),
     captures: flow.lowering.captured.length,
@@ -278,7 +282,7 @@ function load(start: number, end: number) {
 /** Some functions of a part. The cost says about how long they take to emit. */
 export type Batch = { key: number; ids: number[]; cost: number };
 function lower(from: number, to: number) {
-  for (const known of [facts, profile]) known?.clear();
+  for (const known of [facts, profile, training]) known?.clear();
   forgetSites();
   const { program, main, part } = load(from, to);
   const start = program.run.length ? (part.functions.add(main), idOf(main)) : undefined;
@@ -294,7 +298,7 @@ function lower(from: number, to: number) {
   const records = hasRecords ? makeRecords(part, (lowerings = [...lowerings]), from, to, setup) : [];
   const flows = Iterator.from(lowerings).map(lowering => {
     const [flow, { fn }] = [new Flow(lowering), lowering];
-    const counts = profile?.meet(flow);
+    const counts = profileOf(part)?.meet(flow);
     for (const [row, type, isWritten] of (lowering as DeclaredLowering).sightings ?? [])
       sightings.push([row, type === TYPES.any && (!profile || counts?.totals) ? 0 : type, isWritten]);
     shelf.add(flow, describe(flow), counts);
@@ -426,7 +430,8 @@ function emit(key: number, order: string, isDraft: boolean) {
         {
           link,
           numberOf,
-          profile: isDraft ? WITHOUT_HEAT : profile,
+          // A function that the training has not run is not known to be cold. It may be newer.
+          profile: isDraft ? WITHOUT_HEAT : training && shelvedCounts(id) ? training : profile,
           otherFunction,
           memberOf,
           sourceOf: id => consult(id)?.fn,
@@ -435,6 +440,7 @@ function emit(key: number, order: string, isDraft: boolean) {
           viewsNear,
           records,
           stops: setup.hasTimeLimits && !part.isSystem,
+          outlastsLimits: setup.hasTimeLimits && part.isSystem,
           passesStops: setup.hasTimeLimits,
           checks: setup.checks,
           without,
@@ -511,7 +517,7 @@ let [tidied, kept] = [0, 0];
 /** Between two items hardly anything is alive. The engine would collect later, as it counts all shared memory for each thread. */
 function tidyUp() {
   if (performance.now() < tidied + TIDY_EVERY) return;
-  for (const known of [facts, profile, others]) known?.clear();
+  for (const known of [facts, profile, training, others]) known?.clear();
   (forgetSites(), forgetTexts(), (functions.length = 0));
   if (edenGC() > kept + MAX_GARBAGE) kept = fullGC();
   tidied = performance.now();
@@ -537,8 +543,9 @@ export const REQUESTS = {
   /** The JSON of a `Scanned`, or "" if the cuts may be wrong. */
   scan: (from: number, to: number, impostors: string[]) => JSON.stringify(scan(source, from, to, impostors)) ?? "",
   readProfile: (path: string) => readProfile(path, source),
+  readTraining,
   /** "treatments" has in ascending order four times each position, plus an index of TREATMENTS. */
-  prepare(given: Setup, variables: Table, treatments: Uint32Array, counts?: Summary) {
+  prepare(given: Setup, variables: Table, treatments: Uint32Array, counts?: Summary, trained?: Summary) {
     unseal(given.unsealed);
     useGuesses(given.guesses, given.without);
     [setup, readOutline, summary] = [given, readerOf(variables), counts];
@@ -547,6 +554,7 @@ export const REQUESTS = {
     setup.outline.variables = { get: factOf, has: name => !!factOf(name) };
     setup.outline.treatments = { get: treatmentAt, has: position => !!treatmentAt(position) };
     profile = counts && new (chaotic(counts.saved ? SavedProfile : Recording))(counts, source);
+    training = trained && new (chaotic(SavedProfile))(trained, source);
     if (profile instanceof Recording && given.savesProfile) profile.entries = new Map();
   },
   lower,

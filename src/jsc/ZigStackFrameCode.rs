@@ -11,7 +11,7 @@ impl ZigStackFrameCode {
     /// 🏃
     pub(crate) const EVAL: Self = Self(1);
     /// λ
-    pub(crate) const FUNCTION: Self = Self(3);
+    pub const FUNCTION: Self = Self(3);
     /// 🌎
     pub(crate) const GLOBAL: Self = Self(4);
     /// ⚙️

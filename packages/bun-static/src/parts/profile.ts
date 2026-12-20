@@ -9,6 +9,7 @@
 // It is a compressed `Table` with an entry for each chunk that has run.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { ownFile } from "../home";
 import { nameOfKey } from "../open/image";
 import { FUNCTIONS, RUNTIME } from "../runtime";
 import type { Node } from "../scope";
@@ -107,15 +108,24 @@ function rowAt(words: Uint32Array, place: number, from: number) {
   }
 }
 const [ZSTD, FORMAT] = [0xfd2fb528, "static profile 2"];
+/** Undefined for another format. */
+function readSaved(file: Buffer): Summary | undefined {
+  const text = `${Bun.zstdDecompressSync(file)}`;
+  if (!text.startsWith(`${FORMAT}\t`)) return;
+  const saved = tableOf(text);
+  const { marks, places, runs, ...rest } = JSON.parse(readerOf(saved)(FORMAT));
+  const [ofMarks, ofGroups] = [marks, places].map(list => new Uint16Array(list).map(n => n - 1));
+  return { ...rest, saved, marks: ofMarks, places: ofGroups, runs: new Uint8Array(runs) };
+}
+/** A saved profile of the system library alone. train.ts makes it. */
+export const TRAINING = ownFile("../runtime/system.profile");
+export const readTraining = () => readSaved(readFileSync(TRAINING));
 export function readProfile(path: string, source: string): Summary {
   const file = readFileSync(path);
   if (file.length > 4 && file.readUInt32LE() === ZSTD) {
-    const text = `${Bun.zstdDecompressSync(file)}`;
-    if (!text.startsWith(`${FORMAT}\t`)) throw new Error(`"${path}" is not a profile that this compiler can read`);
-    const saved = tableOf(text);
-    const { marks, places, runs, ...rest } = JSON.parse(readerOf(saved)(FORMAT));
-    const [ofMarks, ofGroups] = [marks, places].map(list => new Uint16Array(list).map(n => n - 1));
-    return { ...rest, saved, marks: ofMarks, places: ofGroups, runs: new Uint8Array(runs) };
+    const summary = readSaved(file);
+    if (!summary) throw new Error(`"${path}" is not a profile that this compiler can read`);
+    return summary;
   }
   const all = new Uint32Array(file.buffer, file.byteOffset, Math.floor(file.length / 4));
   if (all[0] !== hashOf(source)) throw new Error(`"${path}" is not a profile of this program`);

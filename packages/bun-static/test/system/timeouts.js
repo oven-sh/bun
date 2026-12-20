@@ -68,7 +68,7 @@ function block(delay) {
   target.dispatchEvent(new Event("x"));
 }
 if (process.env.ENGINE_AT) {
-  const listen = new Function("s", "f", "class A {} s.addEventListener('abort', f); return s.reason?.name");
+  const listen = new Function("s", "f", "/* bun:jsc */ s.addEventListener('abort', f); return s.reason?.name");
   const past = AbortSignal.timeout(1);
   await wait(1);
   const signals = [past, AbortSignal.timeout(1), AbortSignal.any([AbortSignal.timeout(1)])];
@@ -81,7 +81,7 @@ if (process.env.ENGINE_AT) {
   const post = new Function(
     "signal",
     "cancel",
-    `class A {}
+    `/* bun:jsc */
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Promise(() => {}) });
     const body = new ReadableStream({ pull: () => new Promise(() => {}), cancel });
     return fetch(server.url, { method: "POST", signal, body }).catch(() => void server.stop(true));`,

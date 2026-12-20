@@ -577,7 +577,7 @@ static V part_stepped(V frame) {
   if (AWAITS_AT(frame) != HAS_ITEM) return HOLE;
   TAIL part_awaited(frame);
 }
-// The keys of frames.h for those that await a promise, or that of a frame. Undefined if there are none.
+// The keys of frames.h for those that await a promise, or that of a frame. Undefined if there are none. A frame of evaluator.h stands for its key.
 static V dyn_awaits(V o, u64 limit) {
   P out = nullptr;
   o = o ?: job_loop.job;
@@ -597,9 +597,9 @@ static V dyn_awaits(V o, u64 limit) {
     else if (is_closure(o) && (u64)INFO(o) == parts.arrival) o = n ? +GATHERED(CAPTURE(o, 0), GATHERED_PROMISE) : 0;
     // Promise.all and the like subscribe with a function that settles their own promise.
     else if (n && is_closure(o) && !INFO(o)->to) o = (u64)INFO(o) == parts.reaction ? 0 : find_capture(o, settled_by);
-    else if (!is_closure(o) || INFO(o)->captures <= FRAME_PROMISE || (n && (AWAITS_AT(o) & ~FOLLOWS_CONTEXT) - CODE > program.code_size)) break;
+    else if (!is_closure(o) || INFO(o)->captures <= FRAME_PROMISE || (n && !is_evaluated_frame(o) && (AWAITS_AT(o) & ~FOLLOWS_CONTEXT) - CODE > program.code_size)) break;
     else {
-      if (n) out = out ?: dyn_array(4), array_reserve(out, LEN(out) + 1, 8), ELEMENT(out, LEN(out)++) = i64_V(AWAITS_AT(o) | AWAITS_THERE);
+      if (n) out = out ?: dyn_array(4), array_reserve(out, LEN(out) + 1, 8), ELEMENT(out, LEN(out)++) = is_evaluated_frame(o) ? o : i64_V(AWAITS_AT(o) | AWAITS_THERE);
       o = CAPTURE(o, FRAME_PROMISE);
     }
   }

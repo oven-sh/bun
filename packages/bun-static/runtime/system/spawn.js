@@ -1,7 +1,8 @@
 // Bun.spawn and Bun.spawnSync, which node:child_process is built on. Channels, new terminals, and files and streams as input are the engine's.
 
 const { Watch, READABLE } = require("./loop");
-const { SOCKET, Source, FileSink, abandon, bytesOf, guardOf } = require("./pipes");
+const { SOCKET, Source, bytesOf, guardOf } = require("./pipes");
+const { abandon, sinkToChild } = require("./sinks");
 
 const SIGNALS = Object.setPrototypeOf($data.signalNumbers, null);
 const systemError = (...args) => require("./errors").systemError(...args);
@@ -51,6 +52,8 @@ function planOf(first, second, isSync) {
   if (!env && proxies.split(" ").some(name => $firstEnv[name] !== $sys.startupVariable(name))) return;
 
   const input = $isObject(stdio[0]) && bytesOf(stdio[0]);
+  // Only the engine has room for it.
+  if ($prelude.isHost(input)) return;
   const slots = Array.from({ length: Math.max(stdio.length, 3) }, (_, n) =>
     input && !n ? IGNORE : slotOf(stdio[n], n, isSync),
   );
@@ -200,7 +203,7 @@ class Subprocess {
     const stop = () => void (this.killed || ((isStopped = true), $sys.sendSignal(pid, killSignal)));
     [this.#pid, this.#slots, this.#killSignal] = [pid, plan.slots, killSignal];
     this.#ends = Array.from(ends, (fd, n) =>
-      fd < 0 ? undefined : n > 2 ? fd : n ? new Output(fd, plan, stop) : new FileSink(fd, SOCKET, true),
+      fd < 0 ? undefined : n > 2 ? fd : n ? new Output(fd, plan, stop) : sinkToChild(fd, SOCKET),
     );
     // Whoever reads "stdio" has to close those.
     this.#guards = this.#ends.filter((fd, n) => n > 2 && fd && plan.stdio[n] !== "socket-fd").map(guardOf);

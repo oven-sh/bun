@@ -1113,6 +1113,7 @@ constexpr auto part_replace = replace<false>, part_replace_all = replace<true>;
 #include "steps.h"
 #include "sealed.h"
 #include "idioms.h"
+#include "evaluator.h"
 
 // Its number among the runtime's functions, as link.ts counts them.
 static u32 shortcut_of(V f) {

@@ -66,6 +66,45 @@ test.concurrent.skipIf(!hasTier)("the options of Bun hold without the engine", a
   expect((await run([ours], { BUN_OPTIONS: "--dns-result-order=ipv4first" })).stdout).toContain(`999,"ipv4first"`);
 });
 
+test.concurrent.skipIf(!hasTier)("code from the disk shares channels, contexts, classes and defaults", async () => {
+  using directory = tempDir("bun-static-system", {
+    "agent.cjs": `const channels = require("node:diagnostics_channel");
+      const hear = (message, name) => console.log("agent", name, typeof message);
+      for (const name of ["own", "http.server.request.start", "net.client.socket"]) channels.subscribe(name, hear);
+      channels.tracingChannel("work").subscribe({ start: hear, end: hear });
+      require("node:tls").DEFAULT_MAX_VERSION = "TLSv1.2";
+      exports.publish = message => channels.channel("own").publish(message);
+      exports.context = options => require("node:tls").createSecureContext(options);
+      exports.handle = (_, response) => Object.setPrototypeOf(response, require("node:http").ServerResponse.prototype).setHeader("a", "b").end();
+      require("node:dns").setServers(["127.0.0.1:5"]);
+      exports.stop = () => channels.unsubscribe("own", hear);`,
+    "main.js": `import channels from "node:diagnostics_channel";
+      import dns from "node:dns";
+      import https from "node:https";
+      import { key, leaf } from ${JSON.stringify(join(PROGRAMS, "peers/network.json"))};
+      if (!process.argv[2]) process.exit();
+      const agent = require(process.argv[2]);
+      const [own, hear] = [channels.channel("own"), message => console.log("main", message)];
+      own.publish(1), agent.publish("a"), own.subscribe(hear), own.publish(2), agent.publish("b"), own.unsubscribe(hear);
+      console.log(own.hasSubscribers, agent.stop(), own.hasSubscribers, agent.stop());
+      channels.tracingChannel("work").traceSync(() => own.publish(3));
+      console.log(dns.getServers().join());
+      const SNICallback = (_, callback) => callback(null, agent.context({ key, cert: leaf }));
+      const server = https.createServer({ SNICallback }, agent.handle).listen(0, "127.0.0.1", () =>
+        https.get({ ...server.address(), host: "127.0.0.1", servername: "a.test", rejectUnauthorized: false, agent: false }, response => {
+          console.log(response.socket.getProtocol());
+          response.resume(), server.close();
+        }));`,
+  });
+  const [source, output, agent] = ["main.js", "main", "agent.cjs"].map(name => `${directory}/${name}`);
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  expect(await run([...build, "--allow-code-from-disk"])).toMatchObject({ exitCode: 0 });
+  const expected = await run([bunExe(), source, agent]);
+  expect(expected.stdout).toEndWith("agent http.server.request.start object\nTLSv1.2\n");
+  expect(await run([output, agent])).toEqual(expected);
+  expect(await run([output], { BUN_STATIC_STATS: "requests" })).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("Bun.serve with the engine's streams", async () => {
   using directory = tempDir("bun-static-system", {});
   const [source, output] = [join(PROGRAMS, "peers/served.js"), `${directory}/main`];
@@ -90,4 +129,15 @@ test.concurrent.skipIf(!hasTier)("the static loop is a guest of the engine", asy
   const { stderr } = await run([output, "nowhere"], { BUN_STATIC_STATS: "requests" });
   expect(stderr).toContain("starting the engine");
   expect(stderr.split("request: startTimer").length).toBeLessThan(80);
+});
+
+test.skipIf(!hasTier || isASAN)("more bytes than a static array holds", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(PROGRAMS, "peers/huge.js"), `${directory}/main`];
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  expect(await run(build)).toMatchObject({ exitCode: 0 });
+  for (const name of (await run([bunExe(), source])).stdout.trim().split(",")) {
+    const expected = await run([bunExe(), source, name]);
+    expect({ name, ...(await run([output, name])) }).toEqual({ name, ...expected, exitCode: 0 });
+  }
 });

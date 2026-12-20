@@ -1036,6 +1036,8 @@ impl File {
         // A text module's bytes are not the file's UTF-8.
         !self.is_text_module()
             && (self.side == FileSide::Client || !self.loader.is_javascript_like())
+            // packages/bun-static adds these for its own use.
+            && !self.name.starts_with(b"/$bunfs/root/.static-wasm/")
     }
 
     /// `contents` as the file's bytes: the section itself, or a UTF-8 transcode of a UTF-16 body made once.

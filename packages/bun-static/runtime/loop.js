@@ -1,4 +1,4 @@
-// The event loop, until the engine leads. After that the queues stay here, and the engine has an entry of its own for each of theirs.
+// The event loop, until the engine leads. After that the queues stay here, and the engine has entries of its own for theirs.
 
 const ticks = [];
 /** How many of the first jobs and ticks the engine knows of, and how many jobs have run ahead of their microtasks. */
@@ -53,12 +53,15 @@ function runJobsEarly(others) {
     else runUnannouncedJobs();
   }
 }
+/** The engine also runs the ticks behind the first microtask after their queue was made. So that may only stand for one job. */
+let hasOldTickQueue = false;
 /** Returns how many of its next microtasks the engine need not report. */
 function runAnnouncedJob() {
   if (earlyJobs) return (earlyJobs--, 0);
   announcedJobs--;
   if (jobs.length) runInOwnContext($shift(jobs));
-  runJobsEarly(0);
+  if (hasTicked && !hasOldTickQueue) hasOldTickQueue = true;
+  else runJobsEarly(0);
   const count = earlyJobs;
   return ((earlyJobs = 0), count);
 }
@@ -144,8 +147,8 @@ function handOver() {
   engineLeads = true;
   beforeHandOver();
   const now = $c_sys_clock(1);
-  while (hasDueTimeout()) nextTimeout().$$moveToEngine(-1);
-  while (immediates.length) $shift(immediates).$$moveToEngine(-1);
+  while (hasDueTimeout() && !keepsTimeouts()) nextTimeout().$$moveToEngine(-1);
+  while (immediates.length && !keepsImmediates()) $shift(immediates).$$moveToEngine(-1);
   while (timeouts.length && !keepsTimeouts()) {
     const timer = nextTimeout();
     timer.$$moveToEngine($max(Math.ceil(timer.$$due - now), 1));
@@ -161,6 +164,8 @@ const beforeHandOver = () => {};
 const afterHandOver = began => {};
 /** Whether they stay in the heap below when the engine leads. */
 const keepsTimeouts = () => false;
+const keepsImmediates = () => false;
+const dropImmediate = timer => {};
 
 // Timers
 
@@ -245,7 +250,8 @@ class Timer {
     "use shared";
     this.$$change(true, this.$$isHeld);
     if (this.$$delay >= 0) this.$$due = dueIn(this.$$delay);
-    if (engineLeads && (!keepsTimeouts() || this.$$isSent || this.$$delay < 0)) this.$$moveToEngine(this.$$delay);
+    if (engineLeads && (this.$$isSent || !(this.$$delay < 0 ? keepsImmediates() : keepsTimeouts())))
+      this.$$moveToEngine(this.$$delay);
     else if (this.$$delay < 0) $push(immediates, this);
     else {
       $push(timeouts, this);
@@ -293,23 +299,24 @@ class Timer {
   }
   $$cancel() {
     "use shared";
-    if (this.$$isWaiting) this.$$stop(false);
+    if (this.$$isWaiting) (this.$$stop(false), dropImmediate(this));
     numberedTimers.delete(this.$$number);
     this.$$callback = undefined;
     this.$$isFiring = false;
   }
   $$hold(isHeld) {
     "use shared";
-    if (engineLeads && this.$$isMoved && isHeld !== this.$$isHeld)
+    if (engineLeads && this.$$isMoved && (this.$$isSent || isHeld !== this.$$isHeld))
       engine("changeTimer", this.$$number, isHeld ? "ref" : "unref");
     return (this.$$change(this.$$isWaiting, isHeld), this);
   }
   $$send() {
     "use reserve";
     if (keepsTimeouts()) this.$$isSent = true;
-    if (!keepsTimeouts() || this.$$place < 0) return sendCopy("timer", this.$$number);
-    // The engine's code may change it, so the engine keeps it from now on.
-    const age = Math.floor($c_sys_clock(1) + this.$$delay - this.$$due);
+    const isImmediate = keepsImmediates() && this.$$delay < 0 && this.$$isWaiting && !this.$$isMoved;
+    if (!isImmediate && (!keepsTimeouts() || this.$$place < 0)) return sendCopy("timer", this.$$number);
+    // The engine's code may change it, so the engine keeps it from now on. An immediate keeps its place here too.
+    const age = isImmediate ? 0 : Math.floor($c_sys_clock(1) + this.$$delay - this.$$due);
     (removeTimeout(this), this.$$noteMove(true));
     sendCopy("timer", this.$$number, "[" + this.$$delay + "," + this.$$repeats + "," + this.$$isHeld + "]", age);
   }
@@ -317,6 +324,7 @@ class Timer {
     return !this.$$isWaiting && !this.$$isFiring;
   }
   hasRef() {
+    if (engineLeads && this.$$isSent && this.$$isMoved) return !!engine("askTimer", this.$$number);
     return this.$$isHeld && (this.$$isWaiting || (this.$$isFiring && this.$$delay >= 0));
   }
   ref() {

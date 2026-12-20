@@ -13,9 +13,10 @@ import { idleParameter, stopAsyncFunctions, stopInsideOf, stopOf, textWithoutSto
 import {
   casePairs,
   evaluates,
-  EVALUATOR,
+  evaluatorPrelude,
   homesOfOverrides,
   HOST_DATA,
+  mayEvaluate,
   MOSTLY_STATIC,
   OPEN_PRELUDE,
   PRELUDE,
@@ -52,6 +53,7 @@ import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
 import { ProgramText } from "./text";
 import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
 import { EmbeddedModules } from "./wasm";
+import { runsWebAssembly } from "./webassembly/find";
 import { conform, finerNodes } from "./wording";
 
 const READS_BYTES =
@@ -134,6 +136,7 @@ export function functionName(f: unknown): string | undefined {
 /** Also if it is destructured, or read from another name that `Symbol` has got nearby. */
 const SYMBOL_OF_PATTERNS =
   /Symbol(\.(match|replace|search|split)|(?<=\b(match(All)?|replace|search|split)\b[^{}]{0,200}\} = Symbol)|[;,](?<=(?<alias>[\w$]+) = Symbol.)[^]{0,3000}?\[\k<alias>\.(match(All)?|replace|search|split)\])/;
+/** Code from a string may use these as well, which runtime/evaluator/texts.js looks out for. */
 const SPELLINGS = {
   spreadable: /isConcatSpreadable/,
   patternProtocol: SYMBOL_OF_PATTERNS,
@@ -162,10 +165,16 @@ const SPELLINGS = {
   matchesPrivately: (text: ProgramText) => text.has(/\bdeepMatch\b/) && text.has(/^\s*(static )?#[\w$]+( =|;)/m),
   timeZone: /\bTZ\b|setTimeZone/,
   loadsEnvironment: /[eE]nv\d*\[[\w$.[\]]+\] (\?\?|\|\|)?= |assign\(process\.env\b|\bloadEnvFile\b/,
-  groups:
-    /group((?<=\bconsole\.group)|End\(\)(?<=\.groupEnd..)|(?<=\bgroup)(End|Collapsed)?\b[^{}]{0,200}\} = console\b)/,
+  groups: (text: ProgramText) =>
+    text.own.has(
+      /group((?<=\bconsole\.group)|End\(\)(?<=\.groupEnd..)|(?<=\bgroup)(End|Collapsed)?\b[^{}]{0,200}\} = console\b)/,
+    ),
   transfer: (text: ProgramText) =>
-    text.has(/\btransfer|postMessage|"byob"/) || (text.has(/\bWebAssembly\b/) && text.has(".grow(")),
+    text.has(/\btransfer|postMessage|"byob"/) ||
+    (text.has(/\bWebAssembly\b/) && text.has(".grow(")) ||
+    runsWebAssembly(text),
+  wasm: runsWebAssembly,
+  moduleGraphs: /\bModuleGraph\b/,
   sendsJSON: (text: ProgramText) => text.has(/\bResponse\.json\b/) && !text.has("rawJSON"),
   stack: /\.stack\b(?!\.(push|pop|length)\b|\[)|\bstack\d* \} = (new |e)/,
   stackKey: /"stack"/,
@@ -200,7 +209,7 @@ export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(
 
 /** Data of the host that is the same in every process. */
 const CONSTANTS =
-  /^node:(buffer\.(k\w+Length|constants)|http\.(METHODS|STATUS_CODES)|zlib\.Z_(?!MAX_CHUNK)\w+|(fs|fs\/promises|os|http2|zlib|crypto)\.constants|constants\.[A-Z\d_]+)$|^(Bun\.(version|revision)|process\.release|navigator\.userAgent)$/;
+  /^node:(buffer\.(k\w+Length|constants)|http\.(METHODS|STATUS_CODES)|zlib\.Z_(?!MAX_CHUNK)\w+|(fs|fs\/promises|os|http2|zlib|crypto)\.constants|constants\.[A-Z]\w+)$|^(Bun\.(version|revision)|process\.release|navigator\.userAgent)$/;
 /** Settings, which have their defaults in a program that does not spell them. Code that copies a whole module reads them. */
 const DEFAULTS =
   /^(Buffer\.poolSize|node:buffer\.INSPECT_MAX_BYTES|node:events\.(captureRejections|defaultMaxListeners|usingDomains|captureRejectionSymbol|errorMonitor))$/;
@@ -210,6 +219,9 @@ const JOINED_NAME =
 /** More constants, which are copied only for a program that spells them. */
 const SPELLED_CONSTANTS =
   /^node:(os\.devNull|module\.builtinModules|zlib\.codes)$|^(process\.(isBun|revision|features|config)|navigator\.platform)$/;
+/** Members that the build must not read, since that opens a stream or makes a client. */
+const STATEFUL =
+  /^(Bun|process)\.(std(in|out|err)|sql|SQL|postgres|redis|s3|nextTick|send|disconnect|channel|constructor)$/;
 /** Code in a string that changes a member of a module. Only the engine's version would know. */
 const CHANGES_MODULE =
   /(?:getBuiltinModule|require)\((?:\\"|'|"(?<=['\x60].{0,200}))[\w:/]+\\?["']\)(?:\.(\w+) *=[^=]|, *\\?["'](\w+)\\?["'], *\{)/g;
@@ -570,6 +582,7 @@ export class Snapshot {
   /** Functions that run the code of another, which tells them apart by its callee. */
   sharedCode = new Map<unknown, unknown>();
   #words?: Set<string>;
+  hasEvaluator = false;
   #evaluates?: boolean;
   /** Of the functions that were made from strings and are not in the source. */
   #texts = new Set<string>();
@@ -594,17 +607,26 @@ export class Snapshot {
     (keepFunctionsOf(), forgetClasses(), finerNodes.clear());
     this.isSigned = !!signatures;
     const read = (...files: string[]) => files.map(f => readFileSync(ownFile("../runtime", f), "utf8")).join("\n");
-    this.wasm = new EmbeddedModules(this.text.own);
+    const hasWebAssembly = runsWebAssembly(this.text);
+    this.wasm = new EmbeddedModules(hasWebAssembly ? new ProgramText("") : this.text.own);
     const spelled =
       spelledPrelude(this.text, !!this.parts?.hasSystem) +
+      (hasWebAssembly ? `{\n${read("open/webassembly.js")}}\n` : "") +
       (this.wasm.source && `{\n${read("wasm.js")}${this.wasm.source}}\n`);
     if (this.parts) source = "__parts();";
     const layers = this.parts
-      ? ["open/parts.js", ...(this.parts.hasSystem ? ["open/system.js", "open/signals.js", "open/utilities.js"] : [])]
+      ? [
+          "open/parts.js",
+          ...(this.parts.hasSystem
+            ? ["open/system.js", "open/signals.js", "open/utilities.js", "open/printing.js", "open/requests.js"]
+            : []),
+          ...(this.parts.hasSystem && this.text.has("$prelude.prototypeOfHashes(") ? ["open/hashes.js"] : []),
+        ]
       : [];
-    if (open && evaluates(this.text.own)) layers.push(...EVALUATOR);
+    this.hasEvaluator = open && (this.parts ? mayEvaluate : evaluates)(this.text.own);
+    const top = read(...layers) + (this.hasEvaluator ? evaluatorPrelude(read) : "");
     const preludeSource = (
-      open ? override([read(...PRELUDE, ...OPEN_PRELUDE), spelled, read(...layers)]) : read(...PRELUDE) + spelled
+      open ? override([read(...PRELUDE, ...OPEN_PRELUDE), spelled, top]) : read(...PRELUDE) + spelled
     ).replace(/\$\$(?=[a-z])/g, HIDDEN);
     const prelude = load(preludeSource, true, open);
     this.seesGlobalObject =
@@ -1015,17 +1037,22 @@ export class Snapshot {
       const base = callable && Object.getPrototypeOf(real);
       if (base?.prototype && !counterparts.has(base.prototype) && !this.builtins.has(base.prototype))
         Object.setPrototypeOf(out, mirror(base, `${path}.__proto__`));
+      // Bun.$ does not inherit from Function.prototype.
+      if (this.parts && path === "Bun.$") Object.setPrototypeOf(out, mirror(base, `${path}.__proto__`));
+      const extendsBytes = real === Buffer && !!this.parts;
+      if (extendsBytes) Object.setPrototypeOf(out, realm.Uint8Array);
       const variant =
         callable && this.open && !into ? +types.isAsyncFunction(real) + 2 * +types.isGeneratorFunction(real) : 0;
       if (variant) Object.setPrototypeOf(out, this.prelude("FUNCTION_PROTOTYPES")[variant]);
       for (
         let o = real;
         o &&
-        !(variant && o === base) &&
+        !((variant || extendsBytes) && o === base) &&
         (o === real || callable || !this.open) &&
         o !== Uint8Array.prototype &&
         o !== Object.prototype &&
         o !== realm.Object.prototype &&
+        !(o === Error && Object.getPrototypeOf(out) === realm.Error) &&
         o !== Function.prototype;
         o = Object.getPrototypeOf(o)
       ) {
@@ -1049,10 +1076,24 @@ export class Snapshot {
             /^node:([\w/]+|events\.prototype)$/.test(path) && o === real && Object.getOwnPropertyDescriptor(o, key),
             this.words.has(key as string),
           ];
-          if (key === Symbol.toStringTag && typeof value === "string" && copiesLazyMembers) {
+          if (key === Symbol.toStringTag && typeof value === "string") {
             Object.defineProperty(out, key, { value, configurable: true });
             continue;
           }
+          // In parts, only calling a member should start the engine, and not looking at it.
+          const described =
+            this.parts &&
+            (real !== Bun || (isSpelled && !STATEFUL.test(name))) &&
+            (real !== process || !STATEFUL.test(name))
+              ? Object.getOwnPropertyDescriptor(o, key)
+              : undefined;
+          if (typeof described?.value === "function") value = described.value;
+          if (described?.writable === false && typeof value === "number") {
+            Object.defineProperty(out, key, { ...described, enumerable: enumerable && o === real });
+            continue;
+          }
+          // The prelude has a symbol of its own there.
+          if (this.parts && name === "node:events.prototype.Symbol(kCapture)") continue;
           // Modules make some of their classes at the first use.
           if (
             own &&
@@ -1084,13 +1125,15 @@ export class Snapshot {
             out[key] = real[key];
             continue;
           }
+          // The system library may supply a member of it.
+          const isLent = lent.includes(key as string) && !(this.parts?.hasSystem && this.text.has(`"${name}.`));
           const member =
-            (typeof value === "function" && !lent.includes(key as string)) ||
-            value === types ||
-            /^node:path\.(posix|win32)$/.test(name)
+            (typeof value === "function" && !isLent) || value === types || /^node:path\.(posix|win32)$/.test(name)
               ? { value: mirror(value, name), writable: true }
               : { get: unsupported(name), set: unsupported(name) };
-          if (own && own.get && own.configurable && member.get)
+          const isOfInterface = described?.get && o === real && path.endsWith(".prototype");
+          if (isOfInterface && !described.set && member.set) member.set = undefined;
+          if ((isOfInterface || (own && own.get && own.configurable)) && member.get)
             Object.defineProperty(member.get, HIDDEN + "isLazy", { value: true });
           Object.defineProperty(out, key, { ...member, enumerable: enumerable && o === real, configurable: true });
         }
@@ -1274,7 +1317,11 @@ export class Snapshot {
       : [])
       locate([vm.runInContext(code, context), [code]]);
     for (const isAsync of this.open ? [false, true] : [])
-      if (this.parts || functions.some(({ prelude, node }) => !prelude && node.generator && node.async === isAsync))
+      if (
+        this.parts ||
+        this.hasEvaluator ||
+        functions.some(({ prelude, node }) => !prelude && node.generator && node.async === isAsync)
+      )
         this.prelude("replaceGenerators")(isAsync);
     isMirroring = true;
     // Other modules lead to these, and would not find their overrides.

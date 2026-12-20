@@ -170,7 +170,8 @@ class Printer {
   quoted(text, width, isKey) {
     "use shared";
     if (!isWellFormed(text)) return false;
-    let isWide = false;
+    // A piece of a wide string is wide too, unless it is very short.
+    let isWide = !isKey && text.length > 2 && $c_str_is_wide(text);
     for (let i = 0; i < text.length; i++) {
       const c = $c_str_code(text, i);
       if (c > 255) isWide = true;
@@ -325,6 +326,7 @@ function printObjects(fd, items) {
   for (let i = 0; isPlain && i < items.length; i++) isPlain = printer.add(i ? " " : "", 0) && printer.value(items[i]);
   isPlain ? $c_sys_write(fd, `${printer.text}\n`) : showTo(fd === 1 ? console.log : console.error, console, ...items);
 }
+/** That of open/printing.js also takes the name of the method. */
 function print(fd, items) {
   if (__mixed && __mentions.groups && !items.length) return printObjects(fd, items);
   for (const item of items) if (__mixed && (__mentions.groups || $is(item, "object"))) return printObjects(fd, items);
@@ -333,11 +335,11 @@ function print(fd, items) {
   else ask("a format string in console.log", fd, ...items.map(x => (typeof x === "symbol" ? x.toString() : x)));
 }
 HOST.console = {
-  log: (...items) => print(1, items),
-  info: (...items) => print(1, items),
-  debug: (...items) => print(1, items),
-  error: (...items) => print(2, items),
-  warn: (...items) => print(2, items),
+  log: (...items) => print(1, items, "log"),
+  info: (...items) => print(1, items, "info"),
+  debug: (...items) => print(1, items, "debug"),
+  error: (...items) => print(2, items, "error"),
+  warn: (...items) => print(2, items, "warn"),
 };
 
 // node:util

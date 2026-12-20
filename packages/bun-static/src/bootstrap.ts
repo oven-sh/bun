@@ -54,10 +54,16 @@ const HANDS_OVER_FROM = GIVEN_COMPILER ? 0 : 1.5e6;
 const BOOTSTRAPS_FROM = 4e6;
 
 /** What this thread can do meanwhile. */
-async function prepare(entry: string, directory: string, bundled?: Bundled): Promise<CompileOptions["prepared"]> {
+async function prepare(
+  entry: string,
+  directory: string,
+  options: CompileOptions,
+  bundled?: Bundled,
+): Promise<CompileOptions["prepared"]> {
   const { systemLibrary } = await import("./system");
-  const system = systemLibrary();
-  if (!bundled) return { cuts: cutsOf(readFileSync(entry, "utf8")), system };
+  const text = bundled?.flat ?? readFileSync(entry, "utf8");
+  const system = systemLibrary(text, options);
+  if (!bundled) return { cuts: cutsOf(text), system };
   writeFileSync(join(directory, "bundle"), serialize(await bundled.pack(), { binaryType: "nodebuffer" }));
   const { forkedBy } = await import("./forks");
   return { forked: await forkedBy(realpathSync(entry), bundled.bundle), system };
@@ -116,7 +122,7 @@ async function bootstrap(executables: string, entry: string, options: CompileOpt
     const building = GIVEN_COMPILER ? [] : await startCompilerIn(executables);
     for (const name of GIVEN_COMPILER ? ["main", "prelude"] : [])
       symlinkSync(resolve(GIVEN_COMPILER!, name), join(executables, name));
-    const preparing = prepare(entry, executables, bundled);
+    const preparing = prepare(entry, executables, options, bundled);
     const [prepared] = await Promise.all([preparing, ...building]).finally(() => Promise.allSettled(building));
     progress("compiled the compiler");
     writeFileSync(join(executables, "order"), JSON.stringify([entry, { ...options, prepared }]));

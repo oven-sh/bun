@@ -20,8 +20,16 @@ export const OPEN_PRELUDE = files(
 );
 
 /** Bun also has its own versions of a few packages. */
-export const PACKAGES = "abort-controller|node-fetch|isomorphic-fetch|@vercel/fetch|vercel_fetch|utf-8-validate";
+const PACKAGES = "abort-controller|node-fetch|isomorphic-fetch|@vercel/fetch|vercel_fetch|utf-8-validate";
 export const isProvided = (name: string) => isBuiltin(name) || PACKAGES.split("|").includes(name);
+/** A loader that is given something other than a literal, or is passed on. */
+export const COMPUTES_MODULES =
+  /\b(import|\w*[rR]equire\d*)\((?!"[^"]*"[,)])|\bgetBuiltinModule\b(?!(\?\.)?\("[^"]*"[,)])|(?<!require = )import\.meta\.require\b(?!\()|[(,=:] ?_*require[,;)]|\beval\b/;
+/** In a string or as a key. */
+export const NAMES_MODULE = [
+  `["'\`](node:[\\w/]+|${builtinModules.join("|")}|${PACKAGES})(?=\\\\?["'\`])`,
+  `\\b(${builtinModules.filter(name => !/\W/.test(name)).join("|")}|vercel_fetch): `,
+].map(pattern => new RegExp(pattern, "g"));
 export const MOSTLY_STATIC =
   "(?:node:)?(?:assert|buffer|crypto|events|fs|fs/promises|os|path|string_decoder|tty|util|util/types|zlib)";
 export const isMostlyStatic = (module: unknown) => new RegExp(`^${MOSTLY_STATIC}$`).test(`${module}`);
@@ -33,12 +41,30 @@ const included = (id: string) =>
     readFileSync(ownFile("../../../src/js", `${id}.ts`), "utf8").replace(/^export default .*/m, ""),
   );
 
-export const EVALUATOR = files("parser compiler", "evaluator/");
+const EVALUATOR = files(
+  "tokens scopes parser instructions support places expressions statements coroutines functions texts",
+  "evaluator/",
+);
+/** What runs code from strings. Its many names are kept from the rest of the prelude. */
+export const evaluatorPrelude = (read: (...files: string[]) => string) => `
+const evaluator = (() => {
+  "use single";
+  ${read(...EVALUATOR)}
+  return { unitOfText, undeclaredIn, runUnit };
+})();
+${read("evaluator/entry.js")}`;
 /** Whether a program seems to run code from a string. If this is wrong, the engine runs that. */
 export const evaluates = (text: ProgramText) =>
   text.has(
     /(?<![\w$.])(eval[()]|__evalIn|extends Function\b|Function(\((?!"return this")|\.apply\([^,)]*,))|[^=!]= (Function|eval)[,;]/,
   );
+/** Whether it gets hold of a constructor of functions, other than to look at it. */
+export const mayEvaluate = (text: ProgramText) =>
+  evaluates(text) ||
+  text.has(
+    /Function(?<=([^=!]=|[?:(,]|\|\||=>|return|new) ?([a-z_$][\w$]*\.)?Function)(?<!\btype: Function)([,;)]| :|$|\((?!"return this"))/m,
+  ) ||
+  text.has(/\.constructor\b(?!\.)(?<=(\{\s*|\b(async|function)\b[^{}]{0,30}\{[^{}]{0,30})\}\)*\.constructor)/);
 const SPELLED = ownFile("../runtime/spelled");
 /**
  * The files of runtime/spelled that a program has use for. Each names a pattern to look for, and has a scope of its own.

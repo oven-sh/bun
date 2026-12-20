@@ -55,11 +55,8 @@ struct Value {
     template<typename T>
         requires(!std::is_same_v<std::decay_t<T>, Value>)
     Value(T&& x)
+        : held(static_cast<std::conditional_t<std::is_arithmetic_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, double, T&&>>(x))
     {
-        if constexpr (std::is_arithmetic_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>)
-            held = static_cast<double>(x);
-        else
-            held = std::forward<T>(x);
     }
     std::optional<std::span<const uint8_t>> bytes() const
     {
@@ -135,7 +132,11 @@ template<typename T> struct Handles {
     static void remove(uint64_t id) { all().erase(id); }
 };
 
-#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services)
+// Gives native state to the engine. Its operation "offered" takes the number, and returns what the function makes.
+using Offer = Function<JSC::JSValue(JSC::JSGlobalObject*)>;
+inline uint64_t offer(Offer&& make) { return Handles<Offer>::add(std::make_unique<Offer>(WTF::move(make))); }
+
+#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto)
 #define X(area)                    \
     namespace area {               \
     std::span<const Native> all(); \
@@ -149,6 +150,13 @@ template<typename Run> void onThreadStack(Run run)
 {
     onThreadStack([](void* given) { (*static_cast<Run*>(given))(); }, &run);
 }
+
+// While "$sys.callingBack(f, $sys.name, [...])" runs, this calls "f" and gives the number or boolean that it returns.
+// Otherwise, or if that throws, it gives NaN. The first error is thrown again when the native returns. Not for onThreadStack.
+// With "$sys.callingFromSQL(f, $sys.name, a, b, c)" it is not called again once it has thrown, and the native has to return.
+// A text or bytes among the arguments of the native may have moved after a call.
+inline double (*callback)(std::span<const Value>);
+inline double callBack(std::span<const Value> values) { return callback ? callback(values) : NAN; }
 
 // For the length of one call on the main thread. Its address is much harder to guess than one on the stack of static code.
 std::span<uint8_t> roomForInput();
@@ -174,6 +182,7 @@ extern "C" const char* Bun__StaticTier__workingDirectory();
 // The same, except that the first read after a change asks the system.
 const char* directoryForProgram();
 void finish();
+inline void (*closeDatabases)();
 size_t heapSize();
 }
 
@@ -185,7 +194,20 @@ void describe();
 // The static event loop as a guest of the engine's. Times are milliseconds of the monotonic clock.
 namespace Guest {
 void join(JSC::JSGlobalObject*, JSC::JSValue takeTurn, bool polls);
-void wakeAt(double due, bool keepsAlive, bool expectsEvents);
+enum News : unsigned {
+    KeepsAlive = 1,
+    ExpectsEvents = 2,
+    HasDueImmediates = 4,
+    HasNewImmediates = 8,
+    // The program has returned after a job, so the other jobs come before the ticks.
+    IsAmongJobs = 16,
+    // The engine has taken the lead in an immediate, so its first turn is the rest of that one.
+    IsAmongImmediates = 32,
+};
+void wakeAt(double due, unsigned news);
+void finishJobs();
+// Whether the engine has nothing that could come between the ticks and jobs of the program.
+bool isIdle();
 }
 
 } // namespace Bun::StaticTier::Natives

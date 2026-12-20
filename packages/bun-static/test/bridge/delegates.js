@@ -1,4 +1,6 @@
 // The engine may construct any of these, each of which passes its new object to any other.
+// A channel is the engine's once that leads.
+new URLPattern();
 const target = new BroadcastChannel("delegates");
 function wrap(key) {
   const original = target[key];

@@ -9,15 +9,8 @@ function bridge(roots, units, open) {
   const shared = new Map();
   const instances = new Map();
   const collected = new FinalizationRegistry(id => request(Op.RELEASE, id));
-  const {
-    isArrayBuffer,
-    isAnyArrayBuffer,
-    isBoxedPrimitive,
-    isPromise,
-    isProxy,
-    isSymbolObject,
-    isTypedArray,
-  } = require("node:util/types");
+  const types = require("node:util/types");
+  const { isArrayBuffer, isAnyArrayBuffer, isBoxedPrimitive, isPromise, isProxy, isSymbolObject, isTypedArray } = types;
   const isStatic = o => idOf(o) !== undefined;
   const isWrapper = o => handlerOf(o) !== undefined;
   const isShown = o => idOf(o) < 0;
@@ -87,6 +80,47 @@ function bridge(roots, units, open) {
     if (open && path.startsWith('["node:vm"') && !/"(is|runInThis)Context"/.test(path)) expectRealms();
     return INSPECTORS.has(o) ? adapt(o) : o;
   }
+  /**
+   * The built-ins that keep their identity even if the engine is the first to send them. Looking them all up would load every module and class.
+   * So they are listed by a mark, which is the name of a class or a key of a module, and get their positions when something with that mark crosses.
+   */
+  const unnamed = new Map(open?.named);
+  function nameMarked(mark) {
+    const listed = unnamed.get(mark);
+    if (!unnamed.delete(mark)) return;
+    for (const [position, path] of JSON.parse(listed))
+      try {
+        setPosition(builtin(JSON.stringify(path)), position);
+      } catch (error) {
+        // Otherwise AOT has left it out, so the engine cannot send it.
+        if (error instanceof RangeError) unnamed.set(mark, listed);
+      }
+  }
+  /** Comes before whatever could change a mark, where a path leads, or what a module finds when it loads. Any code but Bun's own could. */
+  function nameAll() {
+    if (!unnamed.size) return;
+    for (const mark of [...unnamed.keys()]) nameMarked(mark);
+    if (!unnamed.size) binding.setMarks();
+  }
+  /** Most programs change some of these, which does none of that. */
+  const SETTINGS = new Map([
+    [process, ["stdin", "stdout", "stderr"]],
+    [Error, ["stackTraceLimit", "prepareStackTrace"]],
+  ]);
+  /** Through these modules the program can run such code, or replace a built-in, and no request tells. */
+  const RUNS_CODE = /^(node:|bun:)?(vm|module|repl|inspector|test|ffi)\b/;
+  function expectModule(name) {
+    if (typeof name !== "string" || !(/^(node:|bun:|bun$)/.test(name) || roots.has(`node:${name}`))) nameAll();
+  }
+  /** Returns whether it has a mark. */
+  function identify(o) {
+    const C = typeof o === "function" ? o : ownValue(o, "constructor");
+    const name = typeof C === "function" && !isProxy(C) && ownValue(C, "name");
+    // Without AOT, the names of a few end in a number.
+    if (typeof name === "string") nameMarked(name.at(-1) <= "9" ? name.replace(/\d+$/, "") : name);
+    const keys = C === o ? [] : open.keys.filter(key => Object.hasOwn(o, key));
+    return (keys.forEach(nameMarked), C !== undefined || keys.length > 0);
+  }
   /** AOT's built-ins keep their prototypes. So the program gets a copy of a function or a namespace that it has cut off from this realm. */
   let standIns;
   function cutOff(o, prototype) {
@@ -114,7 +148,7 @@ function bridge(roots, units, open) {
     };
     return isTracing ? Object.defineProperty(f, "name", { value: `${how} ${String(key)}` }) : f;
   }
-  let httpBinding;
+  let httpBinding, subscriber;
   let hasRealms = false;
   /** The prototypes of functions whose constructors the program has replaced. AOT has locked these, so a script would still find them. */
   const tamed = new Set();
@@ -132,6 +166,7 @@ function bridge(roots, units, open) {
     if (tamed.size) refuseTaming();
     // It must not stop halfway.
     if (binding.isDeep()) throw new RangeError("Maximum call stack size exceeded.");
+    nameAll();
     hasRealms = true;
     if (open) binding.expectCode(true);
     binding.expectRealms();
@@ -147,7 +182,6 @@ function bridge(roots, units, open) {
     });
   }
   function loaded(name, module) {
-    if (/^(node:)?util(\/types)?$/.test(name)) Object.values(module.types ?? module).forEach(addTest);
     if (open && /^(node:)?vm$/.test(name))
       for (const key of ["runInThisContext", "compileFunction", "createScript", "Script", "SourceTextModule"])
         addEvaluator(module[key]);
@@ -156,6 +190,7 @@ function bridge(roots, units, open) {
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
     if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(process.getBuiltinModule("tls").TLSSocket);
     if (__givers) findGivers(name.replace("node:", ""), module);
+    if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);
     return module;
   }
   /** Follows a path of snapshot.ts. */
@@ -184,8 +219,9 @@ function bridge(roots, units, open) {
     shared.set(path, o);
     return o;
   }
-  const memberAt = (module, path) =>
-    path.split(".").reduce((o, key) => (key ? o[key] : o), process.getBuiltinModule(module));
+  /** One that the program knows has been through `loaded`. */
+  const moduleAt = name => (roots.has(name) ? builtin(`["${name}"]`) : process.getBuiltinModule(name));
+  const memberAt = (module, path) => path.split(".").reduce((o, key) => (key ? o[key] : o), moduleAt(module));
   /** Behind the names is a list of their values. */
   function withProperties(o, names) {
     const values = names.pop();
@@ -356,7 +392,9 @@ function bridge(roots, units, open) {
     const pages = request(Op.SWEEP);
     if (looks && weight() > before - (before - lastingWeight) / 4) pauses = 16;
     // A few dozen new objects in the tables may be why the heap has grown.
-    if (weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
+    // A heavy one that has gone since the last time would hide thousands.
+    const mayHideSome = hasHeapGrown && weight() < lastingWeight - ALLOWANCE / 128;
+    if (mayHideSome || weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
       collectBoth(true);
     } else if (hasHeapGrown && 8 * pages > 5 * pagesBefore && weight() < before - ALLOWANCE / 128) {
       // Otherwise the cycles that wrappers have held would count for the next limit.
@@ -833,7 +871,7 @@ function bridge(roots, units, open) {
   const util = () => require("node:util");
   const INSPECTORS = new Set([console.table, Bun.deepMatch]);
   /** These only look at the class of an object. */
-  const TESTS = new Set([Object.prototype.toString]);
+  const TESTS = new Set([Object.prototype.toString, ...Object.values(types)]);
   /** These may be told to move a buffer. */
   const MOVERS = new Set(open && [structuredClone, MessagePort.prototype.postMessage, ...open.postMessage]);
   /** The functions that bridge.h has to leave to `call`. */
@@ -842,7 +880,6 @@ function bridge(roots, units, open) {
   const jsonResponse = Response.json;
   SPECIAL.add(jsonResponse);
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
-  const addTest = f => addInspector(f) && TESTS.add(f);
   [...INSPECTORS, ...TESTS, ...MOVERS].forEach(addInspector);
   /** Nothing else has the results of these. See static_tier/gifts.h. */
   const GIVERS = new Set();
@@ -881,6 +918,7 @@ function bridge(roots, units, open) {
   const [assignedNames, staticGlobals] = [new Set(), new Set()];
   let unread = [];
   function lendGlobals(...texts) {
+    if (texts.length) nameAll();
     for (const text of texts)
       if (typeof text === "string") {
         // That is how text is kept from the global variables.
@@ -992,7 +1030,7 @@ function bridge(roots, units, open) {
   const replaced = new WeakMap();
   /** What the engine itself had, where the program has replaced a member of the system library. */
   const firstValues = new WeakMap();
-  const additions = new Map();
+  const additions = new WeakMap();
   const callOriginal = (o, name, args) => Reflect.apply(replaced.get(o)?.get(name) ?? o[name], o, args);
   /** See spelled/intl.js. */
   function fromSetup(setup) {
@@ -1065,6 +1103,7 @@ function bridge(roots, units, open) {
   /** The system library has a `fork()` of its own. */
   function nativeAt(key) {
     const f = binding.native(key);
+    if (key.endsWith(":jsFunctionPartialDeepStrictEqual")) addInspector(f);
     if (!__processes || !key.endsWith(":moduleToForkInExecutable")) return f;
     return (name, cwd, hasBeBun) => f(fileOfFork(name, cwd), cwd, hasBeBun);
   }
@@ -1091,10 +1130,15 @@ function bridge(roots, units, open) {
     if (preload) args[1] = { ...args[1], preload: [preload].flat().map(fileOfWorker) };
     return [fileOfWorker(args[0]), ...args.slice(1)];
   }
+  const { group, groupEnd } = console;
+  let consoleIndent = 0;
   const OPERATIONS = {
     call: (f, self, ...args) => (GIVERS.has(f) ? give(f, Reflect.apply(f, self, args)) : call(f, self, ...args)),
     read: callWithCopies,
-    withholdTicks: () => void (withheldTicks = 0),
+    indentConsole(_, __, depth) {
+      for (; consoleIndent < depth; consoleIndent++) group();
+      for (; consoleIndent > depth; consoleIndent--) groupEnd();
+    },
     prepareTicks(isInJob) {
       if (!originalNextTick && binding.isDeep()) return;
       originalNextTick ??= process.nextTick;
@@ -1137,6 +1181,8 @@ function bridge(roots, units, open) {
       !isWrapper(globalThis.setTimeout) && globalThis.setTimeout.clock ? globalThis[name] : undefined,
     changeTimer: (id, method) => void timers.get(id)?.[method](),
     stopTimer: id => void (timers.get(id)?.[Symbol.dispose](), timers.delete(id)),
+    /** Whether it is referenced, unless the engine's code has cleared it. */
+    askTimer: id => (timers.get(id)?._destroyed ? undefined : timers.get(id)?.hasRef()),
     new(F, ...args) {
       let { name } = F;
       if ((name === "Worker" || name === "Console") && !isOfHost(F, name)) name = "";
@@ -1170,6 +1216,9 @@ function bridge(roots, units, open) {
     },
     reject: reason => void Promise.reject(reason),
     handle: promise => void (isPromise(promise) && binding.handle(promise, () => {})),
+    /** A plain promise for one of another realm or class. */
+    plainPromise: x =>
+      isPromise(x) ? new Promise((...both) => Reflect.apply(Promise.prototype.then, x, both)) : undefined,
     raise: error =>
       queueMicrotask(() => {
         throw error;
@@ -1182,6 +1231,7 @@ function bridge(roots, units, open) {
     },
     take: (...pair) => void taken.push(pair),
     detach: buffer => (isDetached(buffer) || transfer.call(buffer, 0), isDetached(buffer)),
+    wasmMemory: address => binding.wasmMemory(address),
     enterWith: (storage, store) => storage.enterWith(store),
     watch: (promise, follower = promise, isGift) =>
       void promise.then(
@@ -1215,12 +1265,8 @@ function bridge(roots, units, open) {
   };
 
   if (open) {
-    for (const [position, path] of open.named)
-      try {
-        setPosition(builtin(path), position);
-      } catch {
-        // AOT has left it out, so the engine cannot send it.
-      }
+    binding.setMarks("constructor", ...open.keys);
+    units.length || __readsDisk || open.loadsCode ? nameAll() : nameMarked(null);
     // This half of the bridge has to keep working, so it goes on with the originals of these.
     const language = [
       Object,
@@ -1260,8 +1306,16 @@ function bridge(roots, units, open) {
         const isElement = isForWrapper && ArrayBuffer.isView(args[0]) && /^(0|[1-9]\d*)$/.test(String(args[1]));
         return (isForWrapper && !isElement ? binding.store : Reflect[name])(...args);
       },
-      load: name => (__addons.has(name) ? __addons.get(name)() : loaded(name, open.operations.require()(name))),
-      import: (name, options) => open.operations.import(name, options).then(module => loaded(name, module)),
+      meta: () => (nameAll(), open.operations.meta()),
+      require: () => (nameAll(), open.operations.require()),
+      load(name) {
+        expectModule(name);
+        return __addons.has(name) ? __addons.get(name)() : loaded(name, open.operations.require()(name));
+      },
+      import(name, options) {
+        expectModule(name);
+        return open.operations.import(name, options).then(module => loaded(name, module));
+      },
       answer,
       step(iterator, next, end) {
         const result = call(next, iterator);
@@ -1275,23 +1329,54 @@ function bridge(roots, units, open) {
         const first = firstValues.getOrInsert(o, new Map()).getOrInsert(key, o[key]);
         Reflect.set(o, key, value ?? first);
       },
+      plain: () => ({}),
+      subscribe(module, name, f) {
+        const channel = process.getBuiltinModule(module).channel(name);
+        // All of them have the same one.
+        channel.unsubscribe((subscriber ??= f));
+        if (f) channel.subscribe(subscriber);
+      },
+      /** Tells static code of every other subscriber and store. A channel takes this prototype once it has one. */
+      followChannels(module, _, f) {
+        const channel = process.getBuiltinModule(module).channel(Symbol());
+        const active = (channel.subscribe(f), Object.getPrototypeOf(channel));
+        channel.unsubscribe(f);
+        for (const key of ["subscribe", "unsubscribe", "bindStore", "unbindStore"])
+          active[key] = new Proxy(active[key], {
+            apply(method, receiver, args) {
+              const result = Reflect.apply(method, receiver, args);
+              if (result !== false && args[0] !== subscriber && typeof receiver.name === "string")
+                f(key, receiver.name, args[0], args[1]);
+              return result;
+            },
+          });
+      },
       collect: () => void ((fullLimit = 0), relieve(false)),
       weaken: o => WeakRef.prototype.deref.bind(new WeakRef(o)),
       makeError: binding.makeError,
       native: nativeAt,
+      addLoader: (_, extension, load) => void (process.getBuiltinModule("module")._extensions[extension] = load),
+      describeResponse: binding.describeResponse,
+      pairsInLines: text => text.split("\0").map(line => line.split("\n")),
+      amend: (o, ...list) => void binding.amend(o, list),
+      offered: id => binding.offered(id),
+      bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
-      joinLoop: (f, polls) => binding.joinLoop(reason => (f(reason), releaseTicks()), polls),
+      /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */
+      joinLoop: (f, polls) =>
+        binding.joinLoop((turn, detail) => void request(Op.CALL, f, undefined, turn, detail), polls),
       /** Unlike that of bun:jsc, this runs the ticks first. */
-      finishTurn() {
-        releaseTicks();
+      finishTurn(isAmongJobs) {
+        if (isAmongJobs) binding.finishJobs();
         (httpBinding ??= binding.native("NodeHTTP.cpp:createNodeHTTPInternalBinding")).drainMicrotasks();
+        return binding.isIdle();
       },
       wakeAfter: (delay, f) => void setTimeout(f, delay).unref(),
       original: path =>
         path
           .split(".")
           .reduce(
-            (o, key) => (key.includes(":") ? process.getBuiltinModule(key) : (firstValues.get(o)?.get(key) ?? o[key])),
+            (o, key) => (key.includes(":") ? moduleAt(key) : (firstValues.get(o)?.get(key) ?? o[key])),
             globalThis,
           ),
       /** As node:async_hooks makes one. Contexts are only kept once a storage has been used. */
@@ -1299,9 +1384,26 @@ function bridge(roots, units, open) {
         if (!storage) (storage = new (process.getBuiltinModule("async_hooks").AsyncLocalStorage)()).run(1, () => {});
         return { __proto__: null, storage, value };
       },
-      module: name => process.getBuiltinModule(name),
+      isInGraph: () => !!Bun.ModuleGraph.current,
+      /** What takes the place of that frame, to stay inside the Bun.ModuleGraph of the outer one. */
+      frameInGraph(outer, frame) {
+        for (; outer && outer.storage !== globalThis; outer = outer.prev) {
+          if (!(outer.storage instanceof Bun.ModuleGraph)) continue;
+          const prev = { __proto__: null, ...outer, prev: undefined };
+          return frame ? { __proto__: null, ...frame, prev } : prev;
+        }
+      },
+      lenderOf(frame) {
+        while (frame && frame.storage !== storage) frame = frame.prev;
+        return frame?.value;
+      },
+      module(name) {
+        const module = process.getBuiltinModule(name);
+        return module && loaded(name, module);
+      },
       reparent(o, prototype) {
         o = adapted.get(o) ?? o;
+        nameAll();
         try {
           if (!kept.has(o) && Reflect.setPrototypeOf(o, prototype)) return;
         } catch {
@@ -1342,7 +1444,8 @@ function bridge(roots, units, open) {
         if (isStatic(old)) firstValues.getOrInsert(o, new Map()).getOrInsertComputed(key, () => o[key]);
         const isOriginal = () => (key in o && !additions.get(o)?.has(key)) || keyOf(key) !== key;
         if (o === Object.prototype || kept.has(o === globalThis ? (old ?? 0) : isOriginal() && o)) return;
-        if (kept.has(o)) additions.getOrInsert(o, new Set()).add(key);
+        if (!isOriginal()) additions.getOrInsert(o, new Set()).add(key);
+        else if (!SETTINGS.get(o)?.includes(key)) nameAll();
         // What is put back in a twin is static code's version.
         if (isStatic(o) && isStatic(given?.value) && given.value === replaced.get(o).get(key))
           given = { ...given, value: firstValues.get(o).get(key) };
@@ -1497,22 +1600,14 @@ function bridge(roots, units, open) {
     if (!hasTicked && binding.isDeep()) return enqueue(() => nextTick(f));
     (OPERATIONS.prepareTicks(), originalNextTick(f), (hasTicked = true));
   }
-  /** If the engine has taken the lead in a job, these wait for the other jobs. */
-  let withheldTicks;
   let earlyJobs = 0;
   const runJob = () => void (earlyJobs = earlyJobs ? earlyJobs - 1 : request(Op.JOB, binding.isNested()) + earlyJobs);
   const runTick = () => request(Op.TICK);
   let checksRejections = false;
   const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));
-  function releaseTicks() {
-    if (withheldTicks >= 0)
-      enqueue(() => {
-        while (withheldTicks-- > 0) nextTick(runTick);
-      });
-  }
   function owe(jobs, ticks, hasRejections) {
     while (jobs--) enqueue(runJob);
-    while (ticks--) withheldTicks >= 0 ? withheldTicks++ : nextTick(runTick);
+    while (ticks--) nextTick(runTick);
     // A tick that a microtask asks for comes after all other microtasks.
     if (hasRejections && !checksRejections && (checksRejections = true)) enqueue(() => nextTick(reportRejections));
   }
@@ -1524,10 +1619,9 @@ function bridge(roots, units, open) {
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
-    likenessOf, optionOf, reclaim, giveBack, update, expectRealms, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
+    likenessOf, optionOf, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();
-  releaseTicks();
   if (isWaiting) return new Promise(resolve => (OPERATIONS.endTopLevel = resolve));
 }

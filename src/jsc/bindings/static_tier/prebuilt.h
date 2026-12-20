@@ -27,7 +27,8 @@ static u64 digest_of_leaf(V v) {
   // A new symbol only has another address in another process.
   if (program.prebuilt != VERIFIES && v - IMAGE >= program.data_size && v - IMAGE < WIDE_UNITS - IMAGE) return v;
   if (!on_heap(v) && v - IMAGE >= program.data_size) return v - IMAGE < WIDE_UNITS - IMAGE ? SYMBOL_TAG : v - WIDE_UNITS < CODE - WIDE_UNITS ? str_hash(V_P(v)) : v;
-  return is_text(v) || is_tagged(v, BIGINT_TAG, ZERO_TAG) ? table_hash(v) : v < HEAP && TAG(V_P(v)) != HIDDEN_TAG ? v : TAG(V_P(v));
+  // The prelude captures typed objects too, whose tags do not fit in a byte.
+  return has_tag(v, STRING_TAG, STRING_TAG) || has_tag(v, BIGINT_TAG, ZERO_TAG) ? table_hash(v) : v < HEAP && TAG(V_P(v)) != HIDDEN_TAG ? v : TAG(V_P(v));
 }
 // As "make_lazy" makes it.
 static B is_bare_prototype(V o, V f) {

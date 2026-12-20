@@ -89,8 +89,7 @@ export function texts(r: Random): Subject {
       numberedNames: false,
     };
     // The engine gets those.
-    if (r.chance(0.9))
-      has.classes = has.generators = has.accessors = has.with = has.eval = has.using = has.derived = has.target = false;
+    if (r.chance(0.9)) has.eval = has.using = false;
     const [way, writer] = [r.word("F P P I D V S O N W"), new Writer(r, has)];
     // See "Known bugs" in README.md.
     if ("DVONW".includes(way)) has.blockFunctions = false;

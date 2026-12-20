@@ -31,10 +31,15 @@ const entryClass = Base => {
 const CLASSES = { mark: entryClass(PerformanceMark), measure: entryClass(PerformanceMeasure) };
 function add(name, entryType, startTime, duration, detail = null) {
   const entry = new CLASSES[entryType]({ name, entryType, startTime, duration, detail: structuredClone(detail) });
+  return adopt(entry);
+}
+/** Functions of observers.js. */
+const observers = new Set();
+/** The entry may be the engine's, which checks odd arguments. */
+function adopt(entry) {
+  for (const tell of observers) tell(entry);
   return (entries.push(entry), entry);
 }
-/** The engine checks odd arguments. */
-const adopt = real => (entries.push(real), real);
 
 $provide("performance.mark", function mark(...args) {
   const [name, options] = args;
@@ -85,3 +90,5 @@ function find(key, args, name, type) {
 $provide("performance.getEntries", () => find("getEntries", []));
 $provide("performance.getEntriesByType", (...args) => find("getEntriesByType", args, undefined, `${args[0]}`));
 $provide("performance.getEntriesByName", (...args) => find("getEntriesByName", args, `${args[0]}`, args[1]));
+
+module.exports = { observers };

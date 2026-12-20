@@ -5,6 +5,7 @@ use bun_collections::ArrayHashMap;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_io::heap::HeapNode as _;
 use bun_jsc::JsCell;
+use bun_jsc::event_loop::QueuedImmediate;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
 use core::cell::{Cell, UnsafeCell};
@@ -520,11 +521,12 @@ impl All {
             let early = i64::from(drain.is_idle && self.is_due_when_idle());
             // SAFETY: peek returns a live heap node
             let first = self.timers.peek().map(|it| unsafe { (*it).next.get() });
-            if due.get() > started.add_ms(early).ns() || first.is_some_and(|it| due.get() > it.ns())
-            {
+            let limit = started.add_ms(early).ns();
+            let limit = first.map_or(limit, |it| limit.min(it.ns()));
+            let Some(spare) = limit.checked_sub(due.get()) else {
                 return;
-            }
-            Bun__StaticTier__fireTimeout();
+            };
+            Bun__StaticTier__fireTimeouts(spare);
         }
     }
 
@@ -709,9 +711,30 @@ fn fold_timer(
 unsafe extern "C" {
     safe fn Bun__StaticTier__expectTimeouts(has_failed: bool);
     safe fn Bun__StaticTier__firstTimeout() -> Option<core::num::NonZeroU64>;
-    safe fn Bun__StaticTier__fireTimeout();
+    safe fn Bun__StaticTier__fireTimeouts(spare_ns: u64);
+    safe fn Bun__StaticTier__runImmediates(is_first: bool, is_alive: bool) -> bool;
     pub(crate) safe fn Bun__StaticTier__hasWorkLeft() -> bool;
     pub(crate) safe fn Bun__StaticTier__hasPoll() -> bool;
+}
+
+/// Runs those that one [`QueuedImmediate::STATIC`] stands for.
+#[cold]
+pub(crate) fn run_static_immediates(vm: &VirtualMachine) {
+    let mut is_first = true;
+    while vm.script_execution_status() == bun_jsc::ScriptExecutionStatus::Running
+        && Bun__StaticTier__runImmediates(is_first, vm.is_event_loop_alive_excluding_immediates())
+    {
+        is_first = false;
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__queueImmediates(ends_turn: bool) {
+    VirtualMachine::get().enqueue_immediate_task(if ends_turn {
+        QueuedImmediate::REST_OF_STATIC_TURN
+    } else {
+        QueuedImmediate::STATIC
+    });
 }
 
 #[unsafe(no_mangle)]

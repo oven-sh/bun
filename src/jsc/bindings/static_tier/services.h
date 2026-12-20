@@ -80,8 +80,8 @@ static f64 sys_zone_offset_anywhen(f64 time, B is_local) {
 static B put_quietly(JSValue x) {
   auto* text = x && x.isString() ? JSC::asString(x)->tryGetValueImpl() : nullptr;
   if (!x || (text ? text->length() >= MAX_LENGTH : x.isCell() && !x.isObject())) return false;
-  // Noting that an error crosses allocates.
-  if (x.isObject() && JSC::asObject(x)->isErrorInstance()) return false;
+  // Noting that an error crosses allocates, and so does looking for a built-in.
+  if (JSObject* o = x.getObject(); o && (o->isErrorInstance() || may_be_unnamed(o))) return false;
   start_message();
   return text ? (put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, str_of(text) })) : put_value(x), true;
 }

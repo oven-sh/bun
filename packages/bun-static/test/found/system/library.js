@@ -11,7 +11,7 @@ const log = (...values) => console.log(JSON.stringify(values));
 const nothing = () => {};
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const outcome = (f, key = "code") => Promise.try(f).catch(error => error[key]);
-const startEngine = () => new Function("return class {}")();
+const startEngine = () => new Function("/* bun:jsc */")();
 const portOf = async server => (await once(server.listen(0, "127.0.0.1").unref(), "listening"), server.address().port);
 /** A server that sends what this returns for the first line of each request. */
 async function answering(reply) {

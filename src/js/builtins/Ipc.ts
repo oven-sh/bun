@@ -26,7 +26,14 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
   if (serializeStatic) {
     const sent = serializeStatic.$call(handle, (options as IpcSendOptions | undefined)?.keepOpen);
     if (sent === undefined) throw $ERR_INVALID_HANDLE_TYPE();
-    return sent && [sent.native, { cmd: "NODE_HANDLE", msg: message, type: sent.type }, sent.fd, sent.closes];
+    return (
+      sent && [
+        sent.native,
+        { cmd: "NODE_HANDLE", msg: message, type: sent.type, ...sent.details },
+        sent.fd,
+        sent.closes,
+      ]
+    );
   }
   const net = require("node:net");
   if (handle instanceof net.Server) {

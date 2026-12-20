@@ -1037,12 +1037,18 @@ unsafe fn clone_rc<T>(ptr: *mut T) -> Rc<T> {
 
 #[bun_core::define_linked(bun_jsc)]
 fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool {
+    if task.is_static() {
+        crate::timer::run_static_immediates(vm);
+        return false;
+    }
     ImmediateObject::run(ImmediateObject::from_queue(task), vm)
 }
 
 #[bun_core::define_linked(bun_jsc)]
 fn __bun_cancel_pending_immediate(task: QueuedImmediate) {
-    ImmediateObject::from_queue(task).release_unrun();
+    if !task.is_static() {
+        ImmediateObject::from_queue(task).release_unrun();
+    }
 }
 
 /// `__bun_run_wtf_timer` body — cast the low-tier erased `*mut ()` to the real

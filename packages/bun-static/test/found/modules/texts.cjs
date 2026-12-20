@@ -54,7 +54,7 @@ const cases = {
   textsThatAreNoBlocks() {
     with (eval(hide("({ key: 1 })"))) {
       eval(hide("async function f() { return 'key'; }\nvar v = key; function* g(key) {}"));
-      const own = eval(hide("// a\n'use strict'; class A {} var key = 2, hidden; `\\x41${key}`"));
+      const own = eval(hide("// bun:jsc\n'use strict'; class A {} var key = 2, hidden; `\\x41${key}`"));
       const self = eval(hide("'use strict'; key++; (function () { return typeof this; })()"));
       return [typeof f, typeof g, v, own, typeof hidden, self, key];
     }

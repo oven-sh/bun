@@ -56,7 +56,7 @@ const spy = run(`
 const text = code => code + " ".repeat(process.argv.length);
 console.log(spy(), spy(bare(new Error("e"))), [undefined].map(spy)[0]);
 console.log(new Function("f", text("'use strict'; return [f()][0]"))(spy), eval(text("[spy()][0]")));
-console.log(eval(text("class Beyond { static #x = spy(); static x = this.#x }; Beyond.x")));
+console.log(eval(text("/* bun:jsc */ class Beyond { static #x = spy(); static x = this.#x }; Beyond.x")));
 console.log(run("f => f()")(bare(() => [spy()][0])));
 
 // Evaluated code stays in its realm

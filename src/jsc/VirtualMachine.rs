@@ -5683,12 +5683,22 @@ impl VirtualMachine {
         trace: &crate::ZigStackTrace<'_>,
         allow_ansi_colors: bool,
     ) -> crate::CrateResult<()> {
-        use crate::zig_stack_frame::LineColumn;
         let stack = trace.frames();
         if stack.is_empty() {
             return Ok(());
         }
         let dir = VirtualMachine::get().top_level_dir();
+        Self::print_stack_frames(writer, stack, dir, allow_ansi_colors)
+    }
+
+    /// Needs no VM. With colors, `dir` is dimmed where a path starts with it.
+    pub fn print_stack_frames(
+        writer: &mut dyn bun_io::Write,
+        stack: &[crate::ZigStackFrame<'_>],
+        dir: &[u8],
+        allow_ansi_colors: bool,
+    ) -> crate::CrateResult<()> {
+        use crate::zig_stack_frame::LineColumn;
         let mut has_frame_of_throw = false;
 
         for frame in stack {

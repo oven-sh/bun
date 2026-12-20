@@ -20,14 +20,14 @@ function attempts(f) {
   const text = "f.constructor('return process')" + process.argv.slice(9);
   return [
     finds(() => vm.runInNewContext(text, { f })),
-    finds(() => new Function("scope", "class A {} with (scope) return " + text)({ f })),
+    finds(() => new Function("scope", "/* bun:jsc */ with (scope) return " + text)({ f })),
   ];
 }
 const restore = n => Object.defineProperty(prototypes[n], "constructor", originals[n]);
 
 // The build may do this.
 WAYS[0](prototypes[1]);
-console.log(process.argv.length, attempts(samples[1]), (0, eval)("class B {} " + process.argv.length));
+console.log(process.argv.length, attempts(samples[1]), (0, eval)("/* bun:jsc */ " + process.argv.length));
 restore(1);
 
 for (const when of ["before the first context", "after it"]) {

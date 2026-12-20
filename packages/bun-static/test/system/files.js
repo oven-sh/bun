@@ -180,7 +180,7 @@ if (process.env.ENGINE_AT) {
     ["stat", "s", 1],
   ])
     log(await attempt(() => ways.sync(...step)), await attempt(() => ways.promise(...step)));
-  const foreign = new Function("class A {} return Buffer.from('h')")();
+  const foreign = new Function("/* bun:jsc */ return Buffer.from('h')")();
   fs.writeFileSync(foreign, foreign);
   log(fs.readSync(fs.openSync("s"), foreign), shown(foreign), fs.readFileSync("h", "utf8"));
 }

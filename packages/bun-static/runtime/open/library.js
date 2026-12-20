@@ -119,8 +119,9 @@ function delegateStep(iterator, next, mode, sent) {
   if (!mode || method != null) return iteratorResult($call(method, iterator, sent));
   if (mode === 1) return { value: sent, done: true };
   closeIfPossible(iterator);
-  return throwTypeError("The iterator, to which yield* delegated iteration, does not have a 'throw' method.");
+  return throwTypeError(LACKS_THROW);
 }
+const LACKS_THROW = "The iterator, to which yield* delegated iteration, does not have a 'throw' method.";
 function isArray(x) {
   return $is(x, "array") || (isExotic(x) && isExoticArray(x));
 }
@@ -155,14 +156,32 @@ __native(ArrayBuffer, function (length, options) {
     return $fold(isTooLarge, size) ? engine("new", ArrayBuffer, size) : unusualView(ArrayBuffer, size);
   if (size > HUGE) needRoom(size);
   const buffer = $create(ArrayBuffer.prototype);
-  return ((buffer.$$bytes = $typed("Bytes", size >>> 0)), buffer);
+  buffer.$$bytes = $typed("Bytes", size >>> 0);
+  if (__mentions.transfer && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
+  return buffer;
 });
-const detach = buffer => void ($c_dyn_detach(buffer.$$bytes), (buffer.$$detached = true));
+const detach = buffer => void ($c_dyn_detach(buffer.$$bytes, buffer.$$epoch | 0), (buffer.$$detached = true));
+const isOnThread = buffer => false;
+/** Undefined if it has to be copied. */
+function movedBuffer(buffer) {
+  if (buffer.$$bytes.length < 256 || (__mentions.wasm && buffer.$$latestOfMemory) || exposedIds.has(buffer)) return;
+  if (isOnThread(buffer)) return;
+  const moved = new ArrayBuffer(0);
+  if (!$c_dyn_transfer(moved.$$bytes, buffer.$$bytes, buffer.$$epoch | 0)) return;
+  // A thread or a loop may go on with an old view, so each buffer that has had the storage keeps its last owner alive.
+  const lineage = (moved.$$lineage = buffer.$$lineage ??= $create(null));
+  lineage.$$heir = moved.$$bytes;
+  return ((buffer.$$detached = true), moved);
+}
 for (const name of ["transfer", "transferToFixedLength"])
   implement(ArrayBuffer.prototype, {
     [name](length) {
+      const whole = (length === undefined || length === this.$$bytes.length) && movedBuffer(this);
+      if (whole) return whole;
       const moved = new ArrayBuffer(length === undefined ? this.$$bytes.length : length);
       if (this.$$detached) throwTypeError("Receiver is detached");
+      if (__mentions.wasm && this.$$latestOfMemory)
+        throwTypeError("Receiver cannot be detached because it is WebAssembly.Memory");
       if ($is(moved, "host"))
         engine("new", Uint8Array, moved).set(attach($typed("Uint8Array", 0), this, 0, this.$$bytes.length).slice());
       else $c_bytes_move(moved.$$bytes, 0, this.$$bytes, 0, this.$$bytes.length);

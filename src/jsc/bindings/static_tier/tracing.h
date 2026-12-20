@@ -608,7 +608,7 @@ struct Marker {
   void search_stack(P from) {
     List<P> skipped;
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || state.used_pages > (4 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages > (4 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && is_inside(UNTYPED(R, at))) skipped.append(at); });
     std::ranges::sort(skipped), skipped.append(first_frame);
     for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, [&](R cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
@@ -1020,7 +1020,9 @@ OUTLINE void mark_and_sweep(u32 reason) {
     for (auto& recent : recent_texts) if (recent.string >= HEAP && (reason & MOVING || m.is_dead(recent.string))) recent = {};
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
+  i64 windows = HAS_WASM ? review_wasm(m) : 0;
   if (reason & MOVING) Mover(m).run();
+  if (HAS_WASM) follow_wasm_tables();
   if (STRESSING) verify_marks(m);
   if (reason & SHELVING) reason &= ~MOVING;
   m.reason = reason;
@@ -1031,6 +1033,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   else for (R frame : frames) note_store(R_P(frame));
   if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
   Usage usage = sweep_pages(m);
+  usage.used -= windows, usage.live -= windows;
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
   if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason);
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
@@ -1049,6 +1052,7 @@ OUTLINE void collect(u32 reason) {
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (program.piece_count && !has_finished) clear_dead_pieces();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
+  if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;
 }
 OUTLINE void collect_between_jobs(u32 reason) {
@@ -1075,7 +1079,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (trims && has_leisure && dirty_pages > allowance / PAGE) purge(dirty_pages - allowance / PAGE);
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);
 }
-static void settle_all(void) { collect(FULLY | FOR_OWNERS); }
+static void settle_all(void) { collect(FULLY | FOR_OWNERS | ON_REQUEST); }
 static void collect_for_bulk(i64 bytes) {
   if (bytes > (16 << 20) + 4 * full_work && bytes > marked_bytes / 8) return collect(AMID_OBJECT | FULLY);
   // Up to three that follow at once are mostly made from the last, as bytes are from a text. A collection would only make that old.

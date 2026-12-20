@@ -7,18 +7,12 @@ $provide("ModuleGraph.cpp:jsFunctionModuleGraphOfFrame", nothing);
 $provide("ModuleGraph.cpp:jsFunctionModuleGraphFrameOfFrame", nothing);
 $provide("BunProcess.cpp:jsFunctionReportUncaughtException", $prelude.report);
 $provide("reportError", $prelude.reportAndGoOn);
+$provide("Bun.pathToFileURL", function pathToFileURL(path) {
+  return require("./urls").urlOfPath(path) ?? $inEngine("Bun.pathToFileURL")(...arguments);
+});
 $provideLazily("Bun.fileURLToPath", () => require("support").$fileURLToPath);
 $provideLazily("node:timers.promises", () => require("node:timers/promises"));
 $provideLazily("node:util/types", () => require("node:util").types);
-$provide("process.getBuiltinModule", function getBuiltinModule(name) {
-  return (typeof name === "string" && $prelude.knownModule(name)) || $prelude.engine("module", name);
-});
-$provide("node:module.createRequire", function createRequire(path) {
-  const real = $prelude.original("node:module.createRequire")(path);
-  const load = (...args) => (typeof args[0] === "string" && $prelude.knownModule(args[0])) || real(...args);
-  Object.defineProperties(load, Object.getOwnPropertyDescriptors(real));
-  return Object.setPrototypeOf(load, Object.getPrototypeOf(real));
-});
 $provideLazily("node:util.promisify", () => {
   const { promisify: ours } = require("internal/promisify");
   const promisify = f =>
@@ -28,11 +22,16 @@ $provideLazily("node:util.promisify", () => {
   return Object.assign(promisify, ours);
 });
 
-/** The engine looks at whatever fails the test, and words the error. */
 const validator =
   (name, test, result = nothing) =>
   (...args) =>
-    test(...args) ? result(...args) : $engineNative(`node_validators.bind.ts:${name}`)(...args);
+    test(...args) ? result(...args) : lookCloser(name, args);
+/** What fails the test may still be valid. */
+function lookCloser(name, args) {
+  const error = require("./refusals").ofValidator(name, ...args);
+  if (error) throw error;
+  return $engineNative(`node_validators.bind.ts:${name}`)(...args);
+}
 const isBetween = (x, least, most) => typeof x === "number" && !(x < least || x > most);
 const isInteger = (x, least, most) => Number.isSafeInteger(x) && isBetween(x, least, most);
 const isGiven = x => x !== undefined && x === x;
@@ -52,7 +51,10 @@ $provide(
 );
 $provide(
   "node_validators.bind.ts:validateNumber",
-  validator("validateNumber", (x, _, least, most) => x === x && isBetween(x, least, most)),
+  validator(
+    "validateNumber",
+    (x, _, least, most) => (x === x || (least ?? most) === undefined) && isBetween(x, least, most),
+  ),
 );
 $provide(
   "node_validators.bind.ts:validateFiniteNumber",

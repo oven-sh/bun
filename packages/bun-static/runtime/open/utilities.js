@@ -7,7 +7,9 @@ function withoutEngine(operation, values) {
   const f = isCall ? values[0] : operation === "construct" && values[0] === values[1] && values[0];
   return typeof f === "function" && isBuiltin(f)
     ? SYSTEM_HOOKS.fallbacks()[isCall ? "call" : "construct"](values)
-    : values;
+    : isCall
+      ? values
+      : otherRequest(operation, values);
 }
 function ask(what, ...values) {
   "use single";
@@ -63,47 +65,16 @@ const hasOtherZone = () =>
       changes.some(change => change[0] === "environment" && change[1] === "TZ")
     : __mentions.loadsEnvironment && !!environment && environment.TZ !== firstZone();
 
-// Hashes. The state is always static, and the engine only gets a stream in front of it.
-
-const hasMovedToEngine = () => false;
-const keepsInputOfHashes = () => false;
-const prepareForEngine = hash => makeSlot(hash, streamOfHash);
-function copyOfHash(hash) {
-  "use shared";
-  const copy = $create(hash.$$outer ? $fold(hashPrototype, "Hmac") : $fold(hashPrototype, "Hash"));
-  copy.$$algorithm = hash.$$algorithm;
-  copy.$$context = new Uint8Array(contextOf(hash));
-  copy.$$outer = hash.$$outer && new Uint8Array(hash.$$outer);
-  copy.$$finished = false;
-  return prepareForEngine(copy);
+// Hashes are in hashes.js and system/crypto.js. A program without those has the engine's.
+for (const name of ["createHash", "createHmac", "Hash.prototype", "Hmac.prototype"]) delete HOST[`node:crypto.${name}`];
+/** Returns whether it has taken the data. A string counts as UTF-8. */
+function addToDigest(state, size, data) {
+  if (!$is(state, "typed")) return false;
+  if (typeof data === "string") $c_bytes_hash_text(state, numberOnly(size) | 0, data);
+  else if ($is(data, "typed")) $c_bytes_hash(state, numberOnly(size) | 0, 1, data.$$size === 1 ? data : bytesOf(data));
+  else return false;
+  return true;
 }
-function streamOfHash() {
-  const real = engine(
-    "callMember",
-    "node:crypto",
-    this.$$outer ? "createHmac" : "createHash",
-    "md5",
-    this.$$outer && "",
-  );
-  const { update, digest } = this;
-  const members = {
-    update: (data, encoding) => $call(update, this, data, encoding),
-    digest: encoding => $call(digest, this, encoding),
-    _transform: (data, encoding, done) => ($call(update, this, data, encoding), done()),
-    _flush: done => done(null, $call(digest, this.$$outer ? this : copyOfHash(this))),
-  };
-  for (const key in members) Object.defineProperty(real, key, hidden(members[key]));
-  for (const type of EventEmitter.prototype.eventNames.call(this))
-    for (const f of this.rawListeners(type)) real.on(type, f);
-  for (const key of ["_events", "_eventsCount"]) delete this[key];
-  return ($c_dyn_set_prototype(objectOnly(this), real), real);
-}
-HOST["node:crypto.Hash.prototype"].copy = function copy(options) {
-  if (($runtimeOnly(), $is(this, "host"))) return forward(copy, this, options);
-  if (options?.outputLength !== undefined && options.outputLength !== this.$$algorithm)
-    engine("callMember", "node:crypto", "createHash", "md5", { outputLength: 1 });
-  return copyOfHash(this);
-};
 
 // Shared memory. The engine's buffer has the same bytes.
 
@@ -119,13 +90,15 @@ implement(ArrayBuffer, {
   isView: x =>
     $is(x, "typed") ||
     ($is(x, "host")
-      ? $c_host_view_size(idOf(x) | 0, 0) >= 0
+      ? $c_host_view_size(idOf(x) | 0, 2) >= 0
       : $is(x, "object") && ($hasOwn(x, "$$view") || $hasOwn(x, "$$words"))),
 });
 
 // node:util
 
 const hasTag = (x, tag) => !isProxy(x) && x[Symbol.toStringTag] === tag;
+/** The library marks the function that it gives to "crossesAs". */
+const hasBrand = (x, brand) => __inParts && $hasOwn(x, "$$makeReal") && x.$$makeReal?.brand === brand;
 const iterates = (x, test) => $hasOwn(x, "$$map") && test(x.$$map);
 for (const [kind, test] of Object.entries({
   ArrayBuffer: x => $hasOwn(x, "$$bytes") && !isSharedBuffer(x),
@@ -140,8 +113,8 @@ for (const [kind, test] of Object.entries({
   WeakSet: x => $hasOwn(x, "$$weakSet"),
   ModuleNamespaceObject: x => !$prototypeOf(x) && hasTag(x, "Module"),
   External: () => false,
-  CryptoKey: () => false,
-  KeyObject: x => $hasOwn(x, "$$makeReal") && hasTag(x, "KeyObject"),
+  CryptoKey: x => hasBrand(x, "CryptoKey"),
+  KeyObject: x => hasBrand(x, "KeyObject"),
   Float16Array: () => false,
   TypedArray: x => $is(x, "typed") || $hasOwn(x, "$$words"),
   ...Object.fromEntries([
@@ -185,16 +158,53 @@ Object.assign(SYSTEM, {
   parseLocalDate: text => $c_date_parse($c_str_utf8(textOnly(text)), 1),
   timeOrigin: () => $c_sys_clock(0) - $c_sys_clock(1),
   sleep: time => void $c_sys_sleep(numberOnly(time)),
-  collect: () => void (SYSTEM_HOOKS.loosen?.(), SYSTEM_HOOKS.beforeCollection?.(), releaseUnused(true)),
+  collect: () =>
+    void (SYSTEM_HOOKS.loosen?.(),
+    SYSTEM_HOOKS.beforeCollection?.(),
+    releaseUnused(true),
+    SYSTEM_HOOKS.afterCollection?.()),
+  /** Unlike that, it leaves what a WeakRef has shown in this turn. */
+  collectFully: () => void $c_collect_all(),
+  /** Whatever has become of process.cwd. Undefined if only the engine knows. */
+  directory: () => $c_sys_directory(),
   /** The first key of a WeakSet that has not been collected. */
   firstKey: set => onTable(TABLE_FIRST, WEAK_SET_TABLE, set),
   newSharedBuffer: length => newSharedBuffer(length),
   sizeOfBuffer: o => ($is(o, "object") && $hasOwn(o, "$$bytes") ? o.$$bytes.length : undefined),
+  isWasmBuffer: o => __mentions.wasm && $is(o, "object") && $hasOwn(o, "$$latestOfMemory"),
+  isWasmInstance: o => __mentions.wasm && $is(o, "object") && $hasOwn(o, "$$wasmExports"),
+  /** For bytes of a WebAssembly.Memory, a function that gives them again, though its growth has detached them. */
+  followWasmBytes(bytes) {
+    const latest = __mentions.wasm && $is(bytes, "typed") && bytes.$$buffer && bytes.$$buffer.$$latestOfMemory;
+    if (!latest) return;
+    const { byteOffset, byteLength } = bytes;
+    return () => new Uint8Array(latest(), byteOffset, byteLength);
+  },
   /** The Int32Array behind an array of BigInts. */
   wordsOf: o => ($is(o, "object") && $hasOwn(o, "$$words") ? o.$$words : undefined),
   setWords: (o, words) => void (objectOnly(o).$$words = $any(words)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */
   localBytes: x => localBytes(x, true),
+  /** It is static, and its elements are numbers. */
+  isTypedArray: x => $is(x, "typed"),
+  /** The count of the bytes of such an array, whatever it says of itself. */
+  sizeOfView: x => ($is(x, "typed") ? x.length * x.$$size : 0),
+  /** "ArrayBuffer.isView" does not know one that is too large to copy. */
+  isHostViewAbove: (x, size) =>
+    $is(x, "host") &&
+    $c_host_view_size(idOf(x) | 0, 2) >= 0 &&
+    $c_host_view_size(idOf(x) | 0, 0) >>> 0 > numberOnly(size),
+  randomized: bytes => ($is(bytes, "typed") ? randomized(bytesOf(bytes)) : undefined),
+  // The digests of crypto.js, which it knows by their sizes. They are faster than those of "$sys".
+  /** Its state is large enough for those too. */
+  startDigest(size) {
+    const state = new Uint8Array(256);
+    return ($c_bytes_hash(state, numberOnly(size) | 0, 0, state), state);
+  },
+  addToDigest: (state, size, data) => addToDigest(state, size, data),
+  endDigest: (state, size) => ($is(state, "typed") ? digestOf(state, numberOnly(size) | 0) : undefined),
+  /** It leaves the bytes as they are for an encoding that is not one. */
+  inEncoding: (bytes, encoding) => ($is(bytes, "typed") ? inEncoding(bytes, encoding) : bytes),
   /** It stands for an object with native state. */
   isNative: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied"),
   /** 0 while it is pending, 1 or 2 once it is fulfilled or rejected, and its result. */

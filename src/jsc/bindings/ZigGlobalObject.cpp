@@ -600,6 +600,7 @@ static thread_local bool newNextTickQueueWaitsForMicrotaskToEnd;
 
 // For the static tier, whose program may have had ticks before the engine started.
 extern "C" void Bun__ageNextTickQueue() { newNextTickQueueWaitsForMicrotaskToEnd = false; }
+extern "C" bool Bun__isNextTickQueueNew() { return newNextTickQueueWaitsForMicrotaskToEnd; }
 
 // Runs after every microtask while it is installed. JSC calls it once per request, and a request ends as its call begins: one is made before it is installed, and here when it stays.
 static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)

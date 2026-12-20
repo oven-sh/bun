@@ -32,7 +32,7 @@ console.log(new Derived().name());
 
 const { prototype } = Object.getPrototypeOf(async function* () {});
 console.log(Object.getPrototypeOf(Readable.from([])[Symbol.asyncIterator]()) === prototype);
-(0, eval)("class Unused {}; process.getBuiltinModule('node:os').platform = () => " + n);
+(0, eval)("/* bun:jsc */ process.getBuiltinModule('node:os').platform = () => " + n);
 console.log(os.platform());
 
 for (const C of [Date, RegExp]) console.log(Reflect.construct(C, [n], Base) instanceof Base);

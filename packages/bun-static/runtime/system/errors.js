@@ -15,13 +15,14 @@ const errnoName = errno => entryOf(errno)?.[0] ?? $data.otherErrors[-errno] ?? `
 const errnoText = errno => entryOf(errno)?.[1] ?? "unknown error";
 
 /** As node:fs throws one. */
-function systemError(errno, syscall, path, dest) {
+function systemError(errno, syscall, path, dest, fd) {
   const code = errnoName(errno);
   const names = path ? (dest ? ` '${path}' -> '${dest}'` : ` '${path}'`) : "";
   const error = new Error(`${code}: ${errnoText(errno)}, ${syscall}${names}`);
   error.code = code;
   if (path) error.path = path;
   if (dest) error.dest = dest;
+  if (fd !== undefined) error.fd = fd;
   error.syscall = syscall;
   error.errno = errno;
   return error;
@@ -53,7 +54,10 @@ $provideLazily("binding/uv", () => {
   return binding;
 });
 const groups = {};
-const bare = o => Object.setPrototypeOf(o, null);
+function bare(o) {
+  for (const value of Object.values(o)) if ($isObject(value)) bare(value);
+  return Object.setPrototypeOf(o, null);
+}
 $provide("binding/constants", {
   get os() {
     return (groups.os ??= bare($data.constantsOfSystem));
@@ -69,12 +73,16 @@ $provide("binding/constants", {
   },
 });
 
+const prototypes = new Map();
 /** As $ERR_CODE() would make one, for the errors of a program that works as intended. */
-function codedError(C, code, message) {
-  const prototype = Object.create(C.prototype, {
-    code: { value: code, writable: true, enumerable: true, configurable: true },
-    toString: { value: toString, writable: true, configurable: true },
-  });
+function codedError(C, code, message, name = C.name) {
+  const prototype = prototypes.getOrInsertComputed(`${C.name} ${name} ${code}`, () =>
+    Object.create(C.prototype, {
+      name: { value: name, writable: true, configurable: true },
+      code: { value: code, writable: true, enumerable: true, configurable: true },
+      toString: { value: toString, writable: true, configurable: true },
+    }),
+  );
   return Object.setPrototypeOf(new C(message), prototype);
 }
 function toString() {

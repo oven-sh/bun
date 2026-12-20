@@ -88,7 +88,7 @@ for (const pair of [
 log([...getSystemErrorMap()], getSystemErrorName(-2), getSystemErrorMessage(-13), getSystemErrorName(-9999));
 
 if (process.env.ENGINE_AT) {
-  const foreign = new Function("class A {} return Buffer.from('abc'.repeat(30000))")();
+  const foreign = new Function("/* bun:jsc */ return Buffer.from('abc'.repeat(30000))")();
   log(
     brief(zlib.gzipSync(foreign)),
     brief(Bun.gzipSync(foreign.buffer)),

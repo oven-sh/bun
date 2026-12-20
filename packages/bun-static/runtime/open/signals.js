@@ -30,7 +30,7 @@ function askSources(signal) {
 function listenersChanged(target) {
   "use shared";
   if (target?.$$deadline) return awaitDeadline(target);
-  if (!target?.$$sources) return;
+  if (!target?.$$sources) return void target?.$$watcher?.listenersChanged();
   const isWanted = !target.$$aborted && (target.$$listeners.length || target.$$onAbort?.size);
   if (isWanted && !target.$$real && (askSources(target), target.$$aborted)) return;
   for (const source of listOnly(target.$$sources)) {
@@ -135,8 +135,8 @@ function dropFirstDeadline() {
 }
 function startDeadlineTimer(time) {
   "use shared";
-  function run(timer) {
-    if (timer === deadlineTimer) dropFirstDeadline();
+  function run() {
+    dropFirstDeadline();
     lastDeadline = $max(lastDeadline, time);
     const signal = awaitedSignals.get(time)?.[0];
     if (!signal) return;
@@ -151,11 +151,6 @@ function startDeadlineTimer(time) {
   const timer = (deadlineTimer = new Timeout(run, 0, false));
   timer.$$due = time + lostTime;
   (timer.$$change(true, false), $push(timeouts, timer), placeTimeout(timer, timeouts.length - 1));
-}
-/** The engine takes over all timers that are due, and more deadlines than the first may be. */
-function nextTimeout() {
-  const timer = $at(timeouts, 0);
-  return (removeTimeout(timer), timer === deadlineTimer && dropFirstDeadline(), timer);
 }
 const newTimeoutReason = () => newException("The operation timed out.", "TimeoutError");
 function askDeadline(signal) {
@@ -192,11 +187,63 @@ HOST["AbortSignal.timeout"] = function timeout(delay) {
 
 /** The engine's class or prototype then arrives as the library's. */
 SYSTEM.arrivesAs = (builtin, ours) => void (builtin.$$arrivesAs = ours);
+const ourVersionOf = o => ($is(o, "object") && $hasOwn(o, "$$arrivesAs") ? o.$$arrivesAs : o);
+const arrivedPositions = new Set();
+/** The library may have yet to load its version of these, which cannot happen in the middle of a message. */
+const newArrivals = [];
 function builtinAt(position) {
-  const o = BUILTINS[position];
-  return $is(o, "object") && $hasOwn(o, "$$arrivesAs") ? o.$$arrivesAs : o;
+  if (!arrivedPositions.has(position)) (arrivedPositions.add(position), $push(newArrivals, BUILTINS[position]));
+  return ourVersionOf(BUILTINS[position]);
+}
+const hasNewArrivals = () => newArrivals.length > 0;
+function loadArrivals() {
+  "use reserve";
+  "use shared";
+  "use rare";
+  while (newArrivals.length) {
+    const o = $pop(newArrivals);
+    try {
+      for (const path in ORIGINALS) {
+        const C = ORIGINALS[path];
+        const prototype = typeof C === "function" && $c_dyn_own(objectOnly(C), "prototype");
+        if (prototype && (C === o || prototype === o)) SYSTEM_HOOKS.supply(path);
+      }
+    } catch {
+      // Its file is loading already, or the stack is full.
+    }
+  }
 }
 SYSTEM.canCross = o => $hasOwn(o, "$$makeReal");
+const otherDecoder = (label, options) => engine("construct", TextDecoder, TextDecoder, label, options);
+// For "crossesAs" of a target and of an event. Both take the library's prototype, which the engine has its own version of.
+SYSTEM.moveListeners = (target, real, prototype) => moveListeners(target, real, prototype);
+SYSTEM.realEvent = (event, C, members, prototype) => {
+  const { type, bubbles, cancelable, composed, defaultPrevented, cancelBubble } = event.$$event;
+  const real = engine("new", C, type, { __proto__: null, bubbles, cancelable, composed, ...members });
+  if (defaultPrevented) real.preventDefault();
+  if (cancelBubble) real.stopPropagation();
+  return adoptReal(real, event, prototype);
+};
+/** The function gets the record of each listener that is removed. */
+SYSTEM.watchRemovals = (target, f) => void (objectOnly(target).$$onRemoval = $any(f));
+SYSTEM.showTargetAs = (target, face) => void (objectOnly(target).$$face = $any(face));
+SYSTEM.lastListener = target => target.$$listeners.at(-1);
+/** Undefined if it is being dispatched, or is the engine's. */
+SYSTEM.typeOfIdleEvent = event => (stateOfEvent(event)?.currentTarget === null ? event.$$event.type : undefined);
+SYSTEM.watchListeners = (target, watcher) => void (objectOnly(target).$$watcher = $any(watcher));
+/** Of one type, or else of all. */
+SYSTEM.removeListeners = (target, type) => {
+  for (const entry of target.$$listeners.filter(entry => entry.type === (type ?? entry.type)))
+    removeEntry(target, entry);
+};
+/** Dispatches a new event as a trusted one. */
+SYSTEM.fire = (target, event) => {
+  if (!isStaticTarget(target)) return void forward(EventTarget.prototype.dispatchEvent, target, event);
+  event.$$event.isTrusted = true;
+  dispatch(target, event);
+};
+SYSTEM.mayHaveListener = (target, type) =>
+  !isStaticTarget(target) || target.$$listeners.some(entry => entry.type === type);
 SYSTEM.listenersOf = (target, type) =>
   isStaticTarget(target)
     ? target.$$listeners

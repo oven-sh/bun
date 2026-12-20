@@ -3,6 +3,10 @@
 // A *.top.js has functions and variables that the whole library sees, among them the intrinsics of src/js.
 // Any other *.js runs when something that it provides is first used, or when another file requires it.
 //
+// A file may have a line of "// Spelled: " and a pattern. It is then only compiled if the text of the program matches, or if a compiled
+// file requires it or gets a binding from it. Otherwise what it provides is the engine's. Likewise for a module that nothing names.
+// "$optional(id)" is "require(id)" if that is compiled anyway, and else undefined.
+//
 // "$sys.name(...)" calls a function of static_tier/natives, and "$sys.name" is its number.
 // "$prelude.name" is a member of SYSTEM in open/system.js. "$data.name" is from a *.build.ts.
 
@@ -36,6 +40,7 @@ $prelude.hooks.supply = $supplierOf;
 function $start() {
   $startProcess();
   $firstEnv = process.env;
+  $optional("./external");
   if ($hasEngineOptions()) $startWithEngine();
 }
 
@@ -66,7 +71,7 @@ function $inEngine(key) {
 }
 /** What Bun's native code sees of options, which is nothing of Object.prototype. */
 function $optionsIn(options) {
-  return $prelude.isPolluted() && $isObject(options)
+  return $prelude.mayInheritOptions() && $isObject(options)
     ? new Proxy(options, { __proto__: null, get: $optionOf })
     : options;
 }
@@ -74,6 +79,10 @@ function $optionOf(options, key) {
   if (!(key in Object.prototype)) return options[key];
   for (let o = options; o && o !== Object.prototype; o = Object.getPrototypeOf(o))
     if (Object.hasOwn(o, key)) return options[key];
+}
+/** A deprecation's code warns once, whoever warns under it. */
+function $codesWarned() {
+  return $prelude.codesWarned;
 }
 
 // Intrinsics

@@ -173,7 +173,7 @@ if (process.env.ENGINE_AT) {
   child.on("message", message => (log(message), child.stdin.end("input"))).send({ n: [1] });
   log(await story(child));
   await attempt(() => Bun.spawn(["cat"], { stdin: Bun.file("out"), env: { A: "1" } }).stdout.text());
-  await attempt(() => spawnSync("cat", { input: new Function("class A {} return Buffer.from('host')")() }).stdout);
+  await attempt(() => spawnSync("cat", { input: new Function("/* bun:jsc */ return Buffer.from('host')")() }).stdout);
   await attempt(() => spawn("true", ["\0"]));
   await attempt(() => process.kill(1, "SIGNOTHING"));
 }

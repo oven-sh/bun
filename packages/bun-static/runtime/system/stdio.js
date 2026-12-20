@@ -3,7 +3,7 @@
 const [FILE, TERMINAL] = [0, 3];
 
 $provideLazily("ProcessBindingTTYWrap.cpp:createBunTTYFunctions", () => ({
-  isatty: fd => fd !== undefined && $sys.streamKind(fd | 0) === TERMINAL,
+  isatty: fd => fd !== undefined && $prelude.wasTerminal(fd | 0) && $sys.streamKind(fd | 0) === TERMINAL,
   rawModeStateSize: $sys.terminalStateSize(),
   setRawMode(fd, mode, state) {
     if (typeof fd !== "number") throw new TypeError("fd must be a number");
@@ -66,7 +66,42 @@ $provideLazily("process.stderr", () => standardStream("stderr", 2));
 $provideLazily("console._stdout", () => process.stdout);
 $provideLazily("console._stderr", () => process.stderr);
 $provideLazily("Bun.stdin", () => Bun.file(0));
+$provideLazily("Bun.stdout", () => Bun.file(1));
+$provideLazily("Bun.stderr", () => Bun.file(2));
 $provide("process.openStdin", () => (process.stdin.resume(), process.stdin));
 $provide("BunProcess.cpp:jsFunctionIsStandardOutputStream", x => !!x._isStdio);
+
+// As in ConsoleObject.ts.
+
+let consoleSink;
+$provide("console.write", function write(data, ...more) {
+  if (!$isObject(this)) return $inEngine("console.write").call(this);
+  let count = (consoleSink ??= Bun.stdout.writer()).write(data);
+  for (const data of more) count += consoleSink.write(data);
+  return (consoleSink.flush(true), count);
+});
+
+let consoleStream;
+/** What has been read, but not given out. A later loop goes on from there. */
+let unread;
+async function* linesOfInput() {
+  const [reader, decoder] = [(consoleStream ??= Bun.stdin.stream()).getReader(), new TextDecoder()];
+  try {
+    for (let from = 0; ;) {
+      for (let end; (end = unread?.indexOf(10, from)) >= 0; from = 0) {
+        const line = unread.subarray(0, end);
+        unread = unread.subarray(end + 1);
+        yield decoder.decode(line);
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      [unread, from] = unread ? [Buffer.concat([unread, value]), unread.length] : [value, 0];
+    }
+    if (unread) yield decoder.decode(unread);
+  } finally {
+    reader.releaseLock();
+  }
+}
+$provide("console.@@asyncIterator", { [Symbol.asyncIterator]: () => linesOfInput() }[Symbol.asyncIterator]);
 
 module.exports = { input };

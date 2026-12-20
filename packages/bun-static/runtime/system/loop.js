@@ -69,6 +69,11 @@ function takeJobs() {
   return ($sys.setContext(undefined), jobs.size < before);
 }
 $prelude.hooks.takeJobs = takeJobs;
+$prelude.hooks.someJobHas = (test, most) => {
+  if (jobs.size > most) return true;
+  for (const { args } of jobs.values()) if (args.flat().some(test)) return true;
+  return false;
+};
 /** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
 function inThread(callback, native, ...args) {
   if (!jobWatch) {

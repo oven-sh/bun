@@ -140,6 +140,10 @@ export class Linker {
   get #profile() {
     return this.front.profile;
   }
+  /** What the groups are of. */
+  get #grouping() {
+    return this.#profile ?? this.front.training;
+  }
   get #savesPages() {
     return !this.front.options.without?.includes("pages");
   }
@@ -165,7 +169,7 @@ export class Linker {
   }
   /** See "record_search". */
   #searched = (hash: number) => Math.min(this.#marked(hash), this.#marked(hash + 1));
-  #placeOf = (group: number) => (group === UNUSED ? UNUSED : (this.#profile?.places[group] ?? 0));
+  #placeOf = (group: number) => (group === UNUSED ? UNUSED : (this.#grouping?.places[group] ?? 0));
   #isCommon = (group: number) => !!this.#profile && 2 * this.#profile.runs[group] > this.#profile.runs[0];
   /** As in static_tier/zones.h. */
   #zoneOf(group: number) {
@@ -583,8 +587,9 @@ export class Linker {
 
   /** What most runs have needed comes last, next to the like of the parts. "common" is where that begins. */
   #arrange(prelude: Stages["code"], matchers: Matchers, noted: (address: number, note: number) => void) {
-    const [names, order, groups] = [[...prelude.names], [...prelude.order], prelude.marks.map(this.#marked, this)];
-    if (this.#profile) groups.fill(0, 0, prelude.entries.length);
+    const [names, order] = [[...prelude.names], [...prelude.order]];
+    const groups = prelude.marks.map(hash => this.#grouping?.marks[markOf(hash)] ?? UNUSED);
+    if (this.#grouping) groups.fill(0, 0, prelude.entries.length);
     for (const n of prelude.spared) (order.push(names.length), names.push(names[n]), groups.push(groups[n] | BUILT));
     const first = names.length;
     matchers.marks.forEach((mark, n) => {
@@ -821,7 +826,7 @@ export class Linker {
         places[n] = group === BUILT - 1 ? group : this.#placeOf(group);
       }
     // What no run has needed is in the order of the source, where a branch tends to be near what only it calls.
-    for (let n = 0; this.#profile && n < count; n++)
+    for (let n = 0; this.#grouping && n < count; n++)
       if (column(n, GROUP) === SPARE) [places[n], turns[n]] = [BUILT, places[n - column(n, PIECE)]];
       else if (places[n] >= BUILT)
         ((places[n] = UNUSED), (turns[n] = (described[n].from / this.front.source.length) * UNUSED));
@@ -882,7 +887,7 @@ export class Linker {
     const [view, isX64] = [new DataView(code.buffer), process.arch === "x64"];
     /** Only code that tests for it first has a call of what a saved profile has taken for a function. */
     const missing = (n: number) => {
-      if (this.#profile?.saved) return start;
+      if (this.#grouping?.saved) return start;
       throw new Error(`${described[n].owner.name} calls a function that was not compiled`);
     };
 

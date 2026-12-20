@@ -120,7 +120,6 @@ INLINE i64 hash_value(V v) {
 #include "frames.h"
 #include "bridge.h"
 #include "bigint.h"
-#include "evaluator.h"
 static B sys_is_terminal(u64 fd);
 PROCESS_VARIABLES
 #include "system.h"
@@ -237,11 +236,12 @@ static i64 bytes_write(P target, u64 at, P s) {
 // Step 0 starts a hash, 1 adds the bytes, and 2 writes the digest over them.
 static void bytes_hash(P context, u64 size, u64 step, P bytes) {
   auto run = [&]<typename Context>(int (*start)(Context*), auto add, auto finish) {
-    Context c;
-    RELEASE_ASSERT(LEN(context) >= sizeof c && (step != 2 || LEN(bytes) == size));
-    memcpy(&c, DATA(context), sizeof c);
-    step == 0 ? start(&c) : step == 1 ? add(&c, DATA(bytes), LEN(bytes)) : finish((u8*)DATA(bytes), &c);
-    memcpy(DATA(context), &c, sizeof c);
+    // Copying it takes longer than a short input does.
+    Context copy, *c = (u64)DATA(context) % alignof(Context) ? &copy : (Context*)DATA(context);
+    RELEASE_ASSERT(LEN(context) >= sizeof copy && (step != 2 || LEN(bytes) == size));
+    if (UNLIKELY(c == &copy)) memcpy(c, DATA(context), sizeof copy);
+    step == 0 ? start(c) : step == 1 ? add(c, DATA(bytes), LEN(bytes)) : finish((u8*)DATA(bytes), c);
+    if (UNLIKELY(c == &copy)) memcpy(DATA(context), c, sizeof copy);
   };
   if (size == 16) run(MD5_Init, MD5_Update, MD5_Final);
   if (size == 20) run(SHA1_Init, SHA1_Update, SHA1_Final);
@@ -465,7 +465,7 @@ static P sys_read(P path) {
   return s;
 }
 static f64 started;
-static void host_wake(f64 due, u64 is_held, u64 has_sources) { Natives::Guest::wakeAt(due + started, is_held, has_sources); }
+static void host_wake(f64 due, u64 news) { Natives::Guest::wakeAt(due + started, news); }
 static f64 sys_clock(B monotonic) {
   if (UNLIKELY(is_prebuilding)) leave_step("sys_clock", 0);
   struct timespec now;
@@ -494,6 +494,7 @@ static f64 sys_random(void) {
 #include "builtins.h"
 #include "calls.h"
 #include "files.h"
+#include "rows.h"
 PROCESS_VARIABLES
 #include "services.h"
 #include "prebuilt.h"
@@ -509,6 +510,7 @@ BEGIN_UNSANITIZED
 #include "fences.h"
 #include "dangling.h"
 END_UNSANITIZED
+#include "webassembly.h"
 
 // Inlined, this would leave foreign addresses in registers, which the program's outer frames would save. Returns the inspector's seed.
 OUTLINE u32 prepare_start(void) {

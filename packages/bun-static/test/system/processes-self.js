@@ -106,7 +106,7 @@ const CASES = {
   "SELF > f; cat f"() {
     process.stdout.write(Buffer.from("a"), () => log(describe(process.stdout)));
     const Readable = process.env.ENGINE_AT
-      ? new Function("class A {} return process.getBuiltinModule('stream').Readable")()
+      ? new Function("/* bun:jsc */ return process.getBuiltinModule('stream').Readable")()
       : require("stream").Readable;
     Readable.from(["b"])
       .on("close", () => process.stdout.write("c"))

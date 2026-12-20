@@ -3,7 +3,7 @@
 let count = 0;
 /** Simpler text is interpreted without the engine. */
 export function checkpoint() {
-  if (++count === +process.env.ENGINE_AT) new Function("return class {}")();
+  if (++count === +process.env.ENGINE_AT) new Function("/* bun:jsc */")();
 }
 export const log = (...values) => console.log(JSON.stringify(values, (_, x) => (typeof x === "bigint" ? `${x}n` : x)));
 checkpoint();

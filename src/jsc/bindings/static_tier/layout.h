@@ -116,12 +116,13 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, cast) Y(X, doubt_struct) Y(X, doubt_origins) Y(X, doubt_same) Y(X, final) Y(X, packed) Y(X, packed_instance) Y(X, owned_packed) Y(X, owned_packed_instance) Y(X, get_rare) Y(X, put_rare) Y(X, get_declared) Y(X, set_declared) Y(X, offer_declared) Y(X, observed_init) Y(X, observed_this) Y(X, in_own_method) \
   Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, get_column_at) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
   Y(X, between_steps) Y(X, count_block) Y(X, count_call) Y(X, initialized) Y(X, noting_reveal) Y(X, noting_value) Y(X, noting_callee) Y(X, noting_made) Y(X, noting_instance_made) Y(X, pack) Y(X, noting_has) Y(X, noting_fields) Y(X, instanceof_builtin) Y(X, has_column) Y(X, walk_item) Y(X, sealed_reduce2) Y(X, flatten) Y(X, escaped) Y(X, list) Y(X, lend_keys) \
-  Y(X, native) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, encode_piece) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, follower) Y(X, arrival) Y(X, stepped) \
+  Y(X, native) Y(X, calling_back) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, encode_piece) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, follower) Y(X, arrival) Y(X, stepped) \
+  Y(X, calling_from_sql) Y(X, count_native) Y(X, sqlite_values) Y(X, sqlite_rows) Y(X, sqlite_bind) Y(X, sqlite_bind_all) \
   Y(X, frame) Y(X, box) Y(X, drop_boxes) Y(X, drop_frame) Y(X, offer_frame) Y(X, sink) Y(X, deliver) Y(X, deliver_error) Y(X, own_generator) Y(X, iterate_own) \
   \
   Y(X, guard) Y(X, census) Y(X, holds) Y(X, doubt) Y(X, doubt_function) Y(X, doubt_key) Y(X, doubt_site) Y(X, doubt_made) Y(X, doubt_calls) Y(X, doubt_entry) Y(X, doubt_frame) Y(X, doubt_exit) \
   Y(X, expect) Y(X, step) Y(X, end_step) Y(X, reveal) Y(X, variable) Y(X, checked_variable) Y(X, declare) Y(X, at_run_time) Y(X, use_function) Y(X, note_store) \
-  Y(X, bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, noting_get) Y(X, noting_get_computed)
+  Y(X, bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed)
 #define PART_FUNCTION(X, name, ...) X(part_##name, writes)
 // The functions of the prelude that have direct code in builtins.h. "#" stands for ".prototype.".
 #define SHORTCUTS(Y, X) \
@@ -214,12 +215,17 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(promise_then, "pPromise#then") X(promise_of, "pPromise.resolve") X(resolve_key, "sresolve") X(async_next, "pAsyncGenerator#next") \
   X(generator_return, "pGenerator#return") X(async_function_prototype, "pFUNCTION_PROTOTYPES[1]") \
   X(bytes_prototype, "pUint8Array.prototype") X(async_iterator_symbol, "pSymbol.asyncIterator") X(own_async_iterator, "pAsyncGenerator.prototype[Symbol.asyncIterator]") \
+  X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") \
   X(buffer_prototype, "pBuffer.prototype") X(exec_key, "sexec") X(regexp_exec, "pRegExp#exec") X(in_context, "qin_context 2 0") X(resolver, "qresolver 2 0") X(reaction, "qreaction 5 0")
 
 #define RUNTIME_FUNCTIONS(X) \
   SEALED_METHODS(SEALED_METHOD, X) WALKS(SEALED_WALK, X) \
   PART_FUNCTIONS(PART_FUNCTION, X) SHORTCUTS(PART_FUNCTION, X) X(dyn_table, writes) X(dyn_trace, writes) X(dyn_matched, writes) X(dyn_latest_match, writes) X(dyn_disabled_storage, writes) \
   X(dyn_context, writes) X(dyn_enter, writes) X(dyn_pass_context, writes) X(dyn_run_jobs, writes) X(dyn_stop_jobs, writes) X(dyn_distrust_species, writes) X(dyn_gather, writes) X(dyn_promise_for, writes) X(dyn_trust_promises, writes) X(forget_everything, writes) \
+  X(sys_start_wasm, writes) X(wasm_is_engine_due, writes) X(wasm_new_memory, writes) X(wasm_pages, writes) X(wasm_grow_memory, writes) X(wasm_init_memory, writes) X(wasm_open_window, writes) X(wasm_leave_window, writes) X(wasm_show_memory, writes) \
+  X(wasm_new_table, writes) X(wasm_grow_table, writes) X(wasm_element, writes) X(wasm_function_index, writes) X(wasm_set_element, writes) X(wasm_share_table, writes) X(wasm_next_change, writes) X(wasm_new_global, writes) \
+  X(wasm_global, writes) X(wasm_set_global, writes) X(wasm_share_global, writes) X(wasm_new_instance, writes) X(wasm_link, writes) X(wasm_copy_global, writes) X(wasm_link_function, writes) \
+  X(wasm_new_function, writes) X(wasm_read_text, writes) X(wasm_find_module, writes) X(wasm_read_source, writes) X(wasm_leave_source, writes) X(wasm_new_type, writes) X(wasm_signature, writes) \
   X(word_error, writes) X(quoted_text, writes) X(json_problem, writes) X(dyn_is_bare, reads) X(dyn_distrust_patterns, writes) X(dyn_changes_builtin, writes) X(dyn_note_module, writes) \
   X(settle, writes) X(dyn_start, reads) X(dyn_frames, writes) X(dyn_awaits, writes) X(dyn_frames_text, writes) X(dyn_sites, writes) X(frames_capture, writes) X(frames_text, writes) X(re_is_valid, reads) X(re_recorded, reads) X(re_note_new, writes) X(re_compile, writes) X(re_problem, writes) \
   X(dyn_stamp, writes) X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
@@ -250,14 +256,14 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(sys_arg, writes) X(sys_environment, writes) X(sys_write, writes) X(sys_read, writes) X(sys_read_error, writes) X(sys_clock, writes) \
   X(sys_random, writes) \
   X(bytes_fill, writes) X(bytes_compare, reads) X(bytes_hash, writes) X(bytes_text, writes) X(bytes_move, writes) X(bytes_write, writes) X(str_utf8, writes) X(sys_is_terminal, writes) X(sys_directory, writes) X(sys_zone_offset, writes) \
-  X(dyn_construct, writes) X(dyn_apply, writes) X(dyn_evaluate, writes) X(dyn_may_evaluate, reads) X(dyn_source, writes) X(dyn_object, writes) X(dyn_create, writes) X(dyn_function, writes) \
+  X(dyn_construct, writes) X(dyn_apply, writes) X(dyn_evaluate, writes) X(dyn_may_evaluate, reads) X(dyn_is_atom, reads) X(dyn_is_sloppy_text, reads) X(dyn_source, writes) X(dyn_source_end, reads) X(dyn_object, writes) X(dyn_create, writes) X(dyn_function, writes) \
   X(dyn_array, writes) X(dyn_list, writes) X(dyn_flags, writes) X(dyn_own, writes) \
   X(dyn_put, writes) X(dyn_put_accessor, writes) X(dyn_remove, writes) X(dyn_close, writes) X(dyn_prototype, writes) X(dyn_set_prototype, writes) \
   X(dyn_exotic, writes) X(dyn_keys, writes) X(dyn_added_keys, writes) X(dyn_sealed, writes) X(dyn_watch, writes) X(host_is_stopping, writes) X(dyn_has_slots, reads) X(dyn_get_at, writes) X(dyn_get_for, writes) X(dyn_get_above, writes) X(dyn_has, writes) \
   X(dyn_instanceof, writes) X(dyn_instanceof_at, writes) X(typed_get, reads) X(array_append, writes) X(array_find_integer, reads) X(re_back, reads) \
   X(bytes_move_within, writes) X(wasm_fill, writes) X(dyn_instance, writes) X(dyn_set_at, writes) X(dyn_offer, writes) X(dyn_drop_unheld, writes) X(dyn_used_pages, reads) X(dyn_private_fields, writes) X(dyn_offer_at, writes) X(dyn_define_at, writes) X(dyn_set, writes) X(dyn_delete, writes) \
   X(dyn_member, writes) X(dyn_spread, writes) X(dyn_assign, writes) X(dyn_entries, writes) X(dyn_define_plainly, writes) X(dyn_operate, writes) X(dyn_add, writes) X(dyn_is_constructor, reads) X(dyn_state, reads) \
-  X(dyn_inherits_keys, reads) X(dyn_inherits, reads) X(dyn_same_text, reads) X(dyn_detach, writes) \
+  X(dyn_inherits_keys, reads) X(dyn_inherits, reads) X(dyn_same_text, reads) X(dyn_detach, writes) X(dyn_transfer, writes) X(dyn_view_epoch, reads) \
   X(far_gather, writes) X(dyn_length, writes) X(dyn_skip_holes, writes) \
   X(dyn_get, writes) X(dyn_note_accessor, writes) X(dyn_index_slot, writes) X(dyn_define_all, writes) X(dyn_has_at, writes) X(dyn_internal_at, writes) \
   X(host_end_message, writes) X(host_number, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \
@@ -405,7 +411,7 @@ struct LargeTables {
   char dependents[4 << 16], yarr_entries[24 << 16];
   // Each process has its own.
   ByPage card_ages;
-  char dangling_visits[2 << 18], live_rows[5 << 16];
+  char view_epochs[4 * sizeof(ByPage)], dangling_visits[2 << 18], live_rows[5 << 16];
 };
 constexpr u64 LARGE_TABLES = IMAGE - SEGMENT - sizeof(LargeTables);
 static_assert(LARGE_TABLES % SEGMENT == 0);

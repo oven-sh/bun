@@ -32,9 +32,12 @@ const used = all(source, /__system_provided\("([^"]+)"/g);
 for (const key of all(own.join("\n"), /^\$provide\w*\("([\w.]+\.(?:ts|cpp):\w+)"/gm).difference(used))
   faults.add("src/js no longer asks for " + key);
 const LEFT_TO_ENGINE =
-  /:(addServerName|setSecureContext|selectServerName|ChannelWrap|getnameinfo|globalChannel|hotReloadGeneration|windowsHandleToFd|moduleToForkInExecutable|usePsk|createStreamIterEnabledFlag|binding)$/;
+  /:(dgram\w+|createSocketPair|ChannelWrap|getnameinfo|globalChannel|hotReloadGeneration|windowsHandleToFd|moduleToForkInExecutable|createStreamIterEnabledFlag|binding)$/;
+/** For the members of "node:util" and "node:assert" that are the prelude's or the engine's. */
+const UNUSED_HELPERS =
+  /:(myersDiff|diffNumbers|MIMEParams|MIMEType|jsFunctionPartialDeepStrictEqual|internalErrorName|internalErrorEntries|parseEnv|parseArgs|jsFunctionIsError)$/;
 for (const key of all(source, /__system_engine(?:Function|Native)\("([^"]+)"/g).difference(used))
-  if (!LEFT_TO_ENGINE.test(key)) faults.add(key + " would start the engine");
+  if (!LEFT_TO_ENGINE.test(key) && !UNUSED_HELPERS.test(key)) faults.add(key + " would start the engine");
 
 // The modules of an open program.
 const loads = ["stream", "stream/promises", "querystring", "url", "zlib"].map(id => '__module("' + id + '");');

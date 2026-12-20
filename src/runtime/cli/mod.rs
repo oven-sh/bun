@@ -136,6 +136,12 @@ pub(crate) mod run_compiled;
 pub(crate) mod startup_options;
 pub(crate) mod static_tier;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier_console;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier_crypto;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier_modules;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod static_tier_spawn;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod static_tier_utilities;

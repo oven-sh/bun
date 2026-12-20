@@ -289,9 +289,19 @@ bun_core::declare_linked! {
 }
 
 /// An owned ref on a type-erased `bun_runtime::timer::ImmediateObject`. Like `Task`, it has no `Drop`.
+#[derive(PartialEq, Eq)]
 pub struct QueuedImmediate(*mut ());
 
 impl QueuedImmediate {
+    /// Holds the place of some immediates of a static program, which has a queue of its own.
+    pub const STATIC: Self = Self(core::ptr::null_mut());
+    /// Likewise for those that were left of the turn in which that program started this loop.
+    pub const REST_OF_STATIC_TURN: Self = Self(core::ptr::dangling_mut());
+
+    pub fn is_static(&self) -> bool {
+        *self == Self::STATIC || *self == Self::REST_OF_STATIC_TURN
+    }
+
     /// SAFETY: `task` comes from `RefPtr::<ImmediateObject>::into_raw`, and the caller transfers that ref.
     pub unsafe fn from_raw(task: *mut ()) -> Self {
         Self(task)
@@ -1028,6 +1038,10 @@ impl EventLoop {
         let mut to_run_now = self
             .immediate_tasks
             .replace(self.next_immediate_tasks.take());
+
+        if to_run_now.first() == Some(&QueuedImmediate::REST_OF_STATIC_TURN) {
+            self.immediate_tasks.set(to_run_now.split_off(1));
+        }
 
         let mut exception_thrown = false;
         for task in to_run_now.drain(..) {

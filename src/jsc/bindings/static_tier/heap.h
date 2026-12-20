@@ -167,10 +167,16 @@ enum {
   MOVING = 128, TIGHTLY = 256,
   // A move that does nothing else. See shelf.h.
   SHELVING = 1024,
+  // The program has asked for it, and may look at what is left. Then a stale word matters even in a small heap.
+  ON_REQUEST = 2048,
 };
 OUTLINE void collect(u32 reason), collect_for(i64 bytes), next_run(u32 bin, u32 reason);
 static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), end_tracing(void), end_runs(void), forget_storage(P), note_prototype(R);
-static void collect_all(void) { collect(FULLY); }
+// A collection on request goes on in the engine, which asks for more of them. For so many switches, those skip dead words too.
+// Each switch also clears the stack, since the frames that serve one leave some words as they were, in every turn.
+static u8 careful_switches;
+OUTLINE UNSANITIZED void scrub_stack(void);
+static void collect_all(void) { collect(FULLY | ON_REQUEST); }
 static void settle(void) { collect(FOR_OWNERS); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.
 OUTLINE void collect_between_jobs(u32 reason);
@@ -673,8 +679,12 @@ OUTLINE void array_zeroed(P a, u64 count, u64 size) {
 INLINE u32 clamp_byte(f64 x) { return x > 255 ? 255 : x > 0 ? nearbyint(x) : 0; }
 // The pages that dyn_detach has to search.
 LARGE_TABLE(B, has_views, PAGE_LIMIT);
+// Each search begins an epoch. The views of a buffer are only on pages that have got one since the epoch in which it was made.
+LARGE_TABLE(u32, view_epochs, PAGE_LIMIT);
+static u32 view_epoch;
 INLINE void note_view(P view) {
   if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
+  if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch;
 }
 static void bytes_adopt(P bytes, P owner, u64 size) {
   note_view(owner);

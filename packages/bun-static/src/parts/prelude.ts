@@ -99,14 +99,15 @@ class PreludeEmitter extends OpenEmitter {
 function supplyMembers({ prelude, realm, suppliedGlobals, sharedCode }: Snapshot, paths: string[]) {
   const places = paths.map(path => {
     const steps = path.split(".");
-    const key = steps.pop()!;
+    const name = steps.pop()!;
+    const key = name === "@@asyncIterator" ? Symbol.asyncIterator : name;
     const holder = steps.reduce((o, step) => (step.includes(":") ? realm.__module(step) : o[step]), realm);
     return { path, key, holder, global: holder === realm && realm[key] };
   });
   for (const { path, key, holder, global } of places) {
     const { value, enumerable } = Object.getOwnPropertyDescriptor(holder, key) ?? {};
     const accessors = prelude("suppliedLater")(path, key, holder, global || value);
-    if (holder === realm) suppliedGlobals.set(key, accessors);
+    if (holder === realm) suppliedGlobals.set(path, accessors);
     else Object.defineProperty(holder, key, { ...accessors, enumerable, configurable: true });
     sharedCode.set(accessors.get, prelude("getSupplied")).set(accessors.set, prelude("setSupplied"));
   }
@@ -114,7 +115,7 @@ function supplyMembers({ prelude, realm, suppliedGlobals, sharedCode }: Snapshot
 async function supply(snapshot: Snapshot, { system }: Order, { members, ...needs }: Needs, namespaces: string[]) {
   const [{ prelude, realm }, modules] = [snapshot, new Set(needs.modules)];
   for (const id of system?.modules ?? [])
-    for (const name of [id, id.slice("node:".length)]) {
+    for (const name of [id, id.replace("node:", "")]) {
       prelude("SYSTEM_MODULES")[name] = id;
       modules.delete(name);
     }

@@ -69,6 +69,7 @@ import {
   writeSymbols,
   type ImageBytes,
 } from "./tools";
+import { filesForWebAssembly, USES_WEBASSEMBLY } from "./webassembly/find";
 import { QuoteTable } from "./wording";
 
 export interface CompileOptions extends PartOptions {
@@ -256,7 +257,7 @@ export async function compileBundle(entry: string, signatures: string, options: 
   const bundle = await adopt(entry, { ...options, script: options.script! }, options.prepared?.cuts);
   if (options.noFunctionSource) hidePaths(bundle, entry, EMBEDDED + options.script);
   progress(`read ${bundle.source.length} characters`);
-  const system = options.prepared?.system ?? systemLibrary();
+  const system = options.prepared?.system ?? systemLibrary(bundle.source, options);
   return { ...(await compileInParts(bundle, bundle.source, options, system)), reason: "it was asked for" };
 }
 /** A program that bootstrap.ts takes from the bundler to the compiled compiler. */
@@ -270,7 +271,7 @@ export class Bundled {
   /** In this process after all. */
   compile(entry: string, given: CompileOptions) {
     return makeExecutable(entry, given, async (_entry, _rules, options) => ({
-      ...(await compileInParts(this.bundle, this.flat, options, systemLibrary())),
+      ...(await compileInParts(this.bundle, this.flat, options, systemLibrary(this.flat, options))),
       reason: this.reason,
     }));
   }
@@ -342,7 +343,10 @@ export async function compileProgram(entry: string, signatures: string, options:
   progress(`bundled ${flat.length} characters`);
   if (hasSystem && flat.length >= (options.stopsFrom ?? Infinity)) throw new Bundled(bundle, flat, reason, signatures);
   if (wantsParts || isLarge)
-    return { ...(await compileInParts(bundle, flat, options, hasSystem ? systemLibrary() : undefined)), reason };
+    return {
+      ...(await compileInParts(bundle, flat, options, hasSystem ? systemLibrary(flat, options) : undefined)),
+      reason,
+    };
   const attempt = (runsNothing?: boolean) =>
     compileImage(bundle, planOpen(flat, signatures, options, runsNothing), options);
   try {
@@ -544,11 +548,13 @@ async function buildEngine(
   const home = resolve(realpathSync(given.keep ?? dirname(file)), `${basename(file)}-static-engine`);
   if (given.isRepeated) rmSync(home, { recursive: true, force: true });
   const copying: Promise<unknown>[] = [];
-  const write = (name: string, contents: string | Blob) => {
+  const write = (name: string, contents: string | Buffer | Blob) => {
     const path = resolve(home, name);
     mkdirSync(dirname(path), { recursive: true });
     return (
-      typeof contents === "string" ? writeFileSync(path, contents) : copying.push(Bun.write(path, contents)),
+      typeof contents === "string" || Buffer.isBuffer(contents)
+        ? writeFileSync(path, contents)
+        : copying.push(Bun.write(path, contents)),
       path
     );
   };
@@ -572,7 +578,7 @@ async function buildEngine(
     for (const key of keys) names.push([key, isEntry ? relative(home, path) : name]);
   }
   for (const [name, path] of others) name.endsWith(".node") ? files.set(name, Bun.file(path)) : workers.set(name, path);
-  let assets = `const __addons = new Map(), __workers = new Map(${JSON.stringify(names)});\n`;
+  let assets = `const __readsDisk = ${!!given.allowCodeFromDisk}, __addons = new Map(), __workers = new Map(${JSON.stringify(names)});\n`;
   const { addons = [], libraries = [] } = bundle;
   const spell = (path: string) => JSON.stringify("./" + relative(dirname(resolve(home, script)), path));
   const mentions = libraries.map(path => `try { require.resolve(${spell(path)}) } catch {} `).join("");
@@ -612,11 +618,6 @@ async function buildEngine(
       copies.push(`--asset=${path}`);
     }
   }
-  // Static code has one thread, so the engine runs the workers.
-  const entries = [
-    write(script, `// @ts-nocheck\n${assets}${imports.join("")}${program}`),
-    ...[...workers].map(([name, path]) => write(name, `import ${JSON.stringify(path)};`)),
-  ];
   const data = new Map(bundle.data);
   // These go past `__addons`, so the name of an addon is not enough.
   if (addons.length && /\b(dlopen|createRequire)/.test(bundle.source)) for (const path of addons) data.set(path, true);
@@ -631,6 +632,26 @@ async function buildEngine(
     if (hasContents) await copying.pop();
     roots.add(`--asset=${join(home, name.split("/")[0])}`);
   }
+  if (USES_WEBASSEMBLY.test(bundle.source) && !given.without?.includes("wasm")) {
+    const readable = [...data].flatMap(([path, hasContents]): string[] =>
+      hasContents ? [virtualPath(path, realpathSync(entry)).slice(EMBEDDED.length)] : [],
+    );
+    const { modules, added } = filesForWebAssembly(
+      bundle,
+      [...files.keys(), ...readable].filter(name => name !== script),
+      home,
+      EMBEDDED,
+    );
+    // AOT compiles a module that is named in a statement that it keeps, and does not embed it.
+    for (const [n, bytes] of modules.entries())
+      assets += `Bun.hash("${basename(write(`static-${n}.wasm`, bytes))}");\n`;
+    for (const [name, contents] of added) roots.add(`--asset=${dirname(write(name, contents))}`);
+  }
+  // Static code has one thread, so the engine runs the workers.
+  const entries = [
+    write(script, `// @ts-nocheck\n${assets}${imports.join("")}${program}`),
+    ...[...workers].map(([name, path]) => write(name, `import ${JSON.stringify(path)};`)),
+  ];
   // A worker may also start from an asset.
   const hasOtherCode =
     workers.size || unwrapped.length || startsItself || files.keys().some(name => extname(name) === extname(script));

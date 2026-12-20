@@ -18,6 +18,9 @@ extern "C" void Bun__StaticTier__expectRealms();
 // Has to come before something is tied to the identity or the life of a value. If that stands for an object of the static tier, it then lives as long as that does.
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue);
 
+// For the buffer of a WebAssembly.Memory of the static tier, one with the same bytes that its growth does not detach. Otherwise empty.
+extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*);
+
 namespace Bun {
 
 // For code that reads an object's internals: a shallow copy of an object of the static tier, and any other value itself. May throw.

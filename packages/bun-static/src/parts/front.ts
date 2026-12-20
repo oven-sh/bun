@@ -77,6 +77,8 @@ export class Front {
   explanation?: (string | number)[][];
   prelude!: PreludeCompiler;
   profile?: Summary;
+  /** That of the system library, if the program has none. */
+  training?: Summary;
   outline!: Outline;
   /** The functions that have the top-level code. */
   starts: number[] = [];
@@ -147,6 +149,9 @@ export class Front {
     const { source, options, helpers } = this;
     const reading = options.profile ? this.assistant.ask("readProfile", options.profile) : undefined;
     reading?.catch(() => {});
+    const isTrained = this.system && !reading && !options.record && !options.without?.includes("training");
+    const training = isTrained ? this.assistant.ask("readTraining") : undefined;
+    training?.catch(() => {});
 
     const system = this.system?.source ?? "";
     const isAnnotated = options.sealed && system && !options.without?.includes("annotations");
@@ -219,7 +224,8 @@ export class Front {
       seesDeaths,
       hasTimeLimits,
     };
-    await Promise.all(helpers.map(helper => helper.ask("prepare", setup, table, treated, profile)));
+    this.training = await training;
+    await Promise.all(helpers.map(helper => helper.ask("prepare", setup, table, treated, profile, this.training)));
     const ranges = rangesOf(ends);
     if (seeks) {
       const found = await Promise.all(distribute(helpers, "candidates", ranges as [number, number][], () => 0));

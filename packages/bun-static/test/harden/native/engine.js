@@ -4,7 +4,7 @@ import vm from "node:vm";
 import { below, pick, times } from "./data.js";
 import { collect, now } from "./world.js";
 
-const GUEST = `(() => {
+const GUEST = `/* bun:jsc */ (() => {
   const [slots, texts, views, notes] = [[], [], [], new WeakMap()];
   const swap = (list, n, x) => [list[n], (list[n] = x)][0];
   return {

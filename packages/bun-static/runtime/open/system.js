@@ -7,9 +7,11 @@
  * - uncaught(error, origin, goesOn) and rejected(reason, promise) are for a loop that is static. The process goes on if they return.
  * - handled(promise) comes when such a promise gets a handler after all.
  * - drained() may give that loop more to do, and finish() comes when it has not.
+ * - someJobHas(test, most) says whether an argument of a job on a thread passes the test, or there are more jobs than that.
  * - isQuiet() says whether warnings are turned off.
- * - loosen() comes before a collection that the program asks for, or that a rest begins with.
- * - handOver() comes when the engine takes the lead.
+ * - loosen() comes before a collection that the program asks for, or that a rest begins with, and afterCollection() after it.
+ * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
+ * - handOver() and shareChannels() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);
 
@@ -87,7 +89,7 @@ function namespaceOf(name) {
   for (const key of keys) {
     // Reading a member may load more of the library, or start the engine.
     const get = () => {
-      const value = key === "default" ? module : imported(module, key);
+      const value = key === "default" && name !== "bun:sqlite" ? module : imported(module, key);
       return ($c_dyn_put(namespace, key, value, READ_ONLY | PERMANENT), value);
     };
     $c_dyn_put_accessor(namespace, key, get, undefined, PERMANENT);
@@ -161,13 +163,15 @@ function awaitInContext(operation, values) {
   const isCall = operation === "call" || operation === "construct";
   const lends = isCall && outer?.$$lender !== context;
   if (lends) lend(context);
+  const inGraph = __mentions.moduleGraphs && lends && outer && engine("frameInGraph", outer, context?.$$lent);
+  if (inGraph) inGraph.$$lender = context;
   for (let i = 0; i < values.length; i++) $put(values, i, sendable($at(values, i)));
   $c_host_text(operation);
   for (const value of values) send(value);
   if (!isCall) return awaitEngine();
   const [lentBefore, entriesBefore] = [lentContext, contextEntries];
   try {
-    return (waitingCalls++, lends && ((lentContext = context), enterFrame(context?.$$lent)), awaitEngine());
+    return (waitingCalls++, lends && ((lentContext = context), enterFrame(inGraph || context?.$$lent)), awaitEngine());
   } finally {
     const hasEntered = (waitingCalls--, contextEntries !== entriesBefore);
     if (hasEntered) $c_dyn_enter(frameOfEngine() && (frameOfEngine().$$lender ?? context));
@@ -182,6 +186,8 @@ function engine(operation, ...values) {
 }
 function callForEngine(f, self, values) {
   const [outer, frame] = [$c_dyn_context(), frameOfEngine()];
+  // Entering or leaving a Bun.ModuleGraph covers or copies the frame that was lent.
+  if (__mentions.moduleGraphs && frame && !frame.$$lender) frame.$$lender = engine("lenderOf", frame);
   const context = frame?.$$lender ?? (frame || outer !== lentContext ? outer : undefined);
   try {
     $c_dyn_enter(context);
@@ -252,24 +258,20 @@ function runUnannouncedJobs() {
     $c_dyn_enter(outer);
   }
 }
-let runsJobs = false;
 const weakTargetOf = o => SYSTEM_HOOKS.weakTargetOf?.(o);
-function beforeHandOver() {
-  $c_dyn_stop_jobs();
-  if (!runsJobs || !hasTicked) return;
-  const waiting = tail(ticks, 0);
-  ($truncate(ticks, 0), engine("withholdTicks"));
-  for (const tick of waiting) $push(ticks, tick);
-}
+const beforeHandOver = () => void $c_dyn_stop_jobs();
+/** Whether the engine has taken the lead in a job. The other jobs then come before the ticks. */
+let tookLeadInJob = false;
 function finishTurn(keepsRejections) {
   "use shared";
   do {
     while (ticks.length && !engineLeads) ((hasTicked = true), runReporting($shift(ticks)));
     if (engineLeads) return;
-    runsJobs = true;
+    const outer = isInJob;
+    isInJob = true;
     while (jobs.length && !engineLeads && !hasFirstTick()) runSomeJobs();
-    runsJobs = false;
-    if (engineLeads) return runJobsEarly(loaderJobs);
+    isInJob = outer;
+    if (engineLeads) return ((tookLeadInJob = true), runJobsEarly(loaderJobs));
     for (
       let n = ticks.length || keepsRejections ? 0 : rejections.length;
       n > 0 && rejections.length && !engineLeads;
@@ -281,13 +283,20 @@ function finishTurn(keepsRejections) {
       sealRejected(promise);
       runReporting(() => (SYSTEM_HOOKS.rejected ?? SYSTEM.report)(promise.$$reason, promise));
     }
+    if (hasDeferred && !ticks.length) runReporting(runDeferred);
   } while (ticks.length || jobs.length || (rejections.length && !keepsRejections));
 }
+let hasDeferred = false;
+function runDeferred() {
+  if (hasDeferred) ((hasDeferred = false), SYSTEM_HOOKS.deferred());
+}
+/** The tick of a job comes after all jobs. */
+const deferInEngine = () => queueMicrotask(() => process.nextTick(runDeferred));
 /** The jobs have the same stack as when the engine runs them for the caller. */
 function finishNestedTurn() {
   const outer = isDraining;
   try {
-    ((isDraining = true), finishTurn(true));
+    return ((isDraining = true), engineLeads ? finishAlone() : (finishTurn(true), tookLeadInJob));
   } finally {
     isDraining = outer;
   }
@@ -306,7 +315,11 @@ function newTimer(given, delay, repeats) {
     }
     if (timer.$$callback && timer.$$due === due) runReporting(() => ($c_dyn_enter(context), given(timer)));
   }
-  return (delay < 0 ? new Immediate(run, delay, false) : new Timeout(run, delay, repeats)).$$start();
+  const timer = delay < 0 ? new Immediate(run, delay, false) : new Timeout(run, delay, repeats);
+  // Only a timer of the engine's keeps a frame that the engine's code has made.
+  const frame = engineLeads && frameOfEngine();
+  timer.$$isSent = !!frame && frame !== frame.$$lender?.$$lent;
+  return timer.$$start();
 }
 const startInOwnContext = timer => void timer.$$start();
 /** What "soon" was given, each with its argument and its context. */
@@ -317,6 +330,10 @@ function runTask() {
   const [f, value, context] = [$shift(tasks), $shift(tasks), $shift(tasks)];
   runReporting(() => ($c_dyn_enter(context), f(value)));
 }
+/** While the engine leads, an immediate stands in for each task. Unlike one of the program, it does not put off input. */
+let standIns = 0;
+const runStandIn = () => (standIns--, runTask());
+const addStandIn = () => void (standIns++, newTimer(runStandIn, -1, false));
 function runTasks() {
   "use shared";
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
@@ -328,10 +345,17 @@ function runTasks() {
 }
 /** A program often shows a key in an immediate. Those do not wait for whatever else has arrived. */
 let hasKeys = false;
+/** How many of the first ones belong to this turn of the loop. */
+let dueImmediates = 0;
+let runsImmediates = false;
 function runImmediates() {
   "use shared";
-  hasKeys = false;
-  for (let n = immediates.length; n > 0 && immediates.length; n--) ($shift(immediates).$$fire(), finishTurn(true));
+  // It has been told of them all.
+  if (engineLeads) return;
+  ((hasKeys = false), (runsImmediates = true));
+  for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads; finishTurn(true))
+    (dueImmediates--, $shift(immediates).$$fire());
+  runsImmediates = false;
 }
 function finishEvent() {
   "use shared";
@@ -345,11 +369,27 @@ let pollRound = 0;
 function pollOnce() {
   "use shared";
   let hasEvent = true;
-  return (runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll?.(0, pollRound, immediates.length > 0))), hasEvent);
+  return (runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll?.(0, pollRound, immediates.length > standIns))), hasEvent);
 }
-function finishEngineTurn() {
+/** While the engine leads: whether it has no tick or job, and whether it has not run at all since it gave static code its turn. */
+let isAlone = false;
+let isUndisturbed = false;
+/** As finishTurn, for as long as the order is the same without the engine. That reports the rejections, and knows whether a tick is the first. */
+function finishAlone() {
   "use shared";
-  if (ticks.length || jobs.length || $c_host_microtasks()) engine("finishTurn");
+  while (isAlone && !hasFirstTick() && ticks.length + jobs.length > 0) {
+    while (ticks.length && isAlone) runReporting($shift(ticks));
+    if (!isAlone) break;
+    while (jobs.length && isAlone && !hasFirstTick()) runSomeJobs();
+    if (!isAlone || hasFirstTick()) return true;
+  }
+  return false;
+}
+const noteIdle = isIdle => void (isAlone = isIdle && !announcedJobs && !announcedTicks);
+function finishEngineTurn(isAmongJobs = finishAlone()) {
+  "use shared";
+  if (ticks.length || jobs.length || (!isAlone && (!rejections.length || $c_host_microtasks())))
+    noteIdle(!!engine("finishTurn", isAmongJobs));
 }
 /** What has arrived comes before a timeout. A child takes a few steps from its exit to its "close". */
 function catchUp(isForEngine) {
@@ -382,8 +422,10 @@ function restInEngine(isTimer) {
 }
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+let hasPosted = false;
 function runTimers() {
   "use shared";
+  if (hasPosted) ((hasPosted = false), runTasks());
   runImmediates();
   runTasks();
   if (engineLeads || !isBusy()) return;
@@ -402,22 +444,37 @@ function runTimers() {
   if (hasDueTimeout() || (immediates.length && !quietUntil)) catchUp(false);
   for (; hasDueTimeout() && !engineLeads; finishTurn(hasDueTimeout())) $at(timeouts, 0).$$fire();
   finishTurn();
+  // The engine would begin with the immediates.
+  if (engineLeads && hasDueTimeout())
+    for (finishEngineTurn(tookLeadInJob); hasDueTimeout(); finishEngineTurn()) $at(timeouts, 0).$$fire();
 }
 let holds = 0;
 let eventSources = 0;
 /** From the first "beforeExit" on, only what is referenced counts. */
 let hasBeenIdle = false;
 const waitsForAnything = () => topLevels > 0 && !hasBeenIdle;
-const isBusy = () => hasTimersToRun() || holds > 0 || tasks.length > 0 || (eventSources > 0 && waitsForAnything());
+/** After an uncaught error, Bun's loop goes on for as long as the entry waits. This ends the process then. */
+let endAsFailed;
+function endTopLevel() {
+  if (--topLevels) return;
+  // The engine has not heard of that error.
+  if (endAsFailed && engineLeads) SYSTEM.post(endAsFailed);
+  if (engineAwaits) engine("endTopLevel");
+}
+const isBusy = () =>
+  (!endAsFailed || topLevels > 0) &&
+  (hasTimersToRun() || holds > 0 || tasks.length > 0 || (eventSources > 0 && waitsForAnything()));
 function drainJobs() {
   (finishTopLevel(), finishTurn());
   do {
     while (isBusy() && !engineLeads) runTimers();
     if (!engineLeads) SYSTEM_HOOKS.takeSignals?.();
-    if (!engineLeads && !isBusy()) ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn());
+    if (!engineLeads && !isBusy() && !endAsFailed)
+      ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn());
   } while (isBusy() && !engineLeads);
-  if (!engineLeads && topLevels > 0) (SYSTEM_HOOKS.uncork?.(), reportUnsettled(!!SYSTEM_HOOKS.isQuiet?.()));
-  if (!engineLeads) runReporting(() => SYSTEM_HOOKS.finish?.());
+  if (!engineLeads && topLevels > 0 && !endAsFailed)
+    (SYSTEM_HOOKS.uncork?.(), reportUnsettled(!!SYSTEM_HOOKS.isQuiet?.()));
+  if (!engineLeads) runReporting(() => (endAsFailed ?? SYSTEM_HOOKS.finish)?.());
   if (engineLeads) leaveToEngine();
   if (exitCode !== undefined) $c_sys_exit(exitCode | 0);
 }
@@ -430,29 +487,99 @@ function pollForEngine() {
   if (!tasks.length) $c_sys_hurry(0);
   restInEngine(false);
 }
-/** The engine calls this for as long as the first timeout is due, and comes before its own. */
-function fireForEngine() {
-  if (hasDueTimeout()) $at(timeouts, 0).$$fire();
-  else if (timeouts.length)
-    ((dueUntil = $max($c_sys_clock(1), $at(timeouts, 0).$$due)), catchUp(true), restInEngine(false));
+/** The engine calls this for as long as the first timeout is due, and comes before its own, by "spare" milliseconds. */
+function fireForEngine(spare) {
+  if (!timeouts.length) return;
+  const first = $at(timeouts, 0).$$due;
+  if (!hasDueTimeout()) return void ((dueUntil = $max($c_sys_clock(1), first)), catchUp(true), restInEngine(false));
+  do $at(timeouts, 0).$$fire();
+  while (goesOnAlone() && hasDueTimeout() && $at(timeouts, 0).$$due <= first + spare);
+}
+/** Comes after a callback. Unless it returns true, the engine has to end the turn. */
+function goesOnAlone() {
+  "use shared";
+  if (finishAlone()) guestNews |= Guest.IS_AMONG_JOBS;
+  return isUndisturbed && !ticks.length && !jobs.length && !rejections.length;
+}
+/** One of the engine's immediates stands for all that static code has made between two switches. These are their numbers, and the sum. */
+const runsOfImmediates = [];
+let announcedImmediates = 0;
+/** One that is cleared is often among the last, and then it need not wait for its turn to be freed. */
+function dropImmediate(timer) {
+  const first = $max(dueImmediates + announcedImmediates, immediates.length - 8);
+  let at = immediates.length - 1;
+  while (at >= first && $at(immediates, at) !== timer) at--;
+  if (at < first) return;
+  for (; at + 1 < immediates.length; at++) $put(immediates, at, $at(immediates, at + 1));
+  $pop(immediates);
+}
+function runImmediatesForEngine(isNewRun, isAlive) {
+  const count = isNewRun && runsOfImmediates.length ? $shift(runsOfImmediates) : 0;
+  ((dueImmediates += count), (announcedImmediates -= count));
+  for (let isFirst = true; dueImmediates > 0 && immediates.length; isFirst = false) {
+    const timer = $at(immediates, 0);
+    // One that is not referenced only runs while the loop is alive, which may have changed.
+    if (!isFirst && (!timer.$$isHeld || timer.$$isMoved)) return;
+    (dueImmediates--, $shift(immediates));
+    const isHeld = timer.$$isMoved ? engine("askTimer", timer.$$number) : timer.$$isHeld;
+    // The engine's copy is further back in its queue.
+    if (timer.$$isMoved) engine("stopTimer", timer.$$number);
+    isHeld || (isHeld === false && isAlive) ? timer.$$fire() : timer.$$stop(true);
+    if (!goesOnAlone()) return;
+  }
 }
 const keepsTimeouts = () => true;
+/** The test runner may hold them back. */
+const keepsImmediates = () => !__mentions.testRunner;
+/** As in natives/Natives.h. */
+const Guest = {
+  KEEPS_ALIVE: 1,
+  EXPECTS_EVENTS: 2,
+  HAS_DUE_IMMEDIATES: 4,
+  HAS_NEW_IMMEDIATES: 8,
+  IS_AMONG_JOBS: 16,
+  IS_AMONG_IMMEDIATES: 32,
+};
+const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4 };
+let hasJoined = false;
+/** What the engine is told once. */
+let guestNews = 0;
 function beforeSwitch() {
   "use reserve";
-  $c_host_wake(timeouts.length ? $at(timeouts, 0).$$due : Infinity, +(holds + heldTimers > 0), +(eventSources > 0));
+  const count = immediates.length - dueImmediates - announcedImmediates;
+  if (count > 0 && hasJoined)
+    ($push(runsOfImmediates, count), (announcedImmediates += count), (guestNews |= Guest.HAS_NEW_IMMEDIATES));
+  if (holds + heldTimers > 0) guestNews |= Guest.KEEPS_ALIVE;
+  if (eventSources > 0) guestNews |= Guest.EXPECTS_EVENTS;
+  if (dueImmediates > 0) guestNews |= Guest.HAS_DUE_IMMEDIATES;
+  $c_host_wake(timeouts.length ? $at(timeouts, 0).$$due : Infinity, guestNews);
+  ((guestNews = 0), (isAlone = isUndisturbed = false));
 }
-/** The reasons are those of Guest::Turn. */
-const takeTurn = reason => void (reason === 0 ? pollForEngine() : fireForEngine());
-const joinEngine = () => engine("joinLoop", reason => takeTurn(reason), !!SYSTEM_HOOKS.poll);
+function takeTurn(turn, detail) {
+  const reason = turn & ~Turn.IS_IDLE;
+  (noteIdle(turn !== reason), (isUndisturbed = isAlone));
+  if (reason === Turn.EVENTS) pollForEngine();
+  else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
+  else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail > 0);
+}
+function joinEngine() {
+  engine("joinLoop", (turn, detail) => takeTurn(numberOnly(turn) | 0, numberOnly(detail)), !!SYSTEM_HOOKS.poll);
+  hasJoined = true;
+}
 let lostTime = 0;
 function afterHandOver(began) {
   beforeQuestion();
-  for (let n = tasks.length; n > 0; n -= 3) newTimer(runTask, -1, false);
+  for (let n = tasks.length; n > 0; n -= 3) addStandIn();
   joinEngine();
+  if (!keepsImmediates()) dueImmediates = 0;
+  else if (runsImmediates) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
   // AOT would not have lost that time.
   lostTime = $c_sys_clock(1) - began;
   for (let n = 0; n < timeouts.length; n++) $at(timeouts, n).$$due += lostTime;
+  dueUntil += lostTime;
   SYSTEM_HOOKS.handOver?.();
+  SYSTEM_HOOKS.shareChannels?.();
+  if (hasDeferred) deferInEngine();
 }
 
 function warnOfLeak(emitter, type, count, most) {
@@ -462,6 +589,12 @@ function warnOfLeak(emitter, type, count, most) {
 
 // Native resources
 
+/** A copy is quicker than a search of many jobs. */
+const isOnThread = buffer =>
+  !!SYSTEM_HOOKS.someJobHas?.(
+    x => x === buffer || ($is(x, "typed") && x.$$buffer === buffer),
+    buffer.$$bytes.length / 256,
+  );
 const tokens = [];
 let [tokenLimit, survivorLimit] = [16, 128];
 function dropReleased() {
@@ -474,9 +607,9 @@ function releaseUnused(isForced) {
   else if (tokens.length) $c_settle();
   for (let n = tokens.length - 1; n >= 0; n--) {
     if ($at(tokens, n).release && !$c_has_one_owner($at(tokens, n))) continue;
-    const { release } = $at(tokens, n);
+    const { release, onlyFrees } = $at(tokens, n);
     ($put(tokens, n, $at(tokens, tokens.length - 1)), $pop(tokens));
-    if (release) SYSTEM.soon(release);
+    if (release) onlyFrees ? release() : SYSTEM.soon(release);
   }
   tokenLimit = 2 * tokens.length + 16;
   if (tokens.length <= survivorLimit) return;
@@ -488,10 +621,15 @@ function releaseUnused(isForced) {
 /** "$prelude" of the library. */
 const SYSTEM = {
   hooks: SYSTEM_HOOKS,
+  /** A program may replace it before the library reads it. */
+  promiseThen: Promise.prototype.then,
   report: error => void report(error),
   /** If nothing listens, the process only ends after this turn. */
   reportAndGoOn: error => void report(error, undefined, true),
+  /** Whether the process goes on after an error that nothing has taken. So far only one with a server does. */
+  outlastsError: end => !!SYSTEM_HOOKS.isServing && !engineLeads && waitsForAnything() && !!(endAsFailed = end),
   knownModule: name => knownModule(name),
+  codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
   /** The built-in function that the library has replaced. It may be static too. */
   original: path => ORIGINALS[path] ?? engine("original", path),
   /** One of OPERATIONS in engine.js. */
@@ -500,6 +638,8 @@ const SYSTEM = {
   endSetup: () => $c_end_setup(),
   engineLeads: () => engineLeads,
   isPolluted: () => isPolluted(),
+  /** This also counts what is not enumerable. */
+  mayInheritOptions: () => hasAddedNames || isPolluted(),
   /** It may only have answered questions. */
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */
@@ -527,17 +667,40 @@ const SYSTEM = {
   crossesAs: (o, make) => makeSlot(o, make),
   /** That result, if there is one yet. */
   crossed: o => o.$$real,
+  isInGraph: () => __mentions.moduleGraphs && engineLeads && engine("isInGraph"),
   pollWith: poll => void ((SYSTEM_HOOKS.poll = poll), engineLeads && joinEngine()),
   /** Calls a function of one of the engine's modules, if and as soon as the engine starts. */
   callLater: (module, name, value) => tellEngine("callMember", module, name, value),
   /** The like for a native function that takes a list, so that the engine need not load its module. */
   giveLater: (file, name, list) => tellEngine("giveNative", file, name, list),
+  /** The like for the only subscriber of one of its diagnostics channels, which may be undefined. */
+  subscribeLater: (name, f) => tellEngine("subscribe", "node:diagnostics_channel", name, f),
+  followChannels: f => tellEngine("followChannels", "node:diagnostics_channel", "", f),
+  /** Calls one of the functions once it has settled, without handling a rejection. False if it is some other thenable. */
+  observePromise(given, then, onValue, onError) {
+    const promise = ownPromise(given);
+    if (!isPromise(promise) || ($prototypeOf(promise) !== Promise.prototype && then !== Promise.prototype.then))
+      return false;
+    const react = () => (promise.$$state === FULFILLED ? onValue(promise.$$value) : onError(promise.$$reason));
+    const handled = promise.$$handled;
+    promise.$$state === PENDING ? subscribe(promise, react) : $push(jobs, inCurrentContext(react));
+    return ((promise.$$handled = handled), true);
+  },
+  /** A static promise for a real one of any realm or class, and undefined for anything else. */
+  asPromise(given) {
+    const x = ownPromise(given);
+    if ($is(x, "host")) return ownPromise(engine("plainPromise", x));
+    return $is(x, "object") && !isProxy(x) && $hasOwn(x, "$$handled") ? x : undefined;
+  },
+  /** Handles such a promise without calling its "then". */
+  whenSettled: (promise, onValue, onError) =>
+    subscribe(promise, () => (promise.$$state === FULFILLED ? onValue(promise.$$value) : onError?.(promise.$$reason))),
   /** Runs the ticks and the promise jobs in the middle of a turn. */
   runJobs() {
     const outer = $c_dyn_context();
-    if (($c_dyn_enter(undefined), !engineLeads)) finishNestedTurn();
+    const isAmongJobs = ($c_dyn_enter(undefined), finishNestedTurn());
     // One of them may have started it.
-    if (engineLeads) finishEngineTurn();
+    if (engineLeads) finishEngineTurn(isAmongJobs);
     $c_dyn_enter(outer);
   },
   /** Counts what keeps the process alive. */
@@ -553,14 +716,23 @@ const SYSTEM = {
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
   /** Calls back in a turn of its own, as finished input does. */
+  /** As "soon", but before the immediates that are waiting. */
+  post: f => ((hasPosted = true), SYSTEM.soon(f)),
   soon(f, value) {
     ($push(tasks, f), $push(tasks, value), $push(tasks, $c_dyn_context()));
-    if (engineLeads) newTimer(runTask, -1, false);
+    if (engineLeads) addStandIn();
   },
-  /** Returns a token for the owner to keep. Its "release", which must not refer to the owner, is called some time after the last one has gone. */
-  whenUnused(release) {
+  /** Asks for the hook. */
+  askForDeferred() {
+    if (!hasDeferred && ((hasDeferred = true), engineLeads)) deferInEngine();
+  },
+  /**
+   * Returns a token for the owner to keep. Its "release", which must not refer to the owner, is called some time after the last one has gone.
+   * One that only frees memory does not wait for a turn of the loop, which may never come.
+   */
+  whenUnused(release, onlyFrees) {
     if (tokens.length >= tokenLimit && (dropReleased(), 2 * tokens.length > tokenLimit)) releaseUnused();
-    const token = $any({ release });
+    const token = $any({ release, onlyFrees });
     return ($push(tokens, token), token);
   },
 };

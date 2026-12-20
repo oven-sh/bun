@@ -276,7 +276,7 @@ Bun.hash.crc32("" + count)
 LAZY.list[1].get(1) + LAZY.pattern.source + new LAZY.Kind().n
 ! new Error("e").stack.split("\n")[0]
 ! Function("a", "return [a, /x/].map(x => x + 1)")(count)
-! eval("(class { static #a = " + count + "; static b = this.#a })").b
+! eval("/* bun:jsc */ (class { static #a = " + count + "; static b = this.#a })").b
 ! new WebAssembly.Memory({ initial: 1 + count }).buffer.byteLength
 ! BigInt64Array.of(BigInt(count))[0]
 ! new DataView(new ArrayBuffer(9, { maxByteLength: 60 })).getUint8({ valueOf: () => 1 })

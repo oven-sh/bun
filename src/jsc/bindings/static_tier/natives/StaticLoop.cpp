@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "libusockets.h"
 #include <JavaScriptCore/Protect.h>
@@ -12,14 +13,22 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unicode/utf8.h>
+#include <wtf/PageBlock.h>
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
+extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
+extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
+extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
+extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
+extern "C" bool Bun__isNextTickQueueNew();
+extern "C" void Bun__ageNextTickQueue();
 extern "C" us_loop_t* uws_get_loop();
 
 namespace Bun::StaticTier::Natives {
@@ -87,6 +96,23 @@ static int changeWatch(int fd, uint32_t before, uint32_t events)
     return checked([&] { return epoll_ctl(poller(), events ? change : EPOLL_CTL_DEL, fd, &event); });
 }
 
+// As in Bun, all but the start of the room for input is given back a second after the last read that needed it.
+constexpr size_t keptRoom = 32 << 10;
+static MonotonicTime roomIsDue;
+// Takes and returns how many milliseconds the loop may wait.
+static int trimRoom(int timeout)
+{
+    int left = (roomIsDue - MonotonicTime::now()).milliseconds();
+    if (left > 0)
+        return std::min<unsigned>(timeout, left);
+    auto rest = roomForInput().subspan(keptRoom);
+    auto start = reinterpret_cast<uintptr_t>(rest.data());
+    uintptr_t from = roundUpToMultipleOf(pageSize(), start), to = (start + rest.size()) & -pageSize();
+    if (roomIsDue = {}; from < to)
+        madvise(reinterpret_cast<void*>(from), to - from, MADV_DONTNEED);
+    return timeout;
+}
+
 // A descriptor times 65536 plus its events, or -1.
 static double nextEvent(int timeout, bool onlyOfBatch)
 {
@@ -97,7 +123,7 @@ static double nextEvent(int timeout, bool onlyOfBatch)
         if (now.events && poll(&now, 1, 0) == 1 && !(now.revents & ~now.events))
             return now.fd * 65536.0 + now.revents;
     }
-    int count = onlyOfBatch ? 0 : epoll_wait(poller(), batch.data(), batch.size(), timeout);
+    int count = onlyOfBatch ? 0 : epoll_wait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout);
     if (count <= 0)
         return -1;
     unserved = std::span(batch).subspan(1, count - 1);
@@ -124,6 +150,9 @@ struct Pool {
     std::vector<std::condition_variable*> sleepers;
     // Each has its id, the number of a function, and the arguments.
     std::list<std::vector<Argument>> waiting, running;
+    // Those that wait for their turn to compute, and how many have it.
+    std::list<std::vector<Argument>> deferred;
+    unsigned computations = 0;
     std::deque<List> finished;
     unsigned threads = 0, idle = 0;
     int signal = -1;
@@ -141,6 +170,18 @@ static int jobSignal()
 // Later there may be no descriptors left.
 void start() { poller(), jobSignal(); }
 
+extern "C" unsigned Bun__StaticTier__threadCount();
+
+// Only as many of these run at once as Bun's pool has threads, since one password takes 64 MB. They are not among the "maxThreads".
+static bool isComputation(Arguments job)
+{
+#define X(area) area,
+    enum class Area { STATIC_NATIVE_AREAS(X) };
+#undef X
+    auto area = static_cast<Area>(job[1].as<unsigned>() / 256);
+    return area == Area::Crypto || area == Area::KeyObjects || area == Area::WebCrypto;
+}
+
 static void runNextJob(std::unique_lock<std::mutex>& locker)
 {
     auto place = pool().waiting.begin();
@@ -150,6 +191,13 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     List result { job[0].number };
     result.push_back(call(job[1].as<unsigned>(), Arguments(job).subspan(2)));
     locker.lock();
+    if (isComputation(job)) {
+        // This thread goes on with the next.
+        if (!pool().deferred.empty())
+            pool().waiting.splice(pool().waiting.begin(), pool().deferred, pool().deferred.begin());
+        else
+            pool().computations--;
+    }
     pool().running.erase(place);
     pool().finished.push_back(std::move(result));
     eventfd_write(pool().signal, 1);
@@ -181,7 +229,7 @@ static void* runJobs(void*)
 void eachTextOfJobs(const std::function<void(const void*)>& visit)
 {
     std::unique_lock locker(pool().lock);
-    for (auto* jobs : { &pool().waiting, &pool().running }) {
+    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred }) {
         for (auto& job : *jobs) {
             for (auto& argument : job)
                 visit(argument.text.rawCharacters());
@@ -194,8 +242,15 @@ static Value startJob(Arguments job)
 {
     RELEASE_ASSERT(job.size() >= 2);
     std::unique_lock locker(pool().lock);
+    if (isComputation(job)) {
+        if (pool().computations >= Bun__StaticTier__threadCount()) {
+            pool().deferred.emplace_back(job.begin(), job.end());
+            return {};
+        }
+        pool().computations++;
+    }
     pool().waiting.emplace_back(job.begin(), job.end());
-    if (pool().waiting.size() > pool().idle && pool().threads < Pool::maxThreads)
+    if (pool().waiting.size() > pool().idle && pool().threads < Pool::maxThreads + pool().computations)
         pool().threads += startThread(runJobs);
     if (!pool().threads)
         runNextJob(locker);
@@ -223,6 +278,8 @@ static Value readSome(int fd, bool isShared)
     int64_t count = isShared ? checked([&] { return syscall(SYS_preadv2, fd, &whole, 1, -1l, -1l, RWF_NOWAIT); }) : -ENOTSUP;
     if (count == -ENOTSUP || count == -ENOSYS || count == -EPERM || count == -EINVAL)
         count = checked([&] { return read(fd, chunk.data(), chunk.size()); });
+    if (std::cmp_greater(count, keptRoom))
+        roomIsDue = MonotonicTime::now() + 1_s;
     return count < 0 ? Value(count) : Value(Buffer(std::span<const uint8_t>(chunk.first(count))));
 }
 static int64_t writeSome(int fd, Bytes bytes, size_t from)
@@ -244,24 +301,46 @@ namespace Guest {
 
 enum class Turn {
     Events,
-    Timeout,
+    Timeouts,
+    Immediates,
+    MoreImmediates,
 };
-static JSC::JSGlobalObject* realm;
+// Added to one of those.
+constexpr int IsIdle = 4;
+static Zig::GlobalObject* realm;
 static JSC::EncodedJSValue callback;
 static thread_local bool isHere;
 static double firstDue;
-static bool isHeld, hasSources, isWatched, firesTimeouts, hasFailed;
+static bool isHeld, hasSources, isWatched, firesTimeouts, hasFailed, hasDueImmediates, isAmongJobs;
 
-static void give(Turn turn)
+bool isIdle() { return !Bun__hasJobsForCheckpoint(realm) && !Bun__isNextTickQueueNew(); }
+
+void finishJobs()
 {
-    auto nothing = JSC::JSValue::encode(JSC::jsUndefined());
-    Bun__EventLoop__runCallback2(realm, callback, nothing, JSC::JSValue::encode(JSC::jsNumber(static_cast<int>(turn))), nothing);
+    // The first tick of all does not wait for them.
+    Bun__isNextTickQueueNew() ? Bun__ageNextTickQueue() : realm->vm().drainMicrotasks();
 }
 
-void wakeAt(double due, bool keepsAlive, bool expectsEvents)
+static void give(Turn turn, double detail = 0)
 {
-    firstDue = due, hasSources = expectsEvents;
-    if (keepsAlive != isHeld && realm) [[unlikely]]
+    auto encode = [](double n) { return JSC::JSValue::encode(JSC::jsNumber(n)); };
+    Bun__EventLoop__enter(realm);
+    Bun__EventLoop__runCallback2(realm, callback, JSC::JSValue::encode(JSC::jsUndefined()), encode(static_cast<int>(turn) + (isIdle() ? IsIdle : 0)), encode(detail));
+    if (std::exchange(isAmongJobs, false))
+        finishJobs();
+    Bun__EventLoop__exit(realm);
+}
+
+void wakeAt(double due, unsigned news)
+{
+    firstDue = due, hasSources = news & ExpectsEvents, hasDueImmediates = news & HasDueImmediates;
+    if (news & IsAmongJobs)
+        isAmongJobs = true;
+    if (news & IsAmongImmediates)
+        Bun__StaticTier__queueImmediates(true);
+    if (news & HasNewImmediates)
+        Bun__StaticTier__queueImmediates(false);
+    if (bool keepsAlive = news & KeepsAlive; keepsAlive != isHeld && realm) [[unlikely]]
         Bun__StaticTier__holdLoop(isHeld = keepsAlive);
 }
 
@@ -285,7 +364,7 @@ static long long beforeWait(long long limit)
 void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, bool polls)
 {
     JSC::gcProtect(takeTurn);
-    realm = global, callback = JSC::JSValue::encode(takeTurn), isHere = true;
+    realm = defaultGlobalObject(global), callback = JSC::JSValue::encode(takeTurn), isHere = true;
     us_loop_set_guest(uws_get_loop(), [] { give(Turn::Events); }, beforeWait);
     if (polls && !std::exchange(isWatched, true))
         RELEASE_ASSERT(!us_loop_watch_guest(Loop::poller()));
@@ -301,8 +380,25 @@ extern "C" uint64_t Bun__StaticTier__firstTimeout() { return isHere && !std::isi
 // Referenced or not, it may still settle a top-level await.
 extern "C" bool Bun__StaticTier__hasWorkLeft() { return isHere && (hasSources || !std::isinf(firstDue)); }
 extern "C" bool Bun__StaticTier__hasPoll() { return isHere && isWatched; }
+// Whether the program waits for that descriptor, which a worker of a cluster must then not be given.
+extern "C" bool Bun__StaticTier__watches(int fd)
+{
+    if (!isHere)
+        return false;
+    epoll_event event { 0, { .fd = fd } };
+    if (epoll_ctl(Loop::poller(), EPOLL_CTL_ADD, fd, &event))
+        return errno == EEXIST;
+    return epoll_ctl(Loop::poller(), EPOLL_CTL_DEL, fd, nullptr), false;
+}
 // If the program does get to run, it names the next one.
-extern "C" void Bun__StaticTier__fireTimeout() { firstDue = INFINITY, give(Turn::Timeout); }
+extern "C" void Bun__StaticTier__fireTimeouts(uint64_t spare) { firstDue = INFINITY, give(Turn::Timeouts, spare / 1e6); }
+// Returns whether there are more.
+extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive)
+{
+    hasDueImmediates = false;
+    give(isFirst ? Turn::Immediates : Turn::MoreImmediates, isAlive);
+    return hasDueImmediates;
+}
 
 } // namespace Guest
 

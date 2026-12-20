@@ -179,7 +179,16 @@ export class OpenImage extends ShapedImage {
     this.#infos.set(c, at);
     return at;
   }
+  /** The runtime makes BigInts and symbols, in new_bigint and take_symbol. Of all that it makes, only their layouts are inferred. */
+  #checkLayouts() {
+    for (const c of this.inference.any.cls) {
+      const { size } = this.plan.layout(c);
+      if (!c.dynamic && !(c.kind === "bigint" ? size === 8 : c.kind === "symbol" && size <= 16))
+        throw new Error(`the runtime does not expect a ${c.kind} of ${size} bytes`);
+    }
+  }
   realm(throwing: number, thrown: number): number {
+    this.#checkLayouts();
     const { snapshot } = this.inference;
     const address = (o: unknown) => this.address(o);
     // Only a name of the image can be cached, and evaluated code is mostly put together from the program's strings.

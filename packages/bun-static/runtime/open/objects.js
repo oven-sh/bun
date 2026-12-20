@@ -394,11 +394,15 @@ function isInstance(o, C) {
   for (; o; o = $prototypeOf(o)) {
     if (hasTwin && ($is(o, "host") || (isBuiltin(o) && isOfStream(o))))
       return !!forward(Object.prototype.isPrototypeOf, prototype, o);
-    if (isExotic(o) || isRemote(o)) return (o = prototypeOf(o)) === prototype || isInstance(o, C);
+    if (isExotic(o) || isRemote(o))
+      return inheritsOnlyObject(o)
+        ? prototype === Object.prototype
+        : (o = prototypeOf(o)) === prototype || isInstance(o, C);
     if ($prototypeOf(o) === prototype) return true;
   }
   return false;
 }
+const inheritsOnlyObject = o => false;
 const isOfStream = builtin => isRemote(builtin) || "pipe" in builtin;
 /** `new` on a built-in that makes its own result. */
 function constructed(result, callee, target) {
@@ -764,7 +768,6 @@ implement(Function.prototype, {
     if (textOfAllFunctions()) return textOfAllFunctions();
     if (typeof this !== "function") return throwTypeError("Type error");
     return (
-      ($hasOwn(this, "$$evaluated") && this.$$evaluated) ||
       $c_dyn_source(this) ||
       `function ${isProxy(this) ? "ProxyObject" : unboundName(textOnly($c_dyn_own(this, "name")))}() { [native code] }`
     );

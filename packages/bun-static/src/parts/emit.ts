@@ -164,6 +164,8 @@ export interface Surroundings {
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
   stops: boolean;
+  /** Whether it has to go on while other code stops. The stub "check_stack" would not. */
+  outlastsLimits: boolean;
   /** The system library is not stopped, but its handlers let the exception pass too. */
   passesStops: boolean;
   checks: boolean;
@@ -470,7 +472,9 @@ export class PartEmitter {
         (makesCalls(blocks) && (around.stops || !flow.proofs?.of.cannotRecurse)) ||
         (this.around.stops && flow.lowering.fn.name === "next"))
     )
-      this.#runsSeldom && !this.#hasHot ? this.#stub("check_stack") : this.#refuse(this.#isStackLow(), "overflow");
+      this.#runsSeldom && !this.#hasHot && !around.outlastsLimits
+        ? this.#stub("check_stack")
+        : this.#refuse(this.#isStackLow(), "overflow");
     const check = this.lines.indexOf("Frame");
     this.#entries = this.#count;
     // Some check in any case, so that no chain without a check is long.
@@ -1141,7 +1145,9 @@ export class PartEmitter {
     this.#census?.calls(id);
     if (throws && this.#checksStack && !this.#mayRecurse && this.#mayCloseCycle(id)) {
       const isRare = this.#rarely || 16 * this.#count < this.#entries;
-      isRare && this.#rareChecks++ < 12 ? this.#stub("check_stack") : (this.#mayRecurse = true);
+      isRare && !this.around.outlastsLimits && this.#rareChecks++ < 12
+        ? this.#stub("check_stack")
+        : (this.#mayRecurse = true);
     }
     const handler = throws && this.#handler;
     const next = handler ? this.#nextBlock++ : 0;

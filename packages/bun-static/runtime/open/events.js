@@ -69,16 +69,16 @@ EventEmitter.setMaxListeners = function setMaxListeners(n = listenerLimit, ...ta
 // The rest are static until the engine first sees them. It then gets their state, and their methods go there.
 
 /** Also gives the engine's object what the program has added to the static one, which may lead back to it. */
-function adoptReal(real, o) {
+function adoptReal(real, o, usual) {
   linkReal(o, real);
   const prototype = $prototypeOf(o);
-  if (!isBuiltin(prototype)) Object.setPrototypeOf(real, prototype);
+  if (!isBuiltin(prototype) && prototype !== usual) Object.setPrototypeOf(real, prototype);
   for (const key of ownKeys(o)) Reflect.defineProperty(real, key, describe(o, key));
   return real;
 }
 const isStaticTarget = o => $is(o, "object") && $hasOwn(o, "$$listeners") && !o.$$real;
-function moveListeners(target, real) {
-  adoptReal(real, target);
+function moveListeners(target, real, usual) {
+  adoptReal(real, target, usual);
   if (target.$$listenerLimit !== undefined)
     forward(__module("node:events").setMaxListeners, undefined, target.$$listenerLimit, target);
   for (const { type, callback, capture, once, passive } of target.$$listeners)
@@ -107,13 +107,21 @@ function removeEntry(target, entry) {
   if (target.$$listeners.at(-1) === entry) $pop(target.$$listeners);
   else if (target.$$listeners.includes(entry)) target.$$listeners.splice(target.$$listeners.indexOf(entry), 1);
   (listenersChanged(target), listenersChanged(entry.signal));
+  target.$$onRemoval?.(entry);
   if (target.$$real)
     forward(EventTarget.prototype.removeEventListener, target, entry.type, entry.callback, entry.capture);
+}
+function callHandler(listener, event) {
+  const { handleEvent } = listener;
+  if (typeof handleEvent !== "function") throwTypeError("'handleEvent' property of event listener should be callable");
+  return $call(handleEvent, listener, event);
 }
 function dispatch(target, event) {
   "use shared";
   const state = event.$$event;
-  state.target = state.currentTarget = target;
+  // Only the global target has one. A listener cannot get it as its receiver.
+  const face = target.$$face;
+  state.target = state.currentTarget = face ?? target;
   const [listeners, wasDispatching] = [target.$$listeners, target.$$isDispatching];
   target.$$isDispatching = true;
   for (let phase = 0; phase < 2; phase++)
@@ -123,7 +131,10 @@ function dispatch(target, event) {
       if (entry.once) removeEntry(target, entry);
       state.isPassive = entry.passive;
       try {
-        const result = typeof callback === "function" ? $call(callback, target, event) : callback.handleEvent(event);
+        const result =
+          typeof callback === "function"
+            ? $call(callback, face ? undefined : target, event)
+            : callHandler(callback, event);
         if (typeof result?.then === "function") result.then(undefined, reportFromListener);
       } catch (error) {
         reportFromListener(error);
@@ -209,7 +220,7 @@ function isTrusted() {
 function startEvent(event, type, options, detail) {
   "use shared";
   // prettier-ignore
-  event.$$event = { type, bubbles: !!options?.bubbles, cancelable: !!options?.cancelable, composed: !!options?.composed, detail, timeStamp: $c_sys_clock(1),
+  event.$$event = { type, bubbles: !!options?.bubbles, cancelable: !!options?.cancelable, composed: !!options?.composed, detail, timeStamp: 0,
     target: null, currentTarget: null, defaultPrevented: false, cancelBubble: false, isStopped: false, isPassive: false, isTrusted: false };
   event.$$makeReal = makeRealEvent;
   $c_dyn_put_accessor(objectOnly(event), "isTrusted", isTrusted, undefined, 0);

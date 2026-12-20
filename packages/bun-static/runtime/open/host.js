@@ -119,7 +119,7 @@ function sendObject(o) {
   else if (typeof o === "function") $c_host_text($c_dyn_is_constructor(o) ? "function" : "method");
   else if (prototype === Object.prototype) $c_host_text("usual object");
   else if ($hasOwn(o, "$$view")) sendView(o.$$view, "DataView");
-  else if ($hasOwn(o, "$$detached")) sendCopy("detached");
+  else if ($hasOwn(o, "$$detached") && o.$$detached) sendCopy("detached");
   else if ($hasOwn(o, "$$bytes")) ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
   else if ($hasOwn(o, "$$pattern")) sendPattern(o.$$pattern, o.$$lastIndex);
   else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
@@ -302,7 +302,7 @@ function sendableOrAsItIs(x) {
 /** The real one would bring its prototype of the main realm, where the program has taken that away. */
 function realUnlessBare(o) {
   "use shared";
-  return isProxy(o) || leadsToBuiltin($prototypeOf(o)) ? realOf(o) : o;
+  return isProxy(o) || leadsToBuiltin($prototypeOf(o)) ? (realOf(o) ?? o) : o;
 }
 /** A script may have put another bare object in between. */
 function leadsToBuiltin(prototype) {
@@ -428,9 +428,10 @@ function replyAboutKey(request, count) {
   "use shared";
   const o = receive();
   const name = receive();
-  const value = count > 2 ? receive() : undefined;
-  const last = count > 3 ? receive() : undefined;
+  let value = count > 2 ? receive() : undefined;
+  let last = count > 3 ? receive() : undefined;
   (sweepTables(), $c_host_end_message());
+  if (hasNewArrivals()) (loadArrivals(), (value = ourVersionOf(value)), (last = ourVersionOf(last)));
   let result;
   try {
     result = sendable(serveKey(request, count, o, name, value, last));
@@ -455,6 +456,8 @@ function serveKey(request, count, given, name, value, last) {
     }
     case Op.LOOKUP: {
       if (key === "stack") ownStack(o);
+      // The engine's getter would not take the wrapper for an instance.
+      if (__mentions.wasm && key === "exports" && $hasOwn(o, "$$wasmExports")) return $c_dyn_get_for(o, key, value);
       // The engine's Object.prototype.toString has no other way to tell.
       if (key === Symbol.toStringTag && $is(o, "list") && !$is(o, "array") && !(key in o)) return "Arguments";
       const holder = holderOf(o, key);
@@ -542,9 +545,12 @@ const isSealedHolder = o => false;
 const sealRejected = promise => {};
 const isOnlySealed = o => false;
 const textOfAllFunctions = () => "";
+/** Whether Object.prototype has ever had more than its usual names. */
+let hasAddedNames = false;
 function changeBuiltin(o, key, d, old) {
   "use shared";
   $c_dyn_changes_builtin();
+  if (o === Object.prototype && d && typeof key === "string" && $c_dyn_flags(o, key) < 0) hasAddedNames = true;
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);
   if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
   const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];
@@ -630,7 +636,8 @@ HOST["process.loadEnvFile"] = function loadEnvFile(path) {
 // Modules, code from strings and asynchronous context
 
 let meta;
-const importMeta = () => (meta ??= engine("meta"));
+const newMeta = () => engine("meta");
+const importMeta = () => (meta ??= newMeta());
 function importModule(name, options) {
   // The engine's classes come back as these once it has seen them.
   if (twins.length && textOnly(name).endsWith("stream")) engine("list", ...twins);

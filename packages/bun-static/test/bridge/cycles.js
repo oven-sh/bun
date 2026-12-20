@@ -1,7 +1,8 @@
 // Prints how many cycles through both heaps there were at once, first with a small heap and then with a large one.
 
-// Only the engine can run text that is not known until now.
+// The text is not known until now, and its comment leaves it to the engine.
 const newClass = new Function(`
+  /* bun:jsc */
   let all = [];
   return class Box${process.pid} {
     constructor(o) {

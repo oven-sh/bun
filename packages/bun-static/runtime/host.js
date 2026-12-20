@@ -214,6 +214,9 @@ function sendSymbol(x) {
 const newHandle = (id, isFunction) => (isFunction ? $box("function", id) : $box("object", id));
 const idOf = handle => handle.$$value;
 const builtinAt = () => {};
+const hasNewArrivals = () => false;
+const loadArrivals = () => {};
+const ourVersionOf = o => o;
 const isPinned = () => false;
 const collectsMuch = () => false;
 const usedPages = () => 0;
@@ -359,7 +362,7 @@ function awaitEngine() {
       const value = receive();
       (sweepTables(), $c_host_end_message());
       if (request === Op.THROW) throw value;
-      return value;
+      return __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
     }
     const count = takeInteger();
     if (__open && isAboutKey(request)) {
@@ -371,6 +374,10 @@ function awaitEngine() {
     for (let n = 0; n < count; n++) $push(values, receive());
     if (request === Op.SWEEP) sweepAt = 0;
     (sweepTables(), $c_host_end_message());
+    if (__open && hasNewArrivals()) {
+      loadArrivals();
+      for (let n = 0; n < values.length; n++) $put(values, n, ourVersionOf($at(values, n)));
+    }
     let result;
     try {
       if (request === Op.INSPECT) {
@@ -400,7 +407,8 @@ function takeRead() {
   "use reserve";
   "use shared";
   const value = receive();
-  return (handleCount < sweepAt || sweepTables(), $c_host_end_message(), value);
+  (handleCount < sweepAt || sweepTables(), $c_host_end_message());
+  return __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
 }
 const HOST_WORD = new Uint8Array(8);
 /** An element of an array of BigInts, or undefined. */

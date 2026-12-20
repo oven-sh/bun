@@ -3,7 +3,7 @@
 
 enum { DOES_OTHER, DOES_CALL, DOES_TAIL_CALL, DOES_NEW, DOES_SUPER, DOES_ACCESS, DOES_START, DOES_CALLBACK };
 enum { OF_MODULE = 1, OF_CONSTRUCTOR = 2, OF_BUILTIN = 4, WRITTEN_IN_JS = 8, MAKES_TRACE = 16, UNSEEN = 32, OF_ACCESSOR = 64, RESUMES = 256, TRACKED = 512,
-  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536 };
+  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, OF_TEXT = 1 << 30 };
 struct [[gnu::packed, gnu::may_alias]] Frame {
   const u8 *name, *file;
   u32 flags, end, line, column, action;
@@ -14,6 +14,21 @@ struct [[gnu::packed, gnu::may_alias]] Frame {
 constexpr u32 AWAITS_THERE = 1u << 31;
 #define KEY_AT(trace, n) UNTYPED(u32, CHARS(trace) + 4 + 4 * (n))
 INLINE u32 keys_in(P trace) { return LEN(trace) / 4 - 1; }
+
+// A running function of evaluator.h. It notes each instruction that may throw.
+static const struct Evaluation {
+  const Evaluation* outer;
+  V function;
+  const int16_t* instruction;
+  u64 frame;
+}* innermost_evaluation;
+// The key of such an instruction is its position plus this, and only means something together with the function.
+constexpr u32 IN_TEXT = 7 << 28;
+static_assert(IN_TEXT > STATE && STATE > CODE);
+struct InText { u32 key; V function; };
+static InText place_in_text(const Evaluation&), place_in_text(V frame);
+static Frame frame_in_text(InText);
+static V without_variables(V function);
 
 INLINE const u32* frame_table(void) { return (const u32*)(notes + program.frames); }
 INLINE const u8* frame_bits(void) { return (const u8*)(frame_table() + 2 * *frame_table() + 2); }
@@ -73,19 +88,32 @@ static u32 marked_frame(u64 pc) {
     if (u32 word = UNTYPED(u32, at); (word & ~(31 << 5)) == FRAME_MARK) return word >> 5 & 31;
   return earlier = std::exchange(known, pc), 0;
 }
-template<typename Action> INLINE void each_return(u64 count, Action action, void* from = nullptr) {
+template<typename Action> INLINE void each_return(u64 count, Action action, void* from = nullptr, u64 end = HEAP - 16) {
   B is_below_part = false;
-  for (u64 *fp = (u64*)(from ?: __builtin_frame_address(0)), *last = 0; count && fp > last && (u64)fp <= HEAP - 16; last = std::exchange(fp, (u64*)*fp))
+  for (u64 *fp = (u64*)(from ?: __builtin_frame_address(0)), *last = 0; count && fp > last && (u64)fp <= end; last = std::exchange(fp, (u64*)*fp))
     if (u64 pc = return_address(fp); pc - CODE <= program.code_size) action(pc, *fp), count--, is_below_part = program.parts;
     else if (u32 key = is_below_part && *fp > (u64)fp && *fp < HEAP ? marked_frame(pc) : 0) action(key, *fp), count--;
 }
+// The same, with the evaluated functions in between.
+template<typename Action, typename ForEvaluated> INLINE void each_call(u64 count, Action action, ForEvaluated for_evaluated) {
+  const Evaluation *evaluated = innermost_evaluation, *beyond = evaluated;
+  // Their return addresses do not count, so the walk would pass any number of them.
+  for (u64 n = 0; UNLIKELY(beyond) && n < count; n++) beyond = beyond->outer;
+  auto reach = [&](u64 fp) { for (; UNLIKELY(evaluated) && count && evaluated->frame < fp; evaluated = evaluated->outer) for_evaluated(*evaluated), count--; };
+  each_return(count, [&](u32 pc, u64 fp) { if (reach(fp), count) action(pc, fp), count--; }, nullptr, beyond ? beyond->frame : HEAP - 16);
+  if (beyond) reach(beyond->frame);
+}
+// For an instruction of an evaluated function, the action gets the function in place of a frame pointer.
+template<typename Action> INLINE void each_key(u64 count, Action action) {
+  each_call(count, action, [&](const Evaluation& e) { action(place_in_text(e).key, e.function); });
+}
 INLINE P new_trace(u64 limit, u64 depth, u32 room) {
   u32 few[128], count = 0;
-  each_return(depth, [&](u32 pc, u64) { few[count++ % std::size(few)] = pc; });
+  each_key(depth, [&](u32 pc, u64) { few[count++ % std::size(few)] = pc; });
   P trace = str_new(4 + 4 * (count + room), 0);
   UNTYPED(u32, DATA(trace)) = limit;
   if (count <= std::size(few)) return copy_bytes(DATA(trace) + 4, (P)few, 4 * count), trace;
-  return count = 0, each_return(depth, [&](u32 pc, u64) { KEY_AT(trace, count++) = pc; }), trace;
+  return count = 0, each_key(depth, [&](u32 pc, u64) { KEY_AT(trace, count++) = pc; }), trace;
 }
 static P frames_capture(u64 limit) { return new_trace(limit, depth_for(limit) / 2, 0); }
 // See src/compile.ts.
@@ -127,16 +155,30 @@ static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
   u32 waiting = awaits ? LEN(V_P(awaits)) : 0;
   P trace = new_trace(limit, walk ? depth_for(limit) << (walk == 3 ? 5 : 0) : 0, waiting);
   u32 count = keys_in(trace) - waiting;
-  for (u32 n = 0; n < waiting; n++) KEY_AT(trace, count + n) = V_f64(ELEMENT(V_P(awaits), n));
-  P out = dyn_array(has_callees ? 3 + count : 3);
+  u32 listed = has_callees || innermost_evaluation ? count : 0;
+  P out = dyn_array(3 + listed);
   ELEMENT(out, 0) = P_V(trace), ELEMENT(out, 1) = above, ELEMENT(out, 2) = of_engine, LEN(out) = 3;
-  each_return(has_callees ? count : 0, [&](u32 pc, u64 fp) {
+  each_key(listed, [&](u32 pc, u64 fp) {
+    if (pc >= IN_TEXT || !has_callees) return void(ELEMENT(out, LEN(out)++) = pc >= IN_TEXT ? fp : 0);
     // Reading the table takes far longer than walking the stack.
     static struct { u32 pc, offset_at; } recent[128];
     auto& known = recent[key_hash(pc) % std::size(recent)];
     if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
     ELEMENT(out, LEN(out)++) = known.offset_at ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0;
   });
+  for (u32 n = count; n < count + waiting; n++)
+    if (V waiter = ELEMENT(V_P(awaits), n - count); V_is_number(waiter)) KEY_AT(trace, n) = V_f64(waiter);
+    else {
+      for (array_reserve(out, n + 4, 8); LEN(out) < n + 3;) ELEMENT(out, LEN(out)++) = 0;
+      auto [key, function] = place_in_text(waiter);
+      KEY_AT(trace, n) = key | AWAITS_THERE, ELEMENT(out, LEN(out)++) = function;
+    }
+  V last = 0, kept = 0;
+  for (u32 n = 3; n < LEN(out); n++)
+    if (V f = ELEMENT(out, n); (KEY_AT(trace, n - 3) & ~AWAITS_THERE) >= IN_TEXT && f != above) {
+      if (f != std::exchange(last, f)) kept = without_variables(f);
+      replace_at(DATA(out) + 8 * n, kept);
+    }
   return out;
 }
 
@@ -159,6 +201,7 @@ static B has_named_constant;
 static P name_of(const Frame& f) {
   has_named_constant |= f.callee && f.callee < HEAP;
   P declared = frame_text(f.name), given = f.callee ? own_text(f.callee, "name") : 0;
+  if (f.flags & OF_TEXT && f.flags & OF_ACCESSOR) return str_slice(given, 4, LEN(given));
   // The engine only stores the name that a function is made with once that has been looked at.
   bool is_original = given && LEN(declared) && LEN(given) == LEN(declared) + (f.flags & OF_ACCESSOR ? 4 : 0) && str_matches(given, declared, LEN(given) - LEN(declared));
   if (f.callee && (!given || is_original)) given = own_text(f.callee, "displayName");
@@ -185,7 +228,7 @@ template<typename Room, typename Action> static void each_shown(const u8* keys, 
   for (u32 n = 0; of_engine && n < std::min(length, served); n++) each_frame(UNTYPED(u32, keys + 4 * n), [&](const Frame& f) { if (f.flags & SERVES_ENGINE) served = n; });
   for (u32 n = length; n--;) {
     u32 key = UNTYPED(u32, keys + 4 * n);
-    each_frame(key & ~AWAITS_THERE, [&](Frame f) {
+    auto visit = [&](Frame f) {
       if (f.flags & TRACKED) f.callee = list && n + 3 < LEN(list) ? +ELEMENT(list, n + 3) : 0;
       if (n == served && f.flags & SERVES_ENGINE) {
         // A built-in in front of them stands for the first.
@@ -200,7 +243,7 @@ template<typename Room, typename Action> static void each_shown(const u8* keys, 
       // A tail call that is refused has not left its frame.
       if (f.flags & REFUSES && left) add(*left), outer_action = DOES_OTHER;
       if (!key) return void((add(f), below_awaits = count));
-      if ((key < CODE && !(f.flags & OF_BUILTIN)) || key & AWAITS_THERE) return void(f.flags & (OF_MODULE | OF_SYSTEM) || (f.flags |= IS_AWAITING, f.callee = 0, add(f), true));
+      if ((key < CODE && !(f.flags & OF_BUILTIN)) || key & AWAITS_THERE) return void(f.flags & (OF_MODULE | OF_SYSTEM) || (f.flags |= IS_AWAITING, f.callee = f.flags & OF_TEXT ? f.callee : 0, add(f), true));
       // Those that await only count if a job has resumed what they wait for.
       if (!(f.flags & (UNSEEN | OF_BUILTIN)) && std::exchange(is_outermost, false) && (!(f.flags & RESUMES) || f.action == DOES_START)) count = below_awaits;
       // The first call of an async function has two frames, and only the outer one knows the function.
@@ -220,7 +263,9 @@ template<typename Room, typename Action> static void each_shown(const u8* keys, 
       if (constructs && f.flags & OF_CONSTRUCTOR) f.flags |= IS_CONSTRUCTING;
       else if (f.action == DOES_TAIL_CALL) return void(left = f);
       add(f);
-    });
+    };
+    if ((key & ~AWAITS_THERE) < IN_TEXT) each_frame(key & ~AWAITS_THERE, visit);
+    else if (list && n + 3 < LEN(list)) visit(frame_in_text({ key & ~AWAITS_THERE, ELEMENT(list, n + 3) }));
   }
   // Only Error itself leaves out the constructors of its subclasses.
   B hides_heirs = true;
@@ -282,7 +327,7 @@ static P dyn_frames_text(P list, u64 is_report) {
   B is_fixed = !is_report && !ELEMENT(list, 2) && LEN(trace) < 512;
   for (u32 n = 1; is_fixed && n < LEN(list); n++) {
     V f = ELEMENT(list, n);
-    if (!f || !(is_fixed = is_function(f) && count < 30)) continue;
+    if (!f || !(is_fixed = is_function(f) && count < 30 && (n < 3 || (KEY_AT(trace, n - 3) & ~AWAITS_THERE) < IN_TEXT))) continue;
     P name = own_text(f, "name");
     is_fixed = P_V(name) < HEAP && !own_text(f, "displayName");
     facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = P_R(name), facts[count++] = INFO(f)->to;

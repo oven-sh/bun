@@ -354,7 +354,7 @@ describe.skipIf(unsupported !== undefined || !isLinux || isHardened)(
     // is not known to be free: the table keeps its size. Bun's room lies behind the page, and the table does not go there.
     test("where the page in front is not free, the program headers stay as they are", async () => {
       const occupied = join(folder, "bun-with-occupied-segment-in-front");
-      writeWithSegmentInFront(bun, occupied, Buffer.from("XXXXXXXX"));
+      writeWithSegmentInFront(bun, occupied, Buffer.from("ZZZZZZZZ"));
       const count = readElf64ProgramHeaders(occupied).length;
       const executable = await build("occupied", occupied, "--aot");
       rmSync(occupied);

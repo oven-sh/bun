@@ -79,7 +79,10 @@ test("v8.writeHeapSnapshot()", async () => {
   // Without a path the snapshot is written to the cwd, so give it one we own.
   using dir = tempDir("v8-heap-snapshot", {});
   const { filename, ...rest } = await runFixture("write-default", { cwd: String(dir) });
-  expect(filename).toMatch(/^Heap-\d{8}-\d{6}-\d+-\d+\.heapsnapshot$/);
+  const match = filename.match(/^Heap-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-\d+-\d+\.heapsnapshot$/);
+  expect(match).not.toBeNull();
+  const writtenAt = new Date(+match![1], +match![2] - 1, +match![3], +match![4], +match![5], +match![6]);
+  expect(Math.abs(Date.now() - writtenAt.getTime())).toBeLessThan(48 * 60 * 60 * 1000);
   expect(rest).toEqual(structure);
 });
 

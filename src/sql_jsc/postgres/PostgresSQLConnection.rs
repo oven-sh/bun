@@ -1297,9 +1297,10 @@ impl PostgresSQLConnection {
             bstr::BStr::new(statement.name()),
             request.query
         );
-        let parse = |out: &mut Vec<u8>| {
+        let parse_and_describe = |out: &mut Vec<u8>| {
             let query = request.query.to_utf8();
-            frontend::parse(out, statement.name(), query.slice(), &statement.declared)
+            frontend::parse(out, statement.name(), query.slice(), &statement.declared)?;
+            frontend::describe_statement(out, statement.name())
         };
         let formats = match step {
             // Alone: a Sync elicits a second ReadyForQuery, a Flush stops the server's idle timers.
@@ -1311,8 +1312,7 @@ impl PostgresSQLConnection {
                     if close {
                         frontend::close_statement(out, statement.name())?;
                     }
-                    parse(out)?;
-                    frontend::describe_statement(out, statement.name())
+                    parse_and_describe(out)
                 })?;
                 if !bind {
                     self.write(|out| out.extend_from_slice(&frontend::SYNC));
@@ -1322,7 +1322,7 @@ impl PostgresSQLConnection {
             }
             // PgBouncer in transaction mode may give this batch to another backend.
             Step::Bind if !statement.is_named() => {
-                self.write(parse)?;
+                self.write(parse_and_describe)?;
                 ResultFormats::Text
             }
             // A statement without parameters is prepared before its RowDescription arrives.

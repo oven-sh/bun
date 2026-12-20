@@ -511,6 +511,10 @@ impl<R, E, C> Pipeline<R, E, C> {
             *describing = false;
         }
         let statement = &head.statement;
+        // It is parsed and described again in the batch that binds it.
+        if !statement.is_named() && matches!(head.stage, Stage::Preparing { .. }) {
+            return Ok(false);
+        }
         if let &State::Comparing { same } = statement.state.get() {
             if same && statement.row_description.get().as_deref() == Some(body) {
                 statement.state.set(State::Prepared);

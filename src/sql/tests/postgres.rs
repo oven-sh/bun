@@ -576,6 +576,22 @@ mod requests {
     }
 
     #[test]
+    fn an_unnamed_statement_has_the_columns_of_the_batch_that_binds_it() {
+        let mut pipeline = Pipeline::new(true);
+        let statement = pipeline::Statement::new(Box::default(), [0].into(), ());
+        let _ = push(&mut pipeline, 'a', &statement);
+        assert_eq!(advance(&mut pipeline), [('a', Parse)]);
+        read(&mut pipeline, &[ParseComplete, Parameters]);
+        assert!(!pipeline.on_row_description(b"a").unwrap());
+        assert_eq!(ready(&mut pipeline), None);
+        assert_eq!(advance(&mut pipeline), [('a', Bind)]);
+        read(&mut pipeline, &[ParseComplete, Parameters]);
+        assert!(pipeline.on_row_description(b"b").unwrap());
+        read(&mut pipeline, EXECUTED);
+        assert_eq!(ready(&mut pipeline), Some('a'));
+    }
+
+    #[test]
     fn a_statement_that_is_lost_twice_is_bound_unnamed_in_one_batch_and_only_once() {
         for parameters in [0, 1] {
             let (mut pipeline, statement) = bound_again(parameters);

@@ -347,6 +347,7 @@ describe("prepare: false", () => {
         pgDescribe("S", ""),
         pgSync(),
         pgParse("", query, [0, OID.int4]),
+        pgDescribe("S", ""),
         pgBind({
           statement: "",
           paramFormats: [0, 1],
@@ -358,6 +359,37 @@ describe("prepare: false", () => {
         pgSync(),
       ]),
     );
+  });
+
+  test("a query that asks for the types first reads its rows with the columns of the batch that runs", async () => {
+    const before = [
+      { name: "id", typeOid: OID.int4 },
+      { name: "name", typeOid: OID.text },
+    ];
+    const after = [before[0], { name: "age", typeOid: OID.int4 }, before[1]];
+    let parses = 0;
+    const altered = await pgMockServer(type => {
+      switch (type) {
+        case "P":
+          parses++;
+          return pgParseComplete();
+        case "D":
+          return [pgParameterDescription([OID.int4_array]), pgRowDescription(parses === 1 ? before : after)];
+        case "B":
+          return pgBindComplete();
+        case "E":
+          return [pgDataRow(["7", "40", "eve"].map(text => Buffer.from(text))), pgCommandComplete("SELECT 1")];
+        case "S":
+          return pgReadyForQuery();
+      }
+    });
+    try {
+      await using sql = new SQL({ url: `postgres://u@127.0.0.1:${altered.port}/db`, max: 1, prepare: false });
+      expect(await sql`select * from people where id = any(${[7, 8]})`).toEqual([{ id: 7, age: 40, name: "eve" }]);
+      expect(parses).toBe(2);
+    } finally {
+      altered.server.close();
+    }
   });
 
   test("no parameters: one batch", async () => {

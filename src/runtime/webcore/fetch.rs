@@ -57,6 +57,7 @@ use bun_core::{String as BunString, StringView, Tag as BunStringTag};
 use bun_http::http_request_body::StreamFraming;
 use bun_http::{self as http, FetchRedirect, Headers};
 use bun_http_jsc::method_jsc;
+use bun_http_types::FetchRequestMode::FetchRequestMode;
 use bun_http_types::Method::{Method, OwnedMethod};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{HTTPHeaderName, StringJsc as _, URLJsc as _};
@@ -364,6 +365,42 @@ enum URLType {
 // ──────────────────────────────────────────────────────────────────────────
 // fetchImpl — shared implementation
 // ──────────────────────────────────────────────────────────────────────────
+
+/// https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy for an http: or https: URL.
+fn is_potentially_trustworthy(url: &ZigURL) -> bool {
+    if url.is_https() {
+        return true;
+    }
+    let host = url.hostname;
+    let ip = host
+        .strip_prefix(b"[")
+        .and_then(|host| host.strip_suffix(b"]"))
+        .unwrap_or(host);
+    if let Ok(ip) = core::str::from_utf8(ip)
+        .unwrap_or("")
+        .parse::<core::net::IpAddr>()
+    {
+        // 127.0.0.0/8 and ::1/128.
+        return ip.is_loopback();
+    }
+    const DOT_LOCALHOST: &[u8] = b".localhost";
+    let host = host.strip_suffix(b".").unwrap_or(host);
+    bun_core::strings::eql_case_insensitive_ascii(host, b"localhost", true)
+        || host
+            .last_chunk::<{ DOT_LOCALHOST.len() }>()
+            .is_some_and(|suffix| {
+                bun_core::strings::eql_case_insensitive_ascii(suffix, DOT_LOCALHOST, true)
+            })
+}
+
+fn fetch_request_mode_name(mode: FetchRequestMode) -> &'static [u8] {
+    match mode {
+        FetchRequestMode::SameOrigin => b"same-origin",
+        FetchRequestMode::NoCors => b"no-cors",
+        FetchRequestMode::Cors => b"cors",
+        FetchRequestMode::Navigate => b"navigate",
+    }
+}
 
 /// Nothing was queued yet: cancel a stream body with `reason` and reject with it.
 fn reject_before_send(
@@ -681,6 +718,14 @@ fn fetch_impl(
             |req| Ok(Some(req.flags.redirect)),
         )?
         .unwrap_or(FetchRedirect::Follow);
+
+    // mode: "same-origin" | "no-cors" | "cors" | "navigate" | undefined;
+    let mode: FetchRequestMode = sources
+        .member(
+            |object| object.get_optional_enum::<FetchRequestMode>(global_this, "mode"),
+            |req| Ok(Some(req.flags.mode)),
+        )?
+        .unwrap_or(FetchRequestMode::Cors);
 
     // keepalive: boolean | undefined; the session's setting is the default.
     let disable_keepalive = sources
@@ -1093,6 +1138,18 @@ fn fetch_impl(
             headers
                 .get_or_insert_default()
                 .append(b"Authorization", &credentials);
+        }
+    }
+
+    // The `Accept-Language` step of https://fetch.spec.whatwg.org/#fetching and
+    // https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-mode-header, with the values undici sends.
+    if !url.is_s3() {
+        let headers = headers.get_or_insert_default();
+        if headers.get(b"accept-language").is_none() {
+            headers.append(b"Accept-Language", b"*");
+        }
+        if headers.get(b"sec-fetch-mode").is_none() && is_potentially_trustworthy(&url) {
+            headers.append(b"Sec-Fetch-Mode", fetch_request_mode_name(mode));
         }
     }
 

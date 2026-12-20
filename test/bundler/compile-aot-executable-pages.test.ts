@@ -1,10 +1,22 @@
-import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDirWithBunTypes } from "harness";
-import { readFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+  bunEnv,
+  bunExe,
+  isLinux,
+  isMacOS,
+  isWindows,
+  preadExact,
+  readElf64ProgramHeaders,
+  tempDirWithBunTypes,
+} from "harness";
+import { closeSync, openSync, readFileSync, readSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { isHardened } from "../aot/hardened";
 import { unsupported } from "../aot/harness/compiler";
 import { raiseDefaultTimeout } from "../aot/harness/default-timeout";
 import "../aot/harness/real-executables";
+import { copyWithoutDebugInformation } from "../aot/harness/without-debug-information";
+import { canTrim } from "./compile-trim-features";
 
 raiseDefaultTimeout(120_000);
 
@@ -153,5 +165,221 @@ test.skipIf(unsupported !== undefined || !(isLinux || isMacOS || isWindows))(
     expect(partsOfOther.filter(isPayload)).toMatchObject([{ name: isWindows ? ".bun" : "__BUN", canExecute: false }]);
     expect(partsOfOther.length).toBe(parts.length - 2);
     expect(await run([other], folder)).toEqual({ stdout: "another program\n", stderr: "", exitCode: 0 });
+  },
+);
+
+// `patchelf --set-interpreter` writes a path of a loader that is longer than the one that was there: so it does to the Bun of nixpkgs.
+// patchelf 0.15 then puts a page in front of the file, and a writable PT_LOAD of its own over that page for the ELF header, the
+// program headers and the path. The first PT_LOAD of the linker, with Bun's room for more program headers in it, begins a page into
+// the file. This writes the same file: no lane of CI has patchelf.
+const loaderPathInFront = (path: Buffer) => Buffer.concat([Buffer.from("/".repeat(40)), path]);
+
+function writeWithSegmentInFront(source: string, target: string, residue?: Buffer): number {
+  const [PT_LOAD, PT_INTERP, PT_PHDR] = [1, 3, 6];
+  const from = openSync(source, "r");
+  const to = openSync(target, "w", 0o755);
+  try {
+    const header = preadExact(from, 0, 64);
+    const sectionTable = Number(header.readBigUInt64LE(40));
+    const table = preadExact(from, Number(header.readBigUInt64LE(32)), header.readUInt16LE(56) * 56);
+    const segments = Array.from({ length: table.length / 56 }, (_, index) =>
+      table.subarray(index * 56, index * 56 + 56),
+    );
+    const typeOf = (segment: Buffer) => segment.readUInt32LE(0);
+    const firstLoad = segments.findIndex(segment => typeOf(segment) === PT_LOAD);
+    const page = segments[firstLoad]!.readBigUInt64LE(48);
+    const front = segments[firstLoad]!.readBigUInt64LE(16) - page;
+    const oldPath = segments.find(segment => typeOf(segment) === PT_INTERP)!;
+    const oldPathAt = oldPath.readBigUInt64LE(8);
+    // Longer, as a path into /nix/store is, and the same loader.
+    const path = loaderPathInFront(preadExact(from, Number(oldPathAt), Number(oldPath.readBigUInt64LE(32))));
+
+    const set = (segment: Buffer, offset: bigint, address: bigint, size: bigint) =>
+      [offset, address, address, size, size].forEach((value, field) => segment.writeBigUInt64LE(value, 8 + field * 8));
+    for (const segment of segments) segment.writeBigUInt64LE(segment.readBigUInt64LE(8) + page, 8);
+    const segmentInFront = Buffer.alloc(56);
+    segmentInFront.writeUInt32LE(PT_LOAD, 0);
+    segmentInFront.writeUInt32LE(6 /* RW */, 4);
+    set(segmentInFront, 0n, front, page);
+    segmentInFront.writeBigUInt64LE(page, 48);
+    segments.splice(firstLoad, 0, segmentInFront);
+    const pathAt = BigInt(64 + segments.length * 56);
+    for (const segment of segments) {
+      if (typeOf(segment) === PT_PHDR) set(segment, 64n, front + 64n, BigInt(segments.length * 56));
+      if (typeOf(segment) === PT_INTERP) set(segment, pathAt, front + pathAt, BigInt(path.length));
+    }
+
+    const inFront = Buffer.alloc(Number(page));
+    header.copy(inFront);
+    inFront.writeBigUInt64LE(64n, 32);
+    inFront.writeBigUInt64LE(BigInt(sectionTable) + page, 40);
+    inFront.writeUInt16LE(segments.length, 56);
+    Buffer.concat(segments).copy(inFront, 64);
+    path.copy(inFront, Number(pathAt));
+    residue?.copy(inFront, inFront.length - residue.length);
+    writeSync(to, inFront);
+    const piece = Buffer.allocUnsafe(16 * 1024 * 1024);
+    let length: number;
+    while ((length = readSync(from, piece, 0, piece.length, null)) > 0) {
+      let written = 0;
+      while (written < length) written += writeSync(to, piece, written, length - written);
+    }
+
+    // patchelf leaves the table of sections where it was in the file, so it is a page further on as well. `.interp` names
+    // the path where it is now.
+    const sections = preadExact(from, sectionTable, header.readUInt16LE(60) * 64);
+    for (let at = 64; at < sections.length; at += 64) {
+      const isPath = sections.readBigUInt64LE(at + 24) === oldPathAt;
+      const [address, offset, size] = isPath
+        ? [front + pathAt, pathAt, BigInt(path.length)]
+        : [
+            sections.readBigUInt64LE(at + 16),
+            sections.readBigUInt64LE(at + 24) + page,
+            sections.readBigUInt64LE(at + 32),
+          ];
+      [address, offset, size].forEach((value, field) => sections.writeBigUInt64LE(value, at + 16 + field * 8));
+    }
+    writeSync(to, sections, 0, sections.length, sectionTable + Number(page));
+    return Number(page);
+  } finally {
+    closeSync(from);
+    closeSync(to);
+  }
+}
+
+/** The path of the loader as PT_INTERP names it and as the section `.interp` does. */
+function readLoaderPath(executable: string) {
+  const PT_INTERP = 3;
+  const segment = readElf64ProgramHeaders(executable).find(header => header.type === PT_INTERP)!;
+  const file = openSync(executable, "r");
+  try {
+    const header = preadExact(file, 0, 64);
+    const sections = preadExact(file, Number(header.readBigUInt64LE(40)), header.readUInt16LE(60) * 64);
+    const namesAt = header.readUInt16LE(62) * 64;
+    const names = preadExact(file, Number(sections.readBigUInt64LE(namesAt + 24)), sections.readUInt32LE(namesAt + 32));
+    const section = Array.from({ length: sections.length / 64 }, (_, index) => index * 64).find(
+      at => readName(names, sections.readUInt32LE(at), 16) === ".interp",
+    )!;
+    return {
+      path: readName(preadExact(file, Number(segment.offset), Number(segment.filesz)), 0, Number(segment.filesz)),
+      segment: { offset: segment.offset, address: segment.vaddr, size: segment.filesz },
+      section: {
+        offset: sections.readBigUInt64LE(section + 24),
+        address: sections.readBigUInt64LE(section + 16),
+        size: sections.readBigUInt64LE(section + 32),
+      },
+    };
+  } finally {
+    closeSync(file);
+  }
+}
+
+// A position-independent Bun begins at address 0: no segment fits in front of it.
+describe.skipIf(unsupported !== undefined || !isLinux || isHardened)(
+  "on a Bun with a segment in front, as patchelf leaves it",
+  () => {
+    const [PT_LOAD, PT_PHDR, PT_BUN_PAYLOAD] = [1, 6, 0x6fb0_0002];
+    const dir = tempDirWithBunTypes("compile-aot-segment-in-front", {
+      "tsconfig.json": `{ "compilerOptions": { "types": ["bun"] } }`,
+      "main.ts": `console.log("a program on another Bun");`,
+    });
+    afterAll(() => dir[Symbol.dispose]());
+    const folder = String(dir);
+    const bun = copyWithoutDebugInformation ?? bunExe();
+    const template = join(folder, "bun-with-segment-in-front");
+    let page: number | undefined;
+    const sizeInFront = () => (page ??= writeWithSegmentInFront(bun, template));
+    const ran = { stdout: "a program on another Bun\n", stderr: "", exitCode: 0 };
+
+    async function build(name: string, on: string, ...flags: string[]) {
+      const executable = join(folder, name);
+      const cmd = [bunExe(), "build", "--compile", ...flags, `--compile-executable-path=${on}`, "main.ts"];
+      const built = await run([...cmd, "--outfile", executable], folder);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      return executable;
+    }
+
+    // A later `patchelf --set-rpath` takes the table to be behind the ELF header. Where it finds free bytes there, it
+    // puts what it makes longer into them and then writes the table where the file says the table is: over that, if
+    // the table has left for Bun's room behind the page. So the table grows where it is, up to the path, which goes
+    // to the end of the page.
+    function expectTableInFront(executable: string) {
+      const file = openSync(executable, "r");
+      const table = preadExact(file, 0, 64).readBigUInt64LE(32);
+      closeSync(file);
+      const headers = readElf64ProgramHeaders(executable);
+      const front = headers.find(header => header.type === PT_LOAD)!;
+      const end = 64n + BigInt(headers.length * 56);
+      const loader = readLoaderPath(executable);
+      expect({ table, front: front.offset, holdsTable: end <= front.filesz }).toEqual({
+        table: 64n,
+        front: 0n,
+        holdsTable: true,
+      });
+      // The kernel hands the address of the table to the loader: it is that of the segment in front, by every rule.
+      expect(headers.find(header => header.type === PT_PHDR)).toMatchObject({ offset: 64n, vaddr: front.vaddr + 64n });
+      expect(loader.segment.offset).toBeGreaterThanOrEqual(end);
+      expect(loader.segment.offset + loader.segment.size).toBeLessThanOrEqual(front.filesz);
+      expect(loader.segment.address).toBe(front.vaddr + loader.segment.offset);
+      expect(loader.section).toEqual(loader.segment);
+      return { headers, loader };
+    }
+
+    test("--aot gives the program segments of its own, and the program headers stay where they are", async () => {
+      sizeInFront();
+      const before = readLoaderPath(template);
+      expect(before.section).toEqual(before.segment);
+      const executable = await build("whole", template, "--aot");
+      expect(await run([executable], folder)).toEqual(ran);
+
+      const { headers, loader } = expectTableInFront(executable);
+      expect(headers.filter(header => header.type === PT_BUN_PAYLOAD)).toHaveLength(1);
+      expect(headers.length).toBeGreaterThan(readElf64ProgramHeaders(template).length);
+      // The path is the same, and it made way for the headers.
+      expect(loader.path).toBe(before.path);
+      expect(loader.segment.offset).toBeGreaterThan(before.segment.offset);
+
+      // The executable is a Bun with a segment in front as well.
+      const second = await build("second", executable, "--aot");
+      rmSync(executable);
+      expect(await run([second], folder)).toEqual(ran);
+      expect(expectTableInFront(second).loader).toEqual(loader);
+      rmSync(second);
+    });
+
+    // patchelf fills with X or Z what a path that it made shorter has left. No header names those bytes, so the page
+    // is not known to be free: the table keeps its size. Bun's room lies behind the page, and the table does not go there.
+    test("where the page in front is not free, the program headers stay as they are", async () => {
+      const occupied = join(folder, "bun-with-occupied-segment-in-front");
+      writeWithSegmentInFront(bun, occupied, Buffer.from("XXXXXXXX"));
+      const count = readElf64ProgramHeaders(occupied).length;
+      const executable = await build("occupied", occupied, "--aot");
+      rmSync(occupied);
+      expect(await run([executable], folder)).toEqual(ran);
+      const { headers } = expectTableInFront(executable);
+      expect(headers.length).toBe(count);
+      expect(headers.filter(header => header.type === PT_BUN_PAYLOAD)).toEqual([]);
+      rmSync(executable);
+    });
+
+    test.skipIf(!canTrim).each([[["--trim"]], [["--aot", "--trim"]]])(
+      "with %j the executable is as small as it is on Bun itself",
+      async flags => {
+        const name = flags.join("").replaceAll("-", "");
+        const [onBun, onTemplate] = await Promise.all([
+          build(`${name}-on-bun`, bun, ...flags),
+          build(`${name}-on-template`, (sizeInFront(), template), ...flags),
+        ]);
+        expect(await run([onTemplate], folder)).toEqual(ran);
+        expectTableInFront(onTemplate);
+        // Without room for headers, every range that --trim removes stays in the file: tens of megabytes.
+        const larger = statSync(onTemplate).size - statSync(onBun).size;
+        expect(larger).toBeLessThanOrEqual(sizeInFront() + 64 * 1024);
+        for (const executable of [onBun, onTemplate]) rmSync(executable);
+      },
+    );
   },
 );

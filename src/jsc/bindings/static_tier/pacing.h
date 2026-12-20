@@ -61,6 +61,18 @@ static B is_full_paid;
 static i64 spurt;
 // Whether the last few have taken over 2% of the time.
 static B is_collecting_much;
+// The time that the last 64 or so have taken, and all the time that has passed meanwhile.
+static struct { Seconds spent, passed; } lately;
+// Full while collections take under a tenth of the time, and none from a quarter on. None either while somebody may be waiting for them.
+static void choose_thrift(Seconds took, Seconds gap) {
+  auto& [spent, passed] = lately;
+  spent += took - spent / 64;
+  // A long wait says nothing about the work after it.
+  passed = std::min(passed + took + gap - passed / 64, spent * 50);
+  // Nor do the first milliseconds.
+  f64 share = spent / (passed + 10_ms);
+  thrift = typed_at || is_launching ? 0 : 256 * std::clamp((0.25 - share) / 0.15, 0.0, 1.0);
+}
 // Takes when this collection began. While they take under 0.5% of the time, as in a program that mostly waits, they come twice as often.
 // While they take over a sixth, a small heap gets a few more megabytes.
 static void note_time(MonotonicTime start, u32 reason) {
@@ -72,6 +84,7 @@ static void note_time(MonotonicTime start, u32 reason) {
   if (reason & FULLY) full_paid_at = end + took * 32;
   excess += took - gap / 50 - excess / 16, is_collecting_much = excess > 0_s;
   timed_collections++, is_full_paid = program.trims && !is_starting_up() && end > full_paid_at;
+  choose_thrift(took, gap);
   credit = std::clamp(credit + gap / 200 - took, 0_s, 100_ms), has_leisure = !!credit;
   haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, 8 << 20)) : took * 12 > gap ? haste - haste / 16 : haste / 2;
 }
@@ -85,8 +98,7 @@ static void purge_unneeded(MonotonicTime now, u32 reason) {
   if (rounds < 16 || !(reason & FULLY) || now < since + 500_us * least) return;
   if (rounds = 0; least > (768 << 10) / PAGE + state.used_pages / 32) purge(least);
 }
-// While someone at a terminal waits for the answer to a key, the next collection is put off by so many bytes.
-static i64 grace;
+// See "grace".
 static void sys_hurry(B is_awaited) {
   if (is_awaited && typed_at) sys_note_keys();
   // Past the first megabyte, only as far as there are free pages that are resident anyway.
@@ -145,7 +157,7 @@ static B is_full_overdue(Marker& m, i64 young) {
   fruitless = 8 * std::abs(marked_bytes - live) > live ? 0 : i64_min(fruitless + is_due, 3);
   return allocated = 0, live = marked_bytes, false;
 }
-// As "pace". Only new pages count, so the holes among the survivors come for free.
+// As "pace". New pages count, and the holes among the survivors only by "count_holes".
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   static i64 newcomers, streak, young_work, patience, last_old, least_room;
   // Whether an eighth of what got old between the last two full collections has died.
@@ -162,6 +174,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   if (!m.is_young()) {
     // Strings and buffers take no time to mark, so they need less room to grow.
     headroom = i64_min(3 * m.work / 2, (4 << 20) + m.work / 3) + usage.live / 8 + i64_min(std::exchange(largest_allocation, 0), 16 << 20);
+    headroom -= i64_min(headroom, 8 << 20) * 7 / 16 * thrift / 256;
     headroom = i64_min(i64_max(headroom, least_heap() - usage.live), room / 2);
     // While a large heap only grows, each full collection that finds next to nothing puts off the next one further.
     patience = 16 * died < usage.live - last_live && m.work > 96 << 20 ? i64_min(2 * patience + headroom / 2, i64_min(usage.live, room) / 3) : 0;
@@ -172,6 +185,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
     is_move_overdue = last_live > 2 * live_after_move + (16 << 20) + 4 * full_work;
   }
   i64 spare = (headroom + haste) >> has_leisure;
+  filled_holes = -(1 << 20) - haste;
   // Survivors that are still young may have replaced old cells too, and few bytes may take many pages.
   i64 most = last_live + i64_max((headroom + haste) * 3 / 4, patience) - (marked_bytes - old_bytes());
   full_at = room < least_room ? -1 : i64_min(last_old + spare * (old_cells_die && is_full_paid ? 1 : 3) / 8 + patience, most);

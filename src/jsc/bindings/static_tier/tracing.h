@@ -51,10 +51,20 @@ static Page* new_page(u32 bin) {
   u32 size = cell_size(bin);
   return &(*PAGE_OF(take_pages(PAGE, false)) = Page { .bin = bin, .size = size, .carved = PAGE / size * size });
 }
+// Out of 256: how far a program in parts collects more often for a smaller heap. See "choose_thrift".
+static i64 thrift;
+// In bytes, since the last collection, beyond those that come for free or have been counted.
+static i64 filled_holes;
+// While someone at a terminal waits for the answer to a key, the next collection is put off by so many bytes.
+static i64 grace;
+// Before the heap takes another page. If many holes have been filled, a collection is worth its time already. They alone never cause one.
+INLINE void count_holes(void) {
+  if (filled_holes > 0 && until_collection > 0 && !grace) until_collection -= i64_min(std::exchange(filled_holes, 0) * thrift / 256, until_collection);
+}
 static Page* next_page(u32 bin) {
   Page* page = &state.pages[partial[bin]];
-  if (partial[bin]) partial[bin] = page->next;
-  else until_collection += !HAS_PARTS * PAGE, page = new_page(bin);
+  if (partial[bin]) partial[bin] = page->next, filled_holes += HAS_PARTS ? page->carved - page->used * page->size : 0;
+  else count_holes(), until_collection += !HAS_PARTS * PAGE, page = new_page(bin);
   // In a large heap, the misses of the TLB cost more than the rest of a huge page, unless that goes to buffers, which may stay untouched. parts.h advises all of it.
   if (u64 n = page - state.pages; !HAS_PARTS && n + 1 == page_top && n * PAGE % HUGE_PAGE == 0 && state.used_pages > 8 * HUGE_PAGE / PAGE)
     if (std::all_of(page - HUGE_PAGE / PAGE, page, [](Page& earlier) { return earlier.size; })) madvise(PAGE_START(n), HUGE_PAGE, MADV_HUGEPAGE);

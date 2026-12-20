@@ -90,3 +90,76 @@ console.log(kilobytes("Anonymous") - before, kept.length);`,
     expect(parseInt((await run(cwd, "./main")).stdout)).toBeLessThan(3000);
   }, 300_000);
 });
+
+// Each step is followed by so many times its time in work that allocates nothing, however fast the machine is.
+const REPEAT = `const work = +process.argv[2];
+function repeat(count, step) {
+  for (let n = 0; n < count; n++) {
+    const start = performance.now();
+    step(n);
+    for (const end = start + (performance.now() - start) * (1 + work); performance.now() < end; );
+  }
+}`;
+const RING = `${REPEAT}
+const ring = new Array(+process.argv[3]).fill(null);
+repeat(3000, step => {
+  for (let n = 1000 * step; n < 1000 * (step + 1); n++) ring[n % ring.length] = { n, list: [n, 1], name: "n" + n };
+});
+console.log(ring.every(item => item.name === "n" + item.list[0]));`;
+
+describe.concurrent.skipIf(!hasTier || isASAN)("while collections take", () => {
+  test("little of the time, the heap has less room to grow", async () => {
+    using cwd = tempDir("bun-static-pacing", {
+      "main.mjs": `${REPEAT}
+const kept = [], ring = new Array(4000).fill(null);
+repeat(200, step => { for (let n = 0; n < 1000; n++) kept.push({ n, step, next: null }); });
+repeat(10000, step => { for (let n = 0; n < 1000; n++) ring[(step % 4) * 1000 + n] = { n, step, next: null }; });
+console.log(kept.length, ring[0].step);`,
+    });
+    await build(cwd);
+    const { stdout, collections } = await run(cwd, "./main", "12");
+    expect(stdout).toBe("200000 9996\n");
+    expect(collections).toBeGreaterThan(145);
+  }, 300_000);
+
+  test("little of the time, the heap does not grow after many holes have been filled", async () => {
+    using cwd = tempDir("bun-static-pacing", {
+      "main.mjs": `${REPEAT}
+const kept = [], ring = new Array(4000).fill(null);
+if (process.stdin.isTTY) await new Promise(resolve => process.stdin.once("data", () => resolve(process.stdin.pause())));
+repeat(600, step => { for (let n = 0; n < 1000; n++) (kept[step] ??= []).push({ n, step, next: null }); });
+repeat(600, step => (kept[step] = kept[step].filter(item => item.n % 16 === 0)));
+Bun.gc(true);
+repeat(20000, step => {
+  for (let n = 0; n < 1000; n++) ring[(step % 4) * 1000 + n] = { n, step, next: null };
+  // This one fits none of the holes.
+  ring[0].next = new Uint8Array(300);
+});
+console.log(kept.flat().length, ring[0].step);`,
+    });
+    await build(cwd);
+    const { stdout, collections } = await run(cwd, "./main", "4");
+    expect(stdout).toBe("37800 19996\n");
+    expect(collections).toBeGreaterThan(110);
+
+    // Not if somebody at a terminal would have to wait for it.
+    let output = "";
+    const { promise, resolve } = Promise.withResolvers<void>();
+    await using terminal = new Bun.Terminal({
+      data: (_, bytes) => void (/collections: \d+\D/.test((output += Buffer.from(bytes))) && resolve()),
+    });
+    await using proc = Bun.spawn({ cmd: ["./main", "4"], cwd: `${cwd}`, env, terminal });
+    terminal.write("\n");
+    expect(await proc.exited).toBe(0);
+    await promise;
+    expect(collectionsIn(output)).toBeLessThan(110);
+  }, 300_000);
+
+  test("much of the time, there are fewer of them", async () => {
+    using cwd = tempDir("bun-static-pacing", { "main.mjs": RING });
+    await build(cwd);
+    const [busy, calm] = await Promise.all(["0", "12"].map(work => run(cwd, "./main", work, "400000")));
+    expect([busy.stdout, calm.stdout]).toEqual(["true\n", "true\n"]);
+    expect(busy.collections / calm.collections).toBeLessThan(0.8);
+  }, 300_000);
+});

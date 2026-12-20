@@ -163,3 +163,20 @@ console.log(kept.flat().length, ring[0].step);`,
     expect(busy.collections / calm.collections).toBeLessThan(0.8);
   }, 300_000);
 });
+
+test.skipIf(!hasTier || isASAN)(
+  "a small program in parts that keeps nothing collects every few hundred kilobytes",
+  async () => {
+    using cwd = tempDir("bun-static-pacing", {
+      "main.mjs": `${REPEAT}
+const ring = [];
+repeat(1000, n => (ring[n % 2] = new Uint8Array(3e4).fill(n)));
+console.log(ring[0][0]);`,
+    });
+    await build(cwd);
+    const { stdout, collections } = await run(cwd, "./main", "12");
+    expect(stdout).toBe("230\n");
+    expect(collections).toBeGreaterThan(100);
+  },
+  300_000,
+);

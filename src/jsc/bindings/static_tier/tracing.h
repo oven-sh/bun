@@ -954,7 +954,7 @@ static i64 full_work, settling_work;
 // What a large program makes while it starts mostly stays. The collections of the build are not timed.
 static u64 timed_collections;
 INLINE B is_starting_up(void) { return timed_collections < 64; }
-INLINE i64 least_heap(void) { return HAS_PARTS ? (1 << 20) + i64_min(program.code_size / 16, (2 + is_starting_up()) << 20) : 192 << 10; }
+INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.code_size / 16, (2 + is_starting_up()) << 20) : 192 << 10; }
 #include "pacing.h"
 static void plan_collection(Marker& m, Usage usage) {
   i64 room = (PAGE_LIMIT - FIRST_PAGE - state.used_pages) * PAGE;

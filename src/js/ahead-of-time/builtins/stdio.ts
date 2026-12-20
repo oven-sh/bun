@@ -25,7 +25,7 @@ export function getLightStdioWriteStreams(
   // queued by the first read of it comes earlier than any other. And node:events puts its EventEmitter.prototype above the prototype of `process`.
   const nextTick = process.nextTick;
   require("node:events");
-  // And all of node:stream puts its operators on Readable.prototype, which a program that has loaded a part of it reaches.
+  // And all of node:stream puts its functions on Stream, which a program that has loaded a part of it reaches.
   const streams = require("internal/streams/load_all");
   streams.rest?.();
   const served: ServedByLightStream = streams.servedByLightOutputs;

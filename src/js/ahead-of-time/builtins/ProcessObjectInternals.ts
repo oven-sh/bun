@@ -831,7 +831,7 @@ export function createOnWarning(
     // Runtime.consoleAPICalled, and a throwing listener there is surfaced via emitWarning,
     // so console.error would re-enter and loop. writeWarning reads process.stderr per call, as Node does.
     // The global console of a compiled program publishes nothing to node:diagnostics_channel, so this does not either.
-    // A compiled program may write without making the stream, whose modules put the operators of node:stream on Readable.prototype.
+    // A compiled program may write without making the stream, whose modules put the functions of node:stream on Stream.
     if (IS_COMPILED_AHEAD_OF_TIME && !redirectPath) require("internal/streams/load_all").rest?.();
     const wroteInPlaceOfStream = writeWarning(message + "\n", redirectPath);
     // Those modules also load node:events, which puts its EventEmitter.prototype above the prototype of `process`. Behind writeWarning(), which reads the members

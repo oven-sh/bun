@@ -2199,6 +2199,42 @@ describe("Symbol.asyncDispose destroys with node's default AbortError", () => {
   });
 });
 
+describe("stream operators before node:stream is loaded", () => {
+  it.concurrent.each([
+    [
+      "a worker's stdout",
+      `new (require("node:worker_threads").Worker)("process.stdout.write('d')", { eval: true, stdout: true }).stdout`,
+    ],
+    [
+      "a child's stdout",
+      `require("node:child_process").spawn(process.execPath, ["-p", "'d'"], { stdio: ["ignore", "pipe", "ignore"] }).stdout`,
+    ],
+    ["a socket", `filled(new (require("node:net").Socket)())`],
+    ["a TLS socket", `filled(new (require("node:tls").TLSSocket)())`],
+    ["a hash", `require("node:crypto").createHash("sha1").setEncoding("hex").end()`],
+  ])("%s", async (_, make) => {
+    using dir = tempDir("stream-operators", {
+      "main.cjs": `
+        const filled = stream => (stream.push("d"), stream.push(null), stream);
+        const stream = ${make};
+        const names = "drop filter flatMap map take every forEach reduce toArray some find".split(" ");
+        const operators = names.map(name => stream[name]);
+        stream.map(chunk => String(chunk)[0]).toArray().then(([first]) => {
+          const { prototype } = require("node:stream").Readable;
+          console.log(first, operators.every(operator => prototype[operator.name] === operator));
+          console.log(operators.map(({ name, length }) => name + length).join());
+        });`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "d true\ndrop1,filter2,flatMap2,map2,take1,every1,forEach2,reduce3,toArray1,some1,find2\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 describe("stream operators argument validation (nodejs/node#59529)", () => {
   it("map/filter throw synchronously with the validateFunction message", () => {
     for (const method of ["map", "filter"]) {

@@ -5,6 +5,7 @@ import { bunEnv, bunExe, isWindows } from "harness";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
+import "../aot/harness/real-executables";
 import { inFolderOfItsOwn, inTurn } from "../aot/harness/shared-builds";
 import { canTrim } from "./compile-trim-features";
 import {

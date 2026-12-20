@@ -1468,21 +1468,6 @@ impl<'s, I: Id + Follow, T: Follow + Send + 's, W: Location, A: Alloc>
         (self.handles).insert_for_every_task(task, key, new_handle, stored)
     }
 
-    #[inline]
-    pub fn get(&self, task: &Task<'s>, key: &I) -> Option<T>
-    where
-        T: Clone,
-    {
-        self.get_ref(task, key).cloned()
-    }
-
-    pub fn insert(&self, task: &Task<'s>, key: I, value: T, stored: Stored) -> T
-    where
-        T: Clone,
-    {
-        self.insert_ref(task, key, value, stored).1.clone()
-    }
-
     /// Declares that this table's values hold handles of `referenced`, in the field that `field`
     /// returns. A value whose handle is task-local stays in the task. `referenced` must come before
     /// this table in `buffered_fields!`. Call this after `set_slot`.

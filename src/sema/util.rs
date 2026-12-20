@@ -31,6 +31,9 @@ pub fn fx_hash<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
     h.finish()
 }
 
+/// The length from which `is_listed` keeps its set up to date.
+pub(crate) const LONG_LIST: usize = 16;
+
 /// True if `list` has `entry`. Whoever gets `false` adds `entry` to `list`. `listed` starts empty, belongs to `list`, and
 /// answers once the list has more than a few entries.
 pub fn is_listed<T: Copy + Eq + std::hash::Hash>(
@@ -38,7 +41,7 @@ pub fn is_listed<T: Copy + Eq + std::hash::Hash>(
     listed: &mut FxHashSet<T>,
     entry: T,
 ) -> bool {
-    if list.len() < 16 {
+    if list.len() < LONG_LIST {
         return list.contains(&entry);
     }
     if listed.is_empty() {

@@ -290,6 +290,8 @@ pub(crate) static MAP_LOCK: Lock = Lock::new();
 static STRETCHES: AtomicUsize = AtomicUsize::new(0);
 /// Something could not be unmapped. No purge comes by it again.
 static LEFT_MAPPED: AtomicBool = AtomicBool::new(false);
+/// 0 unless `use_huge_pages` is in effect.
+static MAX_COMMITTED_WITH_HUGE_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn all() -> impl Iterator<Item = &'static Arena> {
     core::iter::successors(FIRST.get(), |arena| arena.next.get())
@@ -911,6 +913,10 @@ impl Arena {
             claim.contents.nonzero |= nonzero.unbounded_shl(part.offset as u32);
         }
         stats::COMMITTED.add(clean * SLICE);
+        let max_committed = MAX_COMMITTED_WITH_HUGE_PAGES.get();
+        if max_committed != 0 && clean != 0 && stats::COMMITTED.current() > max_committed {
+            stop_using_huge_pages();
+        }
         Ok(claim)
     }
 
@@ -1171,7 +1177,10 @@ pub(crate) fn uses_huge_pages() -> bool {
 }
 
 /// See `mi_use_huge_pages`.
-pub(crate) fn use_huge_pages() {
+pub(crate) fn use_huge_pages(max_committed: usize) {
+    if stats::COMMITTED.current() >= max_committed {
+        return;
+    }
     // Such arenas become accessible in steps that are smaller than a huge page.
     if domain::ENABLED || !commits_eagerly() || !os::has_transparent_huge_pages() {
         return;
@@ -1186,6 +1195,26 @@ pub(crate) fn use_huge_pages() {
     for arena in all().filter(|it| !it.is_exclusive) {
         os::prefer_huge_pages(arena.start, arena.slices * SLICE);
         arena.give_up_slices_among_small_pages();
+    }
+    MAX_COMMITTED_WITH_HUGE_PAGES.set(max_committed);
+}
+
+/// Undoes `use_huge_pages` for the memory that is touched from now on.
+#[cold]
+#[inline(never)]
+fn stop_using_huge_pages() {
+    let _guard = GROW_LOCK.lock();
+    if MAX_COMMITTED_WITH_HUGE_PAGES.swap(0, SeqCst) == 0 {
+        return;
+    }
+    Opt::AllowThp.set_from(options::Source::Default, 0);
+    // `MIMALLOC_ALLOW_THP` asks for them.
+    if uses_huge_pages() {
+        return;
+    }
+    Opt::PurgeHoles.set_from(options::Source::Default, 1);
+    for arena in all().filter(|it| !it.is_exclusive) {
+        os::avoid_huge_pages(arena.start, arena.slices * SLICE);
     }
 }
 

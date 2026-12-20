@@ -55,9 +55,9 @@ pub fn give_back_free_memory() {
 
 /// For a process that ends after one check. It needs more memory from now on, and takes a few thousand page faults in
 /// place of one for every 4 KB. `give_back_free_memory` then only lets other threads reuse the empty pages. Does nothing
-/// if the system has no huge pages.
-pub fn use_huge_pages() {
-    bun_alloc::mimalloc::mi_use_huge_pages();
+/// if the system has no huge pages. It lasts until the heap is larger than `max_heap` bytes.
+pub fn use_huge_pages(max_heap: usize) {
+    bun_alloc::mimalloc::mi_use_huge_pages(max_heap);
 }
 
 pub fn uses_huge_pages() -> bool {

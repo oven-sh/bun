@@ -568,7 +568,7 @@ fn whole_huge_pages_are_given_back_and_zeroed_blocks_in_them_hold_zeros() {
     in_own_process(|| {
         let in_small_pages = allocate(10, 100 * KIB);
         // What follows also holds on a system that has none.
-        mi_use_huge_pages();
+        mi_use_huge_pages(usize::MAX);
         free(&in_small_pages);
         for size in [4 * KIB, 100 * KIB, 5 * MIB, 20 * MIB] {
             let blocks = allocate(80 * MIB / size, size);
@@ -588,5 +588,33 @@ fn whole_huge_pages_are_given_back_and_zeroed_blocks_in_them_hold_zeros() {
             mi_collect(true);
             assert!(count_resident(&zeroed) <= zeroed.len() / 4, "{size}");
         }
+    });
+}
+
+#[test]
+fn huge_pages_are_not_used_by_a_heap_that_is_over_the_limit() {
+    in_own_process(|| {
+        allocate(1, 2 * MIB);
+        for limit in [0, MIB] {
+            mi_use_huge_pages(limit);
+            assert!(!mi_uses_huge_pages());
+        }
+    });
+}
+
+#[test]
+fn huge_pages_stop_at_the_limit_and_holes_are_purged_again() {
+    in_own_process(|| {
+        mi_use_huge_pages(8 * MIB);
+        let has_huge_pages = mi_uses_huge_pages();
+        allocate(1, MIB);
+        assert_eq!(mi_uses_huge_pages(), has_huge_pages);
+        let blocks = allocate(1000, 16 * KIB);
+        assert!(!mi_uses_huge_pages());
+        // The blocks in between keep every page in use.
+        let holes: Vec<_> = blocks.iter().copied().step_by(2).collect();
+        free(&holes);
+        mi_on_thread_idle();
+        assert!(count_resident(&holes) <= holes.len() / 4);
     });
 }

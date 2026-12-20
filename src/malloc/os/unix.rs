@@ -520,6 +520,14 @@ pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
     };
 }
 
+pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: this advice does not change what the memory holds.
+    unsafe {
+        advise(_start, _size, libc::MADV_NOHUGEPAGE)
+    };
+}
+
 /// Makes the range resident with one system call instead of a fault for each page.
 pub(crate) fn populate(start: usize, size: usize) {
     /// Since Linux 5.14.

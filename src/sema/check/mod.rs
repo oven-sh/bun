@@ -6649,15 +6649,16 @@ impl<'p, 's> Checker<'p, 's> {
     /// See `QueryFrame::is_stored_by_nested_visit`.
     #[inline(always)]
     fn note_stored_by_nested_visit(&mut self, q: Query) {
-        if self.may_be_in_flight(q) {
-            self.mark_stored_by_nested_visit(q.for_slow_path());
+        let innermost_of_class = self.in_progress[self.class_in_progress(q) as usize];
+        if innermost_of_class != 0 {
+            self.mark_stored_by_nested_visit(q.for_slow_path(), innermost_of_class);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn mark_stored_by_nested_visit(&mut self, q: Query) {
-        let mut next = self.in_progress[self.class_in_progress(q) as usize];
+    fn mark_stored_by_nested_visit(&mut self, q: Query, innermost_of_class: u32) {
+        let mut next = innermost_of_class;
         while next != 0 {
             let at = next as usize - 1;
             next = self.frames[at].next_of_class;

@@ -249,7 +249,9 @@ fn reference_to_stored_value_survives_later_inserts() {
     let mut of = first;
     for _ in 0..5000 {
         of = tables.keyof(&task, of);
-        tables.shapes.insert(&task, of, Box::new([of]), stored());
+        tables
+            .shapes
+            .insert_ref(&task, of, Box::new([of]), stored());
     }
     assert_eq!(**in_table, [first]);
     assert!(std::ptr::eq(in_table, tables.shapes.at(&task, handle)));
@@ -705,7 +707,7 @@ fn commit_publishes_every_kind_of_entry() {
     assert!(shape.local_number().is_none());
     (tables.indirect_by_node).insert_ref(&first, (A, 4), Box::new([STRING]), stored());
     let holder = Holder { shape, of: NUMBER };
-    tables.members.insert(&first, STRING, holder, stored());
+    tables.members.insert_ref(&first, STRING, holder, stored());
     (tables.by_key).insert(&first, (STRING, NUMBER), STRING, stored());
     assert_eq!(tables.by_node.get(&second, &(A, 1)), None);
     assert_eq!(tables.by_id.get(&second, &STRING), None);
@@ -723,7 +725,7 @@ fn commit_publishes_every_kind_of_entry() {
         assert_eq!(tables.shapes.at(task, shape)[..], [NUMBER]);
         let in_table = tables.indirect_by_node.get_ref(task, &(A, 4));
         assert_eq!(in_table.map(|it| &it[..]), Some(&[STRING][..]));
-        assert_eq!(tables.members.get(task, &STRING), Some(holder));
+        assert_eq!(tables.members.get_ref(task, &STRING), Some(&holder));
         assert_eq!(tables.by_key.get(task, &(STRING, NUMBER)), Some(STRING));
     }
     assert_eq!(first.buffer().logged(), 0);
@@ -1085,7 +1087,7 @@ fn commit_skips_bound_entries() {
     assert!(shape.local_number().is_some());
     // Only the handle in it is bound.
     let holder = Holder { shape, of: NUMBER };
-    tables.members.insert(&task, NUMBER, holder, stored());
+    tables.members.insert_ref(&task, NUMBER, holder, stored());
     (tables.by_key).insert(&task, (STRING, STRING), bound, stored());
     assert_eq!(task.buffer().logged(), 5);
     assert_eq!(commit(&tables, &commits, &task, 1), 0);
@@ -1093,9 +1095,9 @@ fn commit_skips_bound_entries() {
     assert_eq!(tables.by_node.get(&other, &(A, 1)), None);
     assert_eq!(tables.by_id.get(&other, &STRING), None);
     assert_eq!(tables.shapes.handle(&other, &STRING), None);
-    assert_eq!(tables.members.get(&other, &NUMBER), None);
+    assert_eq!(tables.members.get_ref(&other, &NUMBER), None);
     assert_eq!(tables.by_key.get(&other, &(STRING, STRING)), None);
-    assert_eq!(tables.members.get(&task, &NUMBER), Some(holder));
+    assert_eq!(tables.members.get_ref(&task, &NUMBER), Some(&holder));
 }
 
 #[test]
@@ -1300,12 +1302,12 @@ fn entry_is_written_immediately_unless_held_back_since_computation_began() {
     (tables.by_key).insert(&task, (STRING, STRING), NUMBER, from_now(&task));
     let (shape, _) = (tables.shapes).insert_ref(&task, STRING, Box::new([NUMBER]), outer);
     let holder = Holder { shape, of: NUMBER };
-    tables.members.insert(&task, STRING, holder, outer);
+    tables.members.insert_ref(&task, STRING, holder, outer);
     assert_eq!(task.buffer().logged(), 0);
     assert_eq!(tables.by_id.get(&other, &STRING), Some(NUMBER));
     assert_eq!(tables.by_key.get(&other, &(STRING, STRING)), Some(NUMBER));
     assert_eq!(tables.shapes.handle(&other, &STRING), Some(shape));
-    assert_eq!(tables.members.get(&other, &STRING), Some(holder));
+    assert_eq!(tables.members.get_ref(&other, &STRING), Some(&holder));
     // An entry keyed by a node waits for the commit, and so does every computation that was in progress when it was
     // stored.
     (tables.by_node).insert(&task, (A, 1), STRING, from_now(&task));

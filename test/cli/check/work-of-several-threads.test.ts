@@ -247,3 +247,22 @@ test.concurrent.each([1, 30])("a barrel that reaches a module twice after %d oth
     exitCode: 1,
   });
 });
+
+test.concurrent("a barrel that reaches a module of its second long barrel again reports it once", async () => {
+  const files: Record<string, string> = {
+    "first.ts": `export const a = 1;\n`,
+    "second.ts": `export * from "./twice";\n`,
+    "twice.ts": `export const a = 2;`,
+    "whole.ts": `export * from "./first";\nexport * from "./second";\nexport * from "./twice";`,
+  };
+  for (const barrel of ["first", "second"]) {
+    for (let i = 0; i < 20; i++) {
+      files[`${barrel}${i}.ts`] = `export const ${barrel}${i} = 1;`;
+      files[`${barrel}.ts`] += `export * from "./${barrel}${i}";\n`;
+    }
+  }
+  expect(await check(files, 1)).toMatchObject({
+    errors: [expect.stringContaining("whole.ts(2,1): error TS2308")],
+    exitCode: 1,
+  });
+});

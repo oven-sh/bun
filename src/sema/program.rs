@@ -67,7 +67,8 @@ use crate::session::{
 use crate::table::{Bases, ByNode, ByNodeIndirect, Frozen, RawWord};
 use crate::util::SharedSort;
 use crate::util::{
-    FxBuild, FxHashMap, FxHashSet, List, OrderedSet, ShardedMap, is_listed, out_of_bounds,
+    FxBuild, FxHashMap, FxHashSet, LONG_LIST, List, OrderedSet, ShardedMap, is_listed,
+    out_of_bounds,
 };
 use crate::verify::{ConfigLocation, Problem};
 use bstr::ByteSlice;
@@ -1291,7 +1292,11 @@ impl<'s> ModuleSymbolLinks<'s> {
     }
 
     /// `resolved_exports` is what `visit` would return for the module: it has been to none of `visited` yet.
-    fn is_what_would_be_returned(&self, visit: &ExportsVisit<'s>) -> bool {
+    fn is_what_would_be_returned(&self, visit: &mut ExportsVisit<'s>) -> bool {
+        let are_both_long = self.visited.len().min(visit.visited_symbols.len()) >= LONG_LIST;
+        if are_both_long && visit.listed_symbols.is_empty() {
+            visit.listed_symbols.extend(&visit.visited_symbols);
+        }
         let is_new = |symbol: &Sym| match visit.listed_symbols.is_empty() {
             true => !visit.visited_symbols.contains(symbol),
             false => !visit.listed_symbols.contains(symbol),
@@ -3343,7 +3348,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     fn finished_visit(
         &self,
         module: Sym,
-        visit: &ExportsVisit<'s>,
+        visit: &mut ExportsVisit<'s>,
     ) -> Option<&ModuleSymbolLinks<'s>> {
         if self.has_type_only_stars {
             return None;
@@ -3406,10 +3411,9 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             let visited_now;
             let exported = match finished {
                 Some(links) => {
-                    for &module in links.visited {
-                        if !is_listed(&visit.visited_symbols, &mut visit.listed_symbols, module) {
-                            visit.visited_symbols.push(module);
-                        }
+                    visit.visited_symbols.extend_from_slice(links.visited);
+                    if !visit.listed_symbols.is_empty() {
+                        visit.listed_symbols.extend(links.visited);
                     }
                     &links.resolved_exports
                 }
@@ -4301,10 +4305,15 @@ struct AliasResolver<'a, 's> {
     /// The plan and the component this resolver links, if other components are linked and published concurrently.
     /// `None` if no other thread writes to the tables while this resolver is in use.
     scope: Option<(&'a LinkPlan<'s>, u32)>,
-    /// The share of a split component that this resolver links, or `WHOLE_COMPONENT`.
-    share: u32,
-    /// `Some` in `Files::link_alone`. Then `scope` names no component.
-    alone: Option<Alone>,
+    extent: LinkExtent,
+}
+
+/// What an `AliasResolver` links.
+enum LinkExtent {
+    /// A share of a split component, or `WHOLE_COMPONENT`.
+    Share(u32),
+    /// In `Files::link_alone`. Then `AliasResolver::scope` names no component.
+    Alone(Alone),
 }
 
 /// The attempt to link one file by itself.
@@ -13023,9 +13032,9 @@ impl<'s> Files<'s> {
     ) -> Resolved<'s> {
         let mut resolver = AliasResolver::new(self, Some(Resolved::default()));
         resolver.scope = scope;
-        resolver.share = share;
+        resolver.extent = LinkExtent::Share(share);
         let resolved = self.resolve_files_with(resolver, files);
-        resolved.expect("only a resolver with `alone` gives up")
+        resolved.expect("only `LinkExtent::Alone` gives up")
     }
 
     /// `resolve_files`. Returns `None` if `resolver` gives up.
@@ -13146,7 +13155,7 @@ impl<'s> Files<'s> {
         // Any alias may have to go through the patterns to find its module.
         let for_patterns = self.ambient_patterns.len() / ENTRIES_PER_STEP;
         let steps = steps.saturating_sub(for_patterns).max(1);
-        resolver.alone = Some(Alone {
+        resolver.extent = LinkExtent::Alone(Alone {
             file,
             steps_left: steps.into(),
         });
@@ -13667,23 +13676,29 @@ impl<'a, 's> AliasResolver<'a, 's> {
             members_resolved: Default::default(),
             resolved_symbols: Default::default(),
             scope: None,
-            share: WHOLE_COMPONENT,
-            alone: None,
+            extent: LinkExtent::Share(WHOLE_COMPONENT),
+        }
+    }
+
+    fn alone(&self) -> Option<&Alone> {
+        match &self.extent {
+            LinkExtent::Alone(alone) => Some(alone),
+            LinkExtent::Share(_) => None,
         }
     }
 
     /// See `LinkPlan::may_read`. Always true without a `scope`.
     #[inline]
     fn may_read(&self, file: FileId) -> bool {
-        self.scope.is_none_or(|(plan, own)| match &self.alone {
-            Some(alone) => file == alone.file || plan.is_linked_alone(file),
-            None => plan.may_read(own, self.share, file),
+        self.scope.is_none_or(|(plan, own)| match &self.extent {
+            LinkExtent::Alone(alone) => file == alone.file || plan.is_linked_alone(file),
+            LinkExtent::Share(share) => plan.may_read(own, *share, file),
         })
     }
 
     /// Call where a result can depend on what else is in progress.
     fn note_dependence_on_order(&self) {
-        if let Some(alone) = &self.alone {
+        if let Some(alone) = self.alone() {
             alone.steps_left.set(0);
         }
     }
@@ -13890,14 +13905,14 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
     }
 
     fn may_work(&self, file: FileId, steps: usize) -> bool {
-        if let Some(alone) = self.alone.as_ref().filter(|alone| alone.file != file) {
+        if let Some(alone) = self.alone().filter(|alone| alone.file != file) {
             alone.steps_left.update(|left| left.saturating_sub(steps));
         }
         !self.has_given_up()
     }
 
     fn may_scan_decls(&self, file: FileId, symbol: Sym) -> bool {
-        if self.alone.as_ref().is_none_or(|alone| alone.file == file) {
+        if self.alone().is_none_or(|alone| alone.file == file) {
             return true;
         }
         let parts = self.parts(symbol);
@@ -13906,7 +13921,8 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
     }
 
     fn has_given_up(&self) -> bool {
-        (self.alone.as_ref()).is_some_and(|alone| alone.steps_left.get() == 0)
+        self.alone()
+            .is_some_and(|alone| alone.steps_left.get() == 0)
     }
 
     fn is_alias_in_progress(&self, sym: Sym) -> bool {

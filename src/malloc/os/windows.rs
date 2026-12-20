@@ -318,6 +318,8 @@ pub(crate) fn has_transparent_huge_pages() -> bool {
 
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
 
+pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {}
+
 pub(crate) fn populate(_start: usize, _size: usize) {}
 
 /// A bit for each of `count` units whose first page is resident. Only a hint.

@@ -504,9 +504,18 @@ fn expect_sources(count: usize) {
     let count_down = |left: usize| (left != 0).then(|| left.saturating_sub(count));
     let left =
         SOURCES_UNTIL_HUGE_PAGES.try_update(Ordering::Relaxed, Ordering::Relaxed, count_down);
-    if left.is_ok_and(|left| left <= count) && !has_little_memory() {
-        bun_sema::session::use_huge_pages();
+    if left.is_ok_and(|left| left <= count) {
+        bun_sema::session::use_huge_pages(max_heap_for_huge_pages());
     }
+}
+
+/// Huge pages raise a check's peak by up to a third, which must not get it killed.
+fn max_heap_for_huge_pages() -> usize {
+    /// Going back to small pages doesn't return what huge pages have cost by then.
+    const HEADROOM: usize = 4 << 30;
+    /// Other processes may share the memory, such as the checks of other packages.
+    const PROCESSES: usize = 4;
+    memory_for_last_rounds().saturating_sub(HEADROOM) / PROCESSES
 }
 
 fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize] {

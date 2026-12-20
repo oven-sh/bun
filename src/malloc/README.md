@@ -67,9 +67,11 @@ zeros. The records of heaps and threads are only kept for reuse.
 ## Huge pages
 
 On Linux the allocator opts out of transparent huge pages, which make memory resident that nothing has touched. `bun check`
-fills its heap within seconds and ends, so unless the project is small it calls `mi_use_huge_pages`. From then on the
-arenas take one page fault for 2 MiB, a purge gives back only whole huge pages, and a sweep discards nothing. That costs some
-megabytes for each thread, mostly the unused ends of its slabs. `MIMALLOC_ALLOW_THP=0` turns it off.
+fills its heap within seconds and ends, so it calls `mi_use_huge_pages`, unless the project is small or memory is tight. From
+then on the arenas take one page fault for 2 MiB, a purge gives back only whole huge pages, and a sweep discards nothing. That
+costs some megabytes for each thread, mostly the unused ends of its slabs. `MIMALLOC_ALLOW_THP=0` turns it off. So does
+committing more than the caller's limit, which `bun check` derives from the memory it may use. The holes of
+a page that was swept before then stay resident until the page changes again.
 
 A part of a huge page that is discarded leaves the resident size at once, but Linux only frees it once memory is short. Until
 then a control group's usage is higher than the resident size.

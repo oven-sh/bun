@@ -3587,7 +3587,10 @@ a.ts(4,7): error TS2322: Type '(typeof C)["a b"]' is not assignable to type 'num
         read("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") === String(2 << 20) &&
         !/^THP_enabled:\s*0/m.test(read("/proc/self/status")) &&
         read("/proc/sys/vm/overcommit_memory") !== "2" &&
-        process.constrainedMemory() >= 2 * 1024 ** 3 &&
+        process.constrainedMemory() >= 5 * 1024 ** 3 &&
+        [...read("/proc/self/limits").matchAll(/^Max (?:data size|address space) +(\d+)/gm)].every(
+          ([, limit]) => Number(limit) >= 10 * 1024 ** 3,
+        ) &&
         !hasHardenedMalloc
       );
     })();
@@ -3603,6 +3606,13 @@ a.ts(4,7): error TS2322: Type '(typeof C)["a b"]' is not assignable to type 'num
         "main.ts": names.map(name => `import "./${name}";\n`).join(""),
         "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), files: ["a.ts", "main.ts"] }),
       };
+      // Half of the address space counts as memory, and a quarter of what is over 4 GiB may be in huge pages.
+      const allowHeap = (megabytes: number) => `ulimit -v ${2 * (4096 + 4 * megabytes) * 1024}`;
+      const largeUnions = Array.from({ length: 200 }, (_, i) => `type T${i} = \`\${D}\${D}\${D}\${D}-${i}\`;\n`);
+      const largeTypes = {
+        ...many,
+        "large.ts": `export type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;\n${largeUnions.join("")}`,
+      };
 
       test.each([
         ["are used for many root files", many, "true", true],
@@ -3610,6 +3620,13 @@ a.ts(4,7): error TS2322: Type '(typeof C)["a b"]' is not assignable to type 'num
         ["aren't used for few files", modules(70), "true", false],
         ["aren't used with MIMALLOC_ALLOW_THP=0", many, "export MIMALLOC_ALLOW_THP=0", false],
         ...(isASAN ? [] : [["aren't used with little memory", many, "ulimit -v 4000000", false] as const]),
+        // A debug build takes too long to make that many types.
+        ...(isASAN || isDebug
+          ? []
+          : ([
+              ["are used while the heap is small", many, allowHeap(160), true],
+              ["stop once the types of one file take too much memory", largeTypes, allowHeap(160), false],
+            ] as const)),
       ])("%s", async (_, files, setup, expected) => {
         // The errors don't fit in the pipe, so the process is still there after the first one is read.
         using dir = project({ ...files, "a.ts": repeat(`${repeat("x", 1000)};\n`, 200) });

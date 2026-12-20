@@ -467,10 +467,10 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
 }
 
 /// For a process that fills its heap quickly and ends soon: see "Huge pages" in `README.md`. Does nothing if the
-/// system has none or `MIMALLOC_ALLOW_THP` says otherwise.
-pub fn mi_use_huge_pages() {
+/// system has none or `MIMALLOC_ALLOW_THP` says otherwise. It lasts until more than `max_committed` bytes are committed.
+pub fn mi_use_huge_pages(max_committed: usize) {
     thread::init_process();
-    arena::use_huge_pages();
+    arena::use_huge_pages(max_committed);
 }
 
 #[inline]

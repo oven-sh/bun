@@ -659,13 +659,23 @@ struct Marker {
   struct Range { R from, to; };
   List<Range> found_in_large;
   R latest = 0;
+  // Those behind the symbols are in the order of their addresses.
+  std::span<R> fixed_objects;
+  [[gnu::noinline]] B is_fixed_object(R p) {
+    if (!fixed_objects.data()) {
+      R *first = (R*)R_P(program.objects), *end = first;
+      for (; *end; end++) if (end > first && *end < end[-1]) first = end;
+      fixed_objects = { first, end };
+    }
+    return std::ranges::binary_search(fixed_objects, p);
+  }
   // If this looks like an array of the image, whose storage has more than its elements.
   B scan_elements(P a) {
     R cell = (HEADER(a) & ~0xffff) == IMMORTAL ? guess_storage(a) : 0;
     if (!is_dead(cell)) return false;
     static R known[251];
     R& entry = known[(u64)a / 32 % std::size(known)];
-    for (R* o = (R*)R_P(program.objects); entry != P_R(a) && *o; o++) if (*o == P_R(a)) entry = *o;
+    if (entry != P_R(a) && is_fixed_object(P_R(a))) entry = P_R(a);
     return entry == P_R(a) ? (void)(*top++ = entry) : found.append(cell), entry == P_R(a);
   }
   void scan_words(P from, P to) {

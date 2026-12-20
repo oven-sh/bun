@@ -356,7 +356,9 @@ export class Image {
         filter[Math.floor((hash * filter.length) / 2 ** 29)] |= 1 << (Math.imul(hash, 0x9e3779b1) >>> shift);
     const [[atoms, atom_mask], atom_filter] = [tableOf(usual), this.numbers(filter)];
     const [rare_atoms, rare_atom_mask] = rare.length ? tableOf(rare) : [0, 0];
-    this.objects.sort(([a], [b]) => +(b.kind === "symbol") - +(a.kind === "symbol"));
+    // The symbols come first, and the others by address.
+    const rank = ([{ kind }, at]: Image["objects"][number]) => (kind === "symbol" ? 0 : at);
+    this.objects.sort((a, b) => rank(a) - rank(b));
     const objects = this.array([...this.objects.map(([, at]) => at), 0]);
     const pieces = this.array([...this.#pieces].flat());
     this.#isFinished = true;

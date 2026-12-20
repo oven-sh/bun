@@ -23,6 +23,7 @@ const {
 const { aggregateTwoErrors } = require("internal/errors");
 const { validateAbortSignal, validateObject } = require("internal/validators");
 const { StringDecoder } = require("node:string_decoder");
+const from = require("internal/streams/from");
 const { SafeSet } = require("internal/primordials");
 const isStandardOutputStream: (value: unknown) => boolean | undefined = $newCppFunction(
   "BunProcess.cpp",
@@ -1801,7 +1802,7 @@ function endWritableNT(stream) {
 }
 
 Readable.from = function (iterable, opts) {
-  return require("internal/streams/from")(Readable, iterable, opts);
+  return from(Readable, iterable, opts);
 };
 
 // Node adds these in node:stream, which sockets, hashes and the stdio of workers and children do not load here.

@@ -360,6 +360,7 @@ function take(this: $Node.Readable, number: number, options?: Options) {
   }.$call(this);
 }
 
+// Each also needs a row in `operators` of readable.ts.
 export default {
   streamReturningOperators: {
     drop,

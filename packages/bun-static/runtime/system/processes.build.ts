@@ -18,7 +18,7 @@ export const patches: Area["patches"] = {
     [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, `require("node:path").basename`],
   ],
   "internal/fs/streams": [
-    ["Bun.file(fd).writer()", `require("./pipes").sinkOf(fd)`],
+    ["Bun.file(fd).writer()", `require("./sinks").sinkOf(fd)`],
     [/\$peekPromiseStatus\(maybePromise\)/, "$$prelude.stateOfPromise(maybePromise)[0]"],
     [/\$peekPromiseSettledValue\(maybePromise\)/, "$$prelude.stateOfPromise(maybePromise)[1]"],
     [/\$pokePromiseAsHandled\(maybePromise\)/, "maybePromise.catch(() => {})"],

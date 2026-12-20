@@ -25,6 +25,16 @@ $provide("node:util.stripVTControlCharacters", function stripVTControlCharacters
   return require("internal/util/inspect").stripVTControlCharacters(text);
 });
 
+// prettier-ignore
+const BARE_CLASSES = ["AbortController", "AbortSignal", "Blob", "CloseEvent", "Cookie", "CustomEvent", "ErrorEvent", "Event", "EventTarget", "FormData", "Headers",
+  "Immediate", "MessageEvent", "Request", "Response", "TextDecoder", "TextEncoder", "Timeout"];
+/** Whether it has the same own properties as it would in the engine. */
+const showsNothingNative = o =>
+  $prelude.pathOf(o)
+    ? o === Object.prototype
+    : !$prelude.crossed(o) &&
+      (BARE_CLASSES.includes(Object.getPrototypeOf(o)?.[Symbol.toStringTag]) || $isSecureContext?.(o));
+
 module.exports = {
   SafeMap: Map,
   SafeSet: Set,
@@ -49,11 +59,13 @@ module.exports = {
     return withHandler ? [handler && target, handler] : handler && target;
   },
   /** Only the engine can look into it. */
-  isForeign: x =>
+  isForeign: (x, { showHidden }) =>
     $prelude.isHost(x) ||
     (typeof x === "object" &&
       x !== null &&
-      (isMapIterator(x) || isSetIterator(x) || ($prelude.isNative(x) && !(x instanceof Error) && !x[CUSTOM]))),
+      (isMapIterator(x) ||
+        isSetIterator(x) ||
+        ($prelude.isNative(x) && !(x instanceof Error) && !x[CUSTOM] && (showHidden || !showsNothingNative(x))))),
   formatInEngine(context, x, level) {
     const options = {};
     for (const key in require("internal/util/inspect").inspect.defaultOptions) options[key] = context[key];

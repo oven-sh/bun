@@ -27,6 +27,8 @@
 
 namespace Bun::StaticTier::Natives::Processes {
 
+static void (*flushSinks)();
+
 struct SpawnRequest {
     const char *path, *cwd;
     const char *const *argv, *const *envp;
@@ -107,7 +109,14 @@ void start()
         setrlimit(RLIMIT_NOFILE, &limit);
     }
 }
-void finish() { uv_tty_reset_mode(), bun_restore_stdio(); }
+void finish()
+{
+    if (flushSinks)
+        flushSinks();
+    if (closeDatabases)
+        closeDatabases();
+    uv_tty_reset_mode(), bun_restore_stdio();
+}
 
 // The process and the machine
 
@@ -330,6 +339,53 @@ static int64_t writeStream(int fd, int kind, Bytes bytes, size_t from)
         return write(fd, rest.iov_base, rest.iov_len);
     });
 }
+
+// What each FileSink has yet to write, by its descriptor. It is here because the process can exit without running any more of the program.
+struct Kept {
+    int kind;
+    std::string bytes;
+};
+extern "C" void Bun__atexit(void (*)(void));
+static std::unordered_map<int, Kept>* keptIfAny;
+static void writeKept()
+{
+    if (gettid() != getpid())
+        return;
+    for (auto& [fd, kept] : std::exchange(*keptIfAny, {}))
+        writeStream(fd, kept.kind, byteCast<uint8_t>(std::span(kept.bytes)), 0);
+}
+static std::unordered_map<int, Kept>& allKept()
+{
+    if (!keptIfAny) {
+        keptIfAny = new std::unordered_map<int, Kept>;
+        // Either tier may end the process.
+        Bun__atexit(flushSinks = writeKept);
+    }
+    return *keptIfAny;
+}
+// Returns the number of bytes, or 0 if there would be no less than the limit in all.
+static size_t streamKeep(int fd, int kind, Argument data, size_t limit)
+{
+    std::string encoded;
+    std::span<const char> bytes = byteCast<char>(data.bytes);
+    if (bytes.empty())
+        bytes = data.text.is8Bit() && data.text.containsOnlyASCII() ? byteCast<char>(data.text.span8()) : std::span<const char>(encoded = data.utf8());
+    if (bytes.size() >= limit)
+        return 0;
+    auto& kept = allKept()[fd];
+    if (kept.bytes.size() + bytes.size() >= limit)
+        return 0;
+    kept.kind = kind;
+    kept.bytes.append(bytes.data(), bytes.size());
+    return bytes.size();
+}
+// Forgets all of it, and copies as much as fits.
+static void streamTakeKept(int fd, Bytes to)
+{
+    if (auto node = allKept().extract(fd))
+        node.mapped().bytes.copy(byteCast<char>(to.data()), to.size());
+}
+
 static Value terminalSize(int fd)
 {
     winsize size;
@@ -437,7 +493,7 @@ std::span<const Native> all()
     static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
         STATIC_NATIVE(swapUmask), STATIC_NATIVE(swapPriority), STATIC_NATIVE(processFact), STATIC_NATIVE(processGroups), STATIC_NATIVE(userEntry), STATIC_NATIVE(processUsage),
         STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(listenToSignal),
-        STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(openInput), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream),
+        STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(openInput), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
         STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild) };

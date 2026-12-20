@@ -1,0 +1,224 @@
+// Bun__deepEquals of src/jsc/bindings/bindings.cpp. An object that only the engine knows leaves the whole comparison to it.
+
+const { ACCESSOR, MAX_NESTING, NEEDS_ENGINE, UNLISTED, namedKeys, ownData } = require("./printedMembers");
+
+const KINDS = new Set(["Object", "Array", "Error", "Map", "Set", "Date", "RegExp", "Wrapper", "Class", "Function"]);
+const ERRORS = [
+  TypeError,
+  RangeError,
+  SyntaxError,
+  ReferenceError,
+  EvalError,
+  URIError,
+  AggregateError,
+  SuppressedError,
+];
+
+function kindOf(o) {
+  const kind = $prelude.kindToPrint(o);
+  if (kind === "Builtin") return "Function";
+  if (kind === "View") return o instanceof DataView || $prelude.wordsOf(o) ? undefined : "Typed";
+  if (kind === "ArrayBuffer") return o.detached ? undefined : kind;
+  // The classes of the library have tags.
+  if (kind === "Object" && Symbol.toStringTag in o) return;
+  if (kind === "Wrapper" && typeof $prelude.primitiveIn(o) === "string") return;
+  if (kind === "Array" && hasAccessor(o, $prelude.addedKeys(o))) return;
+  if (KINDS.has(kind)) return kind;
+}
+const hasAccessor = (o, keys) => keys.some(key => $prelude.flagsOf(o, key) & ACCESSOR);
+const listedAmong = (o, keys) => keys.filter(key => !($prelude.flagsOf(o, key) & UNLISTED));
+const ownKeys = o => $prelude.listedKeys(o);
+const addedKeys = (o, kind) => (kind === "Array" || kind === "Typed" ? listedAmong(o, namedKeys(o)) : ownKeys(o));
+function withInherited(o) {
+  const keys = [];
+  for (const key in o) keys.push(key);
+  return keys.concat(listedAmong(o, Object.getOwnPropertySymbols(o)));
+}
+const inheritsKeys = (o, keys) =>
+  ($prelude.isPolluted() || $prelude.prototypeOf(o) !== Object.prototype) && withInherited(o).length > keys.length;
+const ofView = (view, key) => Reflect.get(Int8Array.prototype, key, view);
+const hasSameBytes = (a, b) => $sys.bytesOrder(a, 0, ofView(a, "byteLength"), b, 0, ofView(b, "byteLength")) === 0;
+const ofPattern = (pattern, key) => Reflect.get(RegExp.prototype, key, pattern);
+function messageOf(error) {
+  const message = ownData(error, "message");
+  return $prelude.flagsOf(error, "message") < 0 || $isObject(message) ? "" : `${message}`;
+}
+
+class Comparison {
+  /** The pairs that are being compared, as a linked list. */
+  open = undefined;
+  depth = 0;
+
+  /** That of Node is strict, and looks at constructors and at the properties of every kind of object. */
+  constructor(isStrict, isOfNode, inEngine) {
+    [this.isStrict, this.isOfNode, this.inEngine] = [isStrict, isOfNode, inEngine];
+  }
+
+  whole(a, b) {
+    try {
+      return this.values(a, b);
+    } catch (error) {
+      if (error !== NEEDS_ENGINE) throw error;
+      return this.inEngine(a, b);
+    }
+  }
+  values(a, b, isEntry) {
+    if (Object.is(a, b)) return true;
+    if (!$isObject(a) || !$isObject(b)) return false;
+    const outer = this.open;
+    for (let pair = outer; pair; pair = pair.outer)
+      if (pair.a === a || pair.b === b) return pair.a === a && pair.b === b;
+    if (++this.depth > MAX_NESTING) throw NEEDS_ENGINE;
+    if (!isEntry) this.open = { a, b, outer };
+    const isEqual = this.objects(a, b);
+    // Given only this pair, the engine would not know which are open, and might walk the whole graph for each.
+    if (isEqual === undefined) throw NEEDS_ENGINE;
+    (this.depth--, (this.open = outer));
+    return isEqual;
+  }
+
+  /** This and the methods below return undefined to leave the pair to the engine. */
+  objects(a, b) {
+    const [kind, other] = [kindOf(a), kindOf(b)];
+    if (!kind || !other) return;
+    if (kind === "Function" || kind === "Class") return false;
+    if (kind !== other) return false;
+    if (this.isOfNode) {
+      const isOwn = $prelude.flagsOf(a, "constructor") >= 0;
+      // It may be a getter, which the engine would call again.
+      if (isOwn && $isObject($prelude.ownValue(a, "constructor"))) return;
+      const C = a.constructor;
+      if (isOwn || C === undefined ? $prelude.prototypeOf(a) !== $prelude.prototypeOf(b) : C !== b.constructor)
+        return false;
+      if (Object.prototype.toString.call(a) !== Object.prototype.toString.call(b)) return false;
+    }
+    if (kind === "Error") return this.errors(a, b);
+    if (kind === "Wrapper" && !Object.is($prelude.primitiveIn(a), $prelude.primitiveIn(b))) return false;
+    if (kind === "Object" || kind === "Wrapper") return this.records(a, b);
+    if (!this.contents(a, b, kind)) return false;
+    const [keys, others] = [addedKeys(a, kind), addedKeys(b, kind)];
+    if (!keys.length && !others.length) return true;
+    if (this.isOfNode) return this.properties(a, keys, b, others);
+    const isSymbol = key => typeof key === "symbol";
+    if (kind === "Array") return this.properties(a, keys.filter(isSymbol), b, others.filter(isSymbol));
+    if (kind !== "Typed" || !this.isStrict) return true;
+  }
+
+  contents(a, b, kind) {
+    switch (kind) {
+      case "Array":
+        return this.arrays(a, b);
+      case "Map":
+        return this.maps(a, b);
+      case "Set":
+        return this.sets(a, b);
+      case "Date": {
+        const time = Date.prototype.getTime.call(a);
+        return Object.is(time, Date.prototype.getTime.call(b)) && (this.isOfNode || !Number.isNaN(time));
+      }
+      case "RegExp":
+        return (
+          ["source", "flags"].every(key => ofPattern(a, key) === ofPattern(b, key)) &&
+          (!this.isOfNode || Object.is(a.lastIndex, b.lastIndex))
+        );
+      case "ArrayBuffer":
+        return hasSameBytes(new Uint8Array(a), new Uint8Array(b));
+    }
+    const [type, length] = [ofView(a, Symbol.toStringTag), ofView(a, "length")];
+    if (type !== ofView(b, Symbol.toStringTag) || length !== ofView(b, "length")) return false;
+    if (this.isStrict || !type.startsWith("Float")) return hasSameBytes(a, b);
+    if (type !== "Float16Array") return $sys.floatsAreEqual(a, b, type === "Float64Array");
+  }
+  arrays(a, b) {
+    if (this.isStrict && a.length !== b.length) return false;
+    for (let i = 0, length = Math.max(a.length, b.length); i < length; i++) {
+      if (!this.values(a[i], b[i])) return false;
+      if (this.isStrict && a[i] === undefined && Object.hasOwn(a, i) !== Object.hasOwn(b, i)) return false;
+    }
+    return true;
+  }
+  sets(a, b) {
+    const { has, values } = Set.prototype;
+    if (Reflect.get(Set.prototype, "size", a) !== Reflect.get(Set.prototype, "size", b)) return false;
+    for (const value of values.call(a)) if (!has.call(b, value) && !this.find(value, values.call(b))) return false;
+    return true;
+  }
+  maps(a, b) {
+    const { entries, get, has, keys } = Map.prototype;
+    if (Reflect.get(Map.prototype, "size", a) !== Reflect.get(Map.prototype, "size", b)) return false;
+    for (const [key, value] of entries.call(a)) {
+      let other = get.call(b, key);
+      if (other === undefined) {
+        const found = $isObject(key) ? this.find(key, keys.call(b)) : has.call(b, key) && [key];
+        if (!found) return false;
+        other = get.call(b, found[0]);
+      }
+      if (!this.values(value, other, true)) return false;
+    }
+    return true;
+  }
+  /** The first that is equal to it, in a list. */
+  find(key, others) {
+    for (const other of others) if (this.values(key, other, true)) return [other];
+  }
+
+  errors(a, b) {
+    const { nameOf } = require("./printedErrors");
+    if (ERRORS.some(C => a instanceof C !== b instanceof C)) return false;
+    if (nameOf(a) !== nameOf(b) || messageOf(a) !== messageOf(b)) return false;
+    if ((this.isStrict && "cause" in a !== "cause" in b) || !this.values(a.cause, b.cause)) return false;
+    return this.properties(a, withInherited(a), b, withInherited(b), true);
+  }
+  records(a, b) {
+    const [keys, others] = [ownKeys(a), ownKeys(b)];
+    if (!this.isOfNode) {
+      // Bun then compares the names of their classes.
+      const mayDiffer =
+        $prelude.prototypeOf(a) !== $prelude.prototypeOf(b) ||
+        $isObject(ownData(a, "constructor")) ||
+        $isObject(ownData(b, "constructor"));
+      if (this.isStrict && mayDiffer) return;
+      // Whether it looks at these depends on how JavaScriptCore has laid out the objects.
+      if (inheritsKeys(a, keys) || inheritsKeys(b, others)) return;
+    }
+    return this.properties(a, keys, b, others);
+  }
+  properties(a, keys, b, others, areErrors) {
+    if (this.isStrict && keys.length !== others.length) return false;
+    let i = 0;
+    for (; i < keys.length && keys[i] === others[i]; i++)
+      if (!(areErrors && keys[i] === "stack") && !this.values(a[keys[i]], b[keys[i]])) return false;
+    if (i === keys.length && i === others.length) return true;
+    const unpaired = new Set(others.slice(i));
+    for (; i < keys.length; i++) {
+      const key = keys[i];
+      if (!unpaired.delete(key)) {
+        if (!this.unpaired(a, b, key, areErrors)) return false;
+      } else if (!(areErrors && key === "stack") && !this.values(a[key], b[key])) return false;
+    }
+    return [...unpaired].every(key => this.unpaired(a, b, key, areErrors, true));
+  }
+  /** For a key that only one of them lists. */
+  unpaired(a, b, key, areErrors, isOfSecond) {
+    if (this.isStrict) return false;
+    const value = areErrors && key === "stack" ? undefined : (isOfSecond ? b : a)[key];
+    if (value === undefined) return true;
+    if (!areErrors || key === "__proto__" || !(key in (isOfSecond ? a : b))) return false;
+    return isOfSecond ? this.values(a[key], value) : this.values(value, b[key]);
+  }
+}
+
+const inEngine = (key, ...args) => $prelude.engine("read", $inEngine(key), undefined, ...args);
+$provide("Bun.deepEquals", function deepEquals(...args) {
+  const [a, b, isStrict = false] = args;
+  if (args.length < 2 || typeof isStrict !== "boolean") return inEngine("Bun.deepEquals", ...args);
+  return new Comparison(isStrict, false, (a, b) => inEngine("Bun.deepEquals", a, b, isStrict)).whole(a, b);
+});
+
+const isEqualInEngine = $engineFunction("NodeUtilTypesModule.cpp:jsFunctionIsDeepStrictEqual");
+function isDeepStrictEqual(a, b, skipsPrototypes) {
+  return skipsPrototypes ? isEqualInEngine(a, b, true) : new Comparison(true, true, isEqualInEngine).whole(a, b);
+}
+$provide("NodeUtilTypesModule.cpp:jsFunctionIsDeepStrictEqual", isDeepStrictEqual);
+
+module.exports = { isDeepStrictEqual };

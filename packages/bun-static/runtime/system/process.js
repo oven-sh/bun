@@ -1,5 +1,7 @@
 // The events of the process, and its end. Once the engine leads, it has a listener of its own for each event that has one here.
 
+// The program may have replaced the global variable.
+const process = $prelude.process();
 const hooks = $prelude.hooks;
 const SIGNALS = Object.setPrototypeOf($data.signalNumbers, null);
 /** Each list is replaced rather than changed. */
@@ -191,32 +193,29 @@ function whileHandling(...args) {
     isHandling = false;
   }
 }
-function textOf(error) {
-  try {
-    if (!(error instanceof Error)) return `error: ${$isObject(error) ? JSON.stringify(error) : String(error)}`;
-    const frames = /\n    at [^]*/.exec(error.stack)?.[0].replaceAll(" (native:", " (") ?? "";
-    return `${error.name === "Error" ? "error" : error.name}: ${error.message}${frames}`;
-  } catch {
-    return "error: uncaught exception";
-  }
-}
+const printReport = error => $prelude.printError(require("./printedErrors").reportOf(error));
+const endAsFailed = () => (emitExit((process.exitCode = 1)), reallyExit(process.exitCode));
+const outlasts = error =>
+  !isExiting && $prelude.outlastsError(endAsFailed) && (printReport(error), (process.exitCode = 1));
 function fail(error, code, goesOn) {
-  $prelude.printError(`${textOf(error)}\n`);
+  printReport(error);
   if (isExitCalled && code === 1) return void (process.exitCode = code);
   const end = () => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));
   goesOn && !isExiting ? $prelude.soon(end) : end();
 }
 function uncaught(error, origin = "uncaughtException", goesOn) {
   if (isHandling) return fail(error, 7);
+  if (typeof process._fatalException !== "function") reallyExit(6);
   if (forwarders && $leaveToEngine("process.hasUncaughtExceptionCaptureCallback")) return $prelude.report(error);
   whileHandling("uncaughtExceptionMonitor", error, origin);
-  if (!whileHandling("uncaughtException", error, origin)) fail(error, 1, goesOn);
+  if (whileHandling("uncaughtException", error, origin)) return;
+  if (origin !== "uncaughtException" || !outlasts(error)) fail(error, 1, goesOn);
 }
 hooks.hearsRejections = () => events.has("unhandledRejection");
 hooks.handled = promise => void emit("rejectionHandled", promise);
 hooks.rejected = (reason, promise) => {
-  if (emit("unhandledRejection", reason, promise)) return;
-  ($prelude.printError(textOf(reason) + "\n"), emitExit((process.exitCode = 1)), reallyExit(process.exitCode));
+  if (emit("unhandledRejection", reason, promise) || outlasts(reason)) return;
+  (printReport(reason), endAsFailed());
 };
 
 // Warnings
@@ -234,7 +233,10 @@ $provide("process.emitWarning", function emitWarning(warning, ...rest) {
   if (typeof type !== "string") throw $ERR_INVALID_ARG_TYPE("type", "string", type);
   if (code !== undefined && typeof code !== "string") throw $ERR_INVALID_ARG_TYPE("code", "string", code);
   if (typeof warning === "string") warning = unlisted(new Error(warning || "Warning"), "name", type);
-  else if (!(warning instanceof Error)) return $leaveToEngine("process.emitWarning", warning);
+  else if (!(warning instanceof Error)) {
+    if ($isObject(warning)) return $leaveToEngine("process.emitWarning", warning);
+    throw $ERR_INVALID_ARG_TYPE("warning", "string or Error", warning);
+  }
   unlisted(unlisted(warning, "code", code), "detail", typeof detail === "string" ? detail : undefined);
   const isDeprecation = warning.name === "DeprecationWarning";
   if (isDeprecation && process.noDeprecation) return;

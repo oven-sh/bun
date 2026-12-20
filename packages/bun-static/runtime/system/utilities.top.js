@@ -24,9 +24,13 @@ function $typedArrayOf(x) {
   if (!ArrayBuffer.isView(x)) return;
   return $prelude.wordsOf(x) ?? (x instanceof DataView ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : x);
 }
-/** For the helper of TypeScript that copies a module. With no descriptor it makes a getter, so that a member of a built-in is not read until it is used. */
+/** For the helpers that copy a module. With an accessor, a member of a built-in is not read until it is used. */
 function $describeExport(module, key) {
-  return $prelude.isNative(module) && !$prelude.isHost(module)
-    ? undefined
-    : Object.getOwnPropertyDescriptor(module, key);
+  const [UNLISTED, ACCESSOR] = [1, 8];
+  const flags =
+    $isObject(module) && $prelude.isNative(module) && !$prelude.isHost(module) ? $prelude.flagsOf(module, key) : 0;
+  if (flags < 0) return;
+  if (!(flags & ACCESSOR)) return Object.getOwnPropertyDescriptor(module, key);
+  const [get, set] = [() => module[key], value => void (module[key] = value)];
+  return { get, set, enumerable: !(flags & UNLISTED), configurable: true };
 }

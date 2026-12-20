@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "StaticICU.h"
 #include "sliceAnsi.h"
 #include "stringWidth.h"
 #include "stripANSI.h"
@@ -13,12 +14,8 @@
 #include <unicode/udat.h>
 #include <unicode/udatpg.h>
 #include <unicode/ulistformatter.h>
-#include <unicode/unumberformatter.h>
 #include <unicode/ureldatefmt.h>
 #include <wtf/SIMDUTF.h>
-#include <wtf/unicode/icu/ICUHelpers.h>
-
-extern "C" void Bun__ensureICUDefaultLocale();
 
 namespace Bun::StaticTier::Natives::Utilities {
 
@@ -93,7 +90,10 @@ uint64_t Bun__StaticTier__hash(uint32_t kind, const Units&, uint64_t seed);
 int Bun__StaticTier__semverOrder(const Units&, const Units&);
 bool Bun__StaticTier__semverSatisfies(const Units&, const Units&);
 bool Bun__StaticTier__diff(uint32_t kind, const Units&, const Units&, bool ignoresCase, bool ignoresSpaces, double maxEdits, double context, const Sink&);
-bool Bun__StaticTier__parseYAML(const Units&, const Sink&);
+bool Bun__StaticTier__parseData(size_t kind, const Units&, const Sink&);
+void Bun__StaticTier__markdownToHTML(const Units&, uint32_t given, uint32_t on, const Sink&);
+bool Bun__StaticTier__isNameInJSON5(const Units&);
+bool Bun__StaticTier__globMatches(const Units& pattern, const Units& path);
 bool Bun__StaticTier__needsQuotesInYAML(const Units&);
 void Bun__StaticTier__windowsPath(uint32_t kind, const std::array<Units, 16>&, size_t count, const Sink&);
 }
@@ -129,14 +129,22 @@ static Value textDiff(uint32_t kind, StringView before, StringView after, bool i
     onThreadStack([&] { isDone = Bun__StaticTier__diff(kind, unitsOf(before), unitsOf(after), ignoresCase, ignoresSpaces, maxEdits, context, { &out }); });
     return isDone ? Value(std::move(out)) : Value();
 }
-static Value yamlTokens(std::string text)
+static Value dataTokens(size_t kind, std::string text)
 {
     List out;
     bool isDone;
-    onThreadStack([&] { isDone = text.size() <= INT32_MAX && Bun__StaticTier__parseYAML(unitsOf(text), { &out }); });
+    onThreadStack([&] { isDone = text.size() <= INT32_MAX && Bun__StaticTier__parseData(kind, unitsOf(text), { &out }); });
     return isDone ? Value(std::move(out)) : Value();
 }
 static bool yamlNeedsQuotes(StringView text) { return Bun__StaticTier__needsQuotesInYAML(unitsOf(text)); }
+static List markdownToHTML(std::string text, uint32_t given, uint32_t on)
+{
+    List out;
+    onThreadStack([&] { Bun__StaticTier__markdownToHTML(unitsOf(text), given, on, { &out }); });
+    return out;
+}
+static bool json5IsName(StringView text) { return Bun__StaticTier__isNameInJSON5(unitsOf(text)); }
+static bool globMatches(Bytes pattern, std::string path) { return Bun__StaticTier__globMatches(pattern.empty() ? Units() : Units { pattern.data(), pattern.size() }, unitsOf(path)); }
 static Value windowsPath(Arguments given)
 {
     std::array<std::string, maxArguments> texts;
@@ -150,33 +158,6 @@ static Value windowsPath(Arguments given)
 }
 
 // ICU
-
-static UErrorCode startICU()
-{
-#ifdef BUN_SYSTEM_ICU
-    [[maybe_unused]] static bool isDone = (Bun__ensureICUDefaultLocale(), true);
-#endif
-    return U_ZERO_ERROR;
-}
-// Keeps the latest objects of one kind, so that none needs a finalizer. Null on a failure.
-template<auto close> static auto* cached(const String& key, auto open)
-{
-    UErrorCode error = startICU();
-    using Kept = std::unique_ptr<std::remove_pointer_t<decltype(open(&error))>, ICUDeleter<close>>;
-    static NeverDestroyed<HashMap<String, Kept>> all;
-    if (all->size() > 32 && !all->contains(key))
-        all->remove(all->begin());
-    auto make = [&] {
-        Kept made(open(&error));
-        return U_SUCCESS(error) ? std::move(made) : nullptr;
-    };
-    return all->ensure(key, make).iterator->value.get();
-}
-static Value produced(auto f, auto... arguments)
-{
-    Vector<char16_t, 64> out;
-    return U_SUCCESS(callBufferProducingFunction(f, arguments..., out)) ? Value(String(StringImpl::create8BitIfPossible(out.span()))) : Value();
-}
 
 // Undefined if it is invalid.
 static Value icuCanonicalLocale(StringView tag)
@@ -347,7 +328,8 @@ std::span<const Native> all()
     static constexpr Native natives[] = { STATIC_NATIVE(imageRun), STATIC_NATIVE(bytesMask),
         STATIC_NATIVE(textWidth), STATIC_NATIVE(textStrip), STATIC_NATIVE(textWrap), STATIC_NATIVE(textSlice),
         STATIC_NATIVE(bytesAreText), STATIC_NATIVE(bytesOrder), STATIC_NATIVE(quickHash), STATIC_NATIVE(semverCompare), STATIC_NATIVE(textDiff),
-        STATIC_NATIVE(yamlTokens), STATIC_NATIVE(yamlNeedsQuotes), STATIC_NATIVE(windowsPath), STATIC_NATIVE(icuCanonicalLocale), STATIC_NATIVE(icuHasLocale),
+        STATIC_NATIVE(dataTokens), STATIC_NATIVE(markdownToHTML), STATIC_NATIVE(json5IsName), STATIC_NATIVE(globMatches),
+        STATIC_NATIVE(yamlNeedsQuotes), STATIC_NATIVE(windowsPath), STATIC_NATIVE(icuCanonicalLocale), STATIC_NATIVE(icuHasLocale),
         STATIC_NATIVE(icuZoneNamed), STATIC_NATIVE(icuHostZone), STATIC_NATIVE(icuZoneAt), STATIC_NATIVE(icuDatePattern), STATIC_NATIVE(icuFormatDate),
         STATIC_NATIVE(icuFormatNumber), STATIC_NATIVE(icuFormatRelative), STATIC_NATIVE(icuFormatList), STATIC_NATIVE(icuBreaks), STATIC_NATIVE(icuLowerCase) };
     return natives;

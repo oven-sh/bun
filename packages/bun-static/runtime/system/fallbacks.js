@@ -2,17 +2,32 @@
 
 const isCount = x => typeof x === "number" && x >>> 0 === x;
 const isOwnBuffer = x => !$prelude.isHost(x) && x instanceof Uint8Array && ArrayBuffer.isView(x);
+/** It may be the original of a static one, which only the engine can tell. */
+const isEngineFunction = x => typeof x === "function" && $prelude.isHost(x);
 const ENCODINGS = /^(utf-?8|utf-?16le|ucs-?2|latin1|binary|ascii|hex|base64(url)?)$/;
 
 function callBuiltin(f, self, a, b, c, d) {
   const { name } = f;
   switch (name) {
+    case "[Symbol.asyncIterator]": {
+      const { prototype } = Object.getPrototypeOf(async function* () {});
+      return f === Object.getPrototypeOf(prototype)[Symbol.asyncIterator] ? self : undefined;
+    }
     case "toLocaleString":
     case "toLocaleDateString":
     case "toLocaleTimeString":
-      if (typeof self === "number" && f === Number.prototype[name]) return require("./intl").numberInLocale(self, a, b);
+      if (
+        typeof self === "number"
+          ? f === Number.prototype[name]
+          : typeof self === "bigint" && f === BigInt.prototype[name]
+      )
+        return require("./numerals").numberInLocale(self, a, b);
       return f === Date.prototype[name] && self instanceof Date
         ? require("./intl").dateInLocale(Date.prototype.getTime.call(self), name, a, b)
+        : undefined;
+    case "localeCompare":
+      return f === String.prototype[name] && typeof self === "string" && typeof a === "string"
+        ? $optional("./collation")?.localeCompare(self, a, b, c)
         : undefined;
     case "get byteLength":
       return require("node:util/types").isSharedArrayBuffer(self) ? $prelude.sizeOfBuffer(self) : undefined;
@@ -49,6 +64,10 @@ function callBuiltin(f, self, a, b, c, d) {
         return;
       if (Reflect.ownKeys(self).length !== self.length || self.constructor !== Buffer) return;
       return `<Buffer ${self.toString("hex", 0, 50).replace(/..(?!$)/g, "$& ")}${self.length > 50 ? ` ... ${self.length - 50} more byte${self.length > 51 ? "s" : ""}` : ""}>`;
+    case "decode":
+      return $optional("./decoders")?.decodeWith(self, a, b);
+    case "anonymous":
+      return require("./urls").inspected(f, self, a, b);
     case "hexSlice":
     case "latin1Slice":
     case "utf8Slice":
@@ -57,7 +76,7 @@ function callBuiltin(f, self, a, b, c, d) {
       return Buffer.prototype.toString.call(self, name.slice(0, -"Slice".length), a, b);
   }
   if (name.endsWith("DeepStrictEqual") && f === require("node:util").isDeepStrictEqual && !c)
-    return require("./graphs").areEqual(a, b, true);
+    return require("./equality").isDeepStrictEqual(a, b);
   // Only the engine can start another thread.
   if (!$prelude.engineLeads() && Object.hasOwn(Atomics, name) && f === Atomics[name])
     return require("./memory").atomically(name, a, b, c, d);
@@ -75,6 +94,7 @@ function fillBuffer(bytes, value, from, to = bytes.length, encoding) {
   if (from === undefined) [from, to, encoding] = [0, bytes.length];
   if (!isCount(from) || !isCount(to) || to > bytes.length || !(encoding === undefined || ENCODINGS.test(encoding)))
     return;
+  if (value == null) return (Uint8Array.prototype.fill.call(bytes, 0, from, to), bytes);
   const part = (typeof value === "string" || (isOwnBuffer(value) && value.length > 0)) && Buffer.from(value, encoding);
   if (!part.length) return;
   for (let at = from; at < to; at++) bytes[at] = part[(at - from) % part.length];
@@ -122,7 +142,9 @@ function construct(C, a, b, c) {
       error: { value: a, writable: true, configurable: true },
       suppressed: { value: b, writable: true, configurable: true },
     });
+  if (C === TextDecoder) return $optional("./decoders")?.newDecoder(a, b);
   if (C === Intl.Segmenter) return require("./intl").newSegmenter(a, b);
+  if (C === Intl.Collator) return $optional("./collation")?.newCollator(a, b);
   if (C === SharedArrayBuffer && isCount(a) && a < 2 ** 28 && b === undefined && !$prelude.engineLeads())
     return $prelude.newSharedBuffer(a);
   if (C === BigInt64Array || C === BigUint64Array) return require("./memory").newBigView(C, a, b, c);
@@ -172,7 +194,7 @@ function answer(what, ...values) {
       );
     case "this method of a primitive":
       if (b === "toLowerCase") return $sys.icuLowerCase(a);
-      if (b === "toLocaleString") return require("./intl").numberInLocale(a);
+      if (b === "toLocaleString") return require("./numerals").numberInLocale(a);
       return /^toLocale\w+Case$/.test(b) && (c === "en" || c === "en-US") ? a[b.replace("Locale", "")]() : undefined;
     case "this input to a host API":
       if (a === "node:process" && b === "cwd")
@@ -191,16 +213,49 @@ function answer(what, ...values) {
   }
 }
 
-// The first two return their operands to let the request go on.
+/** One of OPERATIONS in engine.js, as open/requests.js offers them. */
+function request(operation, ...operands) {
+  const [a, b] = operands;
+  switch (operation) {
+    case "makeError":
+      return require("./wording").makeError(...operands);
+    case "load":
+      return require("./loading").refuseIfAbsent(a, "require-call");
+    case "import": {
+      const error = b === undefined && require("./loading").errorIfAbsent(a, "import-statement");
+      return error ? Promise.reject(error) : undefined;
+    }
+    case "keysOf":
+    case "has":
+      return require("./globals")[operation](b);
+  }
+}
+function refuse(error) {
+  if (error) throw error;
+}
+
+// The first three return their operands to let the request go on.
 module.exports = {
   call(operands) {
     const [f, self, a, b, c, d] = operands;
     const onCopy = Array.isArray(self) && onFrozenArray(...operands);
     if (onCopy) return onCopy[0];
     if (f === structuredClone)
-      return ((operands.length > 2 && b === undefined && require("./graphs").clone(a)) || [operands])[0];
-    return (typeof f.name === "string" ? callBuiltin(f, self, a, b, c, d) : undefined) ?? operands;
+      return ((operands.length > 2 && require("./cloning").cloneWithOptions(a, b)) || [operands])[0];
+    if (typeof f.name !== "string") return operands;
+    const result = callBuiltin(f, self, a, b, c, d);
+    if (result != null) return result;
+    const assertions = $optional("./assertions");
+    const assertion = assertions?.counterpartOf(f);
+    if (assertion && !isEngineFunction(a) && !isEngineFunction(b))
+      return assertions.callFromStandIn(assertion, self, operands.slice(2));
+    if (operands.length > 2) refuse(require("./refusals").ofCall(f, self, a, b));
+    return operands;
   },
   construct: operands => construct(operands[1], operands[2], operands[3], operands[4]) ?? operands,
-  answer,
+  request: (operation, operands) => request(operation, ...operands) ?? operands,
+  answer: (...question) => answer(...question) ?? refuse(require("./refusals").ofQuestion(...question)),
+  newMeta: () => require("./loading").newMeta(),
+  extensions: () => require("./loading").extensions(),
+  resolver: () => require("./loading").resolve,
 };

@@ -30,7 +30,7 @@ function fromBase64(_, given) {
   const text = given.replace(/[\t\n\f\r ]/g, "");
   const digits = text.length % 4 ? text : text.replace(/==?$/, "");
   if (digits.length % 4 === 1 || /[^A-Za-z\d+/]/.test(digits))
-    throw new DOMException("The string contains invalid characters.", "InvalidCharacterError");
+    throw require("./signals").thrownException("The string contains invalid characters.", "InvalidCharacterError");
   return Buffer.from(digits, "base64").toString("latin1");
 }
 const getter = (o, key) => Object.getOwnPropertyDescriptor(o, key)?.get;

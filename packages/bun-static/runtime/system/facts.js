@@ -159,7 +159,10 @@ $provide("node:os.setPriority", (first, second) => {
 $provide("node:os.cpus", () => {
   let all;
   return Array.from({ length: $sys.processFact(Fact.CPUS) }, (_, n) => {
-    const toJSON = () => (all ??= JSON.parse(JSON.stringify($leaveToEngine("node:os.cpus"))))[n];
+    const toJSON = () =>
+      (all ??= require("./processors").readProcessors() ?? JSON.parse(JSON.stringify($leaveToEngine("node:os.cpus"))))[
+        n
+      ];
     const member = key => ({
       get: () => toJSON()[key],
       set: x => void (toJSON()[key] = x),

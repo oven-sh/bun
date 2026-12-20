@@ -3,16 +3,16 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use bun_ast::{Expr, expr::Data};
-use bun_collections::{HashMap, VecExt};
+use bun_core::WTFStringImplStruct;
 use bun_core::strings::CodeUnits;
-use bun_core::{StackCheck, WTFStringImplStruct};
 use bun_jsc::webcore::static_url;
 use bun_node_path as path;
-use bun_parsers::yaml::{CyclicAliases, YAML, YamlParseError};
 use bun_semver::{SlicedString, Version, query};
 use bun_text_diff::patch;
 use bun_text_diff::tokens::{Edit, Ignore, Split, diff_text_ignoring};
+
+#[path = "static_tier_formats.rs"]
+mod formats;
 
 /// Bytes or UTF-16, which outlive the call.
 #[repr(C)]
@@ -166,94 +166,19 @@ extern "C" fn Bun__StaticTier__diff(
     true
 }
 
-/// As in `formats.js`. An operand follows each.
-enum Token {
-    Error,
-    Constant,
-    Scalar,
-    Alias,
-    Sequence,
-    Mapping,
-}
-
-fn write_yaml(
-    expr: Expr,
-    seen: &mut HashMap<usize, usize>,
-    stack: &StackCheck,
-    out: &Sink,
-) -> Option<()> {
-    stack.is_safe_to_recurse().then_some(())?;
-    let address = match expr.data {
-        Data::EArray(list) => list.as_ptr().addr(),
-        Data::EObject(object) => object.as_ptr().addr(),
-        _ => 0,
-    };
-    if let Some(&position) = seen.get(&address) {
-        out.numbers(&[Token::Alias as usize, position]);
-        return Some(());
-    }
-    if address != 0 {
-        seen.put(address, seen.len());
-    }
-    match expr.data {
-        Data::ENull(_) => out.numbers(&[Token::Constant as usize, 2]),
-        Data::EBoolean(x) => out.numbers(&[Token::Constant as usize, x.value.into()]),
-        Data::ENumber(x) => {
-            out.numbers(&[Token::Scalar as usize]);
-            (out.number)(out.list, x.value());
-        }
-        Data::EString(x) if x.next.is_none() => {
-            out.numbers(&[Token::Scalar as usize]);
-            if x.is_utf8() {
-                // An escape can make a lone surrogate.
-                bun_core::strings::is_valid_utf8(&x.data).then(|| out.text(x.data.slice()))?;
-            } else {
-                out.text(&x.code_units());
-            }
-        }
-        Data::EArray(list) => {
-            out.numbers(&[Token::Sequence as usize, list.slice().len()]);
-            for &item in list.slice() {
-                write_yaml(item, seen, stack, out)?;
-            }
-        }
-        Data::EObject(object) => {
-            out.numbers(&[Token::Mapping as usize, object.properties.slice().len()]);
-            for property in object.properties.slice() {
-                write_yaml(property.key?, seen, stack, out)?;
-                write_yaml(property.value?, seen, stack, out)?;
-            }
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
-/// False leaves the text to the engine.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__StaticTier__parseYAML(text: &Units, out: &Sink) -> bool {
-    let arena = bun_alloc::Arena::default();
-    let mut allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let _scope = allocator.enter();
-    let mut log = bun_ast::Log::init();
-    let source = bun_ast::Source::init_path_string(&b"input.yaml"[..], text.bytes());
-    match YAML::parse(&source, &log, &arena, CyclicAliases::Allow) {
-        Ok(root) => write_yaml(root, &mut HashMap::default(), &StackCheck::init(), out).is_some(),
-        Err(YamlParseError::SyntaxError) if !log.msgs.is_empty() => {
-            out.numbers(&[Token::Error as usize]);
-            out.text::<u8>(&log.msgs.get_mut()[0].data.text);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__needsQuotesInYAML(text: &Units) -> bool {
     crate::api::yaml_object::string_needs_quotes(&match text.units() {
         CodeUnits::U8(text) => bun_core::String::clone_latin1(text),
         CodeUnits::U16(text) => bun_core::String::clone_utf16(text),
     })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__globMatches(pattern: &Units, path: &Units) -> bool {
+    use bun_glob::matcher::{Shape, match_prepared};
+    let (pattern, dots) = (pattern.bytes(), bun_glob::Dots::Match);
+    match_prepared::<false>(pattern, &Shape::of(pattern), path.bytes(), dots).matches()
 }
 
 /// The kinds are in `paths.js`, and 0 is the POSIX `basename`.

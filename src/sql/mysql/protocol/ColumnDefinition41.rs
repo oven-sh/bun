@@ -13,7 +13,7 @@ pub struct ColumnDefinition41 {
     pub table: SmallVec<[u8; 16]>,
     /// A copy of the name on the wire, which `name_or_index` is made from.
     name: Option<SmallVec<[u8; 16]>>,
-    pub character_set: u16,
+    character_set: u16,
     pub column_length: u32,
     pub column_type: FieldType,
     pub flags: ColumnFlags,
@@ -104,16 +104,17 @@ fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
 }
 
 /// The id of the `binary` pseudo character set.
-pub const BINARY_CHARSET: u16 = 63;
+const BINARY_CHARSET: u16 = 63;
 
 impl ColumnDefinition41 {
-    /// Whether a string or blob value of this column is bytes, not text. The
-    /// character set decides, as in `is_binary_field()` of the `mysql` client.
-    /// `ColumnFlags::BINARY` does not: a text column with a `_bin` collation
-    /// has it, and StarRocks sends no flags at all.
+    /// Whether a string or blob value of this column is bytes, not text.
+    /// `ColumnFlags::BINARY` does not say: a text column with a `_bin`
+    /// collation has it, and StarRocks sends no flags at all.
     ///
     /// Numeric, temporal, JSON and DECIMAL columns also have this character
-    /// set, so only the decoder arms for string and blob types ask.
+    /// set, so only the decoder arms for string and blob types ask. This is
+    /// `is_binary_field()` of the `mysql` client: the character set for a
+    /// list of types, and never the flag.
     #[inline]
     pub fn has_binary_charset(&self) -> bool {
         self.character_set == BINARY_CHARSET

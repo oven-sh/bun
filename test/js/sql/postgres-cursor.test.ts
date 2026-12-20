@@ -1,5 +1,5 @@
 // query.cursor() on PostgreSQL: a portal that is read one Execute at a time. See sql-cursor.test.ts for what every
-// adapter does. The first tests are the cursor tests of the `postgres` package, under their names.
+// adapter does. The tests with capitalized names, and "concurrent cursors", are those of the `postgres` package.
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
 import { describeWithContainer } from "harness";
@@ -172,6 +172,21 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
       const order: number[] = [];
       for await (const x of sql`select * from generate_series(1,20)`.cursor(rows)) order.push(x.length);
       expect(order.join(",")).toBe(sizes);
+    });
+
+    test.each([
+      ["concurrent cursors", 1],
+      ["concurrent cursors multiple connections", 2],
+    ])("%s", async (_, max) => {
+      await using sql = await connect({ ...options, max });
+      const xs: number[] = [];
+      await Promise.all(
+        Array.from({ length: 7 }, (_, i) =>
+          sql`select ${i}::int as a, generate_series(1, 2) as x`.cursor(([x]) => void xs.push(x.a + x.x)),
+        ),
+      );
+      // One connection runs them one after the other.
+      expect((max === 1 ? xs : xs.sort()).join("")).toBe("12233445566778");
     });
 
     test("after a break at the first row of a large result, the same backend runs the next query", async () => {

@@ -97,37 +97,40 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             harmless > linked
         };
         let is_hidden = !has_only_harmless(false);
-        let require_hidden_from =
-            if !is_hidden || !self.options.bundle || self.reassignments.assigns_module_require {
-                Loc::EMPTY
-            } else if has_only_harmless(true) {
-                Loc { start: i32::MAX }
-            } else {
-                let keeps_module = |stmt: &&Stmt| match stmt.data {
-                    StmtData::SLocal(local) => local.decls.iter().all(|it| match it.binding.data {
-                        BData::BIdentifier(id) if is_module(id.r#ref) => {
-                            (it.value).is_none_or(|value| self.evaluates_to_module(value, true))
-                        }
-                        BData::BIdentifier(_) => true,
-                        _ => false,
-                    }),
-                    StmtData::SExpr(_)
-                    | StmtData::SFunction(_)
-                    | StmtData::SClass(_)
-                    | StmtData::SComment(_)
-                    | StmtData::SDirective(_)
-                    | StmtData::SEmpty(_) => true,
+        let require_hidden_from = if !is_hidden || self.reassignments.assigns_module_require {
+            Loc::EMPTY
+        } else if has_only_harmless(true) {
+            Loc { start: i32::MAX }
+        } else {
+            let keeps_module = |stmt: &&Stmt| match stmt.data {
+                StmtData::SLocal(local) => local.decls.iter().all(|it| match it.binding.data {
+                    BData::BIdentifier(id) if is_module(id.r#ref) => {
+                        (it.value).is_none_or(|value| self.evaluates_to_module(value, true))
+                    }
+                    BData::BIdentifier(_) => true,
                     _ => false,
-                };
-                let end = stmts.iter().take_while(keeps_module).count();
-                stmts.get(end).map_or(Loc::EMPTY, |it| it.loc)
+                }),
+                StmtData::SExpr(_)
+                | StmtData::SFunction(_)
+                | StmtData::SClass(_)
+                | StmtData::SComment(_)
+                | StmtData::SDirective(_)
+                | StmtData::SEmpty(_) => true,
+                _ => false,
             };
+            let end = stmts.iter().take_while(keeps_module).count();
+            stmts.get(end).map_or(Loc::EMPTY, |it| it.loc)
+        };
         self.is_module_hidden = is_hidden;
         self.module_require_hidden_from = require_hidden_from;
     }
 
     /// Whether the `module.require` at this place is not that of the CommonJS wrapper, or may not be.
     pub(crate) fn is_module_require_hidden(&self, loc: Loc) -> bool {
+        // Where the file runs, `module` has a `require`, and the file can have set another one.
+        if !self.options.bundle {
+            return self.is_module_initialized;
+        }
         let end = self.module_require_hidden_from.start;
         // "module.require('x'); var module = {}"
         let runs_before = loc.start < end

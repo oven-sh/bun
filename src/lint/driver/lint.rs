@@ -59,6 +59,8 @@ pub(crate) struct Context<'c, 'm> {
     pub(crate) js_plugins: &'c Host<'c>,
     /// Rules that comments turn on but that didn't run, because their plugins aren't loaded.
     pub(crate) skipped_in_comments: &'c Guarded<Vec<Box<[u8]>>>,
+    /// The configs of the files whose rules that need types would run if types were turned on.
+    pub(crate) types_are_off: &'c Guarded<Vec<Arc<ResolvedConfig>>>,
     /// Files that the type checker didn't check in full.
     pub(crate) not_type_checked: &'c Guarded<Vec<crate::typed::NotTypeChecked>>,
     /// Programs whose config file has no `include`, with native paths. See `typed::is_out_of_proportion`.
@@ -875,6 +877,7 @@ impl Context<'_, '_> {
                 config: Arc::clone(config),
                 has_source: !is_fixed && counts.errors + counts.warnings > 0,
                 run_keys: result.run_keys,
+                without_types: result.without_types,
             }),
             deprecated: None,
         }

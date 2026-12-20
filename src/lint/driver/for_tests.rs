@@ -85,6 +85,7 @@ impl Host for Tester<'_> {
             atoms: &Interner::new_in(&names),
             memory: &names,
             skipped_in_comments: &bun_threading::Guarded::new(Vec::new()),
+            types_are_off: &bun_threading::Guarded::new(Vec::new()),
             not_type_checked: &bun_threading::Guarded::new(Vec::new()),
             without_include: &bun_threading::Guarded::new(Vec::new()),
             broken_fixes: &bun_threading::Guarded::new(Vec::new()),

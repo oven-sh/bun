@@ -227,6 +227,7 @@ size_t heapSize();
 constexpr unsigned maxArguments = 16;
 // The number of a function is 256 times its area, plus its position.
 Value call(unsigned number, Arguments);
+std::string_view nameOf(unsigned number);
 void describe();
 
 // The static event loop as a guest of the engine's. Times are milliseconds of the monotonic clock.

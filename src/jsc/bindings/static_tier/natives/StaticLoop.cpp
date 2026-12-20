@@ -76,6 +76,11 @@ Value call(unsigned number, Arguments given)
     return natives[number & 255].call(given);
 }
 
+std::string_view nameOf(unsigned number)
+{
+    return areas[number >> 8]()[number & 255].name;
+}
+
 void describe()
 {
     for (unsigned area = 0; area < areas.size(); area++) {
@@ -263,8 +268,9 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     pool().running.splice(pool().running.end(), pool().waiting, place);
     auto& job = *place;
     unlockAndWake(locker);
-    List result { job[0].number };
-    result.push_back(call(job[1].as<unsigned>(), Arguments(job).subspan(2)));
+    // The number of the function is for "refuses_result".
+    List result { job[0].number, Value(), job[1].number };
+    result[1] = call(job[1].as<unsigned>(), Arguments(job).subspan(2));
     locker.lock();
     if (isComputation(job)) {
         // This thread goes on with the next.

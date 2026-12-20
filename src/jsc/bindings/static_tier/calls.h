@@ -143,6 +143,34 @@ static V part_quick_hash(V kind, V input, V seed, V is_short) {
   u64 hash = Natives::Utilities::quickHash(V_f64(kind), given, start);
   return is_true(is_short) ? i64_V(hash) : new_bigint(hash);
 }
+// Roughly what "value_of" takes. A small cell is rounded up.
+static u64 room_for(const Natives::Value& value) {
+  auto cell = [](u64 size) { return 32 + size + std::min(size, PAGE); };
+  if (auto* x = std::get_if<String>(&value.held)) return x->length() < MAX_LENGTH ? cell(x->sizeInBytes()) : HEAP_END;
+  if (auto x = value.bytes()) return cell(x->size());
+  auto* items = std::get_if<Natives::List>(&value.held);
+  u64 size = items ? cell(8 * items->size()) : 0;
+  if (items) for (auto& item : *items) size += room_for(item);
+  return size;
+}
+// Hardly any list takes three quarters of the heap.
+INLINE B may_lack_room(const Natives::Value& value) {
+  if (std::holds_alternative<double>(value.held)) return false;
+  auto* text = std::get_if<String>(&value.held);
+  return text ? text->length() > 1 << 19 : 4 * page_top > 3 * FIRST_PAGE + PAGE_LIMIT;
+}
+// A large result is only refused where that leaves nothing half done, as it would on a connection. Returns whether to throw.
+OUTLINE B refuses_result(u32 number, Natives::Value& value) {
+  static constexpr std::string_view throwers[] = { "fileCall", "codecOneShot", "bytesCopy", "bytesFromBase64", "formPairs", "formParts", "textStrip", "textWrap", "textSlice", "dataTokens", "markdownToHTML", "escapedHTML" };
+  u64 size = room_for(value);
+  if (LIKELY(has_room(size))) return false;
+  auto name = Natives::nameOf(number);
+  if (auto* job = std::get_if<Natives::List>(&value.held); job && name == "takeJob") return refuses_result(std::get<double>((*job)[2].held), (*job)[1]), false;
+  // These may run as jobs, which cannot throw. A decoder has to be closed first.
+  if (name == "fileJob" || name == "codecWhole" || name == "decoderStep") value = -ENOMEM;
+  if (name == "subtleUse") value = String("OperationError:Out of memory"_s);
+  return std::ranges::find(throwers, name) != std::end(throwers);
+}
 // Those that give the same in every process, and keep nothing.
 static WTF::Vector<u32>* pure_natives;
 static V call_native(V number, u64 count, P values) {
@@ -166,6 +194,7 @@ static V call_native(V number, u64 count, P values) {
     Natives::Value value;
     ~Made() { if (!std::holds_alternative<double>(value.held)) std::destroy_at(&value); }
   } made { Natives::call(number, { given, count }) };
+  if (UNLIKELY(may_lack_room(made.value)) && refuses_result(number, made.value)) return std::destroy_n(given, count), too_long();
   V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : value_or_number(made.value);
   return std::destroy_n(given, count), result;
 }

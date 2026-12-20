@@ -3,6 +3,7 @@
 const { tokenFor } = require("./compression");
 const realBinding = name => $engineNative(`node_zlib_binding.bind.ts:${name}`);
 const [DEFLATE, GZIP, DEFLATE_RAW, BROTLI_ENCODE, ZSTD_ENCODE] = [1, 3, 5, 9, 10];
+const ENOMEM = -12;
 const NO_MEMORY = ["Out of memory", -4, "Z_MEM_ERROR"];
 
 class Handle {
@@ -120,14 +121,15 @@ class Handle {
       !isHuge && $sys.codecWhole(this.#id, typeof input === "string" ? Buffer.from(input) : $steadyBytes(input), most);
     this.#release();
     this.#context = undefined;
-    if (result && result[0].length <= most) return result[0];
+    if (typeof result === "object" && result[0].length <= most) return result[0];
   }
   writeAll(input, limit, callback) {
     if ($hugeBytes(input)) return false;
     const bytes = $steadyBytes(input);
     const isQuick = bytes.length <= this.#quickLength;
     const most = Math.min(limit, isQuick ? 2 ** 20 : Infinity);
-    const use = result => callback.call(this, result?.[0], bytes.length - result?.[1]);
+    const use = result =>
+      result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
     return (
       this.#answer(use, isQuick, isQuick && $sys.codecWhole(this.#id, bytes, most), $sys.codecWhole, bytes, most),
       true

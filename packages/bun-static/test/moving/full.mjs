@@ -1,6 +1,7 @@
 // Each case runs in a process of its own. Without an argument, this lists them.
 import assert from "node:assert";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
@@ -122,6 +123,7 @@ const cases = {
       () => bytes.toString("base64"),
       () => bytes.toBase64(),
       () => new StringDecoder("hex").write(bytes),
+      () => Bun.escapeHTML('"'.repeat(90 * MB)),
     );
   },
   "results without room"() {
@@ -208,6 +210,26 @@ const cases = {
     for await (const chunk of zlib.createGunzip().end(gzip)) size += chunk.length;
     assert.equal(size, 4 * MB);
     assert.equal((await new Response(ReadableStream.from(Array(20).fill(Buffer.from("a")))).text()).length, 20);
+  },
+  async "results of native functions without room"() {
+    const bytes = Buffer.alloc(96 * MB, "a");
+    const [gzip, zstd] = [Bun.gzipSync(bytes), Bun.zstdCompressSync(bytes)];
+    (fs.writeFileSync("large", ""), fs.truncateSync("large", bytes.length));
+    const decoder = new TextDecoder("shift_jis");
+    leave(32);
+    refuses(
+      () => fs.readFileSync("large"),
+      () => fs.readFileSync("large", "utf8"),
+      () => Bun.gunzipSync(gzip),
+      () => Bun.spawnSync(["cat", "large"]),
+      () => decoder.decode(bytes),
+    );
+    assert.equal(decoder.decode(bytes.subarray(-2)), "aa");
+    await assert.rejects(Bun.zstdDecompress(zstd), RangeError);
+    await assert.rejects(fs.promises.readFile("large"), { code: "ENOMEM" });
+    await assert.rejects(Bun.file("large").bytes(), { code: "ENOMEM" });
+    ballast.fill(null);
+    assert.equal((await fs.promises.readFile("large")).length, bytes.length);
   },
   async "a body without end"() {
     leave(128);

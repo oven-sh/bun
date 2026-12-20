@@ -3,6 +3,7 @@
 const [INFLATE, GZIP, GUNZIP, DEFLATE_RAW, INFLATE_RAW, BROTLI_DECODE, ZSTD_ENCODE, ZSTD_DECODE] = [
   2, 3, 4, 5, 6, 8, 10, 11,
 ];
+const ENOMEM = -12;
 const NOTHING = Buffer.alloc(0);
 const zlibParameters = (level = -1, memLevel = 8, strategy = 0) => new Int32Array([15, level, memLevel, strategy]);
 const openDecoder = mode => $sys.codecOpen(mode, mode < BROTLI_DECODE && zlibParameters(), -1);
@@ -99,6 +100,7 @@ function atOnce(name, mode) {
     if (!id) return $inEngine(`Bun.${name}`)(data, ...rest);
     const finish = result => {
       $sys.codecClose(id);
+      if (result === ENOMEM) throw new RangeError("Out of memory");
       if (!result) return $inEngine(`Bun.${name}`)(data, ...rest);
       return mode < BROTLI_DECODE ? new Uint8Array(result[0].buffer) : result[0];
     };
@@ -108,7 +110,7 @@ function atOnce(name, mode) {
       if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(resolve, $sys.codecWhole(id, input, 2 ** 28));
       else
         require("./loop").inThread(
-          x => resolve(typeof x === "number" ? undefined : x),
+          x => resolve(typeof x === "number" && x !== ENOMEM ? undefined : x),
           $sys.codecWhole,
           id,
           input,

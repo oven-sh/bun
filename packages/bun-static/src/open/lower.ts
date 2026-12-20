@@ -38,6 +38,16 @@ export const [CALLEE, RECEIVER, TARGET] = [-3, -2, -1];
 const isInCompiledModule = (n?: Node): boolean =>
   !!n && (n.id?.name?.startsWith("__compiled_") || isInCompiledModule(n.parent));
 export const usesTarget = (fn: Fn) => !!implicitVar(fn, "%target")?.refs.some(r => r.node.type === "MetaProperty");
+/** These members of `import.meta` need no object. */
+export const constantsOfMeta = (script: string): Record<string, unknown> => ({
+  main: true,
+  url: `file://${encodeURI(script)}`,
+  path: script,
+  filename: script,
+  dir: script.slice(0, script.lastIndexOf("/")),
+  dirname: script.slice(0, script.lastIndexOf("/")),
+  file: script.slice(script.lastIndexOf("/") + 1),
+});
 export const isMethod = ({ parent: p, start }: Node) =>
   p?.value?.start === start && (p.type === "MethodDefinition" || p.method || p.kind === "get" || p.kind === "set");
 export const isConstructor = ({ node, classNode }: Fn) =>
@@ -820,16 +830,7 @@ export class OpenLowering extends Lowering {
     switch (n.type) {
       case "MemberExpression": {
         if (n.object.meta?.name !== "import" || n.computed) break;
-        const { script } = this.snapshot;
-        const known: Record<string, unknown> = {
-          main: true,
-          url: `file://${encodeURI(script)}`,
-          path: script,
-          filename: script,
-          dir: script.slice(0, script.lastIndexOf("/")),
-          dirname: script.slice(0, script.lastIndexOf("/")),
-          file: script.slice(script.lastIndexOf("/") + 1),
-        };
+        const known = constantsOfMeta(this.snapshot.script);
         if (Object.hasOwn(known, n.property.name)) return this.const(known[n.property.name]);
         break;
       }

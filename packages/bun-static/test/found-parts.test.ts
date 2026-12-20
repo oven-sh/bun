@@ -39,11 +39,15 @@ for (const [name, flags, profiles] of BUILDS)
     900_000,
   );
 
-test.concurrent.skipIf(!hasTier)(
-  "an await at the top level does not compile the prelude twice",
-  async () => {
+test.concurrent.skipIf(!hasTier).each([
+  ["an await at the top level", "const count = await process.argv.length; console.log(count);"],
+  ["deleting a stack", "const error = new Error(); delete error.stack; console.log(error.stack);"],
+  ["import.meta", "console.log(typeof import.meta[process.argv[2]]);"],
+])(
+  "%s does not compile the prelude twice",
+  async (_, program) => {
     using directory = scratch();
-    await Bun.write(directory.file("main.js"), "const count = await process.argv.length; console.log(count);");
+    await Bun.write(directory.file("main.js"), program);
     const cli = [process.execPath, join(import.meta.dir, "../cli.ts"), directory.file("main.js")];
     const { code, errors } = await run([...cli, "-o", directory.file("exe"), ...PARTS], { BUN_STATIC_STATS: "1" }, 600);
     expect([errors.match(/ran the prelude|starts again.*/g), code]).toEqual([["ran the prelude"], 0]);

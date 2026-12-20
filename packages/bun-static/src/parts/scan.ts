@@ -2,6 +2,7 @@
 
 import { isBuiltin } from "node:module";
 import { isMostlyStatic } from "../library";
+import { constantsOfMeta } from "../open/lower";
 import { statementsOf } from "../parse";
 import {
   boundNames,
@@ -141,10 +142,13 @@ export function scan(source: string, from: number, to: number, impostors: string
         return void (n.bigint && values.add(`${n.value}n`));
       case "UnaryExpression":
         if (n.argument.bigint) values.add(`${-n.argument.value}n`);
+        if (n.operator === "delete" && (n.argument.expression ?? n.argument).property?.name === "stack")
+          values.add("ownStack");
         break;
       case "ThisExpression":
         return void (usesThis = true);
       case "MetaProperty":
+        if (n.meta.name === "import") values.add("importMeta");
         return void (isGeneral = true);
       case "AssignmentExpression":
       case "UpdateExpression":
@@ -161,6 +165,8 @@ export function scan(source: string, from: number, to: number, impostors: string
       case "MemberExpression":
         // Its constructor may then run into a setter. See pure.ts for the name.
         if (n.property.name === "prototype") assigned.add(`${n.object.name}()`);
+        if (!n.computed && n.object.meta?.name === "import" && Object.hasOwn(constantsOfMeta(""), n.property.name))
+          return void (isGeneral = true);
         if (!n.computed) return visit(n.object, isTopLevel);
         break;
       case "VariableDeclaration":

@@ -67,12 +67,32 @@ function describedOnce(prefix, plugin) {
   const packageOf = module => /.*[\\/]node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)/.exec(module)?.[1];
   const name = objectId(plugin)?.replace(/(?<=.)@[^@]*$/, "") ?? packageOf(locateDeep(plugin)?.module);
   const [usual, ...native] = Object.hasOwn(builtIn, prefix) ? builtIn[prefix] : [];
-  const isReplaced = !usual || usual === name;
+  const isReplaced = (!usual || usual === name) && reproduces(usual, installedVersion(prefix, plugin));
   return describe(prefix, plugin, it => configured.has(`${prefix}/${it}`) && !(isReplaced && native.includes(it)));
 }
 
 // By prefix: the package, if it has to be that one, and those of its rules that are built in.
-const builtIn = JSON.parse(argument || "{}");
+const { rules: builtIn = {}, floors: givenFloors = {} } = JSON.parse(argument || "{}");
+floors = givenFloors;
+// By plugin: `versionOf` its package.
+const versions = new Map();
+// The version of the package that `plugin` is in, if what is built in under `prefix` stands for that package from a version on.
+// `undefined` otherwise, and no file is read.
+function installedVersion(prefix, plugin) {
+  const usual = Object.hasOwn(builtIn, prefix) ? builtIn[prefix][0] : null;
+  if (!usual || !Object.hasOwn(floors, usual)) return undefined;
+  if (!versions.has(plugin)) {
+    const found = locateDeep(plugin);
+    // What a module of another package has made of the plugin for its `import *`, as `eslint-config-next` has of
+    // `eslint-plugin-jsx-a11y`, is found in that package. It has the plugin as `default`.
+    const inner = locate(look(() => plugin.default));
+    const modules = [inner, found].map(it => it?.module).filter(it => it !== undefined);
+    let version;
+    for (const module of new Set(modules)) version ??= versionOf(module, usual);
+    versions.set(plugin, version);
+  }
+  return versions.get(plugin);
+}
 // The rules that have a setting somewhere.
 const configured = new Set();
 function noteRules(object, depth = 0) {
@@ -208,6 +228,7 @@ function serializeConfigObject(given, index) {
           else: { config: path, index },
           twin: twinOf(prefix, plugin) || undefined,
           described: describedOnce(prefix, plugin),
+          version: installedVersion(prefix, plugin),
         },
       ]),
     );

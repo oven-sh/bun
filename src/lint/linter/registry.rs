@@ -342,7 +342,7 @@ impl Registry {
         // `usedDeprecatedRules` is built from the table, so every deprecated rule needs an entry there.
         debug_assert!(
             (rules.iter().map(|it| it.meta))
-                .filter(|it| it.is_deprecated && !it.follows_oxlint)
+                .filter(|it| it.is_deprecated && !it.is_only_oxlints())
                 .all(|it| deprecated_rule(&super::RuleId::Known(it).to_vec()).is_some())
         );
         let typescript_rules = (rules.iter()).filter(|it| it.meta.plugin == Plugin::TypeScript);
@@ -389,7 +389,17 @@ impl Registry {
             }
     }
 
-    /// JSON: `{ prefix: [package or null, ..names] }`, the rules for which an ESLint config never needs the package's.
+    /// `{ package: version }`: each package that the built-in rules replace [from a version on](Plugin::floor).
+    pub fn floors(&self) -> Json {
+        let text = |it: &str| Json::String(it.as_bytes().to_vec());
+        let floors = Plugin::ALL
+            .iter()
+            .filter_map(|it| Some((it.package()?.as_bytes().to_vec(), text(it.floor()?))));
+        Json::Object(floors.collect())
+    }
+
+    /// JSON: `{ rules: { prefix: [package or null, ..names] }, floors }`, the rules for which an ESLint config never
+    /// needs the package's, and [`Registry::floors`].
     pub fn rules_that_replace_packages(&self) -> Vec<u8> {
         let text = |it: &str| Json::String(it.as_bytes().to_vec());
         let mut all: Vec<(Vec<u8>, Json)> = Vec::new();
@@ -408,7 +418,11 @@ impl Registry {
             all.push((prefix.to_vec(), Json::Array(entry)));
         }
         let mut json = Vec::new();
-        write_json(&mut json, &Json::Object(all));
+        let argument = vec![
+            (b"rules".to_vec(), Json::Object(all)),
+            (b"floors".to_vec(), self.floors()),
+        ];
+        write_json(&mut json, &Json::Object(argument));
         json
     }
 
@@ -490,7 +504,7 @@ impl Registry {
             Plugin::React if prefers_typescript => self.get(Plugin::ReactHooks, name),
             _ => None,
         });
-        found.filter(|it| prefers_typescript || !it.meta.follows_oxlint)
+        found.filter(|it| prefers_typescript || !it.meta.is_only_oxlints())
     }
 
     /// Like [`Registry::find`], but looks the rule up with [`Registry::get_preferring`].
@@ -509,11 +523,11 @@ impl Registry {
 
     /// Looks up `id` when there's no ESLint or oxlint config. Finds every built-in rule under every
     /// [spelling](Plugin::spellings) of its plugin. If an ESLint plugin and oxlint both have the rule, the plugin's
-    /// version wins.
+    /// version wins. A rule that's [two ports in one](Meta::oxlint_without_eslint) counts as the plugin's.
     pub fn find_by_any_name(&self, id: &[u8]) -> Option<&'static RuleEntry> {
         let (prefix, name) = parse_rule_id(id);
         let found = Plugin::spelled(prefix).filter_map(|it| self.get(it, name));
-        found.min_by_key(|it| it.meta.follows_oxlint)
+        found.min_by_key(|it| it.meta.is_only_oxlints())
     }
 
     /// If `meta` is a core rule with a typescript-eslint version, or that version, returns both (core rule first).

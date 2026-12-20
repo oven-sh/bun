@@ -13,6 +13,8 @@ commits, and `licenses/` has the license of each (MIT, and Apache 2.0 for `@esli
 | eslint-plugin-import      | 2.32.0  | 41    | 2451  |
 | eslint-plugin-n           | 18.4.1  | 4     | 1530  |
 | eslint-plugin-react       | 7.37.5  | 102   | 11486 |
+| eslint-plugin-jsx-a11y    | 6.10.2  | 6     | 12211 |
+| @next/eslint-plugin-next  | 16.5.3  | 22    | 528   |
 | eslint-plugin-prettier    | 5.5.6   | 1     | 448   |
 | @eslint/json              | 2.1.1   | 6     | 332   |
 | @eslint/markdown          | 8.0.3   | 21    | 1410  |
@@ -33,13 +35,20 @@ The commits of eslint and typescript-eslint are `main`, a few commits after the 
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and
 of oxlint's port of the rule: see `extract-plugins.ts`.
 
-The suites of eslint-plugin-import, -react and -prettier are recorded with the packages as they are published, and a
-rule's suite comes into the bundle when the rule here passes all of it. Some of their cases are files of a project:
+The suites of eslint-plugin-import, -react, -jsx-a11y, -prettier and @next/eslint-plugin-next are recorded with the packages
+as they are published, and a rule's suite comes into the bundle when the rule here passes all of it. Of eslint-plugin-jsx-a11y
+only the six rules that `eslint-config-next` turns on are recorded: the others are oxlint's here. Some of their cases are files
+of a project:
 
 - `import-project/` is `tests/files` and `package.json` of eslint-plugin-import, and what of `node_modules` the rules look at.
 - `prettier-project/` has the configuration files that the cases of `prettier/prettier` are below, and a `package.json` of
   `prettier` and of `eslint-plugin-prettier`, by whose versions the rule decides whether it answers. The cases are those of the
   plugin's own tests, cases that are written here, and the inputs of Prettier's tests, as they are and formatted and then damaged.
+- `nextjs-project/` is the working directory of the cases of `nextjs/*`, whose rules read the path of the file in it. It has the
+  four projects of the plugin's tests of `no-html-link-for-pages`, which looks for their pages, and `with-route-shapes`, which is
+  written here: `--extract` it before `nextjs-project` is synced again, since `extract-plugins.ts` only copies the four. A case with a `cwd` is linted
+  from that directory of the project. A case with a `packageVersion` is recorded with that version of
+  @next/eslint-plugin-next, and is linted as in a project that has that version installed.
 - `/__project__` in a fixture (in the name of a file, an option, a setting, a message, the code) stands for the directory of its
   project. The runner puts `<--projects>/<project>` there when it reads the fixture.
 - `a/b.symlink` is the symbolic link `a/b`: what it has is where the link leads. `--extract` makes it.
@@ -48,7 +57,7 @@ rule's suite comes into the bundle when the rule here passes all of it. Some of 
 
 | directory                | cases | what                                                                                                                 |
 | ------------------------ | ----- | -------------------------------------------------------------------------------------------------------------------- |
-| `more/reviews`           | 68308 | written while the rules were compared with upstream's code line by line, and minimized from differences on real code |
+| `more/reviews`           | 69880 | written while the rules were compared with upstream's code line by line, and minimized from differences on real code |
 | `more/oxlint-tsgolint`   | 8728  | the tests that oxlint and tsgolint have for their ports of the rules. What those expect is not used                  |
 | `more/typescript-parser` | 19782 | the cases of ESLint's core rules again, parsed by `@typescript-eslint/parser`                                        |
 
@@ -72,6 +81,15 @@ Versions that were resolved at generation time and can change what is reported:
   globals 16.5.0, and for the core rules' TypeScript cases @typescript-eslint/parser 8.71.1 with typescript 6.0.3.
 - typescript-eslint checkout (from its lockfile): typescript 6.0.2, ts-api-utils 2.5.0, **@types/node 24.19.0** and
   **@types/react 18.3.31**. ESLint is the checkout above, not the 10.11.0 of the lockfile.
+- eslint-plugin-jsx-a11y 6.10.2 (from the ranges in its `package.json`): **aria-query 5.3.2**, **axobject-query 4.1.0**,
+  **jsx-ast-utils 3.3.5** and **damerau-levenshtein 1.0.8**.
+- @next/eslint-plugin-next 16.5.3: **fast-glob 3.3.1**, which its `package.json` pins, and from the ranges of that
+  **micromatch 4.0.8**, **braces 3.0.3** and **picomatch 2.3.2**. They decide what a glob in `settings.next.rootDir` finds.
+
+`bun lint` has tables and functions of these eight packages built in (`src/lint/react`), so `version.json` has their
+versions too. No file of theirs is in the bundle, so `licenses/` has none for them: they are in the `LICENSE.md` of the
+repository. After a bump of eslint-plugin-jsx-a11y, `src/lint/react/generate-aria-query.mjs` writes the tables of aria-query
+again: its first lines say how.
 
 ## Running them
 
@@ -112,12 +130,13 @@ if a configuration with them would end the run. Not where the recorded options h
 
 ## Layout
 
-- `eslint/<rule>.json`, `typescript-eslint/<rule>.json`, `react-hooks/`, `import/`, `n/`, `oxc/`, `json/`, `markdown/`: one file per rule.
+- `eslint/<rule>.json`, `typescript-eslint/<rule>.json`, `react-hooks/`, `import/`, `n/`, `jsx-a11y/`, `nextjs/` (the rules of
+  `@next/next`), `oxc/`, `json/`, `markdown/`: one file per rule.
 - `typescript-eslint-project/`: `packages/eslint-plugin/tests/fixtures`, unchanged. The type-aware cases are linted as
   files of this project. Its tsconfigs say `"types": ["node", "react"]`.
 - `node_modules/`: the declaration files of the packages that this project finds types in. 76 of the 8208 type-aware
   cases report something else without `@types/node` and `@types/react`, and one imports `@typescript-eslint/types`.
-- `import-project/`, `n-project/`: the files that the cases of `import/*` and `n/*` are next to.
+- `import-project/`, `n-project/`, `nextjs-project/`: the files that the cases of `import/*`, `n/*` and `nextjs/*` are next to.
 
 Next to the bundle, `markdown-trees.zst` has the tree that `@eslint/markdown`'s parser produces for every example in the
 CommonMark and GFM specs. `markdown-trees.mjs` writes it. `../js-parsers.test.ts` compares it with `bun lint`'s tree.
@@ -142,6 +161,8 @@ bun extract-oxlint.ts --oxc <oxc at the tag of the executable> --oxlint <oxlint>
 bun sync.ts --oxlint <directory>     # `oxlint/` of bundle.zst
 node extract-languages.ts ..         # the rules of a plugin that has its own language: usage is at the top of the file
 bun sync.ts --plugin json <fixtures> # `json/` of bundle.zst, and the same for `markdown`
+node extract-plugins.ts --out <fixtures> 'jsx-a11y/*' 'nextjs/*'   # the rules of the two that eslint-config-next turns on
+bun sync.ts --plugin jsx-a11y <fixtures>   # and the same for `nextjs` and `nextjs-project`
 bun sync.ts --file typescript-eslint/<rule>.json <file> # one file of bundle.zst, for a rule that follows another version
 ```
 

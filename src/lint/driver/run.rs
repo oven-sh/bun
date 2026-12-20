@@ -1742,8 +1742,16 @@ impl Run<'_> {
             });
             if let Some(only) = &only {
                 // See `Context::fixes_file`.
-                let is_fixable = |it: &LintMessage| it.fix.is_some() && context.should_fix(it);
-                let fixable = (results.iter()).filter(|it| it.messages.iter().any(is_fixable));
+                let has_fixable = |result: &&FileResult| {
+                    let Some(linted) = &result.linted else {
+                        return false;
+                    };
+                    let flavor = linted.config.language.flavor;
+                    let is_fixable =
+                        |it: &LintMessage| it.fix.is_some() && context.should_fix(it, flavor);
+                    result.messages.iter().any(is_fixable)
+                };
+                let fixable = results.iter().filter(has_fixable);
                 let mut partly_staged: Vec<Vec<u8>> = (fixable.map(portable))
                     .filter(|it| only.is_partly_staged(it))
                     .collect();

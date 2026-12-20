@@ -6946,6 +6946,67 @@ maybe(() => { return f; });
     expect(rules).toHaveLength(Object.keys(files).length - 1);
   });
 
+  // The jsx-a11y rules compute the value of an attribute as jsx-ast-utils does, which is a call per node. The parser
+  // reads `a.b.c`, `a()()`, `a + b + c` and `a!!` in a loop, so its limit on nesting is no limit on those, and the stack
+  // overflowed. What the parser does limit is tried at many depths, as above: a rule's frames can be the larger ones.
+  test("the jsx-a11y rules compute an attribute value that is chained or nested deeper than the stack allows", async () => {
+    const name = "eslint-plugin-jsx-a11y";
+    const files: Record<string, string> = {
+      [`node_modules/${name}/package.json`]: JSON.stringify({ name, version: "6.10.2", main: "index.js" }),
+      [`node_modules/${name}/index.js`]: `module.exports = {
+        meta: { name: "${name}", version: "6.10.2" },
+        rules: { "alt-text": { create: () => ({}) }, "aria-proptypes": { create: () => ({}) } },
+      };\n`,
+      "eslint.config.js": `module.exports = [{
+        files: ["**/*.jsx", "**/*.tsx"],
+        languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } },
+        plugins: { "jsx-a11y": require("${name}") },
+        rules: { "jsx-a11y/alt-text": "error", "jsx-a11y/aria-proptypes": "error" },
+      }];\n`,
+    };
+    // alt-text reports an `input` without `alt` whose `type` is "image", and aria-proptypes an `aria-valuenow` that is a
+    // literal and no number. Each list is: the file, the attribute, the value at a length or depth, what is reported.
+    const chains: [string, string, (length: number) => string, string][] = [
+      ["member.jsx", "type", length => `a${".b".repeat(length)}`, ""],
+      ["call.jsx", "type", length => `a${"()".repeat(length)}`, ""],
+      ["plus.jsx", "type", length => `"image"${' + ""'.repeat(length)}`, "jsx-a11y/alt-text"],
+      ["or.jsx", "type", length => `${"0 || ".repeat(length)}"image"`, "jsx-a11y/alt-text"],
+      ["non-null.tsx", "type", length => `a${"!".repeat(length)}`, ""],
+      ["non-null-member.tsx", "type", length => `a${"!.b".repeat(length)}`, ""],
+      ["as.tsx", "type", length => `a${" as any".repeat(length)}`, ""],
+    ];
+    const nested: [string, string, (depth: number) => string, string][] = [
+      ["not.jsx", "aria-valuenow", depth => `${"!".repeat(depth)}a`, "jsx-a11y/aria-proptypes"],
+      ["arrays.jsx", "aria-valuenow", depth => `${"[".repeat(depth)}${"]".repeat(depth)}`, ""],
+      ["elements.jsx", "type", depth => `${"<b>".repeat(depth)}${"</b>".repeat(depth)}`, ""],
+      ["spread.jsx", "type", depth => `${"{...".repeat(depth)}{}${"}".repeat(depth)}`, ""],
+      ["non-null-index.tsx", "type", depth => `${"a![".repeat(depth)}a${"]".repeat(depth)}`, ""],
+      ["as-non-null.tsx", "type", depth => `${"(".repeat(depth)}a${" as any)!.b".repeat(depth)}`, ""],
+    ];
+    const expected: Record<string, string> = { "eslint.config.js": "" };
+    const add = ([file, attribute, value, reported]: (typeof chains)[number], size: number) => {
+      files[`${size}-${file}`] = `export const a = <input ${attribute}={${value(size)}} />;\n`;
+      expected[`${size}-${file}`] = reported;
+    };
+    for (const chain of chains) add(chain, 100_000);
+    const least = 100;
+    for (let depth = least; depth < 45_000; depth = Math.ceil(depth * 1.07)) {
+      for (const kind of nested) add(kind, depth);
+    }
+    const { raw, exitCode } = await lintIntoFile(files, ["-f", "json"]);
+    const results: { filePath: string; messages: { ruleId: string | null }[] }[] = JSON.parse(raw);
+    const reported = Object.fromEntries(
+      results.map(it => [basename(it.filePath), it.messages.map(it => it.ruleId ?? "refused").join()]),
+    );
+    // The parser refuses what is nested too deeply for it, which the least depth is not, and no chain is.
+    const isNested = (file: string) => !file.startsWith(`${least}-`) && !file.startsWith("100000-");
+    for (const file in expected) {
+      if (reported[file] === "refused" && isNested(file)) expected[file] = "refused";
+    }
+    expect(reported).toEqual(expected);
+    expect(exitCode).toBe(1);
+  });
+
   // A fix often contains its node's text, so the size of nested nodes' fixes is quadratic in the depth, which is a
   // gigabyte here. A format that only counts the fixable problems doesn't keep any of that text.
   test("the fixes of 45,000 nested nodes are only counted, not kept in memory", async () => {
@@ -14709,6 +14770,381 @@ describe.concurrent("nativePluginRules", () => {
     );
   });
 
+  // https://github.com/oven-sh/bun/issues/51396. Of these two plugins, only the rules that eslint-config-next turns on
+  // are built in: 6 of eslint-plugin-jsx-a11y, and all 22 of @next/eslint-plugin-next. They replace eslint-plugin-jsx-a11y
+  // 6.10.2 and later, and @next/eslint-plugin-next 15.0.0 and later. An older package runs its own rules.
+  describe("eslint-plugin-jsx-a11y and @next/eslint-plugin-next", () => {
+    /**
+     * Like `standIn`, laid out like the real package: the module is in `dist`, and the version is in package.json.
+     * `under` is the directory whose `node_modules` has the package.
+     */
+    const installed = (name: string, version: string, meta: object | undefined, rules: string[], under = "") => ({
+      [`${under}node_modules/${name}/package.json`]: JSON.stringify({ name, version, main: "dist/index.js" }),
+      [`${under}node_modules/${name}/dist/index.js`]: `module.exports = {
+        ${meta === undefined ? "" : `meta: ${JSON.stringify(meta)},`}
+        rules: Object.fromEntries(${JSON.stringify(rules)}.map(rule => [rule, { create: context => ({ Program(node) { context.report({ node, message: "the package ran" }); } }) }])),
+        configs: {},
+      };\n`,
+    });
+    /** eslint-plugin-jsx-a11y exports `meta: { name, version }` since 6.9.0. */
+    const a11y = (version: string) =>
+      installed("eslint-plugin-jsx-a11y", version, { name: "eslint-plugin-jsx-a11y", version }, [
+        "alt-text",
+        "anchor-is-valid",
+      ]);
+    /** @next/eslint-plugin-next exports no `meta` before 16.0.0, and `meta: { name }` without a version since. */
+    const next = (version: string, under = "") =>
+      installed(
+        "@next/eslint-plugin-next",
+        version,
+        parseInt(version) < 16 ? undefined : { name: "@next/eslint-plugin-next" },
+        ["no-img-element"],
+        under,
+      );
+    const jsx = { ecmaFeatures: { jsx: true } };
+    const config = (...rules: string[]) => ({
+      "eslint.config.js": `module.exports = [{
+        languageOptions: { parserOptions: ${JSON.stringify(jsx)} },
+        plugins: { "jsx-a11y": require("eslint-plugin-jsx-a11y"), "@next/next": require("@next/eslint-plugin-next") },
+        rules: ${JSON.stringify(Object.fromEntries(rules.map(rule => [rule, "error"])))},
+      }];`,
+    });
+    const by = (altText: string, noImgElement: string) => ({
+      "jsx-a11y/alt-text": altText,
+      "@next/next/no-img-element": noImgElement,
+    });
+    const code = { "a.js": `export function Photo() {\n  return <img src="/a.png" />;\n}\n` };
+    const project = { ...a11y("6.10.2"), ...next("16.5.3"), ...code };
+    const files = { ...project, ...config("jsx-a11y/alt-text", "@next/next/no-img-element") };
+    const legacy = {
+      ...project,
+      ".eslintrc.json": JSON.stringify({
+        root: true,
+        parserOptions: { ecmaVersion: 2022, sourceType: "module", ...jsx },
+        plugins: ["jsx-a11y", "@next/next"],
+        rules: by("error", "error"),
+      }),
+    };
+    const kinds = [
+      ["eslint.config.js", files],
+      [".eslintrc.json", legacy],
+    ] as const;
+    /** What @next/next/no-img-element reports since 15.1.0, and what it reported before. */
+    const noImgElement = (loader: string) =>
+      `Using \`<img>\` could result in slower LCP and higher bandwidth. Consider using \`<Image />\` from \`next/image\`${loader} to automatically optimize images. This may incur additional usage or cost from your provider. See: https://nextjs.org/docs/messages/no-img-element`;
+    /** Like `whichRan`, with the notes that a run with problems prints. Only `--doctor` says that a package is too old. */
+    async function ranWithNotes(files: Record<string, string>, args: string[] = []) {
+      const { raw, stderr } = await lint(files, ["-f", "stylish", ...args, "a.js"]);
+      const problems = raw
+        .split("\n")
+        .map(line => /^ +\d+:\d+ +error +(.*?)  +(\S+)$/.exec(line))
+        .filter(it => it !== null);
+      return {
+        ran: Object.fromEntries(
+          problems.map(([, message, rule]) => [rule, message === "the package ran" ? "package" : "built in"]),
+        ),
+        notes: stderr.split("\n").filter(it => it.startsWith("note: ")),
+      };
+    }
+
+    // Same as ESLint 10.17 with the two packages.
+    test.each(kinds)(
+      "the built-in rules report the packages' messages and ranges, with %s",
+      async (_, files) => {
+        const { raw, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+        expect(JSON.parse(raw)[0].messages).toEqual([
+          {
+            ruleId: "jsx-a11y/alt-text",
+            severity: 2,
+            message:
+              "img elements must have an alt prop, either with meaningful text, or an empty string for decorative images.",
+            line: 2,
+            column: 10,
+            endLine: 2,
+            endColumn: 30,
+          },
+          {
+            ruleId: "@next/next/no-img-element",
+            severity: 2,
+            message: noImgElement(" or a custom image loader"),
+            line: 2,
+            column: 10,
+            endLine: 2,
+            endColumn: 30,
+          },
+        ]);
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    test.each([
+      ["--native-plugin-rules=jsx-a11y", {}, ["--native-plugin-rules=jsx-a11y"], by("built in", "package")],
+      ["--native-plugin-rules=@next/next", {}, ["--native-plugin-rules=@next/next"], by("package", "built in")],
+      [`["jsx-a11y"]`, bunfig(`["jsx-a11y"]`), [], by("built in", "package")],
+      [`["@next/next"]`, bunfig(`["@next/next"]`), [], by("package", "built in")],
+    ] as const)(
+      "%s",
+      async (_, more, args, expected) => {
+        expect(await whichRan({ ...files, ...more }, [...args])).toEqual(expected);
+      },
+      timeout,
+    );
+
+    test(
+      "both are built in unless the option is off",
+      async () => {
+        const [unset, flag, inBunfig] = await Promise.all([
+          whichRan(files),
+          whichRan(files, ["--no-native-plugin-rules"]),
+          whichRan({ ...files, ...bunfig("false") }),
+        ]);
+        expect({ unset, flag, inBunfig }).toEqual({
+          unset: by("built in", "built in"),
+          flag: by("package", "package"),
+          inBunfig: by("package", "package"),
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "a jsx-a11y rule that isn't built in runs from the package, next to one that is",
+      async () => {
+        const withBoth = config("jsx-a11y/alt-text", "jsx-a11y/anchor-is-valid");
+        expect(await whichRan({ ...files, ...withBoth })).toEqual({
+          "jsx-a11y/alt-text": "built in",
+          "jsx-a11y/anchor-is-valid": "package",
+        });
+      },
+      timeout,
+    );
+
+    // The version is the one in the package.json of the package that the config loaded. 15.x has no `meta` to say it,
+    // and 16.x has a `meta` without it.
+    test.each(kinds)(
+      "@next/eslint-plugin-next 15.0.0 and later is replaced, and an older one runs its own rules, with %s",
+      async (_, files) => {
+        const versions = ["16.5.3", "16.6.0-canary.1", "15.5.31", "15.0.0-canary.3", "14.2.35"];
+        const results = await Promise.all(versions.map(version => ranWithNotes({ ...files, ...next(version) })));
+        expect(Object.fromEntries(versions.map((version, at) => [version, results[at]]))).toEqual({
+          "16.5.3": { ran: by("built in", "built in"), notes: [] },
+          "16.6.0-canary.1": { ran: by("built in", "built in"), notes: [] },
+          "15.5.31": { ran: by("built in", "built in"), notes: [] },
+          "15.0.0-canary.3": {
+            ran: by("built in", "package"),
+            notes: [],
+          },
+          "14.2.35": {
+            ran: by("built in", "package"),
+            notes: [],
+          },
+        });
+      },
+      timeout,
+    );
+
+    test.each(kinds)(
+      "eslint-plugin-jsx-a11y 6.10.2 and later is replaced, and an older one runs its own rules, with %s",
+      async (_, files) => {
+        const versions = ["6.10.2", "6.10.1", "6.9.0"];
+        const results = await Promise.all(versions.map(version => ranWithNotes({ ...files, ...a11y(version) })));
+        expect(Object.fromEntries(versions.map((version, at) => [version, results[at]]))).toEqual({
+          "6.10.2": { ran: by("built in", "built in"), notes: [] },
+          "6.10.1": { ran: by("package", "built in"), notes: [] },
+          "6.9.0": { ran: by("package", "built in"), notes: [] },
+        });
+      },
+      timeout,
+    );
+
+    test.each(kinds)(
+      "a @next/next rule reports what the installed version of the package reports, with %s",
+      async (_, files) => {
+        const message = async (version: string) => {
+          const { raw } = await lint({ ...files, ...next(version) }, ["-f", "json", "a.js"]);
+          const messages: { ruleId: string; message: string }[] = JSON.parse(raw)[0].messages;
+          return messages.find(it => it.ruleId === "@next/next/no-img-element")?.message;
+        };
+        const [before, since] = await Promise.all([message("15.0.8"), message("16.5.3")]);
+        expect({ "15.0.8": before, "16.5.3": since }).toEqual({
+          "15.0.8": noImgElement(""),
+          "16.5.3": noImgElement(" or a custom image loader"),
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "the option can't make the built-in rules replace an older package, or one without a version",
+      async () => {
+        const older = { ...files, ...a11y("6.10.1"), ...next("14.2.35") };
+        const manifest = "node_modules/@next/eslint-plugin-next/package.json";
+        const [all, listed, withoutVersion] = await Promise.all([
+          whichRan(older, ["--native-plugin-rules=true"]),
+          whichRan(older, ["--native-plugin-rules=jsx-a11y,@next/next"]),
+          ranWithNotes({
+            ...files,
+            [manifest]: JSON.stringify({ name: "@next/eslint-plugin-next", main: "dist/index.js" }),
+          }),
+        ]);
+        expect({ all, listed, withoutVersion }).toEqual({
+          all: by("package", "package"),
+          listed: by("package", "package"),
+          withoutVersion: { ran: by("built in", "package"), notes: [] },
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "--plugin names a package that is replaced from the same version on",
+      async () => {
+        const withPlugin = (version: string) => {
+          const config = `module.exports = [{ languageOptions: { parserOptions: ${JSON.stringify(jsx)} } }];`;
+          const files = { ...code, ...a11y(version), "eslint.config.js": config };
+          return ranWithNotes(files, ["--plugin", "jsx-a11y", "--rule", "jsx-a11y/alt-text: error"]);
+        };
+        const [replaced, older] = await Promise.all([withPlugin("6.10.2"), withPlugin("6.10.1")]);
+        expect({ replaced, older }).toEqual({
+          replaced: { ran: { "jsx-a11y/alt-text": "built in" }, notes: [] },
+          older: {
+            ran: { "jsx-a11y/alt-text": "package" },
+            notes: [],
+          },
+        });
+      },
+      timeout,
+    );
+
+    // eslint-config-next 16 has `import * as jsxA11y from "eslint-plugin-jsx-a11y"`, and what it is compiled to makes
+    // a copy of the plugin that has the plugin as `default`. No module exports that copy.
+    test(
+      "the version of a plugin that another package has imported as a namespace is the plugin's own",
+      async () => {
+        const files = {
+          ...code,
+          "node_modules/eslint-config-next/package.json": JSON.stringify({
+            name: "eslint-config-next",
+            version: "16.5.3",
+            main: "index.js",
+          }),
+          "node_modules/eslint-config-next/index.js": `const plugin = require("eslint-plugin-jsx-a11y");
+          module.exports = [{
+            languageOptions: { parserOptions: ${JSON.stringify(jsx)} },
+            plugins: { "jsx-a11y": { __proto__: null, ...plugin, default: plugin } },
+            rules: { "jsx-a11y/alt-text": "error" },
+          }];`,
+          "eslint.config.js": `module.exports = require("eslint-config-next");`,
+        };
+        const [replaced, older] = await Promise.all([
+          ranWithNotes({ ...files, ...a11y("6.10.2") }),
+          ranWithNotes({ ...files, ...a11y("6.10.1") }),
+        ]);
+        expect({ replaced, older }).toEqual({
+          replaced: { ran: { "jsx-a11y/alt-text": "built in" }, notes: [] },
+          older: {
+            ran: { "jsx-a11y/alt-text": "package" },
+            notes: [],
+          },
+        });
+      },
+      timeout,
+    );
+
+    // eslint-config-next depends on an exact version of the plugin, so a package manager that doesn't hoist it puts it
+    // under eslint-config-next, and the project's own `node_modules` can have another version.
+    describe.each([
+      [
+        "eslint.config.js",
+        {
+          "node_modules/eslint-config-next/index.js": `module.exports = [{
+            languageOptions: { parserOptions: ${JSON.stringify(jsx)} },
+            plugins: { "@next/next": require("@next/eslint-plugin-next") },
+            rules: { "@next/next/no-img-element": "error" },
+          }];`,
+          "eslint.config.js": `module.exports = require("eslint-config-next");`,
+        },
+      ],
+      [
+        // It looks a plugin up from the file that names it, as eslint-config-next 15 and older do.
+        ".eslintrc.json",
+        {
+          "node_modules/eslint-config-next/index.js": `require("@rushstack/eslint-patch/modern-module-resolution");
+          module.exports = {
+            parserOptions: ${JSON.stringify({ ecmaVersion: 2022, sourceType: "module", ...jsx })},
+            plugins: ["@next/next"],
+            rules: { "@next/next/no-img-element": "error" },
+          };`,
+          ".eslintrc.json": JSON.stringify({ root: true, extends: "next" }),
+        },
+      ],
+    ])("with an eslint-config-next that has the plugin, for %s", (_, config) => {
+      const files = {
+        "node_modules/eslint-config-next/package.json": JSON.stringify({
+          name: "eslint-config-next",
+          version: "15.5.31",
+          main: "index.js",
+        }),
+        ...config,
+        ...code,
+      };
+      const nested = "node_modules/eslint-config-next/";
+      const noImg = (ran: string) => ({ "@next/next/no-img-element": ran });
+
+      test(
+        "the version of the plugin in the project's node_modules decides",
+        async () => {
+          const [replaced, older] = await Promise.all([
+            ranWithNotes({ ...files, ...next("15.5.31") }),
+            ranWithNotes({ ...files, ...next("14.2.35") }),
+          ]);
+          expect({ replaced, older }).toEqual({
+            replaced: { ran: noImg("built in"), notes: [] },
+            older: { ran: noImg("package"), notes: [] },
+          });
+        },
+        timeout,
+      );
+
+      test(
+        "the version of the plugin under eslint-config-next decides, whatever the project's node_modules has",
+        async () => {
+          const [replaced, older, replacedBesideOlder, olderBesideNewer] = await Promise.all([
+            ranWithNotes({ ...files, ...next("15.5.31", nested) }),
+            ranWithNotes({ ...files, ...next("14.2.35", nested) }),
+            ranWithNotes({ ...files, ...next("15.5.31", nested), ...next("14.2.35") }),
+            ranWithNotes({ ...files, ...next("14.2.35", nested), ...next("16.5.3") }),
+          ]);
+          expect({ replaced, older, replacedBesideOlder, olderBesideNewer }).toEqual({
+            replaced: { ran: noImg("built in"), notes: [] },
+            older: { ran: noImg("package"), notes: [] },
+            replacedBesideOlder: { ran: noImg("built in"), notes: [] },
+            olderBesideNewer: { ran: noImg("package"), notes: [] },
+          });
+        },
+        timeout,
+      );
+    });
+
+    // The rules are also ports of oxlint's, and stay so where no ESLint config is involved.
+    test("with an .oxlintrc.json the same rules report oxlint's messages", async () => {
+      const oxlintrc = {
+        ".oxlintrc.json": JSON.stringify({
+          plugins: ["jsx-a11y", "nextjs"],
+          categories: { correctness: "off" },
+          rules: { "jsx-a11y/alt-text": "error", "nextjs/no-img-element": "error" },
+        }),
+      };
+      const { stdout, exitCode } = await lint({ ...project, ...oxlintrc }, ["-f", "unix", "a.js"]);
+      expect(stdout.split("\n").filter(it => it.startsWith("a.js:"))).toEqual([
+        "a.js:2:10: Missing `alt` attribute. [Error/jsx-a11y(alt-text)]",
+        "a.js:2:11: Using `<img>` could result in slower LCP and higher bandwidth. [Error/next(no-img-element)]",
+      ]);
+      expect(exitCode).toBe(1);
+    });
+  });
+
   // In an .oxlintrc.json, `plugins` lists oxlint's built-in plugins, and `jsPlugins` always run in JavaScript.
   test(
     "has no effect with an .oxlintrc.json",
@@ -14831,7 +15267,7 @@ describe.concurrent("nativePluginRules", () => {
   test.each([
     [
       `["imprt"]`,
-      'Unknown plugin "imprt" in --native-plugin-rules\n  Available plugins: @typescript-eslint, react-hooks, import, n, react, prettier, json, markdown\n',
+      'Unknown plugin "imprt" in --native-plugin-rules\n  Available plugins: @typescript-eslint, react-hooks, import, n, react, jsx-a11y, @next/next, prettier, json, markdown\n',
     ],
     [`["unicorn"]`, 'Unknown plugin "unicorn" in --native-plugin-rules'],
     [`["true"]`, 'Unknown plugin "true" in --native-plugin-rules'],
@@ -14843,6 +15279,541 @@ describe.concurrent("nativePluginRules", () => {
     expect(result.exitCode).toBe(2);
   });
 });
+
+// https://github.com/oven-sh/bun/issues/51396. The conformance cases turn on one rule each, so only this sees the order
+// of the reports of several rules that start at one place.
+describe("the rules of eslint-config-next/core-web-vitals together", () => {
+  // A debug build takes seconds to start.
+  const timeout = isDebug || isASAN ? 120_000 : 10_000;
+
+  /** `configs.recommended.rules` of eslint-plugin-react 7.37.5. */
+  const reactRules = {
+    "react/display-name": 2,
+    "react/jsx-key": 2,
+    "react/jsx-no-comment-textnodes": 2,
+    "react/jsx-no-duplicate-props": 2,
+    "react/jsx-no-target-blank": 2,
+    "react/jsx-no-undef": 2,
+    "react/jsx-uses-react": 2,
+    "react/jsx-uses-vars": 2,
+    "react/no-children-prop": 2,
+    "react/no-danger-with-children": 2,
+    "react/no-deprecated": 2,
+    "react/no-direct-mutation-state": 2,
+    "react/no-find-dom-node": 2,
+    "react/no-is-mounted": 2,
+    "react/no-render-return-value": 2,
+    "react/no-string-refs": 2,
+    "react/no-unescaped-entities": 2,
+    "react/no-unknown-property": 2,
+    "react/no-unsafe": 0,
+    "react/prop-types": 2,
+    "react/react-in-jsx-scope": 2,
+    "react/require-render-return": 2,
+  };
+  /** `configs.recommended.rules` of eslint-plugin-react-hooks 7.1.1. */
+  const hooksRules = {
+    "react-hooks/rules-of-hooks": "error",
+    "react-hooks/exhaustive-deps": "warn",
+    "react-hooks/static-components": "error",
+    "react-hooks/use-memo": "error",
+    "react-hooks/preserve-manual-memoization": "error",
+    "react-hooks/incompatible-library": "warn",
+    "react-hooks/immutability": "error",
+    "react-hooks/globals": "error",
+    "react-hooks/refs": "error",
+    "react-hooks/set-state-in-effect": "error",
+    "react-hooks/error-boundaries": "error",
+    "react-hooks/purity": "error",
+    "react-hooks/set-state-in-render": "error",
+    "react-hooks/unsupported-syntax": "warn",
+    "react-hooks/config": "error",
+    "react-hooks/gating": "error",
+  };
+  /** `configs.recommended.rules` of @next/eslint-plugin-next 16.5.3. */
+  const nextRules = {
+    "@next/next/google-font-display": "warn",
+    "@next/next/google-font-preconnect": "warn",
+    "@next/next/next-script-for-ga": "warn",
+    "@next/next/no-async-client-component": "warn",
+    "@next/next/no-before-interactive-script-outside-document": "warn",
+    "@next/next/no-css-tags": "warn",
+    "@next/next/no-head-element": "warn",
+    "@next/next/no-html-link-for-pages": "warn",
+    "@next/next/no-img-element": "warn",
+    "@next/next/no-location-assign-relative-destination": "warn",
+    "@next/next/no-page-custom-font": "warn",
+    "@next/next/no-styled-jsx-in-document": "warn",
+    "@next/next/no-sync-scripts": "warn",
+    "@next/next/no-title-in-document-head": "warn",
+    "@next/next/no-typos": "warn",
+    "@next/next/no-unwanted-polyfillio": "warn",
+    "@next/next/inline-script-id": "error",
+    "@next/next/no-assign-module-variable": "error",
+    "@next/next/no-document-import-in-page": "error",
+    "@next/next/no-duplicate-head": "error",
+    "@next/next/no-head-import-in-document": "error",
+    "@next/next/no-script-component-in-head": "error",
+  };
+  const a11yRules = [
+    "alt-text",
+    "aria-props",
+    "aria-proptypes",
+    "aria-unsupported-elements",
+    "role-has-required-aria-props",
+    "role-supports-aria-props",
+  ];
+
+  /** The source of an object of rules with these names. A rule that runs reports "the package ran". */
+  const rulesNamed = (names: string[]) =>
+    `Object.fromEntries(${JSON.stringify(names)}.map(name => [name, {
+      meta: { schema: false },
+      create: context => ({ Program(node) { context.report({ node, message: "the package ran" }); } }),
+    }]))`;
+  const unprefixed = (rules: object) => Object.keys(rules).map(it => it.slice(it.lastIndexOf("/") + 1));
+  const installed = (name: string, version: string, main: string, source: string) => ({
+    [`node_modules/${name}/package.json`]: JSON.stringify({ name, version, main }),
+    [`node_modules/${name}/${main}`]: source,
+  });
+  // Each package exports what the real one does, as far as a config reads it. eslint-plugin-react and
+  // eslint-plugin-import have no `meta`, and @next/eslint-plugin-next has one without a version.
+  const packages = {
+    ...installed(
+      "eslint-plugin-react",
+      "7.37.5",
+      "index.js",
+      `module.exports = {
+        deprecatedRules: {},
+        rules: ${rulesNamed(unprefixed(reactRules))},
+        configs: { recommended: { rules: ${JSON.stringify(reactRules)} } },
+      };\n`,
+    ),
+    ...installed(
+      "eslint-plugin-react-hooks",
+      "7.1.1",
+      "index.js",
+      `module.exports = {
+        meta: { name: "eslint-plugin-react-hooks", version: "7.0.0" },
+        rules: ${rulesNamed(unprefixed(hooksRules))},
+        configs: { recommended: { rules: ${JSON.stringify(hooksRules)} } },
+      };\n`,
+    ),
+    ...installed(
+      "eslint-plugin-import",
+      "2.32.0",
+      "lib/index.js",
+      `Object.defineProperty(exports, "__esModule", { value: true });
+      exports.rules = ${rulesNamed(["no-anonymous-default-export"])};
+      exports.configs = {};
+      exports.flatConfigs = {};\n`,
+    ),
+    ...installed(
+      "eslint-plugin-jsx-a11y",
+      "6.10.2",
+      "lib/index.js",
+      `module.exports = {
+        meta: { name: "eslint-plugin-jsx-a11y", version: "6.10.2" },
+        rules: ${rulesNamed(a11yRules)},
+        configs: {},
+        flatConfigs: {},
+      };\n`,
+    ),
+    ...installed(
+      "@next/eslint-plugin-next",
+      "16.5.3",
+      "dist/index.js",
+      `Object.defineProperty(exports, "__esModule", { value: true });
+      const recommended = ${JSON.stringify(nextRules)};
+      const plugin = { meta: { name: "@next/eslint-plugin-next" }, rules: ${rulesNamed(unprefixed(nextRules))}, configs: {} };
+      Object.assign(plugin.configs, {
+        recommended: { name: "next/recommended", plugins: { "@next/next": plugin }, rules: recommended },
+        "core-web-vitals": {
+          name: "next/core-web-vitals",
+          plugins: { "@next/next": plugin },
+          rules: { ...recommended, "@next/next/no-html-link-for-pages": "error", "@next/next/no-sync-scripts": "error" },
+        },
+      });
+      exports.default = plugin;
+      exports.rules = plugin.rules;
+      exports.configs = plugin.configs;\n`,
+    ),
+    ...installed(
+      "typescript-eslint",
+      "8.76.0",
+      "dist/index.js",
+      `exports.parser = {
+        parseForESLint() {
+          throw new Error("loaded");
+        },
+        meta: { name: "typescript-eslint/parser", version: "8.76.0" },
+      };
+      exports.plugin = {
+        meta: { name: "@typescript-eslint/eslint-plugin", namespace: "@typescript-eslint", version: "8.76.0" },
+        rules: {},
+      };\n`,
+    ),
+    ...installed(
+      "globals",
+      "16.4.0",
+      "index.js",
+      `module.exports = {
+        browser: { document: false, location: false, window: false },
+        node: { module: false, process: false, require: false },
+      };\n`,
+    ),
+    ...installed("eslint-import-resolver-node", "0.3.10", "index.js", ""),
+    ...installed("eslint-import-resolver-typescript", "3.10.1", "lib/index.cjs", ""),
+    // `settings.react.version` is "detect".
+    ...installed("react", "19.2.0", "index.js", ""),
+    "node_modules/eslint-config-next/package.json": JSON.stringify({
+      name: "eslint-config-next",
+      version: "16.5.3",
+      exports: {
+        ".": "./dist/index.js",
+        "./core-web-vitals": "./dist/core-web-vitals.js",
+        "./parser": "./dist/parser.js",
+      },
+    }),
+    "node_modules/eslint-config-next/dist/parser.js": `module.exports = {
+      parseForESLint() {
+        throw new Error("loaded");
+      },
+      meta: { name: "eslint-config-next/parser", version: "16.5.3" },
+    };\n`,
+    // `dist/index.js` of 16.5.3 without what the compiler added.
+    "node_modules/eslint-config-next/dist/index.js": `const next = require("@next/eslint-plugin-next").default;
+    const react = require("eslint-plugin-react");
+    const hooks = require("eslint-plugin-react-hooks");
+    const ts = require("typescript-eslint");
+    // What the compiled \`import * as\` makes of a module.
+    const star = it => (it.__esModule ? it : { __proto__: null, ...it, default: it });
+    const imports = star(require("eslint-plugin-import"));
+    const a11y = star(require("eslint-plugin-jsx-a11y"));
+    const globals = require("globals");
+    // \`fixupPluginRules\` of \`dist/rule-context.js\`
+    const fixup = plugin => {
+      for (const rule of Object.values(plugin.rules)) {
+        const create = rule.create;
+        rule.create = function (context) {
+          return create.call(this, context);
+        };
+      }
+      return plugin;
+    };
+    module.exports = [
+      {
+        name: "next",
+        files: ["**/*.{js,jsx,mjs,ts,tsx,mts,cts}"],
+        plugins: {
+          react: fixup(react),
+          "react-hooks": hooks,
+          import: fixup(imports),
+          "jsx-a11y": a11y,
+          "@next/next": next,
+        },
+        languageOptions: {
+          parser: require("./parser"),
+          parserOptions: {
+            requireConfigFile: false,
+            sourceType: "module",
+            allowImportExportEverywhere: true,
+            babelOptions: { presets: ["next/babel"], caller: { supportsTopLevelAwait: true } },
+          },
+          globals: { ...globals.browser, ...globals.node },
+        },
+        settings: {
+          react: { version: "detect" },
+          "import/parsers": { "@typescript-eslint/parser": [".ts", ".mts", ".cts", ".tsx", ".d.ts"] },
+          "import/resolver": {
+            [require.resolve("eslint-import-resolver-node")]: { extensions: [".js", ".jsx", ".ts", ".tsx"] },
+            [require.resolve("eslint-import-resolver-typescript")]: { alwaysTryTypes: true },
+          },
+        },
+        rules: {
+          ...react.configs.recommended.rules,
+          ...hooks.configs.recommended.rules,
+          ...next.configs.recommended.rules,
+          "import/no-anonymous-default-export": "warn",
+          "react/no-unknown-property": "off",
+          "react/react-in-jsx-scope": "off",
+          "react/prop-types": "off",
+          "jsx-a11y/alt-text": ["warn", { elements: ["img"], img: ["Image"] }],
+          "jsx-a11y/aria-props": "warn",
+          "jsx-a11y/aria-proptypes": "warn",
+          "jsx-a11y/aria-unsupported-elements": "warn",
+          "jsx-a11y/role-has-required-aria-props": "warn",
+          "jsx-a11y/role-supports-aria-props": "warn",
+          "react/jsx-no-target-blank": "off",
+        },
+      },
+      {
+        name: "next/typescript",
+        files: ["**/*.ts", "**/*.tsx"],
+        plugins: { "@typescript-eslint": ts.plugin },
+        languageOptions: { parser: ts.parser, parserOptions: { sourceType: "module" } },
+      },
+      { ignores: [".next/**", "out/**", "build/**", "next-env.d.ts"] },
+    ];\n`,
+    "node_modules/eslint-config-next/dist/core-web-vitals.js": `module.exports = [
+      ...require("./index"),
+      require("@next/eslint-plugin-next").default.configs["core-web-vitals"],
+    ];\n`,
+  };
+  const sources = {
+    "eslint.config.mjs": `import nextVitals from 'eslint-config-next/core-web-vitals';\nexport default [...nextVitals];\n`,
+    "pages/_document.js": `import Document, { Html, Head, Main, NextScript } from "next/document";
+import NextHead from "next/head";
+
+export function Fonts() {
+  return (
+    <NextHead>
+      <link href="https://fonts.googleapis.com/css2?family=Inter" rel="stylesheet" />
+    </NextHead>
+  );
+}
+
+export default class MyDocument extends Document {
+  render() {
+    return (
+      <Html>
+        <Head>
+          <title dangerouslySetInnerHTML={{ __html: "Home" }}>Home</title>
+          <style jsx>{\`
+            body {
+              margin: 0;
+            }
+          \`}</style>
+        </Head>
+        <Head dangerouslySetInnerHTML={{ __html: "" }}>again</Head>
+        <body>
+          <Main />
+          <NextScript />
+        </body>
+      </Html>
+    );
+  }
+}
+`,
+    "pages/index.js": `import Document from "next/document";
+import Head from "next/head";
+import Script from "next/script";
+
+export async function getStaticProp() {
+  return { props: { document: Document.name } };
+}
+
+function leave() {
+  location.href = "/about";
+}
+
+export default function Home() {
+  return (
+    <div>
+      <head>
+        <meta charSet="utf-8" aria-hidden="yes" />
+      </head>
+      <Head>
+        <link rel="stylesheet" href="/global.css" />
+        <link href="https://fonts.gstatic.com" />
+        <link href="https://fonts.googleapis.com/css2?family=Inter" rel="stylesheet" />
+        <Script src="/head.js" />
+      </Head>
+      <Script
+        strategy="beforeInteractive"
+        src="https://polyfill.io/v3/polyfill.min.js?features=WeakSet%2CPromise"
+        dangerouslySetInnerHTML={{ __html: "" }}
+      />
+      <Script strategy="beforeInteractive" dangerouslySetInnerHTML={{ __html: "" }} />
+      <script src="https://www.googletagmanager.com/gtag/js?id=UA-1" />
+      <img src="/logo.png" role="link" aria-checked="true" />
+      <a href="/about" onClick={leave}>
+        About
+      </a>
+      <div role="checkbox" aria-labeledby="label" />
+    </div>
+  );
+}
+`,
+    "pages/about.js": `export default function About() {
+  return <h1>About</h1>;
+}
+`,
+    "app/layout.tsx": `import type { ReactNode } from "react";
+import Script from "next/script";
+
+type Props = { children: ReactNode; logo?: string };
+
+export default function RootLayout({ children, logo }: Props): ReactNode {
+  return (
+    <html lang="en">
+      <head>
+        <script async src="https://www.googletagmanager.com/gtag/js?id=G-1" />
+      </head>
+      <body>
+        <Script strategy="beforeInteractive" dangerouslySetInnerHTML={{ __html: "" } as const} />
+        <img src={logo!} alt={"Logo" as string} />
+        <a href="/about">About</a>
+        {children}
+      </body>
+    </html>
+  );
+}
+`,
+    "components/widget.jsx": `"use client";
+
+const Widget = async () => <img src="/widget.png" aria-hidden="maybe" />,
+  module = 1;
+
+export const size = module;
+export default Widget;
+`,
+  };
+
+  /** A rule's message, where it has one for all of its reports below. */
+  const said: Record<string, string> = {
+    "@next/next/next-script-for-ga":
+      "Prefer `GoogleTagManager` component from `@next/third-parties/google` when using the inline script for Google Tag Manager. See: https://nextjs.org/docs/messages/next-script-for-ga",
+    "@next/next/inline-script-id":
+      "`next/script` components with inline content must specify an `id` attribute. See: https://nextjs.org/docs/messages/inline-script-id",
+    "@next/next/no-img-element":
+      "Using `<img>` could result in slower LCP and higher bandwidth. Consider using `<Image />` from `next/image` or a custom image loader to automatically optimize images. This may incur additional usage or cost from your provider. See: https://nextjs.org/docs/messages/no-img-element",
+    "@next/next/no-html-link-for-pages":
+      "Do not use an `<a>` element to navigate to `/about/`. Use `<Link />` from `next/link` instead. See: https://nextjs.org/docs/messages/no-html-link-for-pages",
+    "@next/next/no-async-client-component":
+      "Prevent Client Components from being async functions. See: https://nextjs.org/docs/messages/no-async-client-component",
+    "@next/next/no-assign-module-variable":
+      "Do not assign to the variable `module`. See: https://nextjs.org/docs/messages/no-assign-module-variable",
+    "jsx-a11y/alt-text":
+      "img elements must have an alt prop, either with meaningful text, or an empty string for decorative images.",
+    "jsx-a11y/aria-proptypes": "The value for aria-hidden must be a boolean.",
+    "import/no-anonymous-default-export": "Assign array to a variable before exporting as module default",
+    "@next/next/no-head-import-in-document":
+      "`next/head` should not be imported in `pages/_document.js`. Use `<Head />` from `next/document` instead. See: https://nextjs.org/docs/messages/no-head-import-in-document",
+    "@next/next/google-font-display":
+      "A font-display parameter is missing (adding `&display=optional` is recommended). See: https://nextjs.org/docs/messages/google-font-display",
+    "@next/next/no-page-custom-font":
+      "Using `<link />` outside of `<Head>` will disable automatic font optimization. This is discouraged. See: https://nextjs.org/docs/messages/no-page-custom-font",
+    "@next/next/no-title-in-document-head":
+      "Do not use `<title>` element with `<Head />` component from `next/document`. Titles should defined at the page-level using `<Head />` from `next/head` instead. See: https://nextjs.org/docs/messages/no-title-in-document-head",
+    "react/no-danger-with-children": "Only set one of `children` or `props.dangerouslySetInnerHTML`",
+    "@next/next/no-styled-jsx-in-document":
+      "`styled-jsx` should not be used in `pages/_document.js`. See: https://nextjs.org/docs/messages/no-styled-jsx-in-document",
+    "@next/next/no-duplicate-head":
+      "Do not include multiple instances of `<Head/>`. See: https://nextjs.org/docs/messages/no-duplicate-head",
+    "@next/next/no-document-import-in-page":
+      "`<Document />` from `next/document` should not be imported outside of `pages/_document.js`. See: https://nextjs.org/docs/messages/no-document-import-in-page",
+    "@next/next/no-typos": "getStaticProp may be a typo. Did you mean getStaticProps?",
+    "@next/next/no-location-assign-relative-destination":
+      "Do not use `location.href` to navigate to internal Next.js pages. Use `redirect()` in the render phase, or `useRouter().push()` in Client Components' event handlers instead. See: https://nextjs.org/docs/messages/no-location-assign-relative-destination",
+    "@next/next/no-head-element":
+      "Do not use `<head>` element. Use `<Head />` from `next/head` instead. See: https://nextjs.org/docs/messages/no-head-element",
+    "jsx-a11y/aria-unsupported-elements":
+      "This element does not support ARIA roles, states and properties. Try removing the prop 'aria-hidden'.",
+    "@next/next/no-script-component-in-head":
+      "`next/script` should not be used in `next/head` component. Move `<Script />` outside of `<Head>` instead. See: https://nextjs.org/docs/messages/no-script-component-in-head",
+    "@next/next/no-css-tags": "Do not include stylesheets manually. See: https://nextjs.org/docs/messages/no-css-tags",
+    "@next/next/google-font-preconnect":
+      '`rel="preconnect"` is missing from Google Font. See: https://nextjs.org/docs/messages/google-font-preconnect',
+    "@next/next/no-before-interactive-script-outside-document":
+      "`next/script`'s `beforeInteractive` strategy should not be used outside of `pages/_document.js`. See: https://nextjs.org/docs/messages/no-before-interactive-script-outside-document",
+    "@next/next/no-unwanted-polyfillio":
+      "No duplicate polyfills from Polyfill.io are allowed. WeakSet, Promise are already shipped with Next.js. See: https://nextjs.org/docs/messages/no-unwanted-polyfillio",
+    "@next/next/no-sync-scripts":
+      "Synchronous scripts should not be used. See: https://nextjs.org/docs/messages/no-sync-scripts",
+    "jsx-a11y/role-supports-aria-props": "The attribute aria-checked is not supported by the role link.",
+    "jsx-a11y/role-has-required-aria-props":
+      'Elements with the ARIA role "checkbox" must have the following attributes defined: aria-checked',
+    "jsx-a11y/aria-props":
+      "aria-labeledby: This attribute is an invalid ARIA attribute. Did you mean to use aria-labelledby?",
+  };
+  // What ESLint 10.17.0 prints for these files with eslint-config-next 16.5.3 and what it depends on:
+  // @next/eslint-plugin-next 16.5.3, eslint-plugin-jsx-a11y 6.10.2, eslint-plugin-react 7.37.5,
+  // eslint-plugin-react-hooks 7.1.1, eslint-plugin-import 2.32.0, typescript-eslint 8.76.0 and react 19.2.0.
+  // [file, ruleId, severity, line, column, endLine, endColumn, message]
+  const recorded: [string, string, 1 | 2, number, number, number, number, string?][] = [
+    ["app/layout.tsx", "@next/next/next-script-for-ga", 1, 10, 9, 10, 79],
+    ["app/layout.tsx", "@next/next/inline-script-id", 2, 13, 9, 13, 98],
+    ["app/layout.tsx", "@next/next/no-img-element", 1, 14, 9, 14, 51],
+    ["app/layout.tsx", "@next/next/no-html-link-for-pages", 2, 15, 9, 15, 26],
+    ["components/widget.jsx", "@next/next/no-async-client-component", 1, 3, 1, 4, 14],
+    ["components/widget.jsx", "@next/next/no-assign-module-variable", 2, 3, 1, 4, 14],
+    ["components/widget.jsx", "@next/next/no-img-element", 1, 3, 28, 3, 73],
+    ["components/widget.jsx", "jsx-a11y/alt-text", 1, 3, 28, 3, 73],
+    ["components/widget.jsx", "jsx-a11y/aria-proptypes", 1, 3, 51, 3, 70],
+    ["eslint.config.mjs", "import/no-anonymous-default-export", 1, 2, 1, 2, 32],
+    ["pages/_document.js", "@next/next/no-head-import-in-document", 2, 2, 1, 2, 34],
+    ["pages/_document.js", "@next/next/google-font-display", 1, 7, 7, 7, 86],
+    ["pages/_document.js", "@next/next/no-page-custom-font", 1, 7, 7, 7, 86],
+    ["pages/_document.js", "@next/next/no-title-in-document-head", 1, 17, 11, 17, 75],
+    ["pages/_document.js", "react/no-danger-with-children", 2, 17, 11, 17, 75],
+    ["pages/_document.js", "@next/next/no-styled-jsx-in-document", 1, 18, 11, 18, 22],
+    ["pages/_document.js", "@next/next/no-duplicate-head", 2, 24, 9, 24, 68],
+    ["pages/_document.js", "react/no-danger-with-children", 2, 24, 9, 24, 68],
+    ["pages/index.js", "@next/next/no-document-import-in-page", 2, 1, 1, 1, 38],
+    ["pages/index.js", "@next/next/no-typos", 1, 5, 1, 7, 2],
+    ["pages/index.js", "@next/next/no-location-assign-relative-destination", 1, 10, 3, 10, 27],
+    ["pages/index.js", "@next/next/no-head-element", 1, 16, 7, 16, 13],
+    ["pages/index.js", "jsx-a11y/aria-unsupported-elements", 1, 17, 9, 17, 51],
+    ["pages/index.js", "jsx-a11y/aria-proptypes", 1, 17, 31, 17, 48],
+    ["pages/index.js", "@next/next/no-script-component-in-head", 2, 19, 7, 24, 14],
+    ["pages/index.js", "@next/next/no-css-tags", 1, 20, 9, 20, 53],
+    ["pages/index.js", "@next/next/google-font-preconnect", 1, 21, 9, 21, 50],
+    ["pages/index.js", "@next/next/google-font-display", 1, 22, 9, 22, 88],
+    [
+      "pages/index.js",
+      "@next/next/no-page-custom-font",
+      1,
+      22,
+      9,
+      22,
+      88,
+      "Custom fonts not added in `pages/_document.js` will only load for a single page. This is discouraged. See: https://nextjs.org/docs/messages/no-page-custom-font",
+    ],
+    ["pages/index.js", "@next/next/inline-script-id", 2, 25, 7, 29, 9],
+    ["pages/index.js", "@next/next/no-before-interactive-script-outside-document", 1, 25, 7, 29, 9],
+    ["pages/index.js", "@next/next/no-unwanted-polyfillio", 1, 25, 7, 29, 9],
+    ["pages/index.js", "@next/next/inline-script-id", 2, 30, 7, 30, 87],
+    ["pages/index.js", "@next/next/no-before-interactive-script-outside-document", 1, 30, 7, 30, 87],
+    ["pages/index.js", "@next/next/next-script-for-ga", 1, 31, 7, 31, 72],
+    ["pages/index.js", "@next/next/no-sync-scripts", 2, 31, 7, 31, 72],
+    ["pages/index.js", "@next/next/no-img-element", 1, 32, 7, 32, 62],
+    ["pages/index.js", "jsx-a11y/alt-text", 1, 32, 7, 32, 62],
+    ["pages/index.js", "jsx-a11y/role-supports-aria-props", 1, 32, 7, 32, 62],
+    ["pages/index.js", "@next/next/no-html-link-for-pages", 2, 33, 7, 33, 40],
+    ["pages/index.js", "jsx-a11y/role-has-required-aria-props", 1, 36, 12, 36, 27],
+    ["pages/index.js", "jsx-a11y/aria-props", 1, 36, 28, 36, 50],
+  ];
+
+  test(
+    "bun lint prints what ESLint prints, in the same order",
+    async () => {
+      using dir = tempDir("bun-lint-next-preset", { ...packages, ...sources });
+      const { stdout, exitCode } = await run(String(dir), ["-f", "json", "."]);
+      type Message = Record<"line" | "column" | "endLine" | "endColumn" | "severity", number> &
+        Record<"ruleId" | "message", string>;
+      const results: { filePath: string; messages: Message[] }[] = JSON.parse(stdout);
+      const reported = results.flatMap(({ filePath, messages }) => {
+        const file = Object.keys(sources).find(name => filePath.replaceAll("\\", "/").endsWith(`/${name}`));
+        return messages.map(({ ruleId, severity, line, column, endLine, endColumn, message }) => {
+          return { file, ruleId, severity, line, column, endLine, endColumn, message };
+        });
+      });
+      const expected = recorded.map(
+        ([file, ruleId, severity, line, column, endLine, endColumn, message = said[ruleId]]) => {
+          // The package puts what follows `pages` in the file's path into this one message.
+          if (ruleId === "@next/next/no-head-import-in-document") message = message.replace("pages/", `pages${sep}`);
+          return { file, ruleId, severity, line, column, endLine, endColumn, message };
+        },
+      );
+      // The order of the files is not ESLint's.
+      const byFile = (a: { file?: string }, b: { file?: string }) => String(a.file).localeCompare(String(b.file));
+      expect(reported.sort(byFile)).toEqual(expected.sort(byFile));
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+});
+
 // tsc reports these errors from its checker (`checkGrammar*`). oxc reports them from its parser or its semantic pass, and oxlint
 // doesn't lint a file that has one. Every row was run on oxlint 1.87 with `-f json`.
 describe("TypeScript grammar errors with an .oxlintrc.json", () => {

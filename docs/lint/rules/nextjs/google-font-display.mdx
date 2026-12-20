@@ -56,3 +56,5 @@ An `href` in braces isn't checked:
 ```jsx
 const font = <link href={fontUrl} rel="stylesheet" />;
 ```
+
+With an ESLint config a string in braces is checked too, such as `href={"https://fonts.googleapis.com/css2?family=Inter"}`, as in `@next/eslint-plugin-next`.

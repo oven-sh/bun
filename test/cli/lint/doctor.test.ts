@@ -38,8 +38,12 @@ async function doctor(files: Record<string, string>, args: string[] = []) {
 }
 
 /** Files for an installed ESLint plugin with the given `rules`. None of them reports anything. */
-function plugin(name: string, rules: string[], { isModule = false, version = "99.0.0" } = {}) {
-  const object = `{ meta: { name: ${JSON.stringify(name)}, version: ${JSON.stringify(version)} }, rules: { ${rules
+function plugin(
+  name: string,
+  rules: string[],
+  { isModule = false, version = "99.0.0", meta = { name, version } as object | null } = {},
+) {
+  const object = `{ ${meta === null ? "" : `meta: ${JSON.stringify(meta)}, `}rules: { ${rules
     .map(rule => `${JSON.stringify(rule)}: { create: () => ({}) }`)
     .join(", ")} } }`;
   return {
@@ -315,6 +319,164 @@ Not checked:    other tools' configs, CI files, Git hooks
     },
     timeout,
   );
+
+  // https://github.com/oven-sh/bun/issues/51396. Of these two plugins, only the rules that eslint-config-next turns on
+  // are built in.
+  describe("eslint-plugin-jsx-a11y and @next/eslint-plugin-next", () => {
+    const a11y = [
+      "alt-text",
+      "aria-props",
+      "aria-proptypes",
+      "aria-unsupported-elements",
+      "role-has-required-aria-props",
+      "role-supports-aria-props",
+    ];
+    const next = [
+      "google-font-display",
+      "google-font-preconnect",
+      "inline-script-id",
+      "next-script-for-ga",
+      "no-assign-module-variable",
+      "no-async-client-component",
+      "no-before-interactive-script-outside-document",
+      "no-css-tags",
+      "no-document-import-in-page",
+      "no-duplicate-head",
+      "no-head-element",
+      "no-head-import-in-document",
+      "no-html-link-for-pages",
+      "no-img-element",
+      "no-location-assign-relative-destination",
+      "no-page-custom-font",
+      "no-script-component-in-head",
+      "no-styled-jsx-in-document",
+      "no-sync-scripts",
+      "no-title-in-document-head",
+      "no-typos",
+      "no-unwanted-polyfillio",
+    ];
+    const builtIn = [...a11y.map(rule => `jsx-a11y/${rule}`), ...next.map(rule => `@next/next/${rule}`)];
+    /** The versions that a project has installed. */
+    const current = { a11y: "6.10.2", next: "16.5.3" };
+    /** The notes about the versions that the built-in rules don't replace. */
+    const tooOld = {
+      a11y: "eslint-plugin-jsx-a11y 6.9.0 is installed. bun lint's built-in rules replace 6.10.2 and later, so its rules run in JavaScript.",
+      next: "@next/eslint-plugin-next 14.2.35 is installed. bun lint's built-in rules replace 15.0.0 and later, so its rules run in JavaScript.",
+    };
+    /**
+     * A project that turns on `rules`. @next/eslint-plugin-next exports no `meta` before 16.0.0 and `meta: { name }`
+     * since, so its version is only in its package.json.
+     */
+    const project = (rules: string[], versions = current) => ({
+      ...plugin("eslint-plugin-jsx-a11y", [...a11y, "anchor-is-valid"], { isModule: true, version: versions.a11y }),
+      ...plugin("@next/eslint-plugin-next", next, {
+        isModule: true,
+        version: versions.next,
+        meta: parseInt(versions.next) < 16 ? null : { name: "@next/eslint-plugin-next" },
+      }),
+      "package.json": dependencies("eslint-plugin-jsx-a11y", "@next/eslint-plugin-next"),
+      "eslint.config.js": `
+        import a11y from "eslint-plugin-jsx-a11y";
+        import next from "@next/eslint-plugin-next";
+        export default [{
+          plugins: { "jsx-a11y": a11y, "@next/next": next },
+          rules: ${JSON.stringify(Object.fromEntries(rules.map(rule => [rule, "error"])))},
+        }];`,
+      "src/a.js": "var a = 1;\n",
+    });
+
+    test.each(["16.5.3", "15.5.31"])(
+      "every built-in rule of the two runs natively, with @next/eslint-plugin-next %s",
+      async versionOfNext => {
+        const { stdout, stderr, exitCode } = await doctor(project(builtIn, { ...current, next: versionOfNext }));
+        expect(stderr).toBe("");
+        expect(stdout).toBe(`Using eslint.config.js (ESLint flat config)
+
+    2 files to lint
+
+   28 rules run natively
+    0 rules run in JavaScript
+
+Still needed:   @next/eslint-plugin-next, eslint-plugin-jsx-a11y (eslint.config.js loads them)
+`);
+        expect(exitCode).toBe(0);
+      },
+      timeout,
+    );
+
+    test(
+      "a jsx-a11y rule that isn't built in runs in JavaScript",
+      async () => {
+        const { stdout, exitCode } = await doctor(project(["jsx-a11y/alt-text", "jsx-a11y/anchor-is-valid"]));
+        expect(stdout).toEndWith(`
+    1 rule runs natively
+    1 rule runs in JavaScript
+        eslint-plugin-jsx-a11y    1
+
+Still needed:   @next/eslint-plugin-next (eslint.config.js loads it)
+                eslint-plugin-jsx-a11y (its rules run in JavaScript)
+`);
+        expect(exitCode).toBe(0);
+      },
+      timeout,
+    );
+
+    test(
+      "an older package than the built-in rules replace runs its own rules, and a note says why",
+      async () => {
+        const files = project(builtIn, { a11y: "6.9.0", next: "14.2.35" });
+        const [text, json] = await Promise.all([doctor(files), doctor(files, ["-f", "json"])]);
+        expect(text.stdout).toBe(`Using eslint.config.js (ESLint flat config)
+
+    2 files to lint
+
+    0 rules run natively
+   28 rules run in JavaScript
+        @next/eslint-plugin-next   22
+        eslint-plugin-jsx-a11y      6
+
+Still needed:   @next/eslint-plugin-next, eslint-plugin-jsx-a11y (their rules run in JavaScript)
+
+note: ${tooOld.a11y}
+note: ${tooOld.next}
+`);
+        expect(JSON.parse(json.stdout).notes).toEqual([tooOld.a11y, tooOld.next]);
+        expect(text.exitCode).toBe(0);
+      },
+      timeout,
+    );
+
+    test(
+      "the note is the same with an .eslintrc.json",
+      async () => {
+        const files = {
+          ...plugin("eslint-plugin-jsx-a11y", a11y, { version: "6.9.0" }),
+          ...plugin("@next/eslint-plugin-next", next, { version: "14.2.35", meta: null }),
+          ".eslintrc.json": JSON.stringify({
+            root: true,
+            plugins: ["jsx-a11y", "@next/next"],
+            rules: { "jsx-a11y/alt-text": "error", "@next/next/no-img-element": "error" },
+          }),
+          "src/a.js": "var a = 1;\n",
+        };
+        const { stdout, exitCode } = await doctor(files, ["-f", "json"]);
+        const { rules, notes } = JSON.parse(stdout);
+        expect({ rules, notes }).toEqual({
+          rules: {
+            native: [],
+            javascript: {
+              "@next/eslint-plugin-next": ["@next/next/no-img-element"],
+              "eslint-plugin-jsx-a11y": ["jsx-a11y/alt-text"],
+            },
+            not_run: [],
+          },
+          notes: [tooOld.a11y, tooOld.next],
+        });
+        expect(exitCode).toBe(0);
+      },
+      timeout,
+    );
+  });
 
   test("files that need the config's custom parser go to the installed ESLint", async () => {
     const files = {

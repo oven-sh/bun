@@ -244,6 +244,11 @@ pub fn extname(path: &[u8]) -> &[u8] {
     }
 }
 
+/// `path.posix.parse(path)`: what it finds are parts of `path`.
+pub fn parse_posix(path: &[u8]) -> node::PathParsed<'_, u8> {
+    node::parse_posix_t(path)
+}
+
 /// `path.win32.toNamespacedPath(path)`: `\\?\C:\a`, `\\?\UNC\server\share\a`. Windows doesn't normalize what follows
 /// `\\?\` or limit its length.
 pub fn namespaced(path: &[u8]) -> Vec<u8> {

@@ -6,9 +6,11 @@ use bun_lint::rule::Plugin;
 pub struct NoSyncScripts;
 
 const NO_SYNC_SCRIPTS: &Message = &Message::new("", "Prevent synchronous scripts.");
+const PACKAGE_NO_SYNC_SCRIPTS: &Message =
+    &Message::new("", "Synchronous scripts should not be used. See: https://nextjs.org/docs/messages/no-sync-scripts");
 
 impl Rule for NoSyncScripts {
-    const META: Meta = Meta::oxlint(Plugin::Nextjs, "no-sync-scripts", Kind::Problem);
+    const META: Meta = Meta::plugin(Plugin::Nextjs, "no-sync-scripts", Kind::Problem).oxlint_without_eslint();
     const ON: On = On::new().exprs(&[ExprTag::Jsx]);
     type State<'a> = ();
 
@@ -27,6 +29,10 @@ impl Rule for NoSyncScripts {
             && has_jsx_prop(jsx, "async").is_none()
             && has_jsx_prop(jsx, "defer").is_none()
         {
+            if cx.language().follows_package() {
+                cx.report(jsx.opening_span(), PACKAGE_NO_SYNC_SCRIPTS);
+                return;
+            }
             cx.report(name, NO_SYNC_SCRIPTS);
         }
     }

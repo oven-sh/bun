@@ -14,6 +14,7 @@ mod visited;
 
 use crate::ast::File;
 use crate::context::Diagnostic;
+use crate::language::ConfigFlavor;
 use crate::rule::When::Entering;
 use crate::rule::{Meta, Plugin, When};
 use crate::span::Span;
@@ -164,7 +165,7 @@ fn once(rule: &Meta) -> Once {
 /// True if our rule is a port of oxlint's, so it walks a node the same way. A port of an ESLint rule may walk it
 /// differently, so its reports about one node are sorted by source position.
 fn is_port(rule: &Meta) -> bool {
-    rule.follows_oxlint
+    rule.is_oxlints_with(ConfigFlavor::Oxlint)
 }
 
 fn key(plugin: Plugin, name: &[u8]) -> u32 {

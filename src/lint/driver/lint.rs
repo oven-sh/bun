@@ -15,7 +15,7 @@ use bun_lint::context::Severity;
 use bun_lint::fix::SuggestionKind;
 use bun_lint::formats::{Formats, Reason};
 use bun_lint::js_plugin::{Host, ParseAgain, Route};
-use bun_lint::language::Parser;
+use bun_lint::language::{ConfigFlavor, Parser};
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
     Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ResolvedConfig, RuleId,
@@ -255,8 +255,9 @@ impl Context<'_, '_> {
         self.oxlint_config.is_some() && self.fixes()
     }
 
-    /// ESLint's `fix` option as built by `getFixerForFixTypes`.
-    pub(crate) fn should_fix(&self, message: &LintMessage) -> bool {
+    /// ESLint's `fix` option as built by `getFixerForFixTypes`. `flavor` is the flavor of the config that the message's
+    /// file was linted with.
+    pub(crate) fn should_fix(&self, message: &LintMessage, flavor: ConfigFlavor) -> bool {
         if self.options.quiet && message.severity != Severity::Error && !self.fixes_warnings() {
             return false;
         }
@@ -265,12 +266,14 @@ impl Context<'_, '_> {
         };
         types.contains(&match &message.rule_id {
             None => FixType::Directive,
-            Some(RuleId::Known(meta) | RuleId::Named(meta, _)) => match meta.kind {
-                Kind::Problem => FixType::Problem,
-                Kind::Suggestion => FixType::Suggestion,
-                Kind::Layout => FixType::Layout,
-                Kind::None => return false,
-            },
+            Some(RuleId::Known(meta) | RuleId::Named(meta, _)) => {
+                match meta.declared(flavor).kind {
+                    Kind::Problem => FixType::Problem,
+                    Kind::Suggestion => FixType::Suggestion,
+                    Kind::Layout => FixType::Layout,
+                    Kind::None => return false,
+                }
+            }
             Some(RuleId::Js(rule)) => match self.js_plugins.describe(rule).kind {
                 Some(Kind::Problem) => FixType::Problem,
                 Some(Kind::Suggestion) => FixType::Suggestion,
@@ -349,7 +352,8 @@ impl Context<'_, '_> {
         if !is_compared || result.messages.iter().any(|it| it.is_fatal) {
             return;
         }
-        let is_applied = |it: &LintMessage| it.fix.is_some() && self.should_fix(it);
+        let flavor = file.language().flavor;
+        let is_applied = |it: &LintMessage| it.fix.is_some() && self.should_fix(it, flavor);
         if is_fixed || result.messages.iter().any(is_applied) {
             result.tolerated_errors += redeclarations(file);
         }
@@ -364,7 +368,8 @@ impl Context<'_, '_> {
         };
         let path = paths::from_native(&result.path);
         let was_made = result.had_types || Framework::of(&path).is_some();
-        let has_extra_help = |it: &LintMessage| matches!(&it.rule_id, Some(RuleId::Known(meta) | RuleId::Named(meta, _)) if meta.plugin == Plugin::BunTest || meta.follows_oxlint || meta.has_hints);
+        let flavor = linted.config.language.flavor;
+        let has_extra_help = |it: &LintMessage| matches!(&it.rule_id, Some(RuleId::Known(meta) | RuleId::Named(meta, _)) if meta.plugin == Plugin::BunTest || meta.is_oxlints_with(flavor) || meta.has_hints);
         let has_help =
             linted.config.language.is_oxlint() || result.messages.iter().any(has_extra_help);
         if was_made || !has_help || linted.config.dialect.is_some() {
@@ -533,7 +538,8 @@ impl Context<'_, '_> {
         // The other files' exports are known now, so all the rules can run on the fixed text. Its types are gone.
         let mut fixable = linted.messages.iter().filter(|it| it.fix.is_some());
         let is_fixed_now = self.fixes_file(&path) && !had_types;
-        *result = match is_fixed_now && fixable.any(|it| self.should_fix(it)) {
+        let flavor = config.language.flavor;
+        *result = match is_fixed_now && fixable.any(|it| self.should_fix(it, flavor)) {
             true => {
                 let mut verify = |text: &[u8], is_fixed: bool| match framework {
                     Some(framework) => self.verify_scripts(framework, &path, text, &config),
@@ -782,13 +788,14 @@ impl Context<'_, '_> {
         on_circular_fixes: &dyn Fn(&[u8]),
         verify: &mut dyn FnMut(&[u8], bool) -> LintResult,
     ) -> FileResult {
+        let flavor = config.language.flavor;
         let (result, text, is_fixed, fixes) = match self.fixes_file(path_to_verify) {
             false => (verify(&text, false), text, false, 0),
             true if config.language.is_oxlint() => {
                 let mut result = verify(&text, false);
                 let mut messages = std::mem::take(&mut result.messages);
                 order_fixes_as_oxlint(&mut messages);
-                let fixed = apply_fixes(&text, messages, &|message| self.should_fix(message));
+                let fixed = apply_fixes(&text, messages, &|it| self.should_fix(it, flavor));
                 if fixed.is_fixed && !self.parses(path_to_verify, &fixed.output, config) {
                     self.note_broken_fixes(path_to_verify, fixed.applied);
                     return self.result(path, verify(&text, false), text, was_fixed, config);
@@ -805,7 +812,7 @@ impl Context<'_, '_> {
             true => {
                 let report = bun_lint::linter::verify_and_fix(
                     &text,
-                    &|message| self.should_fix(message),
+                    &|message| self.should_fix(message, flavor),
                     verify,
                 );
                 match report.ending {

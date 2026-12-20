@@ -6,13 +6,13 @@ use super::rc::strings_of;
 use super::{Config, ConfigObject, GlobalIgnores, Pattern, presets};
 use crate::context::Severity;
 use crate::js_plugin;
-use crate::language::ConfigFlavor;
+use crate::language::{ConfigFlavor, NEXT_PLUGIN};
 use crate::linter::registry::{Deprecated, Missing, Registry, parse_rule_id};
 use crate::linter::resolved::{find_formatting_rule, find_js_rule, needs_resolver};
 use crate::linter::write_json;
 use crate::options::Json;
 use crate::paths::{self, package_of};
-use crate::rule::{Frameworks, Kind, Plugin, minor_of};
+use crate::rule::{Frameworks, Kind, Plugin, minor_of, release_of};
 use crate::runner::RuleEntry;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -49,6 +49,8 @@ pub(super) struct Reader<'r> {
     pub(super) notes: Vec<Vec<u8>>,
     /// [`Config::advice`]
     pub(super) advice: Vec<Vec<u8>>,
+    /// [`Config::packages_below_floor`]
+    pub(super) packages_below_floor: Vec<Vec<u8>>,
     pub(super) unknown_rules: Vec<Box<[u8]>>,
     /// The loaded JavaScript plugins.
     pub(super) js_plugins: Vec<Arc<js_plugin::Plugin>>,
@@ -72,12 +74,13 @@ pub(super) struct Reader<'r> {
 /// `name` is the plugin's own name with its version, if it has one. Under another name, like `ts` or `node` in
 /// `@antfu/eslint-config`, or if a different plugin uses the name, like `import-x` as `import` there, it runs as plain
 /// JavaScript. That way its rules keep the names the config gives them, in reports and in comments. The same happens if
-/// the built-in rules [don't replace it](Registry::replaces_plugin) and `can_be_loaded`, i.e. the config tells where
-/// the plugin's own rules are.
+/// the built-in rules [don't replace it](Registry::replaces_plugin) or [don't reproduce](Plugin::reproduces) the
+/// installed `version` of it, and `can_be_loaded`, i.e. the config tells where the plugin's own rules are.
 fn is_built_in(
     registry: &Registry,
     prefix: &[u8],
     name: Option<&[u8]>,
+    version: Option<&[u8]>,
     can_be_loaded: bool,
 ) -> bool {
     let package = name.map(
@@ -87,7 +90,8 @@ fn is_built_in(
         },
     );
     // ESLint keeps its own rules in a plugin named `@`.
-    let answers = registry.replaces_plugin(prefix) || !can_be_loaded;
+    let replaces = registry.replaces_plugin(prefix) && Plugin::reproduces(prefix, version);
+    let answers = replaces || !can_be_loaded;
     prefix == b"@" || answers && Plugin::replaces_package(prefix, package)
 }
 
@@ -99,6 +103,13 @@ fn plugin_display_name<'j>(name: &'j Json, located: Option<&'j Json>) -> Option<
     let module = || located?.get(b"module")?.as_str();
     let own = name.as_str().map(Cow::Borrowed);
     own.or_else(|| module().map(package_of))
+}
+
+/// The version in the package.json of the package that has the plugin's module. `located` is the plugin's entry in
+/// `$jsPlugins`, which only has it for a plugin with a [floor](Plugin::floor): the plugin's own `meta.version` can be
+/// stale, and @next/eslint-plugin-next has none.
+fn installed_version(located: Option<&Json>) -> Option<&[u8]> {
+    located?.get(b"version")?.as_str()
 }
 
 /// Adds the names of the plugins in `json` that aren't [built in](is_built_in). `json` is a config file's export or
@@ -121,6 +132,7 @@ fn add_foreign_prefixes(registry: &Registry, json: &Json, into: &mut Vec<Box<[u8
             registry,
             prefix,
             plugin_display_name(name, located).as_deref(),
+            installed_version(located),
             located.is_some(),
         ) && !into.iter().any(|it| **it == prefix[..])
         {
@@ -362,14 +374,16 @@ impl Reader<'_> {
     }
 
     /// Adds advice if the built-in rules that replace the plugin registered as `prefix` follow a later version than the
-    /// installed one. `name` is the plugin's own name: `<package>@<version>`.
+    /// installed one. `name` is the plugin's own name: `<package>@<version>`. A plugin with a [floor](Plugin::floor)
+    /// gets none: its built-in rules report what the installed version reports.
     pub(super) fn advise_about_version(&mut self, prefix: &[u8], name: &[u8]) {
         let Some(at) = bun_core::strings::last_index_of_char(name, b'@').filter(|at| *at > 0)
         else {
             return;
         };
         let (package, installed) = (&name[..at], &name[at + 1..]);
-        let Some(ours) = Plugin::from_prefix(prefix).and_then(Plugin::follows) else {
+        let plugin = Plugin::from_prefix(prefix).filter(|it| it.floor().is_none());
+        let Some(ours) = plugin.and_then(Plugin::follows) else {
             return;
         };
         if minor_of(installed).is_none_or(|it| Some(it) >= minor_of(ours.as_bytes())) {
@@ -385,6 +399,34 @@ impl Reader<'_> {
         .concat();
         if !self.advice.contains(&line) {
             self.advice.push(line);
+        }
+    }
+
+    /// Notes that the plugin registered as `prefix` runs its own rules only because the installed `version` of its
+    /// package is older than the [floor](Plugin::floor).
+    fn note_package_below_floor(&mut self, prefix: &[u8], version: Option<&[u8]>) {
+        let usual = Plugin::from_prefix(prefix).filter(|it| it.prefix().as_bytes() == prefix);
+        let (Some(version), Some(package), Some(floor)) = (
+            version,
+            usual.and_then(Plugin::package),
+            usual.and_then(Plugin::floor),
+        ) else {
+            return;
+        };
+        if !self.registry.replaces_plugin(prefix) || Plugin::reproduces(prefix, Some(version)) {
+            return;
+        }
+        let line = [
+            package.as_bytes(),
+            b" ",
+            version,
+            b" is installed. bun lint's built-in rules replace ",
+            floor.as_bytes(),
+            b" and later, so its rules run in JavaScript.",
+        ]
+        .concat();
+        if !self.packages_below_floor.contains(&line) {
+            self.packages_below_floor.push(line);
         }
     }
 
@@ -540,7 +582,7 @@ impl Reader<'_> {
             .iter_mut()
             .filter(|it| it.severity != Severity::Off)
         {
-            let kind = self.native_rule(&setting.id).map(|it| it.meta.kind);
+            let kind = (self.native_rule(&setting.id)).map(|it| it.meta.declared(self.flavor).kind);
             setting.severity = match kind {
                 Some(Kind::Problem) if !WARN_BY_DEFAULT.contains(&&setting.id[..]) => {
                     Severity::Error
@@ -661,12 +703,16 @@ impl Reader<'_> {
             .unwrap_or_default()
         {
             let located = json.get(b"$jsPlugins").and_then(|it| it.get(prefix));
-            let can_be_loaded =
-                located.is_some() || self.js_locations.iter().any(|it| *it.0 == prefix[..]);
+            // The plugins of an `.eslintrc` file have no `$jsPlugins`: `js_locations` has them already.
+            let known = self.js_locations.iter().find(|it| *it.0 == prefix[..]);
+            let can_be_loaded = located.is_some() || known.is_some();
+            let version =
+                installed_version(located.or_else(|| known.map(|it| &it.1))).map(<[u8]>::to_vec);
             match is_built_in(
                 self.registry,
                 prefix,
                 plugin_display_name(name, located).as_deref(),
+                version.as_deref(),
                 can_be_loaded,
             ) {
                 true => {
@@ -675,7 +721,10 @@ impl Reader<'_> {
                         self.advise_about_version(prefix, name);
                     }
                 }
-                false => object.foreign_plugins.push(prefix[..].into()),
+                false => {
+                    object.foreign_plugins.push(prefix[..].into());
+                    self.note_package_below_floor(prefix, version.as_deref());
+                }
             }
             if prefix != b"@" {
                 object.printed_plugins.push(match name.as_str() {
@@ -951,6 +1000,7 @@ impl Config {
             objects: Vec::new(),
             notes: Vec::new(),
             advice: Vec::new(),
+            packages_below_floor: Vec::new(),
             unknown_rules: Vec::new(),
             js_plugins: Vec::new(),
             js_plugin_location_indices: Vec::new(),
@@ -1101,12 +1151,20 @@ impl Reader<'_> {
     }
 
     pub(super) fn finish(self) -> Config {
+        let next = Plugin::Nextjs.prefix().as_bytes();
+        let versions_of_next = (self.js_locations.iter())
+            .filter(|it| *it.0 == *next)
+            .filter_map(|it| release_of(installed_version(Some(&it.1))?))
+            .map(|(major, minor, patch, _)| (major, minor, patch));
+        // Of several, the oldest: its rules do what they did in that version.
+        let next_plugin = versions_of_next.min().unwrap_or(NEXT_PLUGIN);
         Config {
             base_path: self.base_path,
             heads: super::Heads::new(&self.objects),
             objects: self.objects,
             flavor: self.flavor,
             eslint_major: 10,
+            next_plugin,
             without_modules: false,
             infers_globals: crate::language::InferGlobals::No,
             lints_all_named_files: false,
@@ -1115,6 +1173,7 @@ impl Reader<'_> {
             oxlint_print_config: Vec::new(),
             notes: self.notes,
             advice: self.advice,
+            packages_below_floor: self.packages_below_floor,
             unknown_rules: self.unknown_rules,
             js_plugins: self.js_plugins,
             js_plugin_location_indices: self.js_plugin_location_indices,

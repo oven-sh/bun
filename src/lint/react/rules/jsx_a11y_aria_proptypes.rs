@@ -1,6 +1,8 @@
 use bun_core::strings;
 use crate::a11y::cow_to_ascii_lowercase;
+use crate::aria_query_props::{self, AriaToken, AriaType};
 use crate::jsx::{AttributeValue, get_jsx_attribute_name, get_prop_value, to_boolean};
+use crate::jsx_ast_utils::{self, Value, prop_name};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use std::borrow::Cow;
@@ -9,9 +11,20 @@ use std::borrow::Cow;
 pub struct AriaProptypes;
 
 const ARIA_PROPTYPES: &Message = &Message::new("", "This is not a valid ARIA state and property value for '{{prop_name}}'.");
+const PACKAGE_TRISTATE: &Message = &Message::new("", "The value for {{name}} must be a boolean or the string \"mixed\".");
+const PACKAGE_TOKEN: &Message =
+    &Message::new("", "The value for {{name}} must be a single token from the following: {{permittedValues}}.");
+const PACKAGE_TOKENLIST: &Message =
+    &Message::new("", "The value for {{name}} must be a list of one or more tokens from the following: {{permittedValues}}.");
+const PACKAGE_IDLIST: &Message =
+    &Message::new("", "The value for {{name}} must be a list of strings that represent DOM element IDs (idlist)");
+const PACKAGE_ID: &Message = &Message::new("", "The value for {{name}} must be a string that represents a DOM element ID");
+const PACKAGE_OTHER: &Message = &Message::new("", "The value for {{name}} must be a {{type}}.");
 
 impl Rule for AriaProptypes {
-    const META: Meta = Meta::oxlint(Plugin::JsxA11y, "aria-proptypes", Kind::Problem);
+    const META: Meta = Meta::plugin(Plugin::JsxA11y, "aria-proptypes", Kind::Problem)
+        .oxlint_without_eslint()
+        .package_declares(Kind::None);
     // Listens for elements instead of properties, because there are far fewer.
     const ON: On = On::new().exprs(&[ExprTag::Jsx]);
     no_state!();
@@ -24,6 +37,12 @@ impl Rule for AriaProptypes {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
+        if cx.language().follows_package() {
+            for attribute in jsx.attrs().iter().filter(|it| it.kind() != PropKind::Spread) {
+                package(attribute, cx);
+            }
+            return;
+        }
         for attr in jsx.attrs() {
             let Some(name) = get_jsx_attribute_name(attr) else {
                 continue;
@@ -43,6 +62,52 @@ impl Rule for AriaProptypes {
                 cx.report(attr, ARIA_PROPTYPES).help_with(|| help(aria_prop_type, &name)).data("prop_name", name);
             }
         }
+    }
+}
+
+fn package<'a>(attribute: Prop<'a>, cx: &mut Cx<'a, AriaProptypes>) {
+    let name = prop_name(attribute);
+    if !name.get(..5).is_some_and(|it| it.eq_ignore_ascii_case(b"aria-")) {
+        return;
+    }
+    let Some(attributes) = aria_query_props::get(&text::to_lower_case(name)) else {
+        return;
+    };
+    // `null` is what the package has for a value that is no literal.
+    let value = jsx_ast_utils::get_literal_prop_value(attribute);
+    if matches!(value, Value::Null) || jsx_ast_utils::get_prop_value(attribute).is_nullish() {
+        return;
+    }
+    if validity_check(&value, attributes.ty, attributes.values) {
+        return;
+    }
+    let message = match attributes.ty {
+        AriaType::Tristate => PACKAGE_TRISTATE,
+        AriaType::Token => PACKAGE_TOKEN,
+        AriaType::TokenList => PACKAGE_TOKENLIST,
+        AriaType::IdList => PACKAGE_IDLIST,
+        AriaType::Id => PACKAGE_ID,
+        AriaType::Boolean | AriaType::String | AriaType::Integer | AriaType::Number => PACKAGE_OTHER,
+    };
+    let permitted_values = attributes.values.iter().map(|it| it.text()).collect::<Vec<_>>().join(",");
+    (cx.report(attribute, message).data("name", name))
+        .data("type", attributes.ty.name())
+        .data("permittedValues", permitted_values);
+}
+
+/// The package's `validityCheck`
+fn validity_check(value: &Value, expected_type: AriaType, permitted_values: &[AriaToken]) -> bool {
+    let is_permitted =
+        |token: &[u8]| permitted_values.iter().any(|it| matches!(it, AriaToken::Text(text) if text.as_bytes() == token));
+    match (expected_type, value) {
+        (AriaType::Boolean, _) => matches!(value, Value::Bool(_)),
+        (AriaType::String | AriaType::Id | AriaType::IdList, _) => value.as_str().is_some(),
+        (AriaType::Tristate, _) => matches!(value, Value::Bool(_)) || value.as_str() == Some(b"mixed"),
+        (AriaType::Integer | AriaType::Number, _) => !matches!(value, Value::Bool(_)) && !value.to_number().is_nan(),
+        (AriaType::Token, Value::Bool(value)) => permitted_values.contains(&AriaToken::Bool(*value)),
+        (AriaType::Token, Value::String(token)) => is_permitted(&text::to_lower_case(token)),
+        (AriaType::TokenList, Value::String(tokens)) => strings::split(&text::to_lower_case(tokens), b" ").all(is_permitted),
+        (AriaType::Token | AriaType::TokenList, _) => false,
     }
 }
 

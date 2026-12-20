@@ -123,10 +123,10 @@ pub(crate) fn with_defaults(meta: &'static Meta, options: &[Json]) -> Vec<Json> 
     }
 }
 
-/// A rule's `meta.schema`, and `options` merged over its default options. `None` if the rule takes no options. Also `None`
-/// for rules ported from oxlint, which have no schema.
+/// A rule's `meta.schema`, and `options` merged over its default options, for the rule as it is with no config. `None`
+/// if the rule takes no options. Also `None` for rules ported from oxlint, which have no schema.
 pub fn schema_and_defaults(meta: &'static Meta, options: &[Json]) -> Option<(Json, Vec<Json>)> {
-    if meta.follows_oxlint {
+    if meta.is_oxlints_with(ConfigFlavor::BuiltIn) {
         return None;
     }
     let found = find_with_bun_options(&RuleId::Known(meta).to_vec())?;
@@ -148,7 +148,7 @@ pub(crate) fn validate(
     flavor: ConfigFlavor,
 ) -> Result<(), Vec<u8>> {
     // Rules ported from oxlint have no schema. They ignore options they don't know.
-    if meta.follows_oxlint {
+    if meta.is_oxlints_with(flavor) {
         return Ok(());
     }
     let find = if flavor == ConfigFlavor::BuiltIn {
@@ -159,8 +159,8 @@ pub(crate) fn validate(
     validate_found(&RuleId::Known(meta).to_vec(), options, find)
 }
 
-/// Validates `options` (without the severity) and describes the problem in Bun's own words. `rule` is the rule name as the
-/// user wrote it.
+/// Validates `options` (without the severity) and describes the problem in Bun's own words, for the rule as it is with
+/// no config. `rule` is the rule name as the user wrote it.
 pub fn mistake_in_options(
     meta: &'static Meta,
     rule: &[u8],
@@ -168,7 +168,7 @@ pub fn mistake_in_options(
 ) -> Option<OptionMistake> {
     let id = RuleId::Known(meta).to_vec();
     let requires_options = || data::NEED_OPTIONS.iter().any(|it| it.as_bytes() == id);
-    if meta.follows_oxlint || options.is_empty() && !requires_options() {
+    if meta.is_oxlints_with(ConfigFlavor::BuiltIn) || options.is_empty() && !requires_options() {
         return None;
     }
     let found = find_with_bun_options(&id);

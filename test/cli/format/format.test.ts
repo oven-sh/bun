@@ -2459,6 +2459,80 @@ describe.concurrent("bun fmt", () => {
       });
     });
 
+    describe("an MDX block with an empty line inside", () => {
+      // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier ends `import`, `export` and JSX at the first
+      // empty line, also between brackets, and formats the rest as Markdown. It only knows a comment on one line. Bun leaves
+      // such a block as it is.
+      test.each([
+        [
+          "export const a = {\n  b: 1,\n\n  c:   2,\n};\n\nd   e\n",
+          "export const a = {\n  b: 1,\n\n  c:   2,\n};\n\nd e\n",
+          "export const a = {\n  b: 1,\n\nc: 2,\n};\n\nd e\n",
+        ],
+        [
+          "export function a() {\n  const b = 1;\n\n  return   b;\n}\n",
+          "export function a() {\n  const b = 1;\n\n  return   b;\n}\n",
+          "export function a() {\n  const b = 1;\n\nreturn b;\n}\n",
+        ],
+        [
+          'import {\n  a,\n\n  b,\n} from "c";\n',
+          'import {\n  a,\n\n  b,\n} from "c";\n',
+          'import {\n  a,\n\nb,\n} from "c";\n',
+        ],
+        [
+          "export const a = `\nb\n\n  c\n`;\n",
+          "export const a = `\nb\n\n  c\n`;\n",
+          "export const a = `\nb\n\nc\n`;\n",
+        ],
+        [
+          "<A\n  b={[\n    1,\n\n    2,\n  ]}\n/>\n\nd   e\n",
+          "<A\n  b={[\n    1,\n\n    2,\n  ]}\n/>\n\nd e\n",
+          "<A\n  b={[\n    1,\n\n    2,\n\n]}\n/>\n\nd e\n",
+        ],
+        [
+          "{/*\n  a   *b*\n\n  c\n*/}\n\nd   e\n",
+          "{/*\n  a   *b*\n\n  c\n*/}\n\nd e\n",
+          "{/\\*\na _b_\n\nc\n\\*/}\n\nd e\n",
+        ],
+        ["a   {/* b\nc */} d\n", "a {/* b\nc */} d\n", "a {/_ b\nc _/} d\n"],
+        // The spaces are part of the string.
+        [
+          "export const a = `\n  \n\n  b  \n`;\n",
+          "export const a = `\n  \n\n  b  \n`;\n",
+          "export const a = `\n\nb  \n`;\n",
+        ],
+        // A line right below a comment.
+        ["{/* a\nb */}\nc   d\n", "{/* a\nb */}\nc d\n", "{/_ a\nb _/}\nc d\n"],
+        // Prettier is right about these.
+        ["export const a = /[{]/;\n\nd   e\n", "export const a = /[{]/;\n\nd e\n", null],
+        ["export const a = 1; // don't (\n\nd   e\n", "export const a = 1; // don't (\n\nd e\n", null],
+        ["{\n  /* a   *b* */\n}\n", "{/* a   *b* */}\n", null],
+        ["<A>\n\n**b**   c\n\n</A>\n", "<A>\n\n**b** c\n\n</A>\n", null],
+        ['<A b="{">\n\nd   e\n\n</A>\n', '<A b="{">\n\nd e\n\n</A>\n', null],
+        // These brackets and this comment aren't closed, so the empty line ends the block.
+        [
+          "export const a = {\n\nd   e\n\nexport const b = 1;\n",
+          "export const a = {\n\nd e\n\nexport const b = 1;\n",
+          null,
+        ],
+        ["<A b={[\n\nd   e\n", "<A b={[\n\nd e\n", null],
+        ["{/*\n\nd   e\n", "{/\\*\n\nd e\n", null],
+      ])("%j", async (before, after, byPrettier) => {
+        expect(after).not.toBe(byPrettier);
+        const result = await format({ "a.mdx": before, "b.mdx": after }, [], { reads: ["a.mdx", "b.mdx"] });
+        expect(result.files).toEqual({ "a.mdx": after, "b.mdx": after });
+        expect(result.exitCode).toBe(0);
+      });
+
+      test("a file with many blocks that aren't closed is read in linear time", async () => {
+        const texts = ["<A b={[\n\n", "{/*\n\n", "export const a = {\n\n"].map(it =>
+          Buffer.alloc(it.length * 20_000, it),
+        );
+        const files = Object.fromEntries(texts.map((text, at) => [`${at}.mdx`, text.toString()]));
+        expect((await format(files, ["--check"])).exitCode).toBe(1);
+      });
+    });
+
     describe("a line that is text only because it's indented by four or more", () => {
       // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier removes the indentation, so the line
       // starts a code block, a rule, HTML or a table. Bun joins it to the line above, as both do with `- x`. After a

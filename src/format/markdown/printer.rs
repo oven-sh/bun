@@ -681,9 +681,10 @@ impl<'a> Printer<'a, '_> {
                 }
                 _ => false,
             };
-        let is_liquid_without_blank_line = (node.kind == Kind::LiquidNode
-            || previous.kind == Kind::LiquidNode)
-            && follows_directly;
+        let is_raw = |node: &Node| {
+            node.kind == Kind::LiquidNode || node.kind == Kind::Jsx && node.number == 1
+        };
+        let is_liquid_without_blank_line = (is_raw(node) || is_raw(previous)) && follows_directly;
         !(is_sibling_node
             || is_in_tight_list_item
             || is_previous_ignore
@@ -1764,7 +1765,11 @@ impl<'a> Printer<'a, '_> {
             Kind::Import | Kind::Export | Kind::Jsx => Doc::from(
                 bun_core::strings::trim_js_whitespace_end(self.str(node.value)),
             ),
-            Kind::EsComment => docs!["{/* ", self.str(node.value), " */}"],
+            Kind::EsComment => docs![
+                "{/* ",
+                replace_end_of_line(self.str(node.value), hardline),
+                " */}"
+            ],
             Kind::ThematicBreak => {
                 let uses_asterisks = match self.find_ancestor(id, |it| it.kind == Kind::List) {
                     Some(list) => !self.uses_alternate_marker(list),
@@ -2081,6 +2086,9 @@ impl<'a> Printer<'a, '_> {
     /// Prettier's `embed`
     fn print_embedded(&mut self, id: NodeId, node: &Node) -> Option<Doc<'a>> {
         if matches!(node.kind, Kind::Import | Kind::Export | Kind::Jsx) {
+            if node.number == 1 {
+                return None;
+            }
             let code = self.str(node.value);
             let formatted = (self.embed)(&Embedded {
                 language: if node.kind == Kind::Jsx {

@@ -13,20 +13,16 @@ const transferToNativeReadable: (stream: ReadableStream) => NativePtr | undefine
 );
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { errorOrDestroy } = require("internal/streams/destroy");
-const { reportUncaughtException } = require("internal/shared");
 
 const kRefCount = Symbol("refCount");
 const kCloseState = Symbol("closeState");
 const kConstructed = Symbol("constructed");
-const kStartChunk = Symbol("startChunk");
-const kDefersFirstRead = Symbol("defersFirstRead");
 const kHighWaterMark = Symbol("highWaterMark");
 const kPendingRead = Symbol("pendingRead");
 const kHasResized = Symbol("hasResized");
 const kRemainingChunk = Symbol("remainingChunk");
 const kFirstChunkSize = Symbol("firstChunkSize");
 const kOnListenerThrow = Symbol("onListenerThrow");
-const kAfterPush = Symbol("afterPush");
 
 const MIN_BUFFER_SIZE = 512;
 let dynamicallyAdjustChunkSize = (_?) => (
@@ -41,9 +37,6 @@ interface NativeReadable extends $Node.Readable {
   [kRefCount]: number;
   [kCloseState]: [boolean];
   [kConstructed]: boolean;
-  /** What the source already had when it was started, until that is pushed. */
-  [kStartChunk]: ArrayBufferView | undefined;
-  [kDefersFirstRead]?: true;
   [kPendingRead]: boolean;
   [kHighWaterMark]: number;
   [kHasResized]: boolean;
@@ -51,7 +44,6 @@ interface NativeReadable extends $Node.Readable {
   [kFirstChunkSize]: number;
   /** Takes what a listener throws at a chunk that was waited for. Without it that is a rejection, as in Node's fromWeb(). */
   [kOnListenerThrow]?: (error: unknown) => void;
-  [kAfterPush]?: () => void;
   debugId: number;
 }
 
@@ -84,9 +76,7 @@ function tryConstructNativeReadable(readableStream: ReadableStream, options, sig
   const bunNativePtr = transferToNativeReadable(readableStream);
   if (bunNativePtr === undefined) return undefined;
   try {
-    const stream = fromNativeHandle(bunNativePtr, options, signal);
-    stream[kDefersFirstRead] = true;
-    return stream;
+    return fromNativeHandle(bunNativePtr, options, signal);
   } catch (error) {
     bunNativePtr.cancel(error);
     throw error;
@@ -108,7 +98,6 @@ function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal, 
   $putByIdDirectPrivate(stream, "bunNativePtr", bunNativePtr);
   stream[kRefCount] = 0;
   stream[kConstructed] = false;
-  stream[kStartChunk] = undefined;
   stream[kPendingRead] = false;
   stream[kHasResized] = !dynamicallyAdjustChunkSize();
   stream[kCloseState] = [false];
@@ -166,20 +155,15 @@ function read(this: NativeReadable, maxToRead: number) {
       this[kHasResized] = true;
       this[kHighWaterMark] = Math.min(this[kHighWaterMark], result);
     }
-    // start() returns bytes only when they are all there is.
-    this[kStartChunk] = $isTypedArrayView(result) ? result : ptr.drain();
-    this[kConstructed] = true;
-    if (this[kDefersFirstRead]) {
-      // Node's fromWeb() waits for reader.read(), so a reader added right after this one gets the first chunk too.
-      Promise.$resolve().$then(() => repeatFirstRead(this));
-      return;
+    if ($isTypedArrayView(result) && result.byteLength > 0) {
+      pushAndCheck(this, result);
     }
-  }
-  const startChunk = this[kStartChunk];
-  if (startChunk) {
-    $debug(`[${this.debugId}] start chunk: ${startChunk.byteLength}`);
-    this[kStartChunk] = undefined;
-    if (startChunk.byteLength > 0) pushAndCheck(this, startChunk);
+    const drainResult = ptr.drain();
+    this[kConstructed] = true;
+    $debug(`[${this.debugId}] drain result: ${drainResult?.byteLength ?? "null"}`);
+    if ((drainResult?.byteLength ?? 0) > 0) {
+      pushAndCheck(this, drainResult);
+    }
   }
   const chunk = getRemainingChunk(this, maxToRead);
   var result = ptr.pull(chunk, this[kCloseState]);
@@ -208,23 +192,6 @@ function read(this: NativeReadable, maxToRead: number) {
     );
   } else {
     handleResult(this, result, chunk, this[kCloseState][0]);
-  }
-}
-
-function repeatFirstRead(stream: NativeReadable) {
-  const state = stream._readableState;
-  state.reading = false;
-  stream.read(0);
-  // Readers can be added until the tick of resume(), which flows by itself. Once it has run, it found nothing to flow.
-  if (!state.resumeScheduled) flow(stream);
-}
-
-function flow(stream: NativeReadable) {
-  try {
-    while (stream.readableFlowing && stream.read() !== null);
-  } catch (error) {
-    reportUncaughtException(error);
-    process.nextTick(flow, stream);
   }
 }
 
@@ -261,7 +228,6 @@ function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);
   }
-  stream[kAfterPush]?.();
 }
 
 function handleNumberResult(stream: NativeReadable, result: number, chunk: Buffer | undefined, isClosed: boolean) {
@@ -336,4 +302,4 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow, kAfterPush };
+export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow };

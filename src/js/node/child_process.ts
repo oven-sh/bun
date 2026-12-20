@@ -59,7 +59,6 @@ var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 // Not the globals, which user code can replace: https://github.com/nodejs/node/blob/v26.12.1/lib/child_process.js#L76
 const setTimeout: typeof globalThis.setTimeout = $newCppFunction("node/NodeTimers.cpp", "functionSetTimeout", 1);
 const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeTimers.cpp", "functionClearTimeout", 1);
-const setNativeImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetNativeImmediate", 1);
 
 const MAX_BUFFER = 1024 * 1024;
 
@@ -1362,7 +1361,6 @@ class ChildProcess extends EventEmitter {
             pipe._handle = new OutputPipe(pipe);
             pipe._read = readOutputPipe;
             pipe.read = readAndKeepFlowing;
-            pipe[require("internal/streams/native-readable").kAfterPush] = watchForLostTicks;
             pipe[require("internal/streams/native-readable").kOnListenerThrow] = reportAndKeepFlowing;
             this.#closesNeeded++;
             pipe.once("close", () => {
@@ -1582,18 +1580,17 @@ class ChildProcess extends EventEmitter {
               });
             }
 
-            const report = () => {
-              const { hooks } = asyncWrap;
-              if (hooks === undefined) return this.#handleOnExit(exitCode, signalCode, err);
-              hooks.makeCallback(handle, this.#handleOnExit, this, [exitCode, signalCode, err]);
-              hooks.destroyResource(handle);
-            };
-            // Ticks that throw keep the microtask that delivers a chunk waiting.
-            if (isEarlyReadPending(this.#stdout) || isEarlyReadPending(this.#stderr)) {
-              Promise.$resolve().$then(() => process.nextTick(report));
-            } else {
-              process.nextTick(report);
-            }
+            process.nextTick(
+              (exitCode, signalCode, err) => {
+                const { hooks } = asyncWrap;
+                if (hooks === undefined) return this.#handleOnExit(exitCode, signalCode, err);
+                hooks.makeCallback(handle, this.#handleOnExit, this, [exitCode, signalCode, err]);
+                hooks.destroyResource(handle);
+              },
+              exitCode,
+              signalCode,
+              err,
+            );
           },
           lazy: true,
           ipc: has_ipc ? this.#emitIpcMessage.bind(this) : undefined,
@@ -1896,12 +1893,6 @@ function isInternalIpcMessage(message) {
 }
 
 const kIsUsedAsStdio = Symbol("kIsUsedAsStdio");
-const kEarlyRead = Symbol("kEarlyRead");
-
-function isEarlyReadPending(stream) {
-  const read = stream?.[kEarlyRead];
-  return read !== undefined && $isPromisePending(read);
-}
 
 // `_handle` of the stdout and the stderr of a child.
 class OutputPipe {
@@ -1918,13 +1909,7 @@ class OutputPipe {
   }
 
   readStart(size?: number) {
-    const stream = this.#stream;
-    const pending = this.#read.$call(stream, size);
-    if (pending !== undefined && stream.$bunNativePtr.hasEarlyOutput?.()) {
-      stream[kEarlyRead] = pending;
-      // The poll would deliver it behind immediates, and behind a 'message' that the child sent after it.
-      setNativeImmediate(() => stream.$bunNativePtr.readEarlyOutput());
-    }
+    this.#read.$call(this.#stream, size);
     return 0;
   }
 
@@ -1980,7 +1965,7 @@ function readOutputPipe(this: { _handle: OutputPipe }, size: number) {
 }
 
 // A 'data' listener that throws unwinds what would have asked for the next chunk. Node's pipe reads on by itself.
-function keepFlowing(stream: $Node.Readable) {
+function flowAfterThrow(stream: $Node.Readable) {
   while (stream.readableFlowing && !stream.destroyed && stream.read() !== null);
 }
 
@@ -1988,30 +1973,14 @@ function readAndKeepFlowing(this: $Node.Readable, size?: number) {
   try {
     return require("internal/streams/readable").prototype.read.$call(this, size);
   } catch (error) {
-    process.nextTick(keepFlowing, this);
+    process.nextTick(flowAfterThrow, this);
     throw error;
   }
 }
 
 function reportAndKeepFlowing(this: $Node.Readable, error: unknown) {
   reportUncaughtException(error);
-  process.nextTick(keepFlowing, this);
-}
-
-// Fake timers discard the ticks that announce a chunk and ask for the next one. Node's pipe reads on by itself.
-function watchForLostTicks(this: $Node.Readable) {
-  const { ticksAreUnseen, ticksAreUnhooked, enqueueTick1 } = require("internal/process/next_tick_queue");
-  const isNextTickReplaced = !ticksAreUnseen() && ticksAreUnhooked();
-  if (isNextTickReplaced) enqueueTick1(readOnAfterLostTicks, this);
-}
-
-function readOnAfterLostTicks(stream) {
-  const state = stream._readableState;
-  if (!state.readingMore || stream.destroyed) return;
-  state.readingMore = false;
-  if (state.emittedReadable) stream.emit("readable");
-  keepFlowing(stream);
-  stream.read(0);
+  process.nextTick(flowAfterThrow, this);
 }
 
 // Any other program may be an older Bun, or compiled with one, which only reads Bun's format.

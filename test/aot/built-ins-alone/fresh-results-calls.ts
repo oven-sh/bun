@@ -634,7 +634,7 @@ export const familiesNotCalled: { rows: RegExp; why: string }[] = [
   },
   {
     rows: /[:p][Ff]unctionSetNativeImmediate$/,
-    why: "only node:net and node:child_process hold it, and drop what it answers, which is made as what setImmediate() answers is",
+    why: "only node:net holds it, and drops what it answers, which is made as what setImmediate() answers is",
   },
   {
     rows: /^(native:Bindgen:node_assert_binding\.bind\.ts:|%NativeFunctions%\.Node_assert_bindingBindTs)/,

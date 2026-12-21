@@ -32,6 +32,10 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
     "asan": 49400

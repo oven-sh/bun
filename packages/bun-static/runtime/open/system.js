@@ -841,6 +841,7 @@ const isOnThread = buffer =>
     x => x === buffer || ($is(x, "typed") && x.$$buffer === buffer),
     buffer.$$bytes.length / 256,
   );
+const staysAttached = buffer => !!SYSTEM_HOOKS.staysAttached?.(buffer);
 const tokens = [];
 let [tokenLimit, survivorLimit] = [16, 128];
 function dropReleased() {
@@ -910,6 +911,7 @@ const SYSTEM = {
   beginMaking: () => void making++,
   endMaking: () => void making--,
   engineLeads: () => engineLeads,
+  bufferOfBytes: x => ($is(x, "typed") && x.$$size === 1 ? bufferOf(x) : undefined),
   numberForm: options => $c_dyn_number_form(options),
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),
   namesZone: () => void $c_dyn_names_zone(),

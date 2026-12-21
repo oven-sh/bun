@@ -173,6 +173,7 @@ const optionsIfSeen = options =>
     ? undefined
     : options;
 const isOnThread = buffer => false;
+const staysAttached = buffer => false;
 const BYTES_OF_DETACHED = new Bytes(0);
 /** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */
 const dropBytes = buffer => void (buffer.$$bytes = BYTES_OF_DETACHED);
@@ -184,7 +185,7 @@ function detach(buffer, mayBeInUse) {
 /** Undefined if it has to be copied. */
 function movedBuffer(buffer) {
   if (buffer.$$bytes.length < 256 || (__mentions.wasm && buffer.$$latestOfMemory) || exposedIds.has(buffer)) return;
-  if (isOnThread(buffer)) return;
+  if (staysAttached(buffer) || isOnThread(buffer)) return;
   const moved = new ArrayBuffer(0);
   if (!$c_dyn_transfer(moved.$$bytes, buffer.$$bytes, buffer.$$epoch | 0)) return;
   return (dropBytes(buffer), (buffer.$$detached = true), moved);
@@ -202,6 +203,7 @@ for (const name of ["transfer", "transferToFixedLength"])
         engine("new", Uint8Array, moved).set(attach($typed("Uint8Array", 0), this, 0, this.$$bytes.length).slice());
       else $c_bytes_move(moved.$$bytes, 0, this.$$bytes, 0, this.$$bytes.length);
       // Native code may be using the bytes, and then they are only copied.
+      if (staysAttached(this)) return moved;
       if (!exposedIds.has(this)) detach(this, false);
       else if (engine("detach", this)) detach(this, true);
       return moved;

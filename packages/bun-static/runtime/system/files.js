@@ -84,7 +84,12 @@ const newCall = (use, convert, file, other, a, b, c, d) => ({
   c,
   d,
   signal: undefined,
+  views: undefined,
+  place: 0,
 });
+/** Takes one or an array. As in Bun, a transfer only copies their buffers until the call has ended. */
+const withViews = (call, views) => ((call.views = views), call);
+const withData = (call, data) => (typeof data === "string" ? call : withViews(call, call.other));
 const withSignal = (call, signal) => ((call.signal = signalOf(signal)), call);
 const first = r => r[0];
 const all = r => r;
@@ -105,10 +110,8 @@ function stat(file, options) {
 function write(file, data, options, usualFlag) {
   const [bytes, { flag, mode, signal, flush }] = [dataOf(data, encodingOf(options, "utf8")), optionsOf(options)];
   const use = booleanOf(flush ?? false) ? WAITING : moving(bytes.length);
-  return withSignal(
-    newCall(use, first, fileOf(file), bytes, flagsOf(flag ?? usualFlag), modeOf(mode ?? 0o666), flush),
-    signal,
-  );
+  const call = newCall(use, first, fileOf(file), bytes, flagsOf(flag ?? usualFlag), modeOf(mode ?? 0o666), flush);
+  return withSignal(withData(call, data), signal);
 }
 function remove(path, options = NO_OPTIONS) {
   if (typeof options !== "object" || !options) unusual();
@@ -167,7 +170,7 @@ const OPERATIONS = {
   },
   read(fd, view, from, count, position) {
     const at = integer(typeof position === "bigint" ? Number(position) : (position ?? -1), -1);
-    return transfer(fd, targetOf(view), from ?? 0, count, at);
+    return withData(transfer(fd, targetOf(view), from ?? 0, count, at), view);
   },
   readdir(path, options) {
     const [encoding, { recursive, withFileTypes }] = [encodingOf(options, "utf8"), optionsOf(options)];
@@ -196,7 +199,7 @@ const OPERATIONS = {
       ),
     );
     const places = views.map(view => [view.length, $prelude.followWasmBytes(view)]);
-    return transfer(fd, bytes, 0, bytes.length, positionOf(position), ([count]) => {
+    const call = transfer(fd, bytes, 0, bytes.length, positionOf(position), ([count]) => {
       let at = 0;
       places.forEach(([length, follow], n) => {
         const piece = bytes.subarray(at, Math.min((at += length), count));
@@ -206,6 +209,7 @@ const OPERATIONS = {
       });
       return count;
     });
+    return withViews(call, views);
   },
   realpath(path, options) {
     const call = findName(path, options);
@@ -233,15 +237,17 @@ const OPERATIONS = {
     const bytes = dataOf(data, isText && typeof count === "string" ? encodingOf(count, "utf8") : "utf8");
     // Bun ignores what comes behind an argument that is left out.
     if (isText || from == null || typeof from === "function")
-      return transfer(fd, bytes, 0, bytes.length, offsetOf(from));
+      return withData(transfer(fd, bytes, 0, bytes.length, offsetOf(from)), data);
     if (count == null || typeof count === "function")
-      return transfer(fd, bytes, integer(from, 0), bytes.length - from, -1);
-    return transfer(fd, bytes, from, integer(count, 0, 2 ** 31 - 1), offsetOf(position));
+      return withData(transfer(fd, bytes, integer(from, 0), bytes.length - from, -1), data);
+    return withData(transfer(fd, bytes, from, integer(count, 0, 2 ** 31 - 1), offsetOf(position)), data);
   },
   writeFile: (file, data, options) => write(file, data, options, "w"),
   writev(fd, list, position) {
-    const bytes = staticOnly(Buffer.concat(viewsOf(list, $readableBytes)));
-    return transfer(fd, bytes, 0, bytes.length || (list.length ? 0 : unusual()), positionOf(position));
+    const views = viewsOf(list, $readableBytes);
+    const bytes = staticOnly(Buffer.concat(views));
+    const count = bytes.length || (list.length ? 0 : unusual());
+    return withViews(transfer(fd, bytes, 0, count, positionOf(position)), views);
   },
 };
 
@@ -292,8 +298,29 @@ function request(name, call, callback) {
   }
   require("./loop").inThread(finish, $sys.fileJob, name, file, other, a, b, c, d);
 }
+/** The unfinished calls with views, each at its place. Only a transfer moves them to the counts by buffer, which cost more. */
+const uncounted = [];
+const users = $prelude.newPrivateMap();
+function countUser(call, change) {
+  const views = Array.isArray(call.views) ? call.views : [call.views];
+  for (let n = 0; n < views.length; n++) {
+    const buffer = $prelude.bufferOfBytes(views[n]);
+    const count = (users.get(buffer) ?? 0) + change;
+    count ? users.set(buffer, count) : users.delete(buffer);
+  }
+}
+$prelude.hooks.staysAttached = buffer => {
+  while (uncounted.length) countUser(uncounted.pop(), 1);
+  return users.size > 0 && users.get(buffer) > 0;
+};
+function releaseViews(call) {
+  if (uncounted[call.place] !== call) return countUser(call, -1);
+  const last = uncounted.pop();
+  if (last !== call) uncounted[(last.place = call.place)] = last;
+}
 function start(name, call, resolve, reject, key) {
   request(name, call, reply => {
+    if (call.views) releaseViews(call);
     const errno = reply.pop();
     if (call.signal?.aborted) return reject(abortError(call.signal));
     if (errno) return reject(errorOf(errno, reply, call, key));
@@ -305,6 +332,7 @@ function start(name, call, resolve, reject, key) {
     }
     resolve(value);
   });
+  if (call.views) uncounted[(call.place = uncounted.length)] = call;
 }
 /** Undefined if the arguments are for the engine. */
 function parsed(parse, args) {

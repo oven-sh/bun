@@ -884,6 +884,31 @@ describe.concurrent("literals, in the front ends", () => {
     expect(exitCode).toBe(1);
   });
 
+  test.each([[[]], [["--no-follow-imports", "use.ts"]]])(
+    "bun check %j, one in a list that gets values from the loop that fills it",
+    async flags => {
+      using dir = tempDir("decimal-literal", {
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "skipLibCheck": true, "types": [], "lib": ["es5"] } }`,
+        "build.ts": `export function build() {
+          const rows = [];
+          let before = null;
+          while (rows.length < 3) {
+            rows.push({ before, price: 1.5m, change: -1.5m });
+            before = rows.length;
+          }
+          return rows;
+        }`,
+        "use.ts": `import { build } from "./build";
+          type IsSame<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+          type Row = { before: number | null; price: any; change: any };
+          export const isSame: IsSame<ReturnType<typeof build>, Row[]> = true;`,
+      });
+      const { stdout, stderr, exitCode } = await spawn([bunExe(), "check", ...flags], String(dir), literals);
+      expect((stdout + stderr).match(/TS\d+/g)).toBeNull();
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test.each([
     [undefined, "1"],
     ["0", "1"],

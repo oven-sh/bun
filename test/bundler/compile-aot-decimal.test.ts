@@ -820,6 +820,24 @@ describe.concurrent("literals", () => {
     expect(await runCompiled(sources, literals)).toEqual(expected);
   });
 
+  // --aot refuses a file that its parser reads another way than the one of bun run.
+  test.skipIf(!!unsupported)("--aot reads what stands in front of one as bun run does", async () => {
+    const sources = {
+      "main.ts": `
+        const same = <T,>(value: T) => value, a: any = 1, b: any = 2;
+        function* rates() { yield 1m; yield -2m; yield /* three */ 3m; }
+        const awaited = async () => [await 4m, await -5m];
+        console.log([...rates(), ...(await awaited()), await 6m, same<object>(7m), -8m as object, -(9m as any)].join());
+        for (const f of [() => a < b > 1m, () => a < b > -1m, () => a < 1m > (b), () => 1m / a / 1m])
+          try { console.log(f()); } catch (error) { console.log((error as Error).name); }
+      `,
+    };
+    const expected = { stdout: `1,-2,3,4,-5,6,7,-8,-9\n${"TypeError\n".repeat(4)}`, stderr: "", exitCode: 0 };
+    using dir = tempDir("decimal-literal", sources);
+    expect(await spawn([bunExe(), "main.ts"], String(dir), literals)).toEqual(expected);
+    expect(await runCompiled(sources, literals, "main.ts")).toEqual(expected);
+  });
+
   test.skipIf(!!unsupported)("--aot: the React Compiler leaves alone a function that has one", async () => {
     using dir = tempDir("decimal-literal", {
       "tsconfig.json": `{ "compilerOptions": { "paths": { "react/compiler-runtime": ["./runtime.js"] } } }`,

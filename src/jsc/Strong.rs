@@ -89,7 +89,7 @@ impl Optional {
     }
 
     /// Trades slots with `other` without using the JavaScript heap.
-    pub fn exchange(&self, other: &Optional) {
+    pub(crate) fn exchange(&self, other: &Optional) {
         self.handle.swap(&other.handle);
     }
 

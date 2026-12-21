@@ -70,12 +70,8 @@ use crate::webcore::blob::BlobExt as _;
 pub(crate) struct RuntimeState {
     /// setTimeout/setInterval heap.
     pub(crate) timer: timer::All,
-    /// `RareData.{mysql,postgresql}_context` — concrete SQL state. The
-    /// `bun_jsc::rare_data::RareData` slots for these are opaque ZSTs (cycle
-    /// break); `bun_sql_jsc` reads them via [`sql_rare`].
-    pub(crate) sql_rare: bun_sql_jsc::jsc::RareData,
     /// `RareData.ssl_ctx_cache` — concrete digest-keyed weak `SSL_CTX*` cache.
-    /// Same cycle-break story as `sql_rare`.
+    /// Here because `bun_jsc::rare_data::RareData` cannot name the type (cycle break).
     pub(crate) ssl_ctx_cache: SSLContextCache,
     /// Per-VM resolver.
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
@@ -198,11 +194,6 @@ pub(crate) fn ssl_ctx_cache() -> &'static crate::api::SSLContextCache::SSLContex
     &runtime_state().ssl_ctx_cache
 }
 
-/// [`RuntimeState::sql_rare`] of `vm`.
-pub(crate) fn sql_rare(vm: &VirtualMachine) -> &bun_sql_jsc::jsc::RareData {
-    &runtime_state_of(vm).sql_rare
-}
-
 /// [`RuntimeState::request_pools`] of `vm`.
 pub(crate) fn request_pools(vm: &VirtualMachine) -> &crate::server::RequestPools {
     &runtime_state_of(vm).request_pools
@@ -314,7 +305,6 @@ fn init_runtime_state(
 
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
         timer: timer::All::init(&opts.thread),
-        sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: JsCell::default(),
         stop_dns: core::cell::Cell::new(None),
@@ -1416,14 +1406,6 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         // `cancel_all_timeout_objects` so the scheduler's `EventLoopTimer` is still
         // linked when `set_timer(0)` removes it.
         StatWatcherScheduler::shutdown_for_exit(vm);
-        // The realm is going (the VM's end, or the end of a test file under `--isolate`), and its
-        // connections are closed. An ending Thread comes back here if a close handler has opened one.
-        let may_have_connections = vm.is_ending_js_thread.get()
-            && vm.script_allowed()
-            && vm.has_js_thread_left_anything_open();
-        if !may_have_connections {
-            sql_rare(vm).forget_callbacks();
-        }
         if vm.is_js_thread() {
             all.event_loop_delay.disable_all();
         }
@@ -5114,7 +5096,6 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
         #[cfg(target_os = "macos")]
         dns_sd: Cell<Option<bun_ptr::AliasableBox<crate::dns_jsc::dns_sd::SharedConnection>>>,
         stat_watcher_scheduler: Cell<Option<bun_ptr::RefPtr<StatWatcherScheduler>>>,
-        sql: bun_sql_jsc::jsc::RareData,
         h2_cork: crate::api::h2_frame_parser_body::CorkOfThread,
     }
 
@@ -5130,6 +5111,5 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
     swap(&state.dns_resolver, &mut other.dns_resolver);
     #[cfg(target_os = "macos")]
     crate::dns_jsc::dns_sd::SharedConnection::swap(&other.dns_sd);
-    state.sql_rare.swap(&other.sql);
     other.h2_cork.swap();
 }

@@ -1539,7 +1539,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return self.close_behind_output();
         }
 
-        self.socket.detach();
+        self.detach_with_byte_counts();
         self.detach_h2();
 
         // The kernel is still full of the tail, which a reset for unread input would drop.
@@ -3163,7 +3163,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             code = uws::CloseCode::Normal;
         }
         socket.close(code);
-        self.socket.detach();
+        self.detach_with_byte_counts();
         self.keep_if_still_closing(socket);
         self.poll_ref.unref(bun_io::js_vm_ctx());
     }

@@ -44,6 +44,8 @@ for (const value of [...LEAVES, ...LEAVES.map(a => ({ a })), ...Array.from({ len
   show(...[YAML, TOML, JSON5].map(format => () => format.stringify(value, null, space)));
 }
 show(...[YAML, TOML, JSON5].map(format => () => format.stringify({}, [])));
+// The first two are names in JavaScript, but not in JSON5.
+show(() => JSON5.stringify({ "a\u30fb": 1, "\ua7cb": 2, "a\u0301": 3 }));
 
 for (const text of ["", "<a/>", '<a b="é">x<c>1</c><c>&#x1f600;<![CDATA[<]]></c><__proto__/></a>', "<a>€</b>"])
   show(() => Bun.XML.parse(text));

@@ -301,11 +301,11 @@ extern "C" fn Bun__StaticTier__markdownToHTML(text: &Units, given: u32, on: u32,
 
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__isNameInJSON5(text: &Units) -> bool {
-    use bun_js_parser::lexer::{is_identifier_continue, is_identifier_start};
-    fn is_name<T: Copy + Into<i32>>(text: &[T]) -> bool {
+    use bun_parsers::json5::identifier::{is_identifier_part, is_identifier_start};
+    fn is_name<T: Copy + Into<u32>>(text: &[T]) -> bool {
         text.split_first().is_some_and(|(&first, rest)| {
             is_identifier_start(first.into())
-                && rest.iter().all(|&it| is_identifier_continue(it.into()))
+                && rest.iter().all(|&it| is_identifier_part(it.into()))
         })
     }
     match text.units() {

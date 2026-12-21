@@ -192,13 +192,19 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         working_directory: crate::bun_fs::FileSystem::get().top_level_dir(),
         node_path: transpiler.env().get(b"NODE_PATH"),
     };
-    let Some(options) = options_from_bundler(&input, log) else {
+    let Some(mut options) = options_from_bundler(&input, log) else {
         return Err(AotBuildFailure {
             stage: None,
             is_internal_error: false,
             statistics: Statistics::default(),
         });
     };
+    // In place, a package that is left on disk imports the compiled files of the others.
+    if aot.runs_in_place && !aot.runs_tests && !transpiler.options.external.node_modules.is_empty()
+    {
+        let names = transpiler.resolver.find_dependencies_of_external_packages();
+        options.code.packages_shared_with_disk = names;
+    }
     transpiler.options.root_dir = Box::from(&options.paths.root_directory[..]);
     transpiler
         .resolver

@@ -1660,6 +1660,10 @@
     "default": 1800,
     "asan": 2800
   },
+  "aot/code-on-disk-imports-unused-exports-in-place.test.ts": {
+    "default": 900,
+    "asan": 3600
+  },
   "aot/a-statement-imports-a-module-whose-first-fetch-threw-or-still-runs.test.ts": {
     "default": 2700,
     "asan": 5500

@@ -631,7 +631,8 @@ pub(super) fn summarize_requests<'s>(
         && !context.inputs.code.loads_whole_barrels
         && analysis.module_format == ModuleFormat::Esm
         && key.loader == HostLoader::default()
-        && !context.is_entry_point(key);
+        && !context.is_entry_point(key)
+        && !resolver.is_in_package_named(key.path, &context.inputs.code.packages_shared_with_disk);
     let mut summary = Summary {
         hir,
         bound,

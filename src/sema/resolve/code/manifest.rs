@@ -192,6 +192,21 @@ impl<'h> Resolver<'h> {
             .unwrap_or(declared)
     }
 
+    /// Whether `path` belongs to one of the packages in `names`, which are sorted.
+    pub fn is_in_package_named(&self, path: &[u8], names: &[Vec<u8>]) -> bool {
+        let is_named = |manifest: &CodeManifest<'h>| {
+            names
+                .binary_search_by(|name| name.as_slice().cmp(manifest.name))
+                .is_ok()
+        };
+        !names.is_empty()
+            && path.starts_with(b"/")
+            && ancestors(parent_directory(path))
+                .take_while(|&folder| basename(folder) != b"node_modules")
+                .filter_map(|folder| self.code_manifest(folder))
+                .any(is_named)
+    }
+
     pub fn is_free_of_side_effects(&self, path: &[u8]) -> bool {
         let declared = self.declared_side_effects(path);
         declared != DeclaredSideEffects::Unspecified
@@ -964,6 +979,43 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn file_belongs_to_the_packages_around_it() {
+        let host = MemoryHost::new(&[
+            ("/p/package.json", r#"{"name": "app"}"#),
+            ("/p/node_modules/s/package.json", r#"{"name": "s"}"#),
+            (
+                "/p/node_modules/s/inner/package.json",
+                r#"{"name": "inner"}"#,
+            ),
+            ("/p/packages/w/package.json", r#"{"name": "@p/w"}"#),
+        ]);
+        let names = [b"@p/w".to_vec(), b"s".to_vec()];
+        with_resolver(&host, |resolver| {
+            for file in [
+                "/p/node_modules/s/a.js",
+                "/p/node_modules/s/inner/a.js",
+                "/p/packages/w/src/a.js",
+            ] {
+                assert!(
+                    resolver.is_in_package_named(file.as_bytes(), &names),
+                    "{file}"
+                );
+                assert!(
+                    !resolver.is_in_package_named(file.as_bytes(), &[]),
+                    "{file}"
+                );
+            }
+            for file in ["/p/a.js", "/p/node_modules/t/a.js", "virtual:a.js"] {
+                assert!(
+                    !resolver.is_in_package_named(file.as_bytes(), &names),
+                    "{file}"
+                );
+            }
+        });
     }
 
     #[test]

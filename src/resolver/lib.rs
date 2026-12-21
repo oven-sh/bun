@@ -1766,6 +1766,7 @@ pub use ::bun_paths::{is_package_path, is_package_path_not_absolute};
 mod browser_map;
 pub mod compiled_program;
 pub mod esm_failure;
+pub mod external_packages;
 pub mod options;
 pub mod package_names;
 pub mod resolver;

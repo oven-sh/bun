@@ -201,6 +201,27 @@ impl PackageJSON {
                 .and_then(|it| it.get(b"optional")?.as_bool())
                 .unwrap_or(false)
     }
+
+    /// The packages that this one may import. Reads the text again, as only a build with `--external` asks.
+    pub(crate) fn list_dependency_names(&self) -> Vec<Vec<u8>> {
+        let log = js_ast::Log::default();
+        let Ok(json) = json_parser::ParsedJson::parse_package_json(&self.source, &log) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for group in [
+            &b"dependencies"[..],
+            b"optionalDependencies",
+            b"peerDependencies",
+        ] {
+            let rows = json.root.get(group).map(|it| it.data);
+            if let Some(js_ast::ExprData::EObjectJSON(rows)) = rows {
+                let rows = rows.get().properties().iter();
+                names.extend(rows.map(|row| row.key.slice().to_vec()));
+            }
+        }
+        names
+    }
 }
 
 #[derive(Default)]

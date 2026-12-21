@@ -132,7 +132,7 @@ fn is_unloadable(unloadable: &[UnloadableModule], file: FileId) -> bool {
     found.is_ok()
 }
 
-fn imported_files(scans: &Scans, file: FileId) -> impl Iterator<Item = FileId> + '_ {
+pub(super) fn imported_files(scans: &Scans, file: FileId) -> impl Iterator<Item = FileId> + '_ {
     let requests = scans.find(file).map_or(&[][..], |scan| &scan.requests);
     requests.iter().filter_map(|request| match request.target {
         ModuleRef::File(target) => Some(target),

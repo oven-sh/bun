@@ -4,6 +4,7 @@ use super::interop::ModuleKind;
 use super::module_set::ModuleSet;
 use super::plan::Plan;
 use super::requests::{ScannedSite, Scans};
+use super::unloadable::imported_files;
 use super::{BindInput, ModuleRef};
 use crate::builtins::RuntimeModule;
 use crate::load::{EntryPointKind, SourceKind, is_in_node_modules};
@@ -756,6 +757,9 @@ pub(super) fn find_files_that_leave(input: &BindInput<'_, '_>, scans: &Scans) ->
     let mut to_follow = [&loads.files_taken_out[..], &loads.files_changed_on_disk[..]].concat();
     if to_follow.is_empty() {
         return Vec::new();
+    }
+    for &importer in input.files.compiled_files() {
+        importers.extend(imported_files(scans, importer).map(|named| (named, importer)));
     }
     importers.shared_sort_unstable();
     importers.dedup();

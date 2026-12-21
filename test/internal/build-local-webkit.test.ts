@@ -1196,19 +1196,34 @@ describe("scripts/prefetch-deps.ts", () => {
     );
 
   test.concurrent.each([
-    ["no directory", () => []],
-    ["a flag before the directory", dir => ["--webkit=local", dir]],
-    ["a WebKit that is neither", dir => [dir, "--webkit=system"]],
-    ["a flag without a value", dir => [dir, "--webkit"]],
-    ["another flag", dir => [dir, "--skip-webkit"]],
-    ["a second directory", dir => [dir, dir]],
-  ] as [string, (dir: string) => string[]][])("%s is a usage error, and nothing is downloaded", async (_, args) => {
-    const { urls, stderr, exitCode, madeDirectory } = await prefetch(args);
-    expect({ urls, stderr, exitCode, madeDirectory }).toEqual({
-      urls: [],
-      stderr: usage,
-      exitCode: 1,
-      madeDirectory: false,
-    });
-  });
+    ["no directory", () => [], ""],
+    [
+      "a flag before the directory",
+      dir => ["--webkit=local", dir],
+      `error: <prefetchDir> comes first, got: "--webkit=local"\n`,
+    ],
+    [
+      "a WebKit that is neither",
+      dir => [dir, "--webkit=system"],
+      `error: --webkit takes prebuilt or local, got: "system"\n`,
+    ],
+    [
+      "a flag without a value",
+      dir => [dir, "--webkit"],
+      "error: --webkit requires a value: --webkit=prebuilt or --webkit=local\n",
+    ],
+    ["another flag", dir => [dir, "--skip-webkit"], `error: unknown argument: "--skip-webkit"\n`],
+    ["a second directory", dir => [dir, "other"], `error: unknown argument: "other"\n`],
+  ] as [string, (dir: string) => string[], string][])(
+    "%s is an error that says what is wrong, and nothing is downloaded",
+    async (_, args, problem) => {
+      const { urls, stderr, exitCode, madeDirectory } = await prefetch(args);
+      expect({ urls, stderr, exitCode, madeDirectory }).toEqual({
+        urls: [],
+        stderr: problem + usage,
+        exitCode: 1,
+        madeDirectory: false,
+      });
+    },
+  );
 });

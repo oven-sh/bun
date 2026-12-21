@@ -47,18 +47,24 @@ import {
 } from "./build/download.ts";
 import { depSource } from "./build/source.ts";
 
-function usage(): never {
+/** Exits before anything is resolved, created or downloaded. `problem` is what is wrong with the arguments. */
+function usage(problem?: string): never {
+  if (problem !== undefined) process.stderr.write(`error: ${problem}\n`);
   process.stderr.write("Usage: bun scripts/prefetch-deps.ts <prefetchDir> [--webkit=prebuilt|local]\n");
   process.exit(1);
 }
 
 const [dest, ...flags] = process.argv.slice(2);
-if (dest === undefined || dest.startsWith("--")) usage();
+if (dest === undefined) usage();
+if (dest.startsWith("--")) usage(`<prefetchDir> comes first, got: ${JSON.stringify(dest)}`);
 let webkit: WebKitMode = "prebuilt";
 for (const flag of flags) {
   if (flag === "--webkit=prebuilt") webkit = "prebuilt";
   else if (flag === "--webkit=local") webkit = "local";
-  else usage();
+  else if (flag === "--webkit") usage("--webkit requires a value: --webkit=prebuilt or --webkit=local");
+  else if (flag.startsWith("--webkit=")) {
+    usage(`--webkit takes prebuilt or local, got: ${JSON.stringify(flag.slice("--webkit=".length))}`);
+  } else usage(`unknown argument: ${JSON.stringify(flag)}`);
 }
 const byUrlDir = resolve(dest, "by-url");
 const extractedDir = resolve(dest, "extracted");

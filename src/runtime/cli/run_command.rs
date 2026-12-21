@@ -1938,8 +1938,10 @@ impl RunCommand {
         else {
             return;
         };
-        // Without an alias `PATH` stays as it is, unset if it is unset.
-        if new_path != original_path {
+        // Without an alias `PATH` stays as it is, unset if it is unset. So does the `PATH` of a bun
+        // that a bun with the same alias started: it has the directory in front.
+        let added = &new_path[..new_path.len() - original_path.len()];
+        if !original_path.starts_with(added) {
             // `Bun.spawn` and the shell search a default `PATH` only while there is none.
             if cfg!(unix) && original_path.is_empty() {
                 let default_path = bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr();
@@ -2016,7 +2018,10 @@ impl RunCommand {
             } else if alias != bun_install::NodeAlias::Unavailable {
                 env_loader.map.put(b"NODE", bun_node_exe);
                 env_loader.map.put(b"npm_node_execpath", bun_node_exe);
-                env_loader.map.put(b"npm_execpath", optional_bun_self_path);
+                // Windows and a process that runs as the alias leave it empty. `seed_script_env` has set one.
+                if !optional_bun_self_path.is_empty() {
+                    env_loader.map.put(b"npm_execpath", optional_bun_self_path);
+                }
             }
         }
 

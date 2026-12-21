@@ -1784,6 +1784,35 @@ describe.concurrent("bun run", () => {
     });
   });
 
+  // Without a node in PATH, scripts get the alias. On Windows that left `npm_execpath` empty.
+  it("npm_execpath names bun when scripts run with the node alias", async () => {
+    using dir = tempDir("bun-run-npm-execpath", {
+      "package.json": JSON.stringify({
+        name: "npm-execpath",
+        scripts: { go: `node -e "console.log(process.env.npm_execpath)"` },
+      }),
+      "no-node/.keep": "",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "--silent", "--shell=bun", "go"],
+      cwd: String(dir),
+      env: {
+        ...Object.fromEntries(
+          Object.entries(bunEnv).filter(
+            ([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH", "NPM_EXECPATH"].includes(k.toUpperCase()),
+          ),
+        ),
+        PATH: join(String(dir), "no-node"),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(existsSync(stdout.trim()) && statSync(stdout.trim()).size).toBe(statSync(bunExe()).size);
+    expect(exitCode).toBe(0);
+  });
+
   // https://github.com/oven-sh/bun/issues/51535
   // Only `bun run <name>` put the `node` shim on PATH. A file that is opened directly (`./x.js`, an
   // absolute path, `bun x.js`), `-e`, `-p` and a `.sh` file never got it.
@@ -1836,19 +1865,20 @@ describe.concurrent("bun run", () => {
       ["bun run --bun ./probe.sh", () => ["run", "--bun", "./probe.sh"]],
       ["bun --bun ./probe.sh", () => ["--bun", "./probe.sh"]],
     ];
-    for (const [name, args] of entryPoints) {
-      it(name, async () => {
-        using dir = setUp();
-        expect(await run(String(dir), args(String(dir)))).toEqual(ranBun);
-      });
-    }
+    it.each(entryPoints)("%s", async (_name, args) => {
+      using dir = setUp();
+      expect(await run(String(dir), args(String(dir)))).toEqual(ranBun);
+    });
 
-    for (const args of [["probe.js"], ["./probe.js"], ["run", "./probe.js"], ["-e", files["probe.js"]]]) {
-      it(`[run] bun = true in bunfig.toml: bun ${args[0] === "-e" ? "-e" : args.join(" ")}`, async () => {
-        using dir = setUp({ "bunfig.toml": "[run]\nbun = true\n" });
-        expect(await run(String(dir), args)).toEqual(ranBun);
-      });
-    }
+    it.each([
+      ["bun probe.js", ["probe.js"]],
+      ["bun ./probe.js", ["./probe.js"]],
+      ["bun run ./probe.js", ["run", "./probe.js"]],
+      ["bun -e", ["-e", files["probe.js"]]],
+    ])("[run] bun = true in bunfig.toml: %s", async (_name, args) => {
+      using dir = setUp({ "bunfig.toml": "[run]\nbun = true\n" });
+      expect(await run(String(dir), args)).toEqual(ranBun);
+    });
 
     it.skipIf(isWindows)("without the flag, a file that is opened directly runs the installed node", async () => {
       using dir = setUp();
@@ -1905,6 +1935,21 @@ describe.concurrent("bun run", () => {
         // Without the flag a file that is opened directly starts with the environment as it is.
         "env.js": { shims: 0, shimIsFirst: false, NODE: "installed", sameExecpath: true },
       });
+    });
+
+    // A bun that the program starts has the PATH of the first one, with the alias in front. It adds no second one.
+    it("a bun that a --bun program starts does not put the alias on PATH again", async () => {
+      using dir = setUp({
+        "nested.js": `
+          const child = Bun.spawnSync({ cmd: [process.execPath, "--bun", "./env.js"], stderr: "inherit" });
+          process.stdout.write(child.stdout);
+          process.exit(child.exitCode);
+        `,
+      });
+      const { stdout, stderr, exitCode } = await run(String(dir), ["--bun", "./nested.js"]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const entries: string[] = JSON.parse(stdout).PATH.split(isWindows ? ";" : ":");
+      expect(entries.map(entry => /bun-node/.test(entry))).toEqual([true, ...entries.slice(1).map(() => false)]);
     });
 
     // A `bun run` that a script of the first one starts has its `NODE`. If it does not have its `PATH` too, it needs
@@ -2003,19 +2048,17 @@ describe.concurrent("bun run", () => {
     const warning = /^warn: failed to create node alias in \S+, scripts that run node will not find it$/m;
 
     // Nothing in the environment may name an alias that does not exist.
-    for (const args of [
-      ["run", "--shell=bun", "go"],
-      ["--bun", "run", "--shell=bun", "go"],
-    ]) {
-      it(`bun ${args.join(" ")} warns and runs the script`, async () => {
-        const { stdout, stderr, exitCode } = await runBun(args);
-        expect(stderr).toMatch(warning);
-        expect(stdout).toStartWith("PATH=");
-        expect(stdout).toEndWith(" NODE= npm_node_execpath=");
-        expect(stdout).not.toContain("bun-node");
-        expect(exitCode).toBe(0);
-      });
-    }
+    it.each([
+      ["bun run --shell=bun go", ["run", "--shell=bun", "go"]],
+      ["bun --bun run --shell=bun go", ["--bun", "run", "--shell=bun", "go"]],
+    ])("%s warns and runs the script", async (_name, args) => {
+      const { stdout, stderr, exitCode } = await runBun(args);
+      expect(stderr).toMatch(warning);
+      expect(stdout).toStartWith("PATH=");
+      expect(stdout).toEndWith(" NODE= npm_node_execpath=");
+      expect(stdout).not.toContain("bun-node");
+      expect(exitCode).toBe(0);
+    });
 
     it("bun --bun ./file.js warns and runs the file", async () => {
       const { stdout, stderr, exitCode } = await runBun(["--bun", "./file.js"]);

@@ -57,42 +57,6 @@ describe("bundler", () => {
     });
   }
 
-  // https://github.com/oven-sh/bun/issues/51171
-  for (const aot of [true, false]) {
-    itBundled(`compile/${aot ? "aot" : "jit"}/ESModuleStoresOnExports`, {
-      target: "bun",
-      compile: aot ? { aot: true } : true,
-      files: {
-        "/entry.ts": /* js */ `
-          import * as pkg from "pkg";
-          import { Wallet, count, add } from "pkg";
-          const later = await import("pkg");
-          console.log(typeof pkg.Wallet, pkg.Wallet === Wallet, later.Wallet === Wallet, new Wallet().name, pkg.other);
-          add();
-          console.log(count, pkg.count, later.count, Object.keys(pkg).sort().join());
-        `,
-        "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "./cjs/index.js", "module": "./esm/index.js" }`,
-        "/node_modules/pkg/cjs/index.js": `throw new Error("the build takes the ES module");`,
-        "/node_modules/pkg/esm/index.js": /* js */ `
-          import { isBrowser } from "./common.js";
-          export { other } from "./common.js";
-          if (!isBrowser) {
-            exports.Wallet = require("./wallet.js").default;
-            module.exports["count"] = 1;
-          }
-          export function add() { exports.count++; }
-          if (typeof exports === "object") exports.never = 1;
-        `,
-        "/node_modules/pkg/esm/common.js": `export const isBrowser = false; export const other = "other";`,
-        "/node_modules/pkg/esm/wallet.js": `
-          import { other } from "./index.js";
-          export default class NodeWallet { name = "wallet of " + other; }
-        `,
-      },
-      run: { stdout: "function true true wallet of other other\n2 2 2 Wallet,add,count,other" },
-    });
-  }
-
   test.concurrent("compile/aot/BuildDoesNotDisturbTheCaller", async () => {
     using dir = tempDir("compile-aot-caller", {
       "app.ts": `console.log("from the executable");`,

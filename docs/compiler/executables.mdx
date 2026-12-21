@@ -39,6 +39,12 @@ Hello world!
 
 Bun bundles all imported files and packages into the executable, along with a copy of the Bun runtime. All built-in Bun and Node.js APIs are supported.
 
+<Note>
+  ES modules in the executable import built-in modules such as `node:fs` before any of your code runs. If a CommonJS
+  file replaces a function of `node:fs` and then loads an ES module with `require()`, that module still has the original
+  function. Build with `--format=cjs` if it needs the replaced one. That format doesn't support top-level `await`.
+</Note>
+
 ---
 
 ## Cross-compile to other platforms

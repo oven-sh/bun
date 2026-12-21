@@ -2072,6 +2072,9 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     });
 
     // Bodies take turns, so the short one ends first though it was asked for last.
+    // Only the JavaScript thread sees which ended first: both have arrived by then, so the server has no part in it, and a
+    // long body held back there would end last without the turns too. On a busy machine both can end before that thread
+    // runs again. Their order says nothing then, and the case asks for both once more.
     test.each([
       [
         "res.bytes()",
@@ -2080,8 +2083,8 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       ],
       [
         "s3file.bytes()",
-        `import { once } from "node:events";
-         import { createServer } from "node:net";
+        `const { once } = require("node:events");
+         const { createServer } = require("node:net");
          const res = await get("whole");
          const wire = await (await get("damagedFarOut", { decompress: false })).bytes();
          const { promise: short, resolve } = Promise.withResolvers();
@@ -2099,8 +2102,17 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       await using origin = await http1("content-length", "end");
       const { result, exitCode } = await run(
         origin,
-        `${both}
-         report({ first: await Promise.race([short.then(bytes => bytes.length), long.catch(e => e.code)]) });
+        `const settled = [];
+         while (settled.length !== 1) {
+           ${both}
+           settled.length = 0;
+           await Promise.race([
+             short.then(bytes => settled.push(bytes.length)),
+             long.catch(e => settled.push(e.code)),
+           ]);
+           await new Promise(setImmediate);
+         }
+         report({ first: settled[0] });
          process.exit(0);`,
       );
       expect({ result, exitCode }).toEqual({ result: { first: SIZE }, exitCode: 0 });

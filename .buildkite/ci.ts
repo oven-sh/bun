@@ -583,6 +583,8 @@ function getBuildArgs(target: Target, options: PipelineOptions): string {
   if (profile === "hardened-malloc") args.push("--hardened=on", "--hardened-malloc=on", "--lock-environment=off");
 
   if (canary === false) args.push("--canary=off");
+  // What main builds is published as the canary (scripts/build/ENGINE.md, "Trust").
+  if (isMainBranch()) args.push("--engine-store=off");
 
   return args.join(" ");
 }

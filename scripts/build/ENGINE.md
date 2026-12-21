@@ -7,7 +7,7 @@ archive of what that compile writes. Every other command of the build is the sam
 | ----------------------------------------------- | ---------------------------------------------- |
 | `vendor/jsc` and its flags as on `main`         | unpacked from the store                        |
 | Edited, not published yet, or store not reached | compiled, which needs `perl`                   |
-| A release, or `--engine-store=off`              | compiled                                       |
+| A release, a canary, or `--engine-store=off`    | compiled                                       |
 | `--webkit=prebuilt`                             | oven-sh/WebKit's tarball; ignores `vendor/jsc` |
 
 All but the last need `python3`. If an archive cannot be downloaded or does not fit, the build says so and compiles.
@@ -35,8 +35,8 @@ Any release can be deleted, as a whole: builds that wanted it compile, and the n
 ## Trust
 
 A build takes an archive only if a key in `engine-store.json` signed its sha256 for this build's key. Writing to the
-store is not enough to get code into a build. The signing key is: it reaches pull requests, canaries and developers'
-machines, though not releases.
+store is not enough to get code into a build. The signing key is: it reaches pull requests and developers' machines.
+What is published to users compiles the engine: releases, and canaries, which are CI's builds of `main`.
 
 To replace the signing key, list both public keys, change the secret, then remove the old one: the next run publishes
 again. To withdraw a key, remove it. Archives that machines have cached stop being used too.

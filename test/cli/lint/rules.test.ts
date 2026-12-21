@@ -1,3 +1,4 @@
+// Runs alone: it judges by the processor seconds of a run.
 // Tests for rule behavior that the recorded cases from the rules' own test suites can't cover, because it takes a
 // project or the command line.
 import { afterAll, describe, expect, test } from "bun:test";

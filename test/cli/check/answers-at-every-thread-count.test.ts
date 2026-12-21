@@ -1,3 +1,4 @@
+// Runs alone: it keeps every processor busy.
 // What `bun check` reports must not depend on how many threads check the program. The errors below are TypeScript's, but a name that isn't declared is always
 // reported. TypeScript 7.0 can lose that error inside two messages.
 // With several threads, the check of a file can begin before the check of an earlier one ends. It's then discarded if what it found depends on that, and

@@ -87,25 +87,13 @@ class GlobalObject;
 class VersionSqlite3;
 
 namespace Bun {
+class FFIPointerRoots;
 class StrongRootBlock;
 struct IsolatedInternalModule;
-
-// In ModuleLoader.rs too.
-struct SourceFileState {
-    int64_t modifiedAt { 0 };
-    int64_t changedAt { 0 };
-    int64_t size { 0 };
-    bool isFile { false };
-    bool isSettled { false };
-
-    // False if the file was written shortly before its state was read, as another write may leave the same times.
-    bool isKnownToEqual(const SourceFileState& other) const { return isSettled && modifiedAt == other.modifiedAt && changedAt == other.changedAt && size == other.size; }
-};
 
 struct IsolatedSource {
     // A Zig::SourceProvider.
     RefPtr<JSC::SourceProvider> provider;
-    SourceFileState file;
     // See IsolatedModuleCache::didUnloadModule().
     bool isModuleUnloaded { false };
 };
@@ -264,6 +252,8 @@ public:
     // Live size of the heap as measured by the most recent collection, eden or full.
     size_t heapSizeAfterLastCollection() const { return m_heapSizeAfterLastCollection.get(); }
 
+    Bun::FFIPointerRoots& ffiPointerRoots(JSC::VM&);
+
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.
     JSC::JSGlobalObject* defaultGlobalObject { nullptr };
@@ -388,6 +378,9 @@ private:
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 
     Bun::HeapSizeAfterLastCollection m_heapSizeAfterLastCollection;
+
+    // Made by the first `ptr()` of bun:ffi.
+    std::unique_ptr<Bun::FFIPointerRoots> m_ffiPointerRoots;
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;

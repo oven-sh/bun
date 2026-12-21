@@ -1874,6 +1874,18 @@ pub(crate) extern "C" fn Bun__LoadLibraryBunString(str_: &bun_core::String) -> *
 
 pub use bun_windows_sys::externs::windows_enable_stdio_inheritance;
 
+/// `\??\C:\folder\name`: what `name` is in the folder that is open as `folder`.
+fn full_nt_path(folder: HANDLE, name: &[u16]) -> Option<bun_paths::OSPath> {
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let len = GetFinalPathNameByHandleW(folder, &mut buf[..], win32::VOLUME_NAME_DOS).ok()?;
+    let folder = &mut buf[..len];
+    if !folder.starts_with(&LONG_PATH_PREFIX) {
+        return None;
+    }
+    folder[1] = b'?' as u16;
+    Some(bun_paths::OSPath::from_parts(&[&folder[..], name]))
+}
+
 /// With an open file source_fd, move it into the directory new_dir_fd with the name new_path_w.
 /// Does not close the file descriptor.
 ///
@@ -1958,6 +1970,15 @@ pub fn move_opened_file_at(
         },
         format_args!("{:?}", rc)
     );
+
+    // Some file system filters of Windows 11 refuse every name that is relative to a handle.
+    if rc == win32::ntstatus::OBJECT_TYPE_MISMATCH
+        && !new_file_name.is_empty()
+        && !bun_paths::is_absolute(new_file_name)
+        && let Some(path) = full_nt_path(new_dir_fd.native(), new_file_name)
+    {
+        return move_opened_file_at(src_fd, new_dir_fd, &path[..], replace_if_exists);
+    }
 
     #[cfg(debug_assertions)]
     if rc == win32::ntstatus::ACCESS_DENIED {
@@ -2092,7 +2113,7 @@ pub(crate) mod fs;
 pub use fs::{
     HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
     guess_handle, is_delete_pending, is_device_path, is_disk_file, is_same_object, mkdtemp,
-    open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
+    open_osfhandle, reopen_buffered, stat_with_exact_times, symlink_dir, verbatim_path,
 };
 mod interrupt;
 pub use interrupt::Interrupt;
@@ -2144,9 +2165,10 @@ bun_core::declare_scope!(windowsUserUniqueId, visible);
 mod tests {
     use super::{
         DeleteFileBun, DeleteFileOptions, E, EnvironmentStrings, Win32Error, Win32ErrorExt as _,
-        check_len, system_volume_device,
+        check_len, full_nt_path, move_opened_file_at, system_volume_device, win32,
     };
-    use crate::{Error, Tag};
+    use crate::normalize_path_windows_tests::TempTree;
+    use crate::{Error, Fd, Tag};
 
     /// A Win32 code with no entry in `SystemErrno::init_win32_error`.
     const UNMAPPED: Win32Error = Win32Error(0xFFFE);
@@ -2171,6 +2193,46 @@ mod tests {
             Error::from_win32(Win32Error::ACCESS_DENIED, Tag::open).get_errno(),
             E::EPERM
         );
+    }
+
+    #[test]
+    fn a_file_is_renamed_to_the_full_path_of_a_name_in_an_open_folder() {
+        use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let open = |path: &std::path::Path, access| {
+            (std::fs::OpenOptions::new().access_mode(access))
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        };
+        let tree = TempTree::new("full_path");
+        let short = tree.0.join("short");
+        // Longer than MAX_PATH.
+        let long = tree.0.join("d".repeat(200)).join("e".repeat(200));
+        let name: Vec<u16> = "to".encode_utf16().collect();
+
+        for folder in [short, long] {
+            std::fs::create_dir_all(&folder).unwrap();
+            let opened = open(&folder, win32::FILE_READ_ATTRIBUTES);
+            let path = full_nt_path(opened.as_raw_handle(), &name).unwrap();
+            assert!(bun_paths::is_absolute(&path[..]));
+
+            let rename = |content: &str, replace_if_exists| {
+                let from = folder.join("from");
+                std::fs::write(&from, content).unwrap();
+                let file = open(&from, win32::DELETE | win32::SYNCHRONIZE);
+                let file = Fd::from_system(file.as_raw_handle());
+                move_opened_file_at(file, Fd::INVALID, &path[..], replace_if_exists)
+            };
+            let read = || std::fs::read_to_string(folder.join("to")).unwrap();
+            rename("first", false).unwrap();
+            assert_eq!(read(), "first");
+            assert_eq!(rename("second", false).unwrap_err().get_errno(), E::EEXIST);
+            assert_eq!(read(), "first");
+            rename("third", true).unwrap();
+            assert_eq!(read(), "third");
+        }
     }
 
     /// Outside an AppContainer this exercises the same open + NT/NONE split

@@ -154,6 +154,18 @@ unsafe extern "C" fn highway_xxhash64_digest(state: *const XxHash64State) -> u64
     hash ^ (hash >> 32)
 }
 
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_xxhash64(input: *const u8, len: usize, seed: u64) -> u64 {
+    let mut state = core::mem::MaybeUninit::uninit();
+    // SAFETY: the first call writes the state that the other two read, and the caller passes a slice as a pointer and a length.
+    unsafe {
+        highway_xxhash64_reset(state.as_mut_ptr(), seed);
+        highway_xxhash64_update(state.as_mut_ptr(), input, len);
+        highway_xxhash64_digest(state.as_ptr())
+    }
+}
+
 // Weak linkage, so the real kernels win wherever they're linked.
 #[unsafe(no_mangle)]
 #[linkage = "weak"]

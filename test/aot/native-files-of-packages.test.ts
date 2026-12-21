@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
-import { chmodSync, cpSync, mkdirSync, readdirSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { cCompiler, without } from "./harness/capabilities";
 import { bothWays, run, warnings } from "./harness/embedded-files";
@@ -125,6 +125,50 @@ describe.skipIf(isWindows)("native files of packages", () => {
     120_000,
   );
 
+  test.skipIf(!!without("C compiler")).each([
+    ["in the folder of the build", "app/program", "app/program"],
+    ["in another folder", "outside/program", "outside/program"],
+    ["that was moved", "app/program", "moved/program"],
+  ])(
+    "an addon that is compiled in is loaded from the executable %s",
+    async (_, outfile, program) => {
+      using dir = tempDir("aot-addon-of-executable", {
+        ...loaders,
+        "app/main.mjs": `import { createRequire } from "node:module";
+import numbers from "numbers";
+console.log(numbers.add(40, 2), createRequire(import.meta.url)("./beside.node").add(1, 2));
+`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `module.exports = require("finds-by-list")("numbers.node", __filename);\n`,
+      });
+      const at = (path: string) => join(String(dir), path);
+      const addons = ["node_modules/numbers/build/Release/numbers.node", "beside.node"];
+      for (const addon of addons) {
+        mkdirSync(dirname(at(`app/${addon}`)), { recursive: true });
+        await compileC(String(dir), at(`app/${addon}`), addonSource);
+      }
+      for (const folder of ["outside", "moved", "elsewhere"]) mkdirSync(at(folder));
+      const flags = ["--compile", "--aot", "--aot-allow-code-from-disk", "--outfile", at(outfile)];
+      const built = await run(at("app"), [bunExe(), "build", "./main.mjs", ...flags]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      if (outfile !== program) renameSync(at(outfile), at(program));
+      for (const folder of ["app", "outside", "moved", "elsewhere"]) {
+        for (const addon of addons) {
+          mkdirSync(dirname(at(`${folder}/${addon}`)), { recursive: true });
+          writeFileSync(at(`${folder}/${addon}`), "not machine code");
+        }
+      }
+      for (const folder of ["app", "elsewhere"]) {
+        const ran = await run(at(folder), [at(program)]);
+        expect({ folder, ...ran }).toEqual({ folder, stdout: "42 3\n", stderr: "", exitCode: 0 });
+      }
+    },
+    120_000,
+  );
+
   test.skipIf(!!without("C compiler") || !isLinux)(
     "a library beside an addon",
     async () => {
@@ -192,6 +236,35 @@ console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
     const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: String(dir) });
     expect(ran).toEqual({ stdout: "tool 1\n", stderr: "", exitCode: 0 });
   }, 120_000);
+
+  test.each([["ahead of time", "--aot"], ["as a bundle"]])(
+    "the code of an executable that is compiled %s is no program, and a script that it embeds is one",
+    async (_, ...flags) => {
+      using dir = tempDir("own-code-is-no-program", {
+        "main.mjs": `import { spawn } from "node:child_process";
+import script from "./script.js" with { type: "file" };
+spawn(process.argv[1]).on("error", error => {
+  console.log(error.code);
+  spawn(script).stdout.on("data", text => console.log(String(text).trim()));
+});
+`,
+        "script.js": "#!/bin/sh\necho script\n",
+      });
+      const [outfile, folder] = ["built", "tmp"].map(name => join(String(dir), name));
+      mkdirSync(folder);
+      const build = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--outfile", outfile];
+      const built = await run(String(dir), build);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+      expect(ran).toEqual({ stdout: "ENOENT\nscript\n", stderr: "", exitCode: 0 });
+      // The script alone was written.
+      expect(readdirSync(folder)).toHaveLength(1);
+    },
+    120_000,
+  );
 
   test("the error of a program that can't be written names the folder for temporary files", async () => {
     using dir = tempDir("program-without-tmp", {

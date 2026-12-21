@@ -219,6 +219,8 @@ struct WalkState<'s, 'r> {
     depths_read_by_plugins: Option<(u32, u32)>,
     /// Files with what they loaded before they were analyzed again, if the host `notes_unreached_files()`.
     targets_before: Option<Vec<(u32, u32)>>,
+    /// As `CodeHost::note_value_source()` gets them.
+    value_sources: Option<Vec<(u32, u32)>>,
 }
 
 impl WalkState<'_, '_> {
@@ -281,6 +283,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             early_prefetch,
             state: Guarded::new(WalkState {
                 targets_before: (self.host.notes_unreached_files()).then(Vec::new),
+                value_sources: (self.host.notes_unreached_files()).then(Vec::new),
                 ..WalkState::default()
             }),
             paths_without_loader: ShardedMap::default(),
@@ -327,6 +330,13 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         } = ordered.expect("the files were put in order");
         if let Some(targets_before) = state.targets_before.take() {
             note_unreached_files(self.host, &state.files, targets_before);
+        }
+        let mut value_sources = state.value_sources.take().unwrap_or_default();
+        value_sources.shared_sort_unstable();
+        value_sources.dedup();
+        let path_of = |file: u32| state.files[file as usize].target.key.path;
+        for (user, source) in value_sources {
+            self.host.note_value_source(path_of(user), path_of(source));
         }
         logged.end("files of code: their order, beside the look for stale files");
 
@@ -1518,6 +1528,40 @@ fn note_unreached_files(
     }
 }
 
+/// `user` is about to be scanned again with values from the files that it loads by `specifiers`.
+fn note_value_sources(
+    state: &mut WalkState<'_, '_>,
+    user: u32,
+    specifiers: impl Iterator<Item = Atom>,
+) {
+    let Some(value_sources) = &mut state.value_sources else {
+        return;
+    };
+    let file = &state.files[user as usize];
+    let Some(parsed) = &file.parsed else {
+        return;
+    };
+    let specifiers: FxHashSet<Atom> = specifiers.collect();
+    let mut next_target = 0;
+    let sites = parsed.code.analyzed.analysis.import_sites;
+    for (site, &resolution) in sites.iter().zip(&parsed.code.resolutions) {
+        let target = next_target;
+        next_target += files_of(resolution).count();
+        let asks_for_path = matches!(
+            site.kind,
+            ImportSiteKind::RequireResolve(_) | ImportSiteKind::ImportMetaResolve(_)
+        );
+        if !asks_for_path
+            && let ImportSpecifier::Constant(specifier) = site.specifier
+            && specifiers.contains(&specifier)
+        {
+            let sources = file.targets[target..next_target].iter();
+            let sources = sources.filter(|&&source| source != NOT_LOADED);
+            value_sources.extend(sources.map(|&source| (user, source)));
+        }
+    }
+}
+
 fn forget_targets(state: &mut WalkState<'_, '_>, index: u32) {
     clear_targets(state, index);
     state.barrels.forget_folded_file(index);
@@ -1683,6 +1727,7 @@ fn scan_importers_of_requires_again(
     let scanned_again = importers.iter().map(|importer| importer.0).collect();
     let has_importers = !importers.is_empty();
     for (index, found) in importers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].imported_requires = found;
         scan_parsed_file_again(state, index);
     }
@@ -1813,6 +1858,7 @@ fn scan_askers_of_data_files_again(atoms: &Interner<'_>, state: &mut WalkState<'
     state.askers_of_data_files = asking;
     let has_askers = !askers.is_empty();
     for (index, found) in askers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].texts_of_data_files = found;
         scan_parsed_file_again(state, index);
     }
@@ -1890,6 +1936,7 @@ fn scan_importers_of_file_changers_again(
     });
     let has_importers = !importers.is_empty();
     for (index, found) in importers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].imported_file_changers = found;
         scan_parsed_file_again(state, index);
     }
@@ -2030,6 +2077,7 @@ fn scan_askers_of_other_files_again<'s>(
     state.askers_of_other_files = asking;
     let has_askers = !askers.is_empty();
     for (index, found) in askers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].texts_of_other_files = found;
         scan_parsed_file_again(state, index);
     }

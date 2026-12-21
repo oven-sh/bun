@@ -3,7 +3,24 @@ import { bunEnv, bunExe, Heap, isASAN, isDebug, isMacOS, isWindows, normalizeBun
 import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-import { mysqlHandshakeV10, mysqlOkPacket, pgAuthenticationOk, pgReadyForQuery } from "../../js/sql/wire-frames";
+import {
+  listeningServer,
+  mysqlAckSessionSetup,
+  mysqlErrPacket,
+  mysqlHandshakeV10,
+  mysqlOkPacket,
+  mysqlReadPackets,
+  pgAuthenticationOk,
+  pgBindComplete,
+  pgCommandComplete,
+  pgDecodeBind,
+  pgErrorResponse,
+  pgMockServer,
+  pgNoData,
+  pgParameterDescription,
+  pgParseComplete,
+  pgReadyForQuery,
+} from "../../js/sql/wire-frames";
 
 // Every case spawns at least one full `bun test --isolate` child; the heavy
 // ones (8-file leak fixtures, 500-2000-export module_info modules) exceed the
@@ -1305,6 +1322,8 @@ describe.concurrent("bun test --isolate", () => {
     const context = `globalThis.context = vm.createContext({ kept }); vm.runInContext("1", context);`;
     const bareContext = `globalThis.bareContext = vm.createContext(vm.constants.DONT_CONTEXTIFY); bareContext.kept = kept;`;
     const channel = `new ShadowRealm().evaluate('globalThis.channel = new BroadcastChannel("kept"); channel.onmessage = () => {}; 0');`;
+    // Its adapters hand native code functions of the realm that loads them.
+    const sqlAdapters = `void Bun.SQL; new ShadowRealm().evaluate("void Bun.SQL");`;
     const read = `
       const path = import.meta.path + ".never-written";
       Bun.spawnSync(["mkfifo", path]);
@@ -1319,7 +1338,8 @@ describe.concurrent("bun test --isolate", () => {
       ["a node:vm context", context],
       ["a node:vm context without a sandbox", bareContext],
       ["a BroadcastChannel in a ShadowRealm", channel],
-      ["all of them", shadowRealm + context + bareContext + channel],
+      ["the bun:sql adapters, in it and in a ShadowRealm", sqlAdapters],
+      ["all of them", shadowRealm + context + bareContext + channel + sqlAdapters],
       ...(isWindows ? [] : [["a read of a pipe that nobody writes", read]]),
     ])("that makes %s", (_, make) => {
       test.each([3, 12, 48])("%d files", async count => {
@@ -1725,6 +1745,97 @@ describe.concurrent("bun test --isolate=modules", () => {
       },
       2,
     );
+  });
+
+  // The built-in modules stay loaded from one file to the next. An adapter of bun:sql hands native code the functions
+  // that settle a query when it loads, so it does that once for all the files.
+  describe.each([
+    {
+      client: "Postgres",
+      scheme: "postgres",
+      // Every prepared statement is described with one int4[] parameter and no columns.
+      listen: (binds: string[]) =>
+        pgMockServer((type, body) => {
+          switch (type) {
+            case "Q":
+              return body.includes("refused")
+                ? [pgErrorResponse({ S: "ERROR", C: "XX000", M: "refused" }), pgReadyForQuery()]
+                : [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+            case "P":
+              return pgParseComplete();
+            case "D":
+              return [pgParameterDescription([1007]), pgNoData()];
+            case "B":
+              binds.push(String(pgDecodeBind(body).params[0]));
+              return pgBindComplete();
+            case "E":
+              return pgCommandComplete("SELECT 0");
+            case "S":
+              return pgReadyForQuery();
+          }
+        }),
+      // The adapter makes the text of the array with a function of its own.
+      bind: "await sql`select ${[1, 2]}`;",
+      bound: ['{"1","2"}'],
+    },
+    {
+      client: "MySQL",
+      scheme: "mysql",
+      listen: () =>
+        listeningServer(socket => {
+          let buffered = Buffer.alloc(0);
+          let authed = false;
+          socket.on("error", () => {});
+          socket.write(mysqlHandshakeV10());
+          socket.on("data", (chunk: Buffer) => {
+            buffered = mysqlReadPackets(Buffer.concat([buffered, chunk]), (seq, payload) => {
+              if (!authed) {
+                authed = true;
+                socket.write(mysqlOkPacket(seq + 1));
+              } else if (!mysqlAckSessionSetup(socket, payload) && payload[0] === 0x03 /* COM_QUERY */) {
+                socket.write(
+                  payload.includes("refused") ? mysqlErrPacket(1, 1105, "HY000", "refused") : mysqlOkPacket(1),
+                );
+              }
+            });
+          });
+        }),
+      bind: "",
+      bound: [],
+    },
+  ])("a $client client of Bun.SQL", ({ scheme, listen, bind, bound }) => {
+    test.each([
+      { where: "in every file", args: [], realm: "" },
+      { where: "in every file of a --parallel worker", args: ["--parallel=2"], realm: "" },
+      // The adapters load again in the ShadowRealm, and hand over the functions of that realm.
+      { where: "after a ShadowRealm loaded bun:sql", args: [], realm: `new ShadowRealm().evaluate("void Bun.SQL");` },
+    ])("settles its queries $where", async ({ args, realm }) => {
+      const file = `
+        import { expect, test } from "bun:test";
+        const sql = new Bun.SQL({ url: "${scheme}://u@127.0.0.1:" + process.env.PORT + "/db", max: 1 });
+        test("every query settles", async () => {
+          expect((await sql.unsafe("select 1")).count).toBe(0);
+          expect(await sql.unsafe("select refused").catch(error => error.message)).toBe("refused");
+          ${bind}
+          ${realm}
+        });
+      `;
+      using dir = tempDir("isolate-modules-sql", { "a.test.ts": file, "b.test.ts": file, "c.test.ts": file });
+      const binds: string[] = [];
+      const { port, server } = await listen(binds);
+      try {
+        const { stderr, exitCode } = await runTests(
+          String(dir),
+          ["--isolate=modules", ...args],
+          ["./a.test.ts", "./b.test.ts", "./c.test.ts"],
+          { ...bunEnv, PORT: String(port) },
+        );
+        expect(stderr).toContain(" 3 pass\n 0 fail\n");
+        expect({ binds, exitCode }).toEqual({ binds: [...bound, ...bound, ...bound], exitCode: 0 });
+      } finally {
+        server.close();
+      }
+    });
   });
 
   test("Bun.main, import.meta.main, process.argv and Bun.argv name the running file", async () => {
@@ -3132,7 +3243,7 @@ describe.concurrent("a file that was written again after its module was unloaded
   const imports = `(await import(path)).value`;
   const write = (value: string, file = "path") => `fs.writeFileSync(${file}, 'export const value = "${value}";');`;
   const writeUser = `fs.writeFileSync(user, 'export { value } from "./generated.ts"; export { other } from "./other.ts";'); fs.writeFileSync(other, "export const other = 1;");`;
-  const cases: [name: string, first: string, second: string][] = [
+  const cases: [name: string, first: string, second: string, expected?: string[]][] = [
     [
       "vi.resetModules() in an earlier file",
       `${write("one")} values.push(${imports}); vi.resetModules();`,
@@ -3196,6 +3307,26 @@ describe.concurrent("a file that was written again after its module was unloaded
       "it was written some time before it was first imported",
       `${write("one")} await Bun.sleep(100); values.push(${imports}); vi.resetModules(); values.push(${imports}); vi.resetModules();`,
       `${write("two")} values.push(${imports});`,
+      ["one", "one", "two"],
+    ],
+    [
+      // With the pauses the first text has been read before the second write, and the file's times count as settled when its load ends.
+      "it was written while it was being loaded",
+      `${write("one")} Bun.sleepSync(100); const loading = import(path); Bun.sleepSync(100);
+       ${write("two")} Bun.sleepSync(100); await loading; vi.resetModules(); values.push(${imports});`,
+      ``,
+      ["two"],
+    ],
+    [
+      // The first one to end sees the change while the other one, with the first text, is still to come.
+      "it was written between the ends of two loads of it",
+      `${write("one")} Bun.sleepSync(100);
+       const first = import(path).then(async () => {
+         ${write("two")} Bun.sleepSync(100); vi.resetModules(); await import(path);
+       });
+       await Promise.all([first, import(path)]); vi.resetModules(); values.push(${imports});`,
+      `values.push(${imports});`,
+      ["two", "two"],
     ],
   ];
   const testFile = (body: string) => `
@@ -3210,16 +3341,71 @@ describe.concurrent("a file that was written again after its module was unloaded
     });
   `;
   for (const flag of [...isolateFlags, "--parallel=1"]) {
-    test.each(cases)(`${flag}: %s`, async (name, first, second) => {
+    test.each(cases)(`${flag}: %s`, async (_name, first, second, expected = ["one", "two"]) => {
       using dir = tempDir("isolate-written-again", { "a.test.ts": testFile(first), "b.test.ts": testFile(second) });
       const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"]);
       const values = [...(stdout + stderr).matchAll(/values: (\S+)/g)].flatMap(([, values]) => values.split(","));
-      expect(values).toEqual(name.startsWith("it was written") ? ["one", "one", "two"] : ["one", "two"]);
+      expect(values).toEqual(expected);
       expect(stderr).toContain(" 2 pass\n 0 fail\n");
       expect(exitCode).toBe(0);
     });
   }
 });
+
+describe.concurrent(
+  "a file that was written again is read again once, and not after every later vi.resetModules()",
+  () => {
+    const cases: [name: string, body: string, isReadAgain: boolean][] = [
+      ["it has not changed", `write("one"); pause(); await load();`, false],
+      ["it has changed once", `write("one"); pause(); await load(); write("two"); pause();`, true],
+      [
+        "it has changed twice",
+        `write("one"); pause(); await load(); write("two"); pause(); reset(); await load(); write("three"); pause();`,
+        true,
+      ],
+    ];
+    const testFile = (body: string) => `
+    import { test, vi } from "bun:test";
+    import { isolatedModuleCacheSourceType } from "bun:internal-for-testing";
+    import fs from "node:fs";
+    import { join } from "node:path";
+    const paths = ["1.ts", "2.ts", "3.ts"].map(name => join(import.meta.dir, name));
+    const write = (value: string) => paths.forEach(path => fs.writeFileSync(path, "export const value = " + JSON.stringify(value) + ";"));
+    const pause = () => Bun.sleepSync(100);
+    const load = () => Promise.all(paths.map(path => import(path)));
+    const reset = () => (vi.resetModules(), paths.filter(path => isolatedModuleCacheSourceType(path) === null).length);
+    test("writes and imports", async () => {
+      ${body}
+      const readAgain: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        readAgain.push(reset());
+        await load();
+      }
+      console.log("read again: " + readAgain.join());
+    });
+  `;
+    for (const flag of [...isolateFlags, "--parallel=1"]) {
+      test.each(cases)(`${flag}: %s`, async (_name, body, isReadAgain) => {
+        using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body), "b.test.ts": testFile("") });
+        const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"]);
+        const counts = [...(stdout + stderr).matchAll(/read again: (\S+)/g)].map(([, counts]) => counts);
+        expect(counts).toEqual([isReadAgain ? "3,0,0,0" : "0,0,0,0", "0,0,0,0"]);
+        expect(stderr).toContain(" 2 pass\n 0 fail\n");
+        expect(exitCode).toBe(0);
+      });
+    }
+
+    // Its state isn't settled when it's read for the first time.
+    test.each([...isolateFlags, "--parallel=1"])("%s: it was written just before it was first imported", async flag => {
+      const body = `write("one"); await load(); pause(); reset(); await load();`;
+      using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body) });
+      const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts"]);
+      expect(stdout + stderr).toContain("read again: 0,0,0,0");
+      expect(stderr).toContain(" 1 pass\n 0 fail\n");
+      expect(exitCode).toBe(0);
+    });
+  },
+);
 
 describe.concurrent("the SourceProvider cache tells a test file that is the entry point from an import of it", () => {
   const flags = [...isolateFlags, "--parallel=1"];

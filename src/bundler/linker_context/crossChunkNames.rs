@@ -10,7 +10,7 @@
 //! then agree, so both clauses print bare names (but see `alias_overrides`).
 
 use crate::mal_prelude::*;
-use bun_ast::{ImportRecordFlags, Ref};
+use bun_ast::{ImportKind, ImportRecordFlags, Ref};
 use bun_collections::StringHashMap;
 use bun_hash::FxHashMap;
 use bun_sort::SortByNumber;
@@ -34,6 +34,18 @@ fn cross_chunk_refs(chunks: &[Chunk]) -> Vec<Ref> {
     refs
 }
 
+fn prints_require_error(c: &LinkerContext, file: usize) -> bool {
+    let missing = ImportRecordFlags::HANDLES_IMPORT_ERRORS | ImportRecordFlags::WAS_UNRESOLVED;
+    let records = &c.graph.ast.items_import_records()[file];
+    (c.graph.ast.items_parts()[file].iter().enumerate())
+        .filter(|&(index, _)| c.graph.parts_live[file].is_set(index))
+        .flat_map(|(_, part)| part.import_record_indices.iter())
+        .map(|&index| &records[index as usize])
+        .any(|it| {
+            it.kind == ImportKind::Require && it.path.is_disabled && it.flags.contains(missing)
+        })
+}
+
 /// Names no chunk may use for a cross-chunk binding: keywords and the like,
 /// plus every unbound or must-not-be-renamed name in any module scope of the
 /// bundle. A per-chunk renamer only avoids its own chunk's; a bundle-wide
@@ -43,11 +55,6 @@ fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
         renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
     // The printer writes `globalThis.Bun` and the `new Error` of `print_require_error` without a symbol.
     reserved.put(b"globalThis", 1);
-    let throws = ImportRecordFlags::HANDLES_IMPORT_ERRORS | ImportRecordFlags::WAS_UNRESOLVED;
-    let mut records = (c.graph.ast.items_import_records().iter()).flat_map(|it| it.iter());
-    if records.any(|it| it.path.is_disabled && it.flags.contains(throws)) {
-        reserved.put(b"Error", 1);
-    }
     let scopes = c.graph.ast.items_module_scope();
     for chunk in chunks {
         if let Content::Javascript(js) = &chunk.content {
@@ -57,6 +64,9 @@ fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
                     &c.graph.symbols,
                     &mut reserved,
                 );
+                if prints_require_error(c, source_index as usize) {
+                    reserved.put(b"Error", 1);
+                }
             }
         }
     }
@@ -227,6 +237,7 @@ pub(crate) fn assign_minified(
 /// An entry point's chunk exports its cross-chunk bindings from the entry point's module namespace.
 /// There, a name can hide one of an external `export *`, and `import()` calls a `then`.
 fn alias_overrides<'c>(c: &'c LinkerContext, chunks: &[Chunk]) -> FxHashMap<Ref, &'c [u8]> {
+    const SUFFIX: &[u8] = b"$chunk";
     let name_of = |ref_: &Ref| *c.cross_chunk_names.get(ref_).unwrap();
     let mut aliases = FxHashMap::<Ref, &[u8]>::default();
     for chunk in chunks.iter().filter(|it| it.is_entry_point()) {
@@ -234,14 +245,20 @@ fn alias_overrides<'c>(c: &'c LinkerContext, chunks: &[Chunk]) -> FxHashMap<Ref,
             continue;
         };
         let refs = js.exports_to_other_chunks.keys();
-        if !refs.is_empty()
-            && (refs.iter().any(|it| name_of(it) == b"then")
-                || !external_export_stars(c, chunk.entry_point.source_index(), true).is_empty())
-        {
+        if refs.is_empty() {
+            continue;
+        }
+        if !external_export_stars(c, chunk.entry_point.source_index(), true).is_empty() {
             for ref_ in refs {
-                let alias = [name_of(ref_), b"$chunk"].concat();
+                let alias = [name_of(ref_), SUFFIX].concat();
                 aliases.insert(*ref_, c.arena().alloc_slice_copy(&alias));
             }
+        } else if let Some(then) = refs.iter().find(|it| name_of(it) == b"then") {
+            let mut alias = name_of(then).to_vec();
+            while refs.iter().any(|it| name_of(it) == alias) {
+                alias.extend_from_slice(SUFFIX);
+            }
+            aliases.insert(*then, c.arena().alloc_slice_copy(&alias));
         }
     }
     aliases

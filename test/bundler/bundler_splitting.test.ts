@@ -851,6 +851,28 @@ describe("bundler", () => {
     run: { file: "/out/a.js", stdout: "Error" },
   });
 
+  for (const [kind, code] of Object.entries({
+    RequireInDroppedFile: `import { unused } from "lib";`,
+    RequireInDroppedFunction: `function unused() { try { require("missing"); } catch {} }`,
+    RequireResolve: `try { require.resolve("missing"); } catch {}`,
+    DynamicImport: `import("missing").catch(() => {});`,
+  })) {
+    itBundled(`splitting/SharedErrorKeepsItsNameBesideOptional${kind}`, {
+      files: {
+        "/a.js": `import { Error as Component } from "./ui.js"; console.log(Component.name); ${code}`,
+        "/b.js": `export * from "./ui.js";`,
+        "/ui.js": `export class Error {}`,
+        "/node_modules/lib/package.json": `{ "name": "lib", "sideEffects": false }`,
+        "/node_modules/lib/index.js": `try { require("missing"); } catch {} export const unused = 1;`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      run: { file: "/out/a.js", stdout: "Error" },
+    });
+  }
+
   for (const [kind, [name, star, joined]] of Object.entries({
     ExternalStar: ["join", `export * from "node:path/posix";`, "a/b"],
     IndirectExternalStar: ["join", `export * from "./path.js";`, "a/b"],
@@ -879,6 +901,47 @@ describe("bundler", () => {
       run: { file: "/out/entry.js", stdout: `${name}\n${joined}\nutil` },
     });
   }
+
+  itBundled("splitting/LazyChunkAliasesOnlyThen", {
+    files: {
+      "/entry.js": `globalThis.lazy = await import("./lazy.js"); await loadInner();`,
+      "/lazy.js": `
+        import { other } from "./util.js";
+        console.log(other.name);
+        globalThis.loadInner = () => import("./inner.js");
+      `,
+      "/inner.js": `import { then, then$chunk, other } from "./util.js"; console.log(then.name, then$chunk.name, other.name);`,
+      "/util.js": `export function then() {} export function then$chunk() {} export function other() {}`,
+    },
+    splitting: true,
+    target: "node",
+    outdir: "/out",
+    onAfterBundle(api) {
+      const aliased = clausesIn(api).flatMap(clause => clause.match(/[\w$]+ as [\w$]+/g) ?? []);
+      expect(aliased.sort()).toEqual(["then as then$chunk$chunk", "then$chunk$chunk as then"]);
+    },
+    run: { file: "/out/entry.js", stdout: "other\nthen then$chunk other" },
+  });
+
+  // In a chunk of its own, util.js would run ahead of setup.js.
+  itBundled("splitting/LazyChunkWithExternalStarKeepsImportOrder", {
+    files: {
+      "/entry.js": `globalThis.lazy = await import("./lazy.js"); console.log(lazy.join("a", "b"));`,
+      "/lazy.js": `
+        export * from "node:path/posix";
+        import "./setup.js";
+        import "./util.js";
+        globalThis.loadInner = () => import("./inner.js");
+      `,
+      "/inner.js": `export { join } from "./util.js";`,
+      "/setup.js": `console.log("setup");`,
+      "/util.js": `console.log(join.name); export function join() {}`,
+    },
+    splitting: true,
+    target: "node",
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "setup\njoin\na/b" },
+  });
 
   // An entry point's export names are not bindings. A binding shared across
   // chunks keeps its name when an entry point exports something under that
@@ -1020,6 +1083,36 @@ describe("bundler", () => {
       { file: "/out/cli.js", stdout: "first second" },
       { file: "/run.js", stdout: oneLetterNames.join("") + "\n" + oneLetterNames.map((_, i) => "fs"[i % 2]).join("") },
     ],
+  });
+
+  itBundled("splitting/LazyChunkDoesNotHideExternalStarMinified", {
+    files: {
+      "/entry.js": `
+        globalThis.lazy = await import("./lazy.js");
+        console.log(Object.keys(lazy).filter(name => lazy[name] === "ext").join(""));
+        await loadInner();
+      `,
+      "/lazy.js": `
+        export * from "ext";
+        import { helper } from "./util.js";
+        console.log(helper());
+        globalThis.loadInner = () => import("./inner.js");
+      `,
+      "/inner.js": `import { helper } from "./util.js"; console.log(helper());`,
+      "/util.js": `export function helper() { return "util"; }`,
+    },
+    runtimeFiles: {
+      "/node_modules/ext/index.js": oneLetterNames.map(name => `export const ${name} = "ext";`).join("\n"),
+    },
+    external: ["ext"],
+    splitting: true,
+    minifyIdentifiers: true,
+    target: "node",
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(clausesIn(api).join()).toContain("$chunk");
+    },
+    run: { file: "/out/entry.js", stdout: `util\n${oneLetterNames.join("")}\nutil` },
   });
 
   // Nothing renames a cross-chunk binding that an entry chunk would export

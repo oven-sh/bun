@@ -47,7 +47,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_fill: runs("avii", VOID),
   dyn_move: runs("aiii", VOID),
   dyn_find: pure("avii", () => T.int(-1, T.MAX_LENGTH)),
-  dyn_detach: pure("oi", VOID),
+  dyn_detach: pure("oi", BOOLEAN),
   dyn_transfer: pure("ooi", BOOLEAN),
   dyn_view_epoch: pure("", () => T.LENGTH),
   sys_start_wasm: pure("f", BOOLEAN),

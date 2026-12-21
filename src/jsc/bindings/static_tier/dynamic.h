@@ -974,12 +974,18 @@ static i64 dyn_skip_holes(P a, i64 from, i64 step) {
   return best;
 }
 
-// Empties the storage of a buffer and every view of it. The bytes stay allocated, for loops that have checked a length already.
-static UNSANITIZED void dyn_detach(P bytes, u64 epoch) {
-  if (TAG(bytes) != BYTES_TAG) return;
+// Empties the storage of a buffer and every view of it. Each of those keeps the bytes allocated, for threads, and for loops that have checked a length already.
+// Returns false if they cannot, and the buffer has to.
+static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
+  if (TAG(bytes) != BYTES_TAG) return false;
   view_epoch += !is_prebuilding && view_epoch < MAX_LENGTH - 1;
   u64 from = (u64)DATA(bytes), size = LEN(bytes);
-  auto empty = [&](P o) { if (has_tag(P_V(o), I8_TAG, BYTES_TAG) && (u64)DATA(o) - from < size) LEN(o) = 0; };
+  B is_kept_by_views = EXTRA(bytes) & OWNS_DATA && !is_prebuilding;
+  auto empty = [=](P o) __attribute__((always_inline)) {
+    if (!has_tag(P_V(o), I8_TAG, BYTES_TAG) || !LEN(o) || (u64)DATA(o) - from >= size) return;
+    if (is_kept_by_views && !(EXTRA(o) & OWNS_DATA)) keep_data(o);
+    LEN(o) = 0;
+  };
   empty(bytes);
   auto next = [](B* at) {
     if (B *own = has_views + first_own_page, *gap = own - pages_in_gap; at <= gap) at = (B*)memchr(at, true, gap - at) ?: own;
@@ -990,6 +996,7 @@ static UNSANITIZED void dyn_detach(P bytes, u64 epoch) {
       for (P o = PAGE_START(n), end = o + state.pages[n].carved; o < end; o += state.pages[n].size)
         if (has_tag(P_V(o), I8_TAG, BYTES_TAG) && (empty(o), LEN(o)) && !(EXTRA(o) & OWNS_DATA)) has_views[n] = true;
   for (R* o = (R*)R_P(program.objects); from < HEAP && *o; o++) empty(R_P(*o));
+  return is_kept_by_views;
 }
 static i64 dyn_view_epoch(void) { return view_epoch; }
 

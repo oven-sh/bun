@@ -172,18 +172,22 @@ const optionsIfSeen = options =>
   isAsForDecoding(Uint8Array.prototype, "setFromHex")
     ? undefined
     : options;
-const detach = buffer => void ($c_dyn_detach(buffer.$$bytes, buffer.$$epoch | 0), (buffer.$$detached = true));
 const isOnThread = buffer => false;
+const BYTES_OF_DETACHED = new Bytes(0);
+/** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */
+const dropBytes = buffer => void (buffer.$$bytes = BYTES_OF_DETACHED);
+function detach(buffer, mayBeInUse) {
+  const mayDrop = !mayBeInUse && buffer.$$bytes.length >= 256 && !isOnThread(buffer);
+  if ($c_dyn_detach(buffer.$$bytes, buffer.$$epoch | 0) && mayDrop) dropBytes(buffer);
+  buffer.$$detached = true;
+}
 /** Undefined if it has to be copied. */
 function movedBuffer(buffer) {
   if (buffer.$$bytes.length < 256 || (__mentions.wasm && buffer.$$latestOfMemory) || exposedIds.has(buffer)) return;
   if (isOnThread(buffer)) return;
   const moved = new ArrayBuffer(0);
   if (!$c_dyn_transfer(moved.$$bytes, buffer.$$bytes, buffer.$$epoch | 0)) return;
-  // A thread or a loop may go on with an old view, so each buffer that has had the storage keeps its last owner alive.
-  const lineage = (moved.$$lineage = buffer.$$lineage ??= $create(null));
-  lineage.$$heir = moved.$$bytes;
-  return ((buffer.$$detached = true), moved);
+  return (dropBytes(buffer), (buffer.$$detached = true), moved);
 }
 for (const name of ["transfer", "transferToFixedLength"])
   implement(ArrayBuffer.prototype, {
@@ -198,7 +202,8 @@ for (const name of ["transfer", "transferToFixedLength"])
         engine("new", Uint8Array, moved).set(attach($typed("Uint8Array", 0), this, 0, this.$$bytes.length).slice());
       else $c_bytes_move(moved.$$bytes, 0, this.$$bytes, 0, this.$$bytes.length);
       // Native code may be using the bytes, and then they are only copied.
-      if (!exposedIds.has(this) || engine("detach", this)) detach(this);
+      if (!exposedIds.has(this)) detach(this, false);
+      else if (engine("detach", this)) detach(this, true);
       return moved;
     },
     get detached() {

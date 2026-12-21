@@ -390,7 +390,7 @@ function serveObject(request, o, values) {
     case Op.CONTENTS:
       return contentsOf(o);
     case Op.DETACH:
-      return detach(o);
+      return detach(o, __mentions.wasm && !!o.$$latestOfMemory);
     case Op.SOURCE:
       return Function.prototype.toString.call(o);
     case Op.FREEZE:

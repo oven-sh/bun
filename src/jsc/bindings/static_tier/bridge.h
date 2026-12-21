@@ -302,7 +302,7 @@ static B dyn_transfer(P to, P bytes, u64 epoch) {
   if (the_bridge && BRIDGE.shared.contains(bytes)) return false;
   u32 size = LEN(bytes);
   dyn_detach(bytes, epoch);
-  LEN(bytes) = size, bytes_adopt(to, bytes, 1), LEN(bytes) = 0;
+  LEN(bytes) = size, bytes_adopt(to, bytes, 1), LEN(bytes) = 0, keep_data(bytes);
   return true;
 }
 

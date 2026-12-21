@@ -351,6 +351,7 @@ struct Marker {
     else if (tag >= ARRAY_TAG) pin(P_V(o)), pin(storage_of(o) ?: P_R(DATA(o)));
     if (tag == ARRAY_TAG && is_hashed_table(o)) hashed_tables.append(P_R(o));
   }
+  static B keeps_data(P a) { return UNLIKELY(EXTRA(a) == KEEPS_DATA) && TAG(a) - I8_TAG <= BYTES_TAG - I8_TAG; }
   static R storage_of(P a) { return !(EXTRA(a) & OWNS_DATA) ? 0 : UNLIKELY(EXTRA(a) & SHIFTED) ? start_of_cell(P_R(DATA(a)) - 1) : P_R(DATA(a)); }
 
   // The frame may be a cell that has not been filled yet. A string leads to no weak target, and does not come back.
@@ -556,6 +557,7 @@ struct Marker {
           set_loosely(storage_of(p)), add_body((Body*)(p + 16));
           if (UNLIKELY(is_weak_table(p))) weak_tables.append(P_R(p));
           else if (tag < I8_TAG && LEN(p)) LEN(p) > MAX_SHORT ? long_lists.append({ P_R(DATA(p)), LEN(p) }) : EXTRA(p) & OWNS_DATA ? add_later(DATA(p), &LEN(p)) : add_all(DATA(p), LEN(p));
+          else if (keeps_data(p) && is_inside(P_R(DATA(p)))) set_loosely(start_of_cell(P_R(DATA(p))));
         } else if (tag == CELL_TAG) add_all(p + 8, LEN(p));
       }
       for (Later *at = later, *end = std::exchange(end_of_later, later); at < end; at++) {
@@ -601,7 +603,7 @@ struct Marker {
     guess_all(from, to);
   }
   R guess_storage(P a) {
-    R cell = is_indexed(a) && EXTRA(a) & OWNS_DATA ? cell_at(P_R(DATA(a)) - !!(EXTRA(a) & SHIFTED)) : 0;
+    R cell = is_indexed(a) && (EXTRA(a) & OWNS_DATA || keeps_data(a)) ? cell_at(P_R(DATA(a)) - !!(EXTRA(a) & SHIFTED)) : 0;
     return cell && !has_objects(*PAGE_OF(cell)) ? cell : 0;
   }
   // Stale words would lead from storage to storage through all the garbage. True ones get from a region to a table, to a view, and to its string.

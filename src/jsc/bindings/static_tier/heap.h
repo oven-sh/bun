@@ -739,6 +739,9 @@ INLINE void note_view(P view) {
   if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
   if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch;
 }
+// The EXTRA of a detached one, which keeps the allocation that its DATA points into, whoever owns that by now.
+constexpr u32 KEEPS_DATA = 1 << 8;
+INLINE void keep_data(P view) { EXTRA(view) = KEEPS_DATA, note_store(view + 8); }
 static void bytes_adopt(P bytes, P owner, u64 size) {
   note_view(owner);
   if (LEN(owner) * size > (u64)MAX_BYTES) die("out of memory: a buffer of more than 2^29 bytes");

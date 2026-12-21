@@ -515,7 +515,8 @@ const ANY_VIEW = {
     const [{ length }, buffer] = [view, bufferOf(view)];
     const from = relative(nth(args, 0), length, 0);
     const count = $max(relative(nth(args, 1), length, length) - from, 0);
-    const offset = $c_bytes_offset(view, buffer.$$bytes) + from * view.$$size;
+    const start = __mentions.transfer && buffer.$$detached ? 0 : $c_bytes_offset(view, buffer.$$bytes);
+    const offset = start + from * view.$$size;
     return checkedView(new (speciesOfView(view))(buffer, offset, count), 0);
   },
   map(x, args) {

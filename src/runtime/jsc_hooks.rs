@@ -1332,6 +1332,10 @@ pub(crate) fn hot_reload_generation() -> f64 {
     }
 }
 
+pub(crate) fn test_isolation_generation() -> f64 {
+    f64::from(VirtualMachine::get().test_isolation_generation.get())
+}
+
 /// `RuntimeHooks::cancel_timers` — cancel every `TimeoutObject` /
 /// `ImmediateObject` still linked in the current thread's timer heap so the
 /// JS pins drop before the GC sweep / `~VM`; or, for

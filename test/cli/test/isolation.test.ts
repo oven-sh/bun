@@ -1838,6 +1838,56 @@ describe.concurrent("bun test --isolate=modules", () => {
     });
   });
 
+  test.each([
+    ["queries", `await Promise.all([sql.unsafe("select 1"), sql.unsafe("select 1")]);`, ["select 1\0", "select 1\0"]],
+    ["reserve()", `(await sql.reserve()).release();`, []],
+    ["close()", `await sql.close();`, []],
+  ])("Bun.sql settles %s after a file that ended while it was connecting", async (_, use, expected) => {
+    const max = 10;
+    const file = (body: string) => `
+      import { sql } from "bun";
+      import { expect, test } from "bun:test";
+      import { existsSync } from "node:fs";
+      test("uses Bun.sql", async () => { ${body} });
+    `;
+    using dir = tempDir("isolate-modules-default-sql", {
+      "a.test.ts": file(`
+        expect(sql.options.max).toBe(${max});
+        sql.unsafe("select abandoned").execute();
+        const deadline = Date.now() + 20_000;
+        while (!existsSync("all-dialed") && Date.now() < deadline) await Bun.sleep(1);
+        expect(existsSync("all-dialed")).toBe(true);
+      `),
+      "b.test.ts": file(use),
+    });
+    const statements: string[] = [];
+    const postgres = await pgMockServer((type, body) => {
+      if (type !== "Q") return;
+      statements.push(String(body));
+      return [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+    });
+    // The connections of the first file get no answer.
+    let dialed = 0;
+    const { port, server } = await listeningServer(socket => {
+      if (dialed === max) return void postgres.server.emit("connection", socket);
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        if (++dialed === max) fs.writeFileSync(join(String(dir), "all-dialed"), "");
+      });
+    });
+    try {
+      const { stderr, exitCode } = await runTests(String(dir), ["--isolate=modules"], ["./a.test.ts", "./b.test.ts"], {
+        ...bunEnv,
+        DATABASE_URL: `postgres://u@127.0.0.1:${port}/db`,
+      });
+      expect(stderr).toContain(" 2 pass\n 0 fail\n");
+      expect({ statements, exitCode }).toEqual({ statements: expected, exitCode: 0 });
+    } finally {
+      server.close();
+      postgres.server.close();
+    }
+  });
+
   test("Bun.main, import.meta.main, process.argv and Bun.argv name the running file", async () => {
     const file = `
       import { basename } from "node:path";

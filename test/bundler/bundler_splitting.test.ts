@@ -1916,22 +1916,27 @@ describe("bundler", () => {
   }
 
   // reader.js reads a name that mixed.js stores on its namespace object. The order of e1.js has reader.js first.
-  itBundled("splitting/SharedChunkOwnerReadOfNameStoredOnExports", {
-    files: {
-      "/e1.js": `import { es } from "./mixed.js"; import { r } from "./reader.js"; console.log("e1", es, r);`,
-      "/e2.js": `import { r } from "./reader.js"; import { es } from "./mixed.js"; console.log("e2", es, r);`,
-      "/mixed.js": `import "./reader.js"; export const es = 1; if (es) exports.late = es + 1;`,
-      "/reader.js": `import { late } from "./mixed.js"; export const r = late + 1;`,
-    },
-    entryPoints: ["/e1.js", "/e2.js"],
-    splitting: true,
-    outdir: "/out",
-    format: "esm",
-    run: [
-      { file: "/out/e1.js", stdout: "e1 1 3" },
-      { file: "/out/e2.js", stdout: "e2 1 3" },
-    ],
-  });
+  for (const [name, store] of Object.entries({
+    "": `if (es) exports.late = es + 1;`,
+    "ThroughFunctions": `const store = () => register(); function register() { exports.late = es + 1 } store();`,
+  })) {
+    itBundled("splitting/SharedChunkOwnerReadOfNameStoredOnExports" + name, {
+      files: {
+        "/e1.js": `import { es } from "./mixed.js"; import { r } from "./reader.js"; console.log("e1", es, r);`,
+        "/e2.js": `import { r } from "./reader.js"; import { es } from "./mixed.js"; console.log("e2", es, r);`,
+        "/mixed.js": `import "./reader.js"; export const es = 1; ${store}`,
+        "/reader.js": `import { late } from "./mixed.js"; export const r = late + 1;`,
+      },
+      entryPoints: ["/e1.js", "/e2.js"],
+      splitting: true,
+      outdir: "/out",
+      format: "esm",
+      run: [
+        { file: "/out/e1.js", stdout: "e1 1 3" },
+        { file: "/out/e2.js", stdout: "e2 1 3" },
+      ],
+    });
+  }
 
   // m1.js gets run-time names from "export *" and from "exports.late1 =", and gives the name that counts in a later part
   // than its import.

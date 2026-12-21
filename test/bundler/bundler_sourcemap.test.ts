@@ -223,10 +223,15 @@ describe.concurrent("names", () => {
       "save",
       `export const save = () => { trace() }; const all = { save }; globalThis.run = save => all[save](); run("save");`,
     ],
+    ["<static_initializer>", `const database = {}; export class A { a = database; static b = trace() }`],
+    [
+      "<instance_members_initializer>",
+      `const database = {}, key = Symbol(); export class A { static a = database; [key] = trace() } new A();`,
+    ],
   ])("Node.js names the frame of %s as it does for the source", async (name, code) => {
     using dir = tempDir("sourcemap", {
       "package.json": `{ "type": "module" }`,
-      "a.js": `globalThis.trace = () => console.log(new Error().stack.split("\\n")[2].match(/([#\\w]+) [([]/)[1]);\n${code}`,
+      "a.js": `globalThis.trace = () => console.log(new Error().stack.split("\\n")[2].match(/([#<>\\w]+) [([]/)[1]);\n${code}`,
     });
     await build(dir, "a.js", "--sourcemap", "--minify", "--target=bun", "--outdir=out");
     for (const file of ["a.js", "out/a.js"]) {

@@ -1,8 +1,10 @@
 // Code from a string runs in runtime/evaluator, or in the engine's interpreter. A direct `eval` gets at the variables around it through accessors.
 
 import { loaderDeclarations } from "../modules/output";
+import type { Origins } from "../origins";
 import { parse, statementsOf } from "../parse";
 import { awaits, children, contains, isClass, privateMembers, resolve, type Node, type Scope } from "../scope";
+import { findInCode } from "../skim";
 import { accessorsOf, applyEdits, lookFirstIn, NAMES_IN_TEXT, type Edit } from "../sloppy";
 
 /** The function or the member of a class that `this` belongs to. */
@@ -118,7 +120,43 @@ export function mayName(text: string) {
 /** A constant, which needs no accessors. */
 const WITH_OBJECT = /^__with\d+$/;
 
-function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string): Edit {
+const CALL = /(?<![\w$]|[^.]\.)eval\(/;
+type Sight = (name: string) => boolean | "reads";
+
+const WORD = /[\p{ID_Continue}$]+/gu;
+const NO_MEMBER = /(?<![\p{ID_Continue}$]|[^.]\.)[\p{ID_Continue}$]+/gu;
+const wordsIn = (text: string, pattern: RegExp) =>
+  new Set(
+    text
+      .replace(/\\u(?:([\da-f]{4})|\{0*([\da-f]{1,5})\})/gi, (_, a, b) => String.fromCodePoint(parseInt(a ?? b, 16)))
+      .match(pattern),
+  );
+
+/**
+ * All files share one top level, but a text only sees what its own file declares or imports, and so spells.
+ * That matters, since a variable with a setter is no constant, known function or lazy module anywhere in the program.
+ * The text may also be that of a function from another file, which reads the bundler's names for helpers and imports.
+ */
+function sightOf(origins: Origins, calls: number): Sight {
+  const { text, map } = origins;
+  if (map.sources.length < 2) return () => true;
+  const found = Array.from(findInCode(text, RegExp(CALL, "g")), ({ index }) => origins.fileAt(index));
+  const callers = new Set(found);
+  if (found.length < calls || callers.values().some(file => !map.sourcesContent?.[file]?.includes("eval")))
+    return () => true;
+  const [words, given] = [new Set(["exports", "module", "__dirname", "__filename"]), new Set<string>()];
+  for (const [file, lines] of origins.linesByFile().entries()) {
+    const [written, bundled] = [map.sourcesContent?.[file] ?? "", lines.join("\n")];
+    if (callers.has(file)) for (const word of wordsIn(written + "\n" + bundled, WORD)) words.add(word);
+    else for (const word of wordsIn(bundled, NO_MEMBER).difference(wordsIn(written, NO_MEMBER))) given.add(word);
+  }
+  const isOfLaterStage = (name: string) => name.startsWith("__") && !text.includes(name);
+  const known = new Map<string, ReturnType<Sight>>();
+  const sees: Sight = name => words.has(name) || isOfLaterStage(name) || (given.has(name) && "reads");
+  return name => known.getOrInsertComputed(name, sees);
+}
+
+function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string, sees: Sight): Edit {
   const { callee, arguments: args } = call;
   const known = args[0].expressions?.length === 0 ? args[0].quasis[0].value.cooked : args[0].value;
   const whole = typeof known === "string" && args.length === (renamedFor(call) ? 2 : 1) && inlined(call, known);
@@ -137,6 +175,7 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
       if (kind !== "this" && !/^(%.*|arguments|eval|__(commonJS|esm|require|stored|topScope\w+))$/.test(name)) {
         if (WITH_OBJECT.test(name) && call.start < ready) continue;
         if (scope.vars.has("__addModule") && loaderDeclarations().has(name)) continue;
+        if (scope.node.type === "Program" && mayUse(name) && !sees(name)) continue;
         if (scope.fn !== first.fn && !names.has(name) && mayUse(name)) outer.push(name);
         if (scope.fn === first.fn && mayUse(name) && isLexical(kind, scope)) lexical.push(name);
         if (scope.node.type !== "Program") local.push(name);
@@ -153,9 +192,11 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   const isInBody = [...bodies].some(({ start, end }) => start < call.start && call.end < end);
   const mayKeep = !isSloppy && !isInBody && known === undefined && !visible.some(name => WITH_OBJECT.test(name));
   const lasting = visible.filter(name => mayKeep && ofProgram.has(name));
+  const accessors = (name: string) =>
+    ofProgram.has(name) && sees(name) === "reads" ? `get ${name}() { return ${name}; }` : accessorsOf(name);
   const members = visible
     .filter(name => !mayKeep || !ofProgram.has(name))
-    .map(name => (WITH_OBJECT.test(name) ? name : accessorsOf(name)));
+    .map(name => (WITH_OBJECT.test(name) ? name : accessors(name)));
   for (const { start, end } of renamed) members.push(source.slice(start, end));
   const owner = ownerOf(call);
   if (/^Function/.test(owner?.type) && mayUse("arguments")) members.push("arguments");
@@ -177,7 +218,7 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
     : "";
   const cache = `__topScope${source.length}_${call.start}`;
   if (lasting.length) caches.push(cache);
-  const above = lasting.length ? `(${cache} ??= { __proto__: null, ${lasting.map(accessorsOf)} })` : null;
+  const above = lasting.length ? `(${cache} ??= { __proto__: null, ${lasting.map(accessors)} })` : null;
   return [
     callee.start,
     callee.end,
@@ -185,8 +226,7 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   ];
 }
 
-export function captureScopesForEval(source: string): string {
-  const CALL = /(?<![.\w$])eval\(/;
+export function captureScopesForEval(source: string, origins: Origins): string {
   if (!CALL.test(source)) return source;
   const calls: Node[] = [];
   const find = (n: Node) => {
@@ -199,10 +239,12 @@ export function captureScopesForEval(source: string): string {
   find(program);
   resolve(program, false);
   const [bodies, caches] = [new Set<Node>(), [] as string[]];
-  const edits = calls.filter(call => !call.callee.v).map(call => editFor(call, bodies, caches, source));
+  let sight: Sight | undefined;
+  const sees: Sight = name => (sight ??= sightOf(origins, calls.length))(name);
+  const edits = calls.filter(call => !call.callee.v).map(call => editFor(call, bodies, caches, source, sees));
   for (const { arguments: args } of calls.filter(renamedFor)) edits.push([args.at(-1).start, args.at(-1).end, ""]);
   edits.push(...shareDeclared(bodies, program));
   const edited = applyEdits(source, edits) + (caches.length ? `\nvar ${caches};\n` : "");
-  if (edits.some(edit => CALL.test(edit[2]))) return captureScopesForEval(edited);
+  if (edits.some(edit => CALL.test(edit[2]))) return captureScopesForEval(edited, origins);
   return edited.replaceAll(NAMES_IN_TEXT, scan => `__evalIn.namesIn(__text, __text => ${scan})`);
 }

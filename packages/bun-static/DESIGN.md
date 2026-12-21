@@ -567,7 +567,7 @@ It gives up on a direct `eval`, `import()`, `using`, an escape in a name, old oc
 - **A name that the program does not spell** is in no memo, and makes a dictionary of each object that gets it. An instruction with such a name remembers where it has last found that.
 - **The tree must not become dynamic,** which halves the speed of the compiler and doubles its size. That happens if a node meets any value of the program, as in an array that a nested pattern takes apart.
 
-The evaluator is only linked if the source seems to evaluate something (`evaluates` in `src/library.ts`), or in parts, to get hold of a constructor of functions (`mayEvaluate`). A direct `eval` gets accessors for the variables around it (`src/open/eval.ts`).
+The evaluator is only linked if the source seems to evaluate something (`evaluates` in `src/library.ts`), or in parts, to get hold of a constructor of functions (`mayEvaluate`). A direct `eval` gets accessors for the variables around it (`src/open/eval.ts`). At the top level, that is only those that a file with such a call spells, since a setter makes a variable assigned.
 With `--disallow-code-generation-from-strings`, all text goes to the engine, which refuses it.
 
 The build looks for WebAssembly modules in the program's literals, its assets and the files that it names (`src/webassembly`), and has AOT compile them.

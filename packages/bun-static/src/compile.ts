@@ -281,9 +281,9 @@ function reasonForSystem(source: string, plan: Plan) {
   return `a host API that would start the engine\n  in ${locate(plan, plan.inference.snapshot.source, use)}`;
 }
 /** The plan of a program that is better off open, although it may then start the engine. */
-function planIfComputing(source: string, signatures: string, options: CompileOptions, made: Made) {
+function planIfComputing({ source, origins }: Bundle, signatures: string, options: CompileOptions, made: Made) {
   if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource) return;
-  const flat = captureScopesForEval(withCompiledModules(source));
+  const flat = captureScopesForEval(withCompiledModules(source), origins);
   const mayNeedLibraryOften = mayNeedItOften(source, wholeLibrary(options), made);
   delete made.snapshot;
   try {
@@ -399,12 +399,13 @@ export async function compileProgram(entry: string, signatures: string, options:
   const wantsSystem = allowsSystem && (wantsParts || forSystem || !isSmall || options.execArgv?.length);
   const asked: Made = {};
   const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, wholeLibrary(options), asked);
-  const computing = usesSystem ? planIfComputing(bundle.source, signatures, options, asked) : undefined;
+  const computing = usesSystem ? planIfComputing(bundle, signatures, options, asked) : undefined;
   delete asked.snapshot;
   if (usesSystem && !computing) await releaseAttempts();
   const hasSystem = wantsSystem || (usesSystem && !computing);
   const flat = captureScopesForEval(
     hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
+    bundle.origins,
   );
   progress(`bundled ${flat.length} characters`);
   if (hasSystem && flat.length >= (options.stopsFrom ?? Infinity)) throw new Bundled(bundle, flat, reason, signatures);
@@ -431,7 +432,7 @@ export async function compileProgram(entry: string, signatures: string, options:
     reason = error.message;
   }
   await releaseAttempts();
-  const source = usesSystem ? captureScopesForEval(withNamespaces(bundle.source)) : flat;
+  const source = usesSystem ? captureScopesForEval(withNamespaces(bundle.source), bundle.origins) : flat;
   const system = usesSystem ? systemLibrary(source, options) : undefined;
   return { ...(await compileInParts(bundle, source, options, system)), reason };
 }

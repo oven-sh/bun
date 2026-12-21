@@ -236,6 +236,21 @@ export class Origins {
     const starts = this.#lines.getOrInsertComputed(files[n], file => lineStarts(this.map.sourcesContent[file] ?? ""));
     return starts[lines[n]] + columns[n];
   }
+  fileAt(position: number) {
+    const [positions, files] = this.#columns;
+    return files[lastUpTo(positions, position)];
+  }
+  /** For each file, the lines of the text that have something of it. */
+  linesByFile() {
+    const [{ text }, [positions, files]] = [this, this.#columns];
+    const lines = this.map.sources.map(() => [] as string[]);
+    for (let n = 0, end = 0; n < files.length; n++)
+      if (positions[n] >= end || files[n] !== files[n - 1])
+        lines[files[n]]?.push(
+          text.slice(text.lastIndexOf("\n", positions[n]) + 1, (end = text.indexOf("\n", positions[n]) >>> 0)),
+        );
+    return lines;
+  }
   /** What the variable there was declared with, before the bundler made a `var` of it. */
   keywordBefore(position: number) {
     const [positions, files] = this.#columns;

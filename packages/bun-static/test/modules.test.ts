@@ -264,6 +264,20 @@ test.skipIf(!hasTier)("the bundler keeps a program that cannot tell", async () =
   expect((await flatten(`${directory}/main.mjs`, false, { script: "" }, {})).source).not.toContain("shaken out");
 });
 
+test.skipIf(!hasTier).each(["linker", "bundler"])(
+  "a direct eval makes no setters for the variables of other files, without the %s",
+  async without => {
+    using directory = tempDir("bun-static-modules", {
+      "main.mjs": `import run from "./run.cjs"; const table = [1]; console.log(run(process.argv[2]), table);`,
+      "run.cjs": `"use strict"; let own = 1; module.exports = text => eval(text);`,
+    });
+    const options = { script: "", without: [without] };
+    const { source, origins } = await flatten(`${directory}/main.mjs`, true, options, {});
+    const { captureScopesForEval } = await import("../src/open/eval");
+    expect(captureScopesForEval(source, origins).match(/set (own|table)\b/g)).toEqual(["set own"]);
+  },
+);
+
 test.skipIf(!hasTier)("a computed name finds another entry, which shares the program's modules", async () => {
   using directory = tempDir("bun-static-modules", {
     "main.mjs": `import { list } from "./list.mjs"; await import(process.argv[2]); console.log(list.join());`,
@@ -304,6 +318,43 @@ const TRANSPILED: Record<string, Record<string, string>> = {
     "tsconfig.json": TSCONFIG,
   },
   "the paths of a module that is alone": { "main.mjs": `console.log(__dirname, __filename);` },
+  "evaluated text sees the names of its own file, and no others": {
+    "main.mjs": `
+      import { run } from "./a.mjs"; import old from "./b.cjs"; import { hidden, escape } from "./c.mjs";
+      const texts = ["hidden", "escape", "shared", "own", "spelled", "größe"].map(name => "typeof " + name);
+      console.log(hidden, escape, texts.map(run).join(), run("++own + shared"), texts.slice(0, 2).map(old).join());
+      console.log(old("typeof module + typeof exports + typeof require + inner"));`,
+    "a.mjs": `
+      import { shared } from "./c.mjs";
+      export let own = shared, sp\\u0065lled = [], gr\\u{f6}ße = "";
+      export const run = text => eval(text);
+      //# sourceMappingURL=data:application/json;base64,${btoa(
+        JSON.stringify({ version: 3, sources: ["a.ts"], sourcesContent: ["eval"], mappings: "AAAA;AAAA;AAAA;AAAA" }),
+      )}`,
+    "b.cjs": `var inner = 1; module.exports = text => eval(text);`,
+    "c.mjs": `export let shared = 2, hidden = 3, escape = 4;`,
+  },
+  "the evaluated text of a function, and a call that is spread": {
+    "main.mjs": `
+      import { one as first } from "./a.mjs"; import { two } from "./b.cjs"; import { spread } from "./c.mjs";
+      const sum = () => first + two + require("./b.cjs").two;
+      console.log(eval(String(sum))(), spread("list").join());`,
+    "a.mjs": `export const one = process.argv.length;`,
+    "b.cjs": `exports.two = eval(String(() => (require.main === module ? 0 : 2)))();`,
+    "c.mjs": `export const list = [3], spread = text => [...eval(text)];`,
+  },
+  "the evaluated text of a function from another file": {
+    "main.mjs": `
+      import { run } from "./a.mjs"; import list, * as b from "./b.mjs"; import call from "call";
+      console.log(run(String(() => list.concat(b.other)))().join());
+      call(() => require("dep").push(4)), call(() => require("late").list.push(5));
+      console.log(require("dep").join(), require("late").list.join());`,
+    "a.mjs": `import list, * as b from "./b.mjs"; export const run = text => eval(text);`,
+    "b.mjs": `export default [1]; export const other = [2];`,
+    "node_modules/call/index.js": `module.exports = f => eval("(" + f + ")()");`,
+    "node_modules/dep/index.js": `module.exports = [3];`,
+    "node_modules/late/index.js": `console.log("late"); export const list = [];`,
+  },
   "a warning": { "main.mjs": `export class C { set #x(value) {} read() { return this.#x; } } console.log(C.name);` },
   "a hashbang": {
     "main.mjs": `#!/usr/bin/env bun

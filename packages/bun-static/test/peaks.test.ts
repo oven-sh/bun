@@ -119,6 +119,22 @@ console.log(blocks.every((b, n) => b.every(x => x === 20 * n + 20)), fresh.every
     300_000,
   );
 
+  test("rejections that overlap do not keep their stores", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+import { AsyncLocalStorage } from "node:async_hooks";
+const storage = new AsyncLocalStorage();
+process.on("unhandledRejection", n => console.log(n, storage.getStore()[0], peak() < 100));
+for (let n = 0, last; n <= 3e4; n++) {
+  const next = storage.run(Array(1000).fill(n), () => Promise.reject(n));
+  if (n !== 1001) await last?.catch(() => {});
+  last = next;
+}`,
+    });
+    await build(cwd, "--without", "inference");
+    expect(await run(cwd, "./main")).toBe("1000 1000 true\n30000 30000 true\n");
+  }, 300_000);
+
   test("a file with an invalid byte takes no more room than its text", async () => {
     using cwd = tempDir("bun-static-peaks", {
       "in": Buffer.alloc(3e3 + 1, "あ"),

@@ -623,6 +623,17 @@ template<auto queue> INLINE void subscribe_to_vacant(V promise, V reaction) {
   FIELD(promise, PROMISE_IS_HANDLED) = 3;
   is_fulfilled(promise) ? queue(reaction) : (void)set_field(promise, PROMISE_REACTION, reaction);
 }
+// If the latest rejection never has its handler yet, those before it would keep their stores until the jobs run out.
+static u32 squeezed_contexts;
+RARE void squeeze_rejection_contexts(void) {
+  P list = R_P(parts.rejection_contexts);
+  for (u32 n = 0, end = std::exchange(LEN(list), 0); n < end; n += 2) {
+    V promise = ELEMENT(list, n), context = ELEMENT(list, n + 1);
+    ELEMENT(list, n) = 0, ELEMENT(list, n + 1) = 0;
+    if (FIELD(promise, PROMISE_IS_HANDLED) != 3) part_push(P_V(list), promise), part_push(P_V(list), context);
+  }
+  squeezed_contexts = LEN(list);
+}
 static void subscribe(V promise, V reaction) {
   if (is_vacant(promise)) return subscribe_to_vacant<queue_job>(promise, reaction);
   FIELD(promise, PROMISE_IS_HANDLED) = 3;
@@ -631,6 +642,7 @@ static void subscribe(V promise, V reaction) {
   for (P list = R_P(parts.rejections); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 1), PROMISE_IS_HANDLED) != 2;) ELEMENT(list, --LEN(list)) = 0;
   for (P list = R_P(parts.rejection_contexts); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 2), PROMISE_IS_HANDLED) == 3; LEN(list) -= 2)
     ELEMENT(list, LEN(list) - 1) = 0, ELEMENT(list, LEN(list) - 2) = 0;
+  if (UNLIKELY(LEN(R_P(parts.rejection_contexts)) > 2 * squeezed_contexts + 128)) squeeze_rejection_contexts();
   queue_job(reaction);
 }
 static void subscribe_to_any(V promise, V reaction) { takes_handler_quietly(promise) ? subscribe(promise, reaction) : (void)helper(SUBSCRIBE, promise, reaction); }

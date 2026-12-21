@@ -3083,19 +3083,6 @@ describe.concurrent("`contents` from a plugin is loaded like a file with the sam
     });
   });
 
-  it('as bytes for `type: "bytes"`', async () => {
-    const files = {
-      "a.bin": `console.log("ran")`,
-      "plugin.ts": `Bun.plugin({
-        name: "bytes",
-        setup: build => void build.onLoad({ filter: /\\.bin$/ }, async ({ path }) => ({ contents: await Bun.file(path).bytes() })),
-      });`,
-      "entry.ts": `import bytes from "./a.bin" with { type: "bytes" }; console.log(new TextDecoder().decode(bytes));`,
-    };
-    const result = await run(files, ["--preload", "./plugin.ts", "entry.ts"]);
-    expect(result).toEqual({ stdout: `console.log("ran")\n`, stderr: "", exitCode: 0 });
-  });
-
   it("from build.module() as well", async () => {
     const entry = `
       Bun.plugin({

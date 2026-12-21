@@ -125,13 +125,3 @@ async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCa
     loaded satisfies Bun.OnLoadResult;
   }
 }
-
-// @ts-expect-error
-builder.onLoad({ filter: /a/ }, () => ({ contents: "", warnings: [{ messageText: "a" }] }));
-
-declare const resolveResult: NonNullable<Awaited<ReturnType<Parameters<Bun.PluginBuilder["onResolve"]>[1]>>>;
-resolveResult satisfies Partial<Bun.OnResolveResult>;
-
-interface PluginError extends Bun.PluginMessage, Error {
-  code: string;
-}

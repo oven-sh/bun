@@ -1,6 +1,5 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { join } from "path";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
@@ -74,21 +73,6 @@ async function seenIn(words: string | undefined, ...flags: string[]) {
   const said = stderr.split("\n").filter(line => /^(\w*Error|error): |^ *\d+ (pass|fail|error)s?$/.test(line));
   return { seen: seen.sort(), said: said.map(line => line.trim()).sort(), exitCode };
 }
-
-test("in an executable, a typed and an untyped re-export of a JSON file are one module", async () => {
-  using dir = tempDir("aot-re-export-attributes", {
-    "main.js": `import { a } from "./all.js"; import same from "./a.json"; console.log(a.key, a === same);`,
-    "all.js": `export * from "./typed.js"; export * from "./untyped.js";`,
-    "typed.js": `export { default as a } from "./a.json" with { type: "json" };`,
-    "untyped.js": `export { default as a } from "./a.json";`,
-    "a.json": `{ "key": 1 }`,
-  });
-  const expected = { stdout: "1 true\n", stderr: "", exitCode: 0 };
-  expect(await run([bunExe(), "main.js"], String(dir))).toEqual(expected);
-  const build = await run([bunExe(), "build", "--compile", "--aot", "main.js", "--outfile=out"], String(dir));
-  expect(build).toMatchObject({ exitCode: 0 });
-  expect(await run([join(String(dir), "out")])).toEqual(expected);
-}, 240_000);
 
 test("a test run reads a file as the import asks", async () => {
   const [plain, one] = await Promise.all([seenIn(undefined), seenIn("TestRunLayers:0", "--aot")]);

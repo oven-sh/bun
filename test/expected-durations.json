@@ -3910,10 +3910,6 @@
     "default": 6700,
     "asan": 7400
   },
-  "aot/side-effects-patterns-under-a-folder-named-like-a-pattern.test.ts": {
-    "default": 1000,
-    "asan": 4000
-  },
   "aot/sites-that-can-never-be-filled-take-no-room-from-the-others.test.ts": {
     "default": 16100,
     "asan": 67000

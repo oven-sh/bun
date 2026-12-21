@@ -18,7 +18,6 @@ const failures: [string, (path: PathTo) => Options][] = [
   ["the file for stdin is missing", path => ({ stdin: Bun.file(path("missing")) })],
   ["the file for stdin is a folder", path => ({ stdin: Bun.file(path("folder")) })],
   ["the folder of the file for stderr is missing", path => ({ stderr: Bun.file(path("missing", "err")) })],
-  ["the file for stderr is a folder", path => ({ stderr: Bun.file(path("folder")) })],
   ["the program isn't in PATH", () => ({ cmd: ["a-program-that-is-not-there"] })],
   ["the program is missing", path => ({ cmd: [path("missing")] })],
   ["the program is a folder", path => ({ cmd: [path("folder")] })],
@@ -27,10 +26,6 @@ const failures: [string, (path: PathTo) => Options][] = [
   [
     "the folder of the file for stdio[3] is missing",
     path => ({ stdio: ["ignore", Bun.file(path("out")), "ignore", Bun.file(path("missing", "extra"))] }),
-  ],
-  [
-    "the file for stdio[3] is a folder",
-    path => ({ stdio: ["ignore", Bun.file(path("out")), "ignore", Bun.file(path("folder"))] }),
   ],
 ];
 if (isWindows) {
@@ -45,6 +40,17 @@ if (isWindows) {
     ["the cwd may not be entered", path => ({ cwd: notEntered(path("folder")) })],
   );
 }
+// Windows opens a folder for writing, so the program starts there.
+if (!isWindows) {
+  failures.push(
+    ["the file for stderr is a folder", path => ({ stderr: Bun.file(path("folder")) })],
+    [
+      "the file for stdio[3] is a folder",
+      path => ({ stdio: ["ignore", Bun.file(path("out")), "ignore", Bun.file(path("folder"))] }),
+    ],
+  );
+}
+
 describe.each(ways)("%s", (way, spawn) => {
   const makeFiles = () => tempDir("spawn-failed-start", { out: "kept", text: "text", "text.exe": "text", folder: {} });
 

@@ -516,12 +516,16 @@ static void releaseNativeSourceRef(JSGlobalObject* globalObject, JSReadableStrea
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (stream->m_controllerKind != ControllerKind::Default)
+    const SourceAlgorithmSlots* algorithms;
+    if (stream->m_controllerKind == ControllerKind::Default)
+        algorithms = &defaultControllerOf(stream)->m_algorithms;
+    else if (stream->m_controllerKind == ControllerKind::Byte)
+        algorithms = &byteControllerOf(stream)->m_algorithms;
+    else
         return;
-    auto* controller = defaultControllerOf(stream);
-    if (controller->m_algorithms.kind != SourceKind::Native)
+    if (algorithms->kind != SourceKind::Native)
         return;
-    auto* handle = uncheckedDowncast<WebCore::JSNativeStreamSourceAdapter>(controller->m_algorithms.algorithmContext.get())->handle();
+    auto* handle = uncheckedDowncast<WebCore::JSNativeStreamSourceAdapter>(algorithms->algorithmContext.get())->handle();
     if (!handle)
         return;
     nativeSourceReaderReleased(handle);
@@ -619,11 +623,15 @@ void setUpReadableStreamBYOBReader(JSGlobalObject* globalObject, JSReadableStrea
         throwException(globalObject, scope, Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is locked"_s));
         return;
     }
+    prepareNativeSourceForBYOB(globalObject, stream);
+    RETURN_IF_EXCEPTION(scope, void());
     if (stream->m_controllerKind != ControllerKind::Byte) {
         throwTypeError(globalObject, scope, "A BYOB reader requires a ReadableStream with an underlying byte source"_s);
         return;
     }
-    RELEASE_AND_RETURN(scope, readableStreamReaderGenericInitialize(globalObject, reader, stream));
+    readableStreamReaderGenericInitialize(globalObject, reader, stream);
+    RETURN_IF_EXCEPTION(scope, void());
+    resumeNativeSource(stream);
 }
 
 // AcquireReadableStreamDefaultReader(stream)

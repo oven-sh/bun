@@ -355,6 +355,7 @@ extern "C" JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject* globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = createReadableStream(globalObject, SourceKind::Nothing, nullptr, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
+    stream->m_isEmptyNativeStream = true;
     readableStreamClose(globalObject, stream);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(stream);
@@ -383,6 +384,7 @@ extern "C" JSC::EncodedJSValue ReadableStream__errored(Zig::GlobalObject* global
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = createReadableStream(globalObject, SourceKind::Nothing, nullptr, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
+    stream->m_isEmptyNativeStream = true;
     readableStreamError(globalObject, stream, JSValue::decode(reason));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(stream);

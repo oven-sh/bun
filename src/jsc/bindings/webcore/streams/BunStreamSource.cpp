@@ -10,6 +10,7 @@
 #include "JSDOMGlobalObject.h"
 #include "JSDOMWrapperCache.h"
 #include "JSDirectStreamSource.h"
+#include "JSPullIntoDescriptor.h"
 #include "JSReadRequest.h"
 #include "JSReadStreamIntoSinkOperation.h"
 #include "JSReadableStream.h"
@@ -302,16 +303,40 @@ static void nativeSourceSever(JSGlobalObject* globalObject, JSNativeStreamSource
         setNativeSourceCloseAdapter(vm, handle, jsUndefined());
 }
 
+// The reads that wait for bytes end here too.
+static void nativeByteControllerClose(JSGlobalObject* globalObject, JSReadableByteStreamController* controller)
+{
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSReadableStream* stream = controller->m_stream.get();
+    if (controller->m_closeRequested || stream->m_state != ReadableStreamState::Readable)
+        return;
+    readableByteStreamControllerClose(globalObject, controller);
+    if (scope.exception()) [[unlikely]] {
+        // The bytes ended inside an element of the reader's view. The stream is errored, which is how the reader learns of it.
+        TRY_CLEAR_EXCEPTION(scope, );
+        return;
+    }
+    if (stream->m_state == ReadableStreamState::Closed && !controller->m_pendingPullIntos.isEmpty())
+        RELEASE_AND_RETURN(scope, readableByteStreamControllerRespond(globalObject, controller, 0));
+}
+
 // The queued callClose job body (run from its own microtask, which reports what this throws):
 // sever, then close the controller if the consumer is still alive.
 static void nativeSourceCallClose(JSC::VM& vm, JSGlobalObject* globalObject, JSNativeStreamSourceAdapter* adapter)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* controller = adapter->controller();
+    const JSValue consumer = adapter->internalField(JSNativeStreamSourceAdapter::Field::Controller).get();
+    auto* controller = dynamicDowncast<JSReadableStreamDefaultController>(consumer);
     adapter->clearController(vm);
     nativeSourceSever(globalObject, adapter);
     RETURN_IF_EXCEPTION(scope, );
-    if (!controller || !readableStreamDefaultControllerCanCloseOrEnqueue(controller))
+    if (!controller) {
+        if (auto* byteController = dynamicDowncast<JSReadableByteStreamController>(consumer))
+            RELEASE_AND_RETURN(scope, nativeByteControllerClose(globalObject, byteController));
+        return;
+    }
+    if (!readableStreamDefaultControllerCanCloseOrEnqueue(controller))
         return;
     if (adapter->m_textMode) {
         nativeEnqueueTextChunk(globalObject, controller, adapter->m_textState, {}, /* flush */ true);
@@ -455,7 +480,27 @@ static JSValue nativeDecodePullResult(JSC::VM& vm, JSGlobalObject* globalObject,
     return {};
 }
 
-void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* stream)
+// For a default reader that comes after a BYOB reader.
+static constexpr uint64_t nativeByteControllerChunkSize = 64 * 1024;
+
+static JSReadableByteStreamController* createNativeByteController(JSC::VM& vm, JSGlobalObject* globalObject, SourceKind kind, JSC::JSCell* adapter)
+{
+    auto* controller = WebCore::JSReadableByteStreamController::create(vm, WebCore::getDOMStructure<WebCore::JSReadableByteStreamController>(vm, *defaultGlobalObject(globalObject)));
+    controller->m_algorithms.kind = kind;
+    if (adapter)
+        controller->m_algorithms.algorithmContext.set(vm, controller, adapter);
+    return controller;
+}
+
+static void nativeByteControllerEnqueue(JSGlobalObject* globalObject, JSReadableByteStreamController* controller, JSValue chunk)
+{
+    auto* view = dynamicDowncast<JSC::JSArrayBufferView>(chunk);
+    if (view && view->byteLength() > 0)
+        readableByteStreamControllerEnqueue(globalObject, controller, view);
+}
+
+template<NativeControllerKind controllerKind>
+static void materializeNativeSourceAs(JSGlobalObject* globalObject, JSReadableStream* stream)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -494,7 +539,17 @@ void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* str
         RETURN_IF_EXCEPTION(scope, );
     }
 
+    constexpr bool isForBYOB = controllerKind == NativeControllerKind::Byte;
+
     // Fully-buffered fast path: no adapter, no further native round-trips.
+    if (isForBYOB && chunkSize == 0) {
+        auto* controller = createNativeByteController(vm, globalObject, SourceKind::Nothing, nullptr);
+        setUpReadableByteStreamController(globalObject, stream, controller, jsUndefined(), 0, nativeByteControllerChunkSize);
+        RETURN_IF_EXCEPTION(scope, );
+        nativeByteControllerEnqueue(globalObject, controller, drainValue);
+        RETURN_IF_EXCEPTION(scope, );
+        RELEASE_AND_RETURN(scope, readableByteStreamControllerClose(globalObject, controller));
+    }
     if (chunkSize == 0) {
         auto* controller = WebCore::JSReadableStreamDefaultController::create(vm, WebCore::getDOMStructure<WebCore::JSReadableStreamDefaultController>(vm, *domGlobalObject));
         controller->m_algorithms.kind = SourceKind::Nothing;
@@ -525,10 +580,20 @@ void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* str
     closer->putDirectIndex(globalObject, 0, jsBoolean(false));
     RETURN_IF_EXCEPTION(scope, );
     adapter->setCloser(vm, closer);
-    if (!drainValue.isUndefined())
+    if (!drainValue.isUndefined() && !isForBYOB)
         adapter->setDrainValue(vm, drainValue);
 
     setNativeSourceCloseAdapter(vm, handle, adapter);
+
+    if (isForBYOB) {
+        adapter->m_usesFirstSlab = false;
+        auto* controller = createNativeByteController(vm, globalObject, SourceKind::Native, adapter);
+        adapter->setController(vm, controller);
+        // Nothing is pulled ahead of a read: the bytes go into the reader's buffer without a copy.
+        setUpReadableByteStreamController(globalObject, stream, controller, jsUndefined(), 0, nativeByteControllerChunkSize);
+        RETURN_IF_EXCEPTION(scope, );
+        RELEASE_AND_RETURN(scope, nativeByteControllerEnqueue(globalObject, controller, drainValue));
+    }
 
     auto* controller = WebCore::JSReadableStreamDefaultController::create(vm, WebCore::getDOMStructure<WebCore::JSReadableStreamDefaultController>(vm, *domGlobalObject));
     controller->m_algorithms.kind = SourceKind::Native;
@@ -537,6 +602,67 @@ void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* str
     RETURN_IF_EXCEPTION(scope, );
     nativeSourceStart(globalObject, controller);
     RETURN_IF_EXCEPTION(scope, );
+}
+
+void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* stream, NativeControllerKind controllerKind)
+{
+    if (controllerKind == NativeControllerKind::Byte) [[unlikely]]
+        return materializeNativeSourceAs<NativeControllerKind::Byte>(globalObject, stream);
+    materializeNativeSourceAs<NativeControllerKind::Default>(globalObject, stream);
+}
+
+// A default reader has had the stream before: its controller gives way to a byte controller, which takes over the queue and a pull that is under way.
+static void replaceDefaultController(JSGlobalObject* globalObject, JSReadableStream* stream)
+{
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* old = uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get());
+    ASSERT(old->m_algorithms.kind == SourceKind::Native || old->m_algorithms.kind == SourceKind::Nothing);
+
+    MarkedArgumentBuffer chunks;
+    {
+        WTF::Locker locker { old->cellLock() };
+        for (size_t i = 0, count = old->m_queue.size(); i < count; ++i) {
+            chunks.append(old->m_queue.first().value.get());
+            old->m_queue.removeFirst(locker);
+        }
+        old->m_queue.resetQueue(locker);
+    }
+    if (chunks.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return;
+    }
+    const bool isCloseRequested = old->m_closeRequested;
+    auto* adapter = old->m_algorithms.kind == SourceKind::Native ? uncheckedDowncast<JSNativeStreamSourceAdapter>(old->m_algorithms.algorithmContext.get()) : nullptr;
+    auto* controller = createNativeByteController(vm, globalObject, old->m_algorithms.kind, adapter);
+
+    // What still reacts to the old controller's start or pull finds it closed.
+    old->m_closeRequested = true;
+    old->m_algorithms.kind = SourceKind::Nothing;
+    old->m_algorithms.algorithmContext.clear();
+    stream->m_controller.clear();
+    stream->m_controllerKind = ControllerKind::None;
+
+    setUpReadableByteStreamController(globalObject, stream, controller, jsUndefined(), 0, nativeByteControllerChunkSize);
+    RETURN_IF_EXCEPTION(scope, );
+    if (adapter)
+        adapter->setController(vm, controller);
+    for (size_t i = 0, count = chunks.size(); i < count; ++i) {
+        nativeByteControllerEnqueue(globalObject, controller, chunks.at(i));
+        RETURN_IF_EXCEPTION(scope, );
+    }
+    if (isCloseRequested)
+        RELEASE_AND_RETURN(scope, readableByteStreamControllerClose(globalObject, controller));
+}
+
+void prepareNativeSourceForBYOB(JSGlobalObject* globalObject, JSReadableStream* stream)
+{
+    if (!stream->isNativeByteStream() || isReadableStreamLocked(stream))
+        return;
+    if (stream->m_bunMode == BunStreamMode::NativePending)
+        return stream->materializeForBYOB(globalObject);
+    if (stream->m_controllerKind == ControllerKind::Default)
+        replaceDefaultController(globalObject, stream);
 }
 
 JSValue nativeSourceStart(JSGlobalObject* globalObject, JSReadableStreamDefaultController* controller)
@@ -609,6 +735,7 @@ static JSPromise* nativeSourcePullImpl(JSC::VM& vm, JSGlobalObject* globalObject
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     if (auto* pullPromise = dynamicDowncast<JSPromise>(result)) {
+        adapter->m_fillsPendingView = true;
         auto* runtime = WebCore::JSStreamsRuntime::from(globalObject);
         pullPromise->performPromiseThenWithContext(vm, globalObject, runtime->onNativePullFulfilled(), runtime->onNativePullRejected(), jsUndefined(), adapter);
         return pullPromise;
@@ -639,12 +766,12 @@ JSPromise* nativeSourcePull(JSGlobalObject* globalObject, JSReadableStreamDefaul
     });
 }
 
-JSPromise* nativeSourceCancel(JSGlobalObject* globalObject, JSReadableStreamDefaultController* controller, JSValue reason)
+JSPromise* nativeSourceCancel(JSGlobalObject* globalObject, JSC::JSCell* algorithmContext, JSValue reason)
 {
     return promiseFromSteps(globalObject, [&] -> JSPromise* {
         auto& vm = getVM(globalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
-        auto* adapter = uncheckedDowncast<JSNativeStreamSourceAdapter>(controller->m_algorithms.algorithmContext.get());
+        auto* adapter = uncheckedDowncast<JSNativeStreamSourceAdapter>(algorithmContext);
         adapter->clearPendingView(vm);
         adapter->clearController(vm);
         if (JSObject* handle = adapter->handle()) {
@@ -674,11 +801,138 @@ JSPromise* cancelPendingNativeSource(JSGlobalObject* globalObject, JSReadableStr
     });
 }
 
+// What a pull brought: bytes written into the first read's buffer, bytes of its own, or the end.
+static void nativeByteDecodePullResult(JSC::VM& vm, JSGlobalObject* globalObject, JSNativeStreamSourceAdapter* adapter, JSReadableByteStreamController* controller, JSValue result, bool isClosed)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSReadableStream* stream = controller->m_stream.get();
+    if (controller->m_closeRequested || stream->m_state != ReadableStreamState::Readable)
+        return;
+    if (result.isNumber()) {
+        const double written = result.asNumber();
+        if (written > 0 && !controller->m_pendingPullIntos.isEmpty())
+            readableByteStreamControllerRespond(globalObject, controller, static_cast<uint64_t>(written));
+    } else if (result.isBoolean())
+        isClosed = true;
+    else if (dynamicDowncast<JSC::JSArrayBufferView>(result))
+        nativeByteControllerEnqueue(globalObject, controller, result);
+    else
+        Bun::ERR::INVALID_STATE(scope, globalObject, "Internal error: invalid result from pull. This is a bug in Bun. Please report it."_s);
+    RETURN_IF_EXCEPTION(scope, );
+    if (isClosed)
+        scheduleNativeSourceCallClose(globalObject, adapter);
+}
+
+// The bytes that a pull wrote into the pending view, as a chunk for the controller's queue.
+static JSValue nativeTakePendingView(JSC::VM& vm, JSGlobalObject* globalObject, JSNativeStreamSourceAdapter* adapter, JSValue result)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* pending = adapter->pendingView();
+    adapter->clearPendingView(vm);
+    if (!result.isNumber() || !pending)
+        return result;
+    auto* view = uncheckedDowncast<JSC::JSUint8Array>(pending);
+    const size_t count = std::min(static_cast<size_t>(std::max(result.asNumber(), 0.0)), static_cast<size_t>(view->length()));
+    if (count == view->length())
+        return view;
+    auto* chunk = JSC::JSUint8Array::createUninitialized(globalObject, globalObject->typedArrayStructure(JSC::TypeUint8, false), count);
+    RETURN_IF_EXCEPTION(scope, {});
+    memcpy(chunk->typedVector(), view->typedVector(), count);
+    return chunk;
+}
+
+static JSPromise* nativeBytePullImpl(JSC::VM& vm, JSGlobalObject* globalObject, JSNativeStreamSourceAdapter* adapter, JSReadableByteStreamController* controller)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* handle = adapter->handle();
+    if (!handle || adapter->m_closed) {
+        adapter->m_closed = true;
+        scheduleNativeSourceCallClose(globalObject, adapter);
+        nativeSourceSever(globalObject, adapter);
+        return nullptr;
+    }
+    // A pull that began for the default controller asks again when it ends.
+    if (adapter->m_fillsPendingView || controller->m_pendingPullIntos.isEmpty())
+        return nullptr;
+
+    auto* closer = uncheckedDowncast<JSArray>(adapter->closer());
+    closer->putDirectIndex(globalObject, 0, jsBoolean(false));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
+    const JSPullIntoDescriptor* descriptor = controller->m_pendingPullIntos.first().get();
+    const size_t bytesFilled = descriptor->m_bytesFilled;
+    const size_t bytesWanted = descriptor->m_byteLength - bytesFilled;
+    // Each pull of a file is a read of its own. Small reads of the stream share one, through the controller's queue.
+    const bool isShared = bytesWanted <= nativeByteControllerChunkSize / 4 && dynamicDowncast<JSFileInternalReadableStreamSource>(handle);
+    auto* structure = globalObject->typedArrayStructure(JSC::TypeUint8, false);
+    auto* view = isShared
+        ? JSC::JSUint8Array::createUninitialized(globalObject, structure, nativeByteControllerChunkSize)
+        : JSC::JSUint8Array::create(globalObject, structure, RefPtr { descriptor->m_buffer }, descriptor->m_byteOffset + bytesFilled, bytesWanted);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (isShared)
+        adapter->setPendingView(vm, view);
+
+    MarkedArgumentBuffer pullArgs;
+    pullArgs.append(view);
+    pullArgs.append(closer);
+    ASSERT(!pullArgs.hasOverflowed());
+    JSValue result = invokeMethod(vm, globalObject, handle, builtinNames(vm).pullPublicName(), pullArgs);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
+    if (auto* pullPromise = dynamicDowncast<JSPromise>(result)) {
+        adapter->m_fillsPendingView = isShared;
+        auto* runtime = WebCore::JSStreamsRuntime::from(globalObject);
+        pullPromise->performPromiseThenWithContext(vm, globalObject, runtime->onNativePullFulfilled(), runtime->onNativePullRejected(), jsUndefined(), adapter);
+        return pullPromise;
+    }
+
+    const bool isClosed = nativeCloserFlag(vm, globalObject, adapter);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (isShared) {
+        result = nativeTakePendingView(vm, globalObject, adapter, result);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
+    nativeByteDecodePullResult(vm, globalObject, adapter, controller, result, isClosed);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return nullptr;
+}
+
+JSPromise* nativeBytePull(JSGlobalObject* globalObject, JSReadableByteStreamController* controller)
+{
+    return promiseFromSteps(globalObject, [&] -> JSPromise* {
+        auto& vm = getVM(globalObject);
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        auto* adapter = uncheckedDowncast<JSNativeStreamSourceAdapter>(controller->m_algorithms.algorithmContext.get());
+        JSPromise* asyncResult = nativeBytePullImpl(vm, globalObject, adapter, controller);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (asyncResult)
+            return asyncResult;
+        RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
+    });
+}
+
+static void nativeBytePullFulfilled(JSC::VM& vm, JSGlobalObject* globalObject, JSNativeStreamSourceAdapter* adapter, JSReadableByteStreamController* controller, JSValue result, bool filledPendingView)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    const bool isClosed = nativeCloserFlag(vm, globalObject, adapter);
+    RETURN_IF_EXCEPTION(scope, );
+    if (!filledPendingView)
+        RELEASE_AND_RETURN(scope, nativeByteDecodePullResult(vm, globalObject, adapter, controller, result, isClosed));
+
+    // The pull is shared by small reads, or began before the BYOB reader came.
+    result = nativeTakePendingView(vm, globalObject, adapter, result);
+    RETURN_IF_EXCEPTION(scope, );
+    nativeByteDecodePullResult(vm, globalObject, adapter, controller, result, isClosed);
+    RETURN_IF_EXCEPTION(scope, );
+    if (!isClosed && adapter->byteController() == controller)
+        RELEASE_AND_RETURN(scope, readableByteStreamControllerCallPullIfNeeded(globalObject, controller));
+}
+
 // The native handle closed (Bun__NativeStreamSourceAdapter__onClose, run from its microtask).
 static void nativeSourceOnClose(JSGlobalObject* globalObject, JSNativeStreamSourceAdapter* adapter)
 {
     adapter->m_closed = true;
-    if (adapter->controller())
+    if (adapter->hasController())
         scheduleNativeSourceCallClose(globalObject, adapter);
     nativeSourceSever(globalObject, adapter);
 }
@@ -687,6 +941,12 @@ static void nativeSourcePullFulfilled(JSC::VM& vm, JSGlobalObject* globalObject,
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* controller = adapter->controller();
+    const bool filledPendingView = adapter->m_fillsPendingView;
+    adapter->m_fillsPendingView = false;
+    if (!controller) {
+        if (auto* byteController = adapter->byteController())
+            RELEASE_AND_RETURN(scope, nativeBytePullFulfilled(vm, globalObject, adapter, byteController, result, filledPendingView));
+    }
     JSC::JSUint8Array* view = nullptr;
     if (JSObject* pendingObject = adapter->pendingView())
         view = uncheckedDowncast<JSC::JSUint8Array>(pendingObject);
@@ -704,10 +964,15 @@ static void nativeSourcePullRejected(JSC::VM& vm, JSGlobalObject* globalObject, 
     auto scope = DECLARE_THROW_SCOPE(vm);
     adapter->clearPendingView(vm);
     adapter->m_closed = true;
+    adapter->m_fillsPendingView = false;
     auto* controller = adapter->controller();
+    auto* byteController = controller ? nullptr : adapter->byteController();
     adapter->clearController(vm);
     if (controller) {
         readableStreamDefaultControllerError(globalObject, controller, error);
+        RETURN_IF_EXCEPTION(scope, );
+    } else if (byteController) {
+        readableByteStreamControllerError(globalObject, byteController, error);
         RETURN_IF_EXCEPTION(scope, );
     }
     RELEASE_AND_RETURN(scope, nativeSourceSever(globalObject, adapter));

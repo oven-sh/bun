@@ -165,6 +165,12 @@ enum class BunStreamMode : uint8_t {
     NativePending, // $lazy native stream, not yet consumed
 };
 
+// What a NativePending stream gets when it starts.
+enum class NativeControllerKind : uint8_t {
+    Default,
+    Byte, // for a BYOB reader
+};
+
 // The tag for JSReadableStream::m_controller — the subsystem's ONE erased back-pointer.
 // Every switch over this enum is TOTAL.
 enum class ControllerKind : uint8_t {
@@ -255,6 +261,7 @@ namespace WebCore {
 using Bun::WebStreams::BunStreamMode;
 using Bun::WebStreams::ControllerKind;
 using Bun::WebStreams::DirectSinkKind;
+using Bun::WebStreams::NativeControllerKind;
 using Bun::WebStreams::ReadableStreamState;
 using Bun::WebStreams::ReadableStreamType;
 using Bun::WebStreams::ReaderType;

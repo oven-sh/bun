@@ -357,7 +357,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototype_inspectCustom, (JSGlobalObjec
         break;
     }
     Bun::putDirectNamed(vm, data, "state"_s, jsNontrivialString(vm, state));
-    Bun::putDirectNamed(vm, data, "supportsBYOB"_s, jsBoolean(thisObject->m_controllerKind == ControllerKind::Byte));
+    Bun::putDirectNamed(vm, data, "supportsBYOB"_s, jsBoolean(thisObject->m_controllerKind == ControllerKind::Byte || thisObject->isNativeByteStream()));
     RELEASE_AND_RETURN(scope, Bun::WebStreams::customInspect(lexicalGlobalObject, callFrame, thisValue, "ReadableStream"_s, data));
 }
 
@@ -465,7 +465,7 @@ void JSReadableStream::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer)
     analyzeBarrierEdge(vm, analyzer, cell, thisObject->m_closedPromise, "closedPromise"_s);
 }
 
-NEVER_INLINE void JSReadableStream::materializeSlow(JSGlobalObject* globalObject)
+NEVER_INLINE void JSReadableStream::materializeSlow(JSGlobalObject* globalObject, NativeControllerKind controllerKind)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     const auto mode = m_bunMode;
@@ -478,7 +478,7 @@ NEVER_INLINE void JSReadableStream::materializeSlow(JSGlobalObject* globalObject
     if (mode == BunStreamMode::DirectPending)
         setUpDirectStreamController(globalObject, this, DirectSinkKind::ArrayBuffer);
     else
-        materializeNativeSource(globalObject, this);
+        materializeNativeSource(globalObject, this, controllerKind);
     if (JSC::Exception* exception = scope.exception()) [[unlikely]] {
         // The lazy state is spent, so the failure goes on the stream (File API "get stream": a chunk that cannot be read errors it).
         TRY_CLEAR_EXCEPTION(scope, );
@@ -579,7 +579,6 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_getReader, (JSGlobalO
     }
 
     if (isBYOB) {
-        // A BYOB reader never materializes Bun's lazy modes.
         auto* reader = acquireReadableStreamBYOBReader(lexicalGlobalObject, stream);
         RETURN_IF_EXCEPTION(scope, {});
         return JSValue::encode(reader);

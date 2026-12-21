@@ -5,6 +5,8 @@ const { BLOB, STREAM, FAILED } = require("./body");
 
 /** A larger file is read while it is sent. */
 const MAX_READ_AT_ONCE = 2 ** 20;
+/** From this size of its file on, the position of a descriptor does not matter to plain HTTP. */
+const MIN_SENDFILE = 2 ** 15;
 const [FIFO, SOCKET, EAGAIN] = [1, 12, -11];
 
 /** Calls a function that may throw the error of a system call. */
@@ -16,6 +18,14 @@ function withTypeErrors(f, facts) {
   }
 }
 
+function openAgain(target) {
+  if (typeof target !== "number") return require("./files").binding.openSync(target);
+  const fd = $sys.fileDuplicate(target);
+  if (fd < 0) throw Object.assign(require("./errors").systemError(fd, "fcntl"), { fd: target });
+  return fd;
+}
+const closerOf = fd => () => $sys.closeDescriptor(fd);
+
 /** What is to be sent. It has one of "content", "source" and "file". */
 class Load {
   type = "";
@@ -26,6 +36,8 @@ class Load {
   file;
   /** What has been declared of the last two. */
   size;
+  /** Closes the file if a response that comes early is dropped. */
+  #guard;
   /** Empty after an upgrade. */
   framing = "chunked";
   /** Takes the fields that say how a stream is framed. */
@@ -54,14 +66,18 @@ class Load {
   cancel(reason) {
     if (this.source) this.takeSource().cancel(reason).catch(nothing);
   }
+  /** It is not going to be sent again. */
+  close() {
+    if (this.#guard) this.#guard = this.#guard.release = void this.#guard.release();
+  }
   #takeContent(given) {
     const content = typeof given === "string" && $isHugeText(given) ? encodeText(given) : given;
     if (!$prelude.isHost(content)) return void (this.content = content);
     [this.file, this.size] = [require("./contents").partOfBytes(content), content.length];
   }
-  #takeFile(part, compresses) {
+  #takeFile(part, compresses, isPlain) {
     const { range } = part;
-    const [size, kind] = [range.sizeOnDisk(), range.store.status()?.kind];
+    const [size, { kind, size: total } = {}] = [range.sizeOnDisk(), range.store.status()];
     const fd = range.store.target;
     if (kind === undefined && typeof fd === "number")
       throw Object.assign(new TypeError("EBADF: bad file descriptor, fcntl"), {
@@ -70,40 +86,44 @@ class Load {
         syscall: "fcntl",
         errno: -9,
       });
+    const most = isPlain && typeof fd === "number" && total >= MIN_SENDFILE ? 0 : MAX_READ_AT_ONCE;
     if (!compresses && !range.isSlice && (kind === FIFO || kind === SOCKET)) this.source = part.source();
-    else if (compresses || !(size > MAX_READ_AT_ONCE))
+    else if (compresses || !(size > most))
       this.#takeContent(withTypeErrors(() => range.readNow(), typeof fd === "number" && { fd }));
     else {
-      const { path } = range.store;
-      if (path) $sys.closeDescriptor(withTypeErrors(() => require("./files").binding.openSync(path)));
-      range.narrow(0, (this.size = size), true);
+      // By the time that it is sent, the path or the number may be that of another file.
+      const own = withTypeErrors(() => openAgain(fd));
+      this.#guard = $prelude.whenUnused(closerOf(own));
+      range.store = new (require("./bunfile").Store)(own);
+      range.narrow(0, (this.size = range.sizeOnDisk() ?? size), true);
       this.file = part;
     }
   }
-  constructor(body, compresses) {
+  constructor(body, compresses, isPlain) {
     body.lift(false);
     const { kind, content } = body;
     if (kind === STREAM || kind === FAILED) return void (this.source = body.source());
     body.take();
     if (kind !== BLOB) return void this.#takeContent(content);
     if (content.hasOwnType) this.type = content.type;
-    content.range ? this.#takeFile(content, compresses) : this.#takeContent(content.bytes);
+    content.range ? this.#takeFile(content, compresses, isPlain) : this.#takeContent(content.bytes);
   }
 }
-function loadOf(body, method, compresses) {
-  const load = new Load(body, compresses);
+function loadOf(body, method, compresses, isPlain) {
+  const load = new Load(body, compresses, isPlain);
   if (
     (method === "GET" || method === "HEAD" || method === "TRACE") &&
     (load.source || load.file || load.content?.length)
-  )
+  ) {
+    load.close();
     throw codedTypeError("ERR_INVALID_ARG_VALUE", "fetch() request with GET/HEAD method cannot have body.");
+  }
   if (load.source) load.source.isHeld = true;
   return load;
 }
 
 /** A server may read as fast as this writes. After so many writes, other events get a turn. */
 const WRITES_PER_TURN = 64;
-const closerOf = fd => () => $sys.closeDescriptor(fd);
 /** See drain.js. */
 class Sink {
   name = "FetchRequestBodySink";
@@ -115,10 +135,8 @@ class Sink {
   #socket;
   #written = 0;
   #flow;
-  /** A descriptor, in place of that. */
+  /** The descriptor of the load, in place of that. */
   #file;
-  /** Closes it if a response that comes early is dropped. */
-  #guard;
   #onEnd;
   #onError;
   /** In a list, once it has been aborted. */
@@ -127,10 +145,9 @@ class Sink {
     [this.#load, this.#socket, this.#onEnd, this.#onError] = [load, socket, onEnd, onError];
   }
   begin() {
-    const path = this.#socket.channel.isReady && this.#load.framing && this.#load.file?.range?.store.path;
-    if (!path) return this.#drain(this.#load.takeSource());
-    this.#file = withTypeErrors(() => require("./files").binding.openSync(path));
-    this.#guard = $prelude.whenUnused(closerOf(this.#file));
+    const range = this.#socket.channel.isReady && this.#load.framing && this.#load.file?.range;
+    if (!range) return this.#drain(this.#load.takeSource());
+    this.#file = range.store.target;
     this.#sendFile();
   }
   #drain(source) {
@@ -142,7 +159,7 @@ class Sink {
     if (this.#file === undefined) return;
     const [socket, { file, size }] = [this.#socket, this.#load];
     const [at, left] = [file.range.describe().from + this.#written, size - this.#written];
-    if (!left) return (this.#closeFile(), this.end());
+    if (!left) return ((this.#file = undefined), this.end());
     if (!socket.channel.isReady) return;
     const count = $sys.socketSendFile(socket.channel.fd, this.#file, at, Math.min(left, MAX_READ_AT_ONCE));
     if (count > 0) this.#written += count;
@@ -161,9 +178,6 @@ class Sink {
     }
     this.#written += count;
     return count ? this.#socket.write(count < most ? bytes.subarray(0, count) : bytes) : this.#mismatch();
-  }
-  #closeFile() {
-    if (this.#file !== undefined) this.#file = this.#guard.release = void this.#guard.release();
   }
   #mismatch() {
     const { file, size } = this.#load;
@@ -215,7 +229,7 @@ class Sink {
   }
   abort(reason) {
     this.#reason = [reason];
-    (this.#flow?.abort(reason), this.#closeFile(), this.resume());
+    (this.#flow?.abort(reason), (this.#file = undefined), this.resume());
   }
 }
 

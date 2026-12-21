@@ -690,6 +690,7 @@ class Exchange {
     const drop = (...names) =>
       names.forEach(name => (plan.fields.remove(name.toLowerCase()), delete this.added?.[name]));
     if (status === 303 ? plan.method !== "GET" && plan.method !== "HEAD" : status < 303 && plan.method === "POST") {
+      this.load?.close();
       [plan.method, this.streams, this.content, this.load] = ["GET", false];
       drop("Content-Encoding", "Content-Language", "Content-Location", "Content-Type");
     }
@@ -853,7 +854,7 @@ class Exchange {
   finish(isClean, reason) {
     this.stage = DONE;
     this.plan.signal?.removeEventListener("abort", this.abort);
-    (this.release(isClean, reason), this.endTurn());
+    (this.release(isClean, reason), this.load?.close(), this.endTurn());
   }
   /** Unless it is urgent, the reader first gets what has arrived. */
   fail(error, isUrgent) {

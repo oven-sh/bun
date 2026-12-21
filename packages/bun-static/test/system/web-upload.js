@@ -22,7 +22,9 @@ async function main() {
     request.on("error", () => {});
     request.on("data", bytes => ([hash, size] = [Bun.hash.crc32(bytes, hash), size + bytes.length]));
     request.on("end", () =>
-      response.writeHead(request.url === "/moved" ? 307 : 200, { location: "/" }).end(`${size} ${hash}`),
+      response
+        .writeHead({ "/moved": 307, "/other": 303 }[request.url] ?? 200, { location: "/" })
+        .end(`${size} ${hash}`),
     );
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -35,6 +37,34 @@ async function main() {
   await send("/abort", Bun.file(path), aborter.signal);
   await send("/shrink", Bun.file(path));
   await send("/replace", Bun.file(path));
+
+  // What is sent is the file that was there at the call.
+  const [first, second] = [directory + "/first", directory + "/second"];
+  const opened = () =>
+    fs.readdirSync("/proc/self/fd").filter(fd => {
+      const link = `/proc/self/fd/${fd}`;
+      return fs.existsSync(link) && fs.readlinkSync(link).startsWith(first);
+    });
+  for (const size of [4e4, 2e6]) {
+    fs.writeFileSync(second, Buffer.alloc(size, "b"));
+    let fd = fs.openSync(first, "w+");
+    fs.writeSync(fd, Buffer.alloc(size, "a"));
+    await send("/", Bun.file(fd).slice(0, 50));
+    let sent = send("/moved", Bun.file(fd));
+    fd = (fs.closeSync(fd), fs.openSync(second));
+    await sent;
+    fs.closeSync(fd);
+    sent = send("/moved", Bun.file(first));
+    fs.renameSync(second, first);
+    await sent;
+    await send("/other", Bun.file(first));
+    await send("/", Bun.file(first), AbortSignal.abort());
+    sent = send("/moved", Bun.file(first));
+    fs.rmSync(first);
+    await sent;
+  }
+  for (let n = 0; n < 20 && opened().length; n++) await Bun.sleep(10);
+  console.log("open", opened());
 
   // Nothing keeps these responses, while the file is still being sent.
   const drop = () => fetch(`http://127.0.0.1:${server.address().port}/early`, { method: "POST", body: Bun.file(path) });

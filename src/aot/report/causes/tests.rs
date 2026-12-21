@@ -1790,6 +1790,39 @@ fn method_of_a_built_in_value_is_no_choice_among_functions_of_the_program() {
 }
 
 #[test]
+fn choice_among_functions_of_the_program_is_listed_outside_a_loop_too() {
+    use TypeOriginReason::ManyFunctions;
+    let program = Marked::new("function a(b, c) { ^b(); c.^d() }");
+    let calls: Vec<_> = program.places.iter().map(|&at| CALL(at)).collect();
+    let origins = program.places.iter();
+    let origins = origins.map(|&at| origin_at(ManyFunctions, location(PROGRAM, at)));
+    let records = (0..)
+        .zip(&calls)
+        .map(|(origin, &call)| with_origin(call, origin));
+    let causes = program.causes(
+        b"",
+        &records.collect::<Vec<_>>(),
+        &origins.collect::<Vec<_>>(),
+    );
+    let found: Vec<_> = causes.iter().map(|it| (it.position, it.advice)).collect();
+    let [own, unknown] = program.places[..] else {
+        panic!("{:?}", program.places);
+    };
+    assert_eq!(
+        found,
+        [
+            (at(PROGRAM, own), Advice::FixIfCalledOften),
+            (at(PROGRAM, unknown), Advice::CostsLittle),
+        ]
+    );
+    let fix = program.with_names(b"", |names| BString::from(fix_of(&causes[0], names)));
+    assert_eq!(
+        fix,
+        "Only worth it if this code runs a lot. Call each function by its name, for example in a switch"
+    );
+}
+
+#[test]
 fn function_called_where_it_is_written_runs_once() {
     let program = Marked::new("(() => $a.b)(); run(() => $c.d)");
     let records: Vec<_> = program.places.iter().map(|&at| LOOKUP(at)).collect();

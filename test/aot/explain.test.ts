@@ -1360,6 +1360,26 @@ console.log(total);
 `,
 };
 
+// The first pair alone is called in pass(), but the second one has the same shape, so either may be called there.
+const choosesAmongOwnFunctions: Files = {
+  "main.ts": `type Pair = { check: (value: any) => boolean; clean: (value: any) => any };
+const makers: (() => Pair)[] = [
+  () => ({ check: (value: any) => "id" in value, clean: (value: any) => ({ id: value.id }) }),
+  () => ({ check: (value: any) => "name" in value, clean: (value: any) => ({ name: value.name }) }),
+];
+const { check, clean } = makers[0]!();
+const other = makers[1]!();
+function pass(value: any) {
+  if (!check(value)) throw new Error("invalid");
+  return clean(value);
+}
+function run(step: (value: any) => any, value: any) {
+  return step(value);
+}
+console.log(run(pass, { id: 1 }).id, run(other.clean, { name: "a" }).name, other.check({ name: "a" }));
+`,
+};
+
 const loadedAtRunTime: Files = {
   "main.ts": `const plugin = await import(String(process.argv));
 const { measure } = require(String(process.argv));
@@ -1784,6 +1804,21 @@ describe.concurrent("--explain", () => {
     slot(async () => {
       const { lines } = await explain(twoListsOnOneLine);
       expect(entriesIn(lines).map(([, place]) => place!.trim())).toEqual(["at main.ts:4:14", "at main.ts:4:57"]);
+    }));
+
+  // Nothing of a function that is called by value is copied into its caller, which costs more than the call.
+  test("a call of one of several functions of the program is listed outside a loop too", () =>
+    slot(async () => {
+      const { causes } = await explain(choosesAmongOwnFunctions);
+      const calls = causes.filter(cause => cause.why === "many-functions");
+      expect(calls.map(({ line, runs, level, fix }) => ({ line, runs, level, fix }))).toEqual(
+        [9, 10].map(line => ({
+          line,
+          runs: "per-call",
+          level: "note",
+          fix: "Only worth it if this code runs a lot. Call each function by its name, for example in a switch",
+        })),
+      );
     }));
 
   test("a loop that calls into a module that is loaded at run time is listed", () =>

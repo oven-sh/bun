@@ -1527,6 +1527,9 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
         && class_origin(cause, names) == Some(ModuleOrigin::Runtime);
     let can_be_copied =
         worst.is_in_program() && comes_from_outside(topic) || is_passed_to_package(cause, names);
+    let chooses_among_own_functions = topic == Topic::Origin(TypeOriginReason::ManyFunctions)
+        && !cause.is_in_package
+        && may_call_own_function(cause, names);
     match worst.frequency {
         // A cause that the compiler didn't record is a bug of its own, wherever the operation is.
         _ if topic == Topic::Cause(UnprovenCause::Unknown) => Advice::ReportBug,
@@ -1540,6 +1543,8 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
         _ if is_about_callee => Advice::LeaveToRuntime,
         _ if is_about_runtime_class => Advice::LeaveToRuntime,
         _ if is_about_error && worst.may_remain => Advice::CostsLittle,
+        // Nothing of the function is copied into the caller, and that costs more than the call.
+        Frequency::EachCall if chooses_among_own_functions => Advice::FixIfCalledOften,
         Frequency::EachCall if is_optional(topic) => Advice::CostsLittle,
         _ if cause.is_in_package && !can_be_copied => Advice::LeaveToPackage,
         _ if is_optional(topic) => Advice::Optional,

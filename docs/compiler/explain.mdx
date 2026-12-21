@@ -337,7 +337,9 @@ Too many kinds of objects reach one place for the compiler to tell them apart. G
 
 ### many-functions
 
-More than one function can be called here, as with a list of callbacks. The call is indirect, which costs little. In a hot loop with a fixed set of functions, call each by its name in a `switch`.
+More than one function can be called here, as with a list of callbacks, or a property that holds another function in each object. The call is indirect, which costs little by itself. But the compiler can't copy any of the functions into the caller, and it knows less about what the call returns. For a small function, that can take longer than the function does.
+
+If the code runs a lot and the set of functions is fixed, call each by its name in a `switch`. Outside a loop, the report shows the entry only where the call can reach a function of your own.
 
 ### changed-shape
 

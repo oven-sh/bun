@@ -124,10 +124,23 @@ class FinalizationRegistry {
 }
 for (const C of [WeakRef, FinalizationRegistry])
   Object.defineProperty((globalThis[C.name] = C).prototype, Symbol.toStringTag, { value: C.name, configurable: true });
-if (__mentions.weak)
+function collectTargets(collector, isFull) {
+  $runtimeOnly();
+  const size = engineLeads ? forward(collector, undefined, isFull) : 0;
+  if (isFull && !watches.length) $c_collect_all();
+  return (dropTargets(), size + 32768 * $c_dyn_used_pages());
+}
+if (__mentions.weak) {
   HOST.Bun.gc = function gc(isFull) {
-    $runtimeOnly();
-    const size = engineLeads ? forward(gc, undefined, isFull) : 0;
-    if (isFull && !watches.length) $c_collect_all();
-    return (dropTargets(), size + 32768 * $c_dyn_used_pages());
+    return collectTargets(gc, isFull);
   };
+  // The path of every module starts with "node:".
+  provide("node:bun:jsc", {
+    fullGC: function fullGC(_) {
+      return collectTargets(fullGC, true);
+    },
+    gcAndSweep: function gcAndSweep(_) {
+      return collectTargets(gcAndSweep, true);
+    },
+  });
+}

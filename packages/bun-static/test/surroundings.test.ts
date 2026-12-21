@@ -16,6 +16,7 @@ describe.concurrent.skipIf(!hasTier)("without the engine", () => {
   test("bytes in base64 and hex", () => expectSameAsBun("surroundings/bytetext.js"));
   test("Intl takes no elements from Object.prototype", () => expectSameAsBun("surroundings/inherited.js"));
   test("a program that replaces the functions of JSON", () => expectSameAsBun("surroundings/json.js"));
+  test("collections and the size of the heap", () => expectSameAsBun("surroundings/collections.js"));
   test("looking into require.cache", () => expectSameAsBun("surroundings/cache.js"));
   test("classes that are native in Bun", () => expectSameAsBun("surroundings/classes.js"));
 });
@@ -26,6 +27,18 @@ test.concurrent.skipIf(!hasTier)("what is left to the engine", async () => {
   const expected = await run([bunExe(), "--no-install", source], cwd);
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
   expect(await run([await buildInParts(source, cwd, "--check")], cwd)).toEqual(expected);
+});
+
+test.concurrent.skipIf(!hasTier)("bun:jsc collects the targets of an open program", async () => {
+  using directory = tempDir("bun-static-targets", {});
+  const [cli, source] = ["../cli.ts", "surroundings/targets.js"].map(path => join(import.meta.dir, path));
+  const cwd = `${directory}`;
+  expect(await run([bunExe(), cli, source, "-o", "main", "--without", "closed"], cwd)).toMatchObject({ exitCode: 0 });
+  expect(await run([join(cwd, "main")], cwd, { BUN_STATIC_STATS: "requests" })).toEqual({
+    stdout: "number true\n".repeat(2),
+    stderr: expect.not.stringContaining("starting the engine"),
+    exitCode: 0,
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("spread arguments last until a bound function has taken them", async () => {

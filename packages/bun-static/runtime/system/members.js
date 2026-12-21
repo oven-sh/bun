@@ -6,16 +6,32 @@ const onceEngineLeads = (key, ...args) => ($prelude.engineLeads() ? $leaveToEngi
 $provide("Bun.isStandaloneExecutable", true);
 $provide("Bun.isMainThread", true);
 $provide("Bun.main", import.meta.path);
+
+function collectBoth() {
+  $prelude.collect();
+  if ($prelude.engineLeads()) $prelude.engine("collect");
+}
+/** For a function of the engine that returns the size of its own heap. */
+const sizeOfBoth = (key, ...args) => (onceEngineLeads(key, ...args) ?? 0) + $prelude.heapSize();
 $provide("Bun.gc", function gc(isFull) {
-  if (isFull) $prelude.collect();
-  if (isFull && $prelude.engineLeads()) $prelude.engine("collect");
-  return onceEngineLeads("Bun.gc", isFull) ?? 0;
+  if (isFull) collectBoth();
+  return sizeOfBoth("Bun.gc", isFull);
 });
-$provide("bun:jsc.fullGC", function fullGC() {
-  return ($prelude.collect(), onceEngineLeads("bun:jsc.fullGC") ?? 0);
+$provide("bun:jsc.fullGC", function fullGC(_) {
+  return (collectBoth(), sizeOfBoth("bun:jsc.fullGC"));
 });
-$provide("bun:jsc.edenGC", function edenGC() {
-  return onceEngineLeads("bun:jsc.edenGC") ?? 0;
+$provide("bun:jsc.gcAndSweep", function gcAndSweep(_) {
+  return (collectBoth(), sizeOfBoth("bun:jsc.gcAndSweep"));
+});
+$provide("bun:jsc.edenGC", function edenGC(_) {
+  return sizeOfBoth("bun:jsc.edenGC");
+});
+$provide("bun:jsc.heapSize", function heapSize(_) {
+  return sizeOfBoth("bun:jsc.heapSize");
+});
+$provide("bun:jsc.heapStats", function heapStats(options) {
+  const [stats, size] = [$leaveToEngine("bun:jsc.heapStats", options), $prelude.heapSize()];
+  return ((stats.heapSize += size), (stats.heapCapacity += size), stats);
 });
 $provide("bun:jsc.bytecodeOrderStats", function bytecodeOrderStats() {
   return null;

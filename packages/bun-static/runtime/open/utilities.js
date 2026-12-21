@@ -198,6 +198,7 @@ Object.assign(SYSTEM, {
     SYSTEM_HOOKS.afterCollection?.()),
   /** Unlike that, it leaves what a WeakRef has shown in this turn. */
   collectFully: () => void $c_collect_all(),
+  heapSize: () => 32768 * $c_dyn_used_pages(),
   /** Whatever has become of process.cwd. Undefined if only the engine knows. */
   directory: () => $c_sys_directory(),
   /** The first key of a WeakSet that has not been collected. */

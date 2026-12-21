@@ -120,17 +120,21 @@ impl<'s> Files<'s> {
         declared.filter(|it| it.1.is_some())
     }
 
-    /// `getTypeOfModuleImportAttributes`
-    pub fn attributes_of_module(&self, module: Sym) -> &'s [ModuleAttribute<'s>] {
+    /// `getTypeOfModuleImportAttributes`, as the attributes of an import that has exactly that type. A checker thread
+    /// asks, so nothing is allocated in the arena of the program.
+    pub fn attributes_of_module(&self, module: Sym) -> ImportAttributes {
         let Some((file, attributes)) = self.attributes_type_literal_of_module(module) else {
-            return &[];
+            return ImportAttributes::new();
         };
-        let (mut patterns, module) = (self.ambient_patterns.iter(), self.canonical(module));
-        match patterns.find(|it| self.canonical(it.symbol) == module) {
-            Some(pattern) => pattern.attributes,
-            // 1550
-            None => self.attributes_of_type_literal(file, attributes),
-        }
+        let members = self.members_of_attributes_type_literal(file, attributes);
+        let attributes = members.iter().map(|(name, values, _)| ImportAttribute {
+            name: *name,
+            value: match values[..] {
+                [value] => Some(value),
+                _ => None,
+            },
+        });
+        attributes.collect()
     }
 
     /// `getTypeOfModuleDeclarationImportAttributes` for the type literal `attributes` of `file`.
@@ -139,20 +143,42 @@ impl<'s> Files<'s> {
         file: FileId,
         attributes: TypeNodeId,
     ) -> &'s [ModuleAttribute<'s>] {
-        let hir = self.hir(file);
-        if attributes.is_none() {
+        let members = self.members_of_attributes_type_literal(file, attributes);
+        if members.is_empty() {
             return &[];
         }
+        let found: SmallVec<[ModuleAttribute<'s>; 2]> = (members.iter())
+            .map(|(name, values, wide)| ModuleAttribute {
+                name: *name,
+                values: slice_in(values, self.arena),
+                wide: *wide,
+            })
+            .collect();
+        slice_in(&found, self.arena)
+    }
+
+    /// The properties of the type literal `attributes` of `file`, ordered by the atom of the name: the name, and
+    /// `ModuleAttribute::values` and `ModuleAttribute::wide`.
+    fn members_of_attributes_type_literal(
+        &self,
+        file: FileId,
+        attributes: TypeNodeId,
+    ) -> SmallVec<[(Atom, SmallVec<[Atom; 2]>, Option<Keyword>); 2]> {
+        let hir = self.hir(file);
+        let mut found: SmallVec<[(Atom, SmallVec<[Atom; 2]>, Option<Keyword>); 2]> =
+            SmallVec::new();
+        if attributes.is_none() {
+            return found;
+        }
         let TypeNodeKind::Object(members) = hir[attributes].kind else {
-            return &[];
+            return found;
         };
-        let mut found: SmallVec<[ModuleAttribute<'s>; 2]> = SmallVec::new();
         for member in members.iter().map(|it| hir[it]) {
             let Some(name) = member.key.name() else {
                 continue;
             };
             // The binder reports a second property with the same name.
-            if found.iter().any(|it| it.name == name) {
+            if found.iter().any(|it| it.0 == name) {
                 continue;
             }
             let mut values: SmallVec<[Atom; 2]> = SmallVec::new();
@@ -167,14 +193,10 @@ impl<'s> Files<'s> {
             }
             values.sort_by_number(|it| it.0);
             values.dedup();
-            found.push(ModuleAttribute {
-                name,
-                values: slice_in(&values, self.arena),
-                wide,
-            });
+            found.push((name, values, wide));
         }
-        found.sort_by_number(|it| it.name.0);
-        slice_in(&found, self.arena)
+        found.sort_by_number(|it| it.0.0);
+        found
     }
 
     /// Adds the string literal types that the type `node` of `file` is a union of to `values`, and sets `wide` to the

@@ -19,7 +19,7 @@ declare module "*" with { type: "text" } {
    * The contents of the file as a string.
    */
   var text: string;
-  export = text;
+  export default text;
 }
 
 declare module "*" with { type: "bytes" } {
@@ -36,7 +36,7 @@ declare module "*" with { type: "file" } {
    * bundle it is the path of the copied asset, prefixed with `publicPath`.
    */
   var path: string;
-  export = path;
+  export default path;
 }
 
 declare module "*" with { type: "md" } {
@@ -44,7 +44,7 @@ declare module "*" with { type: "md" } {
    * The Markdown rendered to HTML.
    */
   var html: string;
-  export = html;
+  export default html;
 }
 
 declare module "*" with { type: "markdown" } {
@@ -52,7 +52,7 @@ declare module "*" with { type: "markdown" } {
    * The Markdown rendered to HTML.
    */
   var html: string;
-  export = html;
+  export default html;
 }
 
 declare module "*" with { type: "toml" } {

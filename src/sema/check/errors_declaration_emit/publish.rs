@@ -355,6 +355,92 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if `specifier` is the name of a pattern ambient module, as in the printed `typeof import("*.txt")`, and the
+    /// pattern types a file that the build bundles: a file of the project has a specifier that resolves to the pattern
+    /// with the attributes written there, and that specifier is relative, begins with `#`, or is bundled by `linkage_of`.
+    pub fn is_pattern_of_bundled_file(
+        &mut self,
+        file: FileId,
+        (specifier, attributes): (&[u8], &[(&[u8], &[u8])]),
+        linkage_of: &dyn Fn(&[u8]) -> Option<Linkage>,
+    ) -> bool {
+        let files = self.files();
+        if !strings::contains_char(specifier, b'*') {
+            return false;
+        }
+        let Some(atom) = files.atoms.lookup(specifier) else {
+            return false;
+        };
+        let attributes = attributes.iter().filter_map(|(name, value)| {
+            let (name, value) = (files.atoms.lookup(name)?, files.atoms.lookup(value));
+            Some(ImportAttribute { name, value })
+        });
+        let attributes: ImportAttributes = attributes.collect();
+        let mode = files.mode_of_import(file, ResolutionMode::None);
+        let with_attributes = (files.module_of_specifier_with(file, atom, mode, &attributes))
+            .filter(|&it| !attributes.is_empty() && !files.attributes_of_module(it).is_empty());
+        let Some(pattern) = with_attributes.or_else(|| files.try_find_ambient_module(atom)) else {
+            return false;
+        };
+        let pattern = files.canonical(pattern);
+        if let Some(&known) = self.emit_resolver_links.bundled_patterns.get(&pattern) {
+            return known;
+        }
+        let is_bundled = |text: &[u8]| {
+            is_relative(text)
+                || text.starts_with(b"#")
+                || linkage_of(text) == Some(Linkage::Bundled)
+        };
+        let mut found = false;
+        for &importer in files.order {
+            let hir = self.hir(importer);
+            if hir.specifier_uses.is_empty() || self.is_installed(importer) {
+                continue;
+            }
+            let (options, default_mode) = (
+                files.compiler_options_for_file(importer),
+                files.module(importer).default_mode,
+            );
+            let calls = self.exprs_by_kind(importer);
+            // The `{ type: "file" }` of `import("./a.txt", { with: { type: "file" } })`.
+            let written_in_call = |specifier: u32| {
+                let arguments = calls.of(ExprTag::ImportCall).iter().find_map(|&call| {
+                    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
+                        return None;
+                    };
+                    let mut arguments = hir.ids(args);
+                    (hir[arguments.next()?].pos == specifier).then_some(arguments.next())
+                });
+                let ExprKind::Object(properties) = hir[arguments??].kind else {
+                    return None;
+                };
+                let mut properties = properties.iter().map(|it| hir[it]);
+                let with = properties.find(|it| it.key.name() == Some(known::with));
+                with.map(|it| it.value)
+            };
+            found = hir.specifier_uses.iter().any(|it| {
+                if !is_bundled(self.atoms().bytes(it.spec)) {
+                    return false;
+                }
+                let written = match it.kind {
+                    SpecifierKind::ImportCall => written_in_call(it.pos),
+                    _ => hir.attributes_after_specifier(it.pos),
+                };
+                let written = files.import_attributes(importer, written);
+                let mode = crate::program::mode_for_usage_location(options, default_mode, it);
+                let module = files.module_of_specifier_with(importer, it.spec, mode, &written);
+                module.map(|it| files.canonical(it)) == Some(pattern)
+            });
+            if found {
+                break;
+            }
+        }
+        self.emit_resolver_links
+            .bundled_patterns
+            .insert(pattern, found);
+        found
+    }
+
     pub fn why_untyped(&self, file: FileId, specifier: &[u8]) -> Untyped {
         let files = self.files();
         let atom = files.atoms.lookup(specifier).unwrap_or(Atom::NONE);

@@ -653,7 +653,7 @@ Bun can import these files, but TypeScript needs a declaration for each file typ
 ```ts bun-env.d.ts icon="/icons/typescript.svg"
 declare module "*.svg" {
   const path: `${string}.svg`;
-  export = path;
+  export default path;
 }
 
 declare module "*.css" {}

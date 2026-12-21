@@ -1002,6 +1002,8 @@ pub(super) struct EmitResolverLinks {
     fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
     /// `specifierCache`, and the file that the specifier was generated for.
     specifiers: FxHashMap<(Sym, FileId, ResolutionMode), (Vec<u8>, Option<FileId>)>,
+    /// `Checker::is_pattern_of_bundled_file` of each pattern ambient module that was asked for.
+    bundled_patterns: FxHashMap<Sym, bool>,
     /// `links.serializedTypes` of every node, in `requestNodeBuilder`.
     pub(super) serialized_types: super::print::SerializedTypes,
 }

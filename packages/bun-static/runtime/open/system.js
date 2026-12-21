@@ -796,8 +796,9 @@ let lostTime = 0;
 function afterHandOver(began) {
   beforeQuestion();
   for (let n = tasks.length; n > 0; n -= 3) addStandIn();
-  joinEngine();
   if (tracksContexts) engine("trackContexts");
+  // The next request announces the immediates.
+  joinEngine();
   if (!keepsImmediates()) dueImmediates = 0;
   else if (runsImmediates) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
   // AOT would not have lost that time.

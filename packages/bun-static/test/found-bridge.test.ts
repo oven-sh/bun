@@ -24,6 +24,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["timeout", "--without inference"],
     ["timeout-loading", "--without inference"],
     ["timeout-loading", "--without inference --sealed"],
+    ["timeout-resolving", "--without inference"],
     ["thenables-closed", "--without parts --check"],
     ["thenables", "--without closed --check"],
     ["thenables", "--without inference"],

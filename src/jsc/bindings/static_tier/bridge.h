@@ -926,8 +926,9 @@ static JSValue give_outcome(JSC::JSGlobalObject* realm, JSC::JSFunctionWithField
     if (!is_circular.isTrue()) return JSC::jsUndefined();
     outcome = Outcome::Rejected, value = JSC::createTypeError(realm, "Cannot resolve a promise with itself"_s);
   }
-  // Unless the script has timed out, the static stack is full.
-  if (scope.tryClearException()) first->setField(vm, TAKER, taker), JSC::throwStackOverflowError(realm, scope);
+  // The script has timed out, or the static stack is full. Only the taker knows whether the outcome has arrived.
+  first->setField(vm, TAKER, taker);
+  if (scope.tryClearException()) JSC::throwStackOverflowError(realm, scope);
   return {};
 }
 template<Outcome outcome> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES resolver(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) {

@@ -78,6 +78,7 @@ const {
   kFinishesWithoutLastWrite,
   onDataIncomingMessage,
   RE_CONN_CLOSE,
+  replaceInvalidHeaderChars,
 } = require("internal/http");
 // The key that internal/timers exports as `kTimeout`.
 const kTimeout = Symbol.for("::buntimeout::");
@@ -3272,14 +3273,14 @@ function renderNativeHeaders(res, fromEnd) {
             valueLength >= 2 &&
             (key === "cookie" || (res[kUniqueHeaders] != null && res[kUniqueHeaders].$has(key)))
           ) {
-            flat.push(name, String(value.join("; ")));
+            flat.push(name, checkedHeaderText(res, value.join("; ")));
           } else {
             for (let i = 0; i < valueLength; i++) {
-              flat.push(name, String(value[i]));
+              flat.push(name, checkedHeaderText(res, value[i]));
             }
           }
         } else {
-          flat.push(name, String(value));
+          flat.push(name, $isObject(value) ? checkedHeaderText(res, value) : String(value));
         }
       }
     }
@@ -3420,6 +3421,13 @@ function renderNativeHeaders(res, fromEnd) {
   renderedAutoHeaders = autoHeaders;
   renderedKeepAliveSecs = keepAliveSecs;
   return flat;
+}
+
+// An array or another object can have changed since setHeader() checked it. Node doesn't check again.
+function checkedHeaderText(res, value) {
+  const text = String(value);
+  if (!checkInvalidHeaderChar(text)) return text;
+  return replaceInvalidHeaderChars(text, res._isLenientHeaderValidation(), false);
 }
 
 function stopServerResponsePerf(this: any) {
@@ -3730,6 +3738,7 @@ ServerResponse.prototype.writeEarlyHints = function (hints, cb) {
 
 function processInformationHeader(name, value) {
   validateHeaderName(name);
+  if ($isObject(value)) value = `${value}`;
   validateHeaderValue(name, value);
   return `${name}: ${value}\r\n`;
 }

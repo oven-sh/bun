@@ -14,6 +14,7 @@ const {
   kFinishesWithoutLastWrite,
   utcDate,
   RE_CONN_CLOSE,
+  replaceInvalidHeaderChars,
 } = require("internal/http");
 const {
   validateHeaderName,
@@ -648,6 +649,8 @@ function _storeHeader(this: any, firstLine, headers, trailerHeaderChecked = fals
 
 function processHeader(self, state, key, value, validate, lenient) {
   if (validate) validateHeaderName(key);
+  // An array or another object can have changed since setHeader() checked it. Node doesn't check again.
+  const canChange = $isObject(value);
 
   // If key is content-disposition and there is content-length
   // encode the value in latin1
@@ -672,12 +675,12 @@ function processHeader(self, state, key, value, validate, lenient) {
     ) {
       // Retain for(;;) loop for performance reasons
       // Refs: https://github.com/nodejs/node/pull/30958
-      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient);
+      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient, canChange);
       return;
     }
     value = value.join("; ");
   }
-  storeHeader(self, state, key, value, validate, lenient);
+  storeHeader(self, state, key, value, validate, lenient, canChange);
 }
 
 // Same as node's three-argument validateHeaderValue in _http_outgoing.js: the lenient flag
@@ -692,9 +695,13 @@ function validateHeaderValueLenient(name, value, lenient) {
   }
 }
 
-function storeHeader(self, state, key, value, validate, lenient) {
+function storeHeader(self, state, key, value, validate, lenient, canChange) {
   if (validate) validateHeaderValueLenient(key, value, lenient);
-  state.header += key + ": " + value + "\r\n";
+  let text = "" + value;
+  if (canChange && checkInvalidHeaderChar(text, lenient)) {
+    text = replaceInvalidHeaderChars(text, lenient, isContentDispositionField(key) && !!self._contentLength);
+  }
+  state.header += key + ": " + text + "\r\n";
   matchHeader(self, state, key, value);
 }
 
@@ -1092,20 +1099,22 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
     const valueLength = isArrayValue ? value.length : 0;
     if (isArrayValue && valueLength > 1 && (!this[kUniqueHeaders] || !this[kUniqueHeaders].has(field.toLowerCase()))) {
       for (let j = 0, l = valueLength; j < l; j++) {
-        if (checkInvalidHeaderChar(value[j], lenient)) {
+        const text = "" + value[j];
+        if (checkInvalidHeaderChar(text, lenient)) {
           throw $ERR_INVALID_CHAR("trailer content", field);
         }
-        this._trailer += field + ": " + value[j] + "\r\n";
+        this._trailer += field + ": " + text + "\r\n";
       }
     } else {
       if (isArrayValue) {
         value = value.join("; ");
       }
 
-      if (checkInvalidHeaderChar(value, lenient)) {
+      const text = "" + value;
+      if (checkInvalidHeaderChar(text, lenient)) {
         throw $ERR_INVALID_CHAR("trailer content", field);
       }
-      this._trailer += field + ": " + value + "\r\n";
+      this._trailer += field + ": " + text + "\r\n";
     }
   }
 };

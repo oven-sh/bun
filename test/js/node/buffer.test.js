@@ -1,7 +1,7 @@
 import { Buffer, SlowBuffer, isAscii, isUtf8, kMaxLength } from "buffer";
 import { heapStats } from "bun:jsc";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, gc, isASAN, isDebug, nodeExe, tempDir, withoutAggressiveGC } from "harness";
+import { bunEnv, bunExe, gc, isASAN, isDebug, isWindows, nodeExe, tempDir, withoutAggressiveGC } from "harness";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import os from "node:os";
@@ -5832,4 +5832,95 @@ it("UTF-8 decoders don't write out of bounds while another thread writes to the 
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr }).toEqual({ stdout: "ok true\n", stderr: "" });
   expect(exitCode).toBe(0);
+});
+
+// Windows has neither Bun.mmap nor /dev/zero.
+describe.skipIf(isWindows)("decoding bytes that change gives at most a code unit per byte", () => {
+  async function expectToFinish(fixture) {
+    using dir = tempDir("buffer-decode-changing", { "fixture.mjs": fixture, "bytes": Buffer.alloc(8192) });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "fixture.mjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  }
+
+  it.concurrent.each([
+    ["Buffer#toString", `bytes.toString()`],
+    ["StringDecoder", `new (require("node:string_decoder").StringDecoder)().end(bytes)`],
+    ["TextDecoder", `new TextDecoder("utf-8", { fatal: !!(i & 1) }).decode(bytes, { stream: !!(i & 2) })`],
+    ["transcode to ucs2", `require("node:buffer").transcode(bytes, "utf8", "ucs2").toString("ucs2")`],
+    ["transcode to utf8", `require("node:buffer").transcode(bytes, "utf8", "utf8").toString()`],
+    ["ReadableStream#text", `await new ReadableStream({ start: c => (c.enqueue(bytes), c.close()) }).text()`],
+    ["Bun.JSONL", `Bun.JSONL.parse(between('"', '"'))[0]`],
+    ["Bun.XML", `Bun.XML.parse(between('<?xml version="1.0" encoding="latin1"?><!--\\xe9--><a>', "</a>")).a`],
+  ])("%s of a mapped file", (_, decode) =>
+    expectToFinish(`
+      const file = Buffer.from(Bun.mmap("bytes").buffer);
+      const start = 64, end = start + 6000, bytes = file.subarray(start, end);
+      function between(before, after) {
+        file.write(before, start - before.length, "latin1");
+        return file.subarray(start - before.length, end + file.write(after, end));
+      }
+      if (!Bun.isMainThread) {
+        const texts = ["\\u6f22", "a", "\\xe9", "a"].map(text => Buffer.alloc(bytes.length, text));
+        bytes.set(texts[0]);
+        postMessage("ready");
+        for (let i = 0; ; i++) bytes.set(texts[i & 3]);
+      }
+      await new Promise((onmessage, onerror) => Object.assign(new Worker(import.meta.url), { onmessage, onerror }));
+      // The threads may seldom run at the same time, hence the deadline.
+      const deadline = performance.now() + 1000;
+      for (let i = 0, changes = 0; changes === 0 || (changes < 5000 && performance.now() < deadline); i++) {
+        const first = bytes[0];
+        try {
+          const text = ${decode};
+          if (text.length > bytes.length) throw new Error("got " + text.length + " code units");
+        } catch (e) {
+          if (e.code !== "ERR_ENCODING_INVALID_ENCODED_DATA" && e.code !== "U_INVALID_CHAR_FOUND") throw e;
+        }
+        if (bytes[0] !== first) changes++;
+      }
+      console.log("done");
+      process.exit(0);
+    `),
+  );
+
+  it.concurrent.each([
+    ["Buffer#toString", `bytes.toString()`],
+    ["TextDecoder", `new TextDecoder().decode(bytes)`],
+  ])("%s of a buffer that fs.read is filling", (_, decode) =>
+    expectToFinish(`
+      const fs = require("node:fs");
+      const fd = fs.openSync("/dev/zero"), buffer = Buffer.alloc(1 << 20), bytes = buffer.subarray(-30_000);
+      const deadline = performance.now() + 1000;
+      for (let i = 0; i < 2000 && performance.now() < deadline; i++) {
+        bytes.fill("\\u6f22");
+        const { promise, resolve, reject } = Promise.withResolvers();
+        fs.read(fd, buffer, 0, buffer.length, null, error => (error ? reject(error) : resolve()));
+        for (let tries = 0; tries < 100 && bytes.at(-1) !== 0; tries++) {
+          const text = ${decode};
+          if (text.length > bytes.length) throw new Error("got " + text.length + " code units");
+        }
+        await promise;
+      }
+      console.log("done");
+    `),
+  );
+});
+
+// The converter works in pieces of 2 KB to 16 KB.
+it.each(["\xe9", "\u0416", "\u6f22", "\u{1f600}"])("long UTF-8 text of %s decodes at every alignment", character => {
+  for (const length of [2040, 2052, 16392, 50004]) {
+    for (const shift of ["", "a", "aa", "aaa"]) {
+      const count = length / Buffer.byteLength(character);
+      const text = character + shift + Buffer.alloc(count * character.length * 2, character, "ucs2").toString("ucs2");
+      const valid = Buffer.from(text);
+      expect(new TextDecoder("utf-8", { fatal: true }).decode(valid)).toBe(text);
+      expect(BufferModule.transcode(valid, "utf8", "ucs2").toString("ucs2")).toBe(text);
+
+      const invalid = Buffer.concat([valid, Buffer.from([0x80, 0xf0, 0x9f]), valid.subarray(0, -length)]);
+      const replaced = text + "\ufffd\ufffd" + character + shift;
+      expect(invalid.toString()).toBe(replaced);
+      expect(BufferModule.transcode(invalid, "utf8", "utf8")).toEqual(Buffer.from(replaced));
+    }
+  }
 });

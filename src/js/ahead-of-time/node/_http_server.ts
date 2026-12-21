@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c40fe71462d66e26e6316b4bc2d9b329e1166f5c1be48c49c08242e49b87e1fb.
+// Written against that file with the SHA-256 f48a3b091439a948be8de29c65f103431719b0b4f37174300d17fb505f338218.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -5092,6 +5092,7 @@ ServerResponse.prototype.writeEarlyHints = function (
 
 function processInformationHeader(name: string, value: $Node.HttpHeaderValue) {
   validateHeaderName(name);
+  if ($isObject(value)) value = `${value}`;
   validateHeaderValue(name, value);
   return `${name}: ${value}\r\n`;
 }

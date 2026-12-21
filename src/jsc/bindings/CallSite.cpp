@@ -6,7 +6,9 @@
 #include "config.h"
 #include "CallSite.h"
 
+#include "CallSitePrototype.h"
 #include "JavaScriptCore/CallData.h"
+#include "NodeVM.h"
 #include "helpers.h"
 #include "wtf/text/OrdinalNumber.h"
 
@@ -19,6 +21,14 @@ using namespace WebCore;
 namespace Zig {
 
 const JSC::ClassInfo CallSite::s_info = { "CallSite"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(CallSite) };
+
+void initCallSiteClassStructure(JSC::LazyClassStructure::Initializer& init)
+{
+    auto* prototype = CallSitePrototype::create(init.vm, CallSitePrototype::createStructure(init.vm, init.global, init.global->objectPrototype()), init.global);
+    auto* structure = CallSite::createStructure(init.vm, init.global, prototype);
+    init.setPrototype(prototype);
+    init.setStructure(structure);
+}
 
 static JSC::JSFunction* calleeFunction(JSC::JSCell* callee)
 {
@@ -34,6 +44,12 @@ static bool isUserFunction(JSC::JSCell* callee)
 
     // A generator or async body function takes JSC-internal arguments: a call from JS corrupts memory.
     return !JSC::isGeneratorOrAsyncFunctionBodyParseMode(function->jsExecutable()->parseMode());
+}
+
+// A context's call sites give only its own functions. Node hides fewer: those below the strict frames of lib/vm.js.
+static bool isOutsideOfContext(JSC::JSGlobalObject* realm, JSC::JSObject* callee)
+{
+    return callee->realm() != realm && realm->inherits<Bun::NodeVMGlobalObject>();
 }
 
 void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encounteredStrictFrame)
@@ -72,7 +88,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
         m_flags |= static_cast<unsigned int>(Flags::IsStrict);
     }
     // Hiding a callee must not set IsStrict: that cascades to the callers, and JSC shows host frames that V8 omits.
-    if (isStrictFrame || !isUserFunction(callee)) {
+    if (isStrictFrame || !isUserFunction(callee) || isOutsideOfContext(realm(), asObject(callee))) {
         m_function.set(vm, this, JSC::jsUndefined());
     } else {
         m_function.set(vm, this, callee);

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4e269ff7a1aa9c3f01d9c74dff4f11572a810e10de4169da5d9f736712c44ae3.
+// Written against that file with the SHA-256 38b54d2e87eed92b921bdb242351eada764be0b81d7b1aacb055a00b6a1f8a40.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -17,7 +17,7 @@ const { isUint8Array } = require("node:util/types");
 const { deprecate } = require("internal/util/deprecate");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
 const http = require("internal/http");
-const { utcDate, RE_CONN_CLOSE } = http;
+const { utcDate, RE_CONN_CLOSE, replaceInvalidHeaderChars } = http;
 // A symbol taken out of a pattern is a plain `symbol` for the type checker, and what it keys is untyped.
 const kOutHeaders: typeof http.kOutHeaders = http.kOutHeaders;
 const kNeedDrain: typeof http.kNeedDrain = http.kNeedDrain;
@@ -838,6 +838,8 @@ function processHeader(
   lenient: boolean,
 ) {
   if (validate) validateHeaderName(key);
+  // An array or another object can have changed since setHeader() checked it. Node doesn't check again.
+  const canChange = $isObject(value);
 
   // If key is content-disposition and there is content-length
   // encode the value in latin1
@@ -862,12 +864,12 @@ function processHeader(
     ) {
       // Retain for(;;) loop for performance reasons
       // Refs: https://github.com/nodejs/node/pull/30958
-      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient);
+      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient, canChange);
       return;
     }
     value = value.join("; ");
   }
-  storeHeader(self, state, key, value, validate, lenient);
+  storeHeader(self, state, key, value, validate, lenient, canChange);
 }
 
 // Same as node's three-argument validateHeaderValue in _http_outgoing.js: the lenient flag
@@ -893,9 +895,14 @@ function storeHeader(
   value: $Node.HttpHeaderValue | Buffer,
   validate: boolean,
   lenient: boolean,
+  canChange: boolean,
 ) {
   if (validate) validateHeaderValueLenient(key, value, lenient);
-  state.header += key + ": " + value + "\r\n";
+  let text = "" + value;
+  if (canChange && checkInvalidHeaderChar(text, lenient)) {
+    text = replaceInvalidHeaderChars(text, lenient, isContentDispositionField(key) && !!self._contentLength);
+  }
+  state.header += key + ": " + text + "\r\n";
   matchHeader(self, state, key, value);
 }
 
@@ -1587,15 +1594,22 @@ function pushRenderedHeader(
       valueLength >= 2 &&
       (key === "cookie" || (message[kUniqueHeaders] != null && message[kUniqueHeaders].$has(key)))
     ) {
-      flat.push(name, String(value.join("; ")));
+      flat.push(name, checkedHeaderText(message, value.join("; ")));
     } else {
       for (let i = 0; i < valueLength; i++) {
-        flat.push(name, String(value[i]));
+        flat.push(name, checkedHeaderText(message, value[i]));
       }
     }
   } else {
-    flat.push(name, String(value));
+    flat.push(name, $isObject(value) ? checkedHeaderText(message, value) : String(value));
   }
+}
+
+// An array or another object can have changed since setHeader() checked it. Node doesn't check again.
+function checkedHeaderText(message: $Node.OutgoingMessage, value: unknown): string {
+  const text = String(value);
+  if (!checkInvalidHeaderChar(text)) return text;
+  return replaceInvalidHeaderChars(text, message._isLenientHeaderValidation(), false);
 }
 
 function textOf(value: number | string): string {
@@ -2191,20 +2205,22 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(
     const valueLength = isArrayValue ? (value as (number | string)[]).length : 0;
     if (isArrayValue && valueLength > 1 && (!this[kUniqueHeaders] || !this[kUniqueHeaders].has(field.toLowerCase()))) {
       for (let j = 0, l = valueLength; j < l; j++) {
-        if (checkInvalidHeaderChar(value[j], lenient)) {
+        const text = "" + value[j];
+        if (checkInvalidHeaderChar(text, lenient)) {
           throw $ERR_INVALID_CHAR("trailer content", field);
         }
-        this._trailer += field + ": " + value[j] + "\r\n";
+        this._trailer += field + ": " + text + "\r\n";
       }
     } else {
       if (isArrayValue) {
         value = (value as (number | string)[]).join("; ");
       }
 
-      if (checkInvalidHeaderChar(value, lenient)) {
+      const text = "" + value;
+      if (checkInvalidHeaderChar(text, lenient)) {
         throw $ERR_INVALID_CHAR("trailer content", field);
       }
-      this._trailer += field + ": " + value + "\r\n";
+      this._trailer += field + ": " + text + "\r\n";
     }
   }
 };

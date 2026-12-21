@@ -214,6 +214,8 @@ Like `onResolve()`, the first argument to `onLoad()` filters which modules this 
 
 The second argument to `onLoad()` is a callback that runs for each matching module _before_ Bun loads its contents into memory.
 
+At runtime, the callback may be called more than once for a file, for example if several `import()` calls ask for it at the same time. The module still runs only once.
+
 The callback receives the matching module's _path_, its _namespace_, the default _loader_ for that file, and a _defer_ function.
 
 The callback can return a new `contents` string for the module as well as a new `loader`.

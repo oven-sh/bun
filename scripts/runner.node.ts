@@ -471,6 +471,7 @@ const aotTestsThatFeedNothingNew = [
   "aot/trim-keeps-functions-handed-on",
   "aot/trim-report-",
   "aot/program-handover",
+  "aot/a-program-without-types-is-not-built",
 ];
 // The engine's shell, its test program and its tests are packed beside Bun and are as large as Bun. They stay packed in a shard
 // that has none of the tests that start them: startsToolsOfTheEngine().

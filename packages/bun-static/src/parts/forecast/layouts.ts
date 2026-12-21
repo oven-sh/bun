@@ -2,7 +2,7 @@
 
 import { functionOf, type IrFunction } from "../ir";
 import { originOf, type Prediction } from "../predict";
-import { Instance, isName, Stage, type Odds } from "./instances";
+import { emptyStruct, Instance, isName, Stage, type Odds } from "./instances";
 
 /** The objects of one origin. */
 interface Family {
@@ -47,7 +47,7 @@ export function instanceOf(id: number) {
 /** What a constructor declares, or 0 to leave that to "structOf" of shapes.ts. */
 export function structOf(id: number) {
   if (steps > MAX_KEPT_STEPS) forgetLayouts();
-  return instanceOf(id).struct;
+  return emptyStruct(codeOf(id)!) ?? instanceOf(id).struct;
 }
 
 function familyOf(n: number): Family | undefined {

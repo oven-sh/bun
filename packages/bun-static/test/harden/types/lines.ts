@@ -3,11 +3,10 @@
 // Unlike optimize.test.ts, this has all operations and a memory with aliases. A function takes its constants and inputs from around a few bounds,
 // and repeats its expressions with small changes, so that one test bears on the next.
 
-import { Hints, type Hunch } from "../../../src/parts/graph";
-import { CARDS, CONTENTS, LAYOUTS, optimize } from "../../../src/parts/optimize";
-import { backward, forward, Value, Values, type Range } from "../../../src/parts/values";
+import { CARDS, CONTENTS, Hints, LAYOUTS, optimize, type Hunch } from "../../../src/parts/optimize";
 import { RUNTIME } from "../../../src/runtime";
 import { randomOf, type Random } from "./program";
+import { backward, forward, Values, type Range, type Value } from "./values";
 
 const view = new DataView(new ArrayBuffer(8));
 const bitsOf = (x: number) => (x !== x ? 0x7ff8n << 48n : (view.setFloat64(0, x), view.getBigUint64(0)));
@@ -316,7 +315,8 @@ function checkRanges({ pick }: Random) {
         ? pick([edge("w"), BigInt(random.below(66))])
         : pick([edge(kind), edge(kind), a]);
   const [made, bits] = compute(op, kind, a, b);
-  const [v, x] = [new Value(op, made, new Value("Get", kind)), around(kind, a)];
+  const { create } = new Values();
+  const [v, x] = [create(op, made, create("Get", kind)), around(kind, a)];
   const y = op in KINDS ? x : around(kind, b);
   const z = TESTS.includes(op) ? { min: pick([Number(bits), 0]), max: pick([Number(bits), 1]) } : around(made, bits);
   if (isOutside(bits, forward(v, x, y)) || isOutside(a, backward(v, z, x, y)))
@@ -325,7 +325,7 @@ function checkRanges({ pick }: Random) {
 const TESTS = Object.keys(OPERATIONS).slice(0, 7);
 const BINARY = [...TESTS, ..."Add Sub Mul BitAnd BitOr BitXor".split(" ")];
 const OF_INTEGERS = [...BINARY, ..."Shl SShr ZShr Trunc ZExt32 SExt32".split(" ")];
-/** What values.ts rewrites, with the operation in front. The same letter is the same value. */
+/** What values.h rewrites, with the operation in front. The same letter is the same value. */
 const REWRITTEN =
   `DToI Mul D d-1, Mul D d, Mul Mul D d d, Add D E, Sub Mul D d Mul E d, LessThan D E, Equal D d, DToI D, BitwiseCast BitwiseCast D
   Mul D E, Add Mul D E D, Sub Mul D E Mul E E, DToI Add Mul D E d, Floor Mul D E, DToI Div D d8, Floor Div D d2, Floor Div Sub D E d1073741824, Mod I i7, Trunc Mul I J, Add N N
@@ -350,8 +350,7 @@ function checkRewrite({ pick, below }: Random) {
     [] as string[],
   ];
   const bitsIn = (v: Value): bigint =>
-    given.get(v) ??
-    (v.a ? compute(v.op, v.a.kind, bitsIn(v.a), bitsIn(v.b ?? v.a))[1] : cut(v.kind, BigInt(v.text.slice(8))));
+    given.get(v) ?? (v.a ? compute(v.op, v.a.kind, bitsIn(v.a), bitsIn(v.b ?? v.a))[1] : cut(v.kind, v.bits));
   const meanings: Record<string, string[]> = {
     C: ["Below ?w ?w"],
     W: ["?w"],
@@ -380,7 +379,7 @@ function checkRewrite({ pick, below }: Random) {
     if (meaning) return letters.getOrInsertComputed(word, () => next(pick(meaning).split(" ")));
     text.push(word);
     if (word[0] === "?") {
-      const v = new Value("Get", word === "?w" ? "w" : "i");
+      const v = values.create("Get", word === "?w" ? "w" : "i");
       given.set(v, word === "?exact" ? cut("i", BigInt.asIntN(54, edge("i"))) : edge(v.kind));
       return (text.push(`${given.get(v)}`), v);
     }
@@ -414,10 +413,12 @@ function checkRewrite({ pick, below }: Random) {
   }
   next([...words]);
 }
-while (performance.now() < 300 * +process.argv[3]) (checkRanges(random), checkRanges(random), checkRewrite(random));
+const started = performance.now();
+while (performance.now() - started < 300 * +process.argv[3])
+  (checkRanges(random), checkRanges(random), checkRewrite(random));
 
 let count = 0;
-for (; performance.now() < 1000 * +process.argv[3]; count++) {
+for (; performance.now() - started < 1000 * +process.argv[3]; count++) {
   const { lines, hints, inputs } = generate(random);
   let optimized: string[] = [];
   try {

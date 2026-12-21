@@ -132,6 +132,9 @@ namespace Bun {
 namespace StaticSolver {
 void solve(const char* directory);
 }
+namespace StaticOptimizer {
+void optimize(std::string_view input);
+}
 
 const JSC::ClassInfo StaticTierArray::s_info = { "Array"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(StaticTierArray) };
 const JSC::ClassInfo StaticTierGuard::s_info = { "Object"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(StaticTierGuard) };
@@ -459,13 +462,23 @@ static void describe()
     Natives::describe();
 }
 
-// Functions, with an empty line behind each, from stdin to machine code on stdout.
-static void assemble(bool links)
+#include "static_tier/engines.h"
+
+static std::string readInput()
 {
     std::string text;
+    if (struct stat file; !fstat(0, &file))
+        text.reserve(file.st_size);
     char chunk[1 << 16];
     while (size_t length = fread(chunk, 1, sizeof chunk, stdin))
         text.append(chunk, length);
+    return text;
+}
+
+// Functions, with an empty line behind each, from stdin to machine code on stdout.
+static void assemble(bool links)
+{
+    std::string text = readInput();
     WTF::Vector<std::string_view> functions;
     for (size_t at = 0, end; (end = text.find("\n\n", at)) != text.npos; at = end + 2)
         functions.append(std::string_view(text).substr(at, end - at));

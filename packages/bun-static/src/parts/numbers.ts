@@ -6,10 +6,10 @@ import { exits, type RegInstr } from "../ssa";
 import { BITWISE } from "../types";
 import { ACCESSORS } from "./binary";
 import { INT, INTEGER, NUMBER, OTHER, within, type Block, type Flow } from "./flow";
-import { ANY_NUMBER, REFERENCE } from "./graph";
 import { isLoopHead } from "./inlining";
 import { blocksOf, readsCode } from "./loops";
 import { formulaNamed } from "./math";
+import { ANY_NUMBER, REFERENCE } from "./optimize";
 
 /** The bits of an index, of the result of any bitwise operator, and of an integer that may have grown from there. */
 export const [INDEX, SHORT, LONG] = [32, 33, 40];

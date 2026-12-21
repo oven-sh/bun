@@ -39,7 +39,7 @@ import { useChunks } from "./chunks";
 import { DeclaredLowering, type Sighting } from "./declared";
 import { doubt, DOUBTS } from "./doubts";
 import { checkDrops, UNDECIDED } from "./drops";
-import { PartEmitter, readAllFacts } from "./emit";
+import { KEEP_LAYOUTS, PartEmitter, readAllFacts } from "./emit";
 import { unreachedBlocksOf, useFacts } from "./facts";
 import { Flow, type Block } from "./flow";
 import { forecast } from "./forecast";
@@ -66,7 +66,19 @@ import { scan, stepsOf } from "./scan";
 import { unseal } from "./sealed";
 import { settleVariables } from "./settled";
 import { structOf } from "./shapes";
-import { flowOf, labelOf, memberOf, newShelf, shelvedCounts, useShelves, type Label } from "./shelf";
+import {
+  flowOf,
+  forgetShelved,
+  gatherMembers,
+  labelOf,
+  memberOf,
+  newShelf,
+  shelvedCounts,
+  useMembers,
+  useShelves,
+  type Label,
+} from "./shelf";
+import { linkStock } from "./stock/link";
 import { resolveStores, storesOf } from "./stores";
 import { findSymbols } from "./symbols";
 import { readerOf, type Table } from "./table";
@@ -156,8 +168,18 @@ const profileOf = (part: { isSystem: boolean }) => profile ?? (part.isSystem ? t
 let readOutline: (key: string) => string;
 /** With the function that it is of, the links that it needs, and the length of its text. */
 type Emitted = Procedure & { id: number; links: Uint32Array; size: number };
-const pending = new Map<number, { procedures: Emitted[]; text: Buffer; ids: number[] }>();
-const translated = new Map<number, [Translated, Leads?]>();
+/** No text can be translated until all are emitted, so they wait compressed. */
+const pending = new Map<
+  number,
+  { procedures: Emitted[]; text: Buffer; ids: number[]; reader?: BatchReader; writer?: BatchWriter }
+>();
+/** Without the copy, it would keep the room for the worst case. */
+const compressed = (text: Buffer) => Buffer.from(Bun.zstdCompressSync(text, { level: 1 }));
+const translated = new Map<number, { functions: Translated; ids: number[] }>();
+/** See leads.ts. */
+let counters: Uint8Array | undefined;
+const leadsOf = (ids: number[]) =>
+  counters && new Leads(counters, id => (id < FIRST_FUNCTION ? id : ids[id - FIRST_FUNCTION]));
 
 const facts = new Map<string, any>();
 const readFact = (name: string) => JSON.parse(readOutline(name) || "null") ?? undefined;
@@ -429,7 +451,8 @@ function emit(key: number, order: string, isDraft: boolean) {
     return spellings[n];
   }
   const numberOf = (id: number) => (id < FIRST_FUNCTION ? id : numbers.getOrInsert(id, FIRST_FUNCTION + numbers.size));
-  const [procedures, texts]: [Emitted[], string[]] = [[], []];
+  // Those that are not precompiled are emitted, and have a text.
+  const [procedures, emitted, texts]: [Emitted[], Emitted[], Written[]] = [[], [], []];
   const variants = new Map<number, number>();
   const variantOf = (id: number, depth: Depth) =>
     variants.getOrInsertComputed(id + FOR_CALLER[depth], variant => {
@@ -503,7 +526,7 @@ function emit(key: number, order: string, isDraft: boolean) {
       if (fault) refuse(fault);
       const spans = setup.quotes ? new Uint32Array(3 * notes.length) : undefined;
       if (spans) notes.forEach((node, n) => node && ([spans[3 * n], spans[3 * n + 1], spans[3 * n + 2]] = node.quote));
-      texts.push(emitter.finish().join("\n") + "\n\n");
+      texts.push(emitter.finish());
       procedures.push({
         id,
         links: Uint32Array.from(needed),
@@ -529,7 +552,9 @@ function emit(key: number, order: string, isDraft: boolean) {
       });
   }
   result.ids = [...numbers.keys()];
-  if (!isDraft) pending.set(key, { procedures, text: Buffer.from(texts.join(""), "latin1"), ids: result.ids });
+  const { text, sizes } = optimizeAll(texts, KEEP_LAYOUTS);
+  sizes.forEach((size, n) => (emitted[n].size = size));
+  if (!isDraft) pending.set(key, { procedures, text: compressed(text), ids: result.ids, reader, writer });
   return JSON.stringify(result);
 }
 
@@ -542,14 +567,15 @@ function withdraw() {
     const gone = new Set(part.procedures.flatMap(({ id }) => (unreachedBlocksOf(id).length ? id : [])));
     if (!gone.size) continue;
     const [procedures, links] = [[] as number[], new Set<number>()];
+    const text = Bun.zstdDecompressSync(part.text);
     let [from, to] = [0, 0];
     part.procedures = part.procedures.filter((p, n) => {
       if (((from += p.size), gone.has(p.id))) return false;
-      to += part.text.copy(part.text, to, from - p.size, from);
+      to += text.copy(text, to, from - p.size, from);
       for (const link of p.links) links.add(link);
       return procedures.push(n);
     });
-    part.text = part.text.subarray(0, to);
+    part.text = compressed(text.subarray(0, to));
     all.push({ key, ids: [...gone], cost: (from - to) >> 6, procedures, links });
   }
   return all;
@@ -565,7 +591,7 @@ function collect() {
 function tidyUp() {
   if (performance.now() < tidied + TIDY_EVERY) return;
   for (const known of [facts, profile, training, others, forecast]) known?.clear();
-  (forgetSites(), forgetTexts(), forgetPredictions(), (functions.length = 0));
+  (forgetSites(), forgetTexts(), forgetShelved(), forgetPredictions(), (functions.length = 0));
   tidied = collect();
 }
 
@@ -605,6 +631,8 @@ export const REQUESTS = {
   },
   lower,
   useCode: (parts: Int32Array[], shelves: Uint32Array[]) => (useParts(parts), useShelves(shelves)),
+  gatherMembers,
+  useMembers,
   /** Only this thread, and the processes that it starts. */
   giveWay: () => giveWay(0),
   summarize,
@@ -628,7 +656,10 @@ export const REQUESTS = {
   entries: () => (profile as Recording).entries!,
   patterns: (names: string[]) => names.map(compilePattern),
   lowerMatchers,
-  translate(orders: { key: number; addresses: Int32Array; keep?: string }[], counters?: Uint8Array) {
+  linkStock: (directory: string, order: Order, needs: Needs) =>
+    linkStock(directory, withoutGaps(source, order.system), order, needs),
+  useCounters: (given: Uint8Array) => void (counters = given),
+  translate(orders: { key: number; addresses: Int32Array; keep?: string }[], threads: number) {
     const parts = orders.map(({ key, addresses, keep }) => {
       const part = pending.get(key)!;
       pending.delete(key);
@@ -636,18 +667,20 @@ export const REQUESTS = {
       if (keep) writeFileSync(keep, part.text);
       return part;
     });
-    translate(parts).forEach((functions, n) => {
-      const { ids } = parts[n];
-      const leads = counters && new Leads(counters, id => (id < FIRST_FUNCTION ? id : ids[id - FIRST_FUNCTION]));
-      if (leads) (countLeads(functions, leads), tidyUp());
-      translated.set(orders[n].key, [functions, leads]);
+    translate(parts, threads).forEach((functions, n) => {
+      const { ids, merge } = parts[n];
+      if (merge) functions = merge(functions);
+      if (counters) countLeads(functions, leadsOf(ids)!);
+      translated.set(orders[n].key, { functions, ids });
     });
+    parts.length = 0;
+    tidyUp();
   },
   resolveStores: (texts: string[]) => resolveStores(texts, setup.infersRecords),
   assemble: (keys: number[]) =>
     keys.map(key => {
-      const [functions, leads] = translated.get(key)!;
-      return (translated.delete(key), tidyUp(), assemble(functions, summary?.runs, leads));
+      const { functions, ids } = translated.get(key)!;
+      return (translated.delete(key), tidyUp(), assemble(functions, summary?.runs, leadsOf(ids)));
     }),
 };
 self.onmessage = ({ data }) => {

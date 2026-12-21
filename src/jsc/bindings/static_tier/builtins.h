@@ -1537,8 +1537,9 @@ constexpr auto part_replace = replace<false>, part_replace_all = replace<true>;
 
 // Its number among the runtime's functions, as link.ts counts them.
 static u32 shortcut_of(V f) {
-  u64 direct = INFO(f)->direct, count = std::size(state.functions);
-  for (u64 n = 0; n < count; n++) if (direct == (u64)state.functions[n] || direct == parts.code - VENEER * (count - n)) return n + 1;
+  u64 direct = INFO(f)->direct, count = std::size(state.functions), veneer = (direct - (parts.code - VENEER * count)) / VENEER;
+  if (veneer < count) return veneer + 1;
+  for (u64 n = 0; n < count; n++) if (direct == (u64)state.functions[n]) return n + 1;
   return ~0u;
 }
 #include "emitters.h"

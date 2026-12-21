@@ -64,7 +64,6 @@ import {
   variantOf,
 } from "./futures";
 import { canRunInLoop, closesSteps, hasCleanup, IS_MADE, startsLoop } from "./generators";
-import { ANY_NUMBER, Hints, REFERENCE, type Hunch } from "./graph";
 import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
 import { GRADE } from "./heat";
 import { replacesWith, spreadOf, testOf } from "./idioms";
@@ -76,7 +75,18 @@ import { CAPTURES, HOLE, idOf, Link } from "./lower";
 import { clamped, formulaNamed, formulaOf, power, remainder } from "./math";
 import { SEVERAL, type Member } from "./members";
 import { casesFrom, INDEX, nameOfArray, numbersOf, SHORT, testsArrays, type Numbers, type Views } from "./numbers";
-import { CARDS, CONTENTS, LAYOUTS, optimize, RECHECK } from "./optimize";
+import {
+  ANY_NUMBER,
+  CARDS,
+  CONTENTS,
+  Hints,
+  LAYOUTS,
+  LEAST_INTEGER,
+  RECHECK,
+  REFERENCE,
+  requestOf,
+  type Hunch,
+} from "./optimize";
 import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, positionOfId, RESUME, type Callee } from "./outline";
 import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
 import { guessed, guessedAs, guessedWith, guessedWithKeys, isWholeLiteral, mayBePacked } from "./packing";
@@ -114,7 +124,6 @@ import { commonKinds, SEEN } from "./seen";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
 import { areTailCalls, canStartAgain, isTailPlace, markFalseTailCalls } from "./tails";
-import { LEAST_INTEGER } from "./values";
 
 /** The number of a line. */
 export type Line = number;
@@ -389,7 +398,7 @@ const {
 /** The links of built-ins that have no Symbol.hasInstance of their own. */
 const PLAIN_CLASS =
   /^p(String|Number|Boolean|Date|Map|Set|Promise|RegExp|Error|DataView|ArrayBuffer|((Int|Uint|Float)(8|32|64))?Array)$/;
-const KEEP_LAYOUTS = new Set(
+export const KEEP_LAYOUTS = new Set(
   [...STUBS].flatMap(([name, { id }]) =>
     /^(owned_|framed_)?((object|array|closure)\d*|cell|record|store|truthy|kind|typeof|seq|catch_up|guard)$/.test(name)
       ? id
@@ -649,14 +658,15 @@ export class PartEmitter {
     for (const n of [1, 2]) (this.#store(this.#int(n), slot, 0, CONTENTS), this.#load(slot, 0, "w", LAYOUTS));
     this.#warmLines = Infinity;
   }
-  /** The lines for the back end. */
+  /** For "optimizeAll". */
   finish() {
     const pays =
       (4 * this.#warmLines > this.lines.length || this.#hints.hunches.size + this.#hints.rounds.size > 0) &&
       !this.around.without.includes("versions");
     const comparer = RECHECK ? `Invoke i ${STUBS.get("doubt_same")!.id} ${this.notes.length - 1}` : undefined;
     const isBusy = this.#hasHot && this.flow.blocks.some(b => this.#isBusy(b));
-    return pays ? optimize(this.lines, KEEP_LAYOUTS, BUDGETS[+isBusy], comparer, this.#hints) : this.lines;
+    const request = pays ? requestOf(BUDGETS[+isBusy], comparer, this.#hints) : undefined;
+    return { text: this.lines.join("\n") + "\n\n", request };
   }
   get flow() {
     return this.#body.flow;

@@ -177,7 +177,7 @@ class PartReader {
   forget() {
     if (this.#strings.size) this.#strings.clear();
   }
-  text = (n: number) => this.#strings.getOrInsertComputed(n, this.#read);
+  text = (n: number) => this.#strings.get(n) ?? this.#strings.getOrInsertComputed(n, this.#read);
   decode(position: number): IrFunction {
     const [{ words, text }, ops] = [this, this.#ops];
     let at = words[words[2] + words[0] + position];

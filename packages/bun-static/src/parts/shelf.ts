@@ -13,6 +13,7 @@ import { nameOfArray } from "./numbers";
 import { positionOfId, type Callee } from "./outline";
 import type { Counts } from "./profile";
 import { hasSymbolKey } from "./symbols";
+import { readerOf, tableOf, type Table } from "./table";
 import { isTailPlace } from "./tails";
 import type { Description } from "./worker";
 
@@ -124,7 +125,7 @@ export function newShelf(hasMembers = false) {
         words[at++] = quote[0];
         words[at++] = quote[1];
         const name = callee ? (callee.name ?? callee.property?.name) : node?.regex && "/" + node.regex.flags;
-        words[at++] = text(hasSymbolKey(node) ? SYMBOL_KEY : name);
+        words[at++] = text(hasSymbolKey(node, lowering.part.isSystem) ? SYMBOL_KEY : name);
         words[at++] = text(object ? (object.property ?? object).name : isElement ? nameOfArray(node) : undefined);
       }
     }
@@ -160,6 +161,9 @@ class Shelf {
   constructor(public words: Uint32Array) {
     this.ids = words.subarray(words[1], words[1] + words[0]);
     this.#bytes = Buffer.from(words.buffer, 4 * words[3]);
+  }
+  forget() {
+    if (this.#callees.size) this.#callees.clear();
   }
   callee(n: number) {
     return this.#callees.getOrInsertComputed(n, this.#parse);
@@ -211,16 +215,23 @@ let [shelves, firstIds]: [Shelf[], Uint32Array] = [[], new Uint32Array(0)];
 export function useShelves(all: Uint32Array[]) {
   shelves = all.flatMap(words => (words[0] ? new Shelf(words) : []));
   firstIds = Uint32Array.from(shelves, ({ ids }) => ids[0]);
-  allMembers = undefined;
 }
-let allMembers: Members | undefined;
-export function memberOf(key: string) {
-  if (!allMembers) {
-    allMembers = new Map();
-    for (const shelf of shelves)
-      for (const [key, member] of JSON.parse(shelf.text(MEMBERS)!)) addMember(allMembers, key, ...(member as Member));
-  }
-  return allMembers.get(key);
+/** Those of all parts. One thread does this for all. */
+export function gatherMembers() {
+  const all: Members = new Map();
+  for (const shelf of shelves)
+    for (const [key, member] of JSON.parse(shelf.text(MEMBERS)!)) addMember(all, key, ...(member as Member));
+  return tableOf(Array.from(all, ([key, member]) => `${JSON.stringify(key)}\t${JSON.stringify(member)}\n`).join(""));
+}
+let readMember: (key: string) => string;
+export const useMembers = (table: Table) => void (readMember = readerOf(table));
+const knownMembers = new Map<string, Member>();
+export const memberOf = (key: string): Member =>
+  knownMembers.get(key) ?? knownMembers.getOrInsert(key, JSON.parse(readMember(JSON.stringify(key)) || '[0,""]'));
+/** Frees what has been decoded. */
+export function forgetShelved() {
+  knownMembers.clear();
+  for (const shelf of shelves) shelf.forget();
 }
 function locate(id: number) {
   const shelf = shelves[lastUpTo(firstIds, id)];

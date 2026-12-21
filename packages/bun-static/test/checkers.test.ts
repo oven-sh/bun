@@ -21,11 +21,11 @@ const NO_BOUNDS: Mistake = ["emit.ts", /need\(.*\(length, affix.length\)\)\);/, 
 const ANY_NAN: Mistake = ["emit.ts", /need\(this.#op\("Equal", line, line\)\), /, ""];
 const ANY_VIEW: Mistake = ["emit.ts", /(?<=: \()need\(isIt\), /, "tags[k] === 30 || $&"];
 const ANY_FLOAT: Mistake = ["emit.ts", /need\(this.#isNumber\(v\)\)(?=;\n +if \(tag === CLAMPED)/, "isInteger && $&"];
-const ANY_INTEGER: Mistake = ["optimize.ts", /this.#need\(values.make\("Equal", a, b\), failures\);/, ""];
+const ANY_INTEGER: Mistake = ["optimize.ts", /PLANTED = 0/, "PLANTED = 1"];
 const LAST_BYTE: Mistake = ["binary.ts", /w.int\(size - 1\)/, "w.int(size - 2)"];
 const ANY_SHAPE: Mistake = ["binary.ts", /need\(.*data_view_shape.*/, ""];
 const WRONG_PLACE: Mistake = ["emit.ts", /(?<=, )PLACE.elements\)/g, "PLACE.bytes)"];
-const ALL_DEAD: Mistake = ["optimize.ts", / && !needed.has\(step\)/, ""];
+const ALL_DEAD: Mistake = ["optimize.ts", /PLANTED = 0/, "PLANTED = 2"];
 const FAST_PATH: Mistake = ["emit.ts", /key.constant === "endsWith", need/, "false, need"];
 const SLOW_PATH: Mistake = ["emit.ts", /("endsWith", need\), )shortly/, "$1() => this.#int(2)"];
 const READS_TWICE: Mistake = [

@@ -4,8 +4,8 @@ import { expect, test } from "bun:test";
 
 // Only a Bun with the tier can load these.
 const hasTier = await import("../src/runtime").then(Boolean, () => false);
-const { CONTENTS, LAYOUTS, optimize }: any = hasTier && (await import("../src/parts/optimize"));
-const { Hints }: any = hasTier && (await import("../src/parts/graph"));
+const { CONTENTS, Hints, LAYOUTS, optimize, optimizeAll, requestOf }: any =
+  hasTier && (await import("../src/parts/optimize"));
 const { IMAGE = 0, HEAP = 0 }: any = hasTier && (await import("../src/runtime")).RUNTIME;
 
 const view = new DataView(new ArrayBuffer(8));
@@ -246,4 +246,27 @@ test.skipIf(!hasTier)("the likely way checks a value once", () => {
     `Branch 4 ${n} -${n + 1}, Block ${n}, Jump ${n + 2}, Block ${n + 1}, Invoke i 2 0 0 0 2, Jump ${n + 2}, Block ${n + 2}, Store 2 2 0 0`;
   const text = `Block 0, Parameters i i i i i i, Get i 0, Const i 9, Below 2 3, ${read(1)}, ${read(4)}, Return 2`;
   expect(optimize(text.split(", "), new Set(), 20).filter(line => line.startsWith("Branch"))).toHaveLength(1);
+});
+
+test.skipIf(!hasTier)("a function comes out of a batch as it does alone, or unchanged without a request", () => {
+  const all = [1, 22, 333, 4444].map(n => [
+    "Block 0",
+    "Parameters i",
+    "Get i 0",
+    "Const i " + n,
+    "Mul 2 3",
+    "Mul 2 3",
+    "Add 4 5",
+    "Return 6",
+  ]);
+  const textOf = (lines: string[]) => lines.join("\n") + "\n\n";
+  const functions = all.map((lines, n) => ({ text: textOf(lines), request: n === 1 ? undefined : requestOf(8) }));
+  const expected = all.map((lines, n) => textOf(n === 1 ? lines : optimize(lines, new Set(), 8)));
+  expect(expected.map(text => text.split("Mul").length > 2)).toEqual([false, true, false, false]);
+  const { text, sizes } = optimizeAll(functions, new Set());
+  expect({ text: text.toString(), sizes }).toEqual({
+    text: expected.join(""),
+    sizes: expected.map(text => text.length),
+  });
+  expect(optimizeAll([], new Set())).toEqual({ text: Buffer.alloc(0), sizes: [] });
 });

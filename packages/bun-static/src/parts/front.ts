@@ -283,6 +283,8 @@ export class Front {
     const { planner } = this;
     const all = [...new Set([planner, ...helpers])];
     await Promise.all(all.map(helper => helper.ask("useCode", codes, shelves)));
+    const gathering = helpers.at(-1)!.ask("gatherMembers");
+    gathering.catch(() => {});
     const surveys = lowered.flatMap(part => part.survey ?? []);
     const stores = lowered.flatMap(part => part.stores ?? []);
     for (const part of lowered) part.stores = part.survey = undefined;
@@ -297,6 +299,8 @@ export class Front {
       for (const helper of helpers) helper.tell("useHeat", heat);
       progress(`guessed the heat of ${heat.total} operations`);
     }
+    const gathered = await gathering;
+    for (const helper of helpers) helper.tell("useMembers", gathered);
     const first = this.provesAll ? [] : [this.#emit([...drafts, ...early])];
     planner.tell(
       "useHints",

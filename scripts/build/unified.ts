@@ -51,6 +51,7 @@ const noUnify: readonly string[] = [
   // Its macros have short names, and its pragmas hold to the end of the file.
   "src/jsc/bindings/BunStaticTier.cpp",
   "src/jsc/bindings/BunStaticSolver.cpp",
+  "src/jsc/bindings/BunStaticOptimizer.cpp",
   // Heavy single-file TUs that already saturate a core. Bundling them with
   // siblings would serialize work that should run in parallel.
   "src/jsc/bindings/ZigGlobalObject.cpp",

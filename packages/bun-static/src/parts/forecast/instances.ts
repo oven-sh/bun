@@ -61,6 +61,20 @@ function returning({ blocks }: IrFunction) {
 const storesAnyKey = (code?: IrFunction) =>
   code?.blocks.some(b => b.instrs.some(i => i.op === "set" && !code.constants[i.args[1]]));
 
+/** As the "struct" of an `Instance`, if the function is no class and does nothing with its receiver. Most are like that. */
+export function emptyStruct({ id, flags, blocks }: IrFunction) {
+  if (flags & IS_CLASS || shelvedCounts(id) || blocks.reduce((sum, b) => sum + b.instrs.length, 0) > MAX_STEPS) return;
+  const receivers: number[] = [];
+  for (const b of blocks)
+    for (const { op, x, args, dst } of b.instrs) {
+      if (op === "param" && x === 1) receivers.push(dst);
+      if (op === "new" ? x.hasTarget : op === "runtime" && x === "instance") return;
+      for (const r of receivers) if (args.includes(r)) return;
+    }
+  const declared = labelOf(id)?.description.struct;
+  return declared ? wholeStruct(id, 0, declared & RUNTIME.HIDES_THIS) : 0;
+}
+
 /** One call. "holders" are the registers that have the instance, and "given" its positions among the receiver and the arguments. */
 interface Frame {
   code: IrFunction;

@@ -59,7 +59,7 @@ const MAX_HOT_PATTERN = 4096;
 /** Of the patterns that are only guessed, and of all their texts. Even a short one takes kilobytes of code. */
 const [MAX_GUESSES, MAX_GUESSED_LENGTH] = [256, 2 ** 16];
 /** Of the batches that one process assembles. */
-const MAX_COST = 2 ** 18;
+const MAX_COST = 2 ** 15;
 /** Columns overlap, and are so many entries apart. As bytes, that has to be a multiple of COLUMN_ABSENT + 1. */
 const COLUMN_STRIDE = (RUNTIME.COLUMN_ABSENT + 1) / 4;
 /** Until they take this many bytes, they are four times as far apart. The first ones have the most entries. */
@@ -213,8 +213,10 @@ export class Linker {
   async collect(cuts?: number[]) {
     const { front } = this;
     const [first, second] = await front.rounds(cuts);
-    if ((this.#profile || front.guessesHeat) && !front.options.without?.includes("leads"))
+    if ((this.#profile || front.guessesHeat) && !front.options.without?.includes("leads")) {
       this.#counters = countersFor(front.source.length);
+      for (const helper of front.helpers) helper.tell("useCounters", this.#counters);
+    }
     for (const name of FIXED_LINKS) this.#need(name.replaceAll("$$", HIDDEN), 0);
     for (const id of front.starts) this.#need(`f${id}`, 0);
     this.#expected = this.#profile ? (this.#profile.patterns ?? []) : this.#guessedPatterns();
@@ -631,7 +633,10 @@ export class Linker {
   #assemble() {
     const [parts, addresses, { keep }] = [this.#parts, this.#addresses, this.front.options];
     const ready = parts.filter(part => !part.assembled && (this.#table || part.numbers.every(link => addresses[link])));
-    for (const [helper, own] of Map.groupBy(ready, part => part.helper))
+    const byHelper = Map.groupBy(ready, part => part.helper);
+    // Each helper runs a back end, and some finish early.
+    const threads = Math.ceil(navigator.hardwareConcurrency / Math.ceil(byHelper.size / 2));
+    for (const [helper, own] of byHelper)
       while (own.length) {
         let cost = 0;
         const batch = own.splice(0, own.findIndex(part => (cost += part.cost) > MAX_COST) + 1 || own.length);
@@ -641,7 +646,7 @@ export class Linker {
           keep: keep && join(keep, `part${key}.ir`),
         }));
         const keys = batch.map(part => part.key);
-        const translated = helper.ask("translate", orders, this.#counters);
+        const translated = helper.ask("translate", orders, threads);
         const asked = translated
           .then(() => this.#counters && this.#counted.promise)
           .then(() => helper.ask("assemble", keys));
@@ -674,13 +679,16 @@ export class Linker {
     const { data, ...fields } = image.finish(hash => !!isPlanned && this.#marked(hash) === UNUSED);
     this.#reads.push([fields.atoms, fields.rare_atoms, SOON]);
     if (options.keep) writeFileSync(join(options.keep, "data.map"), this.#section("end"));
+    // This takes long, so the helpers get their last requests first.
+    await this.#counted.promise;
+    await new Promise(setImmediate);
+    const kept = packSource(options.noFunctionSource ? "" : origins.asWritten(source, system?.source.length));
     const [compiled, prelude] = await Promise.all([placed.code, this.front.prelude.result("code")]);
     progress("has the matchers and the code of the prelude");
     for (const [position, owner] of prelude.awaits) traces.addFrame(position, owner, placeAt(position));
     const inferred = this.#arrange(prelude, compiled, (address, note) => {
       for (const n of prelude.chains[note]) traces.addFrame(address, ...prelude.frames[n]);
     });
-    const kept = options.noFunctionSource ? "" : origins.asWritten(source, system?.source.length);
     const gathered = await this.#gather();
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);

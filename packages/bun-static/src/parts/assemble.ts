@@ -129,11 +129,12 @@ export function withAddresses(out: Buffer, addresses: Int32Array) {
 /** The procedure, the saved registers and the code of each function. */
 export type Translated = (readonly [Procedure, Uint32Array, Piece])[];
 /** Several parts at once, since starting the back end takes longer than it needs for one. */
-export function translate(parts: { procedures: Procedure[]; text: Uint8Array }[]): Translated[] {
+export function translate(parts: { procedures: Procedure[]; text: Uint8Array }[], threads = 1): Translated[] {
   const { success, stdout, stderr } = Bun.spawnSync(
     [HOME.bun, "--static-tier", "--assemble", "--unlinked", "--live-words"],
     {
       stdin: Buffer.concat(parts.map(part => part.text)),
+      env: { ...process.env, WTF_numberOfProcessorCores: `${threads}` },
     },
   );
   if (!success) throw new Error(`bun --static-tier failed:\n${stderr}`);

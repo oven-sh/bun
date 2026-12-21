@@ -1,8 +1,12 @@
 // The native half of Cipheriv and Decipheriv, as in JSCipher.cpp. An unusual call moves its state to the engine for good.
 
-const { checked, chunkOf, engineBinding, fail, isBetween, isHugeText, viewOrText } = require("./cryptocommon");
+// prettier-ignore
+const { MAX_INPUT, checked, chunkOf, engineBinding, fail, isBetween, isHugeText, viewOrText } = require("./cryptocommon");
 const { secretOf } = require("./digests");
 const { tag } = require("./interfaces");
+
+/** What comes out of a cipher. A stream is as long as what goes in. */
+const [BLOCKS, STREAM_AND_TAG] = [0, 2];
 
 const NO_OPTIONS = { __proto__: null };
 const releaser = id => () => $sys.cipherRelease(id);
@@ -29,13 +33,15 @@ function start(isDecipher, name, key, iv, options) {
 class Cipher {
   /** It is 0 after the end or the move. */
   #id;
+  #output;
   #token;
   #authTag;
   #real;
-  constructor(...args) {
-    const id = start(...args);
-    if (!id) return new (engineBinding().Cipher)(...args);
+  constructor(isDecipher, name, key, iv, options) {
+    const id = start(isDecipher, name, key, iv, options);
+    if (!id) return new (engineBinding().Cipher)(isDecipher, name, key, iv, options);
     this.#id = id;
+    this.#output = $sys.cipherOutput(id);
     this.#token = $prelude.whenUnused(releaser(id), true);
   }
   #takeID() {
@@ -50,13 +56,20 @@ class Cipher {
   }
   update(data, encoding) {
     const bytes = this.#id && !isHugeText(data, encoding) && chunkOf(data, encoding);
-    return (bytes && $sys.cipherAdd(this.#id, bytes)) || this.#inEngine().update(data, encoding);
+    return (bytes && this.#id && this.#add(bytes)) || this.#inEngine().update(data, encoding);
+  }
+  #add(bytes) {
+    const size = $prelude.sizeOfView(bytes);
+    if (this.#output === BLOCKS || !size || size > MAX_INPUT) return $sys.cipherAdd(this.#id, bytes);
+    const out = $prelude.newBuffer(size);
+    return $sys.cipherAddInto(this.#id, bytes, out) && out;
   }
   final() {
     if (!this.#id) return this.#inEngine().final();
-    const [rest, authTag] = checked($sys.cipherEnd(this.#takeID()));
-    this.#authTag = authTag;
-    return rest;
+    const last = checked($sys.cipherEnd(this.#takeID()));
+    if (this.#output !== STREAM_AND_TAG) return last;
+    this.#authTag = last;
+    return $prelude.newBuffer(0);
   }
   setAutoPadding(pads) {
     if (!$sys.cipherSetPadding(this.#id, !!pads)) this.#inEngine().setAutoPadding(pads);

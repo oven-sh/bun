@@ -25,11 +25,12 @@
 #include "CryptoAlgorithmRsaPssParams.h"
 #include "CryptoAlgorithmX25519Params.h"
 #include "CryptoKeyEC.h"
-#include "CryptoKeyRaw.h"
+#include "CryptoKeyHMAC.h"
+#include "CryptoKeyOKP.h"
 #include "JSCryptoKey.h"
+#include "OpenSSLUtilities.h"
 #include "ZigGlobalObject.h"
 #include "ncrypto.h"
-#include <openssl/bytestring.h>
 #include <wtf/JSONValues.h>
 
 namespace Bun::StaticTier::Natives::WebCrypto {
@@ -207,17 +208,19 @@ static CryptoAlgorithm::VectorCallback bytesInto(Value& result)
 struct Facts {
     CryptoKeyUsageBitmap usages;
     AlgorithmID algorithm;
-    CryptoKeyType type;
+    CryptoKeyFormat format;
     bool isExtractable;
     // The name of the hash or of the curve.
     char variant[9];
 };
 
-static CryptoKeyFormat formatFor(const Facts& facts)
+// The one that has all of the key.
+static CryptoKeyFormat formatFor(const CryptoKey& key)
 {
-    if (facts.type != CryptoKeyType::Secret)
-        return facts.type == CryptoKeyType::Public ? CryptoKeyFormat::Spki : CryptoKeyFormat::Pkcs8;
-    return facts.algorithm == AlgorithmID::HKDF || facts.algorithm == AlgorithmID::PBKDF2 ? CryptoKeyFormat::Raw : CryptoKeyFormat::RawSecret;
+    if (key.type() != CryptoKeyType::Secret)
+        return key.type() == CryptoKeyType::Public ? CryptoKeyFormat::Spki : CryptoKeyFormat::Pkcs8;
+    auto algorithm = key.algorithmIdentifier();
+    return algorithm == AlgorithmID::HKDF || algorithm == AlgorithmID::PBKDF2 ? CryptoKeyFormat::Raw : CryptoKeyFormat::RawSecret;
 }
 
 static ASCIILiteral dictionaryFor(const Facts& facts)
@@ -229,16 +232,18 @@ static ASCIILiteral dictionaryFor(const Facts& facts)
     return facts.algorithm == AlgorithmID::ECDSA || facts.algorithm == AlgorithmID::ECDH ? "EcKey"_s : "RsaHashedImport"_s;
 }
 
-static RefPtr<CryptoKey> parse(std::span<const uint8_t> sealed)
+static JsonWebKey webKeyOf(StringView json);
+
+static RefPtr<CryptoKey> parse(Buffer material, const Facts& facts)
 {
-    auto [material, facts] = SealedKeys::unseal<Facts>(sealed);
+    auto data = facts.format == CryptoKeyFormat::Jwk ? KeyData(webKeyOf(String::fromUTF8(material.span()))) : KeyData(WTF::move(material));
     Argument variant, absent;
     variant.text = StringView::fromLatin1(facts.variant);
     absent.number = -1;
     auto parameters = dictionaryOf(dictionaryFor(facts), variant, absent, absent);
     parameters->identifier = facts.algorithm;
     RefPtr<CryptoKey> result;
-    registry().create(facts.algorithm)->importKey(formatFor(facts), WTF::move(material), *parameters, facts.isExtractable, facts.usages, [&](CryptoKey& key) { result = &key; }, [](auto, auto&) {});
+    registry().create(facts.algorithm)->importKey(facts.format, WTF::move(data), *parameters, facts.isExtractable, facts.usages, [&](CryptoKey& key) { result = &key; }, [](auto, auto&) {});
     return result;
 }
 
@@ -246,7 +251,8 @@ static RefPtr<CryptoKey> keyOf(Bytes sealed)
 {
     if (auto key = SealedKeys::Parsed<CryptoKey>::find(sealed))
         return key;
-    auto key = parse(sealed);
+    auto [material, facts] = SealedKeys::unseal<Facts>(sealed);
+    auto key = parse(WTF::move(material), facts);
     RELEASE_ASSERT(key);
     if (key->type() != CryptoKeyType::Secret)
         SealedKeys::Parsed<CryptoKey>::add(sealed, key);
@@ -266,43 +272,48 @@ static String variantOf(const CryptoKey& key)
     return std::visit(nameIn, key.algorithm());
 }
 
-// Unlike an export, this keeps the form of the point, or its absence. KeyObject.from shows that.
-static Buffer asItCame(const CryptoKeyEC& key)
+static Facts factsOf(const CryptoKey& key, CryptoKeyFormat format)
 {
-    bssl::ScopedCBB output;
-    if (!CBB_init(output.get(), 0) || !EVP_marshal_private_key(output.get(), key.platformKey()))
-        return {};
-    return Buffer(std::span(CBB_data(output.get()), CBB_len(output.get())));
+    Facts facts { key.usagesBitmap(), key.algorithmIdentifier(), format, key.extractable(), {} };
+    auto variant = variantOf(key);
+    RELEASE_ASSERT(variant.length() < sizeof facts.variant);
+    for (unsigned n = 0; n < variant.length(); n++)
+        facts.variant[n] = variant[n];
+    return facts;
 }
 
-// The sealed key, its type, the name of its algorithm, whether it is extractable, and its usages.
-// Undefined for one that Bun would not read back, as it may make of a JWK whose numbers do not fit together.
-static Value describe(CryptoKey& key)
+// In the format for it. Empty if it cannot be exported.
+static Buffer materialOf(CryptoKey& key)
 {
-    Facts facts { key.usagesBitmap(), key.algorithmIdentifier(), key.type(), key.extractable(), {} };
-    auto variant = variantOf(key);
-    if (variant.length() >= sizeof facts.variant)
-        return {};
-    std::ranges::copy(variant.latin1().span(), facts.variant);
+    // Unlike an export, this keeps the form of a private key's point, or its absence. KeyObject.from shows that.
+    if (auto* ec = dynamicDowncast<CryptoKeyEC>(key))
+        return marshalEVPKey(ec->platformKey(), key.type() == CryptoKeyType::Public).value_or(Buffer());
+    Buffer material;
+    auto take = [&](CryptoKeyFormat, KeyData&& data) { material = std::get<Buffer>(WTF::move(data)); };
+    registry().create(key.algorithmIdentifier())->exportKey(formatFor(key), key, WTF::move(take), [](auto, auto&) {});
+    return material;
+}
 
-    Buffer sealed;
-    auto seal = [&](CryptoKeyFormat, KeyData&& data) {
-        auto material = std::get<Buffer>(data).mutableSpan();
-        sealed = SealedKeys::seal(material, facts);
-        OPENSSL_cleanse(material.data(), material.size());
-    };
-    if (auto* raw = dynamicDowncast<CryptoKeyRaw>(key))
-        sealed = SealedKeys::seal(raw->key().span(), facts);
-    else if (auto* ec = dynamicDowncast<CryptoKeyEC>(key); ec && facts.type == CryptoKeyType::Private)
-        seal(CryptoKeyFormat::Pkcs8, asItCame(*ec));
-    else
-        registry().create(facts.algorithm)->exportKey(formatFor(facts), key, WTF::move(seal), [](auto, auto&) {});
-    auto parsed = sealed.isEmpty() ? nullptr : parse(sealed.span());
-    if (!parsed)
-        return {};
-    if (facts.type != CryptoKeyType::Secret)
-        SealedKeys::Parsed<CryptoKey>::add(sealed.span(), parsed);
-    return List { WTF::move(sealed), std::to_underlying(facts.type), registry().name(facts.algorithm), facts.isExtractable, facts.usages };
+// The sealed key, its type, whether it is extractable, and its usages. An import of the material must give the same key.
+static Value describe(CryptoKey& key, CryptoKeyFormat format, std::span<const uint8_t> material)
+{
+    auto facts = factsOf(key, format);
+    ASSERT(parse(Buffer(material), facts));
+    auto sealed = SealedKeys::seal(material, facts);
+    if (key.type() != CryptoKeyType::Secret)
+        SealedKeys::Parsed<CryptoKey>::add(sealed.span(), &key);
+    return List { WTF::move(sealed), std::to_underlying(key.type()), facts.isExtractable, facts.usages };
+}
+
+// Undefined for one that Bun would not read back. There is no doubt about a point that it has just made, and that would take long.
+static Value describeExport(CryptoKey& key, bool isGenerated)
+{
+    auto material = materialOf(key);
+    auto format = formatFor(key);
+    bool isRead = isGenerated && (is<CryptoKeyEC>(key) || is<CryptoKeyOKP>(key)) ? !material.isEmpty() : !!parse(material, factsOf(key, format));
+    auto result = isRead ? describe(key, format, material.span()) : Value();
+    OPENSSL_cleanse(material.begin(), material.size());
+    return result;
 }
 
 // The names and the values of what "algorithm" has besides its name.
@@ -335,10 +346,10 @@ static Value subtleGenerate(Arguments given)
     auto take = [&](KeyOrKeyPair&& made) {
         List keys;
         if (auto* pair = std::get_if<CryptoKeyPair>(&made)) {
-            keys.push_back(describe(*pair->privateKey));
-            keys.push_back(describe(*pair->publicKey));
+            keys.push_back(describeExport(*pair->privateKey, true));
+            keys.push_back(describeExport(*pair->publicKey, true));
         } else
-            keys.push_back(describe(*std::get<RefPtr<CryptoKey>>(made)));
+            keys.push_back(describeExport(*std::get<RefPtr<CryptoKey>>(made), true));
         result = WTF::move(keys);
     };
     registry().create(parameters->identifier)->generateKey(*parameters, given[0].as<bool>(), given[1].as<int>(), WTF::move(take), failInto(result), noContext());
@@ -397,7 +408,22 @@ static Value subtleImport(Arguments given)
     auto format = given[0].as<CryptoKeyFormat>();
     auto data = format == CryptoKeyFormat::Jwk ? KeyData(webKeyOf(given[1].text)) : KeyData(Buffer(given[1].bytes));
     Value result;
-    auto take = [&](CryptoKey& key) { result = describe(key); };
+    auto take = [&](CryptoKey& key) {
+        // To keep the input is faster than an export. But a long one may be mostly ignored, and each use parses a secret key.
+        bool isJSON = format == CryptoKeyFormat::Jwk;
+        size_t size = isJSON ? given[1].text.length() : given[1].bytes.size();
+        if (auto* hmac = dynamicDowncast<CryptoKeyHMAC>(key))
+            result = describe(key, CryptoKeyFormat::Raw, hmac->key().span());
+        else if (key.type() == CryptoKeyType::Secret ? isJSON : size > 2048)
+            result = describeExport(key, false);
+        else if (!isJSON)
+            result = describe(key, format, given[1].bytes);
+        else {
+            auto text = given[1].utf8();
+            result = describe(key, format, byteCast<uint8_t>(std::span<const char>(text)));
+            OPENSSL_cleanse(text.data(), text.size());
+        }
+    };
     registry().create(parameters->identifier)->importKey(format, WTF::move(data), *parameters, given[2].as<bool>(), given[3].as<int>(), WTF::move(take), failInto(result));
     return result;
 }
@@ -417,11 +443,14 @@ static Value subtleExport(CryptoKeyFormat format, Bytes sealed)
 }
 
 // The bytes of a secret key, or else its PKCS #8 or SPKI.
-static Buffer subtleContents(Bytes sealed)
+// Undefined for one that Bun would not read back, as it may make of a JWK whose numbers do not fit together.
+static Value subtleContents(Bytes sealed)
 {
-    auto [material, facts] = SealedKeys::unseal<Facts>(sealed);
-    RELEASE_ASSERT(facts.isExtractable);
-    return WTF::move(material);
+    ncrypto::ClearErrorOnReturn clearErrors;
+    auto key = keyOf(sealed);
+    RELEASE_ASSERT(key->extractable());
+    auto material = materialOf(*key);
+    return parse(material, factsOf(*key, formatFor(*key))) ? Value(WTF::move(material)) : Value();
 }
 
 // In bits, or -1 if the algorithm takes any.

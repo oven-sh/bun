@@ -58,8 +58,8 @@ const { inspect } = {
 };
 hide(CryptoKey.prototype, INSPECT, inspect);
 
-/** Takes what "describe" returns in C++. */
-const newKey = ([sealed, type, name, isExtractable, usages]) =>
+/** Takes what "describe" returns in C++, and the name of the algorithm. */
+const newKey = ([sealed, type, isExtractable, usages], name) =>
   new CryptoKey(OURS, { sealed, type: TYPES[type], name, isExtractable, usages });
 
 module.exports = { USAGES, namesOfUsages, newKey, stateOf };

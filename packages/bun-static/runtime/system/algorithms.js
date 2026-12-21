@@ -5,6 +5,7 @@ const { USAGES, stateOf } = require("./cryptokey");
 
 /** It is neither shared nor resizable. */
 function bytes(x) {
+  if ($prelude.hasOwnBytes(x)) return x;
   const buffer = ArrayBuffer.isView(x) ? ofView(x, "buffer") : x;
   if (!require("node:util/types").isArrayBuffer(buffer)) return;
   if (!bufferIs(buffer, "resizable") && !bufferIs(buffer, "detached")) return bytesOf(x);

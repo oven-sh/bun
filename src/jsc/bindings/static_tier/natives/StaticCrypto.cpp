@@ -149,11 +149,21 @@ struct RunningCipher {
 };
 using Ciphers = Handles<RunningCipher>;
 
+static ncrypto::Cipher cipherNamed(StringView name)
+{
+    // The search takes as long as a short message.
+    if (name == "aes-256-gcm"_s)
+        return EVP_aes_256_gcm();
+    if (name == "aes-128-gcm"_s)
+        return EVP_aes_128_gcm();
+    return name == "aes-256-cbc"_s ? ncrypto::Cipher(EVP_aes_256_cbc()) : ncrypto::Cipher::FromName(name);
+}
+
 // Its number, or which of "iv" and "key" has a wrong length.
 static Value cipherStart(bool isDecipher, StringView name, Bytes key, Bytes iv, uint32_t tagLength)
 {
     ncrypto::ClearErrorOnReturn clearErrors;
-    auto cipher = ncrypto::Cipher::FromName(name);
+    auto cipher = cipherNamed(name);
     if (!cipher || cipher.isCcmMode() || cipher.isOcbMode() || cipher.isWrapMode() || std::max(key.size(), iv.size()) > INT_MAX)
         return {};
     bool authenticates = cipher.isSupportedAuthenticatedMode();
@@ -191,24 +201,47 @@ static Value cipherAdd(uint64_t id, Bytes data)
     return out;
 }
 
-// The last bytes and the tag. The cipher is gone then.
+// The same without a copy, if as many bytes come out as go in.
+static bool cipherAddInto(uint64_t id, Bytes data, Bytes out)
+{
+    auto& context = Ciphers::get(id)->context;
+    size_t written;
+    if (out.size() == data.size() && EVP_CipherUpdate_ex(context, out.data(), &written, out.size(), data.data(), data.size()))
+        return true;
+    ERR_clear_error();
+    return false;
+}
+
+// As in ciphers.js.
+static unsigned cipherOutput(uint64_t id)
+{
+    enum : unsigned { Blocks,
+        Stream,
+        StreamAndTag };
+    auto* cipher = Ciphers::get(id);
+    if (cipher->tagLength)
+        return cipher->isDecipher ? Stream : StreamAndTag;
+    return cipher->context.getMode() == EVP_CIPH_CTR_MODE ? Stream : Blocks;
+}
+
+// The tag if it makes one, or else the last bytes. The cipher is gone then.
 static Value cipherEnd(uint64_t id)
 {
     ncrypto::ClearErrorOnReturn clearErrors;
     auto [context, isDecipher, tagLength, hasTag] = WTF::move(*Ciphers::get(id));
     Ciphers::remove(id);
     auto failure = [&] { return cryptoFailure(ERR_peek_error(), tagLength ? "Unsupported state or unable to authenticate data" : "Unsupported state"); };
-    Buffer out(EVP_MAX_BLOCK_LENGTH);
+    std::array<uint8_t, EVP_MAX_BLOCK_LENGTH> out;
     size_t written = 0;
-    if ((isDecipher && tagLength && !hasTag) || !EVP_CipherFinal_ex2(context, out.begin(), &written, out.size()))
+    if ((isDecipher && tagLength && !hasTag) || !EVP_CipherFinal_ex2(context, out.data(), &written, out.size()))
         return failure();
-    out.shrink(written);
     if (isDecipher || !tagLength)
-        return List { WTF::move(out), {} };
+        return Buffer(std::span(out).first(written));
+    RELEASE_ASSERT(!written);
     Buffer tag(*tagLength);
     if (!context.getAeadTag(tag.size(), tag.begin()))
         return failure();
-    return List { WTF::move(out), WTF::move(tag) };
+    return tag;
 }
 
 static bool cipherSetPadding(uint64_t id, bool pads)
@@ -328,13 +361,14 @@ enum class Verdict : uint8_t {
     Yes,
     Failure,
 };
+using UUIDBytes = std::array<uint8_t, 16>;
 extern "C" {
 void Bun__StaticTier__hasherNamed(Lent name, const Answer&);
 void Bun__StaticTier__argon2(uint8_t variant, Lent message, Lent nonce, Lent secret, Lent associated, const Argon2Costs&, const Answer&);
 bool Bun__StaticTier__passwordHash(uint8_t algorithm, Lent password, uint32_t cost, uint32_t memoryCost, const Answer&);
 Verdict Bun__StaticTier__passwordVerify(uint8_t algorithm, Lent password, Lent hash, const Answer&);
-void Bun__StaticTier__uuid7(bool hasTime, uint64_t time, Lent entropy, const Answer&);
-void Bun__StaticTier__uuid5(Lent name, Lent space, bool isText, const Answer&);
+void Bun__StaticTier__uuid7(bool hasTime, uint64_t time, const uint8_t entropy[10], UUIDBytes&);
+bool Bun__StaticTier__uuid5(Lent name, Lent space, bool isText, UUIDBytes&);
 void Bun__StaticTier__csrfGenerate(Lent secret, Lent session, uint64_t duration, Lent algorithm, const Answer&);
 Verdict Bun__StaticTier__csrfVerify(Lent secret, Lent session, uint64_t duration, Lent algorithm, Lent token, uint8_t format);
 }
@@ -377,13 +411,34 @@ static Value passwordVerify(uint8_t algorithm, Bytes password, std::string hash)
     return verdict == Verdict::Failure ? Value(List { String::fromUTF8(error.span()) }) : Value(verdict == Verdict::Yes);
 }
 
-// NaN is now.
-static Value uuid7(double time, Bytes entropy)
+// True if there is room for the text, which it writes there.
+static Value textOrBytes(const UUIDBytes& bytes, Bytes text)
 {
-    return answerOf(Bun__StaticTier__uuid7, !std::isnan(time), std::isnan(time) ? 0 : static_cast<uint64_t>(time), Lent(entropy));
+    if (text.size() != 36)
+        return Buffer(std::span(bytes));
+    for (size_t at = 0; uint8_t byte : bytes) {
+        if (at == 8 || at == 13 || at == 18 || at == 23)
+            text[at++] = '-';
+        text[at++] = "0123456789abcdef"[byte >> 4];
+        text[at++] = "0123456789abcdef"[byte & 15];
+    }
+    return true;
 }
 
-static Value uuid5(std::string name, std::string space, bool isText) { return answerOf(Bun__StaticTier__uuid5, name, space, isText); }
+// NaN is now.
+static Value uuid7(double time, Bytes entropy, Bytes text)
+{
+    UUIDBytes bytes {};
+    RELEASE_ASSERT(entropy.size() == 10);
+    Bun__StaticTier__uuid7(!std::isnan(time), std::isnan(time) ? 0 : static_cast<uint64_t>(time), entropy.data(), bytes);
+    return textOrBytes(bytes, text);
+}
+
+static Value uuid5(std::string name, std::string space, bool isText, Bytes text)
+{
+    UUIDBytes bytes {};
+    return Bun__StaticTier__uuid5(name, space, isText, bytes) ? textOrBytes(bytes, text) : Value();
+}
 
 static Value csrfGenerate(std::string secret, std::string session, uint64_t duration, std::string algorithm)
 {
@@ -400,7 +455,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(bytesCopy), STATIC_NATIVE(callNumbered), STATIC_NATIVE(secretsAreEqual), STATIC_NATIVE(randomBytes),
         STATIC_NATIVE(digestNamed), STATIC_NATIVE(digestSize), STATIC_NATIVE(digestStart), STATIC_NATIVE(digestStartWithKey), STATIC_NATIVE(digestAdd), STATIC_NATIVE(digestEnd), STATIC_NATIVE(digestOf),
-        STATIC_NATIVE(cipherStart), STATIC_NATIVE(cipherRelease), STATIC_NATIVE(cipherAdd), STATIC_NATIVE(cipherEnd), STATIC_NATIVE(cipherSetPadding),
+        STATIC_NATIVE(cipherStart), STATIC_NATIVE(cipherRelease), STATIC_NATIVE(cipherAdd), STATIC_NATIVE(cipherAddInto), STATIC_NATIVE(cipherOutput), STATIC_NATIVE(cipherEnd), STATIC_NATIVE(cipherSetPadding),
         STATIC_NATIVE(cipherSetTag), STATIC_NATIVE(cipherAddAssociated), STATIC_NATIVE(cipherOffer), STATIC_NATIVE(cipherFacts),
         STATIC_NATIVE(deriveWithPBKDF2), STATIC_NATIVE(deriveWithHKDF), STATIC_NATIVE(scryptAllows), STATIC_NATIVE(deriveWithScrypt), STATIC_NATIVE(deriveWithArgon2),
         STATIC_NATIVE(hasherNamed), STATIC_NATIVE(passwordHash), STATIC_NATIVE(passwordVerify), STATIC_NATIVE(uuid7), STATIC_NATIVE(uuid5),

@@ -3,7 +3,6 @@
 
 const isInput = x => typeof x === "string" || $is(x, "typed");
 const textOrBytes = x => (typeof x === "string" ? x : bytesOf(hostOnly(x)));
-const pool = new Uint8Array(6);
 provide("node:crypto", {
   hash: function hash(name, data, encoding = "hex") {
     const size = ($runtimeOnly(), digestSize(name));
@@ -24,11 +23,7 @@ provide("node:crypto", {
       const result = fallBack(randomInt, undefined, ...args);
       return typeof result === "number" ? result : undefined;
     }
-    for (;;) {
-      const x = $c_bytes_get(randomized(pool), 0, 4, 0) * 65536 + $c_bytes_get(pool, 4, 2, 0);
-      const start = Math.floor(x / range) * range;
-      if (start + range <= 2 ** 48) return least + (x - start);
-    }
+    return least + randomBelow(range);
   },
   pbkdf2Sync: function pbkdf2Sync(password, salt, rounds, size, name) {
     const isOurs =

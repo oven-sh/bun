@@ -85,8 +85,22 @@ const pieceOf = (view, at, size) =>
   hostOnly(engine("new", Uint8Array, hostOnly(view.buffer), numberOnly(view.byteOffset) + at, size));
 const randomized = bytes => ($c_bytes_random(bytes), bytes);
 const newUUID = () => $c_sys_uuid();
+const DRAWN = new Uint8Array(8);
+function randomBelow(end) {
+  for (;;) {
+    const x = $c_bytes_get(randomized(DRAWN), 0, 4, 0) * 65536 + $c_bytes_get(DRAWN, 4, 2, 0);
+    const start = Math.floor(x / end) * end;
+    // The incomplete round at the top would favor the low results.
+    if (start + end <= 2 ** 48) return x - start;
+  }
+}
 function getRandomValues(view) {
-  if ($is(view, "typed") && !(view instanceof Float32Array || view instanceof Float64Array) && view.byteLength <= 65536)
+  if (isBytes(view) && view.length <= 65536) randomized(view);
+  else if (
+    $is(view, "typed") &&
+    !(view instanceof Float32Array || view instanceof Float64Array) &&
+    view.byteLength <= 65536
+  )
     randomized(bytesOf(view));
   else fallBack(crypto.getRandomValues, crypto, view);
   return view;

@@ -62,7 +62,8 @@ function toCryptoKey(state, algorithm, isExtractable, usages) {
 
 class SecretKeyObject extends KeyObject {
   constructor(handle, state = undefined) {
-    super(...(handle === OURS ? [OURS, state] : ["secret", handle]));
+    if (handle === OURS) super(OURS, state);
+    else super("secret", handle);
   }
   export(options) {
     if (options !== undefined && !isRecord(options)) return;
@@ -106,7 +107,11 @@ function halfOfPair(type) {
 }
 const sampleSecret = () => $leaveToEngine("node:crypto.createSecretKey", "");
 const samplePublicKey = () => $leaveToEngine("node:crypto.generateKeyPairSync", "ed25519").publicKey;
-const secretIn = x => (stateOf(x)?.type === "secret" ? stateOf(x).bytes : undefined);
+function secretIn(x) {
+  const state = stateOf(x);
+  if (state?.type === "secret") return state.bytes;
+}
+$prelude.hooks.secretIn = secretIn;
 nativeClass(AsymmetricKeyObject, x => stateOf(x)?.family, samplePublicKey, false);
 nativeClass(KeyObject, stateOf, sampleSecret, false);
 tag(KeyObject.prototype, "KeyObject");
@@ -121,7 +126,8 @@ const newKey = state => state && new CLASSES[state.type](OURS, state);
 const newSecret = bytes => newKey({ type: "secret", bytes, family: undefined });
 /** Takes what "describe" returns in C++. */
 const stateFrom = (described, type) => described && { type, bytes: described[0], family: described[1] };
-const publicHalf = ({ bytes }) => stateFrom($sys.keyPublicHalf(bytes), "public");
+/** As in Bun, it shares the private key, and only its type limits what may be done with it. */
+const publicHalf = ({ bytes, family }) => ({ type: "public", bytes, family });
 
 // JWKs
 

@@ -193,3 +193,39 @@ const peer = crypto.createPublicKey(otherKeys["P-384"]).toCryptoKey(exchange, tr
 const own = keys["P-384"].toCryptoKey(exchange, false, ["deriveBits"]);
 for (const bits of [null, 100, 385])
   await attempt("agree", () => subtle.deriveBits({ name: "ECDH", public: peer }, own, bits));
+
+// Only the last keys stay parsed. The others have to come back the same from each of their forms.
+const earlier = [];
+for (const name of ["HMAC", "ECDSA", "Ed25519", "RSA-PSS", "ML-DSA-44"]) {
+  const algorithm = { name, ...common };
+  const made = await subtle.generateKey(algorithm, true, ["sign", "verify"]);
+  for (const key of name === "HMAC" ? [made] : Object.values(made))
+    for (const format of ["jwk", { secret: "raw", public: "spki", private: "pkcs8" }[key.type]]) {
+      const copy = await subtle.importKey(format, await subtle.exportKey(format, key), algorithm, true, key.usages);
+      const jwk = await subtle.exportKey("jwk", key);
+      const padded = { ...jwk, [name === "HMAC" ? "n" : "k"]: "A".repeat(5000) };
+      earlier.push([
+        JSON.stringify(jwk),
+        key,
+        copy,
+        await subtle.importKey("jwk", padded, algorithm, true, key.usages),
+      ]);
+    }
+}
+const halves = Object.values(keys).map(key => crypto.createPublicKey(key));
+for (let n = 0; n < 100; n++) crypto.generateKeyPairSync("ed25519").publicKey.toCryptoKey("Ed25519", true, []);
+for (const [text, ...both] of earlier)
+  for (const key of both) show(key, JSON.stringify(await subtle.exportKey("jwk", key)) === text);
+
+// A public key that shares a private one does not give it away.
+for (const key of halves) show(key.export({ format: "jwk" }), key.export({ type: "spki", format: "der" }));
+show(halves[0].export({ type: "pkcs1", format: "pem" }));
+
+for (const name of ["md5", "sha256", "sha384"])
+  for (const size of [1, 63, 64, 65, 127, 128, 129])
+    for (const key of [bytes(size), crypto.createSecretKey(bytes(size))])
+      show(crypto.createHmac(name, key).update("a").digest());
+
+const inputs = ["", "abc", "é", "\ud800€", bytes(99), new Float64Array(2), new DataView(new ArrayBuffer(3))];
+const seeds = [undefined, -0, 1, -1, 2 ** 32, 2 ** 50, 0n, -1n, 2n ** 63n, 2n ** 70n + 1n, "1", null, true, {}];
+for (const hash of Object.values(Bun.hash)) for (const input of inputs) show(seeds.map(seed => hash(input, seed)));

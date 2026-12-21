@@ -16,7 +16,13 @@ const PIECE = 2 ** 24;
 const SIZES = [16, 20, 28, 32, 48, 64];
 const KINDS = { __proto__: null, md5: 0, sha1: 1, sha224: 2, sha256: 3, sha384: 4, sha512: 5 };
 
-const kindOf = name => (typeof name === "string" ? (KINDS[name] ?? $sys.digestNamed(name)) : undefined);
+let lastName, lastKind;
+function kindOf(name) {
+  if (typeof name !== "string") return;
+  if (name !== lastName) [lastName, lastKind] = [name, KINDS[name] ?? $sys.digestNamed(name)];
+  return lastKind;
+}
+const sizeOf = kind => (kind < SIZES.length ? SIZES[kind] : $sys.digestSize(kind));
 const newState = kind => (kind < SIZES.length ? $prelude.startDigest(SIZES[kind]) : $sys.digestStart(kind));
 /** This is not for an HMAC. */
 const finish = (state, kind) =>
@@ -164,4 +170,4 @@ function oneShotDigest(algorithm, input, encoding, outputLength, hasOptions) {
   return encoded(finish(state, kind), encoding);
 }
 
-module.exports = { Hash, Hmac, addAccepted, addTo, kindOf, newState, oneShotDigest, resume, secretOf };
+module.exports = { Hash, Hmac, addAccepted, addTo, finish, kindOf, newState, oneShotDigest, resume, secretOf, sizeOf };

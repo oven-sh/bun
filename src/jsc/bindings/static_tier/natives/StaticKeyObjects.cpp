@@ -81,15 +81,20 @@ static ASCIILiteral nameOfType(int id)
 }
 
 // The sealed key and its "asymmetricKeyType". Undefined for one that could not be read back.
-static Value describe(const EVPKeyPointer& key, bool isPrivate)
+// That takes long, so it is not tried with a key that has passed the checks of the parser.
+static Value describe(RefPtr<KeyObjectData> data, bool isPrivate, bool isChecked = true)
 {
+    auto& key = data->asymmetricKey;
     auto type = nameOfType(key.id());
     auto der = type.isNull() ? std::nullopt : WebCore::marshalEVPKey(key.get(), !isPrivate);
     if (!der)
         return {};
     auto sealed = SealedKeys::seal(der->span(), isPrivate);
     OPENSSL_cleanse(der->begin(), der->size());
-    if (!parse(sealed.span()))
+    if (isChecked && isPrivate == !!EVP_PKEY_has_private(key.get())) {
+        ASSERT(parse(sealed.span()));
+        SealedKeys::Parsed<KeyObjectData>::add(sealed.span(), WTF::move(data));
+    } else if (!parse(sealed.span()))
         return {};
     return List { WTF::move(sealed), String(type) };
 }
@@ -113,7 +118,7 @@ static Value keyParse(Bytes data, bool isPrivate, EVPKeyPointer::PKFormatType fo
         return {};
     auto [key, failureMessage] = KeyObject::parse(data, isPrivate ? CryptoKeyType::Private : CryptoKeyType::Public, encodingOf(format, type, hasPassphrase, passphrase));
     if (key)
-        return describe(key.value, isPrivate);
+        return describe(KeyObjectData::create(WTF::move(key.value)), isPrivate);
     if (key.error == EVPKeyPointer::PKParseError::NEED_PASSPHRASE)
         return false;
     return cryptoFailure(key.openssl_error.value_or(0), failureMessage);
@@ -131,12 +136,6 @@ static Value keyWrite(Bytes sealed, bool isPrivate, EVPKeyPointer::PKFormatType 
         return cryptoFailure(written.openssl_error.value_or(0), isPrivate ? "Failed to encode private key" : "Failed to encode public key");
     BUF_MEM* memory = written.value;
     return Buffer(std::span(byteCast<uint8_t>(memory->data), memory->length));
-}
-
-static Value keyPublicHalf(Bytes sealed)
-{
-    ncrypto::ClearErrorOnReturn clearErrors;
-    return describe(keyOf(sealed)->asymmetricKey, false);
 }
 
 static bool keysAreEqual(Bytes first, Bytes second)
@@ -234,7 +233,7 @@ static Value keyOfNumbers(Arguments given)
         key = rsaKeyOf(numbers);
     else
         key = type == "EC"_s ? ecKeyOf(curve, numbers) : octetKeyOf(curve, numbers);
-    return key ? describe(key, given[0].as<bool>()) : Value(false);
+    return key ? describe(KeyObjectData::create(WTF::move(key)), given[0].as<bool>(), type != "RSA"_s) : Value(false);
 }
 
 static bool curveExists(StringView name)
@@ -247,9 +246,9 @@ static bool curveExists(StringView name)
 static Value keyGenerate(StringView type, Argument variant, uint32_t exponent)
 {
     ncrypto::ClearErrorOnReturn clearErrors;
-    auto run = [](auto job) {
+    auto run = [&](auto job) {
         job.runTask(nullptr);
-        return job.m_keyObj.data() ? describe(job.m_keyObj.asymmetricKey(), true) : cryptoFailure(job.err(), "key generation failed");
+        return job.m_keyObj.data() ? describe(job.m_keyObj.data(), true, type != "rsa"_s) : cryptoFailure(job.err(), "key generation failed");
     };
     if (type == "rsa"_s)
         return run(RsaKeyPairJobCtx(RsaKeyVariant::RSA_SSA_PKCS1_v1_5, variant.as<uint32_t>(), exponent, {}));
@@ -400,7 +399,7 @@ static Value ecdhKeyOf(std::string curve, Argument number)
     auto key = EVPKeyPointer::New();
     if (!point.mul(ec.getGroup(), scalar.get()) || !ec.setPublicKey(point) || !key.set(ec))
         return {};
-    return describe(key, true);
+    return describe(KeyObjectData::create(WTF::move(key)), true);
 }
 
 static Value ecdhPoint(Bytes sealed, point_conversion_form_t form)
@@ -435,7 +434,7 @@ static Value ecdhSecret(Bytes sealed, Bytes bytes)
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(keyParse), STATIC_NATIVE(keyWrite), STATIC_NATIVE(keyPublicHalf), STATIC_NATIVE(keysAreEqual),
+    static constexpr Native natives[] = { STATIC_NATIVE(keyParse), STATIC_NATIVE(keyWrite), STATIC_NATIVE(keysAreEqual),
         STATIC_NATIVE(keyDetails), STATIC_NATIVE(keyNumbers), STATIC_NATIVE(keyOfNumbers), STATIC_NATIVE(curveExists), STATIC_NATIVE(keyGenerate), STATIC_NATIVE(keyOffer),
         STATIC_NATIVE(signatureOfData), STATIC_NATIVE(signatureOfDigest), STATIC_NATIVE(signatureOffer), STATIC_NATIVE(rsaTransform),
         STATIC_NATIVE(keysAgree), STATIC_NATIVE(ecdhKeyOf), STATIC_NATIVE(ecdhPoint), STATIC_NATIVE(ecdhConvertPoint), STATIC_NATIVE(ecdhSecret) };

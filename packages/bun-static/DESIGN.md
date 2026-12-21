@@ -700,7 +700,7 @@ What has no proven owner is freed by a generational collector that marks (`stati
 - **Roots are guessed, and the heap is exact.** Any word of the stack, of the runtime's `KEPT_VARIABLES` or of a card of the image may be a reference. The stack may point into a cell, or at an object that is not filled yet.
 - **A wrong guess that lasts is a leak**, since it keeps whatever gets that address. So the compiler says which words of the image are texts, hashes or numbers (`holds` in `image.ts`), and a full collection of over 4 MB skips those (`is_number`). A word that nothing is said of is guessed. Storage that the image or a cache may point at starts out blank, and so do small objects and storage in parts once the heap has 64 MB, up to four times the work of the last full collection (`wipe_run`).
 - **What the build has allocated is never written to for the collector**, and is only traced once the heap has grown large.
-- **The heap may outgrow what is live** by what marking costs: little for strings and buffers, and about as much again for small objects. The program stops for the whole of a collection.
+- **The heap may outgrow what is live** by what marking costs: little for strings and buffers, and about as much again for small objects. The program stops for the whole of a collection, unless a [tour](#tours) has done most of it.
 - **In parts, the clock has a say too.** A program that mostly waits gets half of that room, for at most 0.5% of the elapsed time. One that mostly collects a small heap gets a few megabytes more.
 - **Numbers are read once.** A page of long arrays in which no word looks like a reference is skipped, until it has a card or a new cell.
 - **The bridge and `WeakRef` ask questions of a collection.** `settle` notes what it has reached only once, and `ask` marks without certain arrays first (`static_tier/weak.h`).
@@ -719,7 +719,7 @@ Each live cell is read by exactly one of two paths: a pinned one word by word in
 
 Only the page says whether a cell can go unread, since numbers can spell any header.
 
-A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. So **a full collection of over 4 MB first clears the dead words** of the outermost 256 frames (`stale.h`). So does a smaller one that was asked for, as by `Bun.gc(true)`. `--check` and the inspector do that at every collection.
+A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. So **a full collection of over 4 MB first clears the dead words** of the outermost frames (`stale.h`): 256, and one more for every four pages of the heap. So does a smaller one that was asked for, as by `Bun.gc(true)`. `--check` and the inspector do that at every collection. Any collection of over 4 MB also clears what ended calls have left below its own frame (`wipe_ended_frames`).
 
 - For each call, the back end says which words of the frame and which saved registers may still be read, by a handler too. `stale.ts` packs that into a table. A frame whose return address is not in it is left alone.
 - A word that is read again stays, whatever it holds, so the table need not know what points where.
@@ -763,6 +763,20 @@ A program that reads keys from a terminal has somebody waiting for it, and is th
 With `--check`, nearly all that can move does so between any two jobs, and the old cell is overwritten.
 
 Not built: compressing the pages of objects at rest. Reading one again would need a handler for `SIGSEGV`.
+
+### Tours
+
+A full collection takes about 20 ms for each 100 MB of small objects, which the clients of a server would notice. So in parts, `--with tours` adds a _tour_ (`tour.h`), which marks such a heap ahead of time, in slices of about a millisecond between jobs. The collection then starts out with its marks, and has little more to read than the roots, the weak tables and the waiting frames. It is not the default, since it can raise the peak by about a tenth.
+
+- **It takes about half as long again as marking at once**, so it is only for a program that answers to others: one that has accepted a connection or asked for keys and whose turns are short, or one that often waits (`minds_pauses`).
+- **It needs no barrier of its own.** Young collections go on meanwhile. The tour keeps a copy of the cards that they clear, and forgets the cells that they free. It goes in rounds, each of which reads what has changed during the one before. The last one is not interrupted, and the collection follows at once.
+- **No slice runs amid a job.** Objects may be half made there, and each look at a stack may find a number that keeps garbage. If the program stays in one job, the tour is given up for an ordinary collection, and the next ones do without it.
+- **Storage is read up to its length.** Large storage is read a page at a time, and its owner is asked for the bounds each time. A card of small storage leads to no owner, so references in its spare room are cleared.
+- **Allocation sets the pace.** Slices get longer so that the tour ends before the heap has grown by about 3%. That is only an aim, and a heap that surges gets ordinary collections.
+- **Young collections get shorter too**, with as little as an eighth of the allowance, as long as that is measured to cost under 2% of the elapsed time (`pace_pauses`).
+- **Moving still takes one pause.** A large heap does without the moves that only close holes. While a server has clients, it _naps_ in place of a rest: it gives pages back after a tour, and rests once it has had no events for twenty times that pause.
+
+Collections that trace the build, those for the bridge, and those of a nearly full heap (but for a nap) have no tour. Under `BUN_STATIC_STRESS`, tours begin at random, with tiny slices. `BUN_STATIC_STATS=tours` counts them.
 
 ### Cold strings
 

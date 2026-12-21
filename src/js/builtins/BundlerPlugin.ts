@@ -597,11 +597,15 @@ export function runSetupFunction(
       resolved = result.resolved;
     }
 
-    const asText = (value: unknown) => (typeof value === "string" ? value : "");
+    // The `message` of `new Error("a")`. A getter or a proxy trap could throw, so none is run.
+    const ownMessageOf = (it: unknown) => {
+      const value = $isObject(it) && !$isProxyObject(it) && Object.getOwnPropertyDescriptor(it, "message")?.value;
+      return typeof value === "string" ? value : "";
+    };
     const complete = (message: string | object) => ({
       id: "",
       pluginName: "",
-      text: asText((message as Partial<Error> | null)?.message),
+      text: ownMessageOf(message),
       location: null,
       notes: [],
       detail: undefined,

@@ -1,6 +1,7 @@
 /** Upstream WebKit without a clone: a repository in the build cache that has only the commits and files asked for. */
 
 import { spawnSync } from "node:child_process";
+import { hash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -93,6 +94,7 @@ export const recordPath = `${jscTreePath}/upstream.json`;
 export const readRecord = (): UpstreamRecord => JSON.parse(readFileSync(join(repo, recordPath), "utf8"));
 
 export const upstream = join(sharedCacheDir(repo), "webkit-upstream");
+const upstreamUrl = process.env.BUN_WEBKIT_REMOTE || "https://github.com/WebKit/WebKit";
 let isConfigured = false;
 
 function configureUpstream(): void {
@@ -105,7 +107,7 @@ function configureUpstream(): void {
     git(upstream, ["config", "maintenance.auto", "false"]);
     writeFileSync(attributes, "* -text\n");
   }
-  git(upstream, ["config", "remote.origin.url", process.env.BUN_WEBKIT_REMOTE || "https://github.com/WebKit/WebKit"]);
+  git(upstream, ["config", "remote.origin.url", upstreamUrl]);
 }
 
 /** Fetches a commit, branch or tag, with its history back to the time `since`. git fetches a file when it reads it. */
@@ -121,7 +123,33 @@ export function fetchUpstream(name: string, since?: number): string {
   return fetched();
 }
 
-export const upstreamTests = (commit: string) => filesOf(upstream, fetchUpstream(commit), isTest);
+/** GitHub also serves, by its id, a commit that only a fork has. */
+function requireOnMain(commit: string): void {
+  // Commits alone, so not in `upstream`, whose commits must have their trees.
+  const history = `${upstream}-main-${hash("sha256", upstreamUrl).slice(0, 8)}`;
+  mkdirSync(history, { recursive: true });
+  git(history, ["init", "-q"]);
+  const isOnMain = () => git(history, ["rev-list", "--all"]).split("\n").includes(commit);
+  if (isOnMain()) return;
+  git(history, ["config", "maintenance.auto", "false"]);
+  git(history, ["config", "remote.origin.url", upstreamUrl]);
+  // The last is git's number for all of it.
+  for (const depth of [2_000, 20_000, 2 ** 31 - 1]) {
+    const commits = ["--no-tags", "--filter=tree:0", `--depth=${depth}`];
+    git(history, ["fetch", "-q", ...commits, "origin", "+refs/heads/main:refs/fetched/main"], { retries: 2 });
+    if (isOnMain()) return;
+  }
+  fail(`${commit} is not on upstream's main ($BUN_WEBKIT_REMOTE's, if set), so ${recordPath} cannot name it.`);
+}
+
+/** They are run, and no diff here shows them. */
+export function upstreamTests(commit: string): Files {
+  if (!/^[0-9a-f]{40}$/.test(commit) || fetchUpstream(commit) !== commit) {
+    fail(`${commit} is not the full id of a commit.`);
+  }
+  requireOnMain(commit);
+  return filesOf(upstream, commit, isTest);
+}
 
 /** `ours` and the rest of the tests. */
 export function withUpstreamTests(ours: Files, { commit, deletedTests }: UpstreamRecord): Files {

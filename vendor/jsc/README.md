@@ -5,7 +5,7 @@ The part of [WebKit](https://github.com/WebKit/WebKit) that Bun is built from, w
 - `Source/` and `icu/` are the engine.
 - `JSTests/`, `LayoutTests/` and `Tools/` have **only the files that differ from upstream's**. They are not part of the engine's hash.
 
-The commands below need no clone of upstream. They fetch what they read (70 MB for the tests) into `webkit-upstream` in the build cache, from `$BUN_WEBKIT_REMOTE` if it is set.
+The commands below need no clone of upstream. They fetch what they read (70 MB for the tests) into `webkit-upstream` in the build cache, from `$BUN_WEBKIT_REMOTE` if it is set. The commit in `upstream.json`, and one given to `jsc:merge` or `--upstream`, must be on that remote's `main`. `jsc:apply` takes any commit, a fork's too: read what it stages.
 
 ## Tests
 

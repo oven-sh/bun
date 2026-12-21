@@ -85,7 +85,7 @@ async function repositories(edits: Edits = {}, deletedTests: string[] = []) {
   write(bun, { "scripts/build/deps/webkit.base": `${first}\n` });
   await commit(vendor, { ...engine, ...edits, ...deleting(deletedTests) });
   return {
-    ...{ bun, webkit, vendor, first, git, commit, deleting },
+    ...{ bun, webkit, vendor, first, env, git, commit, deleting },
     // With GIT_DIR, as under `git rebase -x`.
     jsc: (...args: string[]) => run(bun, [bunExe(), join(scripts, "jsc.ts"), ...args], { GIT_DIR: join(bun, ".git") }),
     jscTest: (...args: string[]) => run(bun, [bunExe(), join(scripts, "jsc-test.ts"), "--no-build", ...args]),
@@ -303,6 +303,45 @@ test.concurrent(
     const release = `autobuild-${await r.commit(r.webkit, { [vm]: text("merged") })}`;
     expect(await r.jsc("import", r.webkit, release)).toMatchObject(succeeded);
     expect(pinned()).toBe(pin(release));
+  },
+  timeout,
+);
+
+// jsc:test needs sh.
+test.concurrent.skipIf(isWindows).each(["commit", "tree", "name"] as const)(
+  "tests are not taken from a %s that upstream's main does not have",
+  async kind => {
+    using r = await repositories();
+    await r.git(r.webkit, "checkout", "-b", "topic");
+    const commit = await r.commit(r.webkit, { "JSTests/a.js": "a fork's\n" });
+    const id = { commit, tree: await r.git(r.webkit, "rev-parse", "HEAD^{tree}"), name: "topic" }[kind];
+    // This also leaves the first commit in the cache as checked.
+    expect(await r.jsc("merge", commit)).toMatchObject(failed(`${commit} is not on upstream's main`));
+    expect(await r.git(r.bun, "status", "--porcelain")).toBe("");
+
+    const tests = join(r.bun, "build/jsc-tests");
+    write(tests, { "build.json": JSON.stringify({ buildDir: "build" }) });
+    write(r.vendor, { "upstream.json": JSON.stringify({ commit: id, deletedTests: [] }) });
+    const reason = kind === "commit" ? "is not on upstream's main" : "is not the full id of a commit";
+    expect(await r.jscTest("--suite=testb3")).toMatchObject(failed(`${id} ${reason}`));
+    expect(read(tests)).toEqual({});
+  },
+  timeout,
+);
+
+test.concurrent(
+  "a commit on another remote's main is checked again",
+  async () => {
+    using r = await repositories();
+    const commit = await r.commit(r.webkit, { [vm]: text("a fork's") });
+    await r.git(r.webkit, "clone", "--bare", ".", "../fork");
+    await r.git(r.webkit, "reset", "--hard", r.first);
+
+    r.env.BUN_WEBKIT_REMOTE = pathToFileURL(join(r.webkit, "../fork")).href;
+    expect(await r.jsc("merge", commit)).toMatchObject(succeeded);
+    await r.git(r.bun, "reset", "--merge");
+    r.env.BUN_WEBKIT_REMOTE = pathToFileURL(r.webkit).href;
+    expect(await r.jsc("merge", commit)).toMatchObject(failed(`${commit} is not on upstream's main`));
   },
   timeout,
 );

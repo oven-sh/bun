@@ -22,7 +22,7 @@ import {
   withUpstreamTests,
 } from "./jsc-upstream.ts";
 
-const usage = `usage: bun run jsc:merge <commit>             merge upstream WebKit up to a commit (its full id) or branch
+const usage = `usage: bun run jsc:merge <commit>             merge upstream WebKit up to a commit of main (its full id), or main
        bun run jsc:apply <commit>             cherry-pick a commit of upstream WebKit (its full id)
        bun run jsc:apply <clone> <commits>    cherry-pick <commit> or <from>..<to> of a clone of WebKit
        bun run jsc:patch <commits>            print <commit> or <from>..<to> of this repository as a patch for WebKit

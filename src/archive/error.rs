@@ -54,6 +54,9 @@ pub enum Failure {
         "The selected files of the archive hold more than the {0} bytes that maxExtractedSize allows"
     )]
     ContentsTooLarge(u64),
+    /// Without Zip64, the header of a file of 4 GiB or more has only a part of its size, which is then all that the limit of the caller was asked for.
+    #[error("{0}, and maxExtractedSize allows no more than that")]
+    LongerThanHeader(Box<bun_zip::Error>),
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
 }

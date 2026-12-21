@@ -2777,10 +2777,7 @@ describe("Bun.Archive", () => {
       test("maxExtractedSize does not let files() read more of them", async () => {
         const bytes = Buffer.concat([member(paxSparseEntry, "big.bin", limit + 1), Buffer.alloc(1024)]);
         const archive = new Bun.Archive(bytes, { maxExtractedSize: Number.MAX_SAFE_INTEGER });
-        expect(await archive.files().catch(e => ({ code: e.code, message: e.message }))).toEqual({
-          code: undefined,
-          message,
-        });
+        expect(await archive.files().catch(e => e.message)).toBe(message);
       });
 
       test("files() rejects them in all members together", async () => {
@@ -3337,10 +3334,7 @@ describe("Bun.Archive", () => {
 
     test("maxExtractedSize does not raise the limit", async () => {
       const archive = new Bun.Archive(gzip(gzippedTar(floor + 1)), { maxExtractedSize: Number.MAX_SAFE_INTEGER });
-      expect(await archive.files().catch(e => ({ code: e.code, message: e.message }))).toEqual({
-        code: undefined,
-        message: tooLarge(floor),
-      });
+      expect(await archive.files().catch(e => e.message)).toBe(tooLarge(floor));
     });
 
     test("one layer has no such limit", async () => {

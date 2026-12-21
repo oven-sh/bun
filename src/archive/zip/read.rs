@@ -95,6 +95,8 @@ struct Target {
     /// In `Extraction::lanes`, of which a directory has a few.
     lane: u8,
     is_left_out: bool,
+    /// Its header could be short of its size by [`Contents::size_step`], and a limit of the caller holds it to the header.
+    is_held_to_header: bool,
 }
 
 impl Target {
@@ -106,6 +108,7 @@ impl Target {
             modified: None,
             lane: 0,
             is_left_out: false,
+            is_held_to_header: false,
         }
     }
 
@@ -483,7 +486,7 @@ fn choose(
     settle_shared_paths(archive, claims, &mut is_picked, encoding)?;
 
     let limit = most_contents_of(input.size());
-    let (mut chosen, mut decompressed) = (Vec::new(), 0u64);
+    let mut chosen = Vec::new();
     chosen.try_reserve_exact(picked.len())?;
     for (index, with) in picked {
         let Some(entry) = archive.entry(index).filter(|_| is_picked.is_set(index)) else {
@@ -492,9 +495,6 @@ fn choose(
         let (contents, kind) = contents_of(&entry)?;
         if kind != EntryKind::Directory {
             total = total.saturating_add(contents.size);
-        }
-        if kind == EntryKind::File {
-            decompressed = decompressed.saturating_add(contents.size);
         }
         chosen.push(Chosen {
             index,
@@ -507,16 +507,26 @@ fn choose(
     if !(chosen.iter()).all(|it| matches!(it.contents.method, method::STORE | method::DEFLATE)) {
         chosen.iter_mut().for_each(|it| it.contents.size_step = 0);
     }
-    if let Some(max) = options.max_contents.filter(|max| *max < limit) {
-        // Below the limit, not even DEFLATE keeps to it by itself.
-        chosen.iter_mut().for_each(|it| it.contents.size_step = 0);
-        Budget::new(max).spend(decompressed)?;
-    }
     if total > limit {
         return Err(Problem::ContentsTooLarge(limit).into());
     }
     try_password(archive, input, &chosen, options.password.as_ref())?;
     Ok((chosen, passed_over))
+}
+
+/// Takes what the headers of `files` say from [`ReadOptions::max_contents`], and lets none of them be longer than that. Below [`most_contents_of`], not even DEFLATE keeps to a limit by itself.
+fn hold_to_limit(files: &mut [Chosen], input: View<'_>, options: &ReadOptions<'_>) -> Result<()> {
+    let limit = most_contents_of(input.size());
+    let Some(max) = options.max_contents.filter(|max| *max < limit) else {
+        return Ok(());
+    };
+    let mut budget = Budget::new(max);
+    for file in files.iter_mut().filter(|it| it.kind == EntryKind::File) {
+        budget.spend(file.contents.size)?;
+        file.with.is_held_to_header = file.contents.size_step != 0;
+        file.contents.size_step = 0;
+    }
+    Ok(())
 }
 
 #[optimize(size)]
@@ -603,9 +613,19 @@ impl Queue {
 
     #[optimize(size)]
     fn finish(mut self, archive: &Archive) -> Result<Vec<Chosen>> {
-        match self.failure.get_mut().take() {
-            Some(error) => Err(with_name(error, archive, self.first_failure.into_inner())),
-            None => Ok(self.files),
+        let Some(error) = self.failure.get_mut().take() else {
+            return Ok(self.files);
+        };
+        let index = self.first_failure.into_inner();
+        let mut failed = self.files.iter().filter(|it| it.index == index);
+        match with_name(error, archive, index) {
+            Failure::Zip(error)
+                if matches!(error.problem, Problem::InflatesBeyond(_))
+                    && failed.any(|it| it.with.is_held_to_header) =>
+            {
+                Err(Failure::LongerThanHeader(Box::new(error)))
+            }
+            error => Err(error),
         }
     }
 }
@@ -875,6 +895,7 @@ pub fn extract(
         && (has_links || filter.is_some())
         && !disk.is_empty()
         && follow_symlinks(&mut chosen, &mut others, &paths, &disk, filter)?;
+    hold_to_limit(&mut chosen, input.view(), &options)?;
 
     // Otherwise a directory that is listed behind what it contains would not get its permissions.
     sort_by_key(&mut chosen, |entry| match entry.kind {
@@ -1039,6 +1060,7 @@ pub fn read_files(
     };
     let (mut files, _) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
     files.retain(|it| it.kind == EntryKind::File);
+    hold_to_limit(&mut files, input.view(), &options)?;
     let data = gathered(files.iter().map(|_| OnceLock::new()))?;
     let queue = Queue::new(input, options.password, files)?;
     let helpers = queue.helpers();

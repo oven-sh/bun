@@ -11438,14 +11438,18 @@ declare module "bun" {
    */
   interface ArchiveReadOptions extends ArchiveOptions {
     /**
-     * The most bytes that one call of {@link Archive.files} or {@link Archive.extract} takes out of the archive.
-     * Set it for an archive that you do not trust: a small archive can decompress to a lot of data.
+     * The most bytes of file contents that one call of {@link Archive.files} or {@link Archive.extract} takes out of
+     * the archive. Set it for an archive that you do not trust: a small archive can decompress to a lot of data.
      *
      * It counts the contents of the regular files that the call selects, and the holes of sparse files. Directories,
      * symlinks and empty files do not count. Each call counts from zero.
      *
-     * The `code` of the error is `"ERR_ARCHIVE_TOO_LARGE"`. A zip archive rejects before Bun writes anything.
-     * Of a tarball, Bun does not create the file that goes past the limit, and the files in front of it stay.
+     * The `code` of the error is `"ERR_ARCHIVE_TOO_LARGE"`. Bun goes by the sizes in the headers. For a zip archive,
+     * it adds them up and rejects before it creates a file. Of a tarball, it does not create the file that goes past
+     * the limit, and the files in front of it stay.
+     *
+     * Bun then reads no more of a file than its header says. A file of 4 GiB or more in a zip archive without Zip64
+     * is longer than that, and rejects with the same `code` as Bun reads it.
      *
      * The option can only lower what Bun reads: the limits that Bun has without it stay, with their own errors.
      * It is not the `maxSize` of `ZipFile` in `node:zlib`, which applies to one entry.
@@ -11500,10 +11504,6 @@ declare module "bun" {
      * By default, Bun takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise.
      */
     encoding?: ZipArchiveEncoding | undefined;
-    /** The constructor throws if you set this option for an existing zip archive. */
-    compress?: never;
-    /** Has no effect on an existing zip archive. */
-    level?: never;
   }
 
   /**
@@ -11867,6 +11867,9 @@ declare module "bun" {
      * File contents are loaded into memory, so for large archives consider using `extract()` instead.
      * The promise rejects once the holes read from the archive's sparse files add up to more than 1,024 times
      * the size of the archive. Up to 64 MiB are always read, and never more than 1 GiB.
+     *
+     * With {@link ArchiveReadOptions.maxExtractedSize}, the `code` of the error is `"ERR_ARCHIVE_TOO_LARGE"` when
+     * the selected files hold more than that.
      *
      * @param glob - Optional glob pattern(s) to filter files. Supports the same syntax as {@link Bun.Glob},
      *   including negation patterns (prefixed with `!`). Patterns are matched against paths normalized

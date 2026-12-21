@@ -88,6 +88,10 @@ new Bun.Archive(new Blob([])).extract("out", { maxExtractedSize: 1024 });
 interface NamedOptions extends Bun.ArchiveOptions {
   name: string;
 }
+interface LeveledReadOptions extends Bun.ZipArchiveReadOptions {
+  level?: number;
+}
+new Bun.Archive(new Blob([]), { format: "zip", level: 6, password: "secret" } as LeveledReadOptions);
 new Bun.Archive(files, { name: "a", compress: "gzip" } as NamedOptions);
 
 expectType(Bun.Archive.write("out.zip", files, { format: "zip" })).is<Promise<void>>();

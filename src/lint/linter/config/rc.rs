@@ -349,8 +349,8 @@ impl AddedOverride {
 pub enum Unapplied {
     /// The config leaves the rule's built-in plugin off.
     PluginOff,
-    /// Bun has no such rule. A name is wrong wherever it's written, so every file of the config has these, unless
-    /// something turns the rule off for the file.
+    /// Bun has no such rule. A name is wrong wherever it's written, so every file of the config has these, unless a
+    /// later entry turns the rule off for the file.
     Unknown,
 }
 
@@ -369,6 +369,8 @@ pub struct UnappliedRule {
     pub why: Unapplied,
     /// [`RuleSetting::id`]
     key: Box<[u8]>,
+    /// The position of its entry among the `rules` of all [`AddedOverride`]s, which apply in that order.
+    entry: u32,
 }
 
 impl UnappliedRule {
@@ -389,8 +391,10 @@ impl UnappliedRule {
 #[derive(Clone)]
 pub(crate) enum UnappliedChange {
     Add(UnappliedRule),
-    /// The override turns the rule with this [`RuleSetting::id`] off.
-    Remove(Box<[u8]>),
+    /// The override turns the rule with this [`RuleSetting::id`] off, in the entry at this
+    /// [position](UnappliedRule::entry). That doesn't take back what a later entry says: every file starts with the
+    /// [`Unapplied::Unknown`] rules of all entries.
+    Remove(Box<[u8]>, u32),
     /// One of [`AddedOverride::off_plugins`].
     RemoveAllOf(Box<[u8]>),
 }
@@ -402,7 +406,9 @@ impl UnappliedChange {
                 rules.retain(|it| it.key != rule.key);
                 rules.push(rule.clone());
             }
-            UnappliedChange::Remove(key) => rules.retain(|it| it.key != *key),
+            UnappliedChange::Remove(key, entry) => {
+                rules.retain(|it| it.key != *key || it.entry > *entry);
+            }
             UnappliedChange::RemoveAllOf(prefix) => rules.retain(|it| !it.is_in_wildcard(prefix)),
         }
     }
@@ -414,6 +420,8 @@ struct AddedSource<'a> {
     /// For each of the object's `rules`: the index of its entry in [`AddedOverride::rules`], and whether Bun has no
     /// such rule.
     entries: Vec<(u32, bool)>,
+    /// The [position](UnappliedRule::entry) of the first entry.
+    first_entry: u32,
 }
 
 /// An override that [`Rc::take_overrides`] has yet to apply the plugins to.
@@ -442,6 +450,8 @@ struct Rc<'r, 'l, 'a> {
     added: &'a [(&'a AddedOverride, Json)],
     /// The [`Unapplied::Unknown`] rules of all [`AddedOverride`]s.
     unknown_added: Vec<UnappliedRule>,
+    /// How many `rules` the [`AddedOverride`]s that were read so far have.
+    added_entry_count: u32,
     /// [`Config::oxlintrc_option`]
     options: Vec<(Vec<u8>, Json)>,
     /// The `plugins` of all files, without those of overrides.
@@ -1044,8 +1054,14 @@ impl<'a> Rc<'_, '_, 'a> {
         };
         let (rules, added) = match added {
             Some(from) => {
+                let first_entry = self.added_entry_count;
                 let (rules, entries) = self.added_rules(from)?;
-                (rules, Some(AddedSource { from, entries }))
+                let source = AddedSource {
+                    from,
+                    entries,
+                    first_entry,
+                };
+                (rules, Some(source))
             }
             None => (self.rules(item)?, None),
         };
@@ -1094,8 +1110,10 @@ impl<'a> Rc<'_, '_, 'a> {
                     own_plugin: None,
                     why: Unapplied::Unknown,
                     key: setting.id.clone(),
+                    entry: self.added_entry_count,
                 });
             }
+            self.added_entry_count += 1;
             let is_unknown = unknown.is_some();
             entries.extend(read.iter().map(|_| (at as u32, is_unknown)));
             settings.extend(read);
@@ -1230,11 +1248,14 @@ impl<'a> Rc<'_, '_, 'a> {
                         let entry = entries.next();
                         let written = entry.and_then(|it| added.from.rules.get(it.0 as usize));
                         let is_unknown = entry.is_some_and(|it| it.1);
+                        let position = added.first_entry + entry.map_or(0, |it| it.0);
                         if setting.severity == Severity::Off {
                             if has_unapplied {
-                                changes.push(UnappliedChange::Remove(setting.id.clone()));
+                                let key = setting.id.clone();
+                                changes.push(UnappliedChange::Remove(key, position));
                             }
-                        } else if (is_unknown || !is_on)
+                        } else if !is_on
+                            && !is_unknown
                             && let Some(written) = written
                             && let Some(origin) = written.origin
                         {
@@ -1245,11 +1266,9 @@ impl<'a> Rc<'_, '_, 'a> {
                                 id: written.id[..].into(),
                                 plugin: setting.builtin_plugin,
                                 own_plugin: own.map(|it| it.meta.plugin),
-                                why: match is_unknown {
-                                    true => Unapplied::Unknown,
-                                    false => Unapplied::PluginOff,
-                                },
+                                why: Unapplied::PluginOff,
                                 key: setting.id.clone(),
+                                entry: position,
                             }));
                         }
                         is_on
@@ -1516,6 +1535,7 @@ impl Config {
             overrides: Vec::new(),
             added: &added,
             unknown_added: Vec::new(),
+            added_entry_count: 0,
             options: Vec::new(),
             file_plugins: Vec::new(),
             override_rules: Vec::new(),

@@ -3092,6 +3092,28 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
     });
   });
 
+  test("`off` doesn't take back what a later entry says about a name that isn't a rule", async () => {
+    const typo = "unicorn/no-such-rule";
+    const override = (files: string, setting: string) =>
+      `[[lint.overrides]]\nfiles = ["${files}"]\nrules = { "${typo}" = "${setting}" }\n`;
+    const tree = { "a.js": "debugger;\n", ".oxlintrc.json": "{}" };
+    const isOff = `warn: Unknown rule "${typo}" is turned off in the oxlint config\n  It has no effect. Fix the name or remove it.`;
+    const off = `[lint.rules]\n"${typo}" = "off"\n`;
+    // No linted file matches the override.
+    expect(await run({ ...tree, "bunfig.toml": off + override("*.spec.ts", "error") }, ["a.js"])).toEqual({
+      problems: ["a.js no-debugger warn"],
+      stderr: `${isOff}\n${failed(`1 rule is not supported: ${typo} (bunfig.toml:5:11)`)}`,
+      exitCode: 2,
+    });
+    // An earlier entry is taken back for the files that the `off` is for.
+    const on = `[lint.rules]\n"${typo}" = "error"\n`;
+    expect(await run({ ...tree, "bunfig.toml": on + override("*.js", "off") }, ["a.js"])).toEqual({
+      problems: ["a.js no-debugger warn"],
+      stderr: isOff,
+      exitCode: 0,
+    });
+  });
+
   // Linting a path outside the working directory also builds oxlint's defaults, which have no plugins, to compare.
   test("a config that no file is linted with doesn't fail the run for a rule that the files' config has", async () => {
     const plugin = `export default { meta: { name: "custom" }, rules: { rule: { create: context => ({ DebuggerStatement: node => context.report({ node, message: "no" }) }) } } };\n`;

@@ -98,7 +98,7 @@ class Range {
   }
   #resolveSize() {
     const { store } = this;
-    if (store.kind === undefined) store.measure();
+    if (store.kind === undefined || (store.kind === REGULAR && this.size === UNKNOWN)) store.measure();
     if (store.kind === undefined) this.size = 0;
     else if (store.size !== UNKNOWN) this.size = store.size - (this.from = Math.min(store.size, this.from));
   }
@@ -118,8 +118,7 @@ class Range {
   }
   exists() {
     const { store } = this;
-    if (this.size === UNKNOWN) this.#resolveSize();
-    else if (store.kind === undefined) store.measure();
+    if (store.kind === undefined) store.measure();
     return store.kind === REGULAR || store.kind === FIFO;
   }
   /** A promise of what the function makes of the bytes, which are its own. */

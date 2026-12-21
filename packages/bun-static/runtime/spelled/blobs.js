@@ -18,13 +18,13 @@ function newFile(path) {
 const fileIn = blob => ($is(blob, "object") && !$is(blob, "host") ? blob.$$file : undefined);
 /** 0 if there is none. */
 const kindOfPath = path => ($c_sys_status(-1, path, 1) ? 0 : kindOfLastFile());
-/** As in Bun, a file keeps the size that it first had, and goes on existing. */
-function examine(file) {
+/** As in Bun, a file keeps the size that it had when that was first asked for, and goes on existing. */
+function examine(file, isForSize) {
   "use shared";
-  if (file.$$wasFile && file.$$fileSize !== undefined) return FILE_KINDS.isFile;
+  if ((isForSize ? file.$$fileSize : file.$$seenSize) !== undefined) return FILE_KINDS.isFile;
   const kind = kindOfPath(textOnly(file.$$file));
-  if (kind === FILE_KINDS.isFile) file.$$wasFile = true;
-  if (kind === FILE_KINDS.isFile || !kind) file.$$fileSize ??= kind && $c_sys_status_field(SIZE_FIELD);
+  if (kind === FILE_KINDS.isFile) file.$$seenSize = $c_sys_status_field(SIZE_FIELD);
+  if (isForSize && (kind === FILE_KINDS.isFile || !kind)) file.$$fileSize = file.$$seenSize ?? 0;
   return kind;
 }
 function readInput() {
@@ -94,14 +94,14 @@ if (__mixed) {
       const file = ($runtimeOnly(), fileIn(this));
       if (typeof file !== "string" || !isPlainPath(file))
         return followInEngine(newPromise(), hostOnly(onBytes(exists, this)), x => !!x, false);
-      const kind = examine(this);
+      const kind = examine(this, false);
       return Promise.resolve(kind === FILE_KINDS.isFile || kind === FILE_KINDS.isFIFO);
     },
   });
   addMembers("Blob.prototype", {
     get size() {
       const file = ($runtimeOnly(), fileIn(this));
-      const size = isPlainPath(file) && !$is(this, "host") ? (examine(this), this.$$fileSize) : undefined;
+      const size = isPlainPath(file) && !$is(this, "host") ? (examine(this, true), this.$$fileSize) : undefined;
       return numberOnly(size ?? onBytes(Reflect.get, undefined, Blob.prototype, "size", this));
     },
   });

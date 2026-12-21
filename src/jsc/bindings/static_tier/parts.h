@@ -1196,6 +1196,8 @@ OUTLINE V note_descent(V v, V f) {
   V answer = has_above(v, look(f, REALM->prototype_key));
   R ancestor = ancestor_of(v);
   if (!ancestor || is_framed(ancestor) || is_framed(f) || shape_find(shape_of(V_P(f)), REALM->bound_key) >= 0) return answer;
+  // A store to a property without attributes may go unnoticed. An arrow function can be given such a prototype.
+  if (!own_flags(V_P(f), REALM->prototype_key)) return answer;
   // Some programs make classes all the time.
   static u32 watches_left = 1024;
   for (R first : { ancestor == 2 ? 0 : ancestor, (R)f })

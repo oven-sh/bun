@@ -182,6 +182,15 @@ trial(
   () => assign(constructors, 0, () => {}),
 );
 
+const arrow = Object.assign(() => {}, { prototype: Parent.prototype });
+trial(
+  "instanceof of a function whose prototype has no attributes",
+  () => values.map(value => +(value instanceof arrow)).join(""),
+  () => assign(arrow, "prototype", Array.prototype),
+  () => unseen(Object.assign)(arrow, { prototype: Map.prototype }),
+  () => unseen(Reflect.set)(arrow, "prototype", Parent.prototype),
+);
+
 function Returning(value) {
   this.count = arguments.length;
   this.isNew = new.target === Returning;

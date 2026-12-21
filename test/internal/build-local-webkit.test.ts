@@ -1133,11 +1133,16 @@ describe("scripts/prefetch-deps.ts", () => {
   const usage = "Usage: bun scripts/prefetch-deps.ts <prefetchDir> [--webkit=prebuilt|local]\n";
 
   test("--webkit=local downloads what the default does, less WebKit, which the build reads from the checkout", () => {
-    const list = (webkit: "prebuilt" | "local") =>
-      prefetchItems(
-        { os: "linux", arch: "x64", linuxSysroot: "/fake/linux-sysroot", buildType: "Release", ci: true, webkit },
-        mockToolchain(),
-      ).items;
+    // A glibc x64 base with a stubbed sysroot is one that every host resolves. Without `abi`, an Alpine host takes musl.
+    const base: PartialConfig = {
+      os: "linux",
+      arch: "x64",
+      abi: "gnu",
+      linuxSysroot: "/fake/linux-sysroot",
+      buildType: "Release",
+      ci: true,
+    };
+    const list = (webkit: "prebuilt" | "local") => prefetchItems({ ...base, webkit }, mockToolchain()).items;
     const isWebKit = (item: PrefetchItem) => /webkit/i.test(item.url);
 
     const prebuilt = list("prebuilt");

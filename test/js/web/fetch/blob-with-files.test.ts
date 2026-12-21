@@ -3,12 +3,15 @@ import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import {
   appendFileSync,
+  closeSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   truncateSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
@@ -258,6 +261,35 @@ describe("a Blob with a Bun.file() in it", () => {
       );
       expect(codes).toEqual(read.map(() => code));
       expect(readFileSync(kept, "utf8")).toBe("kept");
+    },
+  );
+
+  // Each writes the file and returns what closes it.
+  const writers: Record<string, (path: string) => Promise<() => unknown>> = {
+    "node:fs": async path => {
+      const fd = openSync(path, "w");
+      writeSync(fd, digits);
+      return () => closeSync(fd);
+    },
+    "writer()": async path => {
+      const writer = Bun.file(path).writer();
+      writer.write(digits);
+      await writer.flush();
+      return () => writer.end();
+    },
+  };
+  it.concurrent.each(Object.entries(writers))(
+    "can be read if the file was still open for writing when it was made, and is closed since: %s",
+    async (_, write) => {
+      using dir = tempDir("blob-of-an-open-file", {});
+      const path = join(String(dir), "source");
+      const close = await write(path);
+      const blob = new Blob(["front ", Bun.file(path), " more"]);
+      // A time that is only set when the file is closed would be another one.
+      await Bun.sleep(50);
+      expect(await blob.text()).toBe(`front ${digits} more`);
+      await close();
+      expect(await blob.text()).toBe(`front ${digits} more`);
     },
   );
 

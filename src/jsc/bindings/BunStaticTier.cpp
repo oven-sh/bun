@@ -274,7 +274,7 @@ template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
     decltype(target) volatile address = target;
     return address;
 }
-#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(peek_member)
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(has_likeness) X(peek_member)
 static constexpr struct CheckedEntries {
 #define X(name) decltype(&Checked::name) name = Checked::name;
     RUNTIME_ENTRIES(X)
@@ -450,6 +450,11 @@ extern "C" void Bun__StaticTier__addFrames(JSC::JSObject* error, WTF::String* st
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject* wrapper, JSC::EncodedJSValue key, JSC::EncodedJSValue receiver)
 {
     return JSC::JSValue::encode(optionOf(wrapper, JSC::JSValue::decode(key), JSC::JSValue::decode(receiver)));
+}
+
+extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue value)
+{
+    return likenessOf && OF_RUNTIME(has_likeness)(JSC::asObject(JSC::JSValue::decode(value)));
 }
 
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue value)
@@ -633,6 +638,7 @@ extern "C" const char* Bun__StaticTier__newOrderFile() { return nullptr; }
 extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject*) { return nullptr; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value) { return value; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
+extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms() {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }

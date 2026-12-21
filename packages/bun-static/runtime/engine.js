@@ -259,6 +259,12 @@ function bridge(roots, units, open) {
   const { getTime, setTime } = Date.prototype;
   const { transfer } = ArrayBuffer.prototype;
   const isDetached = o => isArrayBuffer(o) && Reflect.get(ArrayBuffer.prototype, "detached", o);
+  /** What stands for the program's process.env, and a function that returns the object that has its variables. */
+  let environment, currentVariables;
+  function newEnvironment(variables, handler) {
+    currentVariables ??= () => variables;
+    return (environment = binding.noteEnvironment(new Proxy(variables, handler)));
+  }
   /** Makes or renews what stands for a static object of a kind that a plain wrapper will not do for. */
   function copy(kind, o, id, a, b, c, d) {
     switch (kind) {
@@ -292,7 +298,7 @@ function bridge(roots, units, open) {
         }
         return (times.set((o ??= new URLSearchParams(a)), a), o);
     }
-    if (kind === "proxy") return new Proxy(a, b);
+    if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
@@ -943,7 +949,7 @@ function bridge(roots, units, open) {
   }
   function likenessOf(o) {
     if (binding.turns() !== lastTurn) epoch++;
-    const copy = renewed(o);
+    const copy = renewed(o && o === environment ? currentVariables() : o);
     return ((lastTurn = binding.turns()), copy);
   }
   /** For Bun's native code, which tells a missing option from an undefined one, and takes none from Object.prototype. */
@@ -1651,10 +1657,11 @@ function bridge(roots, units, open) {
       },
       /** The first worker that shares the variables replaces their object. */
       sharedEnvironment() {
+        currentVariables = () => (isStatic(process.env) ? env : process.env);
         const forward =
           (_, trap) =>
           (_, ...args) =>
-            Reflect[trap](isStatic(process.env) ? env : process.env, ...args.slice(0, trap === "get" ? 1 : 2));
+            Reflect[trap](currentVariables(), ...args.slice(0, trap === "get" ? 1 : 2));
         return new Proxy({}, new Proxy({}, { get: forward }));
       },
       environment: (name, value) => void (value === undefined ? delete env[name] : (env[name] = value)),

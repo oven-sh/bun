@@ -177,7 +177,8 @@ function sendProxy(o) {
   if (before > 4096) return sendCopy("too deep");
   sentProxies = (before + 1) | 0;
   const handler = o.$$handler;
-  ($c_host_text(handler ? "proxy" : "revoked"), send(o.$$target), send(handler), $c_host_number(Tag.END));
+  ($c_host_text(handler ? "proxy" : "revoked"), send(o.$$target), send(handler));
+  (sendPrimitive(o === environment), $c_host_number(Tag.END));
   if (!before) sentProxies = 0;
 }
 function revokeProxy(proxy) {

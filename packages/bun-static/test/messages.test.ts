@@ -36,6 +36,13 @@ describe.concurrent.skipIf(!hasTier)("messages between threads", () => {
     expect(await run([`${directory}/main`])).toEqual(expected);
   });
 
+  test("may have process.env", async () => {
+    using directory = tempDir("bun-static-messages", {});
+    await build("environment.js", `${directory}/main`);
+    const stdout = "1\nundefined 2 true 2\nDataCloneError\n3\n";
+    expect(await run([`${directory}/main`])).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
   test("do not make the engine collect for the long strings that it only shares", async () => {
     using directory = tempDir("bun-static-messages", {});
     await build("texts.js", `${directory}/main`);

@@ -2308,7 +2308,7 @@ impl JSValue {
     #[inline]
     pub fn is_static_tier_wrapper(self) -> bool {
         unsafe extern "C" {
-            safe fn Bun__StaticTier__isWrapper(this: JSValue) -> bool;
+            safe fn Bun__StaticTier__hasLikeness(this: JSValue) -> bool;
         }
         !self.is_empty()
             && self.is_cell()
@@ -2316,7 +2316,7 @@ impl JSValue {
                 self.js_type(),
                 JSType::ProxyObject | JSType::DerivedArray | JSType::ErrorInstance
             )
-            && Bun__StaticTier__isWrapper(self)
+            && Bun__StaticTier__hasLikeness(self)
     }
     /// For code that reads an object's internals: a shallow copy of an object of the static tier, and any other value itself.
     pub fn likeness(self, global: &JSGlobalObject) -> JsResult<JSValue> {

@@ -57,6 +57,8 @@ struct Bridge {
   JSObject* gift { nullptr };
   // The latest result of a deserializer, which is only compared, and the size of what it was made from.
   struct { const void* object; u64 bytes; } deserialized {};
+  // The program's process.env, which is no proxy in Bun.
+  JSObject* environment { nullptr };
   // See peeking.h.
   V exposed { 0 }, exposed_ids { 0 };
   // Parsers pass the same few long strings over and over. The latest is first.
@@ -166,6 +168,7 @@ static JSObject* handler_of(JSObject* o) {
   JSValue handler = uncheckedDowncast<JSC::ProxyObject>(o)->handler();
   return handler.isObject() && JSC::asObject(handler)->getPrototypeDirect() == PART(Traps) ? JSC::asObject(handler) : nullptr;
 }
+static B has_likeness(JSObject* o) { return handler_of(o) || o == BRIDGE.environment; }
 // Undefined for an object of the engine.
 static JSValue static_id(JSObject* o) {
   JSObject* handler = handler_of(o);
@@ -747,7 +750,7 @@ BINDING(connect) {
   JSC::gcProtect(BRIDGE.array_structure = StaticTierArray::createStructure(vm, realm));
   JSC::gcProtect(BRIDGE.error_structure = StaticTierError::createStructure(vm, realm));
   likenessOf = [](JSObject* o) -> JSValue {
-    if (!handler_of(o)) return o;
+    if (!has_likeness(o)) return o;
     auto scope = DECLARE_THROW_SCOPE(o->vm());
     JSValue likeness = call_part(PART(Likeness), { o });
     // Rust only looks at the result.
@@ -894,6 +897,7 @@ BINDING(store) {
   RETURN_IF_EXCEPTION(scope, {});
   RELEASE_AND_RETURN(scope, JSC::jsBoolean(StaticTierGuard::store(realm, JSC::asObject(ARGUMENT(0)), key, ARGUMENT(2), ARGUMENT(3))));
 }
+BINDING(noteEnvironment) { return JSC::gcProtect(BRIDGE.environment = JSC::asObject(ARGUMENT(0))), ARGUMENT(0); }
 BINDING(revoke) {
   if (auto* proxy = dynamicDowncast<JSC::ProxyObject>(ARGUMENT(0)); proxy && !proxy->isRevoked()) proxy->revoke(realm->vm());
   return ARGUMENT(0);
@@ -976,7 +980,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory)
-  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
+  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
   return binding;
 }

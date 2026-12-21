@@ -725,3 +725,47 @@ it.if(isWindows)("unref() does not let the process exit before the connect has a
   expect(await proc.stdout.text()).toBe("ENOENT\n");
   expect(await proc.exited).toBe(0);
 });
+
+// On Windows, the second write waits until the first one is reported, and the program exits before that.
+describe.each(["node:net", "node:tls"] as const)("a %s client that exits at 'close'", module => {
+  it("has sent all that it wrote in one turn", async () => {
+    using dir = tempDir("pipe-exit-at-close", {});
+    const path = isWindows ? `\\\\.\\pipe\\test\\${randomUUID()}` : join(String(dir), "s.sock");
+    let connection = Promise.withResolvers<string>();
+    const onConnection = (socket: net.Socket) => {
+      let text = "";
+      socket.on("data", chunk => (text += chunk));
+      // The client may be gone before the handshake's last records.
+      socket.on("error", () => {});
+      socket.on("close", () => connection.resolve(text));
+    };
+    await using server = module === "node:tls" ? createServer(tls, onConnection) : net.createServer(onConnection);
+    await once(server.listen(path), "listening");
+
+    const script = `
+      let callbacks = 0;
+      const socket = require(process.env.MODULE).connect({ path: process.env.PIPE_PATH, rejectUnauthorized: false });
+      socket.once(process.env.MODULE === "node:tls" ? "secureConnect" : "connect", () => {
+        socket.write("first ", () => callbacks++);
+        socket.write("second ", () => callbacks++);
+        socket.write("third", () => callbacks++);
+        socket.destroySoon();
+      });
+      socket.on("close", () => {
+        console.log(callbacks, socket.bytesWritten >= "first second third".length);
+        process.exit();
+      });
+    `;
+    for (let i = 0; i < 10; i++) {
+      connection = Promise.withResolvers<string>();
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: { ...bunEnv, MODULE: module, PIPE_PATH: path },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [text, stdout, exitCode] = await Promise.all([connection.promise, proc.stdout.text(), proc.exited]);
+      expect({ text, stdout, exitCode }).toEqual({ text: "first second third", stdout: "3 true\n", exitCode: 0 });
+    }
+  });
+});

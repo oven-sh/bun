@@ -1622,7 +1622,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // `self.config` heap box before `write_ws_handler_slots` roots the 7
         // ws shadows, and each `wrap_handler_slot` call allocates via
         // `with_async_context_if_needed`. Same window as `serve()`; same fix.
-        let _handler_pins = super::protect_handler_shadows(&new_config);
+        let _handler_pins = core::mem::take(&mut new_config.handler_pins);
         self.apply_reload(&mut new_config, global)?;
 
         Ok(this_value)

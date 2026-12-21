@@ -826,6 +826,17 @@ impl WindowsPipeWriter {
         sys::Result::Ok(())
     }
 
+    /// `true` if the write in flight had completed synchronously. Then it is not reported, and the next one can be submitted.
+    fn finish_sync_write(&self) -> sys::Result<bool> {
+        let returned_buffer = self.with_source(WriteSource::finish_sync_write);
+        let Some(buffer) = returned_buffer.transpose()?.flatten() else {
+            return sys::Result::Ok(false);
+        };
+        self.reset_payload(buffer);
+        self.has_inflight_write.set(false);
+        sys::Result::Ok(true)
+    }
+
     /// `true` if the write completed synchronously.
     fn try_submit(&self, payload: Vec<u8>) -> sys::Result<bool> {
         let returned_buffer =
@@ -1557,6 +1568,14 @@ impl WindowsStreamingWriter {
 
     pub fn close(&self, handler: &impl WriteHandler) {
         self.base.close(handler, true);
+    }
+
+    /// For a writer whose owner is about to end it. Queued data waits for the event loop to report the write in front of it, and the program may exit first. If that write completed synchronously, the data is submitted at once. The writer has to be closed on `Err`.
+    pub fn submit_queued_early(&self) -> sys::Result<()> {
+        if self.queued_len() == 0 || !self.base.finish_sync_write()? {
+            return sys::Result::Ok(());
+        }
+        self.submit_outgoing()
     }
 
     /// For an idle writer whose pipe has a reader too, which gets `Eof` once the peer has had time to reply.

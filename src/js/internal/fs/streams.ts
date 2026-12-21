@@ -57,6 +57,8 @@ const kIoDone = Symbol("kIoDone");
 // using `node:fs`, `Bun.file(...).writer()` is used instead.
 const kWriteStreamFastPath = Symbol("kWriteStreamFastPath");
 const kFs = Symbol("kFs");
+// Set for a caller's descriptor 0, the process's stdin: the next file that is opened would get the number 0.
+const kLeavesOpen = Symbol("kLeavesOpen");
 
 const {
   read: fileHandlePrototypeRead,
@@ -201,6 +203,7 @@ function ReadStream(this: FSStream, path, options): void {
     }
     this.fd = fd;
     this[kFs] = customFs || fs;
+    if (fd === 0 && (!customFs || customFs.close === fs.close)) this[kLeavesOpen] = true;
   } else if (typeof fd === "object" && fd instanceof FileHandle) {
     if (options.fs) {
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
@@ -396,7 +399,7 @@ function close(stream, err, cb) {
     return;
   }
 
-  if (stream.fd == null) {
+  if (stream.fd == null || stream[kLeavesOpen]) {
     cb(err);
   } else if (stream.flush) {
     stream[kFs].fsync(stream.fd, flushErr => {
@@ -455,6 +458,7 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
     }
     this.fd = fd;
     this[kFs] = customFs || fs;
+    if (fd === 0 && (!customFs || customFs.close === fs.close)) this[kLeavesOpen] = true;
   } else if (typeof fd === "object" && fd instanceof FileHandle) {
     if (options.fs) {
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");

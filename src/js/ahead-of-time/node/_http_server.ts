@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c40fe71462d66e26e6316b4bc2d9b329e1166f5c1be48c49c08242e49b87e1fb.
+// Written against that file with the SHA-256 5d62bd36ff01a99fdd71b65b818d67cf7775cdeb756f0b564ae734c301a971c1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1541,6 +1541,7 @@ function listenInCluster(
   ipv6Only: boolean,
   fd: number | undefined,
 ) {
+  const frame = AsyncContextFrame.current();
   const listeningId = (server[kClusterPendingBind] = ++server[kClusterListeningId]);
   function query(address: string | null, queryPort: number | null | undefined, addressType: number | null) {
     const flags = ipv6Only ? 1 : 0;
@@ -1554,7 +1555,7 @@ function listenInCluster(
       if (listenOn(kept.handle)) kept.generation = generation;
       return;
     }
-    cluster!._getServer(server, serverQuery, (errno, handle, reply) => {
+    const onReply = (errno: number, handle: any, reply: any) => {
       if (listeningId !== server[kClusterListeningId]) {
         handle?.close();
         return;
@@ -1568,7 +1569,9 @@ function listenInCluster(
         return;
       }
       if (listenOn(handle) && generation >= 0) keepHandleUnderHot(key, generation, handle);
-    });
+    };
+    // The server and its requests get the stores that listen() was called in.
+    cluster!._getServer(server, serverQuery, (...reply) => AsyncContextFrame.run(frame, onReply, undefined, ...reply));
   }
 
   function listenOn(handle: any): boolean {
@@ -2548,6 +2551,7 @@ Server.prototype[kLeaveHttp] = function (
   if (!socket[kHandedOff]) detachFromHttp(socket, req);
   if (!http.leaveHttp(false)) return;
   leftHttp(socket);
+  this[kTrackedConnections].delete(socket);
   socket[kUpgradeStream] = undefined;
   // The response of a 'request' listener keeps the socket and closes with it, as in Node.
   if (res != null) socket.prependListener("close", nativeSocketOnClose);
@@ -2562,7 +2566,11 @@ function onUpgradeBodyData(this: $Node.IncomingMessage, chunk: Buffer | undefine
     if (!socket[kHandedOff]) emitUpgrade(socket, this, undefined);
     return;
   }
-  if (isLast && !socket[kHandedOff]) socket[kUpgradeRequest] = this;
+  if (isLast) {
+    // Before the listener sees the end of the body: from there on, closeAllConnections() leaves the connection open.
+    if (socket[kHandedOff]) (socket.server as $Node.HttpServer)[kTrackedConnections].delete(socket);
+    else socket[kUpgradeRequest] = this;
+  }
   onDataIncomingMessage.$call(this, chunk, isLast, event);
 }
 // `head` is what followed the body, once that has ended.
@@ -2572,8 +2580,9 @@ function emitUpgrade(socket: $Node.HttpServerSocket, req: $Node.IncomingMessage,
   detachFromHttp(socket, req);
   let stream: $Node.Duplex = socket;
   if (head === undefined) {
-    // Node's socketOnEnd stays on the socket until the body has ended.
+    // Node's socketOnEnd stays on the socket until the body has ended, and so do the timeouts and closeAllConnections().
     socket.on("end", socket.end);
+    server[kTrackedConnections].add(socket);
     stream = socket[kUpgradeStream] = new UpgradeStream(socket, req);
     // A `for await` that is left early destroys the request. The rest of the body is dropped, not held back.
     const handle = req[kHandle]!;
@@ -2641,9 +2650,9 @@ function socketOnError(this: $Node.HttpSocket, err: Error) {
 }
 function noopOnError() {}
 function refuseRequest(socket: $Node.HttpSocket, err: Error) {
-  // In the body of an Upgrade request, whose listener may not listen for errors yet.
+  // In the body of an Upgrade request, whose listener may not listen for errors yet. The listener of a pipe throws if there's no other.
   const upgradeStream = socket[kUpgradeStream];
-  if (upgradeStream?.listenerCount("error") === 0) upgradeStream.on("error", noopOnError);
+  if (upgradeStream?.listenerCount("error", noopOnError) === 0) upgradeStream.on("error", noopOnError);
   socketOnError.$call(socket, err);
 }
 
@@ -3757,6 +3766,7 @@ function onConnectionClosed(
   socket.$isPrepared = false;
   if (left !== undefined) {
     // Not closed: the body of an accepted Upgrade request has ended, and the connection is the socket's from here on.
+    tracked.delete(socket);
     socket.removeListener("end", socket.end);
     const req = socket[kUpgradeRequest];
     if (req !== undefined) {

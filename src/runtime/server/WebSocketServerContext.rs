@@ -2,6 +2,7 @@ use core::cell::Cell;
 
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine};
 use bun_core::comptime_string_map::ComptimeStringMap;
+use bun_jsc::js_value::Protected;
 use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_uws as uws;
 use bun_uws_sys::web_socket::WebSockets;
@@ -125,7 +126,12 @@ impl Handler {
         Ok(())
     }
 
-    pub(crate) fn from_js(global_object: &JSGlobalObject, object: JSValue) -> JsResult<Handler> {
+    /// `pins` has to live until something else holds the handlers.
+    pub(crate) fn from_js(
+        global_object: &JSGlobalObject,
+        object: JSValue,
+        pins: &mut Vec<Protected>,
+    ) -> JsResult<Handler> {
         let mut handler = Handler {
             on_open: JSValue::ZERO,
             on_message: JSValue::ZERO,
@@ -164,6 +170,7 @@ impl Handler {
                 // `NewServer::write_ws_handler_slots` so the wrapped fn is
                 // rooted by the wrapper's WriteBarrier slot immediately.
                 *field = value;
+                pins.push(value.protected());
             }
         }
 
@@ -246,9 +253,10 @@ fn deflate_option(
 pub(crate) fn on_create(
     global_object: &JSGlobalObject,
     object: JSValue,
+    pins: &mut Vec<Protected>,
 ) -> JsResult<WebSocketServerContext> {
     // Construct the struct with the handler and explicit defaults up front.
-    let handler = Handler::from_js(global_object, object)?;
+    let handler = Handler::from_js(global_object, object, pins)?;
     let mut server = WebSocketServerContext {
         handler,
         max_payload_length: 1024 * 1024 * 16, // 16MB

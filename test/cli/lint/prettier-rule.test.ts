@@ -459,6 +459,135 @@ describe.concurrent("prettier/prettier", () => {
     ).toEqual(["a.js:1:31: Delete `··` [Error/bun(format)]"]);
   });
 
+  describe("text that moves is one fix", () => {
+    const vitest = 'import { afterEach } from "vitest";\n';
+    const [b, m, up] = ['import { b } from "./b";\n', 'import { m } from "m";\n', 'import { a } from "../a";\n'];
+    const use = "\nafterEach(() => m(a, b));\n";
+    const sorted = `${m}\n${up}${b}`;
+    const fixed = async (text: string, rules: Record<string, string>, configFile = "bunfig.toml") => {
+      const settings = Object.entries(rules).map(([name, setting]) => `"${name}" = "${setting}"\n`);
+      const config: Record<string, string> =
+        configFile === "bunfig.toml"
+          ? { "bunfig.toml": `[fmt]\nsortImports = true\n[lint.rules]\n${settings.join("")}` }
+          : { ".oxfmtrc.json": '{ "sortImports": {} }', [configFile]: JSON.stringify({ plugins: ["vitest"], rules }) };
+      using dir = tempDir("prettier-rule-moves", { ...config, "a.ts": text });
+      await using proc = spawn({
+        cmd: [bunExe(), "lint", "--fix", "a.ts"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return await Bun.file(`${dir}/a.ts`).text();
+    };
+    const format = { "bun/format": "error" };
+    const remove = { "vitest/no-importing-vitest-globals": "error" };
+    const add = { "vitest/prefer-importing-vitest-globals": "error" };
+
+    test("alone", async () => {
+      expect(await fixed(b + m + up + use, format)).toBe(sorted + use);
+      expect(await fixed(up + m + use, format)).toBe(`${m}\n${up}${use}`);
+    });
+
+    test.each([0, 1, 2, 3])("with another rule's fix at import %d", async at => {
+      const imports = [b, m, up].toSpliced(at, 0, vitest);
+      expect(await fixed(imports.join("") + use, { ...format, ...remove })).toBe(sorted + use);
+    });
+
+    test("two imports that change places, with another rule's fix between them", async () => {
+      expect(await fixed(up + vitest + m + use, { ...format, ...remove })).toBe(`${m}\n${up}${use}`);
+    });
+
+    // A statement between them separates the imports that are sorted.
+    test("two moves, with another rule's fix at one of them", async () => {
+      const [first, second] = [up + vitest + m, 'f();\nimport { d } from "./d";\nimport { c } from "c";\n'];
+      expect(await fixed(first + second + use, { ...format, ...remove })).toBe(
+        `${m}\n${up}f();\nimport { c } from "c";\n\nimport { d } from "./d";\n${use}`,
+      );
+    });
+
+    test("behind a byte order mark", async () => {
+      const text = await fixed("\uFEFF" + up + vitest + m + use, { ...format, ...remove });
+      expect(text.replace("\uFEFF", "")).toBe(`${m}\n${up}${use}`);
+    });
+
+    // The two rules undo each other's fix, so this goes on until the last pass.
+    test.each([0, 1, 2, 3])("over several passes, from import %d", async at => {
+      const text = [b, m, up].toSpliced(at, 0, vitest).join("") + use;
+      const imports = (await fixed(text, { ...format, ...remove, ...add })).split("\n").filter(it => / from /.test(it));
+      const others = imports.filter(it => !it.includes("vitest"));
+      expect(others.sort()).toEqual([b, m, up].map(it => it.trimEnd()).sort());
+    });
+
+    // Like oxlint, this runs one pass. Each import is still there once.
+    test.each([0, 1, 2, 3])("in a single pass, from import %d", async at => {
+      const text = [b, m, up].toSpliced(at, 0, vitest).join("") + use;
+      const after = await fixed(text, { ...format, ...remove }, ".oxlintrc.json");
+      const imports = after.split("\n").filter(it => / from /.test(it) && !it.includes("vitest"));
+      expect(imports.sort()).toEqual([b, m, up].map(it => it.trimEnd()).sort());
+    });
+
+    test.each([0, 1, 2])("with a disable comment at import %d", async at => {
+      const off = "// eslint-disable-next-line bun/format\n";
+      const text = [b, m, up].map((it, i) => (i === at ? off + it : it)).join("") + use;
+      const imports = (await fixed(text, format)).split("\n").filter(it => / from /.test(it));
+      expect(imports.sort()).toEqual([b, m, up].map(it => it.trimEnd()).sort());
+    });
+
+    // Comments move code too. For seven of upstream's cases, conformance/expected.txt lists that the fixes differ for this
+    // reason. Here the second place is off, and `two` alone would be another export.
+    test("code that moves behind a comment", async () => {
+      const text = (exported: string) => `const one = 1;\nconst two = 2;\nexport {${exported}};\nf(one);\n`;
+      const comment = "  // eslint-disable-next-line bun/format\n";
+      const after = await fixed(text(`\n  two as three,\n  one as\n${comment}\t\ttwo,\n`), format);
+      // The comment has no use any more, so it's removed too.
+      expect(after).toBe(text(" two as three, one as two "));
+    });
+
+    test("a place that only adds letters has its own fix", async () => {
+      const { reports } = await lint({
+        ".oxfmtrc.json": '{ "jsdoc": true }',
+        "eslint.config.mjs": `export default [{ rules: { "bun/format": "error" } }];`,
+        "a.js": "/** @return {number} the sum */\nfunction f() {\n  return 1  ;\n}\n\nf( );\n",
+      });
+      expect(reports["a.js"]).toEqual([
+        '1:12-1:23 replace [11,22] "s {number} T" Replace `·{number}·t` with `s·{number}·T`',
+        '3:11-3:13 delete [57,59] "" Delete `··`',
+        '6:3-6:4 delete [66,67] "" Delete `·`',
+      ]);
+    });
+
+    test("each place is reported, and the first has the fix", async () => {
+      const { reports } = await lint({
+        ".oxfmtrc.json": '{ "sortImports": {} }',
+        "eslint.config.mjs": `export default [{ rules: { "bun/format": "error" } }];`,
+        "a.js": `${up}${m}f( m, a);\n`,
+      });
+      const fix = 'm } from "m";\n\nimport { a } from "../a';
+      expect(reports["a.js"]).toEqual([
+        `1:10-1:26 replace [9,46] ${JSON.stringify(fix)} Replace \`a·}·from·"../a";\` with \`m·}·from·"m";⏎\``,
+        'Replace `m·}·from·"m` with `a·}·from·"../a`',
+        '3:3-3:4 delete [51,52] "" Delete `·`',
+      ]);
+    });
+
+    test("prettier/prettier", async () => {
+      const files = {
+        ...installed(),
+        ".prettierrc": '{ "plugins": ["prettier-plugin-organize-imports"] }',
+        "node_modules/prettier-plugin-organize-imports/package.json": "{}",
+        "eslint.config.mjs": config([{ rules: { "no-useless-rename": "error" } }]),
+        "a.js": 'import { c as c } from "c";\nimport { b } from "b";\nimport { a } from "a";\n\na(b, c);\n',
+      };
+      const { outputs, stderr } = await lint(files, "--fix-dry-run");
+      expect(outputs["a.js"]).toBe(
+        'import { a } from "a";\nimport { b } from "b";\nimport { c } from "c";\n\na(b, c);\n',
+      );
+      expect(stderr).not.toContain("ran in JavaScript");
+    });
+  });
+
   // A component is linted script by script, under the component's file name. `--fix` once turned this whole script into
   // one comment.
   test("bun/format skips the scripts in a component", async () => {

@@ -1548,6 +1548,61 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     );
   });
 
+  // Some of what comes out of `ring` is written into it again.
+  const ways: Record<string, (stream: ReadableStream) => ReadableStream> = {
+    "tee()": stream => stream,
+    "tee() twice": stream => stream.tee()[0],
+    "pipeThrough()": stream => stream.pipeThrough(new TransformStream()),
+    "pipeThrough() five times": stream => {
+      for (let i = 0; i < 5; i++) stream = stream.pipeThrough(new TransformStream());
+      return stream;
+    },
+    "textStream()": stream => new Response(stream).textStream().pipeThrough(new TextEncoderStream()),
+    "clone()": stream => new Response(stream).clone().body!,
+    "a rewriter": stream => new HTMLRewriter().transform(new Response(stream)).body!,
+  };
+  // A walk back from the second never comes to where it began, only into the ring.
+  const starts = { "a stream from a ring of pipes": "out", "a stream behind one": "out.tee()[0].tee()[0]" };
+  const rings = Object.keys(ways).flatMap(name => Object.entries(starts).map(start => [...start, name]));
+  it.concurrent.each(rings)("%s (%s), by way of %s", async (_, start, name) => {
+    using dir = tempDir("stream-from-a-ring", { "page.html": "the old page" });
+    const script = `
+      let turns = 0;
+      const ring = new TransformStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode("a")); },
+        transform(chunk, controller) {
+          controller.enqueue(chunk);
+          if (++turns === 3) controller.terminate();
+        },
+      });
+      const [loop, out] = ring.readable.tee();
+      (${ways[name]})(loop).pipeTo(ring.writable).catch(() => {});
+      console.log(await Bun.write("page.html", new Response(${start})), await Bun.file("page.html").text());
+      process.exit();
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "4 aaaa\n", stderr: "", exitCode: 0 });
+  });
+
+  it("a stream behind 10,000 tee()", async () => {
+    const tees = (stream: ReadableStream) => {
+      for (let i = 0; i < 10_000; i++) stream = stream.tee()[0];
+      return stream;
+    };
+    await onto(
+      10,
+      path => Bun.write(path, new Response(tees(Bun.file(path).stream()))),
+      page => page,
+    );
+  });
+
   it("another stream is written while somebody still reads the file", async () => {
     await onto(
       3000,

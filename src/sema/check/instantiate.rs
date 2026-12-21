@@ -111,9 +111,9 @@ impl crate::util::Windowed for AliasInstantiationKey {
 pub(super) struct Recent {
     /// The two key numbers, the result and a tag. Initially empty, then a power-of-two number of
     /// entries.
-    slots: Vec<[u32; 4]>,
+    slots: Box<[[u32; 4]]>,
     /// `mark_of` the key in each slot. Most lookups miss, and these stay in the processor's cache when `slots` doesn't.
-    marks: Vec<u8>,
+    marks: Box<[u8]>,
     /// A hash shifted right by this amount is a slot index.
     shift: u32,
     /// Number of entries inserted since the table last grew.
@@ -184,8 +184,8 @@ impl Recent {
     #[cold]
     fn grow(&mut self) {
         let len = (self.slots.len() * 4).max(64);
-        let old = std::mem::replace(&mut self.slots, vec![[0; 4]; len]);
-        self.marks = vec![0; len];
+        let old = std::mem::replace(&mut self.slots, vec![[0; 4]; len].into());
+        self.marks = vec![0; len].into();
         self.shift = 64 - len.trailing_zeros();
         self.added = 0;
         for entry @ [a, b, ..] in old {

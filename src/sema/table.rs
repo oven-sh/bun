@@ -1872,13 +1872,21 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> Dense
         let entry = cell.load(Ordering::Relaxed);
         if entry == 0 {
             cell.store(stamped(raw, number), Ordering::Release);
-        } else if let Some(view) = task.view()
-            && view.may_hide_later(FileId((key >> 32) as u32), stamp_of(entry))
-        {
-            view.store_behind_hidden(cell, raw, number);
-            cell.fetch_or(HAS_ENTRIES_BEHIND, Ordering::Release);
+        } else {
+            store_behind(cell, FileId((key >> 32) as u32), raw, number, task);
         }
         entry == 0
+    }
+}
+
+/// Keeps `raw`, which has lost to the entry in `cell`, if a task may hide that entry. Only commits call it, one at a time.
+#[inline(never)]
+fn store_behind(cell: &AtomicU64, file: FileId, raw: u32, number: u32, task: &Task) {
+    if let Some(view) = task.view()
+        && view.may_hide_later(file, stamp_of(cell.load(Ordering::Relaxed)))
+    {
+        view.store_behind_hidden(cell, raw, number);
+        cell.fetch_or(HAS_ENTRIES_BEHIND, Ordering::Release);
     }
 }
 

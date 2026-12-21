@@ -2664,9 +2664,15 @@ struct Traits {
     summary: TypeSummary,
     /// `class_of_type`
     pool: u8,
-    is_unresolved_name: bool,
+    to_note: Option<ToNote>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ToNote {
+    /// See `Types::is_unresolved_name`.
+    UnresolvedName,
     /// See `Types::creation`.
-    has_creation: bool,
+    Creation,
 }
 
 impl TypeSummary {
@@ -4619,7 +4625,8 @@ impl<'p, 's> Types<'p, 's> {
             let count = order.borrow().len();
             order.borrow_mut().insert(id, count);
         }
-        let (summary, is_unresolved_name) = (traits.summary, traits.is_unresolved_name);
+        let summary = traits.summary;
+        let is_unresolved_name = traits.to_note == Some(ToNote::UnresolvedName);
         match &home {
             Destination::Own { .. } => {
                 let index = self.own.summaries.push(Summary::new(summary));
@@ -4642,7 +4649,7 @@ impl<'p, 's> Types<'p, 's> {
         if let Some(serials) = self.published.serials {
             self.assign_serial(serials, id, reach == Reach::Bound);
         }
-        if traits.has_creation || self.own.notes_every_creation {
+        if traits.to_note == Some(ToNote::Creation) || self.own.notes_every_creation {
             self.note_creation(id);
         }
         (self.new_record(created, id.0), home)
@@ -5227,9 +5234,12 @@ impl<'p, 's> Types<'p, 's> {
                 |member| self.member_flags_and_more(member),
             ),
             pool: class_of_type(data) as u8,
-            is_unresolved_name: matches!(data, TypeData::UnresolvedName { .. }),
-            has_creation: flags.contains(ObjectFlags::HAS_FUNCTION_OR_LITERAL)
-                && data.is_reference_or_type_literal(),
+            to_note: match data {
+                TypeData::UnresolvedName { .. } => Some(ToNote::UnresolvedName),
+                _ => (flags.contains(ObjectFlags::HAS_FUNCTION_OR_LITERAL)
+                    && data.is_reference_or_type_literal())
+                .then_some(ToNote::Creation),
+            },
         }
     }
 

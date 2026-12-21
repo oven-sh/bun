@@ -542,8 +542,8 @@ A key that the program does not mention is a string of the heap, and compares by
 
 - **In a program in parts, objects share shapes with such keys,** as the rows of a table or the records of a JSON file should. A shared shape has a **lasting key**: the one permanent copy of that text.
 - **A step has to be earned,** since anyone may have chosen the keys and a shared shape is never freed. An object gets a shape of its own until the same step has been asked for 32 times. That number doubles with every 16 KB of such shapes and keys, so they stay below half a megabyte, and a step that is really frequent still gets its shape after any flood.
-- **A name that is put together from constants** is compared with what the compiler expects, and replaced by that string of the image (`src/parts/names.ts`).
-- **An instance that loses a key** keeps a shared shape. A private name that no code has takes the place, since the slots of parts must not move.
+- **A name that is put together from constants** is replaced by a string of the image, if its variables are what the compiler expects (`src/parts/names.ts`).
+- **An object that loses a key** keeps a shared shape. A private name that no code has takes the place, since the slots of parts must not move. That step is earned in the same way, and so are those that follow it once they have taken 2 MB.
 - **A `for...in` over inherited keys** borrows a list that is kept by shape and prototype, until one of the prototypes changes (`static_tier/for_in.h`).
 - **A `Map` or `Set` of a few entries** has no index, and hashes nothing. It has six bits of each string, taken from its length and three characters, and only compares those that match.
 
@@ -671,8 +671,10 @@ So does one that mostly computes, although it may then start the engine: with la
 The build infers a program of up to 100 KB to find out. `computes.ts` looks at the loops, the recursion and the listeners outside of packages, and at what they call. At most a tenth as many operations there may be dynamic as are resolved, and none may start a child process.
 If the program needs the library for more than child processes and signals, none may be dynamic, and it may only have a listener if it has nested loops or recursion, since either can mean a trip to the engine for each line, row or request.
 
-A program that could be closed gets the same choice if its plan has a use of the engine outside of packages. There, an operation counts as dynamic if it may be a trip.
-It has more to lose, so any loop counts, and a single function whose nested loops or recursion make no trip keeps it closed. So do `--strict`, `--without parts`, a signature file and a use of `noHeap`.
+A program that could be closed has more to lose, so it only gets the library if `Trips` finds two things outside of packages. Each run seems to make a server or to use another API of the engine, since no condition is in the way.
+And each loop, recursion or repeated callback calls the engine on every turn, other than a `for await` or a loop over the arguments.
+With such a server, a function that is only reached by way of the engine, as a handler is, may also have plain loops and callbacks. Those do not nest, call none of the program's functions or classes, and have no arithmetic but `++` and `--`.
+`--strict`, `--without parts`, a signature file and a use of `noHeap` keep a program closed.
 
 - **The kernel maps 64 KB around each page that is read.** So the image has the variables together, and the symbols too. Behind the other objects come the members of built-ins that only the engine has, and the paths by which that knows them.
 - **Bun's own code and constants are in clusters** for the same reason (`scripts/build/trim/clusters.ts`): what most static programs use, what starts the engine, and so on. That takes a trimmable link, and an order file that names them. Clusters use up cuts of `--trim`, which `group-order.ts` mostly makes up for.

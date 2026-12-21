@@ -935,6 +935,33 @@ describe("css tests", () => {
       ".foo{border:1px solid}",
     );
 
+    // A browser that doesn't know the second value uses the first.
+    for (const property of [
+      "border",
+      "border-top",
+      "border-left",
+      "border-inline",
+      "border-inline-start",
+      "border-block",
+      "border-block-end",
+    ]) {
+      for (const value of ["1px solid oklch(60% .2 20)", "1lh solid red"]) {
+        const css = `.foo { ${property}: 1px solid red; ${property}: ${value}; }`;
+        prefix_test(css, css, { chrome: 90 << 16 });
+        prefix_test(css, `.foo { ${property}: ${value}; }`, { chrome: 120 << 16 });
+      }
+    }
+    prefix_test(
+      ".foo { border: 1px solid red; border-top: 2px solid oklch(60% .2 20); border-bottom: 2px solid oklch(60% .2 20); }",
+      ".foo { border: 1px solid red; border-top: 2px solid oklch(60% .2 20); border-bottom: 2px solid oklch(60% .2 20); }",
+      { chrome: 90 << 16 },
+    );
+    prefix_test(
+      ".foo { border: 1px solid oklch(60% .2 20); border: 1px solid red; }",
+      ".foo { border: 1px solid red; }",
+      { chrome: 90 << 16 },
+    );
+
     prefix_test(
       `
       .foo {

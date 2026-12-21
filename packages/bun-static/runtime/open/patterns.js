@@ -240,6 +240,9 @@ implement(RegExp.prototype, {
       throwTypeError("Cannot supply flags when constructing one RegExp from another.");
     this.$$pattern = isPattern(source) ? source.$$pattern : patternOfText(source, flags);
     const before = this.$$lastIndex;
-    return (startPattern(this), (this.$$lastIndex = before), setLastIndex(this, 0), this);
+    (startPattern(this), (this.$$lastIndex = before));
+    if (exposesObjects && exposedIds.has(this))
+      engine("recompiled", exposedIds.get(this), this.$$pattern.source, this.$$pattern.flags);
+    return (setLastIndex(this, 0), this);
   },
 });

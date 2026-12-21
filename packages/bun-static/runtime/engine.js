@@ -257,6 +257,7 @@ function bridge(roots, units, open) {
     return o;
   }
   const { getTime, setTime } = Date.prototype;
+  const compilePattern = RegExp.prototype.compile;
   const { transfer } = ArrayBuffer.prototype;
   const isDetached = o => isArrayBuffer(o) && Reflect.get(ArrayBuffer.prototype, "detached", o);
   /** What stands for the program's process.env, and a function that returns the object that has its variables. */
@@ -1637,6 +1638,16 @@ function bridge(roots, units, open) {
         reparentings = binding.countReparenting();
         if (typeof copy === "number") copy = wrapperAt(copy);
         if (copy && !isWrapper(copy)) return (reparentCopy(copy, prototype), true);
+      },
+      recompiled(id, source, flags) {
+        const copy = wrapperAt(id);
+        if (!times.has(copy)) return;
+        try {
+          compilePattern.call(copy, source, flags);
+          times.set(copy, 0);
+        } catch {
+          // Its "lastIndex" is read-only, but it has the new pattern.
+        }
       },
       keysOf: (o, mode) =>
         !mode

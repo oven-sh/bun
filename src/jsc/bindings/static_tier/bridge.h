@@ -920,8 +920,16 @@ BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), ARGUMEN
 BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
-// Takes whether wrappers have to stay.
+// Code may tie something to a wrapper, as a weak key or as the private field of a subclass. From then on, each stays as long as its object.
+OUTLINE void note_source(StringView text) {
+  if (BRIDGE.keeps_wrappers) return;
+  if (text.contains("WeakMap"_s) || text.contains("WeakSet"_s) || (text.contains(".#"_s) && text.contains("extends"_s))) BRIDGE.keeps_wrappers = true, hold_all();
+}
+BINDING(watchSources) { return noteSource = note_source, JSC::jsUndefined(); }
+BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
+// Takes whether wrappers have to stay, or the text.
 BINDING(expectCode) {
+  if (ARGUMENT(0).isString()) note_source(ARGUMENT(0).getString(realm));
   if (BRIDGE.runs_code = true; ARGUMENT(0).isTrue() && !std::exchange(BRIDGE.keeps_wrappers, true)) hold_all();
   return JSC::jsUndefined();
 }
@@ -1014,7 +1022,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(wasmMemory) X(watchSources) X(keepsWrappers)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
   return binding;

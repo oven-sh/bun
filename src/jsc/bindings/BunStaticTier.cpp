@@ -179,6 +179,8 @@ static thread_local bool awaitsEngine;
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
+// Only an open program has this.
+static void (*noteSource)(StringView);
 
 // Leaves the caller's registers on its stack, calls `run` below `stack` or else in place, and returns on the stack that `run` names.
 // Calls and returns pair up, so a round trip leaves the processor's prediction of returns intact.
@@ -415,6 +417,12 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject* wrapper, JSC
     return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key))) : 0;
 }
 
+extern "C" void Bun__StaticTier__noteSource(const WTF::String* text, const WTF::String* url)
+{
+    if (likenessOf && noteSource && !url->startsWith("/$bunfs/"_s))
+        noteSource(*text);
+}
+
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
 {
     if (auto value = JSC::JSValue::decode(encoded); likenessOf && value && value.isObject())
@@ -641,6 +649,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::En
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms() {}
+extern "C" void Bun__StaticTier__noteSource(const WTF::String*, const WTF::String*) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }

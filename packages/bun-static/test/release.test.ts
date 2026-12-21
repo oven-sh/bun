@@ -98,13 +98,52 @@ test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
   "a few weak keys of the engine stay during a turn in which its heap grows, %s",
   async flag => {
     using cwd = tempDir("bun-static-release", {
-      "main.mjs": `const text = "/* bun:jsc */ const map = new WeakMap; return key => map.has(key) || !map.set(key, new Array(1e5).fill(1))";
+      "main.mjs": `const text = "/* bun:jsc */ const map = new globalThis['Weak' + 'Map']; return key => map.has(key) || !map.set(key, new Array(1e5).fill(1))";
         const isKnown = new Function(process.argv[9] ?? "", text)();
         const keys = Array.from({ length: 200 }, (_, n) => ({ n }));
         console.log([0, 1].map(() => keys.filter(key => isKnown(key)).length).join());`,
     });
     await build(cwd, "main.mjs", flag);
     expect(await run(cwd, "./main")).toBe("0,200\n");
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
+  "what the engine's code ties to a static object stays as long as that does, %s",
+  async flag => {
+    const keyed = (kind: string) => `Base => {
+      const known = new Weak${kind}();
+      return [(o = new Base()) => ((known.set ?? known.add).call(known, o, [o]), o), o => known.has(o)];
+    }`;
+    const plugins = {
+      "map.cjs": `exports.default = ${keyed("Map")};`,
+      "set.mjs": `export default ${keyed("Set")};`,
+      "text.txt": `/* bun:jsc */ return ${keyed("Map")};`,
+      "fields.mjs": `export default Base => {
+        class Derived extends Base { #value = 1; static has = o => #value in o && o.#value; }
+        return [() => new Derived(), Derived.has];
+      };`,
+    };
+    using cwd = tempDir("bun-static-release", {
+      ...plugins,
+      "main.mjs": `${STATUS}
+        import { createRequire } from "node:module";
+        const path = process.argv[2];
+        const plugin = path.endsWith("txt")
+          ? new Function(readFileSync(path, "utf8"))()
+          : (path.endsWith("cjs") ? createRequire(path)(path) : await import(path)).default;
+        const [make, isKnown] = plugin(class {});
+        const kept = Array.from({ length: 5000 }, () => make());
+        await new Promise(resolve => setImmediate(resolve));
+        const before = megabytes("VmHWM");
+        for (let n = 0; n < 3e4; n++) make().bytes = new Uint8Array(3e4).fill(1);
+        Bun.gc(true);
+        console.log(kept.filter(o => isKnown(o)).length, ${isASAN} || megabytes("VmHWM") - before < 300);`,
+    });
+    await build(cwd, "main.mjs", flag, "--allow-code-from-disk");
+    for (const name in plugins)
+      expect(name + (await run(cwd, "./main", join(`${cwd}`, name)))).toBe(name + "5000 true\n");
   },
   600_000,
 );

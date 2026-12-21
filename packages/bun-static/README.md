@@ -67,7 +67,7 @@ Where the tiers meet:
 - In a closed program, a built-in object other than a function is another key of a `Map` once it has come back from the engine.
 - The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
 - The engine sees the fields of an `EventTarget` or an `Event` as they were when it first got it.
-- A static object that the engine holds only as a weak key is lost there after the turn, unless a program that is not closed passed it to the weak collection or to `util.aborted` itself.
+- A static object that the engine holds only weakly may be lost there at any collection, and so may the private fields that the engine gives it. That does not happen if a program that is not closed passed it to the weak collection or to `util.aborted` itself, or once it has given the engine a file or a text that spells `WeakMap`, `WeakSet`, or both `extends` and a private member. Text that such code evaluates itself does not count.
 - `instanceof` takes the engine's streams for instances of the compiled classes, but `isPrototypeOf` does not. `url.parse` prints no deprecation warning.
 - The engine hears one job late that a pending static promise has settled. In a closed program, `Promise.resolve` wraps a promise of the engine, and the text of a refusal does not name a function or the class of an object.
 - A host API has the keys that it has in `bun run` once everything is loaded, in another order. Without the system library, `import * as` gives the module itself.

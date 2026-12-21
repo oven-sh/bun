@@ -393,7 +393,7 @@ function bridge(roots, units, open) {
   const ISOLATED = 1;
   let [fullLimit, lastingWeight] = [ALLOWANCE, 0];
   /** Copies the edges among the static objects that only the bridge holds, and leaves their handles to those edges. */
-  function mirror(words, edges, linked, keepsWrappers) {
+  function mirror(words, edges, linked, keepsAll) {
     const [exposed, handles] = words;
     const addresses = 3 + exposed + handles;
     // The first is for all that static code holds itself.
@@ -408,14 +408,14 @@ function bridge(roots, units, open) {
       const isAnchored = n < exposed && address && binding.loosen(id);
       if (address === ISOLATED) continue;
       const isHeld = !address;
-      const o = n < exposed ? (keepsWrappers || !isHeld) && wrapperAt(id) : !isHeld && hostAt(id);
+      const o = n < exposed ? (keepsAll || !isHeld) && wrapperAt(id) : !isHeld && hostAt(id);
       if (!o) continue;
       const node = nodeAt(addresses + n);
       // A long chain of weak entries takes the collector quadratic time.
       const handler = !isHeld && n < exposed && node.length && binding.handlerOf(o);
       if (handler) ((handler.edges = node), linked.push(id));
       else if (!isHeld && node.length) edges.set(o, node);
-      if (keepsWrappers || isAnchored || n >= exposed) node.push(o);
+      if (keepsAll || isAnchored || n >= exposed) node.push(o);
     }
     (edges.set(edges, nodes[0]), nodes.fill(undefined));
     return 64 * words[addresses - 1];
@@ -436,6 +436,8 @@ function bridge(roots, units, open) {
     return 64 * count;
   }
   const { nanoseconds } = Bun;
+  /** Whether a wrapper stays as long as its object. Never in a closed program. */
+  const { keepsWrappers } = binding;
   /** When the program will have run for long enough to pay for the last full or early collection. */
   let paidAt = 0;
   /** How many early ones in a row have freed little. */
@@ -445,7 +447,8 @@ function bridge(roots, units, open) {
     const [edges, linked] = [new WeakMap(), []];
     // A copy, since the original has a weight.
     const words = open && new Int32Array(request(Op.TRACE));
-    const visited = (open ? mirror(words, edges, linked, hasRealms || keepsKeys) : 0) + collect(true, edges, !atOnce);
+    const visited =
+      (open ? mirror(words, edges, linked, keepsKeys || keepsWrappers()) : 0) + collect(true, edges, !atOnce);
     // They may be weak keys, so they stay for the rest of the turn.
     for (let n = 0; keepsKeys && n < words[0]; n++) wrapperAt(words[2 + n]);
     const loose = open ? endTrace(words) : 0;
@@ -466,10 +469,10 @@ function bridge(roots, units, open) {
     const [pagesBefore, before] = [request(Op.SWEEP), weight()];
     // Looking takes a full collection of the static heap. The limit is 0 if the program has asked for one.
     const canWait = !hasHeapGrown && fullLimit > 0;
-    if (open && hasRealms && pauses <= 0 && canWait && before < 2048 * pagesBefore) return 4096 * pagesBefore;
-    const looks = open && hasRealms && pauses-- <= 0;
+    if (keepsWrappers() && pauses <= 0 && canWait && before < 2048 * pagesBefore) return 4096 * pagesBefore;
+    const looks = keepsWrappers() && pauses-- <= 0;
     if (looks) (request(Op.TRACE, true), collect(false));
-    else if (!open || !hasRealms) collect(hasHeapGrown);
+    else if (!keepsWrappers()) collect(hasHeapGrown);
     const pages = request(Op.SWEEP);
     if (looks && weight() > before - (before - lastingWeight) / 4) pauses = 16;
     // A few dozen new objects in the tables may be why the heap has grown.
@@ -501,7 +504,7 @@ function bridge(roots, units, open) {
   function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
     beforeCollection();
     // The heap of the engine may be held by a few light cycles.
-    if (haveSurvivorsGrown && open && !hasRealms && sweepsLittle()) {
+    if (haveSurvivorsGrown && open && !keepsWrappers() && sweepsLittle()) {
       (collectBoth(true, true), (isFullNext = isSweepNext = false));
       return lastingWeight + EARLY_ALLOWANCE;
     }
@@ -509,7 +512,7 @@ function bridge(roots, units, open) {
       ((isSweepNext = false), binding.sweep());
       if (!hasHeapGrown) return lastingWeight + EARLY_ALLOWANCE;
     }
-    const mayBeEarly = open && !hasRealms && sizeOfHeaps < SMALL_HEAPS;
+    const mayBeEarly = open && !keepsWrappers() && sizeOfHeaps < SMALL_HEAPS;
     const start = nanoseconds();
     if (mayBeEarly && !hasHeapGrown && (isFullNext || start > paidAt)) {
       // Without cycles, this is enough.
@@ -1073,7 +1076,7 @@ function bridge(roots, units, open) {
       if (typeof text === "string") {
         // That is how text is kept from the global variables.
         if (tamed.size && /\bwith\s*\(/.test(text)) refuseTaming();
-        (unread.push(text), binding.expectCode(false));
+        (unread.push(text), binding.expectCode(text));
       }
     if (!staticGlobals.size) return void (unread.length > 256 && (unread = unread.slice(-128)));
     for (const text of unread.splice(0))
@@ -1822,6 +1825,7 @@ function bridge(roots, units, open) {
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+  if (open) binding.watchSources();
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();
   if (isWaiting) return new Promise(resolve => (OPERATIONS.endTopLevel = resolve));

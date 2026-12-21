@@ -2168,7 +2168,7 @@ describe("a CommonJS module that import()s itself and throws", () => {
 });
 
 test.concurrent("many names that an ES module stores on `exports` don't take quadratic time", async () => {
-  const count = isDebug || isASAN ? 1_000 : 20_000;
+  const count = isDebug || isASAN ? 1_000 : 40_000;
   const stores = Array.from({ length: count }, (_, i) => `if (c) exports.n${i} = ${i};\n`).join("");
   using dir = tempDir("many-stores-on-exports", {
     "entry.js": `import { a } from "./stores.js"; console.log(a);`,
@@ -2179,11 +2179,13 @@ test.concurrent("many names that an ES module stores on `exports` don't take qua
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
   });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toContain(`var a = "built";`);
-  // Wall-clock time is meaningless on a busy machine. 20,000 took 4 seconds in a release build when it was quadratic.
-  if (!isDebug && !isASAN) expect(Number(proc.resourceUsage()!.cpuTime.total) / 1e6).toBeLessThan(2);
-  expect(exitCode).toBe(0);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toMatchObject({
+    stdout: expect.stringContaining(`var a = "built";`),
+    exitCode: 0,
+  });
+  // Wall-clock time is meaningless on a busy machine. 40,000 took 15 seconds in a release build when it was quadratic.
+  if (!isDebug && !isASAN) expect(Number(proc.resourceUsage()!.cpuTime.total) / 1e6).toBeLessThan(4);
 });

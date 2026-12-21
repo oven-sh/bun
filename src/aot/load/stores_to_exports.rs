@@ -2,7 +2,7 @@
 //! the name becomes one of its exports. `bun build` without `--aot` does not do this.
 
 use bun_sema::atom::{Atom, Interner, known};
-use bun_sema::bind::{Binding, Bound, CommonJsVariable, Parent};
+use bun_sema::bind::{Binding, BindingKind, Bound, CommonJsVariable, Parent};
 use bun_sema::fold::Decisions;
 use bun_sema::hir::{
     BinOp, Chain, Export, ExportId, ExportSpec, ExprId, ExprKind, File, FileBuilder, Flags,
@@ -11,9 +11,10 @@ use bun_sema::hir::{
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
 use bun_sort::SortByNumber;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::load::react_compiler::module_items::finish_file;
-use rustc_hash::{FxHashMap, FxHashSet};
+use core::ops::Range;
 
 /// No name in the text of a file begins with it.
 const VARIABLE_PREFIX: &[u8] = b"%exports:";
@@ -115,10 +116,13 @@ fn find_stored_names(hir: &File<'_>, bound: &Bound<'_>, members: &[Member]) -> V
 /// check, as in `const isCommonJs = () => check`, may guard any store of the file.
 fn guards_uses(hir: &File<'_>, bound: &Bound<'_>, check: ExprId, used_at: &[u32]) -> bool {
     let mut tested = check;
+    let mut left = check;
     let guarded = loop {
         match bound.parent_of_expr(tested) {
             Parent::Expr(parent) => match hir[parent].kind {
-                ExprKind::Unary { .. } | ExprKind::Binary { .. } => tested = parent,
+                ExprKind::Unary { .. } | ExprKind::Binary { .. } => {
+                    left = std::mem::replace(&mut tested, parent);
+                }
                 ExprKind::Cond { test, .. } if test == tested => {
                     break hir[tested].end..hir[parent].end;
                 }
@@ -127,7 +131,7 @@ fn guards_uses(hir: &File<'_>, bound: &Bound<'_>, check: ExprId, used_at: &[u32]
             Parent::Stmt(statement) => {
                 let start = match hir[statement].kind {
                     StmtKind::If { .. } => hir[tested].end,
-                    StmtKind::Expr(_) => hir[check].end,
+                    StmtKind::Expr(_) => hir[left].end,
                     _ => return false,
                 };
                 break start..hir[statement].loc.end;
@@ -135,21 +139,61 @@ fn guards_uses(hir: &File<'_>, bound: &Bound<'_>, check: ExprId, used_at: &[u32]
             _ => return false,
         }
     };
-    let first = used_at.partition_point(|&at| at < guarded.start);
-    used_at.get(first).is_some_and(|at| guarded.contains(at))
+    has_any_in(used_at, guarded)
 }
 
-/// The store is a statement of the file, so nothing guards it.
-fn always_runs(hir: &File<'_>, bound: &Bound<'_>, access: ExprId) -> bool {
+fn has_any_in(sorted: &[u32], range: Range<u32>) -> bool {
+    let first = sorted.partition_point(|&at| at < range.start);
+    sorted.get(first).is_some_and(|at| range.contains(at))
+}
+
+/// Where the text has a variable of the file, other than an import, or `exports` or `module`. Sorted.
+fn find_own_variables(hir: &File<'_>, bound: &Bound<'_>) -> Vec<u32> {
+    let exprs = (0..hir.exprs.len() as u32).map(ExprId);
+    let idents = exprs.filter(|&it| matches!(hir[it].kind, ExprKind::Ident(_)));
+    let own = idents.filter(|&it| match bound.binding(it) {
+        Binding::Symbol(symbol) => bound.binding_kind(symbol) != BindingKind::Import,
+        Binding::Free => false,
+        Binding::Arguments(_) | Binding::CommonJs(_) => true,
+    });
+    let mut found: Vec<u32> = own.map(|it| hir[it].pos).collect();
+    found.sort_by_u32(|&at| at);
+    found
+}
+
+/// The store runs with the file, if at all, and no `if` around it asks a variable of the file.
+fn is_free_of_checks(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    access: ExprId,
+    own_variables: &[u32],
+) -> bool {
     let mut stored = access;
-    loop {
+    let mut statement = loop {
         match bound.parent_of_expr(stored) {
-            Parent::Expr(parent) if matches!(hir[parent].kind, ExprKind::Assign { .. }) => {
+            Parent::Expr(parent)
+                if matches!(hir[parent].kind, ExprKind::Assign { target, value, .. }
+                    if target == stored || value == stored && stored != access) =>
+            {
                 stored = parent;
             }
-            Parent::Stmt(statement) => {
-                return matches!(hir[statement].kind, StmtKind::Expr(_))
-                    && matches!(bound.parent_of_stmt(statement), Parent::File);
+            Parent::Stmt(statement) if matches!(hir[statement].kind, StmtKind::Expr(_)) => {
+                break statement;
+            }
+            _ => return false,
+        }
+    };
+    loop {
+        match bound.parent_of_stmt(statement) {
+            Parent::File => return true,
+            Parent::Stmt(parent) => {
+                match hir[parent].kind {
+                    StmtKind::Block(_) => {}
+                    StmtKind::If { test, .. }
+                        if !has_any_in(own_variables, hir[parent].start..hir[test].end) => {}
+                    _ => return false,
+                }
+                statement = parent;
             }
             _ => return false,
         }
@@ -247,8 +291,10 @@ pub(crate) fn export_stored_names<'s>(
     };
     if checks.iter().any(may_guard_any_store) {
         // An export made of a store that never runs would hide the one that an `export *` brings.
+        let own_variables = find_own_variables(hir, bound);
         let stores = members.iter();
-        let stores = stores.filter(|member| always_runs(hir, bound, member.access));
+        let stores =
+            stores.filter(|member| is_free_of_checks(hir, bound, member.access, &own_variables));
         let stored: FxHashSet<Atom> = stores.map(|member| member.name).collect();
         names.retain(|name| stored.contains(name));
         if names.is_empty() {
@@ -390,6 +436,22 @@ mod tests {
                 "%exports:c as c, %exports:d as d",
             ),
             (
+                "const is = () => typeof exports === 'object'; if (is()) exports.b = 1; a = exports.b; exports.c = exports.b;",
+                "%exports:c as c",
+            ),
+            (
+                "let is = false; typeof exports === 'object' && module.exports && (is = true); if (is) exports.b = 1;",
+                "",
+            ),
+            (
+                "const is = () => typeof exports === 'object'; if (!imported) { if (process.env.A) {} else exports.b = 1; }",
+                "%exports:b as b",
+            ),
+            (
+                "const is = () => typeof exports === 'object'; if (!imported) { if (is()) exports.b = 1; }",
+                "",
+            ),
+            (
                 "const size = () => typeof module.exports; exports.b = 1;",
                 "%exports:b as b",
             ),
@@ -397,7 +459,7 @@ mod tests {
             ("exports.b = 1; eval(a);", ""),
         ];
         for (text, expected) in rows {
-            let text = format!("export const a = 1; {text}");
+            let text = format!("import imported from 'node:fs'; export const a = 1; {text}");
             assert_eq!(list_exports("main.js", &text, false), expected, "{text}");
         }
     }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::builtins::table::{HostReadContext, STARTUP_MODULES, host_reads};
 use crate::builtins::{BuiltinId, RuntimeModule};
-use crate::compile::testing::{default_settings, with_loaded_test_run};
+use crate::compile::testing::{default_settings, with_loaded_test_run_in};
 use crate::ir::generated::{
     ImportPhase, Module, ModuleRequest, ModuleRequestKind, RequiredName, VariableInitialization,
 };
@@ -18,6 +18,7 @@ use crate::link::testing::{
 use crate::load::EntryPointKind;
 use crate::modules::ModuleFailure;
 use crate::modules::testing::{file_named, with_graph, with_test_run_graph};
+use bun_options_types::aot_options::AotOptions;
 
 const PLUGIN_URL: &str = "https://example.com/plugin.js";
 
@@ -203,7 +204,12 @@ fn link_program_without_bun_modules(files: &[(&str, &str)]) -> Program {
 }
 
 fn link_test_run(files: &[(&str, &str)]) -> Program {
-    with_loaded_test_run(files, &default_settings(), |build, loaded| {
+    link_test_run_in("/project", files, AotOptions::default())
+}
+
+fn link_test_run_in(directory: &str, files: &[(&str, &str)], aot: AotOptions) -> Program {
+    let (directory, settings) = (directory.as_bytes(), default_settings());
+    with_loaded_test_run_in(directory, files, &settings, aot, |build, loaded| {
         let bound = build.bind_modules(loaded);
         assert!(!build.diagnostics.has_errors(), "module binding failed");
         let units = build.check_and_lower(loaded, &bound);
@@ -595,6 +601,25 @@ fn external_record_has_kind_and_referrer() {
         };
         assert_eq!(*record, expected, "{specifier}");
     }
+}
+
+#[test]
+fn page_left_to_loader_is_named_by_its_native_path() {
+    // Below a folder that is named like a drive, the compiler writes a path in another way on every system.
+    let directory = "/c:/project";
+    let main = "import page from './page.html';\nconsole.log(page, import('./page.html'));\n";
+    let files = [("main.test.js", main), ("page.html", "<p></p>")];
+    let leaves_pages_to_loader = AotOptions {
+        runs_tests: true,
+        ..AotOptions::default()
+    };
+    let program = link_test_run_in(directory, &files, leaves_pages_to_loader);
+    let record = record_named(&program, "page.html");
+    assert_eq!(record.kind, ModuleKind::External);
+    let expected = generated::ExternalKind::UncompiledCode;
+    assert_eq!(record.external_kind, expected);
+    let path = program.strings.get(record.path);
+    assert_eq!(bstr::BStr::new(path), "/c:/project/page.html");
 }
 
 #[test]

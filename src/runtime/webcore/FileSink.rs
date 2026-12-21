@@ -3,11 +3,12 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::rc::Rc;
 
+use bun_core::EncodedSlice;
 use bun_io::{
     self, IoEvent, Owner, PollTag, StreamingWriter, WriteHandler, WriteResult, WriteStatus,
 };
-use bun_jsc::JsCell;
-use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::{JSObject, JSString, JsCell};
 use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sys::{self as sys, Fd};
 
@@ -62,8 +63,8 @@ pub(crate) struct FileSink {
     keeps_source_error: Cell<bool>,
     /// Why the source failed.
     source_error: bun_jsc::strong::Optional,
-    /// A write found the other end closed, before anything else failed.
-    reader_closed: Cell<bool>,
+    /// The error of the write that found the other end closed, before anything else failed.
+    reader_closed: Cell<Option<sys::E>>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
     flush_error: Cell<Option<streams::StreamError>>,
     /// Bytes accepted since `pipe_stream` (`written` counts buffered bytes again when flushed).
@@ -856,8 +857,8 @@ impl FileSink {
             }
             WriteResult::Err(err) => {
                 self.keeps_source_error.set(false);
+                self.note_write_error(&err);
                 if self.counting_stream_bytes() && self.flush_error.is_none() {
-                    self.note_write_error(&err);
                     self.flush_error
                         .set(Some(streams::StreamError::Error(err.clone())));
                 }
@@ -1002,15 +1003,32 @@ impl FileSink {
     }
 
     fn note_write_error(&self, err: &sys::Error) {
-        if !self.has_stream_error() && matches!(err.get_errno(), sys::E::EPIPE | sys::E::ECONNRESET)
-        {
-            self.reader_closed.set(true);
+        let errno = err.get_errno();
+        if !self.has_stream_error() && matches!(errno, sys::E::EPIPE | sys::E::ECONNRESET) {
+            self.reader_closed.set(Some(errno));
         }
     }
 
     /// Why `pipe_stream`'s promise rejected: nothing reads this sink any more.
     pub(crate) fn reader_closed(&self) -> bool {
-        self.reader_closed.get()
+        self.reader_closed.get().is_some()
+    }
+
+    /// Whether the pump failed with the write that found the child gone. That is no error of the program, unless it is `Bun.write(dest, stream)`.
+    fn is_write_to_ended_child(&self, global: &JSGlobalObject, error: JSValue) -> bool {
+        let Some(errno) = self.reader_closed.get() else {
+            return false;
+        };
+        if self.counting_stream_bytes() || !error.is_error() {
+            return false;
+        }
+        let write_error = sys::Error::from_code(errno, sys::Tag::write);
+        let heap = JsHeap::from_global(global);
+        let name = heap.create_atom_string(EncodedSlice::latin1(b"code"));
+        (JsLocal::new(heap, error).downcast::<JSObject>())
+            .and_then(|error| error.get_direct(heap, name))
+            .and_then(|code| code.downcast::<JSString>())
+            .is_some_and(|code| code.eq_ascii(heap, write_error.name()))
     }
 
     fn record_stream_error(&self, err: streams::StreamError) {
@@ -1357,6 +1375,7 @@ impl FileSink {
             WriteResult::Err(err) => {
                 // The source gets this error, and can fail with it.
                 self.keeps_source_error.set(false);
+                self.note_write_error(&err);
                 // A backpressured `write()` left its promise outstanding. `Writable::Err` becomes a
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
@@ -1424,7 +1443,7 @@ impl FileSink {
             stream_js_error: Cell::new(false),
             keeps_source_error: Cell::new(false),
             source_error: bun_jsc::strong::Optional::empty(),
-            reader_closed: Cell::new(false),
+            reader_closed: Cell::new(None),
             flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),
@@ -1656,6 +1675,10 @@ impl FileSink {
 
         // What the stream's code threw, which need not be an Error.
         if let Some(err) = promise_result.to_error() {
+            if self.is_write_to_ended_child(global_this, err) {
+                crate::dispatch::fold(self.handle_reject_stream(global_this, err));
+                return Ok(JSValue::UNDEFINED);
+            }
             self.release_pipe();
             return Err(global_this.throw_value(err));
         }
@@ -1692,6 +1715,9 @@ impl FileSink {
             bun_jsc::js_promise::Status::Rejected => {
                 // These don't ref().
                 let result = promise.result(global_this.vm());
+                if self.is_write_to_ended_child(global_this, result) {
+                    promise.set_handled(global_this.vm());
+                }
                 crate::dispatch::fold(self.handle_reject_stream(global_this, result));
             }
         }

@@ -177,7 +177,8 @@ impl Wants {
 /// The most times that [`Host::run_on_block`] runs the rules on a file. A run in which a rule wants something doesn't
 /// count, and there are five such runs at most: two for a new kind of node, after which the file has all kinds, one for
 /// each of [`types::wanted::STRUCTURE`] and [`types::wanted::RETURNS`], which every later run has, and one for
-/// [`types::wanted::ALL_KINDS`].
+/// [`types::wanted::ALL_KINDS`]. Only what a run itself hands out can want something, and only what that run lacks:
+/// `worker/main.js` refuses to read from what a rule has kept from an earlier run.
 const MOST_RUNS: usize = 6;
 
 /// A rule that [has asked for types](Host::has_asked_for_types).

@@ -253,6 +253,8 @@ function renew(o, kind, state) {
     for (const [name, value] of new o.constructor(state)) o.append(name, value);
   }
 }
+const stateOfOriginal = (o, kind) =>
+  kind === "date" ? o.$$time : kind === "query" ? o.toString() : o[kind === "url" ? "href" : "lastIndex"];
 const keysToSend = o =>
   isOrdinaryData(o) && !isBuiltin(o) && (!$is(o, "list") ? ownKeys(o) : $isRegular(o) && $c_dyn_added_keys(o));
 const flagsToSend = (o, key) => $c_dyn_flags(o, key);
@@ -374,7 +376,7 @@ function serveObject(request, o, values) {
       if (!$is(o, "host")) return void o.$$onSettled?.(!!name, value);
       return settleNow($shift(listOnly(o.$$followers)), !!name, value);
     case Op.RENEW:
-      return (values.length < 4 || sameValueZero(o.$$time, values[3])) && (renew(o, name, value), true);
+      return (values.length < 4 || sameValueZero(stateOfOriginal(o, name), values[3])) && (renew(o, name, value), true);
     case Op.ANCHOR:
       return void (o.$$anchor = name);
     case Op.LEND:

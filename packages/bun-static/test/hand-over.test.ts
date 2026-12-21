@@ -42,6 +42,14 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(each).toEqual(lines);
   });
 
+  test("the next event sees what its jobs have changed in copies", async () => {
+    using directory = tempDir("bun-static-copies", {});
+    const [source, output] = await build("copies.mjs", `${directory}`, "--without=inference", "--check");
+    const { lines } = await run([bunExe(), source]);
+    expect(lines).toContain("alone, next turn: 5,http://a/b?q,a=2,3,true,0");
+    expect(await run([output])).toMatchObject({ lines });
+  });
+
   test("a context that its code enters lasts to the end of that event", async () => {
     using directory = tempDir("bun-static-turns", {
       "main.js": `

@@ -329,23 +329,52 @@ function bridge(roots, units, open) {
     // The last place is used over and over.
     const at = binding.lend();
     if (at === 1024 && lent[at] && hasChanged(lent[at])) overdue.set(lent[at].o, lent[at]);
-    return ((lent[at] = { o, kind }), o);
+    lent[at] = { o, kind, isLate: false };
+    if (binding.isJobOfPause() && !keptByJobs.has(id)) {
+      if (keptByJobs.size > keptLimit) findLateChanges();
+      keptByJobs.set(id, { kind, held: keptByJobs.size < 1024 && o });
+    }
+    return o;
+  }
+  /** What jobs have got in this pause, by id. A call of theirs ends the loan, but they may change it after that. Only the first ones are held. */
+  const keptByJobs = new Map();
+  let keptLimit = 1024;
+  /** Leaves them to the next `reclaim`, and forgets the copies that have gone. */
+  function findLateChanges() {
+    for (const [id, { kind }] of keptByJobs) {
+      const loan = { o: wrapperAt(id), kind, isLate: true };
+      try {
+        if (!times.has(loan.o)) keptByJobs.delete(id);
+        else if (!overdue.has(loan.o) && hasChanged(loan)) overdue.set(loan.o, loan);
+      } catch {
+        // The program has replaced "toString".
+      }
+    }
+    keptLimit = 2 * keptByJobs.size + 1024;
+  }
+  const beforeCollection = () => keptByJobs.size > 1024 && findLateChanges();
+  function resume() {
+    // With an empty loan, it calls `reclaim` first.
+    if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
+    return binding.resume();
   }
   function stateOf(o, kind) {
     if (kind === "date") return getTime.call(o);
     if (kind === "pattern") return o.lastIndex;
     return kind === "url" ? URL.prototype.toString.call(o) : URLSearchParams.prototype.toString.call(o);
   }
-  /** If the program has changed its date too, that may have been later. */
-  function update(date) {
-    if (request(Op.RENEW, date, "date", getTime.call(date), times.get(date))) times.set(date, getTime.call(date));
+  /** If the program has changed the original too, that may have been later. */
+  function update(o, kind = "date") {
+    const now = stateOf(o, kind);
+    if (request(Op.RENEW, o, kind, now, times.get(o))) times.set(o, now);
   }
   /** At the end of a request, static code gets what that has changed in the copies. */
   function reclaim(from, to) {
     for (let n = from; n < to; lent[n++] = undefined) if (lent[n] && hasChanged(lent[n])) renew(lent[n]);
     if (overdue.size) for (const [o, loan] of overdue) (overdue.delete(o), hasChanged(loan) && renew(loan));
   }
-  function renew({ o, kind }) {
+  function renew({ o, kind, isLate }) {
+    if (isLate) return update(o, kind);
     const now = stateOf(o, kind);
     (times.set(o, now), request(Op.RENEW, o, kind, now));
   }
@@ -456,6 +485,7 @@ function bridge(roots, units, open) {
   let isSweepNext = false;
   /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
   function pace(hasHeapGrown, sizeOfHeaps) {
+    beforeCollection();
     if (isSweepNext) {
       ((isSweepNext = false), binding.sweep());
       if (!hasHeapGrown) return lastingWeight + EARLY_ALLOWANCE;
@@ -1475,7 +1505,7 @@ function bridge(roots, units, open) {
             },
           });
       },
-      collect: () => void ((fullLimit = 0), relieve(false)),
+      collect: () => void (beforeCollection(), (fullLimit = 0), relieve(false)),
       weaken: o => WeakRef.prototype.deref.bind(new WeakRef(o)),
       makeError: binding.makeError,
       native: nativeAt,
@@ -1490,7 +1520,7 @@ function bridge(roots, units, open) {
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */
       joinLoop: (f, polls) =>
         binding.joinLoop(
-          (turn, detail) => void (turn < 0 ? binding.resume() : request(Op.CALL, f, undefined, turn, detail)),
+          (turn, detail) => void (turn < 0 ? resume() : request(Op.CALL, f, undefined, turn, detail)),
           runTimer,
           polls,
         ),

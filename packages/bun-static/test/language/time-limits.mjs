@@ -2,6 +2,7 @@ import vm from "node:vm";
 
 let turns = process.argv.length;
 const twice = n => (n ? twice(n - 1) + twice(n - 1) : 1);
+const list = [1, 2, 3];
 function* endless() {
   for (;;) yield 1;
 }
@@ -19,6 +20,14 @@ for (const spin of [
   () => {
     do turns++;
     while (turns);
+  },
+  () => {
+    let sum = 0;
+    for (let n = 0; n >= 0; n++) sum += list[1] * list[2] + list.length;
+    return sum;
+  },
+  () => {
+    for (let n = 1, bits = 0; ; n *= 3) bits ^= (n & 7) << (n >> 2);
   },
   () => twice(100),
   () => new Promise(() => twice(100)),

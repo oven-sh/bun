@@ -159,7 +159,16 @@ static i64 typed_find(P view, u64 format, f64 x, i64 from, i64 step) {
   });
 }
 // For a value that equals nothing with other bits.
-static i64 dyn_find(P list, V x, i64 from, i64 step) { return find_element((V*)DATA(list), LEN(list), from, step, [=](V item) { return item == x; }); }
+static i64 dyn_find(P list, V x, i64 from, i64 step) {
+  typedef V Pair __attribute__((vector_size(sizeof(Chunk))));
+  auto hits = [&](i64 n) __attribute__((always_inline)) { return (Chunk)((Pair)CHUNK(DATA(list) + 8 * (from + n)) == x); };
+  if (step > 0 && from >= 0) {
+    while (from + 8 <= LEN(list) && !hits_of(hits(0) | hits(2) | hits(4) | hits(6))) from += 8;
+    while (from < LEN(list) && ELEMENT(list, from) != x) from++;
+    return from < LEN(list) ? from : -1;
+  }
+  return find_element((V*)DATA(list), LEN(list), from, step, [=](V item) { return item == x; });
+}
 
 // Copying
 

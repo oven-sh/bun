@@ -12,7 +12,7 @@ import { compare, counts, type Mode } from "./batch";
 import { fuzzCaches } from "./caches";
 import { fuzzDeclarations } from "./declarations";
 import { guessing } from "./guesses";
-import { arithmetic, computing } from "./numbers";
+import { aliasing, arithmetic, computing } from "./numbers";
 import { nesting } from "./places";
 import { generate } from "./programs";
 
@@ -47,6 +47,8 @@ const MODES: Mode[] = [
   { flags: ["--without", "inference,system", "--check"], isSloppy: true },
   { flags: ["--sealed"], profile: "fresh", from: "hunches" },
   { flags: [], from: "hunches" },
+  { flags: ["--sealed"], profile: "fresh", from: "aliases" },
+  { flags: [], from: "aliases" },
 ];
 const flagsFor = (seed: number, ...all: string[]) => all[seed % all.length].split(" ").filter(Boolean);
 const OTHERS: Record<string, (seed: number) => Promise<{ seed: number | string; text: string }[]>> = {
@@ -92,9 +94,14 @@ async function fuzz(seed: number) {
     change,
   }));
   let cases = Array.from({ length }, (_, n) =>
-    ({ numbers: arithmetic, hunches: computing, places: nesting, guesses: guessing, programs: generate })[
-      mode.from ?? "programs"
-    ](seed * 1000 + n, mode),
+    ({
+      numbers: arithmetic,
+      hunches: computing,
+      aliases: aliasing,
+      places: nesting,
+      guesses: guessing,
+      programs: generate,
+    })[mode.from ?? "programs"](seed * 1000 + n, mode),
   );
   // With inference, lists of arguments ignore changes to arrays, and a loop over one does not see its length being set.
   if (mode.flags.includes("closed")) plans[2].change = -1;

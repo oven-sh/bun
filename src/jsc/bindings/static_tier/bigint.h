@@ -60,6 +60,13 @@ template<B subtracts> static void combine_words(Limb* to, const Limb* end, const
 // Fills `m + n` words. Long factors go by Karatsuba's method.
 static void multiply_words(Limb* out, const Limb* x, u64 m, const Limb* y, u64 n) {
   if (m < n) std::swap(x, y), std::swap(m, n);
+  // That is 256 bits.
+  if (m == 4 && n == 4) {
+    u64 words[8] {};
+#pragma clang loop unroll(full)
+    for (u64 j = 0; j < 4; j++) words[4 + j] = accumulate<false>(words + j, x, 4, y[j]);
+    return (void)__builtin_memcpy(out, words, sizeof words);
+  }
   if (n < 40) {
     u128 product = 0;
     for (u64 i = 0, first = y[0]; i < m; i++, product >>= 64) out[i] = product += (u128)x[i] * first;
@@ -152,6 +159,15 @@ OUTLINE P big_multiply(P a, P b) {
   multiply_words((Limb*)DATA(out), x, m, y, n);
   return big_signed(out, big_is_negative(a) != big_is_negative(b));
 }
+// The primes of most elliptic curves are just below a power of two. With such a divisor, this takes 2n + 1 words to n + 1 that leave the same rest.
+INLINE B fold_words(Limb* u, const Limb* v, u64 n) {
+  for (u64 i = 1; i < n; i++)
+    if (~v[i]) return false;
+  if (!v[0] || u[2 * n]) return false;
+  u128 carry = (u128)accumulate<false>(u, u + n, n, -v[0]) * -v[0];
+  for (u64 i = 0; i < n; i++, carry >>= 64) u[i] = carry += u[i];
+  return u[n] = carry, true;
+}
 // Knuth's algorithm D.
 INLINE P big_divide_in(Limb* u, P a, P b, B wants_rest) {
   u64 m, n;
@@ -161,6 +177,7 @@ INLINE P big_divide_in(Limb* u, P a, P b, B wants_rest) {
   if (m < n || (m == n && x[n - 1] < y[n - 1])) return wants_rest ? a : big_small(0);
   int shift = __builtin_clzl(y[n - 1]);
   shift_words(u, x, m, shift), shift_words(v, y, n, shift);
+  if (wants_rest && m == 2 * n && n > 1 && fold_words(u, v, n)) m = n;
   Divisor top = Divisor::of(v[n - 1]);
   for (Limb* at = u + m - n; at >= u; at--) {
     u64 high = at[n], rest = high, digit = UINT64_MAX;
@@ -205,15 +222,26 @@ static P big_power(P a, u64 exponent) {
     if (times(out); exponent >> bit & 1) times(a);
   return out;
 }
+// It subtracts if all bits of `flip` are set.
+OUTLINE P big_sum(P a, P b, u64 flip) {
+  u64 common = i64_min(WORD_COUNT(a), WORD_COUNT(b)), count = WORD_COUNT(a) + WORD_COUNT(b) - common, carry = flip & 1, n = 0;
+  P s = str_new(8 * (count + 1), 0);
+  Limb *out = (Limb*)(s + 16), *x = (Limb*)CHARS(a), *y = (Limb*)CHARS(b);
+  u64 above_x = -(u64)big_is_negative(a), above_y = -(u64)big_is_negative(b) ^ flip;
+  for (; n < common; n++) out[n] = add_words(x[n], y[n] ^ flip, &carry);
+  for (u64 end = WORD_COUNT(a); n < end; n++) out[n] = add_words(x[n], above_y, &carry);
+  for (; n < count; n++) out[n] = add_words(above_x, y[n] ^ flip, &carry);
+  return out[n] = above_x + above_y + carry, big_trimmed(s);
+}
 template<B is_long = false> OUTLINE P big_operate_any(u64 op, P a, P b) {
-  u64 count = i64_max(WORD_COUNT(a), WORD_COUNT(b)), carry = op == '-';
+  u64 count = i64_max(WORD_COUNT(a), WORD_COUNT(b));
   auto left = words_of(a), right = words_of(b);
   i64 y = right(0);
   B is_count = WORD_COUNT(b) == 1 && y == (i32)y;
   if (!is_long && UNLIKELY(count > 2 * MAX_WORDS)) return count > MAX_LINEAR_WORDS ? 0 : big_compact(big_operate_any<true>(op, a, b), count);
   switch (op) {
-  case '+': return big_new(count + 1, [&](u64 n) { return add_words(left(n), right(n), &carry); });
-  case '-': return big_new(count + 1, [&](u64 n) { return add_words(left(n), ~right(n), &carry); });
+  case '+': return big_sum(a, b, 0);
+  case '-': return big_sum(a, b, -1);
   case '*': return big_multiply(a, b);
   case '/': return (is_long ? big_divide_long : big_divide)(a, b, false);
   case '%': return (is_long ? big_divide_long : big_divide)(a, b, true);
@@ -226,9 +254,26 @@ template<B is_long = false> OUTLINE P big_operate_any(u64 op, P a, P b) {
   }
   return 0;
 }
-// `op` is the first character of the operator, or 'p' for a power.
-static P big_operate(u64 op, P a, P b) {
-  if (LEN(a) + LEN(b) != 16 || UNLIKELY(!has_short_cell())) return big_operate_any(op, a, b);
+// Code for integers of 64 bits has up to two words, since one without a sign may take both.
+OUTLINE P big_operate_wide(u64 op, P a, P b) {
+  if (LEN(b) > 16 || UNLIKELY(!has_short_cell())) return big_operate_any(op, a, b);
+  i128 x = big_low(a), y = big_low(b), result;
+  if (op == '&' && (y >= 0 || LEN(a) <= 16)) return big_small(x & y);
+  if (LEN(a) <= 16) switch (op) {
+  case '+': if (!__builtin_add_overflow(x, y, &result)) return big_small(result); break;
+  case '-': if (!__builtin_sub_overflow(x, y, &result)) return big_small(result); break;
+  case '*': if (!((x | y) >> 64) && (result = (u128)(u64)x * (u64)y) >= 0) return big_small(result); break;
+  case '|': return big_small(x | y);
+  case '^': return big_small(x ^ y);
+  case '/': if (x >= 0 && y > 0) return big_small((u128)x / y); break;
+  case '%': if (x >= 0 && y > 0) return big_small((u128)x % y); break;
+  case '<': if ((u128)y < 128 && (result = x << y) >> y == x) return big_small(result); break;
+  case '>': if ((u128)y < 128) return big_small(x >> y);
+  }
+  return big_operate_any(op, a, b);
+}
+INLINE P big_operate_in_line(u64 op, P a, P b) {
+  if (LEN(a) + LEN(b) != 16 || UNLIKELY(!has_short_cell())) return big_operate_wide(op, a, b);
   i64 x = UNTYPED(i64, DATA(a)), y = UNTYPED(i64, DATA(b));
   switch (op) {
   case '+': return big_small((i128)x + y);
@@ -242,15 +287,19 @@ static P big_operate(u64 op, P a, P b) {
     return (x | y) >> 32 ? big_small(op == '/' ? x / y : x % y) : big_small(op == '/' ? (u32)x / (u32)y : (u32)x % (u32)y);
   case '<': case '>': if ((u64)y < 64) return big_small(op == '<' ? (i128)x << y : x >> y);
   }
-  return big_operate_any(op, a, b);
+  return big_operate_wide(op, a, b);
 }
+// `op` is the first character of the operator, or 'p' for a power.
+static P big_operate(u64 op, P a, P b) { return big_operate_in_line(op, a, b); }
 static i64 big_compare(P a, P b) {
+  if (i64 x = big_word(a, 0), y = big_word(b, 0); LEN(a) + LEN(b) == 16) return (x > y) - (x < y);
   if (big_is_negative(a) != big_is_negative(b)) return big_is_negative(a) ? -1 : 1;
   for (u64 n = i64_max(WORD_COUNT(a), WORD_COUNT(b)); n--;)
     if (big_word(a, n) != big_word(b, n)) return big_word(a, n) < big_word(b, n) ? -1 : 1;
   return 0;
 }
 static P big_truncate(P a, u64 bits, B is_signed) {
+  if (u64 spare = 64 - bits; spare < 64) return big_small(is_signed ? (i128)((i64)big_word(a, 0) << spare >> spare) : big_word(a, 0) << spare >> spare);
   if (UNLIKELY(bits > 64 * MAX_WORDS)) {
     if (bits > 64 * MAX_LINEAR_WORDS) return 0;
     if (bits >= 64 * WORD_COUNT(a) && (is_signed || !big_is_negative(a))) return a;
@@ -305,6 +354,16 @@ static P big_text(P a, u64 radix) {
   if (big_is_negative(a)) *--at = '-';
   P s = str_latin1(at, end - at);
   return dealloc(text), s;
+}
+constexpr u64 MAX_SHORT_DIGITS = 38;
+// Takes up to so many decimal digits.
+INLINE P big_parse_short(P s) {
+  u128 x = 0;
+  for (u64 n = 0; n < LEN(s); n++) {
+    if (!isASCIIDigit(str_code(s, n))) return 0;
+    x = 10 * x + (str_code(s, n) - '0');
+  }
+  return big_small(x);
 }
 // Takes digits, perhaps behind a minus.
 static P big_parse(P s, u64 radix) {

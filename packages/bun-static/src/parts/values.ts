@@ -6,6 +6,8 @@ import type { Known, Version } from "./optimize";
 /** Ranges are unsigned. A bound from this on is not exact: the lower one stays here, and the upper one is infinite. */
 const HUGE = 2 ** 52;
 const WORD = 2 ** 32;
+/** What DToI makes on x64 of a double that does not fit. */
+export const LEAST_INTEGER = `${-(2n ** 63n)}`;
 const MAX_DEPTH = 200;
 const MAX_LISTED_USERS = 32;
 export interface Range {
@@ -79,9 +81,13 @@ const KINDS = new Map(
 );
 const ROUNDINGS = new Set(["Floor", "Ceil", "FTrunc"]);
 const ARITHMETIC = new Set([
-  ..."Add Sub Mul Div Mod BitAnd BitOr BitXor Shl SShr ZShr Clz BitwiseCast Abs Sqrt".split(" "),
+  ..."Add Sub Mul MulHigh Div Mod BitAnd BitOr BitXor Shl SShr ZShr Clz BitwiseCast Abs Sqrt FMin FMax Min Max".split(
+    " ",
+  ),
   ...ROUNDINGS,
 ]);
+/** The back end has no "Min" and "Max" of integers. They become a choice by these. */
+export const CHOICES: Record<string, string> = { Min: "LessThan", Max: "GreaterThan" };
 const DOUBLES = new Float64Array(1);
 const BITS = new BigInt64Array(DOUBLES.buffer);
 
@@ -105,6 +111,10 @@ function boundsOf(op: string, a: Value, b = a): [low: number, high: number] | un
       const corners = [a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high];
       return [Math.min(...corners), Math.max(...corners)];
     }
+    case "Min":
+      return [Math.min(a.low, b.low), Math.min(a.high, b.high)];
+    case "Max":
+      return [Math.max(a.low, b.low), Math.max(a.high, b.high)];
     case "Mod":
       return b.low > 0 ? [a.low < 0 ? 1 - b.high : 0, b.high - 1] : undefined;
     case "BitAnd":
@@ -179,9 +189,13 @@ export class Values {
     if (a.op === "Div" && (op === "DToI" || op === "Floor"))
       return this.#shifted(op, this.integerIn(a.a!), a.b!.number);
     const x = a.integer ?? this.integerIn(a);
+    if (op === "Abs" && x && isExact(x.low, x.high))
+      return this.make("IToD", this.make("Max", x, this.make("Sub", this.constant("i", "0"), x)));
     if (!x || !b) return x && (op === "DToI" ? x : ROUNDINGS.has(op) ? a : undefined);
     const y = b.integer ?? this.integerIn(b);
     if (!y || COMPARISONS.has(op)) return y && this.make(op, x, y);
+    if ((op === "FMin" || op === "FMax") && !a.integer && !b.integer)
+      return this.make("IToD", this.make(op.slice(1), x, y));
     if ((op !== "Add" && op !== "Sub" && op !== "Mul") || !isExact(...boundsOf(op, x, y)!)) return;
     if (Math.max(a.depth, b.depth, x.depth, y.depth) > MAX_DEPTH) return;
     const hasSign = (zero: Value, other: Value) => zero.low <= 0 && zero.high >= 0 && other.low < 0;
@@ -223,6 +237,8 @@ export class Values {
     } else if (op === "Trunc") {
       if (a.op === "ZExt32" || a.op === "SExt32") return a.a!;
     } else if (op === "Equal" || op === "NotEqual" || op === "Below" || (op === "BitAnd" && b!.number === 1)) {
+      if (op === "NotEqual" && isExact(a.low, a.high) && b!.text.endsWith(LEAST_INTEGER))
+        return this.constant("w", "1");
       // An integer that has only been boxed to be compared with a constant.
       const boxed = op === "Equal" && isBox(a) && b!.op === "Const" && this.integerIn(a.a!.a!);
       const other = boxed && b!.min === HUGE && ((BITS[0] = BigInt(b!.text.slice(8)) - BigInt(WORD)), DOUBLES[0]);

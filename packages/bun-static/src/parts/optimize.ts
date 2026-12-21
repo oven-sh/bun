@@ -6,9 +6,13 @@
 //
 // A loop with hunches gets a second head behind their tests, where its lane begins. The ways that stay in the lane keep their numbers
 // without boxes. All others finish the round in the copy for cold ways, and come back to the tests.
+//
+// A small loop may have a steady lane too. That is another copy, for the rounds behind one that has called nothing. It still knows what
+// that round has loaded and checked, apart from what the loop stores to.
 
 import { ANY_NUMBER, blocksOf, Cell, REFERENCE, type Block, type Hints, type Line } from "./graph";
-import { backward, forward, isBox, Value, Values, type Range } from "./values";
+import { isUnchanged, latest, NO_WRITES, PLACE, type Writes } from "./places";
+import { backward, CHOICES, forward, isBox, Value, Values, type Range } from "./values";
 
 /** Heaps of loads and stores: the tag and the shape of an object, whatever is surely neither, and what is never loaded. */
 export const [LAYOUTS, CONTENTS, CARDS] = [1, 2, 3];
@@ -22,6 +26,8 @@ const DENSE_DISCOUNT = 8;
 /** There, ways are compared up to this product with their cells. */
 const MAX_COMPARED = 4000;
 const MAX_SEARCH = 16;
+/** A steady lane may have this share of the loads and tests of the first one. */
+const STEADY_SHARE = 0.85;
 /** In steps of a search for each line. Every way out of a lane looks at all that has changed there, so a long one does without its hints. */
 const MAX_WORK = 400;
 /** After so many in all, a function stays as it is. Real ones take a few million, but a switch of 10,000 cases takes billions. */
@@ -68,6 +74,9 @@ export class Version {
   /** They change with each write, and with each that may be to LAYOUTS. */
   memory: number;
   layouts: number;
+  writes: Writes;
+  /** Of a lane, the time at which it begins, and the writes that it then takes to have happened. */
+  start?: { time: number; writes: Writes } = undefined;
   isCold: boolean;
   /** The second head of a loop, if each way comes from there and has passed no other head. */
   lane?: Version;
@@ -85,6 +94,7 @@ export class Version {
     this.depth = dominator ? dominator.depth + 1 : 0;
     this.memory = preds[0]?.memory ?? 0;
     this.layouts = preds[0]?.layouts ?? 0;
+    this.writes = preds[0]?.writes ?? NO_WRITES;
     this.isCold = preds[0]?.isCold ?? false;
     this.lane = preds[0]?.lane;
   }
@@ -108,6 +118,19 @@ const isSet = (step: Step) => !!step.cell && !step.result;
 const passingSide = ({ end, succs }: Version) =>
   end?.line!.op === "Branch" && succs[0].isCold !== succs[1].isCold ? +succs[0].isCold : -1;
 
+/** Whether a way has only written what the lane does not count on. */
+const fitsLane = ({ writes }: Version, { start }: Version) =>
+  writes.every((time, place) => time <= start!.time || start!.writes[place] === start!.time);
+/** How many loads and tests they have, without those on rare ways. */
+function costOf(versions: Version[]) {
+  const rare = new Set<Version>();
+  let cost = 0;
+  for (const v of versions)
+    if (v.isRare || v.preds.every(from => rare.has(from))) rare.add(v);
+    else cost += +!!v.end + v.steps.filter(step => step.line?.op === "Load").length;
+  return cost;
+}
+
 class Optimizer {
   #values = new Values();
   #blocks: Block[];
@@ -124,6 +147,10 @@ class Optimizer {
   #implied: [Version, Version][] = [];
   /** The ways from the current block to the head of its loop or out of that, if it has hunches. */
   #leaving: [way: Version, head: Block, to: Block][] = [];
+  /** While the first lane of a loop is made that may get a steady one: the ways that go on there. */
+  #toSteady?: Version[];
+  /** The time of the oldest load from a typed array that has stood for another, since the latest steady lane began. */
+  #oldestBytes = Infinity;
 
   constructor(
     private texts: string[],
@@ -145,7 +172,7 @@ class Optimizer {
       [this.#versions, this.#path, this.#blocks[0].arrivals] = [[root], [root], [root]];
       for (const b of this.#blocks) {
         this.#visit(b);
-        while (this.#leaving.length) this.#leave(...this.#leaving.pop()!);
+        this.#leaveAll();
         if (this.hints && this.#isTooLong) return;
         if (this.#work > MAX_TOTAL_WORK) return this.texts;
       }
@@ -249,6 +276,9 @@ class Optimizer {
   /** Keeps the cold ways out of the blocks from there to here, unless they are too long. */
   #split(since = this.#since, onlyAsks = false) {
     if (!this.#isSurvey || !since || since === this.#current) return true;
+    // They are out of a lane anyway.
+    if (since.lane && since.lane === this.#current.lane && since.lane.source!.loop!.steady)
+      if (this.#current.source?.within === since.lane.source) return true;
     const between = [this.#current];
     const visit = (since.visit = ++this.#clock);
     let size = 0;
@@ -298,6 +328,17 @@ class Optimizer {
     const double = bare.kind === "d" ? bare : this.#values.make("IToD", bare);
     return kind === "d" ? double : this.#values.box(double);
   }
+  /** The integer, if the double is a product of two. They are the same where that is small enough, which the caller has to test. */
+  #productIn({ op, a, b }: Value, failures: Version[]): Value | undefined {
+    const values = this.#values;
+    if (op !== "Mul" || !values.integerIn(a!) || !values.integerIn(b!)) return;
+    const [x, y] = [a!, b!].map(factor => this.#stripped(factor, 32, failures));
+    const [product, zero] = [values.make("Mul", x, y), values.constant("i", "0")];
+    if (x.low > 0 || y.low > 0 || (x.low >= 0 && y.low >= 0)) return product;
+    // Zero times a negative number is -0.
+    const hasNoSign = values.make("ZExt32", values.make("GreaterEqual", values.make("BitOr", x, y), zero));
+    return (this.#need(values.make("NotEqual", values.make("BitOr", product, hasNoSign), zero), failures), product);
+  }
   /** Tests a hunch. Behind that, the result has the very bits of the value if it is dressed again. */
   #stripped(v: Value, bits: number, failures: Version[]) {
     const [values, double] = [this.#values, this.#doubleIn(v)];
@@ -306,7 +347,8 @@ class Optimizer {
       if (high) this.#need(values.make("NotEqual", high, values.constant("i", "0")), failures);
       return double;
     }
-    const [n, limit, shift] = [values.integerIn(double), 2 ** (bits - 1), values.constant("w", `${64 - bits}`)];
+    const n = values.integerIn(double) ?? this.#productIn(double, failures);
+    const [limit, shift] = [2 ** (bits - 1), values.constant("w", `${64 - bits}`)];
     if (n && n.low >= -limit && n.high < limit) return n;
     const long = n ?? values.make("DToI", double);
     const short = this.#pinned(
@@ -316,7 +358,7 @@ class Optimizer {
     );
     const [a, b] = n ? [short, n] : [values.make("IToD", short), double].map(x => values.make("BitwiseCast", x));
     this.#need(values.make("Equal", a, b), failures);
-    if (!n && double.op !== "Const")
+    if (double.op !== "IToD" && double.op !== "Const")
       this.#note((double.alias ??= new Value("", ""))).value = values.make("IToD", short);
     return short;
   }
@@ -362,21 +404,63 @@ class Optimizer {
     });
     this.#extend(this.#current);
     const lane = (loop.lane = this.#current.lane = this.#current);
-    lane.memory = lane.layouts = ++this.#clock;
-    for (const cell of loop.cells) (this.#note(cell), lane.changed.push(cell));
+    const first = this.#versions.length - 1;
+    lane.layouts = this.#change(lane);
+    this.#beginRound(b);
+    if (loop.body) this.#enterSteadyLane(b, first);
+    if (failures.length) this.#copy(b, failures, false);
+  }
+  /** Makes the rest of a lane, which begins with that version. The cold ways wait, so that they need only one copy for both lanes. */
+  #finishRound(body: Block[], first: number) {
+    const ways: Version[] = (this.#toSteady = []);
+    this.#leaveAll();
+    for (const b of body) (this.#visit(b), this.#leaveAll());
+    this.#toSteady = undefined;
+    return { ways, cost: this.#isSurvey ? costOf(this.#versions.slice(first)) : 0 };
+  }
+  #enterSteadyLane(b: Block, first: number) {
+    const loop = b.loop!;
+    const { ways, cost } = this.#finishRound(loop.body!, first);
+    if (!ways.length) return void (loop.body = undefined);
+    this.#extend(this.#join(b, ways));
+    const [steady, second] = [(loop.steady = this.#current), this.#versions.length - 1];
+    steady.memory = ++this.#clock;
+    steady.writes = steady.writes.map(time => (time > loop.lane!.start!.time ? steady.memory : time));
+    this.#oldestBytes = Infinity;
+    const began = steady.memory;
+    this.#beginRound(b);
+    if (!this.#isSurvey) return;
+    const savesLittle = this.#finishRound(loop.body!, second).cost > STEADY_SHARE * cost;
+    // A loop that reads the same bytes in each round may be waiting for another thread.
+    if (savesLittle || this.#oldestBytes < began) loop.body = undefined;
+  }
+  #beginRound(b: Block) {
+    const lane = this.#current;
+    lane.start = { time: lane.memory, writes: lane.writes };
+    for (const cell of b.loop!.cells) (this.#note(cell), lane.changed.push(cell));
     this.#since = undefined;
-    for (const { cell, bits, bare } of hunches) {
+    for (const { cell, bits, bare } of b.hunches!) {
       const limit = bits ? limitOf(bits) : Infinity;
       if (bare) this.#assign(cell, this.#dressed(this.#getBare(bare, -limit, limit - 1), cell));
     }
     this.#evaluate(b);
     this.#finish(b);
-    if (failures.length) this.#copy(b, failures, false);
+  }
+  /** For a way that has stayed in its lane. */
+  #goRound(way: Version, head: Block) {
+    const { lane, steady } = head.loop!;
+    if (this.#toSteady && way.writes[0] === lane!.start!.time) this.#toSteady.push(way);
+    else way.succs = [steady && fitsLane(way, steady) ? steady : lane!];
+  }
+  #leaveAll() {
+    while (this.#leaving.length) this.#leave(...this.#leaving.pop()!);
   }
   #leave(way: Version, head: Block, to: Block) {
     const [loop, changing] = [head.loop!, head.hunches!.filter(({ bare }) => bare)];
     if (way.isHandler || !loop.lane) return;
-    if (to === head && way.lane === loop.lane && !way.isCold) {
+    const staysInLane = to === head && way.lane === loop.lane && !way.isCold;
+    if (this.#isSurvey) return void (staysInLane && this.#goRound(way, head));
+    if (staysInLane) {
       const failures: Version[] = [];
       this.#extend(way);
       const numbers = changing.map(({ cell, bits }) => {
@@ -391,7 +475,7 @@ class Optimizer {
       changing.forEach(
         ({ cell, bare }, n) => (this.#recheckBare(numbers[n], cell), this.#step(undefined, bare, [numbers[n]])),
       );
-      this.#current.succs = [loop.lane];
+      this.#goRound(this.#current, head);
       if (!failures.length) return;
       (way = this.#join(head, failures)).succs = [loop.head!];
     }
@@ -418,10 +502,15 @@ class Optimizer {
   #visit(b: Block) {
     let ways = b.arrivals;
     b.arrivals = [];
-    if (b.loop) b.loop.head = b.loop.lane = undefined;
+    if (b.loop) b.loop.head = b.loop.lane = b.loop.steady = undefined;
     else if (ways.length > 1 && ways.length <= MAX_THREADED_WAYS) ways = ways.filter(way => !this.#thread(way, b));
     if (!ways.length && b.loop?.hasOneEntry !== false) return;
     if (b.loop) return b.hunches && ways.some(way => !way.isCold) ? this.#enterLane(b, ways) : this.#copy(b, ways);
+    if (this.#toSteady) {
+      b.arrivals = ways.filter(way => way.isCold);
+      ways = ways.filter(way => !way.isCold).map(way => (b.hunches ? this.#tryHunches(b, way, b.arrivals) : way));
+      return void (ways.length && this.#copy(b, ways));
+    }
     if (!b.hunches && !(b.isSplit && ways.length > 1)) return this.#copy(b, ways);
     const lane = b.within?.loop!.lane;
     const hasLane = !!lane && ways.some(way => way.lane === lane && !way.isCold);
@@ -443,8 +532,31 @@ class Optimizer {
   }
   #copy(b: Block, ways: Version[], isHead = !!b.loop) {
     this.#join(b, ways, isHead);
+    if (b.read && !this.#current.isCold && this.#reuseRead(b)) return this.#goTo(b, b.read.end);
     this.#evaluate(b);
     this.#finish(b);
+  }
+  /** At the start of a read, returns whether its result is there already. At the end, notes that for the next one. */
+  #reuseRead(b: Block) {
+    const [{ name, start, operands, result, places }, version] = [b.read!, this.#current];
+    const values = operands.map(cell => this.#find(cell)?.value);
+    if (values.includes(undefined)) return false;
+    const read = values[0]!.user("Read", "", values[1], name);
+    const known = this.#find(read);
+    const isFresh = !!known && places.every(place => isUnchanged(version.writes, place, known.memory));
+    if (isFresh && places.includes(PLACE.bytes)) this.#oldestBytes = Math.min(this.#oldestBytes, known.memory);
+    [version.source, this.#since] = [b, undefined];
+    if (b !== start) {
+      if (isFresh && !known.value) Object.assign(this.#note(read), { memory: known.memory, value: this.#read(result) });
+      else if (isFresh && this.comparer) this.#recheck(LOAD, known.value!, this.#read(result));
+    } else if (!isFresh || !known.value || !this.#split(known.block)) this.#note(read).memory = version.memory;
+    else if (!this.comparer) return ((this.#since = known.block), this.#assign(result, known.value), true);
+    return false;
+  }
+  /** Notes a write, and returns its time. */
+  #change(version: Version, place = 0) {
+    version.writes = version.writes.with(place, ++this.#clock);
+    return (version.memory = this.#clock);
   }
   #merge({ loop, order, within, isDense }: Block, ways: Version[], isHead: boolean) {
     if (!isHead) loop = undefined;
@@ -504,7 +616,9 @@ class Optimizer {
     version.isCold = !knowsNothing && ways.every(way => way.isCold);
     if (loop || ways.some(way => way.memory !== version.memory)) version.memory = ++this.#clock;
     if (loop || ways.some(way => way.layouts !== version.layouts)) version.layouts = ++this.#clock;
+    for (const way of ways) version.writes = latest(version.writes, way.writes);
     if (!loop) return;
+    this.#change(version);
     loop.head = version;
     for (const cell of loop.cells) (this.#note(cell), cells.push(cell));
   }
@@ -565,7 +679,12 @@ class Optimizer {
         const place = base.user(line.head, "", undefined, line.tail);
         const [known, memory] = [this.#find(place), line.number === LAYOUTS ? version.layouts : version.memory];
         // What is known of one that is too far off could not be used, and neither could what is found out from here on.
-        if (known?.memory === memory && this.#split(known.block, true)) {
+        const isFresh =
+          known &&
+          (known.memory === memory ||
+            (line.place && line.number !== LAYOUTS && isUnchanged(version.writes, line.place, known.memory)));
+        if (isFresh && line.place === PLACE.bytes) this.#oldestBytes = Math.min(this.#oldestBytes, known.memory);
+        if (isFresh && this.#split(known.block, true)) {
           if (this.comparer) {
             // The back end goes by the heaps too, and would take this out for the same reason.
             const again = { ...line, tail: line.tail.replace(/\d+$/, "0") } as Line;
@@ -584,9 +703,11 @@ class Optimizer {
       }
       case "Store":
       case "Invoke":
-        if (op !== "Store" || line.number !== CARDS) version.memory = ++this.#clock;
-        if (op === "Store" ? line.number !== CONTENTS && line.number !== CARDS : !this.keepsLayouts.has(line.number))
-          version.layouts = this.#clock;
+        if (op === "Store" ? line.number !== CARDS : line.place !== PLACE.fixed) {
+          const keepsLayouts = op === "Store" ? line.number === CONTENTS : this.keepsLayouts.has(line.number);
+          const time = this.#change(version, keepsLayouts ? line.place : 0);
+          if (!keepsLayouts) version.layouts = time;
+        }
         if (op === "Store" && line.head === "Store") this.#forward(line);
       case "Slot":
       case "Frame":
@@ -621,7 +742,7 @@ class Optimizer {
   }
   #goTo(from: Block, to: Block) {
     const [way, head] = [this.#current, from.within];
-    if (head?.hunches && !this.#isSurvey && (to === head || to.within !== head)) this.#leaving.push([way, head, to]);
+    if (head?.hunches && (to === head || to.within !== head)) this.#leaving.push([way, head, to]);
     if (to.order <= from.order) way.succs = [to.loop!.head!];
     else if (!this.#isSurvey || !way.isCold) to.arrivals.push(way);
   }
@@ -743,7 +864,9 @@ class Optimizer {
       if (!v.a && v.op !== "Const") return v.op === "-" ? v.op : v.line;
       const lasts = (v.a && !v.writtenIn?.isBypassed) || v.line > start;
       if (v.writtenIn && (v.floats ? v.writtenIn === block : this.#dominates(v.writtenIn) && lasts)) return v.line;
-      const text = !v.a ? v.text : v.b ? `${v.op} ${lineOf(v.a)} ${lineOf(v.b)}` : `${v.op} ${lineOf(v.a)}`;
+      const operands = v.a && (v.b ? `${lineOf(v.a)} ${lineOf(v.b)}` : lineOf(v.a));
+      const head = CHOICES[v.op] ? `Select ${out.push(`${CHOICES[v.op]} ${operands}`) - 1}` : v.op;
+      const text = v.a ? `${head} ${operands}` : v.text;
       v.writtenIn = v.floats ? block : this.#current;
       return (v.line = out.push(text) - 1);
     };
@@ -772,6 +895,9 @@ class Optimizer {
           .split(" ")
           .map((value, n) => `${value} ${labelOf(succs[n])}`)
           .join(" ")}`;
+      else if (line!.op === "Load" && line!.number > CARDS)
+        // Each copy of a load with a heap of its own needs another, or the back end would reuse the first.
+        text = line!.head + operands + line!.tail.replace(/\d+$/, `${CARDS + out.length}`);
       else text = (line!.head || line!.op) + operands + line!.tail;
       if (result) result.line = out.length;
       out.push(text);

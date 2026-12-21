@@ -2,12 +2,25 @@
 
 import { reversePostorder } from "../ssa";
 import type { Known, Version } from "./optimize";
+import type { Place } from "./places";
 import { Value } from "./values";
 
 /** A variable is expected to have an integer of so many bits with its sign, or one of the two below. */
 export type Hunch = [variable: number, bits: number];
 /** A reference is only expected of what a loop does not set. */
 export const [ANY_NUMBER, REFERENCE] = [0, -1];
+/**
+ * Blocks that read a value in one of several ways, from the label "start" up to the label "end". Where they call nothing, they only set
+ * the variable "result", and to the same for the same name, operands and contents of those places.
+ */
+export interface Read<Label = number, Variable = number> {
+  name: string;
+  start: Label;
+  end: Label;
+  operands: Variable[];
+  result: Variable;
+  places: Place[];
+}
 /** What the emitter says about numbers. */
 export class Hints {
   // These may be wrong.
@@ -29,6 +42,9 @@ export class Hints {
   counters = new Set<number>();
   /** The labels of blocks that end with a check whose second successor is right in any case. A cold way goes there. */
   extras: number[] = [];
+  /** By line. */
+  places = new Map<number, Place>();
+  reads: Read[] = [];
 }
 /** A variable, or the result of a line, which needs one too once that has been copied. */
 export class Cell {
@@ -51,6 +67,7 @@ export class Line extends Cell {
   /** A heap, a callee or a weight. */
   number = 0;
   cell?: Cell = undefined;
+  place: Place = 0;
   /** In the latest copy of its block. */
   value?: Value = undefined;
   since?: Version = undefined;
@@ -60,6 +77,17 @@ export class Line extends Cell {
   ) {
     super();
   }
+}
+interface Loop {
+  /** What it sets. */
+  cells: Set<Cell>;
+  /** A coroutine also enters loops in the middle. */
+  hasOneEntry: boolean;
+  /** Its other blocks in order, as long as it is worth a steady lane. */
+  body?: Block[];
+  head?: Version;
+  lane?: Version;
+  steady?: Version;
 }
 export class Block {
   order = -1;
@@ -73,8 +101,10 @@ export class Block {
   /** Roughly in instructions. */
   size = 0;
   isPure = true;
-  /** Of the head of a loop: what that sets. A coroutine also enters loops in the middle. */
-  loop?: { cells: Set<Cell>; hasOneEntry: boolean; head?: Version; lane?: Version } = undefined;
+  /** Of the head of one. */
+  loop?: Loop = undefined;
+  /** The one that starts or ends here. */
+  read?: Read<Block, Cell> = undefined;
   /** The head of its innermost loop. */
   within?: Block = undefined;
   /** "bare" has the number without its box, from one round of a loop to the next. */
@@ -89,6 +119,8 @@ export class Block {
 }
 
 const SIZE_OF_CALL = 6;
+/** The size of a loop that may get a steady lane, with its slow paths. */
+const MAX_STEADY = 2500;
 
 /** In reverse postorder. */
 export function blocksOf(texts: string[], constant: (kind: string, text: string) => Value, hints?: Hints) {
@@ -181,6 +213,7 @@ export function blocksOf(texts: string[], constant: (kind: string, text: string)
   for (const variable of hints?.counters ?? []) if (cells[variable]) cells[variable].isCounter = true;
   for (const label of hints?.detours ?? []) labels[label].isDetour = true;
   for (const label of hints?.extras ?? []) labels[label].isExtra = true;
+  for (const [line, place] of hints?.places ?? []) lines[line].place = place;
   for (const [from, to] of hints?.dense ?? [])
     for (let n = from; n < to; n++) if (lines[n]) lines[n].block.isDense = true;
 
@@ -193,6 +226,20 @@ export function blocksOf(texts: string[], constant: (kind: string, text: string)
       for (const operand of args) if (operand.block !== b) operand.lastUse = order;
     }
   });
+  for (const { name, start, end, operands, result, places } of hints?.reads ?? []) {
+    const [first, last] = [labels[start], labels[end]];
+    const read = {
+      // Another read of the same operands may have ways to other places, and so go stale at other times.
+      name: `${name} ${places.toSorted()}`,
+      start: first,
+      end: last,
+      operands: operands.map(n => cells[n]),
+      result: cells[result],
+      places,
+    };
+    for (const b of [first, last]) [b.read, b.isPure] = [read, false];
+    for (const cell of read.operands) cell.lastUse = Math.max(cell.lastUse, last.order);
+  }
   for (const isHead of hints ? [false, true] : [])
     for (const [label, all] of isHead ? hints!.rounds : hints!.hunches) {
       const b = labels[label];
@@ -210,7 +257,9 @@ export function blocksOf(texts: string[], constant: (kind: string, text: string)
 }
 
 function findLoop(head: Block) {
-  const loop = (head.loop = { cells: new Set<Cell>(), hasOneEntry: true as boolean });
+  const loop: Loop = (head.loop = { cells: new Set<Cell>(), hasOneEntry: true });
+  if (head.within) head.within.loop!.body = undefined;
+  const body: Block[] = [];
   const pending = head.preds.filter(b => b.order >= head.order);
   for (let b; (b = pending.pop());) {
     if (b.order < head.order) return void ((loop.hasOneEntry = false), (head.hunches = undefined));
@@ -220,6 +269,10 @@ function findLoop(head: Block) {
     // The ways back read them.
     if (head.hunches) for (const { cell } of head.hunches) cell.lastUse = Math.max(cell.lastUse, b.order);
     for (const { op, cell } of b.lines) if (op === "Set") loop.cells.add(cell!);
-    if (b !== head) for (const from of b.preds) pending.push(from);
+    if (b === head) continue;
+    body.push(b);
+    for (const from of b.preds) pending.push(from);
   }
+  if (head.hunches && body.reduce((sum, b) => sum + b.size, 0) <= MAX_STEADY)
+    loop.body = body.sort((a, b) => a.order - b.order);
 }

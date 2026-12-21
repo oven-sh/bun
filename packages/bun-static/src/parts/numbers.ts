@@ -4,10 +4,12 @@
 import type { Reg } from "../lower";
 import { exits, type RegInstr } from "../ssa";
 import { BITWISE } from "../types";
+import { ACCESSORS } from "./binary";
 import { INT, INTEGER, NUMBER, OTHER, within, type Block, type Flow } from "./flow";
 import { ANY_NUMBER, REFERENCE } from "./graph";
 import { isLoopHead } from "./inlining";
 import { blocksOf, readsCode } from "./loops";
+import { formulaNamed } from "./math";
 
 /** The bits of an index, of the result of any bitwise operator, and of an integer that may have grown from there. */
 export const [INDEX, SHORT, LONG] = [32, 33, 40];
@@ -25,18 +27,40 @@ const AS_SOURCE = 512;
 const AS_RECORD = 1024;
 /** It may have what no operator has made and what is no constant number. */
 const FROM_ANYWHERE = 2048;
+/** It is an element of something, its own elements are used, and it may be the result of an operator. */
+const [FROM_ELEMENT, AS_LIST, FROM_OPERATOR] = [4096, 8192, 16384];
+/** What is compared with so many integers is taken for one. */
+const MIN_CASES = 4;
 const [MAX_BLOCKS, MAX_HUNCHES, MAX_STEP] = [400, 24, 64];
 /** Outside of a loop, fewer operators spare too little. */
 const MIN_OPERATORS = 4;
 
 const COMPARES = new Set("lt le gt ge".split(" "));
 const NEEDS = new Set([...COMPARES, ..."binary tonumber get set".split(" ")]);
-const FREE = new Set("mov const word jmp br not seq tonumber nonnull load lazy is param argument ret".split(" "));
+const FREE = new Set(
+  "mov const word jmp br not seq tonumber nonnull load lazy is param argument ret advance undisturbed listed inside".split(
+    " ",
+  ),
+);
 const copies = ({ op }: RegInstr) => op === "mov" || op === "tonumber";
 /** The name of the function of Math that a call seems to be of. */
-export function mathCalledBy({ op, node }: RegInstr): string | undefined {
-  const callee = op === "call" && node.callee;
-  return callee?.object?.name === "Math" ? callee.property?.name : undefined;
+export function mathCalledBy({ op, x, node }: RegInstr): string | undefined {
+  const callee = op === "call" && !x.known && node.callee;
+  if (!callee || !callee.name) return callee?.object?.name === "Math" ? callee.property?.name : undefined;
+  return formulaNamed(callee)?.split("Math.")[1];
+}
+/** Of a call that seems to read or write a number in bytes. */
+function positionOf({ op, node, args }: RegInstr): Reg | undefined {
+  const shortcut = op === "call" ? ACCESSORS.get(node.callee?.property?.name) : undefined;
+  return shortcut ? args[shortcut.startsWith("write") ? 3 : 2] : undefined;
+}
+/** Its result is one of its arguments, but for the sign. */
+const selects = (i: RegInstr) => i.op === "call" && /^(min|max|abs)$/.test(mathCalledBy(i) ?? "");
+const flags = new WeakMap<Flow, Reg[]>();
+/** Whether it only goes to its second successor once the program has changed how arrays behave. */
+export function testsArrays(flow: Flow, { instrs }: Block) {
+  const find = () => flow.blocks.flatMap(b => b.instrs.filter(i => i.op === "undisturbed").map(i => i.dst));
+  return instrs.at(-1)!.op === "br" && flags.getOrInsertComputed(flow, find).includes(instrs.at(-1)!.args[0]);
 }
 
 export class Numbers {
@@ -49,6 +73,8 @@ export class Numbers {
   /** How many reads and stores of elements the function has, and the stores that seem to fill an array. */
   accesses = 0;
   fills = new Set<RegInstr>();
+  /** The stores to a property that the function also reads, and so is likely to be there. */
+  updates = new Set<RegInstr>();
   /** The reads of a length that seems to be an ordinary property. */
   plainLengths = new Set<RegInstr>();
   /** By the head of a loop and a register with a hunch, where the loop has that or a copy as an operand. */
@@ -86,6 +112,20 @@ export class Numbers {
   isInteger(r: Reg) {
     return this.isNumber(r) && !!(this.#marks[r] & (AS_BITS | AS_INDEX)) && !(this.#marks[r] & FROM_FRACTION);
   }
+  isRow(r: Reg) {
+    return !!(this.#marks[r] & FROM_ELEMENT);
+  }
+  /** Then it comes from neither a string nor a typed array. */
+  isContainer(r: Reg) {
+    return !!(this.#marks[r] & (AS_LIST | AS_RECORD));
+  }
+  /** Whether optimize.ts may well know that it is a number. */
+  isComputed(r: Reg) {
+    return this.isNumber(r) || (this.#marks[r] & (FROM_OPERATOR | FROM_OTHER)) === FROM_OPERATOR;
+  }
+  mayBeFraction(r: Reg) {
+    return !!(this.#marks[r] & FROM_FRACTION);
+  }
   mayBeLong(r: Reg) {
     return !!(this.#marks[r] & (FROM_PRODUCT | FROM_UNSIGNED));
   }
@@ -93,11 +133,12 @@ export class Numbers {
     return this.#marks[r] & AS_INDEX ? INDEX : LONG;
   }
   /** Whether an operand should be tested for an integer, so that the result is one too. */
-  wantsInteger({ op, x, dst, args }: RegInstr, r: Reg) {
+  wantsInteger({ op, x, dst }: RegInstr, r: Reg) {
     if (op === "tonumber") return this.isInteger(dst) || this.isInteger(r);
+    if (op === "call") return this.isInteger(dst) && this.isInteger(r);
     if (op !== "binary" || !this.isInteger(dst) || !this.isInteger(r)) return false;
     const isIndex = !!(this.#marks[dst] & AS_INDEX);
-    if (x === "*") return isIndex && args.some(r => this.flow.constants[r]);
+    if (x === "*") return isIndex;
     return (x === "+" || x === "-") && (isIndex || !(this.#marks[r] & FROM_PRODUCT));
   }
 
@@ -115,6 +156,8 @@ export class Numbers {
     for (const i of instrs) {
       const { op, x, dst, args } = i;
       if (op === "get" || op === "set" || op === "call" || op === "new") marks[args[0]] |= FROM_OTHER;
+      if (op === "binary" || mathCalledBy(i)) marks[dst] |= FROM_OPERATOR;
+      else if (op === "next" || this.#isElement(i)) marks[dst] |= FROM_ELEMENT;
       if (op === "call" || (op === "binary" && x === ">>>")) marks[dst] |= FROM_UNSIGNED;
       if (op !== "const" && op !== "binary" && !copies(i) && !mathCalledBy(i) && !within(types[dst], NUMBER))
         marks[dst] |= FROM_ANYWHERE;
@@ -126,7 +169,7 @@ export class Numbers {
     }
     marks.forEach((_, r) => (r <= this.flow.lowering.sentValue || !this.flow.sets[r]) && (marks[r] |= FROM_ANYWHERE));
     constants.forEach((i, r) => i && (marks[r] = ofConstant(i.x)));
-    const derived = instrs.filter(i => copies(i) || (i.op === "binary" && !BITWISE.has(i.x)));
+    const derived = instrs.filter(i => copies(i) || selects(i) || (i.op === "binary" && !BITWISE.has(i.x)));
     for (let changed = true; changed && !(changed = false);)
       for (const { op, x, dst, args } of derived) {
         const passed = op === "mov" ? -1 : x === "+" ? ~FROM_ANYWHERE : ~(FROM_OTHER | FROM_ANYWHERE);
@@ -142,6 +185,7 @@ export class Numbers {
     const original = (r: Reg) =>
       makers.get(r)?.op === "mov" && !this.flow.crossesBlocks[r] ? makers.get(r)!.args[0] : r;
     const keyOf = (i?: RegInstr) => (i?.op === "get" ? constants[i.args[1]]?.x : undefined);
+    const cases = new Uint8Array(marks.length);
     /** Whether it is an element of a variable or a property that gets a typed array somewhere. */
     const isOfView = (r: Reg) => {
       const read = makers.get(r);
@@ -152,6 +196,8 @@ export class Numbers {
     };
     for (const i of instrs) {
       const [{ op, x, dst, args }, math] = [i, mathCalledBy(i)];
+      if (op === "seq" && Number.isInteger(constants[args[1]]?.x) && ++cases[args[0]] === MIN_CASES)
+        marks[args[0]] |= AS_BITS;
       if (op === "get" || op === "set") marks[original(args[0])] |= AS_OBJECT;
       else if (/^(br|not|is|seq|leq|typeof)$/.test(op)) for (const r of args) marks[original(r)] |= AS_FLAG;
       if (typeof keyOf(i) === "string" && !(keyOf(i) in Uint8Array.prototype) && i.node.type !== "CallExpression")
@@ -160,6 +206,7 @@ export class Numbers {
         for (const r of args) marks[r] |= AS_BITS | AS_NUMBER;
       if (this.#isElement(i)) marks[args[1]] |= AS_INDEX;
       else if (readsCode(i)) marks[args[2]] |= AS_INDEX | AS_NUMBER;
+      else if (positionOf(i)) marks[positionOf(i)!] |= AS_INDEX | AS_NUMBER;
       else if (math) for (const r of args.slice(2)) marks[r] |= math === "imul" ? AS_BITS | AS_NUMBER : AS_NUMBER;
       else if (op === "binary" && x !== "+") {
         // That is how the fraction of a variable is cut off.
@@ -174,15 +221,23 @@ export class Numbers {
     for (const i of accesses) if (!(marks[original(i.args[0])] & AS_SOURCE)) this.fills.add(i);
     for (const i of instrs)
       if (keyOf(i) === "length" && marks[original(i.args[0])] & AS_RECORD) this.plainLengths.add(i);
-    const related = instrs.filter(i => copies(i) || COMPARES.has(i.op) || i.op === "seq" || i.op === "binary");
+    for (const i of accesses) marks[i.args[0]] |= AS_LIST;
+    for (const { op, dst, args } of instrs) if (op === "mov" && this.isContainer(dst)) marks[args[0]] |= AS_LIST;
+    const keys = new Set(instrs.map(keyOf));
+    for (const i of instrs) if (i.op === "set" && keys.has(constants[i.args[1]]?.x)) this.updates.add(i);
+    const related = instrs.filter(
+      i => copies(i) || COMPARES.has(i.op) || i.op === "seq" || i.op === "binary" || selects(i),
+    );
     const isNumber = (r: Reg) => this.isNumber(r) || within(types[r], NUMBER);
     for (let changed = true; changed && !(changed = false);)
       for (const i of related) {
-        const { op, x, dst, args } = i;
+        const [{ op, x, dst }, args] = [i, selects(i) ? i.args.slice(2) : i.args];
         if (args.some(r => this.isOther(r)) && op !== "mov") continue;
-        const isSum = copies(i) || x === "+" || x === "-";
+        const isSum = copies(i) || selects(i) || x === "+" || x === "-";
         let uses = isSum ? marks[dst] & (AS_NUMBER | AS_BITS | AS_INDEX) : x === "*" ? marks[dst] & AS_INDEX : 0;
         if (marks[dst] & FROM_FRACTION) uses &= AS_NUMBER;
+        // As in `Math.min(x, 255) | 0`, which cuts a fraction off.
+        if (selects(i)) uses &= ~AS_BITS;
         if (args.some(isNumber) || (x === "+" && uses)) uses |= AS_NUMBER;
         for (const r of args) changed = this.#mark(r, uses) || changed;
         if (isSum) changed = this.#mark(dst, uses & AS_NUMBER) || changed;
@@ -190,13 +245,17 @@ export class Numbers {
   }
   #markDense(blocks: Block[], least: number) {
     let [operators, balance] = [0, 0];
-    for (const b of blocks)
+    const isUsual = (b: Block) => !b.preds.some(from => from.succs[1] === b && testsArrays(this.flow, from));
+    for (const b of blocks.filter(isUsual))
       for (const i of b.succs.length || b.instrs.at(-1)!.op === "ret" ? b.instrs : []) {
         const { op, dst, args } = i;
         if (op === "binary" && this.isNumber(dst)) (operators++, balance++);
-        else if (readsCode(i) || mathCalledBy(i)) balance += 2;
+        else if (readsCode(i) || mathCalledBy(i) || positionOf(i)) balance += 2;
         else if (this.#isElement(i)) balance += +this.isNumber(args[1]);
-        else if (!FREE.has(op) && !COMPARES.has(op)) balance -= this.isNumber(dst) ? 0.25 : /^[gs]et$/.test(op) ? 1 : 3;
+        else if (!FREE.has(op) && !COMPARES.has(op)) {
+          const isOfNumber = this.isNumber(op === "set" || op === "store" ? args.at(-1)! : dst);
+          balance -= isOfNumber ? 0.25 : /^(get|set|next|element)$/.test(op) ? 1 : 3;
+        }
       }
     if (operators < least || balance <= 0) return false;
     for (const b of blocks) this.dense.add(b);

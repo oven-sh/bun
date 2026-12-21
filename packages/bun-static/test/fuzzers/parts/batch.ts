@@ -12,7 +12,7 @@ export interface Mode {
   profile?: "fresh" | "saved" | "stale" | "recording";
   cases?: number;
   /** The file that makes its cases, if not programs.ts. */
-  from?: "numbers" | "hunches" | "places" | "guesses";
+  from?: "numbers" | "hunches" | "aliases" | "places" | "guesses";
   isSloppy?: boolean;
   /** Its cases have about one operation, and get many inputs. */
   isTiny?: boolean;
@@ -33,7 +33,7 @@ export interface Finding {
 }
 
 const HARNESS = readFileSync(join(import.meta.dir, "harness.js"), "utf8");
-const CLI = process.env.CLI?.split(" ") ?? [process.execPath, join(import.meta.dir, "../../../cli.ts")];
+export const CLI = process.env.CLI?.split(" ") ?? [process.execPath, join(import.meta.dir, "../../../cli.ts")];
 export const counts = { builds: 0, cases: 0, rounds: 0, episodes: 0, disputed: 0 };
 
 export async function run(cmd: string[], env = {}, seconds = 60) {

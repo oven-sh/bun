@@ -25,6 +25,8 @@ function run(texts: string[], seed: number) {
   const any = (...key: unknown[]) => VALUES[Bun.hash.xxHash32(`${key}`, seed) % VALUES.length];
   const [values, kinds, variables, log]: [bigint[], string[], bigint[], string[]] = [[], [], [], []];
   const writes = [0, 0, 0];
+  /** By place. The offset of a line tells which it has. */
+  const placed = [0, 0, 0, 0];
   for (let next = 0; log.length < 40;) {
     const at = next++;
     const [op, ...words] = lines[at];
@@ -34,7 +36,8 @@ function run(texts: string[], seed: number) {
       (values[at] = BigInt.asUintN(kind === "w" ? 32 : 64, BigInt(bits)))
     );
     const go = (n: number) => (next = labels.get(Math.abs(+words[n]))!);
-    const write = (keeps: boolean) => (writes[0]++, (writes[LAYOUTS] += +!keeps));
+    const write = (keeps: boolean, place = 0) => (writes[0]++, placed[place]++, (writes[LAYOUTS] += +!keeps));
+    const place = +words[2] >> 4;
     if (op === "Block" || op === "Mark") continue;
     if (op === "Return") return [...log, `${operand(0)}`];
     if (op === "Parameters") words.forEach((_, n) => (variables[n] = any(n)));
@@ -43,8 +46,10 @@ function run(texts: string[], seed: number) {
     else if (op === "Set") variables[+words[1]] = operand(0);
     else if (op === "Jump") go(0);
     else if (op === "Branch") go(operand(0) ? 1 : 2);
-    else if (op === "Load") give(words[0], any(operand(1), words[2], writes[+words[3]]));
-    else if (op === "Store") (log.push(`${operand(0)} at ${operand(1)}`), write(+words[3] === CONTENTS));
+    else if (op === "Load")
+      give(words[0], any(operand(1), words[2], place ? placed[0] + placed[place] : writes[+words[3]]));
+    else if (op === "Select") give(kinds[+words[1]], operand(operand(0) ? 1 : 2));
+    else if (op === "Store") (log.push(`${operand(0)} at ${operand(1)}`), write(+words[3] === CONTENTS, place));
     else if (op === "Invoke") {
       give("i", any(log.push(`call ${words[2]} of ${operand(5)}`), write(+words[1] === KEEPS)));
       if (+words[3]) go(values[at] < 3 ? 4 : 3);
@@ -63,6 +68,8 @@ function run(texts: string[], seed: number) {
       const sum = { Add: x + y, Sub: x - y, Mul: x * y }[op];
       if (op in tests) give("w", tests[op as "Equal"]);
       else if (sum !== undefined) give(kind, kind === "d" ? bitsOf(sum) : sum);
+      else if (op === "Abs") give(kind, bitsOf(Math.abs(x)));
+      else if (op === "FMin" || op === "FMax") give(kind, bitsOf(op === "FMin" ? Math.min(x, y) : Math.max(x, y)));
       else if (op === "IToD") give("d", bitsOf(Number(x)));
       else if (op === "DToI") give("i", Math.abs(x) < 2 ** 63 ? BigInt(Math.trunc(x)) : 1n << 63n);
       else if (op === "BitwiseCast") give(kind === "d" ? "i" : "d", a);
@@ -94,7 +101,30 @@ function generate(seed: number) {
       () => line("Const d", bitsOf(pick(...DOUBLES))),
       () => line("BitwiseCast", line("Sub", simple(), int(2 ** 32))),
       () => line(pick("Add", "Sub", "Mul"), double(), double()),
+      () => (below(3) ? line(pick("FMin", "FMax"), double(), double()) : line("Abs", double())),
     )();
+  /** A load or a store that may have a place. */
+  function access(make: (offset: number) => number, place = below(4)) {
+    const at = make(16 * place);
+    return (place && hints.places.set(at, place), at);
+  }
+  const store = () => access(offset => line("Store", simple(), simple(), offset, CONTENTS), pick(0, 2, 3));
+  /** It has a quick way and a call. */
+  function read() {
+    const [place, v, operand, result] = [1 + below(3), simple(), nextVariable++, nextVariable++];
+    const [start, quick, slow, end] = [nextBlock++, nextBlock++, nextBlock++, nextBlock++];
+    (line("Set", v, operand), line("Jump", start), line("Block", start));
+    (line("Branch", line("Below", v, int(3)), -slow, quick), line("Block", quick));
+    (line(
+      "Set",
+      access(offset => line("Load i", v, offset + 8, 0), place),
+      result,
+    ),
+      line("Jump", end));
+    (line("Block", slow), line("Mark 0"), line("Set", line("Invoke i", CHANGES, lines.length, 0, 0, v), result));
+    hints.reads.push({ name: `read ${place}`, start, end, operands: [operand], result, places: [place] });
+    return (line("Jump", end), line("Block", end), line("Get i", result));
+  }
   const signed = () => pick("Equal", "LessThan", "LessEqual", "GreaterThan", "GreaterEqual");
   const condition = (): number =>
     pick(
@@ -144,7 +174,8 @@ function generate(seed: number) {
       () => (below(3) ? line("Get i", pick(INT, COUNTER)) : extra()),
       either,
       () => int(pick(...INTEGERS)),
-      () => line("Load i", simple(), 8, 0),
+      () => access(offset => line("Load i", simple(), offset + 8, 0)),
+      read,
       () => line(pick("Add", "Sub", "Mul", "BitAnd"), simple(), below(2) ? simple() : int(pick(...INTEGERS))),
       () => line("ZExt32", line("Add", condition(), word(2))),
       () =>
@@ -160,12 +191,13 @@ function generate(seed: number) {
     (line("Block", b), (earlier.length = 1));
     for (let n = below(4); n--;)
       if (below(6)) line("Set", earlier[earlier.push(pick(either, value)()) - 1], below(variables));
+      else if (below(2)) store();
       else line("Store", simple(), simple(), 0, pick(0, CONTENTS));
     if (!below(3)) setIntegers();
     const later = () => b + 1 + below(Math.min(count - b, 3));
     if (b === count) line("Return", simple());
     else if (!below(4)) line("Jump", later());
-    else if (!below(5)) (call(), line("Branch", condition(), 1 + below(b), later()));
+    else if (!below(3)) (pick(call, store, store)(), line("Branch", condition(), 1 + below(b), later()));
     else line("Branch", condition(), ...pick([later(), later()], [-later(), later()], [later(), -later()]));
   }
   // Any of these may be wrong.
@@ -193,6 +225,20 @@ test.skipIf(!hasTier)("a function with very many cases stays as it is", () => {
   ]);
   const lines = ["Block 0", "Parameters i i i i i i", "Get i 0", ...cases.flat(), "Return 2"];
   expect(optimize(lines, new Set(), 20) === lines).toBe(true);
+});
+
+test.skipIf(!hasTier).each([
+  ["another place loads once", 3, { loads: 1, stores: 2 }],
+  ["the same place has one lane", 2, { loads: 1, stores: 1 }],
+])("a loop that stores to %s", (_, place, counts) => {
+  const text = `Block 0, Parameters i i i i i i, Get i 0, Jump 1, Block 1, Load i 2 8 0, Store 5 2 0 ${CONTENTS}, Get i 1, Const i 1, Add 7 8, Set 9 1, Below 9 5, Branch 11 1 2, Block 2, Return 2`;
+  const hints = new Hints();
+  hints.places.set(5, 2).set(6, place);
+  hints.rounds.set(1, []);
+  const lines: string[] = optimize(text.split(", "), new Set(), 20, undefined, hints);
+  const loads = lines.filter(line => line.startsWith("Load")).length;
+  const stores = lines.filter(line => line.startsWith("Store")).length;
+  expect({ loads, stores }).toEqual(counts);
 });
 
 test.skipIf(!hasTier)("the likely way checks a value once", () => {

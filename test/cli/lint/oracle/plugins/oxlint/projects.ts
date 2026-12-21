@@ -27,31 +27,38 @@ export interface Project {
 /** The tsgolint that a recording is from, unless the project or the fix case has `tsgolint`. */
 export const TSGOLINT = "7.0.2003";
 
-/** The version of the tsgolint package that `path` is in. The binary doesn't print one. */
+/** The version of the tsgolint package that `path` is in, or `undefined` outside one. The binary doesn't print one. */
 function tsgolintVersion(path: string): string | undefined {
-  try {
-    // The platform's binary, its directory, or the script that node_modules/.bin links to.
-    for (let dir = realpathSync(path), up = 0; up < 3; dir = dirname(dir), up++) {
-      if (!existsSync(join(dir, "package.json"))) continue;
-      const { name, version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-      return /tsgolint/.test(name) ? version : undefined;
-    }
-  } catch {}
+  // The platform's binary, its directory, or the script that node_modules/.bin links to.
+  for (let dir = realpathSync(path), up = 0; up < 3; dir = dirname(dir), up++) {
+    if (!existsSync(join(dir, "package.json"))) continue;
+    const { name, version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    return /tsgolint/.test(name) ? version : undefined;
+  }
   return undefined;
 }
 
 /**
  * The environment in which oxlint runs tsgolint `version`. OXLINT_TSGOLINT_PATHS has one tsgolint for each version
- * that a recording is from, separated like PATH. OXLINT_TSGOLINT_PATH is read too. It throws if neither has that
- * version, so a recording is never compared with, or written from, another version.
+ * that a recording is from, separated like PATH. OXLINT_TSGOLINT_PATH is read too. A tsgolint that isn't in its npm
+ * package, like one built from source, is written as `<version>=<path>` in OXLINT_TSGOLINT_PATHS. It throws if no
+ * path has that version, so a recording is never compared with, or written from, another version.
  */
 export function tsgolintEnv(version = TSGOLINT): Record<string, string | undefined> {
   const { OXLINT_TSGOLINT_PATH: one, OXLINT_TSGOLINT_PATHS: more } = process.env;
-  const paths = [one, ...(more ?? "").split(delimiter)].filter(it => !!it) as string[];
-  const path = paths.find(it => tsgolintVersion(it) === version);
-  if (path) return { ...process.env, OXLINT_TSGOLINT_PATH: path };
-  const found = paths.map(it => `${it} (${tsgolintVersion(it) ?? "not in a tsgolint package"})`).join(", ");
-  throw new Error(`OXLINT_TSGOLINT_PATHS has no tsgolint ${version}. It has: ${found || "nothing"}`);
+  const found = [one, ...(more ?? "").split(delimiter)]
+    .filter(it => !!it)
+    .map(entry => {
+      const [, stated, path = entry!] = /^(\d+\.\d+\.\d+)=(.+)$/.exec(entry!) ?? [];
+      const inPackage = tsgolintVersion(path);
+      if (stated && inPackage && stated !== inPackage)
+        throw new Error(`OXLINT_TSGOLINT_PATHS says that ${path} is tsgolint ${stated}. Its package is ${inPackage}`);
+      return { path, version: stated ?? inPackage };
+    });
+  const match = found.find(it => it.version === version);
+  if (match) return { ...process.env, OXLINT_TSGOLINT_PATH: match.path };
+  const list = found.map(it => `${it.path} (${it.version ?? "not in a tsgolint package: write <version>=<path>"})`);
+  throw new Error(`OXLINT_TSGOLINT_PATHS has no tsgolint ${version}. It has: ${list.join(", ") || "nothing"}`);
 }
 
 type Label = { label?: string; span: { line: number; column: number; length: number } };

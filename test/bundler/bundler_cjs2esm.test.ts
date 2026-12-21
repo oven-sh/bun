@@ -602,7 +602,7 @@ describe("bundler", () => {
     cjs2esm: true,
     minifySyntax: true,
     run: {
-      stdout: "side effect\nrendered render,version object",
+      stdout: "side effect\nrendered default,render,version object",
     },
   });
   // `module.exports = ns` re-exports the whole namespace, so `default` of an
@@ -1480,11 +1480,11 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "true true true 1",
+      stdout: "true false false 1",
     },
   });
-  // The default import of that module is the namespace too, so the module
-  // stays lifted for a `.js` importer
+  // The default import of that module is `module.exports`, as in Node.js, so
+  // the module stays lifted for a `.js` importer
   itBundled("cjs2esm/DefaultImportWithEsModuleNoDefaultFromCjsImporter", {
     files: {
       "/entry.js": /* js */ `
@@ -1495,7 +1495,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "true true 1",
+      stdout: "false true 1",
     },
   });
   itBundled("cjs2esm/DotDefaultWithEsModuleNoDefaultFromEsmImporter", {
@@ -1509,7 +1509,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "true true true 1",
+      stdout: "true false false 1",
     },
   });
   // A re-export hands `module.exports` to importers step 1 of the linker does
@@ -2198,7 +2198,7 @@ describe("bundler", () => {
     splitting: true,
     run: [
       { file: "/out/a.js", stdout: "a a id" },
-      { file: "/out/b.js", stdout: "b 2 true 4" },
+      { file: "/out/b.js", stdout: "b 2 true 5" },
     ],
   });
   // The chunk a split `import()` of a lifted CommonJS module loads exports the
@@ -2210,7 +2210,7 @@ describe("bundler", () => {
     exports.createElement = function (t) { return "<" + t + ">"; };
     exports.version = "19.x";
   `;
-  itBundled("cjs2esm/SplitDynamicImportDefaultIsNamespaceOfLiftedCommonJS", {
+  itBundled("cjs2esm/SplitDynamicImportDefaultIsModuleExportsOfLiftedCommonJS", {
     files: {
       "/entry.mjs": /* js */ `
         import lib from "./lib.cjs";
@@ -2230,7 +2230,7 @@ describe("bundler", () => {
       expect(splitChunk(api, "lib")).not.toContain("get createElement()");
     },
     // `m.default.expando` reads what `lib.expando = 1` wrote: one object
-    run: { file: "/out/entry.js", stdout: "true 1 patched patched createElement,version,expando" },
+    run: { file: "/out/entry.js", stdout: "false 1 patched patched createElement,version,expando" },
   });
   itBundled("cjs2esm/SplitDynamicImportOnlyOfLiftedCommonJS", {
     files: {
@@ -2610,7 +2610,7 @@ describe("bundler", () => {
     },
   });
   // A lone `import * as ns` of a lifted CommonJS module: `ns.default` is
-  // `module.exports`, which is the namespace itself.
+  // `module.exports`, which has no `default` itself.
   itBundled("cjs2esm/ImportStarOfLiftedCommonJSHasDefault", {
     files: {
       "/entry.mjs": /* js */ `
@@ -2623,7 +2623,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "object 7 true n",
+      stdout: "object 7 false default,n",
     },
   });
   // Code that gets the namespace as a value finds the `default` that the file exports.
@@ -2693,6 +2693,128 @@ describe("bundler", () => {
       run: {
         file: "/out/entry.js",
         stdout: "handler false",
+      },
+    });
+    itBundled("cjs2esm/ImportStarAsValueHasDefault" + suffix, {
+      files: {
+        ...readsDefaultOfValue,
+        "/c.cjs": /* js */ `
+          exports.n = 7;
+        `,
+      },
+      ...options,
+      run: {
+        stdout: "true true true true true 7 default,n",
+      },
+    });
+    itBundled("cjs2esm/ImportStarIsOneObjectInEveryFile" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import * as ns from "./c.cjs";
+          import lib, { set } from "./c.cjs";
+          import { again, both } from "./reexport.mjs";
+          const same = (a, b) => a === b;
+          set(8);
+          console.log(same(ns, again), same(ns, both.again), same(ns, lib), "default" in lib, ns["n".trim()]);
+        `,
+        "/reexport.mjs": /* js */ `
+          import * as again from "./c.cjs";
+          export * as both from "./reexport.mjs";
+          export { again };
+        `,
+        "/c.cjs": /* js */ `
+          exports.n = 7;
+          exports.set = value => {
+            exports.n = value;
+          };
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      run: {
+        stdout: "true true false false 8",
+      },
+    });
+    // Node.js ignores these writes. A bundle has always let them reach the module.
+    itBundled("cjs2esm/ImportStarAsValueWritesToTheModule" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import lib, * as ns from "./c.cjs";
+          import { again } from "./reexport.mjs";
+          import passedOn from "./default.mjs";
+          const values = object => [object.n, again.n, lib["n".trim()], ns["n".trim()], passedOn.n].join();
+          const set = (object, value) => object.set(value);
+          const assign = object => Object.assign(object, { n: 6 });
+          const results = [values(ns)];
+          again.set(2);
+          results.push(values(ns));
+          ns.set(3);
+          results.push(values(ns));
+          set(ns, 4);
+          results.push(values(ns));
+          passedOn.set(5);
+          results.push(values(ns));
+          assign(ns);
+          results.push(values(ns));
+          again.add("x");
+          results.push(ns["extra".trim()], passedOn.isThis(ns), ns.isThis(ns), lib.isThis(ns));
+          console.log(results.join(" "));
+        `,
+        "/reexport.mjs": /* js */ `
+          export * as again from "./c.cjs";
+        `,
+        "/default.mjs": /* js */ `
+          import * as ns from "./c.cjs";
+          export default ns;
+        `,
+        "/c.cjs": /* js */ `
+          exports.n = 1;
+          exports.set = function (value) {
+            this.n = value;
+          };
+          exports.add = function (value) {
+            this.extra = value;
+          };
+          exports.isThis = function (value) {
+            return this === value;
+          };
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      run: {
+        stdout: "1,1,1,1,1 2,2,2,2,2 3,3,3,3,3 4,4,4,4,4 5,5,5,5,5 6,6,6,6,6 x true true false",
+      },
+    });
+    itBundled("cjs2esm/ImportStarAsValueHasNamesThatTheModuleAdds" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import * as a from "./a.cjs";
+          import * as b from "./b.cjs";
+          import * as c from "./c.cjs";
+          const names = object => Object.keys(object).filter(name => name !== "default").sort().join();
+          console.log(names(a), names(b), names(c), a["added".trim()], b["added".trim()], c["added".trim()]);
+        `,
+        "/a.cjs": /* js */ `
+          Object.defineProperty(module.exports, "added", { enumerable: true, get: () => "a" });
+          module.exports.n = 1;
+        `,
+        "/b.cjs": /* js */ `
+          module.exports.n = 1;
+          for (const name of ["added"]) module.exports[name] = "b";
+        `,
+        "/c.cjs": /* js */ `
+          exports.n = 1;
+          exports.add = function (value) {
+            this.added = value;
+          };
+          exports.add("c");
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      run: {
+        stdout: "added,n added,n add,added,n a b c",
       },
     });
     itBundled("cjs2esm/ImportStarAsValueKeepsExportsDefault" + suffix, {

@@ -336,6 +336,8 @@ pub struct P<'a, 'log> {
     pub(crate) commonjs_module_exports_assigned_deoptimized: bool,
     /// Uses of `module` that became `module.exports` and stay in its use count.
     pub(crate) module_exports_rewrite_count: u32,
+    /// Those of them that are the `module.exports` of a `module.exports.name` with a lifted `name`.
+    pub(crate) module_exports_name_count: u32,
     /// Calls of `module.require` that stay as they are written.
     pub(crate) module_requires_kept: u32,
     /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
@@ -8431,6 +8433,8 @@ impl<'a> P<'a, '_> {
 
             force_cjs_to_esm,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
+            uses_module_exports_itself: uses_exports_ref
+                || self.module_exports_rewrite_count > self.module_exports_name_count,
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
@@ -8781,6 +8785,7 @@ impl<'a, 'log> P<'a, 'log> {
             commonjs_named_exports: Default::default(),
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
+            module_exports_name_count: 0,
             module_requires_kept: 0,
             is_module_hidden: false,
             is_module_initialized: false,

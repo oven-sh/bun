@@ -3,6 +3,7 @@ use bun_ast::Source;
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, import_record};
 use bun_collections::{ArrayHashMap, HashMap, VecExt};
 use bun_core::{FeatureFlags, strings};
+use bun_hash::FxHashSet;
 use bun_js_parser::lexer::is_identifier;
 use bun_resolver::package_json::Package;
 
@@ -14,10 +15,10 @@ use crate::{
     Part, WrapKind, js_meta,
 };
 use bun_ast::symbol::{self, Kind as SymbolKind};
-use bun_ast::{B, Binding, DeclaredSymbol, E, Expr, G, S, Stmt, StmtData};
+use bun_ast::{B, Binding, DeclaredSymbol, E, Expr, ExprData, G, S, Stmt, StmtData};
 use bun_ast::{Dependency, ExportsKind, Ref};
 
-use crate::linker_context_mod::LinkerCtx;
+use crate::linker_context_mod::{LinkerCtx, is_from_require};
 use crate::linker_graph::{
     SymbolUseColumns, add_part_to_file, is_external_dynamic_import, top_level_symbol_to_parts,
 };
@@ -57,6 +58,124 @@ fn specifier_for_require<'a>(specifier: &'a [u8], arena: &'a bun_alloc::Arena) -
     let text = arena.alloc_slice_copy(specifier);
     strings::replace_char_in_place(&mut text[..end], b'\\', b'/');
     text
+}
+
+/// Whether the file uses `ns` itself: not only `ns.a`, which is no use of `ns` in `parts`, or `const { a } = ns` at the top level.
+fn uses_namespace_itself(parts: &[Part], ns: Ref) -> bool {
+    let names_what_it_reads = |decl: &G::Decl| {
+        let (B::B::BObject(pattern), Some(value)) = (decl.binding.data, &decl.value) else {
+            return false;
+        };
+        matches!(value.data, ExprData::EIdentifier(id) if id.ref_ == ns)
+            && pattern.properties().iter().all(|property| {
+                !property.flags.contains(bun_ast::flags::Property::IsSpread)
+                    && matches!(property.key.data, ExprData::EString(key) if !key.eql_comptime(b"default"))
+            })
+    };
+    let mut users = parts.iter().filter(|part| part.symbol_uses.contains(&ns));
+    users.any(|part| {
+        !part.stmts.slice().iter().all(|stmt| match &stmt.data {
+            StmtData::SLocal(local) => local.decls.slice().iter().all(names_what_it_reads),
+            _ => false,
+        })
+    })
+}
+
+/// The file whose namespace the import is, if a file that re-exports it has an `import * as ns` or `export * as ns`.
+fn find_file_of_re_exported_namespace(
+    graph: &LinkerGraph,
+    mut file: usize,
+    mut import_ref: Ref,
+) -> Option<usize> {
+    let named_imports = graph.ast.items_named_imports();
+    // A chain of re-exports visits a file only once.
+    for _ in 0..named_imports.len() {
+        let import = named_imports[file].get(&import_ref)?;
+        let records = graph.ast.items_import_records()[file].as_slice();
+        let other = records[import.import_record_index as usize].source_index;
+        if !other.is_valid() {
+            return None;
+        }
+        if import.alias_is_star {
+            return Some(other.get() as usize);
+        }
+        let exports = &graph.meta.items_resolved_exports()[other.get() as usize];
+        let export = exports.get(import.alias?.slice())?;
+        file = export.data.source_index.get() as usize;
+        import_ref = export.data.import_ref;
+    }
+    None
+}
+
+/// `import * as ns` has `default`, and `module.exports` has not. For a lifted CommonJS module one object stands for both, until
+/// a file uses `ns` itself: then every `ns` of the module is an object of its own. It is made before the module runs, so it would
+/// lack the names that code of the module adds to `module.exports`.
+fn separate_import_star_from_module_exports(graph: &mut LinkerGraph, reachable: &[Index]) {
+    let uses_module_exports_itself = |other: usize| {
+        let exports = graph.ast.items_exports_ref()[other];
+        let mut parts = graph.ast.items_parts()[other].as_slice().iter();
+        graph.ast.items_flags()[other].contains(AstFlags::USES_MODULE_EXPORTS_ITSELF)
+            || parts.any(|part| part.symbol_uses.contains(&exports))
+    };
+    let is_lifted_without_default = |other: usize| {
+        graph.ast.items_flags()[other].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+            && graph.ast.items_exports_kind()[other] != ExportsKind::Cjs
+            && graph.meta.items_flags()[other].wrap != WrapKind::Cjs
+            && !graph.ast.items_named_exports()[other].contains(b"default")
+            && !uses_module_exports_itself(other)
+    };
+    let mut is_used = FxHashSet::default();
+    let mut has_re_exported_namespace = false;
+    for source_index in reachable {
+        let id = source_index.get() as usize;
+        let Some(named_imports) = graph.ast.items_named_imports().get(id) else {
+            continue;
+        };
+        for (&ns, import) in named_imports.keys().iter().zip(named_imports.values()) {
+            if !import.alias_is_star {
+                continue;
+            }
+            let records = graph.ast.items_import_records()[id].as_slice();
+            let other = records[import.import_record_index as usize].source_index;
+            if !other.is_valid() || !is_lifted_without_default(other.get() as usize) {
+                continue;
+            }
+            let parts = graph.ast.items_parts()[id].as_slice();
+            let is_entry_point = graph.files.items_entry_point_kind()[id].is_entry_point();
+            if (is_entry_point && import.is_exported)
+                || (uses_namespace_itself(parts, ns) && !is_from_require(parts, ns))
+            {
+                is_used.insert(other.get() as usize);
+            }
+            has_re_exported_namespace |= import.is_exported;
+        }
+    }
+    if has_re_exported_namespace {
+        for source_index in reachable {
+            let id = source_index.get() as usize;
+            let Some(named_imports) = graph.ast.items_named_imports().get(id) else {
+                continue;
+            };
+            let parts = graph.ast.items_parts()[id].as_slice();
+            for (&import_ref, import) in named_imports.keys().iter().zip(named_imports.values()) {
+                if !import.alias_is_star
+                    && let Some(other) = find_file_of_re_exported_namespace(graph, id, import_ref)
+                    && is_lifted_without_default(other)
+                    && uses_namespace_itself(parts, import_ref)
+                {
+                    is_used.insert(other);
+                }
+            }
+        }
+    }
+    for other in is_used {
+        let import_star =
+            graph.generate_new_symbol(other as u32, SymbolKind::Other, b"import_star");
+        graph.meta.items_lifted_import_star_mut()[other] = import_star;
+        let mut parts = bun_alloc::AstAlloc::vec();
+        parts.push(bun_ast::NAMESPACE_EXPORT_PART_INDEX);
+        graph.meta.items_top_level_symbol_to_parts_overlay_mut()[other].put(import_star, parts);
+    }
 }
 
 pub(crate) fn scan_imports_and_exports(
@@ -563,6 +682,10 @@ pub(crate) fn scan_imports_and_exports(
             this.check_for_memory_corruption();
         }
 
+        if output_format != Format::InternalBakeDev {
+            separate_import_star_from_module_exports(&mut this.graph, &reachable);
+        }
+
         // Step 4: Match imports with exports. This must be done after we process all
         // export stars because imports can bind to export star re-exports.
         {
@@ -915,6 +1038,15 @@ pub(crate) fn scan_imports_and_exports(
                     export_symbol_ref,
                     1,
                     Index::RUNTIME,
+                );
+            }
+
+            if meta.lifted_import_star[id].is_valid() {
+                uses.generate_runtime_symbol_import_and_use(
+                    source_index,
+                    Index::part(bun_ast::NAMESPACE_EXPORT_PART_INDEX),
+                    b"__importStarCjs",
+                    1,
                 );
             }
 

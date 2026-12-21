@@ -155,10 +155,9 @@ describe("bundler", () => {
       `,
     },
     run: {
-      // Namespace import only gets the CJS exports as-is, no default wrapper.
-      // The lifted module keeps the order of its `exports.x = ...` assignments,
-      // like `module.exports` would.
-      stdout: '{"foo":"foo","bar":"bar"}',
+      // `default` is `module.exports`, as in Node.js. The lifted module keeps the
+      // order of its `exports.x = ...` assignments, like `module.exports` would.
+      stdout: '{"default":{"foo":"foo","bar":"bar"},"foo":"foo","bar":"bar"}',
     },
   });
 

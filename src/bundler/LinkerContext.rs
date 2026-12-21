@@ -3186,6 +3186,16 @@ struct TypeAccess {
     key: Box<[u8]>,
 }
 
+/// Whether `ns` is from a `require()` that became an import: it is `module.exports` then.
+pub(crate) fn is_from_require(parts: &[Part], ns: Ref) -> bool {
+    parts.iter().any(|part| {
+        part.tag == bun_ast::PartTag::ImportToConvertFromRequire
+            && part.stmts.slice().iter().any(|stmt| {
+                matches!(&stmt.data, bun_ast::StmtData::SImport(import) if import.namespace_ref == ns)
+            })
+    })
+}
+
 /// What following an import to its export needs.
 struct ImportMatcher<'m, 'a> {
     bundle: &'m BundleV2<'a>,
@@ -3193,6 +3203,7 @@ struct ImportMatcher<'m, 'a> {
     meta_flags: &'m [crate::js_meta::Flags],
     resolved_exports: &'m [crate::ResolvedExports],
     resolved_export_star: &'m [crate::ExportData],
+    lifted_import_star: &'m [Ref],
     top_level_symbol_to_parts_overlay: &'m [crate::linker_graph::TopLevelSymbolToParts],
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
@@ -3213,7 +3224,13 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 
     fn is_esm_namespace_ref(&self, source_index: crate::IndexInt, ref_: Ref) -> bool {
-        is_esm_namespace_ref(self.ast, self.meta_flags, source_index, ref_)
+        is_esm_namespace_ref(
+            self.ast,
+            self.meta_flags,
+            self.lifted_import_star,
+            source_index,
+            ref_,
+        )
     }
 
     /// Follows one step of an import chain: resolves what `tracker`'s import
@@ -3350,6 +3367,22 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         // Match this import star with an export star from the imported file
         if alias_is_star {
             let matching_export = &self.resolved_export_star[other_id as usize];
+            let import_star = self.lifted_import_star[other_id as usize];
+            if import_star.is_valid()
+                && !is_from_require(
+                    self.ast.items_parts()[id as usize].as_slice(),
+                    tracker.import_ref,
+                )
+            {
+                return ImportTrackerIterator {
+                    value: ImportTracker {
+                        import_ref: import_star,
+                        ..matching_export.data
+                    },
+                    status: ImportTrackerStatus::Found,
+                    ..Default::default()
+                };
+            }
             if matching_export.data.import_ref.is_valid() {
                 // Check to see if this is a re-export of another import
                 return ImportTrackerIterator {
@@ -4152,14 +4185,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             &self.ast.items_named_exports()[target_source as usize],
                         )
                     {
-                        // `default` of a lifted CommonJS module is the namespace itself.
+                        // `default` of a lifted CommonJS module is `module.exports`.
                         let name = bun_ast::StoreStr::new(b"default");
                         member_resolutions
                             .entry((target_source, name))
                             .or_insert_with(|| {
                                 Some(ImportMemberResolution {
                                     source_index: target_source,
-                                    r#ref: target.import_ref,
+                                    r#ref: self.ast.items_exports_ref()[target_source as usize],
                                     re_exports: Vec::new(),
                                 })
                             });
@@ -4234,12 +4267,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 fn is_esm_namespace_ref(
     ast: &MultiArrayList<JSAst<'_>>,
     meta_flags: &[crate::js_meta::Flags],
+    lifted_import_star: &[Ref],
     source_index: crate::IndexInt,
     ref_: Ref,
 ) -> bool {
     let id = source_index as usize;
     id < ast.len()
-        && ref_ == ast.items_exports_ref()[id]
+        && ref_.is_valid()
+        && (ref_ == ast.items_exports_ref()[id] || ref_ == lifted_import_star[id])
         && matches!(
             ast.items_exports_kind()[id],
             ExportsKind::Esm
@@ -4356,6 +4391,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             return is_esm_namespace_ref(
                 &self.graph.ast,
                 self.graph.meta.items_flags(),
+                self.graph.meta.items_lifted_import_star(),
                 target.source_index.get(),
                 target.import_ref,
             );
@@ -4391,6 +4427,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             meta_flags: meta.flags,
             resolved_exports: meta.resolved_exports,
             resolved_export_star: meta.resolved_export_star,
+            lifted_import_star: meta.lifted_import_star,
             top_level_symbol_to_parts_overlay: meta.top_level_symbol_to_parts_overlay,
             entry_point_kinds: self.graph.files.items_entry_point_kind(),
             code_splitting: self.graph.code_splitting,

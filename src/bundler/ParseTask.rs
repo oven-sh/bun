@@ -380,6 +380,9 @@ pub(crate) enum RuntimeExtent {
 // `__commonJSInStar` is for a module below an `export *` of a module on an import cycle. That one calls this with its exports
 // object before anything runs. The object gets the names with the first import of this module, which calls this with 1. As in
 // Node.js, require() isn't one.
+//
+// `__importStarCjs` makes the `ns` of `import * as ns` for a CommonJS module whose `exports.x = ...` were lifted: like
+// `module.exports`, with `default`. It has the same getters and setters, so a write through `this` in `ns.f()` reaches the module.
 const RUNTIME_END: &str = "
 export var __commonJSInStar =
   (cb, mod, waiting = []) =>
@@ -395,6 +398,12 @@ export var __commonJSInStar =
     }
     return mod.exports;
   };
+
+export var __importStarCjs = mod =>
+  __create(__getProtoOf(mod), {
+    default: { value: mod, writable: true, enumerable: true, configurable: true },
+    ...__descs(mod),
+  });
 ";
 
 /// The text of `runtime.js`, and whether it is in one of the regions for lowered syntax.

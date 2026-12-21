@@ -799,6 +799,7 @@ impl<'a> P<'a, '_> {
                                     p.note_commonjs_export_use(name, ref_, used_as);
 
                                     p.record_usage(ref_);
+                                    p.module_exports_name_count += 1;
 
                                     return Some(p.new_expr(
                                         // Record this as from module.exports

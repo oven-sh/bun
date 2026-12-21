@@ -187,6 +187,9 @@ pub mod js_meta {
         /// The parameter of the setters on a lifted CommonJS module's namespace
         /// object (`set: (value) => $foo = value`). `Ref::NONE` for other files.
         pub lifted_setter_param: Ref,
+        /// What `import * as ns` of a lifted CommonJS module is where a file uses `ns` itself: unlike `module.exports`, it has `default`.
+        /// `Ref::NONE` if no file does.
+        pub lifted_import_star: Ref,
         pub flags: Flags,
     }
 
@@ -204,6 +207,7 @@ pub mod js_meta {
                 wrapper_part_index: Index::default(),
                 dynamic_import_referenced_aliases: DynamicImportReferencedAliases::default(),
                 lifted_setter_param: Ref::NONE,
+                lifted_import_star: Ref::NONE,
                 flags: Flags::default(),
             }
         }
@@ -222,6 +226,7 @@ pub mod js_meta {
             wrapper_part_index: Index,
             dynamic_import_referenced_aliases: DynamicImportReferencedAliases,
             lifted_setter_param: Ref,
+            lifted_import_star: Ref,
             flags: Flags,
         }
     }

@@ -421,6 +421,7 @@ impl LinkerContext<'_, '_> {
         let mut ns_export_symbol_uses = PartSymbolUseMap::default();
         ns_export_symbol_uses.ensure_total_capacity(export_aliases.len());
 
+        let import_star_ref = self.graph.meta.items_lifted_import_star()[id as usize];
         let initial_flags = *meta_flags;
         let needs_exports_variable = initial_flags.needs_exports_variable;
         let force_include_exports_for_entry_point = self.options.output_format == Format::Cjs
@@ -434,7 +435,9 @@ impl LinkerContext<'_, '_> {
             // + 1 if we need to inject the exports variable
             needs_exports_variable as usize +
             // + 1 if we need to do module.exports = __toCommonJS(exports)
-            force_include_exports_for_entry_point as usize;
+            force_include_exports_for_entry_point as usize +
+            // + 1 if a file uses the `ns` of `import * as ns` itself
+            import_star_ref.is_valid() as usize;
 
         // `Batcher::<T>::init` (preallocated arena slice + cursor) requires
         // `T: Default` which `Stmt`
@@ -580,6 +583,7 @@ impl LinkerContext<'_, '_> {
         let exports_ref = self.graph.ast.items_exports_ref()[id as usize];
         let all_export_stmts_len = needs_exports_variable as usize
             + (!properties.is_empty()) as usize
+            + import_star_ref.is_valid() as usize
             + force_include_exports_for_entry_point as usize;
         // The trailing `all_export_stmts_len` slots of `stmts_slab`
         // (after the per-export `eat1`s above) are filled below in the order
@@ -679,6 +683,45 @@ impl LinkerContext<'_, '_> {
 
             // Make sure the CommonJS closure, if there is one, includes "exports"
             ast_flags.insert(AstFlags::USES_EXPORTS_REF);
+        }
+
+        // "var import_foo = __importStarCjs(exports)"
+        if import_star_ref.is_valid() {
+            let import_star_cjs_ref = self.runtime_function(b"__importStarCjs");
+            emit_export_stmt!(Stmt::allocate(
+                arena,
+                S::Local {
+                    decls: G::DeclList::from_slice(&[G::Decl {
+                        binding: Binding::alloc(
+                            arena,
+                            bun_ast::b::Identifier {
+                                r#ref: import_star_ref,
+                            },
+                            loc,
+                        ),
+                        value: Some(Expr::allocate(
+                            arena,
+                            E::Call {
+                                target: Expr::init_identifier(import_star_cjs_ref, loc),
+                                args: bun_ast::ExprNodeList::from_slice(&[Expr::init_identifier(
+                                    exports_ref,
+                                    loc,
+                                )]),
+                                ..Default::default()
+                            },
+                            loc,
+                        )),
+                    }]),
+                    ..Default::default()
+                },
+                loc,
+            ));
+            declared_symbols
+                .append(DeclaredSymbol {
+                    ref_: import_star_ref,
+                    is_top_level: true,
+                })
+                .expect("unreachable");
         }
 
         // Decorate "module.exports" with the "__esModule" flag to indicate that

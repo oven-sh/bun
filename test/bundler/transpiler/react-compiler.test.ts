@@ -677,8 +677,8 @@ describe("bundler", () => {
         const out = api.readFile("/out.js");
         expect(out).toContain("memo_cache_sentinel");
         // Bound to the export of an ES module, which drops `this`. A lifted CommonJS module keeps it.
-        expect(out.includes("exports_lib.gapOfThis()")).toBe(name === "LiftedCommonJS");
-        expect(out).not.toContain("exports_lib.GAP");
+        expect(/\w+_\w+\.gapOfThis\(\)/.test(out)).toBe(name === "LiftedCommonJS");
+        expect(out).not.toMatch(/\w+_\w+\.GAP/);
       },
     });
   }

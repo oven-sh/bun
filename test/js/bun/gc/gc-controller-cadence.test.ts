@@ -517,19 +517,30 @@ describe("idle release lets FTL code age out", () => {
     return { ...counts, stdout, exitCode };
   }
 
-  test.concurrent("the idle collections drop the warmed-up code", async () => {
-    const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "1,1,1" });
-    expect(before, stdout).toBeGreaterThan(40);
-    expect(after, stdout).toBeLessThan(before! / 4);
-    expect(exitCode).toBe(0);
-  });
+  // The script waits 4.5 s by itself. A debug build takes 2 s more to warm the functions up.
+  const timeout = isDebug ? 30_000 : undefined;
 
-  test.concurrent("collections the program forces itself do not", async () => {
-    const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "0", MODE: "forced" });
-    expect(before, stdout).toBeGreaterThan(40);
-    expect(after, stdout).toBeGreaterThan(before! / 2);
-    expect(exitCode).toBe(0);
-  });
+  test.concurrent(
+    "the idle collections drop the warmed-up code",
+    async () => {
+      const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "1,1,1" });
+      expect(before, stdout).toBeGreaterThan(40);
+      expect(after, stdout).toBeLessThan(before! / 4);
+      expect(exitCode).toBe(0);
+    },
+    timeout,
+  );
+
+  test.concurrent(
+    "collections the program forces itself do not",
+    async () => {
+      const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "0", MODE: "forced" });
+      expect(before, stdout).toBeGreaterThan(40);
+      expect(after, stdout).toBeGreaterThan(before! / 2);
+      expect(exitCode).toBe(0);
+    },
+    timeout,
+  );
 });
 
 // A leak test reads the footprint right after Bun.gc(true). The allocator hands freed pages back after a purge delay, on
@@ -670,5 +681,106 @@ describe("short-lived typed arrays and ArrayBuffers", () => {
     const { full, total } = await collectionsIn(loopBody);
     expect(full).toBeLessThanOrEqual(2);
     expect(total).toBeGreaterThan(10);
+  });
+});
+
+// JavaScriptCore asked for every marking helper thread at the start of each collection. A collection that marks little
+// is done on one thread before a helper has woken, so all it got from them was their wake-ups: 135 context switches and
+// four times the pause per eden collection of the loop below, with 8 markers (oven-sh/bun#51206). A collection now
+// asks for its helpers when the thread that conducts it has had 1 MB of work.
+// BUN_JSC_logGC ends the line of a collection with "helpers END]" where the collection asked for them. It also prints
+// what each visitor marked after every pass over the roots: C is the visitor of the conducting thread, P1..Pn are the
+// helpers'. `bun -e` marks on one thread, so the number of markers is set.
+describe.concurrent("marking helper threads", () => {
+  async function collectionsOf(script: string, extraEnv: Record<string, string> = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_JSC_logGC: "1", BUN_JSC_numberOfGCMarkers: "4", BUN_GC_TIMER_DISABLE: "1", ...extraEnv },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const log = stdout + stderr;
+    expect(stdout, log).toContain("done");
+    expect(exitCode, log).toBe(0);
+    // One collection runs from its START to its END]. The last line of visitors in it has the totals.
+    return [...log.matchAll(/START [A-Z] \d+kb => (\w+)Collection[\s\S]*?END\]/g)].map(([block, scope]) => {
+      const passes = [...block.matchAll(/v=(\d+)kb \(C:\d+ M:\d+((?: P\d+:\d+)+)\)/g)];
+      const [, markedKB, helpers] = passes[passes.length - 1];
+      const helpersKB = [...helpers.matchAll(/:(\d+)/g)].reduce((sum, [, kb]) => sum + Number(kb), 0);
+      return { scope, markedKB: Number(markedKB), helpersKB, askedForHelpers: block.endsWith(" helpers END]") };
+    });
+  }
+
+  // The loop of the report: each round fills a new Map of 1024 entries, and only the last Map is alive. 600 rounds are
+  // about 50 MB, so several eden collections of under 200 KB each. The full collections before it find what a new
+  // process has. The first collection is left out: it can have more to mark.
+  const smallCollections = `
+    for (let i = 0; i < 10; i++) Bun.gc(true);
+    const keys = Array.from({ length: 1024 }, (_, i) => "key" + i);
+    let check = 0;
+    for (let round = 0; round < 600; round++) {
+      const map = new Map();
+      for (let i = 0; i < 1024; i++) map.set(keys[i], { value: keys[i], bytes: keys[i].length });
+      check += map.size;
+    }
+    console.log("done", check);
+  `;
+  async function smallCollectionsOf(extraEnv: Record<string, string>) {
+    const collections = (await collectionsOf(smallCollections, extraEnv)).slice(1);
+    expect(collections.filter(c => c.scope === "Full").length, JSON.stringify(collections)).toBeGreaterThanOrEqual(9);
+    expect(collections.filter(c => c.scope === "Eden").length, JSON.stringify(collections)).toBeGreaterThanOrEqual(3);
+    for (const collection of collections) expect(collection.markedKB, JSON.stringify(collection)).toBeLessThan(1024);
+    return collections;
+  }
+
+  // A collection that has not had the work after 2 ms of pause asks for its helpers all the same. A debug build, or a
+  // machine that gives the thread no processor, takes longer than that for these, so the test takes the limit away.
+  test("are not asked for by a collection that marks little", async () => {
+    const collections = await smallCollectionsOf({ BUN_JSC_maximumGCPauseBeforeHelpersStartMS: "1000000" });
+    expect(collections.filter(c => c.askedForHelpers || c.helpersKB)).toEqual([]);
+  });
+
+  // The tests of GC races on small heaps set this to have several threads mark.
+  test("are asked for by every collection with BUN_JSC_minimumBytesMarkedBeforeGCHelpersStart=0", async () => {
+    const collections = await smallCollectionsOf({ BUN_JSC_minimumBytesMarkedBeforeGCHelpersStart: "0" });
+    expect(collections.filter(c => !c.askedForHelpers)).toEqual([]);
+  });
+
+  // 400,000 live objects behind one array are far more than 1 MB, and the conducting thread has them all on its mark
+  // stack at once.
+  test("are asked for by a collection that has work for them", async () => {
+    const collections = await collectionsOf(`
+      globalThis.keep = Array.from({ length: 400000 }, (_, i) => ({ i, s: "s" + i }));
+      Bun.gc(true);
+      Bun.gc(true);
+      console.log("done", keep.length);
+    `);
+    const fulls = collections.filter(c => c.scope === "Full" && c.markedKB > 8 * 1024);
+    expect(fulls.length, JSON.stringify(collections)).toBeGreaterThanOrEqual(2);
+    expect(fulls.filter(c => !c.askedForHelpers)).toEqual([]);
+  });
+
+  // 1000 entries of a cache that are stored into between two collections: the collector visits them again, which marks
+  // nothing and is 50 KB of work. They used to be reason enough for every helper (oven-sh/bun#44797).
+  test("are not asked for by a collection that visits a thousand small objects again", async () => {
+    const collections = await collectionsOf(
+      `
+      const entries = Array.from({ length: 1001 }, (_, i) => ({ i, next: null }));
+      Bun.gc(true);
+      let check = 0;
+      for (let round = 0; round < 1000; round++) {
+        for (let i = 0; i < 1000; i++) entries[i].next = entries[(i + round) % 1001];
+        const garbage = [];
+        for (let i = 0; i < 1024; i++) garbage.push({ round, i });
+        check += garbage.length;
+      }
+      console.log("done", check);
+    `,
+      { BUN_JSC_maximumGCPauseBeforeHelpersStartMS: "1000000" },
+    );
+    const edens = collections.filter(c => c.scope === "Eden");
+    expect(edens.length, JSON.stringify(collections)).toBeGreaterThanOrEqual(3);
+    expect(edens.filter(c => c.askedForHelpers || c.helpersKB)).toEqual([]);
   });
 });

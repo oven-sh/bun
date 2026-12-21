@@ -267,7 +267,10 @@ test(
       cmd: [bunExe(), "-e", script],
       env: {
         ...bunEnv,
+        // The parallel marker threads have to visit the cells. `bun -e` marks on one thread, and
+        // a heap this small has no work for the helpers, so they start with every collection.
         BUN_JSC_numberOfGCMarkers: "8",
+        BUN_JSC_minimumBytesMarkedBeforeGCHelpersStart: "0",
         // Route bmalloc/libpas to the system allocator so ASAN can see a UAF
         // on JSVMClientData instead of it being masked by the pool. Not set
         // on Windows: bmalloc's SystemHeap is unimplemented there and would

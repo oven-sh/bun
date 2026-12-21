@@ -55,20 +55,28 @@ function realBytesOf({ bytes, isAscii }) {
   realBlobs.set(bytes, realBlobs.has(bytes) ? { isAscii, real: newInEngine("Blob", [real]) } : undefined);
   return real;
 }
-function realBlobOf(part) {
-  const { range, name, lastModified, mime } = part;
-  const real = range ? $inEngine("Bun.file")(range.store.target) : realBytesOf(part);
+function amendedBlob(real, part) {
+  const { range, mime } = part;
   if (range?.isSlice && range.store.wasCloned && range.store.kind === undefined) range.store.measure();
   const extent = range
-    ? [range.from, range.size, range.isSlice, range.endsLikeStream, range.store.mode, range.store.size]
+    ? [range.from, range.size, range.isSlice, range.endsLikeStream, range.store.mode, range.store.size, range.askedSize]
     : [];
-  amended(real, mime.given, mime.given === mime.header, mime.isCustom, part.typeWasSet, part.facts, ...extent);
+  return amended(real, mime.given, mime.given === mime.header, mime.isCustom, part.typeWasSet, part.facts, ...extent);
+}
+function realBlobOf(part) {
+  const { range, name, lastModified } = part;
+  const real = amendedBlob(range ? $inEngine("Bun.file")(range.store.target) : realBytesOf(part), part);
   if (part.isFile) return constructInEngine(File, File, [[real], part.shownName ?? "", { lastModified }]);
   if (name !== undefined) real.name = name;
   return real;
 }
 function makeRealBlob() {
   return withOwnProperties(realBlobOf(storedPartOf(this)), this);
+}
+/** The program writes to its file, so the size that was asked for is out of date. */
+function forgetSize(blob) {
+  const part = storedPartOf(blob);
+  if (part?.range?.forgetSize() && $prelude.crossed(blob)) amendedBlob(blob, part);
 }
 
 const wholeNumber = x => Math.trunc(x) || 0;
@@ -79,13 +87,14 @@ function sliceOf(part, start, end, type) {
   else if (isString(end)) [end, type] = [undefined, end];
   const first = typeof start === "number" ? wholeNumber(start) : 0;
   const last = typeof end === "number" ? wholeNumber(end) : undefined;
-  const size = range
-    ? ((first < 0 || last < 0 ? range.sizeOnDisk() : undefined) ?? (range.size || UNKNOWN))
-    : bytes.length;
+  const known = range ? range.size || UNKNOWN : bytes.length;
+  const onDisk = first < 0 || last < 0 ? range?.sizeOnDisk() : undefined;
+  const size = onDisk ?? known;
   const clamped = n => (n < 0 ? Math.max(n + size, 0) : Math.min(n, size));
   const from = clamped(first);
-  // More from the end than there is means the whole file, which may grow.
-  const isWhole = range && !from && last === undefined && (range.size || UNKNOWN) === UNKNOWN;
+  // More from the end than there is: that is the whole file, which can grow.
+  const isWhole = !from && last === undefined && known === UNKNOWN;
+  if (isWhole && onDisk !== undefined) range.store.measure();
   const count = isWhole ? UNKNOWN : Math.max(clamped(last ?? size) - from, 0);
   const mime = (isString(type) && typeOfScript(`${type}`)) || NO_TYPE;
   const out = part.copy().typed(mime.header || part.mime.isCustom ? mime : part.mime, part.typeWasSet || mime.isCustom);
@@ -168,8 +177,8 @@ class Blob {
       part.source(chunkSize > 0 && chunkSize < 2 ** 51 ? Math.trunc(chunkSize) : 0),
     );
     const { range } = part;
-    if (typeof range?.store.target !== "number" || (range.isSlice && range.sizeOnDisk() !== undefined)) return stream;
-    return (this.#stream = stream);
+    const isOnlyOne = typeof range?.store.target === "number" && (!range.isSlice || range.sizeOnDisk() === undefined);
+    return isOnlyOne ? (this.#stream = stream) : stream;
   }
   text() {
     return partOf(this).read("text");
@@ -230,6 +239,7 @@ function cloneOfBlob(blob) {
 module.exports = {
   storedPartOf,
   cloneOfBlob,
+  forgetSize,
   UNKNOWN,
   Blob,
   File,

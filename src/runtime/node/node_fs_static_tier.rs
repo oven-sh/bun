@@ -4,7 +4,7 @@
 use core::ffi::c_void;
 
 use bun_core::String as BunString;
-use bun_core::vec::BorrowedBuf;
+use bun_core::vec::{BorrowedBuf, append_with};
 use bun_sys::{self as sys, E, Fd, FileKind, Maybe, Mode, TimeLike};
 
 use super::fs::{
@@ -161,14 +161,47 @@ fn wait_for_room(fd: Fd) -> Maybe<()> {
     Ok(())
 }
 
-/// `write_bytes_to_file_fast` if it must not wait, and otherwise `WriteFile`. Returns how much has been written.
+fn size_of_regular(stat: Maybe<sys::Stat>) -> Option<u64> {
+    let stat = stat.ok()?;
+    sys::S::ISREG(stat.st_mode).then_some(stat.st_size as u64)
+}
+
+/// As `ReadFile::read_slice`: other slices of the descriptor may be read at the same time. A negative limit is none.
+fn read_slice(fd: Fd, size: u64, offset: u64, limit: f64, reply: &Reply) -> Maybe<()> {
+    let limit = if limit < 0.0 {
+        usize::MAX
+    } else {
+        limit as usize
+    };
+    let mut bytes = Vec::new();
+    let mut room = (size.saturating_sub(offset) as usize + 16).min(limit);
+    while bytes.len() < limit {
+        bytes
+            .try_reserve(room)
+            .map_err(|_| sys::Error::from_code(E::ENOMEM, sys::Tag::read))?;
+        let (left, position) = (limit - bytes.len(), offset as i64 + bytes.len() as i64);
+        if append_with(&mut bytes, left, |spare| {
+            node_fs::pread_descriptor(fd, spare, position)
+        })? == 0
+        {
+            break;
+        }
+        room = 1;
+    }
+    let _ = sys::set_file_offset(fd, offset + bytes.len() as u64);
+    reply.either(StringOrBytes::Bytes(OwnedBytes::Heap(bytes.into())));
+    Ok(())
+}
+
+/// `write_bytes_to_file_fast` if it must not wait, and otherwise `WriteFile`. Replies with how much has been written.
+/// A path that has no room for the rest stays open, or the reader of a FIFO would see its end. Its descriptor comes next.
 fn write_blob(
     file: &PathOrFileDescriptor,
     bytes: &[u8],
     [waits, mut mkdirp, is_known_pipe]: [bool; 3],
-) -> Maybe<usize> {
-    let opened;
-    let (fd, path) = match file {
+    reply: &Reply,
+) -> Maybe<()> {
+    let (fd, opened) = match file {
         PathOrFileDescriptor::Fd(fd) => (*fd, None),
         PathOrFileDescriptor::Path(path) => {
             let (flag, mode) = if waits {
@@ -178,9 +211,9 @@ fn write_blob(
             };
             let flags = flag | sys::O::WRONLY | sys::O::CREAT | sys::O::NONBLOCK | sys::O::CLOEXEC;
             let open = || sys::File::open(&bun_paths::Path::from(path.slice()), flags, mode);
-            opened = blob::creating_parents(&mut mkdirp, path.slice(), open)?;
+            let opened = blob::creating_parents(&mut mkdirp, path.slice(), open)?;
             node_fs::note_opened_for_write(path.slice(), true);
-            (opened.fd(), Some(path))
+            (opened.fd(), Some(opened))
         }
     };
     if is_known_pipe {
@@ -192,17 +225,24 @@ fn write_blob(
             Ok(0) => break,
             Ok(more) => count += more,
             Err(error) if error.get_errno() != E::EAGAIN => return Err(error),
-            Err(_) if !waits => return Ok(count),
+            Err(_) if !waits => {
+                reply.integer(count as u64);
+                if let Some(opened) = opened {
+                    reply.adopt_descriptor(opened.into_raw());
+                }
+                return Ok(());
+            }
             Err(_) => wait_for_room(fd)?,
         }
     }
     if is_known_pipe {
         wait_for_room(fd)?;
     }
-    if path.is_some() && !waits {
+    if opened.is_some() && !waits {
         let _ = sys::ftruncate(fd, count as i64);
     }
-    Ok(count)
+    reply.integer(count as u64);
+    Ok(())
 }
 
 /// Replies with the count, or with the fields of the error. The source is a path or else a descriptor.
@@ -215,6 +255,7 @@ fn copy_blob(
     // As in `writes.js`. The bits below are the mode.
     const HAS_MODE: u32 = 0o1000;
     const CREATES_PATH: u32 = 0o2000;
+    const KNOWN_KIND: u32 = 0o170000;
     let named = |path: &[u8]| PathOrFileDescriptor::Path(PathLike::owned(path.to_vec()));
     let files = [
         match to {
@@ -234,6 +275,7 @@ fn copy_blob(
         [offset as u64, limit as u64],
         flags & CREATES_PATH != 0,
         mode,
+        flags & KNOWN_KIND,
     ) {
         Ok(count) => reply.integer(count),
         Err(error) => {
@@ -331,6 +373,11 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             let args = args::ReadFile { path: file(path), encoding: encoding(), flag: flags, limit_size_for_javascript: true, ..Default::default() };
             reply.either(fs.read_file(&args, SYNC)?);
         }
+        b"readPart" if a > 0.0 && has_fd && let Some(size) = size_of_regular(sys::fstat(fd)) => read_slice(fd, size, a as u64, b, reply)?,
+        // No file system can seek behind its largest file.
+        b"readPart" if a > i32::MAX.into() && !has_fd && let name = bun_paths::Path::from(path.slice())
+            && let Some(size) = size_of_regular(sys::stat(&name))
+            && let Ok(opened) = sys::File::open(&name, sys::O::RDONLY | sys::O::CLOEXEC, 0) => read_slice(opened.fd(), size, a as u64, b, reply)?,
         b"readPart" => {
             let args = args::ReadFile { path: file(path), encoding: Encoding::Buffer, offset: a as u64, max_size: (b >= 0.0).then_some(b as u64), ..Default::default() };
             reply.either(fs.read_file(&args, SYNC)?);
@@ -356,7 +403,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             let args = args::Write::of_bytes(fd, rest.get(..b as usize).unwrap_or(rest), (c >= 0.0).then_some(c as i64));
             reply.integer(fs.write(&args, SYNC)?.bytes_written);
         }
-        b"writeBlob" => reply.integer(write_blob(&file(path), other, [a, b, c].map(|it| it != 0.0))? as u64),
+        b"writeBlob" => write_blob(&file(path), other, [a, b, c].map(|it| it != 0.0), reply)?,
         b"writeFile" => fs.write_file(&contents(path), SYNC)?,
         _ => return Err(sys::Error::from_code(E::ENOSYS, sys::Tag::open)),
     }

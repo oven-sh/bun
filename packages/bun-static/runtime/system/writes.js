@@ -1,11 +1,11 @@
 // Bun.write, and the methods of a Blob that change its file, as write_file_internal in Blob.rs.
 
 const { WAITING, binding, moving, newCall, start } = require("./files");
-const { IN_ENGINE, bytesIn, invalidState } = require("./interfaces");
-const { localFile } = require("./bunfile");
-const { Blob, partOf } = require("./blobs");
+const { IN_ENGINE, bytesIn, callInEngine } = require("./interfaces");
+const { Store, localFile } = require("./bunfile");
+const { Blob, partOf, forgetSize } = require("./blobs");
 
-const [EPERM, ENOENT, O_TRUNC] = [-1, -2, 0o1000];
+const [EPERM, ENOENT, O_WRONLY, O_TRUNC, O_NONBLOCK] = [-1, -2, 1, 0o1000, 0o4000];
 const [FIFO, REGULAR] = [1, 8];
 /** Bun writes less than this before it returns. */
 const AT_ONCE = 2 ** 18;
@@ -28,16 +28,19 @@ function writeBytes(to, data) {
   const { file, range } = to;
   if (typeof data === "string" && data.length >= AT_ONCE) return writeLater(to, data);
   const bytes = typeof data === "string" ? Buffer.from(data) : data;
-  let count = 0;
+  let [count, opened] = [0, undefined];
   if (data.length < AT_ONCE && !range?.from && range?.store.kind !== REGULAR) {
     const reply = $sys.fileCall("writeBlob", file, bytes);
     const errno = reply.pop();
     if (errno && errno !== ENOENT)
       return Promise.reject(require("./errors").systemError(errno, reply[0], typeof file === "string" && file));
     if (!errno && (count = reply[0]) === bytes.length) return Promise.resolve(count);
+    if (!errno) opened = reply[1];
   }
-  const rest = bytes.subarray(count);
-  return rest.length ? writeLater(to, bytes === data ? Buffer.from(rest) : rest, count) : writeNothing(to);
+  if (count === bytes.length) return writeNothing(to);
+  const rest = bytes === data ? Buffer.from(bytes.subarray(count)) : bytes.subarray(count);
+  if (opened === undefined) return writeLater(to, rest, count);
+  return writeLater({ ...to, file: opened }, rest, count).finally(() => binding.closeSync(opened));
 }
 function withParents({ file, createsPath }, open) {
   try {
@@ -60,12 +63,14 @@ async function writeNothing(to) {
 }
 
 /** As in node_fs_static_tier.rs. */
-const [HAS_MODE, CREATES_PATH] = [0o1000, 0o2000];
+const [HAS_MODE, CREATES_PATH, KNOWN_KIND] = [0o1000, 0o2000, 0o170000];
 function copyFile(to, range) {
-  const { target, from, limit: size } = range.describe();
-  const limit = range.endsLikeStream ? Infinity : size;
+  const { target, from, limit } = range.describe(true);
   const [path, descriptor] = typeof target === "string" ? [target, -1] : ["", target];
-  const flags = (to.mode === undefined ? 0 : HAS_MODE | to.mode) | (to.createsPath ? CREATES_PATH : 0);
+  const flags =
+    (to.mode === undefined ? 0 : HAS_MODE | to.mode) |
+    (to.createsPath ? CREATES_PATH : 0) |
+    (to.range?.store.mode & KNOWN_KIND);
   const count = Math.min(limit, to.range?.describe().limit ?? Infinity);
   function convert(reply) {
     if (reply.length === 1) return reply[0];
@@ -84,20 +89,37 @@ function copyFile(to, range) {
   return promised("copyBlob", newCall(WAITING, convert, to.file, path, descriptor, from, count, flags));
 }
 
-const HAD_READER =
-  "ReadableStream has had a reader, and writing it to the file that it reads would empty the file. Read the file first, for example with `await file.bytes()`";
+/** Whether a stream has yet to read the file, and writing to that would lose something. */
+function readsDestination(source, file) {
+  const read = (source.feed ?? source.onCancel)?.statusOfFile?.();
+  const written = read?.kind === REGULAR && new Store(file).status();
+  // The first two are the device and the inode.
+  if (!written || !read.reply[1] || [0, 1].some(n => read.reply[n] !== written.reply[n])) return false;
+  try {
+    return (
+      typeof file === "number" ||
+      (written.size > 0 && !binding.closeSync(binding.openSync(file, O_WRONLY | O_NONBLOCK)))
+    );
+  } catch {
+    return false;
+  }
+}
 function writeStream(to, body) {
+  const { ERRORED, refusal } = require("./readable");
   const source = body.source();
-  // Opening the file empties it.
-  if (source.state === require("./readable").ERRORED) return Promise.reject(source.error);
-  if (source.store?.hasContentOf(to.file)) {
-    if (source.feed) return writeBody({ ...to, mode: undefined }, body, true);
-    if (typeof to.file === "string") return Promise.reject(invalidState(HAD_READER));
+  if (source.state === ERRORED) return Promise.reject(source.error);
+  if (readsDestination(source, to.file)) {
+    if (source.feed)
+      return (source.feed.extendToEnd(), body.lift(), writePart({ ...to, mode: undefined }, body.take()));
+    if (typeof to.file === "string")
+      return refusal(
+        "ReadableStream has had a reader, and writing it to the file that it reads would empty the file. Read the file first, for example with `await file.bytes()`",
+      );
   }
   return new Promise((resolve, reject) => {
     const { writerOf, StreamSink } = require("./sinks");
     const writer = withParents(to, () => writerOf(to.file, O_TRUNC, to.mode));
-    body.take();
+    (source.feed?.extendToEnd?.(), body.take());
     new StreamSink(writer, resolve, reject).take(source);
   });
 }
@@ -108,8 +130,6 @@ function writeBody(to, body, isOfMessage) {
   const { BLOB, STREAM, FAILED, alreadyUsed } = require("./body");
   if (body.isForeign) return IN_ENGINE;
   if (!body.isUsable) return Promise.reject(alreadyUsed("Body already used"));
-  // What has been appended would be lost.
-  if (isOfMessage && body.stream && body.source().store?.hasContentOf(to.file)) body.source().feed?.extendToEnd();
   if (isOfMessage) body.lift();
   const { kind } = body;
   if (kind === STREAM) return writeStream(to, body);
@@ -134,39 +154,45 @@ function writeTo(file, range, data, createPath, mode) {
   const part = partOf(Array.isArray(data) && !$prelude.partsOfProxy(data) ? new Blob(data) : data);
   if (part) return writePart(to, part);
   const source = $readableStateOf?.(data);
-  source?.feed?.extendToEnd?.();
   const body = source ? require("./body").Body.ofSource(source, data) : require("./bodies").bodyOf(data);
   return body ? writeBody(to, body, !source) : IN_ENGINE;
 }
 const areOptions = x => x === undefined || typeof x === "object";
 
-$provide("Bun.write", function write(destination, data = undefined, options = undefined) {
+function writeAnywhere(destination, data, options) {
   const part = typeof destination === "object" ? partOf(destination) : undefined;
   const file = part ? part.range?.store.target : localFile(destination);
   if (file === undefined || !areOptions(options)) return $inEngine("Bun.write")(destination, data, options);
   const { createPath, mode } = $optionsIn(options ?? {});
   const result = writeTo(file, part?.range, data, createPath, mode);
-  part?.range.forgetSize();
   return result === IN_ENGINE ? $inEngine("Bun.write")(destination, data, { createPath, mode }) : result;
+}
+$provide("Bun.write", function write(destination, data = undefined, options = undefined) {
+  const result = writeAnywhere(destination, data, options);
+  return (forgetSize(destination), result);
 });
 
-function write(blob, data, options) {
+function write(blob, ...args) {
+  let result = writeToBlob(blob, ...args);
+  if (result === IN_ENGINE) result = callInEngine("Blob", "write", blob, args);
+  return (forgetSize(blob), result);
+}
+function writeToBlob(blob, data, options) {
   const part = partOf(blob);
   if (!part.range || data == null || !areOptions(options)) return IN_ENGINE;
   const { createPath, type } = $optionsIn(options ?? {});
   if (typeof (type ?? "") !== "string") return IN_ENGINE;
   const mime = type && require("./contents").typeOfScript(type);
   if (mime) part.typed(require("./contents").newType(mime.header, mime.header, mime.isCustom));
-  const result = writeTo(part.range.store.target, part.range, data, createPath);
-  return (part.range.forgetSize(), result);
+  return writeTo(part.range.store.target, part.range, data, createPath);
 }
 function writer(blob, options) {
+  forgetSize(blob);
   const file = partOf(blob).range?.store.target;
   if (file === undefined || isEmbedded(file) || !areOptions(options)) return IN_ENGINE;
   const { FileSink, fileIn, writerOf } = require("./sinks");
   // Bun only checks it.
   fileIn(options);
-  partOf(blob).range.forgetSize();
   return new FileSink(writerOf(file));
 }
 function unlink(blob) {

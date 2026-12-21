@@ -43,6 +43,9 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     ["json", "closed"],
     ["json", "open"],
     ["json", "parts"],
+    ["sizes", "closed"],
+    ["sizes", "open"],
+    ["rewrites", "parts"],
   ] as const)("%s, %s", async (name, mode) => {
     using directory = tempDir("bun-static-bridge", {});
     const [entry, exe] = [join(import.meta.dir, `bridge/${name}.js`), `${directory}/main`];

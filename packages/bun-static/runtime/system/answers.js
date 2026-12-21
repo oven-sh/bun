@@ -146,7 +146,7 @@ function discard(answer) {
 // Files
 
 function sendFile(exchange, answer, part) {
-  const { target, limit, isSlice } = part.file;
+  const { target, limit } = part.file;
   const isPath = typeof target !== "number";
   const total = $sys.exchangeOpen(exchange.id, target, isPath ? -1 : target);
   if (total < 0) return failToOpen(exchange, total, target);
@@ -158,7 +158,7 @@ function sendFile(exchange, answer, part) {
   let from = Math.min(part.file.from, total);
   let size = Math.min(limit, total - from);
   let lines = "";
-  const isPart = isPath && isSlice && !part.range.endsLikeStream && size !== total;
+  const isPart = isPath && part.range.isOwnSlice && size !== total;
   if (answer.fields?.has("content-range")) {
     if (isPart) status = 206;
   } else if (isPart && !answer.fields)

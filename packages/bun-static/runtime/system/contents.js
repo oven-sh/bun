@@ -86,8 +86,7 @@ class Part {
   source(chunkSize = 0, range = this.range) {
     const { lazySource, emptySource } = require("./readable");
     if (this.bytes === NO_BYTES) return emptySource();
-    const source = lazySource(range ? range.feed() : new MemoryFeed(this, chunkSize), this.facts | NATIVE_STREAM);
-    return ((source.store = range?.store), source);
+    return lazySource(range ? range.feed() : new MemoryFeed(this, chunkSize), this.facts | NATIVE_STREAM);
   }
 }
 /** Takes the bytes for good. */

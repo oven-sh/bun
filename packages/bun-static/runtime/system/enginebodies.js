@@ -18,13 +18,26 @@ function fieldsOfEngine(headers) {
   return (fields.arrange(Object.keys(callInEngine("Headers", "toJSON", headers, []))), fields);
 }
 
-function partOfEngine([blob, type, typeWasSet, facts, isEmbedded, isAscii, target, from, size]) {
+function partOfEngine([
+  blob,
+  type,
+  typeWasSet,
+  facts,
+  isEmbedded,
+  isAscii,
+  target,
+  from,
+  size,
+  endsLikeStream,
+  askedSize,
+]) {
   const { newType, partOfBytes } = require("./contents");
   const part =
     target === undefined
       ? partOfBytes(copyOf(anyBytesIn($inEngine("Bun.peek")(callInEngine("Blob", "bytes", blob, [])))))
       : require("./bunfile").partOfFile(target);
-  if (from !== undefined) part.range.narrow(from, size, true);
+  if (from !== undefined)
+    Object.assign(part.range, { from, size, isSlice: true, endsLikeStream: !!endsLikeStream, askedSize });
   if (isEmbedded) part.embeddedSize = part.bytes.length;
   [part.facts, part.isAscii, part.name] = [facts, !!isAscii, readInEngine("Blob", "name", blob)];
   return part.typed(newType(type), !!typeWasSet);

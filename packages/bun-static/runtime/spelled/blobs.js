@@ -18,7 +18,7 @@ function newFile(path) {
 const fileIn = blob => ($is(blob, "object") && !$is(blob, "host") ? blob.$$file : undefined);
 /** 0 if there is none. */
 const kindOfPath = path => ($c_sys_status(-1, path, 1) ? 0 : kindOfLastFile());
-/** As in Bun, a file keeps the size that it had when that was first asked for, and goes on existing, until Bun.write gets it. */
+/** As in Bun, a file keeps the size that it had when that was first asked for, and goes on existing. */
 function examine(file, isForSize) {
   "use shared";
   if ((isForSize ? file.$$fileSize : file.$$seenSize) !== undefined) return FILE_KINDS.isFile;
@@ -27,8 +27,10 @@ function examine(file, isForSize) {
   if (isForSize && (kind === FILE_KINDS.isFile || !kind)) file.$$fileSize = file.$$seenSize ?? 0;
   return kind;
 }
+/** Both end when the program writes to it. */
 function forgetSize(file) {
-  if ($is(file, "object") && !$is(file, "host")) file.$$fileSize = file.$$seenSize = undefined;
+  if ($is(file, "object") && !$is(file, "host") && file.$$file !== undefined)
+    file.$$seenSize = file.$$fileSize = undefined;
 }
 function readInput() {
   "use shared";
@@ -100,6 +102,13 @@ if (__mixed) {
       const kind = examine(this, false);
       return Promise.resolve(kind === FILE_KINDS.isFile || kind === FILE_KINDS.isFIFO);
     },
+    write: function write(data, options) {
+      const result = ($runtimeOnly(), hostOnly(forward(write, this, data, options)));
+      return (forgetSize(this), result);
+    },
+    writer: function writer(options) {
+      return ($runtimeOnly(), forgetSize(this), hostOnly(forward(writer, this, options)));
+    },
   });
   addMembers("Blob.prototype", {
     get size() {
@@ -149,8 +158,8 @@ if (__mixed) {
           if (fd >= 0) closeFile(fd);
         }
       }
-      if (typeof fileIn(path) === "string") forgetSize(path);
-      return hostOnly(forward(write, undefined, path, data, options));
+      const result = hostOnly(forward(write, undefined, path, data, options));
+      return (forgetSize(path), result);
     },
   });
 }

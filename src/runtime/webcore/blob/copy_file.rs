@@ -100,6 +100,7 @@ impl CopyFile {
         [offset, max_length]: [SizeType; 2],
         mkdirp: bool,
         new_mode: Option<Mode>,
+        cached_mode: Mode,
     ) -> Result<SizeType, Box<SystemError>> {
         use crate::webcore::blob::store::StoreExt as _;
         // `Bun.stdout` and `Bun.stderr` know what they are.
@@ -111,7 +112,7 @@ impl CopyFile {
         let [destination, source] =
             files.map(|it| bun_core::handle_oom(Store::init_file(it, None)));
         CopyFile {
-            destination_cached_mode: status.map_or(0, |it| it.st_mode as Mode),
+            destination_cached_mode: status.map_or(cached_mode, |it| it.st_mode as Mode),
             destination_is_atty: output.is_some_and(bun_sys::isatty),
             destination,
             source,

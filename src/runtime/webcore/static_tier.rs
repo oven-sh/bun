@@ -296,6 +296,8 @@ fn describe_response(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValu
         if blob.is_file_slice.get() {
             push_number(blob.offset.get() as f64)?;
             push_number(blob.size.get() as f64)?;
+            push_number(u8::from(blob.ends_like_stream.get()).into())?;
+            push_number(blob.asked_size.get() as f64)?;
         }
     }
     Ok(out)
@@ -383,6 +385,7 @@ impl Amendments<'_> {
             blob.size.set(size);
             blob.is_file_slice.set(is_slice);
             blob.ends_like_stream.set(ends_like_stream);
+            blob.asked_size.set(self.number(11)?);
             if mode != 0 {
                 file.set_stat(mode as bun_sys::Mode, file_size);
             }

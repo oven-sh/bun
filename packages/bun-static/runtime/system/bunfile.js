@@ -39,11 +39,6 @@ class Store {
     const time = status.reply[12] * 1000 + Math.floor(status.reply[13] / 1e6);
     this.#time = time < 0 ? time + 2 ** 52 : time;
   }
-  /** Whether that path or descriptor is the same regular file, and it is not empty. */
-  hasContentOf(target) {
-    const [own, other] = [this.status(), new Store(target).status()];
-    return own?.kind === REGULAR && own.size > 0 && [0, 1].every(n => own.reply[n] === other?.reply[n]);
-  }
   forgetTime() {
     this.#time = UNKNOWN;
   }
@@ -70,19 +65,24 @@ class Range {
   /** Of a slice, or else what the file had when its size was asked for. */
   size = UNKNOWN;
   isSlice = false;
-  /** It is only a slice because it was a stream, which ends at the size that was asked for. */
+  /** It was a stream, which ends at the size that was asked for. */
   endsLikeStream = false;
-  /** Of a slice, before "forBody" has cut it. */
-  ownSize;
+  /** That size, if it is a slice that also has an end of its own. */
+  askedSize = UNKNOWN;
   constructor(store) {
     this.store = store;
   }
   copy() {
     return Object.assign(new Range(this.store), this);
   }
-  /** What a read gets. The limit is infinite if there is none. */
-  describe() {
-    const { isSlice, from, size } = this;
+  /** And not only because it was a stream. */
+  get isOwnSlice() {
+    return this.isSlice && (!this.endsLikeStream || this.askedSize !== UNKNOWN);
+  }
+  /** What a read gets, or a copy, which goes on behind the end of a stream. The limit is infinite if there is none. */
+  describe(isForCopy = false) {
+    const [{ from }, isSlice] = [this, isForCopy ? this.isOwnSlice : this.isSlice];
+    const size = this.endsLikeStream && !isForCopy ? Math.min(this.size, this.askedSize) : this.size;
     return {
       target: this.store.target,
       from: isSlice ? from : 0,
@@ -92,7 +92,14 @@ class Range {
   }
   narrow(from, size, isBounded) {
     [this.from, this.size] = [this.from + from, size];
-    if (isBounded) [this.isSlice, this.endsLikeStream] = [this.from > 0 || size !== UNKNOWN, false];
+    if (!isBounded) return;
+    [this.isSlice, this.endsLikeStream, this.askedSize] = [this.from > 0 || size !== UNKNOWN, false, UNKNOWN];
+  }
+  /** After a write. What was made of it before keeps the old store. Returns whether there was anything to forget. */
+  forgetSize() {
+    const { path, kind } = this.store;
+    if (this.isSlice || path === undefined || (this.size === UNKNOWN && kind !== REGULAR)) return false;
+    return ((this.store = new Store(path)), (this.size = UNKNOWN), true);
   }
   /** Undefined unless it is a regular file. */
   sizeOnDisk() {
@@ -105,34 +112,31 @@ class Range {
   }
   #resolveSize() {
     const { store } = this;
+    if (this.isSlice && this.size !== UNKNOWN) return;
     if (store.kind === undefined || (store.kind === REGULAR && this.size === UNKNOWN)) store.measure();
     if (store.kind === undefined) this.size = 0;
-    else if (store.size !== UNKNOWN) this.size = store.size - (this.from = Math.min(store.size, this.from));
+    else if (store.size !== UNKNOWN)
+      this.size = Math.min(this.size, store.size - (this.from = Math.min(store.size, this.from)));
   }
   /** The stream of a body ends where the file does now. */
   forBody() {
-    const range = Object.assign(new Range(this.store), this);
-    if (this.isSlice) [range.ownSize, range.size] = [this.size, this.sizeOnDisk() || this.size];
-    else (range.#resolveSize(), (range.size = Math.min(range.size, this.size)));
+    const range = this.copy();
+    range.#resolveSize();
+    const size = range.isSlice && range.sizeOnDisk();
+    if (size) range.isOwnSlice ? (range.askedSize = Math.min(range.askedSize, size)) : (range.size = size);
     return range;
   }
   askForSize() {
     if (this.size === UNKNOWN) return (this.#resolveSize(), this.size === UNKNOWN ? Infinity : this.size);
     if (!this.isSlice) return this.size;
     const status = this.store.status();
-    if (status && status.kind !== REGULAR) return this.describe().limit;
+    if (status && status.kind !== REGULAR) return this.from + this.size < UNKNOWN ? this.size : Infinity;
     return status ? Math.min(this.size, Math.max(status.size - this.from, 0)) : 0;
   }
   exists() {
     const { store } = this;
     if (store.kind === undefined) store.measure();
     return store.kind === REGULAR || store.kind === FIFO;
-  }
-  /** The program writes to the file. What was made of the Blob before keeps the old store. */
-  forgetSize() {
-    const { path, kind } = this.store;
-    if (this.isSlice || path === undefined || (this.size === UNKNOWN && kind !== REGULAR)) return;
-    [this.store, this.size] = [new Store(path), UNKNOWN];
   }
   /** A promise of what the function makes of the bytes, which are its own. */
   read(convert) {
@@ -199,7 +203,7 @@ function piecesOfFile(fd, size, at, limit) {
       error => (close(), callback(null, error)),
     );
   }
-  return { pull, close };
+  return { pull, close, status: () => guard.release && new Store(fd).status() };
 }
 /** The same of a pipe or a device. */
 function piecesOfPipe(fd, skipped, limit) {
@@ -232,20 +236,22 @@ class FileFeed {
   /** The most to read of a regular file, and of anything else. */
   #size;
   #sizeOfPipe;
-  #ownSize;
   constructor(range) {
     const { store, size, isSlice } = range;
-    this.#ownSize = range.ownSize;
-    [this.#store, this.#from, this.#isSlice] = [store, isSlice ? range.from : 0, isSlice && !range.endsLikeStream];
+    [this.#store, this.#from, this.#isSlice] = [store, isSlice ? range.from : 0, range.isOwnSlice];
     this.#sizeOfPipe = isSlice || store.kind === REGULAR ? size : UNKNOWN;
-    this.#size = !isSlice && !size ? range.sizeOnDisk() || UNKNOWN : this.#sizeOfPipe;
+    this.#size = !isSlice && !size ? range.sizeOnDisk() || UNKNOWN : Math.min(this.#sizeOfPipe, range.askedSize);
   }
-  /** A copy gets all of a file that has grown since its size was asked for. */
+  /** A copy gets all of a file or a slice that has grown since its size was asked for. */
   extendToEnd() {
-    if (!this.#isSlice && this.#size !== UNKNOWN) this.#size = Math.max(this.#size, this.#store.status()?.size ?? 0);
-    if (!this.#isSlice || this.#ownSize === undefined) return;
-    const left = (this.#store.status()?.size ?? 0) - this.#from;
-    this.#size = this.#sizeOfPipe = Math.max(this.#size, Math.min(this.#ownSize, left));
+    if (this.#size === UNKNOWN) return;
+    const size = this.#range().sizeOnDisk();
+    if (size) this.#size = Math.max(this.#size, size);
+    // The files of the kernel claim to be empty.
+    else if (this.#isSlice) this.#size = this.#sizeOfPipe;
+  }
+  statusOfFile() {
+    return this.#store.status();
   }
   readsOnce() {
     return typeof this.#store.target === "number" || this.#store.yieldsOnce();
@@ -264,6 +270,7 @@ class FileFeed {
     const pieces = this.#pieces();
     source.limit = 0;
     source.onCancel = async () => void (await pieces.close());
+    source.onCancel.statusOfFile = pieces.status;
     source.onPull = () =>
       new Promise((resolve, reject) => {
         // Waiting for a pipe on behalf of no reader would keep the process alive.
@@ -283,13 +290,16 @@ class FileFeed {
   }
   lift() {
     const range = this.#range();
-    if (this.#size !== UNKNOWN && this.#store.target !== 0 && range.sizeOnDisk() > this.#size)
+    if (this.#isSlice) {
+      if (this.#size !== range.size) [range.endsLikeStream, range.askedSize] = [true, this.#size];
+    } else if (this.#size !== UNKNOWN && this.#store.target !== 0 && range.sizeOnDisk() > this.#size)
       [range.isSlice, range.endsLikeStream, range.size] = [true, true, this.#size];
     return partOfRange(range);
   }
   makeReal() {
     const range = this.#range();
-    if (range.sizeOnDisk() !== undefined) range.size = this.#size;
+    if (!this.#isSlice && range.sizeOnDisk() !== undefined) range.size = this.#size;
+    range.askedSize = this.#size;
     return range.makeReal().stream();
   }
 }
@@ -325,4 +335,4 @@ $provide("Bun.file", function file(path, options) {
   return blobOf(part);
 });
 
-module.exports = { localFile, partOfFile, pathOfWhole };
+module.exports = { Store, localFile, partOfFile, pathOfWhole };

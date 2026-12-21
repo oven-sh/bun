@@ -136,8 +136,6 @@ class Source {
    * "lift()" for all of it as a Part or as bytes, "read(how)" for a promise of all of it, and "makeReal()" for the engine's own stream.
    */
   feed;
-  /** Of the file that it reads. */
-  store;
   /** Those of contents.js. */
   facts = 0;
   mirror;

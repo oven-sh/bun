@@ -10,7 +10,7 @@ const [FOR_BODY, FOR_FLOOD, FOR_SOCKET] = [1, 2, 4];
 /** The events of static_http_parser.rs. */
 const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
-const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 2 ** 20, 10e3];
+const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
 const latin1 = text => Buffer.from(text, "latin1");
 
 /** What may have output that waits. */
@@ -192,7 +192,7 @@ class NodeHTTPServerSocket {
         if (goesOn) continue;
         // A listener of the body's end has taken the connection, and what follows belongs to it.
         const rest = leaves && channel.owner !== this && list[at] === DONE && input.subarray(list[at + 2]);
-        if (rest.length && channel.fd >= 0) channel.owner.onData(Buffer.from(rest));
+        if (rest && rest.length && channel.fd >= 0) channel.owner.onData(Buffer.from(rest));
         return false;
       }
       [from, this.#parseError, this.#hasPartialHead] = [list[at + 2], list[at + 3], list[at + 4]];
@@ -280,10 +280,10 @@ class NodeHTTPServerSocket {
 
   // Output
 
-  #transmit(bytes, mayChange) {
+  #transmit(bytes, mayChange, offered) {
     const channel = this.#channel;
     if (!channel || this.#isShutDown) return;
-    const status = this.#lost ? EPIPE : channel.write(bytes);
+    const status = this.#lost ? EPIPE : channel.write(bytes, offered);
     if (status === false && mayChange) copyLast(channel, bytes);
     if (status < 0) this.#lose(status, bytes.length);
     if (status !== true) this.updateHold();
@@ -317,19 +317,18 @@ class NodeHTTPServerSocket {
     process.nextTick(() => ((this.#willUncork = false), this.uncork()));
   }
   /** Strings are in Latin-1. */
-  send(before, data, after) {
+  send(before, data, after, isCopy) {
     if (typeof data === "string") this.#corked += before + data + after;
-    else ((this.#corked += before), this.#sendBytes(data, after));
+    else ((this.#corked += before), this.#sendBytes(data, after, isCopy));
     if (this.#corked.length >= MAX_CORKED || this.unsent) this.uncork();
   }
-  #sendBytes(data, after) {
+  #sendBytes(data, after, isCopy) {
     const count = this.#offer(data, after);
     if (count >= data.length) return ((this.#corked += after.slice(count - data.length)), this.uncork());
-    if (count) data = $copyOfRange(data, count, data.length);
     if (this.#corked && data.length <= MAX_JOINED) {
       this.#transmit(Buffer.concat([latin1(this.#corked), data, latin1(after)]));
       this.#corked = "";
-    } else (this.uncork(), this.#transmit(data, !count), (this.#corked = after), this.uncork());
+    } else (this.uncork(), this.#transmit(data, !isCopy, count), (this.#corked = after), this.uncork());
   }
   onDrain(errno) {
     if (errno) return this.#lose(errno, 1);
@@ -511,7 +510,7 @@ class NodeHTTPServerSocket {
     return (this.uncork(), this.#finish(0), true);
   }
   copyAccessors(to, from) {
-    Object.defineProperties(to, Object.getOwnPropertyDescriptors(from));
+    $making(() => Object.defineProperties(to, Object.getOwnPropertyDescriptors(from)));
   }
   isRequestTimedOut(forHead, forAll) {
     if (this.closed || this.#isDetached || this.#hasTimedOut || !this.#since) return false;

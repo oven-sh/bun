@@ -346,13 +346,18 @@ class H2FrameParser {
     let frame = queue.at(-1);
     if (!frame && from === bytes.length) this.#needNoWindow.add(stream);
     this.#queuedSize += bytes.length - from;
-    do {
-      if (!frame || (frame.size === MAX_DATA && from < bytes.length))
-        (queue.push((frame = { parts: [], size: 0, sent: 0, ends: false, callback: undefined })), this.#queuedFrames++);
-      const count = Math.min(MAX_DATA - frame.size, bytes.length - from);
-      if (count) frame.parts.push(Buffer.from(bytes.subarray(from, (from += count))));
-      frame.size += count;
-    } while (from < bytes.length);
+    let [pieces, at] = require("./copies").copiesOf(bytes, from);
+    for (const piece of pieces) {
+      do {
+        if (!frame || (frame.size === MAX_DATA && at < piece.length))
+          (queue.push((frame = { parts: [], size: 0, sent: 0, ends: false, callback: undefined })),
+            this.#queuedFrames++);
+        const count = Math.min(MAX_DATA - frame.size, piece.length - at);
+        if (count) frame.parts.push(count === piece.length ? piece : piece.subarray(at, at + count));
+        ((frame.size += count), (at += count));
+      } while (at < piece.length);
+      at = 0;
+    }
     const superseded = frame.callback;
     [frame.ends, frame.callback] = [ends, callback];
     this.#confirm(superseded);
@@ -549,7 +554,11 @@ class H2FrameParser {
   releaseStream(id, hasUnreadData) {
     const stream = this.#streams.get(id);
     if (!stream) return true;
-    if (hasUnreadData && stream.context !== id && this.#unread.push(new WeakRef(stream.context)) > this.#unreadLimit)
+    if (
+      hasUnreadData &&
+      stream.context !== id &&
+      this.#unread.push(new (require("./references").WeakRef)(stream.context)) > this.#unreadLimit
+    )
       this.#unreadLimit = 2 * (this.#unread = this.#unread.filter(weak => weak.deref())).length;
     stream.isReleased = true;
     return (this.#run(RELEASE, id), this.#forgetIfDone(stream), this.isStreamClosed(id));

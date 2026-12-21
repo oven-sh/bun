@@ -178,10 +178,12 @@ const completed = d =>
   isAccessor(d)
     ? { get: d.get, set: d.set, enumerable: !!d.enumerable, configurable: !!d.configurable }
     : { value: d.value, writable: !!d.writable, enumerable: !!d.enumerable, configurable: !!d.configurable };
-function toDescriptor(given) {
+const fieldsOfDescriptor = d => d;
+function toDescriptor(descriptor) {
   "use visible";
   "use shared";
-  if (!$is(given, "object")) return throwTypeError("Property description must be an object.");
+  if (!$is(descriptor, "object")) return throwTypeError("Property description must be an object.");
+  const given = fieldsOfDescriptor(descriptor);
   const d = $create(null);
   if ("enumerable" in given) d.enumerable = !!given.enumerable;
   if ("configurable" in given) d.configurable = !!given.configurable;

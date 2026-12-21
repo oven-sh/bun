@@ -2,10 +2,16 @@
 function $lazyMembers(exports, keys, valueOf) {
   for (const key of keys) {
     function set(value) {
-      Reflect.defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true });
+      Reflect.defineProperty(this, key, {
+        __proto__: null,
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
       return value;
     }
-    Object.defineProperty(exports, key, { get: () => set.call(exports, valueOf(key)), set });
+    Object.defineProperty(exports, key, { __proto__: null, get: () => set.call(exports, valueOf(key)), set });
   }
 }
 /** Its servers are the engine's, which has the channel to the primary. */
@@ -34,14 +40,15 @@ function $classOfServers(key, Ours) {
   function value(o) {
     return test.call(this, o) || (this === Real && o instanceof Ours);
   }
-  return Object.defineProperty(Real, Symbol.hasInstance, { value, configurable: true });
+  return Object.defineProperty(Real, Symbol.hasInstance, { __proto__: null, value, configurable: true });
 }
 /** What a constructor returns for arguments that only the engine's takes. The members of subclasses are copied. */
 function $madeByEngine(key, args, target, Ours) {
   const made = new ($inEngine(key))(...args);
   for (let o = target?.prototype; o && o !== Ours.prototype; o = Object.getPrototypeOf(o))
     for (const name of Reflect.ownKeys(o))
-      if (!Object.hasOwn(made, name)) Object.defineProperty(made, name, Object.getOwnPropertyDescriptor(o, name));
+      if (!Object.hasOwn(made, name))
+        Object.defineProperty(made, name, { __proto__: null, ...Object.getOwnPropertyDescriptor(o, name) });
   return made;
 }
 /** Gives a prototype the order and the attributes of those that Bun generates for a class without a constructor. */

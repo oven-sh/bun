@@ -170,6 +170,9 @@ function lend(context) {
 function beginSetup() {
   if (!$c_begin_setup()) throw newStackOverflow();
 }
+/** Above 0 while the library makes its own objects. Bun makes those natively, where a descriptor inherits nothing. */
+let making = 0;
+const fieldsOfDescriptor = d => (making && (hasAddedNames || isPolluted()) ? { __proto__: null, ...d } : d);
 function giveLead() {
   "use rare";
   beginSetup();
@@ -793,8 +796,10 @@ const SYSTEM = {
   original: path => ORIGINALS[path] ?? engine("original", path),
   /** One of OPERATIONS in engine.js. */
   engine: (...args) => engine(...args),
-  beginSetup: () => beginSetup(),
-  endSetup: () => $c_end_setup(),
+  beginSetup: () => (beginSetup(), void making++),
+  endSetup: () => (making--, $c_end_setup()),
+  beginMaking: () => void making++,
+  endMaking: () => void making--,
   engineLeads: () => engineLeads,
   numberForm: options => $c_dyn_number_form(options),
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),
@@ -867,6 +872,14 @@ const SYSTEM = {
       $c_bytes_move(copy, 0, bytes, numberOnly(from) | 0, numberOnly(to) | 0);
     else copy.set(bytes.subarray(from, to));
     return copy;
+  },
+  /** Their ArrayBuffer and their offset in that, whatever their getters say. */
+  placeOfBytes: bytes =>
+    $is(bytes, "typed") ? [bufferOf(bytes), $c_bytes_offset(bytes, bufferOf(bytes).$$bytes)] : [bytes, 0],
+  hasBytesAt(bytes, from, part) {
+    if (!$is(bytes, "typed") || !$is(part, "typed")) return false;
+    const offset = $c_bytes_offset(bytes, bufferOf(bytes).$$bytes) + (numberOnly(from) | 0);
+    return !$c_bytes_compare(attach($typed("Uint8Array", 0), bufferOf(bytes), offset, part.length), part);
   },
   /** Runs the ticks and the promise jobs in the middle of a turn. */
   runJobs() {

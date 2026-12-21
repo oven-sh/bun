@@ -28,7 +28,7 @@ function lookUp(host, callback) {
   if (names.size >= MAX_NAMES) names.clear();
   names.set(host, entry);
   function finish(found) {
-    if (found.length) {
+    if (typeof found !== "number") {
       const [same, others] = [true, false].map(x =>
         found.filter(a => (a.includes(":") === found[0].includes(":")) === x),
       );
@@ -40,7 +40,7 @@ function lookUp(host, callback) {
   }
   // The flag hides a name of the loopback on a machine that has no other address of that family.
   const again = found =>
-    found.length || found === EAI_AGAIN ? finish(found) : inThread(finish, $sys.lookUpHost, host, 0, 0);
+    typeof found !== "number" || found === EAI_AGAIN ? finish(found) : inThread(finish, $sys.lookUpHost, host, 0, 0);
   inThread(again, $sys.lookUpHost, host, 0, AI_ADDRCONFIG);
 }
 
@@ -67,7 +67,7 @@ class Connection {
     this.handlers = handlers;
     this.host = withoutBrackets(host);
     const start = found =>
-      found.length
+      typeof found !== "number"
         ? this.#attempt(inOrder(found), path === undefined ? +port : -1, tls)
         : this.onFailure(
             Object.assign(codedError(found === EAI_AGAIN ? "EAI_AGAIN" : "ENOTFOUND", `cannot resolve ${host}`), {

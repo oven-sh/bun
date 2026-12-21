@@ -78,9 +78,9 @@ const prototypes = new Map();
 function codedError(C, code, message, name = C.name) {
   const prototype = prototypes.getOrInsertComputed(`${C.name} ${name} ${code}`, () =>
     Object.create(C.prototype, {
-      name: { value: name, writable: true, configurable: true },
-      code: { value: code, writable: true, enumerable: true, configurable: true },
-      toString: { value: toString, writable: true, configurable: true },
+      name: { __proto__: null, value: name, writable: true, configurable: true },
+      code: { __proto__: null, value: code, writable: true, enumerable: true, configurable: true },
+      toString: { __proto__: null, value: toString, writable: true, configurable: true },
     }),
   );
   return Object.setPrototypeOf(new C(message), prototype);

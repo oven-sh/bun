@@ -4,6 +4,7 @@
 // onData also gets whether the event loop has called it, so that jobs may run.
 // write(bytes) returns true, false if onDrain will follow, or an errno. The bytes must not change until then.
 
+const { MAX_UNSHARED, copiesOf } = require("./copies");
 const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, noteSent } = require("./loop");
 
 const [EBADF, EAGAIN, EPIPE, EPROTO, ENOTSOCK, ECONNRESET] = [-9, -11, -32, -71, -88, -104];
@@ -11,11 +12,17 @@ const pendingError = fd => -Math.max($sys.socketOption(fd, 1, 4, -1), 0);
 const isSocket = fd => $sys.socketOption(fd, 1, 3, -1) > 0;
 
 /** After a write that returned false: the program may change its buffer before the rest is sent. */
-function copyLast({ queue }, bytes) {
-  if (queue?.at(-1) === bytes) queue[queue.length - 1] = Buffer.from(bytes);
+function copyLast(channel, bytes) {
+  const { queue } = channel;
+  if (queue?.at(-1) !== bytes) return;
+  const isFirst = queue.length === 1;
+  const [pieces, offset] = copiesOf(queue.pop(), isFirst ? channel.offset : 0);
+  if (isFirst) channel.offset = offset;
+  for (const piece of pieces) queue.push(piece);
 }
+const firstOf = queue => (typeof queue[0] === "string" ? (queue[0] = Buffer.from(queue[0], "latin1")) : queue[0]);
 
-const [MAX_SMALL, MAX_LOOSE, MAX_JOINED] = [512, 512, 64 * 1024];
+const [MAX_SMALL, MAX_LOOSE] = [512, 512];
 /** A buffer takes more memory than a few bytes do, and a peer that does not read can cause any number of those. */
 function enqueue(channel, bytes) {
   const { queue } = channel;
@@ -26,7 +33,7 @@ function enqueue(channel, bytes) {
 /** Saves a call of the kernel for each of many small writes. */
 function joinFirst(queue) {
   let [count, size] = [0, 0];
-  while (count < queue.length && (size += queue[count].length) <= MAX_JOINED) count++;
+  while (count < queue.length && (size += queue[count].length) <= MAX_UNSHARED) count++;
   if (count < 2) return;
   const joined = Buffer.concat(queue.slice(0, count));
   while (--count) queue.shift();
@@ -80,7 +87,7 @@ class Channel {
   #flush(hasRoom = true) {
     for (noteSent(); this.unsent; hasRoom = true) {
       if (hasRoom && this.queue.length > 1) joinFirst(this.queue);
-      const count = $sys.writeSome(this.fd, this.queue[0], this.offset, this.isSocket);
+      const count = $sys.writeSome(this.fd, firstOf(this.queue), this.offset, this.isSocket);
       if (count === EAGAIN) return false;
       if (count < 0) return ((this.queue = []), (this.offset = this.unsent = 0), count);
       this.unsent -= count;
@@ -119,8 +126,8 @@ class Channel {
     // Input comes first: a peer that refuses the rest of a request may have said why.
     if (events !== WRITABLE && !this.hasEnded && !this.isPaused) {
       const bytes = $sys.readSome(this.fd, false, this.isSocket);
-      if (bytes.length) this.owner.onData(bytes, true);
-      else if (typeof bytes === "number") bytes === EAGAIN || this.#finish(bytes);
+      if (typeof bytes === "number") bytes === EAGAIN || this.#finish(bytes);
+      else if (bytes.length) this.owner.onData(bytes, true);
       else this.#onEnd();
       if (this.fd < 0 || events & (FAILED | HUNG_UP)) return;
     }
@@ -130,10 +137,12 @@ class Channel {
     }
     if (this.hasEnded && events & (FAILED | HUNG_UP)) this.#finish(pendingError(this.fd));
   }
-  write(bytes) {
+  /** "offered" is how many of them have just been sent that way. */
+  write(bytes, offered) {
     if (this.fd < 0 || this.wantsEnd) return this.fd < 0 ? EBADF : EPIPE;
     if (!bytes.length) return !this.unsent;
-    const count = this.isReady ? (noteSent(), $sys.writeSome(this.fd, bytes, 0, this.isSocket, this.posts)) : EAGAIN;
+    const count =
+      offered || (this.isReady ? (noteSent(), $sys.writeSome(this.fd, bytes, 0, this.isSocket, this.posts)) : EAGAIN);
     if (count === bytes.length) return true;
     if (count < 0 && count !== EAGAIN) return count;
     if (count > 0) this.offset = count;
@@ -246,7 +255,7 @@ class SecureChannel {
     // A slow peer does not make all of a large write exist twice. But a stream may end before it asks for more.
     while (this.waiting && (!this.below.unsent || this.below.stream)) {
       if (!this.offset && this.queue.length > 1) joinFirst(this.queue);
-      const count = $sys.tlsWrite(this.id, this.queue[0], this.offset);
+      const count = $sys.tlsWrite(this.id, firstOf(this.queue), this.offset);
       if (count > 0) this.waiting -= count;
       if (count > 0 && (this.offset += count) === this.queue[0].length) (this.queue.shift(), (this.offset = 0));
       const status = count < 0 ? count : this.#send();

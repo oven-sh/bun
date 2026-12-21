@@ -18,7 +18,7 @@ function askSystem(finish, name, family, flags, isPromise) {
     const context = $sys.context();
     joined.delete(key);
     for (const other of others) {
-      const copy = found.length ? [...found] : found;
+      const copy = typeof found === "number" ? found : [...found];
       $sys.setContext(other.context);
       other.isPromise ? other.finish(copy) : $prelude.soon(other.finish, copy);
     }
@@ -35,7 +35,7 @@ $provide("dns_internals.bind.ts:getaddrinfo", (request, name, family, hints, ord
     return $engineNative("dns_internals.bind.ts:getaddrinfo")(request, name, family, hints, order);
   const rank = address => order && address.includes(":") === (order === 1);
   const finish = found =>
-    found.length
+    typeof found !== "number"
       ? request.oncomplete(
           0,
           found.sort((a, b) => rank(a) - rank(b)),

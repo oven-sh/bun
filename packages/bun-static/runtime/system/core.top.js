@@ -18,18 +18,27 @@ var $descriptors;
  * - what src/js gets from native code: "NodeTLS.cpp:getExtraCACertificates"
  */
 function $provide(key, value) {
-  ($descriptors ??= new Map()).set(key, { value });
+  ($descriptors ??= new Map()).set(key, { make: undefined, value });
 }
 function $provideLazily(key, make) {
   ($descriptors ??= new Map()).set(key, { make });
 }
 function $provideAccessor(key, get, set) {
-  ($descriptors ??= new Map()).set(key, { get, set });
+  ($descriptors ??= new Map()).set(key, { make: undefined, get, set });
 }
 function $descriptorOf(key) {
   const found = $descriptors?.get(key);
   if (!found) throw new Error(`${key} is used while its file is loading`);
-  return found.make ? ($provide(key, found.make()), $descriptors.get(key)) : found;
+  return found.make ? ($provide(key, $making(found.make)), $descriptors.get(key)) : found;
+}
+/** As while a file loads, descriptors inherit nothing during this call. Elsewhere they need a null prototype for that. */
+function $making(f) {
+  $prelude.beginMaking();
+  try {
+    return f();
+  } finally {
+    $prelude.endMaking();
+  }
 }
 function $provided(key) {
   return $descriptorOf(key).value;
@@ -64,7 +73,7 @@ function $standsFor(C, key) {
       return this === C && $prelude.isHost(o) && $prelude.engine("instanceof", o, $inEngine(key));
     },
   };
-  return Object.defineProperty(C, Symbol.hasInstance, { value, configurable: true });
+  return Object.defineProperty(C, Symbol.hasInstance, { __proto__: null, value, configurable: true });
 }
 /** The engine's own "Bun.spawn" or "node:fs.cp". */
 function $inEngine(key) {
@@ -98,9 +107,9 @@ function $makeTypeError(message) {
   return new TypeError(message);
 }
 function $toClass(C, name, Base) {
-  const constructor = { value: C, writable: true, configurable: true };
+  const constructor = { __proto__: null, value: C, writable: true, configurable: true };
   C.prototype = Object.create((Base ?? Object).prototype, { constructor });
-  Object.defineProperty(C, "name", { value: name });
+  Object.defineProperty(C, "name", { __proto__: null, value: name });
   if (Base) Object.setPrototypeOf(C, Base);
 }
 function $isCallable(x) {

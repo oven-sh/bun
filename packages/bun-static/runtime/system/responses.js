@@ -1,5 +1,7 @@
 // The handle that a request and its response share. It follows NodeHTTPResponse.rs, NodeHTTP.cpp and HttpResponse.h of bun-uws.
 
+const { copiesOf, withOrigin } = require("./copies");
+
 const [CLOSED, COMPLETED, ENDED, IN_LISTENER, CURRENT, PENDING, HOLDS, THREW] = [1, 2, 4, 8, 16, 32, 64, 256];
 const DONE = CLOSED | COMPLETED | ENDED;
 const [NO_BODY, BODY_PENDING, BODY_DONE, BODY_ABORTED] = [0, 2, 4, 8];
@@ -82,7 +84,9 @@ function dataOf(chunk, encoding, borrows) {
     return chunk;
   if (borrows && isForBorrowing(chunk)) return new Borrowed(chunk, encoding);
   const bytes = isText ? Buffer.from(chunk, encoding) : chunk.byteLength ? require("./contexts").ownBytes(chunk) : "";
-  return bytes.length > MAX_SHORT || bytes === "" ? bytes : Buffer.prototype.toString.call(bytes, "latin1");
+  return bytes.length > MAX_SHORT || bytes === ""
+    ? withOrigin(bytes, chunk, encoding)
+    : Buffer.prototype.toString.call(bytes, "latin1");
 }
 
 class NodeHTTPResponse {
@@ -277,7 +281,10 @@ class NodeHTTPResponse {
   }
   #put(before, data, after) {
     if (this.#flags & CURRENT) return this.#connection.send(before, data, after);
-    (this.#held ??= []).push([before, ArrayBuffer.isView(data) ? Buffer.from(data) : data, after]);
+    const held = (this.#held ??= []);
+    const isCopy = ArrayBuffer.isView(data);
+    for (const piece of isCopy ? copiesOf(data, 0)[0] : [data]) (held.push([before, piece, "", isCopy]), (before = ""));
+    held.at(-1)[2] = after;
     this.#heldSize += data.length;
   }
   writeContinue() {
@@ -357,7 +364,7 @@ class NodeHTTPResponse {
     return (this.#complete(0), true);
   }
   #dataOf(chunk, encoding) {
-    return dataOf(chunk, encoding, this.#flags & HOLDS && this.#connection?.isCrowded);
+    return dataOf(chunk, encoding, this.#flags & HOLDS && (typeof chunk === "string" || this.#connection?.isCrowded));
   }
   write(chunk, encoding, _, strictLength) {
     return this.#send(this.#dataOf(chunk, encoding), strictLength, false);
@@ -391,7 +398,7 @@ class NodeHTTPResponse {
     if (!connection.startResponse(this, this.#isLast)) return false;
     [this.#flags, this.#held] = [(flags & ~HOLDS) | CURRENT, undefined];
     if (!held) return true;
-    for (const [before, data, after] of held) connection.send(before, data, after);
+    for (const part of held) connection.send(...part);
     (connection.countWritten(this.#written), connection.uncork());
     if (flags & ENDED ? !this.#finish() : (this.#awaitsDrain = connection.unsent > 0)) return true;
     const callback = this.#onwritable;

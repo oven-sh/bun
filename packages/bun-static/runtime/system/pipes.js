@@ -35,7 +35,7 @@ class Source {
     if (result === EAGAIN) return this.pull(callback);
     // The next pull mostly comes before the next event.
     this.#callback = void this.#watch.hold(false);
-    if (result.length) return callback(result);
+    if (typeof result !== "number" && result.length) return callback(result);
     (this.close(), callback(null, typeof result === "number" ? failure(result, "read") : undefined));
   }
   /** Whether there was something for a reader that waits. */

@@ -96,3 +96,4 @@ for (const C of [WeakRef, FinalizationRegistry])
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
 $provide("WeakRef", WeakRef);
 $provide("FinalizationRegistry", FinalizationRegistry);
+module.exports = { WeakRef };

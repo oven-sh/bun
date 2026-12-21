@@ -157,7 +157,7 @@ class Listener {
   #closed;
   constructor(id, { place, development, certificates, idleTimeout, maxBodySize, ofDevelopment }) {
     [this.id, this.place, this.development] = [id, place, development];
-    const tls = certificates.length > 1 ? certificates.map(({ options }) => options) : certificates[0]?.options;
+    const tls = certificates.length > 1 ? certificates.map(({ options }) => options) : certificates.at(0)?.options;
     this.#settings = { __proto__: null, tls, idleTimeout, maxRequestBodySize: maxBodySize, development: ofDevelopment };
     this.protocol = certificates.length ? "https" : "http";
     this.#contexts = certificates.map(({ context }) => context);
@@ -461,12 +461,12 @@ function newClass(name) {
 
 function create(options) {
   const { certificates, idleTimeout, maxBodySize, development } = options;
-  const id = $sys.serverNew(certificates[0]?.context.id ?? 0, idleTimeout ?? 10, maxBodySize, idleTimeout == null);
+  const id = $sys.serverNew(certificates.at(0)?.context.id ?? 0, idleTimeout ?? 10, maxBodySize, idleTimeout == null);
   if (!id) return;
   const listener = new Listener(id, options);
   certificates.forEach(({ context, name }, n) => name && $sys.serverAddName(id, name, context.id, n > 0));
   const name = certificates.length ? "HTTPSServer" : "HTTPServer";
-  listener.server = new (classes[name] ??= newClass(name))(listener);
+  listener.server = new (classes[name] ??= $making(() => newClass(name)))(listener);
   if (listener.configure(options) && listener.listen()) return listener.server;
 }
 $provide("Bun.serve", function serve(given) {

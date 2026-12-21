@@ -188,7 +188,8 @@ const globalChannel = () => new ChannelWrap(shared);
 function getnameinfo(request, ip, port) {
   if ($isInModuleGraph()) return $engineNative("dns_internals.bind.ts:getnameinfo")(request, ip, port);
   if (!familyOf(ip)) return EINVAL;
-  const finish = found => (found.length ? request.oncomplete(0, ...found.map(decoded)) : request.oncomplete(found));
+  const finish = found =>
+    typeof found !== "number" ? request.oncomplete(0, ...found.map(decoded)) : request.oncomplete(found);
   return (inThread(finish, $sys.lookUpName, ip, port), 0);
 }
 
@@ -198,6 +199,7 @@ function exception(errno, code, syscall, hostname) {
   const error = new Error(`${syscall} ${code}${hostname === undefined ? "" : ` ${hostname}`}`);
   Object.assign(error, { code: "DNS_" + code, syscall }, hostname && { hostname }, { errno, name: "DNSException" });
   return Object.defineProperty(error, "stack", {
+    __proto__: null,
     value: "DNSException: " + error.message,
     writable: true,
     configurable: true,
@@ -246,7 +248,7 @@ function lookup(name, given = {}) {
     reject(exception(isMissing ? DNS_ENOTFOUND : error, isMissing ? "ENOTFOUND" : list[0], "getaddrinfo"));
   }
   function afterSystem(found) {
-    const list = found.map?.(address => [address, 0]);
+    const list = typeof found !== "number" && found.map(address => [address, 0]);
     list ? finish(0, list) : shared.run(FAIL_AS_GETADDRINFO, found, "", finish);
   }
   declined = backend === "c-ares" ? shared.run(LOOKUP, family, name, finish, true) : FOR_SYSTEM;

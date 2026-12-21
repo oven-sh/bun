@@ -71,7 +71,8 @@ class Handle {
   writeBuffered(chunk, encoding) {
     const bytes = bytesOf(chunk, encoding);
     const status = this.channel?.write(bytes) ?? EBADF;
-    if (status === false && typeof chunk !== "string" && this.channel) channels().copyLast(this.channel, bytes);
+    if (status === false && typeof chunk !== "string" && this.channel)
+      channels().copyLast(this.channel, require("./copies").withOrigin(bytes, chunk));
     if (status !== EBADF) this.bytesWritten += bytes.length;
     return this.above ? status || true : ((this.isWriting = !status), status);
   }
@@ -183,7 +184,8 @@ class StreamChannel {
     isPaused ? this.stream.pause() : this.stream.resume();
   }
   hold(isHeld) {
-    isHeld ? this.stream.ref?.() : this.stream.unref?.();
+    const method = isHeld ? this.stream.ref : this.stream.unref;
+    if (typeof method === "function") method.call(this.stream);
   }
   close() {
     this.stream.destroySoon && !this.stream.destroyed ? this.stream.destroySoon() : this.end();
@@ -237,6 +239,12 @@ $provide(
   "node_net_binding.bind.ts:newDetachedSocket",
   isSecure => new (isSecure ? require("./tls").SecureHandle : Handle)(),
 );
+/** Returns an errno for what the loop cannot watch: a file, or what it watches already. */
+function adopt(fd) {
+  const { READABLE, Watch } = require("./loop");
+  const watch = new Watch($sys.socketAdopt(fd), nothing);
+  return watch.fd < 0 ? watch.fd : watch.want(READABLE) || (watch.want(0), watch.fd);
+}
 const STARTED = { catch: nothing };
 $provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
   if (handle.channel && !handle.abandon()) return;
@@ -245,10 +253,14 @@ $provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
   const isNew = options.fd === undefined;
   const fd = isNew
     ? $sys.socketConnect(options.hostname, options.unix ? -1 : options.port, options.localAddress, options.localPort)
-    : $sys.socketAdopt(options.fd);
+    : options.fdIsWriteOnly
+      ? $sys.socketAdopt(options.fd)
+      : adopt(options.fd);
   if (fd < 0) return (handle.onClose(fd === ENAMETOOLONG ? EINVAL : fd), STARTED);
   const channel = handle.attach(fd, isNew);
   if (options.fdIsWriteOnly) ((handle.isWriteOnly = true), (channel.watchesInPause = channel.drainsOnReset = false));
+  // A pipe then fails with ENOTSOCK.
+  else channel.isSocket = true;
   if (options.tls) handle.wrap(channel, options.tls, options.pauseOnConnect);
   else if (options.pauseOnConnect || options.fdIsWriteOnly) channel.pause(true);
   return (isNew || handle.onOpen(), STARTED);
@@ -289,7 +301,7 @@ function listen(given) {
       : !unix && !$sys.addressBytes(hostname.replace(/%[^\0]*$/, "")) && !HOSTNAME.test(hostname)
         ? [EAI_NONAME]
         : $sys.socketListen(unix ?? hostname, unix ? -1 : port, flagsOf(options));
-  if (fd.length)
+  if (typeof fd !== "number")
     throw new (require("internal/dns").DNSException)(require("./addresses").nameError(fd[0]), "getaddrinfo", hostname);
   if (fd < 0) throw require("./errors").systemError(fd, "listen");
   return new Listener(fd, options, tls);

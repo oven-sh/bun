@@ -32,7 +32,7 @@ function asInterface(C, isOurs, ...others) {
   for (const key of others) prototype[key] = () => IN_ENGINE;
   for (const key of Object.getOwnPropertyNames(prototype)) {
     if (key === "constructor") continue;
-    const d = Object.getOwnPropertyDescriptor(prototype, key);
+    const d = { __proto__: null, ...Object.getOwnPropertyDescriptor(prototype, key) };
     const { value, get } = d;
     if (get)
       d.get = function () {

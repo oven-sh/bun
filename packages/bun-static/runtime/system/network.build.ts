@@ -116,6 +116,7 @@ export const patches: Area["patches"] = {
     [/\$resolvePromiseWithFirstResolvingFunctionCallCheck\(pendingPromise.*\)/, "pendingPromise.settle()"],
     [/\$newArrayWithSize\(/g, "new Array("],
     [/\$putByValDirect\((\w+), (\w+), /g, "($1[$2] = "],
+    [/defineProperty\(server, "\w+", \{|function assignablePeerMember.*\s*return \{/g, "$& __proto__: null,"],
     forEngine("Server", "LeaveHttp", "Server.prototype[kLeaveHttp]"),
   ],
   "node/http2": [

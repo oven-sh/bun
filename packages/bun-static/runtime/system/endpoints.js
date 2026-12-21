@@ -188,8 +188,9 @@ class TCPSocket {
     let isAtEnd = false;
     while (this.#fd >= 0 && !this.#hasEnded && (hasFailed || (events !== WRITABLE && !this.#isPaused))) {
       const bytes = $sys.readSome(this.#fd);
-      if (bytes === EAGAIN || (isAtEnd = bytes.length === 0)) break;
+      if (bytes === EAGAIN) break;
       if (typeof bytes === "number") return this.#finish(bytes);
+      if ((isAtEnd = bytes.length === 0)) break;
       const type = this.#config.handlers.binaryType;
       this.#call(
         "data",
@@ -244,7 +245,8 @@ class TCPSocket {
         const result = connectError ? socket.#invoke(connectError, [socket, $withoutStack(error)]) : error;
         if (Error.isError(result)) throw result;
         // Whoever awaits it does find one.
-        if (stack && !Object.hasOwn(error, "stack")) Reflect.defineProperty(error, "stack", stack);
+        if (stack && !Object.hasOwn(error, "stack"))
+          Reflect.defineProperty(error, "stack", { __proto__: null, ...stack });
         (promise.catch(nothing), reject(error));
       } catch (error) {
         reject(error);
@@ -587,7 +589,7 @@ $provide("Bun.listen", function listen(options) {
   if (!config) return $leaveToEngine("Bun.listen", options);
   const { unix, hostname: address = unix, port } = config;
   const fd = $sys.socketListen(address, port ?? -1, config.flags);
-  if (fd.length) throw nameFailure(fd[0], address);
+  if (typeof fd !== "number") throw nameFailure(fd[0], address);
   if (fd < 0)
     throw Object.assign(failure(`Failed to listen at ${address}`, fd, "listen", unix), { address }, !unix && { port });
   return new Listener(fd, config);

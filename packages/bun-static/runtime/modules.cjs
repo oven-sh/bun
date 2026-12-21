@@ -15,7 +15,7 @@ function messageOf(code, method) {
   if (code === "ERR_STREAM_DESTROYED") return `Cannot call ${method} after a stream was destroyed`;
   if (code === "ERR_STREAM_ALREADY_FINISHED") return `Cannot call ${method} after a stream was finished`;
 }
-const prototypes = {};
+const prototypes = { __proto__: null };
 function codedError(name, code, message, options) {
   const toString = function () {
     return `${this.name} [${this.code}]: ${this.message}`;
@@ -23,9 +23,9 @@ function codedError(name, code, message, options) {
   return Object.setPrototypeOf(
     new Error(message, options),
     (prototypes[code] ??= Object.create(Error.prototype, {
-      name: { value: name, writable: true, configurable: true },
-      code: { value: code, writable: true, enumerable: true, configurable: true },
-      toString: { value: toString, writable: true, configurable: true },
+      name: { __proto__: null, value: name, writable: true, configurable: true },
+      code: { __proto__: null, value: code, writable: true, enumerable: true, configurable: true },
+      toString: { __proto__: null, value: toString, writable: true, configurable: true },
     })),
   );
 }

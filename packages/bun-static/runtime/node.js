@@ -680,7 +680,9 @@ function forgetListeners(emitter) {
   return ((emitter._eventsCount = 0), events);
 }
 const listenerOnly = f => (typeof f === "function" ? f : refuse("emitter", "on", "", f));
-const listOfListeners = found => (found === undefined ? [] : typeof found === "function" ? [found] : [...found]);
+// The table of a stream inherits from Object.prototype, so what is found there need not be a list.
+const listOfListeners = found =>
+  typeof found === "function" ? [found] : found !== undefined && found.length ? [...found] : [];
 function insertListener(emitter, type, f, atFront) {
   let events = emitter._events;
   if (!events) events = forgetListeners(emitter);
@@ -730,7 +732,7 @@ Object.assign(EventEmitter.prototype, {
     if (__mentions.emitterOptions && type === "error") monitorError(this, events, ...args);
     const found = events?.[type];
     if (typeof found === "function") found.call(this, ...args);
-    else if (found !== undefined) for (const f of found) f.call(this, ...args);
+    else if (found !== undefined) for (let n = 0; n < found.length; n++) found[n].call(this, ...args);
     else if (type === "error") unhandledEvent(...args);
     return found !== undefined;
   },

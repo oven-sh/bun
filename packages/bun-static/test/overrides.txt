@@ -64,6 +64,7 @@ endTopLevel loop.js open/system.js
 engine host.js open/host.js open/system.js
 enterContext open/node.js open/system.js
 evaluateText evaluator/entry.js open/host.js
+fieldsOfDescriptor open/objects.js open/system.js
 filled open/arrays.js prelude.js
 filteredSteps collections.js open/parts.js
 finishPattern open/parts.js open/utilities.js

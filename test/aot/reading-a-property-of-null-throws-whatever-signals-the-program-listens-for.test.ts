@@ -102,6 +102,11 @@ async function run(cmd: string[], cwd: string) {
   return { stdout, stderr, exitCode, signalCode: proc.signalCode };
 }
 
+// Compiled code ends the process from the signal's alternate stack. ASan then asks libc for the bounds of the main stack. Where the size of the stack is
+// unlimited, libc answers with all that lies below it, and ASan notes that this is too much to clear.
+const noteOfASan =
+  /^==\d+==WARNING: ASan is ignoring requested __asan_handle_no_return: stack type: default top: 0x[0-9a-f]+; bottom 0x[0-9a-f]+; size: 0x[0-9a-f]+ \(\d+\)\nFalse positive error reports may follow\nFor details see https:\/\/github\.com\/google\/sanitizers\/issues\/189\n/;
+
 const signals = isWindows ? ["SIGSEGV"] : ["SIGSEGV", "SIGBUS"];
 
 // One executable for the programs of one thread. Each is a file of its own in it, and the first argument says which one runs.
@@ -170,6 +175,7 @@ describe.concurrent("reading a property of null throws a TypeError", () => {
       const executable = await build("main.ts");
       for (const signal of signals) {
         const compiled = await run([executable, "sends-" + signal], directory);
+        if (isASAN) compiled.stderr = compiled.stderr.replace(noteOfASan, "");
         expect(compiled).toEqual(await run([bunExe(), "main.ts", "sends-" + signal], directory));
         expect(compiled).toMatchObject({
           stdout: `heard ${signal}\nheard ${signal}\nlistening 10\nheard ${signal}\nno longer listening 10\n`,

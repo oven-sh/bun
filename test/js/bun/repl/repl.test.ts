@@ -331,8 +331,7 @@ async function withTerminalRepl(
   }
 }
 
-// `bun repl` uses the legacy decorators whatever the tsconfig.json of its directory says. This
-// one keeps a session on them if the prompt starts to read it.
+// A directory whose tsconfig.json asks for the legacy decorators.
 const legacyDirectory = {
   "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
 };
@@ -960,6 +959,189 @@ describe.concurrent("Bun REPL", () => {
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
+
+    test.each([true, false])("class fields follow useDefineForClassFields: %p of the tsconfig.json", async define => {
+      using dir = tempDir("repl-class-fields", {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: define } }),
+      });
+      // A field with no initializer is an own property only when the class defines its fields.
+      const { outputs, stderr, exitCode } = await runRepl(
+        ["class A { x: number }", "Object.hasOwn(new A(), 'x')", ".exit"],
+        { cwd: String(dir) },
+      );
+      expect(outputs).toEqual(["[class A]", String(define)]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    // The tsconfig.json of this repository asks for the legacy decorators, so each of the
+    // sessions below runs in a directory of its own.
+    test("decorators are the TC39 ones where no tsconfig.json asks for the legacy decorators", async () => {
+      using dir = tempDir("repl-tc39-decorators", {});
+      const { outputs, stderr, exitCode } = await runRepl(
+        [
+          // A TC39 decorator gets (value, context). A legacy one never gets a context.
+          "function dec(value, context) { console.log(arguments.length, context.kind); return value }",
+          "class F { @dec accessor b = 2 }",
+          "new F().b",
+          "@dec class D {}",
+          // A decorator on a line of its own, in the body of a class.
+          "class S {",
+          "  @dec",
+          "  m() {}",
+          "}",
+          ".exit",
+        ],
+        { cwd: String(dir) },
+      );
+      expect(outputs).toEqual(["undefined", "2 accessor\n[class F]", "2", "2 class\n[class D]", "2 method\n[class S]"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    test("a class with a decorated field is not changed by a later one", async () => {
+      using dir = tempDir("repl-decorated-classes", {});
+      const { outputs, stderr, exitCode } = await runRepl(
+        [
+          // A field decorator: the field starts at its initial value plus `amount`.
+          "const add = amount => () => initial => initial + amount",
+          "class P { @add(100) v = 1 }",
+          "class Q { @add(200) v = 2 }",
+          "[new P().v, new Q().v]",
+          ".exit",
+        ],
+        { cwd: String(dir) },
+      );
+      expect(outputs).toEqual(["[Function: add]", "[class P]", "[class Q]", "[ 101, 202 ]"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    describe("an input gets the decorators that a TypeScript file gets in the same directory", () => {
+      // `calls` gets the metadata keys that a class emitted, and for each call of a decorator
+      // the kind of its TC39 context, or else the number of its arguments.
+      const program = [
+        `const calls = []; Reflect.metadata = (key, value) => () => { calls.push(key === "design:type" ? "type " + value.name : key.slice(7)) }; calls.length`,
+        "function dec(...args) { calls.push(args[1]?.kind ?? args.length) }",
+        "class Q { @dec m() {} @dec when: Date; @dec maybe: string | null }",
+        // TC39 has no parameter decorators: the parser drops them from a file, and from an input.
+        "class R { m(@dec x: Date) {} }",
+        "class K { constructor(@dec x: Date) {} }",
+        "@dec class D {}",
+      ];
+      const calls = "calls.join(', ')";
+      // With emitDecoratorMetadata, the parser once lost its place after this conditional (#46270).
+      const conditional = "typeof (true ? (): new () => object => { class A { @dec p: Date } return A } : null)";
+      const file = [...program, `console.log(JSON.stringify(${calls}))`, `console.log(JSON.stringify(${conditional}))`];
+      const legacy = { compilerOptions: { experimentalDecorators: true } };
+
+      test.each([
+        // TC39 decorators: (value, context).
+        ["no tsconfig.json", {}, "", '"method, field, field, class"'],
+        // The legacy decorators: 3 arguments for a member or a parameter, 1 for a class.
+        ["experimentalDecorators", { "tsconfig.json": legacy }, "", '"3, 3, 3, 3, 3, 1"'],
+        // emitDecoratorMetadata implies the legacy decorators.
+        [
+          "emitDecoratorMetadata",
+          { "tsconfig.json": { compilerOptions: { emitDecoratorMetadata: true } } },
+          "",
+          '"returntype, paramtypes, type Function, 3, type Date, 3, type String, 3, returntype, paramtypes, type Function, 3, paramtypes, 3, 1"',
+        ],
+        // The flag of a tsconfig.json that another one extends applies at the prompt too.
+        [
+          "a tsconfig.json that extends another",
+          { "tsconfig.json": { extends: "./base.json" }, "base.json": legacy },
+          "",
+          '"3, 3, 3, 3, 3, 1"',
+        ],
+        // A tsconfig.json above the working directory is not read (#28605), for a file or for the prompt.
+        [
+          "a tsconfig.json above the working directory",
+          { "tsconfig.json": legacy },
+          "src",
+          '"method, field, field, class"',
+        ],
+      ] as [string, Record<string, object>, string, string][])("%s", async (_, files, subdirectory, expected) => {
+        using dir = tempDir("repl-decorator-tsconfig", {
+          ...Object.fromEntries(Object.entries(files).map(([name, json]) => [name, JSON.stringify(json)])),
+          [subdirectory ? `${subdirectory}/program.ts` : "program.ts"]: file.join("\n"),
+        });
+        const cwd = path.join(String(dir), subdirectory);
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "program.ts"],
+          env: bunEnv,
+          cwd,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [prompt, stdout, stderr, exitCode] = await Promise.all([
+          runRepl([...program, calls, conditional, ".exit"], { cwd }),
+          proc.stdout.text(),
+          proc.stderr.text(),
+          proc.exited,
+        ]);
+        const asFile = stdout.trim().split(/\r?\n/);
+        expect({ outputs: asFile, stderr, exitCode }).toEqual({
+          outputs: [expected, '"function"'],
+          stderr: "",
+          exitCode: 0,
+        });
+        expect({ outputs: prompt.outputs, stderr: prompt.stderr, exitCode: prompt.exitCode }).toEqual({
+          // A class declaration reports the class, whichever decorators it has.
+          outputs: ["0", "undefined", "[class Q]", "[class R]", "[class K]", "[class D]", ...asFile],
+          stderr: "",
+          exitCode: 0,
+        });
+      });
+    });
+
+    test("a decorator imported from a module is applied at the prompt as it is in the module", async () => {
+      using dir = tempDir("repl-imported-decorator", {
+        "logged.ts": `
+          export function logged(method: Function, context: ClassMethodDecoratorContext) {
+            return function (this: unknown, ...args: unknown[]) {
+              return "logged:" + String(context.name) + ":" + method.apply(this, args);
+            };
+          }
+          export class InModule {
+            @logged greet() {
+              return "hi";
+            }
+          }
+        `,
+      });
+      const url = JSON.stringify(Bun.pathToFileURL(path.join(String(dir), "logged.ts")).href);
+      const { outputs, stderr, exitCode } = await runRepl(
+        [
+          `import { logged, InModule } from ${url}`,
+          "class AtPrompt { @logged greet(): string { return 'hi' } }",
+          "[new InModule().greet(), new AtPrompt().greet()]",
+          ".exit",
+        ],
+        { cwd: String(dir) },
+      );
+      expect(outputs).toEqual(["[class InModule]", "[class AtPrompt]", '[ "logged:greet:hi", "logged:greet:hi" ]']);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    test(".load and .copy give a decorator its TC39 context", async () => {
+      using dir = tempDir("repl-decorator-commands", {
+        "kinds.ts": `
+          const kinds: string[] = [];
+          function kind(value: unknown, context: { kind: string }) { kinds.push(context.kind) }
+          class Loaded { @kind m() {} }
+        `,
+      });
+      const { stdout, outputs, stderr, exitCode } = await runRepl(
+        [".load ./kinds.ts", ".copy (class { @kind p = 1 }, kinds.join())", ".exit"],
+        { cwd: String(dir) },
+      );
+      expect(outputs).toEqual(["Loading ./kinds.ts...\n[class Loaded]", "Copied 12 characters to clipboard"]);
+      expect(stdout).toContain(`\x1b]52;c;${btoa("method,field")}\x07`);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("-e / --eval and -p / --print", () => {
@@ -1052,6 +1234,16 @@ describe.concurrent("Bun REPL", () => {
         String(dir),
       );
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[class M]\n", stderr: "", exitCode: 0 });
+    });
+
+    test("-p gives a decorator its TC39 context", async () => {
+      // A directory with no tsconfig.json: the one of this repository asks for the legacy decorators.
+      using dir = tempDir("repl-print-decorator", {});
+      const { stdout, stderr, exitCode } = await runReplWith(
+        ["-p", "let kind; class E { @((value, context) => { kind = context.kind }) m() {} }; kind"],
+        String(dir),
+      );
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: '"method"\n', stderr: "", exitCode: 0 });
     });
 
     test("-e with thrown error writes to stderr and exits with code 1", async () => {

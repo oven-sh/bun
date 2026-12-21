@@ -40,7 +40,7 @@ class HelperSteps extends Steps {
     if (this.$$done) return;
     [this.$$done, this.$$running] = [true, this.$$hasBegun];
     try {
-      this.$$upstream.$$close();
+      closeUpstream(this);
     } finally {
       this.$$running = false;
     }
@@ -56,9 +56,7 @@ class HelperSteps extends Steps {
 }
 tagged(HelperSteps, "Iterator Helper");
 function refuseArgument(iterator, error) {
-  try {
-    closeIfPossible(iterator);
-  } catch {}
+  returnQuietly(iterator);
   throw error;
 }
 const stepsFor = (iterator, f, name, rule = "callback must be a function") =>
@@ -88,64 +86,78 @@ function limitFor(iterator, given, name) {
 }
 /** The first value for which `f` is `wanted`, in an array. */
 function firstWhere(steps, f, wanted) {
-  for (let n = 0; steps.$$step(); n++) {
-    const value = steps.$$current();
+  for (let n = 0; hasStep(steps); n++) {
+    const value = valueOfStep(steps);
     if (!!guarded(steps, f, value, n) === wanted) return (steps.$$close(), [value]);
   }
 }
+/** For a step whose value is read at once. */
+const hasStep = steps => steps.$$step();
+const valueOfStep = steps => steps.$$current();
+function mappedSteps(steps, change) {
+  let [value, n] = [undefined, 0];
+  return new HelperSteps(
+    steps,
+    () => steps.$$step() && ((value = guarded(steps, change, steps.$$current(), n++)), true),
+    () => value,
+  );
+}
+function filteredSteps(steps, test) {
+  let [value, n] = [undefined, 0];
+  const advance = () => {
+    while (steps.$$step()) if (guarded(steps, test, (value = steps.$$current()), n++)) return true;
+    return false;
+  };
+  return new HelperSteps(steps, advance, () => value);
+}
+function flattenedSteps(steps, change) {
+  let [inner, value, n] = [undefined, undefined, 0];
+  const stepInside = () => inner.$$step() && ((value = inner.$$current()), true);
+  const open = item => stepsOf(flattenable(change(item, n++), false));
+  const advance = () => {
+    for (; !inner || !guarded(steps, stepInside); inner = guarded(steps, open, steps.$$current()))
+      if (!steps.$$step()) return false;
+    return true;
+  };
+  const both = { $$close: () => (guarded(steps, () => inner?.$$close()), steps.$$close()) };
+  return new HelperSteps(both, advance, () => value);
+}
+function firstSteps(left, steps) {
+  let value;
+  return new HelperSteps(
+    steps,
+    () => (left-- > 0 ? steps.$$step() && ((value = steps.$$current()), true) : (steps.$$close(), false)),
+    () => value,
+  );
+}
+function laterSteps(left, steps) {
+  let value;
+  const advance = () => {
+    while (steps.$$step()) if (left-- <= 0) return ((value = steps.$$current()), true);
+    return false;
+  };
+  return new HelperSteps(steps, advance, () => value);
+}
+const closeUpstream = helper => helper.$$upstream.$$close();
 implement(Iterator.prototype, {
   map(change) {
-    const steps = stepsFor(this, change, "map");
-    let [value, n] = [undefined, 0];
-    return new HelperSteps(
-      steps,
-      () => steps.$$step() && ((value = guarded(steps, change, steps.$$current(), n++)), true),
-      () => value,
-    );
+    return mappedSteps(stepsFor(this, change, "map"), change);
   },
   filter(test) {
-    const steps = stepsFor(this, test, "filter");
-    let [value, n] = [undefined, 0];
-    const advance = () => {
-      while (steps.$$step()) if (guarded(steps, test, (value = steps.$$current()), n++)) return true;
-      return false;
-    };
-    return new HelperSteps(steps, advance, () => value);
+    return filteredSteps(stepsFor(this, test, "filter"), test);
   },
   flatMap(change) {
-    const steps = stepsFor(this, change, "flatMap");
-    let [inner, value, n] = [undefined, undefined, 0];
-    const stepInside = () => inner.$$step() && ((value = inner.$$current()), true);
-    const open = item => stepsOf(flattenable(change(item, n++), false));
-    const advance = () => {
-      for (; !inner || !guarded(steps, stepInside); inner = guarded(steps, open, steps.$$current()))
-        if (!steps.$$step()) return false;
-      return true;
-    };
-    const both = { $$close: () => (guarded(steps, () => inner?.$$close()), steps.$$close()) };
-    return new HelperSteps(both, advance, () => value);
+    return flattenedSteps(stepsFor(this, change, "flatMap"), change);
   },
   take(count) {
-    let [left, value] = [limitFor(this, count, "take"), undefined];
-    const steps = stepsOf(this);
-    return new HelperSteps(
-      steps,
-      () => (left-- > 0 ? steps.$$step() && ((value = steps.$$current()), true) : (steps.$$close(), false)),
-      () => value,
-    );
+    return firstSteps(limitFor(this, count, "take"), stepsOf(this));
   },
   drop(count) {
-    let [left, value] = [limitFor(this, count, "drop"), undefined];
-    const steps = stepsOf(this);
-    const advance = () => {
-      while (steps.$$step()) if (left-- <= 0) return ((value = steps.$$current()), true);
-      return false;
-    };
-    return new HelperSteps(steps, advance, () => value);
+    return laterSteps(limitFor(this, count, "drop"), stepsOf(this));
   },
   toArray() {
     const out = [];
-    for (const steps = stepsOf(this); steps.$$step();) $push(out, steps.$$current());
+    for (const steps = stepsOf(this); hasStep(steps);) $push(out, valueOfStep(steps));
     return out;
   },
   forEach(visit) {
@@ -167,7 +179,7 @@ implement(Iterator.prototype, {
       : steps.$$step()
         ? steps.$$current()
         : throwTypeError("Iterator.prototype.reduce requires an initial value or an iterator that is not done.");
-    for (let n = +!initial.length; steps.$$step(); n++) sum = guarded(steps, combine, sum, steps.$$current(), n);
+    for (let n = +!initial.length; hasStep(steps); n++) sum = guarded(steps, combine, sum, valueOfStep(steps), n);
     return sum;
   },
 });

@@ -11,6 +11,16 @@ export const FOR_SINKS = new Map([
   ["presolvePromise", "deliver"],
   ["prejectPromise", "deliver_error"],
 ]);
+/** The shortcuts of these helpers look neither at the count of their arguments, nor at those that are not given. */
+export const BARE_STEPS = new Map([
+  ["pnewGenerator", "new_generator"],
+  ["pdelegateStep", "delegate_step"],
+  ["pMETHODS.yield", "async_yield"],
+  ["pMETHODS.mode", "async_mode"],
+  ["pMETHODS.given", "async_given"],
+]);
+/** A frame has its integers with this added. They pass for some number then, and need no conversion. */
+export const INTEGER_BIAS = 2n ** 62n;
 /** As in steps.h. */
 export const [TAKES_ITEM, IS_UNSEALED] = [1, 2];
 
@@ -36,12 +46,18 @@ export function isAwaitedMethod(flow: Flow, { instrs }: Block, read: RegInstr) {
   return last.some((i, n) => i.op === "call" && i.args[0] === read.dst && isAwaitedAtOnce(flow, i, last[n + 1]));
 }
 
+/** Whether the block suspends a `for await` or a `yield*`, whose step is often there already. */
+export const awaitsStep = ({ preds, instrs }: Block) =>
+  instrs.at(-1)!.op === "suspend" && preds[0].instrs.at(-2)?.x === "await_step";
+
 export const isIteratedAtOnce = (flow: Flow, call: RegInstr | undefined, next: RegInstr) =>
   call?.dst === next.args[0] && flow.uses[call.dst] === 1 && variantOf(call) === IS_GENERATOR;
 
+export const isDelegatedStep = (flow: Flow, i: RegInstr) =>
+  i.op === "call" && flow.constants[i.args[0]]?.x?.name === "pdelegateStep";
 /** Whether it is the operand of `yield*`, which gets its iterator with the two instructions behind it. */
 export function isDelegatedTo(flow: Flow, call: RegInstr, read: RegInstr, start?: RegInstr) {
   if (read.op !== "get" || read.args[0] !== call.dst || start?.args[1] !== call.dst) return false;
-  const steps = (i: RegInstr) => i.op === "call" && flow.constants[i.args[0]]?.x?.name === "pdelegateStep";
+  const steps = (i: RegInstr) => isDelegatedStep(flow, i);
   return flow.uses[call.dst] === 2 && variantOf(call) === IS_GENERATOR && flow.usersOf(start.dst).some(steps);
 }

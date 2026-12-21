@@ -4,6 +4,8 @@
 // The captures of a frame.
 enum { FRAME_STATE, FRAME_RESULT, FRAME_VALUE, FRAME_PROMISE };
 INLINE V set_capture(V f, u64 n, V value) { return part_store(f + 24 + 8 * n, value); }
+// That of a part needs no barrier while it runs. See boxes.h.
+#define OF_RUNNING(frame, n) UNTYPED(V, &CAPTURE(frame, n))
 // Empties the slots of a frame that have a bit.
 static V part_forget(V first, V bits) {
   for (; bits; bits &= bits - 1) UNTYPED(V, first + 8 * std::countr_zero(bits)), UNTYPED(V, first + 8 * std::countr_zero(bits)) = 0;
@@ -20,35 +22,69 @@ template<Home home = IN_HEAP> static V step_result(V value, B is_done) { return 
 // Generators
 
 enum { GENERATOR_FRAME, GENERATOR_IS_DONE, GENERATOR_IS_RUNNING };
-// Of a frame: whether only a loop or a `yield*` has its generator, which then ends with it.
-#define IS_OWNED(frame) UNTYPED(u32, (frame) + 28)
+struct FrameState {
+  // The return address of the `yield*` that it is suspended in, if that has a generator. The result of the frame is then that generator.
+  u32 relays_at : 31;
+  // Only a loop or a `yield*` has its generator, which then ends with it.
+  u32 is_owned : 1;
+} __attribute__((may_alias));
+#define RELAYS_AT(frame) ((FrameState*)((frame) + 28))->relays_at
+#define IS_OWNED(frame) ((FrameState*)((frame) + 28))->is_owned
 SHORTCUT(new_generator) { return boxed_object(shapes.generator, is_tagged(b, OBJECT_TAG, BYTES_TAG) ? b : parts.generator_prototype, a, 2ul, 2ul); }
-INLINE B can_resume(V g) { return has_shape(g, shapes.generator) && FIELD(g, GENERATOR_IS_RUNNING) == 2 && FIELD(g, GENERATOR_IS_DONE) == 2 && !is_stack_low(); }
+INLINE B is_suspended(V g) { return FIELD(g, GENERATOR_IS_RUNNING) == 2 && FIELD(g, GENERATOR_IS_DONE) == 2 && !is_stack_low(); }
+INLINE B can_resume(V g) { return has_shape(g, shapes.generator) && is_suspended(g); }
 struct Resumed { V value; B is_done; };
-INLINE Resumed resume_generator(V g, V sent, u32 mode = 0) {
+INLINE void drop_generator(V g) { drop_box(g, 20 + 8 * 3); }
+// The generator of a relay is left to "part_relay_step" to drop, since the frame still has it as an operand.
+template<B is_relayed = false> OUTLINE V end_generator(V g) {
+  V frame = FIELD(g, GENERATOR_FRAME), result = CAPTURE(frame, FRAME_RESULT);
+  FIELD(g, GENERATOR_IS_DONE) = 3, FIELD(g, GENERATOR_FRAME) = 0;
+  if (!is_relayed && IS_OWNED(frame)) drop_generator(g);
+  return drop_closure(frame), result;
+}
+// The last ones are only for a `yield*` whose generator has ended. The result of the frame is then what that has returned or thrown.
+enum { BY_NEXT, BY_RETURN, BY_THROW, AFTER_END = 4, AFTER_THROW = 8, WAS_OWNED = 16 };
+template<B is_relayed> OUTLINE Resumed pass_on(V g, V sent);
+template<B is_relayed> INLINE Resumed resume_frame(V g, V sent, u32 mode) {
   V frame = FIELD(g, GENERATOR_FRAME);
   FIELD(g, GENERATOR_IS_RUNNING) = 3;
   V yields = call<2>(frame, 0, f64_V(mode), sent);
   FIELD(g, GENERATOR_IS_RUNNING) = 2;
-  if (!*throwing && yields == 3) {
-    V value = CAPTURE(frame, FRAME_VALUE);
-    return CAPTURE(frame, FRAME_VALUE) = 0, Resumed { value, false };
+  if (UNLIKELY(yields != 3 || *throwing)) return { end_generator<is_relayed>(g), true };
+  V value = CAPTURE(frame, FRAME_VALUE);
+  return CAPTURE(frame, FRAME_VALUE) = 0, Resumed { value, false };
+}
+template<B is_relayed = false> INLINE Resumed resume_generator(V g, V sent, u32 mode = BY_NEXT) {
+  return mode == BY_NEXT && RELAYS_AT(FIELD(g, GENERATOR_FRAME)) ? pass_on<is_relayed>(g, sent) : resume_frame<is_relayed>(g, sent, mode);
+}
+// The frame would only hand the step to the inner generator and its value back, so it stays suspended until that one has ended.
+template<B is_relayed> OUTLINE Resumed pass_on(V g, V sent) {
+  V frame = FIELD(g, GENERATOR_FRAME), inner = CAPTURE(frame, FRAME_RESULT);
+  u32 mode = BY_NEXT;
+  if (LIKELY(can_resume(inner))) {
+    Relay relay { innermost_relay, (u64)__builtin_frame_address(0), RELAYS_AT(frame) };
+    innermost_relay = &relay, FIELD(g, GENERATOR_IS_RUNNING) = 3;
+    B is_owned = IS_OWNED(FIELD(inner, GENERATOR_FRAME));
+    Resumed step = resume_generator<true>(inner, sent);
+    innermost_relay = relay.outer, FIELD(g, GENERATOR_IS_RUNNING) = 2;
+    if (LIKELY(!step.is_done)) return step;
+    mode = AFTER_END | (*throwing ? AFTER_THROW : 0) | (is_owned ? WAS_OWNED : 0), sent = 0;
+    set_capture(frame, FRAME_RESULT, *throwing ? part_catch() : step.value);
   }
-  V result = CAPTURE(frame, FRAME_RESULT);
-  FIELD(g, GENERATOR_IS_DONE) = 3, FIELD(g, GENERATOR_FRAME) = 0;
-  if (IS_OWNED(frame)) drop_box(g, 20 + 8 * 3);
-  return drop_closure(frame), Resumed { result, true };
+  return resume_frame<is_relayed>(g, sent, mode);
 }
 // Before the program may get to see it.
 INLINE void disown(V g) {
   if (has_shape(g, shapes.generator) && FIELD(g, GENERATOR_FRAME)) IS_OWNED(FIELD(g, GENERATOR_FRAME)) = false;
 }
-MAKER(generator_next) {
+template<u32 mode, Home home = IN_HEAP, Home = IN_HEAP> static V generator_method(SIX) {
   NEED(can_resume(self));
-  auto [value, is_done] = resume_generator(self, a);
-  PROPAGATE;
+  auto [value, is_done] = resume_generator(self, a, mode);
+  if (is_done) PROPAGATE;
   return step_result<home>(value, is_done);
 }
+WITH_HOMES(generator_next, generator_method, BY_NEXT)
+constexpr auto part_generator_return = generator_method<BY_RETURN>, part_generator_throw = generator_method<BY_THROW>;
 
 // Built-in iterators
 
@@ -77,24 +113,64 @@ INLINE V step_index(V steps) {
   return kind == 'v' ? item : kind == 'k' ? i64_V(n) : array_of(i64_V(n), item);
 }
 MAKER(array_entries) { NEED(is_usual(self)); return new_index_steps<home>(self, parts.entries_text); }
+SHORTCUT(array_keys) { NEED(is_usual(self)); return new_index_steps(self, parts.keys_key); }
 SHORTCUT(array_values) { NEED(is_usual(self)); return new_index_steps(self, parts.values_text); }
-SHORTCUT(index_next) {
+// The next of the values of a plain array. A hole if there is none, or if these are other steps.
+INLINE V peek_element(V steps) {
+  if (!V_is_ref(steps) || LAYOUT(steps + 4) != layout_of(shapes.index, parts.index_prototype)) return HOLE;
+  u64 list = FIELD(steps, STEPS_LIST), n = V_i64(FIELD(steps, STEPS_INDEX)) + 1;
+  if (!is_plain_list(list) || n >= LEN(list) || *DATA(FIELD(steps, STEPS_KIND)) != 'v') return HOLE;
+  return ELEMENT(list, n);
+}
+INLINE void pass_element(V steps) { UNTYPED(V, &FIELD(steps, STEPS_INDEX)) = f64_V(V_f64(FIELD(steps, STEPS_INDEX)) + 1); }
+INLINE V next_element(V steps) {
+  V value = peek_element(steps);
+  if (value != HOLE) pass_element(steps);
+  return value;
+}
+OUTLINE V any_index_next(SIX) {
   NEED(is_index_steps(self));
   V value = step_index(self);
   return step_result(value == HOLE ? 0 : value, value == HOLE);
 }
-// Of a `yield*`. It gets the iterator, its `next`, the mode and what was sent.
-SHORTCUT(delegate_step) {
-  if (c == f64_V(0) && b == parts.generator_next && can_resume(a)) {
-    auto [value, is_done] = resume_generator(a, d);
+SHORTCUT(index_next) {
+  if (V value = next_element(self); LIKELY(value != HOLE)) [[clang::always_inline]] return step_result(value, false);
+  TAIL any_index_next(f, self, a, b, c, d);
+}
+OUTLINE V delegate_to_generator(SIX) {
+  auto [value, is_done] = resume_generator(a, d);
+  if (is_done) {
     PROPAGATE;
-    return lend_result(value, is_done);
-  }
-  disown(a);
+  } else if (self && !CAPTURE(self, FRAME_RESULT)) RELAYS_AT(self) = (u64)__builtin_return_address(0), OF_RUNNING(self, FRAME_RESULT) = a;
+  return lend_result(value, is_done);
+}
+INLINE V throw_sent(SIX) { return throw_counted(d); }
+OUTLINE V delegate_to_other(SIX) {
+  disown(a), self = 0, state.call = 4;
   B is_cursor = has_shape(a, shapes.cursor) && b == next_of_cursor(a);
   NEED(c == f64_V(0) && (is_cursor || (b == parts.index_next && is_index_steps(a))));
   V value = is_cursor ? step_cursor(a) : step_index(a);
   return lend_result(value == HOLE ? 0 : value, value == HOLE);
+}
+// Of a `yield*`. It gets the iterator, its `next`, the mode and what was sent. The receiver is the frame, or 0.
+INLINE V delegate(SIX) {
+  if (LIKELY(c == f64_V(BY_NEXT))) {
+    if (b == parts.generator_next && can_resume(a)) TAIL delegate_to_generator(f, self, a, b, c, d);
+    if (V value = b == parts.index_next ? next_element(a) : HOLE; value != HOLE) return lend_result(value, false);
+  }
+  TAIL delegate_to_other(f, self, a, b, c, d);
+}
+SHORTCUT(delegate_step) { TAIL delegate(f, 0, a, b, c, d); }
+// Generated code passes its frame, for which "pass_on" may then stand in.
+static V part_relay_step(SIX) {
+  if (RELAYS_AT(self)) {
+    V outcome = CAPTURE(self, FRAME_RESULT), mode = V_i64(c);
+    RELAYS_AT(self) = 0, CAPTURE(self, FRAME_RESULT) = 0;
+    if (mode & WAS_OWNED) drop_generator(a);
+    if (mode & AFTER_THROW) TAIL counted<throw_sent>(0ul, 0ul, 0ul, 0ul, 0ul, outcome);
+    if (mode & AFTER_END) return lend_result(outcome, true);
+  }
+  TAIL delegate(f, self, a, b, c, d);
 }
 SHORTCUT(same_object) { NEED(is_tagged(a, OBJECT_TAG, BYTES_TAG)); return a; }
 
@@ -107,7 +183,7 @@ INLINE B is_own_next(V o, V next) {
 }
 // Or 0. A new cursor is made at the given place, if there is one.
 static V plain_steps(V v, P at) {
-  if (is_usual(v)) return v;
+  if (has_usual_protocol(v)) return v;
   if (!is_tagged(v, OBJECT_TAG, OBJECT_TAG)) return 0;
   if (is_sealed_cursor(v)) return v;
   B is_known = is_sealed_table(v, SET_TABLE) || is_sealed_table(v, MAP_TABLE);
@@ -151,9 +227,29 @@ OUTLINE B is_surely_iterable(V v) {
   if (is_text(v)) return texts_iterate_plainly();
   return plain_steps(v, CursorRoom().bytes) || own_iterator_method(v) || (is_attached_view(v) && look(v, parts.iterator_symbol) == parts.view_values);
 }
+// In a loop, which counts its rounds, a typed array stands for its iterator as an array does.
+OUTLINE V iterate_other(V source) {
+  if (is_attached_view(source) && LEN(source) < MAX_LENGTH && !state.list_flags && look(source, parts.iterator_symbol) == parts.view_values) return source;
+  TAIL counted<iterate_counted>(source);
+}
+INLINE V steps_of_view(V view, u64 done) { return new_object(shapes.index, 3, with(view, parts.values_text, i64_V(done - 1)), parts.index_prototype); }
+// Whether the first memo says that it has this member.
+INLINE B surely_has(V o, Key key, V member) {
+  Memo* m = first_memo(READS, LAYOUT(o + 4), key);
+  return is_for(m, LAYOUT(o + 4), key) && value_by(m, BODY(o)) == member;
+}
+OUTLINE V iterate_table(V source) {
+  B is_set = BODY(source)->shape == shapes.tables[SET_TABLE];
+  if (LIKELY(surely_has(source, parts.iterator_symbol, is_set ? parts.set_iterator : parts.map_iterator)))
+    if (LIKELY(surely_has(is_set ? parts.set_cursor_prototype : parts.cursor_prototype, parts.next_key, is_set ? parts.set_cursor_next : parts.cursor_next)))
+      if (P at = ready_cell(CURSOR_SIZE)) return cursor_at(at, source, is_set ? TABLE_KEYS : TABLE_ENTRIES, !is_set);
+  TAIL counted<iterate_counted>(source);
+}
 static V part_iterate(V source) {
   if (LIKELY(is_plain_list(source))) return source;
-  TAIL counted<iterate_counted>(source);
+  if (has_shape(source, shapes.tables[MAP_TABLE]) || has_shape(source, shapes.tables[SET_TABLE])) TAIL iterate_table(source);
+  if (has_shape(source, shapes.cursor) && surely_has(source, parts.iterator_symbol, parts.own_iterator) && surely_has(source, parts.next_key, next_of_cursor(source))) return source;
+  TAIL iterate_other(source);
 }
 // Only in a sealed program.
 template<Home home> static V iterate_in(V source) {
@@ -161,15 +257,29 @@ template<Home home> static V iterate_in(V source) {
   if (has_shape(source, shapes.tables[SET_TABLE]) && BODY(source)->proto == parts.set_prototype) return on_table<home>(TABLE_KEYS, SET_TABLE, source, 0, 0);
   if (has_shape(source, shapes.tables[MAP_TABLE]) && BODY(source)->proto == parts.map_prototype) return on_table<home>(TABLE_ENTRIES, MAP_TABLE, source, 0, 0);
   if (has_shape(source, shapes.cursor) && BODY(source)->proto == (next_of_cursor(source) == parts.cursor_next ? parts.cursor_prototype : parts.set_cursor_prototype)) return source;
-  TAIL counted<iterate_counted>(source);
+  TAIL iterate_other(source);
 }
 constexpr auto part_owned_iterate = iterate_in<IN_REGION>;
 // These two get what a generator function has just returned.
-static V part_own_generator(V g) { return IS_OWNED(FIELD(g, GENERATOR_FRAME)) = plain_steps(g) == g; }
+template<auto read> INLINE B is_usual_generator(V g) { return read(g, parts.iterator_symbol) == parts.own_iterator && read(g, parts.next_key) == parts.generator_next; }
+OUTLINE V own_if_usual(V g) { return IS_OWNED(FIELD(g, GENERATOR_FRAME)) = is_usual_generator<look>(g); }
+static V part_own_generator(V g) {
+  if (UNLIKELY(!is_usual_generator<glance>(g))) TAIL own_if_usual(g);
+  return IS_OWNED(FIELD(g, GENERATOR_FRAME)) = true;
+}
 static V part_iterate_own(V g) {
   if (LIKELY(part_own_generator(g))) return g;
   TAIL counted<iterate_counted>(g);
 }
+// For a loop that has the code of its generator inlined, and no object yet. See generators.ts. These get what it would inherit from.
+OUTLINE V inherits_usual_steps(V above) { return is_usual_generator<look>(above); }
+static V part_inherits_steps(V above) {
+  if (!is_tagged(above, OBJECT_TAG, OBJECT_TAG)) return false;
+  if (LIKELY(is_usual_generator<glance>(above))) return true;
+  TAIL inherits_usual_steps(above);
+}
+static V part_inherits_return(V above) { return look(above, parts.close_key) == parts.generator_return; }
+static V part_blank_frame(V info) { return part_frame(info, 24 + 8 * ((FunctionInfo*)info)->captures, 0, 0, 0); }
 // A Taker, for a pattern.
 enum { TAKER_STEPS, TAKER_HAS_MORE };
 COUNTED(take, V source) {
@@ -185,6 +295,12 @@ INLINE V step_generator(V g, V) {
   auto [value, is_done] = resume_generator(g, 0);
   return is_done ? HOLE : value;
 }
+INLINE V failed_step(V, V) { return 0; }
+OUTLINE V next_of_generator(V g, V) {
+  auto [value, is_done] = resume_generator(g, 0);
+  if (is_done && *throwing) TAIL counted<failed_step>(0ul, 0ul);
+  return is_done ? HOLE : value;
+}
 INLINE B can_call_next(V steps) { return is_protocol_steps(steps) && can_call(FIELD(steps, STEPS_NEXT)); }
 OUTLINE V call_next(V steps, V) {
   V result = (release_region(), call<0>(FIELD(steps, STEPS_NEXT), FIELD(steps, STEPS_ITERATOR)));
@@ -198,6 +314,7 @@ OUTLINE V call_next(V steps, V) {
   V is_done = read(parts.done_key);
   return *throwing || is_true(is_done) ? HOLE : read(parts.value_key);
 }
+OUTLINE V step_stage(V stage);
 // A hole at the end, which the helper tells by returning its second argument.
 COUNTED(next, V steps, V n) {
   if (SHORT_TAG(steps) == ARRAY_TAG) return n < LEN(steps) && ELEMENT(steps, n) != HOLE ? +ELEMENT(steps, n) : (i64)n < dyn_length(V_P(steps)) ? dyn_get(steps, f64_V(n)) : HOLE;
@@ -211,6 +328,7 @@ COUNTED(next, V steps, V n) {
   }
   if (can_call_next(steps)) return call_next(steps, n);
   if (can_match_next(steps)) return next_match(steps);
+  if (has_shape(steps, shapes.stage)) return step_stage(steps);
   // A SegmentSteps, which has a fourth slot.
   if (begins_like(steps, shapes.index) && is_plain_list(FIELD(steps, 0)) && *DATA(FIELD(steps, 1)) == 'v')
     if (u64 n = V_i64(FIELD(steps, 2)) + 1; n < LEN(FIELD(steps, 0))) return FIELD(steps, 2) = i64_V(n), element_or_undefined(FIELD(steps, 0), n);
@@ -225,20 +343,28 @@ INLINE P next_entry(V cursor) {
   if (UNLIKELY(!t || t != FIELD(FIELD(cursor, CURSOR_OWNER), 0) || n >= LEN(t) || ELEMENT(t, n) == HOLE)) return 0;
   return place.at = n + 1 + place.width, DATA(t) + 8 * n;
 }
-OUTLINE V next_of_table(V steps, V) { return step_cursor(steps); }
+INLINE B ends_cursor(V cursor) {
+  Place& place = *(Place*)&FIELD(cursor, CURSOR_PLACE);
+  V t = FIELD(cursor, CURSOR_TABLE);
+  if (t != FIELD(FIELD(cursor, CURSOR_OWNER), 0) || (t && place.at < LEN(t))) return false;
+  return place.at = ~0u, FIELD(cursor, CURSOR_TABLE) = 0, true;
+}
+OUTLINE V next_of_table(V steps, V) { return ends_cursor(steps) ? HOLE : step_cursor(steps); }
 // These two expect the position to be the count of the loop, which is at hand sooner. STEPS_FROM only matters within a step of the prelude.
 OUTLINE V next_of_text(V steps, V n) {
   if (V s = FIELD(steps, STEPS_TEXT); is_text_steps(steps) && FIELD(steps, STEPS_TO) == i64_V(n)) {
     if (n >= LEN(s)) return HOLE;
-    if (u64 code = is_rope(V_P(s)) ? 256 : IS_WIDE(s) ? ((u16*)DATA(s))[n] : (u8)DATA(s)[n]; code < 256) return UNTYPED(V, &FIELD(steps, STEPS_TO)) = i64_V(n + 1), IMAGE + 20 * code;
+    if (P unit = is_rope(s) || U16_IS_LEAD(str_code(V_P(s), n)) ? 0 : ready_unit(str_code(V_P(s), n))) return UNTYPED(V, &FIELD(steps, STEPS_TO)) = i64_V(n + 1), P_V(unit);
   }
   TAIL counted<next_counted>(steps, n);
 }
 OUTLINE V next_of_view(V steps, V n) {
   if (V view = FIELD(steps, 0); is_tagged(view, I8_TAG, BYTES_TAG) && n < LEN(view) && FIELD(steps, 2) == i64_V((i64)n - 1) && *DATA(FIELD(steps, 1)) == 'v')
     return UNTYPED(V, &FIELD(steps, 2)) = i64_V(n), typed_get(V_P(view), n);
+  if (V value = next_element(steps); value != HOLE) return value;
   TAIL counted<next_counted>(steps, n);
 }
+RARE V next_of_detached(V view, V n) { return next_item(steps_of_view(view, n)); }
 static V part_next(V steps, V n) {
   if (BODY(steps)->shape == shapes.cursor) {
     const Place& place = *(Place*)&FIELD(steps, CURSOR_PLACE);
@@ -246,9 +372,13 @@ static V part_next(V steps, V n) {
     TAIL next_of_table(steps, n);
   }
   if (LIKELY(SHORT_TAG(steps) == ARRAY_TAG && (n < LEN(steps) ? ELEMENT(steps, n) != HOLE : !is_sparse(V_P(steps))))) return n < LEN(steps) ? +ELEMENT(steps, n) : HOLE;
+  if (BODY(steps)->shape == shapes.generator && is_suspended(steps)) TAIL next_of_generator(steps, n);
   if (BODY(steps)->shape == shapes.text_steps) TAIL next_of_text(steps, n);
   if (BODY(steps)->shape == shapes.index) TAIL next_of_view(steps, n);
-  if (can_resume(steps)) TAIL counted<step_generator>(steps, n);
+  if (SHORT_TAG(steps) >= I8_TAG) {
+    if (LIKELY(LEN(steps))) return n < LEN(steps) ? typed_get(V_P(steps), n) : HOLE;
+    TAIL counted<next_of_detached>(steps, n);
+  }
   if (can_call_next(steps)) TAIL counted<call_next>(steps, n);
   TAIL counted<next_counted>(steps, n);
 }
@@ -260,7 +390,7 @@ INLINE V lend_pair(V first, V second) {
   return P_V(pair);
 }
 // For a loop that takes each item apart at once.
-OUTLINE V next_pair_of_table(V steps, V) { return step_cursor<lend_pair>(steps); }
+OUTLINE V next_pair_of_table(V steps, V) { return ends_cursor(steps) ? HOLE : step_cursor<lend_pair>(steps); }
 static V part_next_pair(V steps, V n) {
   if (LIKELY(state.plain_layout == list_layout)) {
     if (has_shape(steps, shapes.cursor)) {
@@ -288,7 +418,12 @@ static V part_taken(V taker, V n) {
   if (LIKELY(SHORT_TAG(taker) == ARRAY_TAG)) return n < LEN(taker) ? element_or_undefined(taker, n) : 0;
   TAIL counted<taken_counted>(taker, n);
 }
-COUNTED(close, V steps) {
+// Only a loop passes "done", and only a loop has a typed array for its steps.
+COUNTED(close, V steps, V done) {
+  if (is_tagged(steps, I8_TAG, BUFFER_TAG)) {
+    if (LIKELY(!look(parts.index_prototype, parts.close_key))) return 0;
+    steps = steps_of_view(steps, done);
+  }
   if (has_shape(steps, shapes.taker)) {
     if (FIELD(steps, TAKER_HAS_MORE) != boolean(true)) return 0;
     steps = FIELD(steps, TAKER_STEPS);
@@ -298,24 +433,23 @@ COUNTED(close, V steps) {
   if (can_resume(steps) && look(steps, parts.close_key) == parts.generator_return) return resume_generator(steps, 0, 1), 0;
   return disown(steps), helper(CLOSE, steps);
 }
-static V part_close(V steps) {
+static V part_close(V steps, V done) {
   if (LIKELY(SHORT_TAG(steps) == ARRAY_TAG || (has_shape(steps, shapes.cursor) && !look(steps, parts.close_key)))) return 0;
-  TAIL counted<close_counted>(steps);
+  TAIL counted<close_counted>(steps, done);
 }
 // Throws the exception again.
-ONLY_COUNTED(abandon, V steps, V error) {
+ONLY_COUNTED(abandon, V steps, V error, V done) {
+  if (is_tagged(steps, I8_TAG, BUFFER_TAG)) steps = steps_of_view(steps, done);
   if (SHORT_TAG(steps) != ARRAY_TAG) disown(steps), helper(ABANDON, steps);
   return *throwing ? 0 : throw_counted(error);
 }
 OUTLINE B append_characters(V list, V s) {
-  if (!texts_iterate_plainly()) return false;
-  array_reserve(V_P(list), LEN(list) + LEN(s), 8);
-  for (u32 n = 0; n < LEN(s); n++) part_push(list, UNLIKELY(is_pair(V_P(s), n)) ? (n++, slice_of(s, n - 1, n + 1)) : P_V(str_unit(str_code(V_P(s), n))));
-  return true;
+  return texts_iterate_plainly() && add_characters(list, s, true);
 }
 COUNTED(append, V list, V source) {
   CursorRoom room;
   V steps = is_plain_list(source) || SHORT_TAG(list) == ARGUMENTS_TAG ? source : plain_steps(source, room.bytes);
+  if (!steps && are_plain_matches(source)) steps = source;
   if (!steps && own_iterator_method(source) && (steps = other_steps(source), *throwing)) return 0;
   if (!steps) return is_text(source) && append_characters(list, source) ? list : helper(APPEND, list, source);
   if (has_shape(steps, shapes.cursor)) return drain_cursor(list, steps), list;
@@ -324,8 +458,8 @@ COUNTED(append, V list, V source) {
     return list;
   }
   array_reserve(V_P(list), LEN(list) + LEN(source), 8);
-  for (u32 n = 0; n < LEN(source); n++) ELEMENT(list, LEN(list)++) = element_or_undefined(source, n);
-  return list;
+  for (u32 n = 0, at = LEN(list), count = LEN(source); n < count; n++) UNTYPED(V, DATA(list) + 8ul * (at + n)) = element_or_undefined(source, n);
+  return note_stores(DATA(list) + 8ul * LEN(list), 8ul * LEN(source)), LEN(list) += LEN(source), list;
 }
 OUTLINE V append_items(V list, V source) { return append_counted(list, source); }
 // From an array or a set.
@@ -364,12 +498,12 @@ static V part_context(void) { return context_handle; }
 static V part_set_context(V context) { return context == context_handle ? 0 : part_store((V)&context_handle, context), 0; }
 static V dyn_context(void) { return context_handle; }
 static void dyn_enter(V context) { part_set_context(context); }
-static V current_context(void) {
-  if (program.has_system) return context_handle;
+OUTLINE V context_of_engine(void) {
   JSObject* context = !is_connected() ? nullptr : BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
   if (context && (!context_handle || BRIDGE.hosts[V_i64(FIELD(context_handle, 0))].get() != context)) part_store((V)&context_handle, helper(CONTEXT));
   return context ? context_handle : 0;
 }
+INLINE V current_context(void) { return LIKELY(program.has_system) ? context_handle : context_of_engine(); }
 // A job starts in none.
 INLINE void enter_context(V handle) {
   if (handle && (part_set_context(handle), !program.has_system)) host_enter(V_i64(FIELD(handle, 0)));
@@ -420,49 +554,108 @@ static void dyn_stop_jobs(void) { job_loop.engine = 2; }
 static void dyn_run_jobs(u64 stops_at_tick) {
   P jobs = R_P(parts.jobs);
   job_loop = { 0, state_of_engine(), !!stops_at_tick };
+  B overflows = is_stack_low();
   do {
     V job = job_loop.job = ELEMENT(jobs, 0);
     if (--LEN(jobs)) ((Sequence*)jobs)->data += 8, EXTRA(jobs) = (EXTRA(jobs) - 4) | SHIFTED;
-    is_stack_low() ? overflow_counted(0) : call<0>(job, 0);
+    UNLIKELY(overflows) ? overflow_counted(0) : call<0>(job, 0);
     if (keep(job), UNLIKELY(*throwing)) break;
-    part_set_context(0), pause_between_jobs(allowance / 8);
+    context_handle = 0, pause_between_jobs(allowance >> 3);
   } while (LEN(jobs) && may_run_jobs());
   job_loop.job = 0;
 }
+// The usual case of a stub tests for this first. It then calls nothing, and so saves no registers.
+INLINE B has_room_for_job(void) { return LIKELY(LEN(R_P(parts.jobs)) < EXTRA(R_P(parts.jobs)) >> 2); }
+INLINE void append_job(V job) {
+  P jobs = R_P(parts.jobs), at = DATA(jobs) + 8ul * LEN(jobs)++;
+  UNTYPED(V, at) = job, note_card(at);
+}
+INLINE void queue_job(V job) { array_reserve(R_P(parts.jobs), LEN(R_P(parts.jobs)) + 1, 8), append_job(job); }
+SHORTCUT(queue_microtask) {
+  NEED(state.call <= 4 && is_of_part(a) && program.has_system && !context_handle);
+  return queue_job(a), 0;
+}
 
-// Promises. One that is rejected, or has a second reaction, has another shape.
+// Promises. The value of a rejected one is its reason. Several reactions are in a list.
 
 enum { PROMISE_STATE, PROMISE_IS_HANDLED, PROMISE_REACTION, PROMISE_VALUE };
-static V new_promise(void) { return new_object(shapes.promise, 4, with(f64_V(0), 2ul, 0ul, 0ul), parts.promise_prototype); }
-INLINE B is_fulfilled(V promise) { return FIELD(promise, PROMISE_STATE) == f64_V(1); }
-// Once that is sealed, the prototype whose members need not be looked up.
-static R trusted_promises = 1;
-static void dyn_trust_promises(void) {
-  V p = parts.promise_prototype;
-  if (look(p, parts.then_key) == parts.promise_then && look(p, REALM->constructor_key) == parts.promise_constructor) trusted_promises = p;
+enum { IS_PENDING, IS_FULFILLED, IS_REJECTED };
+INLINE V promise_with(u32 outcome, V value) { return new_object(shapes.promise, 4, with(f64_V(outcome), 2ul, 0ul, value), parts.promise_prototype); }
+static V new_promise(void) { return promise_with(IS_PENDING, 0); }
+INLINE B is_pending(V promise) { return FIELD(promise, PROMISE_STATE) == f64_V(IS_PENDING); }
+INLINE B is_fulfilled(V promise) { return FIELD(promise, PROMISE_STATE) == f64_V(IS_FULFILLED); }
+INLINE B is_rejected(V promise) { return FIELD(promise, PROMISE_STATE) == f64_V(IS_REJECTED); }
+OUTLINE B check_promises(void) {
+  Body* b = BODY((V)parts.promise_prototype);
+  auto has = [&](Key key, V value) {
+    i64 n = shape_find(SHAPE(b), key);
+    return n >= 0 && SLOT(b, n) == value;
+  };
+  return SHAPE(b)->flags & BUILTIN && has(parts.then_key, parts.promise_then) && has(REALM->constructor_key, parts.promise_constructor) && (plain_promises = layout_of(shapes.promise, parts.promise_prototype));
 }
-INLINE B can_subscribe(V v) {
-  return has_shape(v, shapes.promise) && !FIELD(v, PROMISE_REACTION) && (LIKELY(BODY(v)->proto == trusted_promises) || look(v, REALM->constructor_key) == parts.promise_constructor);
-}
-static void subscribe(V promise, V reaction) {
-  FIELD(promise, PROMISE_IS_HANDLED) = 3;
-  is_fulfilled(promise) ? part_push(parts.jobs, reaction) : set_field(promise, PROMISE_REACTION, reaction);
-}
-static V fulfill(V promise, V value) {
-  set_field(promise, PROMISE_VALUE, value), FIELD(promise, PROMISE_STATE) = f64_V(1);
-  return FIELD(promise, PROMISE_REACTION) && part_push(parts.jobs, FIELD(promise, PROMISE_REACTION)), set_field(promise, PROMISE_REACTION, 0);
-}
-INLINE B has_no_then(V v) { return !is_tagged(v, OBJECT_TAG, BYTES_TAG) || (BODY(v)->shape != shapes.promise && !look(v, parts.then_key) && !begins_like(v, shapes.promise)); }
-SHORTCUT(new_promise) { return new_promise(); }
+// Whether Promise.prototype has its original "then" and "constructor". That is looked up again after each change to a built-in.
+INLINE B are_promises_plain(void) { return LIKELY(plain_promises != NO_LAYOUT) || check_promises(); }
+INLINE B is_surely_plain(V v) { return check_alive(v), V_is_ref(v) && LAYOUT(v + 4) == plain_promises; }
 // Calling its `then` would run nothing of the program's.
 OUTLINE B has_usual_then(V v) {
-  return begins_like(v, shapes.promise) && BODY(v)->proto == parts.promise_prototype && look(v, parts.then_key) == parts.promise_then && look(v, REALM->constructor_key) == parts.promise_constructor;
+  return begins_like(v, shapes.promise) && BODY(v)->proto == parts.promise_prototype && look(v, parts.then_key) == parts.promise_then
+    && look(v, REALM->constructor_key) == parts.promise_constructor && are_promises_plain();
 }
-INLINE B is_plain_promise(V v) { return LIKELY(has_shape(v, shapes.promise) && BODY(v)->proto == trusted_promises) || has_usual_then(v); }
-static void subscribe_to_any(V promise, V reaction) {
-  has_shape(promise, shapes.promise) && !FIELD(promise, PROMISE_REACTION) ? subscribe(promise, reaction) : (void)helper(SUBSCRIBE, promise, reaction);
+INLINE B is_plain_promise(V v) { return is_surely_plain(v) || (is_tagged(v, OBJECT_TAG, OBJECT_TAG) && BODY(v)->proto == parts.promise_prototype && has_usual_then(v)); }
+// Whether a handler is no news to the engine or to a listener. One that has been reported has another shape.
+INLINE B takes_handler_quietly(V promise) { return !is_rejected(promise) || (has_shape(promise, shapes.promise) && !V_is_number(FIELD(promise, PROMISE_IS_HANDLED))); }
+OUTLINE B has_usual_constructor(V promise) { return has_usual_then(promise) || look(promise, REALM->constructor_key) == parts.promise_constructor; }
+// Whether a promise has the usual fields, and then only properties of the program's, such as `cancel`.
+OUTLINE B has_only_additions(V promise) {
+  Shape *shape = SHAPE(BODY(promise)), *usual = (Shape*)R_P(shapes.promise);
+  if (shape->count - usual->count > 8u) return false;
+  for (u32 n = 0; n < shape->count; n++)
+    if (Key key = PROPERTIES(shape)[n].key; n < usual->count ? key != PROPERTIES(usual)[n].key : !key || is_hidden(key)) return false;
+  return true;
 }
+INLINE B has_promise_fields(V v) { return has_shape(v, shapes.promise) || (begins_like(v, shapes.promise) && has_only_additions(v)); }
+INLINE B can_subscribe(V v) { return (LIKELY(is_surely_plain(v)) || (has_promise_fields(v) && has_usual_constructor(v))) && takes_handler_quietly(v); }
+INLINE B has_several_reactions(V promise) { return FIELD(promise, PROMISE_REACTION) && TAG(V_P(FIELD(promise, PROMISE_REACTION))) == ARRAY_TAG; }
+INLINE V first_reaction(V promise) { return has_several_reactions(promise) ? ELEMENT(FIELD(promise, PROMISE_REACTION), 0) : FIELD(promise, PROMISE_REACTION); }
+// It is neither rejected nor waited for.
+INLINE B is_vacant(V promise) { return LIKELY(!FIELD(promise, PROMISE_REACTION) && !is_rejected(promise)); }
+template<auto queue> INLINE void subscribe_to_vacant(V promise, V reaction) {
+  FIELD(promise, PROMISE_IS_HANDLED) = 3;
+  is_fulfilled(promise) ? queue(reaction) : (void)set_field(promise, PROMISE_REACTION, reaction);
+}
+static void subscribe(V promise, V reaction) {
+  if (is_vacant(promise)) return subscribe_to_vacant<queue_job>(promise, reaction);
+  FIELD(promise, PROMISE_IS_HANDLED) = 3;
+  if (V others = FIELD(promise, PROMISE_REACTION))
+    return (void)(has_several_reactions(promise) ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
+  for (P list = R_P(parts.rejections); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 1), PROMISE_IS_HANDLED) != 2;) ELEMENT(list, --LEN(list)) = 0;
+  queue_job(reaction);
+}
+static void subscribe_to_any(V promise, V reaction) { takes_handler_quietly(promise) ? subscribe(promise, reaction) : (void)helper(SUBSCRIBE, promise, reaction); }
+static void queue_reactions(V reactions) {
+  if (TAG(V_P(reactions)) != ARRAY_TAG) return queue_job(reactions);
+  for (u32 n = 0; n < LEN(reactions); n++) queue_job(ELEMENT(reactions, n));
+}
+template<auto queue = queue_reactions> INLINE V conclude(V promise, u32 outcome, V value) {
+  auto* fields = &FIELD(promise, 0);
+  fields[PROMISE_VALUE] = value, fields[PROMISE_STATE] = f64_V(outcome);
+  if (V reactions = fields[PROMISE_REACTION]) fields[PROMISE_REACTION] = 0, queue(reactions);
+  return 0;
+}
+static V fulfill(V promise, V value) { return conclude(promise, IS_FULFILLED, value); }
+template<auto read = look> INLINE B has_no_then(V v) {
+  return !is_tagged(v, OBJECT_TAG, BYTES_TAG) || (BODY(v)->shape != shapes.promise && !read(v, parts.then_key) && !begins_like(v, shapes.promise));
+}
+SHORTCUT(new_promise) { return new_promise(); }
 static void dyn_pass_context(V promise);
+// The prelude gives an error of the system library the frames of those that await it. Such an error has a code.
+INLINE B is_usual_reason(V v) { return is_object(v) ? !(dyn_state(v) & EXOTIC) && shape_find(shape_of(V_P(v)), parts.code_key) < 0 : !host_is_stopping(); }
+SHORTCUT(reject_promise) {
+  NEED(has_shape(a, shapes.promise) && is_usual_reason(b));
+  if (FIELD(a, PROMISE_IS_HANDLED) == 2) part_push(parts.rejections, a);
+  return dyn_pass_context(a), conclude(a, IS_REJECTED, b);
+}
+INLINE void resolve_or_reject(V promise, V value, B fails) { call<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, promise, value); }
 
 // Futures. The outcome of an async call goes to a "sink", which is its promise, or the frame that awaits the call at once.
 
@@ -473,28 +666,34 @@ enum { IS_CALLING, HAS_VALUE, HAS_ITEM, HAS_PROMISE };
 // In Bun, a `for await` over a generator or a synchronous iterable goes on in the context that ended the step. Its AWAITS_AT has this bit.
 constexpr u32 FOLLOWS_CONTEXT = 1u << 31;
 INLINE B is_frame(V sink) { return SHORT_TAG(sink) == FUNCTION_TAG; }
-// Whether Promise.prototype still has its constructor. That is mostly where it was last time.
-INLINE B has_promise_constructor(void) {
-  static u32 n;
-  Body* b = BODY((V)parts.promise_prototype);
-  if (UNLIKELY(n >= SHAPE(b)->count || PROPERTIES(SHAPE(b))[n].key != REALM->constructor_key)) return n = shape_find(SHAPE(b), REALM->constructor_key), false;
-  return SLOT(b, n) == parts.promise_constructor;
-}
 // Comes right before the call, unless the callee is known to take the offer. The frame has these bits.
 enum { TAKES_ITEM = 1, IS_UNSEALED };
+OUTLINE V offer_after_lookup(V, V frame) {
+  if (look(parts.promise_prototype, REALM->constructor_key) != parts.promise_constructor) return 0;
+  if (look(parts.promise_prototype, parts.then_key) == parts.promise_then) check_promises();
+  return state.waiter = frame & ~IS_UNSEALED, 0;
+}
+// Tracers replace `then` for good, which an `await` does not call.
+OUTLINE V offer_if_usual(V f, V frame) {
+  V then = glance(parts.promise_prototype, parts.then_key);
+  if (then == HOLE || then == parts.promise_then || glance(parts.promise_prototype, REALM->constructor_key) != parts.promise_constructor) TAIL offer_after_lookup(f, frame);
+  return state.waiter = frame & ~IS_UNSEALED, 0;
+}
 static V part_offer_frame(V f, V frame) {
-  if (f != parts.async_next && (frame &= ~TAKES_ITEM, !is_tagged(f, FUNCTION_TAG, FUNCTION_TAG) || INFO(f)->kind()->proto != parts.async_function_prototype || !is_in_part(INFO(f)->direct + 1))) return 0;
-  if (!(frame & IS_UNSEALED) || has_promise_constructor()) state.waiter = frame & ~IS_UNSEALED;
-  return 0;
+  if (!is_tagged(f, FUNCTION_TAG, FUNCTION_TAG)) return 0;
+  if (INFO(f)->kind()->proto == parts.async_function_prototype && is_in_part(INFO(f)->direct + 1)) frame &= ~TAKES_ITEM;
+  else if (f != parts.async_next && f != parts.lifted_next) return 0;
+  if (UNLIKELY(plain_promises == NO_LAYOUT && frame & IS_UNSEALED)) TAIL offer_if_usual(f, frame);
+  return state.waiter = frame & ~IS_UNSEALED, 0;
 }
 // The callee returns this too.
 static V part_sink(void) {
   V frame = std::exchange(state.waiter, 0);
   return frame && program.has_system ? AWAITS_AT(frame) = IS_CALLING, CAPTURE(frame, FRAME_VALUE) = 0, frame : new_promise();
 }
-INLINE V hand_over(V frame, V value, u32 kind = HAS_VALUE) {
-  if (set_capture(frame, FRAME_VALUE, value); std::exchange(AWAITS_AT(frame), kind) != IS_CALLING) part_push(parts.jobs, frame);
-  return 0;
+template<auto queue = queue_job> INLINE V hand_over(V frame, V value, u32 kind = HAS_VALUE) {
+  if (std::exchange(AWAITS_AT(frame), kind) == IS_CALLING) return OF_RUNNING(frame, FRAME_VALUE) = value, 0;
+  return set_capture(frame, FRAME_VALUE, value), queue(frame), 0;
 }
 INLINE void pass_context(V frame) {
   if (AWAITS_AT(frame) & FOLLOWS_CONTEXT) set_capture(frame, FRAME_RESULT, context_handle);
@@ -514,17 +713,23 @@ static V part_follower(SIX) {
   if (!is_last) CAPTURE(f, 2) = 3, subscribe_to_any(inner, f);
   else if (is_frame(sink) && is_fulfilled(inner)) pass_context(sink), hand_over(sink, FIELD(inner, PROMISE_VALUE));
   else if (has_shape(sink, shapes.promise) && is_fulfilled(inner)) dyn_pass_context(sink), fulfill(sink, FIELD(inner, PROMISE_VALUE));
+  else if (is_rejected(inner)) resolve_or_reject(dyn_promise_for(sink), FIELD(inner, PROMISE_VALUE), true);
   else helper(FOLLOW, dyn_promise_for(sink), inner);
   if (is_last) drop_closure(f);
   PROPAGATE;
   return 0;
 }
 INLINE B can_follow(V v) { return has_shape(v, shapes.promise) && is_plain_promise(v); }
-static V follow(V sink, V inner) { return part_push(parts.jobs, box_of(parts.follower, sink, inner, 0ul)), 0; }
-SHORTCUT(resolve_promise) {
+static V follow(V sink, V inner) { return queue_job(box_of(parts.follower, sink, inner, 0ul)), 0; }
+OUTLINE V resolve_with_any(SIX) {
   if (LIKELY(has_shape(a, shapes.promise) && has_no_then(b))) return fulfill(a, b);
   NEED(a != b && can_follow(b));
   return follow(a, b);
+}
+INLINE B can_fulfill_quickly(V promise) { return has_shape(promise, shapes.promise) && !has_several_reactions(promise) && has_room_for_job(); }
+SHORTCUT(resolve_promise) {
+  if (LIKELY(can_fulfill_quickly(a) && has_no_then<glance>(b))) return conclude<append_job>(a, IS_FULFILLED, b);
+  TAIL resolve_with_any(parts.resolve_promise, 0, a, b, 0, 0);
 }
 COUNTED(deliver, V sink, V value) {
   B is_usual = is_frame(sink) || has_shape(sink, shapes.promise);
@@ -533,10 +738,13 @@ COUNTED(deliver, V sink, V value) {
   return call<2>(parts.resolve_promise, 0, dyn_promise_for(sink), value);
 }
 static V part_deliver(V sink, V value) {
-  if (is_frame(sink) && AWAITS_AT(sink) == IS_CALLING && !V_is_ref(value)) return hand_over(sink, value);
+  if (LIKELY(has_no_then<glance>(value))) {
+    if (is_frame(sink) && (AWAITS_AT(sink) == IS_CALLING || has_room_for_job())) return hand_over<append_job>(sink, value);
+    if (can_fulfill_quickly(sink)) return conclude<append_job>(sink, IS_FULFILLED, value);
+  }
   TAIL counted<deliver_counted>(sink, value);
 }
-ONLY_COUNTED(deliver_error, V sink, V error) { return helper(REJECT, dyn_promise_for(sink), error); }
+ONLY_COUNTED(deliver_error, V sink, V error) { return resolve_or_reject(dyn_promise_for(sink), error, true), 0; }
 
 // The members of Promise
 
@@ -544,91 +752,147 @@ SHORTCUT(promise_of) {
   NEED(self == parts.promise_constructor);
   if (is_plain_promise(a)) return a;
   NEED(has_no_then(a));
-  V promise = new_promise();
-  return fulfill(promise, a), promise;
+  return promise_with(IS_FULFILLED, a);
+}
+SHORTCUT(rejection) {
+  NEED(self == parts.promise_constructor && !host_is_stopping());
+  return part_push(parts.rejections, promise_with(IS_REJECTED, a));
 }
 // Of the two functions of an executor, the first has the promise until one is called. The second captures the first.
 INLINE V first_resolver(V f) { return +CAPTURE(f, 1) ?: f; }
 static V part_resolver(SIX) {
   V first = first_resolver(f), promise = CAPTURE(first, 0);
-  if (promise) CAPTURE(first, 0) = 0, call<2>(f == first ? parts.resolve_promise : parts.helpers[REJECT], 0, promise, a);
-  PROPAGATE;
-  return 0;
+  if (!promise) return 0;
+  CAPTURE(first, 0) = 0, state.call = 2;
+  if (f == first) TAIL part_resolve_promise(parts.resolve_promise, 0, promise, a, 0, 0);
+  TAIL part_reject_promise(parts.helpers[REJECT], 0, promise, a, 0, 0);
+}
+struct Resolvers { V promise, resolve, reject; };
+INLINE Resolvers new_resolvers(void) {
+  V promise = promise_with(IS_PENDING, 0), resolve = new_closure(parts.resolver, 2, with(promise, 0ul));
+  return { promise, resolve, new_closure(parts.resolver, 2, with(0ul, resolve)) };
+}
+SHORTCUT(with_resolvers) {
+  NEED(self == parts.promise_constructor);
+  auto [promise, resolve, reject] = new_resolvers();
+  return new_object(parts.resolvers_shape, 3, with(promise, resolve, reject));
 }
 SHORTCUT(promise) {
   NEED(state.call >> 32 == f && can_call(a));
-  V promise = new_promise(), resolve = closure_of(parts.resolver, promise, 0ul), reject = closure_of(parts.resolver, 0ul, resolve);
+  auto [promise, resolve, reject] = new_resolvers();
   call_in_frame<PROMISE_FRAME, 2>(a, 0, resolve, reject);
   if (*throwing) call<1>(reject, 0, part_catch());
   PROPAGATE;
   return promise;
 }
-// It captures the promise, the next one if any, both handlers and the context.
-static V part_reaction(SIX) {
-  V promise = CAPTURE(f, 0), next = CAPTURE(f, 1), fails = !is_fulfilled(promise), handler = CAPTURE(f, 2 + fails);
-  V value = fails ? get_named(promise, parts.reason_key, 0) : FIELD(promise, PROMISE_VALUE);
-  enter_context(CAPTURE(f, 4));
-  if (is_callable(handler) && (value = call<1>(handler, 0, value), fails = *throwing)) value = part_catch();
-  if (next || fails) call<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, next ?: new_promise(), value);
+// The captures of a reaction. That of `finally` has a hole for its second handler. That of "part_try_react" has no next promise.
+enum { REACTION_PROMISE, REACTION_NEXT, REACTION_TO_VALUE, REACTION_TO_ERROR, REACTION_CONTEXT };
+OUTLINE V react_finally(SIX) {
+  V promise = CAPTURE(f, REACTION_PROMISE), next = CAPTURE(f, REACTION_NEXT), result = call<0>(CAPTURE(f, REACTION_TO_VALUE), 0);
+  if (*throwing) resolve_or_reject(next, part_catch(), true);
+  else if (!has_no_then(result) || !has_shape(next, shapes.promise)) helper(AFTER_FINALLY, promise, next, result);
+  else if (is_fulfilled(promise)) fulfill(next, FIELD(promise, PROMISE_VALUE));
+  else resolve_or_reject(next, FIELD(promise, PROMISE_VALUE), true);
   PROPAGATE;
   return drop_closure(f);
 }
+static V part_reaction(SIX) {
+  enter_context(CAPTURE(f, REACTION_CONTEXT));
+  if (UNLIKELY(CAPTURE(f, REACTION_TO_ERROR) == HOLE)) TAIL react_finally(f, 0, 0, 0, 0, 0);
+  V promise = CAPTURE(f, REACTION_PROMISE), fails = !is_fulfilled(promise), handler = CAPTURE(f, REACTION_TO_VALUE + fails), value = FIELD(promise, PROMISE_VALUE);
+  if (is_callable(handler) && (value = call<1>(handler, 0, value), fails = *throwing)) value = part_catch();
+  if (V next = CAPTURE(f, REACTION_NEXT); next || fails) resolve_or_reject(next ?: new_promise(), value, fails);
+  PROPAGATE;
+  return drop_box(f, 24 + 8 * (REACTION_CONTEXT + 1)), 0;
+}
 static B has_other_species;
 static void dyn_distrust_species(void) { has_other_species = true; }
-SHORTCUT(then) {
+INLINE V add_reaction(V promise, V on_value, V on_error, V context, auto subscribe) {
+  V next = promise_with(IS_PENDING, 0);
+  return subscribe(promise, box_of(parts.reaction, promise, next, on_value, on_error, context)), next;
+}
+OUTLINE V any_then(SIX) {
   NEED(can_subscribe(self) && !has_other_species);
   V context = current_context();
   PROPAGATE;
-  V next = new_promise();
-  return subscribe(self, box_of(parts.reaction, self, next, a, b, context)), next;
+  return add_reaction(self, a, b, context, subscribe);
+}
+SHORTCUT(then) {
+  if (UNLIKELY(!is_surely_plain(self) || !is_vacant(self) || has_other_species || !program.has_system)) TAIL any_then(f, self, a, b, c, d);
+  return add_reaction(self, a, b, context_handle, subscribe_to_vacant<queue_job>);
 }
 SHORTCUT(promise_catch) {
-  NEED(can_subscribe(self) && look(self, parts.then_key) == parts.promise_then);
+  NEED(is_plain_promise(self) && can_subscribe(self));
   state.call = 2;
   TAIL part_then(parts.promise_then, self, 0, a, 0, 0);
 }
-// The reactions of Promise.all or Promise.race share a record, which has the promise until that is resolved. A race has no list.
-enum { GATHERED_PROMISE, GATHERED_LIST, GATHERED_CONTEXT, GATHERED_LEFT };
+SHORTCUT(promise_finally) {
+  NEED(are_promises_plain() && is_surely_plain(self) && takes_handler_quietly(self) && is_callable(a) && !has_other_species && program.has_system);
+  return add_reaction(self, a, HOLE, context_handle, subscribe);
+}
+// The reactions of Promise.all or the like share a record, which has the promise until that is resolved. A race has no list.
+enum Gathering { GATHERS_VALUES, GATHERS_OUTCOMES, GATHERS_ERRORS, GATHERS_NOTHING };
+enum { GATHERED_PROMISE, GATHERED_LIST, GATHERED_CONTEXT, GATHERED_LEFT, GATHERED_KIND };
 #define GATHERED(record, n) STORED((record) + 8 + 8 * (n))
 // It captures that record, its item and its position, which is negative if the item is no promise.
 static V part_arrival(SIX) {
   V record = CAPTURE(f, 0), value = CAPTURE(f, 1), promise = GATHERED(record, GATHERED_PROMISE), list = GATHERED(record, GATHERED_LIST);
   if (!promise) return drop_closure(f);
-  i64 at = V_i64(CAPTURE(f, 2));
+  i64 at = V_i64(CAPTURE(f, 2)), kind = V_i64(GATHERED(record, GATHERED_KIND));
   B fails = at >= 0 && !is_fulfilled(value);
-  if (at >= 0) value = fails ? get_named(value, parts.reason_key, 0) : FIELD(value, PROMISE_VALUE);
-  if (list && !fails) {
-    part_store(P_V(DATA(list)) + 8 * (at < 0 ? ~at : at), value), value = list;
-    if ((GATHERED(record, GATHERED_LEFT) = f64_V(V_f64(GATHERED(record, GATHERED_LEFT)) - 1)) != f64_V(0)) return drop_closure(f);
+  if (at >= 0) value = FIELD(value, PROMISE_VALUE);
+  if (kind == GATHERS_OUTCOMES) value = new_object(fails ? parts.rejected_shape : parts.fulfilled_shape, 2, with(V(fails ? parts.rejected_text : parts.fulfilled_text), value)), fails = false;
+  if (list && fails == (kind == GATHERS_ERRORS)) {
+    ELEMENT(list, at < 0 ? ~at : at) = value, value = list;
+    if ((UNTYPED(V, &GATHERED(record, GATHERED_LEFT)) = f64_V(V_f64(GATHERED(record, GATHERED_LEFT)) - 1)) != f64_V(0)) return drop_closure(f);
   }
   enter_context(GATHERED(record, GATHERED_CONTEXT));
-  for (u32 n : { GATHERED_PROMISE, GATHERED_LIST, GATHERED_CONTEXT }) part_store(record + 8 + 8 * n, 0);
-  call<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, promise, value);
+  for (u32 n : { GATHERED_PROMISE, GATHERED_LIST, GATHERED_CONTEXT }) GATHERED(record, n) = 0;
+  if (fails && kind == GATHERS_ERRORS && (value = helper(AGGREGATE, list), *throwing)) value = part_catch();
+  resolve_or_reject(promise, value, fails);
   PROPAGATE;
   return drop_closure(f);
 }
-// Undefined if the program could see any of the steps.
-static V dyn_gather(V items, u64 is_race) {
-  if (!program.has_system || !is_plain_list(items) || is_stack_low() || look(parts.promise_constructor, parts.resolve_key) != parts.promise_of) return 0;
+// Whether the program could see none of the steps.
+static B can_gather(V items) {
+  for (u32 n = 0; n < LEN(items); n++)
+    if (V item = ELEMENT(items, n); item == HOLE || !(is_plain_promise(item) ? takes_handler_quietly(item) : has_no_then(item))) return false;
+  return has_no_then(items);
+}
+// The items of a set, a map or an iterator of one, if they can be gathered. Otherwise 0, and the iterator stays where it is.
+OUTLINE V items_to_gather(V source) {
+  CursorRoom room;
+  V cursor = plain_steps(source, room.bytes);
+  if (!has_shape(cursor, shapes.cursor)) return 0;
+  V before[] = { FIELD(cursor, 0), FIELD(cursor, 1), FIELD(cursor, 2) }, items = new_list(4);
+  if (drain_cursor(items, cursor); can_gather(items)) return items;
+  for (u32 n = 0; n < std::size(before); n++) FIELD(cursor, n) = before[n];
+  return 0;
+}
+OUTLINE V gather(V items, Gathering kind) {
   u32 count = LEN(items);
-  // A handler for a rejected one may be news to the engine.
-  for (u32 n = 0; n < count; n++)
-    if (V item = ELEMENT(items, n); item == HOLE || !(is_plain_promise(item) ? FIELD(item, PROMISE_STATE) != f64_V(2) : has_no_then(item))) return 0;
-  V promise = new_promise(), list = is_race ? 0 : new_list(count);
-  if (!is_plain_promise(promise) || !has_no_then(list)) return 0;
-  if (!count) return list && fulfill(promise, list), promise;
-  V record = new_record(4, with(promise, list, context_handle, f64_V(count)));
-  for (u32 n = 0; n < count && !*throwing; n++) {
+  V list = kind == GATHERS_NOTHING ? 0 : new_list(count);
+  if (!count) return promise_with(list ? IS_FULFILLED : IS_PENDING, list);
+  V promise = new_promise(), record = new_record(5, with(promise, list, context_handle, f64_V(count), f64_V(kind)));
+  for (u32 n = 0; n < count; n++) {
     V item = ELEMENT(items, n), waits = begins_like(item, shapes.promise), reaction = box_of(parts.arrival, record, item, i64_V(waits ? (i64)n : ~(i64)n));
     if (list) part_push(list, 0);
-    waits ? subscribe_to_any(item, reaction) : (void)part_push(parts.jobs, reaction);
+    waits ? subscribe(item, reaction) : queue_job(reaction);
   }
-  return *throwing ? 0 : promise;
+  return promise;
 }
+template<Gathering kind> static V combinator(SIX) {
+  NEED(self == parts.promise_constructor && program.has_system && !has_other_species && !is_stack_low() && are_promises_plain() && look(self, parts.resolve_key) == parts.promise_of);
+  V items = !is_plain_list(a) ? items_to_gather(a) : can_gather(a) ? a : 0;
+  NEED(items && (kind != GATHERS_ERRORS || LEN(items)));
+  return gather(items, kind);
+}
+constexpr auto part_promise_all = combinator<GATHERS_VALUES>, part_promise_all_settled = combinator<GATHERS_OUTCOMES>;
+constexpr auto part_promise_any = combinator<GATHERS_ERRORS>, part_promise_race = combinator<GATHERS_NOTHING>;
 // A frame is its own reaction. It keeps its context as its result, and as its value the promise or what needed none.
-ONLY_COUNTED(await, V frame, V value) {
+COUNTED(await, V frame, V value) {
   if (value == frame && AWAITS_AT(frame) != HAS_PROMISE) {
-    AWAITS_AT(frame) == IS_CALLING ? AWAITS_AT(frame) = (u64)__builtin_return_address(0) : part_push(parts.jobs, frame);
+    AWAITS_AT(frame) == IS_CALLING ? AWAITS_AT(frame) = (u64)__builtin_return_address(0) : (queue_job(frame), 0);
     return set_capture(frame, FRAME_RESULT, context_handle);
   }
   if (value == frame) value = CAPTURE(frame, FRAME_VALUE);
@@ -637,30 +901,67 @@ ONLY_COUNTED(await, V frame, V value) {
   if (!is_promise && !has_no_then(value)) return set_capture(frame, FRAME_VALUE, helper(AWAIT, value, frame));
   if (!is_promise) AWAITS_AT(frame) = HAS_VALUE;
   if (set_capture(frame, FRAME_RESULT, current_context()), *throwing) return 0;
-  return is_promise ? subscribe(value, frame) : (void)part_push(parts.jobs, frame), set_capture(frame, FRAME_VALUE, value);
+  return is_promise ? subscribe(value, frame) : queue_job(frame), set_capture(frame, FRAME_VALUE, value);
 }
-ONLY_COUNTED(await_step, V frame, V value, V is_direct) {
+COUNTED(await_step, V frame, V value, V is_direct) {
   await_counted(frame, value);
   if (is_direct == 3 && AWAITS_AT(frame) > HAS_PROMISE) AWAITS_AT(frame) |= FOLLOWS_CONTEXT;
   return 0;
 }
+// The usual cases of those.
+INLINE B awaits_quickly(V frame, V value, u32 place) {
+  if (value == frame && AWAITS_AT(frame) == IS_CALLING) AWAITS_AT(frame) = place;
+  else if (!has_room_for_job() || UNLIKELY(!program.has_system)) return false;
+  else if (value == frame) {
+    if (UNLIKELY(AWAITS_AT(frame) == HAS_PROMISE)) return false;
+    append_job(frame);
+  } else if (is_surely_plain(value) && is_vacant(value)) AWAITS_AT(frame) = place, OF_RUNNING(frame, FRAME_VALUE) = value, subscribe_to_vacant<append_job>(value, frame);
+  else if (has_no_then<glance>(value)) AWAITS_AT(frame) = HAS_VALUE, OF_RUNNING(frame, FRAME_VALUE) = value, append_job(frame);
+  else return false;
+  return OF_RUNNING(frame, FRAME_RESULT) = context_handle, true;
+}
+static V part_await(V frame, V value) {
+  if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0)))) return 0;
+  TAIL counted<await_counted>(frame, value);
+}
+static V part_await_step(V frame, V value, V is_direct) {
+  if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0) | (is_direct == 3 ? FOLLOWS_CONTEXT : 0)))) return 0;
+  TAIL counted<await_step_counted>(frame, value, is_direct);
+}
 static void dyn_pass_context(V promise) {
-  V frame = program.has_system && begins_like(promise, shapes.promise) ? +FIELD(promise, PROMISE_REACTION) : 0;
+  V frame = program.has_system && begins_like(promise, shapes.promise) ? first_reaction(promise) : 0;
   if (is_tagged(frame, FUNCTION_TAG, FUNCTION_TAG) && INFO(frame)->to && INFO(frame)->captures > FRAME_VALUE && CAPTURE(frame, FRAME_VALUE) == promise) pass_context(frame);
 }
+OUTLINE V ready_value(V, V value, V) { return can_subscribe(value) ? is_fulfilled(value) ? +FIELD(value, PROMISE_VALUE) : HOLE : has_no_then(value) ? value : HOLE; }
 // As `goesOn` of loop.js. The result of the `await`, or a hole.
 static V part_go_on(V is_job, V value, V frame) {
   if (is_job != 3 || LEN(R_P(parts.jobs)) || (job_loop.job == frame ? !may_run_jobs() : LEN(R_P(parts.ticks)) || is_connected())) return HOLE;
   if (value == frame) return AWAITS_AT(frame) == HAS_VALUE ? value = CAPTURE(frame, FRAME_VALUE), CAPTURE(frame, FRAME_VALUE) = 0, value : HOLE;
-  return can_subscribe(value) ? is_fulfilled(value) ? +FIELD(value, PROMISE_VALUE) : HOLE : has_no_then(value) ? value : HOLE;
+  if (!V_is_ref(value)) return value;
+  if (is_surely_plain(value)) return is_fulfilled(value) ? +FIELD(value, PROMISE_VALUE) : HOLE;
+  TAIL ready_value(is_job, value, frame);
+}
+static V part_awaited(V frame);
+OUTLINE V awaited_in_engine(V frame) {
+  enter_context(std::exchange(OF_RUNNING(frame, FRAME_RESULT), 0));
+  TAIL part_awaited(frame);
 }
 static V part_awaited(V frame) {
+  if (V context = CAPTURE(frame, FRAME_RESULT)) {
+    if (UNLIKELY(!program.has_system)) TAIL awaited_in_engine(frame);
+    part_set_context(context);
+  }
   V value = CAPTURE(frame, FRAME_VALUE);
-  enter_context(CAPTURE(frame, FRAME_RESULT));
   memset(V_P(frame) + 24 + 8 * FRAME_RESULT, 0, 16);
   if (AWAITS_AT(frame) <= HAS_ITEM) return value;
   if (begins_like(value, shapes.promise) && is_fulfilled(value)) return FIELD(value, PROMISE_VALUE);
   TAIL counted<helped<AWAITED, V>>(value);
+}
+// Whether the frame that runs as a job has queued itself as the next one. It then goes on without returning to "dyn_run_jobs".
+static V part_take_turn(V frame) {
+  P jobs = R_P(parts.jobs);
+  if (job_loop.job != frame || LEN(jobs) != 1 || ELEMENT(jobs, 0) != frame || !may_run_jobs() || wants_pause(allowance >> 3)) return false;
+  return LEN(jobs) = 0, context_handle = 0, true;
 }
 // The item, or a hole that leaves the step to the above.
 static V part_stepped(V frame) {
@@ -683,10 +984,10 @@ static V dyn_awaits(V o, u64 limit) {
     return is_closure(f) && (u64)INFO(f) == parts.resolver ? +CAPTURE(first_resolver(f), 0) : find_capture(f, [](V v) { return V_is_ref(v) && TAG(v) == OBJECT_TAG && begins_like(v, shapes.promise) ? v : 0; });
   };
   for (u64 n = 0; n < 4 * limit; n++) {
-    if (begins_like(o, shapes.promise)) o = FIELD(o, PROMISE_REACTION);
+    if (begins_like(o, shapes.promise)) o = first_reaction(o);
     else if (is_closure(o) && (u64)INFO(o) == parts.arrival) o = n ? +GATHERED(CAPTURE(o, 0), GATHERED_PROMISE) : 0;
     // Promise.all and the like subscribe with a function that settles their own promise.
-    else if (n && is_closure(o) && !INFO(o)->to) o = (u64)INFO(o) == parts.reaction ? 0 : find_capture(o, settled_by);
+    else if (n && is_closure(o) && !INFO(o)->to) o = (u64)INFO(o) == parts.reaction || (u64)INFO(o) == parts.unwrapper ? 0 : find_capture(o, settled_by);
     else if (!is_closure(o) || INFO(o)->captures <= FRAME_PROMISE || (n && !is_evaluated_frame(o) && (AWAITS_AT(o) & ~FOLLOWS_CONTEXT) - CODE > program.code_size)) break;
     else {
       if (n) out = out ?: dyn_array(4), array_reserve(out, LEN(out) + 1, 8), ELEMENT(out, LEN(out)++) = is_evaluated_frame(o) ? o : i64_V(AWAITS_AT(o) | AWAITS_THERE);
@@ -700,47 +1001,167 @@ static V dyn_awaits(V o, u64 limit) {
 
 enum { ASYNC_FRAME, ASYNC_QUEUE, ASYNC_PHASE, ASYNC_PROMISE, ASYNC_MODE, ASYNC_SENT };
 enum { IS_NEW, IS_WAITING, IS_BUSY, IS_DONE };
+// A generator has the same first key.
+INLINE B is_async_generator(V v) {
+  auto second_key = [](R shape) { return PROPERTIES((Shape*)R_P(shape))[ASYNC_QUEUE].key; };
+  return LIKELY(has_shape(v, shapes.async_generator)) || (begins_like(v, shapes.async_generator) && SHAPE(BODY(v))->count > ASYNC_SENT && second_key(BODY(v)->shape) == second_key(shapes.async_generator));
+}
 SHORTCUT(async_new) {
   NEED(is_tagged(a, OBJECT_TAG, OBJECT_TAG));
   return new_object(shapes.async_generator, 6, with(0ul, 0ul, f64_V(IS_NEW), 0ul, f64_V(0), 0ul), a);
 }
 SHORTCUT(async_adopt) { NEED(has_shape(a, shapes.async_generator)); return set_field(a, ASYNC_FRAME, b); }
-SHORTCUT(async_iterate) { NEED(has_shape(a, shapes.async_generator) && look(a, parts.async_iterator_symbol) == parts.own_async_iterator); return a; }
+// A LiftedSteps, which stands for a synchronous iterator.
+enum { LIFTED_ITERATOR, LIFTED_NEXT };
+SHORTCUT(async_iterate) {
+  NEED(is_tagged(a, OBJECT_TAG, ARRAY_TAG));
+  V method = look(a, parts.async_iterator_symbol);
+  if (method == parts.own_async_iterator) return a;
+  V steps = method ? 0 : plain_steps(a);
+  NEED(steps);
+  if (SHORT_TAG(steps) == ARRAY_TAG) steps = new_index_steps(steps, parts.values_text);
+  return new_object(shapes.lifted, 2, with(steps, look(steps, parts.next_key)), parts.lifted_prototype);
+}
+SHORTCUT(steps_directly) {
+  NEED(has_shape(a, shapes.async_generator) && BODY(a)->proto && body_of(R_P(BODY(a)->proto))->proto == parts.async_generator_prototype);
+  return boolean(true);
+}
+// Until it has a value, a frame has the bit of its offer.
+INLINE V sink_of_step(V offer) {
+  if (!offer || !program.has_system) return promise_with(IS_PENDING, 0);
+  V frame = offer & ~TAKES_ITEM;
+  return AWAITS_AT(frame) = IS_CALLING, OF_RUNNING(frame, FRAME_VALUE) = offer & TAKES_ITEM, frame;
+}
 SHORTCUT(async_next) {
   V offer = std::exchange(state.waiter, 0);
-  NEED(has_shape(self, shapes.async_generator) && FIELD(self, ASYNC_PHASE) < f64_V(IS_BUSY) && can_call(FIELD(self, ASYNC_FRAME)));
-  V promise = (state.waiter = offer & ~TAKES_ITEM, part_sink());
-  // Until it has a value.
-  if (is_frame(promise)) CAPTURE(promise, FRAME_VALUE) = offer & TAKES_ITEM;
-  set_field(self, ASYNC_PROMISE, promise), set_field(self, ASYNC_SENT, a), FIELD(self, ASYNC_MODE) = f64_V(0), FIELD(self, ASYNC_PHASE) = f64_V(IS_BUSY);
+  // That of a stream has a property of its own.
+  NEED(is_async_generator(self) && FIELD(self, ASYNC_PHASE) < f64_V(IS_BUSY) && can_call(FIELD(self, ASYNC_FRAME)));
+  V promise = sink_of_step(offer);
+  auto* fields = &FIELD(self, 0);
+  fields[ASYNC_PROMISE] = promise, fields[ASYNC_MODE] = f64_V(BY_NEXT), fields[ASYNC_PHASE] = f64_V(IS_BUSY);
+  if (fields[ASYNC_SENT] != a) fields[ASYNC_SENT] = a;
   call<0>(FIELD(self, ASYNC_FRAME), 0);
   PROPAGATE;
   return promise;
 }
 INLINE B has_one_request(V g) {
-  V sink = has_shape(g, shapes.async_generator) && !FIELD(g, ASYNC_QUEUE) ? +FIELD(g, ASYNC_PROMISE) : 0;
+  V sink = is_async_generator(g) && !FIELD(g, ASYNC_QUEUE) ? +FIELD(g, ASYNC_PROMISE) : 0;
   return sink && (is_frame(sink) || has_shape(sink, shapes.promise));
 }
-INLINE V answer_request(V g, V value, B is_done) {
-  V sink = FIELD(g, ASYNC_PROMISE);
+static void give_step(V sink, V value, B is_done) {
   B is_item = is_frame(sink) && CAPTURE(sink, FRAME_VALUE) == TAKES_ITEM && !is_done;
   if (!is_item) value = step_result(value, is_done);
   is_frame(sink) ? (pass_context(sink), hand_over(sink, value, is_item ? HAS_ITEM : HAS_VALUE)) : (dyn_pass_context(sink), fulfill(sink, value));
-  return set_field(g, ASYNC_PROMISE, 0), FIELD(g, ASYNC_PHASE) = f64_V(is_done ? IS_DONE : IS_WAITING), 2;
 }
-SHORTCUT(async_yield) { NEED(has_one_request(a)); return answer_request(a, b, false); }
+INLINE V answer_request(V g, V value, B is_done) {
+  V sink = FIELD(g, ASYNC_PROMISE);
+  FIELD(g, ASYNC_PROMISE) = 0, FIELD(g, ASYNC_PHASE) = f64_V(is_done ? IS_DONE : IS_WAITING);
+  return give_step(sink, value, is_done), 2;
+}
+OUTLINE V yield_to_any(SIX) {
+  self = c = d = 0, state.call = 2;
+  NEED(has_one_request(a));
+  return answer_request(a, b, false);
+}
+// It is a loop, which has not suspended yet.
+INLINE B calls_for_item(V sink) { return is_frame(sink) && AWAITS_AT(sink) == IS_CALLING && CAPTURE(sink, FRAME_VALUE) == TAKES_ITEM; }
+SHORTCUT(async_yield) {
+  auto* fields = &FIELD(a, 0);
+  V sink = fields[ASYNC_PROMISE];
+  if (fields[ASYNC_QUEUE] || !sink || !calls_for_item(sink)) TAIL yield_to_any(f, self, a, b, c, d);
+  fields[ASYNC_PROMISE] = 0, fields[ASYNC_PHASE] = f64_V(IS_WAITING);
+  return AWAITS_AT(sink) = HAS_ITEM, OF_RUNNING(sink, FRAME_VALUE) = b, boolean(false);
+}
+// Whether the sink is a frame that is about to suspend, as is each of its callers, and no other job comes before the next one that is queued.
+// A job that would only hand it a value can then be left out.
+INLINE B waits_alone(V sink) {
+  if (LEN(R_P(parts.jobs))) return false;
+  for (u32 depth = 0; depth < 16 && is_tagged(sink, FUNCTION_TAG, FUNCTION_TAG) && AWAITS_AT(sink) == IS_CALLING; depth++) {
+    if (sink == job_loop.job) return may_run_jobs();
+    if (sink = CAPTURE(sink, FRAME_PROMISE); has_shape(sink, shapes.async_generator)) sink = FIELD(sink, ASYNC_PROMISE);
+  }
+  return false;
+}
+// As "part_go_on", for the operand of a `yield`.
+static V part_go_on_to_yield(V is_job, V value, V frame) {
+  V g = CAPTURE(frame, FRAME_PROMISE);
+  if (is_job == 3) TAIL part_go_on(is_job, value, frame);
+  if (value == frame || FIELD(g, ASYNC_QUEUE) || !waits_alone(FIELD(g, ASYNC_PROMISE))) return HOLE;
+  if (!V_is_ref(value)) return value;
+  TAIL ready_value(is_job, value, frame);
+}
 SHORTCUT(async_finish) { NEED(has_one_request(a)); return answer_request(a, b, true), set_field(a, ASYNC_SENT, 0), set_field(a, ASYNC_FRAME, 0); }
-#define NEED_NEXT NEED(has_shape(a, shapes.async_generator) && FIELD(a, ASYNC_MODE) == f64_V(0))
-SHORTCUT(async_sent) { NEED_NEXT; return FIELD(a, ASYNC_SENT); }
-SHORTCUT(async_returns) { NEED_NEXT; return 2; }
-SHORTCUT(async_mode) { NEED(has_shape(a, shapes.async_generator)); return FIELD(a, ASYNC_MODE); }
-SHORTCUT(async_given) { NEED(has_shape(a, shapes.async_generator)); return FIELD(a, ASYNC_SENT); }
+SHORTCUT(async_mode) { return FIELD(a, ASYNC_MODE); }
+SHORTCUT(async_given) { return FIELD(a, ASYNC_SENT); }
+
+// The steps of a synchronous iterator in `for await` or in the `yield*` of an async generator.
+
+// The captures of the job that answers one. It has no iterator if that is done. "waits" says whether the value is a promise for the real one.
+enum { UNWRAPPED_SINK, UNWRAPPED_VALUE, UNWRAPPED_WAITS, UNWRAPPED_ITERATOR, UNWRAPPED_CONTEXT };
+OUTLINE void fail_step(V sink, V iterator, V error) {
+  if (iterator && (helper(RETURN_QUIETLY, iterator), *throwing)) return;
+  resolve_or_reject(dyn_promise_for(sink), error, true);
+}
+INLINE B are_steps_thenable(void) { return look(object_prototype, parts.then_key); }
+static V part_unwrapper(SIX) {
+  V sink = CAPTURE(f, UNWRAPPED_SINK), value = CAPTURE(f, UNWRAPPED_VALUE), iterator = CAPTURE(f, UNWRAPPED_ITERATOR);
+  B waits = CAPTURE(f, UNWRAPPED_WAITS) == 3, fails = waits && is_rejected(value);
+  if (waits) value = FIELD(value, PROMISE_VALUE);
+  enter_context(CAPTURE(f, UNWRAPPED_CONTEXT));
+  if (fails) fail_step(sink, iterator, value);
+  else if (are_steps_thenable()) resolve_or_reject(dyn_promise_for(sink), step_result(value, !iterator), false);
+  else give_step(sink, value, !iterator);
+  PROPAGATE;
+  return drop_closure(f);
+}
+OUTLINE void unwrap_later(V sink, V iterator, V value) {
+  B waits = !has_no_then(value);
+  V job = box_of(parts.unwrapper, sink, value, boolean(waits), iterator, context_handle);
+  if (!waits) return queue_job(job);
+  if (can_subscribe(value)) return subscribe(value, job);
+  V promise = helper(AWAIT, value, job);
+  *throwing ? fail_step(sink, iterator, part_catch()) : (void)set_capture(job, UNWRAPPED_VALUE, promise);
+}
+OUTLINE V any_lifted_next(SIX) {
+  V offer = std::exchange(state.waiter, 0);
+  NEED(has_shape(self, shapes.lifted) && program.has_system);
+  V steps = FIELD(self, LIFTED_ITERATOR);
+  NEED(is_own_next(steps, FIELD(self, LIFTED_NEXT)));
+  Resumed step = { next_element(steps), false };
+  if (step.value == HOLE && can_resume(steps)) step = resume_generator(steps, a);
+  else if (step.value == HOLE) {
+    NEED(has_shape(steps, shapes.cursor) || is_index_steps(steps));
+    V value = next_item(steps);
+    step = { value == HOLE ? 0 : value, value == HOLE };
+  }
+  B fails = *throwing;
+  V value = fails ? part_catch() : step.value, sink = sink_of_step(offer);
+  if (fails) fail_step(sink, 0, value);
+  else if (V ready = !waits_alone(sink) || are_steps_thenable() ? HOLE : V_is_ref(value) ? ready_value(0, value, 0) : value; ready != HOLE) give_step(sink, ready, step.is_done);
+  else unwrap_later(sink, step.is_done ? 0 : steps, value);
+  PROPAGATE;
+  return sink;
+}
+SHORTCUT(lifted_next) {
+  V frame = job_loop.job;
+  B is_next = state.waiter == (frame | TAKES_ITEM) && !LEN(R_P(parts.jobs)) && may_run_jobs() && program.has_system && !glance(object_prototype, parts.then_key);
+  V steps = is_next && has_shape(self, shapes.lifted) && FIELD(self, LIFTED_NEXT) == parts.index_next ? +FIELD(self, LIFTED_ITERATOR) : 0, value = peek_element(steps);
+  if (value == HOLE || !has_no_then<glance>(value)) TAIL any_lifted_next(f, self, a, b, c, d);
+  return pass_element(steps), state.waiter = 0, AWAITS_AT(frame) = HAS_ITEM, OF_RUNNING(frame, FRAME_VALUE) = value, frame;
+}
+
 template<TableKind kind> static V table_each(SIX) {
   NEED(begins_like(self, shapes.tables[kind]) && can_call(a));
   CursorRoom room;
   V cursor = cursor_at(room.bytes, self, TABLE_KEYS, width_of(kind));
-  for (V key; !*throwing && (key = step_cursor(cursor)) != HOLE;)
-    call_in_frame<1 + EACH, 3>(a, b, +ELEMENT(FIELD(self, 0), ((Place*)&FIELD(cursor, CURSOR_PLACE))->at - 1), key, self);
+  while (!*throwing) {
+    P at = next_entry(cursor);
+    if (UNLIKELY(!at)) {
+      if (next_of_table(cursor, 0) == HOLE) break;
+      at = DATA(FIELD(self, 0)) + 8ul * (((Place*)&FIELD(cursor, CURSOR_PLACE))->at - 1 - width_of(kind));
+    }
+    call_in_frame<1 + EACH, 3>(a, b, UNTYPED(V, at + 8 * width_of(kind)), UNTYPED(V, at), self);
+  }
   PROPAGATE;
   return 0;
 }

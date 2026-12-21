@@ -103,8 +103,20 @@ template<typename Action, typename ForEvaluated> INLINE void each_call(u64 count
   each_return(count, [&](u32 pc, u64 fp) { if (reach(fp), count) action(pc, fp), count--; }, nullptr, beyond ? beyond->frame : HEAP - 16);
   if (beyond) reach(beyond->frame);
 }
-// For an instruction of an evaluated function, the action gets the function in place of a frame pointer.
+// A generator whose `yield*` has passed a step on without resuming its frame. See "pass_on" of steps.h.
+static const struct Relay { const Relay* outer; u64 frame; u32 key; }* innermost_relay;
+template<typename Action> INLINE void each_key_with_relays(u64 count, Action action) {
+  const Relay* relay = innermost_relay;
+  auto at = [&](u64 fp, u32 key, u64 owner) {
+    for (; relay && count && relay->frame < fp; relay = relay->outer) action(relay->key, 0), count--;
+    if (count) action(key, owner), count--;
+  };
+  each_call(count, [&](u32 pc, u64 fp) { at(fp, pc, fp); }, [&](const Evaluation& e) { at(e.frame, place_in_text(e).key, e.function); });
+}
+// For an instruction of an evaluated function, the action gets the function in place of a frame pointer. For a relay it gets 0.
 template<typename Action> INLINE void each_key(u64 count, Action action) {
+  if (UNLIKELY(innermost_relay)) return each_key_with_relays(count, action);
+  if (LIKELY(!innermost_evaluation)) return each_return(count, action);
   each_call(count, action, [&](const Evaluation& e) { action(place_in_text(e).key, e.function); });
 }
 INLINE P new_trace(u64 limit, u64 depth, u32 room) {
@@ -164,7 +176,7 @@ static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
     static struct { u32 pc, offset_at; } recent[128];
     auto& known = recent[key_hash(pc) % std::size(recent)];
     if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
-    ELEMENT(out, LEN(out)++) = known.offset_at ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0;
+    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0;
   });
   for (u32 n = count; n < count + waiting; n++)
     if (V waiter = ELEMENT(V_P(awaits), n - count); V_is_number(waiter)) KEY_AT(trace, n) = V_f64(waiter);
@@ -359,7 +371,12 @@ INLINE const JSC::Identifier& trace_name(JSC::VM& vm) { return WebCore::builtinN
 static B host_runs_ticks(void);
 static String waiting_returns(void) {
   WTF::Vector<u32, 64> keys;
-  each_return(depth_for(10), [&](u32 pc, u64) { keys.append(pc); }, (u64*)programStack + SAVED_FRAME);
+  const Relay* relay = innermost_relay;
+  u64 depth = depth_for(10);
+  each_return(depth, [&](u32 pc, u64 fp) {
+    for (; relay && keys.size() < depth && relay->frame < fp; relay = relay->outer) keys.append(relay->key);
+    if (keys.size() < depth) keys.append(pc);
+  }, (u64*)programStack + SAVED_FRAME);
   // As "awaitingPositions" in open/parts.js.
   if (program.parts && (Natives::Guest::isDraining() || host_runs_ticks())) keys.append(0);
   return std::span { (const Latin1Character*)keys.span().data(), 4 * keys.size() };
@@ -385,8 +402,8 @@ static String with_static_frames(JSC::JSObject* error, const String& stack, u32 
   WTF::Vector<Frame, 32> frames;
   B is_first = true;
   each_shown((const u8*)keys.span8().data(), keys.length() / 4, 11, 0, [&](u32 count) { return frames.resize(count), &frames[0]; }, [&](const Frame& f) {
-    // That is the engine's function once more.
-    if ((std::exchange(is_first, false) && f.flags & OF_BUILTIN) || kept++ >= 10) return;
+    // That is the engine's function once more. Of the built-ins, only processTicksAndRejections has a later line.
+    if ((std::exchange(is_first, false) && f.flags & OF_BUILTIN && (f.line <= 1 || StringView(stack).left(end).contains("at processTicksAndRejections ("_s))) || kept++ >= 10) return;
     out.append(start);
     if (!(f.flags & OF_MODULE)) *f.name ? out.append(f.flags & IS_CONSTRUCTING ? "new "_s : ""_s, text(f.name), " ("_s) : out.append("<anonymous> ("_s);
     *f.file ? out.append(text(f.file)) : out.append(f.flags & WRITTEN_IN_JS ? "native"_s : "unknown"_s);

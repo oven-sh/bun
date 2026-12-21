@@ -2706,7 +2706,20 @@ describe.concurrent("bun fmt", () => {
         ],
         ["<A b={[\n\nd   e\n", "<A b={[\n\nd e\n", null],
         ["{/*\n\nd   e\n", "{/\\*\n\nd e\n", null],
+        // `${}` is a pair of brackets.
+        [
+          "export const a = `\n${b}\n\n  c\n`;\n\nd   e\n",
+          "export const a = `\n${b}\n\n  c\n`;\n\nd e\n",
+          "export const a = `\n${b}\n\nc\n`;\n\nd e\n",
+        ],
+        ["<A b={`\n${c}\n\n  d\n`} />\n", "<A b={`\n${c}\n\n  d\n`} />\n", "<A b={`\n${c}\n\nd\n`} />\n"],
+        ["<A b={`${/[`(]/} )\n\n  c`} />\n", "<A b={`${/[`(]/} )\n\n  c`} />\n", "<A b={`${/[`(]/} )\n\nc`} />\n"],
         // And they make no difference to the block after them.
+        [
+          "<A b={(/* x\n\n<B c={/* c */\n\n  1} />\n",
+          "<A b={(/* x\n\n<B c={/* c */\n\n  1} />\n",
+          "<A b={(/* x\n\n<B c={/* c */\n\n1} />\n",
+        ],
         [
           "<A b={(]} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
           "<A b={(]} />\n\n<A b={[\n  1,\n\n  2,\n]} />\n",
@@ -2732,6 +2745,77 @@ describe.concurrent("bun fmt", () => {
         const result = await format({ "a.mdx": before, "b.mdx": after }, [], { reads: ["a.mdx", "b.mdx"] });
         expect(result.files).toEqual({ "a.mdx": after, "b.mdx": after });
         expect(result.exitCode).toBe(0);
+      });
+
+      test.each(["<A b={\n\nc\n\n", "<A b={(]} />\n\n", "import /*\n\n"])("400 times %j before a block", async text => {
+        const block = "<B c={[\n  1,\n\n  2,\n]} />\n";
+        const result = await format({ "a.mdx": text.repeat(400) + block }, [], { reads: ["a.mdx"] });
+        expect(result.files["a.mdx"]).toEndWith(`\n\n${block}`);
+        expect(result.exitCode).toBe(0);
+      });
+
+      test("blocks that are closed stay as they are between any others", async () => {
+        // A linear congruential generator, so the texts are the same in every run.
+        let seed = 1;
+        const below = (n: number) => {
+          seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+          return (seed >>> 8) % n;
+        };
+        const pick = <T>(list: T[]) => list[below(list.length)];
+        const value = (depth: number): string => {
+          const inner = () => (depth > 2 ? "1" : value(depth + 1));
+          switch (below(9)) {
+            case 0:
+              return `[\n\n  ${inner()},\n]`;
+            case 1:
+              return `{\n  b: ${inner()},\n\n    c:   ${inner()},\n}`;
+            case 2:
+              return `\`\n\n  )  \${${inner()}}\n\n    d\n\``;
+            case 3:
+              return `(\n\n  ${inner()})`;
+            case 4:
+              return `/* ( \n\n  { */ ${inner()}`;
+            case 5:
+              return `[/[({]/, ${inner()}]`;
+            case 6:
+              return `f(${inner()}) // don't (\n\n  + 2`;
+            default:
+              return pick([`"(["`, `"\\\\{"`, "`\\`{`", "1 / 2", "a"]);
+          }
+        };
+        const others = [
+          "<B a={(]} />",
+          "<B a={",
+          "<B a={[",
+          "<B a={[(} />",
+          "<B>",
+          "export const b = (",
+          "import {",
+          'import b from "b";',
+          "text",
+          "# heading",
+        ];
+        const closed: string[][] = [];
+        const files = Object.fromEntries(
+          Array.from({ length: isDebug || isASAN ? 200 : 2000 }, (_, file) => {
+            closed.push([]);
+            const blocks = Array.from({ length: 2 + below(12) }, (_, at) => {
+              if (below(2)) return pick(others);
+              const block = `<A${at} b={${value(0)}} />`;
+              closed[file].push(block);
+              return block;
+            });
+            return [`${file}.mdx`, blocks.join("\n\n") + "\n"];
+          }),
+        );
+        const names = Object.keys(files);
+        const result = await format(files, [], { reads: names });
+        expect(result.exitCode).toBe(0);
+        const changed = names.flatMap((name, file) =>
+          closed[file].filter(it => !result.files[name]!.includes(it)).map(block => ({ name, block })),
+        );
+        expect(changed).toEqual([]);
+        expect(await different(result.files as Record<string, string>, [])).toEqual([]);
       });
 
       test("a file with many blocks that aren't closed is read in linear time", async () => {

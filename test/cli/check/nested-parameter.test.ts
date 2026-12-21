@@ -1,7 +1,7 @@
 // Runs alone: it judges by the processor seconds of a check.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
-import { measureCommand } from "../../aot/analysis-scaling/measure-check";
+import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";
 import { longLimit } from "../children";
 
 const tsconfig = JSON.stringify({
@@ -39,6 +39,5 @@ test.skipIf(isDebug || isASAN)("a nested pattern costs about as much in a parame
   expect(parameter.errors).toEqual([
     `a.ts(2,${12 + 5 * depth}): error TS7031: Binding element 'b' implicitly has an 'any' type.`,
   ]);
-  const unit = variable.instructions && parameter.instructions ? "instructions" : "processorMicroseconds";
-  expect(parameter[unit]! / variable[unit]!).toBeLessThan(1.7);
+  expect(workRatio(parameter, variable)).toBeLessThan(1.7);
 });

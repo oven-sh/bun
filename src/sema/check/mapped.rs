@@ -4378,6 +4378,7 @@ mod tests {
 
     /// Fails if `char`'s tables get the letters of another version of Unicode. They belong in `is_cased_since_unicode_16`.
     #[test]
+    #[cfg_attr(miri, ignore = "no unsafe code, 1.1 million characters")]
     fn case_mappings_are_those_of_unicode_15() {
         let is_mapped =
             |&c: &char| !to_lowercase_unicode_15(c).eq([c]) || !to_uppercase_unicode_15(c).eq([c]);

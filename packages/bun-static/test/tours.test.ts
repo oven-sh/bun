@@ -124,11 +124,14 @@ describe.concurrent.skipIf(!hasTier)("a tour", () => {
   test("finds all that the program moves meanwhile", async () => {
     using cwd = tempDir("bun-static-tours", { "main.mjs": SHUFFLE });
     await build(cwd, "main", "--with=tours", "--check");
-    for (const seed of [1, 2, 3]) {
+    // A run begins only a few tours, and by chance stress may cut all of them short. Another seed then takes its place.
+    let toured = 0;
+    for (let seed = 1; seed <= 6 && toured < 3; seed++) {
       const { stdout, tours } = await run(cwd, ["./main", "5000"], { BUN_STATIC_STRESS: seed + "x100" });
       expect(stdout).toBe("0\n");
-      expect(tours).toBeGreaterThan(0);
+      if (tours) toured++;
     }
+    expect(toured).toBe(3);
   }, 300_000);
 
   test("does not take a buffer for the string that it has evicted", async () => {

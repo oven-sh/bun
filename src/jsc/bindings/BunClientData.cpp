@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "FFIPointerRoots.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -74,6 +75,13 @@ JSHeapData* JSHeapData::ensureHeapData(Heap& heap)
 }
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(JSVMClientData);
+
+Bun::FFIPointerRoots& JSVMClientData::ffiPointerRoots(VM& vm)
+{
+    if (!m_ffiPointerRoots)
+        m_ffiPointerRoots = makeUnique<Bun::FFIPointerRoots>(vm);
+    return *m_ffiPointerRoots;
+}
 
 // Frees a per-VM `JSHeapData`; leaves the `useGlobalGC` singleton alone (it is
 // shared by every VM and lives for the process lifetime). This runs as part of

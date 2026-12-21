@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 437c50fc13402d652cdc13bd6b786118a8a9237900a93c9083fe3b75ee9c0f67.
+// Written against that file with the SHA-256 467d9e4c77aee7ee06b64adf56175b0e34cf0677accc5d7597d8071206802ea4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -364,6 +364,7 @@ const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
 const kFinishesWithoutLastWrite = Symbol("kFinishesWithoutLastWrite");
 const kFailHeldWrites = Symbol("kFailHeldWrites");
+const kError = Symbol("kError");
 const kErrored = Symbol("errored");
 const kHighWaterMark = Symbol("kHighWaterMark");
 const kSocket = Symbol("kSocket");
@@ -480,6 +481,8 @@ declare global {
       [kHandle]?: NodeHTTPResponse | null;
       /** Only `ServerResponse.prototype` has it, until the message fails what it holds. */
       [kFinishesWithoutLastWrite]?: boolean;
+      /** What a `ClientRequest` was destroyed with. */
+      [kError]?: Error | null;
       /** Whether the message held anything. */
       [kFailHeldWrites](error?: Error): boolean;
     }
@@ -697,6 +700,7 @@ export {
   kChunkedLength,
   kCloseCallback,
   kCorked,
+  kError,
   kErrored,
   kFailHeldWrites,
   kFinishesWithoutLastWrite,

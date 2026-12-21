@@ -416,6 +416,13 @@ impl PosixBufferedReader {
         self.handle.get_fd()
     }
 
+    /// `None` once the file has been closed.
+    pub fn stat(&self) -> Option<sys::Stat> {
+        Some(self.get_fd())
+            .filter(|fd| *fd != Fd::INVALID)
+            .and_then(|fd| sys::fstat(fd).ok())
+    }
+
     pub fn pause(&self) {
         if self.has_flag(ReaderFlags::IS_PAUSED) {
             return;
@@ -991,6 +998,11 @@ impl WindowsBufferedReader {
 
     pub fn has_source(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// `None` if this reads no file on a disk.
+    pub fn stat(&self) -> Option<sys::Stat> {
+        self.with_source(ReadSource::stat)?
     }
 
     /// Both keep their owner.

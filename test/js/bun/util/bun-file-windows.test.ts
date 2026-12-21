@@ -2,7 +2,7 @@ import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import fs, { closeSync, openSync } from "fs";
 import { open } from "fs/promises";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, substDrive, tempDir } from "harness";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import net from "node:net";
@@ -23,6 +23,23 @@ test('openSync("/dev/null") works on windows', async () => {
 test('open("/dev/null") works on windows', async () => {
   const handle = await open("/dev/null", "r");
   await handle.close();
+});
+
+test.skipIf(!isWindows)('Bun.write("/dev/null") writes to no file in a folder \\dev', async () => {
+  using dir = tempDir("dev-null", {
+    "dev/other": "",
+    "write.js": `
+      const written = [];
+      for (const data of ["text", new Uint8Array(10), Buffer.alloc(300_000)])
+        written.push(await Bun.write("/dev/null", data));
+      console.log(written.join());
+    `,
+  });
+  using drive = substDrive(String(dir));
+  await using proc = Bun.spawn({ cmd: [bunExe(), "write.js"], cwd: drive.root, env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "4,10,300000\n", stderr: "", exitCode: 0 });
+  expect(fs.readdirSync(join(String(dir), "dev"))).toEqual(["other"]);
 });
 
 function openFile(path: string, flags: string) {

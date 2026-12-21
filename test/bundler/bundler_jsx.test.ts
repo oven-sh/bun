@@ -685,6 +685,29 @@ describe("bundler", () => {
       });
     }
 
+    // A tag with a lowercase name is an HTML element
+    itBundled("jsx/PreserveTagOfComponentInCase", {
+      files: {
+        "/index.jsx": /* jsx */ `
+          export function parameter(Card, kind) {
+            switch (kind) { default: function Card() {} return <Card />; }
+          }
+          export function local(kind) {
+            let Card = kind;
+            switch (kind) { default: function Card() {} return <Card />; }
+          }
+        `,
+      },
+      jsx: { runtime: "preserve" },
+      minifyIdentifiers: true,
+      onAfterBundle(api) {
+        expect(api.readFile("/out.js").match(/<\w/g)).toEqual([
+          expect.stringMatching(/[A-Z]/),
+          expect.stringMatching(/[A-Z]/),
+        ]);
+      },
+    });
+
     itBundled("jsx/PreserveInTsconfigStillCompiles", {
       files: { "/index.jsx": `use(<a />);`, "/tsconfig.json": `{ "compilerOptions": { "jsx": "preserve" } }` },
       external: ["react"],

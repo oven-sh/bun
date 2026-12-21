@@ -6165,9 +6165,12 @@ pub mod bv2_impl {
                             import_record.path = bun_paths::fs::Path::init(builtin);
                         }
                         import_record.source_index = Index::INVALID;
-                        import_record
-                            .flags
-                            .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
+                        import_record.flags.set(
+                            bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
+                            !crate::resolve_import::is_bare_import_of_unknown_builtin(
+                                import_record,
+                            ),
+                        );
 
                         // don't link bun
                         continue;
@@ -6339,6 +6342,7 @@ pub mod bv2_impl {
                 }
 
                 let mut had_busted_dir_cache = false;
+                let bust_count = _resolver::Resolver::dir_cache_bust_count();
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     let resolved = match &mut ctx.plugin_answer {
@@ -6393,7 +6397,11 @@ pub mod bv2_impl {
                                                 import_record.kind,
                                             );
                                         // Only re-query if we previously had something cached.
-                                        if busted || has_new_package {
+                                        if busted
+                                            || has_new_package
+                                            || _resolver::Resolver::dir_cache_bust_count()
+                                                != bust_count
+                                        {
                                             had_busted_dir_cache = true;
                                             continue 'inner;
                                         }

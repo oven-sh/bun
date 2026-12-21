@@ -171,6 +171,18 @@ describe("a kept slice from the end of a file that was shorter than it gets what
         }
       });
     });
+
+    it.each(Object.entries(reads))("%s of a slice of a slice without an end", async (_, read) => {
+      using dir = tempDir("bun-file-tail", { log: start });
+      const path = join(String(dir), "log");
+      const tail = Bun.file(path).slice(4).slice(-1000);
+      let log = start;
+      for (const line of ["line 1 of the log\n", "line 2 of the log\n"]) {
+        appendFileSync(path, line);
+        log += line;
+        expect(await read(tail, path + ".copy")).toBe(log.slice(4));
+      }
+    });
   });
 });
 

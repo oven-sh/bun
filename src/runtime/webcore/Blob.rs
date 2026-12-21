@@ -1339,8 +1339,9 @@ impl BlobExt for Blob {
             }
         }
 
-        // More from the end than there is: that's the whole file, which can grow.
-        if relative_start == 0 && !end.is_number() && known_size == MAX_SIZE {
+        // More from the end than there is: that's all of this, which can grow with the file if it has no end of its own.
+        let has_no_end = self.offset.get().saturating_add(known_size) >= MAX_SIZE;
+        if relative_start == 0 && !end.is_number() && has_no_end {
             relative_end = i64::try_from(known_size).unwrap_or(i64::MAX);
         }
 

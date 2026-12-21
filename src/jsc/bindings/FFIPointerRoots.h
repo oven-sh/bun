@@ -63,7 +63,7 @@ private:
     const void* m_stackOrigin;
     // Of the entry from the event loop during which `m_roots` was filled.
     uint64_t m_entryCount { 0 };
-    // The innermost function is last.
+    // Sorted by frame. The innermost function is last.
     Vector<Root> m_roots;
 };
 

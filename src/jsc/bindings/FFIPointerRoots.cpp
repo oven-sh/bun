@@ -140,14 +140,19 @@ void FFIPointerRoots::add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr)
     if (!caller)
         return;
 
-    for (size_t i = m_roots.size(); i-- && m_roots[i].caller.frame == caller->frame;) {
+    // A root of a deeper frame can be last: isRunning() can say yes for a function that has returned, and the frame that a
+    // tail call replaced can have been deeper than the one that took its place.
+    size_t end = m_roots.size();
+    while (end && m_roots[end - 1].caller.frame < caller->frame)
+        --end;
+    for (size_t i = end; i-- && m_roots[i].caller.frame == caller->frame;) {
         auto& other = m_roots[i].caller;
         if (other.callSite == caller->callSite && other.callSiteIndex == caller->callSiteIndex) {
             m_roots[i].buffer = buffer;
             return;
         }
     }
-    m_roots.append({ buffer, *caller });
+    m_roots.insert(end, Root { buffer, *caller });
 }
 
 // The mutator is stopped, so its stack can be read from the collector's thread too.

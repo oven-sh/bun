@@ -1,6 +1,6 @@
 use core::cell::Cell;
 
-use crate::jsc::{JSGlobalObject, JSValue, JsRef, JsResult, VirtualMachineSqlExt as _};
+use crate::jsc::{JSGlobalObject, JSValue, JsRef, JsResult, SqlCallback, realm_callback};
 use crate::shared::cached_structure::Undescribed;
 use crate::shared::query_ctor_args;
 use bun_core::String as BunString;
@@ -110,11 +110,10 @@ impl PostgresSQLQuery {
             return;
         };
 
-        let vm = crate::jsc::VirtualMachine::get();
-        let Some(function) = vm.sql_state().postgresql_context.on_query_reject_fn.get() else {
+        let Ok(function) = realm_callback(global_object, SqlCallback::PostgresRejectQuery) else {
             return;
         };
-        let event_loop = vm.event_loop();
+        let event_loop = crate::jsc::VirtualMachine::get().event_loop();
         event_loop.run_callback(
             bun_event_loop::ContextId::NONE,
             function,
@@ -172,11 +171,8 @@ impl PostgresSQLQuery {
             return Ok(());
         };
 
-        let vm = crate::jsc::VirtualMachine::get();
-        let Some(function) = vm.sql_state().postgresql_context.on_query_resolve_fn.get() else {
-            return Ok(());
-        };
-        let event_loop = vm.event_loop();
+        let function = realm_callback(global_object, SqlCallback::PostgresResolveQuery)?;
+        let event_loop = crate::jsc::VirtualMachine::get().event_loop();
 
         event_loop.run_callback(
             bun_event_loop::ContextId::NONE,

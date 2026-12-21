@@ -73,9 +73,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
 
-        if used_as.is_assigned() && !self.is_valid_assignment_target(e) {
-            self.log()
-                .add_error(Some(self.source), e.loc, b"Invalid assignment target");
+        if used_as.is_assigned() {
+            if !self.is_valid_assignment_target(e) {
+                self.log()
+                    .add_error(Some(self.source), e.loc, b"Invalid assignment target");
+            }
+            self.note_store_on_exports_in_esm(*e);
         }
 
         // Explicit match over the tags that have a visitor defined below.
@@ -258,6 +261,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut e_ = Self::resolve_identifier(p, expr.loc, name, used_as);
         let mut out = ExprOut::default();
+        if p.exports_ref.eql(e_.ref_) {
+            p.note_use_of_exports_object(used_as);
+        }
 
         // Substitute user-specified defines for unbound symbols
         if p.symbols[e_.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Unbound
@@ -1021,7 +1027,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match e_.op {
             Op::UnTypeof => {
                 let id_before = matches!(e_.value.data, Data::EIdentifier(..));
+                let exports_escape = p.exports_escape;
                 p.visit_expr(&mut e_.value);
+                if matches!(e_.value.data, Data::EIdentifier(id) if id.ref_.eql(p.exports_ref)) {
+                    p.exports_escape = exports_escape;
+                }
                 p.fold_commonjs_check_in_esm(&mut e_.value);
                 let id_after = matches!(e_.value.data, Data::EIdentifier(..));
                 p.ignore_namespace_local_test_use(&e_.value);

@@ -957,6 +957,7 @@
     "aot/cli/admitted-code.test.ts",
     "aot/cli/carrier-identity.test.ts",
     "aot/cli/image-rejection.test.ts",
+    "aot/cli/metafile-paths.test.ts",
     "aot/cli/metafile.test.ts",
     "aot/cli/obfuscate.test.ts",
     "aot/cli/option-words.test.ts",
@@ -1939,6 +1940,7 @@
     "aot/a-build-reads-the-members-of-one-object-in-linear-time.test.ts",
     "aot/a-build-of-a-long-row-of-classes-takes-linear-time.test.ts",
     "aot/resolved-urls-keep-their-queries.test.ts",
+    "aot/imports-by-file-url.test.ts",
     "aot/one-file-under-several-types-and-queries.test.ts",
     "aot/a-package-that-a-plugin-makes-is-not-found-by-a-require-of-a-made-name.test.ts",
     "aot/a-file-behind-one-that-throws-runs-before-an-import-call-settles.test.ts",
@@ -2014,6 +2016,17 @@
     "aot/a-mock-takes-effect-in-a-test-file-that-resets-modules.test.ts",
     "aot/minified-executables-drop-the-same-names.test.ts",
     "aot/compile-working-directory.test.ts",
-    "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts"
+    "aot/a-file-is-commonjs-by-module-require.test.ts",
+    "aot/a-name-handed-to-a-wrapped-require-is-warned-of.test.ts",
+    "aot/a-package-that-is-installed-while-the-program-runs.test.ts",
+    "aot/javascript-of-a-package-may-store-into-a-constant.test.ts",
+    "aot/module-type-by-extension.test.ts",
+    "aot/import-phases-in-a-trimmed-executable.test.ts",
+    "aot/native-files-of-packages.test.ts",
+    "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts",
+    "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts",
+    "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts",
+    "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts",
+    "aot/an-import-call-below-a-refused-require-settles.test.ts"
   ]
 }

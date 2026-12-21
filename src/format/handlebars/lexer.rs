@@ -343,10 +343,10 @@ impl Lexer<'_> {
     fn mustache(&mut self) -> Result<(), Error> {
         let rest = &self.text[self.at..];
         let followed_by = |word: &[u8]| rest.strip_prefix(word).is_some_and(is_literal_lookahead);
-        match *rest
-            .first()
-            .ok_or_else(|| self.error(Message::UnexpectedEnd))?
-        {
+        let (&first, after_first) = rest
+            .split_first()
+            .ok_or_else(|| self.error(Message::UnexpectedEnd))?;
+        match first {
             b'(' => self.token(TokenKind::OpenSexpr, 1),
             b')' => self.token(TokenKind::CloseSexpr, 1),
             b'[' => {
@@ -360,12 +360,13 @@ impl Lexer<'_> {
                 self.states.push(State::Raw);
                 self.token(TokenKind::CloseRawBlock, 4);
             }
-            b'}' if rest.starts_with(b"}}}") || rest.starts_with(b"}~}}") => {
+            b'}' if rest.starts_with(b"}}}") => {
                 self.pop_state();
-                self.token(
-                    TokenKind::CloseUnescaped,
-                    if rest[1] == b'~' { 4 } else { 3 },
-                );
+                self.token(TokenKind::CloseUnescaped, 3);
+            }
+            b'}' if rest.starts_with(b"}~}}") => {
+                self.pop_state();
+                self.token(TokenKind::CloseUnescaped, 4);
             }
             b'}' if rest.starts_with(b"}}") => {
                 self.pop_state();
@@ -377,7 +378,7 @@ impl Lexer<'_> {
             }
             b'=' => self.token(TokenKind::Equals, 1),
             b'.' if rest.starts_with(b"..") => self.token(TokenKind::Id, 2),
-            b'.' if is_lookahead(&rest[1..]) => self.token(TokenKind::Id, 1),
+            b'.' if is_lookahead(after_first) => self.token(TokenKind::Id, 1),
             b'.' if rest.starts_with(b".#") => self.token(TokenKind::PrivateSep, 2),
             b'.' | b'/' => self.token(TokenKind::Sep, 1),
             quote @ (b'"' | b'\'') => {

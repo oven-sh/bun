@@ -1,5 +1,6 @@
 #include "root.h"
 
+#include <JavaScriptCore/DeferGCInlines.h>
 #include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/JSCInlines.h>
 

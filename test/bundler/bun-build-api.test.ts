@@ -1,6 +1,6 @@
 import assert from "assert";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
@@ -9,6 +9,7 @@ import {
   isASAN,
   isDebug,
   isLinux,
+  isRoot,
   isWindows,
   MAX_PATH_BYTES,
   substDrive,
@@ -244,6 +245,111 @@ describe("Bun.build", () => {
     const { outputs } = await Bun.build({ entrypoints: [join(String(dir), pattern)] });
     expect(await Promise.all(outputs.map(output => output.text()))).toEqual([expect.stringContaining(`"found"`)]);
   });
+
+  async function loggedByMatches(dir: string, pattern: string) {
+    const { outputs } = await Bun.build({ entrypoints: [dir + path.sep + pattern], root: dir });
+    return Promise.all(outputs.map(async it => (await it.text()).match(/"(\w+)"/)![1]));
+  }
+
+  test.concurrent.each([
+    ["packages/**/index.ts", ["a", "nested"]],
+    ["packages/**/*.ts", ["a", "nested"]],
+    ["packages/**", ["a", "nested"]],
+    ["packages/*/index.ts", ["a", "linked"]],
+    ["packages/*/./index.ts", ["a", "linked"]],
+    ["packages/*/**/index.ts", ["a", "nested", "linked"]],
+    ["packages/**/linked/*.ts", ["linked"]],
+    ["packages/**/.hidden/*.ts", ["hidden"]],
+    ["packages/linked/**/*.ts", ["linked"]],
+  ])("only ** stops at a link to a directory in the entry point %s", async (pattern, want) => {
+    using dir = tempDir("bun-build-api-glob-links", {
+      "packages/a/index.ts": `console.log("a")`,
+      "packages/a/nested/index.ts": `console.log("nested")`,
+      "packages/a/.hidden/index.ts": `console.log("hidden")`,
+      "packages/a/node_modules": {},
+      "store/dependency/index.ts": `console.log("dependency")`,
+      "store/linked/index.ts": `console.log("linked")`,
+    });
+    const at = (path: string) => join(String(dir), path);
+    symlinkSync(at("store/dependency"), at("packages/a/node_modules/dependency.ts"), "junction");
+    symlinkSync(at("store/linked"), at("packages/linked"), "junction");
+    expect(await loggedByMatches(String(dir), pattern)).toEqual(want);
+  });
+
+  test.concurrent("an entry point with **/src/** follows a link named src below a directory named src", async () => {
+    using dir = tempDir("bun-build-api-glob-nested-link", {
+      "src/x/a.ts": `console.log("real")`,
+      "store/b.ts": `console.log("linked")`,
+    });
+    symlinkSync(join(String(dir), "store"), join(String(dir), "src/x/src"), "junction");
+    expect(await loggedByMatches(String(dir), "**/src/**/*.ts")).toEqual(["real", "linked"]);
+  });
+
+  test.concurrent.each([
+    "src/**/*.js --outdir=out",
+    "src/**/*.js --outdir=out --library",
+    ...(unsupported
+      ? []
+      : ["src/**/*.js --outfile=out --compile --aot", "src/**/*.html --outdir=out --compile --aot --target=browser"]),
+  ])("an entry point with ** follows a link to a directory only with --aot: bun build %s", async args => {
+    using dir = tempDir("bun-build-cli-glob-links", {
+      "package.json": `{ "name": "app" }`,
+      "src/a.js": "",
+      "src/a.html": "",
+      "linked/b.js": `import "./missing.js";`,
+      "linked/b.html": `<script src="./missing.js"></script>`,
+    });
+    symlinkSync(join(String(dir), "linked"), join(String(dir), "src/link"), "junction");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...args.split(" ")],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await Promise.all([proc.stderr.text(), proc.exited])).toEqual(
+      args.includes("--aot") ? [expect.stringContaining(`Could not resolve: "./missing.js"`), 1] : ["", 0],
+    );
+  });
+
+  // A symlink to a file needs a privilege on Windows.
+  test.skipIf(isWindows)("an entry point with ** matches a link to a file", async () => {
+    using dir = tempDir("bun-build-api-glob-file-link", { "src/a": {}, "file.ts": `console.log("file")` });
+    symlinkSync("../../file.ts", join(String(dir), "src/a/link.ts"));
+    symlinkSync("../../missing.ts", join(String(dir), "src/a/broken.ts"));
+    expect(await loggedByMatches(String(dir), "src/**/*.ts")).toEqual(["file"]);
+  });
+
+  test.skipIf(unsupported)("an entry point with ** follows a link to a directory with compile.aot", async () => {
+    using dir = tempDir("bun-build-api-glob-aot", { "src/a.js": "", "linked/b.js": `import "./missing.js";` });
+    symlinkSync(join(String(dir), "linked"), join(String(dir), "src/link"), "junction");
+    const { logs } = await buildNoThrow({
+      entrypoints: [join(String(dir), "src/**/*.js")],
+      compile: { aot: true, outfile: join(String(dir), "out") },
+    });
+    expect(logs.map(it => it.message)).toEqual([expect.stringContaining("./missing.js")]);
+  });
+
+  test.skipIf(unsupported)("an entry point with * can be standalone HTML with compile.aot", async () => {
+    using dir = tempDir("bun-build-api-glob-aot-html", { "pages/a.html": "<p>a</p>" });
+    const entrypoints = [join(String(dir), "pages/*.html")];
+    const { outputs } = await Bun.build({ entrypoints, target: "browser", compile: { aot: true } });
+    expect(await Promise.all(outputs.map(it => it.text()))).toEqual([expect.stringContaining("<p>a</p>")]);
+  });
+
+  test.skipIf(isWindows || isRoot)(
+    "an entry point with ** fails if it cannot read a directory that can match",
+    async () => {
+      using dir = tempDir("bun-build-api-glob-unreadable", { "api/src/main.ts": `console.log("api")`, "api/data": {} });
+      chmodSync(join(String(dir), "api/data"), 0);
+      try {
+        expect(await loggedByMatches(String(dir), "*/src/**/main.ts")).toEqual(["api"]);
+        await expect(loggedByMatches(String(dir), "**/main.ts")).rejects.toThrow("Bundle failed");
+      } finally {
+        chmodSync(join(String(dir), "api/data"), 0o755);
+      }
+    },
+  );
 
   test.concurrent.each([
     ["*.ts", true, /./, ["*.ts"], ["plugin"]],
@@ -2362,7 +2468,7 @@ describe("tsconfig option", () => {
 
   test("should resolve path mappings", async () => {
     const dir = tempDirWithFiles("tsconfig-api-basic", {
-      "tsconfig.json": `{
+      "tsconfig.build.json": `{
         "compilerOptions": {
           "paths": {
             "@/*": ["./src/*"]
@@ -2378,7 +2484,7 @@ export { greeting };`,
       process.chdir(dir);
       const result = await Bun.build({
         entrypoints: ["./index.ts"],
-        tsconfig: "./tsconfig.json",
+        tsconfig: "./tsconfig.build.json",
       });
       expect(result.success).toBe(true);
       expect(result.outputs).toHaveLength(1);
@@ -2404,7 +2510,7 @@ export { greeting };`,
 
   test("should work from nested directories", async () => {
     const dir = tempDirWithFiles("tsconfig-api-nested", {
-      "tsconfig.json": `{
+      "tsconfig.build.json": `{
         "compilerOptions": {
           "paths": {
             "@/*": ["./src/*"]
@@ -2420,7 +2526,7 @@ export { greeting };`,
       process.chdir(join(dir, "src/nested"));
       const result = await Bun.build({
         entrypoints: ["./index.ts"],
-        tsconfig: "../../tsconfig.json",
+        tsconfig: "../../tsconfig.build.json",
       });
       expect(result.success).toBe(true);
       expect(result.outputs).toHaveLength(1);
@@ -2433,7 +2539,7 @@ export { greeting };`,
 
   test("should handle relative tsconfig paths", async () => {
     const dir = tempDirWithFiles("tsconfig-api-relative", {
-      "tsconfig.json": `{
+      "tsconfig.base.json": `{
         "compilerOptions": {
           "baseUrl": ".",
           "paths": {
@@ -2442,7 +2548,7 @@ export { greeting };`,
         }
       }`,
       "configs/build-tsconfig.json": `{
-        "extends": "../tsconfig.json",
+        "extends": "../tsconfig.base.json",
         "compilerOptions": {
           "baseUrl": ".."
         }
@@ -2605,6 +2711,7 @@ export { greeting };`,
       expect(false).toBe(true);
     } catch (error) {
       promiseRejected = true;
+      expect(error).toBeInstanceOf(AggregateError);
       // Verify onEnd was called before promise rejected
       expect(onEndCalled).toBe(true);
       expect(onEndCalledBeforeReject).toBe(true);
@@ -2764,18 +2871,20 @@ describe("jsx option", () => {
     const fromPackage = (source: string) =>
       `import { jsxDEV } from "${source}/jsx-dev-runtime"; console.log(/* @__PURE__ */ jsxDEV("div", {}, undefined, false, undefined, this));`;
     process.chdir(dir);
-    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>) => {
-      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], jsx });
+    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>, mode: {} = { development: true }) => {
+      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], ...mode, jsx });
       return (await built.outputs[0].text()).trim().split("\n").slice(1).join(" ");
     };
     expect({
       classic: await build({ runtime: "classic", factory: "stated" }),
       importSource: await build({ importSource: "stated" }),
+      byDefault: await build({ importSource: "stated" }, {}),
       // tsconfig.json still decides what `jsx` does not state.
       factoryAlone: await build({ factory: "stated" }),
     }).toEqual({
       classic: `console.log(/* @__PURE__ */ stated("div", null));`,
       importSource: fromPackage("stated"),
+      byDefault: `import { jsx } from "stated/jsx-runtime"; console.log(/* @__PURE__ */ jsx("div", {}));`,
       factoryAlone: fromPackage("from-tsconfig"),
     });
   });
@@ -3704,8 +3813,11 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
   test.skipIf(!isLinux)("builds without plugins share one thread", async () => {
     const script = `
       await Promise.all(Array.from({ length: 12 }, () => build("entry.ts")));
-      const names = readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
-      console.log(names.filter(name => name === "Bundler\\n").length);`;
+      const names = () => readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+      const threads = () => names().filter(name => name === "Bundler\\n").length;
+      // A thread that the bundler's thread has started is called "Bundler" too until it sets its own name.
+      for (let i = 0; i < 100 && threads() !== 1; i++) await Bun.sleep(20);
+      console.log(threads());`;
     expect(await run(script)).toEqual(printed("1\n"));
   });
 

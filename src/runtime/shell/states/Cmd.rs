@@ -299,11 +299,8 @@ impl<'a> Cmd<'a> {
                     {
                         let n = interp.as_cmd(this).node;
                         if new_idx == 1
-                            && n.name_and_args.len() == 1
-                            && matches!(
-                                n.name_and_args[0],
-                                ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))
-                            )
+                            && let [ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))] =
+                                n.name_and_args
                         {
                             interp.as_cmd_mut(this).exit_code = Some(out.out_exit_code);
                         }
@@ -664,6 +661,10 @@ impl<'a> Cmd<'a> {
             }
         } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
             let blob = blob_ref.dupe();
+            if flags.stdin() && crate::webcore::blob::is_slice_of_its_own(&blob) {
+                let mut body = crate::webcore::body::Value::Blob(blob);
+                return StdinPipe::open(interp, global, &mut body, true);
+            }
             if flags.stdin() {
                 stdio[STDIN_NO].extract_blob(
                     global,
@@ -694,7 +695,8 @@ impl<'a> Cmd<'a> {
             }
             if flags.stdin() {
                 let body = req.get_body_value();
-                if let Some(piped) = StdinPipe::open(interp, global, body, false)? {
+                let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if crate::webcore::blob::is_slice_of_its_own(blob));
+                if let Some(piped) = StdinPipe::open(interp, global, body, is_file_slice)? {
                     return Ok(Some(piped));
                 }
                 let b = req.get_body_value().use_as_any_blob();
@@ -911,13 +913,11 @@ fn is_assignment_word(atom: &ast::Atom) -> bool {
         return false;
     };
     let name = &text[..eq];
-    let Some(&head) = name.first() else {
+    let Some((&head, tail)) = name.split_first() else {
         return false;
     };
     (head.is_ascii_alphabetic() || head == b'_')
-        && name[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        && tail.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn set_stdio_from_redirect(stdio: &mut [Stdio; 3], flags: ast::RedirectFlags, fd: bun_sys::Fd) {

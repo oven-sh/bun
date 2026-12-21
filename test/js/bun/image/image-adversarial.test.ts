@@ -1282,7 +1282,7 @@ describe("hostile option objects", () => {
       view.buffer.transfer(0);
       const others = Array.from({ length: 512 }, () => new Uint8Array(32768).fill(0x53));
       writers.forEach(fd => fs.closeSync(fd));
-      console.log(view.length, others.length, Buffer.from(await pending).equals(await new Bun.Image(png).png().bytes()));
+      console.log(view.buffer.detached, others.length, Buffer.from(await pending).equals(await new Bun.Image(png).png().bytes()));
     `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
@@ -1290,7 +1290,7 @@ describe("hostile option objects", () => {
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 512 true\n", stderr: "", exitCode: 0 });
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false 512 true\n", stderr: "", exitCode: 0 });
   });
 
   test.concurrent.skipIf(isWindows)("a view of a WebAssembly.Memory that grows before the worker decodes", async () => {

@@ -296,6 +296,7 @@ function flushEndCallbacks(msg, err) {
   for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
 }
 const kFailHeldWrites = Symbol("kFailHeldWrites");
+const kError = Symbol("kError");
 const kProxyConfig = Symbol("kProxyConfig");
 const kWaitForProxyTunnel = Symbol("kWaitForProxyTunnel");
 const kPerRequestCheckServerIdentity = Symbol("kPerRequestCheckServerIdentity");
@@ -474,6 +475,7 @@ export {
   kAbortController,
   kCloseCallback,
   kEndCallbacks,
+  kError,
   kFailHeldWrites,
   kFlushError,
   kHandle,

@@ -154,8 +154,7 @@ void CallSite::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 }
 JSC_DEFINE_HOST_FUNCTION(nativeFrameForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    JSC::JSFunction* function = uncheckedDowncast<JSC::JSFunction>(callFrame->argument(0));
-    return JSValue::encode(JSC::call(globalObject, function, JSC::ArgList(), "nativeFrameForTesting"_s));
+    return JSValue::encode(JSC::call(globalObject, callFrame->argument(0), JSC::ArgList(), "nativeFrameForTesting needs a function to call"_s));
 }
 
 JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject)

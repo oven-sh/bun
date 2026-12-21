@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f385fe1f7dde14c311783edd39c9c70fdc407f40f37c81d69fc916226520cc48.
+// Written against that file with the SHA-256 f2a65d405201c0199022a02c8b5ca169fd6d6101badfb5ca50d65d8b82e1567b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -242,6 +242,8 @@ const kClusterPendingBind = Symbol("http.server.clusterPendingBind");
 const kBound = Symbol("http.server.bound");
 // Under `bun --hot`, maps a reused native server to the http.Server it dispatches to, or to null once another http.Server stopped it.
 let nativeServerOwners: WeakMap<WeakKey, $Node.HttpServer | null> | undefined;
+// How many times `bun --hot` has reloaded the program, -1 without --hot.
+const hotReloadGeneration: () => number = $bindgen("jsc_hooks.bind.ts", "hotReloadGeneration");
 // Set on the 'connect'/'upgrade' handoff; closeAll/closeIdleConnections() skip these, as in Node.
 const kHandedOff = Symbol("http.server.socketHandedOff");
 function closeHandle(handle: $Node.NodeHTTPServerSocket) {
@@ -1545,23 +1547,7 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
       }
 
       const listeningId = ++server[kClusterListeningId];
-      server.once("listening", () => {
-        // No channel (NODE_UNIQUE_ID inherited by a plain child, or already disconnected): nothing to notify.
-        if (!process.connected || listeningId !== server[kClusterListeningId]) return;
-        cluster!.worker!.state = "listening";
-        const address = server.address();
-        const isObjectAddress = address !== null && typeof address === "object";
-        const boundHost = host && isObjectAddress ? address : null;
-        const message = {
-          cmd: "NODE_CLUSTER",
-          act: "listening",
-          port: socketPath ? -1 : (isObjectAddress && address.port) || port,
-          data: null,
-          address: socketPath ?? (boundHost && boundHost.address) ?? null,
-          addressType: socketPath ? -1 : boundHost && boundHost.family === "IPv6" ? 6 : 4,
-        };
-        process.send!(message, undefined, kInternalSendOptions);
-      });
+      tellPrimaryOnceListening(server, listeningId, port as number | undefined, host, socketPath);
 
       if (exclusive) {
         announceListening(
@@ -1594,6 +1580,33 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
   return this;
 };
 
+// For a listen() that does not ask the primary for its handle.
+function tellPrimaryOnceListening(
+  server: $Node.HttpServer,
+  listeningId: number,
+  port: number | undefined,
+  host: string | undefined,
+  socketPath: string | undefined,
+) {
+  server.once("listening", () => {
+    // No channel (NODE_UNIQUE_ID inherited by a plain child, or already disconnected): nothing to notify.
+    if (!process.connected || listeningId !== server[kClusterListeningId]) return;
+    cluster!.worker!.state = "listening";
+    const address = server.address();
+    const isObjectAddress = address !== null && typeof address === "object";
+    const boundHost = host && isObjectAddress ? address : null;
+    const message = {
+      cmd: "NODE_CLUSTER",
+      act: "listening",
+      port: socketPath ? -1 : (isObjectAddress && address.port) || port,
+      data: null,
+      address: socketPath ?? (boundHost && boundHost.address) ?? null,
+      addressType: socketPath ? -1 : boundHost && boundHost.family === "IPv6" ? 6 : 4,
+    };
+    process.send!(message, undefined, kInternalSendOptions);
+  });
+}
+
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2127-L2139. libuv reports EADDRINUSE later, from listen().
 // Returns whether it listens on a wildcard address.
 function listenHere(
@@ -1619,6 +1632,30 @@ function listenHere(
   return true;
 }
 
+// The primary's handles that listen() got under `bun --hot`, which a reload leaves open.
+interface HandleUnderHot {
+  key: string;
+  generation: number;
+  handle: any;
+}
+const handlesUnderHot: HandleUnderHot[] = [];
+function findHandleOfEarlierLoad(key: string, generation: number): HandleUnderHot | undefined {
+  for (let i = 0; i < handlesUnderHot.length; i++) {
+    const kept = handlesUnderHot[i];
+    if (kept.generation < generation && kept.key === key && kept.handle[kClusterOwner]) return kept;
+  }
+}
+
+function keepHandleUnderHot(key: string, generation: number, handle: any) {
+  let open = 0;
+  for (let i = 0; i < handlesUnderHot.length; i++) {
+    const kept = handlesUnderHot[i];
+    if (kept.handle[kClusterOwner]) handlesUnderHot[open++] = kept;
+  }
+  handlesUnderHot.length = open;
+  $arrayPush(handlesUnderHot, { key, generation, handle });
+}
+
 // net.Server's listenInCluster, always `sharedOnly` like its TLS servers: Bun.serve can't take connections the primary accepted.
 function listenInCluster(
   server: $Node.HttpServer,
@@ -1633,6 +1670,15 @@ function listenInCluster(
   function query(address: string | null, queryPort: number | null | undefined, addressType: number | null) {
     const flags = ipv6Only ? 1 : 0;
     const serverQuery = { address, port: queryPort, addressType, fd, flags, sharedOnly: true, isHttp: true };
+    const generation = hotReloadGeneration();
+    const key = generation < 0 ? "" : `${address}:${queryPort}:${addressType}:${fd}`;
+    const kept = generation > 0 ? findHandleOfEarlierLoad(key, generation) : undefined;
+    if (kept) {
+      server[kClusterPendingBind] = undefined;
+      tellPrimaryOnceListening(server, listeningId, port, host, socketPath);
+      if (listenOn(kept.handle)) kept.generation = generation;
+      return;
+    }
     cluster!._getServer(server, serverQuery, (errno, handle, reply) => {
       if (listeningId !== server[kClusterListeningId]) {
         handle?.close();
@@ -1646,19 +1692,32 @@ function listenInCluster(
         server.emit("error", ex);
         return;
       }
-      server[kClusterHandle] = handle;
-      handle[kClusterOwner] = server;
-      try {
-        server[kRealListen](tls, port, host, socketPath, false, false, handle.sharedFd);
-        handle.adopted = true;
-        announceListening(server, false);
-      } catch (err) {
-        // Once Bun.serve() returned, the listener owns the descriptor and handle.close() must not close it again.
-        handle.adopted = !!server[serverSymbol];
-        server.close();
-        emitListenError(server, err, port, host, socketPath, fd);
-      }
+      if (listenOn(handle) && generation >= 0) keepHandleUnderHot(key, generation, handle);
     });
+  }
+
+  function listenOn(handle: any): boolean {
+    const previousOwner = handle[kClusterOwner];
+    server[kClusterHandle] = handle;
+    handle[kClusterOwner] = server;
+    try {
+      server[kRealListen](tls, port, host, socketPath, false, false, handle.sharedFd);
+      handle.adopted = true;
+      announceListening(server, false);
+      return true;
+    } catch (err) {
+      // Once Bun.serve() returned, the listener owns the descriptor and handle.close() must not close it again.
+      handle.adopted ||= !!server[serverSymbol];
+      if (previousOwner && !server[serverSymbol]) {
+        // The server of the earlier load goes on listening.
+        server[kClusterHandle] = undefined;
+        handle[kClusterOwner] = previousOwner;
+      } else {
+        server.close();
+      }
+      emitListenError(server, err, port, host, socketPath, fd);
+      return false;
+    }
   }
 
   // The (address, port, addressType, fd) tuple keys the primary's handles, so it matches net.Server's.

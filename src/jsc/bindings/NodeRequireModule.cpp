@@ -156,7 +156,11 @@ struct GraphWalk {
                 }
             }
 
-            JSValue required = JSValue::decode(JSC__JSMap__get(requireMap, globalObject, JSValue::encode(jsString(vm, key.string()))));
+            String requireKey = key.string();
+            auto& keysOfFileURLs = keysOfFileURLsOf(globalObject, moduleGraphOfLoader(globalObject, loader));
+            if (auto found = keysOfFileURLs.find(requireKey); found != keysOfFileURLs.end())
+                requireKey = requireKey.left(found->value.pathLength);
+            JSValue required = JSValue::decode(JSC__JSMap__get(requireMap, globalObject, JSValue::encode(jsString(vm, requireKey))));
             RETURN_IF_EXCEPTION(scope, {});
             if (auto* commonJS = dynamicDowncast<JSCommonJSModule>(required); commonJS && commonJS->isExecuting && !hasRun)
                 return pendingCycleMessage.isNull() ? message("CommonJS Module "_s) : pendingCycleMessage;
@@ -208,7 +212,8 @@ static void checkGraph(Zig::GlobalObject* globalObject, JSModuleLoader* loader, 
             JSModuleLoader::drainSynchronousModuleQueue(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             if (loaded->status() == JSPromise::Status::Fulfilled) {
-                root->link(globalObject, nullptr);
+                // CyclicModuleRecord::link() does not read the lazy exports that the graph imports.
+                root->AbstractModuleRecord::link(globalObject, nullptr);
                 RETURN_IF_EXCEPTION(scope, );
             }
         }
@@ -281,7 +286,7 @@ NEVER_INLINE JSValue shareImportedJSONWithRequire(Zig::GlobalObject* globalObjec
     JSValue cached = JSValue::decode(JSC__JSMap__get(globalObject->requireMap(), globalObject, JSValue::encode(keyValue)));
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* module = dynamicDowncast<JSCommonJSModule>(cached))
-        RELEASE_AND_RETURN(scope, module->hasEvaluated ? module->exportsObject() : parsed);
+        RELEASE_AND_RETURN(scope, module->hasEvaluated && !module->holdsDataOfTypedRequire ? module->exportsObject() : parsed);
     auto* module = JSCommonJSModule::create(globalObject, keyValue, parsed, true, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
     JSC__JSMap__set(globalObject->requireMap(), globalObject, JSValue::encode(keyValue), JSValue::encode(module));

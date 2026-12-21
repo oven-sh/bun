@@ -33,11 +33,27 @@ pub use bun_collections::StringSet;
 
 /// The root of a build that names none. Outputs are named from it, so another answer moves them.
 pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::Differ)
+}
+
+/// A ninth entry point must not rename what a package exports.
+pub fn default_root_dir_of_library(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::AreLikeFewer)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NineOrMore {
+    /// They nearly always get the working directory, and builds depend on that.
+    Differ,
+    AreLikeFewer,
+}
+
+fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] {
     let root = match entry_points {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest),
+        [first, rest @ ..] => shared_root_dir(first, rest, nine_or_more),
     };
     match root {
         None => b".",
@@ -48,7 +64,11 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
 }
 
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
-fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
+fn shared_root_dir<'a>(
+    first: &'a [u8],
+    rest: &'a [Box<[u8]>],
+    nine_or_more: NineOrMore,
+) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
     let shortest = all().map(<[u8]>::len).min()?;
     let shared_len = |other: &[u8]| {
@@ -57,12 +77,11 @@ fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let is_many = rest.len() >= 8;
-    if shortest == 0 || (is_many && shortest == 1 && shared == 1) {
+    let differs = rest.len() >= 8 && nine_or_more == NineOrMore::Differ;
+    if shortest == 0 || (differs && shortest == 1 && shared == 1) {
         return Some(bun_paths::SEP_STR.as_bytes());
     }
-    // Nine or more nearly always get the working directory, and builds depend on that.
-    if is_many {
+    if differs {
         let start = &first[..shortest];
         let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
         return is_dir.then_some(start);
@@ -828,16 +847,50 @@ pub(crate) fn defines_from_transform_options(
         };
         insert_define(&mut define, key, data, log);
     }
-    if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
-        // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
-        env_defines.retain(|&(name, _)| define.get(&[b"process", b"env", name]).is_none());
+    const PROCESS_ENV: &[&[u8]] = &[b"process", b"env"];
+    const IMPORT_META_ENV: &[&[u8]] = &[b"import", b"meta", b"env"];
+    /// The variable "A.B" is read as `process.env["A.B"]` and as `process.env.A.B`.
+    fn env_keys<'n>(object: &[&'n [u8]], name: &'n [u8]) -> [Vec<&'n [u8]>; 2] {
+        [vec![name], strings::split(name, b".").collect()].map(|path| [object, &path].concat())
     }
+    let is_for_served_page = framework_env.is_some_and(|env| env.is_for_served_page);
+    define.allows_missing_import_meta_env = is_for_served_page;
+    let mut project_keys: Vec<defines::Parts> = Vec::new();
+    if let Some(env) = framework_env
+        && env.node_env != ForceNodeEnv::Unspecified
+    {
+        let keys = (maybe_input_define.into_iter())
+            .flat_map(|input| input.keys.iter())
+            .chain(env.later_define_keys.iter());
+        project_keys.extend(keys.filter_map(|key| defines::parse_global_name(key)));
+        // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
+        env_defines.retain(|&(name, _)| {
+            !env_keys(PROCESS_ENV, name).iter().any(|key| {
+                define.get(key).is_some()
+                    || (project_keys.iter()).any(|own| defines::are_parts_equal(own, key))
+            })
+        });
+    }
+    // Of `import.meta.env`, a define for all of `process.env` or `import.meta.env` keeps out every variable.
+    let is_in_project_define = |key: &Vec<&[u8]>| {
+        (project_keys.iter()).any(|own| {
+            (key.get(..own.len())).is_some_and(|start| defines::are_parts_equal(own, start))
+        })
+    };
     for &(name, value) in &env_defines {
         let data = DefineData {
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
-        define.insert(&[b"process", b"env", name], data);
+        let process_keys = env_keys(PROCESS_ENV, name);
+        if is_for_served_page {
+            let import_meta_keys = env_keys(IMPORT_META_ENV, name);
+            if !(process_keys.iter().chain(&import_meta_keys)).any(is_in_project_define) {
+                define.insert(&import_meta_keys[0], data.clone());
+            }
+        }
+        define.insert(&process_keys[1], data);
+        define.inlined_variables.push(name.into());
     }
     for key in drop.iter().filter(|key| !key.is_empty()) {
         let flags = DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED;
@@ -1108,7 +1161,7 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
-    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    /// With `is_library`: the path of each JSON, TOML, YAML or XML entry point, and JSON of the same type.
     pub values: &'i [(&'a [u8], Vec<u8>)],
     /// The `Bun.build` that this is for, which its VM may cancel during the check.
     pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,
@@ -2065,6 +2118,12 @@ pub struct Env {
 
     /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
     pub node_env: ForceNodeEnv,
+
+    /// `Bun.serve` builds this for a browser, so `import.meta.env` has what `process.env` has.
+    pub is_for_served_page: bool,
+
+    /// The keys of the defines of the project that are added after `load_defines`.
+    pub later_define_keys: Box<[Box<[u8]>]>,
 }
 
 impl Default for Env {
@@ -2076,6 +2135,8 @@ impl Default for Env {
             files_extend_defaults: false,
             disable_default_env_files: false,
             node_env: ForceNodeEnv::Unspecified,
+            is_for_served_page: false,
+            later_define_keys: Box::default(),
         }
     }
 }

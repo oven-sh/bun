@@ -14,6 +14,21 @@ JSC_DECLARE_HOST_FUNCTION(jsWatchCollectedResources);
 JSC_DECLARE_HOST_FUNCTION(jsEnqueueUntrackedMicrotask);
 void beginTrackingAsyncContexts(JSC::JSGlobalObject*);
 
+class JSModuleGraph;
+
+// Around the text of a file that the module loader runs. `graph`: the Bun.ModuleGraph whose file it is, if any.
+class FileOfLoaderScope {
+    WTF_MAKE_NONCOPYABLE(FileOfLoaderScope);
+
+public:
+    FileOfLoaderScope(Zig::GlobalObject*, JSModuleGraph* graph);
+    ~FileOfLoaderScope();
+
+private:
+    bool m_wasInFileOfLoader;
+};
+
+void forgetAsyncContextOfLoadedFile();
 // Keep in sync with internal/async_hooks.ts and VirtualMachine.rs.
 enum class AsyncHooksEvent : uint8_t {
     TimeoutInit,

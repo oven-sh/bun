@@ -1,13 +1,13 @@
 use bun_sema::bind::{BindingKind, ScopeId, SymbolId};
 use bun_sema::hir::FnId;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 
 use super::sharing::is_immutable;
 use super::{BindingSharing, Context, Placements};
 use crate::ir::VariableKey;
 use crate::lower::captures::CapturePlan;
-use crate::lower::scope::analysis::{SlotKey, find_by_key, sort_unique};
+use crate::lower::scope::analysis::{SlotKey, sort_unique};
 use crate::lower::scope::{BindingForm, BindingRef, Placement, Storage};
 
 #[optimize(speed)]

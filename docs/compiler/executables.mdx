@@ -490,7 +490,7 @@ When Bun or an executable runs with privileges that the person who started it do
 - It doesn't auto-install packages or keep a transpiler or compile cache.
 - In the flags of an executable, such as those of `--compile-exec-argv`, a relative `--preload`, `--require`, `--import`, `--experimental-loader`, `--experimental-package-map`, `--config`, `--env-file`, `--env-file-if-exists`, `--tsconfig-override`, `--allow-fs-read`, `--allow-fs-write`, `--localstorage-file`, `--redirect-warnings` or `--tls-keylog` is an error, and so is a profile, a trace, a report or a heap snapshot without an absolute path. So are `--test`, `--bench`, and `--inspect`, `--inspect-wait` and `--inspect-brk` with any address.
 - An executable loads a module or a library that isn't embedded only by an absolute path or from the system's library folders. On macOS, the path of a library must always be absolute. `cc()` of `bun:ffi` throws.
-- With setgid or capabilities, new files still belong to the person who started the program. An embedded `.node` file or shared library loads from memory on Linux, without the libraries beside it, and doesn't load on macOS and FreeBSD. A library in a `node:vfs` file system doesn't load.
+- With setgid or capabilities, new files still belong to the person who started the program. An embedded `.node` file or shared library loads from memory on Linux, without the libraries beside it, and doesn't load on macOS and FreeBSD. A library in a `node:vfs` file system doesn't load. An embedded program doesn't start.
 - The `bun` CLI prints a warning, and the commands of the package manager exit with an error.
 - With `child_process.fork()`, `node:cluster` or the `ipc` option of `Bun.spawn()`, it starts only if the parent runs with the same effective user and group, or if root starts it without another `uid`. File capabilities don't change the user and group, so with them alone, treat the parent's messages as untrusted input.
 - An executable always starts at its entry point. With [`BUN_BE_BUN=1`](#act-as-the-bun-cli), it exits with an error, and so does the child of `fork()` with another module. To run an embedded module, use a [`Worker`](/runtime/workers).
@@ -508,6 +508,8 @@ Standalone executables can automatically load configuration files from the direc
 
 - **`tsconfig.json`** and **`package.json`** loading is **disabled** — these are typically only needed at development time, and the bundler already uses them when compiling
 - **`.env`** and **`bunfig.toml`** loading is **enabled** — these often contain runtime configuration that may vary per deployment
+
+The executable doesn't set `NODE_ENV`. Set it to `production` when you run it, for `.env.production` and for packages it loads from disk.
 
 [`--aot`](/compiler/compatibility#config-files), the default of `bun compile`, disables `.env` and `bunfig.toml` too.
 
@@ -960,6 +962,8 @@ bun build --compile ./index.ts --outfile mycli
 
 In the compiled executable, the embedded database is read-write. Because the database is stored in memory, all changes are lost when the executable exits.
 
+If the database is in WAL mode, the embedded copy includes the commits that are still in its `-wal` file. An import with `type: "file"` embeds the database file exactly as it is on disk, except with `--aot`, which adds those commits to every database that it embeds.
+
 ### Embed N-API Addons
 
 You can embed `.node` files into executables.
@@ -972,7 +976,7 @@ console.log(addon.hello());
 
 If you're using `@mapbox/node-pre-gyp` or similar tools, require the `.node` file directly, or it won't bundle correctly.
 
-Some addons load a shared library that ships beside them, like `sharp` and `libvips`. With `--aot`, embed the folder that holds both:
+Some addons load a shared library that ships in another file. With `--aot`, the library is embedded if the package names it, with `require.resolve()` or an import, as newer versions of `sharp` do. If an addon doesn't find its library, embed the folder that holds both:
 
 ```bash terminal icon="terminal"
 bun build --compile --aot ./index.ts --asset node_modules/@img --outfile mycli

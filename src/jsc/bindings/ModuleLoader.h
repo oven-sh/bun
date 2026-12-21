@@ -58,15 +58,16 @@ struct OnLoadResult {
 
 extern "C" bool isBunTest;
 
-class PendingVirtualModuleResult : public JSC::JSInternalFieldObjectImpl<8> {
+class PendingVirtualModuleResult : public JSC::JSInternalFieldObjectImpl<9> {
 public:
-    using Base = JSC::JSInternalFieldObjectImpl<8>;
+    using Base = JSC::JSInternalFieldObjectImpl<9>;
 
     // Fields 0 to 2 are the specifier, the referrer and the promise. These are empty when unused.
     enum Field : unsigned {
         TypeAttribute = 3,
         ModuleGraph,
         OnLoadPath, // Set while waiting on an onLoad callback's promise.
+        OnLoadPromise, // That promise.
         OnLoadCallbacks, // The callbacks to try next if that one declines.
         ModuleMock, // Set while waiting for Bun::runModuleMock().
     };
@@ -144,6 +145,9 @@ JSValue fetchCommonJSModuleNonBuiltin(
     BunLoaderType forceLoaderType,
     JSC::ThrowScope& scope,
     const CodeString* pluginContents = nullptr);
+
+// Empty or undefined if the builtin has not been loaded.
+JSC::JSValue loadedBuiltinModule(Zig::GlobalObject*, const BunString& specifier);
 
 JSValue resolveAndFetchBuiltinModule(
     Zig::GlobalObject* globalObject,

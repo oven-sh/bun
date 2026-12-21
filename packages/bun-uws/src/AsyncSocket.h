@@ -435,7 +435,8 @@ public:
             }
             ASSERT(optionally || result.first == length);
             if (tail.length() && result.first == length) {
-                result.second |= write(tail.data(), tail.length()).second;
+                /* This write flushes what src left buffered, so it alone says whether the socket still has to drain. */
+                result.second = write(tail.data(), tail.length()).second;
             }
             return result;
         }

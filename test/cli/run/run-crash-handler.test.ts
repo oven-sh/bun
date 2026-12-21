@@ -299,6 +299,29 @@ test.if(isPosix && !isASAN)("a fault in the crash handler ends the process", asy
   expect(proc.signalCode).toBe("SIGSEGV");
 });
 
+// Bun.spawn() reports the low byte of an exit code on Windows.
+test.if(isWindows).each([
+  ["abort", 0xc0000409, "abort() called"],
+  ["fastfail", 0xc0000409, undefined],
+  ["panic", 3, "invoked crashByPanic() handler"],
+] as const)("%s ends the process with exit code %d", async (approach, expectedCode, reportedReason) => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), path.join(import.meta.dir, "fixture-crash.js"), approach, "--debug-crash-handler-use-trace-string"],
+    env: noReportEnv,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(/^panic.*?: (.*)$/m.exec(stderr)?.[1]).toBe(reportedReason);
+  expect(exitCode).toBe(expectedCode & 0xff);
+});
+
+test.if(isWindows)("process.abort() ends the process with exit code 134", async () => {
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", "process.abort()"], env: noReportEnv, stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(134);
+});
+
 // mimalloc provides `operator new` only on Linux without ASAN.
 describe.if(isLinux && !isASAN)("operator new that fails to allocate", () => {
   test.concurrent("reports out of memory", async () => {

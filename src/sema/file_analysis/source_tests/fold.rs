@@ -63,6 +63,20 @@ const GLOBAL_PATH: Fold<'static> = Fold {
     defines: &[(Path::Global(&["ALIAS"]), Defined::GlobalPath(&["a", "b"]))],
     ..Fold::NONE
 };
+const NO_STORE_TARGETS: Fold<'static> = Fold {
+    defines: &[
+        (
+            Path::Global(&["META"]),
+            Defined::GlobalPath(&["import.meta"]),
+        ),
+        (Path::Global(&["THIS"]), Defined::GlobalPath(&["this"])),
+        (
+            Path::Global(&["URL"]),
+            Defined::GlobalPath(&["import.meta", "url"]),
+        ),
+    ],
+    ..Fold::NONE
+};
 const NAME_IN_PLACE: Fold<'static> = Fold {
     defines: &[(Path::Global(&["MODE"]), Defined::GlobalPath(&["mode"]))],
     ..Fold::NONE
@@ -1542,6 +1556,26 @@ fn kinds_of_define_values() {
                 names,
                 [s.workspace.atom("a"), s.workspace.atom("b")],
                 "{text}"
+            );
+        });
+    }
+    for name in ["META", "THIS"] {
+        for text in ["X = 1;", "X++;", "[X] = a;", "for (X of a);"] {
+            folded("a.mjs", &text.replace('X', name), NO_STORE_TARGETS, |s| {
+                assert_eq!(decision(s, s.ident(name, 0)), Decision::Unknown, "{text}");
+            });
+        }
+    }
+    for (name, text) in [
+        ("META", "META.x = 1;"),
+        ("THIS", "THIS;"),
+        ("URL", "URL = 1;"),
+    ] {
+        folded("a.mjs", text, NO_STORE_TARGETS, |s| {
+            let found = decision(s, s.ident(name, 0));
+            assert!(
+                matches!(found, Decision::GlobalPath(_)),
+                "{text}: {found:?}"
             );
         });
     }

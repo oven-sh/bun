@@ -45,6 +45,7 @@ export const Worker = b.class({
     passStructure: "onDemand",
     ...js,
   },
+  internalFields: { asyncContext: b.any },
   proto: {
     onerror: eventHandler,
     onmessage: eventHandler,

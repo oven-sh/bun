@@ -162,11 +162,11 @@ const _: () = assert!(size_of::<PendingValue>() < size_of::<ValueError>());
 /// Runs at most once, when the body resolves or fails. A function pointer lets `--trim` remove the callee.
 pub(crate) enum OnReceiveValue {
     RenderResponse(AnyRequestContextRef, fn(AnyRequestContextRef, &mut Value)),
-    WriteFile(
-        Box<WriteFileWaitFromLockedValueTask>,
-        fn(Box<WriteFileWaitFromLockedValueTask>, &mut Value) -> JsResult<()>,
-    ),
+    WriteFile(Box<WriteFileWaitFromLockedValueTask>, WriteFileThen),
 }
+
+pub(crate) type WriteFileThen =
+    fn(Box<WriteFileWaitFromLockedValueTask>, &mut Value) -> JsResult<()>;
 
 impl OnReceiveValue {
     fn call(self, value: &mut Value) {
@@ -803,7 +803,7 @@ impl Value {
             Value::Empty => ReadableStream::empty(cx.global())?,
             Value::InternalBlob(_) | Value::Blob(_) | Value::WTFStringImpl(_) => {
                 let blob = self.use_();
-                blob.resolve_size();
+                blob.resolve_size_for_stream();
                 let blob_size = blob.size.get();
                 ReadableStream::from_blob_copy_ref(cx, &blob, blob_size)?
             }
@@ -844,7 +844,7 @@ impl Value {
             Value::Blob(_) => {
                 let stream = {
                     let blob = self.use_();
-                    blob.resolve_size();
+                    blob.resolve_size_for_stream();
                     if blob.needs_to_read_file() || blob.is_s3() {
                         let blob_size = blob.size.get();
                         let bytes = ReadableStream::from_blob_copy_ref(cx, &blob, blob_size)?;

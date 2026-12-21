@@ -15,7 +15,7 @@ use crate::node::types::Flavor;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
 use crate::webcore::blob::store as blob_store;
-use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult};
+use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult, part_of_file};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::ZBox;
 use bun_core::base64;
@@ -121,10 +121,8 @@ pub(crate) enum Source {
 
 // Image-specific (pins typed-array storage for the off-thread pipeline); no `bun_jsc` wrapper.
 unsafe extern "C" {
-    /// 0 = detached/null, 1 = FastTypedArray (≤~1 KB, GC-movable — dupe),
-    /// 2 = pinned an existing ArrayBuffer (caller must unpin). 3 = held a
-    /// bufferless OversizeTypedArray: nothing to unpin (the caller keeps a
-    /// `HeldVector`, and roots the value as it does for 2).
+    /// 0 = detached/null, 1 = small, or a view of a `WebAssembly.Memory` — dupe,
+    /// 2 = pinned (caller must unpin).
     safe fn JSC__JSValue__borrowBytesForOffThread(
         v: JSValue,
         out_ptr: &mut *const u8,
@@ -715,7 +713,8 @@ impl Image {
                     0 => Err(PinError::Detached),
                     // FastTypedArray (≤ fastSizeLimit elements, GC-movable): tiny
                     // by definition — dupe instead of forcing JSC to copy via
-                    // tryCreate(span()) + allocate a butterfly.
+                    // tryCreate(span()) + allocate a butterfly. Or a view of a
+                    // WebAssembly.Memory.
                     1 => {
                         if len == 0 {
                             Err(PinError::Detached)
@@ -726,25 +725,16 @@ impl Image {
                             Ok((Input::Copied(copied), Pin::NONE))
                         }
                     }
-                    // 2: Wasteful/DataView/JSArrayBuffer, pinned by the helper (unpin when done).
-                    // 3: OversizeTypedArray held without adopting an ArrayBuffer; nothing to unpin.
-                    kind @ (2 | 3) => {
+                    // Pinned by the helper (unpin when done).
+                    2 => {
                         if len == 0 {
-                            if kind == 2 {
-                                v.unpin_array_buffer();
-                            }
+                            v.unpin_array_buffer();
                             Err(PinError::Detached)
                         } else {
                             // SAFETY: pinned until the returned `Pin` drops (with the job's
                             // Js side, or the sync caller's scope).
                             let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
-                            Ok((
-                                Input::Borrowed(bun_ptr::RawSlice::new(bytes)),
-                                match kind {
-                                    2 => Pin(v, None),
-                                    _ => Pin(JSValue::ZERO, jsc::HeldVector::new(ptr)),
-                                },
-                            ))
+                            Ok((Input::Borrowed(bun_ptr::RawSlice::new(bytes)), Pin(v)))
                         }
                     }
                     _ => unreachable!(),
@@ -1265,8 +1255,10 @@ impl BlobReadChain {
         };
         let (is_file, blob) = (blob.needs_to_read_file(), blob.dupe());
         if is_file {
-            // One byte more than the cap tells that the file is over it.
-            blob.size.set(blob.size.get().min(MAX_INPUT_FILE_BYTES + 1));
+            // One byte more than the cap tells that the file is over it. Only a slice limits what is read.
+            blob.size
+                .set(part_of_file(&blob).1.min(MAX_INPUT_FILE_BYTES + 1));
+            blob.is_file_slice.set(true);
         }
 
         let chain = Box::new(BlobReadChain {
@@ -1356,13 +1348,9 @@ pub(crate) struct PipelineJs {
 
 /// An ArrayBuffer pinned by `JSC__JSValue__borrowBytesForOffThread` (mode 2)
 /// so user code cannot transfer/detach it while the pool reads; unpinned on drop.
-/// Or the hold on a view without one (mode 3).
-pub(crate) struct Pin(
-    JSValue,
-    #[expect(dead_code, reason = "dropped")] Option<jsc::HeldVector>,
-);
+pub(crate) struct Pin(JSValue);
 impl Pin {
-    const NONE: Pin = Pin(JSValue::ZERO, None);
+    const NONE: Pin = Pin(JSValue::ZERO);
 }
 impl Drop for Pin {
     fn drop(&mut self) {

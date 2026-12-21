@@ -556,6 +556,12 @@ test("CallFrame.p.isNative", () => {
   Error.prepareStackTrace = prevPrepareStackTrace;
 });
 
+test("nativeFrameForTesting throws for a value that can't be called", () => {
+  const error = new TypeError("nativeFrameForTesting needs a function to call");
+  expect(() => nativeFrameForTesting({})).toThrow(error);
+  expect(() => nativeFrameForTesting()).toThrow(error);
+});
+
 // getFunction() must report undefined for a callee that user code could never
 // have called: a host function, a builtin, an async or generator body function,
 // a wasm frame, a program frame. A call to a body function crashed the process.

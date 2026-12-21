@@ -324,7 +324,7 @@ describe.concurrent("JSC JIT Stress Tests", () => {
   });
 
   describe("RegExp", () => {
-    // Bytecode for the interpreter is compiled, and with this option printed, only for a match that the JIT's code gave up on.
+    // Bytecode or a flat program for the interpreter is compiled, and with this option printed, only for a match that the JIT's code gave up on.
     test.each([
       { script: `"aa a".match(/(?:a|[ ]?)*/g)`, result: `["aa a",""]`, interpreted: false },
       { script: `"aa a".match(/(?:a|[ ]?)+/g)`, result: `["aa a",""]`, interpreted: false },
@@ -345,7 +345,10 @@ describe.concurrent("JSC JIT Stress Tests", () => {
 
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-      expect({ result: stdout.trim(), interpreted: stderr.includes("BodyAlternativeBegin") }).toEqual({
+      expect({
+        result: stdout.trim(),
+        interpreted: /BodyAlternativeBegin|Runs on a flat program/.test(stderr),
+      }).toEqual({
         result,
         interpreted,
       });

@@ -45,11 +45,12 @@ extern "C" JSPromise* Bun__loadBuiltinEntryPoint(Zig::GlobalObject* globalObject
     }
 
     MarkedArgumentBuffer args;
-    globalObject->resetAsyncContextAtEventLoop(vm);
+    globalObject->dropAsyncContextAtEventLoop();
     JSValue result = JSC::call(globalObject, moduleObject, args, "Failed to load the built-in entry point"_s);
     if (scope.exception()) [[unlikely]] {
         return JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
+    globalObject->dropAsyncContextAtEventLoop();
 
     if (result.isUndefined()) {
         RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, result));

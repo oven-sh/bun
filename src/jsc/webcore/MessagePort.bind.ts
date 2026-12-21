@@ -16,8 +16,8 @@ export const MessagePort = b.class({
   construct: "illegal",
   errorCodeIfCalled: "ERR_CONSTRUCT_CALL_INVALID",
   thisValue: "this_value",
-  // Functions of the context that moveMessagePortToContext() has moved it to.
-  internalFields: { wrap: b.callable, emit: b.callable },
+  // `wrap` and `emit` are functions of the context that moveMessagePortToContext() has moved it to.
+  internalFields: { wrap: b.callable, emit: b.callable, asyncContext: b.any },
   proto: {
     onmessage: eventHandler,
     onmessageerror: eventHandler,
@@ -122,7 +122,7 @@ export const BroadcastChannel = b.class({
     throws: true,
     passStructure: true,
   },
-  internalFields: { name: b.string.local },
+  internalFields: { name: b.string.local, asyncContext: b.any },
   proto: {
     name: { internalField: "name" },
     onmessage: eventHandler,

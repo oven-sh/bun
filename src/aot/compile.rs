@@ -52,9 +52,10 @@ use crate::known_helpers::KnownHelpers;
 use crate::link::{Leftovers, LinkedFunctions, run_beside, run_one_after_the_other};
 use crate::load::contents::ProgramContents;
 use crate::load::contents::entry_points::{
-    NameOfLoad, join_below_root, name_from_working_directory,
+    NameOfLoad, is_relative_path, join_below_root, name_from_working_directory,
 };
 use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
+use crate::load::host::{FilesReadByModules, UnreachedFile, ValueSources};
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
 use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform};
 use crate::module_keys::is_name_of_text;
@@ -183,6 +184,8 @@ pub(crate) struct Build<'a> {
     files_of_guesses: Vec<FileId>,
     /// Those of them that failed to load, and what failed. Sorted.
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
+    /// `Code::TextIsReadDifferently`
+    files_read_differently: Vec<Diagnostic>,
     pub(crate) started_workers: StartedWorkers,
     importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
@@ -218,6 +221,12 @@ pub(crate) struct LoadedBuild<'b, 's> {
     pub holds_it_for_uses_of_files_alone: bool,
     pub is_held_only_for_loads_by_unknown_names: bool,
     pub finish_asset_reads: &'b dyn Fn(),
+    /// `LoadHost::files_read_by_modules` of the application.
+    pub files_read_by_modules: &'b dyn Fn() -> FilesReadByModules,
+    /// `LoadHost::unreached_files` of the application.
+    pub unreached_files: &'b dyn Fn() -> Vec<UnreachedFile>,
+    /// `LoadHost::value_sources` of the application.
+    pub value_sources: &'b dyn Fn() -> ValueSources,
     pub known_library_regions: &'b dyn Fn() -> Option<KnownRegions>,
 }
 
@@ -366,10 +375,6 @@ fn describe_missing_library_modules(
         "the program evaluates built-in modules that the load stage removed: {}",
         names.join(", ")
     ))
-}
-
-fn is_relative_path(path: &[u8]) -> bool {
-    path.starts_with(b"./") || path.starts_with(b"../")
 }
 
 fn names_one_of<'f>(
@@ -547,6 +552,7 @@ impl<'a> Build<'a> {
             adjacent_web_assembly: Vec::new(),
             files_of_guesses: Vec::new(),
             refused_guessed_files: Vec::new(),
+            files_read_differently: Vec::new(),
             started_workers: StartedWorkers::default(),
             importers: Vec::new(),
             stays_in_compiled_files: false,
@@ -575,6 +581,7 @@ impl<'a> Build<'a> {
                 build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
                 build.stop_if_errors(Stage::BindModules)?;
                 let units = build.check_and_lower(&loaded, &bound);
+                build.report_files_read_differently(&loaded);
                 (loaded.finish_asset_reads)();
                 build.diagnostics.add_load_messages(loaded.messages);
                 build.stop_if_errors(Stage::Lower)?;
@@ -587,6 +594,18 @@ impl<'a> Build<'a> {
             steps.end("what the load drops behind the link");
         }
         output
+    }
+
+    /// Only if the program has no other error.
+    fn report_files_read_differently(&mut self, loaded: &LoadedBuild<'_, '_>) {
+        let found = core::mem::take(&mut self.files_read_differently);
+        if self.diagnostics.has_errors() && !self.diagnostics.has_internal_errors() {
+            return;
+        }
+        let view = loaded.project(ProjectId::Application).view();
+        for diagnostic in found {
+            self.diagnostics.add(Some(view), diagnostic);
+        }
     }
 
     fn emit(

@@ -230,8 +230,6 @@ void us_internal_restart_sweep_timer(struct us_loop_t *loop);
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
  * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
-long long us_internal_sweep_timeout_ns(struct us_loop_t *loop);
-void us_internal_sweep_if_due(struct us_loop_t *loop);
 /* Wake the loop no later than `ns` to start a staggered connect attempt. */
 void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns);
 /* Start every staggered attempt that is due and re-arm for the next one. */
@@ -379,6 +377,11 @@ static inline uint64_t us_internal_coarse_ms(void) {
 #endif
 }
 
+/* Wake the loop no later than for the sweep that counts `tick`. */
+static inline void us_internal_loop_arm_sweep(struct us_loop_t *loop, uint32_t tick) {
+    if (tick < loop->data.sweep_due_tick) loop->data.sweep_due_tick = tick;
+}
+
 /* Sweeps are at least a period apart, so the n-th from now comes no earlier than n periods after the last one: a timeout never fires early. */
 static inline uint32_t us_internal_timeout_tick(struct us_loop_t *loop, unsigned int seconds) {
     if (!seconds) {
@@ -397,7 +400,9 @@ static inline uint32_t us_internal_timeout_tick(struct us_loop_t *loop, unsigned
             ms += since_sweep < period ? since_sweep : period;
         }
     }
-    return loop->data.sweep_tick + (uint32_t) ((ms + period - 1) / period);
+    const uint32_t tick = loop->data.sweep_tick + (uint32_t) ((ms + period - 1) / period);
+    us_internal_loop_arm_sweep(loop, tick);
+    return tick;
 }
 
 /* Sockets are polls */
@@ -500,6 +505,9 @@ struct us_socket_t {
   };
   /* Timer-sweep ticks this socket has spent parked in the low-priority queue since us_socket_timeout() armed its timeout. Fits in the same gap. */
   unsigned char low_prio_ticks;
+  /* Staggered dial: 1 + the position in connect_state->addrinfo_head of the address this attempt dials,
+   * 0 for none or a position that does not fit. Fits in the same gap. */
+  unsigned char address_number;
 
   struct us_socket_group_t *group;
   /* NULL for plain TCP. Direct BoringSSL `SSL*`; set by us_internal_ssl_attach
@@ -636,8 +644,6 @@ struct us_listen_socket_t {
   /* SNI tree + dynamic resolver, shared with every SSL this listener accepted
    * (crypto/openssl.cpp). NULL until the first name, resolver or TLS accept. */
   struct us_server_names_t *server_names;
-  /* On a clock that stands still during accept batches: us_internal_monotonic_ns() less loop->data.accept_batches_ns. */
-  uint64_t last_batch_ns;
   unsigned int socket_ext_size;
   /* kind to stamp on accepted sockets. */
   unsigned char accept_kind;

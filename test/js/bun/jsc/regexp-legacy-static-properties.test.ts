@@ -3,14 +3,15 @@ import { bunEnv, bunExe } from "harness";
 
 // test() records where the match is. RegExp.lastParen, RegExp.$1 and a write to RegExp.input run the
 // match again for the captures, and that second run needs more stack than the first. When it fails,
-// they throw a RangeError. It used to end the process: "Segmentation fault at address 0x4".
+// they throw a RangeError. Where the JIT's code runs out of stack, an interpreter that needs little
+// of it finishes the match, but not for two groups of one name, which the pattern ends with.
 // RegExp.lastMatch, leftContext and rightContext are cut from the input at the recorded range, so they
 // do not run the match again and do not throw.
 // The program runs in a child, because the size of the RegExp stack is read when the process starts.
 test("a legacy static property of RegExp throws when its second match runs out of stack", async () => {
   const program = `
     const string = Buffer.alloc(2000, "a").toString() + "c";
-    const regExp = new RegExp("(?:(?!(?:a|b)*d)a)*c" + Buffer.alloc(1600 * 4, "(x)?").toString());
+    const regExp = new RegExp("(?:(?!(?:a|b)*d)a)*c" + Buffer.alloc(1600 * 4, "(x)?").toString() + "(?:(?<n>y)|(?<n>z))?");
     console.log("matched: " + regExp.test(string));
     for (const name of ["lastMatch", "lastParen", "$1", "leftContext", "rightContext"]) {
       try {

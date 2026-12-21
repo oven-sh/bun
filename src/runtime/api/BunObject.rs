@@ -17,9 +17,9 @@ pub(crate) fn get_public_path_with_asset_prefix(
     use bun_paths::Path;
 
     let relative;
-    let is_below_dir = strings::has_prefix(to, dir);
-    let relative_path: &[u8] = if is_below_dir {
-        bun_paths::without_trailing_sep(&to[dir.len()..])
+    let below_dir = to.strip_prefix(dir).filter(|_| !dir.is_empty());
+    let relative_path: &[u8] = if let Some(below_dir) = below_dir {
+        bun_paths::without_trailing_sep(below_dir)
     } else {
         relative = Path::relative(dir, to).into_portable();
         &relative
@@ -28,7 +28,7 @@ pub(crate) fn get_public_path_with_asset_prefix(
         out.extend_from_slice(strings::trim_left(relative_path, b"/"));
         return;
     }
-    let is_on_another_volume = !is_below_dir && bun_paths::is_absolute(relative_path);
+    let is_on_another_volume = below_dir.is_none() && bun_paths::is_absolute(relative_path);
     if is_on_another_volume
         || strings::has_prefix(relative_path, b"..")
         || strings::has_prefix(relative_path, b"./")
@@ -1365,12 +1365,14 @@ fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSVa
     crate::valkey_jsc::js_valkey::js::to_js(valkey, global_this)
 }
 
-fn get_is_standalone_executable(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+pub(crate) fn is_standalone_executable(global: &JSGlobalObject) -> bool {
     // `bun run --aot` and `bun test --aot` hold a compiled program and are no executable that was shipped.
-    JSValue::js_boolean(
-        global_this.bun_vm().standalone_module_graph.is_some()
-            && !crate::cli::run_compiled::runs_compiled_code(),
-    )
+    global.bun_vm().standalone_module_graph.is_some()
+        && !crate::cli::run_compiled::runs_compiled_code()
+}
+
+fn get_is_standalone_executable(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+    JSValue::js_boolean(is_standalone_executable(global_this))
 }
 
 fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {

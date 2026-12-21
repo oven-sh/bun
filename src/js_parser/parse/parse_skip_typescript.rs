@@ -577,17 +577,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
                         }
                         TsIdentKind::Normal => {
+                            let ident = self.lexer.identifier;
+                            self.lexer.next()?;
                             if GET_METADATA {
-                                let ident = self.lexer.identifier;
-                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident);
-                                self.note_metadata_use(find_result.r#ref);
+                                // In "x is boolean", "x" is a parameter and not a type
+                                let metadata = if self.lexer.is_contextual_keyword(b"is")
+                                    && !self.lexer.has_newline_before
+                                {
+                                    Metadata::MBoolean
+                                } else {
+                                    let ref_ = self.find_symbol(bun_ast::Loc::EMPTY, ident).r#ref;
+                                    self.note_metadata_use(ref_);
+                                    Metadata::MIdentifier(ref_)
+                                };
                                 **result
                                     .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MIdentifier(find_result.r#ref);
+                                    .expect("infallible: GET_METADATA implies Some") = metadata;
                             }
-
-                            self.lexer.next()?;
                         }
                     }
 
@@ -1536,7 +1542,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let result: Result<(), Error> = (|| {
             self.lexer.expect(T::TColon)?;
             self.skip_typescript_return_type()?;
-            self.parse_arrow_body(&mut [], &mut data, true)?;
+            self.parse_arrow_body(&mut [], &mut data)?;
             // The ":" that pairs with the "?"
             self.lexer.expect(T::TColon)?;
             Ok(())
@@ -1578,12 +1584,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
     ) -> Result<bool, Error> {
         let lo = self.lexer.start as u32;
-        let did_skip =
+        let less_than = self.lexer.loc();
+        let has_type_arguments =
             self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)?;
-        if did_skip {
+        if has_type_arguments {
             self.ts_strip_blank_from(lo);
+            self.lexer.record_type_arguments(less_than);
         }
-        Ok(did_skip)
+        Ok(has_type_arguments)
     }
 
     pub(crate) fn try_skip_type_script_arrow_return_type_with_backtracking(

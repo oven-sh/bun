@@ -1406,6 +1406,8 @@ impl Run<'_> {
             .on_unhandled_rejection_exception_list
             .get()
             .map(|p| unsafe { &mut *p.as_ptr() });
+        // `process.exit()` can come before the run ends by itself.
+        this.exit_handler.exit_code.set(1);
         this.run_error_handler(value, list);
         ANY_UNHANDLED.store(true, Ordering::Relaxed);
     }
@@ -1703,13 +1705,20 @@ impl Run<'_> {
         if vm.unhandled_error_counter.get() > 0 {
             vm.exit_handler.requested.set(true);
         }
+        let had_unhandled = ANY_UNHANDLED.load(Ordering::Relaxed);
+        if had_unhandled {
+            vm.exit_handler.exit_code.set(1);
+        }
         vm.on_exit();
         if is_building_snapshot {
             cli::startup_snapshot::write(vm);
         }
 
         if ANY_UNHANDLED.load(Ordering::Relaxed) {
-            print_unhandled_version_note(vm);
+            if !had_unhandled {
+                vm.exit_handler.exit_code.set(1);
+            }
+            print_unhandled_version_note();
         }
 
         // These create undefined references to externally-defined C symbols
@@ -1759,6 +1768,8 @@ fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
                         crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
                     );
                     vm.tick();
+                    // Don't block: after an unhandled error the loop can still have active handles.
+                    vm.event_loop().wakeup();
                     vm.auto_tick_active();
                     while vm.is_event_loop_alive() {
                         vm.tick();
@@ -1812,7 +1823,6 @@ fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: b
             vm.tick();
             report_rejection();
             if vm.is_event_loop_alive() {
-                // `auto_tick_active` would sleep after an immediate that settles the promise.
                 vm.event_loop().auto_tick();
                 report_rejection();
                 loop_was_alive = true;
@@ -1854,7 +1864,7 @@ fn exit_with_unhandled_note(vm: &VirtualMachine) -> ! {
     vm.exit_handler.requested.set(true);
     vm.on_exit();
     if ANY_UNHANDLED.load(Ordering::Relaxed) {
-        VirtualMachine::print_version_after_fatal_report();
+        print_unhandled_version_note();
     }
     vm.global_exit();
 }
@@ -1881,15 +1891,14 @@ fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
 }
 
 /// Cold tail of `Run::start` when `ANY_UNHANDLED` tripped on an otherwise-clean
-/// exit: bump the exit code and print the sourcemap note + version string.
+/// exit: print the sourcemap note + version string.
 #[cold]
 #[inline(never)]
 #[cfg_attr(
     any(target_os = "linux", target_os = "android"),
     unsafe(link_section = ".text.unlikely.print_unhandled_version_note")
 )]
-fn print_unhandled_version_note(vm: &VirtualMachine) {
-    vm.exit_handler.exit_code.set(1);
+fn print_unhandled_version_note() {
     VirtualMachine::print_version_after_fatal_report();
 }
 
@@ -1953,7 +1962,7 @@ impl RunCommand {
         {
             let shim_dir = bun_install::RunCommand::windows_node_shim_dir()
                 .ok_or(crate::Error::FailedToGetTempPath)?;
-            let mut node = Path::from(&shim_dir);
+            let mut node = Path::from(shim_dir);
             node.push(b"node.exe");
             let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
             Ok(ZStr::from_slice_with_nul(stored))
@@ -2032,19 +2041,13 @@ impl RunCommand {
             op.clone_from(&path);
         }
 
-        let bun_node_exe = Self::bun_node_file_utf8()?;
-        let bun_node_dir_win =
-            bun_paths::dirname(bun_node_exe.as_bytes()).ok_or(crate::Error::FailedToGetTempPath)?;
-        let found_node = env_loader.load_node_js_config(
-            bun_paths::fs::FileSystem::instance(),
-            if force_using_bun {
-                bun_node_exe.as_bytes()
-            } else {
-                b""
-            },
-        );
-
-        let mut needs_to_force_bun = force_using_bun || !found_node;
+        let fs = bun_paths::fs::FileSystem::instance();
+        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"");
+        // Windows is asked about several folders for this one.
+        let bun_node_exe = match found_node {
+            true => None,
+            false => Some(Self::bun_node_file_utf8()?.as_bytes()),
+        };
         let mut optional_bun_self_path: &[u8] = b"";
 
         let mut new_path_len: usize = path.len() + 2;
@@ -2057,13 +2060,13 @@ impl RunCommand {
             new_path_len += dir.len() + b"/node_modules/.bin:".len();
         }
 
-        if needs_to_force_bun {
-            new_path_len += bun_node_dir_win.len() + 1;
+        if let Some(bun_node_exe) = bun_node_exe {
+            new_path_len += bun_node_exe.len() + 1;
         }
 
         let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
 
-        if needs_to_force_bun {
+        if let Some(bun_node_exe) = bun_node_exe {
             match Self::create_fake_temporary_node_executable(
                 &mut new_path,
                 &mut optional_bun_self_path,
@@ -2076,18 +2079,14 @@ impl RunCommand {
                 ),
             }
 
-            if !force_using_bun {
-                let env_mut = &mut *env_loader;
-                env_mut.map.put(b"NODE", bun_node_exe.as_bytes());
-                env_mut
-                    .map
-                    .put(b"npm_node_execpath", bun_node_exe.as_bytes());
-                env_mut.map.put(b"npm_execpath", optional_bun_self_path);
+            if force_using_bun {
+                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+            } else {
+                env_loader.map.put(b"NODE", bun_node_exe);
+                env_loader.map.put(b"npm_node_execpath", bun_node_exe);
+                env_loader.map.put(b"npm_execpath", optional_bun_self_path);
             }
-
-            needs_to_force_bun = false;
         }
-        let _ = needs_to_force_bun;
 
         {
             if !package_json_dir.is_empty() {

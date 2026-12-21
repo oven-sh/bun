@@ -1100,7 +1100,23 @@ pub fn write_pre_quoted_string<
 where
     W: Write + ?Sized,
 {
-    write_pre_quoted_string_inner::<W, ENCODING>(text_in, writer, QUOTE_CHAR, ASCII_ONLY, JSON)
+    write_pre_quoted_string_inner::<W, ENCODING, false>(
+        text_in,
+        writer,
+        QUOTE_CHAR,
+        ASCII_ONLY,
+        JSON,
+        NotUtf8::Replace,
+    )
+}
+
+/// What becomes of bytes that are not UTF-8.
+#[derive(Clone, Copy)]
+pub enum NotUtf8 {
+    /// One U+FFFD for as many bytes as `TextDecoder` takes.
+    Replace,
+    /// For a file of the user's that is written back.
+    Keep,
 }
 
 /// `quote_char` / `ascii_only` / `json` are runtime args (were `const`): the
@@ -1109,12 +1125,13 @@ where
 /// `ENCODING` stays `const` — it changes the code-unit indexing structure of the
 /// loop, so a per-encoding copy is genuinely different code.
 #[inline(never)]
-pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding>(
+pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding, const INLINE_SCRIPT: bool>(
     text_in: &[u8],
     writer: &mut W,
     quote_char: u8,
     ascii_only: bool,
     json: bool,
+    not_utf8: NotUtf8,
 ) -> crate::Result<()>
 where
     W: Write + ?Sized,
@@ -1162,7 +1179,18 @@ where
                     4 => [text[i], text[i + 1], text[i + 2], text[i + 3]],
                     _ => unreachable!(),
                 };
-                strings::decode_wtf8_rune_t::<i32>(bytes, width, 0)
+                let c = strings::decode_wtf8_rune_t::<i32>(bytes, width, -1);
+                if c < 0 || (c > 0x7F && width == 1) {
+                    let len = usize::from(strings::utf8_codepoint_with_fffd(&text[i..]).len);
+                    writer.write_all(match not_utf8 {
+                        NotUtf8::Keep => &text[i..i + len],
+                        NotUtf8::Replace if ascii_only => b"\\uFFFD",
+                        NotUtf8::Replace => "\u{FFFD}".as_bytes(),
+                    })?;
+                    i += len;
+                    continue;
+                }
+                c
             }
             Encoding::Ascii => {
                 debug_assert!(text[i] <= 0x7F);
@@ -1193,6 +1221,17 @@ where
                     }
                 }
                 Encoding::Utf16 if c < 0x80 => {
+                    // Avoid generating the sequence "</script" in JS code
+                    if INLINE_SCRIPT
+                        && c == i32::from(b'/')
+                        && i >= 1
+                        && code_unit_at!(i - 1) == i32::from(b'<')
+                        && i + 6 < n
+                        && (0..6)
+                            .all(|j| code_unit_at!(i + 1 + j) | 0x20 == i32::from(b"script"[j]))
+                    {
+                        writer.write_all(b"\\")?;
+                    }
                     writer.write_all(&[c as u8])?;
                     i += 1;
                 }
@@ -1323,7 +1362,14 @@ pub fn quote_for_json(
     // source. The writer still grows on demand if this under-shoots.
     bytes.grow_if_needed(text.len() + (text.len() >> 3) + 8)?;
     bytes.append_char(b'"');
-    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(text, bytes, b'"', ascii_only, true)?;
+    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }, false>(
+        text,
+        bytes,
+        b'"',
+        ascii_only,
+        true,
+        NotUtf8::Replace,
+    )?;
     bytes.append_char(b'"');
     Ok(())
 }
@@ -1333,8 +1379,13 @@ pub fn write_json_string<W: Write + ?Sized, const ENCODING: Encoding>(
     writer: &mut W,
 ) -> crate::Result<()> {
     writer.write_all(b"\"")?;
-    write_pre_quoted_string_inner::<_, ENCODING>(
-        input, writer, b'"', /* ascii_only */ false, /* json */ true,
+    write_pre_quoted_string_inner::<_, ENCODING, false>(
+        input,
+        writer,
+        b'"',
+        /* ascii_only */ false,
+        /* json */ true,
+        NotUtf8::Replace,
     )?;
     writer.write_all(b"\"")?;
     Ok(())
@@ -1391,6 +1442,7 @@ pub struct Options<'a> {
     pub bundling: bool,
     pub to_commonjs_ref: Ref,
     pub to_esm_ref: Ref,
+    pub import_once_ref: Ref,
     /// `__preload`: when set, an `import()` of a chunk is printed as `(__preload(chunkId), import(path))`.
     pub module_preload_ref: Ref,
     pub require_ref: Option<Ref>,
@@ -1493,6 +1545,7 @@ impl<'a> Default for Options<'a> {
             bundling: false,
             to_commonjs_ref: Ref::NONE,
             to_esm_ref: Ref::NONE,
+            import_once_ref: Ref::NONE,
             module_preload_ref: Ref::NONE,
             require_ref: None,
             import_meta_ref: Ref::NONE,
@@ -2705,11 +2758,25 @@ pub(crate) mod __gated_printer {
             self.print_newline();
             self.indent();
 
-            for item in slice_of(class.properties).iter() {
+            let properties = slice_of(class.properties);
+            let mut moved_method = None;
+            for (i, item) in properties.iter().enumerate() {
                 if let Some(name) =
                     name_to_keep.take_if(|_| keep_names::is_static_initializer(item))
                 {
+                    // Unlike in esbuild, the first method goes ahead of the name block. Code that reads a
+                    // constructor's parameters from `toString()` takes the first "(" in the class.
+                    moved_method = keep_names::method_to_move_before(properties, i);
+                    if let Some(method) = moved_method {
+                        self.print_semicolon_if_needed();
+                        self.print_indent();
+                        self.print_property(&properties[method]);
+                        self.print_newline();
+                    }
                     self.print_class_name_block(class, name);
+                }
+                if moved_method == Some(i) {
+                    continue;
                 }
                 self.print_semicolon_if_needed();
                 self.print_indent();
@@ -2871,41 +2938,45 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_string_characters_utf8(&mut self, mut text: &[u8], quote: u8) {
+            // esbuild has only UTF-16. The loop for UTF-8 skips plain text with SIMD, and does not stop at a "/".
             while self.options.inline_script
                 && let Some(slash) = strings::index_of_closing_tag(text, b"/script")
                 && let Some((before, after)) = text.split_at_checked(slash)
             {
-                self.print_unquoted::<{ Encoding::Utf8 }>(before, quote);
+                self.print_unquoted::<{ Encoding::Utf8 }, false>(before, quote);
                 self.print(b"\\");
                 text = after;
             }
-            self.print_unquoted::<{ Encoding::Utf8 }>(text, quote);
+            self.print_unquoted::<{ Encoding::Utf8 }, false>(text, quote);
         }
 
-        pub(crate) fn print_string_characters_utf16(&mut self, mut text: &[u16], quote: u8) {
-            while self.options.inline_script
-                && let Some(tag) = (0..text.len())
-                    .filter(|&i| text[i] == u16::from(b'<'))
-                    .find(|&i| strings::has_prefix_case_insensitive_t(&text[i..], b"</script"))
-                && let Some((before, after)) = text.split_at_checked(tag + 1)
-            {
-                self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(before), quote);
-                self.print(b"\\");
-                text = after;
+        pub(crate) fn print_string_characters_utf16(&mut self, text: &[u16], quote: u8) {
+            let text = bun_core::slice_as_bytes(text);
+            if self.options.inline_script {
+                self.print_unquoted::<{ Encoding::Utf16 }, true>(text, quote);
+            } else {
+                self.print_unquoted::<{ Encoding::Utf16 }, false>(text, quote);
             }
-            self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(text), quote);
         }
 
         #[inline]
-        fn print_unquoted<const ENCODING: Encoding>(&mut self, text: &[u8], quote: u8) {
+        fn print_unquoted<const ENCODING: Encoding, const INLINE_SCRIPT: bool>(
+            &mut self,
+            text: &[u8],
+            quote: u8,
+        ) {
             debug_assert!(matches!(quote, b'\'' | b'"' | b'`'));
             let mut writer = self.writer.std_writer();
-            let _ = write_pre_quoted_string_inner::<_, ENCODING>(
+            let _ = write_pre_quoted_string_inner::<_, ENCODING, INLINE_SCRIPT>(
                 text,
                 &mut writer,
                 quote,
                 self.dialect == Dialect::BunJs,
                 self.dialect == Dialect::Json,
+                match self.dialect {
+                    Dialect::Json => NotUtf8::Keep,
+                    _ => NotUtf8::Replace,
+                },
             );
         }
 
@@ -3116,8 +3187,15 @@ pub(crate) mod __gated_printer {
                     // Call the wrapper
                     if meta.wrapper_ref.is_valid() {
                         self.print_space_before_identifier();
-                        self.print_symbol(meta.wrapper_ref);
-                        self.print(b"()");
+                        if (record.flags).contains(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS) {
+                            self.print_symbol(self.options.import_once_ref);
+                            self.print(b"(");
+                            self.print_symbol(meta.wrapper_ref);
+                            self.print(b")");
+                        } else {
+                            self.print_symbol(meta.wrapper_ref);
+                            self.print(b"()");
+                        }
 
                         if meta.exports_ref.is_valid() {
                             self.print(b",");
@@ -3231,6 +3309,27 @@ pub(crate) mod __gated_printer {
                     self.print(b"(");
                 }
 
+                // The chunk's `default` is the namespace object, which a call on a cycle can come too early for.
+                let wrap_with_to_cjs = record
+                    .flags
+                    .contains(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
+                if wrap_with_to_cjs {
+                    // The renamer does not know about this parameter
+                    let is_taken = self.name_for_symbol(self.options.to_commonjs_ref) == b"m";
+                    let param = if is_taken { b"n" } else { b"m" };
+                    self.print(b"((");
+                    self.print(param);
+                    self.print(b")=>");
+                    self.print(param);
+                    self.print(b".default?");
+                    self.print_symbol(self.options.to_commonjs_ref);
+                    self.print(b"(");
+                    self.print(param);
+                    self.print(b".default):");
+                    self.print(param);
+                    self.print(b")(");
+                }
+
                 if record
                     .flags
                     .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE)
@@ -3261,6 +3360,9 @@ pub(crate) mod __gated_printer {
                     .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT)
                 {
                     self.print(b".default");
+                }
+                if wrap_with_to_cjs {
+                    self.print(b")");
                 }
 
                 if wrap_with_to_esm {
@@ -3315,6 +3417,10 @@ pub(crate) mod __gated_printer {
             }
 
             self.print(b")");
+
+            if (record.flags).contains(ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT) {
+                self.print(b".then((m)=>m.default)");
+            }
 
             // For CJS modules, unwrap the default export and convert to ESM
             if wrap_with_to_esm {
@@ -3712,7 +3818,7 @@ pub(crate) mod __gated_printer {
                         self.print(b".importMeta");
                     } else if self.options.import_meta_is_empty {
                         self.print(b"(");
-                        // In a cycle of imports, a function can run before the top of its file.
+                        // Not `var import_meta = {}`: in an import cycle this can run before the top of the file.
                         if self.options.import_meta_ref.is_valid() {
                             self.print_symbol(self.options.import_meta_ref);
                             self.print_space();
@@ -3963,7 +4069,10 @@ pub(crate) mod __gated_printer {
                         self.print(b"?.");
                     }
                     let args = e.args.slice();
-                    if self.generate_source_map && !self.node_mode_source.is_empty() {
+                    if !self.add_source_mapping_of_call(&target)
+                        && self.generate_source_map
+                        && !self.node_mode_source.is_empty()
+                    {
                         let after = args.first().map_or(e.close_paren_loc, |arg| arg.loc);
                         self.add_source_mapping_for_open_paren(expr.loc, after);
                     }
@@ -4267,6 +4376,10 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EIf(e) => {
+                    if expr.loc.is_empty() && self.try_to_print_dotted_type(e, level, flags) {
+                        return;
+                    }
+
                     let wrap = level.gte(Level::Conditional);
                     if wrap {
                         self.print(b"(");
@@ -5013,6 +5126,7 @@ pub(crate) mod __gated_printer {
                     self.must_drop_this(tag.kind, &callee),
                     ExprFlag::has_non_optional_chain_parent() | (flags & ExprFlag::IsNewTarget),
                 );
+                self.add_source_mapping_of_call(&callee);
             } else {
                 self.add_source_mapping(loc);
             }
@@ -5162,7 +5276,11 @@ pub(crate) mod __gated_printer {
         #[inline(never)]
         fn print_expr_comments(&mut self, comments: &[ExprComment<'_>]) {
             for &(_, text) in comments {
-                if text.starts_with(b"/*") && !strings::contains_char(text, b'\n') {
+                // Bun counts the columns of its own output in bytes, and a source map does not. esbuild always ends the line.
+                if text.starts_with(b"/*")
+                    && (self.dialect != Dialect::BunJs || text.is_ascii())
+                    && !strings::contains_char(text, b'\n')
+                {
                     self.print(&*self.escape_comment(text));
                     self.print_space();
                 } else {
@@ -5189,11 +5307,21 @@ pub(crate) mod __gated_printer {
         fn is_in_first_word_of_returned_value(&self) -> bool {
             let text = self.writer.slice();
             !self.options.minify_whitespace
-                && (text
-                    .iter()
-                    .rposition(|&it| it.is_ascii_whitespace() || it == b')'))
-                .and_then(|end| text.get(..=end))
-                .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
+                && strings::last_index_of_any(text, b" \t\n\x0C\r)")
+                    .and_then(|end| text.get(..=end))
+                    .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
+        }
+
+        /// The frame that calls an immediately called function gets this position. The mapping in front of it is inside the function.
+        /// Returns whether `target` is such a function.
+        fn add_source_mapping_of_call(&mut self, target: &Expr) -> bool {
+            if matches!(target.data, ExprData::EFunction(_) | ExprData::EArrow(_))
+                && let Some(loc) = self.options.trivia.loc_of_call(target.loc)
+            {
+                self.add_source_mapping(loc);
+                return true;
+            }
+            false
         }
 
         /// The target of a call, or the tag of a template.
@@ -5439,6 +5567,18 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// Node.js names a stack frame after the mapping that covers the start of its method.
+        /// esbuild maps a modifier to `property.Loc`, which `G::Property` does not have.
+        #[inline]
+        fn end_name_before_modifier(&mut self, item: &G::Property) {
+            if self.generate_source_map
+                && self.maps_every_token()
+                && item.flags.contains(js_ast::flags::Property::IsMethod)
+            {
+                self.source_map_builder.end_name(self.writer.slice());
+            }
+        }
+
         pub(crate) fn print_property(&mut self, item_in: &G::Property) {
             let mut item = *item_in;
             if self.dialect != Dialect::Json {
@@ -5469,11 +5609,13 @@ pub(crate) mod __gated_printer {
                 match item.kind {
                     G::PropertyKind::Get => {
                         self.print_space_before_identifier();
+                        self.end_name_before_modifier(&item);
                         self.print(b"get");
                         self.print_space();
                     }
                     G::PropertyKind::Set => {
                         self.print_space_before_identifier();
+                        self.end_name_before_modifier(&item);
                         self.print(b"set");
                         self.print_space();
                     }
@@ -5490,9 +5632,11 @@ pub(crate) mod __gated_printer {
                         if item.flags.contains(js_ast::flags::Property::IsMethod) {
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
                                 self.print_space_before_identifier();
+                                self.end_name_before_modifier(&item);
                                 self.print(b"async");
                             }
                             if func.func.flags.contains(G::FnFlags::IsGenerator) {
+                                self.end_name_before_modifier(&item);
                                 self.print(b"*");
                             }
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
@@ -5525,6 +5669,7 @@ pub(crate) mod __gated_printer {
             if self.dialect != Dialect::Json
                 && item.flags.contains(js_ast::flags::Property::IsComputed)
             {
+                self.end_name_before_modifier(&item);
                 self.print(b"[");
                 self.print_expr(key, Level::Comma, ExprFlag::none());
                 self.print(b"]");
@@ -7111,6 +7256,52 @@ pub(crate) mod __gated_printer {
                 .get(&import_ref)?
                 .get(name)?;
             Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
+        }
+
+        /// `typeof X === "undefined" || ... ? Object : X.a.b` in decorator metadata, where the linker looked into `X`.
+        #[cold]
+        fn try_to_print_dotted_type(
+            &mut self,
+            e: &E::If,
+            level: Level,
+            flags: ExprFlagSet,
+        ) -> bool {
+            let mut guard = e.test;
+            while let ExprData::EBinary(binary) = guard.data {
+                guard = binary.left;
+            }
+            let ExprData::EUnary(type_of) = guard.data else {
+                return false;
+            };
+            if !(type_of.flags).contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
+                || !self.has_import_member_bindings(type_of.value)
+            {
+                return false;
+            }
+
+            let key = js_ast::dotted_type::key(e.no);
+            let names_no_value = self.import_member_binding(type_of.value, &key).is_some();
+            if names_no_value {
+                self.print_expr(e.yes, level, flags);
+                return true;
+            }
+
+            // In an import cycle the export may not be initialized yet, and then `typeof` throws too.
+            debug_assert!(level.lt(Level::Conditional));
+            self.print_whitespacer(ws!(b"(() => { try { return "));
+            self.print_expr(e.no, Level::Lowest, ExprFlag::none());
+            self.print_whitespacer(ws!(b" } catch {} })() ?? "));
+            self.print_expr(e.yes, Level::NullishCoalescing, ExprFlag::none());
+            true
+        }
+
+        #[cold]
+        fn has_import_member_bindings(&self, target: Expr) -> bool {
+            (self
+                .options
+                .import_member_bindings
+                .zip(self.import_ref(target)))
+            .is_some_and(|(bindings, import_ref)| bindings.contains(&import_ref))
         }
 
         pub(crate) fn try_to_get_imported_enum_value(

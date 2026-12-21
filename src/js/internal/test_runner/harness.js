@@ -303,6 +303,8 @@ function setupProcessState(root, globalOptions) {
 
 function lazyBootstrapRoot() {
   if (!globalRoot) {
+    // Throws ERR_FEATURE_REMOVED in an executable that was trimmed of `test`.
+    $bindgen("jest.bind.ts", "fileGeneration")();
     // This is where the test runner is bootstrapped when node:test is used
     // without the --test flag or the run() API.
     const entryFile = process.argv?.[1];

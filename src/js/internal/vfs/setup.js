@@ -626,8 +626,16 @@ function loadFromCopy(bytes, load) {
       "A library in a virtual file system can't be loaded under setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set, because the caller could change the copy",
     );
   }
+  // On Windows a new folder inherits the access list of its parent.
+  const parent =
+    process.platform === "win32"
+      ? $bindgen("node_options_binding.bind.ts", "privateTempFolder")()
+      : require("node:os").tmpdir();
+  if (!parent) {
+    throw $ERR_DLOPEN_FAILED("A library in a virtual file system needs a temporary folder that belongs to this user");
+  }
   const fs = require("node:fs");
-  const directory = fs.mkdtempSync(join(require("node:os").tmpdir(), "bun-vfs-"));
+  const directory = fs.mkdtempSync(join(parent, "bun-vfs-"));
   const remove = () => {
     try {
       fs.rmSync(directory, { recursive: true, force: true });

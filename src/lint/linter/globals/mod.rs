@@ -571,8 +571,7 @@ impl<'a> File<'a> {
             };
             let is_separated = separator > 0 && at - separator >= floor;
             if is_separated
-                && (after.is_empty()
-                    || matches!(after[0], b',' | b':')
+                && (matches!(after.first(), None | Some(b',' | b':'))
                     || strings::js_whitespace_len(after) > 0)
             {
                 let start = comment.start + 2 + at as u32;

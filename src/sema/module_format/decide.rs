@@ -121,8 +121,12 @@ fn find_variable_uses(
             CommonJsVariable::Module => {
                 if let Some(comparison) = find_main_module_comparison(hir, bound, ident) {
                     uses.uses_require_or_path |= !decisions.is_dead_expr(comparison);
-                } else if is_live && scan.module_require_objects.binary_search(&ident).is_err() {
-                    uses.evidence |= CommonJsEvidence::MODULE;
+                } else if is_live {
+                    // A call of `module.require` counts as a call of `require`.
+                    match scan.module_require_objects.binary_search(&ident) {
+                        Ok(_) => uses.uses_require_or_path = true,
+                        Err(_) => uses.evidence |= CommonJsEvidence::MODULE,
+                    }
                 }
             }
             CommonJsVariable::Exports => {
@@ -367,6 +371,7 @@ fn has_with_statement(hir: &File<'_>, bound: &Bound<'_>) -> bool {
     hir.stmts.iter().enumerate().any(|(index, statement)| {
         matches!(statement.kind, StmtKind::With { .. })
             && bound.parent_of_stmt(StmtId(index as u32)) != Parent::None
+            && !hir.is_in_jsdoc(statement.start)
     })
 }
 

@@ -154,6 +154,18 @@ unsafe extern "C" fn highway_xxhash64_digest(state: *const XxHash64State) -> u64
     hash ^ (hash >> 32)
 }
 
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_xxhash64(input: *const u8, len: usize, seed: u64) -> u64 {
+    let mut state = core::mem::MaybeUninit::uninit();
+    // SAFETY: the first call writes the state that the other two read, and the caller passes a slice as a pointer and a length.
+    unsafe {
+        highway_xxhash64_reset(state.as_mut_ptr(), seed);
+        highway_xxhash64_update(state.as_mut_ptr(), input, len);
+        highway_xxhash64_digest(state.as_ptr())
+    }
+}
+
 // Weak linkage, so the real kernels win wherever they're linked.
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
@@ -439,15 +451,14 @@ unsafe extern "C" fn highway_memmem(
 ) -> *const u8 {
     // SAFETY: the caller passes two slices, each as a pointer and a length.
     let (hay, needle) = unsafe { (bytes(h, h_len), bytes(n, n_len)) };
-    if needle.is_empty() {
+    let (Some(&head), Some(&tail)) = (needle.first(), needle.last()) else {
         return h;
-    }
+    };
     if hay.len() < needle.len() {
         return core::ptr::null();
     }
     // Like the kernel, looks for positions where the needle's first and last bytes both match, 32 positions at a time.
     let last = hay.len() - needle.len();
-    let (head, tail) = (needle[0], needle[needle.len() - 1]);
     let (heads, tails) = (&hay[..=last], &hay[needle.len() - 1..]);
     let mut at = 0;
     while at <= last {

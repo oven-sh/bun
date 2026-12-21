@@ -4866,7 +4866,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works (512 chunk)", async () => {
+  it("works (512 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 512,
     });
@@ -4887,7 +4887,7 @@ describe("createReadStream", () => {
     });
   });
 
-  it.skip("works with larger highWaterMark (1024 chunk)", async () => {
+  it("works with larger highWaterMark (1024 chunk)", async () => {
     var stream = createReadStream(import.meta.dir + "/readLargeFileSync.txt", {
       highWaterMark: 1024,
     });
@@ -8516,7 +8516,7 @@ describe.concurrent.if(isPosix)("the data in a view without an ArrayBuffer outli
       fs.writeSync(fd, Buffer.alloc(512, 0x58));
       console.log(view.length, (await done).bytesRead, kept.filter(other => other.includes(0x58)).length);
     `;
-    expect(await run(script)).toEqual(prints("0 512 0"));
+    expect(await run(script)).toEqual(prints("32768 512 0"));
   });
 
   it.each(transfers)("in fs.write(), by %s", async (_, transfer) => {
@@ -8527,7 +8527,7 @@ describe.concurrent.if(isPosix)("the data in a view without an ArrayBuffer outli
       const [{ bytesWritten }, bytes] = await Promise.all([done, drain(size)]);
       console.log(view.length, bytesWritten === size, bytes.equals(Buffer.alloc(size, 0x41)), kept.length);
     `;
-    expect(await run(script)).toEqual(prints("0 true true 16"));
+    expect(await run(script)).toEqual(prints("1048576 true true 16"));
   });
 
   it.each(["writeFile", "appendFile"])("in fs.%s()", async name => {
@@ -8538,7 +8538,7 @@ describe.concurrent.if(isPosix)("the data in a view without an ArrayBuffer outli
       const [, bytes] = await Promise.all([done, drain(size)]);
       console.log(view.length, bytes.equals(Buffer.alloc(size, 0x41)), kept.length);
     `;
-    expect(await run(script)).toEqual(prints("0 true 16"));
+    expect(await run(script)).toEqual(prints("1048576 true 16"));
   });
 
   it("until the last of its jobs ends", async () => {
@@ -8554,19 +8554,19 @@ describe.concurrent.if(isPosix)("the data in a view without an ArrayBuffer outli
     expect(await run(script)).toEqual(prints("512 0"));
   });
 
-  it("and the new owner has it, and can keep it when the job has ended", async () => {
+  it("and the new owner has a copy", async () => {
     const script = `
       const view = new Uint8Array(32768), done = read(fd, view, 0, view.length, null);
       const moved = new Uint8Array(view.buffer.transfer());
       fs.writeSync(fd, "text");
       await done;
       const kept = others(32768);
-      console.log(view.length, Buffer.from(moved.subarray(0, 4)).toString(), moved.includes(0x53), kept.length);
+      console.log(view.length, Buffer.from(view.subarray(0, 4)).toString(), moved.some(Boolean), kept.length);
     `;
-    expect(await run(script)).toEqual(prints("0 text false 512"));
+    expect(await run(script)).toEqual(prints("32768 text false 512"));
   });
 
-  it("and is freed after that", async () => {
+  it("and a transfer after that frees it", async () => {
     // Without the free this grows by 1 GB.
     const script = `
       const zero = fs.openSync("/dev/zero", "r");
@@ -8575,6 +8575,7 @@ describe.concurrent.if(isPosix)("the data in a view without an ArrayBuffer outli
           const view = new Uint8Array(2 ** 22).fill(1), done = read(zero, view, 0, 1, 0);
           view.buffer.transfer(0);
           await done;
+          view.buffer.transfer(0);
         }
         return process.memoryUsage.rss() / 2 ** 20;
       }

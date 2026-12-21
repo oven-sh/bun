@@ -32,6 +32,7 @@ const {
   kNeedDrain,
   kProxyConfig,
   checkShouldUseProxy,
+  kError,
   kPerRequestCheckServerIdentity,
 } = require("internal/http");
 const {
@@ -80,7 +81,6 @@ function onCreateConnection(this: any, err, socket) {
 
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
-const kError = Symbol("kError");
 const kPath = Symbol("kPath");
 const kAuthority = Symbol("kAuthority");
 const kProxyRewrittenToAbsolute = Symbol("kProxyRewrittenToAbsolute");
@@ -1057,6 +1057,8 @@ function parserOnIncomingClient(res, shouldKeepAlive) {
 // client
 function responseKeepAlive(req) {
   const socket = req.socket;
+  // Its listeners still have to report the error and close the request.
+  if (socket.errored) return;
 
   $debug("AGENT socket keep-alive");
   if (req.timeoutCb) {

@@ -27,7 +27,7 @@ use crate::bindgen::{
 };
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::worker::{
-    EventLoopTimes, ThreadCpuUsage, WorkerHeapStatistics, js_Worker,
+    EventLoopTimes, ThreadCpuUsage, WorkerHeapStatistics, js_Worker as js,
 };
 use crate::js_object::Enumerable;
 use crate::process_env::SharedEnvStore;
@@ -450,43 +450,47 @@ impl Worker {
 
     // ── what the thread reports ──
 
+    /// The last argument is the async context that the `Worker` was made in.
     fn with_object(
         &self,
-        f: impl for<'a> FnOnce(&mut JsScope<'a>, Target<'a>) -> Completion,
+        f: impl for<'a> FnOnce(&mut JsScope<'a>, Target<'a>, Option<JsLocal<'a>>) -> Completion,
     ) -> Completion {
         let result = self.context.with_scope(|cx| match self.object(&cx.heap) {
-            Some(object) => f(cx, object.base()),
+            Some(object) => {
+                let stores = js::async_context(object, &cx.heap);
+                f(cx, object.base(), stores)
+            }
             None => Ok(()),
         });
         result.unwrap_or(Ok(()))
     }
 
     fn dispatch_open_event(&self) -> Completion {
-        self.with_object(|cx, target| {
+        self.with_object(|cx, target, stores| {
             let (heap, name) = (&cx.heap, EventName::Open);
             if !target.payload_guard().has_listeners(heap, name) {
                 return Ok(());
             }
             let event = Event::create(heap, name);
-            EventTarget::dispatch(target, cx, event)
+            cx.with_async_context(stores, |cx| EventTarget::dispatch(target, cx, event))
         })
     }
 
     fn dispatch_error_event(&self, report: ErrorReport) -> Completion {
-        self.with_object(|cx, target| {
+        self.with_object(|cx, target, stores| {
             let event = report.into_event(cx, self.kind)?;
-            EventTarget::dispatch(target, cx, event)
+            cx.with_async_context(stores, |cx| EventTarget::dispatch(target, cx, event))
         })
     }
 
     /// Whether or not it has been terminated.
     fn fail_without_script(&self, vm: &VirtualMachine, message: BunString) -> Completion {
         drop((vm.child_workers).with_mut(|it| it.fetch_swap_remove(&self.id)));
-        let result = self.with_object(|cx, target| {
+        let result = self.with_object(|cx, target, stores| {
             let message = string_or_empty(cx, message)?;
             let event = ErrorEvent::create(&cx.heap, message, JsLocal::NULL);
             event.payload_guard().make_cancelable();
-            EventTarget::fire(target, cx, event)
+            cx.with_async_context(stores, |cx| EventTarget::fire(target, cx, event))
         });
         self.this_value.downgrade();
         result
@@ -498,17 +502,17 @@ impl Worker {
             return Ok(false);
         };
         let mut has_more = false;
-        self.with_object(|cx, target| {
+        self.with_object(|cx, target, stores| {
             let (inbox, taken) = (&worker.mailbox.to_parent, &self.taken);
             let target = |_: &_| self.dispatches_events().then_some(target);
-            has_more = drain(cx, &self.context, inbox, taken, budget, &target)?;
+            has_more = drain(cx, &self.context, inbox, taken, budget, stores, &target)?;
             Ok(())
         })?;
         Ok(has_more)
     }
 
     fn dispatch_close_event(&self, exit_code: i32) -> Completion {
-        self.with_object(|cx, target| {
+        self.with_object(|cx, target, stores| {
             let heap = &cx.heap;
             if !(target.payload_guard()).has_listeners(heap, EventName::Close) {
                 return Ok(());
@@ -518,7 +522,7 @@ impl Worker {
                 _ => b"Worker exited abnormally",
             });
             let event = CloseEvent::create(heap, exit_code == 0, exit_code as u16, reason);
-            EventTarget::fire(target, cx, event)
+            cx.with_async_context(stores, |cx| EventTarget::fire(target, cx, event))
         })
     }
 
@@ -646,9 +650,12 @@ impl Worker {
         vm.event_loop().enqueue_task(Task::from_boxed(task));
         let is_wanted = !context.has_stopped_active_objects();
         let target = EventTarget::new(context, &OVERRIDES);
-        let this = js_Worker::create(heap, target, WorkerRef(worker));
+        let this = js::create(heap, target, WorkerRef(worker));
         this.set_js_ref_weak();
         (this.payload_guard().this_value).keep_object_if(|| is_wanted);
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(this, heap, stores);
+        }
         Ok(this)
     }
 
@@ -756,6 +763,9 @@ impl Worker {
         let this = structure.create(&cx.heap, (target, WorkerRef(worker)));
         this.set_js_ref_weak();
         (this.payload_guard().this_value).keep_object_if(|| has_thread);
+        if let Some(stores) = cx.heap.async_local_stores() {
+            js::set_async_context(this, &cx.heap, stores);
+        }
 
         if is_module_hooks_thread {
             return Ok(this);

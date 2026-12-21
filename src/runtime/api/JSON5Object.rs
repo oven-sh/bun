@@ -1,7 +1,6 @@
 use bun_collections::HashMap;
 use bun_core::StackCheck;
 use bun_core::String as BunString;
-use bun_js_parser::lexer;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, wtf};
 use bun_parsers::json5;
@@ -94,7 +93,8 @@ impl From<JsError> for StringifyError {
 
 type StringifyResult<T> = Result<T, StringifyError>;
 
-enum Space {
+/// `JSON.stringify`'s `space`.
+pub(super) enum Space {
     Minified,
     Number(u32),
     /// +1 WTF ref owned for the lifetime of the `Stringifier`.
@@ -102,7 +102,8 @@ enum Space {
 }
 
 impl Space {
-    fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
+    #[inline(always)]
+    pub(super) fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
         if let Some(num_f) = space.get_number() {
             // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).
@@ -319,11 +320,11 @@ impl Stringifier {
             if name.length() == 0 {
                 break 'is_identifier false;
             }
-            if !lexer::is_identifier_start(i32::from(name.char_at(0))) {
+            if !json5::identifier::is_identifier_start(u32::from(name.char_at(0))) {
                 break 'is_identifier false;
             }
             for i in 1..name.length() {
-                if !lexer::is_identifier_continue(i32::from(name.char_at(i))) {
+                if !json5::identifier::is_identifier_part(u32::from(name.char_at(i))) {
                     break 'is_identifier false;
                 }
             }

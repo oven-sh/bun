@@ -35,6 +35,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.ts_strip_active() {
                 p.ts_strip_check_grouping(left);
             }
+            p.lexer.record_end_of_type();
 
             // These tokens are not allowed to follow a cast expression. This isn't
             // an outright error because it may be on a new line, in which case it's
@@ -216,8 +217,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 let type_args_lo = p.lexer.start as u32;
+                let less_than = p.lexer.loc();
                 let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
                 p.ts_strip_blank_from(type_args_lo);
+                p.lexer.record_type_arguments(less_than);
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;
                 }
@@ -308,6 +311,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         p.lexer.next()?;
 
@@ -339,6 +343,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         let (parts, _tail_loc) = p.parse_template_parts(true)?;
         let tag = *left;
@@ -412,6 +417,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         p.note_call_of(left);
+        p.save_loc_of_called_function(left);
         let list_loc = p.parse_call_args()?;
         let loc = left.loc;
         let target = *left;

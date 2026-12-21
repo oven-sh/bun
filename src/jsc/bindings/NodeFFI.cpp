@@ -949,6 +949,7 @@ JSC_DEFINE_HOST_FUNCTION(constructDynamicLibrary, (JSGlobalObject * globalObject
         } else {
             pathToLoad = path;
             isEmbedded = resolveEmbeddedLibrary(pathToLoad);
+            RETURN_IF_EXCEPTION(scope, {});
         }
     }
 

@@ -456,6 +456,7 @@ extern "C" bool Bun__canLoadLibrary(const char*);
 extern "C" HMODULE Bun__LoadLibraryBunString(BunString*);
 #else
 extern "C" BunString Bun__describeUnusableTmpdir(const BunString*, bool isWritten);
+extern "C" bool Bun__loadLibrariesBesideAddon(const BunString* name, const BunString* writtenPath);
 #endif
 
 static std::unique_ptr<char[]> toFileURI(std::string_view path)
@@ -702,6 +703,12 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     // Keep the addon's name in crash reports until this call returns, because its init functions run after dlopen().
     std::unique_ptr<DlOpenAction> dlOpenAction { CrashHandler__beginDlOpenAction(utf8.legacyCStringPointer()) };
     Library library { dlopen(utf8.legacyCStringPointer(), RTLD_LAZY) };
+    if (!library && fromEmbedded) {
+        BunString name = Bun::toString(embeddedName);
+        BunString writtenPath = Bun::toString(filename);
+        if (Bun__loadLibrariesBesideAddon(&name, &writtenPath))
+            library.reset(dlopen(utf8.legacyCStringPointer(), RTLD_LAZY));
+    }
 #endif
 
     if (!library) {
@@ -1403,6 +1410,25 @@ static void loadSignalNumberToNamesMap()
     });
 }
 
+JSValue Process::asyncContextOfSignal(int signalNumber) const
+{
+    if (!m_asyncContextsOfSignals || static_cast<size_t>(signalNumber) >= signalCount) [[likely]]
+        return jsUndefined();
+    return (*m_asyncContextsOfSignals)[signalNumber].get();
+}
+
+void Process::setAsyncContextOfSignal(VM& vm, int signalNumber, JSValue asyncContext)
+{
+    if (static_cast<size_t>(signalNumber) >= signalCount || (!m_asyncContextsOfSignals && asyncContext.isUndefined()))
+        return;
+    if (!m_asyncContextsOfSignals) {
+        auto asyncContexts = std::make_unique<std::array<WriteBarrier<Unknown>, signalCount>>();
+        Locker locker { cellLock() };
+        m_asyncContextsOfSignals = WTF::move(asyncContexts);
+    }
+    (*m_asyncContextsOfSignals)[signalNumber].set(vm, this, asyncContext);
+}
+
 #if OS(WINDOWS)
 // Only a number in the queue of signals, which no name maps to.
 static constexpr int inspectorSignal = 30;
@@ -1455,6 +1481,7 @@ extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalOb
         return false;
     }
 
+    AsyncContextScope inContextOfFirstListener(globalObject, process->asyncContextOfSignal(signalNumber));
     JSValue asyncId = emitAsyncHooksEvent(globalObject, AsyncHooksEvent::SignalBefore, jsNumber(signalNumber));
     bool fired = false;
     for (const Identifier& eventName : eventNames) {
@@ -2108,6 +2135,9 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                     }
 #endif
                     if (signalsWithListeners->add(signalNumber).isNewEntry) {
+                        auto* globalObject = defaultGlobalObject(eventEmitter.scriptExecutionContext()->globalObject());
+                        JSValue asyncContext = Bun::asyncContextWithoutModuleGraphs(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0));
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, asyncContext);
                         Bun__ensureSignalHandler();
 #if !OS(WINDOWS)
                         installForwardSignalHandler(signalNumber);
@@ -2118,6 +2148,8 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                     }
                 } else {
                     if (listenerCount == 0 && signalsWithListeners->remove(signalNumber)) {
+                        auto* globalObject = defaultGlobalObject(eventEmitter.scriptExecutionContext()->globalObject());
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, jsUndefined());
                         // The watch-mode sticky signal keeps its OS handler installed; only the
                         // handler teardown is skipped. The set entry is still removed — it is the
                         // "has JS listeners" source of truth that e.g. self-kill flush consults.
@@ -5929,6 +5961,10 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         Locker locker { thisObject->cellLock() };
         for (auto& held : thisObject->m_heldChannelMessages)
             visitor.append(held.value);
+        if (thisObject->m_asyncContextsOfSignals) {
+            for (auto& asyncContext : *thisObject->m_asyncContextsOfSignals)
+                visitor.append(asyncContext);
+        }
     }
     visitor.append(thisObject->m_consoleWithStreams);
     visitor.append(thisObject->m_nodeConsoleMethods);

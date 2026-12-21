@@ -2422,7 +2422,7 @@ it.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer outli
     const others = Array.from({ length: 16 }, () => new Uint8Array(size).fill(0x53));
     writers.forEach(fd => fs.closeSync(fd));
     const output = zlib.gunzipSync(Buffer.concat(await gzip.toArray()));
-    console.log(view.length, others.length, output.equals(Buffer.alloc(size, 0x41)));
+    console.log(view.buffer.detached, others.length, output.equals(Buffer.alloc(size, 0x41)));
   `;
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", script],
@@ -2430,5 +2430,5 @@ it.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer outli
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 16 true\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false 16 true\n", stderr: "", exitCode: 0 });
 });

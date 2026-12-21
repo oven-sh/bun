@@ -128,8 +128,8 @@ impl Linker {
                                     dupe(relative_name),
                                 ),
                                 ImportPathFormat::Relative => {
-                                    let text = if relative_name.len() > 1
-                                        && !(relative_name[0] == SEP || relative_name[0] == b'.')
+                                    let text = if let [first, _, ..] = *relative_name
+                                        && !(first == SEP || first == b'.')
                                     {
                                         dupe(&strings::concat(&[b"./", relative_name]))
                                     } else {

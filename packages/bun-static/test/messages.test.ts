@@ -36,6 +36,14 @@ describe.concurrent.skipIf(!hasTier)("messages between threads", () => {
     expect(await run([`${directory}/main`])).toEqual(expected);
   });
 
+  test("do not make the engine collect for the long strings that it only shares", async () => {
+    using directory = tempDir("bun-static-messages", {});
+    await build("texts.js", `${directory}/main`);
+    const { stderr, exitCode } = await run([`${directory}/main`], { BUN_JSC_logGC: "1" });
+    expect(stderr.split("<posting>")[1]).not.toContain("Collection");
+    expect(exitCode).toBe(0);
+  });
+
   test.each(["rows.js", "data.js"])("cross in one piece in %s", async name => {
     using directory = tempDir("bun-static-messages", {});
     await build(name, `${directory}/main`);

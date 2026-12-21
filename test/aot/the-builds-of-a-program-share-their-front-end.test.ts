@@ -23,10 +23,12 @@ const programs = {
   "proofs-fail.ts": "// Flags: --aot-testing=UnderstateEffects:Summary/f0/Throws\nconsole.log(1);\n",
   "all-fail.ts": "// Flags: --aot-testing=ReverseFunctionSourceEntries\nconsole.log(() => 1, () => 2);\n",
   "is-refused.mjs": "console.log(;\n",
+  // Its forks end well and leave no file to rename.
+  "writes-nothing.mjs": "// Flags: --aot-testing=NoExecutable\nconsole.log(1);\n",
   // The bundler has threads of its own for a page.
   "page.mjs": `import page from "./index.html";\nconsole.log(typeof page);\n`,
   "index.html": "<!doctype html>\n",
-  "holds-what-changes.mjs": `import text from "./changes.txt";\nconsole.log(typeof text);\n`,
+  "holds-what-changes.mjs": `import text from "./changes.txt" with { type: "text" };\nconsole.log(typeof text);\n`,
   "takes-long.mjs": `import { inspect } from "node:util";\nconsole.log(inspect(1));\n`,
   "waits.mjs": "// Flags: --aot-testing=WaitInWalk\nconsole.log(1);\n",
 };
@@ -168,6 +170,16 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("a fork whose file can't be kept says so, and the first build goes on", async () => {
+    using folder = tempDir("shared-front-end", programs);
+    const { stderr, exitCode } = await run(build("./plain.mjs", "--aot-testing=NoExecutable"), String(folder), {
+      ...env,
+      BUN_AOT_FURTHER_BUILDS: further[0],
+    });
+    expect(linesOfForks(stderr)).toEqual(["[aot] further build 1", "[aot] further build 1 ended by errno 2"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("a fork that a signal ends is named, and the first build goes on", async () => {
     expect(await endWhileForkWaits((_, fork) => process.kill(fork, "SIGKILL"))).toEqual({
       forks: ["[aot] further build 1", "[aot] further build 1 ended by signal 9"],
@@ -188,7 +200,10 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
 
   test("run-parallel.ts judges each by itself, and builds one program in 64 apart too", async () => {
     using folder = tempDir("shared-front-end", programs);
-    const files = ["plain.mjs", "typed.ts", "proofs-fail.ts", "all-fail.ts", "is-refused.mjs", "page.mjs"];
+    const files = [
+      ...["plain.mjs", "typed.ts", "proofs-fail.ts", "all-fail.ts"],
+      ...["is-refused.mjs", "page.mjs", "writes-nothing.mjs"],
+    ];
     await using driver = drive(String(folder), files, 65, "--jobs=1");
     expect(await outcomeOf(driver, String(folder))).toEqual({
       ways: {
@@ -198,11 +213,12 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
         "all-fail.ts": ways("fail", "fail", "fail", "fail"),
         "is-refused.mjs": ways("fail", "fail", "fail", "fail"),
         "page.mjs": ways("pass", "no types to erase", "pass", "pass"),
+        "writes-nothing.mjs": ways("fail", "no types to erase", "fail", "fail"),
       },
       messages: expect.objectContaining({
         "proofs-fail.ts": "under --aot-harden=proof-checks: the build ended with exit code 1",
       }),
-      forks: "8 of 12 builds in forks of the first | 3 held against a build apart",
+      forks: "8 of 14 builds in forks of the first | 3 held against a build apart",
       exitCode: 1,
     });
   });
@@ -239,6 +255,7 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
     await using driver = drive(String(folder), ["waits.mjs"], 1, "--jobs=1", "--seconds-of-a-build=7");
     const outcome = outcomeOf(driver, String(folder));
     const { fork } = await forkInEngine(driver);
+    // A clock is what is tested. The bound below is a lower one, which a busy machine can't miss.
     await Bun.sleep(1500);
     process.kill(fork, "SIGKILL");
     process.kill((await forkInEngine(driver, fork)).fork, "SIGKILL");

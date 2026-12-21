@@ -68,7 +68,8 @@ use crate::session::{
 use crate::table::{Bases, ByNode, ByNodeIndirect, Frozen, RawWord};
 use crate::util::SharedSort;
 use crate::util::{
-    FxBuild, FxHashMap, FxHashSet, List, OrderedSet, ShardedMap, is_listed, out_of_bounds,
+    AppendVec, FxBuild, FxHashMap, FxHashSet, LONG_LIST, List, OrderedSet, ShardedMap, is_listed,
+    out_of_bounds,
 };
 use crate::verify::{ConfigLocation, Problem};
 use bstr::ByteSlice;
@@ -133,6 +134,8 @@ enum TransientCandidate<'s> {
     Known(TransientSymbol, Symbol<'s>),
     /// Some alias must be resolved first to decide if this one gets a symbol, and for which target.
     Unresolved(SymbolId),
+    /// `Unresolved`, for a named import, with its `export_equals_module_of_named_import`.
+    NamedImport(SymbolId, Sym),
 }
 
 fn add_transient_symbols<'s>(
@@ -176,6 +179,30 @@ fn each_module<'s>(
     let modules: Vec<Guarded<&mut ArenaBox<'s, ModuleWithTrees<'s>>>> =
         modules.iter_mut().flatten().map(Guarded::new).collect();
     host.parallel(modules.len(), &|at| work(at, &mut modules[at].lock()));
+}
+
+/// Returns what `add(item, list)` adds to `list` for each of `items`, in their order. For an `add` that takes about a
+/// microsecond, so a short list isn't worth waking threads for.
+fn collect_in_parallel<I: Sync, T: Send>(
+    host: &dyn Host,
+    items: &[I],
+    add: impl Fn(&I, &mut Vec<T>) + Sync,
+) -> Vec<T> {
+    const ITEMS_PER_TASK: usize = 128;
+    let chunks: Vec<&[I]> = items.chunks(ITEMS_PER_TASK).collect();
+    let lists: Vec<Guarded<Vec<T>>> = chunks.iter().map(|_| Guarded::new(Vec::new())).collect();
+    let collect = |task: usize| {
+        let mut list = Vec::new();
+        chunks[task].iter().for_each(|item| add(item, &mut list));
+        *lists[task].lock() = list;
+    };
+    match chunks.len() {
+        count @ ..=4 => (0..count).for_each(collect),
+        count => host.parallel(count, &collect),
+    }
+    let mut all = Vec::with_capacity(lists.iter().map(|list| list.lock().len()).sum());
+    lists.iter().for_each(|list| all.append(&mut list.lock()));
+    all
 }
 
 /// Like `Host::parallel` with one task per entry of `sizes`, but starts the largest tasks first so that none of them is left for the end.
@@ -224,7 +251,8 @@ enum Exposure {
     Open,
     /// Only files that import this module can refer to its declarations. Neither the module nor any file whose
     /// declarations can refer to it, directly or through other files, is a script or declares a global, an ambient module, a
-    /// module augmentation or a UMD global. A file that only loads its code at run time does not count.
+    /// module augmentation or a UMD global, or is one of `Files::checked_to_resolve_exports`. A file that only loads its code at
+    /// run time does not count.
     Closed,
 }
 
@@ -367,19 +395,6 @@ impl<'s> ModuleTrees<'s> {
             // SAFETY: only `Files::free_text` changes the vector, after it has ended this borrow.
             self.hir.text = Cow::Borrowed(unsafe { &*text });
             self.kept_text = Some(kept);
-        }
-    }
-}
-
-impl<'s> ModuleTrees<'s> {
-    pub(crate) fn empty_in(session: &'s Session) -> ModuleTrees<'s> {
-        let arena = session.arena();
-        ModuleTrees {
-            hir: hir::File::empty_in(arena),
-            bound: Bound::empty_in(arena),
-            transient_symbols: ArenaVec::new_in(arena),
-            kept_text: None,
-            late_links: Default::default(),
         }
     }
 }
@@ -778,6 +793,12 @@ impl Module<'_> {
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.exposure == Exposure::Closed
+    }
+
+    /// True if `Checker::exporting_modules` resolves its exports.
+    pub(crate) fn is_searched_for_exports(&self) -> bool {
+        // A leaf file doesn't export aliases. The task that checks it frees its HIR (`Files::free_tree`).
+        !self.is_leaf() && self.facts.has_module_syntax
     }
 
     fn expose(&mut self) {
@@ -1288,8 +1309,15 @@ impl<'s> ModuleSymbolLinks<'s> {
     }
 
     /// `resolved_exports` is what `visit` would return for the module: it has been to none of `visited` yet.
-    fn is_what_would_be_returned(&self, visit: &ExportsVisit<'s>) -> bool {
-        let is_new = |symbol: &Sym| !visit.visited_symbols.contains(symbol);
+    fn is_what_would_be_returned(&self, visit: &mut ExportsVisit<'s>) -> bool {
+        let are_both_long = self.visited.len().min(visit.visited_symbols.len()) >= LONG_LIST;
+        if are_both_long && visit.listed_symbols.is_empty() {
+            visit.listed_symbols.extend(&visit.visited_symbols);
+        }
+        let is_new = |symbol: &Sym| match visit.listed_symbols.is_empty() {
+            true => !visit.visited_symbols.contains(symbol),
+            false => !visit.listed_symbols.contains(symbol),
+        };
         !self.visited.is_empty()
             && self.unmerged_exports.is_empty()
             && self.visited.iter().all(is_new)
@@ -1379,10 +1407,8 @@ struct Resolution<'r> {
     mode: ResolutionMode,
     /// The file `parseTask.load` reads for `ResolvedFileName`: `getParseFileRedirect` of it, or else the file itself.
     path: &'r [u8],
-    /// `path`'s number from `prefetch_files`, or `NOT_NUMBERED`.
-    number: u32,
-    /// `shouldAddFile`, and there is a file to read.
-    should_add_file: bool,
+    /// `Some` if `shouldAddFile` and there is a file to read: `path`'s number from `prefetch_files`, or `NOT_NUMBERED`.
+    file_to_add: Option<u32>,
     /// `increaseDepth`
     increases_depth: bool,
     /// `packageId` of the task for `path`. `redirectedParseTask` has none.
@@ -1394,7 +1420,7 @@ struct Resolution<'r> {
     unsupported_extension: Option<UnsupportedExtension>,
 }
 
-/// `Resolution::number` of a path that `prefetch_files` didn't number. It numbers each distinct path it
+/// `KnownPath::number` of a path that `prefetch_files` didn't number. It numbers each distinct path it
 /// encounters, so equal numbers mean identical bytes. The loader threads compare paths anyway to
 /// find new files. The single thread that assigns file ids then only has to compare numbers.
 const NOT_NUMBERED: u32 = u32::MAX;
@@ -1415,6 +1441,8 @@ struct ModuleSummary<'s> {
     type_nodes: u32,
     edges: &'s [FileId],
     is_lib: bool,
+    /// `Bound::extent`, before `Files::bind_reached`.
+    extent: BindExtent,
     /// `edges`, followed by the files it imports.
     targets: Vec<FileId>,
     /// Sources of referenced projects that it imports, each with the declaration file that's read instead.
@@ -1431,6 +1459,12 @@ struct ModuleSummary<'s> {
     declares_globals: bool,
     /// All of that is `declare module "name"` in a module.
     only_augments_modules: bool,
+    /// It has an `export =`, or assigns to `exports`.
+    is_commonjs: bool,
+    /// It has an `export *`, or one of its exports is an alias.
+    exports_aliases: bool,
+    /// It has an `export default a.b` or an `export = a.b`.
+    exports_property: bool,
     /// How many of `targets` a declaration of it can refer to: all but the code that its import sites load. All of them in a
     /// file outside the types program, whose imports get their types from that code.
     targets_of_declarations: usize,
@@ -1650,7 +1684,7 @@ struct Loaded<'s, 'r> {
     imports: Vec<Resolution<'r>>,
     /// (path, is a lib, `increaseDepth`, `packageId`)
     references: Vec<(&'r [u8], bool, bool, Option<PackageId<'r>>)>,
-    /// `Resolution::number` for each of `references`. Empty if they aren't numbered.
+    /// `KnownPath::number` for each of `references`. Empty if they aren't numbered.
     reference_numbers: Vec<u32>,
     /// `SupplementalSourceFiles`: the files that a content mapper produced along with this one.
     supplemental: Vec<&'r [u8]>,
@@ -1668,11 +1702,23 @@ struct Loaded<'s, 'r> {
 #[derive(Copy, Clone)]
 struct ToLoad<'r> {
     path: &'r [u8],
-    /// `Resolution::number`
+    /// `KnownPath::number`
     number: u32,
     is_lib: bool,
-    /// Index of its `PackageId` in `PrefetchState::slots`.
+    /// Index of its `PackageId` in `Prefetch::slots`.
     package: Option<u32>,
+}
+
+impl<'r> ToLoad<'r> {
+    /// A file that shares its parse with no copy.
+    fn unshared(path: &'r [u8], known: &KnownPath, is_lib: bool) -> ToLoad<'r> {
+        ToLoad {
+            path,
+            number: known.number,
+            is_lib,
+            package: None,
+        }
+    }
 }
 
 /// `Files::prefetch_files`'s state for all copies of one package file.
@@ -1738,10 +1784,38 @@ impl SharedStep {
     }
 }
 
-struct PrefetchState<'s, 'r> {
+/// What `Prefetch` knows about a path. Most imports lead to a file that's known, and take no lock.
+/// The flags are `Relaxed`: a stale `false` only costs work, because `read_next` decides again under the lock.
+struct KnownPath<'s, 'r> {
+    /// Unique among the paths of one `Prefetch`.
+    number: u32,
+    /// It has been put in `PrefetchState::unread`, or never will be. Only set under the lock of the state.
+    is_queued: AtomicBool,
+    /// A thread has begun to process the file.
+    is_begun: AtomicBool,
+    /// A file that's loaded so far refers to it.
+    is_referred_to: AtomicBool,
+    /// From when the file is loaded until it's taken.
+    loaded: Guarded<Option<Box<Loaded<'s, 'r>>>>,
+}
+
+impl KnownPath<'_, '_> {
+    fn new(number: u32) -> Self {
+        KnownPath {
+            number,
+            is_queued: AtomicBool::new(false),
+            is_begun: AtomicBool::new(false),
+            is_referred_to: AtomicBool::new(false),
+            loaded: Guarded::new(None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PrefetchState<'r> {
     shared_steps: Vec<Arc<SharedStep>>,
     to_resolve: Vec<Arc<NamesToResolve<'r>>>,
-    /// The files that no thread has begun to read, indexed by `Resolution::number`.
+    /// The files that no thread has begun to read, indexed by `KnownPath::number`.
     unread: Vec<Option<ToLoad<'r>>>,
     /// Number of files in `unread`.
     unread_count: usize,
@@ -1751,6 +1825,9 @@ struct PrefetchState<'s, 'r> {
     /// read in about that order, so that the walk keeps up with the threads that load. So a file is added again
     /// whenever another file refers to it, and the list also has numbers of files that are no longer in `unread`.
     to_read: Vec<u32>,
+    /// Like `to_read`, for the libraries, which are read before any other file. The longest takes as long to load as the
+    /// rest of a small program does on the other threads.
+    libs_to_read: Vec<u32>,
     /// Files that have been read, with their text. The text is `None` if the run already has the
     /// file (see `Run::has`). The last one is processed first.
     ready: Vec<(ToLoad<'r>, Option<Cow<'static, [u8]>>)>,
@@ -1758,16 +1835,12 @@ struct PrefetchState<'s, 'r> {
     awaited: Option<u32>,
     /// The index of that file in `ready`, if it's there. It's processed before the last one.
     awaited_in_ready: Option<usize>,
-    /// Maps each path to its `Resolution::number`: 0, 1, .. in the order the paths are first seen.
-    seen: FxHashMap<&'r [u8], u32>,
-    /// By that number: a file that's loaded so far refers to it. It ends with the last `true`.
-    is_referred_to: Vec<bool>,
-    /// Number of files taken from `unread` that aren't in `done` yet.
+    /// Once the `awaited` file is loaded: how many files have been loaded since.
+    loaded_since_awaited: Option<usize>,
+    /// Number of files taken from `unread` that aren't loaded yet.
     in_progress: usize,
-    done: FxHashMap<&'r [u8], Box<Loaded<'s, 'r>>>,
-    /// Maps `PackageId.String` to an index in `slots`.
-    by_package_id: FxHashMap<Vec<u8>, u32>,
-    slots: Vec<Option<ParseSlot<'s, 'r>>>,
+    /// Number of threads that wait for `Prefetch::has_work`.
+    idle: usize,
     /// Files read during the code walk, with their stamp from just before the read.
     read_early: Vec<(ToLoad<'r>, FileStamp)>,
     /// Those of `read_early` that have changed since.
@@ -1779,54 +1852,56 @@ struct PrefetchState<'s, 'r> {
     expects_seeds: bool,
 }
 
-impl<'r> PrefetchState<'_, 'r> {
+impl<'r> PrefetchState<'r> {
     /// True if there's nothing more to load and no thread is loading. Once true it stays true, because only a thread
     /// that's loading a file can find more files.
     fn is_done(&self) -> bool {
         self.in_progress == 0 && self.unread_count == 0 && !self.expects_seeds
     }
 
-    /// Returns the number of the file at `path`. It's read before every other file in `unread`, unless a thread has
-    /// already begun to read it. `shared_as`: the package file whose copies it shares a parse with.
-    fn read_next(&mut self, path: &'r [u8], is_lib: bool, shared_as: Option<PackageId<'r>>) -> u32 {
-        let next = self.unread.len() as u32;
-        let number = *self.seen.entry(path).or_insert(next);
-        if number == next {
-            let package = shared_as.map(|id| {
-                let new = self.slots.len() as u32;
-                let slot = *self.by_package_id.entry(id.to_bytes()).or_insert(new);
-                if slot == new {
-                    self.slots.push(None);
-                }
-                slot
-            });
-            self.unread.push(Some(ToLoad {
-                path,
-                number,
-                is_lib,
-                package,
-            }));
-            self.unread_count += 1;
+    /// `file` is read before every other file in `unread` but the libraries, unless a thread has already begun to read
+    /// it. Returns true if it's new. Otherwise it stays as it was first given.
+    fn read_next(&mut self, file: ToLoad<'r>, known: &KnownPath) -> bool {
+        self.put_on_top(file);
+        if known.is_queued.load(Ordering::Relaxed) {
+            return false;
         }
-        if self.unread[number as usize].is_some() {
-            self.to_read.push(number);
-        }
-        number
+        known.is_queued.store(true, Ordering::Relaxed);
+        let at = file.number as usize;
+        self.unread.resize(self.unread.len().max(at + 1), None);
+        self.unread[at] = Some(file);
+        self.unread_count += 1;
+        true
     }
 
-    /// Call when `Prefetch::take` begins to wait for the file at `path`. The walk can't go on without it, so it's
-    /// loaded next.
-    fn await_file(&mut self, path: &[u8]) {
-        self.awaited = self.seen.get(path).copied();
-        self.awaited_in_ready = None;
-        let Some(number) = self.awaited else {
-            return;
-        };
-        if self.unread[number as usize].is_some() {
-            self.to_read.push(number);
-        } else {
-            self.awaited_in_ready = self.ready.iter().position(|it| it.0.number == number);
+    fn put_on_top(&mut self, file: ToLoad<'r>) {
+        match file.is_lib {
+            true => self.libs_to_read.push(file.number),
+            false => self.to_read.push(file.number),
         }
+    }
+
+    /// Call when `Prefetch::take` begins to wait for the file `number`. The walk can't go on without it, so it's
+    /// loaded next.
+    fn await_file(&mut self, number: u32) {
+        (self.awaited, self.loaded_since_awaited) = (Some(number), None);
+        self.to_read.push(number);
+        self.awaited_in_ready = self.ready.iter().position(|it| it.0.number == number);
+    }
+
+    /// Call when the file `number` is loaded. Returns true if it's time to wake `Prefetch::take`.
+    fn did_load(&mut self, number: u32) -> bool {
+        /// The walk is much faster than the load. Woken for every file, it would interrupt a loading thread as often.
+        const FILES_PER_WAKE: usize = 32;
+        self.in_progress -= 1;
+        if self.awaited == Some(number) {
+            self.loaded_since_awaited = Some(0);
+        }
+        let is_due = |count: &mut usize| {
+            *count += 1;
+            *count >= FILES_PER_WAKE.min(self.unread_count)
+        };
+        self.loaded_since_awaited.take_if(is_due).is_some() || self.is_done()
     }
 
     fn add_ready(&mut self, file: ToLoad<'r>, text: Option<Cow<'static, [u8]>>) {
@@ -1846,20 +1921,25 @@ impl<'r> PrefetchState<'_, 'r> {
 
     /// Removes and returns the file to read next.
     fn take_unread(&mut self) -> Option<ToLoad<'r>> {
-        while let Some(number) = self.to_read.pop() {
-            if let Some(file) = self.unread[number as usize].take() {
-                self.unread_count -= 1;
+        while let Some(number) = self.libs_to_read.pop().or_else(|| self.to_read.pop()) {
+            if let Some(file) = self.remove_unread(number) {
                 return Some(file);
             }
         }
         None
     }
 
-    /// Puts back a file that `take_unread` has returned and that's neither in `ready` nor in `done`.
+    fn remove_unread(&mut self, number: u32) -> Option<ToLoad<'r>> {
+        let file = self.unread.get_mut(number as usize)?.take()?;
+        self.unread_count -= 1;
+        Some(file)
+    }
+
+    /// Puts back a file that `take_unread` has returned and that's neither in `ready` nor loaded.
     fn read_again(&mut self, file: ToLoad<'r>) {
         self.unread[file.number as usize] = Some(file);
         self.unread_count += 1;
-        self.to_read.push(file.number);
+        self.put_on_top(file);
     }
 }
 
@@ -1869,7 +1949,15 @@ impl<'r> PrefetchState<'_, 'r> {
 /// That thread gets the same answers no matter when it asks. A loaded file stays until it's taken, and a file is only
 /// reported as not loaded once all files are loaded.
 struct Prefetch<'s, 'r> {
-    state: Guarded<PrefetchState<'s, 'r>>,
+    /// Boxed because it's written all the time, and the fields next to it are read all the time.
+    state: Box<Guarded<PrefetchState<'r>>>,
+    /// The paths given to `new`.
+    seeds: FxHashMap<&'r [u8], KnownPath<'s, 'r>>,
+    other_paths: ShardedMap<&'r [u8], KnownPath<'s, 'r>>,
+    next_number: AtomicU32,
+    /// Maps `PackageId.String` to an index in `slots`.
+    by_package_id: ShardedMap<Vec<u8>, u32>,
+    slots: AppendVec<Guarded<Option<ParseSlot<'s, 'r>>>>,
     /// Wakes the threads that process files, when a file is ready or all files are loaded.
     has_work: bun_threading::Condvar,
     /// Wakes the threads that only read. It's a separate condvar because they can't do anything
@@ -1884,36 +1972,43 @@ struct Prefetch<'s, 'r> {
 impl<'s, 'r> Prefetch<'s, 'r> {
     /// Each seed is (path, is a lib). The last one is read first.
     fn new(seeds: Vec<(&'r [u8], bool)>) -> Prefetch<'s, 'r> {
-        let mut state = PrefetchState {
-            shared_steps: Vec::new(),
-            to_resolve: Vec::new(),
-            seen: FxHashMap::default(),
-            is_referred_to: Vec::new(),
-            unread: Vec::new(),
-            unread_count: 0,
-            to_read: Vec::new(),
-            ready: Vec::new(),
-            awaited: None,
-            awaited_in_ready: None,
-            in_progress: 0,
-            done: FxHashMap::default(),
-            by_package_id: FxHashMap::default(),
-            slots: Vec::new(),
-            read_early: Vec::new(),
-            stale: Vec::new(),
-            skipped_early: Vec::new(),
-            is_paused: false,
-            expects_seeds: false,
-        };
+        let mut state = PrefetchState::default();
+        let mut known_seeds = FxHashMap::with_capacity_and_hasher(seeds.len(), FxBuild);
+        // With room for what they import. It isn't touched unless it's needed.
+        state.unread.reserve(2 * seeds.len());
         for (path, is_lib) in seeds {
-            state.read_next(path, is_lib, None);
+            let next = KnownPath::new(known_seeds.len() as u32);
+            let known = known_seeds.entry(path).or_insert(next);
+            state.read_next(ToLoad::unshared(path, known, is_lib), known);
         }
         Prefetch {
-            state: Guarded::new(state),
+            state: Box::new(Guarded::new(state)),
+            next_number: AtomicU32::new(known_seeds.len() as u32),
+            seeds: known_seeds,
+            other_paths: ShardedMap::default(),
+            by_package_id: ShardedMap::default(),
+            slots: AppendVec::new(),
             has_work: bun_threading::Condvar::new(),
             has_to_read: bun_threading::Condvar::new(),
             has_loaded: bun_threading::Condvar::new(),
         }
+    }
+
+    fn known(&self, path: &'r [u8]) -> &KnownPath<'s, 'r> {
+        let known = (self.seeds.get(path)).or_else(|| self.other_paths.get_ref(path));
+        known.unwrap_or_else(|| {
+            let number = self.next_number.fetch_add(1, Ordering::Relaxed);
+            self.other_paths.insert_ref(path, KnownPath::new(number))
+        })
+    }
+
+    /// `ToLoad::package`
+    fn slot_of(&self, id: PackageId) -> u32 {
+        let id = id.to_bytes();
+        if let Some(&slot) = self.by_package_id.get_ref(&id) {
+            return slot;
+        }
+        *(self.by_package_id).insert_ref(id, self.slots.push(Guarded::new(None)))
     }
 
     fn is_done(&self) -> bool {
@@ -1963,6 +2058,28 @@ impl<'s, 'r> Prefetch<'s, 'r> {
         assert!(!step.has_panicked.load(Ordering::Relaxed));
     }
 
+    /// Moves up the long files among those that would be read last. Otherwise the load can end with one thread parsing
+    /// megabytes. Call on one loading thread while the others load.
+    fn hurry_long_files(&self, host: &dyn Host) {
+        /// With fewer, the load is over before asking for the sizes pays off.
+        const MIN_FILES: usize = 4096;
+        const LONG: u64 = 128 << 10;
+        let last: Vec<ToLoad<'r>> = {
+            let unread = &self.state.lock().unread;
+            if unread.len() < MIN_FILES {
+                return;
+            }
+            let last = &unread[..unread.len() / 3];
+            last.iter().flatten().copied().collect()
+        };
+        for file in last {
+            if host.file_stamp(file.path).is_some_and(|it| it.size >= LONG) {
+                // `take_unread` skips it if it has been taken since.
+                self.state.lock().put_on_top(file);
+            }
+        }
+    }
+
     /// Adjacent paths are in the same directory.
     const FILES_READ_IN_A_RUN: usize = 16;
 
@@ -2004,7 +2121,7 @@ impl<'s, 'r> Prefetch<'s, 'r> {
         }
         state.is_paused = false;
         for file in &stale {
-            state.done.remove(file.path);
+            self.remove(file.path);
         }
         if !stale.is_empty() {
             let stale_paths: FxHashSet<&[u8]> = stale.iter().map(|file| file.path).collect();
@@ -2024,7 +2141,7 @@ impl<'s, 'r> Prefetch<'s, 'r> {
     /// Blocks until all files are loaded.
     fn wait(&self) {
         let mut state = self.state.lock();
-        state.awaited = None;
+        (state.awaited, state.loaded_since_awaited) = (None, None);
         while !state.is_done() {
             self.has_loaded.wait_guarded(&mut state);
         }
@@ -2032,47 +2149,39 @@ impl<'s, 'r> Prefetch<'s, 'r> {
 
     /// Blocks until the file at `path` is loaded, then removes and returns it. Returns `None` if
     /// `prefetch_files` doesn't load that file, or loaded it with a different `is_lib`.
-    fn take(&self, path: &[u8], is_lib: bool) -> Option<Box<Loaded<'s, 'r>>> {
-        let mut state = self.state.lock();
-        loop {
-            match state.done.remove_entry(path) {
-                Some((_, loaded)) if loaded.module.is_lib() == is_lib => return Some(loaded),
-                Some((path, loaded)) => {
-                    state.done.insert(path, loaded);
-                    return None;
-                }
-                None => {}
+    fn take(&self, path: &'r [u8], is_lib: bool) -> Option<Box<Loaded<'s, 'r>>> {
+        let known = self.known(path);
+        let is_loaded = || known.loaded.lock().is_some();
+        if !is_loaded() {
+            let mut state = self.state.lock();
+            while !is_loaded() && !state.is_done() {
+                state.await_file(known.number);
+                self.has_loaded.wait_guarded(&mut state);
             }
-            if state.is_done() {
-                return None;
-            }
-            state.await_file(path);
-            self.has_loaded.wait_guarded(&mut state);
         }
+        (known.loaded.lock()).take_if(|loaded| loaded.module.is_lib() == is_lib)
     }
 
     /// True if `take` would return the file. Call only after `wait`.
-    fn has(&self, path: &[u8], is_lib: bool) -> bool {
-        let state = self.state.lock();
-        let loaded = state.done.get(path);
-        loaded.is_some_and(|loaded| loaded.module.is_lib() == is_lib)
+    fn has(&self, path: &'r [u8], is_lib: bool) -> bool {
+        let loaded = self.known(path).loaded.lock();
+        (loaded.as_ref()).is_some_and(|loaded| loaded.module.is_lib() == is_lib)
     }
 
     /// Call only after `wait`.
     fn insert(&self, path: &'r [u8], loaded: Box<Loaded<'s, 'r>>) {
-        self.state.lock().done.insert(path, loaded);
+        *self.known(path).loaded.lock() = Some(loaded);
     }
 
     /// Call only after `wait`.
-    fn remove(&self, path: &[u8]) -> Option<Box<Loaded<'s, 'r>>> {
-        self.state.lock().done.remove(path)
+    fn remove(&self, path: &'r [u8]) -> Option<Box<Loaded<'s, 'r>>> {
+        self.known(path).loaded.lock().take()
     }
 
     /// Removes and returns the parse in `slot`, which is a `Loaded::parse`. Call only after `wait`, when no loader
     /// thread still has a clone of the `Arc`. A parse is a few thousand bytes, and this is the first time it's moved.
     fn take_parse(&self, slot: u32) -> Option<Parse<'s>> {
-        // All threads call this at the same time, so the parse is moved after the lock is released.
-        let parse_slot = self.state.lock().slots[slot as usize].take();
+        let parse_slot = self.slots.get(slot).lock().take();
         match parse_slot {
             Some(ParseSlot::Done { parse, .. }) => Arc::into_inner(parse),
             _ => None,
@@ -2158,18 +2267,20 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
         !names.is_empty()
     }
 
-    /// With `once`, returns true after reading or processing one batch, or after one wait.
-    fn load(&self, steps: LoadSteps, once: bool) -> bool {
+    /// Calls `then`. With `is_worth_it`, the other loading threads take parts of its long steps. That is more work in
+    /// total, so it only pays off if they would otherwise end up waiting for this thread.
+    fn with_helpers_if<R>(&self, is_worth_it: bool, then: &mut dyn FnMut() -> R) -> R {
         let threads = self.host.threads();
-        if threads < 2 {
-            return self.load_files(steps, once);
+        if threads < 2 || !is_worth_it {
+            return then();
         }
         let in_parallel: crate::util::InParallel<'_> =
             &|count, work| self.prefetch.in_parallel(count, work, threads);
-        crate::util::lend_helpers(in_parallel, || self.load_files(steps, once))
+        crate::util::lend_helpers(in_parallel, then)
     }
 
-    fn load_files(&self, steps: LoadSteps, once: bool) -> bool {
+    /// With `once`, returns true after reading or processing one batch, or after one wait.
+    fn load(&self, steps: LoadSteps, once: bool) -> bool {
         const RUN: usize = Prefetch::FILES_READ_IN_A_RUN;
         /// Contents that have been read occupy memory until they are processed.
         const AHEAD: usize = 256;
@@ -2193,11 +2304,270 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
             has_work,
             has_to_read,
             has_loaded,
+            slots,
+            ..
         } = prefetch;
         // A thread that only reads allocates nothing for the session, so it gets no arena.
         let mut arena = None;
         let mut state = shared.lock();
         let mut is_first = true;
+        // Such a thread processes each file right after it has read it, while the text is in its cache. The files that
+        // it has taken for that are neighbors, which use the same names and modules. The last one is next.
+        let keeps_what_it_reads = steps == LoadSteps::ReadAndProcess
+            && !once
+            && is_code_file.is_none()
+            && mapping.is_none();
+        const TAKEN: usize = 4;
+        let mut taken: SmallVec<[ToLoad<'r>; TAKEN]> = SmallVec::new();
+        let read = |file: ToLoad<'r>| {
+            let is_in_run = file.package.is_none() && run.is_some_and(|run| run.has(file.path));
+            match is_in_run {
+                true => None,
+                false => self.with_helpers_if(file.is_lib, &mut || {
+                    read_to_load(host, mapping, build.is_some(), file.path)
+                }),
+            }
+        };
+        let give_back = |state: &mut PrefetchState<'r>, taken: &mut SmallVec<_>| {
+            state.in_progress -= taken.len();
+            notify_for_work(has_work, taken.len(), host.threads());
+            taken.drain(..).for_each(|file| state.read_again(file));
+        };
+        // Returns the state, locked.
+        let mut parse_and_resolve = |file: ToLoad<'r>, text: Option<Cow<'static, [u8]>>| {
+            let ToLoad {
+                path,
+                is_lib,
+                package,
+                ..
+            } = file;
+            let mut slot = package.map(|slot| slots.get(slot).lock());
+            let parsed = match slot.as_deref_mut() {
+                None => None,
+                Some(Some(ParseSlot::InProgress(waiting))) => {
+                    waiting.push((file, text));
+                    drop(slot);
+                    return shared.lock();
+                }
+                Some(Some(ParseSlot::Done {
+                    parse,
+                    specifies_esm,
+                    path,
+                })) => Some((Arc::clone(parse), *specifies_esm, *path)),
+                Some(slot @ None) => {
+                    *slot = Some(ParseSlot::InProgress(Vec::new()));
+                    None
+                }
+            };
+            drop(slot);
+            let own = prefetch.known(path);
+            own.is_begun.store(true, Ordering::Relaxed);
+            let is_no_leaf =
+                options.parses_leaves_when_checked && own.is_referred_to.load(Ordering::Relaxed);
+            let arena = *arena.get_or_insert_with(|| session.arena());
+            let resolve_ahead = |names: &[(Atom, ResolutionMode, NameUse)]| {
+                const MANY: usize = 256;
+                if names.len() < MANY {
+                    return;
+                }
+                let job = Arc::new(NamesToResolve {
+                    path,
+                    names: names.iter().map(|it| (it.0, it.1)).collect(),
+                    next: AtomicUsize::new(0),
+                });
+                shared.lock().to_resolve.push(Arc::clone(&job));
+                has_work.notify_all();
+                while self.resolve_some(&job) {}
+                (shared.lock().to_resolve).retain(|it| !Arc::ptr_eq(it, &job));
+            };
+            let load_parsed = |specifies_esm: bool, parse: &Parse<'s>| {
+                let mut loaded = Files::load_parsed(
+                    arena,
+                    host,
+                    resolver,
+                    options,
+                    atoms,
+                    path,
+                    path,
+                    is_lib,
+                    specifies_esm,
+                    Err(parse),
+                    (build, None),
+                    &resolve_ahead,
+                );
+                loaded.parse = package;
+                loaded
+            };
+            let specifies_esm =
+                package.is_some() && Files::specifies_esm(resolver, options, path, is_lib);
+            let mut parsed_now = None;
+            let loaded = match (package, parsed) {
+                (Some(_), Some((parse, parsed_specifies_esm, parsed_path)))
+                    if parsed_specifies_esm == specifies_esm
+                            // A package file's text is always `Some`, because it has been read.
+                            && *parse.hir.text == *text.as_deref().unwrap_or_default()
+                            && get_base_file_name(parsed_path) == get_base_file_name(path) =>
+                {
+                    load_parsed(specifies_esm, &parse)
+                }
+                (Some(_), None) => {
+                    let text = text.unwrap_or_default();
+                    let parse = match run.filter(|run| run.has_file(host, path)) {
+                        Some(run) => {
+                            let key = ParseKey {
+                                options: options.for_parsing(),
+                                script_kind: host.script_kind(path),
+                                is_lib,
+                                specifies_esm,
+                                origin: host.origin(path),
+                                extent: TextExtent::Whole,
+                            };
+                            let parse = run.parse(host, path, key, Some(text));
+                            Parse {
+                                hir: parse.hir.share(arena),
+                                bound: parse.bound.share(arena),
+                                is_shared: true,
+                            }
+                        }
+                        None => {
+                            let (hir, bound) = Files::parse_and_bind(
+                                arena,
+                                host,
+                                options.for_parsing(),
+                                atoms,
+                                path,
+                                is_lib,
+                                specifies_esm,
+                                text,
+                                BindTime::Now,
+                            );
+                            Parse {
+                                hir,
+                                bound,
+                                is_shared: false,
+                            }
+                        }
+                    };
+                    let parse = Arc::new(parse);
+                    let loaded = load_parsed(specifies_esm, &parse);
+                    parsed_now = Some(ParseSlot::Done {
+                        parse,
+                        specifies_esm,
+                        path,
+                    });
+                    loaded
+                }
+                _ => Files::load_one(
+                    session,
+                    arena,
+                    run,
+                    host,
+                    resolver,
+                    options,
+                    atoms,
+                    mapping,
+                    path,
+                    is_lib,
+                    is_no_leaf,
+                    text,
+                    build,
+                    &resolve_ahead,
+                ),
+            };
+            let mut loaded = Box::new(loaded);
+            let mut found: SmallVec<[(ToLoad<'r>, &KnownPath); 8]> = SmallVec::new();
+            let mut refer_to = |path: &'r [u8], is_lib: bool, package_id: Option<PackageId>| {
+                let known = prefetch.known(path);
+                if !known.is_referred_to.load(Ordering::Relaxed) {
+                    known.is_referred_to.store(true, Ordering::Relaxed);
+                }
+                if !known.is_begun.load(Ordering::Relaxed) {
+                    let shared_as = package_id.filter(|_| {
+                        shares_parses
+                            && !known.is_queued.load(Ordering::Relaxed)
+                            && (build.is_none() || crate::resolve::is_declaration_file_name(path))
+                            && !options.is_content_mapped(path)
+                    });
+                    let file = ToLoad {
+                        path,
+                        number: known.number,
+                        is_lib,
+                        package: shared_as.map(|id| prefetch.slot_of(id)),
+                    };
+                    found.push((file, known));
+                }
+                known.number
+            };
+            // The sub tasks that don't depend on a file's depth in packages: all references, and these imports.
+            loaded.reference_numbers = (loaded.references.iter())
+                .map(|&(path, is_lib, _, package_id)| refer_to(path, is_lib, package_id))
+                .collect();
+            for it in &mut loaded.imports {
+                if let Some(number) = &mut it.file_to_add
+                    && it.unsupported_extension.is_none()
+                    && !(is_javascript_file(host, it.path)
+                        && strings::contains(it.path, b"/node_modules/"))
+                {
+                    *number = refer_to(it.path, false, it.package_id);
+                }
+            }
+            for &path in &loaded.supplemental {
+                let known = prefetch.known(path);
+                found.push((ToLoad::unshared(path, known, false), known));
+            }
+            *own.loaded.lock() = Some(loaded);
+            let finish = |(slot, done)| slots.get(slot).lock().replace(done);
+            let waiting = match package.zip(parsed_now).and_then(finish) {
+                Some(ParseSlot::InProgress(waiting)) => waiting,
+                _ => Vec::new(),
+            };
+            let mut state = shared.lock();
+            let mut found_to_read = 0usize;
+            for (file, known) in found {
+                found_to_read += usize::from(state.read_next(file, known));
+            }
+            let runs_to_read = match reads {
+                true if keeps_what_it_reads => found_to_read,
+                true => found_to_read.div_ceil(RUN),
+                false => 0,
+            };
+            // This thread goes on with one of them, unless it returns now.
+            let for_others = (runs_to_read + waiting.len()).saturating_sub(usize::from(!once));
+            for (file, text) in waiting {
+                state.add_ready(file, text);
+            }
+            let wakes_walk = state.did_load(file.number);
+            if found_to_read > 0 || state.in_progress == 0 {
+                has_to_read.notify_all();
+            }
+            let to_wake = match state.is_done() {
+                true => usize::MAX,
+                false => for_others.min(state.idle),
+            };
+            if !wakes_walk && to_wake == 0 {
+                return state;
+            }
+            // These are system calls, which no other thread should wait for.
+            drop(state);
+            if wakes_walk {
+                has_loaded.notify_all();
+            }
+            notify_for_work(has_work, to_wake, host.threads());
+            shared.lock()
+        };
+        // `backlog`: how many files wait for a thread.
+        let mut process =
+            |file: ToLoad<'r>, mut text: Option<Cow<'static, [u8]>>, backlog: usize| {
+                /// How much text a waiting file brings along, with all that it imports.
+                const BYTES_PER_WAITING_FILE: usize = 256 << 10;
+                /// A file of this length can take as long as the rest of a program, however many files that has.
+                const VERY_LONG: usize = 3 << 19;
+                let per_thread = backlog * BYTES_PER_WAITING_FILE / host.threads().max(1);
+                let is_last_to_end = text
+                    .as_ref()
+                    .is_none_or(|it| it.len() >= per_thread.min(VERY_LONG));
+                self.with_helpers_if(is_last_to_end, &mut || parse_and_resolve(file, text.take()))
+            };
         loop {
             if once && !std::mem::replace(&mut is_first, false) {
                 return true;
@@ -2214,7 +2584,37 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                 if !is_any_left {
                     state.to_resolve.retain(|it| !Arc::ptr_eq(it, &job));
                 }
-            } else if reads && state.unread_count != 0 && state.ready.len() <= AHEAD {
+            } else if keeps_what_it_reads
+                && state.ready.is_empty()
+                && state.unread_count + taken.len() != 0
+            {
+                /// Other files don't wait for a file of this length.
+                const LONG: usize = 64 << 10;
+                if taken.is_empty() {
+                    let count = match state.libs_to_read.is_empty() {
+                        true => (state.unread_count / (4 * host.threads())).clamp(1, TAKEN),
+                        false => 1,
+                    };
+                    taken.extend((0..count).map_while(|_| state.take_unread()));
+                    taken.reverse();
+                    state.in_progress += taken.len();
+                }
+                let file = taken.pop().expect("`unread_count` isn't 0");
+                if state.unread_count == 0 {
+                    give_back(&mut state, &mut taken);
+                }
+                let backlog = state.unread_count;
+                drop(state);
+                let text = read(file);
+                if !taken.is_empty() && text.as_ref().is_some_and(|text| text.len() >= LONG) {
+                    give_back(&mut shared.lock(), &mut taken);
+                }
+                state = process(file, text, backlog);
+            } else if reads
+                && !keeps_what_it_reads
+                && state.unread_count != 0
+                && state.ready.len() <= AHEAD
+            {
                 let mut some: SmallVec<[ToLoad<'r>; RUN]> = SmallVec::new();
                 // This thread waits for the mapper of a mapped file. So it reads that file last, and other threads
                 // read what's behind it, so that a mapper gets many requests to work on.
@@ -2257,7 +2657,9 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                             continue;
                         };
                         let extent = extent_to_read(host, build.is_some(), file.path);
-                        let text = read_types_file(host, extent, file.path);
+                        let text = self.with_helpers_if(file.is_lib, &mut || {
+                            read_types_file(host, extent, file.path)
+                        });
                         let mut state = shared.lock();
                         state.read_early.push((file, stamp));
                         state.add_ready(file, Some(text));
@@ -2265,12 +2667,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                         has_work.notify_one();
                         continue;
                     }
-                    let is_in_run =
-                        file.package.is_none() && run.is_some_and(|run| run.has(file.path));
-                    let text = match is_in_run {
-                        true => None,
-                        false => read_to_load(host, mapping, build.is_some(), file.path),
-                    };
+                    let text = read(file);
                     shared.lock().add_ready(file, text);
                     has_work.notify_one();
                 }
@@ -2282,217 +2679,9 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                 if state.ready.len() == AHEAD {
                     has_to_read.notify_all();
                 }
-                let ToLoad {
-                    path,
-                    number: own_number,
-                    is_lib,
-                    package,
-                } = file;
-                let parsed = match package.map(|slot| &mut state.slots[slot as usize]) {
-                    None => None,
-                    Some(Some(ParseSlot::InProgress(waiting))) => {
-                        waiting.push((file, text));
-                        continue;
-                    }
-                    Some(Some(ParseSlot::Done {
-                        parse,
-                        specifies_esm,
-                        path,
-                    })) => Some((Arc::clone(parse), *specifies_esm, *path)),
-                    Some(slot @ None) => {
-                        *slot = Some(ParseSlot::InProgress(Vec::new()));
-                        None
-                    }
-                };
-                let is_no_leaf = options.parses_leaves_when_checked
-                    && state.is_referred_to.get(state.seen[path] as usize) == Some(&true);
+                let backlog = state.unread_count + state.ready.len();
                 drop(state);
-                let arena = *arena.get_or_insert_with(|| session.arena());
-                let resolve_ahead = |names: &[(Atom, ResolutionMode, NameUse)]| {
-                    const MANY: usize = 256;
-                    if names.len() < MANY {
-                        return;
-                    }
-                    let job = Arc::new(NamesToResolve {
-                        path,
-                        names: names.iter().map(|it| (it.0, it.1)).collect(),
-                        next: AtomicUsize::new(0),
-                    });
-                    shared.lock().to_resolve.push(Arc::clone(&job));
-                    has_work.notify_all();
-                    while self.resolve_some(&job) {}
-                    (shared.lock().to_resolve).retain(|it| !Arc::ptr_eq(it, &job));
-                };
-                let load_parsed = |specifies_esm: bool, parse: &Parse<'s>| {
-                    let mut loaded = Files::load_parsed(
-                        arena,
-                        host,
-                        resolver,
-                        options,
-                        atoms,
-                        path,
-                        path,
-                        is_lib,
-                        specifies_esm,
-                        Err(parse),
-                        (build, None),
-                        &resolve_ahead,
-                    );
-                    loaded.parse = package;
-                    loaded
-                };
-                let specifies_esm =
-                    package.is_some() && Files::specifies_esm(resolver, options, path, is_lib);
-                let mut parsed_now = None;
-                let loaded = match (package, parsed) {
-                    (Some(_), Some((parse, parsed_specifies_esm, parsed_path)))
-                        if parsed_specifies_esm == specifies_esm
-                            // A package file's text is always `Some`, because it has been read.
-                            && *parse.hir.text == *text.as_deref().unwrap_or_default()
-                            && get_base_file_name(parsed_path) == get_base_file_name(path) =>
-                    {
-                        load_parsed(specifies_esm, &parse)
-                    }
-                    (Some(_), None) => {
-                        let text = text.unwrap_or_default();
-                        let parse = match run.filter(|run| run.has_file(host, path)) {
-                            Some(run) => {
-                                let key = ParseKey {
-                                    options: options.for_parsing(),
-                                    script_kind: host.script_kind(path),
-                                    is_lib,
-                                    specifies_esm,
-                                    origin: host.origin(path),
-                                    extent: TextExtent::Whole,
-                                };
-                                let parse = run.parse(host, path, key, Some(text));
-                                Parse {
-                                    hir: parse.hir.share(arena),
-                                    bound: parse.bound.share(arena),
-                                    is_shared: true,
-                                }
-                            }
-                            None => {
-                                let (hir, bound) = Files::parse_and_bind(
-                                    arena,
-                                    host,
-                                    options.for_parsing(),
-                                    atoms,
-                                    path,
-                                    is_lib,
-                                    specifies_esm,
-                                    text,
-                                    BindTime::Now,
-                                );
-                                Parse {
-                                    hir,
-                                    bound,
-                                    is_shared: false,
-                                }
-                            }
-                        };
-                        let parse = Arc::new(parse);
-                        let loaded = load_parsed(specifies_esm, &parse);
-                        parsed_now = Some(ParseSlot::Done {
-                            parse,
-                            specifies_esm,
-                            path,
-                        });
-                        loaded
-                    }
-                    _ => Files::load_one(
-                        session,
-                        arena,
-                        run,
-                        host,
-                        resolver,
-                        options,
-                        atoms,
-                        mapping,
-                        path,
-                        is_lib,
-                        is_no_leaf,
-                        text,
-                        build,
-                        &resolve_ahead,
-                    ),
-                };
-                let mut loaded = Box::new(loaded);
-                // The sub tasks that don't depend on a file's depth in packages: all references, and these imports.
-                let predicted: Vec<usize> = (0..loaded.imports.len())
-                    .filter(|&at| {
-                        let it = &loaded.imports[at];
-                        it.should_add_file
-                            && it.unsupported_extension.is_none()
-                            && !(strings::contains(it.path, b"/node_modules/")
-                                && is_javascript_file(host, it.path))
-                    })
-                    .collect();
-                let found: Vec<(&'r [u8], bool, Option<PackageId<'r>>)> = loaded
-                    .references
-                    .iter()
-                    .map(|&(path, is_lib, _, package_id)| (path, is_lib, package_id))
-                    .chain(predicted.iter().map(|&at| {
-                        let it = &loaded.imports[at];
-                        (it.path, false, it.package_id)
-                    }))
-                    .collect();
-                let mut numbers: Vec<u32> = Vec::with_capacity(found.len());
-                state = shared.lock();
-                let before = state.unread.len();
-                for (path, is_lib, package_id) in found {
-                    let shared_as = package_id.filter(|_| {
-                        shares_parses
-                            && (build.is_none() || crate::resolve::is_declaration_file_name(path))
-                            && !options.is_content_mapped(path)
-                    });
-                    let number = state.read_next(path, is_lib, shared_as);
-                    numbers.push(number);
-                    if state.is_referred_to.len() <= number as usize {
-                        state.is_referred_to.resize(number as usize + 1, false);
-                    }
-                    state.is_referred_to[number as usize] = true;
-                }
-                for &path in &loaded.supplemental {
-                    let is_lib = false;
-                    state.read_next(path, is_lib, None);
-                }
-                let import_numbers = numbers.split_off(loaded.references.len());
-                loaded.reference_numbers = numbers;
-                for (&at, number) in predicted.iter().zip(import_numbers) {
-                    loaded.imports[at].number = number;
-                }
-                let found_to_read = state.unread.len() - before;
-                let mut made_ready = 0;
-                if let (Some(slot), Some(done)) = (package, parsed_now)
-                    && let Some(ParseSlot::InProgress(waiting)) =
-                        state.slots[slot as usize].replace(done)
-                {
-                    made_ready = waiting.len();
-                    for (file, text) in waiting {
-                        state.add_ready(file, text);
-                    }
-                }
-                state.done.insert(path, loaded);
-                state.in_progress -= 1;
-                if state.awaited == Some(own_number) || state.is_done() {
-                    has_loaded.notify_all();
-                }
-                if found_to_read > 0 || state.in_progress == 0 {
-                    has_to_read.notify_all();
-                }
-                if state.is_done() {
-                    has_work.notify_all();
-                } else {
-                    let runs_to_read = match reads {
-                        true => found_to_read.div_ceil(RUN),
-                        false => 0,
-                    };
-                    // This thread goes on with one of them, unless it returns now.
-                    let taken_here = usize::from(!once);
-                    let for_others = (runs_to_read + made_ready).saturating_sub(taken_here);
-                    notify_for_work(has_work, for_others, host.threads());
-                }
+                state = process(file, text, backlog);
             } else if state.is_done() {
                 has_work.notify_all();
                 has_to_read.notify_all();
@@ -2500,7 +2689,9 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
             } else if state.is_paused {
                 return true;
             } else if processes {
+                state.idle += 1;
                 has_work.wait_guarded(&mut state);
+                state.idle -= 1;
             } else {
                 has_to_read.wait_guarded(&mut state);
             }
@@ -2542,6 +2733,8 @@ struct FoundFile<'s> {
     is_loaded: bool,
     /// `seen` of `collectFiles`, of `first`: the task it reached first, whose spelling becomes the file's name.
     named: Option<FileId>,
+    /// `Module::edges`, where `collectFiles` can read them without a cache miss for each module.
+    edges: &'s [FileId],
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -2643,6 +2836,7 @@ impl<'s> FileNumbers<'s> {
             parse: None,
             is_loaded: false,
             named: None,
+            edges: &[],
         });
         id
     }
@@ -2867,6 +3061,30 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     /// Sets `ObjectFlagsMembersResolved` of the type of `symbol`. Returns true if it wasn't set before.
     fn set_members_resolved(&self, symbol: Sym) -> bool;
 
+    /// Call when the members are resolved for which `set_members_resolved` has returned true.
+    fn finish_members(&self, _symbol: Sym) {}
+
+    /// Call before `steps` of work on the links of a symbol of `file`. False: the resolver has given up, and its results
+    /// are dropped. See `Files::link_alone`.
+    fn may_work(&self, _file: FileId, _steps: usize) -> bool {
+        true
+    }
+
+    /// `may_work` for a loop over `entries` exports, declarations or the like.
+    fn may_scan(&self, file: FileId, entries: usize) -> bool {
+        self.may_work(file, entries / ENTRIES_PER_STEP)
+    }
+
+    /// `may_work` for `decls_of(symbol)`, which makes a new list each time until the link step is over.
+    fn may_scan_decls(&self, _file: FileId, _symbol: Sym) -> bool {
+        true
+    }
+
+    /// See `may_work`.
+    fn has_given_up(&self) -> bool {
+        false
+    }
+
     /// `findResolutionCycleStartIndex(sym, TypeSystemPropertyNameAliasTarget) >= 0`
     fn is_alias_in_progress(&self, sym: Sym) -> bool;
 
@@ -2922,7 +3140,10 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             let target = self.export_symbol_of_value_symbol_if_exported(target);
             let target_flags = self.flags(target);
             if target_flags.contains(SymFlags::ALIAS) {
-                if target == symbol || seen_symbols.contains(&target) {
+                if target == symbol
+                    || seen_symbols.contains(&target)
+                    || !self.may_work(target.file, 1)
+                {
                     break;
                 }
                 if seen_symbols.is_empty() {
@@ -2960,13 +3181,16 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     /// `export =`, and `symbolFromVariable` may be a symbol that isn't in the tables.
     fn is_named_import_from_export_equals(&self, sym: Sym) -> bool {
         self.export_equals_module_of_named_import(sym)
-            .is_some_and(|m| {
-                // The properties of a namespace, a function, a class or an enum are its exports,
-                // which are in the tables.
-                let only_the_type_tells = SymFlags::VARIABLE | SymFlags::PROPERTY | SymFlags::ALIAS;
-                self.flags(self.module_value(m))
-                    .intersects(only_the_type_tells)
-            })
+            .is_some_and(|module| self.exports_a_value(module))
+    }
+
+    /// True if only its type tells which members the `export =` of `module` has.
+    fn exports_a_value(&self, module: Sym) -> bool {
+        // The properties of a namespace, a function, a class or an enum are its exports,
+        // which are in the tables.
+        let only_the_type_tells = SymFlags::VARIABLE | SymFlags::PROPERTY | SymFlags::ALIAS;
+        self.flags(self.module_value(module))
+            .intersects(only_the_type_tells)
     }
 
     /// `NameResolver.Resolve` without a `nameNotFoundMessage`: the symbol that `name` resolves to
@@ -3017,7 +3241,8 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     fn synthetic_default(&self, usage: impl Usage, module: Sym) -> Option<Sym> {
         let exporter = self.module_value(module);
         self.synthetic_default_with(usage, module, &mut |name| {
-            Some(self.has_syntactic_default(self.export(exporter, name)?))
+            let export = self.export(exporter, name)?;
+            Some(self.may_scan_decls(export.file, export) && self.has_syntactic_default(export))
         })
     }
 
@@ -3155,7 +3380,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             .unwrap_or_else(|| SymbolMap::new_in(arena));
         let mut asks_for_types = visit.export_collisions.iter().any(|it| it.needs_types);
         // Its other exports are included if they are a type or a namespace and not a value.
-        if has_export_equals {
+        if has_export_equals && self.may_scan(module.file, self.each_export(module).len()) {
             for (name, symbol) in self.each_export(module) {
                 if name == known::export_equals {
                     continue;
@@ -3177,13 +3402,16 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             let mut non_type_only_names: FxHashSet<Atom> = FxHashSet::default();
             for &symbol in visit.non_type_only_modules.iter() {
                 let names = self.each_export(symbol).map(|export| export.0);
+                if !self.may_scan(module.file, names.len()) {
+                    break;
+                }
                 non_type_only_names.extend(names);
             }
             visit
                 .type_only_export_star_map
                 .retain(|name, _| !non_type_only_names.contains(name));
         }
-        if asks_for_types {
+        if asks_for_types && !self.has_given_up() {
             self.resolves_exports_by_types
                 .store(true, Ordering::Relaxed);
         }
@@ -3219,12 +3447,15 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     fn finished_visit(
         &self,
         module: Sym,
-        visit: &ExportsVisit<'s>,
+        visit: &mut ExportsVisit<'s>,
     ) -> Option<&ModuleSymbolLinks<'s>> {
         if self.has_type_only_stars {
             return None;
         }
         let links = self.published_module_links(module)?;
+        if !self.may_scan(visit.visited_symbols[0].file, links.visited.len()) {
+            return None;
+        }
         links.is_what_would_be_returned(visit).then_some(links)
     }
 
@@ -3249,11 +3480,25 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         }
         visit.visited_symbols.push(symbol);
         let own_exports = self.each_export_as(symbol, SymbolForm::AsInTable);
+        let owner = visit.visited_symbols[0].file;
+        // `export_stars_of` goes through every `export *` of these files.
+        let may_find_stars = |part: &Sym| {
+            self.may_work(part.file, 1)
+                && self.may_scan(part.file, self.bound(part.file).export_stars.len())
+        };
+        if !self.may_work(owner, own_exports.len() / COPIES_PER_STEP)
+            || !self.parts(symbol).iter().all(may_find_stars)
+        {
+            return None;
+        }
         let mut symbols = SymbolMap::from_exports_in_table(own_exports, visit.arena);
         let mut nested_symbols = SymbolMap::new_in(visit.arena);
         // `ExportCollisionTable`: the `export *` that exported the name first.
         let mut lookup_table: Vec<(FileId, StmtId)> = Vec::new();
         let stars = self.export_stars_of(symbol);
+        if !self.may_work(owner, stars.len()) {
+            return None;
+        }
         let is_only_star = stars.len() == 1;
         for node in stars {
             let StmtKind::ExportStar {
@@ -3284,12 +3529,18 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                     let exported =
                         self.visit_exports(resolved_module, Some(node), is_type_only, visit);
                     let Some(exported) = exported else {
+                        if self.has_given_up() {
+                            return None;
+                        }
                         continue;
                     };
                     visited_now = exported;
                     &visited_now
                 }
             };
+            if !self.may_work(owner, exported.len() / COPIES_PER_STEP) {
+                return None;
+            }
             // No name comes twice: in a row of files, each with a star over the one before, the two tables in between are most of the work.
             if is_only_star && unlinked.is_none() {
                 symbols.extend_with_missing(exported);
@@ -3385,6 +3636,15 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     /// which it exports `name`.
     fn type_only_export_star(&self, module: Sym, name: Atom) -> Option<(FileId, StmtId)> {
         if !self.has_type_only_stars {
+            return None;
+        }
+        // Its links may not be published yet. They'd have no such entry, and computing them resolves nothing.
+        if self.phase == Phase::Merged
+            && self.flags(module) & (SymFlags::VALUE_MODULE | SymFlags::MERGED)
+                == SymFlags::VALUE_MODULE
+            && !self.module(module.file).facts.has_export_stars
+            && self.export(module, known::export_equals).is_none()
+        {
             return None;
         }
         self.with_module_links(module, |links| {
@@ -3580,6 +3840,10 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         {
             return;
         }
+        // The search goes through every name in scope.
+        if !self.may_work(file, usize::MAX) {
+            return;
+        }
         let name = (name, self.atoms.bytes(name));
         // Only called for the aliases that the search resolves. The suggestion itself is for the
         // error, which the checker reports.
@@ -3635,6 +3899,9 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         if self.is_only_importable_as_default(file, module) {
             return symbol;
         }
+        if !self.may_scan_decls(file, symbol) {
+            return symbol;
+        }
         // `hasSignatures(getTypeOfSymbol(symbol))`
         self.resolve_members_of_type_of_symbol(symbol);
         if !self.has_exports_for_members(symbol) || self.is_shorthand_ambient_module_symbol(symbol)
@@ -3666,11 +3933,13 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     /// `resolveStructuredTypeMembers(getTypeOfSymbol(symbol))`, limited to what it does to aliases,
     /// and to a type whose members are the exports of `symbol`.
     fn resolve_members_of_type_of_symbol(&self, symbol: Sym) {
-        if self.has_exports_for_members(symbol)
-            && self.set_members_resolved(symbol)
-            && !self.is_shorthand_ambient_module_symbol(symbol)
-        {
-            self.get_named_members(symbol);
+        if self.has_exports_for_members(symbol) && self.set_members_resolved(symbol) {
+            if self.may_scan_decls(symbol.file, symbol)
+                && !self.is_shorthand_ambient_module_symbol(symbol)
+            {
+                self.get_named_members(symbol);
+            }
+            self.finish_members(symbol);
         }
     }
 
@@ -3685,13 +3954,22 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         // `getExportsOfSymbol`
         let aliases: SmallVec<[Sym; 8]> = if flags.intersects(SymFlags::MODULE) {
             self.with_exports_of_module(symbol, |links| {
+                if !self.may_scan(symbol.file, links.resolved_exports.len()) {
+                    return SmallVec::new();
+                }
                 let exports = links.resolved_exports.iter().map(|export| export.1);
                 exports.filter(|&export| is_alias_only(export)).collect()
             })
         } else {
             let exports = self.each_export(symbol).map(|export| export.1);
+            if !self.may_scan(symbol.file, exports.len()) {
+                return;
+            }
             exports.filter(|&export| is_alias_only(export)).collect()
         };
+        if !self.may_work(symbol.file, aliases.len()) {
+            return;
+        }
         for alias in aliases {
             self.symbol_flags_ex(alias, ExcludedMeanings::TypeOnly);
         }
@@ -3769,9 +4047,13 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         };
         let has_suggestion = is_identifier
             && self.with_exports_of_module(module, |links| {
-                links.resolved_exports.iter().any(is_suggestion)
+                self.may_work(file, links.resolved_exports.len())
+                    && links.resolved_exports.iter().any(is_suggestion)
             });
-        if has_suggestion || self.export(module, known::default).is_some() {
+        if has_suggestion
+            || self.export(module, known::default).is_some()
+            || !self.may_work(file, self.each_export(module).len())
+        {
             return;
         }
         let Some(local) = self.local_of_module(module, name) else {
@@ -3807,6 +4089,11 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             let target = self
                 .module_of_alias_declaration(file, decl)
                 .and_then(|module| {
+                    // For `has_export_stars`.
+                    let stars = self.bound(module.file).export_stars.len();
+                    if !self.may_scan(file, stars) || !self.may_scan_decls(file, module) {
+                        return None;
+                    }
                     // `{ default as d }` is another syntax for the default import, but not in a
                     // binding pattern.
                     if name == known::default && !matches!(decl, Decl::Require(_)) {
@@ -4124,16 +4411,35 @@ struct AliasResolver<'a, 's> {
     buffer: Option<std::cell::RefCell<Resolved<'s>>>,
     /// `Resolve::arena`, once it's been requested.
     arena: std::cell::OnceCell<&'s Arena>,
-    /// The symbols whose type has `ObjectFlagsMembersResolved`.
-    members_resolved: std::cell::RefCell<FxHashSet<Sym>>,
+    /// The symbols whose type has `ObjectFlagsMembersResolved`. The value is true after `finish_members`.
+    members_resolved: std::cell::RefCell<FxHashMap<Sym, bool>>,
     /// The identifiers passed to `get_resolved_symbol` that have a `resolvedSymbol`.
     resolved_symbols: std::cell::RefCell<FxHashSet<(FileId, ExprId)>>,
     /// The plan and the component this resolver links, if other components are linked and published concurrently.
     /// `None` if no other thread writes to the tables while this resolver is in use.
     scope: Option<(&'a LinkPlan<'s>, u32)>,
-    /// The share of a split component that this resolver links, or `WHOLE_COMPONENT`.
-    share: u32,
+    extent: LinkExtent,
 }
+
+/// What an `AliasResolver` links.
+enum LinkExtent {
+    /// A share of a split component, or `WHOLE_COMPONENT`.
+    Share(u32),
+    /// In `Files::link_alone`. Then `AliasResolver::scope` names no component.
+    Alone(Alone),
+}
+
+/// The attempt to link one file by itself.
+struct Alone {
+    file: FileId,
+    /// How much more work on the links of other files it may repeat. An alias is one step. 0: it has given up.
+    steps_left: std::cell::Cell<usize>,
+}
+
+/// Going through this many entries of a table takes about as long as resolving an alias.
+const ENTRIES_PER_STEP: usize = 16;
+/// So does copying this many into a new table.
+const COPIES_PER_STEP: usize = 4;
 
 /// State shared by the tasks of `Files::link_components`. Each task links one component and publishes its results for
 /// that component's symbols as soon as it's done. No other task publishes results for those symbols.
@@ -4159,6 +4465,8 @@ struct LinkPlan<'s> {
     /// For each file of a split component, the index of its share in `is_share_published`. Empty if no component is split.
     share_by_file: Vec<u32>,
     is_share_published: Vec<AtomicBool>,
+    /// Indexed by file: `Files::link_alone` has published its results.
+    is_linked_alone: Vec<AtomicBool>,
 }
 
 const WHOLE_COMPONENT: u32 = u32::MAX;
@@ -4166,6 +4474,10 @@ const MIN_FILES_TO_SPLIT: usize = 1024;
 const MIN_FILES_IN_SHARE: usize = 256;
 
 impl LinkPlan<'_> {
+    fn is_linked_alone(&self, file: FileId) -> bool {
+        self.is_linked_alone[file.idx()].load(Ordering::Acquire)
+    }
+
     fn share_of(&self, file: FileId) -> u32 {
         self.share_by_file
             .get(file.idx())
@@ -4238,6 +4550,9 @@ impl LinkPlan<'_> {
 /// Candidates for `Files::modules_with_nested_export_collisions`, and the entries of
 /// `Files::failed_lookups`.
 type FoundByLink<'s> = Guarded<(Vec<Sym>, Vec<FailedLookup<'s>>)>;
+
+/// `Resolved::decls` of each task.
+type DeclsToPublish<'s> = Guarded<Vec<Vec<(Sym, &'s [(FileId, Decl)])>>>;
 
 /// True if one of `module`'s export collisions has its duplicate `export *` in another file.
 fn is_nested(&(module, links): &(&Sym, &ModuleSymbolLinks)) -> bool {
@@ -6358,9 +6673,12 @@ fn output_path_errors(
         if specified.is_empty() {
             common = common_directory_of(&paths, &options.current_directory, case_sensitivity);
         } else {
-            explained.extend(explain(6059, specified, &|module, _| {
-                !contains_path(specified, module.file_name(), case_sensitivity) && is_own(module)
-            }));
+            let is_outside = |path: &[u8]| !contains_path(specified, path, case_sensitivity);
+            if paths.iter().any(|path| is_outside(path)) {
+                explained.extend(explain(6059, specified, &|module, _| {
+                    is_outside(module.file_name()) && is_own(module)
+                }));
+            }
             common = Some(specified.to_vec());
         }
         if common.is_none() && !options.out_dir.is_empty() {
@@ -6669,7 +6987,7 @@ pub enum RootFileNames<'a> {
     Listed(&'a [Vec<u8>]),
     ListedAndFound(&'a [Vec<u8>], &'a dyn Fn() -> Option<Vec<Vec<u8>>>),
     /// Called once, beside the load of the code files of a compile build.
-    Unlisted(&'a dyn Fn(&mut dyn FnMut(&[u8])) -> Vec<Vec<u8>>),
+    Unlisted(&'a dyn Fn(&(dyn Fn(&[u8]) + Sync)) -> Vec<Vec<u8>>),
 }
 
 /// What an import of a module says of `canHaveSyntheticDefault`.
@@ -6764,7 +7082,17 @@ impl<'s> Files<'s> {
         let atoms: Interner<'s> = match (compile, run) {
             (Some(compile), _) => compile.inputs.atoms,
             (None, Some(run)) => run.atoms,
-            (None, None) => Interner::new_in(session),
+            (None, None) => {
+                const ATOMS_OF_LIBRARIES: usize = 48 << 10;
+                const ATOMS_PER_ROOT: usize = 32;
+                let roots = match root_file_names {
+                    RootFileNames::Listed(roots) | RootFileNames::ListedAndFound(roots, _) => {
+                        roots.len()
+                    }
+                    RootFileNames::Unlisted(_) => 0,
+                };
+                Interner::for_program(session, ATOMS_OF_LIBRARIES + roots * ATOMS_PER_ROOT)
+            }
         };
         // Owns the paths that are only needed until every file is found. They're freed together below, before the first
         // file is checked. In `session` they would stay allocated until the end.
@@ -6810,12 +7138,12 @@ impl<'s> Files<'s> {
                 }
                 (None, RootFileNames::Unlisted(list)) => {
                     let prefetch = early_prefetch.get_or_init(Prefetch::expecting_seeds);
-                    let mut load_early = |path: &[u8]| {
+                    let load_early = |path: &[u8]| {
                         if !waits_for_its_name(path) {
                             prefetch.add_seed(resolver.keep(path), false);
                         }
                     };
-                    let roots: &'s [Vec<u8>] = session.keep(list(&mut load_early));
+                    let roots: &'s [Vec<u8>] = session.keep(list(&load_early));
                     (roots, Some(roots))
                 }
             };
@@ -6852,8 +7180,15 @@ impl<'s> Files<'s> {
             let mut root_of_start: Vec<u32> = Vec::new();
             // Missing root files have a task too.
             let mut missing_roots: Vec<&[u8]> = Vec::new();
-            for (index, root) in roots.iter().enumerate() {
-                match root_file_name(host, options, root) {
+            let names = collect_in_parallel(host, roots, |root, names| {
+                names.push(root_file_name(host, options, root));
+            });
+            numbers.by_path.files.reserve(roots.len());
+            // With room for what they import. It isn't touched unless it's needed.
+            all_found.files.reserve(2 * roots.len());
+            modules.reserve(2 * roots.len());
+            for (index, (root, name)) in roots.iter().zip(names).enumerate() {
+                match name {
                     // Nothing is read.
                     Ok(None) => {}
                     Ok(Some(found)) => {
@@ -7124,7 +7459,8 @@ impl<'s> Files<'s> {
             Some(prefetch) => prefetch,
             None => Prefetch::new(seeds),
         };
-        for found in (queued.iter())
+        // Only a build has tasks that aren't among `seeds`.
+        for found in (queued.iter().filter(|_| compile.is_some()))
             .map(|it| &all_found.files[it.0.file.idx()])
             .filter(|found| found.is_read)
         {
@@ -7175,7 +7511,7 @@ impl<'s> Files<'s> {
         let mut respelled: Vec<FileId> = Vec::new();
         // The `traceResolution` log, in order.
         let mut log: Vec<DiagAndArgs> = Vec::new();
-        // Caches `add`'s result for each path, indexed by `Resolution::number`.
+        // Caches `add`'s result for each path, indexed by `KnownPath::number`.
         let mut files_by_number: Vec<Option<FileId>> = Vec::new();
         let mut add_numbered = |number: u32,
                                 path: &[u8],
@@ -7263,8 +7599,9 @@ impl<'s> Files<'s> {
                             // unpredicted files of the queued tasks.
                             prefetch.wait();
                             all_are_loaded();
-                            let is_prefetched =
-                                |found: &FoundFile| prefetch.has(found.path.pretty, found.is_lib);
+                            let is_prefetched = |found: &FoundFile<'s>| {
+                                prefetch.has(found.path.pretty, found.is_lib)
+                            };
                             let mut missing: Vec<FileId> = (queued.iter())
                                 .filter(|it| !is_elided(it.0, it.1 + it.0.step.levels()))
                                 .map(|it| all_found.files[it.0.file.idx()].first)
@@ -7361,12 +7698,12 @@ impl<'s> Files<'s> {
                                 is_importable,
                                 ..
                             } = resolution;
-                            if !resolution.should_add_file {
+                            let Some(number) = resolution.file_to_add else {
                                 if is_importable {
                                     only_found.push((*id, spec, mode, path));
                                 }
                                 continue;
-                            }
+                            };
                             if let Some(UnsupportedExtension { code, span }) =
                                 resolution.unsupported_extension
                             {
@@ -7382,7 +7719,7 @@ impl<'s> Files<'s> {
                                 continue;
                             }
                             let file = add_numbered(
-                                resolution.number,
+                                number,
                                 path,
                                 false,
                                 &mut modules,
@@ -7459,6 +7796,7 @@ impl<'s> Files<'s> {
                         }
                         loaded.module.path = all_found.files[id.idx()].path;
                         all_found.files[id.idx()].parse = loaded.parse;
+                        all_found.files[id.idx()].edges = loaded.module.edges;
                         modules[id.idx()] = Some(loaded.module);
                         // `w.start(loader, taskByFileName.subTasks, data.lowestDepth)`
                         if starts_sub_tasks {
@@ -7598,7 +7936,7 @@ impl<'s> Files<'s> {
                     // Sub tasks that were never started aren't loaded.
                     let has_started = sub_tasks_of.get(&file).is_none_or(|it| it.has_started);
                     let edges = match modules[file.idx()].as_ref().filter(|_| has_started) {
-                        Some(module) => module.edges,
+                        Some(_) => all_found.files[file.idx()].edges,
                         None if Some(file) == automatic_task => &starts[roots_end..],
                         None => &[],
                     };
@@ -7856,7 +8194,10 @@ impl<'s> Files<'s> {
                 false => targets.len(),
             };
             for target in &targets {
-                is_referred_to[target.idx()].store(true, Ordering::Relaxed);
+                // A store would take the cache line away from every other thread.
+                if !is_referred_to[target.idx()].load(Ordering::Relaxed) {
+                    is_referred_to[target.idx()].store(true, Ordering::Relaxed);
+                }
             }
             for declared in hir.modules.iter() {
                 let ModuleName::String(name) = declared.name else {
@@ -7914,6 +8255,18 @@ impl<'s> Files<'s> {
                 || !bound.global_augmentations.is_empty()
                 || !bound.umd_globals.is_empty()
                 || !bound.pattern_ambient_modules.is_empty();
+            let exports = match bound.file_symbol.idx() < bound.symbols.len() {
+                true => bound.table(bound.symbol(bound.file_symbol).exports),
+                false => &[],
+            };
+            let exported = exports.iter().map(|it| it.1);
+            let mut aliases = exported
+                .filter(|&it| bound.symbol_flags(it).contains(SymFlags::ALIAS))
+                .peekable();
+            let is_property = |&decl: &Decl| {
+                alias_like_expression(hir, decl)
+                    .is_some_and(|e| !matches!(hir[e].kind, ExprKind::Ident(_)))
+            };
             *summaries[at].lock() = Some(ModuleSummary {
                 file_name: module.file_name(),
                 package_json_directory: module.package_json_directory,
@@ -7927,6 +8280,7 @@ impl<'s> Files<'s> {
                 type_nodes: hir.types.len() as u32,
                 edges: module.edges,
                 is_lib: module.is_lib(),
+                extent: bound.extent,
                 targets,
                 built_imports,
                 may_be_leaf,
@@ -7936,6 +8290,10 @@ impl<'s> Files<'s> {
                 is_unread_unless_reached: false,
                 declares_globals: declares_globals || !bound.ambient_modules.is_empty(),
                 only_augments_modules: !declares_globals,
+                is_commonjs: module.facts.has_commonjs_indicator
+                    || exports.iter().any(|it| it.0 == known::export_equals),
+                exports_aliases: module.facts.has_export_stars || aliases.peek().is_some(),
+                exports_property: aliases.any(|it| bound.symbol(it).decls.iter().any(is_property)),
                 targets_of_declarations,
             });
             // `Files::settle_text`
@@ -8064,7 +8422,7 @@ impl<'s> Files<'s> {
         // What is bound looks into what it refers to.
         let waits = |file: usize| {
             file != 0
-                && modules[file].trees().bound.extent == BindExtent::Unbound
+                && summaries[file].extent == BindExtent::Unbound
                 && summaries[file].is_unread_unless_reached
         };
         #[derive(Copy, Clone, PartialEq, PartialOrd)]
@@ -8074,8 +8432,10 @@ impl<'s> Files<'s> {
             Part,
             Whole,
         }
-        let mut is_read = vec![Read::No; count];
-        let others = (0..count).filter(|&file| !waits(file));
+        let is_all_read =
+            (0..count).all(|file| !waits(file) && summaries[file].extent != BindExtent::Part);
+        let mut is_read = vec![if is_all_read { Read::Whole } else { Read::No }; count];
+        let others = (0..count).filter(|&file| !is_all_read && !waits(file));
         let mut pending: Vec<(FileId, bool)> =
             others.map(|file| (FileId(file as u32), false)).collect();
         while let Some((file, is_named)) = pending.pop() {
@@ -8104,7 +8464,7 @@ impl<'s> Files<'s> {
             .iter_mut())
         .zip(&mut summaries)
         .zip(is_read)
-        .filter(|((module, _), is_read)| match module.trees().bound.extent {
+        .filter(|((module, summary), is_read)| match summary.extent {
             BindExtent::Unbound => !(options.parses_leaves_when_checked && module.is_leaf()),
             BindExtent::Part => *is_read == Read::Whole,
             BindExtent::Whole => false,
@@ -8379,13 +8739,10 @@ impl<'s> Files<'s> {
         let leftovers = Guarded::new(Some((prefetch, resolver)));
         let package_tables: Guarded<Option<PackageTables<'s>>> = Guarded::new(None);
         let end_resolution = || {
-            let mut leftovers = leftovers.lock();
-            if let Some((_, resolver)) = &*leftovers {
+            if let Some((_, resolver)) = &*leftovers.lock() {
                 *package_tables.lock() =
                     Some(Self::package_tables(session, resolver, &atoms, &summaries));
             }
-            // Also drops the files that `prefetch_files` loaded but that aren't in the program.
-            *leftovers = None;
         };
         let side_jobs: [&(dyn Fn() + Sync); 2] = [&find_components, &end_resolution];
         let declares_globals = |file: &FileId| summaries[file.idx()].declares_globals;
@@ -8399,13 +8756,16 @@ impl<'s> Files<'s> {
         // A declaration that every file can see can refer to anything its file imports, so every file can reach those
         // files too.
         let (mut is_exposed, mut pending) = (vec![false; files.modules.len()], declaring.clone());
-        while let Some(file) = pending.pop() {
-            if !std::mem::replace(&mut is_exposed[file.idx()], true) {
-                files.modules[file.idx()].expose();
-                let summary = &summaries[file.idx()];
-                pending.extend(&summary.targets[..summary.targets_of_declarations]);
+        let mut expose = |files: &mut Files<'s>, pending: &mut Vec<FileId>| {
+            while let Some(file) = pending.pop() {
+                if !std::mem::replace(&mut is_exposed[file.idx()], true) {
+                    files.modules[file.idx()].expose();
+                    let summary = &summaries[file.idx()];
+                    pending.extend(&summary.targets[..summary.targets_of_declarations]);
+                }
             }
-        }
+        };
+        expose(&mut files, &mut pending);
         files.set_earlier_outputs_aside(host, &mut declaring);
         files.unlink_files_outside_of_build(host, &declaring, &summaries);
         steps.end("errors of the program, order of declarations");
@@ -8432,22 +8792,22 @@ impl<'s> Files<'s> {
                         && component_of(target) != component_of(file)
                 }));
             }
-            while let Some(file) = pending.pop() {
-                if !std::mem::replace(&mut is_exposed[file.idx()], true) {
-                    files.modules[file.idx()].expose();
-                    let summary = &summaries[file.idx()];
-                    pending.extend(&summary.targets[..summary.targets_of_declarations]);
-                }
-            }
+            expose(&mut files, &mut pending);
         }
         if let Some((package_jsons, linked_directories)) = package_tables.lock().take() {
             (files.package_jsons, files.linked_directories) = (package_jsons, linked_directories);
         }
+        // Also drops the files that `prefetch_files` loaded but that aren't in the program.
+        let drop_leftovers = |_: usize| *leftovers.lock() = None;
+        let mut nested = Vec::new();
+        host.parallel_while(1, &drop_leftovers, &mut || nested = files.link(host));
         drop(leftovers);
-        // Owns the resolver's paths. Freed on another thread during `link`.
+        // Owns the resolver's paths. Freed on another thread during `finish_link`.
         let resolving = Guarded::new(Some(resolving));
         let free_paths = |_: usize| drop(resolving.lock().take());
-        host.parallel_while(1, &free_paths, &mut || files.link(host));
+        host.parallel_while(1, &free_paths, &mut || {
+            files.finish_link(host, std::mem::take(&mut nested))
+        });
         steps.end("link");
         // A leaf that nothing checks could as well be absent, and then a file that only such files refer to is one too.
         if summaries
@@ -8472,6 +8832,11 @@ impl<'s> Files<'s> {
                 }
             }
         }
+        // Any file that prints a type can resolve the exports of every module (`Checker::exporting_modules`).
+        if !files.is_compile_build() {
+            pending = files.checked_to_resolve_exports(&summaries);
+            expose(&mut files, &mut pending);
+        }
         let known_names = (0..known::sym_iterator.0).map(Atom);
         files.global_types =
             arena.alloc_slice_fill_iter(known_names.map(|name| files.global_type(name)));
@@ -8486,6 +8851,67 @@ impl<'s> Files<'s> {
         #[cfg(feature = "baselines")]
         files.set_visit_order(arena);
         files
+    }
+
+    /// True if `value` is a function of a declaration file and nothing else. Looking up a property of its type evaluates nothing.
+    fn is_declared_function(&self, value: Sym) -> bool {
+        self.flags(value) == SymFlags::FUNCTION
+            && self.module(value.file).facts.kind == FileKind::Declaration
+    }
+
+    /// Returns the files of which `Checker::resolve_alias` may ask for a type when it resolves the exports of every module: those
+    /// with `export default a.b`, and those with an `export =` whose properties another module exports.
+    fn checked_to_resolve_exports(&self, summaries: &[ModuleSummary<'s>]) -> Vec<FileId> {
+        let mut found = Vec::new();
+        let mut follow = |exported: Sym| {
+            let mut next = Some(exported);
+            // Every alias in a cycle has a `circularity`, so the walk ends.
+            while let Some(alias) = next.filter(|&it| self.is_non_local_alias(it))
+                && let Some((file, decl)) = self.declaration_of_alias_symbol(alias)
+            {
+                let links = self.alias_links(alias);
+                next = links
+                    .immediate_target
+                    .filter(|&it| it != alias && links.circularity.is_none());
+                if next.is_none() && alias_like_expression(self.hir(file), decl).is_some() {
+                    found.push(file);
+                }
+                let Some(module) = self.module_of_alias_declaration(file, decl) else {
+                    continue;
+                };
+                if let Some(value) = self.export(module, known::export_equals)
+                    && (next.is_none()
+                        || self.combined_symbol(alias).is_some()
+                        || matches!(decl, Decl::ImportNamespace(_) | Decl::ExportStarAs(_))
+                        || !self.is_declared_function(self.module_value(module))
+                        || self.module_links(module).asks_for_types)
+                {
+                    found.push(value.file);
+                }
+            }
+        };
+        let is_commonjs = |(summary, module): (&ModuleSummary<'s>, &ModuleCell<'s>)| {
+            summary.is_commonjs && module.is_closed()
+        };
+        let is_commonjs: Vec<bool> = summaries
+            .iter()
+            .zip(self.modules.iter())
+            .map(is_commonjs)
+            .collect();
+        for &file in self.order {
+            let summary = &summaries[file.idx()];
+            let imports_commonjs = || summary.targets.iter().any(|it| is_commonjs[it.idx()]);
+            if (summary.exports_property || summary.exports_aliases && imports_commonjs())
+                && self.module(file).is_searched_for_exports()
+            {
+                let module = self.file_symbol(file);
+                let exports = self.exports_of_module(module).iter().map(|it| it.1);
+                exports
+                    .chain(self.export(module, known::export_equals))
+                    .for_each(&mut follow);
+            }
+        }
+        found
     }
 
     /// Applies `Options::visits`: `reverse` and `isolated` of TypeScript's tests check the files in another order than
@@ -8571,7 +8997,16 @@ impl<'s> Files<'s> {
                     run_with_current_helpers(host, 0, &mut step, &work);
                     meanwhile();
                 }
-                None => host.parallel_while(threads, &|_| work(), &mut meanwhile),
+                None => {
+                    let work = |thread: usize| {
+                        // With fewer than four threads, few would be idle at the end.
+                        if thread == 3 && steps == LoadSteps::ReadAndProcess {
+                            prefetch.hurry_long_files(host);
+                        }
+                        work();
+                    };
+                    host.parallel_while(threads, &work, &mut meanwhile);
+                }
             }
         };
         match io {
@@ -9208,9 +9643,16 @@ impl<'s> Files<'s> {
             }
         }
         // `isExtensionlessRelativePathImport`, with the answer of `getSuggestedImportExtension`.
+        let is_import_mode = |mode| mode == ResolutionMode::Import;
+        let mut modes =
+            (hir.specifier_uses.iter()).map(|u| mode_for_usage_location(options, default_mode, u));
+        let needs_extensions = options.resolves_like_node()
+            && (is_import_mode(default_mode)
+                || modes.any(is_import_mode)
+                || (hir.exprs.iter()).any(|e| matches!(e.kind, ExprKind::ImportCall { .. })));
         let extensionless_import = |spec: Atom| {
             let text = atoms.bytes(spec);
-            if !options.resolves_like_node()
+            if !needs_extensions
                 || !path_is_relative(text)
                 || strings::contains_char(get_base_file_name(text), b'.')
             {
@@ -9442,9 +9884,9 @@ impl<'s> Files<'s> {
                 spec,
                 mode,
                 path: redirect.map_or(in_program, |output| resolver.keep(output)),
-                number: NOT_NUMBERED,
-                should_add_file: should_add_file
-                    && redirect.is_none_or(|output| host.is_file(output)),
+                file_to_add: (should_add_file
+                    && redirect.is_none_or(|output| host.is_file(output)))
+                .then_some(NOT_NUMBERED),
                 increases_depth: resolved.is_external_library_import,
                 package_id: resolved.package_id.filter(|_| redirect.is_none()),
                 is_importable: matches!(diagnostic, None | Some(6142)),
@@ -10464,8 +10906,10 @@ impl<'s> Files<'s> {
                         answer
                     }
                 };
-                if is_from_export_equals {
-                    found.push(TransientCandidate::Unresolved(id));
+                if is_from_export_equals
+                    && let Some(module) = self.export_equals_module_of_named_import(alias)
+                {
+                    found.push(TransientCandidate::NamedImport(id, module));
                 }
                 continue;
             };
@@ -10516,11 +10960,14 @@ impl<'s> Files<'s> {
         file: FileId,
         found: Vec<TransientCandidate<'s>>,
     ) -> Vec<(TransientSymbol, Symbol<'s>)> {
-        let mut created = Vec::with_capacity(found.len());
+        let mut created = Vec::new();
         for candidate in found {
             match candidate {
                 TransientCandidate::Known(links, symbol) => created.push((links, symbol)),
-                TransientCandidate::Unresolved(alias) => {
+                // `type_symbol_to_combine` asks this first. Here it doesn't have to read `file`.
+                TransientCandidate::NamedImport(_, module) if !self.exports_a_value(module) => {}
+                TransientCandidate::Unresolved(alias)
+                | TransientCandidate::NamedImport(alias, _) => {
                     created.extend(self.transient_symbol_of(file, alias));
                 }
             }
@@ -12286,7 +12733,8 @@ impl<'s> Files<'s> {
     pub fn is_json_module(&self, file: FileId) -> bool {
         let name = self.module(file).file_name();
         self.hir(file).kind == FileKind::Json
-            || crate::resolve::get_declaration_file_extension(name) == b".d.json.ts"
+            || name.ends_with(b".d.json.ts")
+                && crate::resolve::get_declaration_file_extension(name) == b".d.json.ts"
     }
 
     /// `isESMFormatImportImportingCommonjsFormatFile` for a plain `import` in `from`: a file that
@@ -12321,9 +12769,8 @@ impl<'s> Files<'s> {
         self.atoms.lookup(b"module.exports")
     }
 
-    /// The link step: resolves the aliases and the exports of every module. `Files` is immutable
-    /// afterwards.
-    fn link(&mut self, host: &dyn Host) {
+    /// The link step: resolves the aliases and the exports of every module. Returns the argument for `finish_link`.
+    fn link(&mut self, host: &dyn Host) -> Vec<Sym> {
         // A file that's unreachable from every starting point is in `modules` but not in `order`.
         let unordered: Vec<FileId> = (0..self.modules.len() as u32)
             .map(FileId)
@@ -12337,10 +12784,15 @@ impl<'s> Files<'s> {
         let nested: Vec<Sym> = at_merge.filter(is_nested).map(|it| *it.0).collect();
         let found = Guarded::new((nested, Vec::<FailedLookup>::new()));
         self.link_components(host, &unordered, &found);
-        let (mut nested, mut failed_lookups) = std::mem::take(&mut *found.lock());
+        let (nested, mut failed_lookups) = std::mem::take(&mut *found.lock());
         failed_lookups.shared_sort_by_key(|it| (it.file, it.identifier));
         self.failed_lookups = slice_in(&failed_lookups, self.arena);
         self.phase = Phase::Linked;
+        nested
+    }
+
+    /// Computes what follows from the links. `Files` is immutable afterwards. `nested`: the modules that are `is_nested`.
+    fn finish_link(&mut self, host: &dyn Host, mut nested: Vec<Sym>) {
         nested.extend(self.parse_importers_of_export_collisions(host));
         nested.retain(|&module| self.canonical(module) == module);
         nested.shared_sort_unstable();
@@ -12366,7 +12818,7 @@ impl<'s> Files<'s> {
             })
             .collect();
         self.global_aliases_resolved_by_types = slice_in(&by_types, self.arena);
-        self.find_disputed_synthetic_defaults();
+        self.find_disputed_synthetic_defaults(host);
     }
 
     /// `module_value`, or the symbol it's a clone of.
@@ -12403,8 +12855,8 @@ impl<'s> Files<'s> {
         })
     }
 
-    fn find_disputed_synthetic_defaults(&mut self) {
-        let mut uses = self.uses_of_synthetic_defaults();
+    fn find_disputed_synthetic_defaults(&mut self, host: &dyn Host) {
+        let mut uses = self.uses_of_synthetic_defaults(host);
         let mut answers: FxHashMap<Sym, SyntheticDefaultUse> = FxHashMap::default();
         let disputing = uses
             .iter()
@@ -12426,57 +12878,52 @@ impl<'s> Files<'s> {
 
     /// The value of each module that a namespace import or an `import()` names, the file, and whether the value has a
     /// synthetic default there. Empty if they can't disagree.
-    fn uses_of_synthetic_defaults(&self) -> Vec<(Sym, FileId, SyntheticDefaultUse)> {
-        let mut found = Vec::new();
-        // Most programs have nothing to dispute, so skip the walk over their imports.
-        let calls_import_of_export_equals = |file: FileId| {
-            let calls = self.hir(file).specifier_uses.iter();
-            calls
-                .filter(|it| it.kind == SpecifierKind::ImportCall)
-                .any(|it| {
-                    self.module_of_specifier_as(file, it.spec, self.mode_of_import_call(file))
-                        .is_some_and(|m| self.export(m, known::export_equals).is_some())
-                })
-        };
+    fn uses_of_synthetic_defaults(
+        &self,
+        host: &dyn Host,
+    ) -> Vec<(Sym, FileId, SyntheticDefaultUse)> {
         // In a compile build each file has the options of its own project.
-        let uses_node_formats =
-            (self.order.iter()).any(|&file| self.module_options(file).module.is_node());
+        let uses_node_formats = AtomicBool::new(false);
+        // Each with whether the module has an `export =`, and whether it's an `import()`.
+        let uses = collect_in_parallel(host, self.order, |&file, uses| {
+            if !uses_node_formats.load(Ordering::Relaxed)
+                && self.module_options(file).module.is_node()
+            {
+                uses_node_formats.store(true, Ordering::Relaxed);
+            }
+            let hir = self.hir(file);
+            let imports = hir.imports.iter().filter(|it| it.namespace.is_some());
+            let imports = imports.map(|it| {
+                let mode = self.mode_of_import(file, it.mode);
+                (it.spec, mode, self.emit_syntax_of_import(file), false)
+            });
+            let calls = hir.specifier_uses.iter();
+            let calls = calls.filter(|it| it.kind == SpecifierKind::ImportCall);
+            let calls = calls.map(|it| {
+                let mode = self.mode_of_import_call(file);
+                (it.spec, mode, self.emit_syntax_of_import_call(file), true)
+            });
+            for (spec, mode, usage, is_call) in imports.chain(calls) {
+                let Some(module) = self.module_of_specifier_as(file, spec, mode) else {
+                    continue;
+                };
+                let value = self.module_value_before_cloning(module);
+                let answer = self.synthetic_default_use((file, usage), module, value);
+                let has_export_equals = self.export(module, known::export_equals).is_some();
+                uses.push(((value, file, answer), has_export_equals, is_call));
+            }
+        });
+        let uses_node_formats = uses_node_formats.into_inner();
         if !uses_node_formats
             && !(self.may_import_namespace_of_export_equals).load(Ordering::Relaxed)
-            && !(self.order.iter()).any(|&file| calls_import_of_export_equals(file))
+            && !uses.iter().any(|it| it.1 && it.2)
         {
-            return found;
+            return Vec::new();
         }
-        for has_export_equals in [true, false] {
-            // Without an `export =` a module is its own value, and only in Node's formats does the answer depend on the importer.
-            if !has_export_equals && found.is_empty() && !uses_node_formats {
-                break;
-            }
-            for &file in self.order.iter() {
-                let hir = self.hir(file);
-                let imports = hir.imports.iter().filter(|it| it.namespace.is_some());
-                let imports = imports.map(|it| {
-                    let mode = self.mode_of_import(file, it.mode);
-                    (it.spec, mode, self.emit_syntax_of_import(file))
-                });
-                let uses = hir.specifier_uses.iter();
-                let calls = uses.filter(|it| it.kind == SpecifierKind::ImportCall);
-                let calls = calls.map(|it| {
-                    let mode = self.mode_of_import_call(file);
-                    (it.spec, mode, self.emit_syntax_of_import_call(file))
-                });
-                for (spec, mode, usage) in imports.chain(calls) {
-                    let module = self.module_of_specifier_as(file, spec, mode);
-                    let Some(module) = module.filter(|&module| {
-                        self.export(module, known::export_equals).is_some() == has_export_equals
-                    }) else {
-                        continue;
-                    };
-                    let value = self.module_value_before_cloning(module);
-                    let answer = self.synthetic_default_use((file, usage), module, value);
-                    found.push((value, file, answer));
-                }
-            }
+        let mut found: Vec<_> = uses.iter().filter(|it| it.1).map(|it| it.0).collect();
+        // Without an `export =` a module is its own value, and only in Node's formats does the answer depend on the importer.
+        if !found.is_empty() || uses_node_formats {
+            found.extend(uses.iter().filter(|it| !it.1).map(|it| it.0));
         }
         found
     }
@@ -12544,11 +12991,14 @@ impl<'s> Files<'s> {
         of_module.map(|it| it.1)
     }
 
+    /// First links the files that `link_alone` can, which are nearly all. The rest of this is about the others.
+    ///
     /// Links each component as soon as the components it imports are published. Each component gets its own resolver
     /// and publishes immediately. There's no barrier, so a long chain of imports only delays the components that depend
     /// on it.
     ///
-    /// The result depends only on the program, not on how the threads are scheduled:
+    /// The result depends only on the program, not on how the threads are scheduled, unless a chain of aliases is long
+    /// enough to exhaust the stack (see `link_alone`):
     /// - The levels determine which results of other tasks a task reads. See `LinkPlan`.
     /// - A task starts with an empty buffer and processes its files in order.
     /// - A task publishes its results for the symbols of its own files, and keeps the failed lookups in those files. It
@@ -12616,11 +13066,30 @@ impl<'s> Files<'s> {
             modules_at_merge: self.modules_resolved_at_merge.iter().copied().collect(),
             share_by_file,
             is_share_published: shares.iter().map(|_| AtomicBool::new(false)).collect(),
+            is_linked_alone: self.ranks.iter().map(|_| AtomicBool::new(false)).collect(),
+        };
+        // `Files::decls_of` reads these without asking the plan, so they're only published after all tasks have ended.
+        let decls: DeclsToPublish<'s> = Guarded::new(Vec::new());
+        host.parallel(self.order.len(), &|at| {
+            self.link_alone(self.order[at], &plan, &decls);
+        });
+        let is_left: Vec<bool> = (all.iter())
+            .map(|it| !it.files.iter().all(|&file| plan.is_linked_alone(file)))
+            .collect();
+        for (is_published, &is_left) in plan.is_published.iter().zip(&is_left) {
+            is_published.store(!is_left, Ordering::Relaxed);
+        }
+        let left: Vec<u32> = (0..all.len() as u32)
+            .filter(|&at| is_left[at as usize])
+            .collect();
+        let imports_left = |at: u32| {
+            let imports = all[at as usize].imports.iter();
+            imports.filter(|&&it| is_left[it as usize])
         };
         // The importers of each component, in one flat list. `ends` delimits each component's
         // range.
         let mut ends = vec![0usize; all.len() + 1];
-        for &imported in all.iter().flat_map(|it| it.imports) {
+        for &imported in left.iter().flat_map(|&at| imports_left(at)) {
             ends[imported as usize] += 1;
         }
         let mut total = 0;
@@ -12629,17 +13098,16 @@ impl<'s> Files<'s> {
             *end = total;
         }
         let mut importers = vec![0u32; total];
-        for (at, component) in all.iter().enumerate().rev() {
-            for &imported in component.imports {
+        let mut waits_for: Vec<AtomicU32> = all.iter().map(|_| AtomicU32::new(0)).collect();
+        for &at in left.iter().rev() {
+            for &imported in imports_left(at) {
                 ends[imported as usize] -= 1;
-                importers[ends[imported as usize]] = at as u32;
+                importers[ends[imported as usize]] = at;
+                *waits_for[at as usize].get_mut() += 1;
             }
         }
         // Each range was filled back to front, so `ends[at]` is now where range `at` starts.
         let importers_of = |at: usize| &importers[ends[at]..ends[at + 1]];
-        let waits_for: Vec<AtomicU32> = (all.iter())
-            .map(|it| AtomicU32::new(it.imports.len() as u32))
-            .collect();
         // Sort key: level, then program order. The shares come after the components.
         let priority = |at: u32| Reverse(u64::from(plan.levels[at as usize]) << 32 | u64::from(at));
         let share_priority = |share: u32| {
@@ -12661,10 +13129,10 @@ impl<'s> Files<'s> {
         }
         let levels = plan.levels.iter().map(|&it| it as usize + 1).max();
         let mut widths = vec![0usize; levels.unwrap_or(0)];
-        for &level in &plan.levels {
-            widths[level as usize] += 1;
+        for &at in &left {
+            widths[plan.levels[at as usize] as usize] += 1;
         }
-        for share in &shares {
+        for share in shares.iter().filter(|it| is_left[it.component as usize]) {
             widths[plan.levels[share.component as usize] as usize] += 1;
         }
         // `widest_from[level]` is the width of the widest level from `level` up. More threads than that can't all be
@@ -12673,10 +13141,10 @@ impl<'s> Files<'s> {
         for level in (0..widths.len()).rev() {
             widest_from[level] = widest_from[level + 1].max(widths[level]);
         }
-        let first = (0..all.len() as u32).filter(|&at| all[at as usize].imports.is_empty());
+        let first = (left.iter().copied()).filter(|&at| imports_left(at).next().is_none());
         let shared = Guarded::new(Queue {
             ready: first.map(priority).collect(),
-            finished: 0,
+            finished: all.len() - left.len(),
             not_taken: widths,
             lowest: 0,
             present: 0,
@@ -12684,14 +13152,15 @@ impl<'s> Files<'s> {
         });
         // Wakes threads that sleep because `ready` is empty, when it's refilled or all components are finished.
         let has_tasks = bun_threading::Condvar::new();
-        // `Files::decls_of` reads these without asking the plan, so they're only published after all tasks have ended.
-        let decls: Guarded<Vec<Vec<(Sym, &'s [(FileId, Decl)])>>> = Guarded::new(Vec::new());
         // (`priority` of the component, the share, its deferred results)
         let left_over: Guarded<Vec<(u64, u32, Resolved<'s>)>> = Guarded::new(Vec::new());
         // Links `files`, which are in component `at`, and publishes the results for the files that `is_in_share` accepts.
         let link_files =
             |at: u32, files: &[FileId], share: u32, is_in_share: &dyn Fn(FileId) -> bool| {
-                let mut resolved = self.resolve_files(files, Some((&plan, at)), share);
+                let files = files.iter().copied();
+                let files: SmallVec<[FileId; 4]> =
+                    files.filter(|&file| !plan.is_linked_alone(file)).collect();
+                let mut resolved = self.resolve_files(&files, Some((&plan, at)), share);
                 if share != WHOLE_COMPONENT && resolved.has_cycles {
                     share_has_cycles[share as usize].store(true, Ordering::Relaxed);
                     return;
@@ -12715,7 +13184,9 @@ impl<'s> Files<'s> {
                     left_over.lock().push((priority(at).0, share, rest));
                 }
             };
-        let workers = host.threads().min(widest_from[0]);
+        const DECL_LISTS_PER_THREAD: usize = 32;
+        let for_decls = decls.lock().len().div_ceil(DECL_LISTS_PER_THREAD);
+        let workers = host.threads().min(widest_from[0].max(for_decls));
         host.parallel(workers, &|_| {
             let mut queue = shared.lock();
             queue.present += 1;
@@ -12825,9 +13296,7 @@ impl<'s> Files<'s> {
                 let Some(symbol_decls) = symbol_decls else {
                     break;
                 };
-                for (sym, decls) in symbol_decls {
-                    self.memo.decls.insert_ref(sym, decls);
-                }
+                self.memo.decls.insert_all(&symbol_decls);
             }
         });
         let mut left_over = std::mem::take(&mut *left_over.lock());
@@ -12854,7 +13323,17 @@ impl<'s> Files<'s> {
     ) -> Resolved<'s> {
         let mut resolver = AliasResolver::new(self, Some(Resolved::default()));
         resolver.scope = scope;
-        resolver.share = share;
+        resolver.extent = LinkExtent::Share(share);
+        let resolved = self.resolve_files_with(resolver, files);
+        resolved.expect("only `LinkExtent::Alone` gives up")
+    }
+
+    /// `resolve_files`. Returns `None` if `resolver` gives up.
+    fn resolve_files_with(
+        &self,
+        resolver: AliasResolver<'_, 's>,
+        files: &[FileId],
+    ) -> Option<Resolved<'s>> {
         let arena = resolver.arena();
         let symbols = |&file: &FileId| {
             let symbols = self.bound(file).symbols.iter();
@@ -12892,6 +13371,9 @@ impl<'s> Files<'s> {
         for sym in unchecked {
             resolver.alias_links(sym);
         }
+        if resolver.has_given_up() {
+            return None;
+        }
         let mut decls = Vec::new();
         let mut decl_buffer = Vec::new();
         for &sym in &linked {
@@ -12908,6 +13390,9 @@ impl<'s> Files<'s> {
                 self.collect_decls(sym, &mut decl_buffer);
                 decls.push((sym, slice_in(&decl_buffer, arena)));
             }
+        }
+        if resolver.has_given_up() {
+            return None;
         }
         let has_cycles = resolver.cycles.get() > 0;
         let mut resolved = resolver
@@ -12932,7 +13417,56 @@ impl<'s> Files<'s> {
         }
         resolved.alias_links_in_order.extend(alias_links.drain());
         resolved.symbol_flags_in_order.extend(symbol_flags.drain());
-        resolved
+        Some(resolved)
+    }
+
+    /// Tries to link `file` without waiting for any other. It computes for itself what other files haven't published
+    /// yet.
+    ///
+    /// Links depend on the order of the queries only if their computation meets something that's in progress, or records
+    /// what is. Then this gives up and leaves the file to its component. So what it publishes is what the component
+    /// would, and leads into no cycle that the component could enter elsewhere without this file. It also gives up before
+    /// it has repeated more work of other files than the size of this one warrants: every loop over a table of another file
+    /// has to ask `Resolve::may_work` first, or n files that import one barrel of n files take n² steps.
+    ///
+    /// Which files it gives up on depends on timing, and so does how deep the recursion gets before it reaches published
+    /// links. That shows only in whether a chain of many thousands of aliases ends in `Circularity::OutOfStack`.
+    fn link_alone(&self, file: FileId, plan: &LinkPlan<'s>, decls: &DeclsToPublish<'s>) {
+        const STEPS_FOR_ANY_FILE: usize = 64;
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut buffer = Resolved::default();
+        if bound.extent != BindExtent::Unbound {
+            let aliases = hir.imports.len() + hir.import_specs.len() + hir.export_specs.len();
+            buffer.alias_links.reserve(aliases);
+            buffer.symbol_flags.reserve(aliases);
+        }
+        let mut resolver = AliasResolver::new(self, Some(buffer));
+        resolver.scope = Some((plan, u32::MAX));
+        let steps = STEPS_FOR_ANY_FILE + bound.symbols.len() + 4 * bound.export_stars.len();
+        // Any alias may have to go through the patterns to find its module.
+        let for_patterns = self.ambient_patterns.len() / ENTRIES_PER_STEP;
+        let steps = steps.saturating_sub(for_patterns).max(1);
+        resolver.extent = LinkExtent::Alone(Alone {
+            file,
+            steps_left: steps.into(),
+        });
+        let Some(mut resolved) = self.resolve_files_with(resolver, &[file]) else {
+            return;
+        };
+        // `publish_own` would return these.
+        let has_no_task = |sym: Sym, kind| sym.file != file && !self.flags(sym).intersects(kind);
+        if (resolved.alias_links_in_order.iter()).any(|it| has_no_task(it.0, SymFlags::ALIAS))
+            || (resolved.module_links.iter())
+                .any(|it| has_no_task(*it.0, SymFlags::MODULE) || is_nested(&it))
+        {
+            return;
+        }
+        if !resolved.decls.is_empty() {
+            decls.lock().push(std::mem::take(&mut resolved.decls));
+        }
+        let component = plan.component_of(file);
+        self.publish_own(resolved, plan, component, &|it| it == file, &mut Vec::new());
+        plan.is_linked_alone[file.idx()].store(true, Ordering::Release);
     }
 
     /// Publishes the results of the task for component `own` for the symbols of its files. Adds the modules among them
@@ -12948,13 +13482,11 @@ impl<'s> Files<'s> {
     ) -> Option<Resolved<'s>> {
         let is_own = |sym: Sym| plan.component_of(sym.file) == own && is_in_share(sym.file);
         let mut rest = Resolved::default();
-        for (sym, links) in resolved.alias_links_in_order {
-            if is_own(sym) {
-                self.alias_symbol_links.insert_ref(sym, links);
-            } else if !self.flags(sym).contains(SymFlags::ALIAS) {
-                rest.alias_links_in_order.push((sym, links));
-            }
-        }
+        let mut alias_links = resolved.alias_links_in_order;
+        let of_others = alias_links.extract_if(.., |it| !is_own(it.0));
+        rest.alias_links_in_order
+            .extend(of_others.filter(|it| !self.flags(it.0).contains(SymFlags::ALIAS)));
+        self.alias_symbol_links.insert_all(&alias_links);
         // Every key here is an alias, so none of them belongs in `rest`.
         for (sym, flags) in resolved.symbol_flags_in_order {
             if is_own(sym) {
@@ -13435,15 +13967,31 @@ impl<'a, 's> AliasResolver<'a, 's> {
             members_resolved: Default::default(),
             resolved_symbols: Default::default(),
             scope: None,
-            share: WHOLE_COMPONENT,
+            extent: LinkExtent::Share(WHOLE_COMPONENT),
+        }
+    }
+
+    fn alone(&self) -> Option<&Alone> {
+        match &self.extent {
+            LinkExtent::Alone(alone) => Some(alone),
+            LinkExtent::Share(_) => None,
         }
     }
 
     /// See `LinkPlan::may_read`. Always true without a `scope`.
     #[inline]
     fn may_read(&self, file: FileId) -> bool {
-        self.scope
-            .is_none_or(|(plan, own)| plan.may_read(own, self.share, file))
+        self.scope.is_none_or(|(plan, own)| match &self.extent {
+            LinkExtent::Alone(alone) => file == alone.file || plan.is_linked_alone(file),
+            LinkExtent::Share(share) => plan.may_read(own, *share, file),
+        })
+    }
+
+    /// Call where a result can depend on what else is in progress.
+    fn note_dependence_on_order(&self) {
+        if let Some(alone) = self.alone() {
+            alone.steps_left.set(0);
+        }
     }
 
     /// The module whose links are the links of `module`: see `ModuleSymbolLinks::is_shared_by_clones`.
@@ -13503,6 +14051,9 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
         {
             return known;
         }
+        if !self.may_work(sym.file, 1) || !self.may_scan_decls(sym.file, sym) {
+            return AliasSymbolLinks::default();
+        }
         // `pushTypeResolution`: a read of an alias in progress forms a cycle with every alias
         // pushed since.
         let is_pushed = {
@@ -13521,6 +14072,7 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
         };
         if !is_pushed {
             self.cycles.set(self.cycles.get() + 1);
+            self.note_dependence_on_order();
             return AliasSymbolLinks::default();
         }
         let mut links = AliasSymbolLinks::default();
@@ -13589,7 +14141,7 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
 
     fn published_module_links(&self, module: Sym) -> Option<&ModuleSymbolLinks<'s>> {
         let (plan, own) = self.scope?;
-        if plan.component_of(module.file) == own || !plan.may_read(own, self.share, module.file) {
+        if plan.component_of(module.file) == own || !self.may_read(module.file) {
             return None;
         }
         self.memo.module_links.get_ref(&module)
@@ -13628,10 +14180,44 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
     }
 
     fn set_members_resolved(&self, symbol: Sym) -> bool {
-        self.members_resolved.borrow_mut().insert(symbol)
+        let mut members_resolved = self.members_resolved.borrow_mut();
+        let Some(&is_finished) = members_resolved.get(&symbol) else {
+            members_resolved.insert(symbol, false);
+            return true;
+        };
+        if !is_finished {
+            self.note_dependence_on_order();
+        }
+        false
+    }
+
+    fn finish_members(&self, symbol: Sym) {
+        self.members_resolved.borrow_mut().insert(symbol, true);
+    }
+
+    fn may_work(&self, file: FileId, steps: usize) -> bool {
+        if let Some(alone) = self.alone().filter(|alone| alone.file != file) {
+            alone.steps_left.update(|left| left.saturating_sub(steps));
+        }
+        !self.has_given_up()
+    }
+
+    fn may_scan_decls(&self, file: FileId, symbol: Sym) -> bool {
+        if self.alone().is_none_or(|alone| alone.file == file) {
+            return true;
+        }
+        let parts = self.parts(symbol);
+        self.may_scan(file, parts.len())
+            && (parts.iter()).all(|&part| self.may_scan(file, self.symbol(part).decls.len()))
+    }
+
+    fn has_given_up(&self) -> bool {
+        self.alone()
+            .is_some_and(|alone| alone.steps_left.get() == 0)
     }
 
     fn is_alias_in_progress(&self, sym: Sym) -> bool {
+        self.note_dependence_on_order();
         self.in_flight.borrow().place_of(sym).is_some()
     }
 
@@ -13645,6 +14231,7 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
 
     /// Only the link step records them.
     fn note_failed_lookup(&self, file: FileId, e: ExprId) {
+        self.note_dependence_on_order();
         if let Some(buffer) = &self.buffer {
             let in_flight = self.in_flight.borrow();
             let in_progress: SmallVec<[Sym; 4]> = in_flight.aliases().iter().copied().collect();
@@ -13676,6 +14263,7 @@ resolutions! {
     pub fn symbol_flags_ex(symbol: Sym, excluded: ExcludedMeanings) -> SymFlags;
     pub fn may_be_property_of_export_equals(sym: Sym) -> bool;
     fn is_named_import_from_export_equals(sym: Sym) -> bool;
+    fn exports_a_value(module: Sym) -> bool;
     pub fn resolve_name(file: FileId, scope: ScopeId, name: Atom, meaning: SymFlags) -> Option<Sym>;
     pub fn resolve(
         file: FileId,

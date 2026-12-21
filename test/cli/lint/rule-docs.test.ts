@@ -4,12 +4,14 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   FILES,
+  OXLINT_ONLY,
   bodyFor,
   configFor,
   examplesIn,
   examplesOf,
   generatedFor,
   indexFor,
+  isOxlintOnly,
   lintExamples,
   pageNames,
   pageOf,
@@ -104,6 +106,32 @@ describe("docs/lint/rules", () => {
       return page && page.body !== bodyFor(rule, page.body);
     });
     expect(stale.map(([name]) => name)).toEqual([]);
+  });
+
+  test("a rule that an ESLint config doesn't use says so on its page and in --explain", async () => {
+    const ports = rules.filter(isOxlintOnly);
+    expect(ports.length).toBeGreaterThan(300);
+    // A page without a Configure section would silently lack the sentence.
+    expect(ports.map(pageOf).filter(page => text(page).split(OXLINT_ONLY).length !== 2)).toEqual([]);
+    const pages = pageNames().filter(page => text(page).includes(OXLINT_ONLY));
+    expect(pages).toEqual(ports.map(pageOf).sort());
+
+    using dir = tempDir("bun-lint-rule-docs", { "package.json": "{}" });
+    const explain = async (rule: string) =>
+      (await lint(String(dir), ["--explain", rule])).stdout.replace(/\s+/g, " ").split(OXLINT_ONLY.replaceAll("`", ""));
+    const [port, other] = await Promise.all([explain("n/no-path-concat"), explain("n/no-process-exit")]);
+    expect(port.length).toBe(2);
+    expect(other.length).toBe(1);
+  });
+
+  test("the pages about plugins name the `n` rules that an ESLint config uses", () => {
+    const docs = join(pagesRoot, "..", "..");
+    const used = rules.filter(rule => rule.scope === "node" && !isOxlintOnly(rule)).map(rule => rule.id);
+    expect(used.length).toBeGreaterThan(0);
+    for (const page of ["lint/plugins.mdx", "guides/lint/migrate-from-eslint.mdx"]) {
+      const named = readFileSync(join(docs, page), "utf8").matchAll(/`(n\/[^`]+)`/g);
+      expect([...new Set(Array.from(named, it => it[1]))].sort()).toEqual(used.sort());
+    }
   });
 
   test("snippets fit an 80-column terminal", () => {

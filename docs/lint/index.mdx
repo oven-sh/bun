@@ -305,7 +305,7 @@ If `package.json` has a `lint` script, `bun lint` runs that script. Inside the s
 
 Writing a tool that calls Bun in projects you don't control? Pass `--no-script`: `bun lint --no-script` is always the linter.
 
-Rules from built-in plugins run natively. Any other ESLint plugin still runs, in JavaScript. To see which is which, and which packages you can uninstall:
+Rules that are [built in for your kind of config](/lint/plugins) run natively. Every other rule of an ESLint plugin still runs, in JavaScript. To see which is which, and which packages you can uninstall:
 
 ```bash terminal icon="terminal"
 bun lint --doctor

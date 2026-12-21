@@ -316,6 +316,59 @@ Not checked:    other tools' configs, CI files, Git hooks
     timeout,
   );
 
+  test(
+    "says why a built-in rule of a native plugin runs in JavaScript with an ESLint config",
+    async () => {
+      // Of these, only `n/no-process-exit` is a port of eslint-plugin-n's rule. The other two are ports of oxlint's.
+      const rules = { "n/no-path-concat": "error", "n/no-new-require": "error", "n/no-process-exit": "error" };
+      const files = {
+        ...plugin("eslint-plugin-n", ["no-path-concat", "no-new-require", "no-process-exit"]),
+        ...plugin("eslint-plugin-unicorn", ["no-null"]),
+        "package.json": dependencies("eslint-plugin-n", "eslint-plugin-unicorn"),
+        "eslint.config.js": `
+          import n from "eslint-plugin-n";
+          import unicorn from "eslint-plugin-unicorn";
+          export default [{ plugins: { n, unicorn }, rules: ${JSON.stringify({ ...rules, "unicorn/no-null": "error" })} }];`,
+        "a.js": "",
+      };
+      const oxlint = {
+        ...plugin("eslint-plugin-n", ["no-path-concat"]),
+        "package.json": dependencies("eslint-plugin-n"),
+        ".oxlintrc.json": JSON.stringify({ jsPlugins: ["eslint-plugin-n"], rules: { "n/no-path-concat": "error" } }),
+        "a.js": "",
+      };
+      const [text, json, fromPackage, withOxlint] = await Promise.all([
+        doctor(files),
+        doctor(files, ["-f", "json"]),
+        doctor(files, ["-f", "json", "--no-native-plugin-rules"]),
+        doctor(oxlint, ["-f", "json"]),
+      ]);
+      const note = `2 "n" rules run in JavaScript from eslint-plugin-n: the built-in ones follow oxlint, so an ESLint config doesn't use them`;
+      expect(text.stdout).toBe(`Using eslint.config.js (ESLint flat config)
+
+    2 files to lint
+
+    1 rule runs natively
+    3 rules run in JavaScript
+        eslint-plugin-n          2
+        eslint-plugin-unicorn    1
+
+Still needed:   eslint-plugin-n, eslint-plugin-unicorn (their rules run in JavaScript)
+
+note: ${note}
+`);
+      const report = JSON.parse(json.stdout);
+      expect(report.rules.native).toEqual(["n/no-process-exit"]);
+      // The docs don't list `unicorn` as native with an ESLint config, so there is no note about it.
+      expect(report.notes).toEqual([note]);
+      // Here the user chose the package, and an oxlint config does use the built-in rule.
+      expect(JSON.parse(fromPackage.stdout).notes).toEqual([]);
+      expect(JSON.parse(withOxlint.stdout).notes).toEqual([expect.stringContaining("but bun lint has it built in")]);
+      expect(text.exitCode).toBe(0);
+    },
+    timeout,
+  );
+
   test("files that need the config's custom parser go to the installed ESLint", async () => {
     const files = {
       "package.json": dependencies("eslint"),

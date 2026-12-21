@@ -18,6 +18,7 @@ use bun_lint::js_plugin::{self, Host, Route};
 use bun_lint::json::{object, text};
 use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
 use bun_lint::options::Json;
+use bun_lint::rule::Plugin;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
 pub(crate) use packages::{Need, Packages, is_for_formatting};
@@ -339,6 +340,41 @@ fn kind_of(flavor: Flavor) -> (&'static [u8], &'static str) {
     }
 }
 
+/// Adds advice about rules that run in JavaScript though an ESLint config uses the built-in rules of their plugin: the
+/// built-in rule with that name is a port of oxlint's version. `javascript` has the rule IDs by source.
+fn advise_about_oxlint_ports(loader: &Loader, javascript: &[(Vec<u8>, Vec<Vec<u8>>)]) {
+    let registry = loader.linter.registry();
+    for (source, ids) in javascript {
+        let mut ports: Vec<(&[u8], usize)> = Vec::new();
+        for id in ids {
+            let prefix = parse_rule_id(id).0;
+            if !Plugin::is_native_under_eslint(prefix) || !registry.replaces_plugin(prefix) {
+                continue;
+            }
+            let modes = registry.modes_of(id);
+            if !modes.native || modes.eslint {
+                continue;
+            }
+            match ports.iter_mut().find(|it| it.0 == prefix) {
+                Some(known) => known.1 += 1,
+                None => ports.push((prefix, 1)),
+            }
+        }
+        for (prefix, count) in ports {
+            let (rules, ones, them) = match count {
+                1 => ("rule runs", "one follows", "it"),
+                _ => ("rules run", "ones follow", "them"),
+            };
+            let line = format!(
+                "{count} \"{}\" {rules} in JavaScript from {}: the built-in {ones} oxlint, so an ESLint config doesn't use {them}",
+                BStr::new(prefix),
+                BStr::new(source),
+            );
+            loader.advise(line.into_bytes());
+        }
+    }
+}
+
 /// Builds the `bun lint --doctor` report.
 #[optimize(size)]
 pub(crate) fn lint(
@@ -435,6 +471,9 @@ pub(crate) fn lint(
     bun_lint::utils::sort::sort_by(&mut javascript, |a, b| {
         b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0))
     });
+    if matches!(own.flavor, Flavor::Eslint | Flavor::EslintRc) {
+        advise_about_oxlint_ports(loader, &javascript);
+    }
 
     let to_relative = |file: &Vec<u8>| paths::relative(cwd, file);
     let file = own.file.as_ref().map(to_relative);

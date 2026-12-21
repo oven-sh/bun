@@ -27,6 +27,8 @@ Off by default. To turn it on:
 "promise/no-nesting" = "error" # or "warn"
 ```
 
+This rule follows oxlint, so `bun lint` doesn't use it with an ESLint config. If a plugin in that config has a rule with this name, the plugin's rule runs instead, in JavaScript.
+
 {/* End of the generated section. */}
 
 ## Examples

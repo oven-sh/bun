@@ -543,13 +543,18 @@ impl Registry {
         let mut names = prefixes.map(|it| rule_id(it, meta.name));
         let id = names.next().unwrap_or(own);
         Names {
-            modes: Modes {
-                native: self.find_by_any_name(&id).is_some(),
-                eslint: self.find_preferring(&id, false).is_some(),
-                oxlint: self.find_preferring(&id, true).is_some(),
-            },
+            modes: self.modes_of(&id),
             aliases: names.collect(),
             id,
+        }
+    }
+
+    /// The kinds of config with which `id` is a built-in rule.
+    pub fn modes_of(&self, id: &[u8]) -> Modes {
+        Modes {
+            native: self.find_by_any_name(id).is_some(),
+            eslint: self.find_preferring(id, false).is_some(),
+            oxlint: self.find_preferring(id, true).is_some(),
         }
     }
 

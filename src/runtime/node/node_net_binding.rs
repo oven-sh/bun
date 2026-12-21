@@ -8,7 +8,9 @@ pub(crate) fn new_detached_socket(cx: &mut JsScope<'_>, is_ssl: bool) -> JSValue
     fn make<const SSL: bool>(global: &JSGlobalObject) -> JSValue {
         let socket = NewSocket::<SSL>::new(None);
         // node:net and node:tls check the server's identity in JS (`checkServerIdentity`).
-        socket.flags.set(SocketFlags::DEFERS_SERVER_IDENTITY);
+        socket
+            .flags
+            .set(SocketFlags::DEFERS_SERVER_IDENTITY | SocketFlags::BELONGS_TO_NODE_NET);
         // Weak while idle: `_handle` owns it, and `this_value_for_connect` pins each attempt.
         socket.to_js(global, false)
     }

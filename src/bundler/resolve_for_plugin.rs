@@ -6,7 +6,9 @@ use bun_resolver::{ExternalKind, Resolver};
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
 use crate::options::Target;
-use crate::resolve_import::{DISABLED_URL, can_ignore_suffix, split_suffix};
+use crate::resolve_import::{
+    DISABLED_URL, can_ignore_suffix, is_unknown_builtin, split_file_url, split_suffix,
+};
 use crate::transpiler::resolver_bundle_options_subset;
 
 impl BundleV2<'_> {
@@ -42,11 +44,14 @@ impl BundleV2<'_> {
         };
         let resolve_dir = bun_paths::Path::resolve(&[top_level_dir, resolve_dir]);
         let mut resolve = |path: &[u8]| {
+            let bust_count = Resolver::dir_cache_bust_count();
             let mut result = resolver.resolve_with_framework(&resolve_dir, path, kind);
             // As in `resolve_import_records`: the file can be newer than the cached listing of its directory.
             if result.is_err() && self.bun_watcher.is_some() {
                 let importer = bun_paths::Path::from_parts(&[&resolve_dir, b"importer"]);
-                if resolver.bust_dir_cache_from_specifier(&importer, path, kind) {
+                if resolver.bust_dir_cache_from_specifier(&importer, path, kind)
+                    || Resolver::dir_cache_bust_count() != bust_count
+                {
                     result = resolver.resolve_with_framework(&resolve_dir, path, kind);
                 }
             }
@@ -59,7 +64,11 @@ impl BundleV2<'_> {
             return Some(file);
         }
         resolve(specifier).or_else(|| {
-            let (path, suffix) = split_suffix(specifier)?;
+            let of_url = split_file_url(specifier);
+            let (path, suffix) = match &of_url {
+                Some((path, query)) => (&path[..], *query),
+                None => split_suffix(specifier)?,
+            };
             let mut answer = resolve(path).filter(|answer| *answer.namespace == *b"file")?;
             answer.suffix = suffix.into();
             let path = bun_paths::fs::Path::init(&answer.path);
@@ -86,6 +95,7 @@ fn to_answer(result: &bun_resolver::Result, specifier: &[u8]) -> ResolveSuccess 
         namespace: namespace.into(),
         suffix: Box::default(),
         external: result.flags.is_external(),
-        is_side_effect_free: result.primary_side_effects_data != SideEffects::HasSideEffects,
+        is_side_effect_free: result.primary_side_effects_data != SideEffects::HasSideEffects
+            && !is_unknown_builtin(path),
     }
 }

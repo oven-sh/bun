@@ -82,6 +82,27 @@ test.skipIf(isWindows)("a file that was empty and is a silent FIFO now reads as 
   expect(await file.text()).toBe("");
 });
 
+const reads: Record<string, (file: Blob) => Promise<string>> = {
+  "text()": file => file.text(),
+  "for await (const chunk of stream())": async file => Buffer.concat(await Array.fromAsync(file.stream())).toString(),
+  "new Response(file.stream())": file => new Response(file.stream()).text(),
+  "new Response(file)": file => new Response(file).text(),
+};
+test.skipIf(isWindows).each(Object.entries(reads))(
+  "%s: a file that is a FIFO now is read up to the size that it had",
+  async (_, read) => {
+    for (const before of ["", "1234"]) {
+      using dir = tempDir("bun-file-fd-read", { file: before });
+      using fifo = openFifo(String(dir));
+      const file = Bun.file(join(String(dir), "file"));
+      expect(file.size).toBe(before.length);
+      renameSync(fifo.path, file.name!);
+      writeSync(fifo.writer, "abcdefgh");
+      expect(await read(file)).toBe("abcdefgh".slice(0, before.length));
+    }
+  },
+);
+
 test.skipIf(isWindows)("a read of a pipe waits again after each chunk", async () => {
   using dir = tempDir("bun-file-fd-read", {});
   using fifo = openFifo(String(dir));

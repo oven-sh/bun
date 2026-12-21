@@ -766,24 +766,26 @@ impl<'a> TablePrinter<'a> {
     }
 
     /// The number of a row that is a `Decimal`. Its properties have their columns.
-    fn format_decimal(
-        &self,
+    #[cold]
+    #[inline(never)]
+    fn collect_decimal(
+        &mut self,
+        row: &mut CollectedRow,
         cell_text: &mut Vec<u8>,
         value: JSValue,
         colors: bool,
-    ) -> JsResult<Option<CellRef>> {
-        let Some(text) = value.printed_decimal(self.global_object)? else {
-            return Ok(None);
-        };
+    ) -> JsResult<()> {
         let offset = cell_text.len();
-        cell_text.extend_from_slice(pfmt!("<r><yellow>", colors).as_bytes());
-        cell_text.extend_from_slice(&text);
-        cell_text.extend_from_slice(pfmt!("<r>", colors).as_bytes());
-        Ok(Some(CellRef {
+        formatter::write_decimal(self.global_object, cell_text, value, colors)?;
+        let text = &cell_text[offset..];
+        let width = strings::visible::width::exclude_ansi_colors::utf8(text) as u32;
+        self.values_col_width = Some(self.values_col_width.unwrap_or(1).max(width));
+        row.values_cell = Some(CellRef {
             offset,
-            len: cell_text.len() - offset,
-            width: strings::visible::width::exclude_ansi_colors::utf8(&text) as u32,
-        }))
+            len: text.len(),
+            width,
+        });
+        Ok(())
     }
 
     /// Read and format the row's cell values exactly once, size the columns
@@ -873,10 +875,8 @@ impl<'a> TablePrinter<'a> {
                     row.cells[slot] = Some(cell);
                 }
 
-                if let Some(cell) = self.format_decimal(cell_text, row_value, ENABLE_ANSI_COLORS)? {
-                    self.values_col_width =
-                        Some(self.values_col_width.unwrap_or(1).max(cell.width));
-                    row.values_cell = Some(cell);
+                if row_value.is_decimal() {
+                    self.collect_decimal(&mut row, cell_text, row_value, ENABLE_ANSI_COLORS)?;
                 }
             }
         } else if self.properties.is_undefined() {
@@ -2291,19 +2291,8 @@ pub mod formatter {
                                     estimated_line_length: &mut self.estimated_line_length,
                                 };
                             }
-                            // What %parseInt% reads of the text, which a Number would round.
-                            PercentTag::I if let Some(text) = next_value.text_of_decimal() => {
-                                let text = text.to_utf8();
-                                let text = text.slice();
-                                let unsigned = text.strip_prefix(b"-").unwrap_or(text);
-                                let digits =
-                                    unsigned.iter().take_while(|c| c.is_ascii_digit()).count();
-                                let integer = match digits {
-                                    0 => b"NaN",
-                                    _ => &text[..text.len() - unsigned.len() + digits],
-                                };
-                                writer.add_for_new_line(integer.len());
-                                writer.write_all(integer);
+                            PercentTag::I if next_value.is_decimal() => {
+                                write_integer_of_decimal(&mut writer, next_value);
                             }
                             PercentTag::I => {
                                 // 1. If Type(current) is Symbol, let converted be NaN
@@ -2806,6 +2795,41 @@ pub mod formatter {
         OnePerLine,
     }
 
+    /// Only for a `Decimal`. Answers the length without the colors.
+    #[inline(never)]
+    pub(crate) fn write_decimal(
+        global: &JSGlobalObject,
+        writer: &mut dyn bun_io::Write,
+        value: JSValue,
+        colors: bool,
+    ) -> JsResult<usize> {
+        bun_removable_features::removable_definition!(Decimal, write_decimal);
+        let text = value.printed_decimal(global)?.unwrap_or_default();
+        let _ = writer.write_all(pfmt!("<r><yellow>", colors).as_bytes());
+        let _ = writer.write_all(&text);
+        let _ = writer.write_all(pfmt!("<r>", colors).as_bytes());
+        Ok(text.len())
+    }
+
+    /// Only for a `Decimal`. What %parseInt% reads of the text, which a Number would round.
+    #[inline(never)]
+    fn write_integer_of_decimal(writer: &mut WrappedWriter<'_>, value: JSValue) {
+        bun_removable_features::removable_definition!(Decimal, write_integer_of_decimal);
+        let Some(text) = value.text_of_decimal() else {
+            return;
+        };
+        let text = text.to_utf8();
+        let text = text.slice();
+        let unsigned = text.strip_prefix(b"-").unwrap_or(text);
+        let digits = unsigned.iter().take_while(|c| c.is_ascii_digit()).count();
+        let integer = match digits {
+            0 => b"NaN",
+            _ => &text[..text.len() - unsigned.len() + digits],
+        };
+        writer.add_for_new_line(integer.len());
+        writer.write_all(integer);
+    }
+
     pub(crate) struct PropertyIteratorCtx<'a, 'b, const C: bool> {
         pub(crate) formatter: &'a mut Formatter<'b>,
         pub(crate) writer: &'a mut dyn bun_io::Write,
@@ -2827,15 +2851,8 @@ pub mod formatter {
                     estimated_line_length: &mut self.formatter.estimated_line_length,
                 };
 
-                if let Some(text) = value.printed_decimal(global_this)? {
-                    if C {
-                        // Not through `print`, which would count them as text.
-                        let _ = writer.ctx.write_all(pfmt!("<r><yellow>", true).as_bytes());
-                    }
-                    writer.write_all(&text);
-                    if C {
-                        let _ = writer.ctx.write_all(pfmt!("<r>", true).as_bytes());
-                    }
+                if value.is_decimal() {
+                    write_decimal(global_this, writer.ctx, value, C)?;
                     writer.write_all(b" ");
                 } else if let Some(name_str) = get_object_name(global_this, value)? {
                     writer.print(format_args!("{name_str} "));
@@ -5144,12 +5161,17 @@ pub mod formatter {
             //       Set, or Blob
             //
             //   Then, we print it each property on a new line, recursively.
+            let line_length = self.estimated_line_length;
             let layout = self.property_layout();
+            let is_decimal = value.is_decimal();
+            if is_decimal {
+                // The number goes on this line, however full it is.
+                self.estimated_line_length = line_length;
+            }
             if self.depth > self.max_depth {
-                if let Some(text) = value.printed_decimal(self.global_this)? {
-                    let _ = writer_.write_all(pfmt!("<r><yellow>", C).as_bytes());
-                    let _ = writer_.write_all(&text);
-                    let _ = writer_.write_all(pfmt!("<r>", C).as_bytes());
+                if is_decimal {
+                    let len = write_decimal(self.global_this, writer_, value, C)?;
+                    self.add_for_new_line(len);
                     return Ok(());
                 }
                 return self.print_object_depth_exceeded::<C>(writer_, value);
@@ -5262,11 +5284,9 @@ pub mod formatter {
                         self.map.insert(value, ());
                     }
                     result?;
-                } else if let Some(text) = value.printed_decimal(self.global_this)? {
-                    self.add_for_new_line(text.len());
-                    let _ = writer_.write_all(pfmt!("<r><yellow>", C).as_bytes());
-                    let _ = writer_.write_all(&text);
-                    let _ = writer_.write_all(pfmt!("<r>", C).as_bytes());
+                } else if value.is_decimal() {
+                    let len = write_decimal(self.global_this, writer_, value, C)?;
+                    self.add_for_new_line(len);
                 } else {
                     if let Some(name_str) = get_object_name(self.global_this, value)? {
                         let _ = write!(writer_, "{name_str} ");

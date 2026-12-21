@@ -3235,6 +3235,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
 
     /// `1.5m`. After `false` the number is an error, which can lie behind the `m`.
     #[cold]
+    #[optimize(size)]
     fn parse_decimal_suffix(&mut self, contents: &[u8]) -> bool {
         let text = self.raw();
         let has_prefix = matches!(text, [b'0', next, ..] if !matches!(next, b'.' | b'e' | b'E'));
@@ -3246,8 +3247,13 @@ impl<'a, 'log> Lexer<'a, 'log> {
             return false;
         }
         self.step_with(contents);
-        let number: Vec<u8> = text.iter().copied().filter(|&c| c != b'_').collect();
-        self.identifier = self.arena.alloc_slice_copy(&number);
+        let number = self.arena.alloc_slice_copy(text);
+        let mut len = 0;
+        for &c in text.iter().filter(|&&c| c != b'_') {
+            number[len] = c;
+            len += 1;
+        }
+        self.identifier = &number[..len];
         self.token = T::TDecimalLiteral;
         !is_identifier_start(self.code_point)
     }

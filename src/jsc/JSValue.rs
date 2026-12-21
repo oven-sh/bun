@@ -1489,14 +1489,17 @@ impl JSValue {
 
     /// What `toString()` of a `Decimal` is, or `None` if this is not one.
     pub fn text_of_decimal(self) -> Option<bun_core::String> {
-        if !self.is_cell() {
+        if !self.is_decimal() {
             return None;
         }
-        let mut out = bun_core::String::EMPTY;
-        crate::cpp::Bun__JSValue__textOfDecimal(self, &mut out).then_some(out)
+        bun_removable_features::removable_body_behind_value!(Decimal, {
+            let mut out = bun_core::String::EMPTY;
+            crate::cpp::Bun__JSValue__textOfDecimal(self, &mut out).then_some(out)
+        })
     }
 
     /// `ToNumber`, but what `Number()` is of a `Decimal`, which refuses `ToNumber`.
+    #[inline(never)]
     pub fn to_number_to_print(self, global: &JSGlobalObject) -> JsResult<f64> {
         if self.is_decimal() {
             return Ok(crate::cpp::Bun__JSValue__numberOfDecimal(self));
@@ -1504,6 +1507,7 @@ impl JSValue {
         self.to_number(global)
     }
 
+    #[inline(never)]
     pub fn is_decimal(self) -> bool {
         self.is_cell() && crate::cpp::Bun__JSValue__isDecimal(self)
     }
@@ -1513,16 +1517,18 @@ impl JSValue {
         let Some(text) = self.text_of_decimal() else {
             return Ok(None);
         };
-        let name = self.get_class_name(global)?;
-        let mut out = Vec::new();
-        use std::io::Write;
-        // "Object" is what an anonymous subclass or a null prototype gives.
-        let _ = if name.is_empty() || name.eq_ascii(b"Decimal") || name.eq_ascii(b"Object") {
-            write!(out, "[Decimal: {text}]")
-        } else {
-            write!(out, "[Decimal ({name}): {text}]")
-        };
-        Ok(Some(out))
+        bun_removable_features::removable_body_behind_value!(Decimal, {
+            let name = self.get_class_name(global)?;
+            let mut out = Vec::new();
+            use std::io::Write;
+            // "Object" is what an anonymous subclass or a null prototype gives.
+            let _ = if name.is_empty() || name.eq_ascii(b"Decimal") || name.eq_ascii(b"Object") {
+                write!(out, "[Decimal: {text}]")
+            } else {
+                write!(out, "[Decimal ({name}): {text}]")
+            };
+            Ok(Some(out))
+        })
     }
 }
 

@@ -6166,6 +6166,12 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] EncodedJSValue Bun__Temporal__fromDateT
     return JSValue::encode(result);
 }
 
+NEVER_INLINE JSC::JSString* Bun::jsTextOfDecimal(JSC::VM& vm, JSC::JSValue value)
+{
+    BUN_REMOVABLE_DEFINITION(Decimal, Bun::jsTextOfDecimal);
+    return JSC::jsString(vm, textOfDecimal(value));
+}
+
 extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__JSValue__isDecimal(JSC::EncodedJSValue encodedValue)
 {
     return Bun::isDecimal(JSC::JSValue::decode(encodedValue));

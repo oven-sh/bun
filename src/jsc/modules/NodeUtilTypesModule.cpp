@@ -91,7 +91,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionTextOfDecimal, (JSC::JSGlobalObject * globalO
     JSC::JSValue value = callFrame->argument(0);
     if (!Bun::isDecimal(value))
         return JSC::JSValue::encode(JSC::jsUndefined());
-    return JSC::JSValue::encode(JSC::jsString(globalObject->vm(), Bun::textOfDecimal(value)));
+    return JSC::JSValue::encode(Bun::jsTextOfDecimal(globalObject->vm(), value));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsBigIntObject,

@@ -1148,7 +1148,8 @@ pub struct FnOrArrowDataVisit {
     pub(crate) is_in_loop_head: bool,
     /// Since the start of the last loop head.
     pub(crate) has_await_or_yield: bool,
-    pub(crate) is_inside_switch: bool,
+    /// The `loc` of the scope of the innermost `switch` around.
+    pub(crate) scope_of_switch: Option<bun_ast::Loc>,
     pub(crate) is_async_generator: bool,
     /// Since the start of the innermost "try" statement.
     pub(crate) has_return: bool,

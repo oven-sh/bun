@@ -851,11 +851,26 @@ impl<'a> P<'a, '_> {
         }
         let open_parens_loc = data.func.open_parens_loc;
         let this_expr_count_before = p.this_expr_count;
+        // A later case can call the function without the declarations of this one.
+        let mut constants = Vec::new();
+        if p.const_values.count() > 0
+            && p.fn_or_arrow_data_visit.scope_of_switch == Some(p.current_scope.loc)
+        {
+            let names: Vec<Ref> = (p.current_scope.members.values())
+                .map(|it| it.ref_)
+                .collect();
+            for name in names {
+                p.take_const_value(name, &mut constants);
+            }
+        }
         data.func = p.visit_func(
             core::mem::take(&mut data.func),
             open_parens_loc,
             Form::Declaration,
         );
+        for (ref_, value) in constants {
+            p.const_values.put(ref_, value);
+        }
         p.in_deleted_export = original_in_deleted;
         p.react_compiler_candidate_name = None;
         let hook_calls = p.react_refresh.replace_hook_calls(prev_hook_calls);
@@ -1260,7 +1275,7 @@ impl<'a> P<'a, '_> {
                 None => data.label = None,
             }
         } else if !p.fn_or_arrow_data_visit.is_inside_loop
-            && !p.fn_or_arrow_data_visit.is_inside_switch
+            && p.fn_or_arrow_data_visit.scope_of_switch.is_none()
         {
             let r = js_lexer::range_of_identifier(p.source, stmt.loc);
             p.log()
@@ -2111,16 +2126,20 @@ impl<'a> P<'a, '_> {
         for stmt in stmts {
             if let StmtData::SLocal(local) = stmt.data {
                 for decl in local.decls.iter() {
-                    if let B::B::BIdentifier(id) = decl.binding.data
-                        && self.symbols[id.r#ref.inner_index() as usize].kind
-                            == js_ast::symbol::Kind::Constant
-                        && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&id.r#ref)
-                    {
-                        self.build_time_values.put(ref_, value);
-                        taken.push((ref_, value));
+                    if let B::B::BIdentifier(id) = decl.binding.data {
+                        self.take_const_value(id.r#ref, taken);
                     }
                 }
             }
+        }
+    }
+
+    fn take_const_value(&mut self, name: Ref, taken: &mut Vec<(Ref, Expr)>) {
+        if self.symbols[name.inner_index() as usize].kind == js_ast::symbol::Kind::Constant
+            && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&name)
+        {
+            self.build_time_values.put(ref_, value);
+            taken.push((ref_, value));
         }
     }
 
@@ -2143,8 +2162,8 @@ impl<'a> P<'a, '_> {
         let mut lowered_using = false;
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, data.body_loc);
-            let old_is_inside_switch = p.fn_or_arrow_data_visit.is_inside_switch;
-            p.fn_or_arrow_data_visit.is_inside_switch = true;
+            let old_scope_of_switch =
+                (p.fn_or_arrow_data_visit.scope_of_switch).replace(data.body_loc);
 
             // Which cases are dead depends on all of the values, so those come first
             let mut liveness = Vec::new();
@@ -2193,7 +2212,7 @@ impl<'a> P<'a, '_> {
             for (ref_, value) in constants {
                 p.const_values.put(ref_, value);
             }
-            p.fn_or_arrow_data_visit.is_inside_switch = old_is_inside_switch;
+            p.fn_or_arrow_data_visit.scope_of_switch = old_scope_of_switch;
             p.hoist_functions_in_cases(cases);
 
             if p.options.features.minify_syntax && p.options.features.dead_code_elimination {

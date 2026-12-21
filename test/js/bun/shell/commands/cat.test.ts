@@ -154,3 +154,77 @@ test.skipIf(!isWindows)("cat (builtin) leaves the rest of stdin to the next comm
     closeSync(readOnly);
   }
 });
+
+describe.concurrent("cat (builtin) reads files", () => {
+  const big = Buffer.alloc(3_000_000, "a line\n").toString();
+  const files = { "digits": "0123456789", "empty": "", "big": big };
+  const run = async (script: string, quiet: boolean, stdin: string) => {
+    using dir = tempDir("shell-cat-files", files);
+    const command = `const r = await Bun.$\`\${{ raw: ${JSON.stringify(script)} }}\`.nothrow()`;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        (quiet ? `${command}.quiet(); await Bun.write(Bun.stdout, r.stdout);` : `${command};`) +
+          "process.exit(r.exitCode);",
+      ],
+      env: builtinEnv,
+      cwd: String(dir),
+      stdin: stdin ? Bun.file(join(String(dir), stdin)) : "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+
+  const cases: [script: string, expected: string, stdin?: string][] = [
+    ["cat digits", files.digits],
+    ["cat < digits", files.digits],
+    ["cat empty", ""],
+    ["cat < empty; echo after", "after\n"],
+    ["cat digits empty digits", files.digits + files.digits],
+    ["cat big", big],
+    ["cat < big", big],
+    ["cat < big | cat", big],
+    ["cat digits > out; cat < out; cat < out", files.digits + files.digits],
+    ["echo $(cat < digits)", files.digits + "\n"],
+    ["cat; echo; cat", files.digits + "\n", "digits"],
+    ["cat", big, "big"],
+    [Buffer.alloc(13 * 500, "cat < digits;").toString(), Buffer.alloc(10 * 500, files.digits).toString()],
+    ...(isWindows ? [] : [["cat < /dev/null; echo after", "after\n"] as [string, string]]),
+  ];
+  for (const quiet of [true, false]) {
+    test.each(cases.map(([script, expected, stdin = ""]) => [script.slice(0, 40), script, expected, stdin] as const))(
+      `%s (quiet ${quiet})`,
+      async (_, script, expected, stdin) => {
+        const { stdout, stderr, exitCode } = await run(script, quiet, stdin);
+        expect({ stderr, exitCode, length: stdout.length }).toEqual({
+          stderr: "",
+          exitCode: 0,
+          length: expected.length,
+        });
+        expect(stdout === expected).toBe(true);
+      },
+    );
+  }
+});
+
+test("cat (builtin) reads the part of a file that a slice stands for", async () => {
+  using dir = tempDir("shell-cat-slice", { "digits": "0123456789" });
+  const script = `
+    const digits = Bun.file("digits");
+    const missing = Bun.file("missing").slice(1, 2);
+    const { stderr, exitCode } = await Bun.$\`cat < \${missing}\`.nothrow().quiet();
+    console.log(await Bun.$\`cat < \${digits.slice(2, 5)}\`.text(), await Bun.$\`cat \${digits.slice(2, 5)}\`.text(), stderr.toString(), exitCode);
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: builtinEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("234 0123456789 bun: No such file or directory: missing 1\n");
+  expect(await proc.exited).toBe(0);
+});

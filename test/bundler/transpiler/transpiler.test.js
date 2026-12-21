@@ -753,6 +753,31 @@ describe("Bun.Transpiler", () => {
       );
     });
 
+    it("a declaration can be named `as` or `satisfies`", () => {
+      const exp = ts.expectPrinted_;
+
+      for (const name of ["as", "satisfies"]) {
+        exp(`type ${name} = 1; x`, "x;\n");
+        exp(`type ${name}\n= 1; x`, "x;\n");
+        exp(`type ${name}<T> = T; x`, "x;\n");
+        exp(`declare type ${name} = 1; x`, "x;\n");
+        exp(`interface ${name} {} x`, "x;\n");
+        exp(`interface ${name}<T> extends A<T> {} x`, "x;\n");
+        exp(`interface ${name} extends A {} x`, "x;\n");
+        exp(`namespace ${name} {} x`, "x;\n");
+        exp(`declare namespace ${name}.b {} x`, "x;\n");
+        exp(`declare module ${name} {} x`, "x;\n");
+        expect(ts.parsed(`namespace ${name} { export const a = 1 }`, false, false)).toContain("a = 1");
+      }
+
+      // A variable with the name of the keyword can still be cast.
+      exp("type as any", "type;\n");
+      exp("type satisfies number; x", "type;\nx;\n");
+      exp("(type as any).a = 1", "type.a = 1;\n");
+      exp("namespace as any; x", "namespace;\nx;\n");
+      exp("type\nas = 1", "type;\nas = 1;\n");
+    });
+
     it("export default interface that is not an interface declaration does not crash", () => {
       const exp = ts.expectPrinted_;
       const err = ts.expectParseError;

@@ -26,6 +26,11 @@ impl<'a> P<'a, '_> {
             && !p.lexer.has_newline_before
             && (p.lexer.is_contextual_keyword(b"as") || p.lexer.is_contextual_keyword(b"satisfies"))
         {
+            // "type as = any"
+            if left.loc.eql(p.identifier_at_start_of_stmt) && p.is_name_of_declaration() {
+                p.forbid_suffix_after_as_loc = p.lexer.loc();
+                return Ok(Continuation::Done);
+            }
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
             p.lexer.record_end_of_type();

@@ -1839,6 +1839,9 @@ impl<'a> P<'a, '_> {
     ) -> Result<Stmt> {
         let is_identifier = p.lexer.token == T::TIdentifier;
         let name = p.lexer.identifier;
+        if is_identifier {
+            p.identifier_at_start_of_stmt = p.lexer.loc();
+        }
         // Parse either an async function, an async expression, or a normal expression.
         // Every branch below either assigns `expr` or `return`s.
         let mut expr: Expr;

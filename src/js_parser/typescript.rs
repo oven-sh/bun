@@ -152,6 +152,38 @@ impl<'a> P<'a, '_> {
         }
     }
 
+    /// True if the `as` or `satisfies` at the current token is the name in a declaration: `type as = 1`. The token before it
+    /// starts the statement, at `identifier_at_start_of_stmt`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_name_of_declaration(&mut self) -> bool {
+        use crate::lexer::TypescriptStmtKeyword as Keyword;
+        let p = self;
+        let start = p.identifier_at_start_of_stmt.start as usize;
+        let rest = p.lexer.contents.get(start..).unwrap_or_default();
+        let end = rest.iter().position(|it| !it.is_ascii_lowercase());
+        let Some(keyword) = end.and_then(|end| Keyword::from_bytes(&rest[..end])) else {
+            return false;
+        };
+        let old_lexer = p.lexer.snapshot();
+        let old_log_disabled = p.lexer.is_log_disabled;
+        p.lexer.is_log_disabled = true;
+        let is_declaration = p.lexer.next().is_ok()
+            && match keyword {
+                Keyword::TsStmtType => matches!(p.lexer.token, T::TEquals | T::TLessThan),
+                Keyword::TsStmtInterface => {
+                    matches!(p.lexer.token, T::TOpenBrace | T::TLessThan | T::TExtends)
+                }
+                Keyword::TsStmtNamespace | Keyword::TsStmtModule => {
+                    matches!(p.lexer.token, T::TOpenBrace | T::TDot)
+                }
+                _ => false,
+            };
+        p.lexer.restore(&old_lexer);
+        p.lexer.is_log_disabled = old_log_disabled;
+        is_declaration
+    }
+
     fn look_ahead_next_token_is_open_paren_or_less_than_or_dot(&mut self) -> bool {
         let p = self;
         let old_lexer = p.lexer.snapshot();

@@ -234,6 +234,8 @@ pub struct P<'a, 'log> {
     /// The right operand of the last binary expression that was in parentheses.
     pub(crate) latest_parenthesized_right_loc: bun_ast::Loc,
     pub(crate) forbid_suffix_after_as_loc: bun_ast::Loc,
+    /// Where the last statement that starts with an identifier starts.
+    pub(crate) identifier_at_start_of_stmt: bun_ast::Loc,
     /// The parse pass builds the tree of scopes, and the visit pass opens them again.
     pub(crate) current_scope: &'a mut js_ast::Scope<'a>,
     /// Ancestors of `current_scope`, outermost first.
@@ -8733,6 +8735,7 @@ impl<'a, 'log> P<'a, 'log> {
             latest_arrow_arg_loc: bun_ast::Loc::EMPTY,
             latest_parenthesized_right_loc: bun_ast::Loc::EMPTY,
             forbid_suffix_after_as_loc: bun_ast::Loc::EMPTY,
+            identifier_at_start_of_stmt: bun_ast::Loc::EMPTY,
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),
             metadata_use_counts: Default::default(),

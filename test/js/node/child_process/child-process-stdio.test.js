@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isPosix, isWindows } from "harness";
-import { execSync, spawn } from "node:child_process";
+import { execFile, execSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 
@@ -484,4 +484,63 @@ describe.concurrent("pending writes to a child's stdin", () => {
       });
     },
   );
+});
+
+describe("a read that ends within a character", () => {
+  // The parent is busy while the child writes the beginning of a character by itself, so the read that gets it happens inside _read().
+  const script = (character, at) => `
+    const { writeSync } = require("node:fs");
+    const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    const bytes = Buffer.from("${character}");
+    writeSync(1, "begin ");
+    sleep(40);
+    writeSync(1, bytes.subarray(0, ${at}));
+    sleep(150);
+    writeSync(1, bytes.subarray(${at}));
+    writeSync(1, " end");
+  `;
+  const beBusyAtFirstChunk = stdout =>
+    stdout.once("data", () => {
+      const start = performance.now();
+      while (performance.now() - start < 100);
+    });
+  const cuts = [
+    ["é", 1],
+    ["漢", 1],
+    ["漢", 2],
+    ["😀", 1],
+    ["😀", 2],
+    ["😀", 3],
+  ];
+
+  it.each(cuts)("setEncoding('utf8'), %s after %d", async (character, at) => {
+    const child = spawn(bunExe(), ["-e", script(character, at)], { env: bunEnv, stdio: ["ignore", "pipe", "inherit"] });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => (output += chunk));
+    beBusyAtFirstChunk(child.stdout);
+    expect(await once(child, "close")).toEqual([0, null]);
+    expect(output).toBe(`begin ${character} end`);
+  });
+
+  it.each(cuts)("execFile() with a callback, %s after %d", async (character, at) => {
+    const { promise, resolve } = Promise.withResolvers();
+    const child = execFile(bunExe(), ["-e", script(character, at)], { env: bunEnv }, (error, stdout) =>
+      resolve({ error, stdout }),
+    );
+    beBusyAtFirstChunk(child.stdout);
+    expect(await promise).toEqual({ error: null, stdout: `begin ${character} end` });
+  });
+
+  it.skipIf(isWindows)("'end' doesn't come on a paused stream before it is read", async () => {
+    const child = spawn("sh", ["-c", "printf 'a\\342'; exec >&-; sleep 0.3"], { stdio: ["ignore", "pipe", "inherit"] });
+    const events = [];
+    child.stdout.setEncoding("utf8").on("end", () => events.push("end"));
+    child.stdout.pause();
+    child.stdout.read(0);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(events).toEqual([]);
+    child.stdout.on("data", chunk => events.push(chunk));
+    await once(child.stdout.resume(), "end");
+    expect(events.join("")).toBe("a\ufffdend");
+  });
 });

@@ -183,7 +183,19 @@ function read(this: NativeReadable, maxToRead: number) {
       },
     );
   } else {
+    const state = this._readableState;
+    const { length } = state;
     this[kRemainingChunk] = handleResult(this, result, chunk, this[kCloseState][0]);
+    // The decoder has kept all of the chunk, a part of a character. maybeReadMore_() takes that for a source without data and stops, so read on.
+    if (
+      state.length === length &&
+      !state.reading &&
+      !this[kCloseState][0] &&
+      (length === 0 || length < state.highWaterMark)
+    ) {
+      state.reading = true;
+      read.$call(this, maxToRead);
+    }
   }
 }
 

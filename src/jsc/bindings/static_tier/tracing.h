@@ -895,6 +895,8 @@ static void mark_roots(Marker& m, P frame) {
   for (R word : m.found) m.guess(word);
   for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   HAS_PARTS ? m.guess(UNTYPED(R, R_P(parts.thrown))) : mark_regions(m);
+  // A constructor may allocate before it reads new.target, and its caller may be done with that. No call is under way during a move.
+  if (HAS_PARTS && !has_finished && !(m.reason & MOVING)) m.guess(state.call >> 32);
   if (m.is_young()) for (R p : recent_prototypes) m.mark(p);
   mark_variables(m);
   if (the_bridge) mark_bridge(m);

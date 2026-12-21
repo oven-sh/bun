@@ -40,6 +40,15 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     expect(around("Slot 16 1", "Store 3 2 8 0")).toEqual([4, 4, 4, 4, 4]);
   });
 
+  test("are not needed to keep new.target", async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale", "targets.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference", "--check");
+    for (const seed of [1, 2, 3])
+      expect(await run("env", `BUN_STATIC_STRESS=${seed}`, "./main", "100")).toEqual(["done", ""]);
+  }, 600_000);
+
   test
     .skipIf(isASAN)
     .each([["list.mjs --without=inference"], ["versions.mjs --without=inference"], ["versions.mjs --without=closed"]])(

@@ -6259,6 +6259,20 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
       expect(stderr).not.toContain("Retry");
     });
 
+    // As in npm, only a file that doesn't exist is no certificate. Here a file is in the place of a directory.
+    test.skipIf(isWindows)("a certfile whose path can't be reached is not one that doesn't exist", async () => {
+      using server = await mtlsServer(registry());
+      const { host } = server;
+      const result = await run(["install"], {
+        "project/.npmrc": trusting(host) + pair(host, "../certs/client.key/client.pem"),
+      });
+      expect(result.stderr).toMatch(
+        /^error: could not load the \.npmrc certfile '<dir>\/certs\/client\.key\/client\.pem': error:\w+:/m,
+      );
+      expect(result.stderr).not.toContain("could not find");
+      expect({ exitCode: result.exitCode, seen: server.seen }).toEqual({ exitCode: 1, seen: [] });
+    });
+
     test("a tarball on another origin, whose own pair can't be loaded", async () => {
       using files = await mtlsServer(registry());
       using server = await mtlsServer(registry(() => `https://${files.host}/pkg-1.0.0.tgz`));

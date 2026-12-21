@@ -733,14 +733,18 @@ pub mod registry {
             }
         }
 
-        /// The option whose file doesn't exist, and its path.
+        /// The option whose file doesn't exist, and its path. As in npm, that is `ENOENT` only: a
+        /// path that can't be reached for another reason is loaded, which fails the request.
         pub(crate) fn missing_file(&self) -> Option<(&'static str, &[u8])> {
             [("certfile", &*self.certfile), ("keyfile", &*self.keyfile)]
                 .into_iter()
                 .find(|(_, path)| {
                     let mut with_drive = bun_paths::Path::from(*path);
                     with_drive.add_current_drive();
-                    !bun_sys::exists_z(&with_drive)
+                    matches!(
+                        bun_sys::access(&with_drive, 0),
+                        Err(err) if err.get_errno() == bun_sys::E::ENOENT
+                    )
                 })
         }
 

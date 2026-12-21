@@ -107,6 +107,8 @@ pub struct AotOptions {
     pub ir_output_path: Option<Box<[u8]>>,
     pub order_files: Vec<u8>,
     pub records_order: bool,
+    /// `--aot-small-wasm`: each WebAssembly function has one copy of its code, which checks the bounds of every access. The same copy runs with a memory that has guard pages and with one that has none.
+    pub keeps_one_wasm_copy: bool,
     /// The absolute paths of what the build writes besides the executable: the metafiles, the map of `--sourcemap=external`. What an earlier build left there is not what a computed path means.
     pub other_products: Vec<Vec<u8>>,
     /// `--aot-testing=NoExecutable`: the build runs as always and writes no executable.
@@ -216,6 +218,7 @@ impl Default for AotOptions {
             ir_output_path: None,
             order_files: Vec::new(),
             records_order: false,
+            keeps_one_wasm_copy: false,
             other_products: Vec::new(),
             writes_no_executable: false,
             discards_first_visits: false,
@@ -287,6 +290,7 @@ mod tests {
             ir_output_path,
             order_files,
             records_order,
+            keeps_one_wasm_copy,
             other_products,
             writes_no_executable,
             discards_first_visits,
@@ -349,6 +353,7 @@ mod tests {
         assert!(ir_output_path.is_none());
         assert!(order_files.is_empty());
         assert!(!records_order);
+        assert!(!keeps_one_wasm_copy);
         assert!(other_products.is_empty());
         assert!(!writes_no_executable);
         assert!(!discards_first_visits);

@@ -4422,6 +4422,22 @@ declare module "bun" {
      */
     aotRecordOrder?: boolean;
     /**
+     * Keep one copy of each WebAssembly function in the executable, not two. Requires `aot: true`.
+     *
+     * By default, a function of a module with a memory has two copies. The fast one runs when the
+     * memory has guard pages. The other one checks the bounds of each access, and runs when the
+     * process can't reserve the address space for guard pages. With `aotSmallWasm: true`, the
+     * executable only has a copy that checks bounds, and it runs with every memory. The WebAssembly
+     * code in the executable is about a third smaller and runs slower.
+     *
+     * Equivalent CLI flag: `--aot-small-wasm`
+     *
+     * @see https://bun.com/docs/compiler/size#make-it-smaller
+     *
+     * @default false
+     */
+    aotSmallWasm?: boolean;
+    /**
      * Profile-guided layout for the executable's bytecode. Requires `bytecode: true`.
      *
      * Run an executable built with `bytecode: true` with `BUN_BYTECODE_ORDER_OUT=<path>`

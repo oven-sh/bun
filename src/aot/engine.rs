@@ -161,6 +161,9 @@ fn fill_record(record: &mut CompileOptions, request: &EngineRequest<'_>) {
     if options.records_order {
         record.output |= OutputOptions::RECORDS_ORDER;
     }
+    if options.keeps_one_wasm_copy {
+        record.output |= OutputOptions::KEEPS_ONE_WASM_COPY;
+    }
     if options.runs_in_several_realms {
         record.output |= OutputOptions::RUNS_IN_SEVERAL_REALMS;
     }

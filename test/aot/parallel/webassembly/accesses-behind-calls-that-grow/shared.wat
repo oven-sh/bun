@@ -1,0 +1,25 @@
+;; Source of shared.wasm. Any assembler that supports the proposals below can rebuild it; the bytes may differ.
+;; Proposals: threads.
+(module
+  (import "env" "called" (func $called (param i32) (result i32)))
+  (memory (export "memory") 1 4 shared)
+
+  (func (export "load") (param i32) (result i32)
+    (i32.load (local.get 0)))
+  (func (export "store") (param i32 i32)
+    (i32.store (local.get 0) (local.get 1)))
+  (func (export "atomicLoad") (param i32) (result i32)
+    (i32.atomic.load (local.get 0)))
+  (func (export "add") (param i32 i32) (result i32)
+    (i32.atomic.rmw.add (local.get 0) (local.get 1)))
+  (func (export "storeBehindGrow") (param $at i32) (param $value i32) (result i32)
+    (drop (memory.grow (i32.const 1)))
+    (i32.store (local.get $at) (local.get $value))
+    (i32.load (local.get $at)))
+  (func (export "storeBehindCall") (param $at i32) (param $value i32) (result i32)
+    (drop (call $called (local.get $at)))
+    (i32.store (local.get $at) (local.get $value))
+    (i32.add (i32.load (local.get $at)) (memory.size)))
+  (func (export "pages") (result i32)
+    (memory.size))
+)

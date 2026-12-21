@@ -26,11 +26,13 @@ inline bool isSameDecimal(JSC::JSValue a, JSC::JSValue b)
     return JSC::DecimalObject::tryCast(a)->value().isSameValueAs(JSC::DecimalObject::tryCast(b)->value());
 }
 
-// What toString() is, whatever the program made of it. Has to be a Decimal.
+// What toString() is, whatever the program made of it: 8-bit ASCII. Has to be a Decimal.
 inline WTF::String textOfDecimal(JSC::JSValue value)
 {
     return JSC::DecimalObject::tryCast(value)->value().toString();
 }
+
+JSC::JSString* jsTextOfDecimal(JSC::VM&, JSC::JSValue);
 
 // What Number() of it is. Has to be a Decimal.
 inline double numberOfDecimal(JSC::JSValue value)

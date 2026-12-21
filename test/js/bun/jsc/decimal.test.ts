@@ -558,6 +558,31 @@ describe("Decimal", () => {
       expect(exitCode).toBe(0);
     });
 
+    // With the second, the space behind a comma is what fills the line.
+    test.each([
+      ["123456789.25", 4],
+      ["1234567890.25", 4],
+    ])("a list of %s breaks its lines, also at the limit of the depth", async (text, inLine) => {
+      const setup = `const list = Array.from({ length: ${3 * inLine} }, () => d("${text}"));`;
+      const line = "  " + Array(inLine).fill(`[Decimal: ${text}]`).join(", ");
+      const expected = `[\n${line},\n${line},\n${line}\n]`;
+      const results = await evaluate(setup, [`Bun.inspect(list)`, `Bun.inspect(list, { depth: 0 })`]);
+      expect(results).toEqual([expected, expected]);
+    });
+
+    test("colors", async () => {
+      const results = await evaluate("", [
+        `Bun.inspect(d("1"), { colors: true })`,
+        `Bun.inspect(Object.assign(d("2"), { a: null }), { colors: true, compact: true }).split("{")[0]`,
+        `Bun.inspect(new Set([Object.assign(d("3"), { a: null })]), { colors: true, depth: 0 }).split("\\n")[1]`,
+      ]);
+      expect(results).toEqual([
+        "\x1b[0m\x1b[33m[Decimal: 1]\x1b[0m",
+        "\x1b[0m\x1b[33m[Decimal: 2]\x1b[0m ",
+        "  \x1b[0m\x1b[33m[Decimal: 3]\x1b[0m\x1b[0m\x1b[2m,\x1b[0m",
+      ]);
+    });
+
     test("tables", async () => {
       const { stdout, exitCode } = await run(`
         const d = text => new Decimal(text);

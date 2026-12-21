@@ -387,8 +387,8 @@ static SqliteFromJS sqliteFromJS(JSGlobalObject* globalObject, ThrowScope& scope
         r = sink.blob(view->span());
     } else if (Bun::isDecimal(value)) {
         // As text: REAL has fewer digits.
-        auto text = makeUTF8CString(Bun::textOfDecimal(value));
-        r = sink.text(byteCast<char>(text.span()));
+        auto text = Bun::textOfDecimal(value);
+        r = sink.text(byteCast<char>(text.span8()));
     } else {
         return SqliteFromJS::Unsupported;
     }

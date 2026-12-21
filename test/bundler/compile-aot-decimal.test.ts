@@ -482,32 +482,67 @@ describe.concurrent("an executable", () => {
     expect(result).toEqual({ stdout: "1.234,5\n", stderr: "", exitCode: 0 });
   });
 
-  // The compiler does not see the name. What follows asks whether a value is a Decimal, and enters its code if it is.
+  // The compiler does not see the texts. What follows asks whether a value is a Decimal, and enters its code if it is.
   const asksForDecimals = {
     "main.js": `
-      const D = eval("globalThis.Decimal");
+      const evaluate = text => (0, eval)(text + (process.argv[2] ?? ""));
+      const D = evaluate("globalThis.Decimal");
       const value = D ? new D("15") : new (class { valueOf() { return 15; } })();
       const texts = [Number(value), BigInt(value), new Intl.NumberFormat("en").format(value)];
-      texts.push(new Intl.PluralRules("en").selectRange(value, value), Bun.deepEquals(value, value));
-      texts.push(Bun.inspect(value).length, require("node:util").inspect(value));
+      texts.push(new Intl.PluralRules("en").selectRange(value, value), Bun.deepEquals(value, value), value.toString());
+      texts.push(Bun.inspect(value), Bun.inspect([value], { depth: 0 }), Bun.inspect.table([value]).split("\\n")[3]);
+      texts.push(require("node:util").inspect(value), Bun.inspect({}));
       texts.push(require("node:vm").runInNewContext("typeof Decimal"), Bun.generateHeapSnapshot().type);
-      try { texts.push(eval("1m")); } catch (error) { texts.push(error.name); }
-      Bun.gc(true);
-      console.log(texts.join());
+      for (const attempt of [
+        () => new (require("bun:sqlite").Database)(":memory:").query("select ?").values([value]),
+        () => new (require("node:sqlite").DatabaseSync)(":memory:").prepare("select ?, ? as x").get(0, value).x,
+        () => typeof structuredClone(value),
+        () => Bun.YAML.stringify({ value }),
+        () => evaluate("-Math.abs(1)"),
+        () => evaluate("1m"),
+        () => evaluate("-1m").toString(),
+      ]) {
+        try { texts.push(attempt()); } catch (error) { texts.push(error.name); }
+      }
+      // The collector meets code that runs, and throws away code that does not.
+      globalThis.idle = Array.from({ length: 100 }, (_, i) => evaluate("() => " + i));
+      idle.forEach(each => each());
+      evaluate("Bun.gc(true), Bun.gc(true)");
+      texts.push((require("bun:jsc").heapStats().objectTypeCounts.FunctionCodeBlock ?? 0) < idle.length);
+      console.log("%s %d %f", JSON.stringify(texts.map(String)), value, value);
     `,
   };
-  const ofDecimal = (literal: string) => `15,15,15,other,true,13,[Decimal: 15],function,Inspector,${literal}\n`;
-  const ofObject = "15,15,15,other,true,35,{},undefined,Inspector,SyntaxError\n";
+  const printed = (...texts: string[]) =>
+    JSON.stringify(["15", "15", "15", "other", "true", ...texts, "true"]) + " 15 15\n";
+  const ofDecimal = (...literals: string[]) =>
+    printed(
+      ...["15", "[Decimal: 15]", "[\n  [Decimal: 15]\n]", "│ 0 │ [Decimal: 15] │", "[Decimal: 15]", "{}"],
+      ...["function", "Inspector", "15", "15", "DataCloneError", "TypeError", "-1", ...literals],
+    );
+  const ofObject = printed(
+    ...["[object Object]", "{\n  valueOf: [Function: valueOf],\n}", "[\n  [Object ...]\n]", "│ 0 │", "{}", "{}"],
+    ...[
+      "undefined",
+      "Inspector",
+      "TypeError",
+      "TypeError",
+      "object",
+      "{value: {}}",
+      "-1",
+      "SyntaxError",
+      "SyntaxError",
+    ],
+  );
 
   test.skipIf(!canTrim || locksEnvironment).concurrent.each(
     (
       [
         [["--aot"], "without", false, off, ofObject],
         [["--aot", "--trim"], "without", false, off, ofObject],
-        [["--aot"], "with", true, env, ofDecimal("SyntaxError")],
-        [["--aot", "--trim"], "with", true, env, ofDecimal("SyntaxError")],
-        [["--trim"], "without", true, off, ofDecimal("1")],
-        [["--trim-without=JIT"], "without", true, off, ofDecimal("1")],
+        [["--aot"], "with", true, env, ofDecimal("SyntaxError", "SyntaxError")],
+        [["--aot", "--trim"], "with", true, env, ofDecimal("SyntaxError", "SyntaxError")],
+        [["--trim"], "without", true, off, ofDecimal("1", "-1")],
+        [["--trim-without=JIT"], "without", true, off, ofDecimal("1", "-1")],
       ] as const
     ).filter(([flags]) => !unsupported || flags[0] !== "--aot"),
   )("%j %s the variable has the code of Decimal: %p", async (flags, _, hasCode, variables, stdout) => {
@@ -515,7 +550,8 @@ describe.concurrent("an executable", () => {
     await compile([...flags], String(dir), variables);
     expect(lacksDecimal(String(dir))).toBe(!hasCode);
     if (isMacOS && hasCode && flags[0] !== "--trim") return;
-    const result = await spawn([path.join(String(dir), executable)], String(dir), literals);
+    const variablesOfRun = { ...literals, BUN_JSC_forceCodeBlockToJettisonDueToOldAge: "1" };
+    const result = await spawn([path.join(String(dir), executable)], String(dir), variablesOfRun);
     expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 

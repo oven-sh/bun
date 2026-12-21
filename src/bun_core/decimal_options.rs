@@ -33,6 +33,7 @@ impl DecimalOptions {
     }
 
     /// What the engine gets. A variable overrides what the executable has, unless that is fixed.
+    #[inline(never)]
     pub fn of_process() -> Self {
         let bits = OF_EXECUTABLE.load(Ordering::Relaxed);
         if bits & Self::ARE_FIXED != 0 {
@@ -44,6 +45,8 @@ impl DecimalOptions {
     }
 
     /// Not by `env_var`: as in `JSCInitialize`, what follows `BUN_JSC_` counts in any case, and the first entry wins.
+    #[inline(never)]
+    #[optimize(size)]
     fn read_variables() -> (u8, u8) {
         let (mut named, mut on) = (0, 0);
         #[cfg(unix)]
@@ -68,7 +71,7 @@ impl DecimalOptions {
             for &(bit, name) in Self::NAMES {
                 if named & bit == 0
                     && let Some((written, value)) = option.split_at_checked(name.len())
-                    && written.eq_ignore_ascii_case(name)
+                    && strings::eql_case_insensitive_ascii_check_length(written, name)
                 {
                     named |= bit;
                     // The engine's words for true. It refuses a misspelt one, but not every command starts it.

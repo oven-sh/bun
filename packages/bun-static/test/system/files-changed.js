@@ -48,6 +48,9 @@ const SOURCES = {
   grown(stream = new Response(Bun.file("a").slice(5)).body) {
     return (fs.appendFileSync("a", "more"), stream);
   },
+  grownResponse(response = new Response(Bun.file("a").slice(5))) {
+    return (response.body, fs.appendFileSync("a", "more"), response);
+  },
   other: () => Bun.file("missing").stream(),
   hadReader(stream = Bun.file("a").stream()) {
     return (stream.getReader().releaseLock(), stream);

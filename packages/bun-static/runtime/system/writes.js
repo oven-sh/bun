@@ -108,6 +108,8 @@ function writeBody(to, body, isOfMessage) {
   const { BLOB, STREAM, FAILED, alreadyUsed } = require("./body");
   if (body.isForeign) return IN_ENGINE;
   if (!body.isUsable) return Promise.reject(alreadyUsed("Body already used"));
+  // What has been appended would be lost.
+  if (isOfMessage && body.stream && body.source().store?.hasContentOf(to.file)) body.source().feed?.extendToEnd();
   if (isOfMessage) body.lift();
   const { kind } = body;
   if (kind === STREAM) return writeStream(to, body);

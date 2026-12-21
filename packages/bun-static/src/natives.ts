@@ -145,6 +145,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_has_ticks: native("", T.make(T.BOOL)),
   host_runs_ticks: native("", T.make(T.BOOL)),
   host_context: native("", T.INT32),
+  host_masks: native("", T.INT32),
   host_enter: native("i", VOID),
   host_view_size: native("ii", POSITION),
   host_view_copy: native("it", VOID),

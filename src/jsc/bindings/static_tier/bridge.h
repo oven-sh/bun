@@ -749,6 +749,7 @@ BINDING(resume) {
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
   return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(Natives::Guest::isIdle())), await_reply([] { return programStack; });
 }
+BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
 BINDING(isJobOfPause) { return JSC::jsBoolean(is_job_of_pause()); }
 INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto value_at) {
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
@@ -948,7 +949,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(ageTickQueue) X(loosen) X(wasmMemory)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(wasmMemory)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
 #undef X
   return binding;
@@ -1054,6 +1055,13 @@ static B refuses_arguments(u64 count) { return program.parts && lacks_room_for(c
 static i64 host_context(void) {
   JSObject* context = !is_connected() ? nullptr : BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
   return context ? host_id(context) : 0;
+}
+// How many storages are disabled in that frame.
+static i64 host_masks(void) {
+  auto& vm = BRIDGE.realm->vm();
+  JSObject* context = BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
+  JSValue masked = context ? context->getDirect(vm, WebCore::builtinNames(vm).maskedPublicName()) : JSValue();
+  return masked && JSC::isJSArray(masked) ? JSC::asArray(masked)->length() : 0;
 }
 static void host_enter(u64 id) { if (is_connected()) BRIDGE.realm->m_asyncContextData->putInternalField(BRIDGE.realm->vm(), 0, BRIDGE.hosts[id].get() ?: JSC::jsUndefined()); }
 

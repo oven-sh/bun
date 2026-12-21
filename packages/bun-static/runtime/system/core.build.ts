@@ -29,6 +29,8 @@ export const patches: Area["patches"] = {
     [/^ *require\("internal\/process\/.*/gm, ";"],
     [/require\("internal\/async_hooks_tick"\)(?=\.tickInitHooks\.push)/, 'require("./ticks")'],
     ["const asyncContext = $asyncContext;", ""],
+    ["frameMutations++;", "$& $$prelude.tellOfMask();"],
+    ["let frameMutations = 0;", "$& $$prelude.hooks.disabled = () => frameMutations++;"],
     [/(?<=InternalField\()asyncContext/g, "$$asyncContext"],
   ],
 };

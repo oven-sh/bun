@@ -34,7 +34,6 @@ beforeServing host.js open/system.js
 beforeSwitch host.js open/system.js
 bind open/objects.js prelude.js spelled/resources.js
 builtinAt host.js open/host.js open/signals.js
-callForEngine open/host.js open/system.js
 callInEngine open/host.js open/system.js
 callTimer loop.js open/system.js
 callerOf open/webassembly.js prelude.js
@@ -77,6 +76,7 @@ flavorOf host.js open/host.js
 followsProtocol open/parts.js open/patterns.js regexp.js
 framesOf open/parts.js open/traces.js prelude.js
 functionOfText evaluator/entry.js open/host.js
+giveContext host.js open/system.js
 hasMovedToEngine crypto.js open/node.js
 hasNewArrivals host.js open/signals.js
 hasOtherZone host.js open/utilities.js
@@ -206,6 +206,7 @@ sendable host.js open/host.js
 sendableOrAsItIs host.js open/host.js
 serve host.js open/webassembly.js
 serveObject host.js open/host.js
+serveOwnTask host.js open/system.js
 serveTick host.js open/system.js
 setLastIndex open/patterns.js regexp.js
 setRejection open/parts.js prelude.js
@@ -229,6 +230,7 @@ storeLastIndex open/patterns.js regexp.js
 subscribe open/library.js prelude.js
 tagged open/webassembly.js prelude.js
 taggedTextOfObject open/library.js prelude.js
+takeContext host.js open/system.js
 tasks open/parts.js open/system.js
 textOf prelude.js spelled/blobs.js
 textOfAllFunctions open/host.js open/parts.js

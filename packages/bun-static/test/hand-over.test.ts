@@ -82,6 +82,17 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(lines.sort()).toEqual(["message undefined", "message undefined", "request", "timeout"]);
   });
 
+  test("the stores of its code last across the waits of the program, and reach no other task", async () => {
+    using directory = tempDir("bun-static-stores", {});
+    const [source, output] = await build("stores.mjs", `${directory}`, "--without=inference", "--check");
+    // In a new process, the engine's code has yet to enter its first store.
+    for (const seeds of [["0", "300"], ...Array.from({ length: 20 }, (_, n) => [`${n}`, "1"])]) {
+      const { lines } = await run([bunExe(), source, ...seeds]);
+      expect(lines).toHaveLength(3 * +seeds[1]);
+      expect(await run([output, ...seeds])).toMatchObject({ lines });
+    }
+  });
+
   test("a turn that does not need it makes no requests", async () => {
     using directory = tempDir("bun-static-turns", {
       "main.js": `

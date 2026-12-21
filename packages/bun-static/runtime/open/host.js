@@ -27,7 +27,7 @@ function getInEngine(handle, key) {
   if (readsAtOnce(handle, key)) return takeRead();
   const word = readWord(handle, key);
   if (word !== undefined) return word;
-  ($c_host_text("get"), $c_host_number(Tag.HOST), $c_host_number(handle.$$id));
+  (giveContext(), $c_host_text("get"), $c_host_number(Tag.HOST), $c_host_number(handle.$$id));
   typeof key === "string" ? ($c_host_number(Tag.STRING), $c_host_text(key)) : send(key);
   return awaitEngine();
 }
@@ -438,12 +438,15 @@ function replyAboutKey(request, count) {
   (sweepTables(), $c_host_end_message());
   if (hasNewArrivals()) (loadArrivals(), (value = ourVersionOf(value)), (last = ourVersionOf(last)));
   let result;
+  let hasContext = false;
   try {
+    (takeContext(), (hasContext = true));
     result = sendable(serveKey(request, count, o, name, value, last));
-    $c_host_text(replyName);
+    (giveContext(), $c_host_text(replyName));
     replyName = "return";
   } catch (error) {
     result = sendableOrAsItIs(error);
+    if (hasContext) giveContextWithError();
     $c_host_text("throw");
   }
   send(result);

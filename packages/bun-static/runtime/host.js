@@ -348,6 +348,17 @@ let replyName = "return";
 const ownerOf = handle => handle;
 const sendable = x => x;
 const sendableOrAsItIs = x => x;
+const giveContext = () => {};
+const takeContext = () => {};
+/** The error is the reply in any case. */
+function giveContextWithError() {
+  "use reserve";
+  try {
+    giveContext();
+  } catch {}
+}
+const serveOwnTask = (request, values) => serve(request, values);
+const isOwnTask = request => request === Op.JOB || (request >= Op.TICK && request <= Op.SETTLED);
 const isAboutKey = request => false;
 const replyAboutKey = (request, count) => {};
 function awaitEngine() {
@@ -362,8 +373,9 @@ function awaitEngine() {
     if (request <= Op.THROW) {
       const value = receive();
       (sweepTables(), $c_host_end_message());
-      if (request === Op.THROW) throw value;
-      return __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
+      if (request === Op.THROW) throw (takeContext(), value);
+      const ours = __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
+      return (takeContext(), ours);
     }
     const count = takeInteger();
     if (__open && isAboutKey(request)) {
@@ -380,13 +392,17 @@ function awaitEngine() {
       for (let n = 0; n < values.length; n++) $put(values, n, ourVersionOf($at(values, n)));
     }
     let result;
+    let hasContext = false;
     try {
       if (request === Op.INSPECT) {
         const found = inspect(shown.get(values[0]), values[1], values[2], values[3], values[4]);
         ($c_host_text("return"), show(found));
         continue;
       }
-      result = sendable(serve(request, values));
+      // Nothing may cross in the middle of a collection.
+      if (request !== Op.TRACE && request !== Op.SWEEP && !isOwnTask(request)) (takeContext(), (hasContext = true));
+      result = sendable(__open && isOwnTask(request) ? serveOwnTask(request, values) : serve(request, values));
+      if (hasContext) giveContext();
       $c_host_text(replyName);
       replyName = "return";
     } catch (error) {
@@ -394,6 +410,7 @@ function awaitEngine() {
       if (exposesObjects) result = error;
       else result = error instanceof TypeError || error instanceof RangeError ? copyOfError(error) : error;
       if (__open) result = sendableOrAsItIs(result);
+      if (__open && hasContext) giveContextWithError();
       $c_host_text("throw");
     }
     send(result);
@@ -566,7 +583,7 @@ let showing = 0;
 function showTo(f, self, ...args) {
   "use reserve";
   if (!engineLeads) handOver();
-  $c_host_text("read");
+  (giveContext(), $c_host_text("read"));
   for (const value of [f, self, ...args]) show(value);
   showing++;
   try {

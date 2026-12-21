@@ -1443,8 +1443,21 @@ function bridge(roots, units, open) {
       Proxy,
     ];
     const kept = new Set([...language, ...language.map(C => C.prototype), Iterator.prototype]);
-    const { env } = process;
-    let evaluate, storage;
+    const { env, getBuiltinModule } = process;
+    let evaluate;
+    /** In a chain of frames of node:async_hooks, the "storage" whose value is the static context. */
+    const STORAGE = {};
+    function ownFrameIn(frame) {
+      while (frame && frame.storage !== STORAGE) frame = frame.prev;
+      return frame;
+    }
+    /** As "enterWith" would make it from the other one. */
+    function frameFor(context, other) {
+      const frame = { __proto__: null, storage: STORAGE, value: context, prev: other, masked: other?.masked };
+      for (let last = frame, own; (own = ownFrameIn(last.prev)); last.prev = own.prev)
+        for (; last.prev !== own; last = last.prev) last.prev = { __proto__: null, ...last.prev };
+      return frame;
+    }
     Object.assign(OPERATIONS, open.operations, {
       construct(target, F, ...args) {
         const made =
@@ -1540,23 +1553,18 @@ function bridge(roots, units, open) {
             (o, key) => (key.includes(":") ? moduleAt(key) : (firstValues.get(o)?.get(key) ?? o[key])),
             globalThis,
           ),
-      /** As node:async_hooks makes one. Contexts are only kept once a storage has been used. */
-      frame(value) {
-        if (!storage) (storage = new (process.getBuiltinModule("async_hooks").AsyncLocalStorage)()).run(1, () => {});
-        return { __proto__: null, storage, value };
-      },
       isInGraph: () => !!Bun.ModuleGraph.current,
-      /** What takes the place of that frame, to stay inside the Bun.ModuleGraph of the outer one. */
-      frameInGraph(outer, frame) {
-        for (; outer && outer.storage !== globalThis; outer = outer.prev) {
-          if (!(outer.storage instanceof Bun.ModuleGraph)) continue;
-          const prev = { __proto__: null, ...outer, prev: undefined };
-          return frame ? { __proto__: null, ...frame, prev } : prev;
-        }
+      trackContexts: binding.trackContexts,
+      /** Makes each "run" in progress look at the frames again, as any "disable" does. */
+      countMask() {
+        const storage = new (getBuiltinModule("async_hooks").AsyncLocalStorage)();
+        storage.constructor.snapshot()(() => (storage.enterWith(), storage.disable()));
       },
-      lenderOf(frame) {
-        while (frame && frame.storage !== storage) frame = frame.prev;
-        return frame?.value;
+      frame: frameFor,
+      lenderOf: frame => ownFrameIn(frame)?.value,
+      setLender(frame, context) {
+        if (frame.storage === STORAGE) frame.value = context;
+        else frame.prev = frameFor(context, frame.prev);
       },
       module(name) {
         const module = process.getBuiltinModule(name);

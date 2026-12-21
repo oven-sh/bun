@@ -1,7 +1,7 @@
 // What most modules of src/js need of native code.
 
 const nothing = () => {};
-$provide("NodeAsyncHooks.cpp:jsSetAsyncHooksEnabled", nothing);
+$provide("NodeAsyncHooks.cpp:jsSetAsyncHooksEnabled", () => $prelude.trackContexts());
 $provide("ModuleGraph.cpp:jsFunctionIsFrameOfStoppedModuleGraph", nothing);
 $provide("ModuleGraph.cpp:jsFunctionModuleGraphOfFrame", nothing);
 $provide("ModuleGraph.cpp:jsFunctionModuleGraphFrameOfFrame", nothing);

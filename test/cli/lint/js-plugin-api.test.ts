@@ -2509,6 +2509,8 @@ export default { meta: { name: "lazy" }, rules: { rule, kinds } };
       const found = Object.fromEntries(diagnostics.map(it => [slashes(it.filename), it.message.split("\n")]));
       // The version that a plugin reads is the one that `--env-info` prints.
       const version = info.raw.match(/^oxlint version: (\S+) /m)?.[1];
+      expect(version).toBeString();
+      expect(info.exitCode).toBe(0);
       const inScript = [
         "scopeManager frozen scopes:get,globalScope:get,getDeclaredVariables,acquire",
         "getDeclaredVariables/1,acquire/2",

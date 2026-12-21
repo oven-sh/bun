@@ -1185,7 +1185,7 @@ impl Run<'_> {
         if options.env_info {
             let _ = writeln!(
                 self.out.stdout,
-                "Environment Info:\n\nBun version: {}\nESLint version: {ESLINT_VERSION} (the version bun lint is compatible with)\noxlint version: {OXLINT_VERSION} (the version bun lint is compatible with)\nTypeScript version: {}",
+                "Environment Info:\n\nBun version: {}\nESLint version: {ESLINT_VERSION} (the version bun lint is compatible with)\nTypeScript version: {}\noxlint version: {OXLINT_VERSION} (the version bun lint is compatible with)",
                 BStr::new(environment.version),
                 BStr::new(bun_sema_driver::TYPESCRIPT_VERSION.to_bytes()),
             );

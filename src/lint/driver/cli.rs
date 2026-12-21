@@ -164,7 +164,7 @@ const ESLINT_COMPAT: &[Param] = &[
     clap::param!("--exit-on-fatal-error           Exit with 2 if a file cannot be parsed"),
     clap::param!("--concurrency <n>               The same as <b>--threads<r>"),
     clap::param!(
-        "--env-info                      Print the versions of Bun, ESLint, oxlint and TypeScript"
+        "--env-info                      Print the versions of Bun, ESLint, TypeScript and oxlint"
     ),
     clap::param!("--stats                         No effect"),
     clap::param!("--debug                         No effect"),

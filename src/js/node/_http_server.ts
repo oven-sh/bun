@@ -1055,6 +1055,7 @@ function keepHandleUnderHot(key: string, generation: number, handle) {
 
 // net.Server's listenInCluster, always `sharedOnly` like its TLS servers: Bun.serve can't take connections the primary accepted.
 function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
+  const frame = AsyncContextFrame.current();
   const listeningId = (server[kClusterPendingBind] = ++server[kClusterListeningId]);
   function query(address, queryPort, addressType) {
     const flags = ipv6Only ? 1 : 0;
@@ -1068,7 +1069,7 @@ function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
       if (listenOn(kept.handle)) kept.generation = generation;
       return;
     }
-    cluster._getServer(server, serverQuery, (errno, handle, reply) => {
+    const onReply = (errno, handle, reply) => {
       if (listeningId !== server[kClusterListeningId]) {
         handle?.close();
         return;
@@ -1082,7 +1083,9 @@ function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
         return;
       }
       if (listenOn(handle) && generation >= 0) keepHandleUnderHot(key, generation, handle);
-    });
+    };
+    // The server and its requests get the stores that listen() was called in.
+    cluster._getServer(server, serverQuery, (...reply) => AsyncContextFrame.run(frame, onReply, undefined, ...reply));
   }
 
   function listenOn(handle) {

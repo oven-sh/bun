@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c40fe71462d66e26e6316b4bc2d9b329e1166f5c1be48c49c08242e49b87e1fb.
+// Written against that file with the SHA-256 e9c817f60657dab28c63d8c5db6737ee5e8167e2ecf8ff9705e4f2b63668ecb5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1541,6 +1541,7 @@ function listenInCluster(
   ipv6Only: boolean,
   fd: number | undefined,
 ) {
+  const frame = AsyncContextFrame.current();
   const listeningId = (server[kClusterPendingBind] = ++server[kClusterListeningId]);
   function query(address: string | null, queryPort: number | null | undefined, addressType: number | null) {
     const flags = ipv6Only ? 1 : 0;
@@ -1554,7 +1555,7 @@ function listenInCluster(
       if (listenOn(kept.handle)) kept.generation = generation;
       return;
     }
-    cluster!._getServer(server, serverQuery, (errno, handle, reply) => {
+    const onReply = (errno: number, handle: any, reply: any) => {
       if (listeningId !== server[kClusterListeningId]) {
         handle?.close();
         return;
@@ -1568,7 +1569,9 @@ function listenInCluster(
         return;
       }
       if (listenOn(handle) && generation >= 0) keepHandleUnderHot(key, generation, handle);
-    });
+    };
+    // The server and its requests get the stores that listen() was called in.
+    cluster!._getServer(server, serverQuery, (...reply) => AsyncContextFrame.run(frame, onReply, undefined, ...reply));
   }
 
   function listenOn(handle: any): boolean {

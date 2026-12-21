@@ -580,17 +580,10 @@ fn rules_of_plugin(registry: &Registry, js_plugins: &[NamedPlugin], prefix: &[u8
     if let Some((plugin, _)) = js_plugins.iter().find(|it| *it.0.name == *prefix) {
         return plugin.rules.iter().map(|it| it.id.to_vec()).collect();
     }
-    // `react/rules-of-hooks` is accepted as a name for the react-hooks rule, but `react/*` covers only
-    // eslint-plugin-react.
-    let own = Plugin::spelled(prefix).find(|it| it.prefix().as_bytes() == prefix);
-    let is_in_plugin = |meta: &Meta| match own {
-        Some(own) => meta.plugin == own,
-        None => Plugin::spelled(prefix).any(|it| it == meta.plugin),
-    };
     // `react/jsx-uses-react` reports nothing. It keeps `no-unused-vars` quiet about `React`, so turning it off adds reports.
     let rules = native_rules(registry).filter(|it| it.1 != b"react/jsx-uses-react");
     rules
-        .filter(|it| is_in_plugin(it.0))
+        .filter(|it| it.0.plugin.is_in_wildcard(prefix))
         .map(|it| it.1)
         .collect()
 }

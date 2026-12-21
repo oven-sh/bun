@@ -3276,6 +3276,29 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
       });
     });
 
+    // oxlint has the rules of `react-hooks` in its `react` plugin. A wildcard goes by Bun's own plugins.
+    test("a wildcard only counts for the rules that it turns off with Bun's own config", async () => {
+      const code = "export const a = [1].map(x => <b>{x}</b>);\n";
+      const files = { "x.jsx": code, "packages/a/y.jsx": code, "packages/a/.oxlintrc.json": "{}" };
+      const rules = `[lint.rules]\n"react/jsx-key" = "error"\n`;
+      const later = (wildcard: string) =>
+        `${rules}[[lint.overrides]]\nfiles = ["packages/a/**"]\nrules = { "${wildcard}" = "off" }\n`;
+      const line =
+        "1 rule did not run because packages/a/.oxlintrc.json leaves its plugin off: react/jsx-key (bunfig.toml:2:1)";
+      const reports = {
+        problems: ["x.jsx react/jsx-key error"],
+        stderr: failed(`${line}\n  Turn it on in [lint]: plugins = ["react"]`),
+        exitCode: 2,
+      };
+      expect(await run({ ...files, "bunfig.toml": later("react-hooks/*") })).toEqual(reports);
+      expect(await run({ ...files, "bunfig.toml": rules }, ["--rule", "react-hooks/*: off"])).toEqual(reports);
+      expect(await run({ ...files, "bunfig.toml": later("react/*") })).toEqual({
+        problems: reports.problems,
+        stderr: "",
+        exitCode: 1,
+      });
+    });
+
     test("a wildcard in the same table comes before the rule", async () => {
       const bunfig = inOverride.replace(setting, `"vitest/*" = "off"\n${setting}`);
       expect(await run({ ...tree, "bunfig.toml": bunfig })).toEqual({

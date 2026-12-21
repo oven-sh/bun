@@ -1560,13 +1560,10 @@ impl<'l> Loader<'l> {
         };
         let is_disabled =
             |it: &(&[u8], bool)| !it.1 && Plugin::from_oxlint_prefix(it.0) == Some(plugin);
-        let is_for_plugin = |it: &&Wildcard| {
-            it.key_at.is_none()
-                && Plugin::from_oxlint_prefix(&canonical_oxlint_plugin(it.plugin())) == Some(plugin)
-        };
+        let is_off = |it: &Wildcard| it.key_at.is_none() && rule.is_in_wildcard(it.plugin());
         let is_from_bunfig = matches!(rule.origin, Origin::Bunfig { .. });
         !options.plugins.iter().any(is_disabled)
-            && !(is_from_bunfig && options.wildcards.iter().any(|it| is_for_plugin(&it)))
+            && !(is_from_bunfig && options.wildcards.iter().any(is_off))
     }
 
     /// Adds the [`ResolvedConfig::unapplied_rules`] of the linted files to [`Loader::unsupported`]. `linted` has each

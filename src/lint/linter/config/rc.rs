@@ -310,8 +310,8 @@ pub struct AddedOverride {
     /// The directory that the patterns are relative to, if it isn't the config file's.
     pub base_path: Option<Vec<u8>>,
     pub rules: Vec<AddedRule>,
-    /// The plugins of bunfig.toml's `plugin/*` wildcards, which come before `rules`. oxlint has no wildcards, so one
-    /// only takes back an [`UnappliedRule`] of its plugin.
+    /// The plugins of bunfig.toml's `plugin/*` wildcards, as written. They come before `rules`. oxlint has no
+    /// wildcards, so one only takes back the [`UnappliedRule`]s that [it covers](UnappliedRule::is_in_wildcard).
     pub off_plugins: Vec<Vec<u8>>,
     pub globals: Vec<(Vec<u8>, Json)>,
     pub parser_options: Vec<(Vec<u8>, Json)>,
@@ -363,6 +363,9 @@ pub struct UnappliedRule {
     pub id: Box<[u8]>,
     /// The built-in plugin that the name belongs to.
     pub plugin: Option<Plugin>,
+    /// The plugin of the rule that the name is for with Bun's own config, which is what a wildcard goes by. There,
+    /// `react/jsx-key` and `react-hooks/rules-of-hooks` are rules of two plugins. For oxlint, `plugin` is one.
+    own_plugin: Option<Plugin>,
     pub why: Unapplied,
     /// [`RuleSetting::id`]
     key: Box<[u8]>,
@@ -375,6 +378,11 @@ impl UnappliedRule {
         let is_it = |name: &&&[u8]| Plugin::from_oxlint_prefix(name) == self.plugin;
         PRINTED_PLUGINS.iter().find(is_it).copied()
     }
+
+    /// True if the wildcard `prefix/*` turns the rule off with Bun's own config.
+    pub fn is_in_wildcard(&self, prefix: &[u8]) -> bool {
+        self.own_plugin.is_some_and(|it| it.is_in_wildcard(prefix))
+    }
 }
 
 /// What an [`AddedOverride`] changes about the [`UnappliedRule`]s of the files it matches.
@@ -383,8 +391,8 @@ pub(crate) enum UnappliedChange {
     Add(UnappliedRule),
     /// The override turns the rule with this [`RuleSetting::id`] off.
     Remove(Box<[u8]>),
-    /// [`AddedOverride::off_plugins`]
-    RemoveAllOf(Plugin),
+    /// One of [`AddedOverride::off_plugins`].
+    RemoveAllOf(Box<[u8]>),
 }
 
 impl UnappliedChange {
@@ -395,7 +403,7 @@ impl UnappliedChange {
                 rules.push(rule.clone());
             }
             UnappliedChange::Remove(key) => rules.retain(|it| it.key != *key),
-            UnappliedChange::RemoveAllOf(plugin) => rules.retain(|it| it.plugin != Some(*plugin)),
+            UnappliedChange::RemoveAllOf(prefix) => rules.retain(|it| !it.is_in_wildcard(prefix)),
         }
     }
 }
@@ -1083,6 +1091,7 @@ impl<'a> Rc<'_, '_, 'a> {
                     origin,
                     id: rule.id[..].into(),
                     plugin: setting.builtin_plugin,
+                    own_plugin: None,
                     why: Unapplied::Unknown,
                     key: setting.id.clone(),
                 });
@@ -1211,11 +1220,10 @@ impl<'a> Rc<'_, '_, 'a> {
                 None => object.rules.retain(is_on),
                 Some(added) => {
                     let off_plugins = added.from.off_plugins.iter();
-                    let off_plugins = off_plugins
-                        .filter(|_| has_unapplied)
-                        .filter_map(|it| Plugin::from_oxlint_prefix(&canonical_oxlint_plugin(it)));
-                    let mut changes: Vec<UnappliedChange> =
-                        off_plugins.map(UnappliedChange::RemoveAllOf).collect();
+                    let off_plugins = off_plugins.filter(|_| has_unapplied);
+                    let mut changes: Vec<UnappliedChange> = off_plugins
+                        .map(|it| UnappliedChange::RemoveAllOf(it[..].into()))
+                        .collect();
                     let mut entries = added.entries.iter();
                     object.rules.retain(|setting| {
                         let is_on = is_on(setting);
@@ -1231,10 +1239,12 @@ impl<'a> Rc<'_, '_, 'a> {
                             && let Some(origin) = written.origin
                         {
                             has_unapplied = true;
+                            let own = self.reader.registry.find_by_any_name(&written.id);
                             changes.push(UnappliedChange::Add(UnappliedRule {
                                 origin,
                                 id: written.id[..].into(),
                                 plugin: setting.builtin_plugin,
+                                own_plugin: own.map(|it| it.meta.plugin),
                                 why: match is_unknown {
                                     true => Unapplied::Unknown,
                                     false => Unapplied::PluginOff,

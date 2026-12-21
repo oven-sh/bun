@@ -1929,8 +1929,8 @@ impl RunCommand {
         else {
             return;
         };
-        // SAFETY: `prepare` returns the loader of the process, which nothing else has borrowed
-        // before a VM exists.
+        // SAFETY: `prepare` returns the loader of the process. This is the main thread before it
+        // boots, and it holds no other reference to the loader here.
         let env = unsafe { &mut *env };
         env.load_process();
         let _ = env.load_from_cwd(&ctx.args.env_files, true);

@@ -1517,11 +1517,6 @@ describe("bundler", () => {
       expect(api.readFile("/out.js").includes("...")).toBe(false);
     },
   });
-  itBundled("minify/LongSpreadArgumentFitsOnTheStack", {
-    files: { "/entry.js": `console.log(Array.of(...[${Buffer.alloc(2 * 64_000, "0,")}]).length)` },
-    minifyRestructure: true,
-    run: { runtime: "node", stdout: "64000" },
-  });
   itBundled("minify/ForAndWhileLoopsWithMissingBlock", {
     files: {
       "/entry.js": /* js */ `

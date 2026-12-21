@@ -381,7 +381,7 @@ fn is_task_independent(q: Query) -> bool {
         | Query::InitializerIsUndefined(..)
         | Query::AliasTarget(_)
         | Query::WriteType(..)
-        | Query::Comparison(_)
+        | Query::Comparison(..)
         | Query::Variances(_) => true,
         Query::ReturnOfSignature(_)
         | Query::Shape(_)

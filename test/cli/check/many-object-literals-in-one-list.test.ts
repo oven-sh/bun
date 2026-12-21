@@ -19,8 +19,8 @@ const tsconfig = JSON.stringify({
 const list = (size: number, literal: (index: number) => string) =>
   `const list = [\n${Array.from({ length: size }, (_, index) => `  ${literal(index)},\n`).join("")}];\n`;
 
-async function errorsOf(source: string) {
-  using dir = tempDir("check-many-object-literals", { "tsconfig.json": tsconfig, "list.ts": source });
+async function errorsOf(source: string, others = {}) {
+  using dir = tempDir("check-many-object-literals", { "tsconfig.json": tsconfig, "list.ts": source, ...others });
   const { stdout, stderr } = await run([bunExe(), "check"], String(dir), bunEnv);
   return (stdout + stderr).split("\n").filter(line => /error TS|^error:/.test(line));
 }
@@ -69,4 +69,20 @@ test("the same literals go", async () => {
   expect(await errorsOf(source)).toEqual([
     `list.ts(15,7): error TS2322: Type '(${left.join(" | ")})[]' is not assignable to type 'never'.`,
   ]);
+});
+
+test.concurrent.each([
+  [
+    "one of each form is left",
+    Array.from({ length: 60 }, (_, index) => ({ a: { b: [index, `${index}`, index > 30, null][index % 4] } })),
+    "list.ts(2,7): error TS2322: Type '({ a: { b: number; }; } | { a: { b: string; }; } | { a: { b: boolean; }; } | { a: { b: null; }; })[]' is not assignable to type 'string'.",
+  ],
+  [
+    "too many are too complex",
+    Array.from({ length: 2000 }, (_, index) => ({ a: { b: index < 1000 ? index : "b" } })),
+    "list.ts(2,7): error TS2322: Type 'any[]' is not assignable to type 'string'.",
+  ],
+])("objects in a JSON file: %s", async (_, objects, error) => {
+  const source = `import list from "./list.json";\nconst shown: string = list;\nlist.length;\n`;
+  expect(await errorsOf(source, { "list.json": JSON.stringify(objects) })).toEqual([error]);
 });

@@ -377,7 +377,7 @@ impl crate::resolve::Options {
         specifier: &[u8],
     ) -> &[ExtensionRewrite] {
         let rewrites = &self.content_mapper_extension_rewrites[..];
-        if !path_is_relative(specifier) {
+        if rewrites.is_empty() || !path_is_relative(specifier) {
             return rewrites;
         }
         let path = join(parent_directory(importing_file), specifier);

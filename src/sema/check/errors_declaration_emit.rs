@@ -2403,13 +2403,6 @@ impl<'p, 's> Checker<'p, 's> {
         modules
     }
 
-    /// True if `exporting_modules` resolves the exports of `file`.
-    pub(super) fn is_searched_for_exports(&self, file: FileId) -> bool {
-        let module = self.files().module(file);
-        // A leaf file doesn't export aliases. The task that checks it frees its HIR (`Files::free_tree`).
-        !module.is_leaf() && module.facts.has_module_syntax
-    }
-
     /// `buildExternalModuleContainerIndex`, on the first call for the program.
     ///
     /// Resolving an export can close a cycle, and what the index says of that export depends on where the cycle was
@@ -2479,7 +2472,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn add_exports_of_module(&mut self, index: &mut ExportingModules, file: FileId, position: u32) {
-        if self.was_discarded() || !self.is_searched_for_exports(file) {
+        if self.was_discarded() || !self.files().module(file).is_searched_for_exports() {
             return;
         }
         #[cfg(any(test, feature = "test_support"))]

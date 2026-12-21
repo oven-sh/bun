@@ -20,6 +20,7 @@ const {
   isNodeStream,
   willEmitClose: _willEmitClose,
   kIsClosedPromise,
+  streamsKeptForReader,
 } = require("internal/streams/utils");
 
 const SymbolDispose = Symbol.dispose;
@@ -201,6 +202,11 @@ function eos(stream, options, callback?) {
   };
 
   const onfinish = () => {
+    // Only a stream that doesn't destroy itself can be one of them, so the others aren't looked up.
+    if (!willEmitClose && writable && streamsKeptForReader.has(stream)) {
+      callback.$call(stream, $ERR_STREAM_PREMATURE_CLOSE());
+      return;
+    }
     writableFinished = true;
     // Stream should not be destroyed here. If it is that
     // means that user space is doing something differently and

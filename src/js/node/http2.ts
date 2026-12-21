@@ -44,7 +44,7 @@ const net = require("node:net");
 const fs = require("node:fs");
 const { $data } = require("node:fs/promises");
 const FileHandle = $data.FileHandle;
-const { streamsKeptForReader } = require("internal/streams/pipeline");
+const { streamsKeptForReader } = require("internal/streams/utils");
 const bunSocketServerOptions = Symbol.for("::bunnetserveroptions::");
 const kInfoHeaders = Symbol("sent-info-headers");
 const kDeferWriteCallback = Symbol("deferWriteCallback");
@@ -2261,6 +2261,10 @@ function emitAbortedOnce(stream: Http2Stream) {
   stream[kAborted] = true;
   stream.emit("aborted");
 }
+// Whether a part of the body is still queued.
+function isSendingBody(stream: Http2Stream) {
+  return (stream[bunHTTP2StreamStatus] & StreamState.WriteQueued) !== 0 && stream._writableState.writing;
+}
 // Returns false if the stream was closed already.
 function closeStreamOnce(stream: Http2Stream, endWritable = false) {
   const status = stream[bunHTTP2StreamStatus];
@@ -2274,13 +2278,10 @@ function closeStreamOnce(stream: Http2Stream, endWritable = false) {
     if (!stream._writableState.ending) {
       emitAbortedOnce(stream);
       endWritableForUser(stream);
-    } else if ((status & StreamState.WriteQueued) !== 0 && stream._writableState.writing) {
+    } else if (isSendingBody(stream)) {
       stream[bunHTTP2StreamStatus] |= StreamState.CutAfterEnd;
       // One that was read to its end is destroyed next, so it just closes.
-      if (stream.readable) {
-        streamsKeptForReader.add(stream);
-        emitAbortedOnce(stream);
-      }
+      if (stream.readable) streamsKeptForReader.add(stream);
     }
   }
   publishStreamCloseChannel(stream);

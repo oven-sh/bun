@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 56bef969382f749e21f20f5cbb0a52bbc680e286ab681ed0727a1a0550c46c78.
+// Written against that file with the SHA-256 1563067a8766374fa0230a81f9e331dc5b4bade8965d401a5f09575eb6047ed2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -22,6 +22,7 @@ const {
   isWebStream,
   isReadableStream,
   isReadableFinished,
+  streamsKeptForReader,
 } = require("internal/streams/utils");
 
 const { isReadableState } = require("internal/streams/state");
@@ -94,9 +95,6 @@ function areControllersAsBuilt(): boolean {
   return true;
 }
 
-// node:http2 streams that closed before the whole body was sent. What they received is still to be read, so the error of a
-// pipeline into one of them doesn't destroy it.
-const streamsKeptForReader = new WeakSet<object>();
 function isKeptForReader(stream: unknown, error: (Error & { code?: string }) | null | undefined) {
   return error?.code === "ERR_STREAM_PREMATURE_CLOSE" && streamsKeptForReader.has(stream as object);
 }
@@ -586,4 +584,4 @@ function pipe(
   };
 }
 
-export default { pipelineImpl, pipeline, streamsKeptForReader };
+export default { pipelineImpl, pipeline };

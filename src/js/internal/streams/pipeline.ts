@@ -18,6 +18,7 @@ const {
   isWebStream,
   isReadableStream,
   isReadableFinished,
+  streamsKeptForReader,
 } = require("internal/streams/utils");
 
 const SymbolAsyncIterator = Symbol.asyncIterator;
@@ -28,9 +29,6 @@ let PassThrough;
 let Readable;
 let addAbortListener;
 
-// node:http2 streams that closed before the whole body was sent. What they received is still to be read, so the error of a
-// pipeline into one of them doesn't destroy it.
-const streamsKeptForReader = new WeakSet<object>();
 function isKeptForReader(stream, error) {
   return error?.code === "ERR_STREAM_PREMATURE_CLOSE" && streamsKeptForReader.has(stream);
 }
@@ -463,4 +461,4 @@ function pipe(src, dst, finish, finishOnlyHandleError, { end }) {
   };
 }
 
-export default { pipelineImpl, pipeline, streamsKeptForReader };
+export default { pipelineImpl, pipeline };

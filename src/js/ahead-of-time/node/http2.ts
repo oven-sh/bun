@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c4e47162e11e5473e95a08228b629b2a809cb429a6867d453f843ddb0fe6f90d.
+// Written against that file with the SHA-256 a7be142041bc65f0d4dc43056ec9dbb86b3b31fce2bef8a1cbbc72e8c509440a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -49,7 +49,7 @@ const net = require("node:net");
 const fs = require("node:fs");
 const { $data } = require("node:fs/promises");
 const FileHandle = $data.FileHandle;
-const { streamsKeptForReader } = require("internal/streams/pipeline");
+const { streamsKeptForReader } = require("internal/streams/utils");
 const netSymbols = require("internal/net/symbols");
 const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
@@ -2346,6 +2346,10 @@ function emitAbortedOnce(stream: Http2Stream) {
   stream[kAborted] = true;
   stream.emit("aborted");
 }
+// Whether a part of the body is still queued.
+function isSendingBody(stream: Http2Stream) {
+  return (stream[bunHTTP2StreamStatus] & StreamState.WriteQueued) !== 0 && stream._writableState.writing;
+}
 // Returns false if the stream was closed already.
 function closeStreamOnce(stream: Http2Stream, endWritable = false) {
   const status = stream[bunHTTP2StreamStatus];
@@ -2359,13 +2363,10 @@ function closeStreamOnce(stream: Http2Stream, endWritable = false) {
     if (!stream._writableState.ending) {
       emitAbortedOnce(stream);
       endWritableForUser(stream);
-    } else if ((status & StreamState.WriteQueued) !== 0 && stream._writableState.writing) {
+    } else if (isSendingBody(stream)) {
       stream[bunHTTP2StreamStatus] |= StreamState.CutAfterEnd;
       // One that was read to its end is destroyed next, so it just closes.
-      if (stream.readable) {
-        streamsKeptForReader.add(stream);
-        emitAbortedOnce(stream);
-      }
+      if (stream.readable) streamsKeptForReader.add(stream);
     }
   }
   publishStreamCloseChannel(stream);

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import http2 from "node:http2";
 import net from "node:net";
+import { finished } from "node:stream";
 
 // Staged twin of node-http2.test.js "client tolerates a late RST_STREAM for a
 // stream it already closed and evicted", which fails intermittently on the
@@ -118,3 +119,80 @@ async function runLateRstStages(sendPing: boolean) {
 // frames. These two subtests bisect which frame triggers it.
 test("late RST_STREAM on an evicted stream is tolerated (no ping)", () => runLateRstStages(false), 30_000);
 test("late RST_STREAM then PING is answered (event-taped)", () => runLateRstStages(true), 30_000);
+
+// Sends `frames` and RST_STREAM(NO_ERROR) once an upload is on its way.
+async function serveReset(frames: Buffer[]) {
+  const reset = rstFrame(1, http2.constants.NGHTTP2_NO_ERROR);
+  const server = net.createServer(socket => {
+    socket.on("error", () => {});
+    socket.write(Buffer.concat([settings(false), settings(true)]));
+    let received = 0;
+    socket.on("data", chunk => {
+      const before = received;
+      received += chunk.length;
+      if (before < 10_000 && received >= 10_000) socket.write(Buffer.concat([...frames, reset]));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+  return {
+    client,
+    [Symbol.dispose]() {
+      client.destroy();
+      server.close();
+    },
+  };
+}
+const okHeaders = frame(1, 1, 4, 1, Buffer.from([0x88]));
+const data = (text: string, flags: number) => frame(text.length, 0, flags, 1, Buffer.from(text));
+
+// The server resets an upload with NO_ERROR while most of its body still waits for the flow-control window.
+test.each([
+  {
+    answer: "no answer",
+    frames: [],
+    events: ["end", "end(): ERR_STREAM_DESTROYED", "finish", "finished(): ERR_STREAM_PREMATURE_CLOSE", "close"],
+  },
+  {
+    answer: "an answer that waits for 'finish' to be read",
+    frames: [okHeaders, data("hi", 1)],
+    events: [
+      "response",
+      "end(): ERR_STREAM_DESTROYED",
+      "finish",
+      "finished(): ERR_STREAM_PREMATURE_CLOSE",
+      "data hi",
+      "end",
+      "close",
+    ],
+  },
+])("an upload cut short by RST_STREAM(NO_ERROR) reports an error, with $answer", async ({ frames, events }) => {
+  using reset = await serveReset(frames);
+  const seen: string[] = [];
+  const request = reset.client.request({ ":method": "POST" });
+  for (const event of ["response", "aborted", "end", "finish", "error", "close"]) {
+    request.on(event, () => seen.push(event));
+  }
+  const read = () => request.on("data", chunk => seen.push(`data ${chunk}`));
+  if (frames.length === 0) read();
+  else request.once("finish", () => setImmediate(read));
+  finished(request, error => seen.push(`finished(): ${(error as NodeJS.ErrnoException)?.code}`));
+  request.end(Buffer.alloc(300_000), (error?: NodeJS.ErrnoException) => seen.push(`end(): ${error?.code}`));
+  await new Promise(resolve => request.once("close", resolve));
+  // The callback of a write that was cut off comes after 'close'.
+  await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+  expect(seen.toSorted()).toEqual(events.toSorted());
+});
+
+test.each([
+  ["nothing", [], ""],
+  ["a part of an answer", [okHeaders, data("part", 0)], "part"],
+  ["a whole answer", [okHeaders, data("whole", 1)], "whole"],
+])("for await reads %s behind an upload cut short by RST_STREAM(NO_ERROR)", async (_, frames, expected) => {
+  using reset = await serveReset(frames);
+  const request = reset.client.request({ ":method": "POST" });
+  request.end(Buffer.alloc(300_000));
+  let text = "";
+  for await (const chunk of request) text += chunk;
+  expect(text).toBe(expected);
+});

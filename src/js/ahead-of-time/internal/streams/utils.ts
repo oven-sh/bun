@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/utils.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 66049638ddf6855cd42ef94d2cdc6b387c5b7ceac70f287da22b463b552a58b0.
+// Written against that file with the SHA-256 156cf3b5ac22401182c4745b9140cfd5e0be958abdd29d663384c6ee5c9537eb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -490,6 +490,10 @@ function isErrored(stream) {
   );
 }
 
+// node:http2 streams that closed before the whole body was sent. What they received is still to be read, so they emit 'finish' and
+// the error of a pipeline into one of them doesn't destroy it.
+const streamsKeptForReader = new WeakSet<object>();
+
 export default {
   isDestroyed,
   kIsDestroyed,
@@ -526,5 +530,6 @@ export default {
   isReadableStateFinished,
   isWritableStateFinished,
   isTransformStream,
+  streamsKeptForReader,
   // bitfields
 } as const;

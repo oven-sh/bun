@@ -263,6 +263,10 @@ function isErrored(stream) {
   );
 }
 
+// node:http2 streams that closed before the whole body was sent. What they received is still to be read, so they emit 'finish' and
+// the error of a pipeline into one of them doesn't destroy it.
+const streamsKeptForReader = new WeakSet<object>();
+
 export default {
   kOnConstructed,
   isDestroyed,
@@ -291,6 +295,7 @@ export default {
   isServerRequest,
   willEmitClose,
   isTransformStream,
+  streamsKeptForReader,
   kState,
   // bitfields
   kObjectMode,

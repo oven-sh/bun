@@ -1732,6 +1732,9 @@ describe("Socket fd adoption", () => {
     it("destroy() cancels a write the pipe had no room for", async () => {
       const { rfd, wfd } = openFifo("cancel.fifo", nonBlocking);
       try {
+        // A pipe holds less than 64 KB once its user has many of them.
+        const room = fs.writeSync(wfd, Buffer.alloc(300_000));
+        drain(rfd);
         const socket = new Socket({ fd: wfd, readable: false, writable: true });
         const events: string[] = [];
         socket.write(Buffer.alloc(300_000), (err: any) => events.push(`write ${err?.code}`));
@@ -1739,7 +1742,7 @@ describe("Socket fd adoption", () => {
         await once(socket, "close");
         expect(events).toEqual(["write ECANCELED"]);
         // Like Node, the reader gets what the pipe had taken and nothing of what was still queued.
-        expect(drain(rfd).length).toBe(65_536);
+        expect(drain(rfd).length).toBe(room);
       } finally {
         fs.closeSync(rfd);
       }

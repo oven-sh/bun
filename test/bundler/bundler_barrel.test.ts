@@ -33,6 +33,29 @@ describe("bundler", () => {
     },
   });
 
+  for (const [name, load] of [
+    ["Import", `const { a } = await import("pkg");`],
+    ["Require", `const { a } = require("pkg");`],
+  ]) {
+    itBundled(`barrel/IndexThatUsesWholeExportsWithSplitting${name}`, {
+      files: {
+        "/entry.js": `${load} console.log(a);`,
+        "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "./index.js", "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `
+          export { a } from "./a.js";
+          export { b } from "./b.js";
+          if (globalThis.process) console.log(Object.keys(exports).includes("a"));
+        `,
+        "/node_modules/pkg/a.js": `export const a = "a";`,
+        "/node_modules/pkg/b.js": `export const b = "b";`,
+      },
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "true\na" },
+    });
+  }
+
   itBundled("barrel/AllExportsNeeded", {
     files: {
       "/entry.js": /* js */ `

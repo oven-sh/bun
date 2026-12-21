@@ -663,6 +663,52 @@ describe("bunshell", () => {
     });
   });
 
+  describe("output into a Response over a file", () => {
+    const old = "what was there\n";
+    const child = [bunExe(), "-e", "console.log('out'); console.error('err')"];
+    type Output = Response | string;
+    test.each([
+      [">", (file: Output) => $`${child} > ${file}`, "out\n"],
+      [">>", (file: Output) => $`${child} >> ${file}`, old + "out\n"],
+      ["2>", (file: Output) => $`${child} 2> ${file}`, "err\n"],
+      ["2>>", (file: Output) => $`${child} 2>> ${file}`, old + "err\n"],
+      ["&>", (file: Output) => $`${child} &> ${file}`, "out\nerr\n"],
+      ["&>>", (file: Output) => $`${child} &>> ${file}`, old + "out\nerr\n"],
+      ["builtin >", (file: Output) => $`echo out > ${file}`, "out\n"],
+      ["builtin >>", (file: Output) => $`echo out >> ${file}`, old + "out\n"],
+      ["builtin 2>", (file: Output) => $`echo out 2> ${file}`, ""],
+      ["builtin 2>>", (file: Output) => $`echo out 2>> ${file}`, old],
+      ["builtin &>", (file: Output) => $`echo out &> ${file}`, "out\n"],
+      ["builtin &>>", (file: Output) => $`echo out &>> ${file}`, old + "out\n"],
+    ])("%s is the same as into its path", async (_, run, expected) => {
+      using dir = tempDir("shell-into-response", { "response.txt": old, "path.txt": old });
+      const [response, path] = ["response.txt", "path.txt"].map(name => join(String(dir), name));
+      await run(new Response(Bun.file(response)))
+        .env(bunEnv)
+        .quiet();
+      await run(path).env(bunEnv).quiet();
+      expect([await Bun.file(response).text(), await Bun.file(path).text()]).toEqual([expected, expected]);
+    });
+
+    test("that cannot be opened", async () => {
+      using dir = tempDir("shell-into-missing-folder", {});
+      const path = join(String(dir), "missing", "out.txt");
+      const results = [];
+      for (const command of [child, "echo"]) {
+        const { stderr, exitCode } = await $`${command} > ${new Response(Bun.file(path))}`
+          .env(bunEnv)
+          .nothrow()
+          .quiet();
+        results.push([stderr.toString(), exitCode]);
+      }
+      const message = `bun: No such file or directory: ${path}`;
+      expect(results).toEqual([
+        [message, 1],
+        [message, 1],
+      ]);
+    });
+  });
+
   // Elsewhere the rows above run the system's `cat`.
   test("redirect stdin of the builtin cat from a Response", async () => {
     using dir = tempDir("shell-builtin-cat-response", { "body.txt": "from a file\n" });

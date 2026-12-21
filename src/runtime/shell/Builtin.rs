@@ -364,71 +364,7 @@ impl Builtin {
                     }
                 }
 
-                let cwd = Self::shell(interp, cmd).cwd();
-                let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
-                let result = refused.and_then(|()| {
-                    bun_io::open_for_writing_impl(
-                        cwd_fd,
-                        &path,
-                        redirect.to_flags(),
-                        perm,
-                        false,
-                        is_pollable_from_mode,
-                        shell_openat,
-                    )
-                });
-                let opened = match result {
-                    Err(e) => {
-                        let sys = e.to_shell_system_error();
-                        return Some(Self::cmd_write_failing_error(
-                            interp,
-                            cmd,
-                            format_args!(
-                                "bun: {}: {}",
-                                bstr::BStr::new(sys.message.byte_slice()),
-                                bstr::BStr::new(path.as_bytes()),
-                            ),
-                        ));
-                    }
-                    Ok(f) => {
-                        note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
-                        f
-                    }
-                };
-
-                // Honor the `target` computed by `open_for_writing_impl` on
-                // POSIX so a FIFO/socket target (whose fd is now O_NONBLOCK)
-                // takes the pollable path.
-                #[cfg(not(windows))]
-                let polling = match opened.target {
-                    bun_io::WriteTarget::File => io_writer::Polling::Off,
-                    bun_io::WriteTarget::Pipe | bun_io::WriteTarget::Tty => {
-                        io_writer::Polling::Fifo
-                    }
-                    bun_io::WriteTarget::Socket => io_writer::Polling::Socket,
-                };
-                #[cfg(windows)]
-                let polling = if bun_sys::windows::is_disk_file(opened.file.fd()) {
-                    io_writer::Polling::Off
-                } else {
-                    io_writer::Polling::Fifo
-                };
-                let redirect_writer = interp.init_writer(
-                    opened.file,
-                    io_writer::Flags {
-                        polling,
-                        #[cfg(not(windows))]
-                        nonblock: opened.nonblocking,
-                        ..Default::default()
-                    },
-                );
-
-                if redirect.stdout() {
-                    Self::of_mut(interp, cmd).stdout = BuiltinIO::Fd(Rc::clone(&redirect_writer));
-                }
-                if redirect.stderr() {
-                    Self::of_mut(interp, cmd).stderr = BuiltinIO::Fd(redirect_writer);
-                }
+                return Self::open_output_file(interp, cmd, path);
             }
             Some(ast::Redirect::JsBuf(jsbuf)) => {
                 return Some(Yield::BuiltinJsRedirect(cmd, (redirect, *jsbuf)));
@@ -451,12 +387,90 @@ impl Builtin {
         None
     }
 
+    /// Opens `path` as the output of the builtin, with the flags of `>` or `>>`. `Some` if the command failed.
+    fn open_output_file(
+        interp: &mut Interpreter,
+        cmd: NodeId,
+        path: &bun_core::ZStr,
+    ) -> Option<Yield> {
+        let redirect = interp.as_cmd(cmd).node.redirect;
+        let perm: bun_sys::Mode = 0o666;
+        let cwd_fd = Self::cwd(interp, cmd);
+        let cwd = Self::shell(interp, cmd).cwd();
+        let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
+        let result = refused.and_then(|()| {
+            bun_io::open_for_writing_impl(
+                cwd_fd,
+                &path,
+                redirect.to_flags(),
+                perm,
+                false,
+                is_pollable_from_mode,
+                shell_openat,
+            )
+        });
+        let opened = match result {
+            Err(e) => {
+                let sys = e.to_shell_system_error();
+                return Some(Self::cmd_write_failing_error(
+                    interp,
+                    cmd,
+                    format_args!(
+                        "bun: {}: {}",
+                        bstr::BStr::new(sys.message.byte_slice()),
+                        bstr::BStr::new(path.as_bytes()),
+                    ),
+                ));
+            }
+            Ok(f) => {
+                note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
+                f
+            }
+        };
+
+        // Honor the `target` computed by `open_for_writing_impl` on
+        // POSIX so a FIFO/socket target (whose fd is now O_NONBLOCK)
+        // takes the pollable path.
+        #[cfg(not(windows))]
+        let polling = match opened.target {
+            bun_io::WriteTarget::File => io_writer::Polling::Off,
+            bun_io::WriteTarget::Pipe | bun_io::WriteTarget::Tty => io_writer::Polling::Fifo,
+            bun_io::WriteTarget::Socket => io_writer::Polling::Socket,
+        };
+        #[cfg(windows)]
+        let polling = if bun_sys::windows::is_disk_file(opened.file.fd()) {
+            io_writer::Polling::Off
+        } else {
+            io_writer::Polling::Fifo
+        };
+        let redirect_writer = interp.init_writer(
+            opened.file,
+            io_writer::Flags {
+                polling,
+                #[cfg(not(windows))]
+                nonblock: opened.nonblocking,
+                ..Default::default()
+            },
+        );
+
+        if redirect.stdout() {
+            Self::of_mut(interp, cmd).stdout = BuiltinIO::Fd(Rc::clone(&redirect_writer));
+        }
+        if redirect.stderr() {
+            Self::of_mut(interp, cmd).stderr = BuiltinIO::Fd(redirect_writer);
+        }
+        None
+    }
+
     /// JS object redirect (`> ${arraybuf}` / `> ${blob}`). `Some` if the command failed.
     pub(crate) fn init_js_redirect(
         interp: &ShellInterpreter,
         cmd: NodeId,
         (redirect, jsbuf): JsRedirect,
     ) -> crate::jsc::JsResult<Option<Yield>> {
+        if let Some(path) = Cmd::output_path_of_response(interp, (redirect, jsbuf))? {
+            return Ok(interp.with_mut(|interp| Self::open_output_file(interp, cmd, &path)));
+        }
         let (global, jsval) = interp.global_and_jsobj(jsbuf.idx)?;
         let set_stdin = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdin = it);
         let set_stdout = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdout = it);

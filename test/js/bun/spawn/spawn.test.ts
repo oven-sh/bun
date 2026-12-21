@@ -3127,3 +3127,64 @@ it("throws for a slice of something that can't be read as stdin", async () => {
     expect(await codeOf(secret)).toBe("EACCES");
   }
 });
+
+describe("Bun.file(path) as stdout or stderr", () => {
+  const old = Buffer.alloc(1000, "old ").toString();
+  const write = (stream: string, text: string) => [
+    bunExe(),
+    "-e",
+    `require("fs").writeSync(${stream === "stdout" ? 1 : 2}, ${JSON.stringify(text)})`,
+  ];
+
+  it.concurrent.each(["stdout", "stderr"])("empties a file that is already there for %s", async stream => {
+    using dir = tempDir("spawn-empties-the-file", { "spawn.txt": old, "spawnSync.txt": old });
+    const path = (name: string) => join(String(dir), name);
+    const options = { env: bunEnv, stdin: "ignore", stdout: "ignore", stderr: "ignore" } as const;
+    await spawn(write(stream, "new"), { ...options, [stream]: Bun.file(path("spawn.txt")) }).exited;
+    expect(readFileSync(path("spawn.txt"), "utf8")).toBe("new");
+    spawnSync(write(stream, "new"), { ...options, [stream]: Bun.file(path("spawnSync.txt")) });
+    expect(readFileSync(path("spawnSync.txt"), "utf8")).toBe("new");
+  });
+
+  it.concurrent("resolves a relative path as the child does", async () => {
+    using dir = tempDir("spawn-empties-a-relative-file", { "sub/out.txt": old });
+    const cwd = join(String(dir), "sub");
+    const stdout = Bun.file(isWindows ? join(cwd, "out.txt") : "out.txt");
+    await spawn(write("stdout", "new"), { env: bunEnv, cwd, stdout, stderr: "ignore" }).exited;
+    expect(readFileSync(join(cwd, "out.txt"), "utf8")).toBe("new");
+  });
+
+  it.concurrent("keeps a file that the child reads", async () => {
+    using dir = tempDir("spawn-keeps-the-file", { "both.txt": "input" });
+    const both = Bun.file(join(String(dir), "both.txt"));
+    const cat = `const { readSync, writeSync } = require("fs"); const b = Buffer.alloc(64); writeSync(1, b.subarray(0, readSync(0, b)));`;
+    await spawn([bunExe(), "-e", cat], { env: bunEnv, stdin: both, stdout: both, stderr: "ignore" }).exited;
+    expect(await both.text()).toBe("input");
+  });
+
+  it.concurrent.skipIf(isWindows)("keeps the output of the process itself", async () => {
+    using dir = tempDir("spawn-keeps-own-output", { "log.txt": old });
+    const path = join(String(dir), "log.txt");
+    const log = openSync(path, "a");
+    try {
+      const code = `await Bun.spawn([process.execPath, "-e", "0"], { stdout: Bun.file("/dev/stdout") }).exited; console.log("end")`;
+      await spawn([bunExe(), "-e", code], { env: bunEnv, stdout: log, stderr: "inherit" }).exited;
+    } finally {
+      closeSync(log);
+    }
+    expect(readFileSync(path, "utf8")).toBe(old + "end\n");
+  });
+
+  it.concurrent("a descriptor that was opened to append keeps the output of every child", async () => {
+    using dir = tempDir("spawn-appends", {});
+    const path = join(String(dir), "log.txt");
+    const log = openSync(path, "a");
+    try {
+      for (const text of ["first ", "second ", "third"])
+        await spawn(write("stdout", text), { env: bunEnv, stdout: log, stderr: "ignore" }).exited;
+    } finally {
+      closeSync(log);
+    }
+    expect(readFileSync(path, "utf8")).toBe("first second third");
+  });
+});

@@ -11,12 +11,12 @@ use std::os::windows::io::{BorrowedHandle, OwnedHandle};
 
 #[cfg(unix)]
 use bun_core::CStrList;
-use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
+use bun_core::{CStrRef, ZBox};
 #[cfg(windows)]
 use bun_sys::windows::process::InheritedHandles;
-use bun_sys::{self, Fd, File};
+use bun_sys::{self, Fd, File, PosixStat};
 
 #[cfg(not(windows))]
 use crate::posix_spawn::posix_spawn;
@@ -310,6 +310,67 @@ pub struct SpawnOptions<'a> {
     /// `All` is for commands that only run other commands, one spawn at a time.
     #[cfg(windows)]
     pub inherited_handles: InheritedHandles,
+}
+
+impl SpawnOptions<'_> {
+    /// Empties the files that stdout and stderr are redirected to, as `>` does in a shell.
+    ///
+    /// The child opens them itself and reports what is wrong with them. A file that is in use keeps its content: `/dev/stdout` can be the log of this process.
+    pub fn empty_output_files(&self) {
+        let mut in_use = None;
+        for (path, found) in [&self.stdout, &self.stderr]
+            .into_iter()
+            .filter_map(|stdio| self.stat_path(stdio))
+        {
+            // To open a FIFO would show its reader an end.
+            if found.size == 0 || !is_regular_file(&found) {
+                continue;
+            }
+            let in_use = in_use.get_or_insert_with(|| self.files_in_use());
+            if in_use.contains(&(found.dev, found.ino)) {
+                continue;
+            }
+            let flags = bun_sys::O::WRONLY | bun_sys::O::NONBLOCK | bun_sys::O::NOCTTY;
+            if let Ok(file) = File::open(&path, flags | bun_sys::O::CLOEXEC, 0)
+                && let Ok(opened) = file.stat().map(|stat| PosixStat::init(&stat))
+                && (opened.dev, opened.ino) == (found.dev, found.ino)
+            {
+                let _ = bun_sys::ftruncate(file.fd(), 0);
+            }
+        }
+    }
+
+    /// The device and inode of each file that the child reads, or that a descriptor of this process is open for.
+    fn files_in_use(&self) -> Vec<(u64, u64)> {
+        let stat_fd = |fd| Some(PosixStat::init(&bun_sys::fstat(fd).ok()?));
+        let own = [Fd::stdin(), Fd::stdout(), Fd::stderr()].map(stat_fd);
+        let inputs = core::iter::once(&self.stdin).chain(&*self.extra_fds);
+        let paths = inputs.map(|stdio| Some(self.stat_path(stdio)?.1));
+        let stdio = [&self.stdin, &self.stdout, &self.stderr].into_iter();
+        let given = stdio.chain(&*self.extra_fds).map(|stdio| match stdio {
+            Stdio::Pipe(fd) => stat_fd(*fd),
+            _ => None,
+        });
+        let found = own.into_iter().chain(paths).chain(given).flatten();
+        found.map(|stat| (stat.dev, stat.ino)).collect()
+    }
+
+    fn stat_path(&self, stdio: &Stdio) -> Option<(ZBox, PosixStat)> {
+        let Stdio::Path(path) = stdio else {
+            return None;
+        };
+        // On POSIX the child opens it after its `chdir()`.
+        let path = match cfg!(unix) && !self.cwd.is_empty() && !path.starts_with(b"/") {
+            true => ZBox::from_bytes([&self.cwd[..], b"/", path].concat()),
+            false => ZBox::from_bytes(path),
+        };
+        let stat = PosixStat::init(&bun_sys::stat(&path).ok()?);
+        Some((path, stat))
+    }
+}
+
+fn is_regular_file(stat: &PosixStat) -> bool {
+    bun_sys::kind_from_mode(stat.mode as bun_sys::Mode) == bun_sys::FileKind::File
 }
 
 impl Default for SpawnOptions<'_> {
@@ -687,6 +748,8 @@ pub fn spawn_process_posix(
             bun_sys::Tag::posix_spawn,
         )));
     }
+    options.empty_output_files();
+
     // Reshaped for borrowck: we
     // index spawned.{stdin,stdout,stderr} via a helper closure.
     let mut dup_stdout_to_stderr: bool = false;

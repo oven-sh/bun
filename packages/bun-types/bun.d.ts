@@ -8887,6 +8887,7 @@ declare module "bun" {
        * - `"inherit"`: The process inherits the standard output/error of the current process
        * - `ArrayBufferView`: The process writes to the preallocated buffer. Not implemented.
        * - `number`: The process writes to the file descriptor
+       * - `BunFile`: The process writes to the file. If it exists, it is emptied first
        *
        * At indices >= 3, `"socket-fd"` (POSIX only) is also accepted:
        * creates a socketpair like `"pipe"`, but the parent-end fd exposed
@@ -8920,6 +8921,7 @@ declare module "bun" {
        * - `"inherit"`: The process inherits the standard output/error of the current process
        * - `ArrayBufferView`: The process writes to the preallocated buffer. Not implemented.
        * - `number`: The process writes to the file descriptor
+       * - `BunFile`: The process writes to the file. If it exists, it is emptied first
        *
        * @default "pipe"
        */
@@ -8932,6 +8934,7 @@ declare module "bun" {
        * - `"inherit"`: The process inherits the standard output/error of the current process
        * - `ArrayBufferView`: The process writes to the preallocated buffer. Not implemented.
        * - `number`: The process writes to the file descriptor
+       * - `BunFile`: The process writes to the file. If it exists, it is emptied first
        *
        * @default "inherit" for `spawn`
        * "pipe" for `spawnSync`

@@ -1369,6 +1369,7 @@ mod spawn_process_body {
                 result => result.map(Some).map_err(map_win32_error),
             }
         };
+        options.empty_output_files();
         let mut descriptors = Vec::with_capacity(fd_count);
         let mut pipes = Vec::with_capacity(fd_count);
         let mut has_inherited_fd = false;

@@ -3,6 +3,7 @@
 //! Execution proceeds: expand assigns → expand redirect → expand argv atoms
 //! → resolve to builtin or spawn subprocess → await exit.
 
+use crate::node::PathOrFileDescriptor;
 use crate::node::fs::{note_shell_redirect, open_embedded_shell_operand, refuse_shell_redirect};
 use crate::shell::ExitCode;
 use crate::shell::ast::{self, IoKind};
@@ -18,6 +19,7 @@ use crate::shell::stdin_pipe::{Opened, StdinPipe};
 use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioKind};
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
+use crate::webcore::blob::store::Data;
 use bun_core::strings::trim_suffix;
 use bun_ptr::AliasableBox;
 
@@ -477,19 +479,36 @@ impl<'a> Cmd<'a> {
         // The command's end of the pipe, open until it has its own copy.
         let mut _stdin = None;
         if let Some(redirect) = js_redirect {
-            match Self::init_subproc_js_redirect(interp, redirect, &mut spawn_args) {
-                Ok(Opened::AtHand) => {}
-                Ok(Opened::Piped(pipe, stdin)) => {
-                    spawn_args.stdio[STDIN_NO] = Stdio::Fd(stdin.fd());
-                    _stdin = Some(stdin);
-                    interp.with_mut(|interp| interp.as_cmd_mut(this).stdin_pipe = Some(pipe));
-                }
-                Ok(Opened::Unreadable(message)) => {
-                    return interp.with_mut(|interp| {
-                        Builtin::cmd_write_failing_error(interp, this, format_args!("{message}"))
-                    });
-                }
+            let output_path = match Self::output_path_of_response(interp, redirect) {
+                Ok(path) => path,
                 Err(_) => return Yield::Failed(this),
+            };
+            if let Some(path) = output_path {
+                if let Some(y) = interp.with_mut(|interp| {
+                    let (stdio, fd) = (&mut spawn_args.stdio, &mut redirection_fd);
+                    Self::open_redirection_file(interp, this, &path, stdio, fd)
+                }) {
+                    return y;
+                }
+            } else {
+                match Self::init_subproc_js_redirect(interp, redirect, &mut spawn_args) {
+                    Ok(Opened::AtHand) => {}
+                    Ok(Opened::Piped(pipe, stdin)) => {
+                        spawn_args.stdio[STDIN_NO] = Stdio::Fd(stdin.fd());
+                        _stdin = Some(stdin);
+                        interp.with_mut(|interp| interp.as_cmd_mut(this).stdin_pipe = Some(pipe));
+                    }
+                    Ok(Opened::Unreadable(message)) => {
+                        return interp.with_mut(|interp| {
+                            Builtin::cmd_write_failing_error(
+                                interp,
+                                this,
+                                format_args!("{message}"),
+                            )
+                        });
+                    }
+                    Err(_) => return Yield::Failed(this),
+                }
             }
         }
 
@@ -593,43 +612,77 @@ impl<'a> Cmd<'a> {
                 }
                 let raw = &interp.as_cmd(this).redirection_file;
                 let path = &bun_core::ZBox::from_bytes(&raw[..raw.len() - 1]);
-                log!("Expanded Redirect: {}\n", bstr::BStr::new(path.as_bytes()));
-                let shell = Builtin::shell(interp, this);
-                let cwd_fd = shell.cwd_fd.fd();
-                let refused = refuse_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
-                let opened = refused.and_then(|()| {
-                    crate::shell::interpreter::shell_openat(cwd_fd, path, flags.to_flags(), 0o666)
-                });
-                let opened = opened.inspect(|_| {
-                    note_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
-                });
-                let opened = opened.or_else(|error| {
-                    open_embedded_shell_operand(
-                        shell.cwd(),
-                        path.as_bytes(),
-                        flags.to_flags(),
-                        error,
-                    )
-                });
-                let redirfd = match opened {
-                    Ok(fd) => redirection_fd.insert(OwnedFd(fd)),
-                    Err(e) => {
-                        let sys_err = e.to_shell_system_error();
-                        return Some(Builtin::cmd_write_failing_error(
-                            interp,
-                            this,
-                            format_args!(
-                                "bun: {}: {}",
-                                sys_err.message,
-                                bstr::BStr::new(path.as_bytes())
-                            ),
-                        ));
-                    }
-                };
-                set_stdio_from_redirect(stdio, flags, redirfd.fd());
+                return Self::open_redirection_file(interp, this, path, stdio, redirection_fd);
             }
         }
         None
+    }
+
+    /// Opens `path` for the command, with the flags of `>` or `>>`. `Some(yield)` when a failing-error write was queued.
+    fn open_redirection_file(
+        interp: &mut Interpreter,
+        this: NodeId,
+        path: &bun_core::ZStr,
+        stdio: &mut [Stdio; 3],
+        redirection_fd: &mut Option<OwnedFd>,
+    ) -> Option<Yield> {
+        let flags = interp.as_cmd(this).node.redirect;
+        log!("Expanded Redirect: {}\n", bstr::BStr::new(path.as_bytes()));
+        let shell = Builtin::shell(interp, this);
+        let cwd_fd = shell.cwd_fd.fd();
+        let refused = refuse_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
+        let opened = refused.and_then(|()| {
+            crate::shell::interpreter::shell_openat(cwd_fd, path, flags.to_flags(), 0o666)
+        });
+        let opened = opened.inspect(|_| {
+            note_shell_redirect(shell.cwd(), path.as_bytes(), flags.to_flags());
+        });
+        let opened = opened.or_else(|error| {
+            open_embedded_shell_operand(shell.cwd(), path.as_bytes(), flags.to_flags(), error)
+        });
+        let redirfd = match opened {
+            Ok(fd) => redirection_fd.insert(OwnedFd(fd)),
+            Err(e) => {
+                let sys_err = e.to_shell_system_error();
+                return Some(Builtin::cmd_write_failing_error(
+                    interp,
+                    this,
+                    format_args!(
+                        "bun: {}: {}",
+                        sys_err.message,
+                        bstr::BStr::new(path.as_bytes())
+                    ),
+                ));
+            }
+        };
+        set_stdio_from_redirect(stdio, flags, redirfd.fd());
+        None
+    }
+
+    /// The path, if output goes into the file of a `Response`, as in `>> ${new Response(Bun.file(path))}`.
+    pub(crate) fn output_path_of_response(
+        interp: &ShellInterpreter,
+        (flags, val): JsRedirect,
+    ) -> crate::jsc::JsResult<Option<bun_core::ZBox>> {
+        if flags.stdin() {
+            return Ok(None);
+        }
+        let (_, jsval) = interp.global_and_jsobj(val.idx)?;
+        let Some(response) = jsval.as_class_ref::<crate::webcore::Response>() else {
+            return Ok(None);
+        };
+        let body = response.get_body_value();
+        body.to_blob_if_possible();
+        let crate::webcore::body::Value::Blob(blob) = body else {
+            return Ok(None);
+        };
+        Ok(match blob.store.get().as_deref().map(|store| &store.data) {
+            Some(Data::File(file)) => match &file.pathlike {
+                PathOrFileDescriptor::Path(path) => Some(bun_core::ZBox::from_bytes(path.slice())),
+                PathOrFileDescriptor::Fd(_) => None,
+            },
+            _ => None,
+        })
     }
 
     fn init_subproc_js_redirect(

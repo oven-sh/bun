@@ -90,6 +90,12 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(await resultOf("pauses.js", mode)).toBeLessThan(10);
   });
 
+  test("a WeakRef does not bring back what tracing has freed", async () => {
+    const { cleared, ...rest } = await resultOf("targets.js", "parts");
+    expect(rest).toMatchObject({ broken: 0, lost: 0 });
+    expect(cleared).toBeGreaterThan(1000);
+  });
+
   test("the lists that tracing makes keep no cycles alive", async () => {
     expect(await resultOf("first.js", "open")).toBeLessThan(100);
   });

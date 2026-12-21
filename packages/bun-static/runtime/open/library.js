@@ -259,7 +259,7 @@ function subscribe(promise, given) {
   if (promise.$$state === REJECTED && !promise.$$handled) noteLateHandler(promise);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
-    if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
+    if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) takeRejectionContext(rejections.pop());
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
   else addReaction(promise, reaction);

@@ -16,6 +16,17 @@ describe.concurrent.skipIf(!hasTier)("printing without the engine", () => {
     await expectSameAsBun("console/uncaught.js", settings, /(\x1b\[0m)?\n.*Bun v\d.*\n/);
   });
 
+  test("a hole does not make it list the keys of a long array", async () => {
+    using directory = tempDir("bun-static-console", {
+      "source.js": `const list = Array.from({ length: 2e6 + process.argv.length }, (_, n) => n);
+      delete list[3];
+      const before = process.memoryUsage.rss();
+      console.log(Bun.inspect(list).includes("2, empty item, 4"), process.memoryUsage.rss() - before < 30e6);`,
+    });
+    const output = await buildInParts(join(`${directory}`, "source.js"), `${directory}`);
+    expect(await run([output], `${directory}`)).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
+  });
+
   test("the frames of an error are those of Bun, and the engine prints the rest", async () => {
     using directory = tempDir("bun-static-console", {
       "source.js": `function fail() {

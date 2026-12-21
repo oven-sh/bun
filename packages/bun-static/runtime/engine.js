@@ -385,8 +385,8 @@ function bridge(roots, units, open) {
     (edges.set(edges, nodes[0]), nodes.fill(undefined));
     return 64 * words[addresses - 1];
   }
-  /** After the collection: about how many bytes of static objects only the engine still holds. */
-  function survivingBytes(words) {
+  /** After the collection. Clears the WeakRefs to what is gone, and returns about how many bytes of static objects only the engine still holds. */
+  function endTrace(words) {
     const [exposed, handles] = words;
     const addresses = 3 + exposed + handles;
     const isAlive = new Uint8Array(words.length);
@@ -397,6 +397,7 @@ function bridge(roots, units, open) {
     // The edges to a node are behind those from it.
     for (let at = words.length - 2; at >= addresses + 2 * exposed + handles; at -= 2)
       if (isAlive[words[at]]) words[at + 1] > 0 ? (isAlive[words[at + 1]] = 1) : (count -= words[at + 1]);
+    binding.dropTargets(isAlive);
     return 64 * count;
   }
   const { nanoseconds } = Bun;
@@ -410,7 +411,7 @@ function bridge(roots, units, open) {
     // A copy, since the original has a weight.
     const words = open && new Int32Array(request(Op.TRACE));
     const visited = (open ? mirror(words, edges, linked) : 0) + collect(true, edges, !atOnce);
-    const loose = open ? survivingBytes(words) : 0;
+    const loose = open ? endTrace(words) : 0;
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
     request(Op.SWEEP, atOnce);
     fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / 2;

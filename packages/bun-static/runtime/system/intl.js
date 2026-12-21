@@ -305,10 +305,8 @@ function patternFor({ id, skeleton, options: { dateStyle, timeStyle, hour12, hou
     const other = $sys.intlSkeletonOf(pattern)?.replace(/[hHj]/g, isOf12 ? "h" : "H");
     pattern = other && $sys.icuDatePattern(id, other);
   }
-  return pattern?.replace(
-    /'[^']*'|[hHkK]/g,
-    text => (text.length === 1 && hour12 === undefined && CYCLES[hourCycle]) || text,
-  );
+  if (hour12 !== undefined || !hourCycle) return pattern;
+  return pattern?.replace(/'[^']*'|[hHkK]/g, text => (text.length === 1 ? CYCLES[hourCycle] : text));
 }
 /** The resolved options that a pattern tells. */
 function optionsIn(pattern, hasStyles) {
@@ -388,7 +386,7 @@ $provideLazily("Intl.RelativeTimeFormat", () =>
     (locales, given) => stateFor(locales, given, { style: WIDTHS, numeric: ["always", "auto"] }),
     {
       format({ locale, options }, x, name) {
-        const unit = typeof name === "string" ? UNITS.indexOf(name.replace(/s$/, "")) : -1;
+        const unit = typeof name === "string" ? UNITS.indexOf(name.endsWith("s") ? name.slice(0, -1) : name) : -1;
         if (unit >= 0 && Number.isInteger(x) && (Math.abs(x) < 1000 || locale === "en" || locale === "en-US"))
           return $sys.icuFormatRelative(locale, widthOf(options), options.numeric !== "auto", x, unit);
       },

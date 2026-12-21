@@ -30,6 +30,11 @@ const SWITCHED_OFF = unlessMentioned({
   context: ["async_hooks"],
   inspectsEngine: ["bun:jsc"],
 });
+/** The same, in a text that also spells `RegExp`, and may have given it another name. */
+const BESIDE_REGEXP = unlessMentioned({
+  lastMatch: [...Array.from("123456789", n => ".$" + n), ".lastMatch", "}=RegExp"],
+  indices: ["indices"],
+});
 /** Weaker signs of the same, and of what only the engine does. A template may well have them in its prose. */
 const DOUBTFUL = unlessMentioned({
   lastMatch: [".$1", ".lastMatch"],
@@ -69,6 +74,7 @@ let isCompiling = false;
 /** Null if it is left to the engine. */
 function compileText(text, isStrict, isDirect, opening, undeclared) {
   if (isCompiling || !$c_dyn_may_evaluate() || text.length > MAX_TEXT || hasSign(text, SWITCHED_OFF)) return null;
+  if (text.includes("RegExp") && hasSign(text, BESIDE_REGEXP)) return null;
   try {
     isCompiling = true;
     if (__inParts) FOR_RUNTIME[FILE_OF_FRAMES] ??= fileOfFrames();

@@ -898,7 +898,9 @@ const MOST_BUFFERED = 4096;
 const MOST_AT_ONCE = 512;
 function withBuffered(out, begin, at, s, from, to, piece) {
   "use shared";
-  return out + ($c_text_end(begin, at) ?? throwTooLong()) + $c_str_slice(s, from, to) + piece;
+  return (
+    $c_str_add_up(out, $c_text_end(begin, at) ?? throwTooLong(), $c_str_slice(s, from, to), piece) ?? throwTooLong()
+  );
 }
 function withLastMatch(out, begin, at, s, from, start, end, piece) {
   "use shared";
@@ -1068,6 +1070,7 @@ implement(String.prototype, {
       const text = plainText(separator);
       if (!s && !text) return out;
       if (s.length > 7 && limit === undefined) {
+        if (__inParts && s.length > HUGE / 8 && !text) needRoom(8 * s.length);
         $reserve(out, text ? $c_str_count(s, text) + 1 : s.length);
         from = $c_str_split(out, s, text);
       }

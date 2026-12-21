@@ -673,6 +673,8 @@ function __find(name, from, kind) {
 }
 var __isMissing = name => !READS_DISK && (name.startsWith("./") || name.startsWith("../"));
 var __require = import.meta.require;
+/** The engine's `require` for each place on the disk that `createRequire` was given. */
+var __elsewhere = new Map();
 function __findForm(name, from, kind, type = "") {
   const n = __find(name, from, kind);
   // What is asked for as data never runs.
@@ -704,8 +706,10 @@ function __loadName(name, parent, options) {
   if (HOOKS && (name === "module" || name === "node:module")) return __Module;
   if (CACHE && __strangers.has(name)) return __strangers.get(name).exports;
   if (__isMissing(name)) throw __notFound(name, from, false);
-  const exports = options ? __require(name, options) : __require(name);
-  if (CACHE && (name[0] === "/" || name[0] === ".")) __noteLoaded(__require.resolve(name));
+  const other = READS_DISK && name[0] !== "/" && __elsewhere.get(from);
+  const exports = READS_DISK && other ? other(name, options) : options ? __require(name, options) : __require(name);
+  if (CACHE && (name[0] === "/" || name[0] === "."))
+    __noteLoaded(other ? other.resolve(name) : __require.resolve(name));
   return exports;
 }
 /** The files that the engine has loaded from the disk. It keeps them too. */
@@ -727,6 +731,7 @@ function __resolveName(name, from, options) {
   const path = !options?.paths && __resolved.get(name[0] === "." ? __pathOf(name, from) : name);
   if (path) return path;
   if (__isMissing(name)) throw __notFound(name, from, false);
+  if (READS_DISK && __elsewhere.has(from)) return __elsewhere.get(from).resolve(name, options);
   return __require.resolve(name, options);
 }
 function __loaderOf(module) {
@@ -755,7 +760,9 @@ var __aboveLoaders = {
 function __createLoader(url) {
   const path = String(url);
   if (path[0] !== "/" && !path.startsWith("file:")) return __module("module").createRequire(url);
-  return new __Module(__pathOf(path.endsWith("/") ? path + "noop.js" : path, "")).require;
+  const from = __pathOf(path.endsWith("/") ? path + "noop.js" : path, "");
+  if (READS_DISK && !from.startsWith("/$bunfs/")) __elsewhere.set(from, __module("module").createRequire(from));
+  return new __Module(from).require;
 }
 function __importName(from, gated, name, options) {
   try {

@@ -87,6 +87,7 @@ function readText(fd) {
 function readAll(fd, size = sizeOfFile(fd)) {
   "use shared";
   if (size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return;
+  if (size > HUGE) needRoom(size);
   let bytes = $typed("Buffer", size >>> 0);
   const next = $typed("Buffer", 1);
   for (let length = 0, count; ; length = (length + count) | 0) {
@@ -102,6 +103,7 @@ function resized(bytes, wanted) {
   // Both have to fit the heap.
   const length = wanted > bytes.length ? $min(wanted, $min(MAX_BYTES, 2 ** 30)) : wanted;
   if (wanted > bytes.length && length <= bytes.length) refuseLargeFile();
+  if (length > HUGE) needRoom(length);
   const out = $typed("Buffer", length >>> 0);
   return ($c_bytes_move(out, 0, bytes, 0, bytes.length), out);
 }

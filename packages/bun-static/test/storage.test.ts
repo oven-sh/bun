@@ -49,6 +49,56 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  test("an idle program gives up the lock of a dropped statement", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import { Database } from "bun:sqlite";
+        const db = new Database(process.argv[2]);
+        db.run("create table t (a); insert into t values (1), (2)");
+        setImmediate(() => console.log(db.prepare("select a from t").iterate().next().done));
+        setTimeout(() => db.close(), 1e6);`,
+    });
+    const [output, file] = [`${directory}/main`, `${directory}/data`];
+    await build(`${output}.mjs`, output);
+    await using idle = Bun.spawn([...(isASAN ? ["setarch", "-R"] : []), output, file], { env: bunEnv });
+    await idle.stdout.getReader().read();
+    const write = `new (require("bun:sqlite").Database)(process.argv[1]).run("pragma busy_timeout = 30000; delete from t")`;
+    expect(await run([bunExe(), "-e", write, file])).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isASAN || !Bun.which("cc"))("calls on a slow disk go to threads", async () => {
+    using directory = tempDir("bun-static-storage", {
+      // Only the main thread asks this, before each call that it might make itself.
+      "slow.c": `#define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <stdio.h>
+        #include <sys/syscall.h>
+        #include <time.h>
+        enum { DONT_SYNC = 0x4000 };
+        long syscall(long n, long a, long b, long c, long d, long e, long f) {
+          static long (*real)(long, ...);
+          if (!real) real = dlsym(RTLD_NEXT, "syscall");
+          if (n == SYS_statx && c & DONT_SYNC) fputc('.', stderr), nanosleep(&(struct timespec) { 0, 1000000 }, 0);
+          return real(n, a, b, c, d, e, f);
+        }`,
+      "main.mjs": `import { readFile, writeFile } from "node:fs/promises";
+        await writeFile("file", Buffer.alloc(+process.argv[2]));
+        async function read() {
+          for (let n = 0; n < 100; n++) await readFile("file");
+        }
+        await Promise.all([read(), read(), read(), read()]);`,
+    });
+    const [output, LD_PRELOAD] = [`${directory}/main`, `${directory}/slow.so`];
+    expect(await run(["cc", "-shared", "-fPIC", `${directory}/slow.c`, "-o", LD_PRELOAD, "-ldl"])).toMatchObject({
+      exitCode: 0,
+    });
+    await build(`${output}.mjs`, output);
+    for (const size of [10, 2 ** 20 + 1]) {
+      const { stderr, exitCode } = await run([output, `${size}`], { LD_PRELOAD });
+      expect(stderr.length).toBeWithin(1, 200);
+      expect(exitCode).toBe(0);
+    }
+  });
+
   test.skipIf(totalmem() < 12 * 2 ** 30)("huge.js", async () => {
     using directory = tempDir("bun-static-storage", {});
     const [source, output] = [join(PROGRAMS, "huge.js"), `${directory}/main`];

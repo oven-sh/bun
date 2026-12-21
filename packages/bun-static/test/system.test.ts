@@ -113,6 +113,33 @@ test.concurrent.skipIf(!hasTier)("Bun.serve with the engine's streams", async ()
   expect(await run([output])).toEqual({ ...(await run([bunExe(), source])), exitCode: 0 });
 });
 
+test.concurrent.skipIf(!hasTier || isASAN || !Bun.which("cc"))("fetch goes on when the clock is set back", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `const { url } = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("a") });
+      setTimeout(() => process.exit(1), 20_000);
+      for (let n = 0; n < 100; n++) await Promise.all(Array.from({ length: 32 }, async () => (await fetch(url)).text()));
+      process.exit();`,
+    // As if that happened after each reading.
+    "clock.c": `#include <sys/syscall.h>
+      #include <time.h>
+      #include <unistd.h>
+      int clock_gettime(clockid_t id, struct timespec* time) {
+        int result = syscall(SYS_clock_gettime, id, time);
+        if (id == CLOCK_REALTIME) time->tv_sec += 3600;
+        return result;
+      }`,
+  });
+  const [source, output, clock] = ["main.js", "main", "clock"].map(name => `${directory}/${name}`);
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  for (const command of [build, ["cc", "-shared", "-fPIC", clock + ".c", "-o", clock]])
+    expect(await run(command)).toMatchObject({ exitCode: 0 });
+  expect(await run([output], { LD_PRELOAD: clock, BUN_STATIC_STATS: "1" })).toEqual({
+    stdout: "",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.concurrent.skipIf(!hasTier)("the static loop is a guest of the engine", async () => {
   using directory = tempDir("bun-static-system", {});
   const [source, output] = [join(import.meta.dir, "guest-loop.js"), `${directory}/main`];

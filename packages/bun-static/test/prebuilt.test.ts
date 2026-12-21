@@ -417,6 +417,38 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     expect(await left(directory)).not.toContainAnyKeys(["limit", "joined"]);
   });
 
+  test("what they have dropped is not in the executable", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        const word = first => String.fromCharCode(first, 88, 69, 76, 83, 90, 71, 78);
+        const number = first => new Float64Array(Uint8Array.from(word(first), c => c.charCodeAt(0)).buffer)[0];
+        function pushed(count, x) {
+          const list = [];
+          while (count--) list.push(x);
+          return list;
+        }
+        function litter(n, x) {
+          return [1, 3, 6, n, 9 * n].map(k => [word(65).repeat(k), pushed(k, x), new Float64Array(k).fill(x), { a: x, b: x }]);
+        }
+        const kept = Array.from({ length: 200 }, (_, n) => {
+          litter(n, number(66));
+          // The first few elements would stay in the cell that their array has outgrown.
+          const [popped, shifted] = [67, 68].map(first => pushed(n + 8, 0).fill(number(first), 0, n));
+          popped.reverse();
+          for (let k = 0; k < n; k++) popped.pop(), shifted.shift();
+          const texts = ["k".repeat(n * 70), (n + "ab" + word(69)).slice(0, 2), 7n ** BigInt(n) + ""];
+          return [texts, popped, shifted, pushed(7 * n, n), {}, new Map([[n, n]]), new Uint8Array(3 * n), word(90)];
+        });
+        console.log(Bun.hash(JSON.stringify(kept.slice(process.argv.length))));`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    const bytes = Buffer.from(await Bun.file(`${directory}/main`).arrayBuffer());
+    // The second is how a number is stored as a value.
+    const isThere = (first: string) => bytes.includes(first + "XELSZ") || bytes.includes(first + "XELTZ");
+    expect([..."ABCDEZ"].filter(isThere)).toEqual(["Z"]);
+  });
+
   test("verifying compares keys", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `Reflect.get(require("./names.js"), "names")[0] = "b"; console.log(require("./late.js").keyed);`,

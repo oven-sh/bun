@@ -729,6 +729,36 @@ const stepsDirectly = source =>
 function adoptContext(isDirect, promise) {
   if (isDirect && $is(promise, "object") && $hasOwn(promise, "$$settledIn")) enterContext(promise.$$settledIn);
 }
+let hasRejectionContexts = false;
+/** A listener of "unhandledRejection" runs in it. */
+function keepRejectionContext(promise) {
+  const context = currentContext();
+  if (context && promise.$$handled !== true) [promise.$$rejectedIn, hasRejectionContexts] = [context, true];
+}
+const attachRejectionContexts = () => {};
+/** A promise that has been dealt with must not keep the stores alive. */
+function takeRejectionContext(promise) {
+  if (!__inParts && (!__mentions.unhandled || !__mentions.context)) return;
+  attachRejectionContexts();
+  if (!hasRejectionContexts) return;
+  const context = promise.$$rejectedIn;
+  if (context) promise.$$rejectedIn = undefined;
+  return context;
+}
+const frameOfEngine = () => ($c_host_context() ? handleFor($c_host_context(), false) : undefined);
+const enterFrame = frame => $c_host_enter(frame ? frame.$$id | 0 : 0);
+const frameOfContext = context => context;
+/** The engine notes its own context when it rejects its copy. */
+function inRejectionContext(promise, tell) {
+  const context = takeRejectionContext(promise);
+  if (!context) return tell();
+  const outer = frameOfEngine();
+  try {
+    (enterFrame(frameOfContext(context)), tell());
+  } finally {
+    enterFrame(outer);
+  }
+}
 function inCurrentContext(job) {
   const id = __mentions.context && engineLeads ? $c_host_context() : 0;
   if (!id) return job;

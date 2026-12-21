@@ -40,7 +40,9 @@ function keep(target) {
 }
 /** For a program that neither rests nor registers more. A timer would keep a top level waiting. */
 let nextLook = 0;
+const { eachTurn } = $prelude.hooks;
 $prelude.hooks.eachTurn = now => {
+  eachTurn?.(now);
   if (now < nextLook) return;
   if (nextLook && entries.size) $prelude.soon(look);
   nextLook = now + 1000 + entries.size / 20;

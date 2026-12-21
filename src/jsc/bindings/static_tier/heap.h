@@ -313,7 +313,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
       dirty_pages -= !!dirty_pages;
-      if (zeroed) memset(PAGE_START(n), 0, PAGE);
+      if (zeroed || is_prebuilding) memset(PAGE_START(n), 0, PAGE);
     }
     if (small_pages.to) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
@@ -352,11 +352,13 @@ RARE void evict_strings(void);
 RARE B makes_room(u64 bytes) { return (collect(AMID_OBJECT | FULLY), !lacks_pages_for(bytes)) || (evict_strings(), !lacks_pages_for(bytes)); }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !lacks_pages_for(bytes) || makes_room(bytes); }
+// Whether all free pages together may be fewer than that.
+INLINE B is_short_of(u64 bytes) { return (std::max(first_own_page, FIRST_PAGE) + state.used_pages) * PAGE + bytes > HEAP_END; }
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
-  auto is_short = [] { return lacks_pages_for((std::max(first_own_page, FIRST_PAGE) + state.used_pages) * PAGE + spare > HEAP_END ? spare : spare / 8); };
-  return is_short() && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short());
+  auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
+  return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short());
 }
 OUTLINE P take_pages(u64 bytes, B zeroed) {
   if (UNLIKELY(lacks_pages_for(bytes)) || (STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_EVICT)) evict_strings();

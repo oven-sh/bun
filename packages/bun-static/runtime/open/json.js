@@ -8,8 +8,10 @@ function sourcesOf(text, value) {
   if ($c_json_leaf(text) !== undefined)
     return { value, source: trimmed($c_str_slice(text, start, $c_re_capture(0) - 1), true, true), members: null };
   const [first, members] = [lastOfJSON(), $create(null)];
+  // A string that is read for the second time may find no room.
+  if (first !== 91 && first !== 123) throwTooLong();
   for (let n = 0; n ? lastOfJSON() === 44 : !$c_json_take(text, first + 2); n++) {
-    const key = first === 91 ? n : ($c_json_key(text) ?? "");
+    const key = first === 91 ? n : ($c_json_key(text) ?? throwTooLong());
     members[key] = sourcesOf(text, $is(value, "object") ? $c_dyn_own(value, key) : undefined);
   }
   return ($c_json_take(text, 0), { value, source: "", members });

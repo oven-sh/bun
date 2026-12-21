@@ -108,7 +108,8 @@ static uint64_t decoderOpen(std::string encoding)
 }
 static void decoderClose(uint64_t id) { Handles<Decoder>::remove(id); }
 // The text, or nothing.
-static List decoderStep(uint64_t id, Bytes input, bool isFatal, bool isLast)
+// Not declared as a List, on which proofs would rely: "refuses_result" may put a number in its place.
+static Value decoderStep(uint64_t id, Bytes input, bool isFatal, bool isLast)
 {
     List list;
     if (auto* decoder = Handles<Decoder>::get(id); decoder && input.size() < String::MaxLength / 2)

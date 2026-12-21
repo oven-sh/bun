@@ -18,7 +18,7 @@ function ownBytes(x) {
   if (x instanceof Uint8Array) {
     if ($prelude.isHost(x)) return Buffer.concat([x]);
     // Framing goes by the real length.
-    return Object.hasOwn(x, "length") ? new Uint8Array(x) : ($prelude.engineLeads() && $steadyBytes(x)) || x;
+    return !$prelude.tellsItsLength(x) ? new Uint8Array(x) : ($prelude.engineLeads() && $steadyBytes(x)) || x;
   }
   return ownBytes(ArrayBuffer.isView(x) ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x));
 }

@@ -401,7 +401,7 @@ function spawnSync(first, second) {
     [[], [], []],
     [0, 0, 0],
   ];
-  let [isLate, isFull] = [false, false];
+  let [isLate, isFull, lacksRoom] = [false, false, false];
   let result;
   if (timeout) ends[0] = $sys.childDescriptor(pid);
   while (!isLate && !isFull && (ends[1] >= 0 || ends[2] >= 0 || (timeout && !result))) {
@@ -412,6 +412,7 @@ function spawnSync(first, second) {
       if (bytes.length)
         (chunks[n].push(bytes), (isFull ||= (sizes[n] += bytes.length) > plan.limit || sizes[n] > MAX_OUTPUT));
       else if (bytes !== EAGAIN) close(n);
+      if (sizes[n] > 2 ** 20 && !isFull) isFull = lacksRoom = $prelude.isHeapNearlyFull();
     }
     if (timeout && (result ??= $sys.reapChild(pid, false))) close(0);
     isLate = !left;
@@ -420,6 +421,7 @@ function spawnSync(first, second) {
   [0, 1, 2].forEach(close);
   const [status, usage] = result ?? $sys.reapChild(pid, true);
   ends.forEach((_, n) => close(n));
+  if (lacksRoom) throw new RangeError("Out of memory");
   if (sizes.some(size => size > MAX_OUTPUT)) throw systemError(-12, "read");
   const [stdout, stderr] = [1, 2].map(n =>
     plan.slots[n] === PIPE ? Buffer.concat(chunks[n]) : plan.slots[n] >= 0 ? plan.slots[n] : undefined,

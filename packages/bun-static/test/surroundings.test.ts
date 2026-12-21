@@ -11,6 +11,7 @@ describe.concurrent.skipIf(!hasTier)("without the engine", () => {
   test("deep equality", () => expectSameAsBun("surroundings/equality.js"));
   test("what is asked again and again", () => expectSameAsBun("surroundings/repeated.js"));
   test("the numbers in a Buffer", () => expectSameAsBun("surroundings/numbers.js"));
+  test("the last match", () => expectSameAsBun("surroundings/matches.js", [{ TZ: "Asia/Tokyo" }, { TZ: "" }]));
   test("other digits and weeks", () => expectSameAsBun("surroundings/digits.js"));
   test("bytes in base64 and hex", () => expectSameAsBun("surroundings/bytetext.js"));
   test("Intl takes no elements from Object.prototype", () => expectSameAsBun("surroundings/inherited.js"));

@@ -165,6 +165,32 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     expect(await run(`${cwd}`, `${cwd}/main`)).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
   });
 
+  test.each([[[]], [["--without", "inference"]]])(
+    "createRequire looks from the place that it is given %j",
+    async flags => {
+      using cwd = tempDir("bun-static-engine", {
+        "app/main.js": `import { createRequire } from "node:module";
+        import { join, relative } from "node:path";
+        console.log(createRequire(import.meta.url)("./own.js"));
+        const load = createRequire(process.cwd() + "/project/");
+        const [builtin, ...names] = process.argv.slice(2);
+        for (const name of names) console.log(load(name), relative(".", load.resolve(name)));
+        console.log(load(builtin).join === join);`,
+        "app/own.js": "module.exports = 'own';",
+        "project/settings.js": "module.exports = 'right';",
+        "project/node_modules/plugin/index.js": "module.exports = 'right';",
+        "settings.js": "module.exports = 'wrong';",
+        "node_modules/plugin/index.js": "module.exports = 'wrong';",
+      });
+      expect(await build(`${cwd}`, "app/main.js", "--allow-code-from-disk", ...flags)).toMatchObject({ exitCode: 0 });
+      expect(await run(`${cwd}`, `${cwd}/main`, "path", "plugin", "./settings.js")).toEqual({
+        stdout: "own\nright project/node_modules/plugin/index.js\nright project/settings.js\ntrue\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
   test("other entries and assets keep their names", async () => {
     using cwd = tempDir("bun-static-engine", {
       "app/bin/main.js": `import { readFileSync } from "node:fs";

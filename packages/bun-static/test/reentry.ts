@@ -160,7 +160,9 @@ for (const name of reenters.keys()) {
     }
     for (const pointer of pointers)
       for (const use of lateUses(pointer)) if (use.op !== "icmp") report("pointer", call, use);
-    if (call.operands.some(value => pointers.has(value))) report("argument", call, call);
+    // That is the rare half of "call_on", and does no more with the arguments than the half that is in line.
+    const onlyCalls = call.callee?.includes("call_at_limit");
+    if (!onlyCalls && call.operands.some(value => pointers.has(value))) report("argument", call, call);
     for (const access of all) {
       if (!/^@mark_(pointer|element|slot)/.test(access.callee!)) continue;
       const [owner, position] = access.operands.map(value => origin(value, by));

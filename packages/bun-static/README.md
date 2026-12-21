@@ -210,6 +210,7 @@ A few differences give no error in any build:
 
 - A variable has its value from the start, also for code that reads it too early.
 - `RegExp.$1` and the like start with the last match of the build.
+- The executable has all of a string whose slice is kept, and may have what a kept string or object has shared its memory with or held before. Keep secrets out of declarations.
 - A few changes take effect even if their module is never loaded: to the `name` or `length` of a function, to the prototype of a built-in
   iterator, by `setPrototypeOf` of an array or `compile` of a pattern, and to a top-level function that only the body of another passes on, as in `() => Object.assign(f, members)`.
 
@@ -577,7 +578,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Throws a `TypeError` where Bun does not:** setting the prototype of an array or a function through the computed key `"__proto__"`, and keeping a built-in
   method that a computed key has found to call it in another function, unless it is one of `Object.prototype`. Both only in a closed program.
 - **In a closed program, an object inherits nothing from what a computed `"__proto__"` gives it,** as when untrusted JSON is copied. No list of keys has it, and only on a plain object does the computed key read it back. `Object.getPrototypeOf` does not change. `--without closed` is exact.
-- **Throws a `RangeError` where Bun does not:** a buffer above 512 MB whose size is no constant, unless the program is in parts or is seen to read bytes from a file or a stream. A closed one then holds a file of up to 2 GB, or 1 GB from a pipe, in a heap of 2.8 GB. In the others, a `Buffer` above 512 MB stays in the engine, where a loop over them is slow. With the system library, `ArrayBuffer.isView` is false for them, so a few of its functions refuse them. Giving the engine a `Float64Array` of that size throws too. A string of 2^29 characters. In parts, a large buffer, text or body for which the heap has no room. `node:zlib` then fails with `Z_MEM_ERROR`.
+- **Throws a `RangeError` where Bun does not:** a buffer above 512 MB whose size is no constant, unless the program is in parts or is seen to read bytes from a file or a stream. A closed one then holds a file of up to 2 GB, or 1 GB from a pipe, in a heap of 2.8 GB. In the others, a `Buffer` above 512 MB stays in the engine, where a loop over them is slow. With the system library, `ArrayBuffer.isView` is false for them, so a few of its functions refuse them. Giving the engine a `Float64Array` of that size throws too. A string of 2^29 characters. In parts, a large buffer, text or body for which the heap has no room. `node:zlib` then fails with `Z_MEM_ERROR`, and an asynchronous read of a file with `ENOMEM`. An array, a `Map`, a `Set`, a sum of strings or a string from the engine that finds no room ends the process.
 - Some features are only compiled in if the source spells them, such as `RegExp.$1`. See `SPELLINGS` in `src/snapshot.ts`.
 - `JSON.parse` of a text that is nested a million deep, and a match of a pattern with more than 2,048 groups, throw a `RangeError`.
 - The segments of `Intl.Segmenter` are the same objects each time they are iterated, so a change to one stays.
@@ -617,9 +618,10 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 
 In a program that is open or in parts:
 
-- `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`.
+- `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`. As in Node.js, a listener of `unhandledRejection` also sees the store where `then`, `finally`, `Promise.all` or its like has only passed a rejection on.
+- A dropped statement or connection of SQLite keeps its lock for longer the larger the heap is. Once the engine has started, that may last until the program has something to do.
 - `isDeepStrictEqual` takes a date or an error whose prototype is `Object.prototype` for a plain object.
-- **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
+- **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in, nor always built-ins that only call each other. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
   A string above the limit throws as it crosses.
   **`node:vm` is not a security boundary, and the bridge has had no human review as one.** Do not run untrusted code in it.
 - **Differs silently:** the generators of inner functions that are only called share a prototype.

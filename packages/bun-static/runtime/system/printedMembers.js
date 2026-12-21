@@ -177,7 +177,9 @@ function elementFinder(list, length) {
   let keys;
   let next = 0;
   return from => {
-    if (from >= length || $prelude.flagsOf(list, from) >= 0) return from;
+    // The keys of a long array cost far more than a walk over a short gap.
+    for (const end = from + (keys || length < 4096 ? 1 : 16); from < end; from++)
+      if (from >= length || $prelude.flagsOf(list, from) >= 0) return from;
     for (keys ??= $prelude.ownKeys(list); next < keys.length && keys[next] !== "length"; next++)
       if (typeof keys[next] === "string" && +keys[next] >= from) return +keys[next];
     return length;

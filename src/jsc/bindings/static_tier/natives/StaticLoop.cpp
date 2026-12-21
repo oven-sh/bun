@@ -76,6 +76,11 @@ Value call(unsigned number, Arguments given)
     return natives[number & 255].call(given);
 }
 
+std::string_view nameOf(unsigned number)
+{
+    return areas[number >> 8]()[number & 255].name;
+}
+
 void describe()
 {
     for (unsigned area = 0; area < areas.size(); area++) {
@@ -264,8 +269,9 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     pool().running.splice(pool().running.end(), pool().waiting, place);
     auto& job = *place;
     unlockAndWake(locker);
-    List result { job[0].number };
-    result.push_back(call(job[1].as<unsigned>(), Arguments(job).subspan(2)));
+    // The number of the function is for "refuses_result".
+    List result { job[0].number, Value(), job[1].number };
+    result[1] = call(job[1].as<unsigned>(), Arguments(job).subspan(2));
     locker.lock();
     if (isComputation(job)) {
         // This thread goes on with the next.
@@ -375,8 +381,9 @@ static void* runOutbox(void*)
     prctl(PR_SET_TIMERSLACK, 1);
     for (std::unique_lock locker(outbox->lock);;) {
         // To be woken for each message would cost as much as to send it.
-        if (outbox->messages.empty())
-            outbox->hasWork.wait_until(locker, std::chrono::system_clock::now() + std::chrono::microseconds(10)); // The steady clock needs glibc 2.30.
+        // No timed wait: the system's clock can be set back, and the steady one needs glibc 2.30.
+        if (constexpr timespec nap { 0, 10'000 }; outbox->messages.empty())
+            locker.unlock(), nanosleep(&nap, nullptr), locker.lock();
         while ((outbox->isAsleep = outbox->messages.empty()))
             outbox->hasWork.wait(locker);
         auto& [fd, bytes] = outbox->messages.front();
@@ -416,7 +423,7 @@ void awaitOutbox(int fd)
         return;
     std::unique_lock locker(outbox->lock);
     while (std::ranges::any_of(outbox->messages, [&](auto& message) { return message.first == fd; }))
-        outbox->hasWork.notify_one(), outbox->hasSent.wait(locker);
+        outbox->hasSent.wait(locker);
 }
 
 // What a pipe, a terminal or a socket has. That is empty at its end, and an errno on a failure.

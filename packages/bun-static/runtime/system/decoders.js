@@ -29,7 +29,9 @@ class Decoder {
     if (isLast && !this.#id && !this.#isFatal && this.encoding === "utf-8" && bytes[0] !== 0xef)
       return decodeText(bytes);
     const id = (this.#id ||= $sys.decoderOpen(this.encoding));
-    const [text] = $sys.decoderStep(id, bytes, this.#isFatal, isLast);
+    const result = $sys.decoderStep(id, bytes, this.#isFatal, isLast);
+    const lacksRoom = typeof result === "number";
+    const [text] = lacksRoom ? [] : result;
     const hasMark = this.#removesMark && !this.#hasBegun && text?.charCodeAt(0) === 0xfeff;
     this.#hasBegun = !isLast && (this.#hasBegun || !!text);
     if (isLast || text === undefined) {
@@ -38,6 +40,7 @@ class Decoder {
     } else this.#token ??= $prelude.whenUnused(closer(id));
     const isOdd = !isLast && this.#isOdd !== !!(bytes.length & 1);
     this.#isOdd = isOdd && text !== undefined;
+    if (lacksRoom) throw new RangeError("Out of memory");
     // An error does not lose the first half of the next unit.
     if (isOdd && text === undefined && this.encoding.startsWith("utf-16"))
       this.decode(bytes.subarray(-1), { stream: true });

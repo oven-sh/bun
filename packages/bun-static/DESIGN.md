@@ -795,8 +795,9 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 
 - **Shelving** makes ropes of the strings in large cells, and copies nothing. It takes a full collection between two jobs, once such text has a third of the heap, or less beside other data. When a quarter of the heap is in use, `JSON.parse` shelves its long strings at once.
 - **Eviction** copies them out when an allocation finds no room. That needs no collection, since only the rope has the address. Comparisons and the reads of a cold string leave it outside. Any other read brings it back until the next shelving.
-- **A result of more than 1 MB asks first** (`has_room`), and throws a `RangeError` if it does not fit after all that. This covers new buffers, encodings, `join`, `repeat` and `JSON.stringify`. New buffers and encodings also ask outside parts. Other allocations cannot unwind, so flattening, an append, a growing array or a new object still aborts.
+- **A result of more than 1 MB asks first** (`has_room`), and throws a `RangeError` if it does not fit after all that. This covers new buffers, encodings, `join`, `repeat`, `JSON.stringify`, what `replace` adds up (`tight_sum`), and the results of those native functions that leave nothing half done (`refuses_result`). New buffers and encodings also ask outside parts. Other allocations cannot unwind, so flattening, an append, a growing array or a new object still aborts.
 - **What gathers pieces stops 16 MB early** (`isHeapNearlyFull`). A body or a web stream that is read whole is cancelled with a `RangeError`, and a codec of `node:zlib` fails with `Z_MEM_ERROR`.
+- **`JSON.parse`** of more than 1 MB whose result might not fit looks at the heap after every 64 KB, and throws if that is nearly full. So does `split` after every 65,536 pieces.
 - **Sums** with one operand of 512 characters or more become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again. A `length` without room makes the array sparse.
 
 ### Turns
@@ -1159,7 +1160,7 @@ With the system library, the engine hears of less:
 - **The turn in which the engine starts** goes on where it was. Static code fires the rest of its timeouts itself, and the rest of its immediates are all that the engine's first turn has.
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
-In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on.
+In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on. The runtime's calls of accessors and bound functions look at it too (`call_at_limit`).
 And `BunStaticTierGuard.h` does a script's reads and stores in the script's own realm, so that the traps hand it nothing of the main one.
 It hands out the usual trap only for an object that is known to inherit from the main realm's `Object.prototype`, which takes one request for each new wrapper.
 Plain objects and arrays say so as they cross, and that holds until any exposed object changes its prototype.

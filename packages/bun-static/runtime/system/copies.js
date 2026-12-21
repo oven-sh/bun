@@ -9,7 +9,8 @@ const origins = new WeakMap();
 
 function withOrigin(bytes, chunk, encoding) {
   if (bytes.length <= MAX_UNSHARED || bytes === chunk) return bytes;
-  const isAscii = typeof chunk === "string" && bytes.length === chunk.length && /^utf-?8$/.test(encoding ?? "utf8");
+  const isUtf8 = encoding == null || encoding === "utf8" || encoding === "utf-8";
+  const isAscii = typeof chunk === "string" && bytes.length === chunk.length && isUtf8;
   if (isAscii || $prelude.isHost(chunk)) origins.set(bytes, chunk);
   return bytes;
 }

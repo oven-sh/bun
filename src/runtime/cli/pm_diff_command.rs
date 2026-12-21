@@ -1021,15 +1021,7 @@ fn registry_get(
     // `None` for a tarball, which gets the HTTP client's default `Accept` header as in `bun install`.
     manifest_of: Option<(&[u8], &[u8], ManifestFormat)>,
 ) -> Result<MutableString, crate::Error> {
-    let accept = manifest_of.map(|(_, _, format)| -> &'static [u8] {
-        match format {
-            // It has versions + dist. Full ones run to tens of MB.
-            ManifestFormat::Abbreviated => {
-                b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"
-            }
-            ManifestFormat::Extended => b"application/json, */*",
-        }
-    });
+    let accept = manifest_of.map(|(_, _, format)| format.accept_header().as_bytes());
     let mut headers = http::HeaderBuilder::default();
     if let Some(accept) = accept {
         headers.count(b"Accept", accept);

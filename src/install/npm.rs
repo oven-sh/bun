@@ -1683,6 +1683,11 @@ impl MinimumReleaseAgeExcludes {
         MinimumReleaseAgeExcludes(list)
     }
 
+    /// Returns true if every version of `name` bypasses the minimum release age.
+    pub fn excludes_package(&self, name: &[u8]) -> bool {
+        (self.0.iter()).any(|&(p, v)| p == name && v.is_none())
+    }
+
     fn excludes_version(&self, name: &[u8], version: Semver::Version) -> bool {
         self.0
             .iter()
@@ -1775,7 +1780,7 @@ impl PackageManifest {
         &self,
         exclusions: Option<&MinimumReleaseAgeExcludes>,
     ) -> bool {
-        exclusions.is_some_and(|e| (e.0.iter()).any(|&(p, v)| p == self.name() && v.is_none()))
+        exclusions.is_some_and(|e| e.excludes_package(self.name()))
     }
 
     /// Too recent for the gate and not listed in `exclusions`.

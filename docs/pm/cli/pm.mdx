@@ -103,7 +103,7 @@ Integrity: sha512-41Cifkg6e8Tyl[...]WZUBlbGXYxxng==
 Packed size: 3.73KB
 ```
 
-The version can be exact, a range, or a dist-tag. Without one, `bun pm pack` downloads the `latest` version of the registry. A scoped package `@scope/name` is written to `scope-name-<version>.tgz`.
+The version can be exact, a range, or a dist-tag. Without one, `bun pm pack` downloads the `latest` version of the registry. If that version is deprecated, it downloads the newest version that is not, as `bun add` and `npm pack` do. A scoped package `@scope/name` is written to `scope-name-<version>.tgz`.
 
 ```bash terminal icon="terminal"
 bun pm pack is-number           # latest

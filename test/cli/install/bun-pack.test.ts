@@ -6154,6 +6154,7 @@ describe.concurrent("a package from the registry", () => {
           manifest.versions[version] = {
             name,
             version,
+            ...(name.includes("deprecated-latest") && version === "1.1.0" && { deprecated: "use 2.0.0" }),
             dist: {
               tarball: `${registry}/${name}/-/${name.split("/").at(-1)}-${version}.tgz`,
               // For a "damaged" package, the integrity of other bytes.
@@ -6191,6 +6192,9 @@ describe.concurrent("a package from the registry", () => {
     ["@scoped/name@<2", "@scoped/name", "1.1.0", "scoped-name-1.1.0.tgz"],
     ["latest-is-unpublished", "latest-is-unpublished", "2.0.0", "latest-is-unpublished-2.0.0.tgz"],
     ["no-dist-tags@latest", "no-dist-tags", "2.0.0", "no-dist-tags-2.0.0.tgz"],
+    // As `npm pack <name>`: only a `latest` that was typed names a deprecated version.
+    ["deprecated-latest", "deprecated-latest", "2.0.0", "deprecated-latest-2.0.0.tgz"],
+    ["typed-deprecated-latest@latest", "typed-deprecated-latest", "1.1.0", "typed-deprecated-latest-1.1.0.tgz"],
   ])("%s is written as the registry has it, without a package.json", async (spec, name, version, filename) => {
     using dir = tempDir("pack-spec", {});
     const { stdout, stderr, exitCode } = await download(String(dir), [spec]);

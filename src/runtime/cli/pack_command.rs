@@ -224,10 +224,14 @@ impl PackCommand {
 
         let scope = manager.scope_for_package_name(name);
         let age_gate_ms = options.minimum_release_age_ms;
-        // Only the full document has the publish times.
+        let excludes = options.minimum_release_age_excludes;
+        // Only the full document has the publish times, which no version of an excluded package
+        // needs.
         let format = match age_gate_ms {
-            Some(_) => ManifestFormat::Extended,
-            None => ManifestFormat::Abbreviated,
+            Some(_) if !excludes.is_some_and(|excludes| excludes.excludes_package(name)) => {
+                ManifestFormat::Extended
+            }
+            _ => ManifestFormat::Abbreviated,
         };
         let (_, manifest) = fetch_manifest(manager, scope, name, typed_version, format)?;
 
@@ -235,7 +239,7 @@ impl PackCommand {
             &spec.version,
             spec.version_buf,
             age_gate_ms,
-            options.minimum_release_age_excludes,
+            excludes,
         ) {
             FindVersionResult::Found(result)
             | FindVersionResult::FoundWithFilter { result, .. } => Some(result),
@@ -245,9 +249,7 @@ impl PackCommand {
                 if matches!(&spec.version.value, Value::DistTag(_))
                     && typed_version == b"latest" =>
             {
-                manifest
-                    .find_any_version(age_gate_ms, options.minimum_release_age_excludes)
-                    .unwrap()
+                manifest.find_any_version(age_gate_ms, excludes).unwrap()
             }
             FindVersionResult::Err(FindVersionError::NotFound) => None,
             FindVersionResult::Err(

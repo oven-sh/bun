@@ -3181,13 +3181,28 @@ describe("minimum-release-age", () => {
       expect(exitCode).toBe(0);
     });
 
-    test("a package in minimumReleaseAgeExcludes is not held back", async () => {
-      const { stdout, stderr, exitCode } = await pack(["regular-package"], {
+    test("a package in minimumReleaseAgeExcludes is not held back, and its full document is not requested", async () => {
+      const { stdout, stderr, exitCode, requests } = await pack(["regular-package"], {
         minimumReleaseAge: 5 * SECONDS_PER_DAY,
         minimumReleaseAgeExcludes: ["regular-package"],
       });
       expect(stderr).toBe("");
       expect(stdout).toBe("regular-package-3.0.0.tgz\n");
+      expect(requests).toEqual([
+        { pathname: "/regular-package", accept: abbreviatedDocument },
+        { pathname: "/regular-package/-/regular-package-3.0.0.tgz", accept: "*/*" },
+      ]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("one excluded version of a package still needs the publish times of the others", async () => {
+      const { stdout, stderr, exitCode, requests } = await pack(["regular-package"], {
+        minimumReleaseAge: 5 * SECONDS_PER_DAY,
+        minimumReleaseAgeExcludes: ["regular-package@1.0.0"],
+      });
+      expect(stderr).toBe("");
+      expect(stdout).toBe("regular-package-2.1.0.tgz\n");
+      expect(requests[0]).toEqual({ pathname: "/regular-package", accept: fullDocument });
       expect(exitCode).toBe(0);
     });
 

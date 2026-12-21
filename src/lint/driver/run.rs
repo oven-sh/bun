@@ -1645,6 +1645,9 @@ impl Run<'_> {
             }
         }
         loader.add_unapplied_rules(&with_unapplied_rules);
+        if let (true, Some(cwd_config)) = (seen.is_empty(), &cwd_config) {
+            loader.add_unknown_rules(cwd_config);
+        }
         let mut unsupported = std::mem::take(&mut *loader.unsupported.lock());
         if options.allow_unsupported {
             for line in unsupported.drain(..) {

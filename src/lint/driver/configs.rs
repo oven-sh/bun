@@ -1576,7 +1576,20 @@ impl<'l> Loader<'l> {
             let rules = config.unapplied_rules.iter();
             unapplied.extend(rules.map(|it| (file.clone(), it)));
         }
+        // The files come in the order in which the threads finished them.
+        bun_lint::utils::sort::sort_by(&mut unapplied, |a, b| {
+            (&a.0, a.1.origin, &a.1.id).cmp(&(&b.0, b.1.origin, &b.1.id))
+        });
         self.report_unapplied(&unapplied);
+    }
+
+    /// Adds [`Config::unknown_added_rules`] to [`Loader::unsupported`]. It's for a run that linted no file with the
+    /// working directory's config, `cwd_config`: a name that isn't a rule is wrong whatever files there are.
+    pub(crate) fn add_unknown_rules(&self, cwd_config: &Loaded) {
+        let file = cwd_config.file.as_ref();
+        let file = file.map(|it| paths::relative(self.cwd(), it));
+        let unknown = cwd_config.config.unknown_added_rules().iter();
+        self.report_unapplied(&unknown.map(|it| (file.clone(), it)).collect::<Vec<_>>());
     }
 
     /// Adds `rules` to [`Loader::unsupported`], one line for those that need the same change. Each one comes with its

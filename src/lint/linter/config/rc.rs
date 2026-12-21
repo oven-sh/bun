@@ -282,8 +282,9 @@ fn is_in_oxlint(plugin: &[u8], name: &[u8], key: &[u8]) -> bool {
 pub type LoadPlugin<'l> =
     dyn FnMut(&[u8], &[u8], Option<&[u8]>) -> Result<Arc<js_plugin::Plugin>, Vec<u8>> + 'l;
 
-/// Where a rule setting that isn't in the config file is written.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Where a rule setting that isn't in the config file is written. They sort in the order of bunfig.toml, then the
+/// flag's.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Origin {
     /// `[lint.rules]` or the `rules` of `[[lint.overrides]]`. `key_at` is the byte offset of the rule's name in
     /// bunfig.toml.

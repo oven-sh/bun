@@ -3117,6 +3117,19 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
     });
   });
 
+  test("a run that lints no file still fails for a name that isn't a rule", async () => {
+    const tree = { ".oxlintrc.json": "{}", "README.md": "# Nothing to lint\n" };
+    const rules = (rule: string) => `[lint.rules]\n"${rule}" = "error"\n`;
+    const flags = ["--no-error-on-unmatched-pattern"];
+    expect(await run({ ...tree, "bunfig.toml": rules("unicorn/no-such-rule") }, flags)).toEqual({
+      problems: [],
+      stderr: failed("1 rule is not supported: unicorn/no-such-rule (bunfig.toml:2:1)"),
+      exitCode: 2,
+    });
+    // There's no file in which the rule didn't run.
+    expect(await run({ ...tree, "bunfig.toml": rules(id) }, flags)).toEqual({ problems: [], stderr: "", exitCode: 0 });
+  });
+
   test("a rule of a plugin that bun lint has no rules for says so", async () => {
     const rules = `[lint.rules]\n"jsdoc/require-param" = "warn"\n"vue/no-dupe-keys" = "warn"\n`;
     expect(await run({ ...files, "bunfig.toml": rules })).toEqual({
@@ -3226,6 +3239,24 @@ describe.concurrent("with an oxlint config, a rule from bunfig.toml or --rule th
       expect(await run({ ...tree, ...more, "bunfig.toml": inOverride })).toEqual({
         problems: [...root, nested, nested.replace("/a/", "/b/")],
         stderr: failed(isOff("bunfig.toml:4:1", "packages/a/.oxlintrc.json, packages/b/.oxlintrc.json leave")),
+        exitCode: 2,
+      });
+    });
+
+    // Not in the order in which the files are linted: the working directory's only file comes last.
+    test("the configs are named in the order of their paths", async () => {
+      const files = {
+        ".oxlintrc.json": "{}",
+        "z.spec.ts": spec,
+        "packages/a/.oxlintrc.json": "{}",
+        "packages/a/example.spec.ts": spec,
+        "packages/b/.oxlintrc.json": "{}",
+        "packages/b/example.spec.ts": spec,
+      };
+      const configs = ".oxlintrc.json, packages/a/.oxlintrc.json, packages/b/.oxlintrc.json leave";
+      expect(await run({ ...files, "bunfig.toml": inOverride })).toEqual({
+        problems: [nested, nested.replace("/a/", "/b/"), "z.spec.ts no-debugger warn"],
+        stderr: failed(isOff("bunfig.toml:4:1", configs)),
         exitCode: 2,
       });
     });

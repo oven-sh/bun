@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "ZeroStack.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "libusockets.h"
@@ -13,10 +14,14 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unicode/utf8.h>
+#include <wtf/NumberOfCores.h>
 #include <wtf/PageBlock.h>
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
@@ -61,8 +66,10 @@ static constexpr std::array areas { STATIC_NATIVE_AREAS(X) };
 
 Value call(unsigned number, Arguments given)
 {
-    RELEASE_ASSERT(number >> 8 < areas.size() && (number & 255) < areas[number >> 8]().size());
-    return areas[number >> 8]()[number & 255].call(given);
+    RELEASE_ASSERT(number >> 8 < areas.size());
+    auto natives = areas[number >> 8]();
+    RELEASE_ASSERT((number & 255) < natives.size());
+    return natives[number & 255].call(given);
 }
 
 void describe()
@@ -81,17 +88,60 @@ static int poller()
     return fd < 0 ? fd = epoll_create1(EPOLL_CLOEXEC) : fd;
 }
 
+// The room before the batch is for "runLodger".
+static std::array<epoll_event, 4096> roomForEvents;
+constexpr auto batch = std::span(roomForEvents).last(256);
 // The descriptors that the last wait found, and that have not had their turn.
-static std::array<epoll_event, 256> batch;
 static std::span<epoll_event> unserved;
+static bool batchHasSent;
 
-static int changeWatch(int fd, uint32_t before, uint32_t events)
+// The sockets of Bun.serve are in the same poller, so that a request takes one wait. Their events have a pointer, and the others this mark.
+constexpr uint64_t ownMark = 1ull << 63;
+// Stands for all of those sockets, with no events. They are at the start of the batch, and only good until the next call of "nextEvent".
+static int lodger;
+static int eventsOfLodger;
+extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd) { return lodger = fd, !us_loop_lodge(loop, poller()); }
+// Returns how many it has.
+static int putLodgerFirst(std::span<epoll_event> events)
+{
+    int count = 0;
+    for (auto found = events.begin(); found != events.end(); found++) {
+        if (!(found->data.u64 & ownMark))
+            std::rotate(events.begin() + count++, found, found + 1);
+    }
+    return count;
+}
+// One turn serves every socket that is ready, with the bounds of us_internal_drain_ready_polls.
+extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
+{
+    bool hasMore = eventsOfLodger && std::to_address(unserved.end()) == std::to_address(batch.end());
+    us_loop_run_events(loop, batch.data(), std::exchange(eventsOfLodger, 0));
+    for (int left = 48; hasMore && left; left--) {
+        std::span room(std::max(&roomForEvents[1023], unserved.data()) - 1023, unserved.data());
+        auto events = room.first(std::max(epoll_wait(poller(), room.data(), room.size(), 0), 0));
+        size_t count = putLodgerFirst(events);
+        hasMore = count && events.size() == room.size();
+        for (size_t n = events.size(); n-- > count;) {
+            // If one of the others comes again, the kernel has been through all of them.
+            if (std::ranges::any_of(unserved, [&](auto& known) { return known.data.fd == events[n].data.fd; }))
+                hasMore = false;
+            else
+                unserved = { unserved.data() - 1, unserved.size() + 1 }, unserved[0] = events[n];
+        }
+        us_loop_run_events(loop, events.data(), count);
+    }
+}
+
+// In the data of a descriptor that does not block, and whose callback may find that it has no input after all.
+constexpr uint64_t takesStaleInput = 1ull << 32;
+
+static int changeWatch(int fd, uint32_t before, uint32_t events, bool mayBeStale)
 {
     for (auto& found : unserved) {
         if (found.data.fd == fd)
             found.events &= events ? events | EPOLLERR | EPOLLHUP : 0;
     }
-    epoll_event event { events, { .fd = fd } };
+    epoll_event event { events, { .u64 = ownMark | static_cast<uint32_t>(fd) | (mayBeStale ? takesStaleInput : 0) } };
     int change = before ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
     return checked([&] { return epoll_ctl(poller(), events ? change : EPOLL_CTL_DEL, fd, &event); });
 }
@@ -116,10 +166,14 @@ static int trimRoom(int timeout)
 // A descriptor times 65536 plus its events, or -1.
 static double nextEvent(int timeout, bool onlyOfBatch)
 {
+    eventsOfLodger = 0;
     while (!unserved.empty()) {
         // A callback may have made the event stale. One that has gained a hang-up or an error waits for the next batch.
         pollfd now { unserved[0].data.fd, static_cast<short>(unserved[0].events), 0 };
+        bool isTrusted = unserved[0].data.u64 & takesStaleInput && now.events == POLLIN;
         unserved = unserved.subspan(1);
+        if (isTrusted)
+            return now.fd * 65536.0 + POLLIN;
         if (now.events && poll(&now, 1, 0) == 1 && !(now.revents & ~now.events))
             return now.fd * 65536.0 + now.revents;
     }
@@ -128,7 +182,11 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     int count = onlyOfBatch ? 0 : epoll_pwait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout, &noSignals);
     if (count <= 0)
         return -1;
-    unserved = std::span(batch).subspan(1, count - 1);
+    unserved = std::span(batch).first(count), batchHasSent = false;
+    eventsOfLodger = putLodgerFirst(unserved);
+    unserved = unserved.subspan(std::max(eventsOfLodger, 1));
+    if (eventsOfLodger)
+        return lodger * 65536.0;
     return batch[0].data.fd * 65536.0 + (batch[0].events & 65535);
 }
 
@@ -147,6 +205,7 @@ static bool startThread(void* (*run)(void*))
 
 struct Pool {
     static constexpr unsigned maxThreads = 16;
+    bool isWaking = false;
     std::mutex lock;
     // The last one gets the next job, so that few threads hold memory.
     std::vector<std::condition_variable*> sleepers;
@@ -166,7 +225,7 @@ static Pool& pool()
 }
 static int jobSignal()
 {
-    return pool().signal < 0 ? pool().signal = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE) : pool().signal;
+    return pool().signal < 0 ? pool().signal = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) : pool().signal;
 }
 
 // Later there may be no descriptors left.
@@ -184,12 +243,22 @@ static bool isComputation(Arguments job)
     return area == Area::Crypto || area == Area::KeyObjects || area == Area::WebCrypto;
 }
 
+// To wake a thread takes longer than many a job. So one wakes at a time, and wakes the next if there is still work.
+static void unlockAndWake(std::unique_lock<std::mutex>& locker)
+{
+    if (pool().isWaking || pool().waiting.empty() || pool().sleepers.empty())
+        return locker.unlock();
+    auto* sleeper = pool().sleepers.back();
+    pool().sleepers.pop_back(), pool().isWaking = true;
+    locker.unlock(), sleeper->notify_one();
+}
+
 static void runNextJob(std::unique_lock<std::mutex>& locker)
 {
     auto place = pool().waiting.begin();
     pool().running.splice(pool().running.end(), pool().waiting, place);
     auto& job = *place;
-    locker.unlock();
+    unlockAndWake(locker);
     List result { job[0].number };
     result.push_back(call(job[1].as<unsigned>(), Arguments(job).subspan(2)));
     locker.lock();
@@ -202,7 +271,9 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     }
     pool().running.erase(place);
     pool().finished.push_back(std::move(result));
-    eventfd_write(pool().signal, 1);
+    // It is readable for as long as there are any.
+    if (pool().finished.size() == 1)
+        eventfd_write(pool().signal, 1);
 }
 
 static void* runJobs(void*)
@@ -219,6 +290,7 @@ static void* runJobs(void*)
             // The steady clock would need a newer glibc.
             auto soon = std::chrono::system_clock::now() + std::chrono::milliseconds(200);
             bool isLate = hasSpare ? hasWork.wait_until(locker, soon) == std::cv_status::timeout : (hasWork.wait(locker), false);
+            pool().isWaking = false;
             if (isParked)
                 mi_on_thread_idle_end();
             if (isLate)
@@ -239,6 +311,16 @@ void eachTextOfJobs(const std::function<void(const void*)>& visit)
     }
 }
 
+bool someJobMayHave(Bytes bytes)
+{
+    std::unique_lock locker(pool().lock);
+    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred }) {
+        if (jobs->size() > bytes.size() / 256 || std::ranges::any_of(*jobs, [&](auto& job) { return has(job, bytes); }))
+            return true;
+    }
+    return false;
+}
+
 // The caller keeps the strings and the bytes alive.
 static Value startJob(Arguments job)
 {
@@ -256,44 +338,124 @@ static Value startJob(Arguments job)
         pool().threads += startThread(runJobs);
     if (!pool().threads)
         runNextJob(locker);
-    if (auto* sleeper = pool().sleepers.empty() ? nullptr : pool().sleepers.back())
-        pool().sleepers.pop_back(), locker.unlock(), sleeper->notify_one();
+    unlockAndWake(locker);
     return {};
 }
 
 static Value takeJob()
 {
     std::unique_lock locker(pool().lock);
-    if (eventfd_t count; eventfd_read(pool().signal, &count) || pool().finished.empty())
+    if (eventfd_t count; pool().finished.size() <= 1)
+        eventfd_read(pool().signal, &count);
+    if (pool().finished.empty())
         return {};
     List result = std::move(pool().finished.front());
     pool().finished.pop_front();
     return result;
 }
 
+// Sending is half the work of a small request. A program that makes many at once leaves it to a thread, as in Bun.
+struct Outbox {
+    std::mutex lock;
+    std::condition_variable hasWork, hasSent;
+    // The first stays until it has been sent.
+    std::deque<std::pair<int, std::string>> messages;
+    bool isAsleep = false;
+};
+static Outbox* outbox;
+
+static void* runOutbox(void*)
+{
+    // The system would add 50 microseconds to each nap.
+    prctl(PR_SET_TIMERSLACK, 1);
+    for (std::unique_lock locker(outbox->lock);;) {
+        // To be woken for each message would cost as much as to send it.
+        if (outbox->messages.empty())
+            outbox->hasWork.wait_until(locker, std::chrono::system_clock::now() + std::chrono::microseconds(10)); // The steady clock needs glibc 2.30.
+        while ((outbox->isAsleep = outbox->messages.empty()))
+            outbox->hasWork.wait(locker);
+        auto& [fd, bytes] = outbox->messages.front();
+        locker.unlock();
+        if (send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL) != std::ssize(bytes))
+            shutdown(fd, SHUT_RDWR);
+        locker.lock();
+        outbox->messages.pop_front(), outbox->hasSent.notify_one();
+    }
+}
+
+// Returns whether it has taken the bytes. The socket ends on a failure.
+bool sendBehind(int fd, std::span<const uint8_t> bytes)
+{
+    // It takes more than five in a batch to pay.
+    static int crowding;
+    crowding = std::clamp(crowding + (std::exchange(batchHasSent, true) ? 1 : -4), 0, 256);
+    if (crowding < 128 || bytes.size() > 8192)
+        return false;
+    static bool hasThread = WTF::numberOfProcessorCores() > 1 && (outbox = new Outbox, startThread(runOutbox));
+    if (!hasThread)
+        return false;
+    // The thread does not wait for room, and a server may answer before it has read the request.
+    if (int unread; awaitOutbox(fd), ioctl(fd, TIOCOUTQ, &unread) || unread)
+        return false;
+    std::unique_lock locker(outbox->lock);
+    outbox->messages.emplace_back(fd, std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    if (std::exchange(outbox->isAsleep, false))
+        locker.unlock(), outbox->hasWork.notify_one();
+    return true;
+}
+
+// Nothing may overtake those bytes, and they must not go to the next descriptor of that number.
+void awaitOutbox(int fd)
+{
+    if (!outbox)
+        return;
+    std::unique_lock locker(outbox->lock);
+    while (std::ranges::any_of(outbox->messages, [&](auto& message) { return message.first == fd; }))
+        outbox->hasWork.notify_one(), outbox->hasSent.wait(locker);
+}
+
 // What a pipe, a terminal or a socket has. That is empty at its end, and an errno on a failure.
-static Value readSome(int fd, bool isShared)
+static Value readSome(int fd, bool isShared, bool isSocket)
 {
     auto chunk = roomForInput();
     // Another process may have taken what was announced.
     iovec whole { chunk.data(), chunk.size() };
     int64_t count = isShared ? checked([&] { return syscall(SYS_preadv2, fd, &whole, 1, -1l, -1l, RWF_NOWAIT); }) : -ENOTSUP;
     if (count == -ENOTSUP || count == -ENOSYS || count == -EPERM || count == -EINVAL)
-        count = checked([&] { return read(fd, chunk.data(), chunk.size()); });
+        count = checked([&] { return isSocket ? recv(fd, chunk.data(), chunk.size(), MSG_DONTWAIT) : read(fd, chunk.data(), chunk.size()); });
     if (std::cmp_greater(count, keptRoom))
         roomIsDue = MonotonicTime::now() + 1_s;
     return count < 0 ? Value(count) : Value(Buffer(std::span<const uint8_t>(chunk.first(count))));
 }
-static int64_t writeSome(int fd, Bytes bytes, size_t from)
+static int64_t writeSome(int fd, Bytes bytes, size_t from, bool isSocket, bool posts)
 {
-    return from > bytes.size() ? -EINVAL : checked([&] { return write(fd, bytes.data() + from, bytes.size() - from); });
+    if (posts && sendBehind(fd, bytes))
+        return bytes.size();
+    awaitOutbox(fd);
+    if (from > bytes.size())
+        return -EINVAL;
+    bytes = bytes.subspan(from);
+    return checked([&] { return isSocket ? send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL) : write(fd, bytes.data(), bytes.size()); });
 }
-static int closeDescriptor(int fd) { return close(fd) && errno != EINTR ? -errno : 0; }
+// Bytes between two texts in Latin-1, with no copy. It sends nothing if a text is stored in 16 bits.
+static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView after)
+{
+    if (!before.is8Bit() || !after.is8Bit())
+        return 0;
+    auto pieceOf = [](auto span) { return iovec { const_cast<void*>(static_cast<const void*>(span.data())), span.size() }; };
+    iovec pieces[] = { pieceOf(before.span8()), pieceOf(bytes), pieceOf(after.span8()) };
+    msghdr message {};
+    message.msg_iov = pieces, message.msg_iovlen = std::size(pieces);
+    awaitOutbox(fd);
+    bool isText = bytes.empty() && after.isEmpty();
+    return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
+}
+static int closeDescriptor(int fd) { return awaitOutbox(fd), close(fd) && errno != EINTR ? -errno : 0; }
 
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(closeDescriptor) };
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor) };
     return natives;
 }
 
@@ -313,7 +475,7 @@ static Zig::GlobalObject* realm;
 static JSC::EncodedJSValue callback;
 static thread_local bool isHere;
 static double firstDue;
-static bool isHeld, hasSources, isWatched, firesTimeouts, hasFailed, hasDueImmediates, isAmongJobs;
+static bool isHeld, hasSources, isWatched, firesTimeouts, hasFailed, hasDueImmediates, isAmongJobs, hasAskedToCollect;
 
 bool isIdle() { return !Bun__hasJobsForCheckpoint(realm) && !Bun__isNextTickQueueNew(); }
 
@@ -329,6 +491,9 @@ void finishJobs()
 static void give(Turn turn, double detail = 0)
 {
     auto encode = [](double n) { return JSC::JSValue::encode(JSC::jsNumber(n)); };
+    // The frames of a turn have slots that they never write, so an old address would keep its cell in every turn.
+    if (hasAskedToCollect) [[unlikely]]
+        Bun__zeroStackBelow();
     Bun__EventLoop__enter(realm);
     Bun__EventLoop__runCallback2(realm, callback, JSC::JSValue::encode(JSC::jsUndefined()), encode(static_cast<int>(turn) + (isIdle() ? IsIdle : 0)), encode(detail));
     if (std::exchange(isAmongJobs, false))
@@ -338,7 +503,7 @@ static void give(Turn turn, double detail = 0)
 
 void wakeAt(double due, unsigned news)
 {
-    firstDue = due, hasSources = news & ExpectsEvents, hasDueImmediates = news & HasDueImmediates;
+    firstDue = due, hasSources = news & ExpectsEvents, hasDueImmediates = news & HasDueImmediates, hasAskedToCollect = news & HasAskedToCollect;
     if (news & IsAmongJobs)
         isAmongJobs = true;
     drains = news & IsDraining;

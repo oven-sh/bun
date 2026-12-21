@@ -43,10 +43,11 @@ function fromWindows1252(bytes) {
   "use rare";
   if (MAX_BYTES > 2 ** 29 && bytes.length >= 2 ** 29) refuseLargeFile();
   let [out, from] = ["", 0];
-  for (let at = 0; at < bytes.length; at++)
-    if (bytes[at] >> 5 === 4)
-      [out, from] = [out + $c_bytes_text(bytes, from, at, 0) + WINDOWS_1252.charAt(bytes[at] & 31), at + 1];
-  return out + $c_bytes_text(bytes, from, bytes.length, 0);
+  const text = $c_bytes_text(bytes, 0, bytes.length, 0);
+  for (let at = 0; at < text.length; at++)
+    if (text.charCodeAt(at) >> 5 === 4)
+      [out, from] = [out + text.slice(from, at) + WINDOWS_1252.charAt(text.charCodeAt(at) & 31), at + 1];
+  return out + text.slice(from);
 }
 function fromUTF16(state, bytes, isLast) {
   "use rare";
@@ -123,7 +124,7 @@ provideClass(
         refuse("decoder", "decode", undefined, options);
       const isBuffer = $is(input, "host")
         ? engine("isAnyArrayBuffer", input)
-        : input instanceof ArrayBuffer || isSharedBuffer(input);
+        : !ArrayBuffer.isView(input) && (input instanceof ArrayBuffer || isSharedBuffer(input));
       if (!isBuffer && $is(input, "object") && ($is(input, "host") || !ArrayBuffer.isView(input)))
         refuse("decoder", "decode", 0);
       const [bytes, { held }] = [

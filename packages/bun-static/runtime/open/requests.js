@@ -19,6 +19,9 @@ const sharesMeta = __spells(/\bimport\.meta\.(__askPlugins|\w+ (\?\?|\|\|)?= )/)
 const newMeta = () => (engineLeads || sharesMeta ? engine("meta") : SYSTEM_HOOKS.fallbacks().newMeta());
 
 __native(Object.getOwnPropertyDescriptor(__module, "resolve").get, () => SYSTEM_HOOKS.fallbacks().resolver());
+__native(Object.getOwnPropertyDescriptor(__module, "cache").get, () => SYSTEM_HOOKS.fallbacks().cache());
+/** Whether the program may compare it with what node:module has. */
+const namesCache = __spells(/(?<!this\.)\b_cache\b/);
 const addsLoader = __spells(/\.extensions\[[^\]]+\] = /);
 __native(Object.getOwnPropertyDescriptor(__module, "extensions").get, () =>
   addsLoader && !engineLeads ? SYSTEM_HOOKS.fallbacks().extensions() : engine("require").extensions,
@@ -26,6 +29,7 @@ __native(Object.getOwnPropertyDescriptor(__module, "extensions").get, () =>
 
 Object.assign(SYSTEM, {
   process: () => process,
+  namesCache: () => namesCache,
   directory: () => $c_sys_directory(),
   addLoader: (extension, load) => tellEngine("addLoader", undefined, extension, load),
   /** Whether the program has defined or deleted that member of a built-in, as long as the engine does not lead. */

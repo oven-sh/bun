@@ -11,6 +11,8 @@ for (let n = 0; n < 300; n++) {
   total += await Bun.write(n % 2 ? path : Bun.file(path), n % 4 ? text : Buffer.from(text));
   total += format.parse(await Bun.file(path).text()).size + Bun.JSONC.parse(JSON.stringify(record)).size;
   for (const line of text.split("\n")) log.write(n % 8 ? `${line}\n` : Buffer.from(line));
+  const lines = `${JSON.stringify(record)}\n`.repeat(5).slice(0, -(n % 4) || undefined);
+  total += Bun.JSONL.parseChunk(n % 3 ? lines : Buffer.from(lines)).read + Bun.JSONL.parse(lines).length;
   if (n % 10) continue;
   await log.flush();
   await Bun.write("copy", [Bun.file(path), new Response(text), new Blob([text]).stream()][n % 3]);

@@ -263,7 +263,9 @@ runtime:
   uninitialized()
   native(=, array)                 text b[]; varies; r = unknown
   context()                        varies; r = unknown
-  set_context(_)                   keep a; r = unknown
+  set_context object_of_fields(_)  keep a; r = unknown
   copy_of_bytes(=, =, =)           r = unknown
-  join_bytes(array)                read a[]; r = unknown
+  join_bytes(array)                text a[]; r = unknown
+  quick_hash(_, _, _, _)           text b; r = primitive
   file_link file_real_path(_, _)   varies; r = primitive
+  file_read file_write(...=)       varies; r = primitive

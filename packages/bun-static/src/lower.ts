@@ -937,6 +937,10 @@ export class Lowering {
   }
 
   protected noteStore(_target: Node, _object: Reg) {}
+  /** Whether it is no object, so that it may be converted twice. */
+  isPlainKey(_key: Reg) {
+    return !!this.fn.prelude;
+  }
   place(n: Node): { read(): Reg; write(value: Reg): unknown } {
     if (n.type === "Identifier") return { read: () => this.readName(n), write: value => this.writeName(n, value) };
     const object = this.expr(n.object);
@@ -946,7 +950,7 @@ export class Lowering {
     const suspends = (e: Node) => /^(Await|Yield)/.test(e.type);
     if (n.computed && n.parent?.left === n && /.=$/.test(n.parent.operator) && contains(n.parent.right, suspends))
       key = (this.emit("nonnull", [object]), this.helper("toKey", key, this.const("string")));
-    else if (n.computed && this.snapshot.open && !this.snapshot.parts && !this.fn.prelude && isUpdated(n)) {
+    else if (n.computed && this.snapshot.open && !this.snapshot.parts && !this.isPlainKey(key) && isUpdated(n)) {
       const given = key;
       const convert = () => (this.emit("nonnull", [object]), this.helper("toKey", given, this.const("string")));
       key = this.if(this.is(given, "%object"), convert, () => given);

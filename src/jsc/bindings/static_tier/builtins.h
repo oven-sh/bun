@@ -37,7 +37,7 @@ template<u32 count> INLINE V call(V f, V self, V a = 0, V b = 0, V c = 0, V d = 
   return DIRECT(f)(f, self, a, b, c, d);
 }
 // The same for a shortcut that has a frame in stack traces. An instruction that does nothing has its place in SHORTCUT_FRAMES of src/frames.ts.
-enum { REDUCE_FRAME = 10, PROMISE_FRAME, FROM_FRAME, GROUP_FRAME, REPLACE_FRAME, REPLACE_ALL_FRAME };
+enum { REDUCE_FRAME = 10, PROMISE_FRAME, FROM_FRAME, GROUP_FRAME, REPLACE_FRAME, REPLACE_ALL_FRAME, EMIT_FRAME };
 // Takes the result of the call that has just returned.
 template<u32 key> INLINE V in_frame(V result) {
 #if CPU(X86_64)
@@ -150,10 +150,13 @@ SHORTCUT(bind) {
   }
   TAIL bind_any(f, self, a, b, c, d);
 }
+// To be read before anything is allocated: state.arguments is no root, and nothing else may point at their list.
+INLINE const V* all_arguments(const V* first) { return (u32)state.call > 4 ? state.arguments : first; }
 COUNTED(bound, SIX) {
-  V args[] = { a, b, c, d }, callee = CAPTURE(f, 0), target = state.call >> 32, list = new_list((u32)state.call + 4);
+  const V first[] = { a, b, c, d }, *args = all_arguments(first);
+  V callee = CAPTURE(f, 0), target = state.call >> 32, list = new_list((u32)state.call + 4);
   for (u32 n = 2; n < INFO(f)->captures; n++) part_push(list, CAPTURE(f, n));
-  for (u32 n = 0, count = state.call; n < count; n++) part_push(list, UNTYPED(V, (count > 4 ? state.arguments : args) + n));
+  for (u32 n = 0, count = state.call; n < count; n++) part_push(list, UNTYPED(V, args + n));
   V result = call_on_list(callee, target ? 0 : +CAPTURE(f, 1), list, target == f ? callee : target);
   return keep(list), result;
 }
@@ -217,9 +220,9 @@ SHORTCUT(is_array) {
 SHORTCUT(array_push) {
   NEED(is_changeable(self));
   if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
-  V args[] = { a, b, c, d };
+  const V first[] = { a, b, c, d }, *args = all_arguments(first);
   array_reserve(V_P(self), (u64)LEN(self) + (u32)state.call, 8);
-  for (u32 n = 0, count = state.call; n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, (count > 4 ? state.arguments : args) + n);
+  for (u32 n = 0, count = state.call; n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
   return f64_V(LEN(self));
 }
 SHORTCUT(array_pop) { NEED(is_changeable(self)); return LEN(self) ? element_or_undefined(self, --LEN(self)) : 0; }
@@ -490,6 +493,43 @@ template<typename T, B stores> static V access_data(SIX) {
 #define X(T) constexpr auto part_get_##T = access_data<T, false>, part_set_##T = access_data<T, true>;
 X(i8) X(u8) X(i16) X(u16) X(i32) X(u32) X(f32) X(f64)
 #undef X
+INLINE B is_up_to(V v, i64 most) { return V_i64(v) >= 0 && V_i64(v) <= most && V_i64(v) == V_f64(v); }
+template<typename T> INLINE B has_number_at(V bytes, V at) { return has_bytes(bytes) && is_up_to(at, (i64)LEN(bytes) - (i64)sizeof(T)); }
+static V new_bigint(__int128);
+template<typename T, B big> static V read_number(SIX) {
+  NEED(has_number_at<T>(self, a));
+  if (std::is_floating_point_v<T>) return f64_V(bytes_get_float(V_P(self), V_i64(a), sizeof(T), big));
+  T x = bytes_get(V_P(self), V_i64(a), sizeof(T), big);
+  return sizeof(T) == 8 ? new_bigint(x) : f64_V(x);
+}
+template<typename T, B big> static V write_number(SIX) {
+  NEED(has_number_at<T>(self, b));
+  if constexpr (std::is_floating_point_v<T>) {
+    NEED(V_is_number(a));
+    bytes_set_float(V_P(self), V_i64(b), sizeof(T), big, V_f64(a));
+  } else if constexpr (sizeof(T) == 8) {
+    NEED(is_tagged(a, BIGINT_TAG, BIGINT_TAG));
+    P words = R_P(UNTYPED(R, a + 4));
+    NEED(LEN(words) == 8 && (std::is_signed_v<T> || UNTYPED(i64, CHARS(words)) >= 0));
+    bytes_set(V_P(self), V_i64(b), 8, big, UNTYPED(u64, CHARS(words)));
+  } else {
+    NEED(V_f64(a) >= std::numeric_limits<T>::min() && V_f64(a) <= std::numeric_limits<T>::max());
+    bytes_set(V_P(self), V_i64(b), sizeof(T), big, V_i64(a));
+  }
+  return f64_V(V_f64(b) + sizeof(T));
+}
+#define X(T) [[maybe_unused]] constexpr auto part_read_##T##le = read_number<T, false>, part_read_##T##be = read_number<T, true>, \
+  part_write_##T##le = write_number<T, false>, part_write_##T##be = write_number<T, true>;
+X(i8) X(u8) X(i16) X(u16) X(i32) X(u32) X(i64) X(u64) X(f32) X(f64)
+#undef X
+SHORTCUT(buffer_copy) {
+  NEED(has_bytes(self) && has_bytes(a) && (!b || is_up_to(b, LEN(a))) && (!c || is_up_to(c, LEN(self))) && (!d || is_up_to(d, LEN(self))));
+  return i64_V(bytes_move(V_P(a), b ? V_i64(b) : 0, V_P(self), c ? V_i64(c) : 0, d ? V_i64(d) : LEN(self)));
+}
+SHORTCUT(buffer_equals) {
+  NEED(has_bytes(self) && has_bytes(a));
+  return boolean(LEN(self) == LEN(a) && !memcmp(DATA(self), DATA(a), LEN(a)));
+}
 enum Walk { EACH, SOME, EVERY, FIND, FIND_INDEX, FIND_LAST, FIND_LAST_INDEX, MAP, FILTER, FLAT_MAP };
 // Appends what a callback of flatMap has returned.
 ONLY_COUNTED(flatten, V out, V result) {
@@ -630,6 +670,23 @@ template<B is_method> static V has_own(SIX) {
   TAIL search_own<is_method>(f, self, a, b, c, d);
 }
 constexpr auto part_has_own = has_own<false>, part_has_own_property = has_own<true>;
+SHORTCUT(lookup_getter) {
+  NEED(is_plain_name(a) && !may_be_unseen(a));
+  for (V o = self; is_record(o) && !is_packed(V_P(o)); o = BODY(o)->proto)
+    if (i64 n = shape_find(SHAPE(BODY(o)), a); n >= 0) return PROPERTIES(SHAPE(BODY(o)))[n].flags & ACCESSOR ? +ELEMENT(FIELD(o, n), 0) : 0;
+  SLOWLY;
+}
+// Other built-ins may stand for objects of the engine's. See "isInstance" in runtime/open/objects.js.
+SHORTCUT(has_instance) {
+  V wanted = is_tagged(self, FUNCTION_TAG, FUNCTION_TAG) && !is_bound(V_P(self)) && DIRECT(self) != part_call_counted ? recall(BODY(self), REALM->prototype_key) : 0;
+  NEED(is_tagged(wanted, OBJECT_TAG, OBJECT_TAG));
+  if (!is_tagged(a, OBJECT_TAG, BYTES_TAG)) return boolean(false);
+  for (V o = a; o && o != object_prototype;) {
+    NEED(is_record(o) || o == parts.emitter_prototype || (is_tagged(o, OBJECT_TAG, OBJECT_TAG) && !(dyn_state(o) & EXOTIC) && has_key(o, parts.twin_key)));
+    if ((o = body_of(V_P(o))->proto) == wanted) return boolean(true);
+  }
+  return boolean(false);
+}
 SHORTCUT(has_private) { NEED(is_record(a) && b < HEAP); return boolean(has_key(a, b)); }
 OUTLINE V search_listed(SIX) {
   V o = with_same_keys(a);
@@ -687,7 +744,8 @@ static void put_member(V o, V name, V value) {
 static u32 keys_of_object_prototype;
 // Of a key that is new.
 SHORTCUT(define_property) {
-  NEED(is_tagged(a, OBJECT_TAG, FUNCTION_TAG) && !dyn_state(a) && is_record(c) && BODY(c)->proto == object_prototype && shape_of(R_P(object_prototype))->count == keys_of_object_prototype);
+  NEED(is_tagged(a, OBJECT_TAG, FUNCTION_TAG) && !dyn_state(a) && is_record(c));
+  NEED(!BODY(c)->proto || (BODY(c)->proto == object_prototype && shape_of(R_P(object_prototype))->count == keys_of_object_prototype));
   NEED(b < HEAP && b != parts.last_index_key && (is_text(b) ? *DATA(b) > '9' || *DATA(b) == '$' : is_tagged(b, SYMBOL_TAG, SYMBOL_TAG)) && shape_find(SHAPE(BODY(a)), b) < 0);
   V value = 0, get = 0, set = 0;
   u32 flags = UNLISTED | READ_ONLY | PERMANENT, is_data = false;
@@ -1278,6 +1336,8 @@ static u32 shortcut_of(V f) {
   for (u64 n = 0; n < count; n++) if (direct == (u64)state.functions[n] || direct == parts.code - VENEER * (count - n)) return n + 1;
   return ~0u;
 }
+#include "emitters.h"
+
 static void start_builtins(void) {
   auto reached = [](R listed) {
     Shape *s = (Shape*)R_P(REALM->empty_shape), *keys = (Shape*)R_P(listed);

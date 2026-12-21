@@ -961,6 +961,12 @@ static B host_has_ticks(void) { return tick_queue() && !tick_queue()->isEmpty();
 static B host_runs_ticks(void) { return tick_queue() && tick_queue()->isRunning(); }
 // Whether a script of node:vm below the caller has run out of time.
 static B host_is_stopping(void) { return is_connected() && (BRIDGE.realm->vm().traps().needHandling(JSC::VMTraps::NeedTermination) || BRIDGE.realm->vm().hasTerminationRequest()); }
+// Lets such a script go on, if there is one. It throws when it has ended.
+static B host_cancel_stop(void) {
+  if (!host_is_stopping()) return false;
+  auto& vm = BRIDGE.realm->vm();
+  return WebCore::clientData(vm)->scriptAllowed() && !vm.traps().isDeferringTermination() && vm.cancelTermination();
+}
 // Arguments take no stack here, but as in the engine, a call whose arguments would not fit throws. Both stacks count.
 static B lacks_room_for(u64 count) {
   if (count > MAX_ARGUMENTS) return true;

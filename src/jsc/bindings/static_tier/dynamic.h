@@ -144,6 +144,7 @@ struct ManyArguments {
   ~ManyArguments() { in_use -= count; }
   B are_too_many() { return count > MAX_ARGUMENTS || (in_use > 8 * MAX_ARGUMENTS && page_top - FIRST_PAGE > (PAGE_LIMIT - FIRST_PAGE) * 3 / 4); }
 };
+// This has to be a tail call. The engine's turns come this way, and cells do not move below a native frame: see is_between_jobs. part_enter keeps the list.
 INLINE V apply_list(V f, V self, P list, V target) {
   return target ? dyn_construct(f, LEN(list), (V*)DATA(list), target) : enter(V_P(f), self, LEN(list), (V*)DATA(list), 0);
 }

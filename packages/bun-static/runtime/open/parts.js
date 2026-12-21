@@ -361,6 +361,8 @@ function keepRequests(o) {
   [o.$$returns, o.$$finish, o.$$fail, o.$$drain] = [o.$$returns, o.$$finish, o.$$fail, o.$$drain];
 }
 const bindToContext = HOST["node:async_hooks.AsyncResource"].bind;
+/** Its shortcut tells no hook about the tick, so with hooks it goes to a function that nothing calls. */
+const queueTick = __mentions.tickHooks ? () => {} : HOST["process.nextTick"];
 const PATH = HOST["node:path"];
 /** Its shortcut parses JSON, or else gives undefined too. */
 const parseBytes = (buffer, from, to) => undefined;
@@ -419,6 +421,12 @@ const gatherPlainly = (C, items, isRace) => (
   $runtimeOnly(),
   C === Promise && !speciesChanged ? $c_dyn_gather(items, isRace) : undefined
 );
+function clonePlainly(x, copies, depth) {
+  const out = ($runtimeOnly(), $c_dyn_plain_copy(x));
+  if (!out) return;
+  $call(MAP_SET, copies, x, out);
+  return $c_dyn_clone_members(objectOnly(out), cloneOf, copies, depth + 1) ? out : copies;
+}
 let runningJob;
 function runJob(job) {
   const outer = runningJob;

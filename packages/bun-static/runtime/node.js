@@ -361,35 +361,43 @@ for (const [kind, size] of [
       HOST["Buffer.prototype"][name] = HOST["Buffer.prototype"][name.replace("UInt", "Uint")] = methods[name];
   }
 
+/** How many numbers so many bytes can hold, up to six. */
+const valuesIn = size => (1 << (4 * size)) * (1 << (4 * size));
 for (const kind of ["Int", "UInt"])
   for (const order of ["LE", "BE"]) {
     const [isBig, isSigned] = [order === "BE", kind === "Int"];
     const fits = (bytes, at, size) => isBytes(bytes) && isUpTo(size, 8) && size > 0 && isUpTo(at, bytes.length - size);
     const methods = {
       [`read${kind}${order}`]: function read(at, size) {
-        if (!fits(this, at, size) || size > 6) return numberOnly(onBytes(read, this, at, size));
+        if (!$is(this, "typed") || !fits(this, at, size) || numberOnly(size) > 6)
+          return numberOnly(onBytes(read, this, at, size));
+        const [from, count] = [at | 0, size | 0];
         let x = 0;
-        for (let i = 0; i < size; i++) x = 256 * x + +this[+at + (isBig ? i : size - 1 - i)];
-        return isSigned && x >= 256 ** size / 2 ? x - 256 ** size : x;
+        for (let i = 0; i < count; i++)
+          x = 256 * x + $c_bytes_get(this, (from + (isBig ? i : count - 1 - i)) | 0, 1, 0);
+        return isSigned && x >= valuesIn(count) / 2 ? x - valuesIn(count) : x;
       },
       [`write${kind}${order}`]: function write(value, at, size) {
-        const least = isSigned ? 256 ** numberOnly(size) / -2 : 0;
-        if (
-          !fits(this, at, size) ||
-          size > 6 ||
-          !Number.isInteger(value) ||
-          value < least ||
-          value >= least + 256 ** size
-        )
+        const [from, count, x] = [numberOnly(at) | 0, numberOnly(size) | 0, numberOnly(value)];
+        const least = isSigned ? valuesIn(count) / -2 : 0;
+        const isInRange = Math.floor(x) === x && x >= least && x < least + valuesIn(count);
+        if (!$is(this, "typed") || !fits(this, at, size) || count > 6 || !isInRange)
           return numberOnly(onBytes(write, this, value, at, size));
-        for (let i = 0, x = +value; i < size; i++, x = Math.floor(x / 256)) this[+at + (isBig ? size - 1 - i : i)] = x;
-        return +at + +size;
+        const [low, high] = [x | 0, Math.floor(x / 2 ** 32) | 0];
+        for (let i = 0; i < count; i++)
+          $c_bytes_set(this, (from + (isBig ? count - 1 - i : i)) | 0, 1, 0, (i < 4 ? low : high) >> (8 * i));
+        return from + count;
       },
       [`readBig${kind}64${order}`]: function read(at = 0) {
-        return fits(this, at, 8) ? readBigInt(this, at | 0, isBig, isSigned) : toBigInt(onBytes(read, this, at));
+        return $is(this, "typed") && fits(this, at, 8)
+          ? readBigInt(this, at | 0, isBig, isSigned)
+          : toBigInt(onBytes(read, this, at));
       },
       [`writeBig${kind}64${order}`]: function write(x, at = 0) {
-        return fits(this, at, 8) && typeof x === "bigint" && $c_big_truncate(x.$$value, 64, +isSigned) === x.$$value
+        return $is(this, "typed") &&
+          fits(this, at, 8) &&
+          typeof x === "bigint" &&
+          $c_big_truncate(x.$$value, 64, +isSigned) === x.$$value
           ? (writeBigInt(this, at | 0, isBig, x), +at + 8)
           : numberOnly(onBytes(write, this, x, at));
       },
@@ -680,8 +688,8 @@ function insertListener(emitter, type, f, atFront) {
     (emitter.emit("newListener", type, f.listener ?? f), (events = emitter._events));
   const found = events[type];
   if (found === undefined) return ((events[type] = f), emitter._eventsCount++, emitter);
-  const list = (events[type] = listOfListeners(found));
-  atFront ? list.unshift(f) : list.push(f);
+  const list = (events[type] =
+    typeof found === "function" ? (atFront ? [f, found] : [found, f]) : atFront ? [f, ...found] : [...found, f]);
   const most = emitter._maxListeners ?? defaultLimit();
   if (found.warned) list.warned = true;
   else if (__mixed && most > 0 && list.length > most) {
@@ -689,6 +697,12 @@ function insertListener(emitter, type, f, atFront) {
     warnOfLeak(emitter, type, list.length, most);
   }
   return emitter;
+}
+function withoutListener(found, at) {
+  const list = [...found];
+  list.splice(at, 1);
+  if (found.warned) list.warned = true;
+  return list;
 }
 function onlyOnce(emitter, type, f) {
   let hasFired = false;
@@ -744,12 +758,10 @@ Object.assign(EventEmitter.prototype, {
       if (this[SHAPE_MODE]) events[type] = undefined;
       else this._eventsCount === 0 ? (this._events = Object.create(null)) : delete events[type];
     } else {
-      const list = [...found];
-      const at = list.findLastIndex(f => f === listener || f.listener === listener);
-      if (at < 0) return this;
-      list.splice(at, 1);
-      if (found.warned) list.warned = true;
-      events[type] = list.length === 1 ? list[0] : list;
+      let at = found.length - 1;
+      while (at >= 0 && found[at] !== listener && found[at].listener !== listener) at--;
+      if (!(at >= 0)) return this;
+      events[type] = found.length === 2 ? found[1 - at] : withoutListener(found, at);
     }
     if (events.removeListener !== undefined) this.emit("removeListener", type, listener.listener ?? listener);
     return this;

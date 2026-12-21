@@ -250,13 +250,15 @@ function report(error, origin, goesOn) {
 const beforeRejection = () => void (SYSTEM_HOOKS.hearsRejections?.() && newTimer(() => {}, -1, false));
 const announceTick = (f, args) => void SYSTEM_HOOKS.tick?.(f, args);
 const noteLateHandler = promise => void (promise.$$isReported && SYSTEM.soon(SYSTEM_HOOKS.handled, promise));
-const rejectModule = (_, error) => report(error, __mentions.commonJSEntry ? undefined : "unhandledRejection");
+function rejectModule(_, error) {
+  // What the entry has queued runs before anything looks at its promise.
+  (finishTopLevel(), finishTurn(true));
+  report(error, __mentions.commonJSEntry ? undefined : "unhandledRejection");
+}
 function runTopLevel() {
   try {
     runParts();
   } catch (error) {
-    // What the entry has queued runs before anything looks at its promise.
-    (finishTopLevel(), finishTurn(true));
     rejectModule(undefined, error);
   }
 }
@@ -359,24 +361,66 @@ function runDeferred() {
 }
 /** The tick of a job comes after all jobs. */
 const deferInEngine = () => queueMicrotask(() => process.nextTick(runDeferred));
-function newTimer(given, delay, repeats) {
+// prettier-ignore
+const NEW_TIMER = {
+  $$due: 0, $$place: -1, $$earlier: undefined, $$later: undefined, $$delay: 0, $$timerState: 0,
+  $$callback: undefined, $$timerContext: undefined, $$number: 0, $$isCopied: true,
+};
+MODELS.push(NEW_TIMER);
+const contextOfTimer = () => $c_dyn_context();
+/** Timeouts with one delay are due in the order in which they start. So they wait in a line, and only its first is in the heap. These are the last ones. */
+const lastInLine = Array(31).fill(undefined);
+const lineOf = timer => (timer.$$delay & 0x7fffffff) % 31;
+function addTimeout(timer) {
   "use shared";
-  const context = $c_dyn_context();
-  let nextDue = 0;
-  function run(timer) {
-    const due = timer.$$due;
-    if (timer.$$isSent && delay >= 0 && timer.$$isFiring) {
-      const now = $c_sys_clock(1);
-      // Once for all that are due, or input could start timers faster than they end.
-      if ($max(due, nextDue) > dueUntil) ((dueUntil = now), catchUp(true), restInEngine(false));
-      if (repeats) nextDue = now + delay;
-    }
-    if (timer.$$callback && timer.$$due === due) runReporting(() => ($c_dyn_enter(context), given(timer)));
+  const line = lineOf(timer);
+  const last = $at(lastInLine, line);
+  $put(lastInLine, line, timer);
+  if (!last || last.$$place < 0 || last.$$later || !(last.$$due < timer.$$due)) return addToHeap(timer);
+  ((last.$$later = timer), (timer.$$earlier = last), (timer.$$place = 0));
+}
+function beforeNewDelay(timer) {
+  const line = lineOf(timer);
+  if ($at(lastInLine, line) === timer) $put(lastInLine, line, undefined);
+}
+function removeTimeout(timer) {
+  "use shared";
+  if (timer.$$place < 0) return;
+  const [earlier, later, line] = [timer.$$earlier, timer.$$later, lineOf(timer)];
+  if ($at(lastInLine, line) === timer)
+    $put(lastInLine, line, earlier && lineOf(earlier) === line ? earlier : undefined);
+  if (later) later.$$earlier = earlier;
+  if (earlier) earlier.$$later = later;
+  else later ? placeTimeout(later, timer.$$place | 0) : removeFromHeap(timer);
+  ((timer.$$place = -1), (timer.$$earlier = timer.$$later = undefined));
+}
+const noteNewDue = timer => (removeTimeout(timer), addTimeout(timer));
+function callTimer(timer) {
+  const due = timer.$$due;
+  if (timerHas(timer, TimerIs.SENT) && timer.$$delay >= 0) {
+    const now = $c_sys_clock(1);
+    // Once for all that are due, or input could start timers faster than they end.
+    if ($max(due, timer.$$nextDue ?? 0) > dueUntil) ((dueUntil = now), catchUp(true), restInEngine(false));
+    if (timerHas(timer, TimerIs.REPEATING)) timer.$$nextDue = now + timer.$$delay;
   }
-  const timer = delay < 0 ? new Immediate(run, delay, false) : new Timeout(run, delay, repeats);
+  if (timer.$$callback && timer.$$due === due)
+    runReporting(() => void ($c_dyn_enter(timer.$$timerContext), $call(timer.$$callback, timer)));
+}
+function newTimer(run, delay, repeats) {
+  "use shared";
+  const timer = $c_dyn_like(delay < 0 ? Immediate.prototype : Timeout.prototype, NEW_TIMER);
+  // As the constructor does.
+  timer.$$isCopied = true;
+  timer.$$number = newTimerNumber();
+  timer.$$callback = run;
+  timer.$$timerContext = contextOfTimer();
+  timer.$$delay = delay;
+  timer.$$timerState = repeats ? TimerIs.HELD | TimerIs.REPEATING : TimerIs.HELD;
+  timer.$$due = 0;
+  timer.$$place = -1;
   // Only a timer of the engine's keeps a frame that the engine's code has made.
   const frame = engineLeads && frameOfEngine();
-  timer.$$isSent = !!frame && frame !== frame.$$lender?.$$lent;
+  if (frame && frame !== frame.$$lender?.$$lent) markTimer(timer, TimerIs.SENT, true);
   return timer.$$start();
 }
 const startInOwnContext = timer => void timer.$$start();
@@ -424,10 +468,11 @@ function finishEvent() {
   (runImmediates(), finishTurn());
 }
 let pollRound = 0;
-function pollOnce() {
+function pollOnce(onlyOfBatch) {
   "use shared";
   let hasEvent = true;
-  return (runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll?.(0, pollRound, immediates.length > standIns))), hasEvent);
+  runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll?.(0, pollRound, immediates.length > standIns, onlyOfBatch)));
+  return hasEvent;
 }
 /** While the engine leads: whether it has no tick or job, and whether it has not run at all since it gave static code its turn. */
 let isAlone = false;
@@ -459,8 +504,8 @@ function catchUp(isForEngine) {
   "use shared";
   pollRound++;
   for (let steps = 4; steps > 0; steps--) {
-    for (let n = 256, goesOn = true; n > 0 && goesOn && engineLeads === isForEngine; n--)
-      ((goesOn = pollOnce()), isForEngine ? finishEngineTurn() : finishEvent());
+    for (let n = 256, goesOn = true; goesOn && engineLeads === isForEngine; n--)
+      ((goesOn = pollOnce(n <= 0)), isForEngine ? finishEngineTurn() : finishEvent());
     if (!tasks.length) return;
     if (isForEngine) for (let n = tasks.length; n > 0; n -= 3) (runTask(), finishEngineTurn());
     else runTasks();
@@ -582,11 +627,11 @@ function runImmediatesForEngine(isNewRun, isAlive) {
   for (let isFirst = true; dueImmediates > 0 && immediates.length; isFirst = false) {
     const timer = $at(immediates, 0);
     // One that is not referenced only runs while the loop is alive, which may have changed.
-    if (!isFirst && (!timer.$$isHeld || timer.$$isMoved)) return;
+    if (!isFirst && (!timerHas(timer, TimerIs.HELD) || timerHas(timer, TimerIs.MOVED))) return;
     (dueImmediates--, $shift(immediates));
-    const isHeld = timer.$$isMoved ? engine("askTimer", timer.$$number) : timer.$$isHeld;
+    const isHeld = timerHas(timer, TimerIs.MOVED) ? engine("askTimer", timer.$$number) : timerHas(timer, TimerIs.HELD);
     // The engine's copy is further back in its queue.
-    if (timer.$$isMoved) engine("stopTimer", timer.$$number);
+    if (timerHas(timer, TimerIs.MOVED)) engine("stopTimer", timer.$$number);
     isHeld || (isHeld === false && isAlive) ? timer.$$fire() : timer.$$stop(true);
     if (!goesOnAlone()) return;
   }
@@ -640,7 +685,8 @@ function afterHandOver(began) {
   else if (runsImmediates) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
   // AOT would not have lost that time.
   lostTime = $c_sys_clock(1) - began;
-  for (let n = 0; n < timeouts.length; n++) $at(timeouts, n).$$due += lostTime;
+  for (let n = 0; n < timeouts.length; n++)
+    for (let timer = $at(timeouts, n); timer; timer = timer.$$later) timer.$$due += lostTime;
   dueUntil += lostTime;
   SYSTEM_HOOKS.handOver?.();
   SYSTEM_HOOKS.shareChannels?.();
@@ -690,11 +736,27 @@ const SYSTEM = {
   keepExports: module => keepExports(objectOnly(module)),
   /** A program may replace it before the library reads it. */
   promiseThen: Promise.prototype.then,
+  plainClone(x) {
+    const copies = $any(new Map());
+    const copy = cloneOf($any(x), copies, 0);
+    return copy === copies ? undefined : [copy];
+  },
+  resolvePromise: (promise, value) => void resolvePromise(objectOnly(promise), value),
+  rejectPromise: (promise, error) => void rejectPromise(objectOnly(promise), error),
   report: error => void report(error),
   /** If nothing listens, the process only ends after this turn. */
   reportAndGoOn: error => void report(error, undefined, true),
   /** Whether the process goes on after an error that nothing has taken. So far only one with a server does. */
   outlastsError: end => !!SYSTEM_HOOKS.isServing && !engineLeads && waitsForAnything() && !!(endAsFailed = end),
+  /** A timeout of node:vm ends the function, but not its caller. */
+  outlastTimeout(f) {
+    const wasStopping = $c_host_is_stopping();
+    try {
+      f();
+    } catch (error) {
+      if (wasStopping || !$c_host_cancel_stop()) throw error;
+    }
+  },
   knownModule: name => knownModule(name),
   codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
   /** The built-in function that the library has replaced. It may be static too. */
@@ -762,8 +824,18 @@ const SYSTEM = {
   /** Handles such a promise without calling its "then". */
   whenSettled: (promise, onValue, onError) =>
     subscribe(promise, () => (promise.$$state === FULFILLED ? onValue(promise.$$value) : onError?.(promise.$$reason))),
+  /** Whether it is a Uint8Array that natives can take as it is. */
+  isPlainBytes: x => !engineLeads && isBytes(x) && $c_dyn_flags(x, "length") < 0,
+  copyOfRange(bytes, from, to) {
+    const copy = allocUnsafe(to - from);
+    if ($is(copy, "typed") && $is(bytes, "typed"))
+      $c_bytes_move(copy, 0, bytes, numberOnly(from) | 0, numberOnly(to) | 0);
+    else copy.set(bytes.subarray(from, to));
+    return copy;
+  },
   /** Runs the ticks and the promise jobs in the middle of a turn. */
   runJobs() {
+    if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return;
     const outer = $c_dyn_context();
     $c_dyn_enter(undefined);
     const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(true), tookLeadInJob);

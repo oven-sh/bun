@@ -13,6 +13,7 @@ const server = http.createServer(async (request, response) => {
   for (const [name, value] of Object.entries(fields(n))) response.setHeader(name, value);
   if (!response.hasHeader("content-type")) response.setHeader("Content-Type", "application/json");
   if (n % 7 === 2) response.on("finish", nothing).write(chunk(n));
+  else if (n % 7 === 3) for (let k = 0; k < 4; k++) response.write(`data: ${k}\n\n`);
   else if (!response.getHeader("ETag")) response.setHeader("Content-Length", Buffer.byteLength(body));
   response.end(n % 5 ? body : Buffer.from(body));
 });

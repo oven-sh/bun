@@ -22,7 +22,7 @@ struct Argument {
 
     template<typename T> T as() const
     {
-        if constexpr (std::is_same_v<T, Argument>)
+        if constexpr (std::is_same_v<std::decay_t<T>, Argument>)
             return *this;
         else if constexpr (std::is_same_v<T, StringView>)
             return text;
@@ -39,6 +39,10 @@ struct Argument {
     std::string utf8() const;
 };
 using Arguments = std::span<const Argument>;
+inline bool has(Arguments given, Bytes bytes)
+{
+    return std::ranges::any_of(given, [&](auto& x) { return x.bytes.data() == bytes.data(); });
+}
 
 // Bytes from another allocator, which would take long to copy. Nothing else has them.
 struct Block {
@@ -46,10 +50,33 @@ struct Block {
     size_t size;
 };
 
+// An array of many small items in one block, for programs in parts. Each is its kind, a number, and that many bytes if it has any.
+struct Items {
+    // A group is an array of that many items before it.
+    enum Kind : uint8_t {
+        Number,
+        Bytes,
+        Latin1,
+        Group,
+    };
+    Vector<uint64_t, 0, CrashOnOverflow, 128> words;
+
+    static size_t wordsFor(size_t size) { return 2 + (size + 7) / 8; }
+    void add(Kind kind, double number, std::span<const uint8_t> bytes = {})
+    {
+        size_t at = words.size();
+        words.grow(at + wordsFor(bytes.size()));
+        uint64_t* item = &words[at];
+        item[0] = kind, item[1] = kind == Number ? std::bit_cast<uint64_t>(number) : static_cast<uint32_t>(number) + bytes.size();
+        if (!bytes.empty())
+            memcpy(item + 2, bytes.data(), bytes.size());
+    }
+};
+
 // Undefined, a boolean, a number, a string, a Buffer or an array.
 struct Value {
     using List = std::vector<Value>;
-    std::variant<std::monostate, bool, double, String, Buffer, Block, List> held;
+    std::variant<std::monostate, bool, double, String, Buffer, Block, List, Items> held;
 
     Value() = default;
     template<typename T>
@@ -84,12 +111,13 @@ template<typename Result, typename... Parameters> constexpr const char* kindOfRe
         return "undefined";
     if constexpr (std::is_same_v<Result, String>)
         return "string";
-    return std::is_same_v<Result, List> ? "array" : "unknown";
+    return std::is_same_v<Result, List> || std::is_same_v<Result, Items> ? "array" : "unknown";
 }
 template<typename Result, typename... Parameters> ALWAYS_INLINE Value callNative(Result (*f)(Parameters...), Arguments given)
 {
     return [&]<size_t... n>(std::index_sequence<n...>) -> Value {
-        auto call = [&] { return f((n < given.size() ? given[n] : Argument()).template as<Parameters>()...); };
+        const Argument absent;
+        auto call = [&] { return f((n < given.size() ? given[n].template as<Parameters>() : absent.template as<Parameters>())...); };
         if constexpr (std::is_void_v<Result>)
             return call(), Value();
         else
@@ -155,16 +183,21 @@ template<typename Run> void onThreadStack(Run run)
 // Otherwise, or if that throws, it gives NaN. The first error is thrown again when the native returns. Not for onThreadStack.
 // With "$sys.callingFromSQL(f, $sys.name, a, b, c)" it is not called again once it has thrown, and the native has to return.
 // A text or bytes among the arguments of the native may have moved after a call.
-inline double (*callback)(std::span<const Value>);
-inline double callBack(std::span<const Value> values) { return callback ? callback(values) : NAN; }
+// "f" gets the values, and then copies of what is lent, which must not be in the static heap. Bytes with a number are a Uint8Array, not a Buffer.
+inline double (*callback)(std::span<const Value>, Arguments);
+inline double callBack(std::span<const Value> values, Arguments lent = {}) { return callback ? callback(values, lent) : NAN; }
 
 // For the length of one call on the main thread. Its address is much harder to guess than one on the stack of static code.
 std::span<uint8_t> roomForInput();
 
 namespace Loop {
 void start();
+bool sendBehind(int fd, std::span<const uint8_t>);
+void awaitOutbox(int fd);
 // Only a job has the characters of a string beyond the call that gets them. They must not move.
 void eachTextOfJobs(const std::function<void(const void*)>&);
+// Also if there are more jobs than those bytes are worth searching.
+bool someJobMayHave(Bytes);
 }
 namespace Files {
 struct LentPath {
@@ -172,6 +205,11 @@ struct LentPath {
     size_t count;
 };
 extern "C" bool Bun__StaticFiles__isOnlyOnDisk(LentPath);
+extern "C" void Bun__StaticFiles__prepare(bool isEmbedded);
+extern "C" int64_t Bun__StaticFiles__read(int fd, LentPath room);
+}
+namespace Utilities {
+uint64_t quickHash(uint32_t kind, const Argument& input, uint64_t seed);
 }
 namespace Processes {
 // What Bun does to the process when the engine starts and when it exits.
@@ -203,6 +241,8 @@ enum News : unsigned {
     IsAmongJobs = 16,
     // The engine has taken the lead in an immediate, so its first turn is the rest of that one.
     IsAmongImmediates = 32,
+    // See careful_switches in heap.h.
+    HasAskedToCollect = 64,
     IsDraining = 128,
 };
 void wakeAt(double due, unsigned news);

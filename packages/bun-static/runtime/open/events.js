@@ -2,9 +2,10 @@
 
 // node:events
 
-let listenerLimit = 10;
+/** In an array, since emitters.h reads it too. */
+const listenerLimit = [10];
 let capturesRejections = false;
-const defaultLimit = () => listenerLimit;
+const defaultLimit = () => numberOnly(listenerLimit[0]);
 function applyOptions(emitter, options) {
   if (!__mentions.emitterOptions || !(capturesRejections || options?.captureRejections)) return;
   if (options?.captureRejections && options.captureRejections !== true) engine("new", EventEmitter, options);
@@ -34,7 +35,7 @@ function warnOfLeak(emitter, type, count, most) {
 if (__mentions.emitterOptions)
   addMembers("node:events", {
     get defaultMaxListeners() {
-      return listenerLimit;
+      return listenerLimit[0];
     },
     set defaultMaxListeners(n) {
       ($runtimeOnly(), typeof n === "number" && n >= 0 ? tellEngine : engine)(
@@ -43,7 +44,7 @@ if (__mentions.emitterOptions)
         "defaultMaxListeners",
         n,
       );
-      listenerLimit = numberOnly(n);
+      listenerLimit[0] = numberOnly(n);
     },
     get captureRejections() {
       return capturesRejections;
@@ -58,9 +59,9 @@ if (__mentions.emitterOptions)
       capturesRejections = !!value;
     },
   });
-EventEmitter.setMaxListeners = function setMaxListeners(n = listenerLimit, ...targets) {
+EventEmitter.setMaxListeners = function setMaxListeners(n = listenerLimit[0], ...targets) {
   if (($runtimeOnly(), typeof n !== "number" || !(n >= 0))) return forward(setMaxListeners, undefined, n);
-  if (!targets.length) (tellEngine("call", setMaxListeners, undefined, n), (listenerLimit = n));
+  if (!targets.length) (tellEngine("call", setMaxListeners, undefined, n), (listenerLimit[0] = n));
   for (const target of targets)
     if (isStaticTarget(target)) target.$$listenerLimit = n;
     else target instanceof EventEmitter ? target.setMaxListeners(n) : forward(setMaxListeners, undefined, n, target);
@@ -116,6 +117,14 @@ function callHandler(listener, event) {
   if (typeof handleEvent !== "function") throwTypeError("'handleEvent' property of event listener should be callable");
   return $call(handleEvent, listener, event);
 }
+function listenersFor(listeners, type, captures) {
+  let found;
+  for (let n = 0; n < listeners.length; n++) {
+    const entry = listeners[n];
+    if (entry.capture === captures && entry.type === type) found ? $push(found, entry) : (found = [entry]);
+  }
+  return found;
+}
 function dispatch(target, event) {
   "use shared";
   const state = event.$$event;
@@ -124,8 +133,10 @@ function dispatch(target, event) {
   state.target = state.currentTarget = face ?? target;
   const [listeners, wasDispatching] = [target.$$listeners, target.$$isDispatching];
   target.$$isDispatching = true;
-  for (let phase = 0; phase < 2; phase++)
-    for (const entry of listeners.filter(entry => entry.type === state.type && entry.capture === !phase)) {
+  for (let phase = 0; phase < 2; phase++) {
+    const found = listenersFor(listOnly(listeners), state.type, !phase);
+    if (!found) continue;
+    for (const entry of found) {
       const { callback } = entry;
       if (entry.isRemoved || (state.isStopped && !entry.resists)) continue;
       if (entry.once) removeEntry(target, entry);
@@ -140,6 +151,7 @@ function dispatch(target, event) {
         reportFromListener(error);
       }
     }
+  }
   if (!(target.$$isDispatching = wasDispatching) && target.$$real) target.$$listeners = [];
   state.currentTarget = null;
   state.cancelBubble = state.isStopped = state.isPassive = false;
@@ -221,7 +233,8 @@ function startEvent(event, type, options, detail) {
   "use shared";
   // prettier-ignore
   event.$$event = { type, bubbles: !!options?.bubbles, cancelable: !!options?.cancelable, composed: !!options?.composed, detail, timeStamp: 0,
-    target: null, currentTarget: null, defaultPrevented: false, cancelBubble: false, isStopped: false, isPassive: false, isTrusted: false };
+    target: null, currentTarget: null, defaultPrevented: false, cancelBubble: false, isStopped: false, isPassive: false, isTrusted: false,
+    subclass: undefined, members: undefined };
   event.$$makeReal = makeRealEvent;
   $c_dyn_put_accessor(objectOnly(event), "isTrusted", isTrusted, undefined, 0);
 }

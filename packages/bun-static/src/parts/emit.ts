@@ -1,5 +1,6 @@
 // Register code to the lines that AOTStaticCode.cpp reads. Most code runs rarely, and is a call of static_tier/parts.h for each operation.
 
+import { isOfSymbol } from "../constants";
 import { STRING_TAG } from "../image";
 import { IDLE_SLOTS, isKeep, type Reg } from "../lower";
 import { EXOTIC, INFO, IRREGULAR, KIND, nameAfter, TAG } from "../open/image";
@@ -252,7 +253,7 @@ export function readAllFacts({ blocks, constants }: Flow, totals: Uint32Array, p
   for (const b of blocks)
     for (const i of totals[b.id] ? b.instrs : []) {
       if (!i.node?.quote) continue;
-      const names = i.args.map(r => constants[r]?.x).filter(x => typeof x === "string");
+      const names = i.args.map(r => symbolIn(constants[r]?.x) ?? constants[r]?.x).filter(x => typeof x === "string");
       if (i.op === "fields") names.push(...i.x.keys.slice(0, 1).flat());
       for (const key of ["", MADE, CALLEE, ...names, ...i.args.map(r => keyOfOperand(b, i, r))])
         profile.factsOf(i, key);
@@ -404,8 +405,9 @@ function receiverOf({ node }: RegInstr): string | undefined {
   const { object } = node.callee ?? node;
   return (object?.property ?? object)?.name?.replace(/\W/g, "");
 }
-const nameIn = (v: Value): string | undefined =>
-  typeof v.constant === "string" && !/^(-?\d|NaN|-?Infinity)/.test(v.constant) ? v.constant : undefined;
+const symbolIn = (x: any): string | undefined => (isOfSymbol(x?.name?.slice(1)) ? x.name.slice(1) : undefined);
+const nameIn = ({ constant: x }: Value): string | undefined =>
+  typeof x === "string" && !/^(-?\d|NaN|-?Infinity)/.test(x) ? x : symbolIn(x);
 /** As the bits of an annotation, or 0. */
 const typeOfConstant = (x: unknown) =>
   typeof x === "number"
@@ -415,7 +417,8 @@ const typeOfConstant = (x: unknown) =>
     : SPECIALS.includes(x)
       ? 1 << SPECIALS.indexOf(x)
       : 0;
-const linkOf = (x: string | Link) => (typeof x !== "string" ? x.name : (x.startsWith(HIDDEN) ? "h" : "s") + x);
+const linkOf = (x: string | Link) =>
+  typeof x !== "string" ? x.name : (x.startsWith(HIDDEN) ? "h" : isOfSymbol(x) ? "p" : "s") + x;
 
 export class PartEmitter {
   lines: string[] = [];
@@ -1928,13 +1931,13 @@ export class PartEmitter {
     const then = key && this.#factsOf(next, key);
     if (
       then &&
-      then.shape === nameAfter(facts.shape, [args[1].constant, 0]) &&
+      then.shape === nameAfter(facts.shape, [nameIn(args[1])!, 0]) &&
       then.slot === facts.slot + 1 &&
       this.#mayAdd(key, then)
     )
       return;
     const run = this.#added.splice(0);
-    const keys = run.map(({ i, args }) => [args[1].constant, i.x ? 0 : CLAIMS_NOTHING_ABOVE] as [string, number]);
+    const keys = run.map(({ i, args }) => [nameIn(args[1]), i.x ? 0 : CLAIMS_NOTHING_ABOVE] as [string, number]);
     this.#fill(
       args[0],
       run[0].facts,
@@ -2011,9 +2014,9 @@ export class PartEmitter {
     triesPacked = true,
   ): Line | undefined {
     const asks = verb === "has";
-    const [key, o, { slot }] = [index.constant as string, this.#as(object, "V"), facts];
+    const [key, o, { slot }] = [nameIn(index)!, this.#as(object, "V"), facts];
     const whereabouts = facts.whereabouts & (IS_OWN | IS_ABSENT);
-    const mayLack = this.flow.lowering.part.sealed && !(key in Object.prototype) && !key.startsWith(HIDDEN);
+    const mayLack = this.flow.lowering.part.sealed && !(key in Object.prototype) && !key.includes(HIDDEN);
     const isPlain = () => this.#hasWord(o, 8, this.#address("pObject.prototype"));
     const lacks = slot === RUNTIME.ABSENT;
     // The header of a packed literal tells all of its keys, and its prototype.
@@ -2105,7 +2108,7 @@ export class PartEmitter {
   }
   /** Returns whether a shape is expected. */
   #setByLayout(i: RegInstr, object: Value, index: Value, v: Value, verb: string) {
-    const key: string = index.constant;
+    const key = nameIn(index)!;
     const facts = this.#factsOf(i, key);
     if (facts?.changes! > 1 || facts?.slot! >= ABSENT) this.#mayFail = i;
     // Closures share the slots of these.
@@ -2155,7 +2158,7 @@ export class PartEmitter {
   #getMemberOfGlobal(i: RegInstr, object: Value, key: Value, position: number): Value | undefined {
     const [holder, next] = [this.#holder, this.#block.instrs[position + 1]];
     if (holder) {
-      const path = ["globalThis", holder.key, key.constant];
+      const path = ["globalThis", holder.key, nameIn(key)!];
       const [first, second] = [2, 3].map(
         n => (this.#link(linkOf(path[n - 1])), this.#address(`B${JSON.stringify(path.slice(0, n))}`)),
       );
@@ -2173,7 +2176,7 @@ export class PartEmitter {
     const name = this.flow.constants[next.args[1]]?.x;
     if (i.guards?.result || next.guards?.subject) return;
     if (this.flow.uses[i.dst] !== 1 || !nameIn(key) || !/^(env|platform)$/.test(name)) return;
-    return ((this.#holder = { read: i, key: key.constant }), object);
+    return ((this.#holder = { read: i, key: nameIn(key)! }), object);
   }
   #getBuiltin(o: Line, path: string[], check?: (need: (condition: Line) => void) => void) {
     this.#link(linkOf(path.at(-1)!));
@@ -2224,7 +2227,7 @@ export class PartEmitter {
   #getByAccessor(object: Value, index: Value, facts: Facts): Line {
     if (!this.#isWarm || facts.kinds & (OF_LIST | OF_STRING | OF_OTHER) || this.#varies(facts))
       return this.#stub("get_accessor", object, index);
-    const [site, id] = [this.#site(index.constant, facts, true), facts.callee! >= FIRST_FUNCTION ? facts.callee! : 0];
+    const [site, id] = [this.#site(nameIn(index)!, facts, true), facts.callee! >= FIRST_FUNCTION ? facts.callee! : 0];
     const quickly = (need: (condition: Line) => void) => {
       const getter = this.#load(this.#field(this.#bySite(object, site, 4, need), 8), 0);
       const [builtin] = BUILTINS.get(facts.callee!) ?? [];
@@ -2477,9 +2480,9 @@ export class PartEmitter {
   #useField(i: RegInstr, verb: string, object: Value, key: Value, value?: Value): Value | undefined {
     if (!annotations || this.around.records || nameIn(key) === undefined) return;
     const { struct: number, may } = factOf(i).subject;
-    const guess = () => structsById.get(this.#count && this.around.profile?.factsOf(i, key.constant)?.shape);
+    const guess = () => structsById.get(this.#count && this.around.profile?.factsOf(i, nameIn(key)!)?.shape);
     const struct = annotations.structs[number] ?? guess();
-    const [field, operands] = [usableField(struct, key.constant, !!value), value ? [key, value] : [key]];
+    const [field, operands] = [usableField(struct, nameIn(key)!, !!value), value ? [key, value] : [key]];
     if (!field) return;
     if (number && (may & ~NULLISH) === MAY.object && this.#refuseNullish(object, verb, ...operands))
       return this.#accessField(this.#trustStruct(this.#as(object, "V"), struct), struct, field, value);
@@ -2489,7 +2492,7 @@ export class PartEmitter {
   }
   /** The same where any of the structs with that key may come, or an ordinary object. */
   #useAnyField(verb: string, object: Value, index: Value, value: Value | undefined, otherwise: () => Line) {
-    const [{ profile, records }, key] = [this.around, index.constant];
+    const [{ profile, records }, key] = [this.around, nameIn(index)!];
     const all = structsByKey.get(key);
     if (!all || records || (profile && !(this.#count && profile.factsOf(this.#instr, key)?.whereabouts! & IS_PACKED)))
       return;
@@ -2572,11 +2575,11 @@ export class PartEmitter {
   }
   #useGuess(verb: string, object: Value, index: Value, value: Value | undefined, ordinarily: () => Line) {
     if (!guessed.length) return;
-    const facts = this.#count ? this.around.profile!.factsOf(this.#instr, index.constant) : undefined;
-    const all = facts?.shape && facts.slot >= ABSENT ? [] : guessedWith(index.constant, facts);
+    const facts = this.#count ? this.around.profile!.factsOf(this.#instr, nameIn(index)!) : undefined;
+    const all = facts?.shape && facts.slot >= ABSENT ? [] : guessedWith(nameIn(index)!, facts);
     if (!all.length || (!facts && this.#isWarm)) return;
     if (!this.#isWarm) return this.#made(this.#stub(verb + "_declared", object, index, value ?? "-"));
-    return this.#byHeader(all.slice(0, MAX_HEADERS), object, index.constant, value, ordinarily, !!facts!.shape);
+    return this.#byHeader(all.slice(0, MAX_HEADERS), object, nameIn(index)!, value, ordinarily, !!facts!.shape);
   }
   get #mayPack() {
     const { part } = this.flow.lowering;
@@ -2608,7 +2611,7 @@ export class PartEmitter {
 
   #getProven(i: RegInstr, object: Value, key: Value): Value | undefined {
     const { slot, isAbsent, subject, result } = i.fact!;
-    if (nameIn(key) === undefined || !runsNoCode(i) || this.around.records || mayBePacked(key.constant, slot)) return;
+    if (nameIn(key) === undefined || !runsNoCode(i) || this.around.records || mayBePacked(nameIn(key)!, slot)) return;
     const may = subject.may & ~NULLISH;
     const id = result.may === MAY.function && onlyFunction(result);
     const isOnlyCalled = (use: RegInstr) => calls(use, 0, this.flow) && !use.args.includes(i.dst, 1);
@@ -2823,7 +2826,7 @@ export class PartEmitter {
     if (this.#body.slots && (this.#count || !this.around.profile) && isAwaitedMethod(this.flow, this.#block, read))
       return false;
     if (this.#count && typeof onlyFunction(factOf(read).result) === "number") return false;
-    const facts = this.#factsOf(read, this.#value(read.args[1]).constant);
+    const facts = this.#factsOf(read, nameIn(this.#value(read.args[1]))!);
     if ((facts?.claims! & CLAIMS_ABOVE) === CLAIMS_METHOD && !BUILTINS.has(facts!.callee!))
       return !this.#hedges && this.#isCalledAtOnce(read, position);
     if (this.#isHot) return false;
@@ -3362,12 +3365,12 @@ export class PartEmitter {
       );
     if (this.#method) {
       const key = this.#value(this.#method.args[1]);
-      const facts = this.#reaches(WARM) && this.#factsOf(this.#method, key.constant);
+      const facts = this.#reaches(WARM) && this.#factsOf(this.#method, nameIn(key)!);
       this.#method = undefined;
       const slowly = () => this.#stub(`invoke${args.length}`, key, self, ...args);
       if (!facts || (facts.claims! & CLAIMS_ABOVE) !== CLAIMS_METHOD) return this.#made(slowly());
       const quickly = (need: Need) =>
-        this.#callInherited(this.#inherited(self, key.constant, facts, need), facts, self, args, need);
+        this.#callInherited(this.#inherited(self, nameIn(key)!, facts, need), facts, self, args, need);
       const enrolling = () =>
         this.#stub(`invoke_unlisted${args.length}`, this.#address(`R${facts.roster}`), self, ...args);
       return this.#made(this.#either("i", quickly, facts.roster ? enrolling : slowly));
@@ -3920,7 +3923,7 @@ export class PartEmitter {
         const proven = (i.fact && this.#getProven(i, a, b)) ?? this.#useField(i, "get", a, b);
         if (proven) return proven;
         if (i.guards?.result) return this.#made(this.#get(i, a, b));
-        const code = nameIn(b) && this.#sealedMethod(i, b.constant);
+        const code = nameIn(b) && this.#sealedMethod(i, nameIn(b)!);
         const isSure =
           !!code && onlyFunction(factOf(i).result) === code && i.type === OBJECT && runsNoCode(i) && !(a.type & OTHER);
         const isLeft = !!code && (isSure || this.#isCalledAtOnce(i, position));

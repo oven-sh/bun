@@ -180,11 +180,19 @@ addUnlisted("node:async_hooks.AsyncResource", "bind", function bind(f, type, sel
 
 // Questions that the engine would copy a whole graph of objects for.
 
+/** Positive if they are equal, negative if they differ, and 0 if it depends. See static_tier/equality.h. */
+function compareData(a, b) {
+  const found = isPolluted() ? 0 : $c_dyn_compare_data(a, b, Symbol.toStringTag, Date.prototype);
+  if (!found) stopIfAsked();
+  return found;
+}
 /** Undefined if it meets anything but plain data. It runs none of the program's code. */
 function isSameData(a, b, depth) {
   "use shared";
   if (Object.is(a, b)) return true;
   if (!$is(a, "object") || !$is(b, "object")) return false;
+  const found = depth ? 0 : compareData(a, b);
+  if (found) return found > 0;
   if (depth > 40 || !isLiteral(a) || !isLiteral(b)) return;
   if ($is(a, "array") !== $is(b, "array") || ($is(a, "array") && a.length !== b.length)) return false;
   const keys = $c_dyn_keys(a, WITH_NAMES | WITH_SYMBOLS);
@@ -284,20 +292,27 @@ const [{ get: MAP_GET, set: MAP_SET, forEach: MAP_WALK }, { forEach: SET_WALK }]
 ];
 const hasSlotsOfBuiltin = x =>
   $hasOwn(x, "$$keys") ||
+  $hasOwn(x, "$$values") ||
   $hasOwn(x, "$$error") ||
   $hasOwn(x, "$$pattern") ||
   $hasOwn(x, "$$bytes") ||
+  $hasOwn(x, "$$primitive") ||
   $hasOwn(x, "$$time");
+/** Undefined unless it is an array or a literal that the runtime can copy. */
+const clonePlainly = (x, copies, depth) => {};
 /** Returns `copies` itself if it meets anything but plain data. It runs none of the program's code. */
 function cloneOf(x, copies, depth) {
   "use shared";
   // Each mention of it gets a copy, so a long one stays shared.
   if (typeof x === "string" && x.length <= 256) return $c_str_excerpt(x, 0, x.length);
-  if (!$is(x, "object")) return typeof x === "symbol" ? copies : x;
+  if (!$is(x, "object")) return typeof x === "symbol" ? copies : x === x ? x : NaN;
   const known = $call(MAP_GET, copies, x);
   if (known) return known;
   // Bun refuses what is a little deeper.
   if (typeof x === "function" || !isOrdinaryData(x) || depth > 39990) return copies;
+  const plain = clonePlainly(x, copies, depth);
+  if (plain) return plain;
+  if ($hasOwn(x, "$$makeReal")) return copies;
   let base = $prototypeOf(x);
   while (base && base !== Object.prototype && isOrdinaryData(base) && !$hasOwn(base, Symbol.toStringTag))
     base = $prototypeOf(base);
@@ -307,7 +322,7 @@ function cloneOf(x, copies, depth) {
     (isMap(x) || isSet(x)) &&
     $c_dyn_first_key(x) === undefined;
   const isRecord =
-    $is(x, "array") || (!$is(x, "indexed") && (base ? base === Object.prototype : !hasSlotsOfBuiltin(x)));
+    $is(x, "array") || (!$is(x, "indexed") && (!base || base === Object.prototype) && !hasSlotsOfBuiltin(x));
   if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return copies;
   const out = $any(
     isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+x.$$time) : isMap(x) ? new Map() : new Set(),

@@ -200,7 +200,12 @@ function placeTimeout(timer, at) {
   timer.$$place = at;
 }
 const moveTimeout = (from, to) => ($put(timeouts, to, $at(timeouts, from)), ($at(timeouts, to).$$place = to), from);
-function removeTimeout(timer) {
+const addToHeap = timer => ($push(timeouts, timer), placeTimeout(timer, timeouts.length - 1));
+const addTimeout = timer => addToHeap(timer);
+const removeTimeout = timer => removeFromHeap(timer);
+const noteNewDue = timer => placeTimeout(timer, timer.$$place | 0);
+const beforeNewDelay = timer => {};
+function removeFromHeap(timer) {
   "use shared";
   const at = timer.$$place | 0;
   if (at < 0 || at >= timeouts.length) return;
@@ -224,108 +229,139 @@ function runTimers() {
 }
 /** Equal delays keep their order even if the clock has not moved. */
 const dueIn = delay => (lastDue = $max($c_sys_clock(1), lastDue + 1e-5)) + delay;
+/** Inference cannot tell that a bit is never set, so a path to the engine also has to test "engineLeads". */
+const TimerIs = { WAITING: 1, HELD: 2, FIRING: 4, REPEATING: 8, EXACT: 16, POSTPONED: 32, MOVED: 64, SENT: 128 };
+const timerHas = (timer, bit) => (timer.$$timerState & bit) !== 0;
+const markTimer = (timer, bit, isOn) =>
+  void (timer.$$timerState = isOn ? timer.$$timerState | bit : timer.$$timerState & ~bit);
+/** What only inherits from a timer would take that one's place among those that wait. */
+const isHeirOfTimer = timer => __open && !$hasOwn(timer, "$$number");
+const contextOfTimer = () => (__open && __mentions.context ? inCurrentContext(() => {}) : undefined);
+const callTimer = timer => void $call(timer.$$callback, timer);
+const newTimerNumber = () => (timerCount = timerCount < freshNumbers ? (timerCount + 1) & 0x7fffffff : numberToReuse());
+/** An immediate has a negative delay. "run" is called on the timer. */
 class Timer {
-  /** An immediate has a negative delay. */
   constructor(run, delay, repeats) {
     "use shared";
     this.$$isCopied = true;
-    this.$$number = timerCount = timerCount < freshNumbers ? (timerCount + 1) & 0x7fffffff : numberToReuse();
+    this.$$number = newTimerNumber();
     this.$$callback = run;
-    this.$$enterContext = __open && __mentions.context ? inCurrentContext(() => {}) : undefined;
+    this.$$timerContext = contextOfTimer();
     this.$$delay = delay;
-    this.$$repeats = repeats;
-    this.$$isHeld = true;
-    this.$$isWaiting = this.$$isFiring = this.$$isExact = this.$$isPostponed = false;
-    this.$$isMoved = this.$$isSent = false;
+    this.$$timerState = repeats ? TimerIs.HELD | TimerIs.REPEATING : TimerIs.HELD;
     this.$$due = 0;
     this.$$place = -1;
   }
   $$change(isWaiting, isHeld) {
     "use shared";
-    if (!this.$$isMoved) heldTimers += +(isWaiting && isHeld) - +(this.$$isWaiting && this.$$isHeld);
-    this.$$isWaiting = isWaiting;
-    this.$$isHeld = isHeld;
+    const both = TimerIs.WAITING | TimerIs.HELD;
+    const before = this.$$timerState | 0;
+    const after = (before & ~both) | (isWaiting ? TimerIs.WAITING : 0) | (isHeld ? TimerIs.HELD : 0);
+    if (!(before & TimerIs.MOVED)) heldTimers += +((after & both) === both) - +((before & both) === both);
+    this.$$timerState = after;
   }
   $$start() {
     "use shared";
-    this.$$change(true, this.$$isHeld);
+    this.$$change(true, timerHas(this, TimerIs.HELD));
     if (this.$$delay >= 0) this.$$due = dueIn(this.$$delay);
-    if (engineLeads && (this.$$isSent || !(this.$$delay < 0 ? keepsImmediates() : keepsTimeouts())))
+    if (engineLeads && (timerHas(this, TimerIs.SENT) || !(this.$$delay < 0 ? keepsImmediates() : keepsTimeouts())))
       this.$$moveToEngine(this.$$delay);
     else if (this.$$delay < 0) $push(immediates, this);
-    else {
-      $push(timeouts, this);
-      placeTimeout(this, timeouts.length - 1);
-    }
+    else addTimeout(this);
     return this;
   }
   $$moveToEngine(delay) {
     "use reserve";
     "use shared";
-    if (!this.$$isWaiting) return;
+    if (!timerHas(this, TimerIs.WAITING)) return;
     this.$$noteMove(delay === this.$$delay);
-    engine("startTimer", this.$$number, delay, this.$$repeats && this.$$isExact, this.$$isHeld);
+    engine(
+      "startTimer",
+      this.$$number,
+      delay,
+      timerHas(this, TimerIs.REPEATING) && timerHas(this, TimerIs.EXACT),
+      timerHas(this, TimerIs.HELD),
+    );
   }
   $$noteMove(isExact) {
     "use reserve";
-    if (this.$$isHeld && !this.$$isMoved) heldTimers--;
-    ((this.$$isMoved = true), (this.$$isExact = isExact));
+    if (timerHas(this, TimerIs.HELD) && !timerHas(this, TimerIs.MOVED)) heldTimers--;
+    (markTimer(this, TimerIs.MOVED, true), markTimer(this, TimerIs.EXACT, isExact));
     timersInEngine.set(this.$$number, this);
   }
   $$stop(hasFired) {
     "use shared";
-    this.$$change(false, this.$$isHeld);
+    this.$$change(false, timerHas(this, TimerIs.HELD));
     removeTimeout(this);
-    if (!engineLeads || !this.$$isMoved) return;
-    this.$$isMoved = false;
+    if (!engineLeads || !timerHas(this, TimerIs.MOVED)) return;
+    markTimer(this, TimerIs.MOVED, false);
     if (timersInEngine.delete(this.$$number) && !hasFired) engine("stopTimer", this.$$number);
   }
   $$fire() {
     "use shared";
-    if (!this.$$isWaiting) return;
-    const left = this.$$isPostponed ? Math.ceil(this.$$due - $c_sys_clock(1)) : 0;
-    this.$$isPostponed = false;
-    if (left > 0) return this.$$moveToEngine(left);
-    if (!this.$$repeats) this.$$stop(true);
-    else if (!this.$$isExact) (this.$$stop(false), this.$$start());
-    this.$$isFiring = true;
+    if (!timerHas(this, TimerIs.WAITING)) return;
+    if (engineLeads && timerHas(this, TimerIs.POSTPONED)) {
+      const left = Math.ceil(this.$$due - $c_sys_clock(1));
+      markTimer(this, TimerIs.POSTPONED, false);
+      if (left > 0) return this.$$moveToEngine(left);
+    }
+    if (!timerHas(this, TimerIs.REPEATING)) this.$$stop(true);
+    else if (!timerHas(this, TimerIs.EXACT)) (this.$$stop(false), this.$$start());
+    markTimer(this, TimerIs.FIRING, true);
     try {
-      $call(this.$$callback, undefined, this);
+      callTimer(this);
     } finally {
       // The callback may have cleared or refreshed it.
-      if (this.$$isFiring && !this.$$isWaiting) numberedTimers.delete(this.$$number);
-      this.$$isFiring = false;
+      if (timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING)) numberedTimers.delete(this.$$number);
+      markTimer(this, TimerIs.FIRING, false);
+      if (this.$$delay < 0) ((this.$$callback = undefined), (this.$$timerContext = undefined));
     }
   }
   $$cancel() {
     "use shared";
-    if (this.$$isWaiting) (this.$$stop(false), dropImmediate(this));
+    if (isHeirOfTimer(this)) return;
+    if (timerHas(this, TimerIs.WAITING)) (this.$$stop(false), dropImmediate(this));
     numberedTimers.delete(this.$$number);
     this.$$callback = undefined;
-    this.$$isFiring = false;
+    if (timerHas(this, TimerIs.FIRING)) markTimer(this, TimerIs.FIRING, false);
   }
   $$hold(isHeld) {
     "use shared";
-    if (engineLeads && this.$$isMoved && (this.$$isSent || isHeld !== this.$$isHeld))
+    if (isHeirOfTimer(this)) return this;
+    if (
+      engineLeads &&
+      timerHas(this, TimerIs.MOVED) &&
+      (timerHas(this, TimerIs.SENT) || isHeld !== timerHas(this, TimerIs.HELD))
+    )
       engine("changeTimer", this.$$number, isHeld ? "ref" : "unref");
-    return (this.$$change(this.$$isWaiting, isHeld), this);
+    return (this.$$change(timerHas(this, TimerIs.WAITING), isHeld), this);
   }
   $$send() {
     "use reserve";
-    if (keepsTimeouts()) this.$$isSent = true;
-    const isImmediate = keepsImmediates() && this.$$delay < 0 && this.$$isWaiting && !this.$$isMoved;
+    if (keepsTimeouts()) markTimer(this, TimerIs.SENT, true);
+    const isImmediate =
+      keepsImmediates() && this.$$delay < 0 && timerHas(this, TimerIs.WAITING) && !timerHas(this, TimerIs.MOVED);
     if (!isImmediate && (!keepsTimeouts() || this.$$place < 0)) return sendCopy("timer", this.$$number);
     // The engine's code may change it, so the engine keeps it from now on. An immediate keeps its place here too.
     const age = isImmediate ? 0 : Math.floor($c_sys_clock(1) + this.$$delay - this.$$due);
     (removeTimeout(this), this.$$noteMove(true));
-    sendCopy("timer", this.$$number, "[" + this.$$delay + "," + this.$$repeats + "," + this.$$isHeld + "]", age);
+    sendCopy(
+      "timer",
+      this.$$number,
+      "[" + this.$$delay + "," + timerHas(this, TimerIs.REPEATING) + "," + timerHas(this, TimerIs.HELD) + "]",
+      age,
+    );
   }
   get _destroyed() {
-    return !this.$$isWaiting && !this.$$isFiring;
+    return !timerHas(this, TimerIs.WAITING) && !timerHas(this, TimerIs.FIRING);
   }
   hasRef() {
-    if (engineLeads && this.$$isSent && this.$$isMoved) return !!engine("askTimer", this.$$number);
-    return this.$$isHeld && (this.$$isWaiting || (this.$$isFiring && this.$$delay >= 0));
+    if (engineLeads && timerHas(this, TimerIs.SENT) && timerHas(this, TimerIs.MOVED))
+      return !!engine("askTimer", this.$$number);
+    return (
+      timerHas(this, TimerIs.HELD) &&
+      (timerHas(this, TimerIs.WAITING) || (timerHas(this, TimerIs.FIRING) && this.$$delay >= 0))
+    );
   }
   ref() {
     return this.$$hold?.(true);
@@ -337,7 +373,7 @@ class Timer {
     this.$$cancel();
   }
   [Symbol.toPrimitive]() {
-    if (this.$$isWaiting) numberedTimers.set(this.$$number, this);
+    if (timerHas(this, TimerIs.WAITING)) numberedTimers.set(this.$$number, this);
     return this.$$number;
   }
 }
@@ -345,7 +381,7 @@ class Timer {
 function startInOwnContext(timer) {
   if (!__open || !__mentions.context) return void timer.$$start();
   const restore = inCurrentContext(() => {});
-  runInOwnContext(() => (timer.$$enterContext(), timer.$$start()));
+  runInOwnContext(() => (timer.$$timerContext(), timer.$$start()));
   restore();
 }
 class Timeout extends Timer {
@@ -353,50 +389,55 @@ class Timeout extends Timer {
     return Math.floor(this.$$due - this.$$delay);
   }
   set _idleStart(start) {
-    if (!this.$$isWaiting || !Number.isFinite(start)) return;
+    if (!timerHas(this, TimerIs.WAITING) || !Number.isFinite(start) || isHeirOfTimer(this)) return;
     const delay = this.$$delay;
     this.$$stop(false);
     this.$$delay = $max(Math.ceil(start + delay - $c_sys_clock(1)), 1);
     startInOwnContext(this);
-    [this.$$delay, this.$$isExact] = [delay, false];
+    beforeNewDelay(this);
+    this.$$delay = delay;
+    markTimer(this, TimerIs.EXACT, false);
   }
   get _idleTimeout() {
     return this.$$delay;
   }
   set _idleTimeout(delay) {
-    delay >= 0 ? ((this.$$delay = delayOf(delay)), (this.$$isExact = false)) : this.$$cancel();
+    beforeNewDelay(this);
+    delay >= 0 ? ((this.$$delay = delayOf(delay)), markTimer(this, TimerIs.EXACT, false)) : this.$$cancel();
   }
   get _repeat() {
-    return this.$$repeats ? this.$$delay : null;
+    return timerHas(this, TimerIs.REPEATING) ? this.$$delay : null;
   }
   set _repeat(delay) {
-    this.$$repeats = delay != null;
-    if (this.$$repeats) this._idleTimeout = delay;
-    if (this.$$repeats && this.$$isFiring && !this.$$isWaiting) this.$$start();
+    markTimer(this, TimerIs.REPEATING, delay != null);
+    if (timerHas(this, TimerIs.REPEATING)) this._idleTimeout = delay;
+    if (timerHas(this, TimerIs.REPEATING) && timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING))
+      this.$$start();
   }
   get _onTimeout() {
     const run = this.$$callback;
-    return run ? () => run(this) : null;
+    return run ? () => void $call(run, this) : null;
   }
   set _onTimeout(f) {
-    typeof f === "function" ? (this.$$callback = timer => void $call(f, timer)) : this.$$cancel();
+    typeof f === "function" ? (this.$$callback = f) : this.$$cancel();
   }
   close() {
     return (this.$$cancel(), this);
   }
   refresh() {
+    if (isHeirOfTimer(this)) return this;
     // A watchdog is refreshed far more often than it is due, so the engine only hears of it then.
     if (
       engineLeads &&
-      this.$$isMoved &&
-      !this.$$repeats &&
+      timerHas(this, TimerIs.MOVED) &&
+      !timerHas(this, TimerIs.REPEATING) &&
       this.$$delay >= 1000 &&
       $c_sys_clock(1) + this.$$delay >= this.$$due
     )
-      [this.$$due, this.$$isPostponed] = [$c_sys_clock(1) + this.$$delay, true];
-    else if (engineLeads && this.$$isMoved && this.$$isExact)
+      ((this.$$due = $c_sys_clock(1) + this.$$delay), markTimer(this, TimerIs.POSTPONED, true));
+    else if (engineLeads && timerHas(this, TimerIs.MOVED) && timerHas(this, TimerIs.EXACT))
       ((this.$$due = $c_sys_clock(1) + this.$$delay), engine("changeTimer", this.$$number, "refresh"));
-    else if (this.$$place >= 0) ((this.$$due = dueIn(this.$$delay)), placeTimeout(this, this.$$place | 0));
+    else if (this.$$place >= 0) ((this.$$due = dueIn(this.$$delay)), noteNewDue(this));
     else if (this.$$callback) (this.$$stop(false), startInOwnContext(this));
     return this;
   }
@@ -416,9 +457,17 @@ function delayOf(given) {
   return delay >= 1 && delay < 2 ** 31 ? delay | 0 : 1;
 }
 const callbackOnly = (f, module, name) => ($runtimeOnly(), typeof f === "function" ? f : refuse(module, name, f));
+const callerWithAll = (f, args) =>
+  function () {
+    $call(f, this, ...args);
+  };
+const callerWithOne = (f, x) =>
+  function () {
+    $call(f, this, x);
+  };
 function startTimer(name, given, delay, ...args) {
   const f = callbackOnly(given, "globalThis", name);
-  const run = timer => void $call(f, timer, ...args);
+  const run = args.length > 1 ? callerWithAll(f, args) : args.length ? callerWithOne(f, args[0]) : f;
   return newTimer(run, name === "setImmediate" ? -1 : delayOf(delay), name === "setInterval");
 }
 /** In parts, the spelling alone does not leave the timers to the engine. */

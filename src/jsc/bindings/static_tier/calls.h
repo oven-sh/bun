@@ -1,33 +1,54 @@
 // clang-format off
 // Calls from code in parts to the functions in natives/.
 
+// The caller fills all of them.
 static V new_bytes(u32 tag, R prototype, u64 count) {
   P bytes = part_alloc(32);
   *(Sequence*)bytes = Sequence { { tag }, 0, P_R(bytes + 32), 0 };
   set_body(bytes + 16, REALM->empty_shape, prototype, 0, 0);
-  return array_zeroed(bytes, count, 1), P_V(bytes);
+  return array_typed(bytes, count, 1, false), P_V(bytes);
 }
 INLINE B is_bytes(V v) { return V_is_ref(v) && (SHORT_TAG(v) == U8_TAG || SHORT_TAG(v) == BUFFER_TAG); }
 // These two make a Uint8Array, or give undefined.
 static V part_copy_of_bytes(V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end)) return 0;
   i64 to = clamped(end, LEN(bytes), 0), from = clamped(start, to, 0);
+  if (!has_room(to - from)) return 0;
   V copy = new_bytes(U8_TAG, parts.bytes_prototype, to - from);
   return memcpy(DATA(copy), DATA(bytes) + from, to - from), keep(bytes), copy;
 }
+// Bytes, or the UTF-8 of a short text.
+INLINE P bytes_of_chunk(V v) { return is_bytes(v) ? V_P(v) : is_text(v) && LEN(v) <= 1 << 14 ? str_utf8(V_P(v)) : nullptr; }
 static V part_join_bytes(V list) {
   if (!is_plain_list(list)) return 0;
   u64 size = 0;
-  for (u32 n = 0; n < LEN(list); n++) size += is_bytes(ELEMENT(list, n)) ? LEN(ELEMENT(list, n)) ?: MAX_LENGTH : MAX_LENGTH;
-  if (size >= MAX_LENGTH / 2 || !has_room(size)) return 0;
+  for (u32 n = 0; n < LEN(list); n++) {
+    P piece = bytes_of_chunk(ELEMENT(list, n));
+    if (!piece || !LEN(piece) || (size += LEN(piece)) >= MAX_LENGTH / 2 || !has_room(size)) return 0;
+  }
   V whole = new_bytes(U8_TAG, parts.bytes_prototype, size);
-  for (u64 n = 0, at = 0; n < LEN(list); at += LEN(ELEMENT(list, n)), n++) memcpy(DATA(whole) + at, DATA(ELEMENT(list, n)), LEN(ELEMENT(list, n)));
+  for (u64 n = 0, at = 0; n < LEN(list); n++) {
+    P piece = bytes_of_chunk(ELEMENT(list, n));
+    memcpy(DATA(whole) + at, DATA(piece), LEN(piece)), at += LEN(piece);
+  }
   return whole;
 }
 // The system takes back the pages of that range, so what they have had is lost.
 static V part_discard_bytes(V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end) || (u64)DATA(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return 0;
   return advise((u64)DATA(bytes) + clamped(start, LEN(bytes), 0), (u64)DATA(bytes) + clamped(end, LEN(bytes), 0), MADV_DONTNEED), 0;
+}
+// The arguments of the natives that may call back and have not returned.
+static struct Lending { Natives::Arguments given; Lending* outer; }* lending;
+// Empties a long array that the library is done with, so that its pages need not wait for a collection. One that has had a view does not own them.
+static V part_free_bytes(V bytes) {
+  if (!is_bytes(bytes) || LEN(bytes) <= MAX_SMALL || (EXTRA(bytes) & 3) != OWNS_DATA || is_prebuilding) return 0;
+  P data = DATA(bytes);
+  // A program that observes a prototype may have got the array, and given it to a native.
+  Natives::Bytes all((u8*)data, +LEN(bytes));
+  for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return 0;
+  if (Natives::Loop::someJobMayHave(all)) return 0;
+  return LEN(bytes) = EXTRA(bytes) = 0, set_data(V_P(bytes), V_P(bytes) + 32), dealloc(data), 0;
 }
 // Fills the bytes with the UTF-8 of a well-formed text from "start" on, and leaves a rope as it is. Returns where it has got to in both.
 static V part_encode_piece(V text, V start, V bytes) {
@@ -51,28 +72,76 @@ static V part_encode_piece(V text, V start, V bytes) {
   return part_push(both, i64_V(at)), part_push(both, i64_V(size)), both;
 }
 // It uses up the bytes.
+static V buffer_with(std::span<const u8> given, B is_plain = false) {
+  V bytes = is_plain ? new_bytes(U8_TAG, parts.bytes_prototype, given.size()) : new_bytes(BUFFER_TAG, parts.buffer_prototype, given.size());
+  // A huge result would be in memory twice. But if one follows another, the allocator needs those pages again.
+  static MonotonicTime last_huge;
+  B drops = given.size() >= 64 * MB && !is_prebuilding && std::exchange(last_huge, MonotonicTime::now()) + Seconds(given.size() / 250e6) < MonotonicTime::now();
+  for (u64 at = 0, step = 8 * MB; at < given.size(); at += step) {
+    const u8* from = given.data() + at;
+    if (memcpy(DATA(bytes) + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
+  }
+  return bytes;
+}
+// The headers of a request, from its names and values. Undefined if one of them is unusual, comes twice or becomes an array.
+static V part_object_of_fields(V list) {
+  if (!is_plain_list(list)) return 0;
+  V o = new_object(REALM->empty_shape, i64_min(LEN(list) / 2, 96), with(), object_prototype);
+  for (u32 n = 0; n + 1 < LEN(list); n += 2) {
+    V name = ELEMENT(list, n), value = element_or_undefined(list, n + 1);
+    if (!is_text(name) || IS_WIDE(name) || LEN(name) > 256 || !has_room(LEN(name))) return 0;
+    Key key = key_of(part_lower_case(0, name, 0, 0, 0, 0));
+    if (key & 1 || has_key(o, key) || has_key(object_prototype, key) || view_of(R_P(key)) == "set-cookie"_s) return 0;
+    add_property(BODY(o), key, value, 0);
+  }
+  return o;
+}
+OUTLINE V list_of_items(std::span<const u64> words) {
+  V list = new_list(std::min<u64>(words.size() / 2, 64));
+  for (const u64 *item = words.data(), *end = item + words.size(); item < end;) {
+    u64 kind = item[0], size = item[1];
+    V value = f64_V(purify(std::bit_cast<f64>(size)));
+    if (kind == Natives::Items::Latin1) value = P_V(str_of(std::span((const Latin1Character*)(item + 2), size)));
+    else if (kind == Natives::Items::Bytes) value = new_bytes(BUFFER_TAG, parts.buffer_prototype, size), memcpy(DATA(value), item + 2, size);
+    else if (kind == Natives::Items::Group) {
+      RELEASE_ASSERT(size <= LEN(list));
+      for (value = new_list(size); size; size--) part_push(value, ELEMENT(list, LEN(list) - size));
+      LEN(list) -= LEN(value);
+    } else size = 0;
+    part_push(list, value), item += Natives::Items::wordsFor(size);
+  }
+  return list;
+}
+// It uses up the bytes.
 static V value_of(const Natives::Value& value) {
   if (auto* x = std::get_if<double>(&value.held)) return f64_V(purify(*x));
   if (auto* x = std::get_if<bool>(&value.held)) return boolean(*x);
   if (auto* x = std::get_if<String>(&value.held)) return P_V(str_of(*x));
-  if (auto x = value.bytes()) {
-    V bytes = new_bytes(BUFFER_TAG, parts.buffer_prototype, x->size());
-    // A huge result would be in memory twice. But if one follows another, the allocator needs those pages again.
-    static MonotonicTime last_huge;
-    B drops = x->size() >= 64 * MB && !is_prebuilding && std::exchange(last_huge, MonotonicTime::now()) + Seconds(x->size() / 250e6) < MonotonicTime::now();
-    for (u64 at = 0, step = 8 * MB; at < x->size(); at += step) {
-      const u8* from = x->data() + at;
-      if (memcpy(DATA(bytes) + at, from, std::min(step, x->size() - at)); drops && at + step <= x->size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
-    }
-    return bytes;
-  }
+  if (auto x = value.bytes()) return buffer_with(*x);
+  if (auto* x = std::get_if<Natives::Items>(&value.held)) return list_of_items(x->words.span());
   auto* items = std::get_if<Natives::List>(&value.held);
   if (!items) return 0;
   V list = new_list(items->size() ?: 4);
   for (auto& item : *items) part_push(list, std::holds_alternative<double>(item.held) ? f64_V(purify(*std::get_if<double>(&item.held))) : value_of(item));
   return list;
 }
+INLINE V value_or_number(const Natives::Value& value) { return std::holds_alternative<double>(value.held) ? f64_V(purify(*std::get_if<double>(&value.held))) : value_of(value); }
 INLINE std::span<u8> bytes_in(V x) { return { (u8*)DATA(x), (u64)LEN(x) * "\1\1\1\2\2\4\4\4\10\1"[SHORT_TAG(x) - I8_TAG] }; }
+static V new_bigint(i128 x) {
+  V words = P_V(big_small(x));
+  P box = new_cell(8, true);
+  return HEADER(box) = (x ? BIGINT_TAG : ZERO_TAG), UNTYPED(R, box + 4) = words, P_V(box);
+}
+// Bun.hash of a string or a typed array. A seed that is a number must be an integer.
+static V part_quick_hash(V kind, V input, V seed, V is_short) {
+  Natives::Argument given;
+  if (is_text(input)) given.text = view_of(V_P(input));
+  else if (is_tagged(input, I8_TAG, BUFFER_TAG)) given.bytes = bytes_in(input);
+  else return 0;
+  u64 start = V_is_number(seed) ? f64_i64(V_f64(seed)) : is_tagged(seed, BIGINT_TAG, ZERO_TAG) ? big_word(R_P(UNTYPED(R, seed + 4)), 0) : 0;
+  u64 hash = Natives::Utilities::quickHash(V_f64(kind), given, start);
+  return is_true(is_short) ? i64_V(hash) : new_bigint(hash);
+}
 // Those that give the same in every process, and keep nothing.
 static WTF::Vector<u32>* pure_natives;
 static V call_native(V number, u64 count, P values) {
@@ -83,13 +152,20 @@ static V call_native(V number, u64 count, P values) {
   for (u32 n = 0; n < count; n++) {
     V x = UNTYPED(V, values + 8 * n);
     std::construct_at(given + n);
-    if (is_text(x)) given[n].text = view_of(V_P(x));
+    if (V_is_number(x)) given[n].number = V_f64(x);
+    else if (is_text(x)) given[n].text = view_of(V_P(x));
     else if (is_tagged(x, I8_TAG, BUFFER_TAG)) given[n].bytes = bytes_in(x);
     // Bytes that have no room in this heap are the engine's, and a native would see none.
     else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG))) return std::destroy_n(given, n + 1), too_long();
-    else given[n].number = V_is_number(x) ? V_f64(x) : x == boolean(true);
+    else given[n].number = x == boolean(true);
   }
-  V result = value_of(Natives::call(number, { given, count }));
+  if (Natives::callback) lending->given = { given, count };
+  // Most give a number, which needs no destructor.
+  union Made {
+    Natives::Value value;
+    ~Made() { if (!std::holds_alternative<double>(value.held)) std::destroy_at(&value); }
+  } made { Natives::call(number, { given, count }) };
+  V result = value_or_number(made.value);
   return std::destroy_n(given, count), result;
 }
 OUTLINE V apply_native(V number, V list) { return call_native(number, LEN(list), DATA(list)); }
@@ -101,7 +177,7 @@ ONLY_COUNTED(native_with, V number, V count, V values) {
 // The function that the innermost native may call, and the frame that has called the native.
 // There is none while that function runs, since the compiler takes a plain call of a native not to run any code.
 static struct Callback* callback_of_native;
-static double call_from_native(std::span<const Natives::Value>);
+static double call_from_native(std::span<const Natives::Value>, Natives::Arguments);
 INLINE void allow_callback(Callback* callback) { callback_of_native = callback, Natives::callback = callback ? call_from_native : nullptr; }
 struct Callback {
   V f;
@@ -109,30 +185,33 @@ struct Callback {
   // It may be called again once it has thrown. The first error is kept meanwhile.
   B goes_on, has_failed = false;
   V error = 0;
-  ALWAYS_INLINE Callback(V f, B goes_on = false) : f(f), frame((u64)__builtin_frame_address(0)), goes_on(goes_on) { allow_callback(this); }
-  ~Callback() { allow_callback(nullptr); }
+  Lending lent { {}, lending };
+  ALWAYS_INLINE Callback(V f, B goes_on = false) : f(f), frame((u64)__builtin_frame_address(0)), goes_on(goes_on) { allow_callback(this), lending = &lent; }
+  ~Callback() { allow_callback(nullptr), lending = lent.outer; }
 };
-static double call_from_native(std::span<const Natives::Value> values) {
+static double call_from_native(std::span<const Natives::Value> values, Natives::Arguments lent) {
   Callback* own = callback_of_native;
   if (!is_callable(own->f) || *throwing) return NAN;
   V args[Natives::maxArguments];
-  RELEASE_ASSERT(values.size() <= Natives::maxArguments);
+  u64 count = 0;
+  RELEASE_ASSERT(values.size() + lent.size() <= Natives::maxArguments);
   // The frames in between may be those of a library that does not link them.
   auto* link = (volatile u64*)__builtin_frame_address(0);
   u64 caller = *link;
   *link = own->frame;
-  for (u32 n = 0; n < values.size(); n++) args[n] = value_of(values[n]);
+  for (auto& value : values) args[count++] = value_or_number(value);
+  for (auto& [number, text, bytes] : lent) args[count++] = !text.isNull() ? P_V(str_of(text)) : bytes.data() ? buffer_with(bytes, number != 0) : f64_V(purify(number));
   allow_callback(nullptr);
-  V result = call_on(own->f, 0, values.size(), args, 0);
+  V result = call_on(own->f, 0, count, args, 0);
   allow_callback(own);
   *link = caller;
-  if (wipe(values.size(), (V)args); !*throwing) return V_is_number(result) ? V_f64(result) : result == boolean(true);
+  if (wipe(count, (V)args); !*throwing) return V_is_number(result) ? V_f64(result) : result == boolean(true);
   if (!own->goes_on) return NAN;
   if (V error = part_catch(); !std::exchange(own->has_failed, true)) own->error = error;
   return NAN;
 }
 ONLY_COUNTED(calling_back, V f, V number, V list) {
-  RELEASE_ASSERT(is_callable(f) && V_is_number(number) && is_plain_list(list));
+  RELEASE_ASSERT(is_callable(f) && V_is_number(number) && is_tagged(list, ARRAY_TAG, ARRAY_TAG));
   if (UNLIKELY(is_prebuilding)) leave_step("native", (u64)V_f64(number));
   Callback own(f, true);
   V result = apply_native((u64)V_f64(number), list);

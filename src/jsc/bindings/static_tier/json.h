@@ -456,9 +456,9 @@ SHORTCUT(parse) {
   NEED(result != HOLE);
   return keep(a), result;
 }
-// Of a range of a Buffer. Undefined for any error, and for UTF-8 that is not valid.
+// Of a range of a Buffer or a Uint8Array. Undefined for any error, and for UTF-8 that is not valid.
 SHORTCUT(parse_bytes) {
-  NEED(is_tagged(a, BUFFER_TAG, BUFFER_TAG) && V_is_number(b) && V_is_number(c));
+  NEED((is_tagged(a, BUFFER_TAG, BUFFER_TAG) || is_tagged(a, U8_TAG, U8_TAG)) && V_is_number(b) && V_is_number(c));
   i64 from = clamped(b, LEN(a), 0), length = clamped(c, LEN(a), 0) - from;
   NEED(length > 0 && length < MAX_LENGTH / 2);
   Sequence range { { STRING_TAG }, length, P_R(DATA(a) + from), 0 };

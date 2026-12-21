@@ -866,7 +866,7 @@ pub(crate) fn scan_imports_and_exports(
         let mut ident_scratch: Vec<u8> = Vec::new();
         let mut empty_part_of_file: HashMap<IndexInt, u32> = HashMap::default();
         let module_preload = this.module_preload();
-        let export_runtime_function = this.export_runtime_function();
+        let export_runtime_function = this.export_runtime_function(AstFlags::empty());
         let (arena, code_splitting) = (this.graph.arena(), this.graph.code_splitting);
         this.entry_point_part_indices = vec![u32::MAX; this.graph.ast.len()];
 
@@ -1023,6 +1023,8 @@ pub(crate) fn scan_imports_and_exports(
                         runtime_export_cjs_symbol_ref = uses.runtime_function(b"__exportCjs");
                     }
                     runtime_export_cjs_symbol_ref
+                } else if uses.ast_flags[id].contains(AstFlags::MAY_STORE_ON_EXPORTS) {
+                    uses.runtime_function(b"__exportSetters")
                 } else {
                     if !runtime_export_symbol_ref.is_valid() {
                         runtime_export_symbol_ref = uses.runtime_function(export_runtime_function);

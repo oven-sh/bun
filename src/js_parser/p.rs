@@ -218,6 +218,8 @@ pub struct P<'a, 'log> {
     pub(crate) has_import_meta: bool,
     pub(crate) trivia: crate::trivia::TriviaBuilder,
     pub(crate) has_es_module_syntax: bool,
+    /// A "try" or a function uses `exports` or `module`, other than in `typeof`.
+    pub(crate) may_catch_use_of_exports: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     /// The last top-level `await` that `keep_top_level_await` kept.
     pub(crate) live_top_level_await_keyword: bun_ast::Range,
@@ -5737,6 +5739,15 @@ impl<'a> P<'a, '_> {
                 && !self.options.features.hot_module_reloading)
     }
 
+    /// `ref_` is used, perhaps as the object of a store.
+    pub(crate) fn note_use_of_exports(&mut self, ref_: Ref) {
+        if ref_.eql(self.exports_ref) || ref_.eql(self.module_ref) {
+            self.may_catch_use_of_exports |= self.fn_or_arrow_data_visit.try_body_count != 0
+                || !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+                || self.fn_only_data_visit.is_this_nested;
+        }
+    }
+
     /// In "try { RegExp.escape('') } catch {}" the error is the point. `bun run` has to agree with `--aot`.
     #[inline]
     pub(crate) fn may_be_feature_test(&self) -> bool {
@@ -8437,6 +8448,10 @@ impl<'a> P<'a, '_> {
                 || self.module_exports_rewrite_count > self.module_exports_name_count,
             uses_module_ref,
             uses_exports_ref,
+            may_store_on_exports: (uses_exports_ref
+                || self.module_exports_rewrite_count > 0
+                || self.commonjs_named_exports.count() > 0)
+                && !self.may_catch_use_of_exports,
             uses_require_ref,
             commonjs_module_exports_assigned_deoptimized: self
                 .commonjs_module_exports_assigned_deoptimized,
@@ -8730,6 +8745,7 @@ impl<'a, 'log> P<'a, 'log> {
             has_import_meta: false,
             trivia: Default::default(),
             has_es_module_syntax: false,
+            may_catch_use_of_exports: false,
             top_level_await_keyword: bun_ast::Range::NONE,
             live_top_level_await_keyword: bun_ast::Range::NONE,
             fn_or_arrow_data_parse,

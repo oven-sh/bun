@@ -31,6 +31,9 @@ pub struct Ast<'a> {
     // it's not a candidate for "flat bundling" and must be wrapped in its own
     // closure.
     pub uses_exports_ref: bool,
+    /// The file uses `exports` or `module.exports`, also where `uses_exports_ref` leaves out an `exports.name`, but only
+    /// where no "catch" can ask whether a store there throws: in no "try", and in no function, which others may call.
+    pub may_store_on_exports: bool,
     pub uses_module_ref: bool,
     pub uses_require_ref: bool,
     pub commonjs_module_exports_assigned_deoptimized: bool,
@@ -124,6 +127,7 @@ impl<'a> Ast<'a> {
             runtime_imports: Default::default(),
             nested_scope_slot_counts: SlotCounts::default(),
             uses_exports_ref: false,
+            may_store_on_exports: false,
             uses_module_ref: false,
             uses_require_ref: false,
             commonjs_module_exports_assigned_deoptimized: false,

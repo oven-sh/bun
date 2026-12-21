@@ -629,7 +629,7 @@ impl LinkerContext<'_, '_> {
             export_ref = self.runtime_function(if is_lifted {
                 b"__exportCjs"
             } else {
-                self.export_runtime_function()
+                self.export_runtime_function(*ast_flags)
             });
             let mut args = bun_ast::ExprNodeList::init_capacity(2 + usize::from(is_lifted));
             args.push(Expr::init_identifier(exports_ref, loc));

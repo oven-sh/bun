@@ -3159,8 +3159,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
-    pub(crate) fn export_runtime_function(&self) -> &'static [u8] {
-        if self.options.deprecated_namespace_object_setters {
+    /// Makes the namespace object of `file`. `exports` is that object in an ES module, so the file may store there what
+    /// it exports anyway. As for every module before 1.5, that changes nothing and does not throw.
+    pub(crate) fn export_runtime_function(&self, file: AstFlags) -> &'static [u8] {
+        if self.options.deprecated_namespace_object_setters
+            || file.contains(AstFlags::MAY_STORE_ON_EXPORTS)
+        {
             b"__exportSetters"
         } else {
             b"__export"

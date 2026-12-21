@@ -1716,6 +1716,8 @@ Default `false`. When Bun has to create a namespace object, each property gets a
 
 Set this to `true` to give each property a setter as well, as Bun did before version 1.5. The setter accepts `ns.foo = value` without throwing, but reads still return the module's binding. A future Bun release will remove this option.
 
+A module that uses `exports` itself gets the setters anyway, so that code such as `if (typeof exports !== "undefined") exports.foo = foo` doesn't throw, if that code is at the top level of the module and in no `try`.
+
 The namespace of a lifted CommonJS module isn't affected: it stands in for `module.exports`, so its setters assign the lifted bindings either way.
 
 <Tabs>

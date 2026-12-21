@@ -96,6 +96,26 @@ describe("bundler", () => {
       },
       run: { stdout: "2 2 2" },
     });
+    itBundled(`compile/${name}/TypeScriptStoresOnItsExports`, {
+      target: "bun",
+      compile,
+      files: {
+        "/entry.ts": /* ts */ `
+          import { f } from "./stores";
+          import * as stores from "./stores";
+          export const own = "own";
+          if (typeof exports !== "undefined") exports.own = own;
+          const later = await import("./stores");
+          console.log(f(), Object.keys(stores).join(), later.f === f, own);
+        `,
+        "/stores.ts": /* ts */ `
+          export const a = 2;
+          export function f() { return "f"; }
+          if (typeof exports !== "undefined") exports.f = f;
+        `,
+      },
+      run: { stdout: "f a,f true own" },
+    });
     itBundled(`compile/${name}/CatchTellsThatExportsIsNotDefined`, {
       target: "bun",
       compile,

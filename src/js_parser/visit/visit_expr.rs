@@ -257,6 +257,7 @@ impl<'a> P<'a, '_> {
         }
 
         let mut e_ = Self::resolve_identifier(p, expr.loc, name, used_as);
+        p.note_use_of_exports(e_.ref_);
         let mut out = ExprOut::default();
 
         // Substitute user-specified defines for unbound symbols
@@ -1015,7 +1016,12 @@ impl<'a> P<'a, '_> {
         match e_.op {
             Op::UnTypeof => {
                 let id_before = matches!(e_.value.data, Data::EIdentifier(..));
+                let is_read = matches!(e_.value.data, Data::EIdentifier(..) | Data::EDot(..));
+                let may_catch_use_of_exports = p.may_catch_use_of_exports;
                 p.visit_expr(&mut e_.value);
+                if is_read {
+                    p.may_catch_use_of_exports = may_catch_use_of_exports;
+                }
                 p.fold_commonjs_check_in_esm(&mut e_.value);
                 let id_after = matches!(e_.value.data, Data::EIdentifier(..));
                 p.ignore_namespace_local_test_use(&e_.value);

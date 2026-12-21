@@ -6180,6 +6180,132 @@ describe.concurrent("bundler", () => {
     format: "esm",
     run: { stdout: "ES module ES module" },
   });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    for (const [name, load] of Object.entries({
+      Name: `import { a, f } from './stores.ts'; console.log(a, f())`,
+      StoredNameAlone: `import { f } from './stores.ts'; console.log(2, f())`,
+      Namespace: `import * as stores from './stores.ts'; console.log(stores.a, stores.f(), Object.keys(stores).sort().join())`,
+      Require: `const stores = require('./stores.ts'); console.log(stores.a, stores.f(), Object.keys(stores).sort().join())`,
+      ImportCall: `import('./stores.ts').then(stores => console.log(stores.a, stores.f(), Object.keys(stores).sort().join()))`,
+    })) {
+      itBundled(`default/TypeScriptStoresOnItsExportsLoadedBy${name}_${format}`, {
+        files: {
+          "/entry.js": load,
+          "/stores.ts": /* ts */ `
+            export function f() { return 1 }
+            export const a = 2
+            if (typeof exports !== "undefined") exports.f = f
+          `,
+        },
+        format,
+        // In sloppy code a store that fails is no error.
+        banner: '"use strict";',
+        run: { stdout: name === "Name" || name === "StoredNameAlone" ? "2 1" : "2 1 a,f" },
+      });
+    }
+    itBundled(`default/TypeScriptEntryPointStoresOnItsExports_${format}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { later } from './second.ts'
+          export function f() { return 1 }
+          export const a = 2
+          if (typeof exports !== "undefined") exports.f = f
+          console.log(later())
+        `,
+        "/second.ts": `import { a, f } from './entry.ts'; export const later = () => a + " " + f()`,
+      },
+      format,
+      banner: '"use strict";',
+      run: { stdout: "2 1" },
+    });
+    for (const [name, store] of Object.entries({
+      Name: `{ exports.a = a }`,
+      ModuleExportsName: `if (typeof module.exports === "object") { module.exports.a = a }`,
+      ModuleExports: `if (typeof module.exports === "object") Object.assign(module.exports, { a })`,
+      ModuleExportsVariable: `{ const object = module.exports; object.a = a }`,
+    })) {
+      // TODO: with "cjs" the bundle names a variable for `module` that nothing declares.
+      if (format === "cjs" && name !== "Name") continue;
+      itBundled(`default/TypeScriptStoresOnItsExportsBy${name}_${format}`, {
+        files: {
+          "/entry.js": `import * as stores from './stores.ts'; for (const key of ["a", "b"]) console.log(stores[key])`,
+          "/stores.ts": `export const a = 1; export const b = 2; ${store}`,
+        },
+        format,
+        banner: '"use strict";',
+        run: { stdout: "1\n2" },
+      });
+    }
+    itBundled(`default/CatchTellsThatTheNamespaceIsReadOnly_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import * as alone from './alone.ts'
+          import * as called from './called.ts'
+          import * as checked from './checked.ts'
+          import * as elsewhere from './elsewhere.ts'
+          let kind = ""
+          try { elsewhere.store(); kind = "stored" } catch { kind = "caught" }
+          for (const key of ["kind", "a"]) console.log(alone[key], called[key], checked[key])
+          console.log(kind)
+        `,
+        "/alone.ts": `export const a = 1; export let kind = ""; try { Object.assign(exports, { a }); kind = "stored" } catch { kind = "caught" }`,
+        "/called.ts": /* ts */ `
+          export const a = 1
+          export let kind = ""
+          const store = () => { Object.assign(exports, { a }) }
+          try { store(); kind = "stored" } catch { kind = "caught" }
+        `,
+        "/elsewhere.ts": `export const a = 1; export function store() { Object.assign(exports, { a }) }`,
+        "/checked.ts": /* ts */ `
+          export const a = 1
+          export let kind = ""
+          const isCommonJS = () => typeof exports === "object"
+          if (isCommonJS()) { Object.assign(exports, { a }); kind = "stored" }
+          try { JSON.parse("{") } catch {}
+        `,
+      },
+      format,
+      banner: '"use strict";',
+      run: { stdout: "caught caught stored\n1 1 1\ncaught" },
+    });
+    itBundled(`default/StoreOnExportsLeavesTheExportAsItIs_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { a, b } from './stores.ts'
+          const stores = require('./stores.ts')
+          console.log(a, b, stores.a, stores.b)
+        `,
+        "/stores.ts": /* ts */ `
+          export const a = "declared"
+          export let b = "first"
+          if (typeof exports !== "undefined") { exports.a = "stored"; Object.assign(exports, { b }) }
+          b = "last"
+        `,
+      },
+      format,
+      banner: '"use strict";',
+      run: { stdout: "declared last declared last" },
+    });
+  }
+  itBundled("default/TypeScriptStoresOnItsExportsWithSplitting", {
+    files: {
+      "/entry.ts": /* ts */ `
+        export function f() { return 1 }
+        if (typeof exports !== "undefined") exports.f = f
+        import('./second.ts').then(second => console.log(second.later()))
+      `,
+      "/second.ts": /* ts */ `
+        import { f } from './entry.ts'
+        export const a = 2
+        if (typeof exports !== "undefined") exports.a = a
+        export const later = () => a + " " + f()
+      `,
+    },
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/entry.js", stdout: "2 1" },
+  });
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

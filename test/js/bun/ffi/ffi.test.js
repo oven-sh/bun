@@ -1005,6 +1005,36 @@ it.skipIf(!FFI_FIXTURE_PATH)("ptr argument: ArrayBuffer cells through an FTL-com
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "mismatches 0\n", stderr: "", exitCode: 0 });
 });
 
+it.concurrent("each of many calls of ptr() in one function keeps its latest buffer", async () => {
+  const cases = Array.from({ length: 40 }, (_, i) => `case ${i}: ptr(make(round)); break;`);
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `import { ptr } from "bun:ffi";
+      const kept = [0, 0];
+      globalThis.registry = new FinalizationRegistry(round => kept[round]--);
+      function make(round) {
+        const buffer = new Uint8Array(64);
+        registry.register(buffer, round);
+        kept[round]++;
+        return buffer;
+      }
+      for (let round = 0; round < 2; round++) {
+        for (let i = 0; i < 40; i++) switch ((i * 17) % 40) { ${cases.join(" ")} }
+      }
+      Bun.gc(true);
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(kept.join());`,
+    ],
+    // A loop that tiers up can hold one buffer for each tier.
+    env: { ...bunEnv, BUN_JSC_useJIT: "0" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0,40\n", stderr: "", exitCode: 0 });
+});
+
 it.concurrent("ptr() keeps its buffer alive until the function that called it returns", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(import.meta.dir, "ptr-keeps-its-buffer.fixture.ts")],

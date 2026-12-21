@@ -28,6 +28,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
+            p.lexer.record_end_of_type();
 
             // These tokens are not allowed to follow a cast expression. This isn't
             // an outright error because it may be on a new line, in which case it's
@@ -208,7 +209,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return Err(crate::Error::SyntaxError);
                 }
 
+                let less_than = p.lexer.loc();
                 let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
+                p.lexer.record_type_arguments(less_than);
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;
                 }

@@ -484,6 +484,7 @@ impl Checker<'_, '_> {
         self.relations_cut_short.clear();
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
+        self.first_instantiation_count = 0;
         self.deferred_diagnostics.clear();
         self.signatures_resolved_by_walk = 0;
         self.clones_created.clear();

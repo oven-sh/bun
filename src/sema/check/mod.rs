@@ -1334,6 +1334,7 @@ impl<'s> Program<'s> {
             refused_instantiations: Vec::new(),
             leaves_depth_limit_unreported: false,
             answers_lowering: false,
+            first_instantiation_count: 0,
             reads_types_alone: false,
             recursive_conditionals: Default::default(),
             refused_instantiations_tried: Default::default(),
@@ -3390,6 +3391,8 @@ pub struct Checker<'p, 's> {
     leaves_depth_limit_unreported: bool,
     /// `with_queries` is in progress.
     answers_lowering: bool,
+    /// What `instantiation_count` begins with at each statement. See `leave_fewer_instantiations`.
+    first_instantiation_count: u32,
     /// Nobody holds what is found against tsgo's list, TS2563 least of all: a walk of the flow need not go as deep as tsgo's. So while `with_queries` is in
     /// progress, and where a build checks a file whole.
     reads_types_alone: bool,
@@ -7013,6 +7016,10 @@ impl<'p, 's> Checker<'p, 's> {
             self.mark_tainted_from(0);
             return TypeId::ERROR;
         }
+        // With 5,000,000, tsgo might not get to the limit here. An earlier statement has the error.
+        if self.first_instantiation_count != 0 && self.instantiation_count >= 5_000_000 {
+            return TypeId::ERROR;
+        }
         let names = self.circular_type_names();
         let (code, names) = match &names[..] {
             [] => {
@@ -7098,8 +7105,30 @@ impl<'p, 's> Checker<'p, 's> {
     /// `c.instantiationCount = 0`. A discarded task stays at the limit (see `instantiation_too_deep`).
     #[inline]
     pub(super) fn reset_instantiation_count(&mut self) {
+        if self.instantiation_count >= 5_000_000 && !self.task.was_discarded() {
+            self.leave_fewer_instantiations();
+        }
+        self.restart_instantiation_count();
+    }
+
+    /// The same for a caller that puts the count back, so the statement around it isn't over.
+    #[inline]
+    pub(super) fn restart_instantiation_count(&mut self) {
         if !self.task.was_discarded() {
-            self.instantiation_count = 0;
+            self.instantiation_count = self.first_instantiation_count;
+        }
+    }
+
+    /// Call after a statement that has used up its instantiations. tsgo computes 5,000,000 again for each call whose type
+    /// doesn't end, only to get the error type. In a build, the statements of the file that follow get half as many, down to
+    /// `FEWEST`. So all of them together cost about as much as two statements.
+    #[cold]
+    #[inline(never)]
+    fn leave_fewer_instantiations(&mut self) {
+        const FEWEST: u32 = 50_000;
+        if self.files().is_compile_build() {
+            let left = 5_000_000 - self.first_instantiation_count;
+            self.first_instantiation_count = 5_000_000 - (left / 2).max(FEWEST);
         }
     }
 

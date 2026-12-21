@@ -1561,7 +1561,7 @@ impl<'p, 's> Checker<'p, 's> {
         let current = (CurrentNode::Expr(file, literal), self.stack.len());
         let outer_expression = self.expression_without_query.replace(current);
         let count = self.instantiation_count;
-        self.reset_instantiation_count();
+        self.restart_instantiation_count();
         let context = self.apparent_type_of_contextual_type(file, literal, context_flags);
         if !self.task.was_discarded() {
             self.instantiation_count = count;

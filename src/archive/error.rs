@@ -50,7 +50,9 @@ pub enum Failure {
     #[error("The archive has too many directories")]
     TooManyDirectories,
     /// With the limit of the caller. See [`Budget`](crate::extract::Budget).
-    #[error("The contents of the selected files are larger than the limit of {0} bytes")]
+    #[error(
+        "The selected files of the archive hold more than the {0} bytes that maxExtractedSize allows"
+    )]
     ContentsTooLarge(u64),
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),

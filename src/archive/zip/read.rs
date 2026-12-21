@@ -31,7 +31,7 @@ pub struct ReadOptions<'a> {
     pub password: Option<SharedBytes>,
     /// For the names that the archive does not have in Unicode
     pub encoding: Option<Decode<'a>>,
-    /// The most bytes of the selected entries to decompress, when that is less than [`most_contents_of`] the archive. Directories do not count.
+    /// The most bytes that the selected files decompress to, when that is less than [`most_contents_of`] the archive. Directories and symlinks do not count.
     pub max_contents: Option<u64>,
 }
 

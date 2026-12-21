@@ -2187,11 +2187,8 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
         Failure::OptionForZip(_) => {
             return (global.err(ErrorCode::INVALID_ARG_VALUE, format_args!("{error}"))).to_js();
         }
-        Failure::ContentsTooLarge(max) => {
-            let message = format_args!(
-                "The selected files of the archive hold more than the {max} bytes that maxExtractedSize allows"
-            );
-            return global.err(ErrorCode::ARCHIVE_TOO_LARGE, message).to_js();
+        Failure::ContentsTooLarge(_) => {
+            return (global.err(ErrorCode::ARCHIVE_TOO_LARGE, format_args!("{error}"))).to_js();
         }
         error => return global.create_error_instance(format_args!("{error}")),
     };

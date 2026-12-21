@@ -537,6 +537,7 @@ if (process.env.VITEST) {
 In every other case `bun test` leaves `VITEST` alone, because libraries read it to detect Vitest. So these don't see it:
 
 - A file that imports only from `"bun:test"` or `"@jest/globals"`, or that uses the globals without `globals = "vitest"`.
+- A file that gets `test` from a package that wraps `"vitest"`, or from a module of yours that re-exports it. Only an import in the test file or the preload script itself counts. Add `import "vitest";` to the file.
 - A module that such a file or a preload script loaded first. A check at the top of a module runs once, when the module is first loaded. With `--isolate`, that's once per file.
 
 Vitest also sets `TEST=true`. `bun test` doesn't.
@@ -547,7 +548,9 @@ To set it for every file, add it to [`.env.test`](/test/configuration#environmen
 VITEST=true
 ```
 
-`NODE_ENV` is `"test"` in both runners [unless you set it](/test/runtime-behavior#node_env), so a check of `process.env.NODE_ENV === "test"` works in every file.
+`NODE_ENV` is `"test"` in both runners [unless you set it](/test/runtime-behavior#node-env), so a check of `process.env.NODE_ENV === "test"` works in every file.
+
+If a test replaces `process.env` with another object (`process.env = { ...process.env }`), `bun test` sets and removes `VITEST` on that object too. It leaves a `Proxy` alone.
 
 ### Types
 

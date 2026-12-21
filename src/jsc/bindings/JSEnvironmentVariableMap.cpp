@@ -1055,42 +1055,85 @@ extern "C" void Bun__SharedEnvStore__join(SharedEnvStore* store, JSGlobalObject*
 
 extern "C" JSObject* Bun__ProcessEnv__ifCreated(JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject)->m_processEnvObject.get(); }
 
-// `process.env[name] = value` on the object that this global has for it, or `delete process.env[name]` for a dead `value`. With `onlyIf`, only while the
-// variable has that value. `previous` gets what the variable was, dead if the object did not have it. False: there is no object yet, or nothing was stored.
-// The object's own methods store, so each kind of it keeps what it holds beside its properties. On Windows those are the traps of windowsEnv().
-extern "C" bool Bun__ProcessEnv__exchange(JSGlobalObject* lexicalGlobalObject, const BunString* name, const BunString* onlyIf, const BunString* value, BunString* previous)
+// What a test has stored in place of `process.env`: `process.env = { ...process.env }`. Null if it is a Proxy, whose traps are the test's own.
+static JSObject* objectInPlaceOf(Zig::GlobalObject* globalObject, JSObject* processEnv)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    JSObject* env = globalObject->m_processEnvObject.get();
-    if (!env)
-        return false;
+    if (!globalObject->hasProcessObject())
+        return nullptr;
+    VM& vm = globalObject->vm();
+    unsigned attributes = 0;
+    JSValue env = globalObject->processObject()->getDirect(vm, Identifier::fromString(vm, "env"_s), attributes);
+    // Still the lazy property, or an accessor.
+    if (!env || (attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue))
+        return nullptr;
+    JSObject* object = env.getObject();
+    if (!object || object == processEnv || object->type() == ProxyObjectType)
+        return nullptr;
+    return object;
+}
+
+// One variable of one environment object: `value` is stored, or the variable is deleted for a null `value`. With `onlyIf`, only while
+// the variable has that value. `previous` gets what the variable was, null if the object did not have it. False: nothing was stored.
+// The object's own methods read and store, so each kind of it keeps what it holds beside its properties.
+static bool exchangeEnvironmentVariable(JSGlobalObject* globalObject, JSObject* env, const Identifier& name, const String* onlyIf, const String& value, String* previous)
+{
     VM& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    // Script that a store runs can put another object in the place of this one.
+    JSC::EnsureStillAliveScope keepEnv(env);
 
-    auto propertyName = Identifier::fromString(vm, name->toWTFString());
     String current;
     PropertySlot slot(env, PropertySlot::InternalMethodType::GetOwnProperty);
-    bool hasProperty = env->methodTable()->getOwnPropertySlot(env, globalObject, propertyName, slot);
+    bool hasProperty = env->methodTable()->getOwnPropertySlot(env, globalObject, name, slot);
     if (!scope.exception() && hasProperty) {
-        JSValue currentValue = slot.getValue(globalObject, propertyName);
+        JSValue currentValue = slot.getValue(globalObject, name);
         if (!scope.exception() && currentValue.isString())
             current = asString(currentValue)->value(globalObject);
     }
-    if (scope.exception() || (onlyIf && current != onlyIf->toWTFString())) {
+    if (scope.exception() || (onlyIf && current != *onlyIf)) {
         (void)scope.tryClearException();
         return false;
     }
     if (previous)
-        *previous = current.isNull() ? BunString { .tag = BunStringTag::Dead } : Bun::toStringRef(current).leak();
+        *previous = current;
 
-    if (value->tag == BunStringTag::Dead) {
-        JSCell::deleteProperty(env, globalObject, propertyName);
+    if (value.isNull()) {
+        JSCell::deleteProperty(env, globalObject, name);
     } else {
-        PutPropertySlot putSlot(env, false);
-        env->methodTable()->put(env, globalObject, propertyName, jsString(vm, value->toWTFString()), putSlot);
+        PutPropertySlot putSlot(env, true);
+        env->methodTable()->put(env, globalObject, name, jsString(vm, value), putSlot);
     }
     bool isStored = !scope.exception();
     (void)scope.tryClearException();
+    // Each delete and each store after one adds to the object's chain of structures. Past the limit of that chain the object is a dictionary that
+    // no inline cache reads, and JSC flattens one only once.
+    if (env->structure()->isUncacheableDictionary())
+        env->flattenDictionaryObject(vm);
+    return isStored;
+}
+
+// `process.env[name] = value`, or `delete process.env[name]` for a dead `value`, as exchangeEnvironmentVariable() does it. It changes the object
+// that this global made for `process.env`, if it has made one, and an object that a test has put in its place. `previous` gets what a read
+// of `process.env[name]` gave, dead if there was no such variable. False: nothing was stored.
+// A store can run script: the traps of windowsEnv() are script, and so is a setter that the program has put on `Object.prototype`.
+extern "C" bool Bun__ProcessEnv__exchange(JSGlobalObject* lexicalGlobalObject, const BunString* name, const BunString* onlyIf, const BunString* value, BunString* previous)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    VM& vm = globalObject->vm();
+    JSObject* env = globalObject->m_processEnvObject.get();
+    JSObject* replacement = objectInPlaceOf(globalObject, env);
+    auto propertyName = Identifier::fromString(vm, name->toWTFString());
+    String expected = onlyIf ? onlyIf->toWTFString() : String();
+    String stored = value->tag == BunStringTag::Dead ? String() : value->toWTFString();
+
+    String read;
+    bool isStored = false;
+    if (replacement)
+        isStored = exchangeEnvironmentVariable(globalObject, replacement, propertyName, onlyIf ? &expected : nullptr, stored, &read);
+    if (env)
+        isStored |= exchangeEnvironmentVariable(globalObject, env, propertyName, onlyIf ? &expected : nullptr, stored, isStored ? nullptr : &read);
+    if (previous && isStored)
+        *previous = read.isNull() ? BunString { .tag = BunStringTag::Dead } : Bun::toStringRef(read).leak();
     return isStored;
 }
 

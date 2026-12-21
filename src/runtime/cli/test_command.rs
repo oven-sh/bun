@@ -2787,7 +2787,8 @@ impl TestCommand {
         env_loader.map.put_default(b"NODE_ENV", b"test");
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
-        crate::test_runner::vitest_scope::did_load_env(vm);
+        // `globals = "vitest"` holds from here on. A preload, a worker and the process of a compiled run get the environment below.
+        crate::test_runner::vitest_scope::sync(vm);
         if run_compiled::is_requested(ctx) {
             run_compiled::hand_on_environment(&env_loader.map);
         }

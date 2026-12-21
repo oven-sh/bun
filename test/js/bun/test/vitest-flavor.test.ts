@@ -5728,6 +5728,112 @@ describe.concurrent("process.env.VITEST", () => {
     },
   );
 
+  test.each([[[]], [["--isolate"]], [["--isolate=modules"]]])(
+    `stays "true" from one file that imports "vitest" to the next: %j`,
+    async flags => {
+      const file = (name: string) => `
+        import { test } from "vitest";
+        import { describe } from "bun:jsc";
+        test("${name}", () => { console.log("${name}", process.env.VITEST, "shape", /StructureID: (\\d+)/.exec(describe(process.env))[1]); });
+      `;
+      const { log, exitCode } = await runTests(
+        { "a.test.js": file("a"), "b.test.js": file("b"), "c.test.js": file("c") },
+        flags,
+        { VITEST: undefined },
+      );
+      expect(log.map(line => line.split(" shape ")[0])).toEqual(["a true", "b true", "c true"]);
+      // The runner stores it once. A delete and a store for each file would give process.env a new shape each time,
+      // and past some 64 of them one that no inline cache reads.
+      if (!flags.length) expect(new Set(log.map(line => line.split(" shape ")[1])).size).toBe(1);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test("process.env stays an object that inline caches read, however often the variable comes and goes", async () => {
+    // The first file makes process.env. Until a script reads it, there is no object to store into.
+    const files: Record<string, string> = {
+      "a.test.js": `import { test } from "bun:test"; test("a", () => { process.env.HOME; });`,
+    };
+    // More than the 64 pairs of a delete and a store that make an object a dictionary.
+    for (let i = 100; i < 240; i++) {
+      files[`f${i}.test.js`] = `import { test } from "${i % 2 ? "vitest" : "bun:test"}"; test("t", () => {});`;
+    }
+    files["z.test.js"] = `
+      import { test } from "vitest";
+      import { describe } from "bun:jsc";
+      // Before a read of a variable: at the first one JSC flattens a dictionary, once.
+      test("z", () => { console.log("z", /Uncacheable/.test(describe(process.env)), process.env.VITEST); });
+    `;
+    const { log, exitCode } = await runTests(files, [], { VITEST: undefined });
+    expect(log).toEqual(["z false true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([[[]], [["--isolate"]]])("follows a plain object that a test stores in process.env: %j", async flags => {
+    const show = (name: string) =>
+      `console.log("${name}", [process.env.VITEST, import.meta.env.VITEST, "VITEST" in process.env].map(String).join(" "));`;
+    const { log, exitCode } = await runTests(
+      {
+        "a.test.js": `import { test } from "vitest"; test("a", () => { ${show("a")} process.env = { ...process.env }; ${show("a copy")} });`,
+        "b.test.js": `import { test } from "bun:test"; test("b", () => { ${show("b")} });`,
+        "c.test.js": `import { test } from "vitest"; test("c", () => { ${show("c")} });`,
+        "d.test.js": `import { test } from "bun:test"; test("d", () => { ${show("d")} process.env = { ...process.env }; });`,
+        "e.test.js": `import { test } from "vitest"; test("e", () => { ${show("e")} });`,
+        "f.test.js": `import { test } from "bun:test"; test("f", () => { ${show("f")} });`,
+      },
+      flags,
+      { VITEST: undefined },
+    );
+    expect(log).toEqual([
+      "a true true true",
+      "a copy true true true",
+      "b undefined undefined false",
+      "c true true true",
+      "d undefined undefined false",
+      "e true true true",
+      "f undefined undefined false",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test(`only an import of "vitest" in the test file or a preload counts, not one in a module between`, async () => {
+    const guard = `console.log("guard", String(process.env.VITEST));`;
+    const { log, exitCode } = await runTests(
+      {
+        "helper.js": `export { test, expect } from "vitest";`,
+        "guard.js": guard,
+        "guard-2.js": guard,
+        "a.test.js": `import "./guard.js"; import { test } from "./helper.js"; test("a", ctx => { console.log("a", typeof ctx.task, String(process.env.VITEST)); });`,
+        "b.test.js": `import "vitest"; import "./guard-2.js"; import { test } from "./helper.js"; test("b", ctx => { console.log("b", typeof ctx.task, String(process.env.VITEST)); });`,
+      },
+      [],
+      { VITEST: undefined },
+    );
+    expect(log).toEqual(["guard undefined", "a object undefined", "guard true", "b object true"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("the store into process.env may run script that loads a module", async () => {
+    const { log, exitCode } = await runTests(
+      {
+        "preload.js": `
+          process.env.HOME;
+          Object.defineProperty(Object.prototype, "VITEST", {
+            configurable: true,
+            get() {},
+            set() { console.log("setter loads", require("./other.js").twice(21)); },
+          });
+        `,
+        "other.js": `exports.twice = n => [n].map(n => n * 2)[0];`,
+        "a.test.js": `import { test } from "vitest"; test("a", () => { console.log("a ran"); });`,
+      },
+      ["--preload", "./preload.js"],
+      { VITEST: undefined },
+    );
+    expect(log).toEqual(["setter loads 42", "a ran"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("a value that a test stored stays, and vi.unstubAllEnvs() brings the runner's back", async () => {
     const { log, exitCode } = await runTests(
       {

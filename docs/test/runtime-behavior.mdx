@@ -27,7 +27,7 @@ NODE_ENV=development bun test
 
 ### VITEST
 
-`bun test` sets `$VITEST` to `"true"` in test files that import from `"vitest"`, and in every file with `globals = "vitest"`. It isn't set in other files. See [`process.env.VITEST`](/test/writing-tests#process-env-vitest).
+`bun test` sets `$VITEST` to `"true"` in test files and preload scripts that import from `"vitest"`, and in every file with `globals = "vitest"`. It isn't set in other files. See [`process.env.VITEST`](/test/writing-tests#process-env-vitest).
 
 ### TZ (Timezone)
 

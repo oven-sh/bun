@@ -16,9 +16,8 @@ use bstr::BStr;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{self, Host, Route};
 use bun_lint::json::{object, text};
-use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
+use bun_lint::linter::{FileConfig, Registry, ResolvedConfig, RuleId, parse_rule_id};
 use bun_lint::options::Json;
-use bun_lint::rule::Plugin;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
 pub(crate) use packages::{Need, Packages, is_for_formatting};
@@ -226,15 +225,19 @@ struct Rules {
     /// IDs as they appear in reports.
     native: Vec<Vec<u8>>,
     javascript: Vec<Arc<js_plugin::Rule>>,
+    /// The ones in `javascript` that an ESLint config runs in place of a built-in rule of the same plugin, because that
+    /// rule is a port of oxlint's version.
+    instead_of_oxlint_ports: Vec<Arc<js_plugin::Rule>>,
     not_run: Vec<(Reason, Vec<u8>)>,
     /// At least one rule needs types and gets them.
     has_types: bool,
 }
 
 impl Rules {
-    /// `wants_types` says whether rules that need types run under `config`.
+    /// `wants_types` says whether rules that need types run under `config`. `ports` is the registry if `config` comes
+    /// from an ESLint config, which doesn't use the ports of oxlint's rules.
     #[optimize(size)]
-    fn add(&mut self, config: &ResolvedConfig, wants_types: bool) {
+    fn add(&mut self, config: &ResolvedConfig, wants_types: bool, ports: Option<&Registry>) {
         for rule in config
             .configured()
             .filter(|it| it.severity != Severity::Off)
@@ -250,8 +253,18 @@ impl Rules {
             self.has_types |= rule.entry.meta.needs_types() && wants_types;
         }
         let on = (config.js_rules.iter()).filter(|it| it.severity != Severity::Off);
-        self.javascript
-            .extend(on.map(|it| Arc::clone(&it.configured.rule)));
+        for rule in on.map(|it| &it.configured.rule) {
+            // Under a foreign prefix no built-in rule runs, whatever it's a port of.
+            let prefix = parse_rule_id(&rule.id).0;
+            let is_foreign = config.foreign_plugins.iter().any(|it| **it == *prefix);
+            let port = ports
+                .filter(|_| !is_foreign)
+                .and_then(|it| it.find(&rule.id));
+            if port.is_some_and(|it| it.meta.follows_oxlint) {
+                self.instead_of_oxlint_ports.push(Arc::clone(rule));
+            }
+            self.javascript.push(Arc::clone(rule));
+        }
         let on = (config.formatting_rules.iter()).filter(|it| it.severity != Severity::Off);
         self.not_run
             .extend(on.map(|it| (Reason::Formatting, it.rule.0.into())));
@@ -340,42 +353,6 @@ fn kind_of(flavor: Flavor) -> (&'static [u8], &'static str) {
     }
 }
 
-/// Adds advice about rules that run in JavaScript though an ESLint config uses the built-in rules of their plugin: the
-/// built-in rule with that name is a port of oxlint's version. `javascript` has the rule IDs by source.
-#[optimize(size)]
-fn advise_about_oxlint_ports(loader: &Loader, javascript: &[(Vec<u8>, Vec<Vec<u8>>)]) {
-    let registry = loader.linter.registry();
-    for (source, ids) in javascript {
-        let mut ports: Vec<(&[u8], usize)> = Vec::new();
-        for id in ids {
-            let prefix = parse_rule_id(id).0;
-            if !Plugin::is_native_under_eslint(prefix) || !registry.replaces_plugin(prefix) {
-                continue;
-            }
-            let modes = registry.modes_of(id);
-            if !modes.native || modes.eslint {
-                continue;
-            }
-            match ports.iter_mut().find(|it| it.0 == prefix) {
-                Some(known) => known.1 += 1,
-                None => ports.push((prefix, 1)),
-            }
-        }
-        for (prefix, count) in ports {
-            let (rules, ones, them) = match count {
-                1 => ("rule runs", "one follows", "it"),
-                _ => ("rules run", "ones follow", "them"),
-            };
-            let line = format!(
-                "{count} \"{}\" {rules} in JavaScript from {}: the built-in {ones} oxlint, so an ESLint config doesn't use {them}",
-                BStr::new(prefix),
-                BStr::new(source),
-            );
-            loader.advise(line.into_bytes());
-        }
-    }
-}
-
 /// Builds the `bun lint --doctor` report.
 #[optimize(size)]
 pub(crate) fn lint(
@@ -394,6 +371,9 @@ pub(crate) fn lint(
     };
     let targets = discover::find_files(loader, pool, patterns, false)?;
     let (mut rules, mut files) = (Rules::default(), 0usize);
+    let ports_for = |flavor: Flavor| {
+        matches!(flavor, Flavor::Eslint | Flavor::EslintRc).then(|| loader.linter.registry())
+    };
     let (mut by_eslint, mut not_linted) = (Kinds::default(), Kinds::default());
     let mut all_loaded: Vec<&Arc<Loaded>> = vec![&own];
     let mut seen = FxHashSet::default();
@@ -419,7 +399,8 @@ pub(crate) fn lint(
                     if let Some(error) = &config.error {
                         return Err(Fatal(error.clone()));
                     }
-                    rules.add(config, loader.wants_types(&target.loaded, config));
+                    let wants_types = loader.wants_types(&target.loaded, config);
+                    rules.add(config, wants_types, ports_for(target.loaded.flavor));
                 }
             }
         }
@@ -433,7 +414,11 @@ pub(crate) fn lint(
         .filter(|_| targets.is_empty())
     {
         if let FileConfig::Matched(config) = loader.config_of(&own, &paths::join(cwd, name)) {
-            rules.add(&config, loader.wants_types(&own, &config));
+            rules.add(
+                &config,
+                loader.wants_types(&own, &config),
+                ports_for(own.flavor),
+            );
         }
     }
     let unknown = all_loaded.iter().flat_map(|it| it.config.unknown_rules());
@@ -452,6 +437,8 @@ pub(crate) fn lint(
         .filter_map(|it| Some((&it.0, source(&it.1)?)))
         .collect();
     let mut javascript: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    // Source, prefix and number of `Rules::instead_of_oxlint_ports`.
+    let mut instead_of_ports: Vec<(&[u8], &[u8], usize)> = Vec::new();
     for rule in &rules.javascript {
         let owns_rule =
             |plugin: &js_plugin::Plugin| plugin.rules.iter().any(|it| Arc::ptr_eq(it, rule));
@@ -468,13 +455,30 @@ pub(crate) fn lint(
             Some(known) => known.1.push(rule.id.to_vec()),
             None => javascript.push((source.to_vec(), vec![rule.id.to_vec()])),
         }
+        let ports = &rules.instead_of_oxlint_ports;
+        if ports.iter().any(|it| Arc::ptr_eq(it, rule)) {
+            let key = (source, parse_rule_id(&rule.id).0);
+            match (instead_of_ports.iter_mut()).find(|it| (it.0, it.1) == key) {
+                Some(known) => known.2 += 1,
+                None => instead_of_ports.push((key.0, key.1, 1)),
+            }
+        }
+    }
+    for (source, prefix, count) in instead_of_ports {
+        let (rules, ones, them) = match count {
+            1 => ("rule runs", "one follows", "it"),
+            _ => ("rules run", "ones follow", "them"),
+        };
+        let line = format!(
+            "{count} \"{}\" {rules} in JavaScript from {}: the built-in {ones} oxlint, so an ESLint config doesn't use {them}",
+            BStr::new(prefix),
+            BStr::new(source),
+        );
+        loader.advise(line.into_bytes());
     }
     bun_lint::utils::sort::sort_by(&mut javascript, |a, b| {
         b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0))
     });
-    if matches!(own.flavor, Flavor::Eslint | Flavor::EslintRc) {
-        advise_about_oxlint_ports(loader, &javascript);
-    }
 
     let to_relative = |file: &Vec<u8>| paths::relative(cwd, file);
     let file = own.file.as_ref().map(to_relative);

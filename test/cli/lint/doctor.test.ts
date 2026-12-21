@@ -317,53 +317,105 @@ Not checked:    other tools' configs, CI files, Git hooks
   );
 
   test(
-    "says why a built-in rule of a native plugin runs in JavaScript with an ESLint config",
+    "says which rules run in JavaScript because an ESLint config doesn't use a port of oxlint's rule",
     async () => {
-      // Of these, only `n/no-process-exit` is a port of eslint-plugin-n's rule. The other two are ports of oxlint's.
-      const rules = { "n/no-path-concat": "error", "n/no-new-require": "error", "n/no-process-exit": "error" };
+      const error = (...rules: string[]) => JSON.stringify(Object.fromEntries(rules.map(rule => [rule, "error"])));
+      const n = plugin("eslint-plugin-n", ["no-path-concat", "no-new-require", "no-process-exit", "no-missing-import"]);
+      // Of the built-in `n` rules here, `n/no-process-exit` is a port of eslint-plugin-n's rule and the other two are
+      // ports of oxlint's. `n/no-missing-import` isn't built in. `react/rules-of-hooks` only is as a `react-hooks` rule,
+      // and the resolver setting is why `import/no-cycle` runs from the package.
       const files = {
-        ...plugin("eslint-plugin-n", ["no-path-concat", "no-new-require", "no-process-exit"]),
+        ...n,
+        ...plugin("@typescript-eslint/eslint-plugin", ["ban-types"], { version: "8.71.1" }),
+        ...plugin("eslint-plugin-react", ["rules-of-hooks"]),
+        ...plugin("eslint-plugin-import", ["no-cycle"]),
         ...plugin("eslint-plugin-unicorn", ["no-null"]),
-        "package.json": dependencies("eslint-plugin-n", "eslint-plugin-unicorn"),
+        "package.json": dependencies("eslint-plugin-n"),
         "eslint.config.js": `
           import n from "eslint-plugin-n";
+          import ts from "@typescript-eslint/eslint-plugin";
+          import react from "eslint-plugin-react";
+          import importPlugin from "eslint-plugin-import";
           import unicorn from "eslint-plugin-unicorn";
-          export default [{ plugins: { n, unicorn }, rules: ${JSON.stringify({ ...rules, "unicorn/no-null": "error" })} }];`,
+          export default [{
+            plugins: { n, "@typescript-eslint": ts, react, import: importPlugin, unicorn },
+            settings: { "import/resolver": "webpack" },
+            rules: ${error(
+              "n/no-path-concat",
+              "n/no-new-require",
+              "n/no-process-exit",
+              "n/no-missing-import",
+              "@typescript-eslint/ban-types",
+              "react/rules-of-hooks",
+              "import/no-cycle",
+              "unicorn/no-null",
+            )},
+          }];`,
         "a.js": "",
       };
-      const oxlint = {
-        ...plugin("eslint-plugin-n", ["no-path-concat"]),
-        "package.json": dependencies("eslint-plugin-n"),
-        ".oxlintrc.json": JSON.stringify({ jsPlugins: ["eslint-plugin-n"], rules: { "n/no-path-concat": "error" } }),
-        "a.js": "",
-      };
-      const [text, json, fromPackage, withOxlint] = await Promise.all([
+      const one = { ...n, "package.json": dependencies("eslint-plugin-n"), "a.js": "" };
+      const flatConfig = (name: string) =>
+        `import n from ${JSON.stringify(name)}; export default [{ plugins: { n }, rules: ${error("n/no-path-concat")} }];`;
+      const [text, json, fromPackage, legacy, nested, otherPackage, oxlint] = await Promise.all([
         doctor(files),
         doctor(files, ["-f", "json"]),
         doctor(files, ["-f", "json", "--no-native-plugin-rules"]),
-        doctor(oxlint, ["-f", "json"]),
+        doctor(
+          { ...one, ".eslintrc.json": `{ "root": true, "plugins": ["n"], "rules": ${error("n/no-path-concat")} }` },
+          ["-f", "json"],
+        ),
+        doctor({ ...one, "sub/eslint.config.js": flatConfig("eslint-plugin-n"), "sub/a.js": "" }, ["-f", "json"]),
+        doctor(
+          {
+            ...one,
+            ...plugin("eslint-plugin-node", ["no-path-concat"]),
+            "eslint.config.js": flatConfig("eslint-plugin-node"),
+          },
+          ["-f", "json"],
+        ),
+        doctor(
+          { ...one, ".oxlintrc.json": `{ "jsPlugins": ["eslint-plugin-n"], "rules": ${error("n/no-path-concat")} }` },
+          ["-f", "json"],
+        ),
       ]);
-      const note = `2 "n" rules run in JavaScript from eslint-plugin-n: the built-in ones follow oxlint, so an ESLint config doesn't use them`;
+      const note = (count: string, from: string, follows: string, them: string) =>
+        `${count} in JavaScript from ${from}: the built-in ${follows} oxlint, so an ESLint config doesn't use ${them}`;
+      const notes = [
+        note(`1 "@typescript-eslint" rule runs`, "@typescript-eslint/eslint-plugin", "one follows", "it"),
+        note(`2 "n" rules run`, "eslint-plugin-n", "ones follow", "them"),
+      ];
       expect(text.stdout).toBe(`Using eslint.config.js (ESLint flat config)
 
     2 files to lint
 
     1 rule runs natively
-    3 rules run in JavaScript
-        eslint-plugin-n          2
-        eslint-plugin-unicorn    1
+    7 rules run in JavaScript
+        eslint-plugin-n                     3
+        @typescript-eslint/eslint-plugin    1
+        eslint-plugin-import                1
+        eslint-plugin-react                 1
+        eslint-plugin-unicorn               1
 
-Still needed:   eslint-plugin-n, eslint-plugin-unicorn (their rules run in JavaScript)
+Still needed:   eslint-plugin-n (its rules run in JavaScript)
 
-note: ${note}
+note: ${notes[0]}
+note: ${notes[1]}
 `);
       const report = JSON.parse(json.stdout);
       expect(report.rules.native).toEqual(["n/no-process-exit"]);
-      // The docs don't list `unicorn` as native with an ESLint config, so there is no note about it.
-      expect(report.notes).toEqual([note]);
-      // Here the user chose the package, and an oxlint config does use the built-in rule.
+      expect(report.notes).toEqual(notes);
+      // Here the user chose the package.
       expect(JSON.parse(fromPackage.stdout).notes).toEqual([]);
-      expect(JSON.parse(withOxlint.stdout).notes).toEqual([expect.stringContaining("but bun lint has it built in")]);
+      const single = note(`1 "n" rule runs`, "eslint-plugin-n", "one follows", "it");
+      expect(JSON.parse(legacy.stdout).notes).toEqual([single]);
+      // The config that turns the rule on is an ESLint config, though the working directory has none.
+      expect(JSON.parse(nested.stdout).config.kind).toBe("none");
+      expect(JSON.parse(nested.stdout).notes).toEqual([single]);
+      // No built-in rule runs for another package under the prefix, so a port isn't why this one doesn't.
+      expect(JSON.parse(otherPackage.stdout).rules.javascript).toEqual({ "eslint-plugin-node": ["n/no-path-concat"] });
+      expect(JSON.parse(otherPackage.stdout).notes).toEqual([]);
+      // An oxlint config does use the port, unless the config loads the package.
+      expect(JSON.parse(oxlint.stdout).notes).toEqual([expect.stringContaining("but bun lint has it built in")]);
       expect(text.exitCode).toBe(0);
     },
     timeout,

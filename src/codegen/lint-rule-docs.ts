@@ -175,7 +175,7 @@ export const isOxlintOnly = (rule: Rule) => !rule.modes.includes("eslint");
 
 /** On the page of a rule that `isOxlintOnly`. */
 export const OXLINT_ONLY =
-  "This rule follows oxlint, so `bun lint` doesn't use it with an ESLint config. If a plugin in that config has a rule with this name, the plugin's rule runs instead, in JavaScript.";
+  "This rule follows oxlint, so `bun lint` doesn't use it with an ESLint config. There, a rule with this name only runs if a plugin in the config has one, and it runs in JavaScript.";
 
 function configSection(rule: Rule, { toggle, needsOptions, defaults }: Config) {
   const block = (lines: string[]) => `\`\`\`toml bunfig.toml\n[lint.rules]\n${lines.join("\n")}\n\`\`\``;

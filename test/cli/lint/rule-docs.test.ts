@@ -129,8 +129,11 @@ describe("docs/lint/rules", () => {
     const used = rules.filter(rule => rule.scope === "node" && !isOxlintOnly(rule)).map(rule => rule.id);
     expect(used.length).toBeGreaterThan(0);
     for (const page of ["lint/plugins.mdx", "guides/lint/migrate-from-eslint.mdx"]) {
-      const named = readFileSync(join(docs, page), "utf8").matchAll(/`(n\/[^`]+)`/g);
+      const written = readFileSync(join(docs, page), "utf8");
+      const named = written.matchAll(/`(n\/[^`]+)`/g);
       expect([...new Set(Array.from(named, it => it[1]))].sort()).toEqual(used.sort());
+      // A count of the built-in `n` rules says nothing about which of them an ESLint config uses.
+      expect(written).not.toMatch(/\d+ rules of `n`/);
     }
   });
 

@@ -543,18 +543,17 @@ impl Registry {
         let mut names = prefixes.map(|it| rule_id(it, meta.name));
         let id = names.next().unwrap_or(own);
         Names {
-            modes: self.modes_of(&id),
+            modes: Modes {
+                native: self.find_by_any_name(&id).is_some(),
+                // A config can only name a built-in rule under a prefix that it needn't register, or whose package the
+                // built-in rules replace. `oxc` is neither.
+                eslint: self.find_preferring(&id, false).is_some_and(|it| {
+                    it.meta.plugin.is_always_available() || it.meta.plugin.follows().is_some()
+                }),
+                oxlint: self.find_preferring(&id, true).is_some(),
+            },
             aliases: names.collect(),
             id,
-        }
-    }
-
-    /// The kinds of config with which `id` is a built-in rule.
-    pub fn modes_of(&self, id: &[u8]) -> Modes {
-        Modes {
-            native: self.find_by_any_name(id).is_some(),
-            eslint: self.find_preferring(id, false).is_some(),
-            oxlint: self.find_preferring(id, true).is_some(),
         }
     }
 

@@ -390,8 +390,6 @@ pub(super) enum Found {
 
 /// What `Checker::property_type` found.
 #[derive(Copy, Clone)]
-// With `ty` first, it shares its place with the `Err` of `find_declared_property`. Otherwise reading it stalls.
-#[repr(C)]
 pub(super) struct FoundProperty<'p> {
     pub(super) ty: TypeId,
     pub(super) how: Found,

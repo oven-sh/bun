@@ -1946,13 +1946,6 @@ fn is_guarded(q: Query) -> bool {
 }
 
 impl Query {
-    /// FOR SPEED: a copy to pass to a function that isn't inlined. Passing the query itself passes its address, which
-    /// keeps it in memory on the fast path too, where its variant is then unknown and reading it back stalls.
-    #[inline(always)]
-    fn for_slow_path(self) -> Query {
-        std::hint::black_box(self)
-    }
-
     #[inline(always)]
     fn discriminant(&self) -> isize {
         match self {
@@ -4415,7 +4408,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn enter(&mut self, q: Query) -> bool {
         let class = self.class_in_progress(q);
         if !self.take_free_class(class) {
-            return self.enter_slowly(q.for_slow_path());
+            return self.enter_slowly(q);
         }
         self.stack.push(q);
         self.push_frame(class, 0);
@@ -6644,7 +6637,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn innermost_in_flight(&self, q: Query) -> Option<usize> {
         match self.in_progress[self.class_in_progress(q) as usize] {
             0 => None,
-            innermost => self.innermost_of_class(innermost, q.for_slow_path()),
+            innermost => self.innermost_of_class(innermost, q),
         }
     }
 
@@ -6672,7 +6665,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// the resolutions since, it would ask for `q` here, come back around to that resolution and report it as circular.
     #[inline(always)]
     fn is_resolving(&self, q: Query) -> bool {
-        self.may_be_in_flight(q) && self.is_resolving_slowly(q.for_slow_path())
+        self.may_be_in_flight(q) && self.is_resolving_slowly(q)
     }
 
     fn is_resolving_slowly(&self, q: Query) -> bool {
@@ -6725,7 +6718,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn note_stored_by_nested_visit(&mut self, q: Query) {
         let innermost_of_class = self.in_progress[self.class_in_progress(q) as usize];
         if innermost_of_class != 0 {
-            self.mark_stored_by_nested_visit(q.for_slow_path(), innermost_of_class);
+            self.mark_stored_by_nested_visit(q, innermost_of_class);
         }
     }
 
@@ -7508,7 +7501,7 @@ impl<'p, 's> Checker<'p, 's> {
         debug_assert!(self.stack.last() == Some(&q));
         match self.leave_plain_frame() {
             Some(stored) => Ok(stored),
-            None => self.leave_slowly(q.for_slow_path()),
+            None => self.leave_slowly(q),
         }
     }
 
@@ -8299,7 +8292,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         cold_path();
-        self.provisional_hit(q.for_slow_path())
+        self.provisional_hit(q)
     }
 
     #[inline(never)]

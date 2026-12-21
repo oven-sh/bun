@@ -601,8 +601,7 @@ impl<'s> Symbols<'s> {
 
     /// Converts the binder's symbols. Each list is allocated at its exact final size, with space for the symbol that
     /// the merge adds for each `import * as ns`. Without that space the merge, which is single-threaded, would have to
-    /// copy the lists. A long list also gets space for the clones of the symbols that other files are merged into, which
-    /// isn't touched until then.
+    /// copy the lists.
     fn of(symbols: &[GrowingSymbol], arena: &'s Arena) -> Symbols<'s> {
         let is_plain = |it: &GrowingSymbol| {
             it.exports.is_none()
@@ -623,13 +622,9 @@ impl<'s> Symbols<'s> {
             rest: ArenaVec::new_in(arena),
             many: ArenaVec::new_in(arena),
         };
-        let clones = match symbols.len() {
-            ..4096 => 0,
-            count => count / 32,
-        };
-        all.list.reserve_exact(symbols.len() + namespaces + clones);
-        crate::util::prefault(&mut all.list.spare_capacity_mut()[..symbols.len()]);
-        (all.rest).reserve_exact(symbols.len() - plain + namespaces + clones);
+        all.list.reserve_exact(symbols.len() + namespaces);
+        crate::util::prefault(all.list.spare_capacity_mut());
+        all.rest.reserve_exact(symbols.len() - plain + namespaces);
         all.many.reserve_exact(many);
         for symbol in symbols {
             all.push(symbol.get(), arena);

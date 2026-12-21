@@ -602,14 +602,13 @@ pub fn use_pool_for_lowering(name: &'static str) {
     make_pool(&LOWERING_POOL, name, LOWERING_STACK_SIZE);
 }
 
-const THREADS_AT_FIRST: usize = 10;
-
 /// For a process that ends after one request, and whose number of threads nobody chose. Each thread that joins touches
 /// megabytes of its own, and a short run ends no sooner for it. So the pool gets the others while the first stay busy.
 /// `now`: the first are there when the configuration has been read.
 pub fn start_threads_gradually(now: bool) {
+    const AT_FIRST: usize = 10;
     let pool = region_pool();
-    let allowed = THREADS_AT_FIRST.min(pool.max_threads());
+    let allowed = AT_FIRST.min(pool.max_threads());
     if !now && allowed == pool.max_threads() {
         return;
     }
@@ -630,23 +629,6 @@ pub fn start_threads_gradually(now: bool) {
         });
     if starter.is_err() {
         pool.allow_threads(usize::MAX);
-    }
-}
-
-/// Call after `start_threads_gradually` for each file that's read. `total` is the sum of their `bytes`. A run with much
-/// source text isn't short, so it doesn't wait for its threads. The bundled libs don't count: even the shortest run reads
-/// megabytes of them.
-pub(crate) fn start_threads_for(bytes: usize, total: &AtomicUsize) {
-    const BYTES_FOR_ONE_MORE: usize = 16 << 10;
-    let pool = region_pool();
-    if pool.allowed_threads() == pool.max_threads() {
-        return;
-    }
-    let total = total.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    // Every thread costs the same, and the nth saves about 1/n² of the work's time.
-    let wanted = THREADS_AT_FIRST + (total / BYTES_FOR_ONE_MORE).isqrt();
-    if wanted > pool.allowed_threads() {
-        pool.allow_threads(wanted);
     }
 }
 
@@ -1258,10 +1240,6 @@ impl<'a> Region<'a> {
     }
 
     fn work_off(&self) {
-        #[cfg(target_os = "linux")]
-        if is_pool_thread() {
-            bun_threading::spread::join();
-        }
         let _lent = self.caches.lend();
         while self.works_on_next_run() {}
     }
@@ -2602,10 +2580,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         0 => usize::from(bun_core::get_thread_count()),
         n => n,
     };
-    let starts_gradually = provided.ends_the_process && request.threads == 0 && threads > 1;
-    if starts_gradually {
-        #[cfg(target_os = "linux")]
-        bun_threading::spread::enable();
+    if provided.ends_the_process && request.threads == 0 && threads > 1 {
         start_threads_gradually(true);
     }
     let cwd = host::from_native(request.cwd);
@@ -2615,7 +2590,6 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     let project = named.map_or_else(|| cwd.clone(), |it| host::from_argument(&cwd, it));
     let mut disk =
         host::Disk::with_already_read(threads, provided.already_read, &project).started_in(&cwd);
-    disk.read_while_threads_start = starts_gradually.then(AtomicUsize::default);
     disk.before_read = provided.before_read;
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;

@@ -1900,17 +1900,11 @@ pub mod node {
 
         /// Waits for another consumer, which holds the queue for a few hundred instructions.
         pub(super) fn pop_one(&self) -> Option<NonNull<Node>> {
-            let mut spins_left = 256;
             loop {
                 match self.try_acquire_consumer() {
                     Ok(mut consumer) => return consumer.pop().and_then(NonNull::new),
                     Err(ConsumerError::Empty) => return None,
-                    // It has lost its processor, maybe to this thread.
-                    Err(ConsumerError::Contended) if spins_left == 0 => std::thread::yield_now(),
-                    Err(ConsumerError::Contended) => {
-                        spins_left -= 1;
-                        core::hint::spin_loop();
-                    }
+                    Err(ConsumerError::Contended) => core::hint::spin_loop(),
                 }
             }
         }

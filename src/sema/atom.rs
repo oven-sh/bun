@@ -750,10 +750,6 @@ impl crate::table::Id for Atom {
 // would be compiled again in every crate that builds the vtable.
 pub trait Intern: Sync {
     fn intern(&self, text: &[u8]) -> Atom;
-    /// `intern`, for a caller that has a larger cache than `Recent` and hasn't found `text` in it.
-    fn intern_uncached(&self, text: &[u8]) -> Atom {
-        self.intern(text)
-    }
     /// Returns `text`'s atom if it has one, without interning. A single-file interner only finds
     /// texts that are in the file.
     fn find(&self, text: &[u8]) -> Option<Atom>;
@@ -771,9 +767,6 @@ pub trait Intern: Sync {
 impl Intern for Interner<'_> {
     fn intern(&self, text: &[u8]) -> Atom {
         Interner::intern(self, text)
-    }
-    fn intern_uncached(&self, text: &[u8]) -> Atom {
-        self.intern_shared(hash_of(text), text)
     }
     fn find(&self, text: &[u8]) -> Option<Atom> {
         self.lookup(text)

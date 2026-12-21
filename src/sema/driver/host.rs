@@ -479,8 +479,6 @@ impl Listing {
 pub struct Disk {
     pub threads: usize,
     pub(crate) fitted: Option<Arc<crate::FittedThreads>>,
-    /// `Some` after `start_threads_gradually`. See `start_threads_for`.
-    pub(crate) read_while_threads_start: Option<std::sync::atomic::AtomicUsize>,
     /// `Some` while several programs are read through it at the same time.
     pub(crate) shares: bun_threading::Guarded<Option<Arc<crate::Shares>>>,
     pub(crate) caches: crate::ThreadCaches,
@@ -788,21 +786,9 @@ impl Disk {
     }
 
     fn did_read(&self, bytes: usize) {
-        if let Some(total) = &self.read_while_threads_start {
-            crate::start_threads_for(bytes, total);
-        }
         match &self.fitted {
             Some(fitted) => fitted.did_read(bytes),
             None => crate::did_read_source(bytes),
-        }
-    }
-
-    /// The source files that a project's `include` finds are about to be read, so their threads can start now.
-    fn expect_to_read(&self, files: &[Vec<u8>]) {
-        const BYTES_PER_FILE: usize = 4 << 10;
-        if let Some(total) = &self.read_while_threads_start {
-            let sources = files.iter().filter_map(|it| ScriptKind::from_file_name(it));
-            crate::start_threads_for(sources.count() * BYTES_PER_FILE, total);
         }
     }
 
@@ -828,7 +814,6 @@ impl Disk {
         Disk {
             threads,
             fitted: None,
-            read_while_threads_start: None,
             shares: bun_threading::Guarded::new(None),
             in_memory: InMemory::by_directory(&already_read, case_sensitivity),
             already_read: match case_sensitivity {
@@ -1912,11 +1897,7 @@ impl Host for Disk {
             return (Vec::new(), Vec::new());
         }
         match self.directory(path) {
-            Directory::Listed(listing) => {
-                let entries = listing.sorted();
-                self.expect_to_read(&entries.0);
-                entries
-            }
+            Directory::Listed(listing) => listing.sorted(),
             _ => (Vec::new(), Vec::new()),
         }
     }

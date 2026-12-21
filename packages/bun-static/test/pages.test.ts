@@ -1,4 +1,6 @@
+import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
+import { closeSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { BUILT, groupsOf, Sets, UNUSED } from "../src/parts/groups";
@@ -24,6 +26,20 @@ async function build(source: string, map: string, ...flags: string[]) {
       exitCode: 0,
     });
   return await Bun.file(`${cwd}/kept/${map}`).text();
+}
+/** Tries what `open_watcher` of pages.h does. */
+function canWatchWrites() {
+  if (/^Seccomp:\s*[^0\s]/m.test(readFileSync("/proc/self/status", "latin1"))) return false;
+  const { syscall, ioctl } = dlopen("libc.so.6", {
+    syscall: { args: ["i64", "i64"], returns: "int" },
+    ioctl: { args: ["int", "u64", "ptr"], returns: "int" },
+  }).symbols;
+  const [SYS_userfaultfd, USER_MODE_ONLY] = [process.arch === "x64" ? 323 : 282, 1];
+  const [UFFDIO_API, UFFD_API, WP_ASYNC] = [0xc018aa3fn, 0xaan, 1n << 15n];
+  const fd = syscall(SYS_userfaultfd, USER_MODE_ONLY);
+  if (fd < 0) return false;
+  using _ = { [Symbol.dispose]: () => closeSync(fd) };
+  return !ioctl(fd, UFFDIO_API, BigUint64Array.of(UFFD_API, WP_ASYNC, 0n));
 }
 
 test("a profile keeps many runs apart, however many sets of them there are", () => {
@@ -110,6 +126,30 @@ for (const fd of readdirSync("/proc/self/fd"))
 console.log(Bun.spawnSync(["ls", "-l", "/proc/self/fd"]).stdout.includes("userfaultfd"));`,
       "data.map",
       ...(byPage ? ["--map-by-page"] : []),
+    );
+  });
+
+  test("are mapped one by one without a profile too", async () => {
+    using cwd = tempDir("bun-static-pages", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+import { rows } from "./rows.mjs";
+console.log(readFileSync("/proc/self/smaps", "latin1"), rows[process.argv.length].name);`,
+      "rows.mjs": `export const rows = Array.from({ length: 5000 }, (_, n) => ({ name: "row" + n }));`,
+    });
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "inference"];
+    expect(await run(cwd, ...command, "--sealed", "--map-by-page")).toMatchObject({ exitCode: 0 });
+    const { stdout, ...rest } = await run(cwd, "./main");
+    expect({ end: stdout.slice(-5), ...rest }).toEqual({ end: "row2\n", stderr: "", exitCode: 0 });
+
+    const { IMAGE, CODE, HEAP } = (await import("../src/runtime")).RUNTIME;
+    const mappings = Array.from(
+      stdout.matchAll(/^(\w+)-\w+ \S+ (\w+) .*\/main$[^]*?^VmFlags:(.*)/gm),
+      ([, from, offset, flags]) => ({ from: parseInt(from, 16), offset: parseInt(offset, 16), flags }),
+    ).sort((a, b) => a.offset - b.offset);
+    const ofImage = mappings.slice(mappings.findIndex(({ from }) => from === IMAGE));
+    const notes = expect.any(Number);
+    expect(ofImage.map(({ from, flags }) => [from, flags.includes(" uw")])).toEqual(
+      [IMAGE, CODE, notes, HEAP].map(from => [from, canWatchWrites()]),
     );
   });
 

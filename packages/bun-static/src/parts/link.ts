@@ -714,6 +714,7 @@ export class Linker {
         tours: +!!this.front.options.withTours,
         recorded_patterns,
         reads,
+        maps_by_page: +(this.#savesPages && !!options.mapByPage && !reads),
       },
       {
         data,

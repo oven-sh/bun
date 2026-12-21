@@ -53,16 +53,16 @@ static void map_sparsely(u64 from, u64 to, u64 code_per_read = 0) {
   else if (is_watched) advise_pages(from, to, MADV_NOHUGEPAGE);
   else if (paging.folio) cut(from, to, paging.folio, std::max<u64>(SEGMENT / 2, page));
 }
-static void plan_segments(void) {
-  dl_iterate_phdr([](dl_phdr_info* bun, size_t, void*) {
+static void plan_segments(B reads_by_page = true) {
+  dl_iterate_phdr([](dl_phdr_info* bun, size_t, void* reads_by_page) {
     for (auto& segment : std::span(bun->dlpi_phdr, bun->dlpi_phnum)) {
       u64 from = bun->dlpi_addr + segment.p_vaddr, to = from + segment.p_filesz;
       if (segment.p_type != PT_LOAD) continue;
-      if (segment.p_flags == PF_R) advise_pages(from, to, MADV_RANDOM);
+      if (segment.p_flags == PF_R && reads_by_page) advise_pages(from, to, MADV_RANDOM);
       if (to - from > 2 * SEGMENT) map_sparsely(from, to, segment.p_flags & PF_X ? SEGMENT : 0);
     }
     return 1;
-  }, nullptr);
+  }, (void*)(u64)reads_by_page);
 }
 // Before Bun has started up. "offset" is that of the image. What is done for a file that is not cached takes long, so ahead.h may do it later.
 static void plan_reads_of_bun(const char* path, u64 offset, B maps_by_page, B is_put_off) {
@@ -108,4 +108,12 @@ static void* map_askew(int fd, u64 offset, u64 size) {
   P room = (P)(size < HUGE_PAGE ? MAP_FAILED : mmap(0, size + HUGE_PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (room == MAP_FAILED) return mmap(0, size, PROT_READ, MAP_PRIVATE, fd, offset);
   return mmap(room + (offset + SEGMENT - (u64)room) % HUGE_PAGE, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset);
+}
+// For --map-by-page in a program that leaves its reads to the kernel.
+static void map_all_sparsely(void) {
+  plan_segments(false);
+  map_sparsely(IMAGE, IMAGE + program.data_size);
+  map_sparsely(CODE, CODE + program.code_size);
+  map_sparsely(HEAP, HEAP + program.heap_size);
+  map_sparsely((u64)notes, (u64)notes + program.notes_size + program.prebuilt_size);
 }

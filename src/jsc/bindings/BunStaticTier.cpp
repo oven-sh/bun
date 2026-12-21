@@ -341,6 +341,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     madvise((P)((HEAP + header.heap_size + MAX_SYSTEM_PAGE - 1) & -(u64)MAX_SYSTEM_PAGE), state.gap + 2 * HUGE_PAGE, MADV_NOHUGEPAGE);
     if (header.reads)
         plan_reads();
+    else if (header.maps_by_page && (paging.watcher = open_watcher()) >= 0)
+        map_all_sparsely();
     if (ahead.file)
         start_ahead(offset, argc == 2 && (!strcmp(argv[1], "--version") || (!strcmp(argv[1], "--help") && !paging.began_cold)));
     argumentCount = argc;

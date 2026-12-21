@@ -2,7 +2,7 @@
 
 const { joinOwned } = require("./interfaces");
 const { Fields, headersOf, nameOf, trimmed } = require("./headers");
-const { Source, Deferred, DONE: SETTLED } = require("./readable");
+const { Source, Deferred, DONE: SETTLED, react } = require("./readable");
 const { NATIVE_STREAM, DECODED_FROM } = require("./contents");
 const { NO_BODY, Body } = require("./body");
 const { receivedResponse, knownMethod } = require("./bodies");
@@ -767,7 +767,7 @@ class Exchange {
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
     const { source, link } = this;
-    // The signal can still fail the next read.
+    // For one job, the signal can still fail the next read.
     const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
     if (this.stage === DONE && source.accepts() && this.plan.signal?.aborted) return this.abort();
     try {
@@ -788,10 +788,13 @@ class Exchange {
     if (this.stage === DONE) {
       if (this.failure) return this.fail(this.failure.error, true);
       if (this.isCutShort && this.decoder?.isFinished === false) return this.fail(this.error("ECONNRESET"), true);
-      if (endsLater && !source.lock?.requests.length) return;
+      if (endsLater && !source.lock?.requests.length) return this.endSoon();
       return (this.decoder?.close(), source.close());
     }
     if (link?.missed) this.wake();
+  }
+  endSoon() {
+    react(SETTLED, () => this.deliver());
   }
   /** What one request's callback has approved is not for others. */
   get keepsAlive() {

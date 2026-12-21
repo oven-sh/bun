@@ -160,6 +160,18 @@ const CASES = {
           log(text.length, text.replaceAll("z", "").slice(0, 120));
         }
   },
+  async endOfBodyWithSignal() {
+    const url = `http://${host}:${await portOf(answering("text"))}`;
+    for (const waits of [false, true]) {
+      const controller = new AbortController();
+      const reader = (await fetch(url, { signal: controller.signal })).body.getReader();
+      const outcomes = [(await reader.read()).value.length];
+      if (waits) reader.closed.then(() => outcomes.push("closed"), nothing);
+      await new Promise(setImmediate);
+      controller.abort();
+      log(outcomes, await reader.read().catch(error => error.name));
+    }
+  },
   async inheritedNames() {
     Object.prototype.isHttp = Object.prototype.interned = 1;
     for (const module of [http, https]) {

@@ -301,7 +301,7 @@ impl ExecutionSequence {
         };
         self.deferred.with_taken(|deferred| {
             // An `onTestFailed` callback only runs if the test has failed by then.
-            next.is_some() || deferred.iter().map(|(when, _)| *when).min().is_some_and(|when| when != Deferred::OnTestFailed)
+            next.is_some() || deferred.iter().any(|(when, _)| *when != Deferred::OnTestFailed)
         })
     }
 

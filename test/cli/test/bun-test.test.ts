@@ -3819,11 +3819,12 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
   test.each([
     ["afterEach(() => left?.catch(() => {}));", "", "(pass) a", []],
     ["", "onTestFinished(() => void left.catch(() => {}));", "(pass) a", []],
+    ["aroundEach(async runTest => { await runTest(); left.catch(() => {}); });", "", "(pass) a", []],
     ["afterEach(() => {});", "onTestFinished(() => {});", "(fail) a", ["error: left", "error: the test failed"]],
   ])("is handled before onTestFailed() runs: %s %s", async (hook, inTest, result, errors) => {
     const { stderr, ...rest } = await runFiles({
       "a.test.ts": `
-        import { afterEach, onTestFailed, onTestFinished, test } from "vitest";
+        import { afterEach, aroundEach, onTestFailed, onTestFinished, test } from "vitest";
         let left: Promise<never>;
         ${hook}
         test("a", async () => {

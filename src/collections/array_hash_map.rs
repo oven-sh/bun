@@ -197,17 +197,6 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 }
 
-/// Extension surface dependents name as `bun_collections::ArrayHashMapExt` so
-/// they can spell the iterator type generically (`<M as ArrayHashMapExt>::Iterator`).
-pub trait ArrayHashMapExt {
-    type Key;
-    type Value;
-    type Iterator<'a>: Iterator<Item = Entry<'a, Self::Key, Self::Value>>
-    where
-        Self: 'a;
-    fn iterator(&mut self) -> Self::Iterator<'_>;
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // ArrayHashMap<K, V, C>
 // ──────────────────────────────────────────────────────────────────────────
@@ -1351,18 +1340,6 @@ impl<V: Default, C: ArrayHashContext<[u8]> + Default, A: MapAllocator> StringArr
         }
         let i = self.inner.push_entry(box_key::<A>(key), value, h);
         self.inner.gop_at(i, false)
-    }
-}
-
-impl<V, C, A: MapAllocator> ArrayHashMapExt for StringArrayHashMap<V, C, A> {
-    type Key = Box<[u8], A>;
-    type Value = V;
-    type Iterator<'a>
-        = Iter<'a, Box<[u8], A>, V>
-    where
-        Self: 'a;
-    fn iterator(&mut self) -> Iter<'_, Box<[u8], A>, V> {
-        self.inner.iterator()
     }
 }
 

@@ -87,6 +87,12 @@ enum BootMain {
     /// `bun bake`: `src/js/internal/bake.ts` serves the app in the working directory. There is no
     /// entry module.
     Bake,
+    /// `node --check`: the preloads run, and the file at `path` is parsed and not run. With `stdin`,
+    /// that text is parsed and `path` only names it.
+    NodeSyntaxCheck {
+        path: Box<[u8]>,
+        stdin: Option<Vec<u8>>,
+    },
 }
 
 impl RunCommand {
@@ -938,7 +944,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             }
         }
 
-        if crate::cli::run_compiled::is_requested(ctx) {
+        let runs_main = !matches!(main, BootMain::NodeSyntaxCheck { .. });
+        if runs_main && crate::cli::run_compiled::is_requested(ctx) {
             let BootMain::File { path, .. } = main else {
                 Output::err_generic(
                     "--aot does not apply to bun bake. It compiles a JavaScript or TypeScript file",
@@ -993,9 +1000,19 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             .set(bun_dns::Order::from_string_or_die(&ctx.runtime_options.dns_result_order) as u8);
         // `vm.main` is a BACKREF into these bytes and the runner never returns,
         // so the allocation is process-lifetime by construction.
+        let mut checks_syntax = false;
         let (entry, loader): (Option<&'static [u8]>, Option<Loader>) = match main {
             BootMain::File { path, loader } => (Some(Box::leak(path)), loader),
             BootMain::Bake => (None, None),
+            BootMain::NodeSyntaxCheck { path, stdin } => {
+                checks_syntax = true;
+                let path: &'static [u8] = Box::leak(path);
+                if let Some(text) = stdin {
+                    let source = bun_ast::Source::init_path_string_owned(path, text);
+                    let _ = vm.module_loader.eval_source.set(Box::new(source));
+                }
+                (Some(path), None)
+            }
         };
         // What `Run::start` passes to `vm.load_entry_point`; `mut` because the
         // cron-execution branch below may swap in a synthetic `cwd/[eval]` path
@@ -1081,6 +1098,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         // Only `bun bake` boots with no entry module.
         vm.main_entry_point.set(match entry {
             None => MainEntryPoint::Bake,
+            Some(_) if checks_syntax => MainEntryPoint::NodeSyntaxCheck,
             Some(entry)
                 if loader.unwrap_or_else(|| {
                     vm.transpiler.get().options.loader(paths::extension(entry))
@@ -2901,6 +2919,10 @@ impl RunCommand {
         // values. Explicit `--env-file` is still honored. #6338
         ctx.args.disable_default_env_files = true;
 
+        if ctx.runtime_options.node_syntax_check {
+            return Self::exec_node_syntax_check(ctx);
+        }
+
         // `node --interactive [-e code]`: same gate as AutoCommand — a script
         // positional wins, and `-p` currently bypasses the REPL (see mod.rs).
         if ctx.runtime_options.interactive
@@ -2924,19 +2946,7 @@ impl RunCommand {
             Self::exec_as_if_node_missing_script();
         }
 
-        // borrowck — `boot_and_handle_error` takes `&mut ctx`, so
-        // dupe the positional out before the call.
-        let filename: Box<[u8]> = ctx.positionals[0].clone();
-
-        let normalized: Box<[u8]> = if paths::is_absolute(&filename) {
-            filename
-        } else {
-            let mut cwd_buf = bun_paths::path_buffer_pool::get();
-            let cwd = crate::cli::getcwd_or_exe_dir(&mut cwd_buf);
-            let mut joined = Path::resolve(&[cwd, &filename]);
-            joined.copy_trailing_sep_from(&filename);
-            joined.as_bytes().into()
-        };
+        let normalized = Self::absolute_script_of_node(&ctx.positionals[0]);
 
         // This arm calls `Run::boot`
         // directly — NOT `boot_and_handle_error` — so it (a) does not call
@@ -2944,6 +2954,50 @@ impl RunCommand {
         // `Output.err(err, "Failed to run script \"...\"")` form.
         let basename: Box<[u8]> = paths::basename(&normalized).to_vec().into_boxed_slice();
         if let Err(err) = Self::boot(ctx, normalized, None) {
+            Self::exec_as_if_node_boot_failed(ctx, &basename, err);
+        }
+        Ok(())
+    }
+
+    /// The path `node` runs for the argument `filename`.
+    fn absolute_script_of_node(filename: &[u8]) -> Box<[u8]> {
+        if paths::is_absolute(filename) {
+            return filename.into();
+        }
+        let mut cwd_buf = bun_paths::path_buffer_pool::get();
+        let cwd = crate::cli::getcwd_or_exe_dir(&mut cwd_buf);
+        let mut joined = Path::resolve(&[cwd, filename]);
+        joined.copy_trailing_sep_from(filename);
+        joined.as_bytes().into()
+    }
+
+    /// `node --check [file]`: the first argument is the file, and the standard input is read if there is none, or `-`.
+    #[cold]
+    #[inline(never)]
+    fn exec_node_syntax_check(ctx: &mut ContextData) -> crate::Result<()> {
+        let file = (ctx.positionals.first()).filter(|it| !it.is_empty() && &it[..] != b"-");
+        let main = match file {
+            Some(file) => BootMain::NodeSyntaxCheck {
+                path: Self::absolute_script_of_node(file),
+                stdin: None,
+            },
+            None => {
+                let mut text: Vec<u8> = Vec::new();
+                if let Err(err) = bun_sys::File::borrow(&Fd::stdin()).read_to_end_into(&mut text) {
+                    Output::err(err, "Cannot read the standard input", ());
+                    Global::exit(1);
+                }
+                BootMain::NodeSyntaxCheck {
+                    path: synthetic_entry_point(b"[stdin]"),
+                    stdin: Some(text),
+                }
+            }
+        };
+        let basename: Box<[u8]> = match file {
+            Some(file) => paths::basename(file).into(),
+            None => Box::from(&b"-"[..]),
+        };
+        if let Err(err) = Self::boot_main(ctx, main) {
             Self::exec_as_if_node_boot_failed(ctx, &basename, err);
         }
         Ok(())

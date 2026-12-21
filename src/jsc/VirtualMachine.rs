@@ -170,6 +170,8 @@ pub enum MainEntryPoint {
     /// `bun bake`: `src/js/internal/bake.ts` serves the app in the working directory. There is no
     /// entry module, so `main` is `None`.
     Bake,
+    /// `node --check`: `main` is parsed, or `module_loader.eval_source` in its place, and nothing of it runs.
+    NodeSyntaxCheck,
 }
 
 /// The built-in module that `Bun__loadBuiltinEntryPoint` runs. Mirrors
@@ -2482,6 +2484,8 @@ pub struct RuntimeHooks {
     /// Starts the `--preload` scripts. The promise covers them and `then`.
     pub load_preloads:
         fn(vm: &VirtualMachine, then: AfterPreloads) -> crate::CrateResult<&JSInternalPromise>,
+    /// What is loaded as [`MainEntryPoint::NodeSyntaxCheck`]. The promise rejects with the syntax error.
+    pub check_main_syntax: fn(vm: &VirtualMachine) -> crate::CrateResult<&JSInternalPromise>,
     /// `ensureDebugger(block_until_connected)` — no-op when no debugger.
     pub ensure_debugger: fn(vm: &VirtualMachine, block_until_connected: bool),
     /// `eventLoop().autoTick()` — needs `Timer::All` for the timeout calc.
@@ -3210,6 +3214,11 @@ impl VirtualMachine {
             }
             MainEntryPoint::Html => Some(BuiltinEntryPoint::Html),
             MainEntryPoint::Bake => Some(BuiltinEntryPoint::Bake),
+            MainEntryPoint::NodeSyntaxCheck => {
+                let checked = (runtime_hooks().check_main_syntax)(self)?;
+                self.set_pending_internal_promise(Some(checked));
+                return Ok(checked);
+            }
         };
         let global = self.global();
         let promise = if let Some(builtin) = builtin {

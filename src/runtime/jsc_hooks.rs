@@ -502,6 +502,16 @@ fn load_preloads(
     bun_removable_features::call_removable!(FileResolution, Abort, begin_preloads, vm, then)
 }
 
+fn check_main_syntax(vm: &VirtualMachine) -> bun_jsc::CrateResult<&JSInternalPromise> {
+    // Only `node` has this `--check`, and an executable whose trimming removed the tools is never `node`.
+    bun_removable_features::call_removable!(
+        Tools,
+        Abort,
+        crate::cli::node_syntax_check::check_main,
+        vm
+    )
+}
+
 #[inline(never)]
 fn begin_preloads(
     vm: &VirtualMachine,
@@ -1244,6 +1254,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     init_runtime_state,
     deinit_runtime_state,
     load_preloads,
+    check_main_syntax,
     ensure_debugger,
     auto_tick,
     auto_tick_active,
@@ -3529,15 +3540,20 @@ pub(crate) extern "C" fn Bun__isESModuleByExtensionOrPackageType(
 ) -> bool {
     let path = path.to_utf8();
     let path = Fs::Path::init(path.slice());
-    // Only the code of `bun test` comes here.
+    module_type_at(global.bun_vm(), &path) == ModuleType::Esm
+}
+
+/// [`module_type_of`] the file at `path`, with the package.json that applies to it.
+pub(crate) fn module_type_at(jsc_vm: &VirtualMachine, path: &Fs::Path<'_>) -> ModuleType {
+    // Only the code of `bun test` and of `node --check` comes here.
     let package_json = bun_removable_features::call_removable!(
         FileResolution,
         ReturnDefault,
         package_json_of,
-        global.bun_vm(),
-        &path,
+        jsc_vm,
+        path,
     );
-    module_type_of(&path, package_json) == ModuleType::Esm
+    module_type_of(path, package_json)
 }
 
 thread_local! {

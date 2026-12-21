@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "fs";
 import { join } from "path";
 import { bunEnv, bunExe, fakeNodeRun, isMacOS, isWindows, tempDir } from "../../harness";
 
@@ -172,3 +173,177 @@ test.concurrent.each(["--tls-keylog", "--network-family-autoselection-attempt-ti
     }
   },
 );
+
+// https://github.com/oven-sh/bun/issues/51490
+describe("node --check", () => {
+  // A file that ran has written `ran.txt` in the working directory.
+  const ranCjs = `require("fs").writeFileSync("ran.txt", "ran");`;
+  const ranEsm = `import { writeFileSync } from "node:fs";\nwriteFileSync("ran.txt", "ran");`;
+  const files = {
+    "ran.js": `${ranCjs}\nconsole.log("the file ran");\n`,
+    "build.js": `${ranCjs}\n`,
+    "browser.js": `${ranCjs}\ndocument.title = "x";\n`,
+    "missing-import.mjs": `${ranEsm}\nimport "./nope.mjs";\nawait 1;\n`,
+    "return.cjs": `#!/usr/bin/env node\n${ranCjs}\nreturn new.target;\n`,
+    "detected.js": `${ranEsm}\nawait 1;\n`,
+    "module/package.json": `{ "type": "module" }`,
+    "module/await.js": `${ranEsm}\nawait 1;\n`,
+    "attribute.mjs": `${ranEsm}\nimport data from "./module/package.json" with { type: "" };\n`,
+    "view.jsx": `${ranEsm}\nexport default <div />;\n`,
+    "typed.ts": `import { write } from "./macro.ts" with { type: "macro" };\nenum E { A }\nconst written: string = write();\n`,
+    "macro.ts": `${ranEsm}\nexport function write() { writeFileSync("ran.txt", "ran"); return "written"; }\n`,
+    "page.html": `<script>${ranCjs}</script>\n`,
+    "preload.js": `console.log("the preload ran");\n`,
+    "limit.js": `console.log(Error.stackTraceLimit);\n`,
+    "rejects.mjs": `await Promise.reject(new Error("the preload failed"));\n`,
+    "settles-late.mjs": `await new Promise(resolve => process.once("beforeExit", resolve));\n`,
+    "unclosed.js": `console.log("unclosed"\n`,
+    "brace.js": `var a = 1;\n}\n\n\n\n\nvar b = 2;\n`,
+    "brace-last.js": `var a = 1;\n}\n`,
+    "brace-after-return.js": `if (a) return;\n}\nvar b;\n`,
+    "comment.cjs": `var a = 1;\n/* abc\n`,
+    "hashbang.js": `#!/usr/bin/env node\nvar a = 1;\nvar b = ;\n`,
+    "late.mjs": `var a = 1;\nvar b = 2;\nvar c = ;\n`,
+    "closes-the-wrapper.js": `});(function(){\n`,
+    "regex.js": `var a = 1;\nvar r = /(/;\n`,
+    "with.js": `"use strict";\nvar a;\nwith (a) {}\n`,
+    "label.js": `var b;\na: a: ;\n`,
+    "return.mjs": `var a;\nreturn 1;\n`,
+    "module/return.js": `var a;\nreturn 1;\n`,
+    "await.cjs": `var a;\nawait 1;\n`,
+    "jsx.js": `var a;\nvar b = <div />;\n`,
+    "typed-wrong.ts": `const x: number = 1;\nconst y: = 2;\n`,
+    "package.json": `{ "scripts": { "syntax": "node --check ran.js" } }`,
+  };
+
+  async function node(args: string[], options: { stdin?: string; env?: Record<string, string> } = {}) {
+    using dir = tempDir("node-check", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      argv0: "node",
+      cwd: String(dir),
+      env: { ...bunEnv, ...options.env },
+      stdin: options.stdin === undefined ? "ignore" : Buffer.from(options.stdin),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // The position of an error is `<file>:<line>`, with any directory before it.
+    const errorAt = stderr.match(/([^\s/\\:]+:\d+)(?::\d+)?\s*$/m)?.[1];
+    return { stdout, stderr, exitCode, errorAt, ran: existsSync(join(String(dir), "ran.txt")) };
+  }
+  const parsed = { stdout: "", stderr: "", exitCode: 0, errorAt: undefined, ran: false };
+
+  test.concurrent.each([
+    [["--check", "ran.js"]],
+    [["-c", "ran.js"]],
+    [["--check", "browser.js"]],
+    [["--check", "missing-import.mjs"]],
+    [["--check", "return.cjs"]],
+    [["--check", "detected.js"]],
+    [["--check", "module/await.js"]],
+    [["--check", "attribute.mjs"]],
+    [["--check", "view.jsx"]],
+    // Bun runs TypeScript as `node`. A macro is not run.
+    [["--check", "typed.ts"]],
+    // The file that `node build` runs.
+    [["--check", "build"]],
+    [["--check", "ran.js", "unclosed.js"]],
+    [["--check", "--", "ran.js"]],
+    [["-i", "--check", "ran.js"]],
+    [["--smol", "-c", "ran.js"]],
+    [["--hot", "--check", "ran.js"]],
+    [["--import", "./settles-late.mjs", "--check", "ran.js"]],
+  ])("parses and does not run: node %j", async args => {
+    expect(await node(args)).toEqual(parsed);
+  });
+
+  // The lines are those of Node.js. The messages are not.
+  test.concurrent.each([
+    [["--check", "unclosed.js"], "unclosed.js:1"],
+    [["--check", "brace.js"], "brace.js:2"],
+    [["--check", "brace-last.js"], "brace-last.js:2"],
+    [["--check", "brace-after-return.js"], "brace-after-return.js:2"],
+    [["--check", "comment.cjs"], "comment.cjs:2"],
+    [["--check", "hashbang.js"], "hashbang.js:3"],
+    [["--check", "late.mjs"], "late.mjs:3"],
+    [["--check", "closes-the-wrapper.js"], "closes-the-wrapper.js:1"],
+    // Only the engine rejects these three.
+    [["-c", "regex.js"], "regex.js:2"],
+    [["--check", "with.js"], "with.js:3"],
+    [["--check", "label.js"], "label.js:2"],
+    [["--check", "return.mjs"], "return.mjs:2"],
+    [["--check", "module/return.js"], "return.js:2"],
+    [["--check", "await.cjs"], "await.cjs:2"],
+    // To `node`, a `.js` file has no JSX, and a page is not served.
+    [["--check", "jsx.js"], "jsx.js:2"],
+    [["--check", "page.html"], "page.html:1"],
+    [["--check", "typed-wrong.ts"], "typed-wrong.ts:2"],
+    [["--import", "./settles-late.mjs", "--check", "unclosed.js"], "unclosed.js:1"],
+  ])("reports the syntax error of: node %j", async (args, errorAt) => {
+    const { stderr, ...rest } = await node(args);
+    expect(rest).toEqual({ stdout: "", exitCode: 1, errorAt, ran: false });
+  });
+
+  test.concurrent("a file that does not exist is an error", async () => {
+    const { stderr, errorAt, ...rest } = await node(["--check", "missing.js"]);
+    expect(stderr).toContain("missing.js");
+    expect(rest).toEqual({ stdout: "", exitCode: 1, ran: false });
+  });
+
+  test.concurrent("runs the preloads, and not the file", async () => {
+    expect(await node(["-r", "./preload.js", "--check", "ran.js"])).toEqual({ ...parsed, stdout: "the preload ran\n" });
+    const limit = ["--stack-trace-limit=3", "-r", "./limit.js", "--check", "ran.js"];
+    expect(await node(limit)).toEqual({ ...parsed, stdout: "3\n" });
+    const { stderr, errorAt, ...rest } = await node(["--import", "./rejects.mjs", "--check", "ran.js"]);
+    expect(stderr).toContain("the preload failed");
+    expect(rest).toEqual({ stdout: "", exitCode: 1, ran: false });
+  });
+
+  test.concurrent.each([[[]], [["-"]], [[""]]])("parses the standard input: node --check %j", async file => {
+    expect(await node(["--check", ...file], { stdin: `${ranCjs}\nreturn;\n` })).toEqual(parsed);
+    expect(await node(["--check", ...file], { stdin: `${ranEsm}\nawait 1;\n` })).toEqual(parsed);
+    expect(await node(["--check", ...file], { stdin: "" })).toEqual(parsed);
+    const { stderr, ...rest } = await node(["--check", ...file], { stdin: `var a;\nvar b = ;\n` });
+    expect(rest).toEqual({ stdout: "", exitCode: 1, errorAt: "[stdin]:2", ran: false });
+  });
+
+  test.concurrent.each([
+    [["--check", "-e", "1"], "either --check or --eval can be used, not both"],
+    [["--check", "-p", "1"], "either --check or --eval can be used, not both"],
+    [["--check", "--watch", "ran.js"], "either --watch or --check can be used, not both"],
+    [["--check", "--test", "ran.js"], "either --test or --check can be used, not both"],
+  ])("node %j is an error", async (args, message) => {
+    const { errorAt, ...rest } = await node(args);
+    expect(rest).toEqual({ stdout: "", stderr: `node: ${message}\n`, exitCode: 9, ran: false });
+  });
+
+  test.concurrent("an argument of the script is not an option of node", async () => {
+    expect(await node(["ran.js", "--check"])).toEqual({ ...parsed, stdout: "the file ran\n", ran: true });
+  });
+
+  // There it is the `--check` of `bun`, which `node` does not have.
+  test.concurrent("--check in BUN_OPTIONS does not stop node from running the file", async () => {
+    const runs = { ...parsed, stdout: "the file ran\n", ran: true };
+    expect(await node(["ran.js"], { env: { BUN_OPTIONS: "--check" } })).toEqual(runs);
+    expect(await node(["ran.js"], { env: { BUN_OPTIONS: "-c" } })).toEqual(runs);
+    expect(await node(["-r", "./preload.js", "--check", "ran.js"], { env: { BUN_OPTIONS: "--smol" } })).toEqual({
+      ...parsed,
+      stdout: "the preload ran\n",
+    });
+  });
+
+  test.concurrent("bun --bun run of a script that calls node --check", async () => {
+    using dir = tempDir("node-check-script", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--bun", "run", "--silent", "syntax"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const ran = existsSync(join(String(dir), "ran.txt"));
+    expect({ stdout, stderr, exitCode, ran }).toEqual({ stdout: "", stderr: "", exitCode: 0, ran: false });
+  });
+});

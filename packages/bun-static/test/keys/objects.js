@@ -135,4 +135,22 @@ for (let round = 0; round < 30; round++) {
     step("above", () => [found, ...seen]);
   }
 }
+
+// An object keeps a copy of a key that is cut from a large text, and a deleted key leaves its place in the index.
+for (const padding of ["x", "雪"]) {
+  const long = [30, 100, 250, 300].flatMap(length => [..."abcd"].map(last => last.padStart(length, "k")));
+  const names = [...long, "7", "-1", "4294967294", "toString", "length", "lastIndex", "stack", "message"];
+  const whole = names.join(",") + ",".padEnd(200_000, padding);
+  const slices = names.map(name => whole.slice(whole.indexOf(name), whole.indexOf(name) + name.length));
+  const parent = Object.fromEntries(slices.filter(() => random(2)).map(key => [key, "inherited"]));
+  const others = [() => {}, new Uint8Array(8)].map(o => Object.assign(o, { [slices[0]]: 1, [slices[5]]: 2 }));
+  const heirs = [null, parent, [1], new Proxy(parent, {}), ...others].map(proto => Object.create(proto));
+  for (const o of [{}, /pattern/, new Error("text"), new Proxy({}, {}), ...heirs])
+    for (let round = 0; round < 60; round++) {
+      const key = pick(slices.slice(0, -3));
+      if (random(2)) delete o[key];
+      if (random(4)) Reflect.set(o, key, round);
+      step("slices", () => slices.map(key => [key in o, Object.hasOwn(o, key), respell(key) in o, typeof o[key]]));
+    }
+}
 report();

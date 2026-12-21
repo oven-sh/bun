@@ -1198,9 +1198,16 @@ SHORTCUT(normalize) {
   NEED(form == "NFC" || ((form == "NFD" || form == "NFKC" || form == "NFKD") && is_ascii(CHARS(self), LEN(self))));
   return self;
 }
-template<Home, Home> OUTLINE V split_by_pattern(SIX);
+// Whether its pieces might not fit. With "is_tight", the list of them is 0 if they do not.
+INLINE B is_tight_split(V s) { return UNLIKELY(LEN(s) > 1 << 20) && (lacks_pages_for(64ul * LEN(s)) || STRESSING); }
+RARE B has_room_for_piece(V list) { return LEN(list) < 1 << 16 || (!is_nearly_full() && (LEN(list) < EXTRA(list) >> 2 || has_room(16ul * LEN(list)))); }
+template<B is_tight> INLINE V with_piece(V list, V piece) {
+  if (is_tight && UNLIKELY(!(u16)LEN(list) || LEN(list) == EXTRA(list) >> 2) && !has_room_for_piece(list)) return 0;
+  return part_push(list, piece), list;
+}
+#define ADD_PIECE(piece) if (!with_piece<is_tight>(out, piece) && is_tight) return 0
 // The separator is one character of Latin-1.
-template<Home inner, B wide> INLINE void split_at_unit(V out, V s, V separator) {
+template<Home inner, B wide, B is_tight> INLINE V split_at_unit(V out, V s, V separator) {
   constexpr u64 STEP = 16 >> wide, BITS = HIT_BITS << wide;
   i64 from = 0, length = LEN(s);
   u8 unit = *DATA(separator);
@@ -1209,10 +1216,11 @@ template<Home inner, B wide> INLINE void split_at_unit(V out, V s, V separator) 
     Chunk same = wide ? (Chunk)(*(WideChunk*)(DATA(s) + 2 * at) == (u16)unit) : (Chunk)(CHUNK(DATA(s) + at) == unit);
     for (u64 hits = hits_of(same & first_bytes(i64_min(length - at, STEP) << wide)) & ~0ul / ((1 << BITS) - 1); hits; hits &= hits - 1) {
       i64 to = at + __builtin_ctzl(hits) / BITS;
-      part_push(out, (inner == IN_HEAP ? P_V(ready_slice<wide>(V_P(s), from, to - from)) : 0) ?: slice_of<inner>(s, from, to)), from = to + 1;
+      ADD_PIECE((inner == IN_HEAP ? P_V(ready_slice<wide>(V_P(s), from, to - from)) : 0) ?: slice_of<inner>(s, from, to));
+      from = to + 1;
     }
   }
-  part_push(out, slice_of<inner>(s, from, length));
+  return with_piece<is_tight>(out, slice_of<inner>(s, from, length));
 }
 // Adds each unit of a text to a list, or with "keeps_pairs" each code point.
 OUTLINE V add_characters(V list, V s, B keeps_pairs) {
@@ -1228,17 +1236,25 @@ OUTLINE V add_characters(V list, V s, B keeps_pairs) {
   for (u64 n = 0; n < length; n++) UNTYPED(V, to + 8 * n) = (u32)IMAGE + 20u * units[n];
   return LEN(list) += length, list;
 }
-MAKER(split) {
-  if (!is_text(a)) TAIL split_by_pattern<home, inner>(f, self, a, b, c, d);
-  NEED(is_text(self) && (LEN(a) ? is_position(b) : !b && LEN(self) < HUGE_TEXT));
-  if (!LEN(a)) return add_characters(new_list<home>(LEN(self)), self, false);
+template<Home home, Home inner, B is_tight> INLINE V pieces_by_text(V self, V a, V b) {
   flatten(self);
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
-  if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true>(out, self, a) : split_at_unit<inner, false>(out, self, a), out;
+  if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true, is_tight>(out, self, a) : split_at_unit<inner, false, is_tight>(out, self, a);
   i64 from = 0;
-  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : MAX_LENGTH; to >= 0 && LEN(out) < limit; from = to + LEN(a))
-    to = str_find_any(V_P(self), V_P(a), from), part_push(out, slice_of<inner>(self, from, to < 0 ? LEN(self) : to));
+  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : MAX_LENGTH; to >= 0 && LEN(out) < limit; from = to + LEN(a)) {
+    to = str_find_any(V_P(self), V_P(a), from);
+    ADD_PIECE(slice_of<inner>(self, from, to < 0 ? LEN(self) : to));
+  }
   return out;
+}
+OUTLINE V split_tightly(SIX);
+template<Home, Home> OUTLINE V split_by_pattern(SIX);
+MAKER(split) {
+  if (!is_text(a)) TAIL split_by_pattern<home, inner>(f, self, a, b, c, d);
+  NEED(is_text(self) && (LEN(a) ? is_position(b) : !b && LEN(self) < HUGE_TEXT && plainly_fits(LEN(self))));
+  if (!LEN(a)) return add_characters(new_list<home>(LEN(self)), self, false);
+  if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
+  return pieces_by_text<home, inner, false>(self, a, b);
 }
 
 // Of a string with the default encoding or "utf8", which has no lone surrogate. Otherwise -1.
@@ -1431,19 +1447,29 @@ MAKER(exec) {
   return execute<home, inner>(self, a, flags);
 }
 INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1); }
-template<Home home, Home inner> OUTLINE V split_by_pattern(SIX) {
-  NEED(is_text(self) && !b);
-  NEED_PATTERN(a, 0);
-  NEED(look(a, parts.split_symbol) == parts.regexp_split);
+template<Home home, Home inner, B is_tight> INLINE V pieces_by_pattern(V self, V a) {
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (!LEN(self) && search(a, self, 0, 0)) return out;
   i64 from = 0;
   for (i64 at = 0; (at ? search_on(a, self, at) : search(a, self, 0, 0)) && (at = state.re_registers[0]) < LEN(self);) {
     if (state.re_registers[1] == from && ++at) continue;
-    part_push(out, slice_of<inner>(self, from, at)), at = from = state.re_registers[1];
-    for (const i32* range = latest_match.registers; (range += 2) < latest_match.registers + 2 * latest_match.groups;) part_push(out, range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
+    ADD_PIECE(slice_of<inner>(self, from, at));
+    at = from = state.re_registers[1];
+    for (const i32* range = latest_match.registers; (range += 2) < latest_match.registers + 2 * latest_match.groups;) ADD_PIECE(range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
   }
-  return part_push(out, slice_of<inner>(self, from, LEN(self))), out;
+  return with_piece<is_tight>(out, slice_of<inner>(self, from, LEN(self)));
+}
+template<Home home, Home inner> OUTLINE V split_by_pattern(SIX) {
+  NEED(is_text(self) && !b);
+  NEED_PATTERN(a, 0);
+  NEED(look(a, parts.split_symbol) == parts.regexp_split);
+  if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
+  return pieces_by_pattern<home, inner, false>(self, a);
+}
+OUTLINE V split_tightly(SIX) {
+  V out = is_text(a) ? pieces_by_text<IN_HEAP, IN_HEAP, true>(self, a, b) : pieces_by_pattern<IN_HEAP, IN_HEAP, true>(self, a);
+  if (UNLIKELY(!out)) TAIL counted<too_long<V, V, V, V, V, V>>(f, self, a, b, c, d);
+  return out;
 }
 OUTLINE V all_matches(V re, V s) {
   if (FIELD(re, LAST_INDEX) = f64_V(0); !search(re, s, 0, 0)) return 1;

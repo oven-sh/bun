@@ -1064,6 +1064,7 @@ implement(String.prototype, {
       const text = plainText(separator);
       if (!s && !text) return out;
       if (s.length > 7 && limit === undefined) {
+        if (__inParts && s.length > HUGE / 8 && !text) needRoom(8 * s.length);
         $reserve(out, text ? $c_str_count(s, text) + 1 : s.length);
         from = $c_str_split(out, s, text);
       }

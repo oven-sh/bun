@@ -140,6 +140,15 @@ const cases = {
     ballast.fill(null);
     assert.equal(text.replace(/b/g, "xy").length + decodeURIComponent(text).length, 189 * MB);
   },
+  "splitting without room"() {
+    const text = Buffer.alloc(48 * MB, "abc, ").toString();
+    leave(32);
+    refuses(...["", ",", ", ", /,/, /(a)(b)/].map(separator => () => text.split(separator)));
+    refuses(() => Array.from({ length: 64 }, () => text.slice(0, MB / 2).split("")));
+    assert.equal(text.split(",", 1e5).length, 1e5);
+    ballast.fill(null);
+    assert.equal(text.split(",").join(), text);
+  },
   "long lengths of arrays"() {
     leave(128);
     const lists = [[], [1, 2]];

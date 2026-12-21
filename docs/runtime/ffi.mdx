@@ -452,7 +452,7 @@ The `read` function behaves similarly to `DataView`, but it's usually faster bec
 
 #### From JavaScript
 
-The number that `ptr()` returns doesn't keep the `TypedArray` alive. Bun keeps it alive until the function that called `ptr()` returns, or until an `async` function or a generator is suspended by `await` or `yield`. In a loop, that holds only for the `TypedArray` of the latest iteration.
+The number that `ptr()` returns doesn't keep the `TypedArray` alive. Bun keeps it alive until the function that called `ptr()` returns, or until an `async` function or a generator is suspended by `await` or `yield`. In a loop, or where the function calls itself in its `return`, that holds only for the latest `TypedArray`.
 
 Keep a reference to the `TypedArray` if native code uses the pointer for longer, or if a loop collects several pointers. This includes a callback that returns the pointer, as in `buffers.map(buffer => ptr(buffer))`: the callback has returned by the time you use the pointers, so use `buffers` again after the native call.
 

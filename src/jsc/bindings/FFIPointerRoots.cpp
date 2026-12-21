@@ -91,7 +91,7 @@ std::optional<FFIPointerRoots::Caller> FFIPointerRoots::callerOf(JSC::CallFrame*
     // same caller.
     for (size_t i = m_roots.size(); i-- && m_roots[i].caller.frame == m_roots.last().caller.frame;) {
         auto& caller = m_roots[i].caller;
-        if (caller.stubFrame == frame && caller.callSite == frame->returnPCForInspection())
+        if (caller.stubFrame == frame && caller.callSite == frame->returnPCForInspection() && isRunning(caller, frameOfPtr))
             return caller;
     }
     return callerByWalkingStack(frameOfPtr);
@@ -148,7 +148,8 @@ void FFIPointerRoots::add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr)
     for (size_t i = end; i-- && m_roots[i].caller.frame == caller->frame;) {
         auto& other = m_roots[i].caller;
         if (other.callSite == caller->callSite && other.callSiteIndex == caller->callSiteIndex) {
-            m_roots[i].buffer = buffer;
+            // The caller too: this can be a later call of the function, from another place.
+            m_roots[i] = { buffer, *caller };
             return;
         }
     }

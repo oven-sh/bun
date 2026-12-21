@@ -1020,17 +1020,19 @@ it.concurrent("ptr() keeps its buffer alive until the function that called it re
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toBe("");
-  expect(stdout).toMatchInlineSnapshot(`
-    "local ab kept
-    temporary ab kept
-    twoInOneCall ab kept
-    callsOthers ab kept
-    tailCall ab kept
-    released in a loop: true
-    "
-  `);
-  expect(exitCode).toBe(0);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: [
+      "local ab kept",
+      "temporary ab kept",
+      "twoInOneCall ab kept",
+      "callsOthers ab kept",
+      "tailCall ab kept",
+      "released in a loop: true",
+      "",
+    ].join("\n"),
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 it("worker teardown drops queued threadsafe JSCallback invocations without crashing", async () => {

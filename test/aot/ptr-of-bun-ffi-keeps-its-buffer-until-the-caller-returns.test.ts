@@ -20,16 +20,19 @@ test.skipIf(unsupported)("ptr() of bun:ffi keeps its buffer until the caller ret
         bunEnv,
       ),
     );
-    const { stdout, exitCode } = await spawned([executable], folder, bunEnv);
-    expect(stdout).toMatchInlineSnapshot(`
-      "local ab kept
-      temporary ab kept
-      twoInOneCall ab kept
-      callsOthers ab kept
-      tailCall ab kept
-      released in a loop: true
-      "
-    `);
-    expect(exitCode).toBe(0);
+    const { stdout, stderr, exitCode } = await spawned([executable], folder, bunEnv);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: [
+        "local ab kept",
+        "temporary ab kept",
+        "twoInOneCall ab kept",
+        "callsOthers ab kept",
+        "tailCall ab kept",
+        "released in a loop: true",
+        "",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+    });
   }),
 );

@@ -512,7 +512,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.type_operator()
     }
 
-    /// `parseInferType`
+    /// `parseInferType`. Out of line, because every type that nests goes through `type_operator`.
+    #[inline(never)]
     fn infer_type(&mut self) -> TypeNodeId {
         let start = self.pos();
         self.next();

@@ -918,6 +918,47 @@ fn is_same_origin_url(a: &URL<'_>, b: &URL<'_>) -> bool {
         && a.get_port_auto() == b.get_port_auto()
 }
 
+/// The URL parser refuses a host name that isn't ASCII if the converted name is longer than 2,048 characters. One that
+/// it accepts has 24 KB of UTF-8 at most, unless it has characters that the conversion drops.
+const MAX_HOST_LENGTH_TO_CONVERT: usize = 32 * 1024;
+
+/// Refuses a `Location` whose host name would have to be converted and is too long.
+#[cold]
+fn check_redirect_host(location: &[u8], current_protocol: &[u8]) -> Result<(), Error> {
+    // The URL parser skips these.
+    let location: Vec<u8> = (location.iter().copied())
+        .filter(|byte| !matches!(byte, b'\t' | b'\r' | b'\n'))
+        .skip_while(|&byte| byte <= b' ')
+        .collect();
+    let scheme_length = (location.iter())
+        .take_while(|&&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        .count();
+    let (protocol, rest) = match location.split_at(scheme_length) {
+        (scheme @ [b'a'..=b'z' | b'A'..=b'Z', ..], [b':', rest @ ..]) => (scheme, rest),
+        _ => (current_protocol, &location[..]),
+    };
+    let slashes = (rest.iter())
+        .take_while(|&&byte| matches!(byte, b'/' | b'\\'))
+        .count();
+    if slashes < 2 && strings::eql_case_insensitive_ascii(protocol, current_protocol, true) {
+        return Ok(());
+    }
+    let authority = &rest[slashes..];
+    let end = strings::index_of_any(authority, b"/\\?#").unwrap_or(authority.len());
+    let host_and_port = strings::after_last_char(&authority[..end], b'@');
+    let host = strings::split_once_char(host_and_port, b':').map_or(host_and_port, |it| it.0);
+    let host = bun_url::PercentEncoding::decode_lenient_alloc(host);
+    if host.len() <= MAX_HOST_LENGTH_TO_CONVERT || host.is_ascii() {
+        Ok(())
+    } else if strings::eql_case_insensitive_ascii(protocol, b"http", true)
+        || strings::eql_case_insensitive_ascii(protocol, b"https", true)
+    {
+        Err(Error::RedirectURLInvalid)
+    } else {
+        Err(Error::UnsupportedRedirectProtocol)
+    }
+}
+
 /// RFC 9110 §9.3.6: any 2xx response to CONNECT switches to tunnel mode.
 #[inline]
 pub fn is_successful_connect_status(status_code: u32) -> bool {
@@ -4546,6 +4587,9 @@ impl<'a> HTTPClient<'a> {
                     && matches!(self.state.original_request_body, HTTPRequestBody::Stream(_))
                 {
                     return Err(crate::Error::RequestBodyNotReusable);
+                }
+                if location.len() > MAX_HOST_LENGTH_TO_CONVERT {
+                    check_redirect_host(location, self.url.get().display_protocol())?;
                 }
                 // https://fetch.spec.whatwg.org/#concept-response-location-url: the URL parser decides, with the current URL as its base.
                 let new_url = bun_url::join_without_fragment(

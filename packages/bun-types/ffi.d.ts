@@ -985,9 +985,13 @@ declare module "bun:ffi" {
   /**
    * Get the pointer backing a {@link TypedArray} or {@link ArrayBuffer}
    *
-   * Use this to pass a {@link TypedArray} or {@link ArrayBuffer} to a C
-   * function. For performance reasons, FFI does not convert typed arrays to C
-   * pointers automatically.
+   * A C function with a `ptr` argument also accepts the {@link TypedArray}
+   * itself, so a single call does not need this.
+   *
+   * The pointer is a number, so it does not keep the view alive. Bun keeps the
+   * view alive until the function that called `ptr()` returns, awaits or yields.
+   * In a loop, that holds only for the view of the latest iteration. Keep a
+   * reference to the view if native code uses the pointer for longer.
    *
    * @param view The typed array, `ArrayBuffer`, or `DataView` to get the pointer of
    * @param byteOffset Optional offset into the view, in bytes

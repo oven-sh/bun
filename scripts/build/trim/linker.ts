@@ -1,6 +1,7 @@
 import type { Place } from "./clusters.ts";
 import type { GraphReading, SectionGraph } from "./graph.ts";
 import type { NamedBytes } from "./icu-data.ts";
+import type { Constant } from "./packing.ts";
 import type { Partition } from "./partition.ts";
 import type { OutputPolicy } from "./ranges.ts";
 import type { FeatureModel } from "./types.ts";
@@ -56,6 +57,8 @@ export interface SectionOrder {
   unnamed: Map<string, Map<string, number>>;
   // ELF: see clusters.ts. `unnamed` is by object and section, with a space between them.
   clustered?: { names: (Place & { group: number; name: string })[]; unnamed: Map<string, Place> };
+  // ELF: by name. One without a name is there by object and section, until it gets one.
+  constants?: Map<string, Constant>;
 }
 
 export interface LinkerFormat extends OutputPolicy {

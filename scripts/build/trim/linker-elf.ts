@@ -23,6 +23,7 @@ import { withSimilarGroupsTogether } from "./group-order.ts";
 import { namedBytesOfElf } from "./icu-data.ts";
 import { createSectionOrder, findCompiledObjects, groupOfNode, writeTableIntoSection } from "./linker-common.ts";
 import type { Linker, LinkerFormat, SectionOrder } from "./linker.ts";
+import { withConstantsPacked } from "./packing.ts";
 import type { Partition } from "./partition.ts";
 import type { FeatureModel } from "./types.ts";
 
@@ -69,6 +70,7 @@ function orderOf(graph: SectionGraph, byRank: Partition, model: FeatureModel, co
   }
   const order = createSectionOrder(partition);
   order.clustered = { names: [], unnamed: new Map<string, Place>() };
+  order.constants = new Map();
   for (let node = 0; node < graph.count; node++) {
     const group = groupOf(node);
     const place = isMovable(graph.output[node]!) ? places.get(node) : undefined;
@@ -79,8 +81,18 @@ function orderOf(graph: SectionGraph, byRank: Partition, model: FeatureModel, co
       order.nodes.push(node);
     }
     if (place !== undefined) order.clustered.names.push(...names.map(name => ({ ...place, group, name })));
+    const [output, key] = [graph.output[node]!, `${graph.object[node]} ${graph.section[node]}`];
+    if (!isCode(output)) {
+      const constant = {
+        output,
+        set: partition.setOf[node]!,
+        size: graph.size[node]!,
+        alignment: graph.alignment[node]!,
+      };
+      for (const name of names.length > 0 ? names : [key]) order.constants.set(name, constant);
+    }
     if (names.length > 0) continue;
-    if (place !== undefined) order.clustered.unnamed.set(`${graph.object[node]} ${graph.section[node]}`, place);
+    if (place !== undefined) order.clustered.unnamed.set(key, place);
     const sections = order.unnamed.get(graph.object[node]!);
     if (sections === undefined) order.unnamed.set(graph.object[node]!, new Map([[graph.section[node]!, group]]));
     else sections.set(graph.section[node]!, group);
@@ -172,7 +184,7 @@ export function elf(linker: Linker): LinkerFormat {
         commandOrder,
         ...names.filter(name => !isListed(name)),
       ];
-      writeFileSync(orderFile, lines.join("\n") + "\n", "latin1");
+      writeFileSync(orderFile, withConstantsPacked(lines, order.constants ?? new Map()).join("\n") + "\n", "latin1");
       if (orderAt >= 0) return { last: [...commonFlags], replaced: new Map([[orderAt, orderFlag + orderFile]]) };
       return { last: [...commonFlags, orderFlag + orderFile, "-Wl,--no-warn-symbol-ordering"], replaced: new Map() };
     },
@@ -197,6 +209,8 @@ export function elf(linker: Linker): LinkerFormat {
           if (group !== noGroup) order.groups[group]!.names.push(name);
           const place = order.clustered?.unnamed.get(`${object} ${section}`);
           if (place !== undefined) order.clustered!.names.push({ ...place, group, name });
+          const constant = order.constants?.get(`${object} ${section}`);
+          if (constant !== undefined) order.constants!.set(name, constant);
         }
       }
       return copies;

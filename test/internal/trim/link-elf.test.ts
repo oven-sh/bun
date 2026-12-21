@@ -11,6 +11,7 @@ import { withSimilarGroupsTogether } from "../../../scripts/build/trim/group-ord
 import { classOfIcuItem } from "../../../scripts/build/trim/icu-data.ts";
 import { elfImage } from "../../../scripts/build/trim/linked-image.ts";
 import { namesOfClusters, unnamedSectionPrefix } from "../../../scripts/build/trim/linker-elf.ts";
+import { batchSize, withConstantsPacked } from "../../../scripts/build/trim/packing.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
 import { featureIndexLimit } from "../../../scripts/build/trim/types.ts";
 import { findHolders, parseRetained } from "../../../scripts/build/trim/why.ts";
@@ -499,6 +500,42 @@ describeLink("a trimmable link", () => {
     };
     expect(orderWith(false)).toEqual([0, 4, 1, 2, 3, 5]);
     expect(orderWith(true)).toEqual([0, 3, 4, 1, 2, 5]);
+  });
+
+  test("moves a constant only a little, and only within its set", () => {
+    const names = Array.from({ length: 4 * batchSize }, (_, index) => `${index}`);
+    const setOf = (name: string) => (Number(name) < 5 ? 0 : 1);
+    const constants = new Map(
+      names.map((name, index) => [
+        name,
+        { output: ".rodata", set: setOf(name), size: 5, alignment: index % 2 ? 16 : 1 },
+      ]),
+    );
+    constants.set("alias", constants.get("0")!);
+    const lines = withConstantsPacked(["late", ...names, "early", "alias", ...names.toReversed()], constants);
+    expect(lines.splice(0, 2)).toEqual(["late", "early"]);
+    expect(lines.splice(lines.indexOf("0") + 1, 1)).toEqual(["alias"]);
+    expect(lines).not.toEqual(names);
+    expect(lines.toSorted()).toEqual(names.toSorted());
+    expect(lines.map(setOf)).toEqual(names.map(setOf));
+    expect(lines.filter((name, index) => Math.abs(Number(name) - index) >= batchSize)).toEqual([]);
+  });
+
+  test("fills the padding between constants with others", async () => {
+    const names = ["wide0", "wide1", "wide2", "short0", "short1", "short2"];
+    const define = (name: string) =>
+      name.startsWith("wide")
+        ? `const char ${name}[10] __attribute__((aligned(16))) = "${name}.....";`
+        : `const char ${name}[6] __attribute__((aligned(1))) = "${name}";`;
+    using dir = tempDir("trim-elf", {
+      ...sources,
+      "main.c": `${start} ${names.map(define).join("\n")}
+        __attribute__((noinline)) int common(int x) { return ${names.map(name => `${name}[x]`).join(" + ")}; }
+        ${mainReturning("!common(argc)")}`,
+      "mine.txt": linesOfClusters([["common"]]).join("\n"),
+    });
+    await linked(String(dir), { linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"] });
+    expect(readFileSync(join(String(dir), "program"), "latin1").match(/wide\d\.{5}short\d/g)).toHaveLength(3);
   });
 
   test("puts the small constants of a cluster in front, with or without a name", async () => {

@@ -393,7 +393,7 @@ function bridge(roots, units, open) {
   const ISOLATED = 1;
   let [fullLimit, lastingWeight] = [ALLOWANCE, 0];
   /** Copies the edges among the static objects that only the bridge holds, and leaves their handles to those edges. */
-  function mirror(words, edges, linked) {
+  function mirror(words, edges, linked, keepsWrappers) {
     const [exposed, handles] = words;
     const addresses = 3 + exposed + handles;
     // The first is for all that static code holds itself.
@@ -408,14 +408,14 @@ function bridge(roots, units, open) {
       const isAnchored = n < exposed && address && binding.loosen(id);
       if (address === ISOLATED) continue;
       const isHeld = !address;
-      const o = n < exposed ? (hasRealms || !isHeld) && wrapperAt(id) : !isHeld && hostAt(id);
+      const o = n < exposed ? (keepsWrappers || !isHeld) && wrapperAt(id) : !isHeld && hostAt(id);
       if (!o) continue;
       const node = nodeAt(addresses + n);
       // A long chain of weak entries takes the collector quadratic time.
       const handler = !isHeld && n < exposed && node.length && binding.handlerOf(o);
       if (handler) ((handler.edges = node), linked.push(id));
       else if (!isHeld && node.length) edges.set(o, node);
-      if (hasRealms || isAnchored || n >= exposed) node.push(o);
+      if (keepsWrappers || isAnchored || n >= exposed) node.push(o);
     }
     (edges.set(edges, nodes[0]), nodes.fill(undefined));
     return 64 * words[addresses - 1];
@@ -441,11 +441,13 @@ function bridge(roots, units, open) {
   /** How many early ones in a row have freed little. */
   let misses = 0;
   /** In an open program, this also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
-  function collectBoth(atOnce) {
+  function collectBoth(atOnce, keepsKeys = false) {
     const [edges, linked] = [new WeakMap(), []];
     // A copy, since the original has a weight.
     const words = open && new Int32Array(request(Op.TRACE));
-    const visited = (open ? mirror(words, edges, linked) : 0) + collect(true, edges, !atOnce);
+    const visited = (open ? mirror(words, edges, linked, hasRealms || keepsKeys) : 0) + collect(true, edges, !atOnce);
+    // They may be weak keys, so they stay for the rest of the turn.
+    for (let n = 0; keepsKeys && n < words[0]; n++) wrapperAt(words[2 + n]);
     const loose = open ? endTrace(words) : 0;
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
     request(Op.SWEEP, atOnce);
@@ -500,7 +502,7 @@ function bridge(roots, units, open) {
     beforeCollection();
     // The heap of the engine may be held by a few light cycles.
     if (haveSurvivorsGrown && open && !hasRealms && sweepsLittle()) {
-      (collectBoth(true), (isFullNext = isSweepNext = false));
+      (collectBoth(true, true), (isFullNext = isSweepNext = false));
       return lastingWeight + EARLY_ALLOWANCE;
     }
     if (isSweepNext) {

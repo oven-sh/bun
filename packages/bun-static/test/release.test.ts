@@ -94,6 +94,21 @@ describe.concurrent.skipIf(!hasTier || isASAN)("memory is released", () => {
   }, 600_000);
 });
 
+test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
+  "a few weak keys of the engine stay during a turn in which its heap grows, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-release", {
+      "main.mjs": `const text = "/* bun:jsc */ const map = new WeakMap; return key => map.has(key) || !map.set(key, new Array(1e5).fill(1))";
+        const isKnown = new Function(process.argv[9] ?? "", text)();
+        const keys = Array.from({ length: 200 }, (_, n) => ({ n }));
+        console.log([0, 1].map(() => keys.filter(key => isKnown(key)).length).join());`,
+    });
+    await build(cwd, "main.mjs", flag);
+    expect(await run(cwd, "./main")).toBe("0,200\n");
+  },
+  600_000,
+);
+
 test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])(
   "a detached buffer's memory stays while it is in use, %s",
   async flags => {

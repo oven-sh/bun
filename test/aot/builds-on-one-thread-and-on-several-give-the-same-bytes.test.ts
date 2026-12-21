@@ -285,7 +285,6 @@ function expectSameCounts(builds: Builds) {
   expect(builds[0].counts).not.toBeEmpty();
 }
 
-// Every case waits for the builds on several threads of the cases before it, so each has the limit of them all.
 describe.concurrent("compile/aot/builds-on-one-thread-and-on-several-give-the-same-bytes", () => {
   test("builds on one, two and eight threads are equal", async () => {
     using dir = tempDir("aot-same-bytes-by-threads", { project: sources });
@@ -345,7 +344,7 @@ describe.concurrent("compile/aot/builds-on-one-thread-and-on-several-give-the-sa
       stderr: "",
       exitCode: 0,
     });
-  }, 600_000);
+  });
 
   test("an alias that a package declares is trusted through no value, on any number of threads", async () => {
     using dir = tempDir("aot-same-bytes-by-threads-union", {

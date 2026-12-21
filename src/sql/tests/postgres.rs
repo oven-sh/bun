@@ -691,6 +691,14 @@ mod requests {
         assert!(pipeline.sync_portal(portal) && !pipeline.sync_portal(portal));
         assert_eq!(ready(&mut pipeline), Some('p'));
 
+        // An error of the server while the consumer has a batch: no Execute goes out behind the Sync.
+        let (mut pipeline, _, portal) = suspended();
+        assert!(matches!(error(&mut pipeline, Other), OnError::Fail { .. }));
+        assert!(!pipeline.resume_portal(portal));
+        assert!(pipeline.sync_portal(portal) && !pipeline.resume_portal(portal));
+        assert!(matches!(pipeline.close_portal(portal), OnClose::Nothing));
+        assert_eq!(ready(&mut pipeline), Some('p'));
+
         // A request that the host rejects, and a PortalSuspended that arrives after it.
         let (mut pipeline, _, portal) = suspended();
         assert!(pipeline.resume_portal(portal));

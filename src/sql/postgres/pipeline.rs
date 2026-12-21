@@ -520,11 +520,13 @@ impl<R, E, C> Pipeline<R, E, C> {
         }
     }
 
-    /// `true`: the host writes the next Execute of the portal.
+    /// `true`: the host writes the next Execute of the portal. Not behind its Sync: the portal is gone with it.
     pub fn resume_portal(&mut self, turn: Turn) -> bool {
         let head = self.queue.front_mut().filter(|head| head.turn == turn);
         head.is_some_and(|head| {
-            let suspended = matches!(head.stage, Stage::Suspended);
+            let suspended = matches!(head.stage, Stage::Suspended)
+                && head.portal == Portal::Open
+                && !head.is_rejected();
             if suspended {
                 head.stage = Stage::Running;
             }

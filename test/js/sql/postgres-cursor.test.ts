@@ -389,7 +389,11 @@ describe("on the wire", () => {
    * A server with one statement, whose portal has `total` rows. `failAt`: the row that is an error instead.
    * `staleBinds`: how many Bind messages it refuses as a server whose statement of that name is gone.
    */
-  async function portalServer(total: number, failAt = -1, options: { prepare?: boolean; staleBinds?: number } = {}) {
+  async function portalServer(
+    total: number,
+    failAt = -1,
+    options: { prepare?: boolean; staleBinds?: number; failsSuspended?: boolean } = {},
+  ) {
     const wire: string[] = [];
     let sent = 0;
     let staleBinds = options.staleBinds ?? 0;
@@ -428,6 +432,11 @@ describe("on the wire", () => {
           }
           // As the server does: a portal that gave as many rows as it was asked for is suspended, also at its end.
           frames.push(frames.length === limit ? pgPortalSuspended() : pgCommandComplete(`SELECT ${frames.length}`));
+          if (options.failsSuspended && frames.length === limit + 1) {
+            // Unasked, as a pooler or a timeout of the server can end a portal that waits.
+            skipping = true;
+            frames.push(pgErrorResponse({ S: "ERROR", C: "57014", M: "canceling statement due to statement timeout" }));
+          }
           return frames;
         }
         case "C":
@@ -525,6 +534,21 @@ describe("on the wire", () => {
       expect(await outcome(cancelled)).toMatchObject({ code: "ERR_POSTGRES_QUERY_CANCELLED" });
       expect(await sql`select x`.values()).toHaveLength(20);
       expect(wire).toEqual(["P", "D", "B", "E2", "H", "CP", "S", "P", "D", "B", "E0", "S"]);
+    } finally {
+      server.close();
+    }
+  });
+
+  // The consumer has a batch when the error arrives, and asks for the next one before the ReadyForQuery does.
+  test("an error of the server while the portal waits is followed by one Sync, and by no Execute", async () => {
+    const { wire, server, sql: connect } = await portalServer(20, -1, { failsSuspended: true });
+    try {
+      await using sql = connect();
+      const seen: number[] = [];
+      const failed = sql`select x`.cursor(2, rows => void seen.push(rows.length));
+      expect(await outcome(failed)).toMatchObject({ errno: "57014" });
+      expect(seen).toEqual([2]);
+      expect(wire).toEqual(["P", "D", "B", "E2", "H", "S"]);
     } finally {
       server.close();
     }

@@ -462,7 +462,10 @@ impl JSMySQLQuery {
         let context = &vm.sql_state().mysql_context;
         // The result that the consumer left is `null`.
         let (function, arguments) = match error {
-            Some(error) => (&context.on_query_reject_fn, [target_value, error]),
+            Some(error) => (
+                &context.on_query_reject_fn,
+                [target_value, error.to_error().unwrap_or(error)],
+            ),
             None => (&context.on_query_resolve_fn, [target_value, JSValue::NULL]),
         };
         let Some(function) = function.get() else {

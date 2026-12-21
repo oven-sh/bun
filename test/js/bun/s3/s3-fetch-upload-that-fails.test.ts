@@ -101,3 +101,67 @@ test.concurrent("fetch() rejects if a getter of its options cancels the stream",
   })()`;
   expect(await upload(body)).toEqual(["rejects: ReadableStream is already disturbed"]);
 });
+
+// The body of a request that Bun.serve gets, handed on to the store.
+test.concurrent.each([
+  ["in front of the first part", 1024 * 1024, ""],
+  ["behind a part", 12 * 1024 * 1024, "create,part,DELETE"],
+])("fetch() rejects once when the client whose body it uploads leaves %s", async (_, size, requests) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const { connect } = require("node:net");
+      process.on("unhandledRejection", error => console.log("unhandled:", error?.message));
+      const lines = [];
+      const partArrived = Promise.withResolvers();
+      const aborted = Promise.withResolvers();
+      const store = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        async fetch(request) {
+          const query = new URL(request.url).searchParams;
+          await request.bytes();
+          lines.push(query.has("uploads") ? "create" : query.has("partNumber") ? "part" : request.method);
+          if (query.has("uploads")) return new Response("<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>");
+          if (query.has("partNumber")) partArrived.resolve();
+          if (request.method === "DELETE") aborted.resolve();
+          return new Response(null, { headers: { ETag: "etag" } });
+        },
+      });
+      const s3 = { endpoint: store.url.origin, accessKeyId: "key", secretAccessKey: "secret", retry: 0 };
+      const started = Promise.withResolvers();
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(request) {
+          if (request.method === "GET") return new Response("still here");
+          const uploaded = fetch("s3://bucket/key", { method: "PUT", body: request.body, s3 });
+          started.resolve({ uploaded });
+          return uploaded;
+        },
+      });
+      const client = connect(server.port, "127.0.0.1");
+      client.write("PUT / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: ${size}\\r\\n\\r\\n");
+      client.write(Buffer.alloc(${size} / 2));
+      const { uploaded } = await started.promise;
+      if (${size} > 10 * 1024 * 1024) await partArrived.promise;
+      client.destroy();
+      await uploaded.then(
+        response => console.log("answers", response.status),
+        error => console.log("rejects:", error.name),
+      );
+      if (lines.includes("part")) await aborted.promise;
+      console.log(await (await fetch(server.url)).text());
+      console.log(lines.join());
+      process.exit();
+      `,
+    ],
+    env: { ...bunEnv, HTTP_PROXY: undefined, http_proxy: undefined },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: `rejects: AbortError\nstill here\n${requests}\n`, exitCode: 0 });
+});

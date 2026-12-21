@@ -326,6 +326,63 @@ test.concurrent("handles cyclic dependencies", async () => {
   });
 });
 
+// Each has a bin and depends on the next one, and `c` on itself too. The tarball of `late` arrives when the others are unpacked.
+test.concurrent.each(["a", "b", "c", "c that fails"])("links the bins of a dependency cycle (late: %s)", async name => {
+  const next = { a: "b", b: "c", c: "a" };
+  const late = name[0];
+  const fails = name.endsWith("fails");
+  using dir = tempDir("cyclic-bins", {
+    "package.json": JSON.stringify({ name: "cyclic-bins", dependencies: { a: "1.0.0" } }),
+  });
+  const packageDir = String(dir);
+  const store = join(packageDir, "node_modules", ".bun");
+  const others = Object.keys(next).filter(other => other !== late);
+  await using server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      const { origin, pathname } = new URL(request.url);
+      const name = pathname[1] as keyof typeof next;
+      const dependencies = { [next[name]]: "1.0.0", ...(name === "c" && { c: "1.0.0" }) };
+      const manifest = { name, version: "1.0.0", bin: `${name}.js`, dependencies };
+      if (!pathname.endsWith(".tgz")) {
+        const versions = { "1.0.0": { ...manifest, dist: { tarball: `${origin}/${name}.tgz` } } };
+        return Response.json({ name, versions, "dist-tags": { latest: "1.0.0" } });
+      }
+      if (name === late) {
+        const files = others.map(other => join(store, `${other}@1.0.0`, "node_modules", other, "package.json"));
+        while (!files.every(file => existsSync(file))) await Bun.sleep(1);
+        await Bun.sleep(50);
+        if (fails) return new Response(null, { status: 404 });
+      }
+      const files = {
+        "package/package.json": JSON.stringify(manifest),
+        [`package/${name}.js`]: `#!/usr/bin/env node\nconsole.log("${name}")`,
+      };
+      return new Response(await new Bun.Archive(files, { compress: "gzip" }).bytes());
+    },
+  });
+  const config = `[install]\nlinker = "isolated"\nregistry = "${server.url}"\ncache = ".bun-cache"\n`;
+  await write(join(packageDir, "bunfig.toml"), config);
+  const env = { ...bunEnv, BUN_INSTALL_CACHE_DIR: undefined };
+  const stdio = ["ignore", "ignore", "pipe"] as const;
+
+  // With a lockfile, the packages are linked while others are still downloaded.
+  await using lock = spawn({ cmd: [bunExe(), "install", "--lockfile-only"], cwd: packageDir, env, stdio });
+  expect(await lock.exited).toBe(0);
+  await using proc = spawn({ cmd: [bunExe(), "install"], cwd: packageDir, env, stdio });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  const bins = (entry: string) => readdirSorted(join(store, `${entry}@1.0.0`, "node_modules", ".bin"));
+  expect(await bins("a")).toHaveBins(["a", "b"]);
+  if (fails) {
+    expect(stderr).toContain("404");
+  } else {
+    expect(await bins("b")).toHaveBins(["b", "c"]);
+    expect(await bins("c")).toHaveBins(["a", "c"]);
+  }
+  expect(exitCode).toBe(fails ? 1 : 0);
+});
+
 test.concurrent("a package reached through a dependency cycle dedupes into one store entry", async () => {
   // Two workspaces with different dependency sets both pull in the
   // `dedupe-cycle-a` <-> `dedupe-cycle-b` cycle. `dedupe-cycle-peer` leaks a

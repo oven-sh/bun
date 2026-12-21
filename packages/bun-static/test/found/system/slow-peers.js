@@ -1,11 +1,12 @@
 // Output that waits for peers that do not read.
 
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import http from "node:http";
 import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
+import { WebSocketServer } from "ws";
 import { root as ca, key, leaf, middle } from "../../system/peers/network.json";
 
 const identity = { key, cert: leaf + middle };
@@ -33,9 +34,38 @@ const KINDS = {
     path => http2.connect("http://a", { createConnection: () => net.connect(path) }).request(),
   ],
 };
+const UPGRADE = `GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${"A".repeat(22)}==\r\n\r\n`;
+/** The targets of the others only have "end". */
+const ALL_KINDS = {
+  ...KINDS,
+  corked: [serve => net.createServer(socket => (socket.cork(), socket.write("head"), serve(socket))), KINDS.net[1]],
+  ws: [
+    serve => {
+      const server = http.createServer();
+      new WebSocketServer({ server }).on("connection", (socket, request) =>
+        serve({ end: body => (socket.send(body), socket.send("last", () => request.socket.end())) }),
+      );
+      return server;
+    },
+    path =>
+      net.connect(path, function () {
+        this.write(UPGRADE);
+      }),
+  ],
+  listener: [
+    serve => ({
+      listen(unix) {
+        Bun.listen({ unix, socket: { open: serve, data() {} } });
+        const events = new EventEmitter();
+        return (setImmediate(() => events.emit("listening")), events);
+      },
+    }),
+    KINDS.net[1],
+  ],
+};
 /** Returns the peers once all have been written to. */
 async function stall(kind, count, write) {
-  const [newServer, connect, each = 1] = KINDS[kind];
+  const [newServer, connect, each = 1] = ALL_KINDS[kind];
   let [served, onServed] = [0];
   const path = await pathOf(newServer(target => (write(target, served), ++served % each || onServed())));
   const peers = [];
@@ -102,6 +132,56 @@ const CASES = {
       await logInput(kind, peers);
     }
   },
+};
+/** It is never touched. */
+const ballast = (globalThis.ballast = []);
+CASES.inLargeHeap = () => (ballast.push(new Uint8Array(2 ** 28 + 2 ** 24)), CASES.changes());
+CASES.textsInLargeHeap = () => (ballast.push(new Uint8Array(2 ** 28 + 2 ** 24)), CASES.texts());
+CASES.inLargeHeapWithOtherBuiltins = () => {
+  WeakSet.prototype.add = function () {
+    return this;
+  };
+  setInterval(() => Bun.gc(true), 20);
+  return CASES.inLargeHeap();
+};
+CASES.pipelinedInLargeHeap = async () => {
+  ballast.push(new Uint8Array(2 ** 28 + 2 ** 24));
+  const [before, row] = [process.memoryUsage.rss(), numbered(15000)];
+  let [served, onServed] = [0];
+  const server = http.createServer((_, response) => {
+    for (let n = 0; n < 40; n++) response.write(row);
+    if (++served === 500) onServed();
+  });
+  ask(net.connect(await pathOf(server)), 499);
+  await new Promise(resolve => (onServed = resolve));
+  console.log(process.memoryUsage.rss() - before < 150e6);
+};
+CASES.moreThanTheHeapHolds = async () => {
+  try {
+    while (Bun.isStandaloneExecutable) ballast.push(new Uint8Array(2 ** 25));
+  } catch {
+    ballast.length -= 4;
+  }
+  Bun.gc(true);
+  const [before, body] = [process.memoryUsage.rss(), numbered(2 ** 21)];
+  const text = body.toString("latin1");
+  function newBody(n) {
+    const bytes = Buffer.from(body);
+    for (let at = 0; at < bytes.length; at += 1000) bytes[at] = n;
+    return bytes;
+  }
+  for (const kind in ALL_KINDS) {
+    // Those keep the program's own chunks.
+    if (kind === "pipelined") continue;
+    const peers = await stall(
+      kind,
+      150,
+      (target, n) => (target.on?.("error", () => {}), target.end(n % 2 ? text : newBody(n))),
+    );
+    for (const peer of [peers[0], ...peers.slice(-2)]) await logInput(kind, [peer]);
+    for (const peer of peers) peer.destroy();
+  }
+  console.log(!Bun.isStandaloneExecutable || process.memoryUsage.rss() - before < 900e6);
 };
 CASES.withEngine = () => (new Function("/* bun:jsc */")(), CASES.changes());
 CASES.withoutBuiltins = () => (

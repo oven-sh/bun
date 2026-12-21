@@ -3,6 +3,7 @@
 // Spelled: \bBun\.(listen|connect)\b|\b(listen|connect)\b.{0,200}\} = globalThis\.Bun\b
 
 const { Acceptor, flagsOf } = require("./acceptors");
+const { Backlog, discard, isCrowded } = require("./backlogs");
 const { codedError, systemError } = require("./errors");
 const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, noteSent } = require("./loop");
 
@@ -259,7 +260,7 @@ class TCPSocket {
 
   #detach() {
     const fd = this.#fd;
-    (this.#watch.want(0), this.#timer?.close(), noteSent());
+    (this.#watch.want(0), this.#timer?.close(), noteSent(), discard(this.#tail));
     this.#watch = this.#timer = this.#tail = undefined;
     return ((this.#fd = -1), fd);
   }
@@ -301,9 +302,11 @@ class TCPSocket {
 
   /** Returns how much was taken, or an errno. */
   #send(bytes) {
-    const result = bytes.length && (noteSent(), $sys.writeSome(this.#fd, bytes, 0));
+    const { length } = bytes;
+    const result =
+      length && (noteSent(), bytes instanceof Backlog ? bytes.write(this.#fd) : $sys.writeSome(this.#fd, bytes, 0));
     const count = result === EAGAIN ? 0 : result;
-    if (count >= 0 && count < bytes.length) ((this.#wantsDrain = true), this.#update());
+    if (count >= 0 && count < length) ((this.#wantsDrain = true), this.#update());
     return count;
   }
   #sendTail() {
@@ -314,7 +317,8 @@ class TCPSocket {
       $prelude.soon(() => (this.#isPaused || !$sys.socketHasInput(this.#fd)) && this.#finish(0));
       return false;
     }
-    this.#tail = count < this.#tail.length ? this.#tail.subarray(count) : undefined;
+    if (this.#tail instanceof Backlog) this.#tail = this.#tail.length ? this.#tail : undefined;
+    else this.#tail = count < this.#tail.length ? this.#tail.subarray(count) : undefined;
     return (this.#tail ? this.#startTimer() : this.#close(), true);
   }
   write(data, offset, length, encoding = undefined) {
@@ -346,8 +350,9 @@ class TCPSocket {
     if (this.#isShutDown || this.#fd < 0) return -1;
     this.#bytesWritten += (this.#tail = bytes).length;
     if (!this.#sendTail()) return -1;
-    if (this.#tail) [this.#tail, this.#hadTail] = [Buffer.from(this.#tail), true];
-    if (this.#tail) this.#sendTail();
+    const tail = this.#tail;
+    if (tail) [this.#tail, this.#hadTail] = [isCrowded(tail) ? new Backlog().add(tail, 0) : Buffer.from(tail), true];
+    if (tail) this.#sendTail();
     return bytes.length;
   }
   flush() {

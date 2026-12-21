@@ -23,6 +23,11 @@ function withOrigin(bytes, chunk) {
   else if ($prelude.isHost(chunk)) origins.set(bytes, chunk);
   return bytes;
 }
+/** So many bytes after these, one of their blocks would end. */
+function sizeBehind(bytes) {
+  const origin = bytes.length > MAX_UNSHARED && origins.get(bytes);
+  return typeof origin === "number" ? -(origin + bytes.length) & (BLOCK - 1) : $prelude.sizeBehind(bytes);
+}
 function tidyBlocksOfTexts() {
   if (blocksOfTexts.size < mostOfTexts) return blocksOfTexts;
   blocksOfTexts.forEach((weak, hash) => weak.deref() || blocksOfTexts.delete(hash));
@@ -54,4 +59,4 @@ function copiesOf(bytes, sent) {
   return [pieces, sent - first];
 }
 
-module.exports = { MAX_UNSHARED, copiesOf, withOrigin };
+module.exports = { MAX_UNSHARED, copiesOf, sizeBehind, withOrigin };

@@ -968,7 +968,8 @@ const SYSTEM = {
   isPlainBytes: x => !engineLeads && tellsItsLength(x),
   tellsItsLength,
   copyOfRange(bytes, from, to) {
-    const copy = allocUnsafe(to - from);
+    // The range may end behind the bytes.
+    const copy = allocZeroed(to - from);
     if ($is(copy, "typed") && $is(bytes, "typed"))
       $c_bytes_move(copy, 0, bytes, numberOnly(from) | 0, numberOnly(to) | 0);
     else copy.set(bytes.subarray(from, to));
@@ -978,6 +979,12 @@ const SYSTEM = {
   placeOfBytes: bytes =>
     $is(bytes, "typed") ? [bufferOf(bytes), $c_bytes_offset(bytes, bufferOf(bytes).$$bytes)] : [bytes, 0],
   offsetOfText: text => (typeof text === "string" ? $c_str_offset(text) : -1),
+  /** How many bytes of their ArrayBuffer follow them. */
+  sizeBehind(bytes) {
+    if (!$is(bytes, "typed")) return 0;
+    const all = bufferOf(bytes).$$bytes;
+    return all.length - $c_bytes_offset(bytes, all) - bytes.length;
+  },
   hasBytesAt(bytes, from, part) {
     if (!$is(bytes, "typed") || !$is(part, "typed")) return false;
     const offset = $c_bytes_offset(bytes, bufferOf(bytes).$$bytes) + (numberOnly(from) | 0);

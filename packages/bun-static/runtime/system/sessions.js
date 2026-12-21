@@ -50,6 +50,8 @@ class Stream {
   context;
   /** The data that waits: frames of "parts", "size", "sent", "ends" and "callback". */
   queue = undefined;
+  /** A part that is a number stands for so many bytes of this. */
+  backlog = undefined;
   isPromised = false;
   isReleased = false;
   hasSentHead = false;
@@ -323,13 +325,15 @@ class H2FrameParser {
   #endQueue(stream) {
     (this.#queued.delete(stream), this.#stalled.delete(stream), this.#needNoWindow.delete(stream));
     stream.queue = undefined;
+    stream.backlog?.clear();
   }
   #sendQueued(stream) {
     this.#prepare();
-    const { id, queue } = stream;
+    const { id, queue, backlog } = stream;
     if (!queue || !this.#run(TAKES_DATA, id)) return false;
     const frame = queue[0];
     const flags = frame.ends && !stream.waitsForTrailers ? END_STREAM : 0;
+    if (backlog?.length) frame.parts = frame.parts.map(part => (typeof part === "number" ? backlog.take(part) : part));
     if (frame.parts.length > 1) frame.parts = [Buffer.concat(frame.parts)];
     const count = frame.size || flags ? this.#run(DATA, id, frame.sent, flags, frame.parts[0]) : 0;
     if (frame.size && !count) return false;
@@ -346,14 +350,18 @@ class H2FrameParser {
     let frame = queue.at(-1);
     if (!frame && from === bytes.length) this.#needNoWindow.add(stream);
     this.#queuedSize += bytes.length - from;
-    let [pieces, at] = require("./copies").copiesOf(bytes, from);
+    const { Backlog, isCrowded } = require("./backlogs");
+    const isOutside = from < bytes.length && isCrowded(bytes);
+    if (isOutside) (stream.backlog ??= new Backlog()).add(bytes, from);
+    let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from);
     for (const piece of pieces) {
       do {
         if (!frame || (frame.size === MAX_DATA && at < piece.length))
           (queue.push((frame = { parts: [], size: 0, sent: 0, ends: false, callback: undefined })),
             this.#queuedFrames++);
         const count = Math.min(MAX_DATA - frame.size, piece.length - at);
-        if (count) frame.parts.push(count === piece.length ? piece : piece.subarray(at, at + count));
+        if (count)
+          frame.parts.push(isOutside ? count : count === piece.length ? piece : piece.subarray(at, at + count));
         ((frame.size += count), (at += count));
       } while (at < piece.length);
       at = 0;

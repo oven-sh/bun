@@ -4,6 +4,7 @@
 // onData also gets whether the event loop has called it, so that jobs may run.
 // write(bytes) returns true, false if onDrain will follow, or an errno. The bytes must not change until then.
 
+const { Backlog, discard, isCrowded } = require("./backlogs");
 const { MAX_UNSHARED, copiesOf } = require("./copies");
 const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, noteSent } = require("./loop");
 
@@ -29,10 +30,31 @@ function enqueue(channel, bytes) {
   queue.push(bytes);
   if (channel.loose === MAX_LOOSE) (queue.push(Buffer.concat(queue.splice(-MAX_LOOSE))), (channel.loose = 0));
 }
+/** After a write that has to wait. */
+function relieveHeap(channel) {
+  const { queue } = channel;
+  const bytes = queue.at(-1);
+  if (!bytes || bytes instanceof Backlog || !isCrowded(bytes)) return;
+  if (queue.length === 1) [queue[0], channel.offset] = [new Backlog().add(bytes, channel.offset), 0];
+  else if (queue.at(-2) instanceof Backlog) (queue.at(-2).add(bytes, 0), queue.pop());
+  else queue[queue.length - 1] = new Backlog().add(bytes, 0);
+  channel.loose = 0;
+}
+/** So much more of the first part has been sent. Returns whether that was the rest of it. */
+function advance(channel, count) {
+  const first = channel.queue[0];
+  const isSent = first instanceof Backlog ? !first.length : (channel.offset += count) >= first.length;
+  return isSent && (channel.queue.shift(), (channel.offset = 0), true);
+}
+function dropQueue(channel) {
+  for (const part of channel.queue) discard(part);
+  [channel.queue, channel.offset] = [[], 0];
+}
 /** Saves a call of the kernel for each of many small writes. */
 function joinFirst(queue) {
   let [count, size] = [0, 0];
-  while (count < queue.length && (size += queue[count].length) <= MAX_UNSHARED) count++;
+  while (count < queue.length && !(queue[count] instanceof Backlog) && (size += queue[count].length) <= MAX_UNSHARED)
+    count++;
   if (count < 2) return;
   const joined = Buffer.concat(queue.slice(0, count));
   while (--count) queue.shift();
@@ -86,12 +108,15 @@ class Channel {
   #flush(hasRoom = true) {
     for (noteSent(); this.unsent; hasRoom = true) {
       if (hasRoom && this.queue.length > 1) joinFirst(this.queue);
-      const count = $sys.writeSome(this.fd, this.queue[0], this.offset, this.isSocket);
+      const first = this.queue[0];
+      const count =
+        first instanceof Backlog
+          ? first.write(this.fd, this.isSocket)
+          : $sys.writeSome(this.fd, first, this.offset, this.isSocket);
       if (count === EAGAIN) return false;
-      if (count < 0) return ((this.queue = []), (this.offset = this.unsent = 0), count);
+      if (count < 0) return (dropQueue(this), (this.unsent = 0), count);
       this.unsent -= count;
-      if ((this.offset += count) < this.queue[0].length) return false;
-      (this.queue.shift(), (this.offset = 0));
+      if (!advance(this, count)) return false;
     }
     if (this.wantsEnd && $sys.socketShutDown(this.fd) === ENOTSOCK) $prelude.soon(() => this.fd < 0 || this.#finish(0));
     return true;
@@ -147,7 +172,7 @@ class Channel {
     if (count > 0) this.offset = count;
     enqueue(this, bytes);
     this.unsent += bytes.length - Math.max(count, 0);
-    return (this.#update(), false);
+    return (relieveHeap(this), this.#update(), false);
   }
   /** Sends what the socket takes at once, and keeps nothing. The texts are in Latin-1. Returns the count or an errno. */
   offer(before, bytes, after) {
@@ -177,7 +202,8 @@ class Channel {
     (this.watch.want(0), noteSent());
     if (resets) $sys.socketResetOnClose(this.fd);
     if (this.fd > 2) $sys.closeDescriptor(this.fd);
-    [this.fd, this.watch, this.queue, this.unsent] = [-1, undefined, [], 0];
+    dropQueue(this);
+    [this.fd, this.watch, this.unsent] = [-1, undefined, 0];
   }
 }
 
@@ -254,11 +280,11 @@ class SecureChannel {
     // A slow peer does not make all of a large write exist twice. But a stream may end before it asks for more.
     while (this.waiting && (!this.below.unsent || this.below.stream)) {
       if (!this.offset && this.queue.length > 1) joinFirst(this.queue);
-      const count = $sys.tlsWrite(this.id, this.queue[0], this.offset);
-      if (count > 0) this.waiting -= count;
-      if (count > 0 && (this.offset += count) === this.queue[0].length) (this.queue.shift(), (this.offset = 0));
+      const first = this.queue[0];
+      const count = first instanceof Backlog ? first.encrypt(this.id) : $sys.tlsWrite(this.id, first, this.offset);
+      if (count > 0) ((this.waiting -= count), advance(this, count));
       const status = count < 0 ? count : this.#send();
-      if (status < 0) return ((this.queue = []), (this.offset = this.waiting = 0), status);
+      if (status < 0) return (dropQueue(this), (this.waiting = 0), status);
       if (!count) break;
     }
     if (this.wantsEnd && !this.waiting) (this.#sayGoodbye(), this.below.end());
@@ -361,6 +387,7 @@ class SecureChannel {
         (this.waiting += bytes.length),
         (this.hasWrittenAfterEnd = this.hasEnded || this.hasReadGoodbye));
     let status = this.#flush();
+    if (this.waiting) relieveHeap(this);
     if (status < 0 && status !== EPROTO && this.fd >= 0 && (this.feeds || this.#hasInput))
       (this.#failAfterInput(status), (status = false));
     return ((this.owesDrain = !status), status);
@@ -390,7 +417,7 @@ class SecureChannel {
     if (this.isEstablished && !resets) this.#sayGoodbye();
     $sys.tlsFree(this.id);
     if (this.token) this.token.release = undefined;
-    [this.queue, this.waiting] = [[], 0];
+    (dropQueue(this), (this.waiting = 0));
     this.below.close(resets);
   }
 }

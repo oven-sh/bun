@@ -12,11 +12,14 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/errqueue.h>
+#include <map>
 #include <net/if.h>
 #include <netdb.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
 #include <sys/sendfile.h>
+#include <wtf/CryptographicallyRandomNumber.h>
+#include <wtf/Deque.h>
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 #include <wtf/UnalignedAccess.h>
@@ -536,6 +539,7 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
     return {};
 }
 
+#include "StaticBacklogs.h"
 #include "StaticFrames.h"
 #include "StaticResults.h"
 #include "StaticHTTP2.h"
@@ -650,6 +654,12 @@ std::span<const Native> all()
         STATIC_NATIVE(serverNamesAdd),
         STATIC_NATIVE(serverNamesFind),
         STATIC_NATIVE(serverNamesFree),
+        STATIC_NATIVE(backlogOpen),
+        STATIC_NATIVE(backlogFree),
+        STATIC_NATIVE(backlogAdd),
+        STATIC_NATIVE(backlogWrite),
+        STATIC_NATIVE(backlogEncrypt),
+        STATIC_NATIVE(backlogTake),
         STATIC_NATIVE(framesOpen),
         STATIC_NATIVE(framesFree),
         STATIC_NATIVE(framesRead),

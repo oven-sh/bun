@@ -1967,6 +1967,7 @@
  },
  {
   "name": "audit/prefer-optional-chain/option-check-string",
+  "tsgolint": "7.1.2000",
   "about": "what tsgolint's prefer-optional-chain reports and bun lint did not, or the reverse: option-check-string",
   "config": {
    "categories": {

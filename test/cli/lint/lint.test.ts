@@ -5588,8 +5588,7 @@ maybe(() => { return f; });
       });
 
       // The next tests lint the projects in oracle/plugins/oxlint. expected.json is what oxlint 1.87.0 with tsgolint
-      // 7.0.2003 reports for them. Five projects of prefer-optional-chain are recorded with tsgolint 7.1.2000: see the
-      // header of oracle/plugins/oxlint/compare.ts.
+      // 7.0.2003 reports for them, or with the tsgolint that the project's `tsgolint` names.
       const found = (raw: string, names: string[]) => {
         const byProject = Object.fromEntries(names.map((it): [string, Set<string>] => [it, new Set()]));
         for (const it of JSON.parse(raw).diagnostics) {
@@ -6611,8 +6610,8 @@ maybe(() => { return f; });
       test.serial.each(fixKinds)(
         "the `%s` flags make the same changes as oxlint (type-aware rules: %p)",
         async (flags, typed) => {
-          // fixes.expected.json has the files as fixed by oxlint 1.87.0 with tsgolint 7.0.2003, or with 7.1.2000 for a
-          // case that fixes.ts says so of.
+          // fixes.expected.json has the files as fixed by oxlint 1.87.0 with tsgolint 7.0.2003, or with the tsgolint
+          // that the case's `tsgolint` names.
           const some = fixCases
             .map((it, index) => ({ it, directory: directoryOf(index) }))
             .filter(({ it }) => !!it.typed === typed);

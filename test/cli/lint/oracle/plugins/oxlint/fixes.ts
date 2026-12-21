@@ -3,6 +3,8 @@
 // fix a rule can have, not the kind each report gets, and it's wrong for the type-aware rules, so every case here was
 // run through oxlint.
 
+import { TSGOLINT } from "./projects.ts";
+
 export interface Case {
   /** The rule's name as written in the config's `rules`. */
   rule: string;
@@ -22,7 +24,12 @@ export interface Case {
    * does or can leave a type error. `true`: all of them.
    */
   heldBack?: true | number[];
+  /** The recording is from this version of tsgolint and not from `TSGOLINT`. See `Project.tsgolint`. */
+  tsgolint?: string;
 }
+
+/** The tsgolint that oxlint fixes a case with. */
+export const versionOf = (it: Case) => it.tsgolint ?? TSGOLINT;
 
 export const flagSets = { fix: ["--fix"], suggestions: ["--fix-suggestions"], dangerously: ["--fix-dangerously"] };
 
@@ -542,21 +549,23 @@ export const cases: Case[] = [
     "prefer-optional-chain",
     'type Deep = { c: string | null; n: number };\ntype Row = { path: string | null; deep: Deep | null; f(): Deep | null };\ndeclare const row: Row | null, other: Row | null, flag: boolean;\ndeclare function check(path: string): boolean;\nexport const a1 = row !== null && row.path !== null && check(row.path);\nexport const a2 = row !== null && row.path !== null && flag;\nexport const a3 = row !== null && row.deep !== null && row.deep.c !== null && flag;\nexport const a4 = row && row.path !== null && flag;\nexport const a5 = row !== null && row.path !== null && other !== null && other.path;\nexport const b1 = row !== null && row.path !== null && row.path;\nexport const b2 = row !== null && row.path !== null && row.path.length;\nexport const b3 = row !== null && row.deep !== null && row.deep && flag;\nexport const b4 = row !== null && row.path !== null && row.path != null;\nexport const b5 = row !== null && row.f() !== null && row.f();\nexport const c1 = row !== null && row.path !== null && row.path === "x";\nexport const c2 = row !== null && row.deep !== null && row.deep.n === 1 && flag;\nexport const c3 = row !== null && row.deep !== null && row.deep.c === null;\nexport const c4 = row !== null && row.deep !== null && row.deep.n !== 1;\n// oxlint-disable-next-line typescript/prefer-optional-chain\nexport const d1 = row !== null && row.path !== null && row.path;',
   ),
-  // Recorded with tsgolint 7.1.2000 (oxc-project/tsgolint#1560): `!a || !a.b` is fixed when `b` has a literal type, as
-  // `boolean` does. `m && m.length` only has a suggestion. A chain that starts with a cast isn't touched, and one with a
-  // cast inside is fixed.
-  typed(
-    "prefer-optional-chain",
-    'declare const n: { b: boolean; s: "x" | "y"; f(): boolean } | null, u: { b: boolean } | undefined;\ndeclare const m: "r" | "w", t: true;\nif (!n || !n.b) {}\nif (!n || !n.f()) {}\nexport const r1 = !u || !u.b;\nexport const r2 = n == null || !n.b;\nexport const r3 = n === null || !n.s;\nexport const r4 = n == null || n.b;\nm && m.length;\nt && t.toString();\n!t || !t.toString();\nexport const c1 = (n as { b: boolean } | null) && (n as { b: boolean } | null).b;\nexport const c2 = !(n as { b: boolean } | null) || !(n as { b: boolean } | null).b;\ntype Inner = { name: { x: string } };\ndeclare const o: { inner?: Inner };\nexport const c3 = (o.inner as Inner).name && (o.inner as Inner).name.x;\nexport const c4 = (<Inner>o.inner).name && (<Inner>o.inner).name.x;\nif (!(o.inner as Inner).name || !(o.inner as Inner).name.x) {}',
-  ),
-  // Recorded with tsgolint 7.1.2000 (oxc-project/tsgolint#1414, #1418): with `checkString: false`, an operand that is a
-  // string ends the chain before it, also when its type is `"r" | "w"`.
+  // `!a || !a.b` is fixed when `b` has a literal type, as `boolean` does. `m && m.length` only has a suggestion. A chain
+  // that starts with a cast isn't touched, and one with a cast inside is fixed.
+  {
+    ...typed(
+      "prefer-optional-chain",
+      'declare const n: { b: boolean; s: "x" | "y"; f(): boolean } | null, u: { b: boolean } | undefined;\ndeclare const m: "r" | "w", t: true;\nif (!n || !n.b) {}\nif (!n || !n.f()) {}\nexport const r1 = !u || !u.b;\nexport const r2 = n == null || !n.b;\nexport const r3 = n === null || !n.s;\nexport const r4 = n == null || n.b;\nm && m.length;\nt && t.toString();\n!t || !t.toString();\nexport const c1 = (n as { b: boolean } | null) && (n as { b: boolean } | null).b;\nexport const c2 = !(n as { b: boolean } | null) || !(n as { b: boolean } | null).b;\ntype Inner = { name: { x: string } };\ndeclare const o: { inner?: Inner };\nexport const c3 = (o.inner as Inner).name && (o.inner as Inner).name.x;\nexport const c4 = (<Inner>o.inner).name && (<Inner>o.inner).name.x;\nif (!(o.inner as Inner).name || !(o.inner as Inner).name.x) {}',
+    ),
+    tsgolint: "7.1.2000",
+  },
+  // With `checkString: false`, an operand that is a string ends the chain before it, also when its type is `"r" | "w"`.
   {
     ...typed(
       "prefer-optional-chain",
       'declare const m: "r" | "w", nn: { s: "r" | "w"; t: true }, x: { s: { t: string } } | undefined;\nexport const a1 = !m || !m.length;\nexport const a2 = nn.s && nn.s.length;\nexport const a3 = !nn.s || !nn.s.length;\nexport const a4 = x && x.s && x.s.t && x.s.t.length;\nexport const a5 = !nn.t || !nn.t.valueOf();',
     ),
     options: { checkString: false },
+    tsgolint: "7.1.2000",
   },
 ];
 

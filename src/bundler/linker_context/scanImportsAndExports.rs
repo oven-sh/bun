@@ -119,6 +119,20 @@ pub(crate) fn scan_imports_and_exports(
                 continue;
             }
 
+            // An ES module can read its own exports through `exports`.
+            if ast.exports_kind[id] == ExportsKind::Esm
+                && ast.flags[id].contains(AstFlags::USES_EXPORTS_REF)
+            {
+                let names = ast.commonjs_named_exports[id].keys();
+                if names.is_empty() || ast.flags[id].contains(AstFlags::READS_ANY_OWN_EXPORT) {
+                    dyn_ref_aliases[id].merge_all();
+                }
+                for name in names {
+                    // The AST's heap owns the name, and nothing changes the map while linking.
+                    dyn_ref_aliases[id].insert(bun_ast::StoreStr::new(&name[..]).slice());
+                }
+            }
+
             // Named static imports contribute exactly their aliases to the
             // importee's observable-export set (see below); `* as ns` and
             // `export * from` make everything observable.
@@ -428,6 +442,15 @@ pub(crate) fn scan_imports_and_exports(
         // bundle time.
         {
             let _trace = perf::trace("Bundler.WrapDependencies");
+            for source_index in &reachable {
+                let id = source_index.get() as usize;
+                if id < ast.flags.len()
+                    && ast.flags[id].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
+                    && ast.exports_kind[id] == ExportsKind::Esm
+                {
+                    ast.exports_kind[id] = ExportsKind::EsmWithDynamicFallback;
+                }
+            }
             let mut dependency_wrapper = DependencyWrapper {
                 flags: meta.flags,
                 import_records: ast.import_records,
@@ -1171,15 +1194,17 @@ pub(crate) fn scan_imports_and_exports(
                                     .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
                             }
                             if is_external_dyn && meta.flags[other_id].default_export_is_namespace {
-                                let flag = match kind {
-                                    ImportKind::Require => {
-                                        ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT
-                                    }
-                                    _ => ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT,
-                                };
-                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                    .flags
-                                    .insert(flag);
+                                let flags = &mut ast.import_records[id].as_mut_slice()
+                                    [import_record_index as usize]
+                                    .flags;
+                                if kind != ImportKind::Require {
+                                    flags.insert(ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT);
+                                } else if !meta.resolved_exports[other_id]
+                                    .contains(b"module.exports")
+                                {
+                                    flags.insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
+                                    to_common_js_uses += 1;
+                                }
                             }
 
                             // If this wasn't originally a "require()" call, then we may need
@@ -1405,7 +1430,9 @@ pub(crate) fn scan_imports_and_exports(
                     }
 
                     let mut happens_at_runtime = rec_source_index.is_invalid()
-                        && (flag.is_imported || !output_format.keep_es6_import_export_syntax());
+                        && (flag.is_imported
+                            || flag.default_export_is_namespace
+                            || !output_format.keep_es6_import_export_syntax());
                     if rec_source_index.is_valid() {
                         let other_source_index = rec_source_index.get();
                         let other_id = other_source_index as usize;

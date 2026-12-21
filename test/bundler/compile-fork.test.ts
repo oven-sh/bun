@@ -454,9 +454,8 @@ describe.concurrent.each([[], ["--splitting"], ["--bytecode", "--minify"]])(
       "src/lib/typed.ts": kid("typed") + "const unused: number = 1;\n",
       "src/other.js": kid("other"),
     };
-    async function build() {
-      const dir = tempDir("compile-fork-absolute", files);
-      const executable = join(String(dir), isWindows ? "app.exe" : "app");
+    async function build(dir: string) {
+      const executable = join(dir, isWindows ? "app.exe" : "app");
       await using build = Bun.spawn({
         cmd: [
           bunExe(),
@@ -469,7 +468,7 @@ describe.concurrent.each([[], ["--splitting"], ["--bytecode", "--minify"]])(
           "--outfile",
           executable,
         ],
-        cwd: String(dir),
+        cwd: dir,
         env: bunEnv,
         stdout: "pipe",
         stderr: "pipe",
@@ -479,7 +478,7 @@ describe.concurrent.each([[], ["--splitting"], ["--bytecode", "--minify"]])(
       const run = async (...names: string[]) => {
         await using proc = Bun.spawn({
           cmd: [executable, ...names],
-          cwd: String(dir),
+          cwd: dir,
           env: bunEnv,
           stdout: "pipe",
           stderr: "pipe",
@@ -487,14 +486,14 @@ describe.concurrent.each([[], ["--splitting"], ["--bytecode", "--minify"]])(
         const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
         return { lines: stdout.trim().split(/\r?\n/), stderr, exitCode };
       };
-      return { dir, run };
+      return run;
     }
 
     test(
       "starts the entry point that was built from it",
       async () => {
-        const { dir, run } = await build();
-        using _ = dir;
+        using dir = tempDir("compile-fork-absolute", files);
+        const run = await build(String(dir));
         const names = ["joined", "typescript", "no extension", "not normalized", "cluster"];
         const expected = {
           lines: names.flatMap(name => [`${name === "typescript" ? "typed" : "kid"} one`, `${name} exit 0`]),
@@ -511,8 +510,8 @@ describe.concurrent.each([[], ["--splitting"], ["--bytecode", "--minify"]])(
     test(
       "runs a file on disk that the executable doesn't hold, or fails",
       async () => {
-        const { dir, run } = await build();
-        using _ = dir;
+        using dir = tempDir("compile-fork-absolute", files);
+        const run = await build(String(dir));
         const names = ["left out", "resolved"];
         if (!locksEnvironment) {
           expect(await run(...names)).toEqual({
@@ -535,8 +534,8 @@ describe.concurrent.each([[], ["--splitting"], ["--bytecode", "--minify"]])(
     test(
       "starts the program again for a path of its own",
       async () => {
-        const { dir, run } = await build();
-        using _ = dir;
+        using dir = tempDir("compile-fork-absolute", files);
+        const run = await build(String(dir));
         const names = ["own", "own, joined", "library", "library of the kid", "executable"];
         const expected = {
           lines: names.flatMap(name => ["the program again", `${name} exit 3`]),

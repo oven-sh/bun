@@ -1009,11 +1009,7 @@ pub fn wyhash_url_safe<'a>(
 
     let base64_encoded_hash = &slice_to_write[0..base64_encoded_hash_len];
 
-    if at_start
-        && !base64_encoded_hash.is_empty()
-        && base64_encoded_hash[0] >= b'0'
-        && base64_encoded_hash[0] <= b'9'
-    {
+    if at_start && matches!(base64_encoded_hash, [b'0'..=b'9', ..]) {
         // Overlapping copy, dest > src → copy_within.
         slice_to_write.copy_within(0..base64_encoded_hash_len, 1);
         slice_to_write[0] = b'_';

@@ -385,7 +385,10 @@ pub(crate) fn is_compatible(selectors: &[parser::Selector], targets: &Targets) -
                 // These support forgiving selector lists, so no need to check nested selectors.
                 Component::Is(sels) => {
                     // ... except if we are going to unwrap them.
-                    if should_unwrap_is(sels) && is_compatible(sels, targets) {
+                    if should_unwrap_is(sels) {
+                        if !is_compatible(sels, targets) {
+                            return false;
+                        }
                         continue;
                     }
                     F::IsSelector
@@ -729,20 +732,20 @@ pub(crate) mod serialize {
             let mut compound = compound_;
 
             // Skip implicit :scope in relative selectors (e.g. :has(:scope > foo) -> :has(> foo))
-            if is_relative && compound.len() >= 1 && matches!(compound[0], Component::Scope) {
+            if is_relative && let [Component::Scope, rest @ ..] = compound {
                 if let Some(combinator) = combinators.next() {
                     serialize_combinator(combinator, dest)?;
                 }
-                compound = &compound[1..];
+                compound = rest;
                 is_relative = false;
             }
 
             // https://drafts.csswg.org/cssom/#serializing-selectors
-            if compound.is_empty() {
+            let Some(leading) = compound.first() else {
                 continue;
-            }
+            };
 
-            let has_leading_nesting = matches!(compound[0], Component::Nesting);
+            let has_leading_nesting = matches!(leading, Component::Nesting);
             let first_index: usize = if has_leading_nesting { 1 } else { 0 };
             let compound_position = if first {
                 start
@@ -764,7 +767,7 @@ pub(crate) mod serialize {
             let (can_elide_namespace, first_non_namespace) = if first_index >= compound.len() {
                 (true, first_index)
             } else {
-                match compound[0] {
+                match leading {
                     Component::ExplicitAnyNamespace
                     | Component::ExplicitNoNamespace
                     | Component::Namespace { .. } => (false, first_index + 1),

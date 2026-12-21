@@ -404,7 +404,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // This also makes correctness a little easier.
                         if used_as == UsedAs::CallTarget
                             && name == b"require"
-                            && !p.is_module_hidden
+                            && !p.is_module_require_hidden(name_loc)
+                            && !(p.is_module_initialized
+                                && p.reassignments.may_assign(b"module", p.define))
                         {
                             // Only a bundle renames a local "require" that would shadow this one
                             if !p.options.bundle {
@@ -419,7 +421,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
-                            if p.is_module_hidden {
+                            if p.is_module_initialized {
                                 p.deoptimize_common_js_named_exports();
                                 return None;
                             }
@@ -532,7 +534,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else if p.options.bundle
                             && matches!(name, b"id" | b"filename" | b"path")
                             && !used_as.is_assigned()
-                            && !p.is_redeclared(b"module", p.module_ref)
+                            && !p.is_module_hidden
+                            && !(p.is_redeclared(b"module", p.module_ref)
+                                && p.reassignments.may_assign(b"module", p.define))
                         {
                             // inline module.id, module.filename and module.path
                             p.ignore_usage(p.module_ref);

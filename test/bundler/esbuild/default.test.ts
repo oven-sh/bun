@@ -1154,7 +1154,7 @@ describe.concurrent("bundler", () => {
       api.expectFile("/Users/user/project/out/entry.js").toContain(`//# debugId=${json.debugId}`);
       // see src/sourcemap/sourcemap.zig DebugIDFormatter for more info
       expect(json.debugId).toMatch(/^[A-F0-9]{32}$/);
-      expect(json.debugId.endsWith("64756e2164756e21"));
+      expect(json.debugId).toEndWith("64756E2164756E21");
     },
     run: {
       stdout: "hi",
@@ -1177,7 +1177,7 @@ describe.concurrent("bundler", () => {
       api.expectFile("/Users/user/project/out/entry.js").toContain(`//# debugId=${json.debugId}`);
       // see src/sourcemap/sourcemap.zig DebugIDFormatter for more info
       expect(json.debugId).toMatch(/^[A-F0-9]{32}$/);
-      expect(json.debugId.endsWith("64756e2164756e21"));
+      expect(json.debugId).toEndWith("64756E2164756E21");
     },
     run: {
       stdout: "hi",
@@ -1416,7 +1416,7 @@ describe.concurrent("bundler", () => {
         import assert from 'assert';
         import * as fs from 'fs';
         import * as fs2 from './out.js';
-        assert(fs, fs2);
+        assert.strictEqual(fs2.readFileSync, fs.readFileSync);
       `,
     },
     format: "esm",
@@ -1432,7 +1432,7 @@ describe.concurrent("bundler", () => {
         import assert from 'assert';
         import * as fs from 'fs';
         import * as fs2 from './out.js';
-        assert(fs, fs2);
+        assert.strictEqual(fs2.readFileSync, fs.readFileSync);
       `,
     },
     format: "cjs",
@@ -2049,12 +2049,14 @@ describe.concurrent("bundler", () => {
           assert.deepEqual(a19(1), [1, 'var'], 'a19(1)');
           assert.deepEqual(await a20(), ['var', 'var'], 'a20()');
           assert.deepEqual(await a20(1), [1, 'var'], 'a20(1)');
+          console.log('done');
         })(1,3,5);
       `,
     },
     format: "iife",
-    outfile: "/out.js",
+    outfile: "/out.cjs",
     minifyIdentifiers: true,
+    run: { stdout: "marker\ndone" },
   });
   itBundled("default/WithStatementTaintingNoBundle", {
     files: {
@@ -2526,8 +2528,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/AutoExternalNode", {
-    todo: true,
-    // notImplemented: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2555,7 +2555,6 @@ describe.concurrent("bundler", () => {
   });
   itBundled("default/AutoExternalBun", {
     skipOnEsbuild: true,
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2579,7 +2578,7 @@ describe.concurrent("bundler", () => {
       const imports = new Bun.Transpiler().scanImports(file);
       expect(imports).toStrictEqual([
         // bun is transformed in destructuring the bun global
-        { kind: "import-statement", path: "node:fs/promises" },
+        { kind: "import-statement", path: "fs/promises" },
         { kind: "import-statement", path: "node:what-is-this" },
         { kind: "import-statement", path: "bun:what-is-this" },
       ]);
@@ -4219,6 +4218,52 @@ describe.concurrent("bundler", () => {
       run: { stdout: "object function object function" },
     });
   }
+  for (const format of ["esm", "iife", "cjs"] as const) {
+    itBundled(`default/RenamedFunctionInCaseBesideItsNewName-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { pick as other } from "./other.js";
+          const functions = [
+            function () { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { switch (1) { default: function pick() {} class pick2 {} return [typeof pick2, other()]; } },
+            function () {
+              switch (1) { default: function pick() {} }
+              switch (1) { default: function pick() {} const pick2 = 1; return [pick2, other()]; }
+            },
+            function (pick) { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { let pick; switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { { let pick2 = 1; switch (1) { default: function pick() {} return [pick2, other()]; } } },
+          ];
+          console.log(functions.map(f => f().join()).join(" "));
+        `,
+        "/other.js": `export function pick() { return "other"; }`,
+      },
+      format,
+      run: { stdout: "1,other function,other 1,other 1,other 1,other 1,other" },
+    });
+    itBundled(`default/RenamedGeneratorInCaseBesideFunction-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import "./global.js";
+          (function f22(f2) {
+            return {
+              run() {
+                switch (1) {
+                  default:
+                    function f22() {}
+                    function* f2() {}
+                    console.log(f2.constructor.name);
+                }
+              },
+            };
+          })().run();
+        `,
+        "/global.js": `console.log(typeof f2);`,
+      },
+      format,
+      run: { stdout: "undefined\nGeneratorFunction" },
+    });
+  }
   itBundled("default/MinifyArguments", {
     files: {
       "/entry.js": /* js */ `
@@ -5394,12 +5439,13 @@ describe.concurrent("bundler", () => {
       "/entry.js": /* js */ `
         console.log('is main:', require.main === module)
         console.log(require('./is-main'))
-        console.log('cache:', require.cache);
+        console.log('cache:', typeof require.cache);
       `,
       "/is-main.js": `module.exports = require.main === module`,
     },
     format: "cjs",
     target: "node",
+    run: { stdout: "is main: true\nfalse\ncache: object" },
   });
   itBundled("default/ExternalES6ConvertedToCommonJS", {
     files: {
@@ -5810,7 +5856,7 @@ describe.concurrent("bundler", () => {
               return Math.random();
             }
             const x = inner();
-            console.log(x);
+            console.log(typeof x);
           }
         }
         outer();
@@ -5818,6 +5864,7 @@ describe.concurrent("bundler", () => {
     },
     keepNames: true,
     minifySyntax: true,
+    run: { stdout: "number" },
   });
   itBundled("default/BuiltInNodeModulePrecedence", {
     files: {
@@ -5977,6 +6024,7 @@ describe.concurrent("bundler", () => {
       `,
     },
     minifySyntax: true,
+    run: { stdout: "123" },
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`default/TypeofExportsBesideTypeExport-${format}`, {
@@ -6040,6 +6088,96 @@ describe.concurrent("bundler", () => {
     },
     run: { stdout: "1 2 3 4,5" },
   });
+  // https://github.com/oven-sh/bun/issues/51171
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/CommonJSExportBehindConditionInESM_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import * as ns from 'only-read-as-member'
+          import * as whole from 'whole'
+          import main, { late, es } from 'named'
+          import { late as throughStar } from './star.js'
+          console.log(typeof ns.Wallet, ns.other, ns.missing)
+          console.log(Object.keys(whole).sort().join(), whole.late)
+          console.log(main, late, es, throughStar)
+        `,
+        "/star.js": `export * from 'named'`,
+        "/node_modules/only-read-as-member/index.js": /* js */ `
+          import { isBrowser } from './env.js'
+          export { other } from './env.js'
+          if (!isBrowser) {
+            exports.Wallet = require('./wallet.js').default
+          }
+        `,
+        "/node_modules/only-read-as-member/env.js": `export const isBrowser = false, other = 1`,
+        "/node_modules/only-read-as-member/wallet.js": `export default class Wallet {}`,
+        "/node_modules/whole/index.js": `export const es = 1; if (es) exports.late = es + 1`,
+        "/node_modules/named/index.js": /* js */ `
+          export default 'main'
+          export const es = 'es'
+          export const unused = 'own'
+          if (es) exports.late = exports.unused + ' late'
+        `,
+      },
+      format,
+      run: { stdout: "function 1 undefined\nes,late 2\nmain own late es own late" },
+    });
+  }
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/CommonJSExportReadInESMKeepsMissingImportError_${format}`, {
+      files: {
+        "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
+        "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
+      },
+      format,
+      bundleErrors: {
+        "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
+      },
+    });
+    itBundled(`default/CommonJSExportReadInESM_${format}`, {
+      files: {
+        "/entry.js": `import { es } from 'reads'; import 'imports-only'; console.log(es)`,
+        "/node_modules/reads/index.js": `export const es = 1, other = 2; if (es) console.log(exports.other)`,
+        "/node_modules/imports-only/index.js": `import { es } from 'reads'; if (es) exports.late = 3; console.log(exports.late)`,
+      },
+      format,
+      run: { stdout: "2\n3\n1" },
+    });
+    itBundled(`default/CommonJSExportStoredInOtherWaysInESM_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { a } from './update.js'
+          import { b } from './pattern.js'
+          import { c } from './loop.js'
+          import { d } from './define.js'
+          import { e } from './assign.js'
+          console.log(a, b, c, d, e)
+        `,
+        "/update.js": `export const es = 1; exports.a++`,
+        "/pattern.js": `export const es = 1; [exports.b] = [2]`,
+        "/loop.js": `export const es = 1; for (exports.c of [3]);`,
+        "/define.js": `export const es = 1; Object.defineProperty(exports, 'd', { value: 4 })`,
+        "/assign.js": `export const es = 1; if (exports.es) Object.assign(exports, { e: 5 })`,
+      },
+      format,
+      run: { stdout: "NaN 2 3 4 5" },
+    });
+    itBundled(`default/CommonJSExportsObjectInESMHasEveryExport_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const { es } = require('./keys.js')
+          const { es: es2 } = require('./computed.js')
+          const { es: es3 } = require('./call.js')
+          console.log(es, es2, es3)
+        `,
+        "/keys.js": `export const es = 1, other = 2; console.log(exports.es, Object.keys(exports).join())`,
+        "/computed.js": `export const es = 1, other = 2; for (const key of ['other']) console.log(exports.es, exports[key])`,
+        "/call.js": `export const es = 1, other = 2; export function read() { return this.other } console.log(exports.read())`,
+      },
+      format,
+      run: { stdout: "1 es,other\n1 2\n2\n1 1 1" },
+    });
+  }
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

@@ -1164,7 +1164,7 @@ _bun() {
     local curcontext="$curcontext" state line context
 
     # ---- Command:
-    _arguments -s \
+    _arguments -s -A '-*' \
         '--watch[Automatically restart bun'"'"'s JavaScript runtime on file change]' \
         '1: :->cmd' \
         '*: :->args' &&

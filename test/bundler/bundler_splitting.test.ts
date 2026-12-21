@@ -1885,6 +1885,28 @@ describe("bundler", () => {
     ],
   });
 
+  // The order of e2.js has the "export *" of outer.js ahead of the one of inner.js. No import names what that loses, and
+  // the order of e1.js has n.js ahead of m.js.
+  itBundled("splitting/SharedChunkOwnerRunTimeExportStarWithoutReadName", {
+    files: {
+      "/e1.js": `import { mv } from "./m.js"; import { nn } from "./n.js"; console.log("e1", mv, nn);`,
+      "/e2.js": `import { nn } from "./n.js"; import { holder } from "./m.js"; console.log("e2", nn, typeof holder.ns);`,
+      "/outer.js": `export * from "./inner.js";`,
+      "/inner.js": `import "./n.js"; export * from "./m.js"; export * from "./impl.cjs";`,
+      "/impl.cjs": `module.exports = { x: 200 };`,
+      "/m.js": `import * as ns from "./outer.js"; export const mv = 1; export const holder = { ns };`,
+      "/n.js": `import "./inner.js"; import { mv } from "./m.js"; export const nn = mv + 1;`,
+    },
+    entryPoints: ["/e1.js", "/e2.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/e1.js", stdout: "e1 1 2" },
+      { file: "/out/e2.js", stdout: "e2 2 object" },
+    ],
+  });
+
   // m2.js reads x ahead of "export *" of impl.cjs in both orders, so none is safe. The chunk still leaves the order of
   // e1.js, which does not serve the read of v1 in m0.js either.
   for (const [name, m2] of Object.entries({

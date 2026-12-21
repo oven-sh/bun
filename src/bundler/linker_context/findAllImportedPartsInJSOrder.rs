@@ -683,6 +683,8 @@ struct LoadTimeReads {
     dependents: Vec<u32>,
     /// The ids that stand for a `DependencyTarget::RunTimeNames`, with the part of the first `__reExport()` of the file.
     run_time_names: FxHashMap<u32, u32>,
+    /// The parts with a `__reExport()` that gives no run-time name that an `import` names.
+    unread_export_stars: FxHashSet<u32>,
 }
 
 struct ReadsScratch {
@@ -722,6 +724,8 @@ impl LoadTimeReads {
         // For a `DependencyTarget` that gets an id of its own.
         let mut id_of_target: FxHashMap<(IndexInt, DependencyTarget), u32> = FxHashMap::default();
         let mut run_time_names = FxHashMap::default();
+        // The part of a `__reExport()`, and the id of the names that it gives.
+        let mut export_stars: Vec<(u32, u32)> = Vec::new();
         let exports_kind = c.graph.ast.items_exports_kind();
         let mut seen = FxHashSet::default();
         let mut id_of = |other: IndexInt, target: DependencyTarget| {
@@ -756,6 +760,7 @@ impl LoadTimeReads {
                         effects[id as usize] = LoadEffect::Evaluates;
                         let names_of_this = id_of(file as IndexInt, DependencyTarget::RunTimeNames);
                         run_time_names.entry(names_of_this).or_insert(id);
+                        export_stars.push((id, names_of_this));
                         edges.push((id, names_of_this));
                         edges.push((
                             names_of_this,
@@ -807,7 +812,7 @@ impl LoadTimeReads {
             dependents_start[id as usize + 1] += 1;
         }
 
-        LoadTimeReads {
+        let mut reads = LoadTimeReads {
             first_part_id,
             first_symbol_id,
             file_of_part,
@@ -815,7 +820,20 @@ impl LoadTimeReads {
             dependents_start,
             dependents,
             run_time_names,
-        }
+            unread_export_stars: FxHashSet::default(),
+        };
+        export_stars.retain(|&(_, names)| {
+            let object = reads.namespace_part_of(names);
+            reads.dependents_of(names).iter().all(|&it| it == object)
+        });
+        reads.unread_export_stars = export_stars.into_iter().map(|(id, _)| id).collect();
+        reads
+    }
+
+    /// The id of the namespace part of the file that has `id`.
+    fn namespace_part_of(&self, id: u32) -> u32 {
+        let file = self.file_of_part[id as usize];
+        self.first_part_id[file as usize] + NAMESPACE_EXPORT_PART_INDEX
     }
 
     /// `dependent` names part `id` in a way that counts for `of`. `is_given`: the search starts at `id`.
@@ -829,8 +847,8 @@ impl LoadTimeReads {
             ReadsOf::LikelyRunTimeNames if is_given => is_likely_name,
             ReadsOf::Bindings => first_export_star.is_none(),
             _ if self.run_time_names.contains_key(&id) => {
-                let file = self.file_of_part[id as usize];
-                dependent != self.first_part_id[file as usize] + NAMESPACE_EXPORT_PART_INDEX
+                dependent != self.namespace_part_of(id)
+                    && !self.unread_export_stars.contains(&dependent)
             }
             _ => first_export_star.is_none() || is_likely_name,
         }

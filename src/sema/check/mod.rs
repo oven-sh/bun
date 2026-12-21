@@ -230,6 +230,7 @@ macro_rules! buffered_fields {
             expr_types flows_too_deep calls call_return_types call_diagnostics diagnostics_of_re_resolved_calls
             decorator_diagnostics
             effects_signatures resolved_effects_signatures context_free_expr_types context_free_types
+            context_free_types_in_loops
             type_predicates_from_body initializer_is_undefined circular_initializers circular_returns deferred_nodes
             resolved_parameter_symbols instantiated_symbol_types
             calls_before_signatures accesses_of_any_in_cycles untyped_signatures_in_js jsx_fragment_types
@@ -536,6 +537,10 @@ pub struct Program<'s> {
         buffered!(context_free_expr_types, of expressions),
         &'s Session,
     >,
+    /// The same, for the results that depend on the incomplete type of a loop in progress. See
+    /// `Checker::note_type_of_unfinished_loop`.
+    context_free_types_in_loops:
+        ByKey<(FileId, Node), TypeId, buffered!(context_free_types_in_loops), &'s Session>,
     /// `flowNodeReachable`
     flow_node_reachable: ByNode<(FileId, crate::bind::FlowId), bool, FileLocal, &'s Session>,
     /// `sig.resolvedTypePredicate` for a function without a return type annotation.
@@ -835,10 +840,7 @@ impl ProgramInputs {
 
 /// The file of a program in which no other file is type checked. `None` in a build, where several tasks ask about a file.
 pub(crate) fn only_checked_file(files: &Files<'_>) -> Option<FileId> {
-    // A file has the same errors with and without path arguments, so the roots that those leave unread count too.
-    let has_other_root =
-        (files.options.roots_read_when_named.iter()).any(|it| !it.ends_with(b".json"));
-    if has_other_root || files.is_compile_build() {
+    if files.is_compile_build() {
         return None;
     }
     let mut checked = (0..files.modules.len() as u32).map(FileId).filter(|&file| {
@@ -970,6 +972,7 @@ impl<'s> Program<'s> {
             effects_signatures: ByNode::new_in(&exprs, session),
             resolved_effects_signatures: ByNode::new_in(&exprs, session),
             context_free_expr_types: ByNode::new_in(&exprs, session),
+            context_free_types_in_loops: ByKey::new_in(session),
             // A `FileLocal` table has no shared array, so it ignores the bases.
             flow_node_reachable: ByNode::new_in(&exprs, session),
             type_predicates_from_body: ByNodeIndirect::new_in(&fns, session),
@@ -1235,6 +1238,7 @@ impl<'s> Program<'s> {
             predicate_floors: Vec::new(),
             serialized_types: Default::default(),
             context_free_level: usize::MAX,
+            is_resolving_array_mutation: false,
             type_arguments_from_any: 0,
             calls_to_resolve_afresh: None,
             calls_resolved_afresh: Vec::new(),
@@ -2971,6 +2975,8 @@ pub struct Checker<'p, 's> {
     /// The height of `inference_contexts` while `getContextFreeTypeOfExpression` or
     /// `report_discarded_errors_of` rechecks an expression. Diagnostics reported then are kept.
     context_free_level: usize,
+    /// See `resolve_array_mutation`.
+    is_resolving_array_mutation: bool,
     /// How often a type argument was `any` because the contextual type of the call was.
     type_arguments_from_any: u64,
     /// How many cycles `mark_cycle_from` has left unmarked because of `eager`. If it grows during a

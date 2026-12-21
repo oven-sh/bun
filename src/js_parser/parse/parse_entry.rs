@@ -181,6 +181,9 @@ pub struct Options<'a, 'log> {
     /// A bundle entry point: its own output is needed, so a `module.exports = require(...)`-only file stays a real
     /// module rather than becoming a redirect to what it re-exports.
     pub is_entry_point: bool,
+
+    /// A first pass found that "var require = require || fn" is `fn`.
+    pub is_without_commonjs_wrapper: bool,
 }
 
 impl Options<'_, '_> {
@@ -273,6 +276,7 @@ impl Options<'_, '_> {
             repl_mode: self.repl_mode,
             lower_toml_datetimes: self.lower_toml_datetimes,
             is_entry_point: self.is_entry_point,
+            is_without_commonjs_wrapper: self.is_without_commonjs_wrapper,
         }
     }
 
@@ -356,6 +360,7 @@ impl Options<'_, '_> {
             repl_mode: false,
             lower_toml_datetimes: loader == options::Loader::Toml,
             is_entry_point: false,
+            is_without_commonjs_wrapper: false,
         };
         opts.jsx.parse = loader.is_jsx();
         opts
@@ -511,6 +516,44 @@ impl<'a, 'log> Parser<'a, 'log> {
             stmts: stmts.as_slice(),
             p,
         }))
+    }
+
+    /// Parses, and visits nothing. Returns each string, template piece, regular expression, JSX text and comment, in order.
+    /// `Err`: the source does not parse.
+    #[cold]
+    pub fn literals_and_comments(mut self) -> Result<Vec<bun_ast::Range>, Error> {
+        // `init` has read the first token already.
+        self.lexer.restart_with_literals()?;
+        match self.options.ts {
+            true => self.literals_and_comments_in::<true>(),
+            false => self.literals_and_comments_in::<false>(),
+        }
+    }
+
+    #[cold]
+    fn literals_and_comments_in<const TS: bool>(self) -> Result<Vec<bun_ast::Range>, Error> {
+        let p = &mut P::<TS>::init(
+            self.bump,
+            self.source,
+            self.define,
+            self.lexer,
+            self.options,
+        );
+        // `P::init` has set it as `options` ask.
+        p.lexer.track_comments = true;
+        if p.lexer.token == js_lexer::T::THashbang {
+            p.lexer.next()?;
+        }
+        let mut opts = ParseStatementOptions {
+            scope: StatementScope::Module,
+            allow_directive_prologue: true,
+            ..Default::default()
+        };
+        p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
+        if p.log().errors.get() > self.orig_error_count {
+            return Err(crate::Error::SyntaxError);
+        }
+        Ok(core::mem::take(&mut p.lexer.all_comments))
     }
 
     /// Bundler-only scan pass (see `bundler/cache.rs`). Never reached from
@@ -991,6 +1034,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let p = &mut P::<TS>::init(bump, source, define, lexer, options);
         p.host = host;
+        let log_at_start = p.log_position();
 
         if p.options.features.hot_module_reloading {
             debug_assert!(!p.options.tree_shaking);
@@ -1776,6 +1820,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             || p.has_es_module_syntax
                         {
                             if needs_decl_count == export_names_len {
+                                p.use_exports_for_undeclared_names(&mut parts);
                                 force_esm = true;
                                 break 'break_optimize;
                             }
@@ -1911,8 +1956,14 @@ impl<'a, 'log> Parser<'a, 'log> {
 
                                     None
                                 };
+                                // The importer would not throw for a path that isn't found.
+                                let can_be_missing = |id: u32| {
+                                    (p.import_records.items()[id as usize].flags)
+                                        .contains(bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE)
+                                };
                                 if let Some(id) = redirect_import_record_index
                                     && !p.options.is_entry_point
+                                    && !can_be_missing(id)
                                 {
                                     part.symbol_uses = Default::default();
                                     return Ok(crate::Result::Ast(Box::new(js_ast::Ast {
@@ -2195,6 +2246,28 @@ impl<'a, 'log> Parser<'a, 'log> {
             if exports_kind == js_ast::ExportsKind::Cjs && p.options.features.commonjs_at_runtime {
                 wrap_mode = WrapMode::BunCommonjs;
             }
+        }
+
+        // "var require = require || fn" was taken for the `require` of the CommonJS wrapper. Only now it is known
+        // whether the file gets one for another reason. If not, start again with `fn`.
+        if p.leaves_out_var_require
+            && p.reassignments.has_var_require_with_fallback
+            && p.options.module_type != options::ModuleType::Cjs
+            && !(exports_kind == js_ast::ExportsKind::Cjs
+                && (p.is_deoptimized_commonjs()
+                    || uses_exports_ref
+                    || uses_module_ref
+                    || p.has_top_level_return
+                    || p.has_with_scope))
+        {
+            p.restore_log(log_at_start);
+            let mut options = core::mem::replace(
+                &mut p.options,
+                Options::init(Default::default(), options::Loader::Js),
+            );
+            options.is_without_commonjs_wrapper = true;
+            return Parser::init(options, p.log(), source, define, bump)?
+                ._parse::<TS>(p.host.take(), None);
         }
 
         if reject_import_statements {

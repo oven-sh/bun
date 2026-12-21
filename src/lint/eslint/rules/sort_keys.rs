@@ -371,7 +371,8 @@ impl Rule for SortKeys {
                 }
                 // oxlint reports an object once, without any names, and points at the whole object.
                 if tool == Tool::Oxlint {
-                    cx.report(object, SORT_KEYS).fix(|fixer| {
+                    // The order of the keys can be what the code is after.
+                    cx.report(object, SORT_KEYS).fix_dangerously(|fixer| {
                         let (replaced, text) = self.fix_as_oxlint(object, &mut cx.state)?;
                         Some(fixer.replace(replaced, text))
                     });

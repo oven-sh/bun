@@ -6467,14 +6467,16 @@ CPP_DECL JSC::EncodedJSValue Bun__JSValue__getArrayBufferViewBuffer(JSC::Encoded
     return JSValue::encode(JSValue());
 }
 
-CPP_DECL bool Bun__JSValue__materializeArrayBufferViewBuffer(JSC::EncodedJSValue encoded)
+// Only a FastTypedArray has its bytes in the GC heap, where asking for its ArrayBuffer later would leave them behind.
+// False: out of memory.
+CPP_DECL bool Bun__JSValue__moveArrayBufferViewOutOfGCHeap(JSC::EncodedJSValue encoded)
 {
     JSC::JSValue value = JSValue::decode(encoded);
     if (!value || !value.isCell())
         return true;
     if (auto* view = dynamicDowncast<JSArrayBufferView>(value.asCell()))
-        return view->possiblySharedBuffer() != nullptr;
-    // Not a view: nothing to materialize; the caller's type checks decide.
+        return view->mode() != JSC::FastTypedArray || view->possiblySharedBuffer() != nullptr;
+    // Not a view: nothing to move; the caller's type checks decide.
     return true;
 }
 

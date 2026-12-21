@@ -1656,9 +1656,9 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 
     it("napi_get_buffer_info pointer stays valid after the backing ArrayBuffer is materialized", async () => {
       await Promise.all(
-        ["Buffer.alloc(32)", "new Uint8Array(32)"].map(async expr => {
+        ["Buffer.alloc(32)", "new Uint8Array(32)", "Buffer.alloc(5000)", "new Uint8Array(100000)"].map(async expr => {
           const output = await checkSameOutput("test_buffer_info_pointer_stability", `[${expr}]`);
-          expect(output).toBe("length=32 first=43 last=43");
+          expect(output).toBe(`length=${/\d+(?=\))/.exec(expr)![0]} first=43 last=43`);
         }),
       );
     });

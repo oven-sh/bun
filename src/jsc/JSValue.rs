@@ -2498,12 +2498,10 @@ impl JSValue {
         Bun__JSValue__getArrayBufferViewByteOffset(self)
     }
 
-    /// Force a typed array out of JSC's "fast" mode so its data pointer stays
-    /// stable for the view's lifetime (fast-mode storage is abandoned when the
-    /// backing buffer is materialized). Returns `false` only when `self` is a
-    /// view whose backing buffer could not be allocated; non-views are a no-op.
-    pub fn materialize_array_buffer_view_buffer(self) -> bool {
-        Bun__JSValue__materializeArrayBufferViewBuffer(self)
+    /// Moves the bytes of a typed array that has them in the GC heap (JSC's "fast" mode) out of it, so that its data
+    /// pointer stays valid for the view's lifetime. Returns `false` if there is no memory for that.
+    pub fn move_array_buffer_view_out_of_gc_heap(self) -> bool {
+        Bun__JSValue__moveArrayBufferViewOutOfGCHeap(self)
     }
 
     // ── Formatting. ────────────────────────────────────
@@ -2610,7 +2608,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
     ) -> JSValue;
     safe fn Bun__JSValue__getArrayBufferViewByteOffset(this: JSValue) -> usize;
-    safe fn Bun__JSValue__materializeArrayBufferViewBuffer(this: JSValue) -> bool;
+    safe fn Bun__JSValue__moveArrayBufferViewOutOfGCHeap(this: JSValue) -> bool;
     safe fn Bun__Process__queueNextTick1(global: &JSGlobalObject, func: JSValue, arg: JSValue);
 }
 

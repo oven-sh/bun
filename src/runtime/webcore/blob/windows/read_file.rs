@@ -147,6 +147,9 @@ fn read_stream(
     /// The kernel probes every page of the buffer before each read.
     const MAX_READ_LEN: usize = 1024 * 1024;
 
+    if max_length == 0 || !io.skip(file.fd(), offset)? {
+        return Ok(Vec::new());
+    }
     let max_read_len = MAX_READ_LEN.min(named_pipe::max_transfer_len(file.fd().native()));
     let mut bytes = Vec::with_capacity(max_length.min(INITIAL_CAPACITY));
     while bytes.len() < max_length {

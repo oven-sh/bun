@@ -363,6 +363,9 @@ impl Transfer {
         };
         let reads_all_first =
             self.is_same_file && self.destination.is_borrowed() && overwrites_source();
+        if self.source_can_block && limit > 0 && !blocking_io.skip(self.source.fd(), self.offset)? {
+            return Ok(0);
+        }
         let chunk_size = match reads_all_first {
             true => limit,
             false => limit.min(CHUNK_SIZE),

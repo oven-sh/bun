@@ -729,7 +729,7 @@ A stale word on the stack keeps garbage alive, and from a linked queue all that 
 - For each call, the back end says which words of the frame and which saved registers may still be read, by a handler too. `stale.ts` packs that into a table. A frame whose return address is not in it is left alone.
 - A word that is read again stays, whatever it holds, so the table need not know what points where.
 - A slot whose address is used stays too, unless it is a `listSlot`, like the arguments of a call.
-- A dead register is cleared where generated code has saved it. The runtime does not say where it saves one, so a loop clears its own.
+- A dead register is cleared where generated code has saved it. The runtime does not say where it saves one, so a function clears its own before any call that may allocate.
 
 What is left are the frames of the runtime, objects in frames, and numbers that look like addresses. That matters where single strings take a good part of the heap, so a `catch` clears the stack below it once the heap is large, and a loop that carries references is not inlined into the top level or around a `try`.
 

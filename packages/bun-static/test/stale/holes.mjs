@@ -39,6 +39,26 @@ function walkAfterCalls(list, queue, walk) {
   while (calls.count(first) > list.length);
   return (walk(queue), 1);
 }
+function walkAfterInnerLoop(list, queue, walk) {
+  do {
+    const first = queue.last;
+    do first.name = list.join();
+    while (calls.count(first) > list.length);
+    walk(queue);
+  } while (list.length > 5);
+}
+function walkInLoop(list, queue, walk) {
+  do {
+    const first = queue.last;
+    (list.join(), list.includes(first), walk(queue));
+  } while (list.length > 5);
+}
+function walkInRareCode(list, queue, walk) {
+  const first = queue.last;
+  (list.join(), list.includes(first));
+  if (queue.count) throw new Error(walk(queue));
+}
+const walking = f => list => each(list, () => [f][queue.count & 1](list, queue, calls.walk));
 const cases = {
   closure: list => each(list, () => calls.grow(list)) + 1,
   laterClosure: list => calls.grow() + each(list, () => calls.count(list)),
@@ -48,6 +68,9 @@ const cases = {
   // Here, the runtime saves the register that has it.
   savedRegister: list => [walkAfterLoop][queue.count & 1](list, queue, calls.walk) + 1,
   savedAfterCalls: list => [walkAfterCalls][queue.count & 1](list, queue, calls.walk) + 1,
+  savedAfterInnerLoop: walking(walkAfterInnerLoop),
+  savedInLoop: walking(walkInLoop),
+  savedInRareCode: walking(walkInRareCode),
 };
 
 const peak = () => parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) >> 10;

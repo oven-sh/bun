@@ -737,28 +737,39 @@ function codeRanges(fd: number, path: string): CodeRange[] {
   return ranges;
 }
 
+/** Each byte of the traps that src/trim/apply.rs writes on linux: HLT, or UDF on arm64. */
+const TRAP = process.arch === "x64" ? 0xf4 : 0;
+
 /**
- * Whether `exe` carries the code of `profile`: the same bytes at the same
+ * Whether the code that `exe` has of `profile` is the same bytes at the same
  * link-time addresses. The starts are addresses in the profile, and a
  * breakpoint planted at one of them in any other build lands mid-instruction.
- * Stripping and `bun build --compile` both leave the code as it was.
+ * Stripping and `bun build --compile` both leave the code as it was. `--aot`
+ * leaves out what the program never calls, writes traps where that lay between
+ * functions that stay, and adds a segment of the program's own code.
  */
 export function sameCode(profile: string, exe: string): boolean {
   const [a, b] = [openSync(profile, "r"), openSync(exe, "r")];
   try {
-    const [ours, theirs] = [codeRanges(a, profile), codeRanges(b, exe)];
-    if (ours.length !== theirs.length) return false;
-    for (const [i, range] of ours.entries()) {
-      const other = theirs[i]!;
-      if (range.address !== other.address || range.size !== other.size) return false;
+    const ours = codeRanges(a, profile);
+    let compared = false;
+    for (const theirs of codeRanges(b, exe)) {
+      const end = theirs.address + BigInt(theirs.size);
+      const range = ours.find(({ address, size }) => theirs.address < address + BigInt(size) && address < end);
+      if (!range) continue;
+      const start = Number(theirs.address - range.address);
+      if (start < 0 || start + theirs.size > range.size) return false;
       const step = 1 << 22;
-      for (let done = 0; done < range.size; done += step) {
-        const size = Math.min(step, range.size - done);
-        const bytes = readAt(a, range.offset + done, size);
-        if (bytes.length !== size || !bytes.equals(readAt(b, other.offset + done, size))) return false;
+      for (let done = 0; done < theirs.size; done += step) {
+        const size = Math.min(step, theirs.size - done);
+        const whole = readAt(a, range.offset + start + done, size);
+        const kept = readAt(b, theirs.offset + done, size);
+        if (whole.length !== size || kept.length !== size) return false;
+        if (!whole.equals(kept) && kept.some((byte, i) => byte !== TRAP && byte !== whole[i])) return false;
       }
+      compared = true;
     }
-    return true;
+    return compared;
   } finally {
     closeSync(a);
     closeSync(b);
@@ -897,6 +908,22 @@ const GROUP_TIMEOUT_MS = 8 * 60_000;
 
 /** More failures than this share of a group means the group is broken, not that a feature had a bad day. */
 const MAX_GROUP_FAILURES = 0.1;
+
+/** servers.js as an executable of `--aot`, which runs a part of bun that no other workload enters. */
+function compiledServers(bunProfile: string, scratch: string): Workload {
+  const exe = join(scratch, "orderfile-servers");
+  const build = runCommand([bunProfile, "build", "--compile", "--aot", join(here, "servers.js"), "--outfile", exe], {
+    label: "bun build --compile --aot servers.js",
+    timeout: WORKLOAD_TIMEOUT_MS,
+  });
+  if (build.status !== 0) throw new Error(`could not compile servers.js\n${build.stdout}${build.stderr}`);
+  if (!sameCode(bunProfile, exe)) {
+    throw new Error(
+      `bun build --compile --aot did not leave ${basename(bunProfile)}'s code where the symbols say it is`,
+    );
+  }
+  return { name: "servers.js --aot", exe, args: [] };
+}
 
 /** A group's runs mostly wait (on timers, a terminal, a local server), so more of them than cores is fine; the cap keeps JIT-heavy runs from starving each other's compiler threads. */
 const GROUP_CONCURRENCY = Math.max(2, Math.min(8, availableParallelism()));
@@ -1096,6 +1123,9 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     await checkpoint(interrupted);
     const steps: (Workload | WorkloadGroup)[] = [
       { name: "bun -e", args: ["-e", "console.log(1)"] },
+      // Near the front, so that what a server runs for a request lies close together.
+      { name: "bun servers.js", args: [join(here, "servers.js")] },
+      ...(process.platform === "linux" ? [compiledServers(bunProfile, scratch)] : []),
       ...(windows ? [] : [appWorkloads(bunProfile, scratch)]),
       { name: "bun hello.ts", args: [join(fixtures, "hello.ts")] },
       { name: "bun server.js", args: [join(fixtures, "server.js")] },
@@ -1215,7 +1245,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
         );
         for (const failure of failures) console.warn(failure.message);
       }
-      // sameCode compared the group's executable with the profile byte for byte;
+      // sameCode compared the group's executable with the profile;
       // what only shows at run time (a load address the tracer got wrong) shows here.
       if (unresolved > resolved) {
         throw new Error(`the ${step.group} workloads' traces do not match ${basename(bunProfile)}'s symbols`);

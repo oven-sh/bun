@@ -1,0 +1,147 @@
+// A rule that reports, for each node, what `bun lint` knows of its type besides `flags`: see `describe`. For each call of `same()`
+// it reports which of the arguments' types, symbols and constituents are one object.
+
+// This is what `getParserServices` in @typescript-eslint/utils does.
+function services(context) {
+  const services = context.sourceCode.parserServices;
+  if (services?.esTreeNodeToTSNodeMap == null || services.tsNodeToESTreeNodeMap == null || services.program == null) {
+    throw new Error(
+      "You have used a rule which requires type information, but don't have parserOptions set to generate type information for this file.",
+    );
+  }
+  return services;
+}
+
+// What `read` returns, or that `bun lint` refuses it.
+function attempt(read) {
+  try {
+    return read();
+  } catch (error) {
+    if (error.message.includes("that bun lint does not have")) return "refused";
+    throw error;
+  }
+}
+
+const predicates = [
+  "isUnion",
+  "isIntersection",
+  "isUnionOrIntersection",
+  "isLiteral",
+  "isStringLiteral",
+  "isNumberLiteral",
+  "isTypeParameter",
+  "isIndexType",
+];
+
+// A module is named by its path.
+const nameOf = name => name.replace(/^".*\/(\w+)"$/, '"$1"');
+
+const symbolOf = symbol =>
+  [symbol.name, symbol.getName(), symbol.escapedName, symbol.getEscapedName()].map(nameOf).join(" ");
+
+const valueOf = value =>
+  typeof value === "object" ? `${value.negative ? "-" : ""}${value.base10Value}n` : JSON.stringify(value);
+
+// A type in a few words, for a type that another one refers to.
+function brief(type) {
+  const symbol = attempt(() => type.symbol?.escapedName);
+  const named = type.intrinsicName ?? valueOf(type.value) ?? (symbol && nameOf(symbol)) ?? "?";
+  return [named, ...predicates.filter(it => type[it]()).map(it => it.slice(2))].join("/");
+}
+
+// What a rule can read from `type`, each thing only if TypeScript has it: see `facts`.
+function describe(checker, type) {
+  // TypeScript 6 and `bun lint` don't put the constituents of a union in the same order.
+  const listOf = types => `[${types.map(brief).sort().join(", ")}]`;
+  const returned = signatures => signatures.map(it => attempt(() => brief(it.getReturnType()))).join(", ");
+  const facts = {
+    is: () =>
+      predicates
+        .filter(it => type[it]())
+        .map(it => it.slice(2))
+        .join("|"),
+    types: () => ("types" in type ? listOf(type.types) : type.types === undefined ? "" : "not in"),
+    intrinsicName: () =>
+      "intrinsicName" in type ? type.intrinsicName : type.intrinsicName === undefined ? "" : "not in",
+    aliasSymbol: () => (type.aliasSymbol === undefined ? "" : symbolOf(type.aliasSymbol)),
+    value: () => valueOf(type.value) ?? "",
+    symbol: () => (type.symbol === undefined ? "" : symbolOf(type.symbol)),
+    isArrayType: () => (checker.isArrayType(type) ? "true" : ""),
+    isTupleType: () => (checker.isTupleType(type) ? "true" : ""),
+    calls: () => returned(type.getCallSignatures()),
+    constructs: () => returned(type.getConstructSignatures()),
+    // TypeScript has one object for each of these.
+    differs: () =>
+      [
+        type.symbol === type.getSymbol() || "symbol",
+        type.aliasSymbol === type.aliasSymbol || "aliasSymbol",
+        type.types === type.types || "types",
+        type.getCallSignatures() === type.getCallSignatures() || "calls",
+        type.getCallSignatures()[0]?.getReturnType() === type.getCallSignatures()[0]?.getReturnType() || "returned",
+        type.getConstructSignatures() === type.getConstructSignatures() || "constructs",
+        typeof type.value !== "object" || type.value === type.value || "value",
+      ]
+        .filter(it => it !== true)
+        .join(" "),
+  };
+  const said = Object.entries(facts).map(([name, read]) => [name, attempt(read)]);
+  return said
+    .filter(it => it[1] !== "")
+    .map(it => it.join(": "))
+    .join("; ");
+}
+
+// For a name or a literal, where it is counts too.
+function kindOf(node) {
+  if (!["Identifier", "Literal", "JSXIdentifier", "PrivateIdentifier"].includes(node.type)) return node.type;
+  const { parent } = node;
+  const key = Object.keys(parent).find(key => key !== "parent" && [parent[key]].flat().includes(node));
+  return `${node.type} in ${parent.type}.${key}`;
+}
+
+function answerFor(context, node) {
+  const { getTypeAtLocation, program, esTreeNodeToTSNodeMap } = services(context);
+  const checker = program.getTypeChecker();
+  try {
+    const type = getTypeAtLocation(node);
+    const again = checker.getTypeAtLocation(esTreeNodeToTSNodeMap.get(node));
+    return (type === again ? "" : "not the checker's; ") + describe(checker, type);
+  } catch (error) {
+    if (error.message.includes("that bun lint does not have")) return "refused";
+    // TypeScript itself, for a file that's a module.
+    if (error instanceof TypeError && node.type === "Program") return "throws";
+    throw error;
+  }
+}
+
+// Which of the types of `nodes` are one object, as a number for each: that of the first node whose type is the same object.
+function sameOf(context, nodes) {
+  const { getTypeAtLocation } = services(context);
+  const numbersOf = things => things.map(it => (it === undefined ? "-" : things.indexOf(it))).join("");
+  const types = nodes.map(getTypeAtLocation);
+  const constituents = types.flatMap(it => it.types ?? [it]);
+  const returned = types.flatMap(it => it.getCallSignatures().map(it => it.getReturnType()));
+  return [
+    `types ${numbersOf(types)}`,
+    `symbols ${numbersOf(types.map(it => it.symbol))}`,
+    `aliases ${numbersOf(types.map(it => it.aliasSymbol))}`,
+    `constituents ${numbersOf(constituents)}`,
+    `signatures ${numbersOf(types.flatMap(it => it.getCallSignatures()))}`,
+    `returned ${numbersOf([...types, ...returned])}`,
+  ].join("; ");
+}
+
+module.exports = {
+  rules: {
+    all: {
+      create: context => ({
+        "*"(node) {
+          context.report({ node, message: `${kindOf(node)}: ${answerFor(context, node)}` });
+        },
+        "CallExpression[callee.name='same']"(node) {
+          context.report({ node: node.callee, message: `same: ${attempt(() => sameOf(context, node.arguments))}` });
+        },
+      }),
+    },
+  },
+};

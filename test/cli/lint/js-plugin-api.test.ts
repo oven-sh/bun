@@ -14,6 +14,7 @@ import {
 } from "./oracle/jsplugins/scopes/cases.mjs";
 import { cases as tokenCases, fileOf as tokenFileOf } from "./oracle/jsplugins/tokens/cases.mjs";
 import { cases as treeCases } from "./oracle/jsplugins/trees/cases.mjs";
+import { cases as memberCases, linted as memberFiles } from "./oracle/jsplugins/type-members/cases.mjs";
 import { cases as typeCases, linted as typeFiles } from "./oracle/jsplugins/types/cases.mjs";
 
 afterAll(endChildren);
@@ -647,13 +648,316 @@ declare const either: Shape | Store;
       timeout,
     );
 
+    // Recorded with ESLint 10.17.0, @typescript-eslint/parser 8.76.0 and TypeScript 6.0.3 by record.mjs in that directory. TypeScript
+    // 5.9.3 gives the same.
+    test.concurrent(
+      "a rule gets what the type of every kind of node is made of",
+      async () => {
+        const oracle = join(import.meta.dir, "oracle", "jsplugins", "type-members");
+        // TypeScript makes the type of an object literal again each time it's asked for.
+        const recorded = readFileSync(join(oracle, "expected.txt"), "utf8").replaceAll(": not the checker's; ", ": ");
+        const expected = recorded.trim().split("\n");
+        const files = {
+          ...memberCases,
+          "node_modules/typescript/package.json": `{ "name": "typescript", "version": "6.0.3" }`,
+          "ask.cjs": readFileSync(join(oracle, "ask.cjs"), "utf8"),
+          "eslint.config.cjs": `module.exports = [{
+            files: ["**/*.ts", "**/*.tsx"],
+            plugins: { ask: require("./ask.cjs") },
+            languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+            rules: { "ask/all": "error" },
+          }];`,
+        };
+        const { raw, stderr, exitCode } = await lint(files, ["-f", "json", ...memberFiles]);
+        type Message = { line: number; column: number; endLine: number; endColumn: number; message: string };
+        const results: { filePath: string; messages: Message[] }[] = JSON.parse(raw);
+        const said = results.flatMap(({ filePath, messages }) =>
+          messages.map(
+            it => `${basename(filePath)} ${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message}`,
+          ),
+        );
+        // The nodes that have no type are in the test above.
+        const hasNoType = (line: string) => line.slice(line.indexOf(": ") + 2) === "refused";
+        expect(
+          said.map((line, i) => (hasNoType(line) ? expected[i] : line)).filter((line, i) => line !== expected[i]),
+        ).toEqual([
+          // In TypeScript the name of a private member has a number: `__#2@#privateMethod`.
+          "all.tsx 79:3-79:22 MethodDefinition: symbol: refused; calls: void",
+          "all.tsx 79:3-79:17 PrivateIdentifier in MethodDefinition.key: symbol: refused; calls: void",
+          "all.tsx 79:17-79:22 FunctionExpression: symbol: refused; calls: void",
+          // In TypeScript a template literal type has `types` too: the types between its texts.
+          "all.tsx 95:1-95:30 TSTypeAliasDeclaration: types: refused; differs: refused",
+          "all.tsx 95:6-95:14 Identifier in TSTypeAliasDeclaration.id: types: refused; differs: refused",
+          "all.tsx 95:17-95:29 TSTemplateLiteralType: types: refused; differs: refused",
+          // For the name of a type reference, TypeScript answers with the declared type of what it names: one whose
+          // `intrinsicName` is "unresolved" for `const` and for a name that nothing declares, and `T | T[]` for
+          // `Generic`. This is the type of the reference.
+          "all.tsx 108:31-108:36 Identifier in TSTypeReference.typeName: intrinsicName: error",
+          "all.tsx 140:61-140:66 Identifier in TSTypeReference.typeName: intrinsicName: error",
+          // `__type`, the symbol of `{}`, and `__instantiationExpression` in TypeScript. Nothing declares them, so whether
+          // the name is from the source isn't known.
+          "all.tsx 175:39-175:41 TSTypeLiteral: symbol: refused",
+          "all.tsx 176:7-176:37 VariableDeclarator: symbol: refused; calls: string",
+          "all.tsx 176:7-176:19 Identifier in VariableDeclarator.id: symbol: refused; calls: string",
+          "all.tsx 176:22-176:37 TSInstantiationExpression: symbol: refused; calls: string",
+          "all.tsx 176:29-176:37 TSTypeParameterInstantiation: symbol: refused; calls: string",
+          "all.tsx 177:1-177:13 Identifier in ExpressionStatement.expression: symbol: refused; calls: string",
+          "members.ts 17:24-17:31 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic",
+          "members.ts 32:15-32:37 VariableDeclarator: types: refused; differs: refused",
+          "members.ts 32:15-32:37 Identifier in VariableDeclarator.id: types: refused; differs: refused",
+          "members.ts 32:25-32:37 TSTemplateLiteralType: types: refused; differs: refused",
+          "members.ts 49:27-49:34 Identifier in TSTypeReference.typeName: intrinsicName: error; aliasSymbol: Missing Missing Missing Missing",
+          "members.ts 50:28-50:36 Identifier in TSTypeReference.typeName: intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2",
+          "members.ts 60:86-60:94 Identifier in CallExpression.arguments: types: refused; differs: refused",
+          "members.ts 64:76-64:81 Identifier in TSTypeReference.typeName: intrinsicName: error",
+        ]);
+        expect(stderr).not.toContain(" did not run ");
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    // Each is the same under ESLint 10.17.0 with @typescript-eslint/parser 8.76.0, and TypeScript 6.0.3 or 5.9.3.
+    test.concurrent.each(["5.9.3", "6.0.3"])(
+      "a rule walks from a type to its constituents, its alias, its value and what its signatures return: typescript %s",
+      async version => {
+        const reads = `(services, node) => {
+          const checker = services.program.getTypeChecker();
+          const type = services.getTypeAtLocation(node);
+          const brief = type => type.intrinsicName ?? JSON.stringify(type.value) ?? type.symbol?.escapedName;
+          return JSON.stringify({
+            is: ["isUnion", "isIntersection", "isLiteral", "isStringLiteral", "isNumberLiteral", "isTypeParameter"].filter(it => type[it]()),
+            in: ["types", "intrinsicName"].filter(it => it in type),
+            types: type.types?.map(brief).sort(),
+            alias: type.aliasSymbol?.getEscapedName(),
+            symbol: type.symbol?.escapedName,
+            returns: type.getCallSignatures().map(it => brief(it.getReturnType())),
+            array: [checker.isArrayType(type), checker.isTupleType(type)],
+            same: type === checker.getTypeAtLocation(services.esTreeNodeToTSNodeMap.get(node)) && type.symbol === type.getSymbol() &&
+              type.types === type.types && type.getCallSignatures() === type.getCallSignatures(),
+          });
+        }`;
+        const titles = {
+          "either": { is: ["isUnion"], in: ["types"], types: ['"a"', "number"], alias: "Either" },
+          "both": { is: ["isIntersection"], in: ["types"], types: ["Shape", "__type"] },
+          "flag": { is: ["isUnion"], in: ["types", "intrinsicName"], types: ["false", "true"] },
+          '"a"': { is: ["isLiteral", "isStringLiteral"] },
+          "1": { is: ["isLiteral", "isNumberLiteral"] },
+          "10n": { is: ["isLiteral"] },
+          "shape": { symbol: "Shape" },
+          "__shape": { symbol: "___Shape" },
+          "load": { symbol: "load", returns: ["Shape", "void"] },
+          "() => [1]": { symbol: "__function", returns: ["Array"] },
+          "[1]": { symbol: "Array", array: [true, false] },
+          "[1] as const": { array: [false, true] },
+          "undefined": { in: ["intrinsicName"] },
+          "generic": { is: ["isTypeParameter"], symbol: "T" },
+        };
+        const declarations = `declare function it(title: unknown): void;
+type Either = "a" | number;
+interface Shape { a: 1 }
+interface __Shape { a: 1 }
+declare const either: Either;
+declare const both: Shape & { b: 2 };
+declare const flag: boolean;
+declare const shape: Shape;
+declare const __shape: __Shape;
+declare function load(): Shape;
+declare function load(from: string): void;
+function typed<T>(generic: T) { it(generic); }
+`;
+        const files = {
+          ...typed(reads),
+          "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version }),
+          "a.ts":
+            declarations +
+            Object.keys(titles)
+              .map(it => (it === "generic" ? "" : `it(${it});\n`))
+              .join(""),
+        };
+        const { raw, stderr, exitCode } = await lint(files, ["-f", "json", "a.ts"]);
+        const common = { is: [], in: [], returns: [], array: [false, false], same: true };
+        // The call in `typed` is first.
+        const { generic, ...others } = titles;
+        expect(messagesOf(raw).map(it => JSON.parse(it))).toEqual(
+          [generic, ...Object.values(others)].map(it => ({ ...common, ...it })),
+        );
+        expect(stderr).not.toContain(" did not run ");
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    test.concurrent(
+      "types, symbols and signatures that TypeScript has one object for are one object",
+      async () => {
+        // Which of the things are one object: for each, the position of the first one that is the same.
+        const reads = `(services, node) => {
+          const types = node.parent.arguments.map(it => services.getTypeAtLocation(it));
+          const numbersOf = things => things.map(it => (it === undefined ? "-" : things.indexOf(it))).join(",");
+          const signatures = types.flatMap(it => it.getCallSignatures());
+          return [
+            numbersOf(types),
+            numbersOf(types.map(it => it.symbol)),
+            numbersOf(types.map(it => it.aliasSymbol)),
+            numbersOf(types.flatMap(it => it.types ?? [])),
+            numbersOf(signatures),
+            numbersOf(signatures.map(it => it.getReturnType())),
+          ].join(" ");
+        }`;
+        const files = {
+          ...typed(reads),
+          "a.ts": `declare function it(...titles: unknown[]): void;
+type Either = string | number;
+class Store<T> { held!: T; }
+declare const either: Either;
+declare const other: Either;
+declare const maybe: string | undefined;
+declare function load(): Either;
+declare function save(): Either;
+it(either, other, maybe, 1, 1, new Store<string>(), new Store<string>(), new Store<number>(), load, load, save);
+`,
+        };
+        const { raw, exitCode } = await lint(files, ["-f", "json", "a.ts"]);
+        // The same as under ESLint 10.17.0 with @typescript-eslint/parser 8.76.0, and TypeScript 6.0.3 or 5.9.3.
+        expect(messagesOf(raw)[0].split(" ")).toEqual([
+          "0,0,2,3,3,5,5,7,8,8,10",
+          "-,-,-,-,-,5,5,5,8,8,10",
+          "0,0,-,-,-,-,-,-,-,-,-",
+          "0,1,0,1,4,0",
+          "0,0,2",
+          "0,0,0",
+        ]);
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    // ESLint 10.17.0 with @typescript-eslint/parser 8.76.0 and TypeScript 6.0.3 reports the same for `curried`, and 17576 for
+    // `large`.
+    test.concurrent(
+      "a rule gets what a signature returns however far it goes, and the types of a union that is too large are refused",
+      async () => {
+        const reads = `(services, node) => {
+          let type = services.getTypeAtLocation(node);
+          if (node.name === "large") return type.types.length;
+          let depth = 0;
+          for (; type.getCallSignatures().length > 0; depth++) type = type.getCallSignatures()[0].getReturnType();
+          return depth + " " + type.intrinsicName;
+        }`;
+        const letters = Array.from({ length: 26 }, (_, i) => `"${String.fromCharCode(97 + i)}"`).join(" | ");
+        const files = {
+          ...typed(reads),
+          "a.ts": `declare function it(title: unknown): void;\ndeclare const curried: () => () => () => () => string;\nit(curried);\n`,
+          "b.ts": `declare function it(title: unknown): void;
+type Letter = ${letters};
+declare const large: \`\${Letter}\${Letter}\${Letter}\`;
+it(large);
+`,
+        };
+        const { raw, stderr, exitCode } = await lint(files, ["--threads", "1", "-f", "json", "a.ts", "b.ts"]);
+        expect(
+          JSON.parse(raw).map((it: { messages: { message: string }[] }) => it.messages.map(it => it.message)),
+        ).toEqual([["4 string"], []]);
+        expect(stderr).toContain(
+          "1 rule did not run in 1 file because rules that run in JavaScript cannot read this from a type: " +
+            "demo/title (Type.types with more types than bun lint describes)",
+        );
+        expect(exitCode).toBe(2);
+      },
+      timeout,
+    );
+
+    test.concurrent(
+      "a file is linted once more when a rule first reads what a type is made of, and what a rule did before doesn't count",
+      async () => {
+        // What the rule does with a type that is a stand-in, which is a union without constituents.
+        const reads = `(services, node) => {
+          const type = services.getTypeAtLocation(node);
+          if (READS === "flags") return type.flags;
+          if (type.isUnion() && type.types.length === 0) throw new Error("a stand-in");
+          return type.types?.length + " " + (READS === "types" ? "" : type.getCallSignatures()[0]?.getReturnType().intrinsicName);
+        }`;
+        const base = typed(reads, `"demo/runs": "error"`);
+        const plugin = (reads: string) =>
+          base["plugin.mjs"].replace("const reads", `const READS = "${reads}";\n        const reads`).replace(
+            "rules: {",
+            `rules: {
+            runs: {
+              create(context) {
+                runs.set(context.filename, (runs.get(context.filename) ?? 0) + 1);
+                return { Program: node => context.report({ node, message: String(runs.get(context.filename)) }) };
+              },
+            },`,
+          );
+        const text = `declare function it(title: unknown): void;\ndeclare const either: string | number;\ndeclare function load(): void;\nit(either);\nit(load);\n`;
+        const results = await Promise.all(
+          ["flags", "types", "returns"].map(async reads => {
+            const files = { ...base, "plugin.mjs": plugin(reads), "a.ts": text, "b.ts": text, "c.ts": text };
+            const { raw, stderr, exitCode } = await lint(files, [
+              "--threads",
+              "1",
+              "-f",
+              "json",
+              "a.ts",
+              "b.ts",
+              "c.ts",
+            ]);
+            const messages = JSON.parse(raw).map((it: { messages: { message: string }[] }) =>
+              it.messages.map(it => it.message),
+            );
+            return { reads, messages, refused: stderr.includes(" did not run "), exitCode };
+          }),
+        );
+        // The first message of a file is how many times `create` was called for it.
+        const flags = ["134217728", "1048576"];
+        expect(results).toEqual([
+          {
+            reads: "flags",
+            messages: [
+              ["4", ...flags],
+              ["2", ...flags],
+              ["2", ...flags],
+            ],
+            refused: false,
+            exitCode: 1,
+          },
+          {
+            reads: "types",
+            messages: [
+              ["5", "2 ", "undefined "],
+              ["2", "2 ", "undefined "],
+              ["2", "2 ", "undefined "],
+            ],
+            refused: false,
+            exitCode: 1,
+          },
+          {
+            reads: "returns",
+            messages: [
+              ["6", "2 undefined", "undefined void"],
+              ["2", "2 undefined", "undefined void"],
+              ["2", "2 undefined", "undefined void"],
+            ],
+            refused: false,
+            exitCode: 1,
+          },
+        ]);
+      },
+      timeout,
+    );
+
     test.concurrent.each([
       ["(services, node) => services.getTypeAtLocation(node).getProperties()", "Type.getProperties"],
+      ["(services, node) => services.getTypeAtLocation(node).getConstraint()", "Type.getConstraint"],
+      ["(services, node) => services.getTypeAtLocation(node).objectFlags", "Type.objectFlags"],
+      ["(services, node) => services.getTypeAtLocation(node).target", "Type.target"],
       ["(services, node) => services.getTypeAtLocation(node).symbol.flags", "Symbol.flags"],
       [
-        "(services, node) => services.getTypeAtLocation(node).getCallSignatures()[0].getReturnType()",
-        "Signature.getReturnType",
+        "(services, node) => services.getTypeAtLocation(node).getCallSignatures()[0].getParameters()",
+        "Signature.getParameters",
       ],
+      ["(services, node) => services.program.getTypeChecker().isArrayType({ flags: 1 })", "TypeChecker.isArrayType(?)"],
       ["(services, node) => services.getTypeAtLocation(node.parent.parent.parent)", "getTypeAtLocation(Program)"],
       ["(services, node) => services.getSymbolAtLocation(node)", "getSymbolAtLocation(Identifier)"],
       ["(services, node) => services.program.getCompilerOptions()", "Program.getCompilerOptions"],

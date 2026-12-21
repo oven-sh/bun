@@ -1,0 +1,2376 @@
+all.tsx 1:1-180:1 Program: throws
+all.tsx 1:1-1:58 ImportDeclaration: intrinsicName: error
+all.tsx 1:8-1:11 ImportDefaultSpecifier: is: Literal|StringLiteral; value: "d"
+all.tsx 1:8-1:11 Identifier in ImportDefaultSpecifier.local: is: Literal|StringLiteral; value: "d"
+all.tsx 1:15-1:31 ImportSpecifier: is: Literal|NumberLiteral; value: 1
+all.tsx 1:15-1:20 Identifier in ImportSpecifier.imported: is: Literal|NumberLiteral; value: 1
+all.tsx 1:24-1:31 Identifier in ImportSpecifier.local: is: Literal|NumberLiteral; value: 1
+all.tsx 1:33-1:42 ImportSpecifier: intrinsicName: error
+all.tsx 1:38-1:42 Identifier in ImportSpecifier.imported: intrinsicName: error
+all.tsx 1:38-1:42 Identifier in ImportSpecifier.local: intrinsicName: error
+all.tsx 1:50-1:57 Literal in ImportDeclaration.source: intrinsicName: error
+all.tsx 2:1-2:32 ImportDeclaration: intrinsicName: error
+all.tsx 2:8-2:18 ImportNamespaceSpecifier: symbol: "lib" "lib" "lib" "lib"
+all.tsx 2:13-2:18 Identifier in ImportNamespaceSpecifier.local: symbol: "lib" "lib" "lib" "lib"
+all.tsx 2:24-2:31 Literal in ImportDeclaration.source: intrinsicName: error
+all.tsx 3:1-3:31 ExportNamedDeclaration: intrinsicName: error
+all.tsx 3:10-3:15 ExportSpecifier: is: Literal|NumberLiteral; value: 1
+all.tsx 3:10-3:15 Identifier in ExportSpecifier.local: is: Literal|NumberLiteral; value: 1
+all.tsx 3:10-3:15 Identifier in ExportSpecifier.exported: is: Literal|NumberLiteral; value: 1
+all.tsx 3:23-3:30 Literal in ExportNamedDeclaration.source: intrinsicName: error
+all.tsx 4:1-4:32 ExportAllDeclaration: intrinsicName: error
+all.tsx 4:13-4:18 Identifier in ExportAllDeclaration.exported: symbol: "lib" "lib" "lib" "lib"
+all.tsx 4:24-4:31 Literal in ExportAllDeclaration.source: intrinsicName: error
+all.tsx 5:1-5:76 VariableDeclaration: intrinsicName: error
+all.tsx 5:15-5:75 VariableDeclarator: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 5:15-5:75 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 5:18-5:75 TSTypeAnnotation: intrinsicName: error
+all.tsx 5:20-5:75 TSUnionType: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 5:20-5:63 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 5:22-5:40 TSMethodSignature: is: Union|UnionOrIntersection; types: [method, undefined]
+all.tsx 5:22-5:28 Identifier in TSMethodSignature.key: is: Union|UnionOrIntersection; types: [method, undefined]
+all.tsx 5:31-5:39 TSTypeAnnotation: intrinsicName: error
+all.tsx 5:33-5:39 TSNumberKeyword: intrinsicName: number
+all.tsx 5:41-5:61 TSPropertySignature: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 5:41-5:45 Identifier in TSPropertySignature.key: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 5:46-5:61 TSTypeAnnotation: intrinsicName: error
+all.tsx 5:48-5:61 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 5:50-5:59 TSPropertySignature: intrinsicName: string
+all.tsx 5:50-5:51 Identifier in TSPropertySignature.key: intrinsicName: string
+all.tsx 5:51-5:59 TSTypeAnnotation: intrinsicName: error
+all.tsx 5:53-5:59 TSStringKeyword: intrinsicName: string
+all.tsx 5:66-5:75 TSUndefinedKeyword: intrinsicName: undefined
+all.tsx 6:1-6:82 TSDeclareFunction: symbol: tag tag tag tag; calls: string
+all.tsx 6:18-6:21 Identifier in TSDeclareFunction.id: symbol: tag tag tag tag; calls: string
+all.tsx 6:22-6:51 Identifier in TSDeclareFunction.params: symbol: TemplateStringsArray TemplateStringsArray TemplateStringsArray TemplateStringsArray
+all.tsx 6:29-6:51 TSTypeAnnotation: intrinsicName: error
+all.tsx 6:31-6:51 TSTypeReference: symbol: TemplateStringsArray TemplateStringsArray TemplateStringsArray TemplateStringsArray
+all.tsx 6:31-6:51 Identifier in TSTypeReference.typeName: symbol: TemplateStringsArray TemplateStringsArray TemplateStringsArray TemplateStringsArray
+all.tsx 6:53-6:72 RestElement: symbol: Array Array Array Array; isArrayType: true
+all.tsx 6:56-6:62 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+all.tsx 6:62-6:72 TSTypeAnnotation: intrinsicName: error
+all.tsx 6:64-6:72 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 6:64-6:70 TSNumberKeyword: intrinsicName: number
+all.tsx 6:73-6:81 TSTypeAnnotation: intrinsicName: error
+all.tsx 6:75-6:81 TSStringKeyword: intrinsicName: string
+all.tsx 7:1-7:30 VariableDeclaration: intrinsicName: error
+all.tsx 7:15-7:29 VariableDeclarator: symbol: Array Array Array Array; isArrayType: true
+all.tsx 7:15-7:29 Identifier in VariableDeclarator.id: symbol: Array Array Array Array; isArrayType: true
+all.tsx 7:19-7:29 TSTypeAnnotation: intrinsicName: error
+all.tsx 7:21-7:29 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 7:21-7:27 TSNumberKeyword: intrinsicName: number
+all.tsx 8:1-8:155 TSModuleDeclaration: symbol: __global __global __global __global
+all.tsx 8:9-8:15 Identifier in TSModuleDeclaration.id: symbol: __global __global __global __global
+all.tsx 8:16-8:155 TSModuleBlock: intrinsicName: error
+all.tsx 8:18-8:153 TSModuleDeclaration: intrinsicName: error
+all.tsx 8:28-8:31 Identifier in TSModuleDeclaration.id: intrinsicName: error
+all.tsx 8:32-8:153 TSModuleBlock: intrinsicName: error
+all.tsx 8:34-8:124 TSInterfaceDeclaration: symbol: IntrinsicElements IntrinsicElements IntrinsicElements IntrinsicElements
+all.tsx 8:44-8:61 Identifier in TSInterfaceDeclaration.id: symbol: IntrinsicElements IntrinsicElements IntrinsicElements IntrinsicElements
+all.tsx 8:62-8:124 TSInterfaceBody: symbol: IntrinsicElements IntrinsicElements IntrinsicElements IntrinsicElements
+all.tsx 8:64-8:105 TSPropertySignature: symbol: __type __type __type __type
+all.tsx 8:64-8:67 Identifier in TSPropertySignature.key: symbol: __type __type __type __type
+all.tsx 8:67-8:104 TSTypeAnnotation: intrinsicName: error
+all.tsx 8:69-8:104 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 8:71-8:83 TSPropertySignature: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 8:71-8:73 Identifier in TSPropertySignature.key: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 8:74-8:82 TSTypeAnnotation: intrinsicName: error
+all.tsx 8:76-8:82 TSStringKeyword: intrinsicName: string
+all.tsx 8:84-8:102 TSPropertySignature: intrinsicName: unknown
+all.tsx 8:84-8:92 Identifier in TSPropertySignature.key: intrinsicName: unknown
+all.tsx 8:93-8:102 TSTypeAnnotation: intrinsicName: error
+all.tsx 8:95-8:102 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 8:106-8:122 TSPropertySignature: symbol: __type __type __type __type
+all.tsx 8:106-8:111 Literal in TSPropertySignature.key: symbol: __type __type __type __type
+all.tsx 8:111-8:122 TSTypeAnnotation: intrinsicName: error
+all.tsx 8:113-8:122 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 8:115-8:120 TSPropertySignature: is: Union|UnionOrIntersection; types: [1/Literal/NumberLiteral, undefined]
+all.tsx 8:115-8:116 Identifier in TSPropertySignature.key: is: Union|UnionOrIntersection; types: [1/Literal/NumberLiteral, undefined]
+all.tsx 8:117-8:120 TSTypeAnnotation: intrinsicName: error
+all.tsx 8:119-8:120 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 8:119-8:120 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 8:125-8:151 TSInterfaceDeclaration: symbol: Element Element Element Element
+all.tsx 8:135-8:142 Identifier in TSInterfaceDeclaration.id: symbol: Element Element Element Element
+all.tsx 8:143-8:151 TSInterfaceBody: symbol: Element Element Element Element
+all.tsx 8:145-8:149 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+all.tsx 8:145-8:146 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+all.tsx 8:146-8:149 TSTypeAnnotation: intrinsicName: error
+all.tsx 8:148-8:149 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 8:148-8:149 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 9:1-9:17 ExpressionStatement: intrinsicName: error
+all.tsx 9:1-9:16 ChainExpression: is: Union|UnionOrIntersection; types: [number, undefined]
+all.tsx 9:1-9:16 CallExpression: is: Union|UnionOrIntersection; types: [number, undefined]
+all.tsx 9:1-9:12 MemberExpression: is: Union|UnionOrIntersection; types: [method, undefined]
+all.tsx 9:1-9:4 Identifier in MemberExpression.object: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 9:6-9:12 Identifier in MemberExpression.property: is: Union|UnionOrIntersection; types: [method, undefined]
+all.tsx 10:1-10:14 ExpressionStatement: intrinsicName: error
+all.tsx 10:1-10:13 ChainExpression: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 10:1-10:13 MemberExpression: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 10:1-10:10 MemberExpression: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 10:1-10:4 Identifier in MemberExpression.object: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 10:6-10:10 Identifier in MemberExpression.property: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 10:12-10:13 Identifier in MemberExpression.property: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 11:1-11:11 ExpressionStatement: intrinsicName: error
+all.tsx 11:1-11:10 MemberExpression: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 11:1-11:5 TSNonNullExpression: symbol: __type __type __type __type
+all.tsx 11:1-11:4 Identifier in TSNonNullExpression.expression: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 11:6-11:10 Identifier in MemberExpression.property: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 12:1-12:17 ExpressionStatement: intrinsicName: error
+all.tsx 12:2-12:15 TSAsExpression: intrinsicName: object
+all.tsx 12:2-12:5 Identifier in TSAsExpression.expression: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 12:9-12:15 TSObjectKeyword: intrinsicName: object
+all.tsx 13:1-13:25 ExpressionStatement: intrinsicName: error
+all.tsx 13:2-13:23 TSSatisfiesExpression: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 13:2-13:5 Identifier in TSSatisfiesExpression.expression: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 13:16-13:23 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 14:1-14:10 ExpressionStatement: intrinsicName: error
+all.tsx 14:1-14:9 TemplateLiteral: is: Literal|StringLiteral; value: "a1b"
+all.tsx 14:1-14:5 TemplateElement: intrinsicName: error
+all.tsx 14:5-14:6 Literal in TemplateLiteral.expressions: is: Literal|NumberLiteral; value: 1
+all.tsx 14:6-14:9 TemplateElement: intrinsicName: error
+all.tsx 15:1-15:12 ExpressionStatement: intrinsicName: error
+all.tsx 15:1-15:11 TaggedTemplateExpression: intrinsicName: string
+all.tsx 15:1-15:4 Identifier in TaggedTemplateExpression.tag: symbol: tag tag tag tag; calls: string
+all.tsx 15:4-15:11 TemplateLiteral: intrinsicName: string
+all.tsx 15:4-15:8 TemplateElement: intrinsicName: error
+all.tsx 15:8-15:9 Literal in TemplateLiteral.expressions: is: Literal|NumberLiteral; value: 1
+all.tsx 15:9-15:11 TemplateElement: intrinsicName: error
+all.tsx 16:1-16:14 ExpressionStatement: intrinsicName: error
+all.tsx 16:1-16:13 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 16:2-16:9 SpreadElement: intrinsicName: number
+all.tsx 16:5-16:9 Identifier in SpreadElement.argument: symbol: Array Array Array Array; isArrayType: true
+all.tsx 16:11-16:12 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 1
+all.tsx 17:1-17:89 ExpressionStatement: intrinsicName: error
+all.tsx 17:2-17:87 ObjectExpression: symbol: __object __object __object __object
+all.tsx 17:4-17:10 SpreadElement: intrinsicName: error
+all.tsx 17:7-17:10 Identifier in SpreadElement.argument: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 17:12-17:18 Property: intrinsicName: number
+all.tsx 17:12-17:15 Identifier in Property.key: intrinsicName: number
+all.tsx 17:17-17:18 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 17:20-17:31 Property: intrinsicName: number
+all.tsx 17:20-17:28 Literal in Property.key: intrinsicName: number
+all.tsx 17:30-17:31 Literal in Property.value: is: Literal|NumberLiteral; value: 2
+all.tsx 17:33-17:41 Property: intrinsicName: number
+all.tsx 17:34-17:37 Identifier in Property.key: is: Literal|StringLiteral; value: "d"
+all.tsx 17:40-17:41 Literal in Property.value: is: Literal|NumberLiteral; value: 3
+all.tsx 17:43-17:47 Property: symbol: Array Array Array Array; isArrayType: true
+all.tsx 17:43-17:47 Identifier in Property.key: symbol: Array Array Array Array; isArrayType: true
+all.tsx 17:43-17:47 Identifier in Property.value: symbol: Array Array Array Array; isArrayType: true
+all.tsx 17:49-17:60 Property: symbol: method method method method; calls: void
+all.tsx 17:49-17:55 Identifier in Property.key: symbol: method method method method; calls: void
+all.tsx 17:55-17:60 FunctionExpression: symbol: method method method method; calls: void
+all.tsx 17:58-17:60 BlockStatement: intrinsicName: error
+all.tsx 17:62-17:85 Property: intrinsicName: number
+all.tsx 17:66-17:69 Identifier in Property.key: intrinsicName: number
+all.tsx 17:69-17:85 FunctionExpression: intrinsicName: number
+all.tsx 17:72-17:85 BlockStatement: intrinsicName: error
+all.tsx 17:74-17:83 ReturnStatement: intrinsicName: error
+all.tsx 17:81-17:82 Literal in ReturnStatement.argument: is: Literal|NumberLiteral; value: 1
+all.tsx 18:1-18:10 ExpressionStatement: intrinsicName: error
+all.tsx 18:2-18:8 SequenceExpression: is: Literal|StringLiteral; value: "a"
+all.tsx 18:2-18:3 Literal in SequenceExpression.expressions: is: Literal|NumberLiteral; value: 1
+all.tsx 18:5-18:8 Literal in SequenceExpression.expressions: is: Literal|StringLiteral; value: "a"
+all.tsx 19:1-19:13 ExpressionStatement: intrinsicName: error
+all.tsx 19:1-19:12 MetaProperty: symbol: ImportMeta ImportMeta ImportMeta ImportMeta
+all.tsx 19:1-19:7 Identifier in MetaProperty.meta: symbol: ImportMetaExpression ImportMetaExpression ImportMetaExpression ImportMetaExpression
+all.tsx 19:8-19:12 Identifier in MetaProperty.property: symbol: ImportMeta ImportMeta ImportMeta ImportMeta
+all.tsx 20:1-20:17 ExpressionStatement: intrinsicName: error
+all.tsx 20:1-20:16 ImportExpression: symbol: Promise Promise Promise Promise
+all.tsx 20:8-20:15 Literal in ImportExpression.source: is: Literal|StringLiteral; value: "./lib"
+all.tsx 21:1-26:2 FunctionDeclaration: symbol: gen gen gen gen; calls: AsyncGenerator
+all.tsx 21:17-21:20 Identifier in FunctionDeclaration.id: symbol: gen gen gen gen; calls: AsyncGenerator
+all.tsx 21:21-21:31 Identifier in FunctionDeclaration.params: symbol: Kind Kind Kind Kind
+all.tsx 21:25-21:31 TSTypeAnnotation: intrinsicName: error
+all.tsx 21:27-21:31 TSTypeReference: symbol: Kind Kind Kind Kind
+all.tsx 21:27-21:31 Identifier in TSTypeReference.typeName: symbol: Kind Kind Kind Kind
+all.tsx 21:33-21:46 Identifier in FunctionDeclaration.params: intrinsicName: number
+all.tsx 21:38-21:46 TSTypeAnnotation: intrinsicName: error
+all.tsx 21:40-21:46 TSNumberKeyword: intrinsicName: number
+all.tsx 21:48-21:60 AssignmentPattern: intrinsicName: string
+all.tsx 21:48-21:54 Identifier in AssignmentPattern.left: intrinsicName: string
+all.tsx 21:57-21:60 Literal in AssignmentPattern.right: is: Literal|StringLiteral; value: "a"
+all.tsx 21:62-21:80 RestElement: symbol: Array Array Array Array; isArrayType: true
+all.tsx 21:65-21:69 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+all.tsx 21:69-21:80 TSTypeAnnotation: intrinsicName: error
+all.tsx 21:71-21:80 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 21:71-21:78 TSBooleanKeyword: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 21:82-26:2 BlockStatement: intrinsicName: error
+all.tsx 22:3-22:15 ExpressionStatement: intrinsicName: error
+all.tsx 22:3-22:14 AwaitExpression: intrinsicName: number
+all.tsx 22:9-22:14 Identifier in AwaitExpression.argument: intrinsicName: number
+all.tsx 23:3-23:16 ExpressionStatement: intrinsicName: error
+all.tsx 23:3-23:15 YieldExpression: intrinsicName: any
+all.tsx 23:9-23:15 Identifier in YieldExpression.argument: intrinsicName: string
+all.tsx 24:3-24:17 ExpressionStatement: intrinsicName: error
+all.tsx 24:3-24:16 YieldExpression: intrinsicName: undefined
+all.tsx 24:10-24:16 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 24:11-24:15 Identifier in ArrayExpression.elements: symbol: Array Array Array Array; isArrayType: true
+all.tsx 25:3-25:15 ReturnStatement: intrinsicName: error
+all.tsx 25:10-25:14 ThisExpression: symbol: Kind Kind Kind Kind
+all.tsx 27:1-27:49 ClassDeclaration: symbol: Base Base Base Base
+all.tsx 27:7-27:11 Identifier in ClassDeclaration.id: symbol: Base Base Base Base
+all.tsx 27:11-27:14 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 27:12-27:13 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 27:12-27:13 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 27:15-27:49 ClassBody: symbol: Base Base Base Base
+all.tsx 27:17-27:47 MethodDefinition: intrinsicName: error
+all.tsx 27:17-27:28 Identifier in MethodDefinition.key: intrinsicName: error
+all.tsx 27:28-27:47 FunctionExpression: intrinsicName: error
+all.tsx 27:29-27:43 TSParameterProperty: is: TypeParameter; symbol: T T T T
+all.tsx 27:36-27:43 Identifier in TSParameterProperty.parameter: is: TypeParameter; symbol: T T T T
+all.tsx 27:40-27:43 TSTypeAnnotation: intrinsicName: error
+all.tsx 27:42-27:43 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 27:42-27:43 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 27:45-27:47 BlockStatement: intrinsicName: error
+all.tsx 28:1-38:2 ClassDeclaration: symbol: Derived Derived Derived Derived
+all.tsx 28:7-28:14 Identifier in ClassDeclaration.id: symbol: Derived Derived Derived Derived
+all.tsx 28:23-28:27 Identifier in ClassDeclaration.superClass: symbol: Base Base Base Base; constructs: Base
+all.tsx 28:27-28:35 TSTypeParameterInstantiation: symbol: Base Base Base Base
+all.tsx 28:28-28:34 TSNumberKeyword: intrinsicName: number
+all.tsx 28:47-28:51 TSClassImplements: symbol: Kind Kind Kind Kind
+all.tsx 28:47-28:51 Identifier in TSClassImplements.expression: symbol: Kind Kind Kind Kind
+all.tsx 28:52-38:2 ClassBody: symbol: Derived Derived Derived Derived
+all.tsx 29:3-29:15 PropertyDefinition: intrinsicName: number
+all.tsx 29:3-29:10 PrivateIdentifier in PropertyDefinition.key: intrinsicName: number
+all.tsx 29:13-29:14 Literal in PropertyDefinition.value: is: Literal|NumberLiteral; value: 1
+all.tsx 30:3-30:30 PropertyDefinition: intrinsicName: string
+all.tsx 30:10-30:15 Identifier in PropertyDefinition.key: intrinsicName: string
+all.tsx 30:15-30:23 TSTypeAnnotation: intrinsicName: error
+all.tsx 30:17-30:23 TSStringKeyword: intrinsicName: string
+all.tsx 30:26-30:29 Literal in PropertyDefinition.value: is: Literal|StringLiteral; value: "a"
+all.tsx 31:3-31:21 PropertyDefinition: is: Literal|StringLiteral; value: "k"
+all.tsx 31:11-31:15 Identifier in PropertyDefinition.key: is: Literal|StringLiteral; value: "k"
+all.tsx 31:15-31:20 TSTypeAnnotation: intrinsicName: error
+all.tsx 31:17-31:20 TSLiteralType: is: Literal|StringLiteral; value: "k"
+all.tsx 31:17-31:20 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 32:3-32:30 PropertyDefinition: symbol: __function __function __function __function; calls: number
+all.tsx 32:3-32:8 Identifier in PropertyDefinition.key: symbol: __function __function __function __function; calls: number
+all.tsx 32:11-32:29 ArrowFunctionExpression: symbol: __function __function __function __function; calls: number
+all.tsx 32:17-32:29 MemberExpression: intrinsicName: number
+all.tsx 32:17-32:21 ThisExpression: is: TypeParameter; symbol: Derived Derived Derived Derived
+all.tsx 32:22-32:29 PrivateIdentifier in MemberExpression.property: intrinsicName: error
+all.tsx 33:3-33:42 MethodDefinition: intrinsicName: error
+all.tsx 33:3-33:14 Identifier in MethodDefinition.key: intrinsicName: error
+all.tsx 33:14-33:42 FunctionExpression: intrinsicName: error
+all.tsx 33:17-33:42 BlockStatement: intrinsicName: error
+all.tsx 33:19-33:28 ExpressionStatement: intrinsicName: error
+all.tsx 33:19-33:27 CallExpression: intrinsicName: void
+all.tsx 33:19-33:24 Super: symbol: Base Base Base Base; constructs: Base
+all.tsx 33:25-33:26 Literal in CallExpression.arguments: is: Literal|NumberLiteral; value: 1
+all.tsx 33:29-33:40 ExpressionStatement: intrinsicName: error
+all.tsx 33:29-33:39 MetaProperty: symbol: Derived Derived Derived Derived; constructs: Derived
+all.tsx 33:29-33:32 Identifier in MetaProperty.meta: not the checker's; symbol: NewTargetExpression NewTargetExpression NewTargetExpression NewTargetExpression
+all.tsx 33:33-33:39 Identifier in MetaProperty.property: symbol: Derived Derived Derived Derived; constructs: Derived
+all.tsx 34:3-34:50 MethodDefinition: symbol: method method method method; calls: void
+all.tsx 34:3-34:9 Identifier in MethodDefinition.key: symbol: method method method method; calls: void
+all.tsx 34:9-34:50 FunctionExpression: symbol: method method method method; calls: void
+all.tsx 34:11-34:17 TSTypeAnnotation: intrinsicName: error
+all.tsx 34:13-34:17 TSVoidKeyword: intrinsicName: void
+all.tsx 34:18-34:50 BlockStatement: intrinsicName: error
+all.tsx 34:20-34:31 ExpressionStatement: intrinsicName: error
+all.tsx 34:20-34:30 MemberExpression: intrinsicName: number
+all.tsx 34:20-34:25 Super: symbol: Base Base Base Base
+all.tsx 34:26-34:30 Identifier in MemberExpression.property: intrinsicName: number
+all.tsx 34:32-34:48 ExpressionStatement: intrinsicName: error
+all.tsx 34:32-34:47 BinaryExpression: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 34:32-34:39 PrivateIdentifier in BinaryExpression.left: intrinsicName: any
+all.tsx 34:43-34:47 ThisExpression: is: TypeParameter; symbol: Derived Derived Derived Derived
+all.tsx 35:3-35:28 MethodDefinition: intrinsicName: number
+all.tsx 35:7-35:12 Identifier in MethodDefinition.key: intrinsicName: number
+all.tsx 35:12-35:28 FunctionExpression: intrinsicName: number
+all.tsx 35:15-35:28 BlockStatement: intrinsicName: error
+all.tsx 35:17-35:26 ReturnStatement: intrinsicName: error
+all.tsx 35:24-35:25 Literal in ReturnStatement.argument: is: Literal|NumberLiteral; value: 1
+all.tsx 36:3-36:28 StaticBlock: intrinsicName: error
+all.tsx 36:12-36:26 ExpressionStatement: intrinsicName: error
+all.tsx 36:12-36:25 MemberExpression: intrinsicName: string
+all.tsx 36:12-36:19 Identifier in MemberExpression.object: symbol: Derived Derived Derived Derived; constructs: Derived
+all.tsx 36:20-36:25 Identifier in MemberExpression.property: intrinsicName: string
+all.tsx 37:3-37:13 MethodDefinition: symbol: d d d d; calls: void
+all.tsx 37:4-37:7 Identifier in MethodDefinition.key: is: Literal|StringLiteral; value: "d"
+all.tsx 37:8-37:13 FunctionExpression: symbol: d d d d; calls: void
+all.tsx 37:11-37:13 BlockStatement: intrinsicName: error
+all.tsx 39:1-39:61 VariableDeclaration: intrinsicName: error
+all.tsx 39:7-39:60 VariableDeclarator: intrinsicName: error
+all.tsx 39:7-39:27 ObjectPattern: symbol: __object __object __object __object
+all.tsx 39:9-39:18 Property: intrinsicName: number
+all.tsx 39:9-39:10 Identifier in Property.key: intrinsicName: error
+all.tsx 39:12-39:18 Identifier in Property.value: intrinsicName: number
+all.tsx 39:20-39:25 Property: is: Literal|NumberLiteral; value: 2
+all.tsx 39:20-39:21 Identifier in Property.key: is: Literal|NumberLiteral; value: 2
+all.tsx 39:20-39:25 AssignmentPattern: is: Literal|NumberLiteral; value: 2
+all.tsx 39:20-39:21 Identifier in AssignmentPattern.left: is: Literal|NumberLiteral; value: 2
+all.tsx 39:24-39:25 Literal in AssignmentPattern.right: is: Literal|NumberLiteral; value: 2
+all.tsx 39:30-39:60 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 39:32-39:36 Property: intrinsicName: number
+all.tsx 39:32-39:33 Identifier in Property.key: intrinsicName: number
+all.tsx 39:35-39:36 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 39:38-39:50 Property: intrinsicName: undefined
+all.tsx 39:38-39:39 Identifier in Property.key: intrinsicName: undefined
+all.tsx 39:41-39:50 Identifier in Property.value: intrinsicName: undefined
+all.tsx 39:52-39:58 Property: intrinsicName: string
+all.tsx 39:52-39:53 Identifier in Property.key: intrinsicName: string
+all.tsx 39:55-39:58 Literal in Property.value: is: Literal|StringLiteral; value: "c"
+all.tsx 40:1-40:60 VariableDeclaration: intrinsicName: error
+all.tsx 40:7-40:59 VariableDeclarator: intrinsicName: error
+all.tsx 40:7-40:36 ArrayPattern: isTupleType: true
+all.tsx 40:8-40:12 Identifier in ArrayPattern.elements: intrinsicName: number
+all.tsx 40:16-40:26 AssignmentPattern: is: Literal|StringLiteral; value: "t"
+all.tsx 40:16-40:20 Identifier in AssignmentPattern.left: is: Literal|StringLiteral; value: "t"
+all.tsx 40:23-40:26 Literal in AssignmentPattern.right: is: Literal|StringLiteral; value: "t"
+all.tsx 40:28-40:35 RestElement: isTupleType: true
+all.tsx 40:31-40:35 Identifier in RestElement.argument: isTupleType: true
+all.tsx 40:39-40:59 ArrayExpression: isTupleType: true
+all.tsx 40:40-40:41 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 1
+all.tsx 40:43-40:44 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 2
+all.tsx 40:46-40:55 Identifier in ArrayExpression.elements: intrinsicName: undefined
+all.tsx 40:57-40:58 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 4
+all.tsx 41:1-41:40 VariableDeclaration: intrinsicName: error
+all.tsx 41:5-41:39 VariableDeclarator: is: Union|UnionOrIntersection; types: [Array, null]
+all.tsx 41:5-41:32 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [Array, null]
+all.tsx 41:10-41:32 TSTypeAnnotation: intrinsicName: error
+all.tsx 41:12-41:32 TSUnionType: is: Union|UnionOrIntersection; types: [Array, null]
+all.tsx 41:12-41:25 TSTypeReference: symbol: Array Array Array Array; isArrayType: true
+all.tsx 41:12-41:17 Identifier in TSTypeReference.typeName: symbol: Array Array Array Array; isArrayType: true
+all.tsx 41:17-41:25 TSTypeParameterInstantiation: symbol: Array Array Array Array; isArrayType: true
+all.tsx 41:18-41:24 TSStringKeyword: intrinsicName: string
+all.tsx 41:28-41:32 TSNullKeyword: intrinsicName: null
+all.tsx 41:35-41:39 Literal in VariableDeclarator.init: intrinsicName: null
+all.tsx 42:1-42:53 TSTypeAliasDeclaration: aliasSymbol: Alias Alias Alias Alias
+all.tsx 42:6-42:11 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Alias Alias Alias Alias
+all.tsx 42:11-42:14 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 42:12-42:13 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 42:12-42:13 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 42:17-42:52 TSConditionalType: aliasSymbol: Alias Alias Alias Alias
+all.tsx 42:17-42:18 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 42:17-42:18 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 42:27-42:33 TSStringKeyword: intrinsicName: string
+all.tsx 42:36-42:37 TSTypeReference: 
+all.tsx 42:36-42:37 Identifier in TSTypeReference.typeName: 
+all.tsx 42:40-42:52 TSTupleType: isTupleType: true
+all.tsx 42:41-42:42 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 42:41-42:42 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 42:44-42:51 TSOptionalType: is: Union|UnionOrIntersection; types: [number, undefined]
+all.tsx 42:44-42:50 TSNumberKeyword: intrinsicName: number
+all.tsx 43:1-43:49 TSTypeAliasDeclaration: aliasSymbol: Mapped Mapped Mapped Mapped; symbol: __type __type __type __type
+all.tsx 43:6-43:12 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Mapped Mapped Mapped Mapped; symbol: __type __type __type __type
+all.tsx 43:12-43:30 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 43:13-43:29 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 43:13-43:14 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 43:23-43:29 TSStringKeyword: intrinsicName: string
+all.tsx 43:33-43:48 TSMappedType: aliasSymbol: Mapped Mapped Mapped Mapped; symbol: __type __type __type __type
+all.tsx 43:36-43:37 Identifier in TSMappedType.key: is: TypeParameter; symbol: K K K K
+all.tsx 43:41-43:42 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 43:41-43:42 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 43:45-43:46 TSTypeReference: is: TypeParameter; symbol: K K K K
+all.tsx 43:45-43:46 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: K K K K
+all.tsx 44:1-44:126 TSInterfaceDeclaration: symbol: Face Face Face Face; calls: string; constructs: Face
+all.tsx 44:11-44:15 Identifier in TSInterfaceDeclaration.id: symbol: Face Face Face Face; calls: string; constructs: Face
+all.tsx 44:24-44:28 TSInterfaceHeritage: symbol: Kind Kind Kind Kind
+all.tsx 44:24-44:28 Identifier in TSInterfaceHeritage.expression: symbol: Kind Kind Kind Kind
+all.tsx 44:29-44:126 TSInterfaceBody: symbol: Face Face Face Face; calls: string; constructs: Face
+all.tsx 44:31-44:51 TSCallSignatureDeclaration: intrinsicName: error
+all.tsx 44:32-44:41 Identifier in TSCallSignatureDeclaration.params: intrinsicName: number
+all.tsx 44:33-44:41 TSTypeAnnotation: intrinsicName: error
+all.tsx 44:35-44:41 TSNumberKeyword: intrinsicName: number
+all.tsx 44:42-44:50 TSTypeAnnotation: intrinsicName: error
+all.tsx 44:44-44:50 TSStringKeyword: intrinsicName: string
+all.tsx 44:52-44:74 TSConstructSignatureDeclaration: intrinsicName: error
+all.tsx 44:57-44:66 Identifier in TSConstructSignatureDeclaration.params: intrinsicName: number
+all.tsx 44:58-44:66 TSTypeAnnotation: intrinsicName: error
+all.tsx 44:60-44:66 TSNumberKeyword: intrinsicName: number
+all.tsx 44:67-44:73 TSTypeAnnotation: intrinsicName: error
+all.tsx 44:69-44:73 TSTypeReference: symbol: Face Face Face Face; calls: string; constructs: Face
+all.tsx 44:69-44:73 Identifier in TSTypeReference.typeName: symbol: Face Face Face Face; calls: string; constructs: Face
+all.tsx 44:75-44:92 TSPropertySignature: is: Literal|StringLiteral; value: "d"
+all.tsx 44:75-44:79 Identifier in TSPropertySignature.key: is: Literal|StringLiteral; value: "d"
+all.tsx 44:79-44:91 TSTypeAnnotation: intrinsicName: error
+all.tsx 44:81-44:91 TSTypeQuery: is: Literal|StringLiteral; value: "d"
+all.tsx 44:88-44:91 Identifier in TSTypeQuery.exprName: is: Literal|StringLiteral; value: "d"
+all.tsx 44:93-44:124 TSIndexSignature: intrinsicName: error
+all.tsx 44:103-44:114 Identifier in TSIndexSignature.parameters: intrinsicName: string
+all.tsx 44:106-44:114 TSTypeAnnotation: intrinsicName: error
+all.tsx 44:108-44:114 TSStringKeyword: intrinsicName: string
+all.tsx 44:115-44:124 TSTypeAnnotation: intrinsicName: error
+all.tsx 44:117-44:124 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 45:1-45:32 TSEnumDeclaration: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+all.tsx 45:6-45:11 Identifier in TSEnumDeclaration.id: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+all.tsx 45:12-45:32 TSEnumBody: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+all.tsx 45:14-45:17 TSEnumMember: is: Literal|NumberLiteral; value: 0; symbol: Red Red Red Red
+all.tsx 45:14-45:17 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; value: 0; symbol: Red Red Red Red
+all.tsx 45:19-45:30 TSEnumMember: is: Literal|StringLiteral; value: "g"; symbol: Green Green Green Green
+all.tsx 45:19-45:24 Identifier in TSEnumMember.id: is: Literal|StringLiteral; value: "g"; symbol: Green Green Green Green
+all.tsx 45:27-45:30 Literal in TSEnumMember.initializer: is: Literal|StringLiteral; value: "g"
+all.tsx 46:1-46:44 TSModuleDeclaration: symbol: Inner Inner Inner Inner
+all.tsx 46:11-46:16 Identifier in TSModuleDeclaration.id: symbol: Inner Inner Inner Inner
+all.tsx 46:17-46:44 TSModuleBlock: intrinsicName: error
+all.tsx 46:19-46:42 ExportNamedDeclaration: intrinsicName: error
+all.tsx 46:26-46:42 VariableDeclaration: intrinsicName: error
+all.tsx 46:32-46:41 VariableDeclarator: is: Literal|NumberLiteral; value: 1
+all.tsx 46:32-46:37 Identifier in VariableDeclarator.id: is: Literal|NumberLiteral; value: 1
+all.tsx 46:40-46:41 Literal in VariableDeclarator.init: is: Literal|NumberLiteral; value: 1
+all.tsx 47:1-47:34 TSDeclareFunction: symbol: over over over over; calls: number
+all.tsx 47:10-47:14 Identifier in TSDeclareFunction.id: symbol: over over over over; calls: number
+all.tsx 47:15-47:24 Identifier in TSDeclareFunction.params: intrinsicName: number
+all.tsx 47:16-47:24 TSTypeAnnotation: intrinsicName: error
+all.tsx 47:18-47:24 TSNumberKeyword: intrinsicName: number
+all.tsx 47:25-47:33 TSTypeAnnotation: intrinsicName: error
+all.tsx 47:27-47:33 TSNumberKeyword: intrinsicName: number
+all.tsx 48:1-48:50 FunctionDeclaration: symbol: over over over over; calls: number
+all.tsx 48:10-48:14 Identifier in FunctionDeclaration.id: symbol: over over over over; calls: number
+all.tsx 48:15-48:25 Identifier in FunctionDeclaration.params: intrinsicName: unknown
+all.tsx 48:16-48:25 TSTypeAnnotation: intrinsicName: error
+all.tsx 48:18-48:25 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 48:27-48:50 BlockStatement: intrinsicName: error
+all.tsx 48:29-48:48 ReturnStatement: intrinsicName: error
+all.tsx 48:36-48:47 TSAsExpression: intrinsicName: number
+all.tsx 48:36-48:37 Identifier in TSAsExpression.expression: intrinsicName: unknown
+all.tsx 48:41-48:47 TSNumberKeyword: intrinsicName: number
+all.tsx 49:1-49:31 ForOfStatement: intrinsicName: error
+all.tsx 49:6-49:16 VariableDeclaration: intrinsicName: error
+all.tsx 49:12-49:16 VariableDeclarator: intrinsicName: number
+all.tsx 49:12-49:16 Identifier in VariableDeclarator.id: intrinsicName: number
+all.tsx 49:20-49:24 Identifier in ForOfStatement.right: symbol: Array Array Array Array; isArrayType: true
+all.tsx 49:26-49:31 ExpressionStatement: intrinsicName: error
+all.tsx 49:26-49:30 Identifier in ExpressionStatement.expression: intrinsicName: number
+all.tsx 50:1-50:28 ForInStatement: intrinsicName: error
+all.tsx 50:6-50:15 VariableDeclaration: intrinsicName: error
+all.tsx 50:12-50:15 VariableDeclarator: intrinsicName: string
+all.tsx 50:12-50:15 Identifier in VariableDeclarator.id: intrinsicName: string
+all.tsx 50:19-50:22 Identifier in ForInStatement.right: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 50:24-50:28 ExpressionStatement: intrinsicName: error
+all.tsx 50:24-50:27 Identifier in ExpressionStatement.expression: intrinsicName: string
+all.tsx 51:1-51:80 LabeledStatement: intrinsicName: error
+all.tsx 51:1-51:6 Identifier in LabeledStatement.label: intrinsicName: error
+all.tsx 51:8-51:80 ForStatement: intrinsicName: error
+all.tsx 51:13-51:22 VariableDeclaration: intrinsicName: error
+all.tsx 51:17-51:22 VariableDeclarator: intrinsicName: number
+all.tsx 51:17-51:18 Identifier in VariableDeclarator.id: intrinsicName: number
+all.tsx 51:21-51:22 Literal in VariableDeclarator.init: is: Literal|NumberLiteral; value: 0
+all.tsx 51:24-51:29 BinaryExpression: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 51:24-51:25 Identifier in BinaryExpression.left: intrinsicName: number
+all.tsx 51:28-51:29 Literal in BinaryExpression.right: is: Literal|NumberLiteral; value: 1
+all.tsx 51:31-51:34 UpdateExpression: intrinsicName: number
+all.tsx 51:31-51:32 Identifier in UpdateExpression.argument: intrinsicName: number
+all.tsx 51:36-51:80 BlockStatement: intrinsicName: error
+all.tsx 51:38-51:78 IfStatement: intrinsicName: error
+all.tsx 51:42-51:43 Identifier in IfStatement.test: intrinsicName: number
+all.tsx 51:45-51:60 ContinueStatement: intrinsicName: error
+all.tsx 51:54-51:59 Identifier in ContinueStatement.label: intrinsicName: error
+all.tsx 51:66-51:78 BreakStatement: intrinsicName: error
+all.tsx 51:72-51:77 Identifier in BreakStatement.label: intrinsicName: error
+all.tsx 52:1-52:68 TryStatement: intrinsicName: error
+all.tsx 52:5-52:30 BlockStatement: intrinsicName: error
+all.tsx 52:7-52:28 ThrowStatement: intrinsicName: error
+all.tsx 52:13-52:27 NewExpression: symbol: Error Error Error Error
+all.tsx 52:17-52:22 Identifier in NewExpression.callee: symbol: ErrorConstructor ErrorConstructor ErrorConstructor ErrorConstructor; calls: Error, Error; constructs: Error, Error
+all.tsx 52:23-52:26 Literal in NewExpression.arguments: is: Literal|StringLiteral; value: "e"
+all.tsx 52:31-52:57 CatchClause: intrinsicName: error
+all.tsx 52:38-52:44 Identifier in CatchClause.param: intrinsicName: unknown
+all.tsx 52:46-52:57 BlockStatement: intrinsicName: error
+all.tsx 52:48-52:55 ExpressionStatement: intrinsicName: error
+all.tsx 52:48-52:54 Identifier in ExpressionStatement.expression: intrinsicName: unknown
+all.tsx 52:66-52:68 BlockStatement: intrinsicName: error
+all.tsx 53:1-53:42 SwitchStatement: intrinsicName: error
+all.tsx 53:9-53:13 Identifier in SwitchStatement.discriminant: intrinsicName: number
+all.tsx 53:17-53:31 SwitchCase: intrinsicName: error
+all.tsx 53:22-53:23 Literal in SwitchCase.test: is: Literal|NumberLiteral; value: 1
+all.tsx 53:25-53:31 BreakStatement: intrinsicName: error
+all.tsx 53:32-53:40 SwitchCase: intrinsicName: error
+all.tsx 54:1-54:60 VariableDeclaration: intrinsicName: error
+all.tsx 54:7-54:59 VariableDeclarator: symbol: Element Element Element Element
+all.tsx 54:7-54:14 Identifier in VariableDeclarator.id: symbol: Element Element Element Element
+all.tsx 54:17-54:59 JSXElement: symbol: Element Element Element Element
+all.tsx 54:17-54:38 JSXOpeningElement: intrinsicName: error
+all.tsx 54:18-54:21 JSXIdentifier in JSXOpeningElement.name: intrinsicName: error
+all.tsx 54:22-54:28 JSXAttribute: intrinsicName: string
+all.tsx 54:22-54:24 JSXIdentifier in JSXAttribute.name: intrinsicName: string
+all.tsx 54:25-54:28 Literal in JSXAttribute.value: intrinsicName: error
+all.tsx 54:29-54:37 JSXSpreadAttribute: intrinsicName: error
+all.tsx 54:33-54:36 Identifier in JSXSpreadAttribute.argument: is: Union|UnionOrIntersection; types: [__type, undefined]
+all.tsx 54:38-54:42 JSXText: intrinsicName: error
+all.tsx 54:42-54:48 JSXExpressionContainer: intrinsicName: error
+all.tsx 54:43-54:47 Identifier in JSXExpressionContainer.expression: intrinsicName: number
+all.tsx 54:48-54:53 JSXFragment: symbol: Element Element Element Element
+all.tsx 54:48-54:50 JSXOpeningFragment: intrinsicName: error
+all.tsx 54:50-54:53 JSXClosingFragment: intrinsicName: error
+all.tsx 54:53-54:59 JSXClosingElement: intrinsicName: error
+all.tsx 54:55-54:58 JSXIdentifier in JSXClosingElement.name: intrinsicName: error
+all.tsx 55:1-55:42 VariableDeclaration: intrinsicName: error
+all.tsx 55:7-55:41 VariableDeclarator: symbol: __function __function __function __function; calls: boolean/Union/UnionOrIntersection
+all.tsx 55:7-55:12 Identifier in VariableDeclarator.id: symbol: __function __function __function __function; calls: boolean/Union/UnionOrIntersection
+all.tsx 55:15-55:41 ArrowFunctionExpression: symbol: __function __function __function __function; calls: boolean/Union/UnionOrIntersection
+all.tsx 55:15-55:19 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 55:16-55:17 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 55:16-55:17 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 55:20-55:24 Identifier in ArrowFunctionExpression.params: is: TypeParameter; symbol: T T T T
+all.tsx 55:21-55:24 TSTypeAnnotation: intrinsicName: error
+all.tsx 55:23-55:24 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 55:23-55:24 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 55:25-55:33 TSTypeAnnotation: intrinsicName: error
+all.tsx 55:27-55:33 TSTypePredicate: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 55:27-55:28 Identifier in TSTypePredicate.parameterName: intrinsicName: error
+all.tsx 55:32-55:33 TSTypeAnnotation: intrinsicName: error
+all.tsx 55:32-55:33 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 55:32-55:33 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 55:37-55:41 Literal in ArrowFunctionExpression.body: intrinsicName: true
+all.tsx 56:1-56:33 VariableDeclaration: intrinsicName: error
+all.tsx 56:7-56:32 VariableDeclarator: symbol: named2 named2 named2 named2; calls: void
+all.tsx 56:7-56:9 Identifier in VariableDeclarator.id: symbol: named2 named2 named2 named2; calls: void
+all.tsx 56:12-56:32 FunctionExpression: symbol: named2 named2 named2 named2; calls: void
+all.tsx 56:21-56:27 Identifier in FunctionExpression.id: symbol: named2 named2 named2 named2; calls: void
+all.tsx 56:30-56:32 BlockStatement: intrinsicName: error
+all.tsx 57:1-57:29 VariableDeclaration: intrinsicName: error
+all.tsx 57:7-57:28 VariableDeclarator: symbol: Named3 Named3 Named3 Named3; constructs: Named3
+all.tsx 57:7-57:10 Identifier in VariableDeclarator.id: symbol: Named3 Named3 Named3 Named3; constructs: Named3
+all.tsx 57:13-57:28 ClassExpression: symbol: Named3 Named3 Named3 Named3; constructs: Named3
+all.tsx 57:19-57:25 Identifier in ClassExpression.id: symbol: Named3 Named3 Named3 Named3; constructs: Named3
+all.tsx 57:26-57:28 ClassBody: symbol: Named3 Named3 Named3 Named3; constructs: Named3
+all.tsx 58:1-58:13 ExpressionStatement: intrinsicName: error
+all.tsx 58:1-58:12 UnaryExpression: is: Union|UnionOrIntersection; types: ["bigint"/Literal/StringLiteral, "boolean"/Literal/StringLiteral, "function"/Literal/StringLiteral, "number"/Literal/StringLiteral, "object"/Literal/StringLiteral, "string"/Literal/StringLiteral, "symbol"/Literal/StringLiteral, "undefined"/Literal/StringLiteral]
+all.tsx 58:8-58:12 Identifier in UnaryExpression.argument: intrinsicName: number
+all.tsx 58:14-58:21 ExpressionStatement: intrinsicName: error
+all.tsx 58:14-58:20 UnaryExpression: intrinsicName: undefined
+all.tsx 58:19-58:20 Literal in UnaryExpression.argument: is: Literal|NumberLiteral; value: 0
+all.tsx 58:22-58:28 ExpressionStatement: intrinsicName: error
+all.tsx 58:22-58:27 UnaryExpression: intrinsicName: number
+all.tsx 58:23-58:27 Identifier in UnaryExpression.argument: intrinsicName: number
+all.tsx 58:29-58:35 ExpressionStatement: intrinsicName: error
+all.tsx 58:29-58:34 UnaryExpression: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 58:30-58:34 Identifier in UnaryExpression.argument: intrinsicName: number
+all.tsx 58:36-58:49 ExpressionStatement: intrinsicName: error
+all.tsx 58:36-58:48 ConditionalExpression: is: Union|UnionOrIntersection; types: [1/Literal/NumberLiteral, 2/Literal/NumberLiteral]
+all.tsx 58:36-58:40 Identifier in ConditionalExpression.test: intrinsicName: number
+all.tsx 58:43-58:44 Literal in ConditionalExpression.consequent: is: Literal|NumberLiteral; value: 1
+all.tsx 58:47-58:48 Literal in ConditionalExpression.alternate: is: Literal|NumberLiteral; value: 2
+all.tsx 58:50-58:60 ExpressionStatement: intrinsicName: error
+all.tsx 58:50-58:59 LogicalExpression: intrinsicName: number
+all.tsx 58:50-58:54 Identifier in LogicalExpression.left: intrinsicName: number
+all.tsx 58:58-58:59 Literal in LogicalExpression.right: is: Literal|NumberLiteral; value: 1
+all.tsx 58:61-58:71 ExpressionStatement: intrinsicName: error
+all.tsx 58:61-58:70 LogicalExpression: is: Union|UnionOrIntersection; types: [0/Literal/NumberLiteral, 1/Literal/NumberLiteral]
+all.tsx 58:61-58:65 Identifier in LogicalExpression.left: intrinsicName: number
+all.tsx 58:69-58:70 Literal in LogicalExpression.right: is: Literal|NumberLiteral; value: 1
+all.tsx 58:72-58:85 ExpressionStatement: intrinsicName: error
+all.tsx 58:72-58:84 AssignmentExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 58:72-58:77 Identifier in AssignmentExpression.left: is: Union|UnionOrIntersection; types: [Array, null]
+all.tsx 58:82-58:84 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 58:86-58:95 ExpressionStatement: intrinsicName: error
+all.tsx 58:86-58:94 BinaryExpression: intrinsicName: number
+all.tsx 58:86-58:90 Identifier in BinaryExpression.left: intrinsicName: number
+all.tsx 58:93-58:94 Literal in BinaryExpression.right: is: Literal|NumberLiteral; value: 1
+all.tsx 59:1-59:15 ExpressionStatement: intrinsicName: error
+all.tsx 59:1-59:14 NewExpression: symbol: Derived Derived Derived Derived
+all.tsx 59:5-59:12 Identifier in NewExpression.callee: symbol: Derived Derived Derived Derived; constructs: Derived
+all.tsx 59:16-59:24 ExpressionStatement: intrinsicName: error
+all.tsx 59:16-59:23 Identifier in ExpressionStatement.expression: is: Literal|NumberLiteral; value: 1
+all.tsx 59:25-59:37 ExpressionStatement: intrinsicName: error
+all.tsx 59:25-59:36 MemberExpression: is: Literal|NumberLiteral; value: 1
+all.tsx 59:25-59:30 Identifier in MemberExpression.object: symbol: "lib" "lib" "lib" "lib"
+all.tsx 59:31-59:36 Identifier in MemberExpression.property: is: Literal|NumberLiteral; value: 1
+all.tsx 59:38-59:44 ExpressionStatement: intrinsicName: error
+all.tsx 59:38-59:43 Literal in ExpressionStatement.expression: symbol: RegExp RegExp RegExp RegExp
+all.tsx 59:45-59:48 ExpressionStatement: intrinsicName: error
+all.tsx 59:45-59:47 Literal in ExpressionStatement.expression: is: Literal; value: 1n
+all.tsx 59:49-59:54 ExpressionStatement: intrinsicName: error
+all.tsx 59:49-59:53 Literal in ExpressionStatement.expression: intrinsicName: null
+all.tsx 59:55-59:65 ExpressionStatement: intrinsicName: error
+all.tsx 59:55-59:64 Identifier in ExpressionStatement.expression: intrinsicName: undefined
+all.tsx 59:66-59:71 ExpressionStatement: intrinsicName: error
+all.tsx 59:66-59:70 Literal in ExpressionStatement.expression: intrinsicName: true
+all.tsx 60:1-60:22 ExportDefaultDeclaration: intrinsicName: error
+all.tsx 60:16-60:21 Identifier in ExportDefaultDeclaration.declaration: symbol: __function __function __function __function; calls: boolean/Union/UnionOrIntersection
+all.tsx 61:1-61:27 ExportNamedDeclaration: intrinsicName: error
+all.tsx 61:8-61:27 VariableDeclaration: intrinsicName: error
+all.tsx 61:14-61:26 VariableDeclarator: is: Literal|NumberLiteral; value: 1
+all.tsx 61:14-61:22 Identifier in VariableDeclarator.id: is: Literal|NumberLiteral; value: 1
+all.tsx 61:25-61:26 Literal in VariableDeclarator.init: is: Literal|NumberLiteral; value: 1
+all.tsx 62:1-62:54 ImportDeclaration: intrinsicName: error
+all.tsx 62:8-62:12 ImportDefaultSpecifier: symbol: __object __object __object __object
+all.tsx 62:8-62:12 Identifier in ImportDefaultSpecifier.local: symbol: __object __object __object __object
+all.tsx 62:18-62:31 Literal in ImportDeclaration.source: intrinsicName: error
+all.tsx 62:39-62:51 ImportAttribute: intrinsicName: error
+all.tsx 62:39-62:43 Identifier in ImportAttribute.key: intrinsicName: error
+all.tsx 62:45-62:51 Literal in ImportAttribute.value: intrinsicName: error
+all.tsx 63:1-63:31 TSImportEqualsDeclaration: symbol: "lib" "lib" "lib" "lib"
+all.tsx 63:8-63:11 Identifier in TSImportEqualsDeclaration.id: symbol: "lib" "lib" "lib" "lib"
+all.tsx 63:14-63:30 TSExternalModuleReference: intrinsicName: error
+all.tsx 63:22-63:29 Literal in TSExternalModuleReference.expression: intrinsicName: error
+all.tsx 64:1-64:47 TSDeclareFunction: symbol: dec dec dec dec; calls: any
+all.tsx 64:18-64:21 Identifier in TSDeclareFunction.id: symbol: dec dec dec dec; calls: any
+all.tsx 64:22-64:40 RestElement: symbol: Array Array Array Array; isArrayType: true
+all.tsx 64:25-64:29 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+all.tsx 64:29-64:40 TSTypeAnnotation: intrinsicName: error
+all.tsx 64:31-64:40 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 64:31-64:38 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 64:41-64:46 TSTypeAnnotation: intrinsicName: error
+all.tsx 64:43-64:46 TSAnyKeyword: intrinsicName: any
+all.tsx 65:1-65:63 VariableDeclaration: intrinsicName: error
+all.tsx 65:15-65:62 VariableDeclarator: symbol: __type __type __type __type
+all.tsx 65:15-65:62 Identifier in VariableDeclarator.id: symbol: __type __type __type __type
+all.tsx 65:17-65:62 TSTypeAnnotation: intrinsicName: error
+all.tsx 65:19-65:62 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 65:21-65:60 TSMethodSignature: symbol: Box Box Box Box; calls: Element
+all.tsx 65:21-65:24 Identifier in TSMethodSignature.key: symbol: Box Box Box Box; calls: Element
+all.tsx 65:25-65:46 Identifier in TSMethodSignature.params: symbol: __type __type __type __type
+all.tsx 65:30-65:46 TSTypeAnnotation: intrinsicName: error
+all.tsx 65:32-65:46 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 65:34-65:44 TSPropertySignature: is: Union|UnionOrIntersection; types: [number, undefined]
+all.tsx 65:34-65:35 Identifier in TSPropertySignature.key: is: Union|UnionOrIntersection; types: [number, undefined]
+all.tsx 65:36-65:44 TSTypeAnnotation: intrinsicName: error
+all.tsx 65:38-65:44 TSNumberKeyword: intrinsicName: number
+all.tsx 65:47-65:60 TSTypeAnnotation: intrinsicName: error
+all.tsx 65:49-65:60 TSTypeReference: symbol: Element Element Element Element
+all.tsx 65:49-65:60 TSQualifiedName: symbol: Element Element Element Element
+all.tsx 65:49-65:52 Identifier in TSQualifiedName.left: intrinsicName: error
+all.tsx 65:53-65:60 Identifier in TSQualifiedName.right: symbol: Element Element Element Element
+all.tsx 66:1-66:58 ExportNamedDeclaration: symbol: exportedFunction exportedFunction exportedFunction exportedFunction; calls: number
+all.tsx 66:8-66:58 FunctionDeclaration: symbol: exportedFunction exportedFunction exportedFunction exportedFunction; calls: number
+all.tsx 66:17-66:33 Identifier in FunctionDeclaration.id: symbol: exportedFunction exportedFunction exportedFunction exportedFunction; calls: number
+all.tsx 66:34-66:43 Identifier in FunctionDeclaration.params: intrinsicName: number
+all.tsx 66:35-66:43 TSTypeAnnotation: intrinsicName: error
+all.tsx 66:37-66:43 TSNumberKeyword: intrinsicName: number
+all.tsx 66:45-66:58 BlockStatement: intrinsicName: error
+all.tsx 66:47-66:56 ReturnStatement: intrinsicName: error
+all.tsx 66:54-66:55 Identifier in ReturnStatement.argument: intrinsicName: number
+all.tsx 67:1-67:30 ExportNamedDeclaration: symbol: ExportedClass ExportedClass ExportedClass ExportedClass
+all.tsx 67:8-67:30 ClassDeclaration: symbol: ExportedClass ExportedClass ExportedClass ExportedClass
+all.tsx 67:14-67:27 Identifier in ClassDeclaration.id: symbol: ExportedClass ExportedClass ExportedClass ExportedClass
+all.tsx 67:28-67:30 ClassBody: symbol: ExportedClass ExportedClass ExportedClass ExportedClass
+all.tsx 68:1-68:36 ExportNamedDeclaration: intrinsicName: string
+all.tsx 68:8-68:36 TSTypeAliasDeclaration: intrinsicName: string
+all.tsx 68:13-68:26 Identifier in TSTypeAliasDeclaration.id: intrinsicName: string
+all.tsx 68:29-68:35 TSStringKeyword: intrinsicName: string
+all.tsx 69:1-69:39 ExportNamedDeclaration: symbol: ExportedFace ExportedFace ExportedFace ExportedFace
+all.tsx 69:8-69:39 TSInterfaceDeclaration: symbol: ExportedFace ExportedFace ExportedFace ExportedFace
+all.tsx 69:18-69:30 Identifier in TSInterfaceDeclaration.id: symbol: ExportedFace ExportedFace ExportedFace ExportedFace
+all.tsx 69:31-69:39 TSInterfaceBody: symbol: ExportedFace ExportedFace ExportedFace ExportedFace
+all.tsx 69:33-69:37 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+all.tsx 69:33-69:34 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+all.tsx 69:34-69:37 TSTypeAnnotation: intrinsicName: error
+all.tsx 69:36-69:37 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 69:36-69:37 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 70:1-70:31 ExportNamedDeclaration: is: Literal|NumberLiteral; value: 0; symbol: A A A A
+all.tsx 70:8-70:31 TSEnumDeclaration: is: Literal|NumberLiteral; value: 0; symbol: A A A A
+all.tsx 70:13-70:25 Identifier in TSEnumDeclaration.id: is: Literal|NumberLiteral; value: 0; symbol: A A A A
+all.tsx 70:26-70:31 TSEnumBody: is: Literal|NumberLiteral; value: 0; symbol: A A A A
+all.tsx 70:28-70:29 TSEnumMember: is: Literal|NumberLiteral; value: 0; symbol: A A A A
+all.tsx 70:28-70:29 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; value: 0; symbol: A A A A
+all.tsx 71:1-71:38 ExportNamedDeclaration: intrinsicName: error
+all.tsx 71:8-71:38 VariableDeclaration: intrinsicName: error
+all.tsx 71:22-71:37 VariableDeclarator: intrinsicName: number
+all.tsx 71:22-71:37 Identifier in VariableDeclarator.id: intrinsicName: number
+all.tsx 71:29-71:37 TSTypeAnnotation: intrinsicName: error
+all.tsx 71:31-71:37 TSNumberKeyword: intrinsicName: number
+all.tsx 72:1-72:54 ExportNamedDeclaration: intrinsicName: error
+all.tsx 72:8-72:54 TSModuleDeclaration: intrinsicName: error
+all.tsx 72:18-72:31 Identifier in TSModuleDeclaration.id: intrinsicName: error
+all.tsx 72:32-72:54 TSModuleBlock: intrinsicName: error
+all.tsx 72:34-72:52 ExportNamedDeclaration: is: Literal|NumberLiteral; value: 1
+all.tsx 72:41-72:52 TSTypeAliasDeclaration: is: Literal|NumberLiteral; value: 1
+all.tsx 72:46-72:47 Identifier in TSTypeAliasDeclaration.id: is: Literal|NumberLiteral; value: 1
+all.tsx 72:50-72:51 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 72:50-72:51 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 73:1-89:2 ClassDeclaration: symbol: Abstract Abstract Abstract Abstract
+all.tsx 73:16-73:24 Identifier in ClassDeclaration.id: symbol: Abstract Abstract Abstract Abstract
+all.tsx 73:25-89:2 ClassBody: symbol: Abstract Abstract Abstract Abstract
+all.tsx 74:3-74:26 TSAbstractPropertyDefinition: intrinsicName: number
+all.tsx 74:12-74:17 Identifier in TSAbstractPropertyDefinition.key: intrinsicName: number
+all.tsx 74:17-74:25 TSTypeAnnotation: intrinsicName: error
+all.tsx 74:19-74:25 TSNumberKeyword: intrinsicName: number
+all.tsx 75:3-75:27 TSAbstractMethodDefinition: symbol: method method method method; calls: void
+all.tsx 75:12-75:18 Identifier in TSAbstractMethodDefinition.key: symbol: method method method method; calls: void
+all.tsx 75:18-75:27 TSEmptyBodyFunctionExpression: symbol: method method method method; calls: void
+all.tsx 75:20-75:26 TSTypeAnnotation: intrinsicName: error
+all.tsx 75:22-75:26 TSVoidKeyword: intrinsicName: void
+all.tsx 76:3-76:21 AccessorProperty: intrinsicName: number
+all.tsx 76:12-76:16 Identifier in AccessorProperty.key: intrinsicName: number
+all.tsx 76:19-76:20 Literal in AccessorProperty.value: is: Literal|NumberLiteral; value: 1
+all.tsx 77:3-77:22 PropertyDefinition: intrinsicName: number
+all.tsx 77:3-77:7 Decorator: intrinsicName: error
+all.tsx 77:4-77:7 Identifier in Decorator.expression: symbol: dec dec dec dec; calls: any
+all.tsx 77:8-77:17 Identifier in PropertyDefinition.key: intrinsicName: number
+all.tsx 77:20-77:21 Literal in PropertyDefinition.value: is: Literal|NumberLiteral; value: 1
+all.tsx 78:3-78:52 MethodDefinition: symbol: decoratedMethod decoratedMethod decoratedMethod decoratedMethod; calls: void
+all.tsx 78:3-78:9 Decorator: intrinsicName: error
+all.tsx 78:4-78:9 CallExpression: intrinsicName: any
+all.tsx 78:4-78:7 Identifier in CallExpression.callee: symbol: dec dec dec dec; calls: any
+all.tsx 78:10-78:25 Identifier in MethodDefinition.key: symbol: decoratedMethod decoratedMethod decoratedMethod decoratedMethod; calls: void
+all.tsx 78:25-78:52 FunctionExpression: symbol: decoratedMethod decoratedMethod decoratedMethod decoratedMethod; calls: void
+all.tsx 78:26-78:30 Decorator: intrinsicName: error
+all.tsx 78:27-78:30 Identifier in Decorator.expression: symbol: dec dec dec dec; calls: any
+all.tsx 78:31-78:48 Identifier in FunctionExpression.params: intrinsicName: number
+all.tsx 78:40-78:48 TSTypeAnnotation: intrinsicName: error
+all.tsx 78:42-78:48 TSNumberKeyword: intrinsicName: number
+all.tsx 78:50-78:52 BlockStatement: intrinsicName: error
+all.tsx 79:3-79:22 MethodDefinition: symbol: #privateMethod #privateMethod __#2@#privateMethod __#2@#privateMethod; calls: void
+all.tsx 79:3-79:17 PrivateIdentifier in MethodDefinition.key: symbol: #privateMethod #privateMethod __#2@#privateMethod __#2@#privateMethod; calls: void
+all.tsx 79:17-79:22 FunctionExpression: symbol: #privateMethod #privateMethod __#2@#privateMethod __#2@#privateMethod; calls: void
+all.tsx 79:20-79:22 BlockStatement: intrinsicName: error
+all.tsx 80:3-80:21 PropertyDefinition: intrinsicName: number
+all.tsx 80:10-80:16 PrivateIdentifier in PropertyDefinition.key: intrinsicName: number
+all.tsx 80:19-80:20 Literal in PropertyDefinition.value: is: Literal|NumberLiteral; value: 0
+all.tsx 81:3-81:27 MethodDefinition: intrinsicName: number
+all.tsx 81:7-81:11 Identifier in MethodDefinition.key: intrinsicName: number
+all.tsx 81:11-81:27 FunctionExpression: intrinsicName: number
+all.tsx 81:14-81:27 BlockStatement: intrinsicName: error
+all.tsx 81:16-81:25 ReturnStatement: intrinsicName: error
+all.tsx 81:23-81:24 Literal in ReturnStatement.argument: is: Literal|NumberLiteral; value: 1
+all.tsx 82:3-82:29 MethodDefinition: intrinsicName: number
+all.tsx 82:7-82:11 Identifier in MethodDefinition.key: intrinsicName: number
+all.tsx 82:11-82:29 FunctionExpression: intrinsicName: number
+all.tsx 82:12-82:25 Identifier in FunctionExpression.params: intrinsicName: number
+all.tsx 82:17-82:25 TSTypeAnnotation: intrinsicName: error
+all.tsx 82:19-82:25 TSNumberKeyword: intrinsicName: number
+all.tsx 82:27-82:29 BlockStatement: intrinsicName: error
+all.tsx 83:3-83:21 PropertyDefinition: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 83:3-83:11 Identifier in PropertyDefinition.key: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 83:12-83:20 TSTypeAnnotation: intrinsicName: error
+all.tsx 83:14-83:20 TSStringKeyword: intrinsicName: string
+all.tsx 84:3-84:20 PropertyDefinition: intrinsicName: number
+all.tsx 84:3-84:15 Literal in PropertyDefinition.key: intrinsicName: number
+all.tsx 84:18-84:19 Literal in PropertyDefinition.value: is: Literal|NumberLiteral; value: 1
+all.tsx 85:3-85:9 PropertyDefinition: intrinsicName: number
+all.tsx 85:3-85:4 Literal in PropertyDefinition.key: intrinsicName: number
+all.tsx 85:7-85:8 Literal in PropertyDefinition.value: is: Literal|NumberLiteral; value: 1
+all.tsx 86:3-86:31 MethodDefinition: symbol: overloaded overloaded overloaded overloaded; calls: void
+all.tsx 86:3-86:13 Identifier in MethodDefinition.key: symbol: overloaded overloaded overloaded overloaded; calls: void
+all.tsx 86:13-86:31 TSEmptyBodyFunctionExpression: symbol: overloaded overloaded overloaded overloaded; calls: void
+all.tsx 86:14-86:23 Identifier in TSEmptyBodyFunctionExpression.params: intrinsicName: number
+all.tsx 86:15-86:23 TSTypeAnnotation: intrinsicName: error
+all.tsx 86:17-86:23 TSNumberKeyword: intrinsicName: number
+all.tsx 86:24-86:30 TSTypeAnnotation: intrinsicName: error
+all.tsx 86:26-86:30 TSVoidKeyword: intrinsicName: void
+all.tsx 87:3-87:28 MethodDefinition: symbol: overloaded overloaded overloaded overloaded; calls: void
+all.tsx 87:3-87:13 Identifier in MethodDefinition.key: symbol: overloaded overloaded overloaded overloaded; calls: void
+all.tsx 87:13-87:28 FunctionExpression: symbol: overloaded overloaded overloaded overloaded; calls: void
+all.tsx 87:14-87:24 Identifier in FunctionExpression.params: intrinsicName: unknown
+all.tsx 87:15-87:24 TSTypeAnnotation: intrinsicName: error
+all.tsx 87:17-87:24 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 87:26-87:28 BlockStatement: intrinsicName: error
+all.tsx 88:3-88:77 MethodDefinition: intrinsicName: error
+all.tsx 88:11-88:22 Identifier in MethodDefinition.key: intrinsicName: error
+all.tsx 88:22-88:77 FunctionExpression: intrinsicName: error
+all.tsx 88:23-88:52 TSParameterProperty: intrinsicName: string
+all.tsx 88:40-88:52 Identifier in TSParameterProperty.parameter: intrinsicName: string
+all.tsx 88:44-88:52 TSTypeAnnotation: intrinsicName: error
+all.tsx 88:46-88:52 TSStringKeyword: intrinsicName: string
+all.tsx 88:54-88:73 TSParameterProperty: intrinsicName: number
+all.tsx 88:64-88:73 AssignmentPattern: intrinsicName: number
+all.tsx 88:64-88:69 Identifier in AssignmentPattern.left: intrinsicName: number
+all.tsx 88:72-88:73 Literal in AssignmentPattern.right: is: Literal|NumberLiteral; value: 1
+all.tsx 88:75-88:77 BlockStatement: intrinsicName: error
+all.tsx 90:1-90:47 TSTypeAliasDeclaration: aliasSymbol: Fn Fn Fn Fn; symbol: __type __type __type __type; calls: void
+all.tsx 90:6-90:8 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Fn Fn Fn Fn; symbol: __type __type __type __type; calls: void
+all.tsx 90:11-90:46 TSFunctionType: aliasSymbol: Fn Fn Fn Fn; symbol: __type __type __type __type; calls: void
+all.tsx 90:12-90:21 Identifier in TSFunctionType.params: intrinsicName: number
+all.tsx 90:13-90:21 TSTypeAnnotation: intrinsicName: error
+all.tsx 90:15-90:21 TSNumberKeyword: intrinsicName: number
+all.tsx 90:23-90:37 RestElement: symbol: Array Array Array Array; isArrayType: true
+all.tsx 90:26-90:27 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+all.tsx 90:27-90:37 TSTypeAnnotation: intrinsicName: error
+all.tsx 90:29-90:37 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 90:29-90:35 TSStringKeyword: intrinsicName: string
+all.tsx 90:39-90:46 TSTypeAnnotation: intrinsicName: error
+all.tsx 90:42-90:46 TSVoidKeyword: intrinsicName: void
+all.tsx 91:1-91:48 TSTypeAliasDeclaration: aliasSymbol: Ctor Ctor Ctor Ctor; symbol: __type __type __type __type; constructs: object
+all.tsx 91:6-91:10 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Ctor Ctor Ctor Ctor; symbol: __type __type __type __type; constructs: object
+all.tsx 91:13-91:47 TSConstructorType: aliasSymbol: Ctor Ctor Ctor Ctor; symbol: __type __type __type __type; constructs: object
+all.tsx 91:27-91:36 Identifier in TSConstructorType.params: intrinsicName: number
+all.tsx 91:28-91:36 TSTypeAnnotation: intrinsicName: error
+all.tsx 91:30-91:36 TSNumberKeyword: intrinsicName: number
+all.tsx 91:38-91:47 TSTypeAnnotation: intrinsicName: error
+all.tsx 91:41-91:47 TSObjectKeyword: intrinsicName: object
+all.tsx 92:1-92:67 TSTypeAliasDeclaration: aliasSymbol: Named Named Named Named; isTupleType: true
+all.tsx 92:6-92:11 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Named Named Named Named; isTupleType: true
+all.tsx 92:14-92:66 TSTupleType: aliasSymbol: Named Named Named Named; isTupleType: true
+all.tsx 92:15-92:28 TSNamedTupleMember: intrinsicName: number
+all.tsx 92:15-92:20 Identifier in TSNamedTupleMember.label: intrinsicName: error
+all.tsx 92:22-92:28 TSNumberKeyword: intrinsicName: number
+all.tsx 92:30-92:45 TSNamedTupleMember: is: Union|UnionOrIntersection; types: [string, undefined]
+all.tsx 92:30-92:36 Identifier in TSNamedTupleMember.label: intrinsicName: error
+all.tsx 92:39-92:45 TSStringKeyword: intrinsicName: string
+all.tsx 92:47-92:65 TSRestType: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 92:50-92:65 TSNamedTupleMember: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 92:50-92:54 Identifier in TSNamedTupleMember.label: intrinsicName: error
+all.tsx 92:56-92:65 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 92:56-92:63 TSBooleanKeyword: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 93:1-93:24 TSTypeAliasDeclaration: is: Union|UnionOrIntersection; types: ["extra"/Literal/StringLiteral, "kind"/Literal/StringLiteral]
+all.tsx 93:6-93:10 Identifier in TSTypeAliasDeclaration.id: is: Union|UnionOrIntersection; types: ["extra"/Literal/StringLiteral, "kind"/Literal/StringLiteral]
+all.tsx 93:13-93:23 TSTypeOperator: is: Union|UnionOrIntersection; types: ["extra"/Literal/StringLiteral, "kind"/Literal/StringLiteral]
+all.tsx 93:19-93:23 TSTypeReference: symbol: Kind Kind Kind Kind
+all.tsx 93:19-93:23 Identifier in TSTypeReference.typeName: symbol: Kind Kind Kind Kind
+all.tsx 94:1-94:29 TSTypeAliasDeclaration: is: Literal|StringLiteral; value: "k"
+all.tsx 94:6-94:13 Identifier in TSTypeAliasDeclaration.id: is: Literal|StringLiteral; value: "k"
+all.tsx 94:16-94:28 TSIndexedAccessType: is: Literal|StringLiteral; value: "k"
+all.tsx 94:16-94:20 TSTypeReference: symbol: Kind Kind Kind Kind
+all.tsx 94:16-94:20 Identifier in TSTypeReference.typeName: symbol: Kind Kind Kind Kind
+all.tsx 94:21-94:27 TSLiteralType: is: Literal|StringLiteral; value: "kind"
+all.tsx 94:21-94:27 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 95:1-95:30 TSTypeAliasDeclaration: types: [string]
+all.tsx 95:6-95:14 Identifier in TSTypeAliasDeclaration.id: types: [string]
+all.tsx 95:17-95:29 TSTemplateLiteralType: types: [string]
+all.tsx 95:17-95:21 TemplateElement: intrinsicName: error
+all.tsx 95:21-95:27 TSStringKeyword: intrinsicName: string
+all.tsx 95:27-95:29 TemplateElement: intrinsicName: error
+all.tsx 96:1-96:54 TSTypeAliasDeclaration: aliasSymbol: Inferred Inferred Inferred Inferred
+all.tsx 96:6-96:14 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Inferred Inferred Inferred Inferred
+all.tsx 96:14-96:17 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 96:15-96:16 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 96:15-96:16 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 96:20-96:53 TSConditionalType: aliasSymbol: Inferred Inferred Inferred Inferred
+all.tsx 96:20-96:21 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 96:20-96:21 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 96:30-96:41 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 96:31-96:38 TSInferType: is: TypeParameter; symbol: U U U U
+all.tsx 96:37-96:38 TSTypeParameter: intrinsicName: error
+all.tsx 96:37-96:38 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: U U U U
+all.tsx 96:44-96:45 TSTypeReference: is: TypeParameter; symbol: U U U U
+all.tsx 96:44-96:45 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: U U U U
+all.tsx 96:48-96:53 TSNeverKeyword: intrinsicName: never
+all.tsx 97:1-97:38 TSTypeAliasDeclaration: symbol: Kind Kind Kind Kind
+all.tsx 97:6-97:14 Identifier in TSTypeAliasDeclaration.id: symbol: Kind Kind Kind Kind
+all.tsx 97:17-97:37 TSImportType: symbol: Kind Kind Kind Kind
+all.tsx 97:24-97:31 Literal in TSImportType.source: intrinsicName: error
+all.tsx 97:33-97:37 Identifier in TSImportType.qualifier: symbol: Kind Kind Kind Kind
+all.tsx 98:1-98:34 TSTypeAliasDeclaration: is: Literal|NumberLiteral; value: 1
+all.tsx 98:6-98:15 Identifier in TSTypeAliasDeclaration.id: is: Literal|NumberLiteral; value: 1
+all.tsx 98:18-98:33 TSTypeReference: is: Literal|NumberLiteral; value: 1
+all.tsx 98:18-98:33 TSQualifiedName: is: Literal|NumberLiteral; value: 1
+all.tsx 98:18-98:31 Identifier in TSQualifiedName.left: intrinsicName: error
+all.tsx 98:32-98:33 Identifier in TSQualifiedName.right: is: Literal|NumberLiteral; value: 1
+all.tsx 99:1-99:30 TSTypeAliasDeclaration: is: Intersection|UnionOrIntersection; types: [Kind, __type]; aliasSymbol: Inter Inter Inter Inter
+all.tsx 99:6-99:11 Identifier in TSTypeAliasDeclaration.id: is: Intersection|UnionOrIntersection; types: [Kind, __type]; aliasSymbol: Inter Inter Inter Inter
+all.tsx 99:14-99:29 TSIntersectionType: is: Intersection|UnionOrIntersection; types: [Kind, __type]; aliasSymbol: Inter Inter Inter Inter
+all.tsx 99:14-99:18 TSTypeReference: symbol: Kind Kind Kind Kind
+all.tsx 99:14-99:18 Identifier in TSTypeReference.typeName: symbol: Kind Kind Kind Kind
+all.tsx 99:21-99:29 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 99:23-99:27 TSPropertySignature: is: Literal|NumberLiteral; value: 2
+all.tsx 99:23-99:24 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 2
+all.tsx 99:24-99:27 TSTypeAnnotation: intrinsicName: error
+all.tsx 99:26-99:27 TSLiteralType: is: Literal|NumberLiteral; value: 2
+all.tsx 99:26-99:27 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 100:1-100:45 TSTypeAliasDeclaration: aliasSymbol: Unique Unique Unique Unique; symbol: __type __type __type __type
+all.tsx 100:6-100:12 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Unique Unique Unique Unique; symbol: __type __type __type __type
+all.tsx 100:15-100:44 TSTypeLiteral: aliasSymbol: Unique Unique Unique Unique; symbol: __type __type __type __type
+all.tsx 100:17-100:42 TSPropertySignature: symbol: s s s s
+all.tsx 100:26-100:27 Identifier in TSPropertySignature.key: symbol: s s s s
+all.tsx 100:27-100:42 TSTypeAnnotation: intrinsicName: error
+all.tsx 100:29-100:42 TSTypeOperator: symbol: s s s s
+all.tsx 100:36-100:42 TSSymbolKeyword: intrinsicName: symbol
+all.tsx 101:1-101:53 TSTypeAliasDeclaration: aliasSymbol: Getter Getter Getter Getter; symbol: __type __type __type __type
+all.tsx 101:6-101:12 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Getter Getter Getter Getter; symbol: __type __type __type __type
+all.tsx 101:15-101:52 TSTypeLiteral: aliasSymbol: Getter Getter Getter Getter; symbol: __type __type __type __type
+all.tsx 101:17-101:33 TSMethodSignature: intrinsicName: number
+all.tsx 101:21-101:22 Identifier in TSMethodSignature.key: intrinsicName: number
+all.tsx 101:24-101:32 TSTypeAnnotation: intrinsicName: error
+all.tsx 101:26-101:32 TSNumberKeyword: intrinsicName: number
+all.tsx 101:34-101:50 TSMethodSignature: intrinsicName: number
+all.tsx 101:38-101:39 Identifier in TSMethodSignature.key: intrinsicName: number
+all.tsx 101:40-101:49 Identifier in TSMethodSignature.params: intrinsicName: number
+all.tsx 101:41-101:49 TSTypeAnnotation: intrinsicName: error
+all.tsx 101:43-101:49 TSNumberKeyword: intrinsicName: number
+all.tsx 102:1-102:59 TSTypeAliasDeclaration: intrinsicName: any
+all.tsx 102:6-102:9 Identifier in TSTypeAliasDeclaration.id: intrinsicName: any
+all.tsx 102:12-102:58 TSUnionType: intrinsicName: any
+all.tsx 102:12-102:18 TSBigIntKeyword: intrinsicName: bigint
+all.tsx 102:21-102:27 TSSymbolKeyword: intrinsicName: symbol
+all.tsx 102:30-102:35 TSNeverKeyword: intrinsicName: never
+all.tsx 102:38-102:41 TSAnyKeyword: intrinsicName: any
+all.tsx 102:44-102:50 TSObjectKeyword: intrinsicName: object
+all.tsx 102:53-102:58 TSTypeReference: is: Literal|NumberLiteral; value: 1
+all.tsx 102:53-102:58 Identifier in TSTypeReference.typeName: is: Literal|NumberLiteral; value: 1
+all.tsx 103:1-103:16 TSTypeAliasDeclaration: is: Literal|NumberLiteral; value: 1
+all.tsx 103:6-103:11 Identifier in TSTypeAliasDeclaration.id: is: Literal|NumberLiteral; value: 1
+all.tsx 103:14-103:15 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 103:14-103:15 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 104:1-104:15 TSTypeAliasDeclaration: is: Literal|NumberLiteral; value: -1
+all.tsx 104:6-104:9 Identifier in TSTypeAliasDeclaration.id: is: Literal|NumberLiteral; value: -1
+all.tsx 104:12-104:14 TSLiteralType: is: Literal|NumberLiteral; value: -1
+all.tsx 104:12-104:14 UnaryExpression: is: Literal|NumberLiteral; value: -1
+all.tsx 104:13-104:14 Literal in UnaryExpression.argument: is: Literal|NumberLiteral; value: 1
+all.tsx 105:1-105:31 TSTypeAliasDeclaration: aliasSymbol: Read Read Read Read; symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+all.tsx 105:6-105:10 Identifier in TSTypeAliasDeclaration.id: aliasSymbol: Read Read Read Read; symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+all.tsx 105:13-105:30 TSTypeOperator: aliasSymbol: Read Read Read Read; symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+all.tsx 105:22-105:30 TSArrayType: aliasSymbol: Read Read Read Read; symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+all.tsx 105:22-105:28 TSNumberKeyword: intrinsicName: number
+all.tsx 106:1-106:44 TSTypeAliasDeclaration: symbol: "lib" "lib" "lib" "lib"
+all.tsx 106:6-106:18 Identifier in TSTypeAliasDeclaration.id: symbol: "lib" "lib" "lib" "lib"
+all.tsx 106:21-106:43 TSTypeQuery: symbol: "lib" "lib" "lib" "lib"
+all.tsx 106:28-106:43 TSImportType: symbol: "lib" "lib" "lib" "lib"
+all.tsx 106:35-106:42 Literal in TSImportType.source: intrinsicName: error
+all.tsx 107:1-107:67 TSInterfaceDeclaration: symbol: WithThis WithThis WithThis WithThis
+all.tsx 107:11-107:19 Identifier in TSInterfaceDeclaration.id: symbol: WithThis WithThis WithThis WithThis
+all.tsx 107:20-107:67 TSInterfaceBody: symbol: WithThis WithThis WithThis WithThis
+all.tsx 107:22-107:33 TSMethodSignature: symbol: me me me me; calls: WithThis/TypeParameter
+all.tsx 107:22-107:24 Identifier in TSMethodSignature.key: symbol: me me me me; calls: WithThis/TypeParameter
+all.tsx 107:26-107:32 TSTypeAnnotation: intrinsicName: error
+all.tsx 107:28-107:32 TSThisType: is: TypeParameter; symbol: WithThis WithThis WithThis WithThis
+all.tsx 107:34-107:65 TSMethodSignature: symbol: method method method method; calls: void
+all.tsx 107:34-107:40 Identifier in TSMethodSignature.key: symbol: method method method method; calls: void
+all.tsx 107:40-107:43 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 107:41-107:42 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 107:41-107:42 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 107:44-107:48 Identifier in TSMethodSignature.params: is: TypeParameter; symbol: T T T T
+all.tsx 107:45-107:48 TSTypeAnnotation: intrinsicName: error
+all.tsx 107:47-107:48 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 107:47-107:48 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 107:49-107:65 TSTypeAnnotation: intrinsicName: error
+all.tsx 107:51-107:65 TSTypePredicate: intrinsicName: void
+all.tsx 107:59-107:60 Identifier in TSTypePredicate.parameterName: intrinsicName: error
+all.tsx 107:64-107:65 TSTypeAnnotation: intrinsicName: error
+all.tsx 107:64-107:65 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 107:64-107:65 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 108:1-108:37 VariableDeclaration: intrinsicName: error
+all.tsx 108:7-108:36 VariableDeclarator: symbol: __object __object __object __object
+all.tsx 108:7-108:16 Identifier in VariableDeclarator.id: symbol: __object __object __object __object
+all.tsx 108:19-108:36 TSAsExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 108:19-108:27 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 108:21-108:25 Property: is: Literal|NumberLiteral; value: 1
+all.tsx 108:21-108:22 Identifier in Property.key: is: Literal|NumberLiteral; value: 1
+all.tsx 108:24-108:25 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 108:31-108:36 TSTypeReference: symbol: __object __object __object __object
+all.tsx 108:31-108:36 Identifier in TSTypeReference.typeName: intrinsicName: unresolved
+all.tsx 109:1-109:30 VariableDeclaration: intrinsicName: error
+all.tsx 109:7-109:29 VariableDeclarator: symbol: Element Element Element Element
+all.tsx 109:7-109:10 Identifier in VariableDeclarator.id: symbol: Element Element Element Element
+all.tsx 109:13-109:29 JSXElement: symbol: Element Element Element Element
+all.tsx 109:13-109:29 JSXOpeningElement: symbol: Element Element Element Element
+all.tsx 109:14-109:20 JSXMemberExpression: symbol: Box Box Box Box; calls: Element
+all.tsx 109:14-109:16 JSXIdentifier in JSXMemberExpression.object: symbol: __type __type __type __type
+all.tsx 109:17-109:20 JSXIdentifier in JSXMemberExpression.property: symbol: Box Box Box Box; calls: Element
+all.tsx 109:21-109:26 JSXAttribute: intrinsicName: number
+all.tsx 109:21-109:22 JSXIdentifier in JSXAttribute.name: intrinsicName: number
+all.tsx 109:23-109:26 JSXExpressionContainer: intrinsicName: error
+all.tsx 109:24-109:25 Literal in JSXExpressionContainer.expression: is: Literal|NumberLiteral; value: 1
+all.tsx 110:1-110:24 VariableDeclaration: intrinsicName: error
+all.tsx 110:7-110:23 VariableDeclarator: symbol: Element Element Element Element
+all.tsx 110:7-110:13 Identifier in VariableDeclarator.id: symbol: Element Element Element Element
+all.tsx 110:16-110:23 JSXElement: symbol: Element Element Element Element
+all.tsx 110:16-110:23 JSXOpeningElement: symbol: Element Element Element Element
+all.tsx 110:17-110:20 JSXNamespacedName: intrinsicName: error
+all.tsx 110:17-110:18 JSXIdentifier in JSXNamespacedName.namespace: intrinsicName: error
+all.tsx 110:19-110:20 JSXIdentifier in JSXNamespacedName.name: intrinsicName: error
+all.tsx 111:1-111:47 VariableDeclaration: intrinsicName: error
+all.tsx 111:7-111:46 VariableDeclarator: symbol: Element Element Element Element
+all.tsx 111:7-111:11 Identifier in VariableDeclarator.id: symbol: Element Element Element Element
+all.tsx 111:14-111:46 JSXElement: symbol: Element Element Element Element
+all.tsx 111:14-111:19 JSXOpeningElement: intrinsicName: error
+all.tsx 111:15-111:18 JSXIdentifier in JSXOpeningElement.name: intrinsicName: error
+all.tsx 111:19-111:27 JSXSpreadChild: intrinsicName: error
+all.tsx 111:23-111:26 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 111:24-111:25 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 1
+all.tsx 111:27-111:40 JSXExpressionContainer: intrinsicName: error
+all.tsx 111:28-111:39 JSXEmptyExpression: intrinsicName: error
+all.tsx 111:40-111:46 JSXClosingElement: intrinsicName: error
+all.tsx 111:42-111:45 JSXIdentifier in JSXClosingElement.name: intrinsicName: error
+all.tsx 112:1-112:21 DoWhileStatement: intrinsicName: error
+all.tsx 112:4-112:6 BlockStatement: intrinsicName: error
+all.tsx 112:14-112:19 Literal in DoWhileStatement.test: intrinsicName: false
+all.tsx 113:1-113:17 WhileStatement: intrinsicName: error
+all.tsx 113:8-113:13 Literal in WhileStatement.test: intrinsicName: false
+all.tsx 113:15-113:17 BlockStatement: intrinsicName: error
+all.tsx 114:1-114:10 DebuggerStatement: intrinsicName: error
+all.tsx 115:1-115:2 EmptyStatement: intrinsicName: error
+all.tsx 116:1-116:21 IfStatement: intrinsicName: error
+all.tsx 116:5-116:9 Identifier in IfStatement.test: symbol: __object __object __object __object
+all.tsx 116:11-116:13 BlockStatement: intrinsicName: error
+all.tsx 116:19-116:21 BlockStatement: intrinsicName: error
+all.tsx 117:1-117:39 VariableDeclaration: intrinsicName: error
+all.tsx 117:5-117:26 VariableDeclarator: intrinsicName: string
+all.tsx 117:5-117:26 Identifier in VariableDeclarator.id: intrinsicName: string
+all.tsx 117:18-117:26 TSTypeAnnotation: intrinsicName: error
+all.tsx 117:20-117:26 TSStringKeyword: intrinsicName: string
+all.tsx 117:28-117:38 VariableDeclarator: intrinsicName: number
+all.tsx 117:28-117:34 Identifier in VariableDeclarator.id: intrinsicName: number
+all.tsx 117:37-117:38 Literal in VariableDeclarator.init: is: Literal|NumberLiteral; value: 1
+all.tsx 118:1-118:13 VariableDeclaration: intrinsicName: error
+all.tsx 118:5-118:12 VariableDeclarator: intrinsicName: any
+all.tsx 118:5-118:12 Identifier in VariableDeclarator.id: intrinsicName: any
+all.tsx 119:1-119:36 ExpressionStatement: intrinsicName: error
+all.tsx 119:1-119:35 AssignmentExpression: isTupleType: true
+all.tsx 119:1-119:24 ArrayPattern: isTupleType: true
+all.tsx 119:2-119:15 Identifier in ArrayPattern.elements: intrinsicName: string
+all.tsx 119:17-119:23 Identifier in ArrayPattern.elements: intrinsicName: number
+all.tsx 119:27-119:35 ArrayExpression: isTupleType: true
+all.tsx 119:28-119:31 Literal in ArrayExpression.elements: is: Literal|StringLiteral; value: "a"
+all.tsx 119:33-119:34 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 2
+all.tsx 120:1-120:63 ExpressionStatement: intrinsicName: error
+all.tsx 120:2-120:61 AssignmentExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 120:2-120:45 ObjectPattern: intrinsicName: any
+all.tsx 120:4-120:10 Property: intrinsicName: number
+all.tsx 120:4-120:10 Identifier in Property.key: intrinsicName: number
+all.tsx 120:4-120:10 Identifier in Property.value: intrinsicName: number
+all.tsx 120:12-120:31 Property: intrinsicName: string
+all.tsx 120:12-120:25 Identifier in Property.key: intrinsicName: string
+all.tsx 120:12-120:31 AssignmentPattern: intrinsicName: string
+all.tsx 120:12-120:25 Identifier in AssignmentPattern.left: intrinsicName: string
+all.tsx 120:28-120:31 Literal in AssignmentPattern.right: is: Literal|StringLiteral; value: "b"
+all.tsx 120:33-120:43 RestElement: intrinsicName: error
+all.tsx 120:36-120:43 Identifier in RestElement.argument: intrinsicName: any
+all.tsx 120:48-120:61 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 120:50-120:59 Property: intrinsicName: number
+all.tsx 120:50-120:56 Identifier in Property.key: intrinsicName: number
+all.tsx 120:58-120:59 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 121:1-121:100 FunctionDeclaration: symbol: defaults defaults defaults defaults; calls: Array
+all.tsx 121:10-121:18 Identifier in FunctionDeclaration.id: symbol: defaults defaults defaults defaults; calls: Array
+all.tsx 121:19-121:49 AssignmentPattern: symbol: __type __type __type __type
+all.tsx 121:19-121:44 ObjectPattern: symbol: __type __type __type __type
+all.tsx 121:21-121:26 Property: intrinsicName: number
+all.tsx 121:21-121:22 Identifier in Property.key: intrinsicName: number
+all.tsx 121:21-121:26 AssignmentPattern: intrinsicName: number
+all.tsx 121:21-121:22 Identifier in AssignmentPattern.left: intrinsicName: number
+all.tsx 121:25-121:26 Literal in AssignmentPattern.right: is: Literal|NumberLiteral; value: 1
+all.tsx 121:28-121:44 TSTypeAnnotation: intrinsicName: error
+all.tsx 121:30-121:44 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 121:32-121:42 TSPropertySignature: is: Union|UnionOrIntersection; types: [number, undefined]
+all.tsx 121:32-121:33 Identifier in TSPropertySignature.key: is: Union|UnionOrIntersection; types: [number, undefined]
+all.tsx 121:34-121:42 TSTypeAnnotation: intrinsicName: error
+all.tsx 121:36-121:42 TSNumberKeyword: intrinsicName: number
+all.tsx 121:47-121:49 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 121:51-121:69 AssignmentPattern: symbol: Array Array Array Array; isArrayType: true
+all.tsx 121:51-121:64 ArrayPattern: symbol: Array Array Array Array; isArrayType: true
+all.tsx 121:52-121:53 Identifier in ArrayPattern.elements: intrinsicName: number
+all.tsx 121:54-121:64 TSTypeAnnotation: intrinsicName: error
+all.tsx 121:56-121:64 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+all.tsx 121:56-121:62 TSNumberKeyword: intrinsicName: number
+all.tsx 121:67-121:69 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 121:71-121:100 BlockStatement: intrinsicName: error
+all.tsx 121:73-121:98 ReturnStatement: intrinsicName: error
+all.tsx 121:80-121:97 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 121:81-121:82 Identifier in ArrayExpression.elements: intrinsicName: number
+all.tsx 121:84-121:85 Identifier in ArrayExpression.elements: intrinsicName: number
+all.tsx 121:87-121:96 Identifier in ArrayExpression.elements: symbol: IArguments IArguments IArguments IArguments
+all.tsx 122:1-122:120 VariableDeclaration: intrinsicName: error
+all.tsx 122:7-122:119 VariableDeclarator: symbol: __object __object __object __object
+all.tsx 122:7-122:22 Identifier in VariableDeclarator.id: symbol: __object __object __object __object
+all.tsx 122:25-122:119 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 122:27-122:48 Property: intrinsicName: number
+all.tsx 122:31-122:32 Identifier in Property.key: intrinsicName: number
+all.tsx 122:32-122:48 FunctionExpression: intrinsicName: number
+all.tsx 122:35-122:48 BlockStatement: intrinsicName: error
+all.tsx 122:37-122:46 ReturnStatement: intrinsicName: error
+all.tsx 122:44-122:45 Literal in ReturnStatement.argument: is: Literal|NumberLiteral; value: 1
+all.tsx 122:50-122:69 Property: intrinsicName: number
+all.tsx 122:54-122:55 Identifier in Property.key: intrinsicName: number
+all.tsx 122:55-122:69 FunctionExpression: intrinsicName: number
+all.tsx 122:56-122:65 Identifier in FunctionExpression.params: intrinsicName: number
+all.tsx 122:57-122:65 TSTypeAnnotation: intrinsicName: error
+all.tsx 122:59-122:65 TSNumberKeyword: intrinsicName: number
+all.tsx 122:67-122:69 BlockStatement: intrinsicName: error
+all.tsx 122:71-122:86 Property: symbol: gen gen gen gen; calls: AsyncGenerator
+all.tsx 122:78-122:81 Identifier in Property.key: symbol: gen gen gen gen; calls: AsyncGenerator
+all.tsx 122:81-122:86 FunctionExpression: symbol: gen gen gen gen; calls: AsyncGenerator
+all.tsx 122:84-122:86 BlockStatement: intrinsicName: error
+all.tsx 122:88-122:101 Property: symbol: am am am am; calls: Promise
+all.tsx 122:94-122:96 Identifier in Property.key: symbol: am am am am; calls: Promise
+all.tsx 122:96-122:101 FunctionExpression: symbol: am am am am; calls: Promise
+all.tsx 122:99-122:101 BlockStatement: intrinsicName: error
+all.tsx 122:103-122:107 Property: intrinsicName: number
+all.tsx 122:103-122:104 Literal in Property.key: intrinsicName: number
+all.tsx 122:106-122:107 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 122:109-122:117 Property: intrinsicName: number
+all.tsx 122:110-122:113 TemplateLiteral: is: Literal|StringLiteral; value: "t"
+all.tsx 122:110-122:113 TemplateElement: is: Literal|StringLiteral; value: "t"
+all.tsx 122:116-122:117 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 123:1-123:18 ExpressionStatement: intrinsicName: error
+all.tsx 123:1-123:17 NewExpression: symbol: __class __class __class __class
+all.tsx 123:6-123:14 ClassExpression: symbol: __class __class __class __class; constructs: __class
+all.tsx 123:12-123:14 ClassBody: symbol: __class __class __class __class; constructs: __class
+all.tsx 124:1-124:11 ExpressionStatement: intrinsicName: error
+all.tsx 124:1-124:10 MemberExpression: is: Literal|NumberLiteral; value: 1
+all.tsx 124:1-124:4 Identifier in MemberExpression.object: symbol: "lib" "lib" "lib" "lib"
+all.tsx 124:5-124:10 Identifier in MemberExpression.property: is: Literal|NumberLiteral; value: 1
+all.tsx 125:1-125:20 ExpressionStatement: intrinsicName: error
+all.tsx 125:1-125:19 CallExpression: intrinsicName: void
+all.tsx 125:2-125:16 FunctionExpression: symbol: __function __function __function __function; calls: void
+all.tsx 125:14-125:16 BlockStatement: intrinsicName: error
+all.tsx 126:1-126:14 ExpressionStatement: intrinsicName: error
+all.tsx 126:1-126:13 CallExpression: intrinsicName: void
+all.tsx 126:2-126:10 ArrowFunctionExpression: symbol: __function __function __function __function; calls: void
+all.tsx 126:8-126:10 BlockStatement: intrinsicName: error
+all.tsx 127:1-127:10 ExpressionStatement: intrinsicName: error
+all.tsx 127:1-127:9 UpdateExpression: intrinsicName: number
+all.tsx 127:1-127:7 Identifier in UpdateExpression.argument: intrinsicName: number
+all.tsx 128:1-128:27 ExpressionStatement: intrinsicName: error
+all.tsx 128:1-128:26 UnaryExpression: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 128:8-128:26 MemberExpression: intrinsicName: number
+all.tsx 128:8-128:23 Identifier in MemberExpression.object: symbol: __object __object __object __object
+all.tsx 128:24-128:25 Literal in MemberExpression.property: is: Literal|NumberLiteral; value: 1
+all.tsx 129:1-129:16 ExpressionStatement: intrinsicName: error
+all.tsx 129:1-129:15 TSNonNullExpression: intrinsicName: string
+all.tsx 129:1-129:14 Identifier in TSNonNullExpression.expression: intrinsicName: string
+all.tsx 130:1-130:17 ExpressionStatement: intrinsicName: error
+all.tsx 130:1-130:16 TSNonNullExpression: intrinsicName: string
+all.tsx 130:1-130:15 TSNonNullExpression: intrinsicName: string
+all.tsx 130:1-130:14 Identifier in TSNonNullExpression.expression: intrinsicName: string
+all.tsx 131:1-131:63 ClassDeclaration: symbol: Generic Generic Generic Generic
+all.tsx 131:7-131:14 Identifier in ClassDeclaration.id: symbol: Generic Generic Generic Generic
+all.tsx 131:14-131:48 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 131:15-131:47 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 131:22-131:23 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 131:32-131:38 TSObjectKeyword: intrinsicName: object
+all.tsx 131:41-131:47 TSObjectKeyword: intrinsicName: object
+all.tsx 131:49-131:63 ClassBody: symbol: Generic Generic Generic Generic
+all.tsx 131:51-131:61 PropertyDefinition: is: TypeParameter; symbol: T T T T
+all.tsx 131:51-131:56 Identifier in PropertyDefinition.key: is: TypeParameter; symbol: T T T T
+all.tsx 131:57-131:60 TSTypeAnnotation: intrinsicName: error
+all.tsx 131:59-131:60 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 131:59-131:60 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 132:1-132:44 FunctionDeclaration: symbol: assertIs assertIs assertIs assertIs; calls: void
+all.tsx 132:10-132:18 Identifier in FunctionDeclaration.id: symbol: assertIs assertIs assertIs assertIs; calls: void
+all.tsx 132:19-132:29 Identifier in FunctionDeclaration.params: intrinsicName: unknown
+all.tsx 132:20-132:29 TSTypeAnnotation: intrinsicName: error
+all.tsx 132:22-132:29 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 132:30-132:41 TSTypeAnnotation: intrinsicName: error
+all.tsx 132:32-132:41 TSTypePredicate: intrinsicName: void
+all.tsx 132:40-132:41 Identifier in TSTypePredicate.parameterName: intrinsicName: error
+all.tsx 132:42-132:44 BlockStatement: intrinsicName: error
+all.tsx 133:1-133:125 TSModuleDeclaration: symbol: A A A A
+all.tsx 133:19-133:20 Identifier in TSModuleDeclaration.id: symbol: A A A A
+all.tsx 133:21-133:125 TSModuleBlock: intrinsicName: error
+all.tsx 133:23-133:123 TSModuleDeclaration: symbol: B B B B
+all.tsx 133:33-133:34 Identifier in TSModuleDeclaration.id: symbol: B B B B
+all.tsx 133:35-133:123 TSModuleBlock: intrinsicName: error
+all.tsx 133:37-133:57 TSInterfaceDeclaration: symbol: C C C C
+all.tsx 133:47-133:48 Identifier in TSInterfaceDeclaration.id: symbol: C C C C
+all.tsx 133:49-133:57 TSInterfaceBody: symbol: C C C C
+all.tsx 133:51-133:55 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+all.tsx 133:51-133:52 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+all.tsx 133:52-133:55 TSTypeAnnotation: intrinsicName: error
+all.tsx 133:54-133:55 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 133:54-133:55 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 133:58-133:77 ClassDeclaration: symbol: D D D D
+all.tsx 133:64-133:65 Identifier in ClassDeclaration.id: symbol: D D D D
+all.tsx 133:65-133:68 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 133:66-133:67 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 133:66-133:67 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 133:69-133:77 ClassBody: symbol: D D D D
+all.tsx 133:71-133:75 PropertyDefinition: is: TypeParameter; symbol: T T T T
+all.tsx 133:71-133:72 Identifier in PropertyDefinition.key: is: TypeParameter; symbol: T T T T
+all.tsx 133:72-133:75 TSTypeAnnotation: intrinsicName: error
+all.tsx 133:74-133:75 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 133:74-133:75 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 133:78-133:94 VariableDeclaration: intrinsicName: error
+all.tsx 133:84-133:93 VariableDeclarator: intrinsicName: number
+all.tsx 133:84-133:93 Identifier in VariableDeclarator.id: intrinsicName: number
+all.tsx 133:85-133:93 TSTypeAnnotation: intrinsicName: error
+all.tsx 133:87-133:93 TSNumberKeyword: intrinsicName: number
+all.tsx 133:95-133:121 TSModuleDeclaration: intrinsicName: error
+all.tsx 133:105-133:106 Identifier in TSModuleDeclaration.id: intrinsicName: error
+all.tsx 133:107-133:121 TSModuleBlock: intrinsicName: error
+all.tsx 133:109-133:119 TSTypeAliasDeclaration: is: Literal|NumberLiteral; value: 1
+all.tsx 133:114-133:115 Identifier in TSTypeAliasDeclaration.id: is: Literal|NumberLiteral; value: 1
+all.tsx 133:118-133:119 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 133:118-133:119 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 134:1-134:39 TSDeclareFunction: symbol: generic generic generic generic; calls: T/TypeParameter
+all.tsx 134:18-134:25 Identifier in TSDeclareFunction.id: symbol: generic generic generic generic; calls: T/TypeParameter
+all.tsx 134:25-134:28 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 134:26-134:27 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 134:26-134:27 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 134:29-134:34 Identifier in TSDeclareFunction.params: is: Union|UnionOrIntersection; types: [T/TypeParameter, undefined]
+all.tsx 134:31-134:34 TSTypeAnnotation: intrinsicName: error
+all.tsx 134:33-134:34 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 134:33-134:34 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 134:35-134:38 TSTypeAnnotation: intrinsicName: error
+all.tsx 134:37-134:38 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 134:37-134:38 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 135:1-135:62 TSDeclareFunction: symbol: tagged tagged tagged tagged; calls: T/TypeParameter
+all.tsx 135:18-135:24 Identifier in TSDeclareFunction.id: symbol: tagged tagged tagged tagged; calls: T/TypeParameter
+all.tsx 135:24-135:27 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 135:25-135:26 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 135:25-135:26 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 135:28-135:57 Identifier in TSDeclareFunction.params: symbol: TemplateStringsArray TemplateStringsArray TemplateStringsArray TemplateStringsArray
+all.tsx 135:35-135:57 TSTypeAnnotation: intrinsicName: error
+all.tsx 135:37-135:57 TSTypeReference: symbol: TemplateStringsArray TemplateStringsArray TemplateStringsArray TemplateStringsArray
+all.tsx 135:37-135:57 Identifier in TSTypeReference.typeName: symbol: TemplateStringsArray TemplateStringsArray TemplateStringsArray TemplateStringsArray
+all.tsx 135:58-135:61 TSTypeAnnotation: intrinsicName: error
+all.tsx 135:60-135:61 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 135:60-135:61 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 136:1-136:59 VariableDeclaration: intrinsicName: error
+all.tsx 136:15-136:58 VariableDeclarator: symbol: __type __type __type __type; calls: Element
+all.tsx 136:15-136:58 Identifier in VariableDeclarator.id: symbol: __type __type __type __type; calls: Element
+all.tsx 136:19-136:58 TSTypeAnnotation: intrinsicName: error
+all.tsx 136:21-136:58 TSFunctionType: symbol: __type __type __type __type; calls: Element
+all.tsx 136:21-136:25 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 136:22-136:23 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 136:22-136:23 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 136:26-136:42 Identifier in TSFunctionType.params: symbol: __type __type __type __type
+all.tsx 136:31-136:42 TSTypeAnnotation: intrinsicName: error
+all.tsx 136:33-136:42 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 136:35-136:40 TSPropertySignature: is: Union|UnionOrIntersection; types: [T/TypeParameter, undefined]
+all.tsx 136:35-136:36 Identifier in TSPropertySignature.key: is: Union|UnionOrIntersection; types: [T/TypeParameter, undefined]
+all.tsx 136:37-136:40 TSTypeAnnotation: intrinsicName: error
+all.tsx 136:39-136:40 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 136:39-136:40 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 136:44-136:58 TSTypeAnnotation: intrinsicName: error
+all.tsx 136:47-136:58 TSTypeReference: symbol: Element Element Element Element
+all.tsx 136:47-136:58 TSQualifiedName: symbol: Element Element Element Element
+all.tsx 136:47-136:50 Identifier in TSQualifiedName.left: intrinsicName: error
+all.tsx 136:51-136:58 Identifier in TSQualifiedName.right: symbol: Element Element Element Element
+all.tsx 137:1-137:20 TSTypeAliasDeclaration: symbol: C C C C
+all.tsx 137:6-137:11 Identifier in TSTypeAliasDeclaration.id: symbol: C C C C
+all.tsx 137:14-137:19 TSTypeReference: symbol: C C C C
+all.tsx 137:14-137:19 TSQualifiedName: symbol: C C C C
+all.tsx 137:14-137:17 TSQualifiedName: intrinsicName: error
+all.tsx 137:14-137:15 Identifier in TSQualifiedName.left: intrinsicName: error
+all.tsx 137:16-137:17 Identifier in TSQualifiedName.right: intrinsicName: error
+all.tsx 137:18-137:19 Identifier in TSQualifiedName.right: symbol: C C C C
+all.tsx 138:1-138:21 TSTypeAliasDeclaration: is: Literal|NumberLiteral; value: 1
+all.tsx 138:6-138:10 Identifier in TSTypeAliasDeclaration.id: is: Literal|NumberLiteral; value: 1
+all.tsx 138:13-138:20 TSTypeReference: is: Literal|NumberLiteral; value: 1
+all.tsx 138:13-138:20 TSQualifiedName: is: Literal|NumberLiteral; value: 1
+all.tsx 138:13-138:18 TSQualifiedName: intrinsicName: error
+all.tsx 138:13-138:16 TSQualifiedName: intrinsicName: error
+all.tsx 138:13-138:14 Identifier in TSQualifiedName.left: intrinsicName: error
+all.tsx 138:15-138:16 Identifier in TSQualifiedName.right: intrinsicName: error
+all.tsx 138:17-138:18 Identifier in TSQualifiedName.right: intrinsicName: error
+all.tsx 138:19-138:20 Identifier in TSQualifiedName.right: is: Literal|NumberLiteral; value: 1
+all.tsx 139:1-139:27 TSTypeAliasDeclaration: intrinsicName: number
+all.tsx 139:6-139:11 Identifier in TSTypeAliasDeclaration.id: intrinsicName: number
+all.tsx 139:14-139:26 TSTypeQuery: intrinsicName: number
+all.tsx 139:21-139:26 TSQualifiedName: intrinsicName: number
+all.tsx 139:21-139:24 TSQualifiedName: symbol: B B B B
+all.tsx 139:21-139:22 Identifier in TSQualifiedName.left: symbol: A A A A
+all.tsx 139:23-139:24 Identifier in TSQualifiedName.right: symbol: B B B B
+all.tsx 139:25-139:26 Identifier in TSQualifiedName.right: intrinsicName: number
+all.tsx 140:1-140:69 ClassDeclaration: symbol: Sub Sub Sub Sub
+all.tsx 140:7-140:10 Identifier in ClassDeclaration.id: symbol: Sub Sub Sub Sub
+all.tsx 140:19-140:24 MemberExpression: symbol: D D D D; constructs: D
+all.tsx 140:19-140:22 MemberExpression: symbol: B B B B
+all.tsx 140:19-140:20 Identifier in MemberExpression.object: symbol: A A A A
+all.tsx 140:21-140:22 Identifier in MemberExpression.property: symbol: B B B B
+all.tsx 140:23-140:24 Identifier in MemberExpression.property: symbol: D D D D; constructs: D
+all.tsx 140:24-140:32 TSTypeParameterInstantiation: symbol: D D D D
+all.tsx 140:25-140:31 TSStringKeyword: intrinsicName: string
+all.tsx 140:44-140:49 TSClassImplements: symbol: C C C C
+all.tsx 140:44-140:49 MemberExpression: symbol: C C C C
+all.tsx 140:44-140:47 MemberExpression: symbol: B B B B
+all.tsx 140:44-140:45 Identifier in MemberExpression.object: symbol: A A A A
+all.tsx 140:46-140:47 Identifier in MemberExpression.property: symbol: B B B B
+all.tsx 140:48-140:49 Identifier in MemberExpression.property: symbol: C C C C
+all.tsx 140:50-140:69 ClassBody: symbol: Sub Sub Sub Sub
+all.tsx 140:52-140:67 PropertyDefinition: is: Literal|NumberLiteral; value: 1
+all.tsx 140:52-140:53 Identifier in PropertyDefinition.key: is: Literal|NumberLiteral; value: 1
+all.tsx 140:56-140:66 TSAsExpression: is: Literal|NumberLiteral; value: 1
+all.tsx 140:56-140:57 Literal in TSAsExpression.expression: is: Literal|NumberLiteral; value: 1
+all.tsx 140:61-140:66 TSTypeReference: is: Literal|NumberLiteral; value: 1
+all.tsx 140:61-140:66 Identifier in TSTypeReference.typeName: intrinsicName: unresolved
+all.tsx 141:1-141:47 TSInterfaceDeclaration: symbol: More More More More
+all.tsx 141:11-141:15 Identifier in TSInterfaceDeclaration.id: symbol: More More More More
+all.tsx 141:24-141:29 TSInterfaceHeritage: symbol: C C C C
+all.tsx 141:24-141:29 MemberExpression: symbol: C C C C
+all.tsx 141:24-141:27 MemberExpression: symbol: B B B B
+all.tsx 141:24-141:25 Identifier in MemberExpression.object: symbol: A A A A
+all.tsx 141:26-141:27 Identifier in MemberExpression.property: symbol: B B B B
+all.tsx 141:28-141:29 Identifier in MemberExpression.property: symbol: C C C C
+all.tsx 141:31-141:44 TSInterfaceHeritage: symbol: D D D D
+all.tsx 141:31-141:36 MemberExpression: symbol: D D D D
+all.tsx 141:31-141:34 MemberExpression: symbol: B B B B
+all.tsx 141:31-141:32 Identifier in MemberExpression.object: symbol: A A A A
+all.tsx 141:33-141:34 Identifier in MemberExpression.property: symbol: B B B B
+all.tsx 141:35-141:36 Identifier in MemberExpression.property: symbol: D D D D
+all.tsx 141:36-141:44 TSTypeParameterInstantiation: symbol: D D D D
+all.tsx 141:37-141:43 TSNumberKeyword: intrinsicName: number
+all.tsx 141:45-141:47 TSInterfaceBody: symbol: More More More More
+all.tsx 142:1-142:19 ExpressionStatement: intrinsicName: error
+all.tsx 142:1-142:18 CallExpression: intrinsicName: number
+all.tsx 142:1-142:8 Identifier in CallExpression.callee: symbol: generic generic generic generic; calls: T/TypeParameter
+all.tsx 142:8-142:16 TSTypeParameterInstantiation: intrinsicName: number
+all.tsx 142:9-142:15 TSNumberKeyword: intrinsicName: number
+all.tsx 143:1-143:22 ExpressionStatement: intrinsicName: error
+all.tsx 143:1-143:21 NewExpression: symbol: D D D D
+all.tsx 143:5-143:10 MemberExpression: symbol: D D D D; constructs: D
+all.tsx 143:5-143:8 MemberExpression: symbol: B B B B
+all.tsx 143:5-143:6 Identifier in MemberExpression.object: symbol: A A A A
+all.tsx 143:7-143:8 Identifier in MemberExpression.property: symbol: B B B B
+all.tsx 143:9-143:10 Identifier in MemberExpression.property: symbol: D D D D; constructs: D
+all.tsx 143:10-143:19 TSTypeParameterInstantiation: symbol: D D D D
+all.tsx 143:11-143:18 TSBooleanKeyword: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+all.tsx 144:1-144:19 ExpressionStatement: intrinsicName: error
+all.tsx 144:1-144:18 TaggedTemplateExpression: intrinsicName: string
+all.tsx 144:1-144:7 Identifier in TaggedTemplateExpression.tag: symbol: tagged tagged tagged tagged; calls: T/TypeParameter
+all.tsx 144:7-144:15 TSTypeParameterInstantiation: intrinsicName: string
+all.tsx 144:8-144:14 TSStringKeyword: intrinsicName: string
+all.tsx 144:15-144:18 TemplateLiteral: is: Literal|StringLiteral; value: "a"
+all.tsx 144:15-144:18 TemplateElement: is: Literal|StringLiteral; value: "a"
+all.tsx 145:1-145:45 VariableDeclaration: intrinsicName: error
+all.tsx 145:7-145:44 VariableDeclarator: symbol: Element Element Element Element
+all.tsx 145:7-145:19 Identifier in VariableDeclarator.id: symbol: Element Element Element Element
+all.tsx 145:22-145:44 JSXElement: symbol: Element Element Element Element
+all.tsx 145:22-145:44 JSXOpeningElement: symbol: Element Element Element Element
+all.tsx 145:23-145:27 JSXIdentifier in JSXOpeningElement.name: symbol: __type __type __type __type; calls: Element
+all.tsx 145:27-145:35 TSTypeParameterInstantiation: symbol: Element Element Element Element
+all.tsx 145:28-145:34 TSNumberKeyword: intrinsicName: number
+all.tsx 145:36-145:41 JSXAttribute: intrinsicName: number
+all.tsx 145:36-145:37 JSXIdentifier in JSXAttribute.name: intrinsicName: number
+all.tsx 145:38-145:41 JSXExpressionContainer: intrinsicName: error
+all.tsx 145:39-145:40 Literal in JSXExpressionContainer.expression: is: Literal|NumberLiteral; value: 1
+all.tsx 146:1-146:33 TryStatement: intrinsicName: error
+all.tsx 146:5-146:7 BlockStatement: intrinsicName: error
+all.tsx 146:8-146:33 CatchClause: intrinsicName: error
+all.tsx 146:15-146:29 Identifier in CatchClause.param: intrinsicName: unknown
+all.tsx 146:20-146:29 TSTypeAnnotation: intrinsicName: error
+all.tsx 146:22-146:29 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 146:31-146:33 BlockStatement: intrinsicName: error
+all.tsx 147:1-147:16 TryStatement: intrinsicName: error
+all.tsx 147:5-147:7 BlockStatement: intrinsicName: error
+all.tsx 147:8-147:16 CatchClause: intrinsicName: error
+all.tsx 147:14-147:16 BlockStatement: intrinsicName: error
+all.tsx 148:1-148:30 TryStatement: intrinsicName: error
+all.tsx 148:5-148:7 BlockStatement: intrinsicName: error
+all.tsx 148:8-148:30 CatchClause: intrinsicName: error
+all.tsx 148:15-148:26 ObjectPattern: intrinsicName: unknown
+all.tsx 148:17-148:24 Property: intrinsicName: error
+all.tsx 148:17-148:24 Identifier in Property.key: intrinsicName: error
+all.tsx 148:17-148:24 Identifier in Property.value: intrinsicName: error
+all.tsx 148:28-148:30 BlockStatement: intrinsicName: error
+all.tsx 149:1-149:57 ForOfStatement: intrinsicName: error
+all.tsx 149:6-149:18 VariableDeclaration: intrinsicName: error
+all.tsx 149:12-149:18 VariableDeclarator: intrinsicName: error
+all.tsx 149:12-149:18 ArrayPattern: isTupleType: true
+all.tsx 149:13-149:14 Identifier in ArrayPattern.elements: intrinsicName: string
+all.tsx 149:16-149:17 Identifier in ArrayPattern.elements: intrinsicName: number
+all.tsx 149:22-149:46 CallExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 149:22-149:36 MemberExpression: symbol: entries entries entries entries; calls: Array, Array
+all.tsx 149:22-149:28 Identifier in MemberExpression.object: symbol: ObjectConstructor ObjectConstructor ObjectConstructor ObjectConstructor; calls: any, any; constructs: Object
+all.tsx 149:29-149:36 Identifier in MemberExpression.property: symbol: entries entries entries entries; calls: Array, Array
+all.tsx 149:37-149:45 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 149:39-149:43 Property: intrinsicName: number
+all.tsx 149:39-149:40 Identifier in Property.key: intrinsicName: number
+all.tsx 149:42-149:43 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 149:48-149:57 BlockStatement: intrinsicName: error
+all.tsx 149:50-149:52 ExpressionStatement: intrinsicName: error
+all.tsx 149:50-149:51 Identifier in ExpressionStatement.expression: intrinsicName: string
+all.tsx 149:53-149:55 ExpressionStatement: intrinsicName: error
+all.tsx 149:53-149:54 Identifier in ExpressionStatement.expression: intrinsicName: number
+all.tsx 150:1-150:25 ForInStatement: intrinsicName: error
+all.tsx 150:6-150:15 VariableDeclaration: intrinsicName: error
+all.tsx 150:10-150:15 VariableDeclarator: intrinsicName: string
+all.tsx 150:10-150:15 Identifier in VariableDeclarator.id: intrinsicName: string
+all.tsx 150:19-150:21 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 150:23-150:25 BlockStatement: intrinsicName: error
+all.tsx 151:1-151:22 VariableDeclaration: intrinsicName: error
+all.tsx 151:5-151:21 VariableDeclarator: intrinsicName: number
+all.tsx 151:5-151:21 Identifier in VariableDeclarator.id: intrinsicName: number
+all.tsx 151:13-151:21 TSTypeAnnotation: intrinsicName: error
+all.tsx 151:15-151:21 TSNumberKeyword: intrinsicName: number
+all.tsx 151:23-151:47 ForOfStatement: intrinsicName: error
+all.tsx 151:28-151:36 Identifier in ForOfStatement.left: intrinsicName: number
+all.tsx 151:40-151:43 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 151:41-151:42 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 1
+all.tsx 151:45-151:47 BlockStatement: intrinsicName: error
+all.tsx 152:1-152:46 VariableDeclaration: intrinsicName: error
+all.tsx 152:7-152:45 VariableDeclarator: symbol: __object __object __object __object
+all.tsx 152:7-152:13 Identifier in VariableDeclarator.id: symbol: __object __object __object __object
+all.tsx 152:16-152:45 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 152:18-152:43 Property: symbol: __object __object __object __object
+all.tsx 152:18-152:19 Identifier in Property.key: symbol: __object __object __object __object
+all.tsx 152:21-152:43 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 152:23-152:41 Property: symbol: Array Array Array Array; isArrayType: true
+all.tsx 152:23-152:24 Identifier in Property.key: symbol: Array Array Array Array; isArrayType: true
+all.tsx 152:26-152:41 ArrayExpression: not the checker's; symbol: Array Array Array Array; isArrayType: true
+all.tsx 152:27-152:28 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 1
+all.tsx 152:30-152:40 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 152:32-152:38 Property: intrinsicName: string
+all.tsx 152:32-152:33 Identifier in Property.key: intrinsicName: string
+all.tsx 152:35-152:38 Literal in Property.value: is: Literal|StringLiteral; value: "c"
+all.tsx 153:1-153:86 VariableDeclaration: intrinsicName: error
+all.tsx 153:7-153:85 VariableDeclarator: intrinsicName: error
+all.tsx 153:7-153:35 ObjectPattern: symbol: __type __type __type __type
+all.tsx 153:9-153:33 Property: symbol: __type __type __type __type
+all.tsx 153:9-153:10 Identifier in Property.key: intrinsicName: error
+all.tsx 153:12-153:33 ObjectPattern: symbol: __type __type __type __type
+all.tsx 153:14-153:31 Property: isTupleType: true
+all.tsx 153:14-153:15 Identifier in Property.key: intrinsicName: error
+all.tsx 153:17-153:31 ArrayPattern: isTupleType: true
+all.tsx 153:18-153:23 Identifier in ArrayPattern.elements: intrinsicName: number
+all.tsx 153:25-153:30 ObjectPattern: symbol: __type __type __type __type
+all.tsx 153:27-153:28 Property: intrinsicName: string
+all.tsx 153:27-153:28 Identifier in Property.key: intrinsicName: string
+all.tsx 153:27-153:28 Identifier in Property.value: intrinsicName: string
+all.tsx 153:38-153:85 TSAsExpression: symbol: __type __type __type __type
+all.tsx 153:38-153:44 Identifier in TSAsExpression.expression: symbol: __object __object __object __object
+all.tsx 153:48-153:85 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 153:50-153:83 TSPropertySignature: symbol: __type __type __type __type
+all.tsx 153:50-153:51 Identifier in TSPropertySignature.key: symbol: __type __type __type __type
+all.tsx 153:51-153:83 TSTypeAnnotation: intrinsicName: error
+all.tsx 153:53-153:83 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 153:55-153:81 TSPropertySignature: isTupleType: true
+all.tsx 153:55-153:56 Identifier in TSPropertySignature.key: isTupleType: true
+all.tsx 153:56-153:81 TSTypeAnnotation: intrinsicName: error
+all.tsx 153:58-153:81 TSTupleType: isTupleType: true
+all.tsx 153:59-153:65 TSNumberKeyword: intrinsicName: number
+all.tsx 153:67-153:80 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 153:69-153:78 TSPropertySignature: intrinsicName: string
+all.tsx 153:69-153:70 Identifier in TSPropertySignature.key: intrinsicName: string
+all.tsx 153:70-153:78 TSTypeAnnotation: intrinsicName: error
+all.tsx 153:72-153:78 TSStringKeyword: intrinsicName: string
+all.tsx 154:1-154:53 FunctionDeclaration: symbol: withThis withThis withThis withThis; calls: 1/Literal/NumberLiteral
+all.tsx 154:10-154:18 Identifier in FunctionDeclaration.id: symbol: withThis withThis withThis withThis; calls: 1/Literal/NumberLiteral
+all.tsx 154:19-154:33 Identifier in FunctionDeclaration.params: symbol: __type __type __type __type
+all.tsx 154:23-154:33 TSTypeAnnotation: intrinsicName: error
+all.tsx 154:25-154:33 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 154:27-154:31 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+all.tsx 154:27-154:28 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+all.tsx 154:28-154:31 TSTypeAnnotation: intrinsicName: error
+all.tsx 154:30-154:31 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 154:30-154:31 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 154:35-154:53 BlockStatement: intrinsicName: error
+all.tsx 154:37-154:51 ReturnStatement: intrinsicName: error
+all.tsx 154:44-154:50 MemberExpression: is: Literal|NumberLiteral; value: 1
+all.tsx 154:44-154:48 ThisExpression: symbol: __type __type __type __type
+all.tsx 154:49-154:50 Identifier in MemberExpression.property: is: Literal|NumberLiteral; value: 1
+all.tsx 155:1-155:39 VariableDeclaration: intrinsicName: error
+all.tsx 155:7-155:38 VariableDeclarator: is: Union|UnionOrIntersection; types: [__object, number]
+all.tsx 155:7-155:19 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [__object, number]
+all.tsx 155:22-155:38 ChainExpression: is: Union|UnionOrIntersection; types: [__object, number]
+all.tsx 155:22-155:38 MemberExpression: is: Union|UnionOrIntersection; types: [__object, number]
+all.tsx 155:22-155:33 MemberExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 155:22-155:30 MemberExpression: symbol: __object __object __object __object
+all.tsx 155:22-155:28 Identifier in MemberExpression.object: symbol: __object __object __object __object
+all.tsx 155:29-155:30 Identifier in MemberExpression.property: symbol: __object __object __object __object
+all.tsx 155:32-155:33 Identifier in MemberExpression.property: symbol: Array Array Array Array; isArrayType: true
+all.tsx 155:36-155:37 Literal in MemberExpression.property: is: Literal|NumberLiteral; value: 0
+all.tsx 156:1-156:18 ExpressionStatement: intrinsicName: error
+all.tsx 156:1-156:17 MemberExpression: is: Union|UnionOrIntersection; types: [__object, number]
+all.tsx 156:2-156:13 ChainExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 156:2-156:13 MemberExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 156:2-156:10 MemberExpression: symbol: __object __object __object __object
+all.tsx 156:2-156:8 Identifier in MemberExpression.object: symbol: __object __object __object __object
+all.tsx 156:9-156:10 Identifier in MemberExpression.property: symbol: __object __object __object __object
+all.tsx 156:12-156:13 Identifier in MemberExpression.property: symbol: Array Array Array Array; isArrayType: true
+all.tsx 156:15-156:16 Literal in MemberExpression.property: is: Literal|NumberLiteral; value: 0
+all.tsx 157:1-157:15 ExpressionStatement: intrinsicName: error
+all.tsx 157:1-157:14 ChainExpression: symbol: __object __object __object __object
+all.tsx 157:1-157:14 MemberExpression: symbol: __object __object __object __object
+all.tsx 157:1-157:7 Identifier in MemberExpression.object: symbol: __object __object __object __object
+all.tsx 157:10-157:13 Literal in MemberExpression.property: is: Literal|StringLiteral; value: "a"
+all.tsx 158:1-158:55 VariableDeclaration: intrinsicName: error
+all.tsx 158:7-158:15 VariableDeclarator: is: Literal; value: 1n
+all.tsx 158:7-158:10 Identifier in VariableDeclarator.id: is: Literal; value: 1n
+all.tsx 158:13-158:15 Literal in VariableDeclarator.init: is: Literal; value: 1n
+all.tsx 158:17-158:29 VariableDeclarator: symbol: RegExp RegExp RegExp RegExp
+all.tsx 158:17-158:22 Identifier in VariableDeclarator.id: symbol: RegExp RegExp RegExp RegExp
+all.tsx 158:25-158:29 Literal in VariableDeclarator.init: symbol: RegExp RegExp RegExp RegExp
+all.tsx 158:31-158:42 VariableDeclarator: is: Literal|StringLiteral; value: "x"
+all.tsx 158:31-158:36 Identifier in VariableDeclarator.id: is: Literal|StringLiteral; value: "x"
+all.tsx 158:39-158:42 TemplateLiteral: is: Literal|StringLiteral; value: "x"
+all.tsx 158:39-158:42 TemplateElement: is: Literal|StringLiteral; value: "x"
+all.tsx 158:44-158:54 VariableDeclarator: intrinsicName: null
+all.tsx 158:44-158:47 Identifier in VariableDeclarator.id: intrinsicName: null
+all.tsx 158:50-158:54 Literal in VariableDeclarator.init: intrinsicName: null
+all.tsx 159:1-159:24 LabeledStatement: intrinsicName: error
+all.tsx 159:1-159:6 Identifier in LabeledStatement.label: intrinsicName: error
+all.tsx 159:8-159:24 BlockStatement: intrinsicName: error
+all.tsx 159:10-159:22 BreakStatement: intrinsicName: error
+all.tsx 159:16-159:21 Identifier in BreakStatement.label: intrinsicName: error
+all.tsx 160:1-160:60 ExportNamedDeclaration: intrinsicName: error
+all.tsx 160:10-160:33 ExportSpecifier: symbol: __object __object __object __object
+all.tsx 160:10-160:16 Identifier in ExportSpecifier.local: symbol: __object __object __object __object
+all.tsx 160:20-160:33 Identifier in ExportSpecifier.exported: symbol: __object __object __object __object
+all.tsx 160:35-160:57 ExportSpecifier: intrinsicName: number
+all.tsx 160:35-160:40 Identifier in ExportSpecifier.local: intrinsicName: number
+all.tsx 160:44-160:57 Literal in ExportSpecifier.exported: intrinsicName: number
+all.tsx 161:1-161:23 ExportNamedDeclaration: intrinsicName: error
+all.tsx 161:15-161:20 ExportSpecifier: symbol: C C C C
+all.tsx 161:15-161:20 Identifier in ExportSpecifier.local: symbol: C C C C
+all.tsx 161:15-161:20 Identifier in ExportSpecifier.exported: symbol: C C C C
+all.tsx 162:1-162:30 ImportDeclaration: intrinsicName: error
+all.tsx 162:13-162:16 ImportDefaultSpecifier: intrinsicName: error
+all.tsx 162:13-162:16 Identifier in ImportDefaultSpecifier.local: intrinsicName: error
+all.tsx 162:22-162:29 Literal in ImportDeclaration.source: intrinsicName: error
+all.tsx 163:1-163:41 ImportDeclaration: intrinsicName: error
+all.tsx 163:10-163:25 ImportSpecifier: intrinsicName: error
+all.tsx 163:15-163:19 Identifier in ImportSpecifier.imported: intrinsicName: error
+all.tsx 163:23-163:25 Identifier in ImportSpecifier.local: intrinsicName: error
+all.tsx 163:33-163:40 Literal in ImportDeclaration.source: intrinsicName: error
+all.tsx 164:1-164:56 TSModuleDeclaration: symbol: "lib" "lib" "lib" "lib"
+all.tsx 164:16-164:23 Literal in TSModuleDeclaration.id: symbol: "lib" "lib" "lib" "lib"
+all.tsx 164:24-164:56 TSModuleBlock: intrinsicName: error
+all.tsx 164:26-164:54 TSInterfaceDeclaration: symbol: Kind Kind Kind Kind
+all.tsx 164:36-164:40 Identifier in TSInterfaceDeclaration.id: symbol: Kind Kind Kind Kind
+all.tsx 164:41-164:54 TSInterfaceBody: symbol: Kind Kind Kind Kind
+all.tsx 164:43-164:52 TSPropertySignature: is: Union|UnionOrIntersection; types: [1/Literal/NumberLiteral, undefined]
+all.tsx 164:43-164:48 Identifier in TSPropertySignature.key: is: Union|UnionOrIntersection; types: [1/Literal/NumberLiteral, undefined]
+all.tsx 164:49-164:52 TSTypeAnnotation: intrinsicName: error
+all.tsx 164:51-164:52 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 164:51-164:52 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 165:1-165:41 TSModuleDeclaration: symbol: __global __global __global __global
+all.tsx 165:9-165:15 Identifier in TSModuleDeclaration.id: symbol: __global __global __global __global
+all.tsx 165:16-165:41 TSModuleBlock: intrinsicName: error
+all.tsx 165:18-165:39 VariableDeclaration: intrinsicName: error
+all.tsx 165:22-165:39 VariableDeclarator: intrinsicName: string
+all.tsx 165:22-165:39 Identifier in VariableDeclarator.id: intrinsicName: string
+all.tsx 165:31-165:39 TSTypeAnnotation: intrinsicName: error
+all.tsx 165:33-165:39 TSStringKeyword: intrinsicName: string
+all.tsx 166:1-166:54 TSEnumDeclaration: is: Union|UnionOrIntersection; types: [2/Literal/NumberLiteral, 3/Literal/NumberLiteral]; aliasSymbol: Computed Computed Computed Computed; symbol: Computed Computed Computed Computed
+all.tsx 166:6-166:14 Identifier in TSEnumDeclaration.id: is: Union|UnionOrIntersection; types: [2/Literal/NumberLiteral, 3/Literal/NumberLiteral]; aliasSymbol: Computed Computed Computed Computed; symbol: Computed Computed Computed Computed
+all.tsx 166:15-166:54 TSEnumBody: is: Union|UnionOrIntersection; types: [2/Literal/NumberLiteral, 3/Literal/NumberLiteral]; aliasSymbol: Computed Computed Computed Computed; symbol: Computed Computed Computed Computed
+all.tsx 166:17-166:27 TSEnumMember: is: Literal|NumberLiteral; value: 2; symbol: A A A A
+all.tsx 166:17-166:18 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; value: 2; symbol: A A A A
+all.tsx 166:21-166:27 BinaryExpression: intrinsicName: number
+all.tsx 166:21-166:22 Literal in BinaryExpression.left: is: Literal|NumberLiteral; value: 1
+all.tsx 166:26-166:27 Literal in BinaryExpression.right: is: Literal|NumberLiteral; value: 1
+all.tsx 166:29-166:38 TSEnumMember: is: Literal|NumberLiteral; value: 3; symbol: B B B B
+all.tsx 166:29-166:30 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; value: 3; symbol: B B B B
+all.tsx 166:33-166:38 BinaryExpression: intrinsicName: number
+all.tsx 166:33-166:34 Identifier in BinaryExpression.left: is: Literal|NumberLiteral; value: 2; symbol: A A A A
+all.tsx 166:37-166:38 Literal in BinaryExpression.right: is: Literal|NumberLiteral; value: 1
+all.tsx 166:40-166:52 TSEnumMember: is: Literal|NumberLiteral; value: 3; symbol: B B B B
+all.tsx 166:40-166:48 Literal in TSEnumMember.id: is: Literal|NumberLiteral; value: 3; symbol: B B B B
+all.tsx 166:51-166:52 Literal in TSEnumMember.initializer: is: Literal|NumberLiteral; value: 3
+all.tsx 167:1-167:27 TSEnumDeclaration: symbol: X X X X
+all.tsx 167:14-167:21 Identifier in TSEnumDeclaration.id: symbol: X X X X
+all.tsx 167:22-167:27 TSEnumBody: symbol: X X X X
+all.tsx 167:24-167:25 TSEnumMember: symbol: X X X X
+all.tsx 167:24-167:25 Identifier in TSEnumMember.id: symbol: X X X X
+all.tsx 168:1-168:23 TSEnumDeclaration: is: Literal|NumberLiteral; value: 0; symbol: Y Y Y Y
+all.tsx 168:12-168:17 Identifier in TSEnumDeclaration.id: is: Literal|NumberLiteral; value: 0; symbol: Y Y Y Y
+all.tsx 168:18-168:23 TSEnumBody: is: Literal|NumberLiteral; value: 0; symbol: Y Y Y Y
+all.tsx 168:20-168:21 TSEnumMember: is: Literal|NumberLiteral; value: 0; symbol: Y Y Y Y
+all.tsx 168:20-168:21 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; value: 0; symbol: Y Y Y Y
+all.tsx 169:1-169:123 ClassDeclaration: symbol: Sig Sig Sig Sig
+all.tsx 169:16-169:19 Identifier in ClassDeclaration.id: symbol: Sig Sig Sig Sig
+all.tsx 169:20-169:123 ClassBody: symbol: Sig Sig Sig Sig
+all.tsx 169:22-169:47 TSAbstractMethodDefinition: intrinsicName: number
+all.tsx 169:35-169:36 Identifier in TSAbstractMethodDefinition.key: intrinsicName: number
+all.tsx 169:36-169:47 TSEmptyBodyFunctionExpression: intrinsicName: number
+all.tsx 169:38-169:46 TSTypeAnnotation: intrinsicName: error
+all.tsx 169:40-169:46 TSNumberKeyword: intrinsicName: number
+all.tsx 169:48-169:74 TSAbstractMethodDefinition: intrinsicName: number
+all.tsx 169:61-169:62 Identifier in TSAbstractMethodDefinition.key: intrinsicName: number
+all.tsx 169:62-169:74 TSEmptyBodyFunctionExpression: intrinsicName: number
+all.tsx 169:63-169:72 Identifier in TSEmptyBodyFunctionExpression.params: intrinsicName: number
+all.tsx 169:64-169:72 TSTypeAnnotation: intrinsicName: error
+all.tsx 169:66-169:72 TSNumberKeyword: intrinsicName: number
+all.tsx 169:75-169:97 AccessorProperty: intrinsicName: number
+all.tsx 169:91-169:92 Identifier in AccessorProperty.key: intrinsicName: number
+all.tsx 169:95-169:96 Literal in AccessorProperty.value: is: Literal|NumberLiteral; value: 1
+all.tsx 169:98-169:121 TSIndexSignature: intrinsicName: error
+all.tsx 169:99-169:110 Identifier in TSIndexSignature.parameters: intrinsicName: string
+all.tsx 169:102-169:110 TSTypeAnnotation: intrinsicName: error
+all.tsx 169:104-169:110 TSStringKeyword: intrinsicName: string
+all.tsx 169:111-169:120 TSTypeAnnotation: intrinsicName: error
+all.tsx 169:113-169:120 TSUnknownKeyword: intrinsicName: unknown
+all.tsx 170:1-170:63 FunctionDeclaration: symbol: plain plain plain plain; calls: Generator
+all.tsx 170:11-170:16 Identifier in FunctionDeclaration.id: symbol: plain plain plain plain; calls: Generator
+all.tsx 170:19-170:63 BlockStatement: intrinsicName: error
+all.tsx 170:21-170:49 VariableDeclaration: intrinsicName: error
+all.tsx 170:27-170:48 VariableDeclarator: intrinsicName: string
+all.tsx 170:27-170:38 Identifier in VariableDeclarator.id: intrinsicName: string
+all.tsx 170:30-170:38 TSTypeAnnotation: intrinsicName: error
+all.tsx 170:32-170:38 TSStringKeyword: intrinsicName: string
+all.tsx 170:41-170:48 YieldExpression: intrinsicName: any
+all.tsx 170:47-170:48 Literal in YieldExpression.argument: is: Literal|NumberLiteral; value: 1
+all.tsx 170:50-170:61 ReturnStatement: intrinsicName: error
+all.tsx 170:57-170:60 Identifier in ReturnStatement.argument: intrinsicName: string
+all.tsx 171:1-171:46 ExpressionStatement: intrinsicName: error
+all.tsx 171:1-171:45 ArrowFunctionExpression: symbol: __function __function __function __function; calls: Promise
+all.tsx 171:13-171:45 BlockStatement: intrinsicName: error
+all.tsx 171:15-171:43 ForOfStatement: intrinsicName: error
+all.tsx 171:26-171:33 VariableDeclaration: intrinsicName: error
+all.tsx 171:32-171:33 VariableDeclarator: intrinsicName: never
+all.tsx 171:32-171:33 Identifier in VariableDeclarator.id: intrinsicName: never
+all.tsx 171:37-171:39 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 171:41-171:43 ExpressionStatement: intrinsicName: error
+all.tsx 171:41-171:42 Identifier in ExpressionStatement.expression: intrinsicName: never
+all.tsx 172:1-172:56 VariableDeclaration: intrinsicName: error
+all.tsx 172:7-172:55 VariableDeclarator: intrinsicName: error
+all.tsx 172:7-172:36 ObjectPattern: symbol: __object __object __object __object
+all.tsx 172:9-172:23 Property: intrinsicName: number
+all.tsx 172:9-172:10 Identifier in Property.key: intrinsicName: error
+all.tsx 172:12-172:23 Identifier in Property.value: intrinsicName: number
+all.tsx 172:25-172:34 RestElement: not the checker's; symbol: others others others others
+all.tsx 172:28-172:34 Identifier in RestElement.argument: symbol: others others others others
+all.tsx 172:39-172:55 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 172:41-172:45 Property: intrinsicName: number
+all.tsx 172:41-172:42 Identifier in Property.key: intrinsicName: number
+all.tsx 172:44-172:45 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 172:47-172:53 Property: intrinsicName: string
+all.tsx 172:47-172:48 Identifier in Property.key: intrinsicName: string
+all.tsx 172:50-172:53 Literal in Property.value: is: Literal|StringLiteral; value: "c"
+all.tsx 173:1-173:8 ExpressionStatement: intrinsicName: error
+all.tsx 173:1-173:7 Identifier in ExpressionStatement.expression: symbol: others others others others
+all.tsx 174:1-174:74 FunctionDeclaration: symbol: restOfParameter restOfParameter restOfParameter restOfParameter; calls: more
+all.tsx 174:10-174:25 Identifier in FunctionDeclaration.id: symbol: restOfParameter restOfParameter restOfParameter restOfParameter; calls: more
+all.tsx 174:26-174:56 ObjectPattern: symbol: __type __type __type __type
+all.tsx 174:28-174:29 Property: is: Literal|NumberLiteral; value: 1
+all.tsx 174:28-174:29 Identifier in Property.key: is: Literal|NumberLiteral; value: 1
+all.tsx 174:28-174:29 Identifier in Property.value: is: Literal|NumberLiteral; value: 1
+all.tsx 174:31-174:38 RestElement: not the checker's; symbol: more more more more
+all.tsx 174:34-174:38 Identifier in RestElement.argument: symbol: more more more more
+all.tsx 174:40-174:56 TSTypeAnnotation: intrinsicName: error
+all.tsx 174:42-174:56 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 174:44-174:49 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+all.tsx 174:44-174:45 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+all.tsx 174:45-174:48 TSTypeAnnotation: intrinsicName: error
+all.tsx 174:47-174:48 TSLiteralType: is: Literal|NumberLiteral; value: 1
+all.tsx 174:47-174:48 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 174:50-174:54 TSPropertySignature: is: Literal|NumberLiteral; value: 2
+all.tsx 174:50-174:51 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 2
+all.tsx 174:51-174:54 TSTypeAnnotation: intrinsicName: error
+all.tsx 174:53-174:54 TSLiteralType: is: Literal|NumberLiteral; value: 2
+all.tsx 174:53-174:54 Literal in TSLiteralType.literal: intrinsicName: error
+all.tsx 174:58-174:74 BlockStatement: intrinsicName: error
+all.tsx 174:60-174:72 ReturnStatement: intrinsicName: error
+all.tsx 174:67-174:71 Identifier in ReturnStatement.argument: symbol: more more more more
+all.tsx 175:1-175:57 ClassDeclaration: symbol: EmptyDefault EmptyDefault EmptyDefault EmptyDefault
+all.tsx 175:7-175:19 Identifier in ClassDeclaration.id: symbol: EmptyDefault EmptyDefault EmptyDefault EmptyDefault
+all.tsx 175:19-175:42 TSTypeParameterDeclaration: intrinsicName: error
+all.tsx 175:20-175:41 TSTypeParameter: is: TypeParameter; symbol: T T T T
+all.tsx 175:20-175:21 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+all.tsx 175:30-175:36 TSObjectKeyword: intrinsicName: object
+all.tsx 175:39-175:41 TSTypeLiteral: symbol: __type __type __type __type
+all.tsx 175:43-175:57 ClassBody: symbol: EmptyDefault EmptyDefault EmptyDefault EmptyDefault
+all.tsx 175:45-175:55 PropertyDefinition: is: TypeParameter; symbol: T T T T
+all.tsx 175:45-175:50 Identifier in PropertyDefinition.key: is: TypeParameter; symbol: T T T T
+all.tsx 175:51-175:54 TSTypeAnnotation: intrinsicName: error
+all.tsx 175:53-175:54 TSTypeReference: is: TypeParameter; symbol: T T T T
+all.tsx 175:53-175:54 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+all.tsx 176:1-176:38 VariableDeclaration: intrinsicName: error
+all.tsx 176:7-176:37 VariableDeclarator: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+all.tsx 176:7-176:19 Identifier in VariableDeclarator.id: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+all.tsx 176:22-176:37 TSInstantiationExpression: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+all.tsx 176:22-176:29 Identifier in TSInstantiationExpression.expression: symbol: generic generic generic generic; calls: T/TypeParameter
+all.tsx 176:29-176:37 TSTypeParameterInstantiation: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+all.tsx 176:30-176:36 TSStringKeyword: intrinsicName: string
+all.tsx 177:1-177:14 ExpressionStatement: intrinsicName: error
+all.tsx 177:1-177:13 Identifier in ExpressionStatement.expression: symbol: __instantiationExpression __instantiationExpression __instantiationExpression __instantiationExpression; calls: string
+all.tsx 178:1-178:41 ExpressionStatement: intrinsicName: error
+all.tsx 178:1-178:40 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+all.tsx 178:2-178:17 MemberExpression: symbol: iterator iterator iterator iterator
+all.tsx 178:2-178:8 Identifier in MemberExpression.object: symbol: SymbolConstructor SymbolConstructor SymbolConstructor SymbolConstructor; calls: symbol
+all.tsx 178:9-178:17 Identifier in MemberExpression.property: symbol: iterator iterator iterator iterator
+all.tsx 178:19-178:39 MemberExpression: symbol: asyncIterator asyncIterator asyncIterator asyncIterator
+all.tsx 178:19-178:25 Identifier in MemberExpression.object: symbol: SymbolConstructor SymbolConstructor SymbolConstructor SymbolConstructor; calls: symbol
+all.tsx 178:26-178:39 Identifier in MemberExpression.property: symbol: asyncIterator asyncIterator asyncIterator asyncIterator
+all.tsx 179:1-179:76 VariableDeclaration: intrinsicName: error
+all.tsx 179:7-179:75 VariableDeclarator: symbol: __object __object __object __object
+all.tsx 179:7-179:21 Identifier in VariableDeclarator.id: symbol: __object __object __object __object
+all.tsx 179:24-179:75 ObjectExpression: not the checker's; symbol: __object __object __object __object
+all.tsx 179:26-179:47 Property: intrinsicName: number
+all.tsx 179:30-179:31 Identifier in Property.key: intrinsicName: number
+all.tsx 179:31-179:47 FunctionExpression: intrinsicName: number
+all.tsx 179:34-179:47 BlockStatement: intrinsicName: error
+all.tsx 179:36-179:45 ReturnStatement: intrinsicName: error
+all.tsx 179:43-179:44 Literal in ReturnStatement.argument: is: Literal|NumberLiteral; value: 1
+all.tsx 179:49-179:60 Property: intrinsicName: number
+all.tsx 179:53-179:54 Identifier in Property.key: intrinsicName: number
+all.tsx 179:54-179:60 FunctionExpression: intrinsicName: number
+all.tsx 179:55-179:56 Identifier in FunctionExpression.params: intrinsicName: number
+all.tsx 179:58-179:60 BlockStatement: intrinsicName: error
+all.tsx 179:62-179:73 Property: intrinsicName: any
+all.tsx 179:66-179:67 Identifier in Property.key: intrinsicName: any
+all.tsx 179:67-179:73 FunctionExpression: intrinsicName: any
+all.tsx 179:68-179:69 Identifier in FunctionExpression.params: intrinsicName: any
+all.tsx 179:71-179:73 BlockStatement: intrinsicName: error
+assertion.ts 1:1-3:1 Program: intrinsicName: error
+assertion.ts 1:1-1:41 VariableDeclaration: intrinsicName: error
+assertion.ts 1:15-1:40 VariableDeclarator: is: Union|UnionOrIntersection; types: [__type, undefined]
+assertion.ts 1:15-1:40 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [__type, undefined]
+assertion.ts 1:18-1:40 TSTypeAnnotation: intrinsicName: error
+assertion.ts 1:20-1:40 TSUnionType: is: Union|UnionOrIntersection; types: [__type, undefined]
+assertion.ts 1:20-1:28 TSTypeLiteral: symbol: __type __type __type __type
+assertion.ts 1:22-1:26 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+assertion.ts 1:22-1:23 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+assertion.ts 1:23-1:26 TSTypeAnnotation: intrinsicName: error
+assertion.ts 1:25-1:26 TSLiteralType: is: Literal|NumberLiteral; value: 1
+assertion.ts 1:25-1:26 Literal in TSLiteralType.literal: intrinsicName: error
+assertion.ts 1:31-1:40 TSUndefinedKeyword: intrinsicName: undefined
+assertion.ts 2:1-2:15 ExpressionStatement: intrinsicName: error
+assertion.ts 2:2-2:13 TSTypeAssertion: intrinsicName: object
+assertion.ts 2:3-2:9 TSObjectKeyword: intrinsicName: object
+assertion.ts 2:10-2:13 Identifier in TSTypeAssertion.expression: is: Union|UnionOrIntersection; types: [__type, undefined]
+members.ts 1:1-71:1 Program: intrinsicName: error
+members.ts 1:1-1:49 TSDeclareFunction: symbol: it it it it; calls: void
+members.ts 1:18-1:20 Identifier in TSDeclareFunction.id: symbol: it it it it; calls: void
+members.ts 1:21-1:41 RestElement: symbol: Array Array Array Array; isArrayType: true
+members.ts 1:24-1:30 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+members.ts 1:30-1:41 TSTypeAnnotation: intrinsicName: error
+members.ts 1:32-1:41 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 1:32-1:39 TSUnknownKeyword: intrinsicName: unknown
+members.ts 1:42-1:48 TSTypeAnnotation: intrinsicName: error
+members.ts 1:44-1:48 TSVoidKeyword: intrinsicName: void
+members.ts 2:1-2:51 TSDeclareFunction: symbol: same same same same; calls: void
+members.ts 2:18-2:22 Identifier in TSDeclareFunction.id: symbol: same same same same; calls: void
+members.ts 2:23-2:43 RestElement: symbol: Array Array Array Array; isArrayType: true
+members.ts 2:26-2:32 Identifier in RestElement.argument: symbol: Array Array Array Array; isArrayType: true
+members.ts 2:32-2:43 TSTypeAnnotation: intrinsicName: error
+members.ts 2:34-2:43 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 2:34-2:41 TSUnknownKeyword: intrinsicName: unknown
+members.ts 2:44-2:50 TSTypeAnnotation: intrinsicName: error
+members.ts 2:46-2:50 TSVoidKeyword: intrinsicName: void
+members.ts 3:1-3:30 TSTypeAliasDeclaration: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 3:6-3:11 Identifier in TSTypeAliasDeclaration.id: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 3:14-3:29 TSUnionType: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 3:14-3:20 TSStringKeyword: intrinsicName: string
+members.ts 3:23-3:29 TSNumberKeyword: intrinsicName: number
+members.ts 4:1-4:36 TSTypeAliasDeclaration: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 4:6-4:13 Identifier in TSTypeAliasDeclaration.id: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 4:16-4:35 TSUnionType: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 4:16-4:24 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 4:18-4:22 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+members.ts 4:18-4:19 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+members.ts 4:19-4:22 TSTypeAnnotation: intrinsicName: error
+members.ts 4:21-4:22 TSLiteralType: is: Literal|NumberLiteral; value: 1
+members.ts 4:21-4:22 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 4:27-4:35 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 4:29-4:33 TSPropertySignature: is: Literal|NumberLiteral; value: 2
+members.ts 4:29-4:30 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 2
+members.ts 4:30-4:33 TSTypeAnnotation: intrinsicName: error
+members.ts 4:32-4:33 TSLiteralType: is: Literal|NumberLiteral; value: 2
+members.ts 4:32-4:33 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 5:1-5:33 TSTypeAliasDeclaration: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 5:6-5:10 Identifier in TSTypeAliasDeclaration.id: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 5:13-5:32 TSIntersectionType: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 5:13-5:21 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 5:15-5:19 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+members.ts 5:15-5:16 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+members.ts 5:16-5:19 TSTypeAnnotation: intrinsicName: error
+members.ts 5:18-5:19 TSLiteralType: is: Literal|NumberLiteral; value: 1
+members.ts 5:18-5:19 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 5:24-5:32 TSTypeLiteral: symbol: __type __type __type __type
+members.ts 5:26-5:30 TSPropertySignature: is: Literal|NumberLiteral; value: 2
+members.ts 5:26-5:27 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 2
+members.ts 5:27-5:30 TSTypeAnnotation: intrinsicName: error
+members.ts 5:29-5:30 TSLiteralType: is: Literal|NumberLiteral; value: 2
+members.ts 5:29-5:30 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 6:1-6:27 TSTypeAliasDeclaration: is: Union|UnionOrIntersection; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 6:6-6:13 Identifier in TSTypeAliasDeclaration.id: is: Union|UnionOrIntersection; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 6:13-6:16 TSTypeParameterDeclaration: intrinsicName: error
+members.ts 6:14-6:15 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 6:14-6:15 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 6:19-6:26 TSUnionType: is: Union|UnionOrIntersection; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 6:19-6:20 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 6:19-6:20 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 6:23-6:26 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 6:23-6:24 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 6:23-6:24 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 7:1-7:25 TSInterfaceDeclaration: symbol: Shape Shape Shape Shape
+members.ts 7:11-7:16 Identifier in TSInterfaceDeclaration.id: symbol: Shape Shape Shape Shape
+members.ts 7:17-7:25 TSInterfaceBody: symbol: Shape Shape Shape Shape
+members.ts 7:19-7:23 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+members.ts 7:19-7:20 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+members.ts 7:20-7:23 TSTypeAnnotation: intrinsicName: error
+members.ts 7:22-7:23 TSLiteralType: is: Literal|NumberLiteral; value: 1
+members.ts 7:22-7:23 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 8:1-8:27 TSInterfaceDeclaration: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 8:11-8:18 Identifier in TSInterfaceDeclaration.id: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 8:19-8:27 TSInterfaceBody: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 8:21-8:25 TSPropertySignature: is: Literal|NumberLiteral; value: 1
+members.ts 8:21-8:22 Identifier in TSPropertySignature.key: is: Literal|NumberLiteral; value: 1
+members.ts 8:22-8:25 TSTypeAnnotation: intrinsicName: error
+members.ts 8:24-8:25 TSLiteralType: is: Literal|NumberLiteral; value: 1
+members.ts 8:24-8:25 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 9:1-9:84 ClassDeclaration: symbol: Store Store Store Store
+members.ts 9:7-9:12 Identifier in ClassDeclaration.id: symbol: Store Store Store Store
+members.ts 9:12-9:15 TSTypeParameterDeclaration: intrinsicName: error
+members.ts 9:13-9:14 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 9:13-9:14 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 9:16-9:84 ClassBody: symbol: Store Store Store Store
+members.ts 9:18-9:27 PropertyDefinition: is: TypeParameter; symbol: T T T T
+members.ts 9:18-9:22 Identifier in PropertyDefinition.key: is: TypeParameter; symbol: T T T T
+members.ts 9:23-9:26 TSTypeAnnotation: intrinsicName: error
+members.ts 9:25-9:26 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 9:25-9:26 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 9:28-9:82 MethodDefinition: symbol: create create create create; calls: Store
+members.ts 9:35-9:41 Identifier in MethodDefinition.key: symbol: create create create create; calls: Store
+members.ts 9:41-9:82 FunctionExpression: symbol: create create create create; calls: Store
+members.ts 9:43-9:58 TSTypeAnnotation: intrinsicName: error
+members.ts 9:45-9:58 TSTypeReference: symbol: Store Store Store Store
+members.ts 9:45-9:50 Identifier in TSTypeReference.typeName: symbol: Store Store Store Store
+members.ts 9:50-9:58 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 9:51-9:57 TSNumberKeyword: intrinsicName: number
+members.ts 9:59-9:82 BlockStatement: intrinsicName: error
+members.ts 9:61-9:80 ReturnStatement: intrinsicName: error
+members.ts 9:68-9:79 NewExpression: symbol: Store Store Store Store
+members.ts 9:72-9:77 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 10:1-10:17 ClassDeclaration: symbol: __Store __Store ___Store ___Store
+members.ts 10:7-10:14 Identifier in ClassDeclaration.id: symbol: __Store __Store ___Store ___Store
+members.ts 10:15-10:17 ClassBody: symbol: __Store __Store ___Store ___Store
+members.ts 11:1-11:32 TSEnumDeclaration: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 11:6-11:11 Identifier in TSEnumDeclaration.id: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 11:12-11:32 TSEnumBody: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 11:14-11:17 TSEnumMember: is: Literal|NumberLiteral; value: 0; symbol: Red Red Red Red
+members.ts 11:14-11:17 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; value: 0; symbol: Red Red Red Red
+members.ts 11:19-11:30 TSEnumMember: is: Literal|StringLiteral; value: "g"; symbol: Green Green Green Green
+members.ts 11:19-11:24 Identifier in TSEnumMember.id: is: Literal|StringLiteral; value: "g"; symbol: Green Green Green Green
+members.ts 11:27-11:30 Literal in TSEnumMember.initializer: is: Literal|StringLiteral; value: "g"
+members.ts 12:1-12:18 TSEnumDeclaration: is: Literal|NumberLiteral; value: 0; symbol: Only Only Only Only
+members.ts 12:6-12:9 Identifier in TSEnumDeclaration.id: is: Literal|NumberLiteral; value: 0; symbol: Only Only Only Only
+members.ts 12:10-12:18 TSEnumBody: is: Literal|NumberLiteral; value: 0; symbol: Only Only Only Only
+members.ts 12:12-12:16 TSEnumMember: is: Literal|NumberLiteral; value: 0; symbol: Only Only Only Only
+members.ts 12:12-12:16 Identifier in TSEnumMember.id: is: Literal|NumberLiteral; value: 0; symbol: Only Only Only Only
+members.ts 13:1-13:28 VariableDeclaration: intrinsicName: error
+members.ts 13:15-13:27 VariableDeclarator: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 13:15-13:27 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 13:20-13:27 TSTypeAnnotation: intrinsicName: error
+members.ts 13:22-13:27 TSTypeReference: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 13:22-13:27 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 14:1-14:29 VariableDeclaration: intrinsicName: error
+members.ts 14:15-14:28 VariableDeclarator: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 14:15-14:28 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 14:21-14:28 TSTypeAnnotation: intrinsicName: error
+members.ts 14:23-14:28 TSTypeReference: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 14:23-14:28 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 15:1-15:36 VariableDeclaration: intrinsicName: error
+members.ts 15:15-15:35 VariableDeclarator: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 15:15-15:35 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 15:26-15:35 TSTypeAnnotation: intrinsicName: error
+members.ts 15:28-15:35 TSTypeReference: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 15:28-15:35 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 16:1-16:26 VariableDeclaration: intrinsicName: error
+members.ts 16:15-16:25 VariableDeclarator: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 16:15-16:25 Identifier in VariableDeclarator.id: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 16:19-16:25 TSTypeAnnotation: intrinsicName: error
+members.ts 16:21-16:25 TSTypeReference: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 16:21-16:25 Identifier in TSTypeReference.typeName: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 17:1-17:41 VariableDeclaration: intrinsicName: error
+members.ts 17:15-17:40 VariableDeclarator: is: Union|UnionOrIntersection; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 17:15-17:40 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 17:22-17:40 TSTypeAnnotation: intrinsicName: error
+members.ts 17:24-17:40 TSTypeReference: is: Union|UnionOrIntersection; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 17:24-17:31 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: [Array, T/TypeParameter]; aliasSymbol: Generic Generic Generic Generic
+members.ts 17:31-17:40 TSTypeParameterInstantiation: is: Union|UnionOrIntersection; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 17:32-17:39 TSBooleanKeyword: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+members.ts 18:1-18:28 VariableDeclaration: intrinsicName: error
+members.ts 18:15-18:27 VariableDeclarator: symbol: Shape Shape Shape Shape
+members.ts 18:15-18:27 Identifier in VariableDeclarator.id: symbol: Shape Shape Shape Shape
+members.ts 18:20-18:27 TSTypeAnnotation: intrinsicName: error
+members.ts 18:22-18:27 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 18:22-18:27 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 19:1-19:29 VariableDeclaration: intrinsicName: error
+members.ts 19:15-19:28 VariableDeclarator: symbol: Shape Shape Shape Shape
+members.ts 19:15-19:28 Identifier in VariableDeclarator.id: symbol: Shape Shape Shape Shape
+members.ts 19:21-19:28 TSTypeAnnotation: intrinsicName: error
+members.ts 19:23-19:28 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 19:23-19:28 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 20:1-20:32 VariableDeclaration: intrinsicName: error
+members.ts 20:15-20:31 VariableDeclarator: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 20:15-20:31 Identifier in VariableDeclarator.id: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 20:22-20:31 TSTypeAnnotation: intrinsicName: error
+members.ts 20:24-20:31 TSTypeReference: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 20:24-20:31 Identifier in TSTypeReference.typeName: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 21:1-21:28 VariableDeclaration: intrinsicName: error
+members.ts 21:15-21:27 VariableDeclarator: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 21:15-21:27 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 21:20-21:27 TSTypeAnnotation: intrinsicName: error
+members.ts 21:22-21:27 TSTypeReference: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 21:22-21:27 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 22:1-22:40 VariableDeclaration: intrinsicName: error
+members.ts 22:15-22:39 VariableDeclarator: is: Union|UnionOrIntersection; types: [Shape, undefined]
+members.ts 22:15-22:39 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [Shape, undefined]
+members.ts 22:20-22:39 TSTypeAnnotation: intrinsicName: error
+members.ts 22:22-22:39 TSUnionType: is: Union|UnionOrIntersection; types: [Shape, undefined]
+members.ts 22:22-22:27 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 22:22-22:27 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 22:30-22:39 TSUndefinedKeyword: intrinsicName: undefined
+members.ts 23:1-23:30 VariableDeclaration: intrinsicName: error
+members.ts 23:15-23:29 VariableDeclarator: symbol: Array Array Array Array; isArrayType: true
+members.ts 23:15-23:29 Identifier in VariableDeclarator.id: symbol: Array Array Array Array; isArrayType: true
+members.ts 23:19-23:29 TSTypeAnnotation: intrinsicName: error
+members.ts 23:21-23:29 TSArrayType: symbol: Array Array Array Array; isArrayType: true
+members.ts 23:21-23:27 TSStringKeyword: intrinsicName: string
+members.ts 24:1-24:47 VariableDeclaration: intrinsicName: error
+members.ts 24:15-24:46 VariableDeclarator: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 24:15-24:46 Identifier in VariableDeclarator.id: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 24:27-24:46 TSTypeAnnotation: intrinsicName: error
+members.ts 24:29-24:46 TSTypeOperator: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 24:38-24:46 TSArrayType: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 24:38-24:44 TSNumberKeyword: intrinsicName: number
+members.ts 25:1-25:49 VariableDeclaration: intrinsicName: error
+members.ts 25:15-25:48 VariableDeclarator: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:15-25:48 Identifier in VariableDeclarator.id: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:26-25:48 TSTypeAnnotation: intrinsicName: error
+members.ts 25:28-25:48 TSTypeReference: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:28-25:33 Identifier in TSTypeReference.typeName: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:33-25:48 TSTypeParameterInstantiation: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:34-25:47 TSTypeReference: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:34-25:39 Identifier in TSTypeReference.typeName: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:39-25:47 TSTypeParameterInstantiation: symbol: Array Array Array Array; isArrayType: true
+members.ts 25:40-25:46 TSStringKeyword: intrinsicName: string
+members.ts 26:1-26:38 VariableDeclaration: intrinsicName: error
+members.ts 26:15-26:37 VariableDeclarator: isTupleType: true
+members.ts 26:15-26:37 Identifier in VariableDeclarator.id: isTupleType: true
+members.ts 26:19-26:37 TSTypeAnnotation: intrinsicName: error
+members.ts 26:21-26:37 TSTupleType: isTupleType: true
+members.ts 26:22-26:28 TSStringKeyword: intrinsicName: string
+members.ts 26:30-26:36 TSNumberKeyword: intrinsicName: number
+members.ts 27:1-27:62 VariableDeclaration: intrinsicName: error
+members.ts 27:15-27:61 VariableDeclarator: isTupleType: true
+members.ts 27:15-27:61 Identifier in VariableDeclarator.id: isTupleType: true
+members.ts 27:27-27:61 TSTypeAnnotation: intrinsicName: error
+members.ts 27:29-27:61 TSTypeOperator: isTupleType: true
+members.ts 27:38-27:61 TSTupleType: isTupleType: true
+members.ts 27:39-27:48 TSNamedTupleMember: intrinsicName: string
+members.ts 27:39-27:40 Identifier in TSNamedTupleMember.label: intrinsicName: error
+members.ts 27:42-27:48 TSStringKeyword: intrinsicName: string
+members.ts 27:50-27:60 TSNamedTupleMember: is: Union|UnionOrIntersection; types: [number, undefined]
+members.ts 27:50-27:51 Identifier in TSNamedTupleMember.label: intrinsicName: error
+members.ts 27:54-27:60 TSNumberKeyword: intrinsicName: number
+members.ts 28:1-28:42 VariableDeclaration: intrinsicName: error
+members.ts 28:15-28:41 VariableDeclarator: symbol: Iterable Iterable Iterable Iterable
+members.ts 28:15-28:41 Identifier in VariableDeclarator.id: symbol: Iterable Iterable Iterable Iterable
+members.ts 28:23-28:41 TSTypeAnnotation: intrinsicName: error
+members.ts 28:25-28:41 TSTypeReference: symbol: Iterable Iterable Iterable Iterable
+members.ts 28:25-28:33 Identifier in TSTypeReference.typeName: symbol: Iterable Iterable Iterable Iterable
+members.ts 28:33-28:41 TSTypeParameterInstantiation: symbol: Iterable Iterable Iterable Iterable
+members.ts 28:34-28:40 TSStringKeyword: intrinsicName: string
+members.ts 29:1-29:40 VariableDeclaration: intrinsicName: error
+members.ts 29:15-29:39 VariableDeclarator: symbol: Map Map Map Map
+members.ts 29:15-29:39 Identifier in VariableDeclarator.id: symbol: Map Map Map Map
+members.ts 29:18-29:39 TSTypeAnnotation: intrinsicName: error
+members.ts 29:20-29:39 TSTypeReference: symbol: Map Map Map Map
+members.ts 29:20-29:23 Identifier in TSTypeReference.typeName: symbol: Map Map Map Map
+members.ts 29:23-29:39 TSTypeParameterInstantiation: symbol: Map Map Map Map
+members.ts 29:24-29:30 TSStringKeyword: intrinsicName: string
+members.ts 29:32-29:38 TSNumberKeyword: intrinsicName: number
+members.ts 30:1-30:40 VariableDeclaration: intrinsicName: error
+members.ts 30:15-30:39 VariableDeclarator: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 30:15-30:39 Identifier in VariableDeclarator.id: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 30:18-30:39 TSTypeAnnotation: intrinsicName: error
+members.ts 30:20-30:39 TSTypeReference: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 30:20-30:31 Identifier in TSTypeReference.typeName: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 30:31-30:39 TSTypeParameterInstantiation: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 30:32-30:38 TSStringKeyword: intrinsicName: string
+members.ts 31:1-31:51 VariableDeclaration: intrinsicName: error
+members.ts 31:15-31:50 VariableDeclarator: symbol: Promise Promise Promise Promise
+members.ts 31:15-31:50 Identifier in VariableDeclarator.id: symbol: Promise Promise Promise Promise
+members.ts 31:22-31:50 TSTypeAnnotation: intrinsicName: error
+members.ts 31:24-31:50 TSTypeReference: symbol: Promise Promise Promise Promise
+members.ts 31:24-31:31 Identifier in TSTypeReference.typeName: symbol: Promise Promise Promise Promise
+members.ts 31:31-31:50 TSTypeParameterInstantiation: symbol: Promise Promise Promise Promise
+members.ts 31:32-31:49 TSUnionType: is: Union|UnionOrIntersection; types: [Shape, undefined]
+members.ts 31:32-31:37 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 31:32-31:37 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 31:40-31:49 TSUndefinedKeyword: intrinsicName: undefined
+members.ts 32:1-32:38 VariableDeclaration: intrinsicName: error
+members.ts 32:15-32:37 VariableDeclarator: types: [string]
+members.ts 32:15-32:37 Identifier in VariableDeclarator.id: types: [string]
+members.ts 32:23-32:37 TSTypeAnnotation: intrinsicName: error
+members.ts 32:25-32:37 TSTemplateLiteralType: types: [string]
+members.ts 32:25-32:29 TemplateElement: intrinsicName: error
+members.ts 32:29-32:35 TSStringKeyword: intrinsicName: string
+members.ts 32:35-32:37 TemplateElement: intrinsicName: error
+members.ts 33:1-33:32 VariableDeclaration: intrinsicName: error
+members.ts 33:15-33:31 VariableDeclarator: is: Literal|StringLiteral; value: "a"
+members.ts 33:15-33:31 Identifier in VariableDeclarator.id: is: Literal|StringLiteral; value: "a"
+members.ts 33:18-33:31 TSTypeAnnotation: intrinsicName: error
+members.ts 33:20-33:31 TSTypeOperator: is: Literal|StringLiteral; value: "a"
+members.ts 33:26-33:31 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 33:26-33:31 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 34:1-34:31 VariableDeclaration: intrinsicName: error
+members.ts 34:15-34:30 VariableDeclarator: is: Union|UnionOrIntersection; types: [-20n/Literal, 10n/Literal]
+members.ts 34:15-34:30 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [-20n/Literal, 10n/Literal]
+members.ts 34:18-34:30 TSTypeAnnotation: intrinsicName: error
+members.ts 34:20-34:30 TSUnionType: is: Union|UnionOrIntersection; types: [-20n/Literal, 10n/Literal]
+members.ts 34:20-34:23 TSLiteralType: is: Literal; value: 10n
+members.ts 34:20-34:23 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 34:26-34:30 TSLiteralType: is: Literal; value: -20n
+members.ts 34:26-34:30 UnaryExpression: is: Literal; value: -20n
+members.ts 34:27-34:30 Literal in UnaryExpression.argument: is: Literal; value: 20n
+members.ts 35:1-35:27 VariableDeclaration: intrinsicName: error
+members.ts 35:15-35:26 VariableDeclarator: is: Literal|NumberLiteral; value: null
+members.ts 35:15-35:26 Identifier in VariableDeclarator.id: is: Literal|NumberLiteral; value: null
+members.ts 35:19-35:26 TSTypeAnnotation: intrinsicName: error
+members.ts 35:21-35:26 TSLiteralType: is: Literal|NumberLiteral; value: null
+members.ts 35:21-35:26 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 36:1-36:55 VariableDeclaration: intrinsicName: error
+members.ts 36:15-36:54 VariableDeclarator: is: Union|UnionOrIntersection; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 36:15-36:54 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 36:19-36:54 TSTypeAnnotation: intrinsicName: error
+members.ts 36:21-36:54 TSUnionType: is: Union|UnionOrIntersection; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 36:21-36:31 TSLiteralType: is: Literal|StringLiteral; value: "a\u0000b"
+members.ts 36:21-36:31 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 36:34-36:42 TSLiteralType: is: Literal|StringLiteral; value: "\ud83d"
+members.ts 36:34-36:42 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 36:45-36:54 TSLiteralType: is: Literal|StringLiteral; value: "quote\"d"
+members.ts 36:45-36:54 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 37:1-37:40 VariableDeclaration: intrinsicName: error
+members.ts 37:15-37:39 VariableDeclarator: is: Union|UnionOrIntersection; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 37:15-37:39 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 37:22-37:39 TSTypeAnnotation: intrinsicName: error
+members.ts 37:24-37:39 TSUnionType: is: Union|UnionOrIntersection; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 37:24-37:25 TSLiteralType: is: Literal|NumberLiteral; value: 0
+members.ts 37:24-37:25 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 37:28-37:32 TSLiteralType: is: Literal|NumberLiteral; value: -1.5
+members.ts 37:28-37:32 UnaryExpression: is: Literal|NumberLiteral; value: -1.5
+members.ts 37:29-37:32 Literal in UnaryExpression.argument: is: Literal|NumberLiteral; value: 1.5
+members.ts 37:35-37:39 TSLiteralType: is: Literal|NumberLiteral; value: 1e+21
+members.ts 37:35-37:39 Literal in TSLiteralType.literal: intrinsicName: error
+members.ts 38:1-38:29 VariableDeclaration: intrinsicName: error
+members.ts 38:15-38:28 VariableDeclarator: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+members.ts 38:15-38:28 Identifier in VariableDeclarator.id: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+members.ts 38:19-38:28 TSTypeAnnotation: intrinsicName: error
+members.ts 38:21-38:28 TSBooleanKeyword: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+members.ts 39:1-39:27 VariableDeclaration: intrinsicName: error
+members.ts 39:15-39:26 VariableDeclarator: intrinsicName: true
+members.ts 39:15-39:26 Identifier in VariableDeclarator.id: intrinsicName: true
+members.ts 39:20-39:26 TSTypeAnnotation: intrinsicName: error
+members.ts 39:22-39:26 TSLiteralType: intrinsicName: true
+members.ts 39:22-39:26 Literal in TSLiteralType.literal: intrinsicName: true
+members.ts 40:1-40:29 VariableDeclaration: intrinsicName: error
+members.ts 40:15-40:28 VariableDeclarator: intrinsicName: null
+members.ts 40:15-40:28 Identifier in VariableDeclarator.id: intrinsicName: null
+members.ts 40:22-40:28 TSTypeAnnotation: intrinsicName: error
+members.ts 40:24-40:28 TSNullKeyword: intrinsicName: null
+members.ts 41:1-41:33 VariableDeclaration: intrinsicName: error
+members.ts 41:15-41:32 VariableDeclarator: intrinsicName: undefined
+members.ts 41:15-41:32 Identifier in VariableDeclarator.id: intrinsicName: undefined
+members.ts 41:21-41:32 TSTypeAnnotation: intrinsicName: error
+members.ts 41:23-41:32 TSUndefinedKeyword: intrinsicName: undefined
+members.ts 42:1-42:29 VariableDeclaration: intrinsicName: error
+members.ts 42:15-42:28 VariableDeclarator: intrinsicName: any
+members.ts 42:15-42:28 Identifier in VariableDeclarator.id: intrinsicName: any
+members.ts 42:23-42:28 TSTypeAnnotation: intrinsicName: error
+members.ts 42:25-42:28 TSAnyKeyword: intrinsicName: any
+members.ts 43:1-43:33 VariableDeclaration: intrinsicName: error
+members.ts 43:15-43:32 VariableDeclarator: intrinsicName: unknown
+members.ts 43:15-43:32 Identifier in VariableDeclarator.id: intrinsicName: unknown
+members.ts 43:23-43:32 TSTypeAnnotation: intrinsicName: error
+members.ts 43:25-43:32 TSUnknownKeyword: intrinsicName: unknown
+members.ts 44:1-44:33 VariableDeclaration: intrinsicName: error
+members.ts 44:15-44:32 VariableDeclarator: intrinsicName: never
+members.ts 44:15-44:32 Identifier in VariableDeclarator.id: intrinsicName: never
+members.ts 44:25-44:32 TSTypeAnnotation: intrinsicName: error
+members.ts 44:27-44:32 TSNeverKeyword: intrinsicName: never
+members.ts 45:1-45:27 VariableDeclaration: intrinsicName: error
+members.ts 45:15-45:26 VariableDeclarator: intrinsicName: void
+members.ts 45:15-45:26 Identifier in VariableDeclarator.id: intrinsicName: void
+members.ts 45:20-45:26 TSTypeAnnotation: intrinsicName: error
+members.ts 45:22-45:26 TSVoidKeyword: intrinsicName: void
+members.ts 46:1-46:27 VariableDeclaration: intrinsicName: error
+members.ts 46:15-46:26 VariableDeclarator: intrinsicName: symbol
+members.ts 46:15-46:26 Identifier in VariableDeclarator.id: intrinsicName: symbol
+members.ts 46:18-46:26 TSTypeAnnotation: intrinsicName: error
+members.ts 46:20-46:26 TSSymbolKeyword: intrinsicName: symbol
+members.ts 47:1-47:37 VariableDeclaration: intrinsicName: error
+members.ts 47:15-47:36 VariableDeclarator: symbol: unique unique unique unique
+members.ts 47:15-47:36 Identifier in VariableDeclarator.id: symbol: unique unique unique unique
+members.ts 47:21-47:36 TSTypeAnnotation: intrinsicName: error
+members.ts 47:23-47:36 TSTypeOperator: symbol: unique unique unique unique
+members.ts 47:30-47:36 TSSymbolKeyword: intrinsicName: symbol
+members.ts 48:1-48:27 VariableDeclaration: intrinsicName: error
+members.ts 48:15-48:26 VariableDeclarator: intrinsicName: object
+members.ts 48:15-48:26 Identifier in VariableDeclarator.id: intrinsicName: object
+members.ts 48:18-48:26 TSTypeAnnotation: intrinsicName: error
+members.ts 48:20-48:26 TSObjectKeyword: intrinsicName: object
+members.ts 49:1-49:35 VariableDeclaration: intrinsicName: error
+members.ts 49:15-49:34 VariableDeclarator: intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 49:15-49:34 Identifier in VariableDeclarator.id: intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 49:25-49:34 TSTypeAnnotation: intrinsicName: error
+members.ts 49:27-49:34 TSTypeReference: intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 49:27-49:34 Identifier in TSTypeReference.typeName: intrinsicName: unresolved
+members.ts 50:1-50:37 VariableDeclaration: intrinsicName: error
+members.ts 50:15-50:36 VariableDeclarator: intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2
+members.ts 50:15-50:36 Identifier in VariableDeclarator.id: intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2
+members.ts 50:26-50:36 TSTypeAnnotation: intrinsicName: error
+members.ts 50:28-50:36 TSTypeReference: intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2
+members.ts 50:28-50:36 Identifier in TSTypeReference.typeName: intrinsicName: unresolved
+members.ts 51:1-51:44 TSDeclareFunction: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 51:18-51:22 Identifier in TSDeclareFunction.id: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 51:24-51:43 TSTypeAnnotation: intrinsicName: error
+members.ts 51:26-51:43 TSUnionType: is: Union|UnionOrIntersection; types: [Shape, undefined]
+members.ts 51:26-51:31 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 51:26-51:31 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 51:34-51:43 TSUndefinedKeyword: intrinsicName: undefined
+members.ts 52:1-52:44 TSDeclareFunction: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 52:18-52:22 Identifier in TSDeclareFunction.id: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 52:23-52:35 Identifier in TSDeclareFunction.params: intrinsicName: string
+members.ts 52:27-52:35 TSTypeAnnotation: intrinsicName: error
+members.ts 52:29-52:35 TSStringKeyword: intrinsicName: string
+members.ts 52:36-52:43 TSTypeAnnotation: intrinsicName: error
+members.ts 52:38-52:43 TSTypeReference: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 52:38-52:43 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 53:1-53:46 TSDeclareFunction: symbol: make make make make; calls: __type
+members.ts 53:18-53:22 Identifier in TSDeclareFunction.id: symbol: make make make make; calls: __type
+members.ts 53:24-53:45 TSTypeAnnotation: intrinsicName: error
+members.ts 53:26-53:45 TSFunctionType: symbol: __type __type __type __type; calls: Store
+members.ts 53:29-53:45 TSTypeAnnotation: intrinsicName: error
+members.ts 53:32-53:45 TSTypeReference: symbol: Store Store Store Store
+members.ts 53:32-53:37 Identifier in TSTypeReference.typeName: symbol: Store Store Store Store
+members.ts 53:37-53:45 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 53:38-53:44 TSStringKeyword: intrinsicName: string
+members.ts 54:1-54:38 TSDeclareFunction: symbol: returnsVoid returnsVoid returnsVoid returnsVoid; calls: void
+members.ts 54:18-54:29 Identifier in TSDeclareFunction.id: symbol: returnsVoid returnsVoid returnsVoid returnsVoid; calls: void
+members.ts 54:31-54:37 TSTypeAnnotation: intrinsicName: error
+members.ts 54:33-54:37 TSVoidKeyword: intrinsicName: void
+members.ts 55:1-55:46 TSDeclareFunction: symbol: returnsSelf returnsSelf returnsSelf returnsSelf; calls: T/TypeParameter
+members.ts 55:18-55:29 Identifier in TSDeclareFunction.id: symbol: returnsSelf returnsSelf returnsSelf returnsSelf; calls: T/TypeParameter
+members.ts 55:29-55:32 TSTypeParameterDeclaration: intrinsicName: error
+members.ts 55:30-55:31 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 55:30-55:31 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 55:33-55:41 Identifier in TSDeclareFunction.params: is: TypeParameter; symbol: T T T T
+members.ts 55:38-55:41 TSTypeAnnotation: intrinsicName: error
+members.ts 55:40-55:41 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 55:40-55:41 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 55:42-55:45 TSTypeAnnotation: intrinsicName: error
+members.ts 55:44-55:45 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 55:44-55:45 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 56:1-56:89 VariableDeclaration: intrinsicName: error
+members.ts 56:15-56:88 VariableDeclarator: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 56:15-56:88 Identifier in VariableDeclarator.id: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 56:24-56:88 TSTypeAnnotation: intrinsicName: error
+members.ts 56:26-56:88 TSTypeLiteral: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 56:28-56:50 TSConstructSignatureDeclaration: intrinsicName: error
+members.ts 56:34-56:49 TSTypeAnnotation: intrinsicName: error
+members.ts 56:36-56:49 TSTypeReference: symbol: Store Store Store Store
+members.ts 56:36-56:41 Identifier in TSTypeReference.typeName: symbol: Store Store Store Store
+members.ts 56:41-56:49 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 56:42-56:48 TSNumberKeyword: intrinsicName: number
+members.ts 56:51-56:76 TSConstructSignatureDeclaration: intrinsicName: error
+members.ts 56:56-56:65 Identifier in TSConstructSignatureDeclaration.params: intrinsicName: string
+members.ts 56:57-56:65 TSTypeAnnotation: intrinsicName: error
+members.ts 56:59-56:65 TSStringKeyword: intrinsicName: string
+members.ts 56:66-56:75 TSTypeAnnotation: intrinsicName: error
+members.ts 56:68-56:75 TSTypeReference: symbol: __Store __Store ___Store ___Store
+members.ts 56:68-56:75 Identifier in TSTypeReference.typeName: symbol: __Store __Store ___Store ___Store
+members.ts 56:77-56:86 TSCallSignatureDeclaration: intrinsicName: error
+members.ts 56:79-56:86 TSTypeAnnotation: intrinsicName: error
+members.ts 56:81-56:86 TSTypeReference: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 56:81-56:86 Identifier in TSTypeReference.typeName: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 57:1-57:42 VariableDeclaration: intrinsicName: error
+members.ts 57:15-57:41 VariableDeclarator: symbol: __type __type __type __type; calls: Promise
+members.ts 57:15-57:41 Identifier in VariableDeclarator.id: symbol: __type __type __type __type; calls: Promise
+members.ts 57:20-57:41 TSTypeAnnotation: intrinsicName: error
+members.ts 57:22-57:41 TSFunctionType: symbol: __type __type __type __type; calls: Promise
+members.ts 57:25-57:41 TSTypeAnnotation: intrinsicName: error
+members.ts 57:28-57:41 TSTypeReference: symbol: Promise Promise Promise Promise
+members.ts 57:28-57:35 Identifier in TSTypeReference.typeName: symbol: Promise Promise Promise Promise
+members.ts 57:35-57:41 TSTypeParameterInstantiation: symbol: Promise Promise Promise Promise
+members.ts 57:36-57:40 TSVoidKeyword: intrinsicName: void
+members.ts 58:1-58:83 FunctionDeclaration: symbol: typed typed typed typed; calls: void
+members.ts 58:10-58:15 Identifier in FunctionDeclaration.id: symbol: typed typed typed typed; calls: void
+members.ts 58:15-58:51 TSTypeParameterDeclaration: intrinsicName: error
+members.ts 58:16-58:31 TSTypeParameter: is: TypeParameter; symbol: T T T T
+members.ts 58:16-58:17 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: T T T T
+members.ts 58:26-58:31 TSTypeReference: symbol: Shape Shape Shape Shape
+members.ts 58:26-58:31 Identifier in TSTypeReference.typeName: symbol: Shape Shape Shape Shape
+members.ts 58:33-58:50 TSTypeParameter: is: TypeParameter; symbol: K K K K
+members.ts 58:33-58:34 Identifier in TSTypeParameter.name: is: TypeParameter; symbol: K K K K
+members.ts 58:43-58:50 TSTypeOperator: is: IndexType
+members.ts 58:49-58:50 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 58:49-58:50 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 58:52-58:56 Identifier in FunctionDeclaration.params: is: TypeParameter; symbol: T T T T
+members.ts 58:53-58:56 TSTypeAnnotation: intrinsicName: error
+members.ts 58:55-58:56 TSTypeReference: is: TypeParameter; symbol: T T T T
+members.ts 58:55-58:56 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: T T T T
+members.ts 58:58-58:62 Identifier in FunctionDeclaration.params: is: TypeParameter; symbol: K K K K
+members.ts 58:59-58:62 TSTypeAnnotation: intrinsicName: error
+members.ts 58:61-58:62 TSTypeReference: is: TypeParameter; symbol: K K K K
+members.ts 58:61-58:62 Identifier in TSTypeReference.typeName: is: TypeParameter; symbol: K K K K
+members.ts 58:64-58:83 BlockStatement: intrinsicName: error
+members.ts 58:66-58:81 ExpressionStatement: intrinsicName: error
+members.ts 58:66-58:80 CallExpression: intrinsicName: void
+members.ts 58:66-58:68 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 58:69-58:70 Identifier in CallExpression.arguments: is: TypeParameter; symbol: T T T T
+members.ts 58:72-58:73 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [number, string, symbol]
+members.ts 58:75-58:79 MemberExpression: 
+members.ts 58:75-58:76 Identifier in MemberExpression.object: is: TypeParameter; symbol: T T T T
+members.ts 58:77-58:78 Identifier in MemberExpression.property: is: TypeParameter; symbol: K K K K
+members.ts 59:1-59:69 ExpressionStatement: intrinsicName: error
+members.ts 59:1-59:68 CallExpression: intrinsicName: void
+members.ts 59:1-59:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 59:4-59:9 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 59:11-59:22 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 59:24-59:28 Identifier in CallExpression.arguments: is: Intersection|UnionOrIntersection; types: [__type, __type]; aliasSymbol: Both Both Both Both
+members.ts 59:30-59:37 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [Array, false, true]; aliasSymbol: Generic Generic Generic Generic
+members.ts 59:39-59:44 Identifier in CallExpression.arguments: symbol: Shape Shape Shape Shape
+members.ts 59:46-59:53 Identifier in CallExpression.arguments: symbol: __Shape __Shape ___Shape ___Shape
+members.ts 59:55-59:60 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: ["g"/Literal/StringLiteral, 0/Literal/NumberLiteral]; aliasSymbol: Color Color Color Color; symbol: Color Color Color Color
+members.ts 59:62-59:67 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [Shape, undefined]
+members.ts 60:1-60:101 ExpressionStatement: intrinsicName: error
+members.ts 60:1-60:100 CallExpression: intrinsicName: void
+members.ts 60:1-60:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 60:4-60:8 Identifier in CallExpression.arguments: symbol: Array Array Array Array; isArrayType: true
+members.ts 60:10-60:22 Identifier in CallExpression.arguments: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 60:24-60:35 Identifier in CallExpression.arguments: symbol: Array Array Array Array; isArrayType: true
+members.ts 60:37-60:41 Identifier in CallExpression.arguments: isTupleType: true
+members.ts 60:43-60:55 Identifier in CallExpression.arguments: isTupleType: true
+members.ts 60:57-60:65 Identifier in CallExpression.arguments: symbol: Iterable Iterable Iterable Iterable
+members.ts 60:67-60:70 Identifier in CallExpression.arguments: symbol: Map Map Map Map
+members.ts 60:72-60:75 Identifier in CallExpression.arguments: symbol: ReadonlySet ReadonlySet ReadonlySet ReadonlySet
+members.ts 60:77-60:84 Identifier in CallExpression.arguments: symbol: Promise Promise Promise Promise
+members.ts 60:86-60:94 Identifier in CallExpression.arguments: types: [string]
+members.ts 60:96-60:99 Identifier in CallExpression.arguments: is: Literal|StringLiteral; value: "a"
+members.ts 61:1-61:117 ExpressionStatement: intrinsicName: error
+members.ts 61:1-61:116 CallExpression: intrinsicName: void
+members.ts 61:1-61:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 61:4-61:7 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [-20n/Literal, 10n/Literal]
+members.ts 61:9-61:13 Identifier in CallExpression.arguments: is: Literal|NumberLiteral; value: null
+members.ts 61:15-61:19 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: ["\ud83d"/Literal/StringLiteral, "a\u0000b"/Literal/StringLiteral, "quote\"d"/Literal/StringLiteral]
+members.ts 61:21-61:28 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [-1.5/Literal/NumberLiteral, 0/Literal/NumberLiteral, 1e+21/Literal/NumberLiteral]
+members.ts 61:30-61:34 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+members.ts 61:36-61:41 Identifier in CallExpression.arguments: intrinsicName: true
+members.ts 61:43-61:50 Identifier in CallExpression.arguments: intrinsicName: null
+members.ts 61:52-61:58 Identifier in CallExpression.arguments: intrinsicName: undefined
+members.ts 61:60-61:68 Identifier in CallExpression.arguments: intrinsicName: any
+members.ts 61:70-61:78 Identifier in CallExpression.arguments: intrinsicName: unknown
+members.ts 61:80-61:90 Identifier in CallExpression.arguments: intrinsicName: never
+members.ts 61:92-61:97 Identifier in CallExpression.arguments: intrinsicName: void
+members.ts 61:99-61:102 Identifier in CallExpression.arguments: intrinsicName: symbol
+members.ts 61:104-61:110 Identifier in CallExpression.arguments: symbol: unique unique unique unique
+members.ts 61:112-61:115 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [__type, undefined]
+members.ts 62:1-62:71 ExpressionStatement: intrinsicName: error
+members.ts 62:1-62:70 CallExpression: intrinsicName: void
+members.ts 62:1-62:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 62:4-62:8 Identifier in CallExpression.arguments: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 62:10-62:14 Identifier in CallExpression.arguments: symbol: make make make make; calls: __type
+members.ts 62:16-62:27 Identifier in CallExpression.arguments: symbol: returnsVoid returnsVoid returnsVoid returnsVoid; calls: void
+members.ts 62:29-62:40 Identifier in CallExpression.arguments: symbol: returnsSelf returnsSelf returnsSelf returnsSelf; calls: T/TypeParameter
+members.ts 62:42-62:51 Identifier in CallExpression.arguments: symbol: __type __type __type __type; calls: Color/Union/UnionOrIntersection; constructs: Store, ___Store
+members.ts 62:53-62:58 Identifier in CallExpression.arguments: symbol: __type __type __type __type; calls: Promise
+members.ts 62:60-62:65 Identifier in CallExpression.arguments: symbol: typed typed typed typed; calls: void
+members.ts 62:67-62:69 Identifier in CallExpression.arguments: symbol: it it it it; calls: void
+members.ts 63:1-63:118 ExpressionStatement: intrinsicName: error
+members.ts 63:1-63:117 CallExpression: intrinsicName: void
+members.ts 63:1-63:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 63:4-63:9 Identifier in CallExpression.arguments: symbol: Store Store Store Store; constructs: Store
+members.ts 63:11-63:30 NewExpression: symbol: Store Store Store Store
+members.ts 63:15-63:20 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 63:20-63:28 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 63:21-63:27 TSStringKeyword: intrinsicName: string
+members.ts 63:32-63:46 CallExpression: symbol: Store Store Store Store
+members.ts 63:32-63:44 MemberExpression: symbol: create create create create; calls: Store
+members.ts 63:32-63:37 Identifier in MemberExpression.object: symbol: Store Store Store Store; constructs: Store
+members.ts 63:38-63:44 Identifier in MemberExpression.property: symbol: create create create create; calls: Store
+members.ts 63:48-63:55 Identifier in CallExpression.arguments: symbol: __Store __Store ___Store ___Store; constructs: ___Store
+members.ts 63:57-63:70 NewExpression: symbol: __Store __Store ___Store ___Store
+members.ts 63:61-63:68 Identifier in NewExpression.callee: symbol: __Store __Store ___Store ___Store; constructs: ___Store
+members.ts 63:72-63:77 Identifier in CallExpression.arguments: symbol: Color Color Color Color
+members.ts 63:79-63:88 MemberExpression: is: Literal|NumberLiteral; value: 0; symbol: Red Red Red Red
+members.ts 63:79-63:84 Identifier in MemberExpression.object: symbol: Color Color Color Color
+members.ts 63:85-63:88 Identifier in MemberExpression.property: is: Literal|NumberLiteral; value: 0; symbol: Red Red Red Red
+members.ts 63:90-63:101 MemberExpression: is: Literal|StringLiteral; value: "g"; symbol: Green Green Green Green
+members.ts 63:90-63:95 Identifier in MemberExpression.object: symbol: Color Color Color Color
+members.ts 63:96-63:101 Identifier in MemberExpression.property: is: Literal|StringLiteral; value: "g"; symbol: Green Green Green Green
+members.ts 63:103-63:106 Identifier in CallExpression.arguments: symbol: One One One One
+members.ts 63:108-63:116 MemberExpression: is: Literal|NumberLiteral; value: 0; symbol: Only Only Only Only
+members.ts 63:108-63:111 Identifier in MemberExpression.object: symbol: One One One One
+members.ts 63:112-63:116 Identifier in MemberExpression.property: is: Literal|NumberLiteral; value: 0; symbol: Only Only Only Only
+members.ts 64:1-64:112 ExpressionStatement: intrinsicName: error
+members.ts 64:1-64:111 CallExpression: intrinsicName: void
+members.ts 64:1-64:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 64:4-64:12 ObjectExpression: not the checker's; symbol: __object __object __object __object
+members.ts 64:6-64:10 Property: intrinsicName: number
+members.ts 64:6-64:7 Identifier in Property.key: intrinsicName: number
+members.ts 64:9-64:10 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+members.ts 64:14-64:21 ArrowFunctionExpression: symbol: __function __function __function __function; calls: number
+members.ts 64:20-64:21 Literal in ArrowFunctionExpression.body: is: Literal|NumberLiteral; value: 1
+members.ts 64:23-64:31 ClassExpression: symbol: __class __class __class __class; constructs: __class
+members.ts 64:29-64:31 ClassBody: symbol: __class __class __class __class; constructs: __class
+members.ts 64:33-64:52 FunctionExpression: symbol: named named named named; calls: void
+members.ts 64:42-64:47 Identifier in FunctionExpression.id: symbol: named named named named; calls: void
+members.ts 64:50-64:52 BlockStatement: intrinsicName: error
+members.ts 64:54-64:62 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+members.ts 64:55-64:56 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 1
+members.ts 64:58-64:61 Literal in ArrayExpression.elements: is: Literal|StringLiteral; value: "a"
+members.ts 64:64-64:81 TSAsExpression: isTupleType: true
+members.ts 64:64-64:72 ArrayExpression: isTupleType: true
+members.ts 64:65-64:66 Literal in ArrayExpression.elements: is: Literal|NumberLiteral; value: 1
+members.ts 64:68-64:71 Literal in ArrayExpression.elements: is: Literal|StringLiteral; value: "a"
+members.ts 64:76-64:81 TSTypeReference: isTupleType: true
+members.ts 64:76-64:81 Identifier in TSTypeReference.typeName: intrinsicName: unresolved
+members.ts 64:83-64:86 TemplateLiteral: is: Literal|StringLiteral; value: "t"
+members.ts 64:83-64:86 TemplateElement: is: Literal|StringLiteral; value: "t"
+members.ts 64:88-64:93 BinaryExpression: intrinsicName: number
+members.ts 64:88-64:89 Literal in BinaryExpression.left: is: Literal|NumberLiteral; value: 1
+members.ts 64:92-64:93 Literal in BinaryExpression.right: is: Literal|NumberLiteral; value: 1
+members.ts 64:95-64:102 BinaryExpression: intrinsicName: string
+members.ts 64:95-64:98 Literal in BinaryExpression.left: is: Literal|StringLiteral; value: "a"
+members.ts 64:101-64:102 Literal in BinaryExpression.right: is: Literal|NumberLiteral; value: 1
+members.ts 64:104-64:106 UnaryExpression: is: Literal|NumberLiteral; value: -1
+members.ts 64:105-64:106 Literal in UnaryExpression.argument: is: Literal|NumberLiteral; value: 1
+members.ts 64:108-64:110 Literal in CallExpression.arguments: is: Literal; value: 1n
+members.ts 65:1-65:52 ExpressionStatement: intrinsicName: error
+members.ts 65:1-65:51 CallExpression: intrinsicName: void
+members.ts 65:1-65:3 Identifier in CallExpression.callee: symbol: it it it it; calls: void
+members.ts 65:4-65:11 Identifier in CallExpression.arguments: intrinsicName: error
+members.ts 65:13-65:23 MemberExpression: intrinsicName: error
+members.ts 65:13-65:18 Identifier in MemberExpression.object: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 65:19-65:23 Identifier in MemberExpression.property: intrinsicName: error
+members.ts 65:25-65:38 NewExpression: intrinsicName: error
+members.ts 65:29-65:36 Identifier in NewExpression.callee: intrinsicName: error
+members.ts 65:40-65:50 Identifier in CallExpression.arguments: intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 66:1-66:72 ExpressionStatement: intrinsicName: error
+members.ts 66:1-66:71 CallExpression: intrinsicName: void
+members.ts 66:1-66:5 same: types 0023355779; symbols -------77-; aliases 002-------; constituents 010145668810101210; signatures ; returned 0023355779
+members.ts 66:1-66:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 66:6-66:11 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 66:13-66:19 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 66:21-66:32 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [__type, __type]; aliasSymbol: __Alias __Alias ___Alias ___Alias
+members.ts 66:34-66:35 Literal in CallExpression.arguments: is: Literal|NumberLiteral; value: 1
+members.ts 66:37-66:38 Literal in CallExpression.arguments: is: Literal|NumberLiteral; value: 1
+members.ts 66:40-66:43 Literal in CallExpression.arguments: is: Literal|StringLiteral; value: "a"
+members.ts 66:45-66:48 Literal in CallExpression.arguments: is: Literal|StringLiteral; value: "a"
+members.ts 66:50-66:55 Identifier in CallExpression.arguments: symbol: Shape Shape Shape Shape
+members.ts 66:57-66:63 Identifier in CallExpression.arguments: symbol: Shape Shape Shape Shape
+members.ts 66:65-66:70 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [Shape, undefined]
+members.ts 67:1-67:111 ExpressionStatement: intrinsicName: error
+members.ts 67:1-67:110 CallExpression: intrinsicName: void
+members.ts 67:1-67:5 same: types 0123355; symbols 0023333; aliases -------; constituents 0123355; signatures ; returned 0123355
+members.ts 67:1-67:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 67:6-67:10 Identifier in CallExpression.arguments: symbol: Array Array Array Array; isArrayType: true
+members.ts 67:12-67:16 ArrayExpression: symbol: Array Array Array Array; isArrayType: true
+members.ts 67:13-67:15 Literal in ArrayExpression.elements: is: Literal|StringLiteral; value: ""
+members.ts 67:18-67:30 Identifier in CallExpression.arguments: symbol: ReadonlyArray ReadonlyArray ReadonlyArray ReadonlyArray; isArrayType: true
+members.ts 67:32-67:51 NewExpression: symbol: Store Store Store Store
+members.ts 67:36-67:41 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 67:41-67:49 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 67:42-67:48 TSStringKeyword: intrinsicName: string
+members.ts 67:53-67:72 NewExpression: symbol: Store Store Store Store
+members.ts 67:57-67:62 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 67:62-67:70 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 67:63-67:69 TSStringKeyword: intrinsicName: string
+members.ts 67:74-67:93 NewExpression: symbol: Store Store Store Store
+members.ts 67:78-67:83 Identifier in NewExpression.callee: symbol: Store Store Store Store; constructs: Store
+members.ts 67:83-67:91 TSTypeParameterInstantiation: symbol: Store Store Store Store
+members.ts 67:84-67:90 TSNumberKeyword: intrinsicName: number
+members.ts 67:95-67:109 CallExpression: symbol: Store Store Store Store
+members.ts 67:95-67:107 MemberExpression: symbol: create create create create; calls: Store
+members.ts 67:95-67:100 Identifier in MemberExpression.object: symbol: Store Store Store Store; constructs: Store
+members.ts 67:101-67:107 Identifier in MemberExpression.property: symbol: create create create create; calls: Store
+members.ts 68:1-68:57 ExpressionStatement: intrinsicName: error
+members.ts 68:1-68:56 CallExpression: intrinsicName: void
+members.ts 68:1-68:5 same: types 0023456; symbols 0023456; aliases -------; constituents 0023456; signatures 010145678; returned 00234567878312131414
+members.ts 68:1-68:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 68:6-68:10 Identifier in CallExpression.arguments: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 68:12-68:16 Identifier in CallExpression.arguments: symbol: load load load load; calls: ?/Union/UnionOrIntersection, ?/Union/UnionOrIntersection
+members.ts 68:18-68:22 Identifier in CallExpression.arguments: symbol: make make make make; calls: __type
+members.ts 68:24-68:30 CallExpression: symbol: __type __type __type __type; calls: Store
+members.ts 68:24-68:28 Identifier in CallExpression.callee: symbol: make make make make; calls: __type
+members.ts 68:32-68:37 Identifier in CallExpression.arguments: symbol: __type __type __type __type; calls: Promise
+members.ts 68:39-68:46 ArrowFunctionExpression: symbol: __function __function __function __function; calls: number
+members.ts 68:45-68:46 Literal in ArrowFunctionExpression.body: is: Literal|NumberLiteral; value: 1
+members.ts 68:48-68:55 ArrowFunctionExpression: symbol: __function __function __function __function; calls: number
+members.ts 68:54-68:55 Literal in ArrowFunctionExpression.body: is: Literal|NumberLiteral; value: 1
+members.ts 69:1-69:79 ExpressionStatement: intrinsicName: error
+members.ts 69:1-69:78 CallExpression: intrinsicName: void
+members.ts 69:1-69:5 same: types 012245577; symbols 01-------; aliases ---------; constituents 0122426688; signatures ; returned 012245577
+members.ts 69:1-69:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 69:6-69:14 ObjectExpression: symbol: __object __object __object __object
+members.ts 69:8-69:12 Property: intrinsicName: number
+members.ts 69:8-69:9 Identifier in Property.key: intrinsicName: number
+members.ts 69:11-69:12 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+members.ts 69:16-69:24 ObjectExpression: not the checker's; symbol: __object __object __object __object
+members.ts 69:18-69:22 Property: intrinsicName: number
+members.ts 69:18-69:19 Identifier in Property.key: intrinsicName: number
+members.ts 69:21-69:22 Literal in Property.value: is: Literal|NumberLiteral; value: 1
+members.ts 69:26-69:30 Literal in CallExpression.arguments: intrinsicName: true
+members.ts 69:32-69:37 Identifier in CallExpression.arguments: intrinsicName: true
+members.ts 69:39-69:43 Identifier in CallExpression.arguments: is: Union|UnionOrIntersection; types: [false, true]; intrinsicName: boolean
+members.ts 69:45-69:54 Identifier in CallExpression.arguments: intrinsicName: undefined
+members.ts 69:56-69:62 Identifier in CallExpression.arguments: intrinsicName: undefined
+members.ts 69:64-69:68 Literal in CallExpression.arguments: intrinsicName: null
+members.ts 69:70-69:77 Identifier in CallExpression.arguments: intrinsicName: null
+members.ts 70:1-70:52 ExpressionStatement: intrinsicName: error
+members.ts 70:1-70:51 CallExpression: intrinsicName: void
+members.ts 70:1-70:5 same: types 0023; symbols ----; aliases --23; constituents 0023; signatures ; returned 0023
+members.ts 70:1-70:5 Identifier in CallExpression.callee: symbol: same same same same; calls: void
+members.ts 70:6-70:13 Identifier in CallExpression.arguments: intrinsicName: error
+members.ts 70:15-70:25 MemberExpression: intrinsicName: error
+members.ts 70:15-70:20 Identifier in MemberExpression.object: is: Union|UnionOrIntersection; types: [number, string]; aliasSymbol: Alias Alias Alias Alias
+members.ts 70:21-70:25 Identifier in MemberExpression.property: intrinsicName: error
+members.ts 70:27-70:37 Identifier in CallExpression.arguments: intrinsicName: error; aliasSymbol: Missing Missing Missing Missing
+members.ts 70:39-70:50 Identifier in CallExpression.arguments: intrinsicName: error; aliasSymbol: Missing2 Missing2 Missing2 Missing2

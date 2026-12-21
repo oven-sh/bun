@@ -102,6 +102,9 @@ const PRINTED = 19;
 const TYPES = 20;
 const TYPE_NAMES = 21;
 const WANTED_TYPE = 22;
+const TYPE_TABLE = 23;
+const TYPE_VALUES = 24;
+const WANTED_OF_TYPES = 25;
 
 // What `evaluate-eslint.js` has written for a `RegExp`, and `write_option` for `NaN`.
 const revive = (_, value) =>
@@ -395,12 +398,347 @@ function guarded(entry, listener) {
   };
 }
 
-// `members` under the name of one of TypeScript's classes. To read any other member is refused.
+// To read a member that a look-alike of TypeScript's class `name` lacks is refused.
+const refusing = name => ({
+  get: (target, key) =>
+    key in target || typeof key === "symbol" ? Reflect.get(target, key) : refuse(`${name}.${key}`),
+});
+
+// `members` under the name of one of TypeScript's classes.
 function lookAlike(name, members) {
-  return new Proxy(members, {
-    get: (_, key) => (key in members || typeof key === "symbol" ? members[key] : refuse(`${name}.${key}`)),
-  });
+  return new Proxy(members, refusing(name));
 }
+
+// `ts.TypeFlags` as TypeScript 6 numbers them: a type's first fact has these whatever the `typescript` is.
+const ANY = 1;
+const STRING_LITERAL = 1 << 10;
+const NUMBER_LITERAL = 1 << 11;
+const BIGINT_LITERAL = 1 << 12;
+const TYPE_PARAMETER = 1 << 19;
+const INDEX = 1 << 21;
+const TEMPLATE_LITERAL = 1 << 22;
+const UNION = 1 << 27;
+const INTERSECTION = 1 << 28;
+
+// `wanted` in types.rs.
+const STRUCTURE = 1;
+const RETURNS = 2;
+const REST = 4;
+
+// What a look-alike is made from is under these, so that it takes no name that a rule could read.
+const FILE = Symbol("file");
+const ID = Symbol("id");
+const FACTS = Symbol("facts");
+const AT = Symbol("at");
+const RECORD = Symbol("record");
+const KEPT = Symbol("kept");
+
+// The facts of TypeScript's `errorType`. A type that isn't known yet has them too, in a run that doesn't count.
+const ERROR_FACTS = new Uint32Array([ANY, ANY, 0, 0, 0]);
+
+// The types of a file: what `Host::types_for` and `types.rs` say about them, and the look-alikes made from that. One look-alike is
+// made for each type, symbol and signature, because TypeScript has one object for each and rules compare them with `===`.
+class FileTypes {
+  constructor() {
+    const words = (this.words = native.askWords(TYPES, "", 0xffffffff));
+    this.asked = new Set(words.subarray(3, 3 + words[0]));
+    // 0 without types, 1 with those of the kinds of node that rules have wanted the type of, 2 with those of all.
+    this.extent = words[1];
+    // What the table has of `STRUCTURE`, `RETURNS` and `REST`.
+    this.has = words[2];
+    this.first = 3 + words[0];
+    this.table = this.names = this.values = null;
+    this.types = new Map();
+    this.symbols = new Map();
+    this.signatures = new Map();
+  }
+
+  // Where the row of a node begins, or -1. The rows are sorted.
+  find(start, end, type) {
+    const { words, first } = this;
+    let low = 0;
+    let high = (words.length - first) / 9;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      const at = first + middle * 9;
+      const order = words[at] - start || words[at + 1] - end || words[at + 2] - type;
+      if (order === 0) return at;
+      if (order < 0) low = middle + 1;
+      else high = middle;
+    }
+    return -1;
+  }
+
+  // True if the table has `what`. If not, the rules run again with it, and the rule gets a stand-in until then.
+  wants(what) {
+    if ((this.has & what) !== 0) return true;
+    native.askWords(WANTED_OF_TYPES, String(what), 0);
+    return false;
+  }
+
+  // A rule has read `what`, and the table hasn't got it. That is refused only if the table has all that a table can have, which
+  // it has with `REST` and the types of all kinds of node. Until then the rules run again with more, and the rule gets a stand-in.
+  lacks(what) {
+    if (this.extent === 2 && (this.has & REST) !== 0) refuse(what);
+    native.askWords(WANTED_OF_TYPES, String(REST), 0);
+  }
+
+  // The table, and where its symbols, its signatures and its lists begin.
+  read() {
+    if (this.table === null) {
+      const table = (this.table = native.askWords(TYPE_TABLE, "", 0xffffffff));
+      this.symbolsAt = 3 + table[0] * 13;
+      this.signaturesAt = this.symbolsAt + table[1];
+      this.listsAt = this.signaturesAt + table[2];
+    }
+    return this.table;
+  }
+
+  // Where the record of the type `id` begins in the table, or -1 if the table hasn't got it. The records are sorted.
+  recordOf(id) {
+    const table = this.read();
+    let low = 0;
+    let high = table[0];
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      const at = 3 + middle * 13;
+      if (table[at] === id) return at;
+      if (table[at] < id) low = middle + 1;
+      else high = middle;
+    }
+    return -1;
+  }
+
+  // The list at `offset` among the table's lists.
+  list(offset) {
+    const at = this.listsAt + offset;
+    return this.table.subarray(at + 1, at + 1 + this.table[at]);
+  }
+
+  value(number) {
+    return (this.values ??= JSON.parse(native.askText(TYPE_VALUES)))[number - 1];
+  }
+
+  // The type `id`, which is an index plus 1, or 0 for the `errorType`. `facts` has its facts at `at`. Without them they are in
+  // the table, which has to have the type.
+  typeOf(id, facts, at) {
+    let known = this.types.get(id);
+    if (known === undefined) {
+      let record;
+      if (id === 0) [facts, at] = [ERROR_FACTS, 0];
+      else if (facts === undefined) {
+        record = this.recordOf(id);
+        [facts, at] = [this.table, record + 1];
+      }
+      this.types.set(id, (known = new Proxy(new TypeLike(this, id, facts, at, record), TYPE)));
+    }
+    return known;
+  }
+
+  symbolOf(number) {
+    if (number === 0) return undefined;
+    let known = this.symbols.get(number);
+    if (known === undefined) {
+      const name = (this.names ??= native.askText(TYPE_NAMES).split("\0"))[number - 1];
+      this.symbols.set(number, (known = new Proxy(new SymbolLike(this, number, name), SYMBOL)));
+    }
+    return known;
+  }
+
+  // The signature with the `number`, which returns the type `returned`.
+  signatureOf(number) {
+    let known = this.signatures.get(number);
+    if (known === undefined) {
+      const returned = this.table[this.signaturesAt + number - 1];
+      this.signatures.set(number, (known = new Proxy(new SignatureLike(this, returned), SIGNATURE)));
+    }
+    return known;
+  }
+}
+
+// `ts.Type`, the one with the index `[ID]` minus 1. Its facts are `[FACTS]` from `[AT]`: see `facts` in types.rs. `[RECORD]` is
+// where its record is in the table, -1 if the table hasn't got it, and `undefined` until that is looked up.
+class TypeLike {
+  constructor(file, id, facts, at, record) {
+    this[FILE] = file;
+    this[ID] = id;
+    this[FACTS] = facts;
+    this[AT] = at;
+    this[RECORD] = record;
+    // What it has answered with and TypeScript has one object for.
+    this[KEPT] = null;
+  }
+
+  get flags() {
+    return this.getFlags();
+  }
+  // TypeScript 6 has renumbered `ts.TypeFlags`.
+  getFlags() {
+    const before6 = (installedMajor("typescript") ?? refuse("Type.flags without typescript")) < 6;
+    return this[FACTS][this[AT] + (before6 ? 1 : 0)];
+  }
+  get symbol() {
+    return this[FILE].symbolOf(this[FACTS][this[AT] + 4]);
+  }
+  getSymbol() {
+    return this.symbol;
+  }
+  getCallSignatures() {
+    return signaturesOf(this, 0);
+  }
+  getConstructSignatures() {
+    return signaturesOf(this, 1);
+  }
+
+  isUnion() {
+    return isAny(this, UNION);
+  }
+  isIntersection() {
+    return isAny(this, INTERSECTION);
+  }
+  isUnionOrIntersection() {
+    return isAny(this, UNION | INTERSECTION);
+  }
+  isLiteral() {
+    return isAny(this, STRING_LITERAL | NUMBER_LITERAL | BIGINT_LITERAL);
+  }
+  isStringLiteral() {
+    return isAny(this, STRING_LITERAL);
+  }
+  isNumberLiteral() {
+    return isAny(this, NUMBER_LITERAL);
+  }
+  isTypeParameter() {
+    return isAny(this, TYPE_PARAMETER);
+  }
+  isIndexType() {
+    return isAny(this, INDEX);
+  }
+
+  // Only a union, an intersection and a template literal type have `types`, and the last one's aren't known.
+  get types() {
+    if (!isAny(this, UNION | INTERSECTION)) {
+      return isAny(this, TEMPLATE_LITERAL) ? refuse("Type.types of a template literal type") : undefined;
+    }
+    const kept = (this[KEPT] ??= {});
+    if (kept.types !== undefined) return kept.types;
+    const record = structureOf(this);
+    if (record < 0) return [];
+    const file = this[FILE];
+    if ((file.table[record + 7] & 8) === 0) {
+      file.lacks("Type.types with more types than bun lint describes");
+      return [];
+    }
+    return (kept.types = Array.from(file.list(file.table[record + 10]), id => file.typeOf(id)));
+  }
+  // Only an intrinsic type has one.
+  get intrinsicName() {
+    if (this[ID] === 0) return "error";
+    const record = structureOf(this);
+    const number = record < 0 ? 0 : this[FILE].table[record + 8];
+    return number === 0 ? undefined : this[FILE].value(number);
+  }
+  get aliasSymbol() {
+    const record = structureOf(this);
+    return record < 0 ? undefined : this[FILE].symbolOf(this[FILE].table[record + 6]);
+  }
+  // Of a literal type: a string, a number, or a `ts.PseudoBigInt`.
+  get value() {
+    const kept = (this[KEPT] ??= {});
+    if (kept.value !== undefined) return kept.value;
+    const record = structureOf(this);
+    const file = this[FILE];
+    const offset = record < 0 ? 0 : file.table[record + 9];
+    if (offset === 0) return undefined;
+    const [kind, first, second] = file.list(offset);
+    if (kind === 1) return (kept.value = new Float64Array(new Uint32Array([first, second]).buffer)[0]);
+    if (kind === 2) return (kept.value = file.value(first));
+    return (kept.value = { negative: second === 1, base10Value: file.value(first) });
+  }
+}
+
+const isAny = (type, flags) => (type[FACTS][type[AT]] & flags) !== 0;
+
+// Where the record of `type` is in the table, to read what `STRUCTURE` names. -1 for a stand-in, which has none.
+function structureOf(type) {
+  const file = type[FILE];
+  if (type[ID] === 0 || !file.wants(STRUCTURE)) return -1;
+  return (type[RECORD] ??= file.recordOf(type[ID]));
+}
+
+// `type.getCallSignatures()`, or `type.getConstructSignatures()` with a `kind` of 1. How many there are is among the facts. Which
+// ones they are is in the table, where `RETURNS` is, for a type that a rule can reach without a signature.
+function signaturesOf(type, kind) {
+  const kept = (type[KEPT] ??= {});
+  const key = kind === 0 ? "calls" : "constructs";
+  if (kept[key] !== undefined) return kept[key];
+  const file = type[FILE];
+  const count = type[FACTS][type[AT] + 2 + kind];
+  if (count > 0 && (file.has & RETURNS) !== 0) {
+    const record = (type[RECORD] ??= file.recordOf(type[ID]));
+    if (record !== -1 && (file.table[record + 7] & 4) !== 0) {
+      return (kept[key] = Array.from(file.list(file.table[record + 11 + kind]), number => file.signatureOf(number)));
+    }
+  }
+  const unknown = () => new Proxy(new SignatureLike(file, undefined), SIGNATURE);
+  return (kept[key] = Array.from({ length: count }, unknown));
+}
+
+// `ts.Symbol`, the one with the `number`.
+class SymbolLike {
+  constructor(file, number, name) {
+    this[FILE] = file;
+    this[AT] = number;
+    this.name = name;
+  }
+
+  getName() {
+    return this.name;
+  }
+  get escapedName() {
+    const file = this[FILE];
+    // Until the file has `STRUCTURE`, a stand-in.
+    if (!file.wants(STRUCTURE)) return this.name;
+    const escaping = file.read()[file.symbolsAt + this[AT] - 1];
+    if (escaping === 2) refuse(`Symbol.escapedName of ${this.name}`);
+    return escaping === 1 ? `_${this.name}` : this.name;
+  }
+  getEscapedName() {
+    return this.escapedName;
+  }
+}
+
+// `ts.Signature`. `[AT]` is the type that it returns, or `undefined` for a signature that the table doesn't name.
+class SignatureLike {
+  constructor(file, returned) {
+    this[FILE] = file;
+    this[AT] = returned;
+  }
+
+  getReturnType() {
+    const file = this[FILE];
+    if (!file.wants(RETURNS)) return file.typeOf(0);
+    const returned = this[AT];
+    if (returned === undefined) file.lacks("Signature.getReturnType of a type that only a signature returns");
+    else if (file.recordOf(returned) === -1)
+      file.lacks("Signature.getReturnType with more types than bun lint describes");
+    else return file.typeOf(returned);
+    return file.typeOf(0);
+  }
+}
+
+const SYMBOL = refusing("Symbol");
+const SIGNATURE = refusing("Signature");
+const TYPE = {
+  ...refusing("Type"),
+  // Rules test these two with `in`.
+  has: (target, key) =>
+    key === "types"
+      ? isAny(target, UNION | INTERSECTION | TEMPLATE_LITERAL)
+      : key === "intrinsicName"
+        ? target.intrinsicName !== undefined
+        : key in target,
+};
 
 // Of the file: `{ asked, services }`. `null` until a rule reads `parserServices`.
 let typed = null;
@@ -437,61 +775,34 @@ function installedMajor(name) {
 function readTypes() {
   const { emitDecoratorMetadata, experimentalDecorators, isolatedDeclarations } =
     fileSettings.languageOptions.parserOptions;
-  const words = native.askWords(TYPES, "", 0xffffffff);
-  const first = 2 + words[0];
-  // Where the row of a node begins. The rows are sorted.
-  const find = (start, end, type) => {
-    let low = 0;
-    let high = (words.length - first) / 8;
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      const at = first + middle * 8;
-      const order = words[at] - start || words[at + 1] - end || words[at + 2] - type;
-      if (order === 0) return at;
-      if (order < 0) low = middle + 1;
-      else high = middle;
-    }
-    return -1;
-  };
-  const signatures = count => Array.from({ length: count }, () => lookAlike("Signature", {}));
-  let names = null;
-  const symbol = number => {
-    if (number === 0) return undefined;
-    names ??= native.askText(TYPE_NAMES).split("\0");
-    const name = names[number - 1];
-    return lookAlike("Symbol", { name, getName: () => name });
-  };
+  const file = new FileTypes();
   const getTypeAtLocation = node => {
     // The file is linted again, with types.
-    if (words[1] === 0) throw new Error("You have used a rule which requires type information.");
+    if (file.extent === 0) throw new Error("You have used a rule which requires type information.");
     const kind = [node, node.parent ?? node].map(it => native.typeId(it.type));
-    const at = find(node.range[0], node.range[1], kind[0]);
+    const at = file.find(node.range[0], node.range[1], kind[0]);
     if (at === -1) {
-      if (words[1] !== 1 || kind.includes(undefined)) refuse(`getTypeAtLocation(${node.type})`);
-      // The rules run again, with the types of such nodes. Until then this is a placeholder for the type.
+      if (file.extent !== 1 || kind.includes(undefined)) refuse(`getTypeAtLocation(${node.type})`);
+      // The rules run again, with the types of such nodes. Until then this is a stand-in for the type.
       native.askWords(WANTED_TYPE, kind.join(" "), 0);
+      return file.typeOf(0);
     }
-    const word = offset => (at === -1 ? 0 : words[at + offset]);
-    // TypeScript 6 has renumbered `ts.TypeFlags`.
-    const getFlags = () => word((installedMajor("typescript") ?? refuse("Type.flags without typescript")) < 6 ? 4 : 3);
-    return lookAlike("Type", {
-      get flags() {
-        return getFlags();
-      },
-      getFlags,
-      getCallSignatures: () => signatures(word(5)),
-      getConstructSignatures: () => signatures(word(6)),
-      get symbol() {
-        return symbol(word(7));
-      },
-      getSymbol: () => symbol(word(7)),
-    });
+    return file.typeOf(file.words[at + 8], file.words, at + 3);
   };
   // A node of TypeScript's tree is only good for asking about it.
   const nodes = new WeakMap();
   const toTypeScript = new WeakMap();
+  // Where the record of `type` is in the table, or -1: see `structureOf`. Only for a type that is made here.
+  const recordOf = (type, what) =>
+    type != null && file.types.get(type[ID]) === type ? structureOf(type) : refuse(`${what}(?)`);
+  const isEither = (type, flag, what) => {
+    const record = recordOf(type, what);
+    return record >= 0 && (file.table[record + 7] & flag) !== 0;
+  };
   const checker = lookAlike("TypeChecker", {
     getTypeAtLocation: node => getTypeAtLocation(nodes.get(node) ?? refuse("TypeChecker.getTypeAtLocation(?)")),
+    isArrayType: type => isEither(type, 1, "TypeChecker.isArrayType"),
+    isTupleType: type => isEither(type, 2, "TypeChecker.isTupleType"),
   });
   const services = {
     emitDecoratorMetadata: emitDecoratorMetadata === true,
@@ -512,7 +823,7 @@ function readTypes() {
     getSymbolAtLocation: node => refuse(`getSymbolAtLocation(${node.type})`),
     getTypeAtLocation,
   };
-  return { asked: new Set(words.subarray(2, first)), services };
+  return { asked: file.asked, services };
 }
 
 // ------------- ESLint's `context` -------------

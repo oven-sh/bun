@@ -79,11 +79,19 @@ pub(super) mod ask {
     pub(crate) const PRINTED: u32 = 19;
     /// See `Host::types_for`. Empty unless the file's flags say that it has types.
     pub(crate) const TYPES: u32 = 20;
-    /// The names that the answer to [`TYPES`] refers to, each followed by a NUL.
+    /// The names of the symbols that the answers to [`TYPES`] and [`TYPE_TABLE`] number, each followed by a NUL.
     pub(crate) const TYPE_NAMES: u32 = 21;
     /// A notification, not a request. Takes the type of a node and that of its parent, in decimal with a space between:
     /// a rule wants the type of such a node, and the answer to [`TYPES`] doesn't include those.
     pub(crate) const WANTED_TYPE: u32 = 22;
+    /// What the answer to [`TYPES`] doesn't say about its types. See `Types::add_table` in `types.rs`. Empty unless the
+    /// answer to [`TYPES`] says that the file has some of it.
+    pub(crate) const TYPE_TABLE: u32 = 23;
+    /// JSON: the strings that the answer to [`TYPE_TABLE`] numbers.
+    pub(crate) const TYPE_VALUES: u32 = 24;
+    /// A notification, not a request. Takes one of `types::wanted` in decimal: a rule has read what it names, and the
+    /// answers for the file don't have it.
+    pub(crate) const WANTED_OF_TYPES: u32 = 25;
 }
 
 /// Appends `list` to `lists`, prefixed with its length, and returns its offset. The empty list is at offset 0, so

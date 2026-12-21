@@ -230,16 +230,27 @@ impl Tree<'_, '_> {
             .and_then(SymbolId::some)
     }
 
-    /// Those that name a variable of the file.
-    pub(super) fn calls_of_function(&self, function: FnId) -> impl Iterator<Item = CallId> {
+    fn constant_that_holds(&self, function: FnId) -> Option<SymbolId> {
         let symbol = match self.bound.fns[function.idx()].owner {
             FnOwner::Stmt(_) => self.bound.declared_symbol(Decl::Fn(function)).some(),
             FnOwner::Expr(written) => self.variable_set_to(written),
             _ => None,
         };
-        let symbol = symbol.filter(|&it| self.is_constant(it));
+        symbol.filter(|&it| self.is_constant(it))
+    }
+
+    /// Those that name a variable of the file.
+    pub(super) fn calls_of_function(&self, function: FnId) -> impl Iterator<Item = CallId> {
+        let symbol = self.constant_that_holds(function);
         let references = symbol.into_iter().flat_map(|it| self.references_to(it));
         references.filter_map(|it| self.call_of(it))
+    }
+
+    /// The file names the function where it doesn't call it, so code out of sight may call it.
+    fn is_given_away_by_name(&self, function: FnId) -> bool {
+        let symbol = self.constant_that_holds(function);
+        let mut references = symbol.into_iter().flat_map(|it| self.references_to(it));
+        references.any(|it| self.call_of(it).is_none())
     }
 
     /// The name that it's called by.
@@ -402,15 +413,31 @@ impl Outline {
             };
             match tree.function_with_parameter(callee) {
                 Some(function) if tree.is_handed_on(function) => {}
-                Some(_) => self.own_calls.push(hir[callee].pos),
+                Some(function) => {
+                    let call = hir[callee].pos;
+                    self.own_calls.push(call);
+                    self.calls_of_parameters_and_of_this.push(call);
+                    if tree.is_given_away_by_name(function) {
+                        (self.calls_of_parameters_of_functions_given_away).push(call);
+                    }
+                }
                 None => {
                     let is_name_of_builtin =
                         table::find_name(tree.name_of_method(callee)).is_some();
                     let call = (last_token(hir, callee), name, is_name_of_builtin);
                     self.calls_by_name.push(call);
+                    let object = tree.named_member(callee).map(|it| tree.kind(it.0));
+                    if matches!(object, Some(ExprKind::This)) {
+                        self.calls_of_parameters_and_of_this.push(call.0);
+                    }
                 }
             }
         }
+        sort_by_offset(&mut self.calls_of_parameters_and_of_this, |&it| it);
+        sort_by_offset(
+            &mut self.calls_of_parameters_of_functions_given_away,
+            |&it| it,
+        );
     }
 
     pub(super) fn find_own_calls(&mut self, own_names: &FxHashSet<Atom>) {
@@ -435,6 +462,20 @@ impl Outline {
     pub(in crate::report) fn may_call_own_function_of_any_name(&self, offset: u32) -> bool {
         let by_shared_names = &self.own_calls_by_names_of_builtins;
         self.may_call_own_function(offset) || by_shared_names.binary_search(&offset).is_ok()
+    }
+
+    /// What is called comes from whoever calls the function around, and that may be code out of sight.
+    pub(in crate::report) fn calls_parameter_of_function_given_away(&self, offset: u32) -> bool {
+        (self.calls_of_parameters_of_functions_given_away)
+            .binary_search(&offset)
+            .is_ok()
+    }
+
+    /// What is called comes from whoever calls the function around, or from the class of `this` or one above it.
+    pub(in crate::report) fn calls_parameter_or_member_of_this(&self, offset: u32) -> bool {
+        (self.calls_of_parameters_and_of_this)
+            .binary_search(&offset)
+            .is_ok()
     }
 }
 

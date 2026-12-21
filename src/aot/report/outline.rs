@@ -172,6 +172,8 @@ pub struct Outline {
     calls_by_name: Vec<(u32, Atom, bool)>,
     own_calls: Vec<u32>,
     own_calls_by_names_of_builtins: Vec<u32>,
+    calls_of_parameters_and_of_this: Vec<u32>,
+    calls_of_parameters_of_functions_given_away: Vec<u32>,
 }
 
 /// What the module graph knows about a file.

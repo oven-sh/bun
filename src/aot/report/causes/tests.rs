@@ -1812,9 +1812,10 @@ fn choices(text: &str, in_loop_at: &[usize], parent: Option<u32>) -> (Marked, Ve
 
 #[test]
 fn choice_among_functions_of_the_program_is_listed_outside_a_loop_too() {
-    let (program, causes) = choices("function a(b, c) { ^b(); c.^d(); ^b() }", &[2], None);
+    let text = "function a(b, c) { ^b(); c.^d(); ^b() } function e(f) { ^f() } g(e)";
+    let (program, causes) = choices(text, &[2], None);
     let found: Vec<_> = causes.iter().map(|it| (it.position, it.advice)).collect();
-    let [own, unknown, own_in_loop] = program.places[..] else {
+    let [own, unknown, own_in_loop, given_away] = program.places[..] else {
         panic!("{:?}", program.places);
     };
     assert_eq!(
@@ -1823,6 +1824,7 @@ fn choice_among_functions_of_the_program_is_listed_outside_a_loop_too() {
             (at(PROGRAM, own_in_loop), Advice::FixIfCalledOften),
             (at(PROGRAM, own), Advice::FixIfCalledOften),
             (at(PROGRAM, unknown), Advice::LeaveToRuntime),
+            (at(PROGRAM, given_away), Advice::LeaveToRuntime),
         ]
     );
     let fixes = program.with_names(b"", |names| {
@@ -1842,16 +1844,20 @@ fn choice_among_functions_of_the_program_is_listed_outside_a_loop_too() {
 
 #[test]
 fn choice_in_a_class_with_an_unseen_parent_may_be_among_functions_of_the_parent() {
-    let text = "class A { write(b) { ^b() } } class C { write(b) { ^b() } } $d.e";
+    let text = "function f() {} const c = f(); class A { g(b) { ^b(); this.^g(); ^f(); c.^g() } } class C { g(b) { ^b(); this.^g() } } $d.e";
     let parent = strings::index_of(text.as_bytes(), b"A").expect("a place") as u32;
     let (program, causes) = choices(text, &[], Some(parent));
-    let advice_at = |place| {
-        let cause = causes.iter().find(|it| it.position == at(PROGRAM, place));
+    let advice_at = |place: &u32| {
+        let cause = causes.iter().find(|it| it.position == at(PROGRAM, *place));
         cause.expect("a cause").advice
     };
+    let (of_parent, own) = (Advice::LeaveToRuntime, Advice::FixIfCalledOften);
     assert_eq!(
-        [advice_at(program.places[0]), advice_at(program.places[1])],
-        [Advice::LeaveToRuntime, Advice::FixIfCalledOften]
+        program.places[..6]
+            .iter()
+            .map(advice_at)
+            .collect::<Vec<_>>(),
+        [of_parent, of_parent, own, own, own, own]
     );
 }
 

@@ -1361,8 +1361,9 @@ console.log(total);
 };
 
 // Each of these calls may run one of two functions, and none is in a loop. The report can say which functions only by
-// the name at the call: `check` and `clean` name functions of main.ts, `callback` comes from the parent of Sink, and the
-// calls in the package are not the program's.
+// what is written at the call: `check` and `clean` name functions of main.ts, also in Sink, and `step` is a parameter
+// of a function of main.ts. `callback` and `done` are parameters too, but of a method that the parent of Sink calls and
+// of a function that main.ts gives away, and the calls in the package are not the program's.
 const choosesAmongFunctions: Files = {
   "main.ts": `import { Writable } from "node:stream";
 import { pick } from "picks";
@@ -1382,14 +1383,20 @@ function passMember(value: any) {
 }
 class Sink extends Writable {
   _write(chunk: Buffer, encoding: string, callback: () => void) {
+    if (check(chunk)) throw new Error("invalid");
     callback();
   }
+}
+function write(chunk: Buffer, encoding: string, done: () => void) {
+  done();
 }
 function run(step: (value: any) => any, value: any) {
   return step(value);
 }
 new Sink().write("a");
-console.log(run(pass, { id: 1 }).id, run(passMember, { name: "a" }), pick(1), pick(2));
+new Writable({ write }).write("a");
+console.log(run(pass, { id: 1 }).id, run(passMember, { name: "a" }), run(pair.clean, { name: "a" }).name, pick(1));
+console.log(pick(2));
 `,
   "node_modules/picks/package.json": JSON.stringify({
     name: "picks",
@@ -1848,7 +1855,10 @@ describe.concurrent("--explain", () => {
           `main.ts:11: ${toList}`,
           `main.ts:12: ${toList}`,
           `main.ts:15: ${toList}`,
-          `main.ts:19: ${toLeave}`,
+          `main.ts:19: ${toList}`,
+          `main.ts:20: ${toLeave}`,
+          `main.ts:24: ${toLeave}`,
+          `main.ts:27: ${toList}`,
           "node_modules/picks/index.js:5: Nothing to fix. Only the author of 'picks' can change this",
           "node_modules/picks/index.js:5: Nothing to fix. Only the author of 'picks' can change this",
         ].sort(),

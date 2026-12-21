@@ -1532,9 +1532,16 @@ fn advice_for(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Advic
     let can_be_copied =
         worst.is_in_program() && comes_from_outside(topic) || is_passed_to_package(cause, names);
     let is_choice = topic == Topic::Origin(TypeOriginReason::ManyFunctions);
-    // A method of a class with an unseen parent gets its callbacks from the parent.
+    // A class with an unseen parent gets callbacks and methods from the parent, and a function that is given away
+    // gets its callbacks from whoever has it.
+    let may_call_function_of_others = calls_where(
+        Outline::calls_parameter_of_function_given_away,
+        cause,
+        names,
+    ) || known.is_in_heir(cause.position, names)
+        && calls_where(Outline::calls_parameter_or_member_of_this, cause, names);
     let chooses_among_own_functions = is_choice
-        && !known.is_in_heir(cause.position, names)
+        && !may_call_function_of_others
         && calls_where(Outline::may_call_own_function_of_any_name, cause, names);
     match worst.frequency {
         // A cause that the compiler didn't record is a bug of its own, wherever the operation is.

@@ -339,7 +339,7 @@ Too many kinds of objects reach one place for the compiler to tell them apart. G
 
 More than one function can be called here, as with a list of callbacks, or a property that holds another function in each object. The call is indirect, which costs little by itself. In a loop, the compiler can test for a few functions and copy each of them into the loop. Where it doesn't, and outside a loop, it copies none of them into the caller and knows less about what the call returns. For a small function, that can take longer than the function does.
 
-If the code runs a lot and the set of functions is fixed, call each by its name in a `switch`. Outside a loop, the report shows the entry only where the call looks like a call of your own functions: by a name that one of them has, or by a parameter.
+If the code runs a lot and the set of functions is fixed, call each by its name in a `switch`. Outside a loop, the report shows the entry only where the call looks like a call of your own functions: by a name that one of them has, or by a parameter of a function that only your code calls.
 
 ### changed-shape
 

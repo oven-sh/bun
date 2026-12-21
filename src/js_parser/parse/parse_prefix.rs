@@ -22,7 +22,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn pfx_t_super(p: &mut Self, level: Level) -> PResult<Expr> {
         let loc = p.lexer.loc();
         let super_range = p.lexer.range();
-        p.last_super_loc = loc;
         p.lexer.next()?;
 
         match p.lexer.token {

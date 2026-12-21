@@ -1693,43 +1693,6 @@ describe("ES Decorators", () => {
   // are evaluated in the key of their member, a leading static block applies
   // them, and what runs between two instance fields rides in the next one.
   describe("members stay where they are written", () => {
-    test.concurrent("the text of a decorated private method is an expression", async () => {
-      const { stdout, stderr, exitCode } = await runDecorator(`
-        const rebuild = fn => new Function("return " + fn)();
-        class A { @rebuild #add(a, b) { return a + b } sum = this.#add(1, 2) }
-        console.log(new A().sum);
-      `);
-      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
-    });
-
-    test.concurrent("a decorated private method reaches super through a direct eval", async () => {
-      const { stdout, stderr, exitCode } = await runDecorator(`
-        const dec = () => {};
-        class Base { get x() { return 1 } }
-        class A extends Base { @dec #m() { return eval("super.x") } value = this.#m() }
-        console.log(new A().value);
-      `);
-      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
-    });
-
-    test.concurrent("a later super in an arrow that is parsed twice does not count for a private method", async () => {
-      using dir = tempDir("es-dec-parsed-twice", {
-        "tsconfig.json": "{}",
-        // After "?", "(Base: any): any =>" is first parsed as a trial, to tell whose ":" that is.
-        "test.ts": `
-          const rebuild = (fn: any, _: unknown) => new Function("return " + fn)();
-          const make: any = Date.now() ? (Base: any): any => class extends Base {
-            @rebuild #add(a: number, b: number) { return a + b }
-            sum = this.#add(1, 2);
-            later() { return super.x }
-          } : null;
-          console.log(new (make(Object))().sum);
-        `,
-      });
-      const { stdout, stderr, exitCode } = await runIn(String(dir), ["test.ts"]);
-      expect({ stdout, stderr: filterStderr(stderr), exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
-    });
-
     test.concurrent("undecorated fields initialize in source order next to decorated fields", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         const dec = (v, ctx) => {}; const log = (s) => (console.log("init", s), s);

@@ -833,6 +833,21 @@ Still needed:   eslint-config-mine (eslint.config.js loads it)
           end: runsMine,
         },
       ],
+      // Without the dependency that import fails. The module loader reports the same path for `./index.js`, which
+      // would not fail, so both count.
+      [
+        "so is one that only its own config file imports, by its name",
+        {
+          files: {
+            ...mine,
+            "packages/eslint-plugin-mine/eslint.config.mjs": usesMine,
+            "package.json": dependencies("eslint-plugin-mine"),
+            "eslint.config.js": `export default [{ rules: { "no-var": "error" } }];`,
+          },
+          links: toMine,
+          end: runsMine,
+        },
+      ],
       [
         "a workspace package that is the config is still needed",
         {

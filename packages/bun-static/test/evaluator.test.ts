@@ -78,6 +78,22 @@ describe.concurrent.skipIf(!hasTier).each([
     await compare(entry, exe, local("evaluator/valid.txt"));
   });
 
+  test("the file of a frame", async () => {
+    // Its length takes two bytes.
+    const name = "d\xe9j\xe0 vu".repeat(10);
+    using directory = tempDir("bun-static-evaluator", {
+      [name + ".js"]: `const f = Function("return new Error(" + process.argv.length + ")");
+        const { stack } = f();
+        Error.prepareStackTrace = (_, sites) => sites[0].getFileName();
+        console.log(JSON.stringify([process.argv[1], /file:[^:]*/.exec(stack)[0], f().stack]));`,
+    });
+    const exe = `${directory}/${name}`;
+    await build(`${exe}.js`, exe, ...flags.filter(flag => flag !== "--check"));
+    const [script, ...files] = JSON.parse((await run(exe)).stdout);
+    expect(script).toContain(name);
+    expect(files).toEqual(Array(2).fill(`file://${encodeURI(script)}`));
+  });
+
   test("a text does not find the global variables of the compiler", async () => {
     using directory = tempDir("bun-static-evaluator", {
       "main.js": `import { Readable } from "node:stream";

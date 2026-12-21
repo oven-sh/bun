@@ -118,7 +118,7 @@ export class OpenInference extends Inference {
     const { realm } = snapshot;
     this.isCoarse = coarse || snapshot.source.length > FINE_SOURCE;
     this.#iterators = new Set(snapshot.prelude("UNNAMED_PROTOTYPES"));
-    if (snapshot.isSmall && evaluates(snapshot.text.own))
+    if (snapshot.isSmall && !snapshot.parts && evaluates(snapshot.text.own))
       this.#changedByText = new Set(
         snapshot.smallSource
           .matchAll(/\b(\w+)(?:\.prototype)?\.(\w+) *=[^=]/g)
@@ -247,7 +247,7 @@ export class OpenInference extends Inference {
         else
           for (const part of [key, d.value, d.get, d.set]) {
             this.expose(part);
-            if (this.snapshot.paths.get(part)?.length! > 1) this.#compile(part, isForwardable ? key : undefined);
+            if (this.snapshot.paths.get(part)?.length! > 1) this.compile(part, isForwardable ? key : undefined, o);
           }
       }
       if (Array.isArray(o)) for (let n = 0; n < o.length; n++) if (Object.hasOwn(o, n)) this.expose(o[n]);
@@ -255,11 +255,11 @@ export class OpenInference extends Inference {
       const path = this.snapshot.paths.get(o);
       if (!path && !this.codeOf(o).code && !Function.prototype.toString.call(o).includes("[native code]"))
         this.snapshot.refuse(`a function ${o.name} that the build has made from a string`);
-      if (!path || path.length === 1) this.#compile(o, path && path[0] === "RegExp" ? "RegExp" : undefined);
+      if (!path || path.length === 1) this.compile(o, path && path[0] === "RegExp" ? "RegExp" : undefined);
       if (this.codes.has(o)) continue;
       const f = this.snapshot.prelude(!path ? "uncompiled" : canConstruct(o) ? "forwarded" : "forwardedMethod");
       this.codes.set(o, this.#enterable(this.codeOf(f), !!path && canConstruct(o)));
-      if (path && path.length > 1) this.#compile(o, o.name);
+      if (path && path.length > 1) this.compile(o, o.name);
     }
   }
   /** Their paths lead through whichever global comes first. */
@@ -268,16 +268,16 @@ export class OpenInference extends Inference {
     return o === realm.Function.prototype || o === realm.Object.prototype;
   }
   /** A built-in whose `name` no code spells is left to the engine, in case a computed key finds it. */
-  #compile(f: unknown, name?: Key) {
+  protected compile(f: unknown, name?: Key, _holder?: unknown) {
     if (typeof f !== "function" || !this.codeOf(f).code) return;
     if (typeof name !== "string" || this.#isSpelled(name) || this.snapshot.mayAssemble(name))
       this.codes.set(f, this.#enterable(this.codeOf(f), canConstruct(f) && !isNamedMethod(this.codeOf(f).code!.fn)));
     else this.#unspelled.get(name)?.push(f) ?? this.#unspelled.set(name, [f]);
   }
-  #spell(name?: Key) {
+  protected spell(name?: Key) {
     if (typeof name !== "string" || this.#spelled.has(name)) return;
     this.#spelled.add(name);
-    for (const f of this.#unspelled.get(name) ?? []) this.#compile(f);
+    for (const f of this.#unspelled.get(name) ?? []) this.compile(f);
   }
   /** Whether classes may inherit from it, and take its members for constants, although it is dynamic. */
   #isBuiltin(o: unknown) {
@@ -736,7 +736,7 @@ export class OpenInference extends Inference {
         for (const f of i.op === "object" ? i.cls!.fields.values() : i.arms.flatMap(arm => arm.field ?? []))
           this.readField(f);
       // A built-in that is called right away needs no entry.
-      if (i.op === "get" && (i.dynamic || i.node.type !== "CallExpression")) this.#spell(keyOf(i.args[1]));
+      if (i.op === "get" && (i.dynamic || i.node.type !== "CallExpression")) this.spell(keyOf(i.args[1]));
       i.type = this.normal(join(i.type, this.normal(type)));
     }
   }
@@ -853,7 +853,7 @@ export class OpenInference extends Inference {
         return i.op === "has" ? BOOLEAN : join(this.read(this.internal(key!)), UNDEFINED);
       }
       case "call":
-        if (base(i.args[0]).op === "get") this.#spell(keyOf(base(i.args[0]).args[1]));
+        if (base(i.args[0]).op === "get") this.spell(keyOf(base(i.args[0]).args[1]));
         return escapeAll(any);
       case "new":
         return escapeAll(T.kindPart(any, "%object", true));

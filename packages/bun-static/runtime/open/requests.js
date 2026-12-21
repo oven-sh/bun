@@ -10,9 +10,8 @@ function otherRequest(operation, values) {
 }
 const inspectedEvent = x => textOnly(__module("node:util").inspect(x));
 const isGlobalObject = o => $is(o, "object") && isBuiltin(o) && o.$$path === '["globalThis"]';
-const reparentsGlobal = __spells(/setPrototypeOf\((global(This)?|self)\b|\b(global(This)?|self)\.__proto__ = /);
 /** Only an empty object is between the two. */
-const inheritsOnlyObject = o => !engineLeads && !reparentsGlobal && isGlobalObject(o);
+const inheritsOnlyObject = o => !engineLeads && !__mentions.reparentsGlobal && isGlobalObject(o);
 
 /** Libraries keep asking for "window" and the like. */
 function noteAbsent(o, key) {
@@ -22,21 +21,18 @@ function noteAbsent(o, key) {
 }
 
 /** Code that runs in the engine has to see what is assigned to it, and loader.js finds the plugins there. */
-const sharesMeta = __spells(/\bimport\.meta\.(__askPlugins|\w+ (\?\?|\|\|)?= )/);
-const newMeta = () => (engineLeads || sharesMeta ? engine("meta") : SYSTEM_HOOKS.fallbacks().newMeta());
+const newMeta = () => (engineLeads || __mentions.sharesMeta ? engine("meta") : SYSTEM_HOOKS.fallbacks().newMeta());
 
 __native(Object.getOwnPropertyDescriptor(__module, "resolve").get, () => SYSTEM_HOOKS.fallbacks().resolver());
 __native(Object.getOwnPropertyDescriptor(__module, "cache").get, () => SYSTEM_HOOKS.fallbacks().cache());
-/** Whether the program may compare it with what node:module has. */
-const namesCache = __spells(/(?<!this\.)\b_cache\b/);
-const addsLoader = __spells(/\.extensions\[[^\]]+\] = /);
 __native(Object.getOwnPropertyDescriptor(__module, "extensions").get, () =>
-  addsLoader && !engineLeads ? SYSTEM_HOOKS.fallbacks().extensions() : engine("require").extensions,
+  __mentions.addsLoader && !engineLeads ? SYSTEM_HOOKS.fallbacks().extensions() : engine("require").extensions,
 );
 
 Object.assign(SYSTEM, {
   process: () => process,
-  namesCache: () => namesCache,
+  /** Whether the program may compare `require.cache` with what node:module has. */
+  namesCache: () => !!__mentions.namesCache,
   directory: () => $c_sys_directory(),
   addLoader: (extension, load) => tellEngine("addLoader", undefined, extension, load),
   /** Whether the program has defined or deleted that member of a built-in, as long as the engine does not lead. */

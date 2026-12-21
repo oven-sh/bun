@@ -63,6 +63,8 @@ export const HELPERS: [RegExp, RegExp][] = [
 ];
 const [ESM, COMMON_JS, EXPORT] = HELPERS.keys();
 const TOP_LEVEL_AWAIT = ["beginTopLevel", "endTopLevel", "rejectModule", "runParts"];
+/** The values of the prelude that it may find a use of, besides BigInts. */
+export const FOUND_VALUES = [...TOP_LEVEL_AWAIT, "ownStack", "importMeta", "__evalIn"];
 /** As bundle.ts writes one. */
 const IMPORT = /^(?:\(m=>\(\{\.\.\.m,default:m\}\)\)\()?__module\("([^"]+)"\)\)?(?:\.([\w$]+))?$/;
 

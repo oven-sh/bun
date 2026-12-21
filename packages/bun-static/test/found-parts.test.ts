@@ -54,7 +54,7 @@ test.concurrent.skipIf(!hasTier).each([
     await Bun.write(directory.file("main.js"), program);
     const cli = [process.execPath, join(import.meta.dir, "../cli.ts"), directory.file("main.js")];
     const { code, errors } = await run([...cli, "-o", directory.file("exe"), ...PARTS], { BUN_STATIC_STATS: "1" }, 600);
-    expect([errors.match(/ran the prelude|starts again.*/g), code]).toEqual([["ran the prelude"], 0]);
+    expect([errors.match(/(ran|linked) the prelude|starts again.*/g), code]).toEqual([["linked the prelude"], 0]);
   },
   900_000,
 );

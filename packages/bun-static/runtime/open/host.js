@@ -606,7 +606,7 @@ function readGlobal(name) {
   return name in globalThis ? globalThis[name] : throwReferenceError(`${name} is not defined`);
 }
 function sharedArguments(list) {
-  if (__mentions.parseArgs) tellEngine("set", process, "argv", list);
+  if (__mentions.parsesArguments) tellEngine("set", process, "argv", list);
   return list;
 }
 const isPolluted = () => $c_dyn_inherits_keys(Array.prototype);
@@ -665,14 +665,12 @@ const modulesByName = () =>
   ));
 const spelledModule = name => $fold(modulesByName)[textOnly(name)];
 /** That package only adds its exports to the class. */
-const loadInEngine = __spells(/["'`]abort-controller["'`]/)
-  ? name => {
-      if (name !== "abort-controller") return engine("load", name);
-      const module = ($runtimeOnly(), AbortController);
-      if (!module.default) Object.assign(module, { AbortSignal, AbortController: module, default: module });
-      return module;
-    }
-  : name => engine("load", name);
+function loadInEngine(name) {
+  if (!__mentions.abortController || name !== "abort-controller") return engine("load", name);
+  const module = ($runtimeOnly(), AbortController);
+  if (!module.default) Object.assign(module, { AbortSignal, AbortController: module, default: module });
+  return module;
+}
 __native(__module, name => {
   "use generic";
   return $fold(builtinModule, name) ?? spelledModule(name) ?? loadInEngine(name);

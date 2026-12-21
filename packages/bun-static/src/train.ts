@@ -46,7 +46,7 @@ function record(directory: string) {
   );
   function build(...options: string[]) {
     const command = [process.execPath, ownFile("../cli.ts"), entry, "-o", program, "--without=inference", ...options];
-    const { success, stderr } = Bun.spawnSync(command);
+    const { success, stderr } = Bun.spawnSync(command, { env: { ...process.env, BUN_STATIC_TRAINING: "1" } });
     if (!success) throw new Error(`${stderr}`);
   }
   build("--record", recording);

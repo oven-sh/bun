@@ -499,7 +499,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
     },
   );
   const [engine, summary] = [engineSource(plan), summaryOf(emitter)];
-  return { emitter, source, image, engine, summary, caveats: caveats(plan), inParts: undefined };
+  return { emitter, source, image, engine, summary, caveats: caveats(plan.inference.snapshot), inParts: undefined };
 }
 
 function findInFile(fd: number, text: string) {

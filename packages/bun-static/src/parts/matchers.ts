@@ -24,7 +24,12 @@ const MAX_INSTRUCTIONS = 8000;
 /** A search only touches a little of a longer code or table. */
 const MAX_HOT_BYTES = 2048;
 
-let compiler: { Pattern: any; runOf(ranges: number[]): number[] };
+let compiler: {
+  Pattern: any;
+  runOf(ranges: number[]): number[];
+  rangesFromHost(atom: string, flags: string): number[];
+  wordsOfBigInt(x: bigint): string;
+};
 const loadCompiler = () => loader()(Object, casePairs);
 /** Its name is the flags, a slash and the text. */
 export function compilePattern(name: string): CompiledPattern {
@@ -40,6 +45,15 @@ export function compilePattern(name: string): CompiledPattern {
     // One that is nested very deeply may be too much for this thread's stack.
     if (error instanceof SyntaxError || error instanceof RangeError) return given;
     throw error;
+  }
+}
+export const wordsOfBigInt = (x: bigint) => (compiler ??= loadCompiler()).wordsOfBigInt(x);
+/** Undefined if Unicode has no such property. */
+export function rangesOf(property: string) {
+  try {
+    return (compiler ??= loadCompiler()).rangesFromHost(`\\p{${property}}`, "u");
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
   }
 }
 

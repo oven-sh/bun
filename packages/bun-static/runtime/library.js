@@ -986,7 +986,8 @@ const HOST = {
       const list = [$c_sys_arg(0)];
       for (let i = 0; i < $c_sys_argc(); i++) $push(list, $c_sys_arg(i));
       // Programs compare it with `import.meta` to find out whether they are the entry point.
-      if (__script) list[1] = __script;
+      if (__inParts) list[1] = scriptPath();
+      else if (__script) list[1] = __script;
       return (argv = sharedArguments(list));
     },
     binding,

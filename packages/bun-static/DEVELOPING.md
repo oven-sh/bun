@@ -332,6 +332,7 @@ Counts and reports also go to the file that `BUN_STATIC_INSPECTED` names, or to 
 
 - **A built-in:** `implement` or `__native` in `runtime/`. For a host API, add it to `HOST`, handle the ordinary input, and leave errors to `ask`. `test/hosts` has randomized comparisons to copy.
   One that few programs use goes in `runtime/spelled`, with a program in `test/spelled`. In parts, a `Map` or a `Set` of the prelude has to start empty.
+  Read `__mentions` inside functions. If the top level reads it, or asks `__spells`, a program in parts that has the spelling cannot use a stock. `BUN_STATIC_STATS=1` says why one does not.
   In a closed program, narrow what the engine returns for other input, as `runtime/files.js` does.
 - **A host API for programs in parts:** `$provide` it in `runtime/system`, as `core.top.js` explains, and add it to a program of `test/system`. An option that it lacks has to go to the engine.
   With `BUN_STATIC_STATS=requests`, the first `callers:` line says what started the engine.
@@ -357,7 +358,7 @@ bun bench/run.ts --variants signed --runs 1 lodash yaml graphql js-yaml
 | Host APIs that are still the engine's: `Headers`, `Response`, ciphers, `node:readline`, file streams, `process.on` | hono, jose, scripts            | Let an inferred program call the system library                                                                         |
 | The results of `eval` are interpreted. WebAssembly with imports or floats is the engine's                          | ml                             | Compile what `eval` makes during the build, as `src/made.ts` does for `Function`                                        |
 | Dynamic code runs about twice the instructions of AOT, with a flat profile                                         | TypeScript, postcss, jest-diff | Declared structs and their checked casts, which only a sealed program has so far. Take them from TypeScript's types too |
-| The prelude is compiled on one thread. Without `--no-bundle`, a large bundle is also parsed on one                 | TypeScript                     | Infer fewer instances for parts, and write out their procedures in workers                                              |
+| Without a stock, the prelude is compiled on one thread. Without `--no-bundle`, a bundle is parsed on one           | TypeScript                     | Infer fewer instances for parts, and write out their procedures in workers                                              |
 | Initialization that touches the host leaves all later modules to run time                                          | chalk, nopt, pretty-format     | Take a snapshot of each module                                                                                          |
 | Dynamic objects are large, and all of them are visited by the collector                                            | TypeScript                     | Slots of 4 bytes, which only the packed objects of a sealed program have                                                |
 

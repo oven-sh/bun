@@ -11,7 +11,18 @@ function runParts() {
   for (let start; (start = $c_dyn_start(nextPart));)
     if (((nextPart = (nextPart + 1) | 0), $call(start, undefined))) return;
 }
-globalThis.__parts = () => ($runtimeOnly(), runParts());
+/** The compiler fills these too. The code then does not depend on what they hold, as src/parts/stock needs it. */
+const [PROGRAM, MENTIONED, PROPERTY_RANGES] = [0, 1, 2].map(() => Object.create(null));
+const scriptPath = () => textOnly(PROGRAM.script);
+const keepsInputOfHashes = () => __mentions.sharesHashes;
+__native(rangesOfProperty, name => {
+  if (PROPERTY_RANGES[name] === undefined) return;
+  const halves = textOnly(PROPERTY_RANGES[name]);
+  const ranges = new Int32Array(halves.length >> 1);
+  for (let n = 0; n < ranges.length; n++) ranges[n] = halves.charCodeAt(2 * n) | (halves.charCodeAt(2 * n + 1) << 16);
+  return ranges;
+});
+globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), runParts());
 /** A named import is read when it is first used, or before its member changes. IMPORTS has the modules for each name. */
 function keepImport(o, key) {
   if (IMPORTS[key]?.includes(o)) (o.$$imports ??= $create(null))[key] = imported(o, key);
@@ -374,8 +385,9 @@ function keepRequests(o) {
   [o.$$returns, o.$$finish, o.$$fail, o.$$drain] = [o.$$returns, o.$$finish, o.$$fail, o.$$drain];
 }
 const bindToContext = HOST["node:async_hooks.AsyncResource"].bind;
+const queueNothing = () => {};
 /** Its shortcut tells no hook about the tick, so with hooks it goes to a function that nothing calls. */
-const queueTick = __mentions.tickHooks ? () => {} : HOST["process.nextTick"];
+const queueTick = __mentions.tickHooks ? queueNothing : HOST["process.nextTick"];
 /** Where the shortcut of `Symbol.for` looks. It has only the first few, since a program may make any number. */
 const REGISTERED_SYMBOLS = Object.create(null);
 function registeredSymbol(name) {

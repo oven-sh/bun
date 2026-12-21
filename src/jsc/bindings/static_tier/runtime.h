@@ -562,6 +562,8 @@ static void* start(void) {
   if (CHECKING && program.finds_dangling && program.prebuilt != PREBUILDS) start_dangling((P)alloca(LENT_FRAMES * LENT_SIZE));
   if (seed && program.prebuilt == RESTORES) Fast::start_inspector(seed);
   if (program.prebuilt != RESTORES) generated(program.set_globals);
+  // The outer frames may have slots that nothing writes.
+  Fast::scrub_stack();
   generated(program.run);
   if (CHECKING) collect(0), collect_all();
   sys_exit(0);

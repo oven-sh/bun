@@ -31,6 +31,14 @@ export function nameAfter(name: number, [key, flags]: [Key, number]) {
   return (name ^ (name >>> 15)) >>> 0;
 }
 
+/** An accessor has its getter as the value. */
+export type Member = [key: Key, attributes: number, value: any, setter?: unknown];
+export const memberOf = (key: Key, d: PropertyDescriptor): Member =>
+  "value" in d
+    ? [key, isHidden(key) ? 0 : flagsOf(d), d.value]
+    : [key, (flagsOf(d) & ~READ_ONLY) | ACCESSOR, d.get, d.set];
+export const bodyOffset = (c: Class) => (c.indexed ? 16 : 4);
+
 export type SavedShapes = SavedImage & {
   shapes: Map<string, number>;
   hidden: Map<Key, number>;
@@ -99,6 +107,23 @@ export class ShapedImage extends Image {
     values.forEach((value, n) => this.write(at + 8 * n, "V", value));
     return at;
   }
+  writeBody(at: number, { flags, proto, members }: { flags: number; proto: unknown; members: Member[] }) {
+    const values = members.map(([key, attributes, value]) =>
+      key === PATH || attributes & ACCESSOR ? undefined : value,
+    );
+    const slots = this.values(values, this.piece(8 * values.length));
+    members.forEach(([key, attributes, value, setter], n) => {
+      if (key === PATH) this.writeLast(slots + 8 * n, value);
+      if (!(attributes & ACCESSOR)) return;
+      const pair = [IMMORTAL | TAG.array, 2, this.values([value, setter]), 2 << 2, this.shape([]), 0, 0, 0];
+      this.words(slots + 8 * n, this.holdsNumbers(this.array(pair), 4));
+    });
+    const shape = this.shape(
+      members.map(([key, attributes]) => [key, attributes]),
+      flags,
+    );
+    this.words(at, shape, proto ? this.address(proto) : 0, slots, members.length << 1);
+  }
 }
 
 /** The two halves of the bridge know a built-in by its position here. */
@@ -111,6 +136,7 @@ export function numberBuiltins({ snapshot, objects }: OpenInference) {
 
 /** The slot that tells the engine which built-in this is. */
 const PATH = HIDDEN + "path";
+export const POSITION = HIDDEN + "position";
 
 export class OpenImage extends ShapedImage {
   inference: OpenInference;
@@ -225,7 +251,11 @@ export class OpenImage extends ShapedImage {
   }
   protected override writeProperties(at: number, c: Class, o: any) {
     if (!c.dynamic) return super.writeProperties(at, c, o);
-    const { snapshot, folded, codes } = this.inference;
+    this.writeBody(at + bodyOffset(c), this.bodyOf(c, o));
+    if (c.kind === "function") this.words(at + 20, this.info(this.inference.codes.get(o)!, 0));
+  }
+  bodyOf(c: Class, o: any) {
+    const { snapshot, folded } = this.inference;
     const properties = [...snapshot.properties(o)];
     let flags = o === snapshot.prelude("REMOTE") ? EXOTIC : 0;
     if (this.#guarded.has(o)) flags |= GUARDED | UNIQUE;
@@ -236,7 +266,7 @@ export class OpenImage extends ShapedImage {
     if (snapshot.isOfHost(o)) flags |= BUILTIN;
     if (snapshot.paths.has(o)) {
       flags |= BUILTIN;
-      properties.push([HIDDEN + "position", { value: this.#positions.get(o) }]);
+      properties.push([POSITION, { value: this.#positions.get(o) }]);
       properties.push([
         HIDDEN + "folded",
         {
@@ -246,22 +276,6 @@ export class OpenImage extends ShapedImage {
         },
       ]);
     }
-    const values = properties.map(([key, d]) => (key === PATH ? undefined : d.value));
-    const slots = this.values(values, this.piece(8 * values.length));
-    properties.forEach(([key, d], n) => {
-      if (key === PATH) this.writeLast(slots + 8 * n, d.value);
-      if ("value" in d) return;
-      const pair = [IMMORTAL | TAG.array, 2, this.values([d.get, d.set]), 2 << 2, this.shape([]), 0, 0, 0];
-      this.words(slots + 8 * n, this.holdsNumbers(this.array(pair), 4));
-    });
-    const attributes = (key: Key, d: PropertyDescriptor) =>
-      !("value" in d) ? (flagsOf(d) & ~READ_ONLY) | ACCESSOR : isHidden(key) ? 0 : flagsOf(d);
-    const shape = this.shape(
-      properties.map(([key, d]) => [key, attributes(key, d)]),
-      flags,
-    );
-    const proto = snapshot.prototypeOf(o);
-    this.words(at + (c.indexed ? 16 : 4), shape, proto ? this.address(proto) : 0, slots, properties.length << 1);
-    if (c.kind === "function") this.words(at + 20, this.info(codes.get(o)!, 0));
+    return { flags, proto: snapshot.prototypeOf(o), members: properties.map(([key, d]) => memberOf(key, d)) };
   }
 }

@@ -97,6 +97,7 @@ describe.concurrent.skipIf(!hasTier)("large programs", () => {
     const env = { ...bunEnv, BUN_STATIC_STATS: "1" };
     await using proc = Bun.spawn(COMMAND, { cwd: `${cwd}`, env, stderr: "pipe" });
     for await (const bytes of proc.stderr) if (Buffer.from(bytes).includes("top-level")) proc.kill("SIGKILL");
+    await proc.exited;
     expect([proc.signalCode, readdirSync(`${cwd}`).includes("main")]).toEqual(["SIGKILL", false]);
   });
 

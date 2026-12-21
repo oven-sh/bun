@@ -175,8 +175,8 @@ export class OpenEmitter extends Emitter {
   /** The loops of the current function, each as its blocks. */
   #loops: Set<Block>[] = [];
 
-  constructor(ownership: Ownership) {
-    super(ownership, new OpenImage(ownership.plan));
+  constructor(ownership: Ownership, image = new OpenImage(ownership.plan)) {
+    super(ownership, image);
     this.inference = this.image.inference;
     this.#heat = guessHeat(this.inference);
     const { parts, source } = this.inference.snapshot;

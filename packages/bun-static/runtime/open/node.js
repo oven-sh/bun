@@ -100,7 +100,7 @@ Object.assign(__annotations, {
 
 const MAX_KEPT_INPUT = 1 << 16;
 function prepareForEngine(hash, create, name, key) {
-  if (!__sharesHashes) return hash;
+  if (!keepsInputOfHashes()) return hash;
   const secret = key && resized(key, key.length);
   hash.$$input = "";
   return makeSlot(hash, function () {
@@ -113,7 +113,7 @@ function prepareForEngine(hash, create, name, key) {
   });
 }
 function hasMovedToEngine(hash, bytes) {
-  if (!__sharesHashes || hash.$$real || !bytes) return !!hash.$$real;
+  if (!keepsInputOfHashes() || hash.$$real || !bytes) return !!hash.$$real;
   if (textOnly(hash.$$input).length + bytes.length > MAX_KEPT_INPUT) return true;
   return ((hash.$$input += $c_bytes_text(bytes, 0, bytes.length, 0)), false);
 }

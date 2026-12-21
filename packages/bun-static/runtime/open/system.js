@@ -273,7 +273,7 @@ function runReporting(job) {
   runningJob = undefined;
   $c_dyn_enter(undefined);
 }
-globalThis.__parts = () => ($runtimeOnly(), runReporting(runTopLevel));
+globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), runReporting(runTopLevel));
 /** Up to the first that throws, has to do with the engine, or queues the first tick of all. */
 function runSomeJobs() {
   try {

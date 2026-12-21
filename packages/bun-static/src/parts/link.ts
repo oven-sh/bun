@@ -620,7 +620,9 @@ export class Linker {
     order.sort((a, b) => this.#placeOf(groups[b]) - this.#placeOf(groups[a]));
     const { code, live, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
     if (prelude.original) {
-      const met = checkLinked(code, originalsOf(prelude.original, names, starts, RUNTIME.CODE));
+      const placed = new Set(order);
+      const originals = originalsOf(prelude.original, names, starts, RUNTIME.CODE).filter((_, n) => placed.has(n));
+      const met = checkLinked(code, originals);
       progress(`verified ${JSON.stringify(met)} in the prelude`);
       checkLinked(code, originalsOf(matchers.unlinked, matchers.names, starts.slice(first), RUNTIME.CODE));
     }

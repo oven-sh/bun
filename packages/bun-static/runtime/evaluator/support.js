@@ -185,10 +185,15 @@ const requestedValue = generator => (__inParts ? generator.$$given : generator.$
 const TYPEOF_NAMES = ["undefined", "boolean", "number", "string", "symbol", "bigint", "function", "object"];
 /** As a Frame of static_tier/frames.h has it. */
 function fileOfFrames() {
-  const [url, bytes] = [`file://${encodeURI(__script)}`, []];
+  const [url, bytes] = [`file://${__inParts ? textOnly(PROGRAM.encodedScript) : encodeURI(__script)}`, []];
   addNumber(bytes, url.length);
-  return new Uint8Array([...bytes, ...Array.from(url, c => c.charCodeAt(0))]);
+  for (let at = 0; at < url.length; at++) addTo(bytes, url.charCodeAt(at));
+  const file = new Uint8Array(bytes.length);
+  for (let at = 0; at < bytes.length; at++) file[at] = bytes[at] & 255;
+  return file;
 }
+/** Its index in FOR_RUNTIME. In parts, the script is not known yet while the prelude is compiled. */
+const FILE_OF_FRAMES = 6;
 /** For evaluator.h. It takes the shapes of functions from `stepper` and from the empty one. */
 const FOR_RUNTIME = [
   throwComplaint,
@@ -199,7 +204,7 @@ const FOR_RUNTIME = [
   function () {
     "use prototype";
   },
-  fileOfFrames(),
+  __inParts ? undefined : fileOfFrames(),
   ...TYPEOF_NAMES,
   ...FUNCTION_PROTOTYPES,
 ];

@@ -1,7 +1,10 @@
 // Decides which texts to compile, and remembers the recent ones.
 
 /** The keys are those of SPELLINGS in src/snapshot.ts. No program mentions another one. */
-const unlessMentioned = table => Object.entries(table).flatMap(([what, words]) => (__mentions[what] ? [] : words));
+const unlessMentioned = table =>
+  Object.entries(table).flatMap(([what, words]) =>
+    !__inParts && __mentions[what] ? [] : words.map(word => ({ what, word })),
+  );
 /** What the built-ins only do for a program that spells it, or never. */
 const SWITCHED_OFF = unlessMentioned({
   lastMatch: [
@@ -37,7 +40,7 @@ const DOUBTFUL = unlessMentioned({
   listsHidden: ["ownKeys", "getOwnPropertyDescriptors"],
   timeZone: ["TZ"],
   matchesPrivately: ["deepMatch"],
-  parseArgs: ["parseArgs"],
+  parsesArguments: ["parseArgs"],
   bigViews: ["BigInt64", "BigUint64"],
   weak: ["WeakRef", "FinalizationRegistry"],
   stackKey: ['"stack"', "'stack'"],
@@ -47,6 +50,7 @@ const DOUBTFUL = unlessMentioned({
   onlyInEngine: ["Atomics", "Float16", "Intl.", "ocaleCompare", ".compile(", ".caller", "sourceURL="],
 });
 const hasAny = (text, words) => words.some(word => text.includes(word));
+const hasSign = (text, signs) => signs.some(({ what, word }) => !(__inParts && MENTIONED[what]) && text.includes(word));
 
 /**
  * A template or a validator works on the program's objects, which the engine is slow to reach. A text with classes or coroutines
@@ -55,7 +59,7 @@ const hasAny = (text, words) => words.some(word => text.includes(word));
  */
 const isBetterInEngine = text =>
   (hasClass && hasLoop && hasUnknownMembers) ||
-  ((hasClass || hasCoroutine) && (sharesGlobals || hasAny(text, DOUBTFUL)));
+  ((hasClass || hasCoroutine) && (sharesGlobals || hasSign(text, DOUBTFUL)));
 
 /** All of a text is compiled at once, which takes up to 80 bytes for each character. */
 const MAX_TEXT = 2 ** 21;
@@ -64,9 +68,10 @@ const MAX_TEXT = 2 ** 21;
 let isCompiling = false;
 /** Null if it is left to the engine. */
 function compileText(text, isStrict, isDirect, opening, undeclared) {
-  if (isCompiling || !$c_dyn_may_evaluate() || text.length > MAX_TEXT || hasAny(text, SWITCHED_OFF)) return null;
+  if (isCompiling || !$c_dyn_may_evaluate() || text.length > MAX_TEXT || hasSign(text, SWITCHED_OFF)) return null;
   try {
     isCompiling = true;
+    if (__inParts) FOR_RUNTIME[FILE_OF_FRAMES] ??= fileOfFrames();
     const tree = parseScript(text, isStrict, isDirect, opening, undeclared);
     return isBetterInEngine(text) ? null : compileFunction(tree);
   } catch (error) {

@@ -602,8 +602,7 @@ export function moveByRule(snapshot: Snapshot, names: string[]) {
 
 export const IGNORED_RULES = "rules about types and ownership do not apply to a program with dynamic objects";
 /** What an open program is known to do differently from Bun without stopping. */
-export function caveats(plan: Plan): string[] {
-  const { open, text, isSigned, forEngine } = plan.inference.snapshot;
+export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[] {
   if (!open) return [];
   return [
     text.has(/\bnew [\w.]*Worker\d*\((?!"\/\$bunfs)/) &&
@@ -718,21 +717,23 @@ function markOf([root, ...steps]: any[]): { name?: string; key?: string } {
     return {};
   }
 }
+/** These have to keep their identity even if the engine is the first to send them. */
+const isNamed = (path: any[]): boolean =>
+  path.length === 1 ||
+  (path.at(-1)[1] === "prototype"
+    ? isNamed(path.slice(0, -1))
+    : path.at(-1)[0] === "prototype" || (path.at(-1)[0] === "value" && /^[A-Z]/.test(path.at(-1)[1])));
+/** The engine may load those modules for that, and a few warn of it. */
+export const WARNS = /^node:(_stream_wrap|_tls_\w+|quic|\w+\/iter)$/;
+export const markOfPath = (path: unknown[]) => (isNamed(path) && !WARNS.test(`${path[0]}`) ? markOf(path) : undefined);
+/** In the order of the prelude's BUILTINS. */
+type Builtins = [path: unknown[], mark: ReturnType<typeof markOfPath>][];
 /** What the engine's half of the bridge needs for an open program. */
-function openSource(snapshot: Snapshot) {
-  // These have to keep their identity even if the engine is the first to send them.
-  const isNamed = (path: any[]): boolean =>
-    path.length === 1 ||
-    (path.at(-1)[1] === "prototype"
-      ? isNamed(path.slice(0, -1))
-      : path.at(-1)[0] === "prototype" || (path.at(-1)[0] === "value" && /^[A-Z]/.test(path.at(-1)[1])));
-  const paths = Array.from(snapshot.prelude("BUILTINS"), o => snapshot.paths.get(o)!);
-  // The engine may load those modules for that, and a few warn of it.
-  const warns = /^node:(_stream_wrap|_tls_\w+|quic|\w+\/iter)$/;
+function openSource(snapshot: Snapshot, builtins: Builtins): Bridge["open"] {
   const [byMark, keys] = [new Map<string | null, unknown[]>(), new Set<string>()];
-  for (const [n, path] of paths.entries()) {
-    if (!isNamed(path) || warns.test(`${path[0]}`)) continue;
-    const { name, key } = markOf(path);
+  for (const [n, [path, mark]] of builtins.entries()) {
+    if (!mark) continue;
+    const { name, key } = mark;
     if (key) keys.add(key);
     byMark.getOrInsert(name || key || null, []).push([n, path]);
   }
@@ -769,7 +770,9 @@ export function engineSource(plan: Plan): string | undefined {
     name =>
       `[${JSON.stringify(name)}, () => ${name.includes(":") ? `require(${JSON.stringify(spelled(name))})` : name}]`,
   );
-  const runtime = ["protocol.js", "engine.js"].map(f => readFileSync(ownFile("../runtime", f), "utf8"));
+}
+/** "names" are the globals and modules that the paths of built-ins start from. */
+export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: Builtins) {
   const units = [...snapshot.units.values()].map(unit => unit.text);
   // AOT only keeps the modules that it sees by name.
   const program = snapshot.text.own;

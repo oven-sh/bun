@@ -8,9 +8,14 @@ let earlyJobs = 0;
 /** The microtasks that the engine starts with. */
 let loaderJobs = 0;
 /** In Bun, the first tick of all does not wait for the other jobs. */
-let hasTicked = __mentions.loadsStreams || __mentions.importsStreams;
+let hasTicked = false;
 /** The top level is a job too. Its ticks wait if an import has made their queue. */
-let isInJob = __mentions.importsStreams;
+let isInJob = false;
+function noteLoadedStreams() {
+  hasTicked ||= __mentions.loadsStreams || __mentions.importsStreams;
+  isInJob = __mentions.importsStreams;
+}
+if (!__inParts) noteLoadedStreams();
 const noteContext = () => {};
 /** While a top level awaits, timers run even if they are not referenced. A program in parts has several. */
 let topLevels = 0;
@@ -129,7 +134,7 @@ function reportUnsettled(isQuiet) {
   exitCode = 13;
   if (isQuiet) return;
   $c_sys_write(2, "Warning: Detected unsettled top-level await at file://");
-  ($c_sys_write(2, __script ?? ""), $c_sys_write(2, "\n\n"));
+  ($c_sys_write(2, __inParts ? scriptPath() : (__script ?? "")), $c_sys_write(2, "\n\n"));
 }
 /** The compiler calls this behind the top level. */
 function drainJobs() {

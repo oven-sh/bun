@@ -21,9 +21,11 @@ import {
   OPEN_PRELUDE,
   postsMessages,
   PRELUDE,
+  propertiesIn,
   spelledPrelude,
   takesGifts,
   TWINS,
+  USES_HASHES,
 } from "./library";
 import { COMMON_JS_ENTRY } from "./loader";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
@@ -128,7 +130,21 @@ export interface SnapshotOptions {
     text: ProgramText;
     hasSystem: boolean;
     isShort: boolean;
+    /** These are for parts/stock. */
+    mentions?: Record<string, boolean>;
+    unspelled?: Unspelled[];
   };
+}
+/** What a member of a stand-in is instead, for a program that does not spell its key. */
+export type Unspelled = [holder: object, key: string, PropertyDescriptor];
+/** With the attributes that the engine's has. */
+export function describeGlobal(name: string, found: PropertyDescriptor) {
+  const {
+    writable = true,
+    enumerable = false,
+    configurable = true,
+  } = Object.getOwnPropertyDescriptor(globalThis, name) ?? {};
+  return { ...found, ...("value" in found && { writable }), enumerable, configurable };
 }
 /** Runs no getter. */
 export function functionName(f: unknown): string | undefined {
@@ -193,7 +209,7 @@ const SPELLINGS = {
   messages: postsMessages,
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,
-  parseArgs: /\bparseArgs\b/,
+  parsesArguments: /\bparseArgs\b/,
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
   returnThis: /"return this"/,
   context: /"(node:)?(async_hooks|domain)"/,
@@ -201,6 +217,12 @@ const SPELLINGS = {
   importsStreams: new RegExp(RegExp.escape(IMPORTS_STREAMS)),
   loadsStreams: (text: ProgramText) => text.own.has(LOADS_STREAMS),
   commonJSEntry: new RegExp(RegExp.escape(COMMON_JS_ENTRY)),
+  reparentsGlobal: /setPrototypeOf\((global(This)?|self)\b|\b(global(This)?|self)\.__proto__ = /,
+  sharesMeta: /\bimport\.meta\.(__askPlugins|\w+ (\?\?|\|\|)?= )/,
+  namesCache: /(?<!this\.)\b_cache\b/,
+  addsLoader: /\.extensions\[[^\]]+\] = /,
+  abortController: /["'\x60]abort-controller["'\x60]/,
+  sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
 /** In characters. */
@@ -208,11 +230,20 @@ export const SMALL_SOURCE = 1.5e6;
 /** What the compiler writes into the source. These are constants, and evaluated text must not find them on the global object. */
 export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 /** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
-const SMALL_SPELLINGS = {
+export const SMALL_SPELLINGS = {
   timeLimits: /^(?=[^]*"(node:)?vm")[^]*\b(timeout|breakOnSigint)( ?[:,}])/,
   entersContext: /\.enterWith\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };
+/** The prelude has this as `__mentions`. "smallSource" is that of a program for which SMALL_SPELLINGS count. */
+export const mentionsOf = (text: ProgramText, smallSource = ""): Record<string, boolean> =>
+  Object.fromEntries([
+    ...Object.entries(SPELLINGS).map(([what, test]) => [
+      what,
+      typeof test === "function" ? test(text) : text.has(test),
+    ]),
+    ...Object.entries(SMALL_SPELLINGS).map(([what, pattern]) => [what, pattern.test(smallSource)]),
+  ]);
 /** The closure that made an object. It is only stored if something asks for `.constructor`. */
 export const MAKER = HIDDEN + "maker";
 export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(HIDDEN);
@@ -226,6 +257,19 @@ const DEFAULTS =
 /** What is behind the name of a built-in in a word, as in Node's primordials. */
 const JOINED_NAME =
   /(?<=\b(?:[A-Z]\w+Prototype|Object|Reflect|Math|Number|String|Array|JSON|Symbol|Promise|Date))(?!Prototype)[A-Z]\w+/g;
+/** See `mayAssemble`. */
+export function assemblerOf(source: string) {
+  const all = (pattern: RegExp) => [...new Set(source.match(pattern))];
+  const starts = all(/(?<=")[a-zA-Z]\w+(?=" \+)|(?<=`)[a-zA-Z]\w+(?=\$\{)/g);
+  const ends = all(/(?<=\+ ")\w{3,}(?=")|(?<=\})\w{3,}(?=`)/g);
+  const joined = new Set(
+    all(JOINED_NAME).flatMap(word => [word, word.replace(/^Get/, "")].map(part => part.toLowerCase())),
+  );
+  return (name: string) =>
+    joined.has(name.toLowerCase()) ||
+    starts.some(part => name.startsWith(part)) ||
+    ends.some(part => name.endsWith(part));
+}
 /** More constants, which are copied only for a program that spells them. */
 const SPELLED_CONSTANTS =
   /^node:(os\.devNull|module\.builtinModules|zlib\.codes)$|^(process\.(isBun|revision|features|config)|navigator\.platform)$/;
@@ -653,7 +697,8 @@ export class Snapshot {
     this.isSigned = !!signatures;
     const read = (...files: string[]) => files.map(f => readFileSync(ownFile("../runtime", f), "utf8")).join("\n");
     const hasWebAssembly = runsWebAssembly(this.text);
-    this.wasm = new EmbeddedModules(hasWebAssembly ? new ProgramText("") : this.text.own);
+    // With the system library, a program that may use a module has open/webassembly.js for that.
+    this.wasm = new EmbeddedModules(this.text.hasSystem ? new ProgramText("") : this.text.own);
     const spelled =
       spelledPrelude(this.text, !!this.parts?.hasSystem) +
       (hasWebAssembly ? `{\n${read("open/webassembly.js")}}\n` : "") +
@@ -665,8 +710,8 @@ export class Snapshot {
           ...(this.parts.hasSystem
             ? ["open/system.js", "open/signals.js", "open/utilities.js", "open/printing.js", "open/requests.js"]
             : []),
-          ...(postsMessages(this.text, this.parts.hasSystem) ? ["open/messages.js"] : []),
-          ...(this.parts.hasSystem && this.text.has("$prelude.prototypeOfHashes(") ? ["open/hashes.js"] : []),
+          ...(postsMessages(this.text) ? ["open/messages.js"] : []),
+          ...(this.parts.hasSystem && this.text.has(USES_HASHES) ? ["open/hashes.js"] : []),
         ]
       : [];
     this.hasEvaluator = open && (this.parts ? mayEvaluate : evaluates)(this.text.own);
@@ -828,22 +873,10 @@ export class Snapshot {
   get words() {
     return (this.#words ??= (this.parts?.words ?? new Set(this.source.match(/[\w$]+/g))).add("__later"));
   }
-  #pieces?: { starts: string[]; ends: string[]; joined: Set<string> };
+  #assembles?: (name: string) => boolean;
   /** Whether the program may put this name together, or has it inside one such as `ArrayPrototypeMap`. */
   mayAssemble(name: string) {
-    const all = (pattern: RegExp) => [...new Set(this.smallSource.match(pattern))];
-    const { starts, ends, joined } = (this.#pieces ??= {
-      starts: all(/(?<=")[a-zA-Z]\w+(?=" \+)|(?<=`)[a-zA-Z]\w+(?=\$\{)/g),
-      ends: all(/(?<=\+ ")\w{3,}(?=")|(?<=\})\w{3,}(?=`)/g),
-      joined: new Set(
-        all(JOINED_NAME).flatMap(word => [word, word.replace(/^Get/, "")].map(part => part.toLowerCase())),
-      ),
-    });
-    return (
-      joined.has(name.toLowerCase()) ||
-      starts.some(part => name.startsWith(part)) ||
-      ends.some(part => name.endsWith(part))
-    );
+    return (this.#assembles ??= assemblerOf(this.smallSource))(name);
   }
   #likely = new Map<unknown, string[]>();
   /** The members of a stand-in that the program has in a string, or may put together. */
@@ -909,16 +942,10 @@ export class Snapshot {
       null,
       Object.fromEntries(
         names.map(name => {
-          const {
-            writable = true,
-            enumerable,
-            configurable = true,
-          } = Object.getOwnPropertyDescriptor(globalThis, name) ?? {};
           const found = this.suppliedGlobals.get(name) ?? {
             value: name === "__annotations" ? this.prelude("PUBLIC_ANNOTATIONS") : this.realm[name],
-            writable,
           };
-          return [name, { ...found, enumerable, configurable }];
+          return [name, describeGlobal(name, found)];
         }),
       ),
     );
@@ -1038,7 +1065,7 @@ export class Snapshot {
     let overrides: Record<string, object> = {};
     let homes = new Map<unknown, string>();
     const standIns = new Map<unknown, object>();
-    const changedByText = this.open ? [...this.smallSource.matchAll(CHANGES_MODULE)].map(([, a, b]) => a ?? b) : [];
+    const changedByText = this.open && this.isSmall ? this.text.own.all(CHANGES_MODULE) : [];
     // With the system library, that supplies them when they are read.
     const copiesLazyMembers = !this.parts?.hasSystem;
     // Has the names of a host object's members, so that feature tests work, but none of its data.
@@ -1143,6 +1170,15 @@ export class Snapshot {
             (real !== process || !STATEFUL.test(name))
               ? Object.getOwnPropertyDescriptor(o, key)
               : undefined;
+          const isKnownBySpelling = real === Bun && !value && typeof described?.value === "function";
+          if (isKnownBySpelling || DEFAULTS.test(name))
+            this.parts?.unspelled?.push([
+              out,
+              key as string,
+              isKnownBySpelling
+                ? { get: unsupported(name), set: unsupported(name), enumerable, configurable: true }
+                : { value: real[key], writable: true, enumerable: true, configurable: true },
+            ]);
           if (typeof described?.value === "function") value = described.value;
           if (described?.writable === false && typeof value === "number") {
             Object.defineProperty(out, key, { ...described, enumerable: enumerable && o === real });
@@ -1195,6 +1231,11 @@ export class Snapshot {
           Object.defineProperty(out, key, { ...member, enumerable: enumerable && o === real, configurable: true });
         }
       }
+      // Otherwise their order would depend on what the prelude implements, and on whether the class is mirrored first.
+      for (const key of this.parts && (real === Bun || real === Crypto.prototype) ? Reflect.ownKeys(real) : []) {
+        const member = Object.getOwnPropertyDescriptor(out, key)!;
+        if (Reflect.deleteProperty(out, key)) Object.defineProperty(out, key, member);
+      }
       return out;
     };
     const assume = (_: object, name: Key) => void (typeof name === "string" && this.unset.add(name));
@@ -1227,16 +1268,8 @@ export class Snapshot {
       __maxBytes: this.maxBytes,
       __maxId: 2 ** +(process.env.BUN_STATIC_ID_BITS ?? 31) - 1,
       __readsBytes: !this.parts && READS_BYTES.test(this.source),
-      __mentions: (this.#mentions ??= Object.fromEntries(
-        Object.entries({ ...SPELLINGS, ...SMALL_SPELLINGS }).map(([what, pattern]) => [
-          what,
-          typeof pattern === "function"
-            ? pattern(this.text, !!this.parts?.hasSystem)
-            : what in SPELLINGS
-              ? this.text.has(pattern)
-              : this.open && !this.parts?.hasSystem && pattern.test(this.smallSource),
-        ]),
-      )),
+      __mentions: (this.#mentions ??=
+        this.parts?.mentions ?? mentionsOf(this.text, this.open && !this.parts?.hasSystem ? this.smallSource : "")),
       __inspects: (native: unknown, ...positions: number[]) => (this.closure(native)!.inspects = positions),
       __alias: (o: unknown, original: unknown) => paths.set(o, paths.get(original)),
       __mirror: mirror,
@@ -1256,7 +1289,7 @@ export class Snapshot {
       __isBuiltin: isBuiltin,
       __types: types,
       __casePairs: casePairs,
-      __properties: () => (this.#unicodeProperties ??= this.text.all(/\\[pP]\{([\w=]+)\}/g).slice(0, 64)),
+      __properties: () => (this.#unicodeProperties ??= propertiesIn(this.text)),
       __now: () => this.#buildTime ?? outside(),
       __open: this.open,
       __data: realm.JSON.parse(HOST_DATA),

@@ -22,6 +22,7 @@ import { roomFor, type Summary } from "./profile";
 import { signaturesOf, startObservations } from "./proposals";
 import type { Scanned } from "./scan";
 import { unseal, unsealed, wordsOfBuiltin } from "./sealed";
+import { mayUseStock, StockPrelude } from "./stock";
 import type { ResolvedStores } from "./stores";
 import { tableOf } from "./table";
 import type { Batch, Lowered, Withdrawal } from "./worker";
@@ -63,7 +64,7 @@ export const FIXED_LINKS = [
   ...PART_LINKS,
   ...[...SHORTCUTS.keys(), "globalThis", "ARGUMENTS", "NO_CODE"].map(code => `p${code}`),
 ];
-const fixed = (kind: string) => FIXED_LINKS.flatMap(name => (name[0] === kind ? name.slice(1) : []));
+export const fixed = (kind: string) => FIXED_LINKS.flatMap(name => (name[0] === kind ? name.slice(1) : []));
 
 export type CompiledPart = Lowered & { helper: Helper; key: number; cost: number; isDraft: boolean };
 const rangesOf = (ends: number[]) => ends.map((to, n) => [ends[n - 1] ?? 0, to]);
@@ -80,7 +81,7 @@ export class Front {
   assistant: Helper;
   planner: Helper;
   explanation?: (string | number)[][];
-  prelude!: PreludeCompiler;
+  prelude!: PreludeCompiler | StockPrelude;
   profile?: Summary;
   /** That of the system library, if the program has none. */
   training?: Summary;
@@ -388,7 +389,11 @@ export class Front {
     const words = [...fixed("s"), ...fixed("p").flatMap(wordsOfBuiltin), ...LOWERED_KEYS, ...more];
     const library = system && { modules: system.modules, members: system.members, end: system.source.length };
     this.prelude?.stop();
-    this.prelude = new PreludeCompiler(source, { script, check, without, words, system: library });
+    const order = { script, check, without, words, system: library };
+    this.prelude =
+      system && mayUseStock(this.options)
+        ? new StockPrelude(this.assistant, source, order)
+        : new PreludeCompiler(source, order);
     this.prelude.result("engine").then(program => program && this.takeEngine(program), String);
   }
   async missingInPrelude(values: string[], isKey: (word: string) => boolean) {

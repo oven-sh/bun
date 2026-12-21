@@ -58,6 +58,7 @@ import { useGuesses, type Guess } from "./packing";
 import { applyFacts, exportPart } from "./phases";
 import { forgetPredictions, predict, summarize, usePredictions } from "./predict";
 import { explainPredictions } from "./predict/explain";
+import type { Needs, Order } from "./prelude";
 import { readProfile, readTraining, Recording, SavedProfile, type Profile, type Summary } from "./profile";
 import { candidatesIn } from "./proposals";
 import { settleIdle } from "./proven";

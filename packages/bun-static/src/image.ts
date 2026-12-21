@@ -131,6 +131,9 @@ export class Image {
   words(at: number, ...words: number[]) {
     words.forEach((word, n) => this.#view.setUint32(at - IMAGE + 4 * n, word, true));
   }
+  setByte(at: number, byte: number) {
+    this.#buffer[at - IMAGE] = byte;
+  }
 
   /** For `is_number` of tracing.h, of so many bytes. */
   kinds(size: number) {
@@ -293,6 +296,9 @@ export class Image {
   protected writeLast(at: number, value: string) {
     this.#last.push([at, value]);
   }
+  writeLastValues() {
+    for (const [at, value] of this.#last) this.write(at, "V", value);
+  }
   /** That includes those that are found meanwhile. */
   *#unwritten(): Generator<any> {
     const seldomRead: unknown[] = [];
@@ -322,7 +328,7 @@ export class Image {
       for (let n = 0; n < object.length; n++)
         this.write(data + n * size, rep, Object.hasOwn(object, n) ? object[n] : HOLE);
     }
-    for (const [at, value] of this.#last) this.write(at, "V", value);
+    this.writeLastValues();
     // Apart from the objects, so that large tables do not spread those over more pages.
     for (const view of views.sort((a, b) => +(a.byteLength > 1024) - +(b.byteLength > 1024)))
       this.words(this.address(view) + 4, view.length, this.dataOf(view));

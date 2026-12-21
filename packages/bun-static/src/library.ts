@@ -65,6 +65,10 @@ export const mayEvaluate = (text: ProgramText) =>
     /Function(?<=([^=!]=|[?:(,]|\|\||=>|return|new) ?([a-z_$][\w$]*\.)?Function)(?<!\btype: Function)([,;)]| :|$|\((?!"return this"))/m,
   ) ||
   text.has(/\.constructor\b(?!\.)(?<=(\{\s*|\b(async|function)\b[^{}]{0,30}\{[^{}]{0,30})\}\)*\.constructor)/);
+/** The Unicode properties that a pattern can have which is made at run time. */
+export const propertiesIn = (text: ProgramText) => text.all(/\\[pP]\{([\w=]+)\}/g).slice(0, 64);
+/** A system library that has this needs runtime/open/hashes.js. */
+export const USES_HASHES = "$prelude.prototypeOfHashes(";
 const SPELLED = ownFile("../runtime/spelled");
 /**
  * The files of runtime/spelled that a program has use for. Each names a pattern to look for, and has a scope of its own.
@@ -90,8 +94,8 @@ export const giversOfBun = (text: ProgramText) =>
     /\bBun\.(?:(?:YAML|TOML|JSON[5CL])\.parse|(?:g(?:un)?zip|(?:in|de)flate|zstd(?:C|Dec)ompress)Sync|readableStreamTo(?:JSON|Bytes|ArrayBuffer))\b/g,
   );
 /** See static_tier/messages.h. */
-export const postsMessages = (text: ProgramText, hasSystem?: boolean) =>
-  !!hasSystem && text.own.has(/\b(Worker|BroadcastChannel)\b|"(node:)?v8"|"bun:jsc"/);
+export const postsMessages = (text: ProgramText) =>
+  text.hasSystem && text.own.has(/\b(Worker|BroadcastChannel)\b|"(node:)?v8"|"bun:jsc"/);
 /** See static_tier/gifts.h. */
 export const takesGifts = (text: ProgramText) =>
   text.has(/"bun:sqlite"|\bcreate(C|Dec)ipheriv\b|\bexec(File)?Sync\b/) ||

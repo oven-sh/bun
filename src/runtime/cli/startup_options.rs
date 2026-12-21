@@ -239,6 +239,31 @@ pub(crate) fn walk_option_words<'w>(words: &'w [&'w [u8]]) -> Vec<WrittenOption<
     options
 }
 
+/// Whether the word after `word` is its value, as in `--conditions x` and `-r x`.
+pub(crate) fn takes_the_next_word(word: &[u8]) -> bool {
+    // `AUTO_PARAMS` would retain the help texts in a trimmed executable.
+    let params = AUTO_TABLE.params();
+    let needs_value = |param: &clap::Param<usize>| {
+        matches!(param.takes_value, clap::Values::One | clap::Values::Many)
+    };
+    let alias = NODE_SHORT_ALIASES.iter().find(|(from, _)| *from == word);
+    match alias.map_or(word, |(_, to)| to) {
+        [b'-', b'-', long @ ..] => params
+            .iter()
+            .any(|param| needs_value(param) && param.names.matches_long(long)),
+        // Letters chain. One that takes a value takes the rest of its word, if there is any.
+        [b'-', flags @ .., last] => {
+            let of_letter = |letter: &u8| params.iter().find(|it| it.names.short == Some(*letter));
+            let chains = |it: &clap::Param<usize>| it.takes_value == clap::Values::None;
+            flags
+                .iter()
+                .all(|letter| of_letter(letter).is_some_and(chains))
+                && of_letter(last).is_some_and(needs_value)
+        }
+        _ => false,
+    }
+}
+
 fn label_of(index: usize) -> Vec<u8> {
     let names = &AUTO_TABLE.params()[index].names;
     match (names.long, names.short) {

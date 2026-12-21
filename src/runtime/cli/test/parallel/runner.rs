@@ -371,9 +371,10 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    let dns_result_order = bun_dns::Order::from_u8(args.dns_result_order);
     argv.option(
         "--dns-result-order",
-        Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
+        (dns_result_order != bun_dns::Order::Verbatim).then(|| <&str>::from(dns_result_order)),
     );
     opts.flags_for_workers
         .iter()

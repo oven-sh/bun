@@ -152,6 +152,8 @@ pub mod api {
         pub allow_ffi_cc: Option<bool>,
         /// from `--unhandled-rejections`; default is `Bun`.
         pub unhandled_rejections: Option<UnhandledRejections>,
+        /// from `--dns-result-order`: `bun_dns::Order` as its `u8`, which this crate cannot name.
+        pub dns_result_order: u8,
         /// from `--console-depth` or `console.depth` in bunfig.toml.
         pub console_depth: Option<u16>,
         /// from `--silent` or `run.silent` in bunfig.toml.

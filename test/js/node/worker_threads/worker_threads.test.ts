@@ -418,6 +418,109 @@ test("node:net autoSelectFamily defaults are per thread", async () => {
   expect(exitCode).toBe(0);
 });
 
+test("--dns-result-order: a Worker starts from the order of its parent, or from its own execArgv", async () => {
+  using dir = tempDir("worker-dns-result-order", { "pre.js": "" });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--dns-result-order=ipv4first",
+      "-e",
+      `
+      const dns = require("node:dns");
+      const { once } = require("node:events");
+      const { Worker: NodeWorker } = require("node:worker_threads");
+      const order = 'require("node:dns").getDefaultResultOrder()';
+      const post = code => "Promise.resolve(" + code + ').then(value => require("node:worker_threads").parentPort.postMessage(value))';
+      async function inWorker(options, code = order) {
+        const worker = new NodeWorker(post(code), { eval: true, ...options });
+        return (await once(worker, "message"))[0];
+      }
+      async function inWebWorker() {
+        const url = URL.createObjectURL(new Blob(["postMessage(" + order + ")"]));
+        const worker = new Worker(url);
+        const { data } = await new Promise(resolve => (worker.onmessage = resolve));
+        worker.terminate();
+        return data;
+      }
+      async function refused(execArgv) {
+        try {
+          new NodeWorker(post(order), { eval: true, execArgv });
+        } catch (error) {
+          return [error.code, error.message];
+        }
+      }
+      async function eventsOf(execArgv) {
+        const worker = new NodeWorker(post(order), { eval: true, execArgv });
+        const events = [];
+        for (const name of ["online", "message", "error"]) worker.on(name, () => events.push(name));
+        const [exitCode] = await once(worker, "exit");
+        return { events, exitCode };
+      }
+      const dlopen = '(() => { try { process.dlopen({ exports: {} }, "/no/such.node"); } catch (error) { return error.code; } })()';
+      const set = to => 'require("node:dns").setDefaultResultOrder("' + to + '")';
+      const nested = "new Promise(resolve => new (require('node:worker_threads').Worker)(" + JSON.stringify(post(order)) + ", { eval: true }).on('message', resolve))";
+      (async () => {
+        const rows = {
+          main: dns.getDefaultResultOrder(),
+          inherited: await inWorker(),
+          inheritedByWebWorker: await inWebWorker(),
+          emptyList: await inWorker({ execArgv: [] }),
+          ownValue: await inWorker({ execArgv: ["--dns-result-order=ipv6first"] }),
+          ownValueInTheNextWord: await inWorker({ execArgv: ["--dns-result-order", "ipv6first"] }),
+          lastOneCounts: await inWorker({ execArgv: ["--dns-result-order=bogus", "--dns-result-order=6"] }),
+          listOfTheProcess: await inWorker({ execArgv: process.execArgv }),
+          afterAnOptionWithAValue: await inWorker({ execArgv: ["--conditions", "x", "--dns-result-order=ipv6first"] }),
+          afterAShortOptionWithAValue: await inWorker({ execArgv: ["-r", "./pre.js", "--dns-result-order=ipv6first"] }),
+          noAddonsAfterAnOptionWithAValue: await inWorker({ execArgv: ["--conditions", "x", "--no-addons"] }, dlopen),
+          setterInWorker: await inWorker({}, "(" + set("ipv6first") + ", " + order + ")"),
+          mainAfterSetterInWorker: dns.getDefaultResultOrder(),
+          workerOfWorkerThatSetVerbatim: await inWorker(
+            { execArgv: ["--dns-result-order=ipv6first"] },
+            "(" + set("verbatim") + ", " + nested + ")",
+          ),
+          noValue: await refused(["--dns-result-order"]),
+          emptyValue: await refused(["--dns-result-order="]),
+          optionForAValue: await refused(["--dns-result-order", "--no-addons"]),
+          noOrder: await eventsOf(["--dns-result-order=bogus"]),
+        };
+        dns.setDefaultResultOrder("ipv6first");
+        rows.afterSetterOnMain = await inWorker();
+        console.log(JSON.stringify(rows));
+      })();
+      `,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const invalid = "Initiated Worker with invalid execArgv flags: --dns-result-order";
+  expect(JSON.parse(stdout)).toEqual({
+    main: "ipv4first",
+    inherited: "ipv4first",
+    inheritedByWebWorker: "ipv4first",
+    emptyList: "verbatim",
+    ownValue: "ipv6first",
+    ownValueInTheNextWord: "ipv6first",
+    lastOneCounts: "ipv6first",
+    listOfTheProcess: "ipv4first",
+    afterAnOptionWithAValue: "ipv6first",
+    afterAShortOptionWithAValue: "ipv6first",
+    noAddonsAfterAnOptionWithAValue: "ERR_DLOPEN_DISABLED",
+    setterInWorker: "ipv6first",
+    mainAfterSetterInWorker: "ipv4first",
+    workerOfWorkerThatSetVerbatim: "ipv6first",
+    noValue: ["ERR_WORKER_INVALID_EXEC_ARGV", invalid + " requires an argument"],
+    emptyValue: ["ERR_WORKER_INVALID_EXEC_ARGV", invalid + "= requires an argument"],
+    optionForAValue: ["ERR_WORKER_INVALID_EXEC_ARGV", invalid + " requires an argument"],
+    noOrder: { events: [], exitCode: 1 },
+    afterSetterOnMain: "ipv4first",
+  });
+  expect(stderr).toBe('error: Invalid --dns-result-order: "bogus". Must be "verbatim", "ipv4first" or "ipv6first"\n');
+  expect(exitCode).toBe(0);
+});
+
 test("eval does not leak source code", async () => {
   const proc = Bun.spawn({
     cmd: [bunExe(), "eval-source-leak-fixture.js"],

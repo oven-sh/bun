@@ -570,7 +570,7 @@ pub fn address_to_string(address: &Address) -> BunString {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[repr(u8)]
-#[derive(Copy, Clone, Default, Eq, PartialEq, strum::IntoStaticStr)]
+#[derive(Copy, Clone, Default, Eq, PartialEq, strum::IntoStaticStr, strum::FromRepr)]
 pub enum Order {
     #[strum(serialize = "verbatim")]
     #[default]
@@ -599,21 +599,27 @@ impl Order {
 
     pub fn from_string_or_die(order: &[u8]) -> Order {
         Self::from_string(order).unwrap_or_else(|| {
-            bun_core::pretty_errorln!(
-                "<r><red>error<r><d>:<r> Invalid --dns-result-order: {}. Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
-                bun_core::fmt::quote(order)
-            );
+            Self::print_invalid(order);
             bun_core::Global::exit(1)
         })
     }
 
+    /// Says on stderr that `order` is no value of `--dns-result-order`.
+    pub fn print_invalid(order: &[u8]) {
+        bun_core::pretty_errorln!(
+            "<r><red>error<r><d>:<r> Invalid --dns-result-order: {}. Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
+            bun_core::fmt::quote(order)
+        );
+    }
+
+    /// The order that was stored as its `u8`.
+    pub fn from_u8(order: u8) -> Order {
+        Self::from_repr(order).unwrap_or_default()
+    }
+
     /// The address family `fetch()` and `Bun.connect()` dial first. Process-wide, like the DNS cache they share, and set only by the CLI flag and the main thread.
     pub fn for_connect() -> Order {
-        match CONNECT_ORDER.load(Ordering::SeqCst) {
-            4 => Order::Ipv4first,
-            6 => Order::Ipv6first,
-            _ => Order::Verbatim,
-        }
+        Self::from_u8(CONNECT_ORDER.load(Ordering::SeqCst))
     }
 
     pub fn set_for_connect(order: Order) {

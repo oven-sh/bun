@@ -128,6 +128,8 @@ pub struct WebWorker {
     unresolved_specifier: Box<[u8]>,
     /// The specifier is a `data:` or `blob:` URL, or a file on disk, that the build has not seen: the Worker runs it and nothing of the compiled program.
     runs_apart_from_compiled_program: bool,
+    /// `--dns-result-order` in `execArgv` names no order. Node's Worker finds that when it starts: it runs nothing and exits with 1.
+    has_invalid_dns_result_order: bool,
     preloads: Vec<Box<[u8]>>,
 
     // ---- Cross-thread ----------------------------------------------------------
@@ -374,6 +376,7 @@ impl WebWorker {
         let mut transform_options = parent.transpiler.transform_options().clone();
         // A compiled program that found no `.env` file at start doesn't load one later.
         transform_options.disable_default_env_files = parent.transpiler.skips_env_files();
+        let mut has_invalid_dns_result_order = false;
         if let Some(exec_argv) = &plan.options.exec_argv {
             let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
@@ -384,6 +387,11 @@ impl WebWorker {
                 transform_options.allow_addons = Some(parent_allows_addons && flags.allow_addons);
                 let parent_allows_ffi_cc = transform_options.allow_ffi_cc.unwrap_or(true);
                 transform_options.allow_ffi_cc = Some(parent_allows_ffi_cc && flags.allow_ffi_cc);
+                // A list of its own takes the place of the order that the Worker would inherit.
+                match flags.dns_result_order {
+                    Some(order) => transform_options.dns_result_order = order,
+                    None => has_invalid_dns_result_order = true,
+                }
             }
         }
         // The worker's `process.env` starts as a copy of the parent's now (as in
@@ -415,6 +423,7 @@ impl WebWorker {
             options: plan.options,
             unresolved_specifier: spec_slice.slice().to_vec().into_boxed_slice(),
             runs_apart_from_compiled_program,
+            has_invalid_dns_result_order,
             preloads,
             mailbox: plan.mailbox,
             // The thread is something of this VM's on another thread for as long as
@@ -712,6 +721,10 @@ impl WebWorker {
         if self.has_requested_terminate() {
             self.shutdown();
             return 0;
+        }
+        if self.has_invalid_dns_result_order {
+            self.shutdown();
+            return 1;
         }
         if let Err(err) = bun_uws::Loop::try_get() {
             self.mailbox.report(ErrorReport::InitFailed(err.into()));

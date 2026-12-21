@@ -1280,23 +1280,32 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 fn parse_worker_exec_argv_flags(
     exec_argv: &[bun_core::SharedString],
 ) -> Option<WorkerExecArgvFlags> {
+    use crate::cli::startup_options;
+    use bun_dns::Order;
+
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
         allow_ffi_cc: true,
+        dns_result_order: Some(Order::Verbatim as u8),
         invalid: None,
     };
-    if crate::cli::startup_options::may_refuse_options() {
+    if startup_options::may_refuse_options() {
         let words = exec_argv.iter().map(|arg| arg.to_owned_slice_z());
         let words: Vec<_> = words.collect();
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
-        crate::cli::startup_options::warn_of_ignored_options(&words);
+        startup_options::warn_of_ignored_options(&words);
     }
-    for arg in exec_argv {
-        let owned = arg.to_owned_slice_z();
+    let is_option = |word: &bun_core::ZBox| word.as_bytes().first() == Some(&b'-');
+    // An option is never taken for a value, so that `--no-addons` restricts the Worker wherever it stands.
+    let is_value = |word: &bun_core::ZBox| !is_option(word);
+    // The value of the last `--dns-result-order`: that one counts.
+    let mut dns_result_order: Option<bun_core::ZBox> = None;
+    let mut words = exec_argv
+        .iter()
+        .map(|arg| arg.to_owned_slice_z())
+        .peekable();
+    while let Some(owned) = words.next_if(is_option) {
         let bytes = owned.as_bytes();
-        if bytes.first() != Some(&b'-') {
-            break;
-        }
         if bytes == b"--" {
             break;
         }
@@ -1309,9 +1318,38 @@ fn parse_worker_exec_argv_flags(
             Some([] | [b'=', ..])
         ) {
             flags.invalid.get_or_insert(owned);
+        } else if let Some(value) = bytes.strip_prefix(b"--dns-result-order=".as_slice()) {
+            if value.is_empty() {
+                flags
+                    .invalid
+                    .get_or_insert_with(|| requires_an_argument(bytes));
+            } else {
+                dns_result_order = Some(bun_core::ZBox::from_bytes(value));
+            }
+        } else if bytes == b"--dns-result-order" {
+            dns_result_order = words.next_if(is_value);
+            if dns_result_order.is_none() {
+                flags
+                    .invalid
+                    .get_or_insert_with(|| requires_an_argument(bytes));
+            }
+        } else if startup_options::takes_the_next_word(bytes) {
+            let _ = words.next_if(is_value);
+        }
+    }
+    if let Some(value) = dns_result_order {
+        flags.dns_result_order = Order::from_string(value.as_bytes()).map(|order| order as u8);
+        if flags.dns_result_order.is_none() && flags.invalid.is_none() {
+            Order::print_invalid(value.as_bytes());
+            bun_core::Output::flush();
         }
     }
     Some(flags)
+}
+
+/// Node's words for an option of a Worker's `execArgv` that has no value.
+fn requires_an_argument(option: &[u8]) -> bun_core::ZBox {
+    bun_core::ZBox::from_bytes(&[option, b" requires an argument"].concat())
 }
 
 /// Drops the owners of polls, which are slots of `RareData`: it is freed before the runtime state.

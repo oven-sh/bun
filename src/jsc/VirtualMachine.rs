@@ -253,9 +253,6 @@ pub struct VirtualMachine {
     pub standalone_module_graph: Option<&'static bun_standalone_graph::Graph>,
     pub finds_entry_points_by_path: bool,
     pub smol: bool,
-    // LAYERING: real type is `bun_runtime::dns_jsc::Order` (forward
-    // dep); stored as its `u8` repr.
-    pub dns_result_order: Cell<u8>,
     pub cpu_profiler_config: Cell<Option<crate::bun_cpu_profiler::CPUProfilerConfig>>,
     pub heap_profiler_config: Cell<Option<crate::bun_heap_profiler::HeapProfilerConfig>>,
     /// Set by `BUN_JSC_samplingProfilerPath` or `bun:jsc`'s `startSamplingProfiler()`.
@@ -2435,8 +2432,9 @@ pub struct WorkerExecArgvFlags {
     pub allow_addons: bool,
     /// `!--no-ffi-cc`
     pub allow_ffi_cc: bool,
-    /// A process-wide flag, which cannot be passed to a Worker
-    /// (`ERR_WORKER_INVALID_EXEC_ARGV`): `--disallow-code-generation-from-strings`.
+    /// The last `--dns-result-order`, as `TransformOptions` has it. `None` if it names no order: the hook has said so, and the Worker exits with 1 before it runs.
+    pub dns_result_order: Option<u8>,
+    /// What `ERR_WORKER_INVALID_EXEC_ARGV` names: a process-wide flag (`--disallow-code-generation-from-strings`), or an option that lacks its value.
     pub invalid: Option<bun_core::ZBox>,
 }
 
@@ -2835,7 +2833,6 @@ impl VirtualMachine {
                     .is_some_and(|program| !program.entry_points.is_empty())
             }),
             smol: opts.smol,
-            dns_result_order: Cell::new(0),
             cpu_profiler_config: Cell::new(None),
             heap_profiler_config: Cell::new(None),
             sampling_profiler_directory: Cell::new(None),
@@ -3450,9 +3447,6 @@ pub struct Options {
     // outlives the VM, so the inner lifetime is erased to `'static`.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
     pub smol: bool,
-    // LAYERING: real type is `bun_runtime::dns_jsc::Order` (forward
-    // dep); stored as its `u8` repr.
-    pub dns_result_order: u8,
     /// `--print` needs the result from evaluating the main module.
     pub eval: bool,
     // Note: debugger

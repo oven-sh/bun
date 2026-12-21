@@ -13,7 +13,7 @@
 import { dns } from "bun";
 import { dnsIsAllLoopbackOfOneFamily, dnsIsLocalhostName } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isIPv6, isLinux, isMusl, libcPathForDlopen } from "harness";
+import { bunEnv, bunExe, isIPv6, isLinux, isMusl, libcPathForDlopen, tempDir } from "harness";
 import { reservedPort } from "../../../_util/reserved-port";
 
 // The DNS cache is process-global and a failed connect evicts its entry, so
@@ -943,6 +943,83 @@ describe.concurrent("dns result order applies to fetch() and Bun.connect()", () 
       out: { inWorker: "ipv4first", onMain: "verbatim", before: 1, after: 1, order: [6, 4, 6, 4] },
       stderr: "",
       exitCode: 0,
+    });
+  });
+
+  test("--dns-result-order in a Worker's execArgv only changes that Worker's dns.lookup() default", async () => {
+    const { out, stderr, exitCode } = await run(/* js */ `
+      const { once } = require("node:events");
+      const { Worker } = require("node:worker_threads");
+      dnsCacheSeed("cached.test", ["::1", "127.0.0.1"]);
+      const before = Bun.dns.getCacheStats().size;
+      const worker = new Worker(
+        'require("node:worker_threads").parentPort.postMessage(require("node:dns").getDefaultResultOrder())',
+        { eval: true, execArgv: ["--dns-result-order=ipv4first"] },
+      );
+      const [inWorker] = await once(worker, "message");
+      await worker.terminate();
+      const after = Bun.dns.getCacheStats().size;
+      const order = dnsCacheSeed("order.test", ["::1", "::1", "127.0.0.1", "127.0.0.1"]);
+      console.log(JSON.stringify({ inWorker, onMain: require("node:dns").getDefaultResultOrder(), before, after, order }));
+    `);
+    expect({ out, stderr, exitCode }).toEqual({
+      out: { inWorker: "ipv4first", onMain: "verbatim", before: 1, after: 1, order: [6, 4, 6, 4] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a macro starts from the system's order, whatever --dns-result-order says", async () => {
+    using dir = tempDir("dns-result-order-macro", {
+      "macro.ts": `
+        import { getDefaultResultOrder } from "node:dns";
+        export const order = () => getDefaultResultOrder();
+      `,
+      "main.ts": `
+        import { getDefaultResultOrder } from "node:dns";
+        import { order } from "./macro.ts" with { type: "macro" };
+        console.log(JSON.stringify({ inMacro: order(), onMain: getDefaultResultOrder() }));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--dns-result-order=ipv4first", "main.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // A debug build also prints "[macro] call <name>" to stdout.
+    const lines = stdout.split("\n").filter(line => line && !line.startsWith("[macro]"));
+    expect({ lines, stderr, exitCode }).toEqual({
+      lines: [JSON.stringify({ inMacro: "verbatim", onMain: "ipv4first" })],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["bun test", ["test", "--dns-result-order=nonsense", "./order.test.ts"]],
+    ["bun run <script>", ["run", "--dns-result-order=nonsense", "hello"]],
+    ["bun <file>", ["--dns-result-order=nonsense", "./hello.ts"]],
+  ])("%s refuses a --dns-result-order that names no order", async (_, args) => {
+    using dir = tempDir("dns-result-order-nonsense", {
+      "package.json": JSON.stringify({ scripts: { hello: "bun ./hello.ts" } }),
+      "hello.ts": `console.log("ran");`,
+      "order.test.ts": `import { test } from "bun:test"; test("runs", () => console.log("ran"));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "",
+      stderr: 'error: Invalid --dns-result-order: "nonsense". Must be "verbatim", "ipv4first" or "ipv6first"\n',
+      exitCode: 1,
     });
   });
 });

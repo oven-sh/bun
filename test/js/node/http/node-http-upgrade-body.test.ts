@@ -5,7 +5,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
-import { duplexPair, type Duplex } from "node:stream";
+import { duplexPair, PassThrough, type Duplex } from "node:stream";
 import tls from "node:tls";
 import { promisify } from "node:util";
 
@@ -316,8 +316,11 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
   const upgrade = (framing: string) =>
     `POST /up HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: x\r\n${framing}\r\n\r\n`;
 
-  async function open(onRequest?: http.RequestListener) {
-    const server = scheme === "https" ? https.createServer(tlsCert, onRequest) : http.createServer(onRequest);
+  async function open(onRequest?: http.RequestListener, options: http.ServerOptions = {}) {
+    const server =
+      scheme === "https"
+        ? https.createServer({ ...tlsCert, ...options }, onRequest)
+        : http.createServer(options, onRequest);
     await once(server.listen(0, "127.0.0.1"), "listening");
     const to = { port: (server.address() as net.AddressInfo).port, host: "127.0.0.1" };
     const client = scheme === "https" ? tls.connect({ ...to, ca: tlsCert.cert }) : net.connect(to);
@@ -379,15 +382,53 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
   });
 
   // Not concurrent: an uncaught 'error' fails the test that is running.
-  test("a malformed chunk closes the connection, with no listener for 'error'", async () => {
+  test.each([
+    ["no listener for 'error'", () => {}],
+    ["a pipe into the stream", (stream: Duplex) => new PassThrough().pipe(stream)],
+  ])("a malformed chunk closes the connection, with %s", async (_what, use) => {
     using connection = await open();
     const { server, client } = connection;
     client.write(upgrade("Transfer-Encoding: chunked"));
     const [, stream] = await once(server, "upgrade");
+    use(stream);
     const closed = new Promise(resolve => stream.once("close", resolve));
     client.resume().write("zz\r\n");
     await Promise.all([closed, connection.closed]);
     expect(stream.errored.code).toBe("HPE_INVALID_CHUNK_SIZE");
+  });
+
+  test("requestTimeout closes the connection before the body has ended", async () => {
+    using connection = await open(undefined, { connectionsCheckingInterval: 10 });
+    const { server, client } = connection;
+    client.write(upgrade("Content-Length: 4") + "BO");
+    const [, stream] = await once(server, "upgrade");
+    const closed = new Promise(resolve => stream.once("close", resolve));
+    server.requestTimeout = server.headersTimeout = 1;
+    client.resume();
+    await Promise.all([closed, connection.closed]);
+    expect(stream.errored.code).toBe("ERR_HTTP_REQUEST_TIMEOUT");
+  });
+
+  test.concurrent("closeAllConnections() closes the connection only before the body has ended", async () => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.write(upgrade("Content-Length: 4") + "BO");
+    const [, stream] = await once(server, "upgrade");
+    const closed = new Promise(resolve => stream.once("close", resolve));
+    server.closeAllConnections();
+    client.resume();
+    await Promise.all([closed, connection.closed]);
+
+    using other = await open();
+    other.client.write(upgrade("Content-Length: 4") + "BO");
+    const [req, tunnel] = await once(other.server, "upgrade");
+    other.client.write("DY");
+    await once(req.resume(), "end");
+    other.server.closeAllConnections();
+    other.read();
+    tunnel.end("<end>");
+    await other.closed;
+    expect(other.marks()).toEqual(["<end>"]);
   });
 
   test.concurrent("a listener that leaves `for await` while the body is held back gets what follows it", async () => {

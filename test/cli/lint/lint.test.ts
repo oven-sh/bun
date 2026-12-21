@@ -11753,9 +11753,11 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       expect(exitCode).toBe(1);
     });
 
-    // It takes all the stack that there is, a quarter of a gigabyte, so nothing runs beside it.
+    // It takes all the stack that the type checker may use, 1 GB, so nothing runs beside it. On x64 a level takes 260 bytes of that in a hardened build and
+    // about 2,000 in any other release build. A debug or ASAN build runs out at the smaller depth.
     test.serial("--type-check fails a file in which the type checker ran out of stack", async () => {
-      const nested = Buffer.alloc(2_000_000, "[]").toString();
+      const depth = isDebug || isASAN ? 1_000_000 : 12_000_000;
+      const nested = Buffer.alloc(2 * depth, "[]").toString();
       const project = { ...unchecked, "a.ts": `export type A = number${nested};\nexport const wrong: string = 1;\n` };
       const { raw, exitCode } = await lint(project, ["--type-aware", "--type-check", "-f", "unix", "a.ts"]);
       expect(raw).toContain("a.ts:1:1: The type checker ran out of stack. Type errors in this file may be missing.");

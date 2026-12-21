@@ -60,6 +60,10 @@ const withResolveJsonModule = JSON.stringify({
 // `"".repeat` is slow in debug builds of JavaScriptCore.
 const repeat = (text: string, count: number) => Buffer.alloc(text.length * count, text).toString();
 
+// How deep an array type is nested to run the type checker out of stack. It may use 1 GB, and on x64 a level takes 260 bytes of that in a hardened build and about
+// 2,000 in any other release build. A debug or ASAN build runs out at the smaller depth.
+const depthBeyondStack = isDebug || isASAN ? 1_000_000 : 12_000_000;
+
 function project(files: Record<string, string>) {
   return tempDir("bun-check", {
     "tsconfig.json": tsconfig,
@@ -4383,14 +4387,13 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
 
     // One project checks the shared global file while the others wait for the result. There is no result to share here.
     // The last round has the stack for the first, in a release build without sanitizers. Nothing has it for the second.
-    for (const [depth, reports] of [
-      [100_000, 0],
-      [1_000_000, 5],
-    ]) {
+    for (const [depth, names, reports] of [
+      [100_000, ["a", "b", "c", "d", "e"], 0],
+      [depthBeyondStack, ["a", "b"], 2],
+    ] as const) {
       test.skipIf(reports === 0 && (isDebug || isASAN))(
-        `an array type nested ${depth} deep in a global file: ${reports} of five projects run out of stack`,
+        `an array type nested ${depth} deep in a global file: ${reports} of ${names.length} projects run out of stack`,
         async () => {
-          const names = ["a", "b", "c", "d", "e"];
           const files: Record<string, string> = {
             "tsconfig.json": JSON.stringify({ files: [], references: names.map(name => ({ path: `./${name}` })) }),
             "shared/deep.d.ts": `type Deep = number${repeat("[]", depth)};\ndeclare const one: 1;\n`,
@@ -9276,9 +9279,9 @@ const wrong: number = "";
       expect(exitCode).toBe(1);
     });
 
-    test("reports running out of stack, and the file's other error, for an array type nested 1,000,000 deep", async () => {
+    test("reports running out of stack, and the file's other error, for an array type nested too deep", async () => {
       using dir = project({
-        "a.ts": `export type T = number${repeat("[]", 1_000_000)};\nexport const wrong: number = "";\n`,
+        "a.ts": `export type T = number${repeat("[]", depthBeyondStack)};\nexport const wrong: number = "";\n`,
       });
       const { stdout, stderr, exitCode } = await check(dir);
       expect(stdout).toBe(`a.ts(2,14): error TS2322: Type 'string' is not assignable to type 'number'.`);

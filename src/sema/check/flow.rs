@@ -10327,15 +10327,17 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.is_resolving_array_mutation && self.has_added_before(file, expr);
             // In a loop, the check of `a.push(x)` asks for `a` first, and the walk of `a` gets back to `x`.
             let depth = self.flow_type_cache.depth;
-            let is_added_first = depth != usize::MAX
+            let is_added_first = !is_resolved
+                && depth != usize::MAX
                 && self.is_flow_loop_visible(depth)
-                && adds_only_variables(self.hir(file), expr);
+                && (adds_only_variables(self.hir(file), expr)
+                    || self.adds_only_other_names(file, expr));
             if !is_resolved && !is_added_first {
                 self.resolve_array_mutation(file, expr);
             }
             let before = self.type_arguments_from_any;
             let ty = self.add_mutation(file, ty, expr, unmade, delays_union);
-            if !is_resolved && is_added_first {
+            if is_added_first {
                 self.resolve_array_mutation(file, expr);
             }
             if self.type_arguments_from_any != before {
@@ -10344,6 +10346,51 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         }
         self.add_mutation(file, ty, expr, unmade, delays_union)
+    }
+
+    /// True if the values that the array mutation `expr` adds name neither the array nor a function around it. One that does
+    /// may ask for the array again, so it's resolved first. The key in `{ [rows.length]: value }` doesn't count.
+    #[cold]
+    #[inline(never)]
+    fn adds_only_other_names(&self, file: FileId, expr: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let array = Self::array_of_mutation(hir, expr).map(|array| hir[array].kind);
+        let Some(ExprKind::Ident(array)) = array else {
+            return false;
+        };
+        let mut names: SmallVec<[Atom; 4]> = smallvec![array];
+        let mut function = self.enclosing_fn_of_expr(file, expr);
+        while let Some(f) = function {
+            names.extend(self.atom_of_function_name(file, f));
+            function = bound.fns[f.idx()].enclosing.some();
+        }
+        let mut pending: SmallVec<[Node; 8]> = match hir[expr].kind {
+            ExprKind::Call(c) => hir.ids(hir[c].args).map(|arg| hir.node(arg)).collect(),
+            ExprKind::Assign { value, .. } => smallvec![hir.node(value)],
+            _ => return false,
+        };
+        let name_of = |e: ExprId| match hir[e].kind {
+            ExprKind::Ident(name) | ExprKind::Dot { name, .. } => Some(name),
+            _ => None,
+        };
+        while let Some(at) = pending.pop() {
+            let name = match hir.data(at) {
+                NodeData::Expr(e) => name_of(e),
+                NodeData::Prop(p) if hir[p].kind == PropKind::Shorthand => name_of(hir[p].value),
+                _ => None,
+            };
+            if name.is_some_and(|name| names.contains(&name)) {
+                return false;
+            }
+            let is_property = matches!(hir.data(at), NodeData::Prop(_));
+            hir.for_each_child(at, &mut |child| {
+                if !(is_property && matches!(hir.data(child), NodeData::Part(Part::Name, _))) {
+                    pending.push(child);
+                }
+                false
+            });
+        }
+        true
     }
 
     #[cold]

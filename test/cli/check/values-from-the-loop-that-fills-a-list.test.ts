@@ -50,6 +50,30 @@ const bodies = {
     "const marks = []; let mark = null; for (const name of names) { marks.push(mark ?? name); mark = marks.length; } return marks;",
     "(string | number)[]",
   ],
+  "an object with the value and a call, then the length": [
+    "const rows = []; let before = null; for (const name of names) { rows.push({ id: name.trim(), before }); before = rows.length; } return rows;",
+    "{ id: string; before: number | null }[]",
+  ],
+  "an object with the value and a property, then the length": [
+    "const rows = []; let before = null; for (const name of names) { rows.push({ size: name.length, before }); before = rows.length; } return rows;",
+    "{ size: number; before: number | null }[]",
+  ],
+  "an object with the value and a function, then the length": [
+    "const rows = []; let before = null; for (const name of names) { rows.push({ run: () => name, before }); before = rows.length; } return rows;",
+    "{ run: () => string; before: number | null }[]",
+  ],
+  "a call and the value, then the length": [
+    "const rows = []; let before = null; for (const name of names) { rows.push(name.trim(), before); before = rows.length; } return rows;",
+    "(string | number | null)[]",
+  ],
+  "a key made of the length, then the length": [
+    "const rows = []; let before = null; for (const name of names) { rows.push({ [rows.length]: before }); before = rows.length; } return rows;",
+    "{ [x: number]: number | null }[]",
+  ],
+  "a key made of the length, the value and a call, then the length": [
+    "const rows = []; let before = null; for (const name of names) { rows.push({ [rows.length]: 1, id: name.trim(), before }); before = rows.length; } return rows;",
+    "{ [x: number]: number; id: string; before: number | null }[]",
+  ],
   "two arguments, then a method of the list": [
     "const parts = []; let joined = null; for (const name of names) { parts.push(name, joined); joined = parts.join(); } return parts;",
     "(string | null)[]",

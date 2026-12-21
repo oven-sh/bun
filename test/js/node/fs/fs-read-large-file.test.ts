@@ -72,6 +72,9 @@ function startsAProcess() {
 }
 const digest = bytes => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 await promises.readFile(import.meta.path);
+// A collection starts the collector's helper threads when it has work for them, and a collection of the buffer of a
+// large file has. An array of 200,000 objects is work for every helper.
+const wide = Array.from({ length: 200000 }, (_, i) => ({ i }));
 Bun.gc(true);
 console.log(
   JSON.stringify({

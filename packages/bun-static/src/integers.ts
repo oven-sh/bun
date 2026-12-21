@@ -105,12 +105,12 @@ function isNotBefore(index: Instr, other: Instr): boolean {
   const v = original(index);
   return isSamePlace(v, other) || (v.op === "binary" && v.x === "+" && isNotBefore(v.args[0], other));
 }
-/** Whether both are read from the same variable by the same path. */
-function isSamePlace(first: Instr, second: Instr): boolean {
+/** Whether both are read from the same variable by the same short path. Operands are shared, so each step may double the work. */
+function isSamePlace(first: Instr, second: Instr, depth = 0): boolean {
   const [a, b] = [original(first), original(second)];
   if (a === b) return true;
   const isAlike = a.op === b.op && (a.op === "get" || (/^(const|gget|load|binary)$/.test(a.op) && a.x === b.x));
-  return isAlike && a.args.every((v, n) => isSamePlace(v, b.args[n]));
+  return isAlike && depth < 10 && a.args.every((v, n) => isSamePlace(v, b.args[n], depth + 1));
 }
 
 /** The sums and products that nothing is done with but to index and to compare. */

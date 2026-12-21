@@ -121,6 +121,18 @@ withTier("an array of numbers has a string under another key", async () => {
   await compare(text, []);
 });
 
+withTier("two indices that are mixed in the same way do not stall the build", async () => {
+  const text = `
+    const list = [1, 2, 3, process.argv.length];
+    for (let i = 0; i < list[3]; i++) {
+      let x = i, y = i;
+      ${"x ^= x << 1, y ^= y << 1;".repeat(64)}
+      list[y & 1] = list[x & 1] + 1;
+    }
+    console.log(list.join());`;
+  await compare(text, []);
+});
+
 withTier("a loop gets a track unless it only follows links", async () => {
   const hasTrack = async (loop: string) => {
     const text = `const o = { n: process.argv.length, rows: [[1, 2], [3, 4]], next: null }; o.next = { ...o };

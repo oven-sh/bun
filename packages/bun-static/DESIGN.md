@@ -939,10 +939,7 @@ A recording notes for the shape of each finished literal or instance the types o
 - **The solver knows nothing of it.** What that proves of values still holds. What it proves of a slot is ignored if some guessed struct has that key at that position.
 - **Only a finished object is packed.** A literal is made so. An instance is copied after `new`, if the constructor does no more with `this` than to store, and no store can have run a setter.
 
-Without a profile, `--with packing` packs what the predictions take for the nodes of linked structures: objects that are made with a `null` which an object later replaces (`src/parts/forecast/nodes.ts`).
-It is off by default, since it costs a few percent of time, and up to three times as much in a loop that the predictions are wrong about.
-
-`BUN_STATIC_PACK_ALL=1` packs whatever the recording or the predictions have seen, and a higher number also lies about types.
+`BUN_STATIC_PACK_ALL=1` packs whatever the recording has seen, and a higher number also lies about types.
 
 ### Optimizing parts
 

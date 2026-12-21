@@ -102,19 +102,15 @@ export function forgetPredictions() {
   origins.clear();
 }
 
-function weigherOf(id: number) {
+/** For an instruction by its index, as in ir.ts. */
+export function predictionOf(id: number, index: number): Prediction | undefined {
   if (!reader) return;
-  return weighers.getOrInsertComputed(id, () => {
+  const weigher = weighers.getOrInsertComputed(id, () => {
     const found = reader!.function(id);
     return found && new Weigher(reader!, found, functionOf(id)!);
   });
+  return weigher?.predictionOf(index);
 }
-/** For an instruction by its index, as in ir.ts. */
-export const predictionOf = (id: number, index: number): Prediction | undefined => weigherOf(id)?.predictionOf(index);
-/** Those that the operands mostly have, or for a call its first arguments. */
-export const usualOriginsAt = (id: number, index: number) => weigherOf(id)?.usualOriginsAt(index) ?? [];
-/** The KINDS of the values of a literal, or of that of a store. */
-export const storedAt = (id: number, index: number) => weigherOf(id)?.storedAt(index);
 
 const ORIGIN_KINDS = new Map<Type, Origin["kind"]>([
   [Type.Literal, "literal"],

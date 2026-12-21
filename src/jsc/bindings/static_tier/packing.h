@@ -1,5 +1,5 @@
 // clang-format off
-// Structs that nobody has declared: the build guesses them, from a profile or from its predictions. See "Packing" in DESIGN.md. src/parts/packing.ts is the other side.
+// Structs that nobody has declared: the build guesses them from a profile. See "Packing" in DESIGN.md. src/parts/packing.ts is the other side.
 
 // What a recording notes about the objects that have had one shape from the start. It takes a row of the facts, and the types of the fields take more.
 // "detours" counts the fields that packing would make slower to get at. "peak" is the most that were alive at once.
@@ -78,10 +78,3 @@ static V part_pack(V o, V f, V declaration) {
   }
   return keep(o), to;
 }
-// Without a profile, the instances may turn out to die at once. So there are only as many copies as could have stayed, and a few more for other work.
-INLINE B may_copy(const Declaration& d) {
-  NO_ROOT u64 copies[64];
-  u64& count = copies[(d.header >> STRUCT_SHIFT) % std::size(copies)];
-  return count < (1 << 15) + (u64)state.used_pages * PAGE / 32 + (u64)state.allocated / 2048 && ++count;
-}
-static V part_pack_node(V o, V f, V declaration) { return may_copy(*(Declaration*)declaration) ? part_pack(o, f, declaration) : o; }

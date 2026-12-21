@@ -2,7 +2,7 @@
 
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
-use bun_ast::symbol::{Kind, follow_symbols};
+use bun_ast::symbol::{Kind, Use, follow_symbols};
 use bun_ast::{
     B, DeclaredSymbol, DeclaredSymbolList, E, Expr, ExprData, ExprNodeList, G, Loc, LocalKind,
     OpCode, Part, Range, Ref, S, Stmt, StmtData, Target,
@@ -12,6 +12,7 @@ use bun_core::strings;
 use bun_resolve_builtins::{Alias, Cfg};
 
 use crate::p::P;
+use crate::parser::UsedAs;
 use crate::parser::options::Format;
 
 impl<'a> P<'a, '_> {
@@ -421,6 +422,30 @@ impl<'a> P<'a, '_> {
         }
     }
 
+    /// An ES module stores `exports.foo` on its namespace object unless a top-level statement declares the export, so
+    /// the parts that name it need that object.
+    pub(crate) fn use_exports_for_undeclared_names(&mut self, parts: &mut [Part]) {
+        // A named use does not count as one of the object.
+        self.reads_any_own_export = self.passes_exports_as_this
+            || self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate > 0;
+        for export in self.commonjs_named_exports.values() {
+            if !export.needs_decl {
+                continue;
+            }
+            for part in parts.iter_mut() {
+                let Some(uses) = part.symbol_uses.get(&export.loc_ref.ref_) else {
+                    continue;
+                };
+                let count = uses.count_estimate();
+                (part.symbol_uses)
+                    .get_or_put_value(self.exports_ref, Use::default())
+                    .value_ptr
+                    .merge(Use::unscoped(count));
+                self.symbols[self.exports_ref.inner_index() as usize].use_count_estimate += count;
+            }
+        }
+    }
+
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
         // CommonJS that is written in TypeScript has "export" too, if only for its types.
@@ -476,6 +501,32 @@ impl<'a> P<'a, '_> {
             });
         let len = name.len() as i32;
         (!is_declared).then_some((name, Range { loc: root.loc, len }))
+    }
+
+    /// "exports.foo = ...", "exports[foo] = ..." and "module.exports.foo = ..."
+    pub(crate) fn note_store_on_exports_in_esm(&mut self, assign_target: Expr) {
+        if self.options.bundle
+            && !self.stores_on_exports_in_esm
+            && !self.is_control_flow_dead
+            && self.why_es_module().is_some()
+        {
+            let object = match assign_target.data {
+                ExprData::EDot(dot) => dot.target,
+                ExprData::EIndex(index) => index.target,
+                _ => return,
+            };
+            self.stores_on_exports_in_esm = self.root_of_exports(object).is_some();
+        }
+    }
+
+    pub(crate) fn note_use_of_exports_object(&mut self, used_as: UsedAs) {
+        self.exports_escape |= !self.is_control_flow_dead
+            && !used_as.is_object()
+            && used_as != UsedAs::ObjectKeysArgument;
+    }
+
+    pub(crate) fn may_store_on_exports(&self) -> bool {
+        self.stores_on_exports_in_esm || self.exports_escape
     }
 
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."

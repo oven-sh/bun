@@ -261,14 +261,15 @@ impl Checker<'_, '_> {
             return;
         }
         // `checkDeclarationInitializer`: if `getQuickTypeOfExpression` answers for the initializer from a signature,
-        // the name's type may differ from the widened type of the cached initializer.
+        // the name's type may differ from the widened type of the cached initializer. It may also differ if the
+        // initializer was checked twice (`Program::initializers_checked_twice`).
         let is_quick_type_of_signature = matches!(hir[decl.pat].kind, PatKind::Ident(_))
-            && matches!(
+            && (matches!(
                 hir[decl.init].kind,
                 ExprKind::Call(_) | ExprKind::New(_) | ExprKind::Await(_)
-            );
+            ) || self.is_initializer_checked_twice(file, decl.init));
         // FOR SPEED: without an annotation the variable's type is the widened type of the initializer, except in a
-        // `for`-`of`, where it's the element type, and in a `for`-`in`.
+        // `for`-`of`, where it's the element type, in a `for`-`in`, and for a name whose initializer was checked twice.
         if decl.ty.is_none()
             && !is_quick_type_of_signature
             && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } | StmtKind::ForIn { left, .. } if left == stmt))
@@ -314,7 +315,12 @@ impl Checker<'_, '_> {
     }
 
     /// Same as `check_variable_initializer`, for a parameter.
-    pub(super) fn check_parameter_initializer(&mut self, file: FileId, p: ParamId) {
+    pub(super) fn check_parameter_initializer(
+        &mut self,
+        file: FileId,
+        p: ParamId,
+        type_of_name: Option<TypeId>,
+    ) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let strict = self.p.files.options.strict_null_checks;
         let param = &hir[p];
@@ -336,7 +342,7 @@ impl Checker<'_, '_> {
         {
             return;
         }
-        let target = self.param_default_target(file, p);
+        let target = self.param_default_target(file, p, type_of_name);
         let at = (
             file,
             param.pos.min(hir[param.pat].pos),
@@ -388,7 +394,12 @@ impl Checker<'_, '_> {
     }
 
     /// Same as `check_variable_initializer`, for a class property.
-    pub(super) fn check_property_initializer(&mut self, file: FileId, m: MemberId) {
+    pub(super) fn check_property_initializer(
+        &mut self,
+        file: FileId,
+        m: MemberId,
+        type_of_name: Option<TypeId>,
+    ) {
         let hir = self.hir(file);
         let strict = self.p.files.options.strict_null_checks;
         let member = &hir[m];
@@ -432,6 +443,18 @@ impl Checker<'_, '_> {
             }
         }
         if member.ty.is_none() {
+            // FOR SPEED: as in `check_variable_initializer`, the type of the property is the widened type of the
+            // initializer unless `getQuickTypeOfExpression` answers for it from a signature.
+            if let Some(target) = type_of_name
+                && (matches!(
+                    hir[member.init].kind,
+                    ExprKind::Call(_) | ExprKind::New(_) | ExprKind::Await(_)
+                ) || self.is_initializer_checked_twice(file, member.init))
+                && self.is_value_declaration_of_member(file, m)
+            {
+                let at = (file, member.name_pos, self.end_of_member_name(file, m));
+                self.check_initializer(file, member.init, target, at);
+            }
             return;
         }
         let declared = self.type_from_node(file, member.ty);
@@ -510,6 +533,20 @@ impl Checker<'_, '_> {
         found
     }
 
+    /// See `Program::initializers_checked_twice`.
+    fn is_initializer_checked_twice(&self, file: FileId, initializer: ExprId) -> bool {
+        (self.p.has_initializers_checked_twice).load(std::sync::atomic::Ordering::Relaxed)
+            && (self.p.initializers_checked_twice)
+                .get(&self.task, &(file, initializer))
+                .is_some()
+    }
+
+    /// `node == symbol.ValueDeclaration()` for the class member `m`.
+    fn is_value_declaration_of_member(&mut self, file: FileId, m: MemberId) -> bool {
+        let symbol = self.symbol_of_member(file, m);
+        self.files().value_declaration(symbol) == Some((file, crate::bind::Decl::Member(m)))
+    }
+
     /// True if `pat` is, or is part of, a parameter of a function without a body.
     pub(super) fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
         use crate::bind::PatParent;
@@ -526,8 +563,14 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The type `checkVariableLikeDeclaration` compares the default of parameter `p` with.
-    fn param_default_target(&mut self, file: FileId, p: ParamId) -> TypeId {
+    /// The type `checkVariableLikeDeclaration` compares the default of parameter `p` with. For `type_of_name`, see
+    /// `check_variable_initializer`.
+    fn param_default_target(
+        &mut self,
+        file: FileId,
+        p: ParamId,
+        type_of_name: Option<TypeId>,
+    ) -> TypeId {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let param = &hir[p];
         let is_optional = param.flags.contains(Flags::OPTIONAL);
@@ -552,7 +595,7 @@ impl Checker<'_, '_> {
             };
         }
         // Resolving the parameter also resolves the enclosing call, which checks the function.
-        let resolved = self.type_of_pat(file, param.pat);
+        let resolved = type_of_name.unwrap_or_else(|| self.type_of_pat(file, param.pat));
         let func = bound.param_fn[p.idx()];
         if !matches!(hir[param.pat].kind, PatKind::Object(_) | PatKind::Array(_)) {
             return resolved;

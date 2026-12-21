@@ -304,12 +304,17 @@ pub(super) struct FlowMemo {
     exhaustive_states_computing: SmallVec<[usize; 2]>,
     /// `last_assignment_pos`
     last_assignment_positions: std::cell::RefCell<FxHashMap<(FileId, SymbolId), u32>>,
-    /// The expressions whose stored type follows from a walk that ended with an incomplete type.
-    /// See `check_expression_again`.
+    /// The expressions whose stored type follows from a walk that ended with an incomplete type, or from a signature
+    /// that its call has lost since (`assign_signature_of_failed_call`). See `check_expression_again`.
     checked_with_incomplete_walk: crate::util::FxHashSet<(FileId, ExprId)>,
     /// `c.flowTypeCache` outside of every `checkExpressionCached` and every back edge, which lives as long as the
-    /// checker. Only what a second check could compute differently is in it.
+    /// checker. Only what a second check could compute differently is in it: what followed a walk that ended with an
+    /// incomplete type, or a type that `getTypeOfVariableOrParameterOrProperty` returned and didn't assign
+    /// (`READ_UNASSIGNED_TYPE`).
     pub(super) flow_types_outside_resolutions: FxHashMap<(FileId, ExprId), TypeId>,
+    /// The nodes of the `getTypeOfExpression` calls with `READ_UNASSIGNED_TYPE` whose types went into `flowTypeCache`
+    /// since the `get_type_of_expression_outside_loops` calls in progress began. Each of those takes its own off.
+    nodes_that_read_unassigned_type: Vec<(FileId, ExprId)>,
     /// How many walks have ended with an incomplete type.
     incomplete_walks: u64,
     runs: FlowRuns,
@@ -9802,16 +9807,46 @@ impl<'p, 's> Checker<'p, 's> {
             return cached;
         }
         let start = self.flow_invocation_count;
-        let ty = self.type_of_declaration_initializer_ex(file, e, Some(CheckMode::TYPE_ONLY));
-        if self.flow_invocation_count != start && self.cached_type_of_expr(file, e).is_none() {
+        let (ty, has_read_unassigned_type) = self.check_type_only(file, e);
+        // tsgo counts every `getFlowTypeOfReference`, also one that's answered here without a walk, and a name that has
+        // another type for a later request was read through a reference.
+        if has_read_unassigned_type
+            || self.flow_invocation_count != start && self.cached_type_of_expr(file, e).is_none()
+        {
             self.flow_type_cache.types.insert((file, e), ty);
+            if has_read_unassigned_type {
+                (self.flow_memo.nodes_that_read_unassigned_type).push((file, e));
+            }
         }
         ty
     }
 
+    /// `checkExpressionEx(node, CheckModeTypeOnly)` in `getTypeOfExpression`. Also returns true if `e` was checked with
+    /// a type that later requests don't get (`note_unassigned_type_under_type_only_roots`). The shared cache has no
+    /// type for `e` then, or that of a check inside this one, and `flowTypeCache` keeps the one returned here.
+    #[inline]
+    fn check_type_only(&mut self, file: FileId, e: ExprId) -> (TypeId, bool) {
+        let rechecks = match self.is_rechecking() {
+            true => Self::RECHECKS,
+            false => 0,
+        };
+        (self.type_only_roots).push(self.stack.len() as u32 | rechecks);
+        let ty = self.type_of_declaration_initializer_ex(file, e, Some(CheckMode::TYPE_ONLY));
+        let root = self.type_only_roots.pop().unwrap_or(0);
+        if root & Self::READ_UNASSIGNED_TYPE == 0 {
+            return (ty, false);
+        }
+        cold_path();
+        self.type_only_roots.push(root);
+        self.check_type_only_root_again(file, e, root);
+        self.type_only_roots.pop();
+        (ty, true)
+    }
+
     /// `getTypeOfExpression` where no loop that's being analyzed is visible. The check of `e`'s statement checks `e`
     /// again, but until the `checkExpressionCached` around this call ends, which is where the innermost resolution
-    /// ends, the next call finds the type in `flowTypeCache`. Without one around it, every later call does. It makes no
+    /// ends or makes the next one, the next call finds the type in `flowTypeCache`. Without one around it, every
+    /// later call does. It makes no
     /// second walk, which would fill `flowLoopCache` with more than tsc has there, and could end with another type.
     fn get_type_of_expression_outside_loops(&mut self, file: FileId, e: ExprId) -> TypeId {
         let kept = &self.flow_memo.flow_types_outside_resolutions;
@@ -9845,21 +9880,31 @@ impl<'p, 's> Checker<'p, 's> {
         let loops = std::mem::take(&mut self.flow_loops);
         let start = self.flow_invocation_count;
         let incomplete_walks = self.flow_memo.incomplete_walks;
-        let ty = self.type_of_declaration_initializer_ex(file, e, Some(CheckMode::TYPE_ONLY));
+        let read_before = self.flow_memo.nodes_that_read_unassigned_type.len();
+        let (ty, has_read_unassigned_type) = self.check_type_only(file, e);
         self.flow_loops = loops;
         let mut types = std::mem::replace(&mut self.flow_type_cache, outer).types;
-        if self.flow_invocation_count != start
-            && (self.cached_type_of_expr(file, e).is_none()
-                || self.is_checked_with_incomplete_walk(file, e))
+        if has_read_unassigned_type
+            || self.flow_invocation_count != start
+                && (self.cached_type_of_expr(file, e).is_none()
+                    || self.is_checked_with_incomplete_walk(file, e))
         {
             types.insert((file, e), ty);
+            if has_read_unassigned_type {
+                (self.flow_memo.nodes_that_read_unassigned_type).push((file, e));
+            }
         }
         if !types.is_empty() {
             cold_path();
             if self.is_outside_resolutions_and_loops() {
+                let memo = &mut self.flow_memo;
                 // What a cycle left without a type is checked again, and that check reports its errors.
-                if self.flow_memo.incomplete_walks != incomplete_walks {
-                    (self.flow_memo.flow_types_outside_resolutions).extend(types);
+                if memo.incomplete_walks != incomplete_walks {
+                    memo.flow_types_outside_resolutions.extend(types);
+                } else {
+                    let read = memo.nodes_that_read_unassigned_type[read_before..].iter();
+                    let read = read.filter_map(|node| Some((*node, *types.get(node)?)));
+                    memo.flow_types_outside_resolutions.extend(read);
                 }
             } else if let Some(owner) = self.innermost_resolution() {
                 self.drop_flow_type_caches_from(owner.at);
@@ -9867,6 +9912,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.flow_type_caches_of_resolutions.push(cache);
             }
         }
+        (self.flow_memo.nodes_that_read_unassigned_type).truncate(read_before);
         ty
     }
 
@@ -9895,6 +9941,15 @@ impl<'p, 's> Checker<'p, 's> {
         let at = self.stack.iter().rposition(|&q| self.is_resolution(q))?;
         let serial = self.frames[at].serial;
         Some(FrameId { at, serial })
+    }
+
+    /// `c.flowTypeCache = nil` of a `checkExpressionCached` that isn't the first one of the innermost frame: what the
+    /// one before it kept in `flowTypeCache` isn't there for this one.
+    pub(super) fn begin_next_check_expression_cached(&mut self) {
+        if !self.flow_type_caches_of_resolutions.is_empty() {
+            cold_path();
+            self.drop_flow_type_caches_from(self.stack.len().saturating_sub(1));
+        }
     }
 
     /// `getInitialOrAssignedType`
@@ -11644,7 +11699,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `hasTypePredicateOrNeverReturnType`
-    fn has_type_predicate_or_never_return_type(&mut self, sig: SigId) -> bool {
+    pub(super) fn has_type_predicate_or_never_return_type(&mut self, sig: SigId) -> bool {
         if self.sig_predicate(sig).is_some() {
             return true;
         }
@@ -11947,22 +12002,58 @@ impl<'p, 's> Checker<'p, 's> {
 
     pub(super) fn is_checked_with_incomplete_walk(&self, file: FileId, e: ExprId) -> bool {
         (self.flow_memo.checked_with_incomplete_walk).contains(&(file, e))
+            || (self.p.has_types_from_replaced_signatures)
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && (self.p.types_from_replaced_signatures)
+                    .get(&self.task, &(file, e))
+                    .is_some()
+    }
+
+    /// `note_checked_with_incomplete_walk` for an expression around a call that failed and got another signature. See
+    /// `Program::types_from_replaced_signatures`.
+    pub(super) fn note_type_from_replaced_signature(&mut self, file: FileId, e: ExprId) {
+        self.note_checked_with_incomplete_walk(file, e);
+        let p = self.p;
+        (p.has_types_from_replaced_signatures).store(true, std::sync::atomic::Ordering::Relaxed);
+        (p.types_from_replaced_signatures).insert(&self.task, (file, e), (), Stored::new());
     }
 
     /// `checkExpression(e)` from somewhere else than the check of `e`'s parent, which may have
     /// checked `e` before. `checkExpression` stores nothing, so every reference in `e` is walked
-    /// again, and what the second check finds is reported too. The result only differs from the
-    /// stored type after a walk that ended with an incomplete type.
+    /// again, and what the second check finds is reported too. The result differs from the stored
+    /// type after a walk that ended with an incomplete type, or after a call in `e` failed and
+    /// replaced the signature that the stored type was computed with. It also differs where a name
+    /// in `e` has another type for a later request, and then no type of `e` is stored
+    /// (`note_checked_again_with_assigned_type`).
     pub(super) fn check_expression_again(&mut self, file: FileId, e: ExprId) -> TypeId {
+        self.check_expression_again_ex(file, e, CheckMode::empty())
+    }
+
+    /// `check_expression_again` for a `checkExpressionEx(e, check_mode)`.
+    pub(super) fn check_expression_again_ex(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        check_mode: CheckMode,
+    ) -> TypeId {
         if !self.is_checked_with_incomplete_walk(file, e) {
             return self.type_of_expr(file, e);
         }
-        self.check_expression_anew(file, e)
+        self.check_expression_anew_ex(file, e, check_mode)
     }
 
     /// `checkExpression(e)` without any of the types that are stored or kept for the time being, and
     /// what it finds is reported.
     pub(super) fn check_expression_anew(&mut self, file: FileId, e: ExprId) -> TypeId {
+        self.check_expression_anew_ex(file, e, CheckMode::empty())
+    }
+
+    fn check_expression_anew_ex(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        check_mode: CheckMode,
+    ) -> TypeId {
         cold_path();
         let found_outside = self.set_rechecked_aside();
         let level = self.inference_contexts.len();
@@ -11972,7 +12063,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.flow_type_cache.depth = usize::MAX;
         }
         let outer = self.begin_recheck();
-        let ty = self.check_expression_ex(file, e, CheckMode::empty());
+        let ty = self.check_expression_ex(file, e, check_mode);
         self.check_expression(file, e);
         self.end_recheck(outer);
         self.flow_type_cache.depth = depth;

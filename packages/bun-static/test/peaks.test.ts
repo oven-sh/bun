@@ -96,21 +96,22 @@ console.log(await shrinks(), blocks.length, ring.length);`,
 const size = () => /RssAnon:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;
 const filled = n => new Uint8Array(1e5 + process.argv.length).fill(n);
 const ring = [];
+// Few survive. Slow collections would let the heap grow until its free pages are given back even without trimming.
 function work() {
-  for (let n = 0; n < 2e5; n++) ring[n % 5e3] = { n };
+  for (let n = 0; n < 2e5; n++) ring[n % 500] = { n };
   Bun.gc(false);
 }
 for (let n = 0; n < 20; n++) work();
-let blocks = Array.from({ length: 140 }, (_, n) => filled(n + 1));
+let blocks = Array.from({ length: 100 }, (_, n) => filled(n + 1));
 const before = size();
 blocks = blocks.filter((_, n) => n % 20 === 19);
 // Or the heap may grow before they are freed, and then so many pages are free that they are given back even without trimming.
 Bun.gc(true);
 const cpu = () => process.cpuUsage().user;
-// That takes a few full collections, which are seconds apart here.
+// That takes a few full collections, which may be seconds apart.
 for (let n = 0, start = cpu(); size() > before - 6 && (n < 100 || cpu() < start + ${shrinks === "true" ? 60e6 : 4e6}); n++) work();
 console.log(size() <= before - 6);
-const fresh = Array.from({ length: 140 }, () => new Uint8Array(1e5));
+const fresh = Array.from({ length: 100 }, () => new Uint8Array(1e5));
 console.log(blocks.every((b, n) => b.every(x => x === 20 * n + 20)), fresh.every(b => !b.some(Boolean)));`,
       });
       await build(cwd, "--without", without);

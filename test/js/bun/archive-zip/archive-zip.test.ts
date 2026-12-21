@@ -218,7 +218,8 @@ describe.concurrent("an archive whose numbers are cut to 32 bits, as by macOS", 
     const script = `
       const archive = new Bun.Archive(Bun.file("in.zip"), { maxExtractedSize: ${2 * zeros.length} });
       console.log(await archive.extract("out").catch(error => error.message));`;
-    const limited = `ulimit -f ${(4 * zeros.length) / 1024} && exec "$@"`;
+    // Blocks of 512 bytes. The sh of macOS counts blocks of 1024. SIGXFSZ must not end the child.
+    const limited = `trap '' XFSZ; ulimit -f ${(4 * zeros.length) / (isMacOS ? 1024 : 512)} && exec "$@"`;
     expect(await run(["sh", "-c", limited, "sh", bunExe(), "-e", script], String(dir))).toEqual({
       stdout: `ZIP entry is corrupt: entry "a" inflates beyond its declared size of ${zeros.length} bytes\n`,
       stderr: "",
@@ -3905,6 +3906,21 @@ describe.concurrent("the maxExtractedSize option", () => {
     expect(await failure(archive.files())).toEqual(tooLarge(65 * KiB));
     expect(await failure(archive.extract(String(dir)))).toEqual(tooLarge(65 * KiB));
     expect(listing(String(dir))).toEqual(["dir", "dir/second.bin", "dir/stored.bin"]);
+  });
+
+  test.skipIf(!isPosix)("does not count symlinks, in files() and in extract() alike", async () => {
+    using dir = tempDir("zip-max-extracted-size", {});
+    const linked = build([
+      { name: "file.bin", data: Buffer.alloc(KiB, "a"), method: 8 },
+      { name: "link", mode: 0o120777, data: "file.bin" },
+    ]);
+    const archive = new Bun.Archive(linked, { maxExtractedSize: KiB });
+    expect(await sizes(archive)).toEqual({ "file.bin": KiB });
+    expect(await archive.extract(String(dir))).toBe(2);
+    expect(readlinkSync(join(String(dir), "link"))).toBe("file.bin");
+    const tooLittle = new Bun.Archive(linked, { maxExtractedSize: KiB - 1 });
+    expect(await failure(tooLittle.files())).toEqual(tooLarge(KiB - 1));
+    expect(await failure(tooLittle.extract(String(dir)))).toEqual(tooLarge(KiB - 1));
   });
 
   test("every call counts from zero", async () => {

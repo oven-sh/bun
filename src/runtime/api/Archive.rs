@@ -1520,15 +1520,10 @@ fn read_files_of_tar(
         let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
 
         let mut data = Vec::new();
-        match &mut budget {
-            None => reader.read_data(size, &mut data)?,
-            Some(budget) => {
-                // One byte more than there is room for tells that the entry has it.
-                let most = usize::try_from(budget.left().saturating_add(1)).unwrap_or(usize::MAX);
-                reader.read_data(size.min(most), &mut data)?;
-                budget.spend(data.len() as u64)?;
-            }
+        if let Some(budget) = &mut budget {
+            budget.spend(size as u64)?;
         }
+        reader.read_data(size, &mut data)?;
         entries.push(FileEntry {
             path,
             data,

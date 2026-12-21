@@ -65,16 +65,6 @@ impl From<bun_tar::Error> for Failure {
     }
 }
 
-/// A system call failed for the file of the entry.
-impl From<ReadDataError> for Failure {
-    fn from(e: ReadDataError) -> Self {
-        match e {
-            ReadDataError::Archive(e) => e.into(),
-            ReadDataError::Sys(e) => Self::Write(e),
-        }
-    }
-}
-
 impl From<bun_zip::Error> for Failure {
     #[cold]
     fn from(e: bun_zip::Error) -> Self {

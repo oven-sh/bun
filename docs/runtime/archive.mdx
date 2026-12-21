@@ -190,23 +190,27 @@ const upload = new Bun.Archive(await request.blob(), { format: "zip" });
 A small archive can decompress to a lot of data. For an archive that you do not trust, set `maxExtractedSize` to the most bytes that one call of `extract()` or `files()` may write or load. A call that would go past it rejects with an error whose `code` is `"ERR_ARCHIVE_TOO_LARGE"`:
 
 ```ts
+import { rm } from "node:fs/promises";
+
 const upload = new Bun.Archive(await request.blob(), {
   maxExtractedSize: 50 * 1024 * 1024,
 });
+const directory = `./uploads/${crypto.randomUUID()}`;
 
 try {
-  await upload.extract("./uploads");
+  await upload.extract(directory);
 } catch (e) {
-  if ((e as { code?: string }).code === "ERR_ARCHIVE_TOO_LARGE") {
-    console.error("The archive holds more than 50 MiB");
-  }
+  // A tarball can leave the files in front of the one that goes past the limit.
+  await rm(directory, { recursive: true, force: true });
+  if ((e as { code?: string }).code !== "ERR_ARCHIVE_TOO_LARGE") throw e;
+  console.error("The archive holds more than 50 MiB");
 }
 ```
 
-- The limit counts the contents of the files that the call selects: with a glob, only of those that match it. The holes of a sparse file count. Directories and empty files do not, so the option does not limit the number of entries.
+- The limit counts the contents of the regular files that the call selects: with a glob, only of those that match it. The holes of a sparse file count. Directories, symlinks and empty files do not, so the option does not limit the number of entries.
 - Each call of `extract()` or `files()` counts from zero.
-- For a zip archive, Bun adds up the sizes in the headers before it decompresses anything, and then holds each entry to that size. A tarball tells the size of a file only as Bun reads it. The files in front of the one that goes past the limit stay in the target directory.
-- The option can only lower what Bun reads. The limits that Bun has without it stay: see [Zip Archives](#zip-archives) and [Compression](#compression).
+- Bun goes by the size in the header of each file, and never reads or writes more of a file than that. For a zip archive, it adds up the sizes before it decompresses anything, so `extract()` writes nothing. A tarball has each header in front of its file: Bun does not create the file that goes past the limit, and the files in front of it stay in the target directory.
+- The option can only lower what Bun reads. The limits that Bun has without it stay: see [Zip Archives](#zip-archives) and [Compression](#compression). An archive that runs into one of them first rejects with the error of that limit, and not with `ERR_ARCHIVE_TOO_LARGE`.
 - The value is a whole number of bytes, from 0 to `Number.MAX_SAFE_INTEGER`. The constructor throws for any other number.
 - The option is for existing archive data. The constructor throws if you set it for an object of files, and `Bun.Archive.write()` does not take it.
 
@@ -367,7 +371,7 @@ Common error scenarios:
 For additional security with untrusted archives, you can enumerate and validate paths before extraction:
 
 ```ts
-const archive = new Bun.Archive(untrustedData, { format: "tar" });
+const archive = new Bun.Archive(untrustedData, { format: "tar", maxExtractedSize: 50 * 1024 * 1024 });
 const files = await archive.files();
 
 // Optional: Custom validation for additional checks
@@ -386,7 +390,7 @@ for (const [path] of files) {
 await archive.extract("./safe-output", { glob: ["src/**", "lib/**", "!**/.*", "!**/.*/**"] });
 ```
 
-`files()` returns regular files. Pass the same rules to `extract()` as a `glob` to apply them to directories and symlinks too, and pass the `format` that you expect.
+`files()` returns regular files. Pass the same rules to `extract()` as a `glob` to apply them to directories and symlinks too, and pass the `format` that you expect and a [`maxExtractedSize`](#size-limit).
 
 When called with a glob pattern, `files()` returns an empty `Map` if no files match:
 
@@ -719,8 +723,10 @@ class Archive {
    * @param options - Format and compression options. Uncompressed tar by default.
    */
   constructor(data: ArchiveInput, options?: ArchiveOptions | ZipArchiveOptions);
-  constructor(data: Blob | Bun.ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
-  constructor(data: Blob | Bun.ArrayBufferView | ArrayBufferLike, options: ArchiveReadOptions);
+  constructor(
+    data: Blob | Bun.ArrayBufferView | ArrayBufferLike,
+    options: ArchiveReadOptions | ZipArchiveReadOptions | undefined,
+  );
 
   /**
    * Create an archive and write it to a file

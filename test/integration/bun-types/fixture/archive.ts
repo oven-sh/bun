@@ -63,6 +63,14 @@ new Bun.Archive(new Blob([]), { compress: "gzip", level: 9, maxExtractedSize: 10
 new Bun.Archive(new ArrayBuffer(0), { format: "zip", password: "secret", maxExtractedSize: 1024 });
 new Bun.Archive(new Blob([]), { maxExtractedSize: undefined } satisfies Bun.ZipArchiveReadOptions);
 new Bun.Archive(new Blob([]), { maxExtractedSize: 1024 } satisfies Bun.ArchiveReadOptions);
+declare const isZip: boolean;
+declare const maybeLimit: number | undefined;
+new Bun.Archive(new Blob([]), { format: isZip ? "zip" : "tar", maxExtractedSize: 1024 });
+new Bun.Archive(new Blob([]), { format: isZip ? "zip" : undefined, maxExtractedSize: maybeLimit });
+new Bun.Archive(new Blob([]), isZip ? { format: "zip", password: "secret" } : { format: "tar", maxExtractedSize: 1024 });
+new Bun.Archive(new Blob([]), maybeLimit === undefined ? undefined : { maxExtractedSize: maybeLimit });
+// @ts-expect-error
+new Bun.Archive(new Blob([]), { format: "zip", compress: "store", maxExtractedSize: 1024 });
 // @ts-expect-error
 new Bun.Archive(Bun.file("in.zip"), { maxExtractedSize: "1024" });
 // @ts-expect-error

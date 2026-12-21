@@ -60,34 +60,21 @@ pub fn open_memory(bytes: &[u8], dialect: Dialect) -> bun_tar::Result<MemoryDeco
     MemoryDecoder::new(bytes, Options::for_host(dialect))
 }
 
-/// Writes the contents of the current entry to `file`. `grow` gets each length before the file does.
-fn read_data_into<E: From<ReadDataError>>(
+/// Writes the contents of the current entry to `file`.
+fn read_data_into(
     reader: &mut MemoryDecoder<'_>,
     file: File,
     strategy: &mut WriteStrategy,
-    mut grow: impl FnMut(i64) -> Result<(), E>,
-) -> Result<File, E> {
+) -> Result<File, ReadDataError> {
     let mut writer = EntryWriter::new(file);
-    let sys = |err: bun_sys::Error| E::from(err.into());
     loop {
-        match reader.next().map_err(|error| E::from(error.into()))? {
-            Event::Data { offset, bytes } => {
-                grow(offset.saturating_add_unsigned(bytes.len() as u64))?;
-                writer.write(strategy, offset, bytes).map_err(sys)?
-            }
-            Event::EndOfEntry { size } => {
-                grow(size)?;
-                break writer.finish(size).map_err(sys)?;
-            }
+        match reader.next()? {
+            Event::Data { offset, bytes } => writer.write(strategy, offset, bytes)?,
+            Event::EndOfEntry { size } => break writer.finish(size)?,
             Event::NeedInput | Event::Entry(_) | Event::EndOfArchive => break,
         }
     }
     Ok(writer.file)
-}
-
-/// For [`read_data_into`].
-fn any_length(_: i64) -> Result<(), ReadDataError> {
-    Ok(())
 }
 
 fn log_archive_error(path: &[OSPathChar], err: impl core::fmt::Display) {
@@ -713,9 +700,7 @@ impl Archiver {
                                 }
                             }
                         }
-                        if let Err(err) =
-                            read_data_into(&mut reader, output, &mut write_strategy, any_length)
-                        {
+                        if let Err(err) = read_data_into(&mut reader, output, &mut write_strategy) {
                             if options.log {
                                 log_archive_error(path_slice, err);
                             }

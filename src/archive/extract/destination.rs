@@ -193,7 +193,7 @@ pub(crate) fn most_contents_of(len: u64) -> u64 {
     len.saturating_mul(1032).max(64 * 1024 * 1024)
 }
 
-/// What one call may still keep of the contents of files, for a caller that allows less than [`most_contents_of`]. Holes count.
+/// What one call may still keep of the contents of files, for a caller that allows less than [`most_contents_of`]. Holes count. Whatever writes or loads such bytes spends them here first.
 pub struct Budget {
     limit: u64,
     left: u64,
@@ -202,10 +202,6 @@ pub struct Budget {
 impl Budget {
     pub fn new(limit: u64) -> Self {
         Self { limit, left: limit }
-    }
-
-    pub fn left(&self) -> u64 {
-        self.left
     }
 
     /// Before the bytes are kept.

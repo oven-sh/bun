@@ -12,7 +12,7 @@ use super::{
     is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::Result;
-use crate::{Failure, WriteStrategy, any_length, display_path, open_memory, read_data_into};
+use crate::{Failure, ReadDataError, WriteStrategy, display_path, open_memory, read_data_into};
 
 #[derive(Clone, Copy)]
 enum State {
@@ -173,26 +173,14 @@ fn write(
     file: bun_sys::File,
     path: &OSPath,
     strategy: &mut WriteStrategy,
-    budget: Option<&mut Budget>,
 ) -> Result<bun_sys::File> {
-    let written = match budget {
-        None => read_data_into(reader, file, strategy, any_length).map_err(Failure::from),
-        Some(budget) => {
-            let mut paid = 0;
-            read_data_into(reader, file, strategy, |len| {
-                let more = len.max(0).unsigned_abs().saturating_sub(paid);
-                paid += more;
-                budget.spend(more)
-            })
-        }
-    };
-    written.map_err(|error| match error {
-        Failure::Write(err) => Failure::Write(with_path(&err, path)),
-        error => error,
+    read_data_into(reader, file, strategy).map_err(|error| match error {
+        ReadDataError::Archive(error) => error.into(),
+        ReadDataError::Sys(err) => Failure::Write(with_path(&err, path)),
     })
 }
 
-/// Returns how many files, directories and symlinks there are now. With `budget`, an error leaves the files in front of the one that took too much.
+/// Returns how many files, directories and symlinks there are now. `budget` is for the contents of the files. The file that would take too much is not made, and those in front of it stay.
 #[optimize(size)]
 pub fn tarball(
     data: &[u8],
@@ -250,6 +238,12 @@ pub fn tarball(
             let err = bun_sys::Error::from_code(E::EISDIR, Tag::open);
             return Err(Failure::Write(with_path(&err, &path)));
         }
+        // No more of it is written than its header says.
+        if kind == EntryKind::File
+            && let Some(budget) = &mut budget
+        {
+            budget.spend(entry.size().max(0).unsigned_abs())?;
+        }
         directories.make_folder_of(&disk, &path)?;
         count += 1;
         if kind == EntryKind::Directory {
@@ -259,7 +253,7 @@ pub fn tarball(
         let file = (disk.create_file(&path, Some(perm))).map_err(Failure::Write)?;
         // A hard link can state the size of its file.
         let written = match entry.size() {
-            1.. => write(&mut reader, file, &path, &mut strategy, budget.as_mut()),
+            1.. => write(&mut reader, file, &path, &mut strategy),
             _ => Ok(file),
         };
         let file = written.inspect_err(|_| _ = disk.remove_file(&path))?;

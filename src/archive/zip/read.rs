@@ -492,6 +492,8 @@ fn choose(
         let (contents, kind) = contents_of(&entry)?;
         if kind != EntryKind::Directory {
             total = total.saturating_add(contents.size);
+        }
+        if kind == EntryKind::File {
             decompressed = decompressed.saturating_add(contents.size);
         }
         chosen.push(Chosen {

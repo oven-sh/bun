@@ -11441,19 +11441,22 @@ declare module "bun" {
      * The most bytes that one call of {@link Archive.files} or {@link Archive.extract} takes out of the archive.
      * Set it for an archive that you do not trust: a small archive can decompress to a lot of data.
      *
-     * It counts the contents of the files that the call selects, and the holes of sparse files. Directories and empty
-     * files do not count. Each call counts from zero.
+     * It counts the contents of the regular files that the call selects, and the holes of sparse files. Directories,
+     * symlinks and empty files do not count. Each call counts from zero.
      *
      * The `code` of the error is `"ERR_ARCHIVE_TOO_LARGE"`. A zip archive rejects before Bun writes anything.
-     * A tarball tells the size of a file only as Bun reads it, so the files in front of the one that goes past
-     * the limit stay.
+     * Of a tarball, Bun does not create the file that goes past the limit, and the files in front of it stay.
      *
-     * The option can only lower what Bun reads: the limits that Bun has without it stay. It is not the `maxSize`
-     * of `ZipFile` in `node:zlib`, which applies to one entry.
+     * The option can only lower what Bun reads: the limits that Bun has without it stay, with their own errors.
+     * It is not the `maxSize` of `ZipFile` in `node:zlib`, which applies to one entry.
      *
      * The constructor throws unless the value is an integer from 0 to `Number.MAX_SAFE_INTEGER`.
      */
     maxExtractedSize?: number | undefined;
+    /** For a zip archive: see {@link ZipArchiveReadOptions}. */
+    password?: never;
+    /** For a zip archive: see {@link ZipArchiveReadOptions}. */
+    encoding?: never;
   }
 
   /**
@@ -11497,6 +11500,10 @@ declare module "bun" {
      * By default, Bun takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise.
      */
     encoding?: ZipArchiveEncoding | undefined;
+    /** The constructor throws if you set this option for an existing zip archive. */
+    compress?: never;
+    /** Has no effect on an existing zip archive. */
+    level?: never;
   }
 
   /**
@@ -11630,23 +11637,17 @@ declare module "bun" {
    */
   export class Archive {
     /**
-     * Wrap an existing zip archive, with what it takes to read it.
+     * Wrap existing archive data, with what it takes to read it.
      *
-     * @param data - The zip archive
-     * @param options - The password and the encoding of paths
+     * @param data - The tarball or zip archive
+     * @param options - The limit on what {@link Archive.files} and {@link Archive.extract} take out of it. For a zip
+     *   archive, also the password and the encoding of paths
      *
      * @example
      * ```ts
      * const archive = new Bun.Archive(Bun.file("secret.zip"), { password: process.env.ZIP_PASSWORD });
      * await archive.extract("./output");
      * ```
-     */
-    constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
-    /**
-     * Wrap existing archive data, with a limit on what {@link Archive.files} and {@link Archive.extract} take out of it.
-     *
-     * @param data - The tarball or zip archive
-     * @param options - {@link ArchiveReadOptions.maxExtractedSize}, and the options for a tarball
      *
      * @example
      * ```ts
@@ -11654,7 +11655,10 @@ declare module "bun" {
      * await archive.extract("./output");
      * ```
      */
-    constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ArchiveReadOptions);
+    constructor(
+      data: Blob | ArrayBufferView | ArrayBufferLike,
+      options: ArchiveReadOptions | ZipArchiveReadOptions | undefined,
+    );
     /**
      * Create an `Archive` instance from input data.
      *

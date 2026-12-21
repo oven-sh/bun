@@ -28,6 +28,7 @@ import {
 import { createServer as createHttpsServer } from "https";
 import { connect, createServer, type AddressInfo, type Socket as NetSocket } from "net";
 import { basename, join, relative, resolve, sep } from "path";
+import type { TLSSocket } from "tls";
 import {
   createTestContext,
   destroyTestContext,
@@ -40,7 +41,6 @@ import {
   setUglifyJsRepository,
   type TestContext,
 } from "./dummy.registry.js";
-import type { TLSSocket } from "tls";
 import { constructStdCollision } from "./wyhash-std-collision.js";
 import { wyhash11 } from "./wyhash11.js";
 

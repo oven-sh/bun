@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2873d477fa19ef5e9835466c6186cecced64086e3d12230bf05ef503e9e9cded.
+// Written against that file with the SHA-256 98bf9708846f6b821914331e8e885e0176d55f1e2a7b9fb8c6299a8319470879.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 if (!IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")())
   require("internal/process/permission").check("ffi");
@@ -71,8 +71,8 @@ const FFIType = {
 const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
 
 var ffi: $Node.FFIObject = globalThis.Bun.FFI;
-const ptr = (arg1: ArrayBufferView | ArrayBufferLike, arg2?: number) =>
-  typeof arg2 === "undefined" ? ffi.ptr(arg1) : ffi.ptr(arg1, arg2);
+// Not wrapped: it keeps the buffer alive until the function that calls it returns.
+const ptr = ffi.ptr;
 const toBuffer = ffi.toBuffer;
 const toArrayBuffer = ffi.toArrayBuffer;
 // These throw the errors that the `Bun.FFI` functions of the same name return. Those that load machine code are asked for where they are called.

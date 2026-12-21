@@ -2029,6 +2029,7 @@
     "aot/init-paths-in-an-executable.test.ts",
     "aot/code-from-disk-behind-a-resolve-hook.test.ts",
     "aot/a-file-that-bun-run-does-not-parse-stops-the-build.test.ts",
-    "aot/an-importer-of-a-file-that-could-not-be-parsed-is-required-once-the-file-is-mended.test.ts"
+    "aot/an-importer-of-a-file-that-could-not-be-parsed-is-required-once-the-file-is-mended.test.ts",
+    "aot/a-test-that-replaced-push-or-slice-sees-no-call-from-the-lists-of-header-names.test.ts"
   ]
 }

@@ -3435,7 +3435,7 @@ describe("Bun.Archive", () => {
 
     test("does not read the holes that go past it into memory", async () => {
       // Without the option, files() rejects for the holes, as there is more than 64 MiB of them.
-      const member = oldGnuSparseEntry("sparse.bin", 2 ** 33 - 512, [{ offset: 0, data: Buffer.alloc(512, "a") }]);
+      const member = oldGnuSparseEntry("sparse.bin", 65 * MiB, [{ offset: 0, data: Buffer.alloc(512, "a") }]);
       const archive = new Bun.Archive(Buffer.concat([member, Buffer.alloc(1024)]), { maxExtractedSize: 1024 });
       expect(await failure(archive.files())).toEqual(tooLarge(1024));
     });

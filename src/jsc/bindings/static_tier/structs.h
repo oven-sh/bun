@@ -10,7 +10,7 @@ constexpr u32 MAX_STRUCTS = 2048, NO_STRUCT = MAX_STRUCTS;
 // "filled" is the root with the keys of "fields". The root is 0 once the struct has been revoked. Only a class is noted as the constructor.
 static struct Struct { R root, proto, constructor, fields, filled; u32 room, name; } structs[MAX_STRUCTS];
 static u32 struct_count = FIRST_STRUCT;
-// Pairs of a key and the struct whose prototypes must not change it. They are in order.
+// Pairs of a key and the struct whose prototypes must not change it, or the address of an entry that such a change empties. They are in order.
 static Vector relied_keys, struct_shapes;
 // By the address of a constructor, plus 1 if that can get another prototype. It only lasts for so many instances, as they may come to need more room,
 // and until the next collection.
@@ -19,6 +19,7 @@ constexpr u32 MOLD_USES = 32;
 INLINE Mold& mold_of(V target) { return molds[(u32)target * 0x9e3779b1 >> 23]; }
 static void forget_molds(void) {
   for (Mold& mold : molds) if (mold.target) mold = {};
+  forget_descents();
 }
 // Only for a recording: a prototype has changed since the first instance.
 static std::bitset<MAX_STRUCTS> late_structs;
@@ -39,8 +40,8 @@ static i64 find_atom(Shape* s, Key key) {
   for (u32 n = 0; n < s->count; n++) if (PROPERTIES(s)[n].key == key) return n;
   return -1;
 }
-struct Inherited { u32 kind; V function; };
-// A store to a property with no attributes would go unnoticed.
+// "is_plain": it has no attributes, so a memo of stores to it has to be cleared, or they go unnoticed.
+struct Inherited { u32 kind; B is_plain; V function; };
 // It does not read the key or the function that is expected, whose pages a run may have no other use for.
 static Inherited inherited_by(const Shape* s, Key key, R expected = 0) {
   if (!is_of_struct(s) || !is_atom(key)) return {};
@@ -48,7 +49,7 @@ static Inherited inherited_by(const Shape* s, Key key, R expected = 0) {
     if (i64 n = find_atom(shape_of(o), key); n >= 0) {
       u32 flags = PROPERTIES(shape_of(o))[n].flags;
       V f = flags & ACCESSOR ? +ELEMENT(V_P(SLOT(body_of(o), n)), 0) : +SLOT(body_of(o), n);
-      return !flags || !f || (f != expected && !has_tag(f, FUNCTION_TAG, FUNCTION_TAG)) ? Inherited {} : Inherited { flags & ACCESSOR ? CLAIMS_GETTER : CLAIMS_METHOD, f };
+      return !f || (f != expected && !has_tag(f, FUNCTION_TAG, FUNCTION_TAG)) ? Inherited {} : Inherited { flags & ACCESSOR ? CLAIMS_GETTER : CLAIMS_METHOD, !flags, f };
     }
   return { CLAIMS_NOTHING_ABOVE };
 }
@@ -60,12 +61,12 @@ static Shape* with_first_keys(Shape* s, u32 count) {
 
 // "where" is the function that is expected, or else a word that gets the answer.
 struct Claim { Key key; u16 position, kind; R where; };
-static B holds(const Claim& c, Shape* s) {
+static B holds(const Claim& c, Shape* s, B may_be_plain = false) {
   if (c.kind & CLAIMS_ORIGIN) return c.position < s->count && PROPERTIES(s)[s->count - 1].key == c.key && with_first_keys(s, c.position);
   if (plain_position(s, c.key, c.kind & CLAIMS_WRITES, c.position) != c.position || (c.kind & CLAIMS_INSIDE && !has_slots_inside(s))) return false;
   if (!(c.kind & CLAIMS_ABOVE)) return true;
-  auto [kind, f] = inherited_by(s, c.key, c.kind & CLAIMS_ANSWER ? 0 : c.where);
-  return kind == (c.kind & CLAIMS_ABOVE) && (!c.where || c.kind & CLAIMS_ANSWER || f == c.where);
+  auto [kind, is_plain, f] = inherited_by(s, c.key, c.kind & CLAIMS_ANSWER ? 0 : c.where);
+  return kind == (c.kind & CLAIMS_ABOVE) && (may_be_plain || !is_plain) && (!c.where || c.kind & CLAIMS_ANSWER || f == c.where);
 }
 static void rely_on(Key key, u32 declared) {
   auto pairs = [] { return std::span((std::array<R, 2>*)relied_keys.items, relied_keys.length / 2); };
@@ -88,10 +89,23 @@ static B lives_up_to(Shape* s, R claims) {
 constexpr u32 HAS_GAPS = 1 << 16;
 static u32 summary_of(const Shape* s) {
   u32 found = UNIQUE;
-  for (Property p : std::span(PROPERTIES(s), s->count)) found |= !p.key || p.key == gap_key() ? HAS_GAPS : p.key & 1 || key_position(p.key) < UINT32_MAX ? WATCHED : p.flags | (is_text(p.key) ? 0 : UNLISTED);
+  for (Property p : std::span(PROPERTIES(s), s->count))
+    if (!p.key || p.key == gap_key()) found |= HAS_GAPS;
+    else if (p.key & 1 || key_position(p.key) < UINT32_MAX) found |= WATCHED;
+    else found |= p.flags | (is_text(p.key) ? 0 : UNLISTED | (!is_hidden(p.key) ? WITH_SYMBOL : is_private(p.key) ? 0 : WITH_SLOT));
   return found;
 }
-INLINE u32 kept_summary(Shape* shared) { return shared->uses ?: shared->uses = summary_of(shared); }
+OUTLINE u32 keep_summary(Shape* s) {
+  u32 found = summary_of(s);
+  if (!(s->flags & UNIQUE)) s->uses = found;
+  else if (found == UNIQUE) s->has_plain_names = true;
+  return found;
+}
+INLINE u32 known_summary(Shape* s) {
+  u32 found = (s->flags & UNIQUE ? s->has_plain_names * UNIQUE : s->uses) ?: keep_summary(s);
+  if (CHECKING && found != summary_of(s)) die("a shape has a wrong summary");
+  return found;
+}
 static Shape* settle_shape(Shape made) {
   if (is_prebuilding) made.uses = summary_of(&made);
   else made.credit |= IS_PRIVATE;
@@ -168,7 +182,11 @@ OUTLINE void changes_above_struct(Body* b, Key key) {
   if (++changes > 4096) key = 0;
   std::bitset<MAX_STRUCTS> revoked;
   for (u32 n = FIRST_STRUCT; (!key || parts.lane) && n < struct_count; n++) if (inherits(n)) (key ? late_structs : revoked).set(n);
-  for (R *pair = relied_keys.items, *end = pair + relied_keys.length; pair < end; pair += 2) if (pair[0] == key && inherits(pair[1])) revoked.set(pair[1]);
+  for (R *pair = relied_keys.items, *end = pair + relied_keys.length; pair < end; pair += 2) {
+    if (pair[0] != key) continue;
+    if (pair[1] >= IMAGE) UNTYPED(R, R_P(pair[1])) = REFUSED_ENTRY;
+    else if (inherits(pair[1])) revoked.set(pair[1]);
+  }
   if (!key) SHAPE(b)->flags &= ~ABOVE_STRUCT;
   if (revoked.any()) revoke(revoked);
 }

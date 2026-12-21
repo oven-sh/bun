@@ -41,6 +41,7 @@ function areEqual(first, second, depth) {
   "use shared";
   if (Object.is(first, second)) return true;
   if (!$is(first, "object") || !$is(second, "object")) return false;
+  if (__open && !depth && compareData(first, second) > 0) return true;
   const kind = kindOf(first);
   if (!kind || depth > 40 || kind !== kindOf(second)) return kind && kindOf(second) && depth <= 40 ? false : undefined;
   const [a, b] = [staticOnly(first), staticOnly(second)];

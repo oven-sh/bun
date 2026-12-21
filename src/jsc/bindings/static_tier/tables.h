@@ -189,7 +189,11 @@ enum { CURSOR_OWNER, CURSOR_TABLE, CURSOR_PLACE };
 // The last slot of an iterator, which passes for a number.
 struct __attribute__((may_alias)) Place { u32 at; u8 op, width; };
 constexpr u64 CURSOR_SIZE = 20 + 3 * 8;
-INLINE V cursor_at(P at, V o, u64 op, u64 width) { return object_at(at, shapes.cursor, 3, with(o, 0ul, (op | width << 8) << 32), width ? parts.cursor_prototype : parts.set_cursor_prototype); }
+INLINE V cursor_at(P at, V o, u64 op, u64 width) {
+  // In a table that has had an iterator before, the first step is like any other.
+  V t = FIELD(o, 0);
+  return object_at(at, shapes.cursor, 3, with(o, t && SERIALS(t) ? t : 0, (op | width << 8) << 32), width ? parts.cursor_prototype : parts.set_cursor_prototype);
+}
 template<Home home = IN_HEAP> INLINE V on_table(u32 op, u32 kind, V o, V key, V value) {
   if (op == TABLE_PUT) return put_entry(o, kind, key, kind == WEAK_SET_TABLE ? 0 : value);
   V t = FIELD(o, 0), width = width_of(kind);
@@ -252,11 +256,24 @@ template<TableOp op, u32 width> OUTLINE V read_table(V t, V key) {
   P at = find_by_content(t, key, width);
   return keep(t), answer_at(op, at);
 }
+// The same for a short name, without saving registers.
+template<TableOp op, u32 width> INLINE V read_if_same_word(V t, V key, P at) {
+  V other = UNTYPED(V, at);
+  return LIKELY(is_text(other) && LEN(other) == LEN(key) && !IS_WIDE(other) && is_same_word(other, key)) ? (__builtin_assume(at), answer_at(op, at)) : read_table<op, width>(t, key);
+}
 template<TableKind kind, TableOp op, Home home = IN_HEAP> static V table_method(SIX) {
   NEED(begins_like(self, shapes.tables[kind]) && (kind < WEAK_MAP_TABLE || op != TABLE_PUT || is_tagged(a, OBJECT_TAG, BYTES_TAG)));
   if constexpr (op > TABLE_HAS) return on_table<home>(op, kind, self, a, b);
   else {
-    V t = FIELD(self, 0), key = normal_key(a);
+    V t = FIELD(self, 0);
+    if (!t) return answer_at(op, 0);
+    if (room_in(t, width_of(kind)) <= MAX_UNINDEXED && (a >= HEAP || PRINTS(t) & HAS_HEAP_CONTENT) && is_word(a)) {
+      u64 matches = matches_of(PRINTS(t), print_of(a));
+      if (!matches) return answer_at(op, 0);
+      P at = DATA(t) + ((__builtin_ctzl(matches) - 7ul) << width_of(kind));
+      return UNTYPED(V, at) == a ? (__builtin_assume(at), answer_at(op, at)) : read_if_same_word<op, kind != SET_TABLE>(t, a, at);
+    }
+    V key = normal_key(a);
     P at = find_entry<BY_ADDRESS>(t, key, width_of(kind));
     return at == UNSURE ? read_table<op, kind != SET_TABLE>(t, key) : answer_at(op, at);
   }
@@ -276,7 +293,7 @@ OUTLINE void drain_cursor(V list, V cursor) {
   if (place.at || place.op == TABLE_ENTRIES) for (V value; (value = step_cursor(cursor)) != HOLE;) part_push(list, value);
   else for (u32 n = 0; t && n < LEN(t); n += 1 + place.width)
     if (ELEMENT(t, n) != HOLE) ELEMENT(list, LEN(list)++) = ELEMENT(t, n + (place.op == TABLE_VALUES ? place.width : 0));
-  place.at = ~0u;
+  place.at = ~0u, FIELD(cursor, CURSOR_TABLE) = 0;
 }
 INLINE B has_only_pairs(V list) {
   for (u32 n = 0; n < LEN(list); n++) if (!is_usual(ELEMENT(list, n)) || LEN(ELEMENT(list, n)) < 2) return false;
@@ -284,6 +301,11 @@ INLINE B has_only_pairs(V list) {
 }
 // To an empty table that has an index.
 template<u32 width> OUTLINE void copy_entries(V t, V old) {
+  // The index of a table of the build has other strides.
+  if (room_in(t, width) == room_in(old, width) && TABLE_SIZE(old) == LEN(old) >> width && (u64)DATA(old) >= HEAP + program.heap_size) {
+    memcpy(index_in(t), index_in(old), 8ul * room_in(t, width));
+    return store_all(DATA(t), DATA(old), LEN(t) = LEN(old)), void(TABLE_SIZE(t) = TABLE_SIZE(old));
+  }
   u32 count = 0;
   for (P from = DATA(old), end = from + 8ul * LEN(old), to = DATA(t); from < end; from += 8 << width)
     if (V key = UNTYPED(V, from); key != HOLE) {
@@ -292,6 +314,17 @@ template<u32 width> OUTLINE void copy_entries(V t, V old) {
       to += 8 << width, index_entry(t, key, ++count, width);
     }
   LEN(t) = count << width, TABLE_SIZE(t) = count;
+}
+// Into a map or a set that is new.
+template<TableKind kind> OUTLINE V copy_table(V o, V source) {
+  V old = FIELD(source, 0), width = width_of(kind), count = old ? TABLE_SIZE(old) : 0;
+  if (!count) return o;
+  V t = +FIELD(o, 0) ?: rebuild_table(o, kind, count);
+  if (count > MAX_UNINDEXED) copy_entries<kind != SET_TABLE>(t, old);
+  else if (count << width == LEN(old) && room_in(old, width) <= MAX_UNINDEXED) store_all(DATA(t), DATA(old), LEN(t) = LEN(old)), TABLE_SIZE(t) = count, PRINTS(t) = PRINTS(old);
+  else for (u32 n = 0; n < LEN(old); n += 1 + width)
+    if (ELEMENT(old, n) != HOLE) append_entry(t, ELEMENT(old, n), width ? +ELEMENT(old, n + 1) : 0, width);
+  return keep(source), o;
 }
 template<TableKind kind, Home home = IN_HEAP> OUTLINE V filled_table(SIX) {
   R proto = (&parts.map_prototype)[kind];
@@ -306,14 +339,8 @@ template<TableKind kind, Home home = IN_HEAP> OUTLINE V filled_table(SIX) {
   V o = new_object<home>(shapes.tables[kind], 1, with(0ul), proto), width = width_of(kind);
   u64 count = !is_copy ? LEN(items) : FIELD(a, 0) ? TABLE_SIZE(FIELD(a, 0)) : 0;
   if (home == IN_REGION && count <= MAX_UNINDEXED) set_field(o, 0, empty_table<home>(kind, MAX_UNINDEXED << width));
-  else if (count > (is_copy ? 0 : 4)) rebuild_table(o, kind, is_copy ? count : i64_min(count, 1024));
-  if (is_copy) {
-    V old = FIELD(a, 0), t = FIELD(o, 0);
-    if (count > MAX_UNINDEXED) copy_entries<kind != SET_TABLE>(t, old);
-    else for (u32 n = 0; count && n < LEN(old); n += 1 + width)
-      if (ELEMENT(old, n) != HOLE) append_entry(t, ELEMENT(old, n), width ? +ELEMENT(old, n + 1) : 0, width);
-    return keep(a), o;
-  }
+  else if (!is_copy && count > 4) rebuild_table(o, kind, i64_min(count, 1024));
+  if (is_copy) return copy_table<kind>(o, a);
   for (u32 n = 0; n < LEN(items); n++)
     if (V item = element_or_undefined(items, n); width) put_entry(o, kind, element_or_undefined(item, 0), element_or_undefined(item, 1));
     else put_entry(o, kind, item, 0);
@@ -324,9 +351,19 @@ template<TableKind kind> static V new_table(SIX) {
   if (a >= 2) TAIL filled_table<kind>(f, self, a, b, c, d);
   return new_object(shapes.tables[kind], 1, with(0ul), (&parts.map_prototype)[kind]);
 }
+OUTLINE V object_from_map(SIX) {
+  NEED(plain_steps(a, CursorRoom().bytes));
+  V t = FIELD(a, 0);
+  for (u32 n = 0; t && n < LEN(t); n += 2) NEED(is_simple(ELEMENT(t, n)));
+  release_region();
+  V o = new_object(REALM->empty_shape, std::clamp(t ? TABLE_SIZE(t) : 0, 4u, 96u), with());
+  for (u32 n = 0; t && n < LEN(t); n += 2) if (ELEMENT(t, n) != HOLE) put_member(o, ELEMENT(t, n), ELEMENT(t, n + 1));
+  return keep(a), o;
+}
 MAKER(from_entries) {
+  if (has_shape(a, shapes.tables[MAP_TABLE])) TAIL object_from_map(f, self, a, b, c, d);
   NEED(is_usual(a) && has_only_pairs(a));
-  for (u32 n = 0; n < LEN(a); n++) NEED(is_text(ELEMENT(ELEMENT(a, n), 0)));
+  for (u32 n = 0; n < LEN(a); n++) NEED(is_text(ELEMENT(ELEMENT(a, n), 0)) || V_is_number(ELEMENT(ELEMENT(a, n), 0)));
   V o = new_object<home>(REALM->empty_shape, std::clamp(+LEN(a), 4u, 96u), with());
   for (u32 n = 0; n < LEN(a); n++) put_member(o, ELEMENT(ELEMENT(a, n), 0), element_or_undefined(ELEMENT(a, n), 1));
   return o;

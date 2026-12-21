@@ -219,7 +219,9 @@ $provide("Bun.deepEquals", function deepEquals(...args) {
 
 const isEqualInEngine = $engineFunction("NodeUtilTypesModule.cpp:jsFunctionIsDeepStrictEqual");
 function isDeepStrictEqual(a, b, skipsPrototypes) {
-  return skipsPrototypes ? isEqualInEngine(a, b, true) : new Comparison(true, true, isEqualInEngine).whole(a, b);
+  if (skipsPrototypes) return isEqualInEngine(a, b, true);
+  const found = $prelude.compareData(a, b);
+  return found ? found > 0 : new Comparison(true, true, isEqualInEngine).whole(a, b);
 }
 $provide("NodeUtilTypesModule.cpp:jsFunctionIsDeepStrictEqual", isDeepStrictEqual);
 

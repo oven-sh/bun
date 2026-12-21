@@ -345,13 +345,14 @@ const listOnly = x => ($is(x, "array") ? x : badReceiver());
 const isListed = (o, key) =>
   isExotic(o) || isRemote(o) ? !!describe(o, key)?.enumerable : !($c_dyn_flags(o, key) & UNLISTED);
 
+const noteAbsent = (o, key) => {};
 /** In the order of dynamic.h. */
 const HOOKS = [
   function get(o, key, receiver) {
     if (o === REMOTE)
       return isBuiltin(receiver) && mayBeRemote(receiver, key)
         ? engine("get", receiver, key)
-        : $c_dyn_get_for(Object.prototype, key, receiver);
+        : (noteAbsent(receiver, key), $c_dyn_get_for(Object.prototype, key, receiver));
     if (o.$$handler === LONG_WRAPPER) return $c_dyn_get_for(withCharacters(o.$$target, key), key, receiver);
     return o === receiver && $is(o, "host") ? getInEngine(o, key) : trap(o, "get", Reflect.get, key, receiver);
   },
@@ -359,12 +360,14 @@ const HOOKS = [
     if (!defines && $is(o, "host") && writesAtOnce(o, key, value)) return;
     if (!defines && isBusyGlobal(o, key) && !$c_dyn_flags(objectOnly(o), key))
       return void $c_dyn_put(objectOnly(o), key, value, 0);
+    if (!defines && o === Error && amendsSetting(key, value)) return;
     // Sloppy code is not told of a refusal.
     if (defines === null) return void setProperty(toObject(o), key, value, o);
     if (!defines && $is(o, "host")) engine("set", o, key, value);
     else orThrow(defines ? defineOwn(o, key, plainly(value)) : setProperty(toObject(o), key, value, o));
   },
   function has(o, key, own, start) {
+    if (o === REMOTE) noteAbsent(start, key);
     if (o === REMOTE)
       return key in Object.prototype || (isBuiltin(start) && mayBeRemote(start, key) && !!engine("has", start, key));
     return !!(own ? describe(o, key) : trap(o, "has", Reflect.has, key));
@@ -776,11 +779,13 @@ implement(Function.prototype, {
     if (textOfAllFunctions()) return textOfAllFunctions();
     if (typeof this !== "function") return throwTypeError("Type error");
     return (
-      $c_dyn_source(this) ||
-      `function ${isProxy(this) ? "ProxyObject" : unboundName(textOnly($c_dyn_own(this, "name")))}() { [native code] }`
+      $c_dyn_source(this) || textOfNativeFunction(isProxy(this) ? "ProxyObject" : textOnly($c_dyn_own(this, "name")))
     );
   },
 });
+/** A usual test for plain objects asks for that of Object again and again. */
+const textOfNativeFunction = name =>
+  name === "Object" ? "function Object() { [native code] }" : `function ${unboundName(name)}() { [native code] }`;
 /** The build runs this too. */
 function bind(self, ...bound) {
   const target = this;

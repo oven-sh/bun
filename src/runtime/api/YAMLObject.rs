@@ -1029,14 +1029,27 @@ pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JS
         // returns without reading `input` again.
         let global = unsafe { cx.heap.global() };
         let result = parse_to_values(global, input.get(&cx.heap), roots, &mut pending)?;
+        if pending.is_empty() {
+            return Ok(result);
+        }
         let global = cx.global();
+        // By the sequence or mapping that is the key, which many aliases can share.
+        let mut names: HashMap<usize, BunString> = HashMap::default();
         for PendingProperty {
             mapping,
             key,
             value,
         } in pending
         {
-            mapping.put_may_be_index(global, &key.to_bun_string(global)?, value)?;
+            if let Some(name) = names.get(&key.encoded()) {
+                mapping.put_may_be_index(global, name, value)?;
+                continue;
+            }
+            let name = key.to_bun_string(global)?;
+            mapping.put_may_be_index(global, &name, value)?;
+            if key.is_object() {
+                names.put(key.encoded(), name);
+            }
         }
         Ok(result)
     })
@@ -1059,9 +1072,9 @@ fn parse_to_values(
     super::with_text_format_source(global, input, b"input.yaml", |arena, log, source| {
         // `ParserCtx::to_js` materializes each `E::Array`/`E::Object`
         // once by pointer identity, so a cyclic graph is fine here.
-        let root =
-            match YAML::parse(source, log, arena, CyclicAliases::Allow) {
-                Ok(root) => root,
+        let tree =
+            match YAML::parse_tree(source, log, arena, CyclicAliases::Allow) {
+                Ok(tree) => tree,
                 Err(YamlParseError::OutOfMemory) => return Err(JsError::OutOfMemory),
                 Err(YamlParseError::StackOverflow) => return Err(global.throw_stack_overflow()),
                 Err(YamlParseError::SyntaxError) => {
@@ -1085,7 +1098,12 @@ fn parse_to_values(
             pending,
         };
 
-        ctx.to_js(roots, root).map_err(|err| match err {
+        let result = if tree.has_aliases {
+            ctx.to_js::<true>(roots, tree.root)
+        } else {
+            ctx.to_js::<false>(roots, tree.root)
+        };
+        result.map_err(|err| match err {
             ToJsError::OutOfMemory => JsError::OutOfMemory,
             ToJsError::JsError => JsError::Thrown,
             ToJsError::StackOverflow => global.throw_stack_overflow(),
@@ -1140,7 +1158,11 @@ impl From<bun_ast::ToJSError> for ToJsError {
 impl<'a> ParserCtx<'a> {
     // deinit: seen_objects has Drop; no explicit impl needed.
 
-    fn to_js(&mut self, args: &mut MarkedArgumentBuffer, expr: Expr) -> Result<JSValue, ToJsError> {
+    fn to_js<const HAS_ALIASES: bool>(
+        &mut self,
+        args: &mut MarkedArgumentBuffer,
+        expr: Expr,
+    ) -> Result<JSValue, ToJsError> {
         if !self.stack_check.is_safe_to_recurse() {
             return Err(ToJsError::StackOverflow);
         }
@@ -1148,13 +1170,23 @@ impl<'a> ParserCtx<'a> {
             ExprData::ENull(_) => Ok(JSValue::NULL),
             ExprData::EBoolean(boolean) => Ok(JSValue::from(boolean.value)),
             ExprData::ENumber(number) => Ok(JSValue::js_number(number.value())),
-            ExprData::EString(str) => Ok(bun_js_parser_jsc::value_string_to_js(
-                str.get(),
-                self.global,
-            )?),
+            ExprData::EString(str) => {
+                let key = str.as_ptr().cast_const().cast::<c_void>();
+                if HAS_ALIASES && let Some(string) = self.seen_objects.get(&key) {
+                    return Ok(*string);
+                }
+
+                let string = bun_js_parser_jsc::value_string_to_js(str.get(), self.global)?;
+
+                if HAS_ALIASES {
+                    args.append(string);
+                    self.seen_objects.put(key, string);
+                }
+                Ok(string)
+            }
             ExprData::EArray(e_array) => {
                 let key = e_array.as_ptr().cast_const().cast::<c_void>();
-                if let Some(arr) = self.seen_objects.get(&key) {
+                if HAS_ALIASES && let Some(arr) = self.seen_objects.get(&key) {
                     return Ok(*arr);
                 }
 
@@ -1162,11 +1194,13 @@ impl<'a> ParserCtx<'a> {
                     JSValue::create_empty_array(self.global, e_array.items.len_u32() as usize)?;
 
                 args.append(arr);
-                self.seen_objects.put(key, arr);
+                if HAS_ALIASES {
+                    self.seen_objects.put(key, arr);
+                }
 
                 for (_i, item) in e_array.slice().iter().enumerate() {
                     let i: u32 = u32::try_from(_i).expect("int cast");
-                    let value = self.to_js(args, *item)?;
+                    let value = self.to_js::<HAS_ALIASES>(args, *item)?;
                     arr.put_index(self.global, i, value)?;
                 }
 
@@ -1174,7 +1208,7 @@ impl<'a> ParserCtx<'a> {
             }
             ExprData::EObject(e_object) => {
                 let key = e_object.as_ptr().cast_const().cast::<c_void>();
-                if let Some(obj) = self.seen_objects.get(&key) {
+                if HAS_ALIASES && let Some(obj) = self.seen_objects.get(&key) {
                     return Ok(*obj);
                 }
 
@@ -1184,7 +1218,9 @@ impl<'a> ParserCtx<'a> {
                 );
 
                 args.append(obj);
-                self.seen_objects.put(key, obj);
+                if HAS_ALIASES {
+                    self.seen_objects.put(key, obj);
+                }
 
                 // Those after the first that waits wait too, to be defined in the order they are written in.
                 let mut is_pending = false;
@@ -1192,8 +1228,8 @@ impl<'a> ParserCtx<'a> {
                     let key_expr = prop.key.expect("infallible: prop has key");
                     let value_expr = prop.value.expect("infallible: prop has value");
 
-                    let key = self.to_js(args, key_expr)?;
-                    let value = self.to_js(args, value_expr)?;
+                    let key = self.to_js::<HAS_ALIASES>(args, key_expr)?;
+                    let value = self.to_js::<HAS_ALIASES>(args, value_expr)?;
 
                     is_pending |= key.is_object();
                     if is_pending {

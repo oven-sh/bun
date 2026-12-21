@@ -5507,6 +5507,29 @@ test("limits how many properties merge keys can materialize from a small documen
   expect(() => YAML.parse(input)).toThrow();
 }, 30_000);
 
+test("the aliases of a string share it", async () => {
+  // A copy for each would take 2 GB.
+  const script = `
+    const { rss } = process.memoryUsage;
+    const text = Buffer.alloc(500_000, "text").toString();
+    const input = "anchor: &a " + text + "\\nlist:\\n" + Buffer.alloc(4000 * 5, "- *a\\n") + "map:\\n  *a : *a\\n";
+    const before = rss();
+    const { anchor, list, map } = Bun.YAML.parse(input);
+    const megabytes = (rss() - before) / 1024 / 1024;
+    console.log(anchor === text, list.length, list.every(it => it === text), map[text] === text, megabytes < 200);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+  expect([await proc.stdout.text(), await proc.exited]).toEqual(["true 4000 true true true\n", 0]);
+});
+
+test("a sequence that is the key of many mappings", () => {
+  const uses = Buffer.alloc(300 * 16, "- ? *key\n  : *b\n").toString();
+  const { list } = YAML.parse(
+    `a: &key [1, [x, y]]\nb: &b 2\nlist:\n${uses}- ? [1, [x, y]]\n  : 3\n- { *key : 4, z: 5 }\n`,
+  ) as any;
+  expect(list).toEqual([...Array(300).fill({ "1,x,y": 2 }), { "1,x,y": 3 }, { "1,x,y": 4, z: 5 }]);
+});
+
 test("bounds alias expansion for parsed and imported YAML documents", async () => {
   // A document with a few levels of anchors, where each level is a sequence of
   // aliases to the previous one, expands to width^depth nodes even though the

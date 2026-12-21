@@ -23,6 +23,12 @@ use bun_core::{self, StackCheck};
 
 pub struct YAML;
 
+pub struct Tree {
+    pub root: Expr,
+    /// Whether `root` can have a node in more than one place.
+    pub has_aliases: bool,
+}
+
 /// Whether an alias may refer to an anchored collection that encloses it
 /// (`&a [*a]`, `&a { key: *a }`, ...).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +49,15 @@ impl YAML {
         bump: &bun_alloc::Arena,
         cyclic_aliases: CyclicAliases,
     ) -> Result<Expr, YamlParseError> {
+        Self::parse_tree(source, log, bump, cyclic_aliases).map(|tree| tree.root)
+    }
+
+    pub fn parse_tree(
+        source: &bun_ast::Source,
+        log: &bun_ast::Log,
+        bump: &bun_alloc::Arena,
+        cyclic_aliases: CyclicAliases,
+    ) -> Result<Tree, YamlParseError> {
         bun_core::analytics::Features::yaml_parse_inc();
         source.check_parseable_len(log, "YAML document")?;
 
@@ -57,9 +72,9 @@ impl YAML {
             }
         };
 
-        match &stream.docs[..] {
-            [] => Ok(Expr::init(E::Null {}, Loc::EMPTY)),
-            [doc] => Ok(doc.root),
+        let root = match &stream.docs[..] {
+            [] => Expr::init(E::Null {}, Loc::EMPTY),
+            [doc] => doc.root,
             _ => {
                 // multi-document yaml streams are converted into arrays
                 let mut items: ast::ExprNodeList =
@@ -67,15 +82,19 @@ impl YAML {
                 for doc in &stream.docs {
                     items.push(doc.root);
                 }
-                Ok(Expr::init(
+                Expr::init(
                     E::Array {
                         items,
                         ..Default::default()
                     },
                     Loc::EMPTY,
-                ))
+                )
             }
-        }
+        };
+        Ok(Tree {
+            root,
+            has_aliases: parser.has_aliases,
+        })
     }
 }
 
@@ -1972,6 +1991,8 @@ pub struct Parser<'i, Enc: Encoding> {
     /// An alias in this document resolved to an enclosing collection, so the
     /// graph has a cycle and `charge_alias_expansion` must watch for it.
     pub(crate) has_cyclic_alias: bool,
+    /// In any document of the stream.
+    has_aliases: bool,
     pub(crate) tag_handles: StringHashMap<()>,
 
     /// Backing storage lent to `StringBuilder`; empty while a builder is live.
@@ -2024,6 +2045,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             open_collections: Vec::new(),
             cyclic_aliases,
             has_cyclic_alias: false,
+            has_aliases: false,
             tag_handles: StringHashMap::default(),
             whitespace_buf: Vec::new(),
             stack_check: StackCheck::init(),
@@ -3717,6 +3739,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
 
                     let (mut copy, stack) = self.resolve_alias(alias)?;
+                    self.has_aliases = true;
 
                     self.least_stack_left = stack_left
                         .checked_sub(stack)

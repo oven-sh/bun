@@ -754,21 +754,7 @@ const IS_UV_FS_COPYFILE_DISABLED =
       }
     });
 
-    it.skipIf(!isLinux)("a FIFO that cannot be copied leaves the target as it is", async () => {
-      using dir = tempDir("bun-write-unsupported-source", { "target": "important data" });
-      const [fifo, target] = ["fifo", "target"].map(name => join(String(dir), name));
-      mkfifo(fifo);
-      const fd = fs.openSync(fifo, "r+");
-      try {
-        await expect(Bun.write(target, Bun.file(fifo))).rejects.toThrow("Non-regular files aren't supported yet");
-        expect(fs.readFileSync(target, "utf8")).toBe("important data");
-      } finally {
-        fs.closeSync(fd);
-      }
-    });
-
-    // Linux: "Non-regular files aren't supported yet".
-    it.skipIf(!isMacOS)("a FIFO to a file", async () => {
+    it("a FIFO to a file", async () => {
       using dir = tempDir("bun-write-whole-fifo", { "longer": Buffer.alloc(700_000, "L").toString() });
       const [fifo, longer, made] = ["fifo", "longer", "made"].map(name => join(String(dir), name));
       mkfifo(fifo);
@@ -783,7 +769,7 @@ const IS_UV_FS_COPYFILE_DISABLED =
       }
     });
 
-    it.skipIf(!isMacOS)("a FIFO that was opened with O_NONBLOCK", async () => {
+    it("a FIFO that was opened with O_NONBLOCK", async () => {
       using dir = tempDir("bun-write-nonblocking-fifo", {});
       const [fifo, target] = ["fifo", "target"].map(name => join(String(dir), name));
       mkfifo(fifo);
@@ -800,24 +786,6 @@ const IS_UV_FS_COPYFILE_DISABLED =
       } finally {
         fs.closeSync(source);
       }
-    });
-
-    it.skipIf(!isMacOS)("a pipe as stdin to a file", async () => {
-      using dir = tempDir("bun-write-from-stdin", {});
-      const target = join(String(dir), "target");
-      const script = `process.stdout.write(String(await Bun.write(process.env.TARGET, Bun.stdin)))`;
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "-e", script],
-        env: { ...bunEnv, TARGET: target },
-        stdin: "pipe",
-        stderr: "inherit",
-      });
-      proc.stdin.write("first ");
-      await proc.stdin.flush();
-      proc.stdin.write("second");
-      await proc.stdin.end();
-      expect(await proc.stdout.text()).toBe("12");
-      expect(fs.readFileSync(target, "utf8")).toBe("first second");
     });
 
     it.skipIf(isWindows)("/dev/null to a file", async () => {
@@ -844,7 +812,25 @@ const IS_UV_FS_COPYFILE_DISABLED =
       expect(await bunRun(["--cwd", String(dir), "-e", script])).toSpawn("Set(1) {\n  0,\n} 0");
     });
 
-    it.skipIf(!isMacOS)("a part of a FIFO to a file", async () => {
+    it("a pipe as stdin to a file", async () => {
+      using dir = tempDir("bun-write-from-stdin", {});
+      const target = join(String(dir), "target");
+      const script = `process.stdout.write(String(await Bun.write(process.env.TARGET, Bun.stdin)))`;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: { ...bunEnv, TARGET: target },
+        stdin: "pipe",
+        stderr: "inherit",
+      });
+      proc.stdin.write("first ");
+      await proc.stdin.flush();
+      proc.stdin.write("second");
+      await proc.stdin.end();
+      expect(await proc.stdout.text()).toBe("12");
+      expect(fs.readFileSync(target, "utf8")).toBe("first second");
+    });
+
+    it("a part of a FIFO to a file", async () => {
       using dir = tempDir("bun-write-from-fifo", {});
       const [fifo, target] = ["fifo", "target"].map(name => join(String(dir), name));
       mkfifo(fifo);

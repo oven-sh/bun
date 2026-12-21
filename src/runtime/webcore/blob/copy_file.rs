@@ -462,7 +462,7 @@ impl CopyFile {
         {
             // Bun.write(Bun.file("a"), Bun.file("b"))
             Ok(TryWith::CopyFileRange)
-        } else if ISFIFO(mode) && ISFIFO(dest_mode) {
+        } else if ISFIFO(mode) {
             // $ bun run foo.js | bun run bar.js
             Ok(TryWith::Splice)
         } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {

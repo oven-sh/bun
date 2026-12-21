@@ -863,11 +863,11 @@ function bridge(roots, units, open) {
   const [copyIds, originals, functionMakers] = [new WeakMap(), new WeakMap(), new Map()];
   const standFor = (o, copy) => (copyIds.set(copy, idOf(o)), originals.set(copy, o), copy);
   const ownValue = (o, key) => Reflect.getOwnPropertyDescriptor(o, key)?.value;
-  function blankFunction(f, flavor) {
+  function blankFunction(f, flavor, isBare) {
     // The printer takes a function's name from its source.
-    const own = typeof ownValue(f, "name") === "string" && f.name[0] !== "[" ? f.name : "";
-    const name = JSON.stringify(own.replace(/^bound /, ""));
-    const d = Reflect.getOwnPropertyDescriptor(f, "prototype");
+    const own = ownValue(f, "name");
+    const name = JSON.stringify(typeof own === "string" && own[0] !== "[" ? own.replace(/^bound /, "") : "");
+    const d = isBare ? undefined : Reflect.getOwnPropertyDescriptor(f, "prototype");
     const code = d?.writable === false ? "class {}" : d || flavor ? `${FLAVORS[flavor]} () {}` : "() => {}";
     if (functionMakers.size > 1024) functionMakers.clear();
     return functionMakers.getOrInsertComputed(`return { ${name}: ${code} }[${name}]`, text => new Function(text))();
@@ -936,7 +936,8 @@ function bridge(roots, units, open) {
     const handler = handlerOf(o);
     if (!handler) return o;
     let { shell } = handler;
-    if (isCutOff(o) && !shell?.isBare) shell = handler.shell = { copy: standFor(o, () => {}), kind: 0, isBare: true };
+    if (isCutOff(o) && !shell?.isBare)
+      shell = handler.shell = { copy: standFor(o, blankFunction(o, 0, true)), kind: 0, isBare: true };
     if (shell?.epoch === epoch) return shell.copy;
     const whole = copyAtOnce(o);
     const source = whole ? whole[0] : o;

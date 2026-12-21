@@ -148,13 +148,16 @@ function dispatch(target, event) {
       if (entry.isRemoved || (state.isStopped && !entry.resists)) continue;
       if (entry.once) removeEntry(target, entry);
       state.isPassive = entry.passive;
+      // The call may revoke it.
+      const wasForeign = isForeign(callback);
       try {
         const result =
           typeof callback === "function"
             ? $call(callback, face ? undefined : target, event)
             : callHandler(callback, event);
-        if (typeof result?.then === "function")
-          result.then(undefined, isForeign(callback) ? reporterBeside(callback) : reportFromListener);
+        const then = result?.then;
+        if (typeof then === "function")
+          $call(then, result, undefined, wasForeign ? reporterBeside(callback) : reportFromListener);
       } catch (error) {
         reportFromListener(error);
       }

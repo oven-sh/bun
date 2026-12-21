@@ -3515,7 +3515,11 @@ export class PartEmitter {
       return (need: Need) =>
         this.#as(this.#intrinsic(builtin, self, { type: INT, rep: "I", line: this.#int(0) }, need)!, "V");
     if (SHORTCUTS.get(builtin) !== "char_at" || !this.#isHot || !this.#isInLoop || !(args[0]?.type & NUMBER)) return;
-    return (need: Need) => this.#character(self, args[0], need);
+    return (need: Need) => {
+      const code = this.#intrinsic("String.prototype.charCodeAt", self, args[0], need)!.line!;
+      const wide = () => this.#stub("wide_letter", code);
+      return this.#either("i", need => this.#letter(code, need), wide);
+    };
   }
   /** A rope has none. */
   #characters(text: Line, need: Need) {

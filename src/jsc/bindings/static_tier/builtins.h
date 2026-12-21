@@ -1042,6 +1042,7 @@ SHORTCUT(char_at) {
   NEED(V_f64(a) >= LEN(self) || V_f64(a) <= -1);
   return P_V(EMPTY);
 }
+static V part_wide_letter(V code) { return P_V(str_wide_unit(code)); }
 #define NEED_TEXTS NEED(is_text(self) && is_text(a) && is_position(b))
 SHORTCUT(from_code) { NEED(state.call == 1 && V_is_number(a)); return P_V(str_unit(to_int32(V_f64(a)))); }
 SHORTCUT(from_point) { NEED(state.call == 1 && i64_V((u16)V_i64(a)) == a); return P_V(str_unit(V_i64(a))); }

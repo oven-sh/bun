@@ -230,8 +230,10 @@ describe.concurrent("names", () => {
     });
     await build(dir, "a.js", "--sourcemap", "--minify", "--target=bun", "--outdir=out");
     for (const file of ["a.js", "out/a.js"]) {
-      await using proc = Bun.spawn({ cmd: [nodeExe()!, "--enable-source-maps", file], cwd: String(dir), env: bunEnv });
-      expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([`${name}\n`, 0]);
+      const cmd = [nodeExe()!, "--enable-source-maps", file];
+      await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${name}\n`, stderr: "", exitCode: 0 });
     }
   });
 

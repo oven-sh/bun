@@ -735,7 +735,7 @@ impl String {
         }
     }
 
-    /// Owned slice of the code units `range`. It holds a ref on the storage of `self` unless a copy is smaller.
+    /// Owned slice of the code units `range`. It holds a ref on the storage of `self`, or is a copy if it has fewer than 13.
     pub fn shared_substring(&self, range: core::ops::Range<usize>) -> String {
         if range.len() == self.length() {
             self.clone()

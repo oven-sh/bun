@@ -231,7 +231,8 @@ impl JSString {
         )
     }
 
-    /// `length` characters of this string from `offset` on, sharing them with it.
+    /// `length` characters of this string from `offset` on, sharing them with it. A copy where a view would keep a
+    /// long string alive for a few characters (`JSC::JSRopeString::shouldMakeSubstringRope`).
     #[inline(always)]
     pub unsafe fn substring_of_resolved(
         &self,

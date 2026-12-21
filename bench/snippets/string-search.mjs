@@ -70,4 +70,35 @@ bench(`substring(8, 24) x ${N} urls`, () => {
   return total;
 });
 
+// One text of 64 KiB that stays alive. Its pieces of fewer than 13 characters are copies, not views of it.
+const flat = text => Buffer.from(text.slice(0, 65536)).toString("latin1");
+const longCsv = flat(
+  Array.from({ length: 12000 }, (_, i) => ["abc", "delta", "foxtrot", "hotel", "kilo", "juliett"][i % 6]).join(","),
+);
+const longPairs = flat(
+  Array.from({ length: 8000 }, (_, i) => ["abc=delta", "fox=hotel", "kilo=juliett"][i % 3]).join(" "),
+);
+
+bench(`slice(i, i + 5) x ${N} of a 64 KiB string`, () => {
+  let total = 0;
+  for (let i = 0; i < N; i++) total += longCsv.slice(i * 7, i * 7 + 5).length;
+  return total;
+});
+
+bench(`slice(i, i + 32) x ${N} of a 64 KiB string`, () => {
+  let total = 0;
+  for (let i = 0; i < N; i++) total += longCsv.slice(i * 7, i * 7 + 32).length;
+  return total;
+});
+
+bench(`split(",") of a 64 KiB string`, () => longCsv.split(",").length);
+
+const pairRegExp = /(\w+)=(\w+)/g;
+bench(`exec(global regexp with two groups) over a 64 KiB string`, () => {
+  let total = 0;
+  pairRegExp.lastIndex = 0;
+  for (let match; (match = pairRegExp.exec(longPairs));) total += match[1].length + match[2].length;
+  return total;
+});
+
 await run();

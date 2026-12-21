@@ -197,6 +197,11 @@ describe("node --check", () => {
     "limit.js": `console.log(Error.stackTraceLimit);\n`,
     "rejects.mjs": `await Promise.reject(new Error("the preload failed"));\n`,
     "settles-late.mjs": `await new Promise(resolve => process.once("beforeExit", resolve));\n`,
+    "prepare-throws.mjs": `Error.prepareStackTrace = () => {\n  throw new Error("prepareStackTrace threw");\n};\nawait 1;\n`,
+    // Bun reads a byte order mark away when it runs a file.
+    "bom-hashbang.js": `\uFEFF#!/usr/bin/env node\n${ranCjs}\n`,
+    "utf16.js": Buffer.from(`\uFEFF${ranCjs}\n`, "utf16le"),
+    "utf16-wrong.mjs": Buffer.from(`\uFEFFvar a;\nvar b = ;\n`, "utf16le"),
     "unclosed.js": `console.log("unclosed"\n`,
     "brace.js": `var a = 1;\n}\n\n\n\n\nvar b = 2;\n`,
     "brace-last.js": `var a = 1;\n}\n`,
@@ -254,6 +259,8 @@ describe("node --check", () => {
     [["--smol", "-c", "ran.js"]],
     [["--hot", "--check", "ran.js"]],
     [["--import", "./settles-late.mjs", "--check", "ran.js"]],
+    [["--check", "bom-hashbang.js"]],
+    [["--check", "utf16.js"]],
   ])("parses and does not run: node %j", async args => {
     expect(await node(args)).toEqual(parsed);
   });
@@ -280,6 +287,11 @@ describe("node --check", () => {
     [["--check", "page.html"], "page.html:1"],
     [["--check", "typed-wrong.ts"], "typed-wrong.ts:2"],
     [["--import", "./settles-late.mjs", "--check", "unclosed.js"], "unclosed.js:1"],
+    [["--import", "./prepare-throws.mjs", "--check", "regex.js"], "regex.js:2"],
+    [["--check", "utf16-wrong.mjs"], "utf16-wrong.mjs:2"],
+    // The file is what is checked, and not a text that another option has.
+    [["--check", "--port", "3000", "late.mjs"], "late.mjs:3"],
+    [["--check", "--cron-title", "job", "--cron-period", "* * * * *", "late.mjs"], "late.mjs:3"],
   ])("reports the syntax error of: node %j", async (args, errorAt) => {
     const { stderr, ...rest } = await node(args);
     expect(rest).toEqual({ stdout: "", exitCode: 1, errorAt, ran: false });
@@ -332,6 +344,16 @@ describe("node --check", () => {
       stdout: "the preload ran\n",
     });
   });
+
+  // `node` does not read BUN_OPTIONS, so an option there is no conflict with `--check`, and does not run anything.
+  test.concurrent.each(["--watch", "--hot", "--test", "-e process.exit(7)", "-p 1"])(
+    "BUN_OPTIONS=%j does not change node --check",
+    async options => {
+      expect(await node(["--check", "ran.js"], { env: { BUN_OPTIONS: options } })).toEqual(parsed);
+      const { stderr, ...rest } = await node(["--check", "late.mjs"], { env: { BUN_OPTIONS: options } });
+      expect(rest).toEqual({ stdout: "", exitCode: 1, errorAt: "late.mjs:3", ran: false });
+    },
+  );
 
   test.concurrent("bun --bun run of a script that calls node --check", async () => {
     using dir = tempDir("node-check-script", files);

@@ -64,15 +64,16 @@ fn syntax_error_of_main(vm: &VirtualMachine) -> JsResult<Option<JSValue>> {
         Ok(text) => text,
         Err(err) => return Ok(Some(err.to_js(global)?)),
     };
+    // The text that a run of the file parses: a run reads a byte order mark away, UTF-16 too.
+    if let Some(bom) = bun_core::strings::BOM::detect(&text) {
+        text = bom.remove_and_convert_to_utf8_and_free(text);
+    }
     let fs_path = Fs::Path::init(path.slice());
     let module_type = crate::jsc_hooks::module_type_at(vm, &fs_path);
     let loader = (vm.transpiler.get().options).loader(fs_path.name().ext);
     // A `.js` file has the JSX loader too, and is JavaScript to `node`.
     if loader.is_typescript() || fs_path.name().ext == b".jsx" {
         // Node.js rejects these files, and Bun runs them as `node`. So Bun's parser decides.
-        if let Some(bom) = bun_core::strings::BOM::detect(&text) {
-            text = bom.remove_and_convert_to_utf8_and_free(text);
-        }
         return Ok(error_of_parser(
             vm,
             &text,
@@ -90,7 +91,7 @@ fn syntax_error_of_main(vm: &VirtualMachine) -> JsResult<Option<JSValue>> {
 }
 
 /// The verdict of the engine: it rejects text that the parser of the transpiler accepts, such as
-/// `var r = /(/;`. The text is the bytes of the file as UTF-8, as in Node.js.
+/// `var r = /(/;`.
 fn syntax_error_of_javascript(
     vm: &VirtualMachine,
     text: &[u8],

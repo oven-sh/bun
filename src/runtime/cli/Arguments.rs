@@ -1195,44 +1195,49 @@ pub(crate) const NODE_SHORT_ALIASES: &[(&[u8], &[u8])] = &[(b"-pe", b"-p")];
 /// [`NODE_SHORT_ALIASES`] for `node` itself. Its `-c` is `--check`, and `bun -c` is `--config`.
 const AS_NODE_SHORT_ALIASES: &[(&[u8], &[u8])] = &[(b"-pe", b"-p"), (b"-c", b"--check")];
 
-/// Whether `--check` is among the arguments, and not only in `BUN_OPTIONS`, where it is the `--check` of `bun`.
+/// The options that decide what `node --check` does.
+#[derive(Default)]
+struct NodeCheckOptions {
+    check: bool,
+    eval: bool,
+    watch: bool,
+}
+
+/// Those options as the arguments have them. `node` does not read `BUN_OPTIONS`: what is there is an option of `bun`, its
+/// `--check` too, and it is no conflict with the `--check` of `node`.
 #[cold]
-fn is_check_an_argument() -> bool {
-    let from_environment = bun_core::bun_options_argc();
-    if from_environment == 0 {
-        return true;
-    }
-    let arguments = bun_core::argv().iter().skip(1 + from_environment);
-    let arguments: Vec<&[u8]> = arguments.collect();
+fn node_check_options_of_arguments() -> NodeCheckOptions {
+    let arguments = bun_core::argv().iter();
+    let arguments: Vec<&[u8]> = arguments.skip(1 + bun_core::bun_options_argc()).collect();
     let mut iterator = clap::args::SliceIterator::new(&arguments);
     let params = RUN_TABLE.params();
     let mut stream =
         clap::streaming::StreamingClap::over_words(params, &mut iterator, AS_NODE_SHORT_ALIASES);
+    let mut options = NodeCheckOptions::default();
     while let Ok(Some(arg)) = stream.next() {
         let names = &arg.param.names;
         if names.long.is_none() && names.short.is_none() {
             break;
         }
-        if names.matches_long(b"check") {
-            return true;
-        }
+        options.check |= names.matches_long(b"check");
+        options.eval |= names.matches_long(b"eval") || names.matches_long(b"print");
+        options.watch |= names.matches_long(b"watch");
     }
-    false
+    options
 }
 
 /// `node --check`: whether to parse the main module and not run it. Like `node`, exits if another option says what to run.
 #[cold]
-fn wants_node_syntax_check(
-    args: &clap::Args<clap::Help>,
-    unknown_long_flags: &[clap::UnknownLongFlag<'_>],
-) -> bool {
-    if !is_check_an_argument() {
+fn wants_node_syntax_check(unknown_long_flags: &[clap::UnknownLongFlag<'_>]) -> bool {
+    let options = node_check_options_of_arguments();
+    if !options.check {
         return false;
     }
-    let is_test = |flag: &clap::UnknownLongFlag<'_>| flag.name == b"test";
-    let conflict = if args.option(b"--eval").is_some() || args.option(b"--print").is_some() {
+    let is_test =
+        |flag: &clap::UnknownLongFlag<'_>| flag.name == b"test" && !flag.is_from_bun_options;
+    let conflict = if options.eval {
         "--check or --eval"
-    } else if args.flag(b"--watch") {
+    } else if options.watch {
         "--watch or --check"
     } else if unknown_long_flags.iter().any(is_test) {
         "--test or --check"
@@ -1769,9 +1774,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         let checks = args.flag(b"--check");
         ctx.runtime_options.check = checks && !is_node;
         ctx.runtime_options.node_syntax_check =
-            checks && is_node && wants_node_syntax_check(&args, &unknown_long_flags);
+            checks && is_node && wants_node_syntax_check(&unknown_long_flags);
         if ctx.runtime_options.node_syntax_check {
-            // `--hot` is not an option of `node`. A check ends, and does not wait for the file to change.
+            // `--hot`, or `--watch` from `BUN_OPTIONS`, can still be set here. A check ends, and does not wait for
+            // the file to change.
             ctx.debug.hot_reload = HotReload::None;
         }
         // Decided here: on Windows the process that starts it again is set up right after this.

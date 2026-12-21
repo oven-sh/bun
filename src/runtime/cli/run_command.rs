@@ -2975,6 +2975,12 @@ impl RunCommand {
     #[cold]
     #[inline(never)]
     fn exec_node_syntax_check(ctx: &mut ContextData) -> crate::Result<()> {
+        // The check is what is loaded. An option that `--check` is no conflict with can name a text to run
+        // (`-e` in `BUN_OPTIONS`, `--port` as `node`, `--cron-title`): it is not run, and it is not what is checked.
+        ctx.runtime_options.eval.script = b"";
+        ctx.runtime_options.eval.eval_and_print = false;
+        ctx.runtime_options.cron_title = Box::default();
+        ctx.runtime_options.cron_period = Box::default();
         let file = (ctx.positionals.first()).filter(|it| !it.is_empty() && &it[..] != b"-");
         let main = match file {
             Some(file) => BootMain::NodeSyntaxCheck {

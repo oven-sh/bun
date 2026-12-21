@@ -89,7 +89,13 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__syntaxErrorOfM
     int commonJSOffset = offsetOf(commonJSError) - static_cast<int>(commonJSFunctionStart.length());
     bool isModule = kind == CheckedModuleKind::Module || (kind == CheckedModuleKind::Either && offsetOf(moduleError) > commonJSOffset);
     ParserError& error = isModule ? moduleError : commonJSError;
-    RELEASE_AND_RETURN(scope, JSValue::encode(error.toErrorObject(globalObject, moduleSource)));
+    JSObject* syntaxError = error.toErrorObject(globalObject, moduleSource);
+    // Making the error can run the `Error.prepareStackTrace` of a preload, which can throw. The syntax error is still
+    // the answer. A termination stays.
+    if (syntaxError)
+        (void)scope.tryClearException();
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(syntaxError);
 }
 
 }

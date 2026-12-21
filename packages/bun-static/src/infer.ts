@@ -1925,8 +1925,8 @@ export class Inference {
     };
     const helper = (name: string) => [insert("const", [], this.snapshot.prelude(name)), insert("const", [], undefined)];
     const [x, y] = i.args.map(a => a.type);
-    const become = (code: string) => (
-      Object.assign(i, { op: "call", args: [...helper(code), ...i.args], x: {} }),
+    const become = (code: string, x = {}) => (
+      Object.assign(i, { op: "call", args: [...helper(code), ...i.args], x }),
       first
     );
     const hasOwnEquality = () => (T.hasBigInt(x) && T.hasBigInt(y)) || T.mayAlias(x, y) || T.mayAlias(y, x);
@@ -1944,7 +1944,9 @@ export class Inference {
         !this.current.fn.prelude &&
         i.args.some(({ type }) => type.bits & T.NUMBER && T.hasBigInt(type))
       )
-        return become(`bigintOperators["${i.x ?? i.op}? ${unary}"] ??= numbersFirst("${i.x ?? i.op}", ${unary})`);
+        return become(`bigintOperators["${i.x ?? i.op}? ${unary}"] ??= numbersFirst("${i.x ?? i.op}", ${unary})`, {
+          onNumbers: { op: i.op, x: i.x },
+        });
       return become(`bigintOperators["${i.x ?? i.op} ${unary}"] ??= bigintOperator("${i.x ?? i.op}", ${unary})`);
     }
     if (i.op === "leq") {
@@ -1964,7 +1966,7 @@ export class Inference {
           a,
           insert("const", [], hint),
         ],
-        {},
+        { converts: true },
       );
       // The store of `o[key] += 1` uses the key of its read.
       const stores =

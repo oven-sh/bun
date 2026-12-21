@@ -95,6 +95,20 @@ function bypassPhis(instance: Instance) {
   }
 }
 
+/** An item of something unknown may be a character. It gets a second name, for integers.ts to guess that it is a number there. */
+function nameItems(instance: Instance) {
+  const names = new Map<Instr, Instr>();
+  for (const b of instance.blocks)
+    for (const phi of b.reached ? b.phis : []) {
+      const { type } = phi;
+      if (type.bits & T.DOUBLE && type.cls.length && phi.args.some(v => v.type.bits && !(v.type.bits & T.NUMBER)))
+        names.set(phi, Object.assign(new Instr("pi", [phi], { test: "item" }, b), { type, instance }));
+    }
+  for (const b of names.size ? instance.blocks : [])
+    for (const i of [...b.phis, ...b.instrs]) i.args = i.args.map(v => names.get(v) ?? v);
+  for (const name of names.values()) (name.block.instrs.unshift(name), name.block.length++);
+}
+
 /** A `double | undefined` that is only ever used as a number can go round a loop unboxed. */
 function convertPhisEarly(instrs: Instr[]) {
   const phis = new Set(instrs.filter(i => i.op === "phi" && i.type.bits & T.DOUBLE && !T.hasRef(i.type)));
@@ -218,6 +232,7 @@ export class Plan {
       active.add(instance);
       fuseConcatenations(instance);
       bypassPhis(instance);
+      if (!inference.snapshot.open && !instance.fn.prelude) nameItems(instance);
       for (const i of instance.instrs()) {
         this.owner.set(i, instance);
         if (!i.arms.length && !i.cls && !i.error) continue;

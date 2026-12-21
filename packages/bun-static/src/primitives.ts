@@ -337,11 +337,11 @@ export const newInArena = (o: Node, size: number): Code => [
   when(unlikely(gt(add(o, size), load(state("arena.end")))), set(o, native("arena_refill"))),
   store(state("arena.next"), add(o, size)),
 ];
-export function tableGet(table: Node, key: number, hint: number): Node {
+export function tableGet(table: Node, key: number, hint: number, isExpected = false): Node {
   const n = load(state("table_hints", "u32", 4 * hint));
   return once(table, t =>
     choose(
-      eq(t, 0),
+      isExpected ? unlikely(eq(t, 0)) : eq(t, 0),
       int(4),
       once(add(t, mul(n, 12)), entry =>
         choose(
@@ -438,7 +438,13 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
     ),
   round_half_up: x =>
     once(x, n =>
-      choose(likely(and(ge(n, 0.5), lt(n, 2 ** 51))), node("Floor", "d", [add(n, 0.5)]), native("round_half_up", n)),
+      once(node("Abs", "d", [n]), size =>
+        choose(
+          likely(and(gt(size, 0.5), lt(size, 2 ** 51))),
+          node("Floor", "d", [add(n, 0.5)]),
+          choose(lt(size, 0.5), mul(n, 0), native("round_half_up", n)),
+        ),
+      ),
     ),
   // The sum has no bits left for a fraction, so it is rounded to even.
   clamp_byte: x => once(x, n => choose(gt(n, 0), choose(lt(n, 255), low(bits(add(n, 2 ** 52))), 255), 0)),

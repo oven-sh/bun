@@ -194,6 +194,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, weak_map_get, "WeakMap#get") Y(X, map_size, "Map#__lookupGetter__('size')") Y(X, set_size, "Set#__lookupGetter__('size')") Y(X, map_keys, "Map#keys") \
   Y(X, map_values, "Map#values") Y(X, map_entries, "Map#entries") Y(X, map_clear, "Map#clear") Y(X, set_clear, "Set#clear") Y(X, new_generator, "newGenerator") \
   Y(X, generator_next, "Generator#next") Y(X, delegate_step, "delegateStep") Y(X, cursor_next, "EntrySteps#next") Y(X, set_cursor_next, "SetSteps#next") Y(X, same_object, "iteratorResult") \
+  Y(X, prepare_private, "preparePrivate") \
   Y(X, group_in_map, "Map.groupBy") Y(X, group_in_object, "Object.groupBy") \
   Y(X, get_store, "getStore") Y(X, new_promise, "newPromise") Y(X, resolve_promise, "resolvePromise") Y(X, promise_of, "Promise.resolve") Y(X, promise, "Promise") \
   Y(X, reject_promise, "rejectPromise") Y(X, rejection, "Promise.reject") Y(X, with_resolvers, "Promise.withResolvers") Y(X, promise_finally, "Promise#finally") \
@@ -366,7 +367,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
 
 #define SHARED_CONSTANTS(X) \
-  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
+  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \

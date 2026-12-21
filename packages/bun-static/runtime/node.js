@@ -580,8 +580,11 @@ __native(unescape, text =>
 
 // node:net. No pattern, since that would change `RegExp.lastMatch`.
 
-const isNumeral = (text, radix, most) =>
-  text.length <= most && !!text && [...text].every(c => digitValue(c.charCodeAt(0)) < radix);
+function isNumeral(text, radix, most) {
+  if (!text || text.length > most) return false;
+  for (let i = 0; i < text.length; i++) if (!(digitValue($c_str_code(text, i)) < radix)) return false;
+  return true;
+}
 function isIPv4(text) {
   "use shared";
   const parts = text.split(".", 5);

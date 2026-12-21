@@ -4,6 +4,7 @@
 #include "Bindgen/OwningThread.h"
 #include "BindingsOfThread.h"
 #include "EventLoopTask.h"
+#include "FFIPointerRoots.h"
 #include "InternalThreads.h"
 #include "FormatStackTraceForJS.h"
 #include "GeneratedDomContext.h"
@@ -302,10 +303,17 @@ class ThreadHost final : public ThreadScheduler::Client {
         Bun__JSThreads__willRunThread(clientData->bunVM);
     }
 
+    static bool hasFFIPointerRoots(VM& vm)
+    {
+        auto* roots = WebCore::clientData(vm)->ffiPointerRootsIfExists();
+        return roots && roots->currentThreadHasRoots();
+    }
+
+    // Asking for a checkpoint also makes a switch go through setThreadAside(), and keeps the frames at their addresses.
     State state(VM& vm) final
     {
         auto* clientData = WebCore::clientData(vm);
-        return { Bun__JSThreads__stateOfEventLoop(clientData->bunVM), !clientData->threadState->rejectedPromises.isEmpty() };
+        return { Bun__JSThreads__stateOfEventLoop(clientData->bunVM), !clientData->threadState->rejectedPromises.isEmpty() || hasFFIPointerRoots(vm) };
     }
 
     void performCheckpoint(VM& vm) final
@@ -340,6 +348,8 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     void setThreadAside(VM& vm, const ScopedLambda<void(JSValue)>& keep, const ScopedLambda<void()>& function) final
     {
+        if (hasFFIPointerRoots(vm)) [[unlikely]]
+            return WebCore::clientData(vm)->ffiPointerRootsIfExists()->setAside(keep, [&] { setThreadAside(vm, keep, function); });
         if (stateOfThisThread->rejectedPromises.isEmpty() && !stateOfThisThread->rejectedPromises.hasHeld())
             return setCallsAside(vm, function);
         auto rejections = takeRejections(keep);

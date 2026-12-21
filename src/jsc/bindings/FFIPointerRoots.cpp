@@ -7,6 +7,7 @@
 #include <JavaScriptCore/Heap.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <wtf/Threading.h>
 
 namespace Bun {
@@ -40,7 +41,8 @@ const void* FFIPointerRoots::topOfJavaScriptStack() const
 {
     // It is null or a poisoned value while code that cannot use it runs.
     const void* top = m_vm.topCallFrame;
-    return top < m_stackOrigin ? top : nullptr;
+    const void* origin = m_vm.isThreadVM() ? m_vm.stackPointerAtVMEntry() : m_stackOrigin;
+    return top < origin ? top : nullptr;
 }
 
 // This can still say yes for a function that has returned: where nothing has written over its frame, where the same place
@@ -121,13 +123,41 @@ std::optional<FFIPointerRoots::Caller> FFIPointerRoots::callerByWalkingStack(JSC
     return caller;
 }
 
+static uint64_t idOfCurrentThread(JSC::VM& vm)
+{
+    return vm.isThreadVM() ? vm.groupMember()->threadID : 0;
+}
+
+bool FFIPointerRoots::isSameEntry() const
+{
+    return m_vm.isEntered() && m_entryCount == m_vm.outermostEntryCount() && m_threadID == idOfCurrentThread(m_vm);
+}
+
 // No function runs on from one turn of the event loop to the next.
 void FFIPointerRoots::clearUnlessSameEntry()
 {
-    if (m_vm.isEntered() && m_entryCount == m_vm.outermostEntryCount())
+    if (isSameEntry())
         return;
     m_roots.clear();
     m_entryCount = m_vm.outermostEntryCount();
+    m_threadID = idOfCurrentThread(m_vm);
+}
+
+void FFIPointerRoots::removeReturned()
+{
+    clearUnlessSameEntry();
+    m_roots.removeAllMatching([this, top = topOfJavaScriptStack()](const Root& root) { return !isRunning(root.caller, top); });
+}
+
+void FFIPointerRoots::setAside(const ScopedLambda<void(JSC::JSValue)>& keep, const ScopedLambda<void()>& function)
+{
+    removeReturned();
+    auto roots = std::exchange(m_roots, {});
+    for (auto& root : roots)
+        keep(root.buffer);
+    function();
+    clearUnlessSameEntry();
+    m_roots = WTF::move(roots);
 }
 
 void FFIPointerRoots::add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr)
@@ -159,8 +189,7 @@ void FFIPointerRoots::add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr)
 // The mutator is stopped, so its stack can be read from the collector's thread too.
 void FFIPointerRoots::visitRoots(JSC::AbstractSlotVisitor& visitor)
 {
-    clearUnlessSameEntry();
-    m_roots.removeAllMatching([this, top = topOfJavaScriptStack()](const Root& root) { return !isRunning(root.caller, top); });
+    removeReturned();
 
     for (auto& root : m_roots)
         visitor.appendUnbarriered(root.buffer);

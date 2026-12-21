@@ -1478,3 +1478,31 @@ test.skipIf(!isLinux)("the monitor wakes for a joiner that becomes ready after a
     result = await run(cmd, { BUN_JSC_logJSThreadScheduler: "1" });
   expect(result).toEqual({ stdout: "", stderr: expect.stringMatching(preempted), exitCode: 0 });
 });
+
+describe("ptr() of bun:ffi keeps its buffer", () => {
+  const source = join(import.meta.dir, "ffi-ptr-fixture.mjs");
+  let dir: ReturnType<typeof tempDir>;
+  const executable = () => join(String(dir), isWindows ? "ptr.exe" : "ptr");
+
+  beforeAll(async () => {
+    dir = tempDir("threads-ffi-ptr", {});
+    expect(await run([bunExe(), "compile", source, "--outfile", executable()])).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  const names = ["Threads wait", "Threads are preempted", "a Thread joins its child", "Threads end in turn"];
+  const passes = async (cmd: string[], env: object) =>
+    expect(await run(cmd, env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+
+  test.concurrent.each(names)("from source: %s", name =>
+    passes([bunExe(), "--useJSThreads", source, name], oneCarrier),
+  );
+  test.concurrent.each(names)("compiled: %s", name => passes([executable(), name], oneCarrier));
+
+  describe.if(!locksEnvironment)("moving at every wait", () => {
+    test.concurrent.each(names)("%s", name =>
+      passes([executable(), name], { ...moving, BUN_JSC_jsThreadCarriers: "2" }),
+    );
+  });
+});

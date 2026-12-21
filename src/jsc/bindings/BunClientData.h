@@ -255,6 +255,7 @@ public:
     size_t heapSizeAfterLastCollection() const { return m_heapSizeAfterLastCollection.get(); }
 
     Bun::FFIPointerRoots& ffiPointerRoots(JSC::VM&);
+    Bun::FFIPointerRoots* ffiPointerRootsIfExists() { return m_ffiPointerRoots.get(); }
 
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.

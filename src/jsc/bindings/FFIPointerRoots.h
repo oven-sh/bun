@@ -4,6 +4,7 @@
 
 #include <JavaScriptCore/CallFrame.h>
 #include <JavaScriptCore/HeapObserver.h>
+#include <wtf/ScopedLambda.h>
 #include <wtf/Vector.h>
 
 namespace Bun {
@@ -24,6 +25,10 @@ public:
     ~FFIPointerRoots() final;
 
     void add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr);
+
+    // Threads with different stacks take turns on a VM. One that has roots sets them aside while the others run.
+    bool currentThreadHasRoots() const { return !m_roots.isEmpty() && isSameEntry(); }
+    void setAside(const ScopedLambda<void(JSC::JSValue)>& keep, const ScopedLambda<void()>&);
 
 private:
     void willGarbageCollect() final {}
@@ -52,7 +57,9 @@ private:
         Caller caller;
     };
 
+    bool isSameEntry() const;
     void clearUnlessSameEntry();
+    void removeReturned();
     std::optional<Caller> callerOf(JSC::CallFrame* frameOfPtr) const;
     std::optional<Caller> callerByWalkingStack(JSC::CallFrame* frameOfPtr) const;
     static Caller callerInBytecode(const JSC::CallFrame*, const void* callSite, JSC::EntryFrame*);
@@ -63,6 +70,8 @@ private:
     const void* m_stackOrigin;
     // Of the entry from the event loop during which `m_roots` was filled.
     uint64_t m_entryCount { 0 };
+    // When one Thread ends, another can go on without a new entry.
+    uint64_t m_threadID { 0 };
     // Sorted by frame. The innermost function is last.
     Vector<Root> m_roots;
 };

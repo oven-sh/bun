@@ -509,7 +509,7 @@ describe("bytecode cache portability", () => {
           "js": "a7fb85f79be8db7d0d241f8be2ab73b64bbad844e2974d06269a8b4f7688d2c2",
           "jsc": {
             "bytes": 2209008,
-            "sha256": "6063327987dbad305a9f1d86192092ceba9b465feabb9d8bc801563eaa91d738",
+            "sha256": "760b0edd37c4d19100cc14523ae70cc289601a7db469434d05506baa6c8fdcde",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
@@ -523,7 +523,7 @@ describe("bytecode cache portability", () => {
           "js": "dbe8b447b462c2015f6dea185b094771ecaeee4cf514f9fc2a550308038a000a",
           "jsc": {
             "bytes": 20934296,
-            "sha256": "b794d9bf34c38e77045d7b3fd007a8e5b1f6c391ad08aca3ebf9b94167d29727",
+            "sha256": "c2497cfea4e619bd1401bede6215eb452392c855cedfb3347f265d349f552d0a",
           },
         },
         "bun build --bytecode lodash/lodash.js": {

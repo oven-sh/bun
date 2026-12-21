@@ -164,7 +164,11 @@ function emitError(emitter, args) {
   if (args.length > 0) er = args[0];
 
   if (er instanceof Error) {
-    require("internal/errors/unhandled_error_event").record(er, emitter);
+    try {
+      require("internal/errors/unhandled_error_event").record(er, emitter);
+    } catch {
+      // A throwing Error.prepareStackTrace or a full stack must not replace `er`.
+    }
     throw er; // Unhandled 'error' event
   }
 

@@ -1213,7 +1213,12 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
       this[kSocket].cork();
     }
 
-    if (maybePrepareFinalChunk(this, chunk, encoding)) finish = onFinish.bind(undefined, this);
+    if (maybePrepareFinalChunk(this, chunk, encoding)) {
+      // The write can finish the message synchronously.
+      if (typeof callback === "function") queueEndCallback(this, callback);
+      callback = undefined;
+      finish = onFinish.bind(undefined, this);
+    }
 
     write_(this, chunk, encoding, finish, true);
   } else if (this.finished) {

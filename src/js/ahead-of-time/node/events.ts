@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 812c9c64a7b398e9e9b9732db646774b91ef6dc768f2b7f34f4faeedab19fe04.
+// Written against that file with the SHA-256 ab3555a4699eb255652acfdfe185962012f0bf0873fd4bf3176a059feb59a34d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -314,7 +314,11 @@ function emitError(emitter: $Node.EventEmitter, args: unknown[]) {
   if (args.length > 0) er = args[0];
 
   if (er instanceof Error) {
-    require("internal/errors/unhandled_error_event").record(er, emitter);
+    try {
+      require("internal/errors/unhandled_error_event").record(er, emitter);
+    } catch {
+      // A throwing Error.prepareStackTrace or a full stack must not replace `er`.
+    }
     throw er; // Unhandled 'error' event
   }
 

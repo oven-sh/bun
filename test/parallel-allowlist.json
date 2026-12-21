@@ -706,7 +706,6 @@
     "aot/build-scaling/build-scaling-4.test.ts",
     "aot/build-scaling/build-scaling-5.test.ts",
     "aot/build-scaling/build-scaling-6.test.ts",
-    "aot/build-scaling/build-scaling-7.test.ts",
     "aot/build-without-memory-or-threads.test.ts",
     "aot/built-in-functions-by-use.test.ts",
     "aot/builtins/native-contract.test.ts",

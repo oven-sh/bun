@@ -363,7 +363,8 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial) else {
             return;
         };
-        if !self.hir(file).is_js() || !self.is_in_cached_expression(file, e) {
+        if !self.hir(file).is_js() || self.is_unwinding() || !self.is_in_cached_expression(file, e)
+        {
             return;
         }
         let outermost = self.frames.first().map_or(serial, |frame| frame.serial);
@@ -380,6 +381,7 @@ impl<'p, 's> Checker<'p, 's> {
         let hir = self.hir(file);
         if let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial)
             && hir.is_js()
+            && !self.is_unwinding()
             && matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand)
             && hir[p].value.is_some()
             && self.is_in_cached_expression(file, hir[p].value)

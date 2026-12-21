@@ -4756,7 +4756,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.mark_rejected_from(0);
             return true;
         }
-        let from = if self.unwind_to < self.stack.len() && self.unwind_work == self.work + 1 {
+        let from = if self.unwind_to < self.stack.len() && self.is_unwinding() {
             self.unwind_to
         } else {
             return false;
@@ -5516,15 +5516,19 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if a query was rejected to free the stack, and every `enter` since was rejected in turn. A query that ends
+    /// meanwhile was cut short, so its result must not be kept. It may be false in a discarded task, which keeps nothing.
+    fn is_unwinding(&self) -> bool {
+        self.unwind_work == self.work + 1
+    }
+
     /// Call after the `leave` of a `Query::Symbol`, a `Query::Return` or a `Query::Declared`, if
     /// `stack.len() == unwind_to`. `waiting` is that query. Returns true if the caller should start over
     /// because the query that `starts_over_from_lower` rejected now has a result.
     #[cold]
     #[inline(never)]
     fn retry_too_deep_query(&mut self, waiting: Query) -> bool {
-        // Every `enter` since the rejection was rejected in turn.
-        let is_unwinding = self.unwind_work == self.work + 1;
-        if !is_unwinding {
+        if !self.is_unwinding() {
             self.forget_restart();
         }
         let restart_with = self.restart_with.take();
@@ -7544,7 +7548,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.lacks_stack_of_rings
             && self.restart_with.is_some()
             && self.unwind_to <= self.stack.len()
-            && self.unwind_work == self.work + 1
+            && self.is_unwinding()
         {
             cold_path();
             frame.circular = false;

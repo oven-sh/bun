@@ -1,7 +1,7 @@
 // `test`, `describe` and the hooks behave like Vitest's when imported from "vitest", and like Jest's otherwise.
 // Expected outputs were taken from Vitest 5.0.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isCI, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isCI, isWindows, tempDir } from "harness";
 import { readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -5903,24 +5903,29 @@ describe.concurrent("process.env.VITEST", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.each([
-    ["process.env that takes no new variable", `process.env.HOME; Object.preventExtensions(process.env);`],
-    ["a frozen object in the place of process.env", `process.env = Object.freeze({ ...process.env });`],
-  ])("%s keeps what it has, and the files still run", async (_, preload) => {
-    const { log, results, exitCode } = await runTests(
-      {
-        "preload.js": preload,
-        "a.test.js": `import { test } from "vitest"; test("a", () => { console.log("a", String(process.env.VITEST)); ${showChild("a")} });`,
-        "b.test.js": `import { test } from "bun:test"; test("b", () => { console.log("b", String(process.env.VITEST)); });`,
-      },
-      ["--preload", "./preload.js"],
-      { VITEST: undefined },
+  describe("an object that takes no store keeps what it has, and the files still run", () => {
+    async function run(preload: string) {
+      const { log, results, exitCode } = await runTests(
+        {
+          "preload.js": preload,
+          "a.test.js": `import { test } from "vitest"; test("a", () => { console.log("a", String(process.env.VITEST)); ${showChild("a")} });`,
+          "b.test.js": `import { test } from "bun:test"; test("b", () => { console.log("b", String(process.env.VITEST)); });`,
+        },
+        ["--preload", "./preload.js"],
+        { VITEST: undefined },
+      );
+      expect({ log, results }).toEqual({
+        log: ["a undefined", "a child true", "b undefined"],
+        results: ["(pass) a", "(pass) b"],
+      });
+      expect(exitCode).toBe(0);
+    }
+
+    // On Windows Object.preventExtensions(process.env) throws, as in Node. test/js/node/env-windows.test.ts holds that.
+    test.skipIf(isWindows)("process.env that takes no new variable", () =>
+      run(`process.env.HOME; Object.preventExtensions(process.env);`),
     );
-    expect({ log, results }).toEqual({
-      log: ["a undefined", "a child true", "b undefined"],
-      results: ["(pass) a", "(pass) b"],
-    });
-    expect(exitCode).toBe(0);
+    test("a frozen object in the place of process.env", () => run(`process.env = Object.freeze({ ...process.env });`));
   });
 
   // test/aot/runner-suites runs this compiled too. There no transpile says what the file imports.

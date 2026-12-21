@@ -1354,26 +1354,43 @@ pub(crate) fn scan_imports_and_exports(
 
                     if kind == ImportKind::Stmt
                         && other_export_kind == ExportsKind::EsmWithDynamicFallback
-                        && ast.named_imports[id].iter().any(|(&import_ref, import)| {
-                            import.import_record_index == import_record_index
-                                && match import.alias_is_star {
-                                    true => (this.graph.symbols.get_const(import_ref))
-                                        .is_some_and(|it| it.starts_dotted_type()),
-                                    false => import.alias.is_some_and(|alias| {
-                                        !meta.resolved_exports[other_id].contains(alias.slice())
-                                    }),
-                                }
-                        })
                     {
+                        let mut imports = (ast.named_imports[id].iter()).filter(|(_, import)| {
+                            import.import_record_index == import_record_index
+                        });
+                        // The type `ns.A.B` prints `exports_other.A`, also for an `A` that the object lists.
+                        let reads_any_name = imports.clone().any(|(&import_ref, import)| {
+                            import.alias_is_star
+                                && (this.graph.symbols.get_const(import_ref))
+                                    .is_some_and(|it| it.starts_dotted_type())
+                        });
                         // This reads a name from the dynamic export fallback object. Unlike
                         // esbuild, other imports do not depend on it: it keeps every export alive.
-                        uses.generate_symbol_import_and_use(
-                            source_index,
-                            part_index as u32,
-                            exports_refs[other_id],
-                            1,
-                            Index::source(other_source_index),
-                        );
+                        if reads_any_name
+                            || imports.any(|(_, import)| {
+                                !import.alias_is_star
+                                    && import.alias.is_some_and(|alias| {
+                                        !meta.resolved_exports[other_id].contains(alias.slice())
+                                    })
+                            })
+                        {
+                            let part_index = part_index as u32;
+                            if reads_any_name {
+                                uses.generate_symbol_import_and_use(
+                                    source_index,
+                                    part_index,
+                                    exports_refs[other_id],
+                                    1,
+                                    Index::source(other_source_index),
+                                );
+                            } else {
+                                uses.generate_run_time_names_use(
+                                    source_index,
+                                    part_index,
+                                    other_source_index,
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -1447,24 +1464,20 @@ pub(crate) fn scan_imports_and_exports(
                             // pull in the "exports_b" symbol into this export star. This matters
                             // in code splitting situations where the "export_b" symbol might live
                             // in a different chunk than this export star.
-                            uses.generate_symbol_import_and_use(
+                            uses.generate_run_time_names_use(
                                 source_index,
                                 part_index as u32,
-                                exports_refs[other_id],
-                                1,
-                                Index::source(other_source_index),
+                                other_source_index,
                             );
                         }
                     }
 
                     if happens_at_runtime {
                         // Depend on this file's "exports" object for the first argument to "__reExport"
-                        uses.generate_symbol_import_and_use(
+                        uses.generate_run_time_names_use(
                             source_index,
                             part_index as u32,
-                            exports_refs[id],
-                            1,
-                            Index::source(source_index),
+                            source_index,
                         );
                         uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
                         let record_flags = &mut ast.import_records[id].as_mut_slice()

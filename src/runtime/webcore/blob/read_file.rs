@@ -15,6 +15,8 @@ use bun_core::String as BunString;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 #[cfg(not(windows))]
 use bun_io::fd_wait::{Interest, JobFd};
+#[cfg(not(windows))]
+use bun_jsc as jsc;
 use bun_jsc::{AnyPromise, JSGlobalObject, JSPromiseStrong, JSValue, JsResult, SystemError};
 use bun_ptr::RefPtr;
 #[cfg(not(windows))]
@@ -254,6 +256,9 @@ impl FdOp for ReadFile {
         let file = self.store.data.as_file();
         let fd = fd_job::open(&file.pathlike, bun_sys::O::RDONLY, false)?;
         let stat = bun_sys::fstat(fd.get())?;
+
+        let mtime = bun_sys::PosixStat::init(&stat).mtime();
+        file.refresh_last_modified(jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize));
 
         if bun_sys::S::ISDIR(stat.st_mode as _) {
             return Err(directory_error(&file.pathlike));

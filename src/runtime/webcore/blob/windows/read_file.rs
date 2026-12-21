@@ -13,7 +13,7 @@ use crate::node::fs::error_for_caller;
 use crate::webcore::blob::read_file::{
     PendingReadFileCompletion, ReadFileCompletion, directory_error,
 };
-use crate::webcore::blob::{Blob, SizeType, Store, part_of_file};
+use crate::webcore::blob::{Blob, SizeType, Store, part_of_file, stat_to_js_mtime};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
 const MAX_BUFFER_LEN: usize = bun_jsc::ArrayBuffer::MAX_SIZE as usize;
@@ -93,6 +93,8 @@ impl ReadFile {
     fn open(&mut self) -> Result<(JobFile, Stat), Failure> {
         let file = JobFile::open_source(&self.target).map_err(Failure::System)?;
         let stat = (file.stat()).map_err(|err| Failure::System(strip_error_context(&err)))?;
+        let source = self.store.data.as_file();
+        source.refresh_last_modified(stat_to_js_mtime(&stat));
         if sys::S::ISDIR(stat.st_mode as _) {
             return Err(Failure::Directory);
         }

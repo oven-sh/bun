@@ -779,6 +779,13 @@ pub mod store {
             self.last_modified.store(time, Relaxed);
         }
 
+        /// The file is being read. If nobody has asked for the time yet, it's still looked up when somebody does.
+        pub fn refresh_last_modified(&self, time: crate::JSTimeType) {
+            let _ = self.last_modified.try_update(Relaxed, Relaxed, |old| {
+                (old != crate::INIT_TIMESTAMP).then_some(time)
+            });
+        }
+
         pub fn mode_seen_by_clone(&self) -> Option<Mode> {
             Some(self.mode_seen_by_clone.load(Relaxed)).filter(|&mode| mode != Mode::MAX)
         }

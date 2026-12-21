@@ -72,6 +72,40 @@ test.each([
 });
 
 test.each([
+  ["text()", file => file.text()],
+  ["json()", file => file.json()],
+  ["bytes()", file => file.bytes()],
+  ["arrayBuffer()", file => file.arrayBuffer()],
+  ["text() of a slice", file => file.slice(0, 1).text()],
+  ["arrayBuffer() of a slice", file => file.slice(0, 1).arrayBuffer()],
+  ["Response.text()", file => new Response(file).text()],
+])("a lastModified that was read is refreshed by %s", async (_, read) => {
+  using dir = tempDir("bun-file-last-modified-refreshed", { "file.txt": "1234" });
+  const file = Bun.file(join(String(dir), "file.txt"));
+  utimesSync(file.name, 1000, 1000);
+  expect(file.lastModified).toBe(1_000_000);
+  utimesSync(file.name, 2000, 2000);
+  expect(file.lastModified).toBe(1_000_000);
+  await read(file);
+  expect(file.lastModified).toBe(2_000_000);
+});
+
+test.each([
+  ["size", file => file.size],
+  ["exists()", file => file.exists()],
+  ["stream()", file => Array.fromAsync(file.stream())],
+  ["stream() of a slice", file => Array.fromAsync(file.slice(0, 1).stream())],
+])("a lastModified that was read is kept by %s", async (_, look) => {
+  using dir = tempDir("bun-file-last-modified-kept", { "file.txt": "1234" });
+  const file = Bun.file(join(String(dir), "file.txt"));
+  utimesSync(file.name, 1000, 1000);
+  expect(file.lastModified).toBe(1_000_000);
+  utimesSync(file.name, 2000, 2000);
+  await look(file);
+  expect(file.lastModified).toBe(1_000_000);
+});
+
+test.each([
   ["lastModified", file => file.lastModified],
   ["text()", file => file.text()],
 ])("lastModified is new after file.writer() when %s came first", async (_, look) => {

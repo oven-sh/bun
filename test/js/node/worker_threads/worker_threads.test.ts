@@ -3584,3 +3584,21 @@ test("a ShadowRealm in a worker can import node:worker_threads", async () => {
   expect(stdout).toBe("true\n");
   expect(exitCode).toBe(0);
 });
+
+test.concurrent.each([
+  ["uncaughtException", `throw new Error("oops");`],
+  ["uncaughtException", `setImmediate(() => { throw new Error("oops"); });`],
+  ["unhandledRejection", `Promise.reject(new Error("oops"));`],
+])("an '%s' listener of a worker that a test started is called: %s", async (event, body) => {
+  const worker = new Worker(
+    `const { parentPort } = require("node:worker_threads");
+     process.on(${JSON.stringify(event)}, error => parentPort.postMessage(error.message));
+     ${body}`,
+    { eval: true },
+  );
+  const events: unknown[] = [];
+  worker.on("message", message => events.push(["message", message]));
+  worker.on("error", error => events.push(["error", error.message]));
+  const [code] = await once(worker, "exit");
+  expect({ events, code }).toEqual({ events: [["message", "oops"]], code: 0 });
+});

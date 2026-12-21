@@ -198,6 +198,9 @@ bitflags::bitflags! {
 
         /// An import of a CommonJS module that `require()` runs again after it threw.
         const IMPORTS_COMMONJS_ONCE = 1 << 30;
+
+        /// An import of a CommonJS module that a module of an import cycle has an `export *` of: "require_foo(1)".
+        const IMPORTS_COMMONJS_IN_STAR = 1 << 31;
     }
 }
 

@@ -505,6 +505,11 @@ pub(crate) fn scan_imports_and_exports(
         }
 
         mark_wrapped_cycles(meta.flags, ast.import_records);
+        mark_early_names(
+            meta.flags,
+            ast.import_records,
+            ast.export_star_import_records,
+        );
 
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars
@@ -1265,6 +1270,11 @@ pub(crate) fn scan_imports_and_exports(
                         // "__toESM" wrapper as long as it's not a bare "require()".
                         // A same-chunk `import()` of a lifted CommonJS module needs it
                         // too, so that `default` is `module.exports` (the namespace).
+                        if kind != ImportKind::Require && other_flags.is_in_star_of_cycle {
+                            ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                .flags
+                                .insert(ImportRecordFlags::IMPORTS_COMMONJS_IN_STAR);
+                        }
                         if kind != ImportKind::Require
                             && (other_export_kind == ExportsKind::Cjs
                                 || (kind == ImportKind::Dynamic
@@ -1360,6 +1370,27 @@ pub(crate) fn scan_imports_and_exports(
                 // If there's an ES6 export star statement of a non-ES6 module, then we're
                 // going to need the "__reExport" symbol from the runtime
                 let mut re_export_uses: u32 = 0;
+
+                // See `calls_for_early_names`.
+                if flag.gets_names_early
+                    && part_index as u32 == bun_ast::NAMESPACE_EXPORT_PART_INDEX
+                {
+                    let files = commonjs_files_of_stars(
+                        id,
+                        meta.flags,
+                        ast.import_records,
+                        ast.export_star_import_records,
+                    );
+                    for file in files {
+                        uses.generate_symbol_import_and_use(
+                            source_index,
+                            part_index as u32,
+                            ast.wrapper_ref[file as usize],
+                            1,
+                            Index::source(file),
+                        );
+                    }
+                }
 
                 for &import_record_index in ast.export_star_import_records[id].iter() {
                     let rec_source_index = ast.import_records[id].as_slice()
@@ -1557,6 +1588,77 @@ fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRec
         for import in imports {
             flags[import].is_imported_in_cycle |=
                 component_of[import] == component_of[id] && flags[import].wrap == WrapKind::Cjs;
+        }
+    }
+}
+
+/// The CommonJS files below the `export *` statements of a file, also through other ES modules.
+pub(crate) fn commonjs_files_of_stars(
+    id: usize,
+    flags: &[js_meta::Flags],
+    import_records: &[ImportRecordList<'_>],
+    export_stars: &[bun_alloc::AstVec<u32>],
+) -> Vec<u32> {
+    let mut files = Vec::new();
+    let mut seen = bun_hash::FxHashSet::default();
+    seen.insert(id as u32);
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        let records = import_records[id].as_slice();
+        // The last one that is pushed is the next.
+        for &star in export_stars[id].iter().rev() {
+            let file = records[star as usize].source_index;
+            if file.is_valid() && seen.insert(file.get()) {
+                pending.push(file.get() as usize);
+            }
+        }
+        let flags = &flags[id];
+        if flags.wrap == WrapKind::Cjs && !flags.is_required_in_try {
+            files.push(id as u32);
+        }
+    }
+    files
+}
+
+/// On an import cycle, another module can read one that has not run yet. What its `export *` takes from a CommonJS file is there as
+/// soon as anything has imported that file.
+///
+/// Not beside a top-level await: a bundle can run the CommonJS file earlier than Node.js there, and would show the names too early.
+fn mark_early_names(
+    flags: &mut [js_meta::Flags],
+    import_records: &[ImportRecordList<'_>],
+    export_stars: &[bun_alloc::AstVec<u32>],
+) {
+    let has_star_of_commonjs = |id: usize| {
+        let records = import_records[id].as_slice();
+        (export_stars[id].iter())
+            .map(|&star| records[star as usize].source_index)
+            .any(|it| it.is_valid() && flags[it.get() as usize].wrap == WrapKind::Cjs)
+    };
+    if !(0..flags.len()).any(has_star_of_commonjs) {
+        return;
+    }
+    let imports: Vec<Vec<IndexInt>> = (import_records.iter())
+        .map(|records| {
+            (records.iter())
+                .filter(|it| it.source_index.is_valid() && it.kind != ImportKind::Dynamic)
+                .map(|it| it.source_index.get())
+                .collect()
+        })
+        .collect();
+    let (component_of, _) = bun_sema::components::strongly_connected_components(&imports);
+    for id in 0..flags.len() {
+        if flags[id].wrap == WrapKind::Cjs
+            || flags[id].is_async_or_has_async_dependency
+            || export_stars[id].is_empty()
+            || !(imports[id].iter()).any(|&it| component_of[it as usize] == component_of[id])
+        {
+            continue;
+        }
+        let files = commonjs_files_of_stars(id, flags, import_records, export_stars);
+        flags[id].gets_names_early = !files.is_empty();
+        for file in files {
+            flags[file as usize].is_in_star_of_cycle = true;
         }
     }
 }

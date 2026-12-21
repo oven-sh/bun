@@ -403,6 +403,12 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         }
 
         stmts.inside_wrapper_suffix.clear();
+
+        // In front of what a wrapped file loads. Without a wrapper, this part stands in front of all files of the chunk.
+        if flags.gets_names_early {
+            let calls = c.calls_for_early_names(source_index as u32);
+            (stmts.inside_wrapper_prefix).append_non_dependency_slice(&calls);
+        }
     }
 
     // Add all other parts in this chunk

@@ -5275,6 +5275,63 @@ describe("bundler", () => {
     run: { stdout: "m user" },
   });
 
+  // "word" is there as soon as word.cjs has been imported, also if the module with the `export *` has not run. In Node.js, the
+  // require() of other.cjs doesn't count, and w.js runs before word.cjs.
+  const stdouts: Record<string, string> = { OnlyRequired: "a undefined word", BesideTopLevelAwait: "w undefined word" };
+  for (const [name, files] of Object.entries({
+    Unwrapped: {
+      "/entry.js": `import "./word.cjs"; import { a, word } from "./all.js"; console.log(a, word);`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    Wrapped: {
+      "/entry.js": `await import("./word.cjs"); const { a, word } = await import("./all.js"); console.log(a, word);`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    RunsDuringTheLoad: {
+      "/entry.js": `import { a, word } from "./all.js"; console.log(a, word);`,
+      "/a.js": `import "./word.cjs"; import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    ThroughTwoModules: {
+      "/entry.js": `import "./word.cjs"; import { a, word } from "./top.js"; console.log(a, word);`,
+      "/top.js": `export * from "./all.js";`,
+      "/a.js": `import { word } from "./top.js"; export const a = "a " + word;`,
+    },
+    OnlyRequired: {
+      "/entry.js": `import "./other.cjs"; import { a, word } from "./all.js"; console.log(a, word);`,
+      "/other.cjs": `exports.other = require("./word.cjs").word;`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    BesideTopLevelAwait: {
+      "/entry.js": `import { a } from "./a.js"; console.log(a); await import("./all.js");`,
+      "/all.js": `export * from "./w.js"; export * from "./word.cjs"; export * from "./a.js";`,
+      "/a.js": `import { w } from "./all.js"; import { word } from "./names.js"; export const a = w + " " + word;`,
+      "/names.js": `export * from "./word.cjs"; export { w } from "./w.js";`,
+      "/w.js": `import { word } from "./all.js"; export const w = "w " + word; await 0;`,
+    },
+    RequiredThenImported: {
+      "/entry.js": `import "./other.cjs"; import "./word.cjs"; import { a, word } from "./all.js"; console.log(a, word);`,
+      "/other.cjs": `exports.other = require("./word.cjs").word;`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+  })) {
+    // With --splitting, an import() of word.cjs itself does not bring the name yet.
+    for (const splitting of name === "Wrapped" ? [false] : [false, true]) {
+      itBundled(`edgecase/ExportStarOfCommonJSInImportCycle${name}${splitting ? "Splitting" : ""}`, {
+        files: {
+          "/all.js": `export * from "./a.js"; export * from "./word.cjs";`,
+          ...files,
+          "/word.cjs": `const word = "word"; module.exports = { word };`,
+        },
+        entryPoints: ["/entry.js"],
+        splitting,
+        format: "esm",
+        target: "bun",
+        outdir: "/out",
+        run: { file: "/out/entry.js", stdout: stdouts[name] ?? "a word word" },
+      });
+    }
+  }
+
   for (const splitting of [false, true]) {
     itBundled(`edgecase/ImportCycleKeepsEvaluationOrder${splitting ? "Splitting" : ""}`, {
       files: {

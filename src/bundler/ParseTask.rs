@@ -374,6 +374,29 @@ pub(crate) enum RuntimeExtent {
     Whole,
 }
 
+// At the end of the runtime, because the hash in a chunk's name contains the numbers of the helpers that it has. A new one
+// elsewhere would rename the chunks of bundles that don't use it.
+//
+// `__commonJSInStar` is for a module below an `export *` of a module on an import cycle. That one calls this with its exports
+// object before anything runs. The object gets the names with the first import of this module, which calls this with 1. As in
+// Node.js, require() isn't one.
+const RUNTIME_END: &str = "
+export var __commonJSInStar =
+  (cb, mod, waiting = []) =>
+  target => {
+    if (target && target !== 1) return waiting ? waiting.push(target) : __reExport(target, mod.exports);
+    if (!mod) {
+      cb((mod = { exports: {} }).exports, mod);
+      cb = 0;
+    }
+    if (target && !cb && waiting) {
+      for (target of waiting) __reExport(target, mod.exports);
+      waiting = 0;
+    }
+    return mod.exports;
+  };
+";
+
 /// The text of `runtime.js`, and whether it is in one of the regions for lowered syntax.
 fn runtime_regions() -> impl Iterator<Item = (&'static [u8], bool)> {
     // Every build reads it.
@@ -650,6 +673,7 @@ pub mod parse_worker {
                 crate::source_phase_imports::runtime_helper().as_bytes(),
                 true,
             );
+            add(RUNTIME_END.as_bytes(), false);
             code.into_boxed_slice()
         })
     }

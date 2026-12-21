@@ -3169,8 +3169,10 @@ pub(crate) mod __gated_printer {
                             self.print_symbol(meta.wrapper_ref);
                             self.print(b")");
                         } else {
+                            let is_in_star = (record.flags)
+                                .contains(ImportRecordFlags::IMPORTS_COMMONJS_IN_STAR);
                             self.print_symbol(meta.wrapper_ref);
-                            self.print(b"()");
+                            self.print(if is_in_star { b"(1)".as_slice() } else { b"()" });
                         }
 
                         if meta.exports_ref.is_valid() {

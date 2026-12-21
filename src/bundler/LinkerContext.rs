@@ -56,7 +56,9 @@ bun_core::define_scoped_log!(debug_tree_shake, crate::linker_context_mod::TreeSh
 
 // Re-exports from sibling modules in `linker_context/`.
 // Module declarations live in `lib.rs::linker_context`.
-pub(crate) use crate::linker_context::scan_imports_and_exports::scan_imports_and_exports;
+pub(crate) use crate::linker_context::scan_imports_and_exports::{
+    commonjs_files_of_stars, scan_imports_and_exports,
+};
 
 pub(crate) use crate::linker_context::compute_chunks::compute_chunks;
 pub use crate::linker_context::metafile_builder as MetafileBuilder;
@@ -2881,11 +2883,39 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     /// Unlike in esbuild, not every file runs again after it threw: `--aot` makes faster code of a wrapper that runs once.
     pub(crate) fn cjs_runtime_ref_for(&self, source_index: usize) -> Ref {
-        if self.graph.meta.items_flags()[source_index].is_required_in_try {
+        let flags = self.graph.meta.items_flags()[source_index];
+        if flags.is_required_in_try {
             self.runtime_function(b"__commonJSRetry")
+        } else if flags.is_in_star_of_cycle {
+            self.runtime_function(b"__commonJSInStar")
         } else {
             self.cjs_runtime_ref
         }
+    }
+
+    /// "require_foo(exports_bar);" for each CommonJS file below an `export *` of a file with `gets_names_early`.
+    pub(crate) fn calls_for_early_names(&self, source_index: u32) -> Vec<Stmt> {
+        let (ast, loc) = (&self.graph.ast, Loc::EMPTY);
+        let files = commonjs_files_of_stars(
+            source_index as usize,
+            self.graph.meta.items_flags(),
+            ast.items_import_records(),
+            ast.items_export_star_import_records(),
+        );
+        let call = |file: u32| {
+            let exports = ast.items_exports_ref()[source_index as usize];
+            let call = E::Call {
+                target: Expr::init_identifier(ast.items_wrapper_ref()[file as usize], loc),
+                args: bun_ast::ExprNodeList::from_slice(&[Expr::init_identifier(exports, loc)]),
+                ..Default::default()
+            };
+            let call = S::SExpr {
+                value: Expr::init(call, loc),
+                ..Default::default()
+            };
+            Stmt::alloc(call, loc)
+        };
+        files.into_iter().map(call).collect()
     }
 
     /// In a bundle that is an ES module, a direct `eval` finds no `require`. The symbol of the one that the wrapper of this CommonJS

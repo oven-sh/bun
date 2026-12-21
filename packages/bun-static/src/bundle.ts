@@ -47,6 +47,7 @@ import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
 import { cutsOf, findInCode, hasInCode, matchesInCode } from "./skim";
 import { applyEdits, ODD_NAMES, resolveAlone, respell, saysUseStrict, WITH, type Edit } from "./sloppy";
+import { failOnMacro } from "./tools";
 
 /** Where the engine's program and its files are at run time. */
 export const EMBEDDED = "/$bunfs/root/";
@@ -443,6 +444,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     define,
     publicPath: EMBEDDED,
     naming: { asset: assetNaming },
+    ...MACROS,
     sourcemap: "external",
     metafile: true,
     plugins: [
@@ -570,6 +572,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       if (!revealer.read.has(path) && linked.some(addon => addon.includes(basename(path)))) data.delete(path);
     return { source, workers, assets, data, addons: lessons.addons, libraries, origins, metafile };
   }
+  failOnMacro(logs);
   const failure = new AggregateError(logs, logs.map(log => log.message).join("\n"));
   const count = () =>
     lessons.missing.size + lessons.broken.size + lessons.respelled.size + lessons.failing.size + lessons.returning.size;
@@ -794,7 +797,7 @@ async function combine(entry: string, options: FlattenOptions) {
     options.assets?.map(path => realpathSync(path)) ?? [],
   );
   const bundling = bundle(entry, options.assetNaming, lessons);
-  const made = await bundling.catch(() => undefined);
+  const made = await bundling.catch(error => void failOnMacro([error]));
   async function choose(made?: Bundle) {
     if (!without.includes("linker") && (!made || without.includes("bundler") || showsLoader(made, lessons)))
       try {

@@ -34,6 +34,8 @@ for (const file of all.sort().sort((a, b) => minutesOf(b) - minutesOf(a))) {
 if (!files.length) throw new Error(`there are no tests in shard ${values.shard}`);
 if (!hasTier) throw new Error("this Bun has no static tier, so its tests would all be skipped");
 
+await Bun.$`${process.execPath} ${import.meta.dir}/../build.ts`;
+
 // A build has threads of its own, and some tests measure time. A build takes about 2 GB, and a test may have three at once.
 const concurrency = Math.ceil(Math.min(availableParallelism() / 2, totalmem() / (8 * 2 ** 30), 20));
 

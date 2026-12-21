@@ -19,7 +19,9 @@ const build = (cwd: string, ...flags: string[]) =>
   run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...flags);
 
 const LARGE = `// a comment of the source\nconsole.log("${Buffer.alloc(2.1e6, "x")}".slice(process.argv.length).length);`;
-const COMMAND = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "out/main"];
+/** It compiles the compiler by itself. */
+const ALONE = ["env", "BUN_STATIC_DIST=none", bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs"];
+const COMMAND = [...ALONE, "-o", "out/main"];
 
 describe.concurrent.skipIf(!hasTier)("building", () => {
   test("the files of a compiled compiler do not become assets", async () => {
@@ -153,7 +155,7 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
           return includes.apply(this, args);
         };`,
     });
-    const { stdout, stderr } = await run(cwd, bunExe(), "--preload", "./count.js", ...COMMAND.slice(1, -1), "main");
+    const { stdout, stderr } = await run(cwd, bunExe(), "--preload", "./count.js", ...COMMAND.slice(3, -1), "main");
     expect(stderr).toContain("ran 2 statements");
     expect(stdout).not.toContain("dynamic");
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
@@ -234,11 +236,14 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
         "node_modules/reader/data.txt": "some data",
       };
       using cwd = tempDir("bun-static-building", files);
-      const [report, expected] = [await build(cwd, ...flags, "--without", "bootstrap"), await run(cwd, "./main")];
+      const [report, expected] = [
+        await run(cwd, ...ALONE, "-o", "main", ...flags, "--without", "bootstrap"),
+        await run(cwd, "./main"),
+      ];
       const before = readdirSync(String(cwd)).sort();
       expect(report.stderr).not.toContain("compiled the compiler");
       expect(expected.stdout).toBe((await run(cwd, bunExe(), "main.mjs")).stdout);
-      expect(await build(cwd, ...flags)).toEqual({
+      expect(await run(cwd, ...ALONE, "-o", "main", ...flags)).toEqual({
         ...report,
         stderr: expect.stringContaining("compiled the compiler"),
       });

@@ -1,55 +1,77 @@
-// A large build first compiles the compiler with AOT, and leaves the work to that. Nothing of it is kept.
+// A build leaves its work to a copy of the compiler that AOT has compiled: that of dist.ts, or else one that it makes for itself.
 // Otherwise each thread would interpret, profile and optimize a copy of its own, which doubles the CPU time.
 
 import { serialize } from "bun:jsc";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { Bundled, compile, CompileOptions } from "./compile";
-import { HOME, ownFile } from "./home";
+import { builtDist } from "./dist";
+import { commandFor, HOME, ownFile } from "./home";
 import { textOfLoader } from "./parts/regexp";
 import { cutsOf } from "./skim";
 import { progress, runBun, startCleaner, ToolFailure } from "./tools";
 
-/** The threads go through gigabytes, and would spend a tenth of their time on page faults. */
-const TUNING = { MIMALLOC_ALLOW_THP: "1", MIMALLOC_PURGE_DELAY: "1000", BUN_JSC_largeHeapSize: "400000000" };
+const TUNING = {
+  // Each of the many heaps would otherwise triple between collections, or double on a smaller machine.
+  BUN_JSC_heapGrowthMaxIncrease: "0.5",
+  BUN_JSC_smallHeapGrowthFactor: "1.5",
+  // A helper collects between two items. A collection in the middle of one would make its garbage old.
+  BUN_JSC_largeHeapSize: "32000000",
+};
 
-async function bundle(directory: string, ...entries: string[]) {
-  const { outputs } = await Bun.build({
-    entrypoints: entries.map(path => ownFile(path)),
-    // Code from a string would only be interpreted.
-    files: { [ownFile("parts/regexp.ts")]: `export const loader = () => ${textOfLoader()}, textOfLoader = 0;` },
-    target: "bun",
-    outdir: directory,
-    naming: "[name].js",
-  });
-  return outputs.map(({ path }) => basename(path));
+/** AOT would take a file that it has compiled for its own if a program imported that too. Returns the copy of this package. */
+async function copySources(entries: string[], root: string) {
+  const entrypoints = entries.map(path => ownFile("..", path));
+  const { metafile } = await Bun.build({ entrypoints, target: "bun", external: ["acorn"], metafile: true });
+  const copy = join(root, "packages/bun-static");
+  const add = (name: string, path: string) => Bun.write(join(copy, name), readFileSync(path));
+  await add("node_modules/acorn/index.js", Bun.resolveSync("acorn", HOME.sources));
+  for (const path in metafile!.inputs) {
+    // What is outside this package is in Bun's own sources, to which a symbolic link may have led.
+    await add(relative(ownFile(".."), path).replace(/^\.\..*\/src\//, "../../src/"), path);
+  }
+  return copy;
 }
-async function build(directory: string, names: string[]) {
-  const flags = ["--aot-allow-code-from-disk", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"];
-  const command = ["compile", "--no-script", "--env=disable", ...flags, ...names];
-  await runBun([...command, "--outfile", basename(names[0], ".js")], undefined, directory);
+/**
+ * Makes one program for all of those entries, in the file "compiler". Its first argument says which of them runs.
+ * What it returns does not need this thread.
+ */
+export async function startCompilerIn(directory: string, ...more: string[]) {
+  const entries = ["src/parts/main.ts", "src/parts/prelude-main.ts", ...more];
+  const root = resolve(directory, "sources");
+  const copy = await copySources([...entries, "src/parts/worker.ts"], root);
+  const write = (name: string, text: string) => writeFileSync(join(copy, name), text);
+  const cases = entries.map(path => `case "${basename(path, ".ts")}": await import("./${path}"); break;`);
+  write("compiler.ts", `switch (process.argv.splice(2, 1)[0]) { ${cases.join(" ")} }`);
+  // Code from a string would only be interpreted.
+  write("src/parts/regexp.ts", `// @ts-nocheck\nexport const loader = () => ${textOfLoader()}, textOfLoader = 0;`);
+  // The types make it a tenth faster. Those of Bun need not be installed.
+  const compilerOptions = { strict: true, noCheck: true, target: "esnext", lib: ["esnext"], module: "preserve" };
+  write("tsconfig.json", JSON.stringify({ compilerOptions: { ...compilerOptions, types: [] } }));
+  writeFileSync(join(root, "package.json"), "{}");
+  const flags = ["--no-script", "--env=disable", "--no-compile-runtime", "--aot-allow-code-from-disk"];
+  // Names resolve as in the command. That has read the other two files already.
+  flags.push("--compile-autoload-tsconfig", "--compile-autoload-package-json");
+  flags.push("--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig");
+  const building = runBun(
+    ["compile", ...flags, "compiler.ts", "--outfile", resolve(directory, "compiler")],
+    undefined,
+    copy,
+  );
+  return [building.then(() => rmSync(root, { recursive: true }))];
 }
-export async function startCompilerIn(directory: string) {
-  const programs = await Promise.all([
-    bundle(directory, "parts/main.ts", "parts/worker.ts"),
-    bundle(directory, "parts/prelude.ts"),
-  ]);
-  return programs.map(names => build(directory, names));
-}
-/** A directory that a fuzzer has filled in that way, for all of its builds in parts. */
-const GIVEN_COMPILER = process.env.BUN_STATIC_COMPILER;
-/** A smaller program is done before that pays. */
-const HANDS_OVER_FROM = GIVEN_COMPILER ? 0 : 1.5e6;
+/** A directory that a fuzzer or build.ts has filled in that way, for all builds in parts. */
+const GIVEN_COMPILER = process.env.BUN_STATIC_COMPILER || builtDist();
 /** With --no-bundle, which needs room next to the output for that. */
 const BOOTSTRAPS_FROM = 4e6;
 
@@ -72,17 +94,46 @@ async function prepare(
 /** Another process would open something else by such a name. */
 const OWN_DESCRIPTOR = /^\/(dev\/(fd|std)|proc\/)/;
 
+/** It could not be read again after a return to plain Bun. */
+const isPipe = (path: string) => existsSync(path) && statSync(path).isFIFO();
+
+/** Bun's own settings may change how the program's files are found and transpiled, and a compiled compiler lacks them. */
+function hasSettings() {
+  const tables = existsSync("bunfig.toml") ? Object.keys(Bun.TOML.parse(readFileSync("bunfig.toml", "utf8"))) : [];
+  return [...tables, ...process.execArgv].some(name => !/^(test|install|--smol|--no-install)$/.test(name));
+}
+/** cli.ts sees to a deeper stack. */
+const NEEDS_PLAIN_BUN = /the program needs a JIT|Macros are disabled|Maximum call stack size|Not enough stack space/;
+/** Goes on as another command, with the same arguments. */
+function become(command: string[], compiler?: string): never {
+  const env = { ...TUNING, ...process.env, BUN_STATIC_HOME: JSON.stringify({ ...HOME, compiler }) };
+  return process.execve!(command[0], [...command, ...process.argv.slice(2)], env);
+}
+
 export async function compileFastest(entry: string, options: CompileOptions): ReturnType<typeof compile> {
+  if (HOME.compiler)
+    return (await import("./compile")).compile(entry, options).catch(error => {
+      const reason = NEEDS_PLAIN_BUN.exec(`${error?.errors ?? error}`);
+      if (!reason) throw error;
+      progress(`does without the compiled command: ${reason}`);
+      become([HOME.bun, ownFile("../cli.ts")]);
+    });
   const isAllowed = !options.without?.includes("bootstrap");
+  const values = [entry, ...Object.values(options)].flat().filter(value => typeof value === "string");
+  const handsOver = isAllowed && !values.some(value => OWN_DESCRIPTOR.test(value));
+  if (handsOver && builtDist() && !process.env.BUN_STATIC_HOME && !hasSettings() && !values.some(isPipe)) {
+    const compiler = join(builtDist(), "compiler");
+    progress("starts the compiled command");
+    become(commandFor("cli", compiler), compiler);
+  }
   if (isAllowed && options.noBundle && (GIVEN_COMPILER || statSync(entry).size >= BOOTSTRAPS_FROM)) {
     // A temporary directory may refuse to run anything.
     mkdirSync(dirname(options.outfile), { recursive: true });
     return resultOf(await bootstrap(mkdtempSync(`${resolve(options.outfile)}.`), entry, options));
   }
-  const handsOver = isAllowed && ![entry, ...Object.values(options)].flat().some(value => OWN_DESCRIPTOR.test(value));
   const compiler = await import("./compile");
   try {
-    return await compiler.compile(entry, { ...options, stopsFrom: handsOver ? HANDS_OVER_FROM : undefined });
+    return await compiler.compile(entry, { ...options, stopsFrom: handsOver ? 0 : undefined });
   } catch (thrown) {
     if (!(thrown instanceof compiler.Bundled)) throw thrown;
     return handOver(entry, { ...options, rules: thrown.rules }, thrown);
@@ -104,7 +155,7 @@ async function handOver(entry: string, options: CompileOptions, bundled: Bundled
     report = await bootstrap(directory, entry, options, bundled);
     if (/ENOSPC|EDQUOT|No space|has crashed/.test(report.error)) throw new Error(report.error);
   } catch (error) {
-    if (GIVEN_COMPILER) throw error;
+    if (process.env.BUN_STATIC_COMPILER) throw error;
     // The directory may lack the room, or refuse to run anything.
     progress(`does without the compiled compiler: ${error}`);
     return bundled.compile(entry, options);
@@ -113,22 +164,29 @@ async function handOver(entry: string, options: CompileOptions, bundled: Bundled
 }
 
 /** Returns what parts/main.ts reports, and removes the directory. */
-async function bootstrap(executables: string, entry: string, options: CompileOptions, bundled?: Bundled) {
+async function bootstrap(temporary: string, entry: string, options: CompileOptions, bundled?: Bundled) {
+  let stock: Bun.Subprocess | undefined;
   try {
-    const building = GIVEN_COMPILER ? [] : await startCompilerIn(executables);
-    for (const name of GIVEN_COMPILER ? ["main", "prelude"] : [])
-      symlinkSync(resolve(GIVEN_COMPILER!, name), join(executables, name));
-    const preparing = prepare(entry, executables, options, bundled);
+    const building = GIVEN_COMPILER ? [] : await startCompilerIn(temporary);
+    const preparing = prepare(entry, temporary, options, bundled).then(async prepared => {
+      if (GIVEN_COMPILER || !bundled) return prepared;
+      const { compileStockAhead, mayUseStock } = await import("./parts/stock");
+      if (mayUseStock(options)) stock = compileStockAhead(temporary, bundled.flat, prepared!.system!);
+      return prepared;
+    });
     const [prepared] = await Promise.all([preparing, ...building]).finally(() => Promise.allSettled(building));
     progress("compiled the compiler");
-    writeFileSync(join(executables, "order"), JSON.stringify([entry, { ...options, prepared }]));
-    await using proc = Bun.spawn([join(executables, "main")], {
-      env: { ...TUNING, ...process.env, BUN_STATIC_HOME: JSON.stringify({ ...HOME, executables }) },
+    writeFileSync(join(temporary, "order"), JSON.stringify([entry, { ...options, prepared }]));
+    const compiler = resolve(GIVEN_COMPILER || temporary, "compiler");
+    await using proc = Bun.spawn(commandFor("main", compiler), {
+      env: { ...TUNING, ...process.env, BUN_STATIC_HOME: JSON.stringify({ ...HOME, compiler, temporary }) },
       stdio: ["pipe", "inherit", "inherit"],
     });
     if (await proc.exited) throw new ToolFailure("the compiler has crashed");
-    return JSON.parse(readFileSync(join(executables, "report"), "utf8"));
+    return JSON.parse(readFileSync(join(temporary, "report"), "utf8"));
   } finally {
-    rmSync(executables, { recursive: true, force: true });
+    stock?.kill("SIGKILL");
+    await stock?.exited;
+    rmSync(temporary, { recursive: true, force: true });
   }
 }

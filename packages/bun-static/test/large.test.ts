@@ -84,9 +84,11 @@ describe.concurrent.skipIf(!hasTier)("large programs", () => {
     expect(await build(cwd)).toEqual(await build(cwd));
     writeFileSync(join(cwd + "", "main.mjs"), source + 'eval("1");');
     const stderr = expect.stringMatching(/compiled the compiler\n[^]*error: .* direct eval/);
-    expect(await attempt(cwd)).toMatchObject({ stderr, exitCode: 1 });
+    const alone = () => run(cwd, "env", "BUN_STATIC_DIST=none", ...COMMAND);
+    expect(await alone()).toMatchObject({ stderr, exitCode: 1 });
     writeFileSync(join(cwd + "", "main.mjs"), source + 'import lost from "./lost.txt" with { type: "file" };');
-    expect(await attempt(cwd)).toMatchObject({ stderr: expect.stringContaining("Could not resolve"), exitCode: 1 });
+    for (const result of [await alone(), await attempt(cwd)])
+      expect(result).toMatchObject({ stderr: expect.stringContaining("Could not resolve"), exitCode: 1 });
     expect(readdirSync(cwd + "").sort()).toEqual(["main", "main.mjs"]);
   });
 

@@ -2,6 +2,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, extname, relative, resolve } from "node:path";
+import { MACROS } from "../home";
 import { isInModulePackage, nearest, returns } from "../loader";
 import { Origins } from "../origins";
 import { Checked, statementsOf } from "../parse";
@@ -27,6 +28,7 @@ import {
   WITH,
   type Undeclared,
 } from "../sloppy";
+import { failOnMacro } from "../tools";
 
 /** A member of that name need not be the built-in one. */
 const OWN_MAKER = /\bcreateRequire(\([^()]*\) \{|(:| =) (\(|function\b|async\b))/;
@@ -55,8 +57,15 @@ export function transpile(path: string, source: string, options: Bun.TranspilerO
     // It would throw a warning.
     logLevel: "error",
     staticTierSourceMap: true,
-  } as Bun.TranspilerOptions);
-  return Origins.inline(transpiler.transformSync(source), relative("", path));
+    ...MACROS,
+  } as Bun.TranspilerOptions;
+  const transpiler = transpilers.getOrInsertComputed(JSON.stringify(all), () => new Bun.Transpiler(all));
+  try {
+    return Origins.inline(transpiler.transformSync(source), relative("", path));
+  } catch (error: any) {
+    failOnMacro(error.errors ?? [error]);
+    throw error;
+  }
 }
 export const loaderOf = (path: string) => (/\.[jt]sx$/.test(path) ? "tsx" : /\.[cm]?js$/.test(path) ? "js" : "ts");
 /** The transpiler leaves globs and the imports of JSX and of decorators undone, and escapes the raw strings of a tag. */
@@ -130,6 +139,10 @@ async function bundleAlone(path: string, text: string) {
   if (!success || Object.values(metafile!.inputs).some(input => input.format === "cjs")) throw new NeedsBundler();
   return new Origins(await outputs[0].text(), await outputs[0].sourcemap!.json());
 }
+
+/** The transpiler does not know where the file is, so it could not find the macro. */
+const IMPORTS_MACRO =
+  /\b(with|assert)["']?([\s:]|\/\*([^*]|\*(?!\/))*\*\/|\/\/.*[\r\n])*\{[^{}]*\btype["']?\s*:\s*["']macro["']|\bfrom\s*["']macro:/;
 
 export interface Request {
   name: string;
@@ -265,7 +278,7 @@ export class File {
   /** `undeclared` gets the names that sloppy code assigns. */
   async readCode(reveal: (text: string) => string, undeclared: Undeclared) {
     const original = withoutWrapper(readFileSync(this.path, "utf8"));
-    if (/\{\s*type: *["']macro["']\s*\}|\bimport(\.defer\((?!\.\.\.|\))|\s+defer\s*\*)/.test(original))
+    if (IMPORTS_MACRO.test(original) || /\bimport(\.defer\((?!\.\.\.|\))|\s+defer\s*\*)/.test(original))
       throw new NeedsBundler();
     let origins: Origins, isModule: boolean;
     try {

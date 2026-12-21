@@ -4,13 +4,13 @@ import { deserialize } from "bun:jsc";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HOME, ownFile } from "../home";
+import { commandFor, HOME, ownFile } from "../home";
 import { ToolFailure } from "../tools";
 import type { Needs, Order, Stages } from "./prelude";
 import type { REQUESTS } from "./worker";
 
 export class Helper {
-  #worker = new Worker(join(import.meta.dir, HOME.executables ? "worker.js" : "worker.ts"));
+  #worker = new Worker(join(import.meta.dir, "worker.ts"));
   #replies: (PromiseWithResolvers<any> & { take?: (n: number, value: any) => void })[] = [];
   #failure?: Error;
   constructor(source: string) {
@@ -74,14 +74,14 @@ export function distribute<Name extends keyof typeof REQUESTS>(
 
 /** Its results come one by one, in the order of `Stages`. */
 export class PreludeCompiler {
-  #directory = mkdtempSync(join(HOME.executables ?? tmpdir(), "prelude-"));
+  #directory = mkdtempSync(join(HOME.temporary ?? tmpdir(), "prelude-"));
   #child: Bun.Subprocess<"pipe", "pipe">;
   #results = Object.fromEntries(["engine", "data", "code"].map(name => [name, Promise.withResolvers<any>()]));
 
   constructor(source: string, order: Order) {
     writeFileSync(join(this.#directory, "source"), source);
     writeFileSync(join(this.#directory, "order"), JSON.stringify(order));
-    const command = HOME.executables ? [join(HOME.executables, "prelude")] : [HOME.bun, ownFile("parts/prelude.ts")];
+    const command = HOME.compiler ? commandFor("prelude-main") : [HOME.bun, ownFile("parts/prelude-main.ts")];
     this.#child = Bun.spawn([...command, this.#directory], { stdin: "pipe" });
     this.#listen().catch(error => {
       for (const { promise, reject } of Object.values(this.#results)) (promise.catch(() => {}), reject(error));

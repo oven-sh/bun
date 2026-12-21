@@ -8,7 +8,7 @@ import { types } from "node:util";
 import vm from "node:vm";
 import { IMPORTS_STREAMS, LOADS_STREAMS } from "./bundle";
 import type { Unit } from "./engine";
-import { ownFile } from "./home";
+import { HOME, ownFile } from "./home";
 import { idleParameter, stopAsyncFunctions, stopInsideOf, stopOf, textWithoutStops, WATCH_JOBS } from "./jobs";
 import {
   casePairs,
@@ -53,6 +53,7 @@ import {
 } from "./scope";
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
 import { ProgramText } from "./text";
+import { ToolFailure } from "./tools";
 import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
 import { EmbeddedModules } from "./wasm";
 import { runsWebAssembly } from "./webassembly/find";
@@ -238,6 +239,8 @@ const BUILD_SCRIPT = "build:program";
 const ENV = "(__build_code,__build_value)=>eval(__build_code)";
 /** In milliseconds. It includes the engine's compiling of the script. */
 const timeLimit = (source: string) => 5000 + Math.floor(source.length / 200);
+/** A compiled compiler interprets the program. Once this many milliseconds are used up, it leaves the build to a JIT. */
+let patience = 300;
 /** In bytes of the engine's heap. More data takes minutes to compile, and is made about as fast as it is paged in. */
 const heapLimit = (source: string) => 48e6 + 40 * source.length;
 /**
@@ -937,7 +940,7 @@ export class Snapshot {
     // A promise job may still make closures in this realm when the attempt has been given up.
     const functions = allFunctions.slice();
     const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
-    const realm = (this.realm = vm.runInContext("globalThis", context));
+    const realm = (this.realm = vm.runInContext("delete globalThis.ShadowRealm, globalThis", context));
     const closures = (this.closures = new Map());
     const privateFields: Function[] = (this.#privateFields = []);
     const evaluations = (this.#evaluations = new Map<Fn, Evaluation[]>());
@@ -1416,6 +1419,8 @@ export class Snapshot {
     if (!this.open) (delete this.library.get(realm.Math).random, delete this.library.get(realm.Date).now);
     reached = 0;
     if (timeout) holdsTooMuch = watchHeap(heapLimit(this.source), fitting);
+    if (timeout && HOME.compiler) timeout = Math.ceil((patience += this.source.length / 2000));
+    const started = performance.now();
     try {
       vm.runInContext(`/^/.test("")`, context);
       [this.#script, this.#mender] = [program, undefined];
@@ -1425,7 +1430,9 @@ export class Snapshot {
       if (realm.__mentions.lastMatch) this.prelude("keepLastMatch")();
     } catch (error: any) {
       if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+      if (HOME.compiler) throw new ToolFailure("the program needs a JIT");
     }
+    if (timeout) patience = Math.max(1, patience - (performance.now() - started));
     return reached;
   }
 

@@ -22,6 +22,10 @@ export const startCleaner = (directory: string) =>
 
 /** No fault of the program, and so no reason to compile it another way. */
 export class ToolFailure extends Error {}
+/** Other errors of the transpiler only fail the file that has them. See `MACROS`. */
+export function failOnMacro(errors: unknown[]) {
+  if (HOME.compiler && `${errors}`.includes("Macros are disabled")) throw new ToolFailure("Macros are disabled");
+}
 /** An object with a fixed layout does not fit a cell. */
 export class TooWide extends Error {}
 /** For another thread or process. It is never empty. The bundler's errors have no stack. */
@@ -35,7 +39,7 @@ export function giveWay(pid: number) {
 export async function runBun(args: string[], input = new Blob(), cwd?: string, bun = HOME.bun, variables?: {}) {
   const env = variables && { ...process.env, ...variables };
   await using proc = Bun.spawn({ cmd: [bun, ...args], cwd, env, stdin: input, stderr: "pipe" });
-  if (HOME.executables) giveWay(proc.pid);
+  if (HOME.compiler) giveWay(proc.pid);
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).arrayBuffer(),
     proc.stderr.text(),

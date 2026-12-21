@@ -106,9 +106,10 @@ export class Front {
     private takeEngine: (program: string) => void,
     public system?: SystemLibrary,
   ) {
-    // Each thread has to warm up, and a small program waits for its prelude anyway.
-    const size = source.length - (system?.source.length ?? 0) / 2;
-    const count = Math.min(navigator.hardwareConcurrency, Math.ceil((size + 1) / 3e5));
+    // Each further thread takes as much memory as the last, and saves less time.
+    const [end, share] = [system?.source.length ?? 0, system?.precompiled?.writes === false ? 1 / 4 : 1 / 2];
+    const size = source.length - end + (end - (system?.padding ?? 0)) * share;
+    const count = Math.min(navigator.hardwareConcurrency, Math.ceil(Math.sqrt((size + 1) / 6e4)));
     this.helpers = Array.from({ length: count }, () => new Helper(source));
     if (count === navigator.hardwareConcurrency) for (const helper of this.helpers.slice(1)) helper.tell("giveWay");
     this.assistant = new Helper(source);

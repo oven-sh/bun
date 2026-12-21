@@ -10,6 +10,7 @@ It needs Linux with glibc, and a Bun built from this checkout. `bun` below is th
 ```sh
 bun run build:release   # in the repository's root
 bun install
+bun run build           # optional: it makes the builds of programs faster
 bun cli.ts app.ts -o app --explain
 ```
 
@@ -99,8 +100,10 @@ bun cli.ts app.ts -o app --profile app.profile
 - `--no-bundle` takes a finished bundle as it is, which is much faster. It must be one file from `bun build --target=bun --format=esm`, without `--minify-whitespace`, a direct `eval` or a default export.
   Stack traces then have the lines and names of the bundle. The build looks for no other files: workers and addons have to be given as entries, and data with `--asset`.
   A top-level variable named `__module` throws, `typeof require` is `"function"`, and raw text beyond ASCII is read as UTF-8.
-- For a program in parts of 1.5 MB or more (4 MB with `--no-bundle`), the command first compiles the compiler, unless it gets `--without bootstrap`. That takes 350 MB in the temporary directory, and the build does without it if it cannot run there. With `--no-bundle` it has to run next to the output. No build uses anything that an earlier one has compiled.
-- The static image is the same in each build, unless a prebuilt declaration is near its limit of two seconds. The engine's part has the name of a temporary directory, except with `--no-function-source` or `--keep`.
+- `bun run build` fills `dist/`, or the directory in `BUN_STATIC_DIST`, with what is the same for all programs, such as the compiler in machine code. That is ignored once Bun or a source of the compiler has changed, or if it is damaged, and a build in a terminal then says so. No build uses anything that the build of another program has left.
+  The engines in it are shared by many programs, so they have more built-in modules than one program names. A module whose name is only computed may therefore load with `dist/`, and not without it. Import it by name somewhere to be sure.
+- Without it, a build in parts (from 4 MB with `--no-bundle`) first compiles the compiler, unless it gets `--without bootstrap`. That takes 25 MB in the temporary directory, and the build does without it if it cannot run there. With `--no-bundle` it has to run next to the output.
+- The static image is the same in each build, unless a prebuilt declaration is near its limit of two seconds. The engine's part has the name of a temporary directory (`<outfile>.tmp0`, or the next free number), except with `--no-function-source` or `--keep`, or if it is a copy of one in `dist/`.
 - A recording only fits the bundle and the runtime that it was made with. It keeps up to 128 runs apart, and their order does not matter.
 - After 2 to 30 seconds of mostly waiting, a program whose heap has grown collects, moves its objects together, compresses its long strings and gives free memory back. It also compresses old long strings while it works, and expands those that it reads much. A job that expands many at once holds both forms until the next full collection, so its peak is higher by their compressed size (at most 32 MB, unless the program has rested).
 - A constant of a module, such as a literal, a `Set` or a pattern, may be made at its first use. It then sees a constructor that reflection has replaced, and a bad pattern that is put together from constants throws there.
@@ -667,7 +670,7 @@ Known bugs:
 - In a closed program, `Object.assign` does not wrap a target that only may be a primitive, or any with `--strict`, and `arguments.length` only takes what an array's does.
 - In a closed program, an error inherits its `stack` until one is stored, so `Object.hasOwn`, descriptors and lists of own names may miss it.
 - An error has a `stack` for `in` even after `delete`, and lists one that `Reflect.set` gives it as only the receiver. In an open program, a `join` that its own separator enters again overflows the stack.
-- `defineProperty` takes an error's `line`, `column` or `sourceURL` that has not been read for absent. A message calls `arguments` an instance of `Object`. A computed name may not find `ShadowRealm`. Outside of parts, a `Response` may not inherit what a computed key adds to `Object.prototype`.
+- `defineProperty` takes an error's `line`, `column` or `sourceURL` that has not been read for absent. A message calls `arguments` an instance of `Object`. As in AOT, there is no `ShadowRealm`. Outside of parts, a `Response` may not inherit what a computed key adds to `Object.prototype`.
 - In the engine, `Reflect.set` of a name with a static array as only the receiver is refused.
 - A date, pattern, URL or promise reaches the engine as a copy, and so do the properties of a view. Changes follow each time it crosses and when that call ends, so a copy that a script keeps or passes to a callback goes stale. What a script does to the properties of a copy stays in the engine. Unless the program has given it properties or another prototype, its copy is not frozen with it. Properties that are added later to an event target, a `Request`, a `Headers` or a `Blob` that has crossed stay on their side, and in parts a script does not see the methods of a subclass of the last three or of `Response`. Some built-ins overflow the stack on a proxy whose prototypes never end. Once a view is cut off from the main realm, so is its buffer, for all of the engine.
   There are smaller differences too.

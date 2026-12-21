@@ -8,10 +8,10 @@ import { HOME } from "../home";
 import { textOfError } from "../tools";
 
 // The input only ends if the command is killed. This must not replace the output of a later one.
-Bun.stdin.text().then(() => (rmSync(HOME.executables!, { recursive: true, force: true }), process.exit(1)));
-const [entry, options] = JSON.parse(readFileSync(join(HOME.executables!, "order"), "utf8"));
+Bun.stdin.text().then(() => (rmSync(HOME.temporary!, { recursive: true, force: true }), process.exit(1)));
+const [entry, options] = JSON.parse(readFileSync(join(HOME.temporary!, "order"), "utf8"));
 const fromPacked: typeof compileBundle = (_entry, _signatures, options) => {
-  const path = join(HOME.executables!, "bundle");
+  const path = join(HOME.temporary!, "bundle");
   const packed = deserialize(readFileSync(path));
   rmSync(path);
   return compilePacked(packed, options);
@@ -20,5 +20,5 @@ const report = await makeExecutable(entry, options, options.noBundle ? compileBu
   ({ inParts, reason, workers, forked, caveats, summary }) => ({ inParts, reason, workers, forked, caveats, summary }),
   error => ({ error: textOfError(error) }),
 );
-writeFileSync(join(HOME.executables!, "report"), JSON.stringify(report));
+writeFileSync(join(HOME.temporary!, "report"), JSON.stringify(report));
 process.exit();

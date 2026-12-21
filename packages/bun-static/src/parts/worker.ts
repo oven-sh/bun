@@ -148,7 +148,7 @@ export interface Lowered {
 const MAX_INLINED_SOURCE = 800;
 const MAX_COST = 2 ** 16;
 /** In milliseconds and in bytes. */
-const [TIDY_EVERY, MAX_GARBAGE] = [40, 40e6];
+const [TIDY_EVERY, MAX_GARBAGE] = [10, 16e6];
 
 declare const self: Worker;
 let source: string;
@@ -584,7 +584,9 @@ function withdraw() {
 let [tidied, collected, kept] = [0, 0, 0];
 /** The engine would only do so after hundreds of megabytes, as it counts all shared memory for each thread. */
 function collect() {
-  if (edenGC() > kept + MAX_GARBAGE) kept = fullGC();
+  const size = edenGC();
+  // The engine may have made a full collection of its own.
+  kept = size > kept + MAX_GARBAGE ? fullGC() : Math.min(kept, size);
   return (collected = performance.now());
 }
 /** Between two items hardly anything is alive. */
@@ -593,6 +595,16 @@ function tidyUp() {
   for (const known of [facts, profile, training, others, forecast]) known?.clear();
   (forgetSites(), forgetTexts(), forgetShelved(), forgetPredictions(), (functions.length = 0));
   tidied = collect();
+}
+
+/** In milliseconds. */
+const WORK_BEFORE_REST = 20;
+let worked = 0;
+let resting: Timer | undefined;
+/** A thread that waits allocates nothing, so it would keep the garbage of its last request while the others need more. */
+function restAfter(work: number) {
+  clearTimeout(resting);
+  if ((worked += work) > WORK_BEFORE_REST) resting = setTimeout(() => (Bun.gc(true), (worked = 0)), 1);
 }
 
 export const REQUESTS = {
@@ -685,6 +697,7 @@ export const REQUESTS = {
 };
 self.onmessage = ({ data }) => {
   if (typeof data === "string") return findSymbols((source = data));
+  const began = performance.now();
   try {
     const [name, ...args] = data;
     const value = (REQUESTS as any)[name](...args);
@@ -695,4 +708,5 @@ self.onmessage = ({ data }) => {
   } catch (error) {
     postMessage({ error: textOfError(error) });
   }
+  restAfter(performance.now() - began);
 };

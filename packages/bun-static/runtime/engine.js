@@ -955,6 +955,12 @@ function bridge(roots, units, open) {
     for (const key of keys)
       if (typeof o?.[key] === "function" && !isProxy(o[key])) (GIVERS.add(o[key]), SPECIAL.add(o[key]));
   }
+  /** These take any wrapper at that position for an object of named parameters. */
+  const BINDERS = new Map();
+  const holdsNoParameters = o =>
+    isWrapper(o) && !Array.isArray(o) && !/^(Object|Arguments|WeakRef)$/.test(request(Op.KIND, o));
+  /** Bun.gc, once there are statements. An unfinished one keeps its transaction until its handle has gone too. */
+  let finisher;
   let knowsStatements = false;
   function findGivers(name, module) {
     if (name === "child_process") addGivers(module, "execSync", "execFileSync");
@@ -964,6 +970,10 @@ function bridge(roots, units, open) {
     knowsStatements = true;
     const sample = new module.Database();
     for (const query of ["select 1", "select ?"]) addGivers(sample.query(query), "all", "get", "values");
+    const { all, get, values, raw, run, iterate } = sample.query("select ?");
+    for (const f of [all, get, values, raw, run, iterate, sample.run])
+      if (typeof f === "function") (BINDERS.set(f, +(f === sample.run)), SPECIAL.add(f));
+    if (typeof Bun.gc === "function") SPECIAL.add((finisher = Bun.gc));
     sample.close();
   }
   if (__givers) addGivers(__givers, ...__givers.keys());
@@ -1220,7 +1230,14 @@ function bridge(roots, units, open) {
   const { group, groupEnd } = console;
   let consoleIndent = 0;
   const OPERATIONS = {
-    call: (f, self, ...args) => (GIVERS.has(f) ? give(f, Reflect.apply(f, self, args)) : call(f, self, ...args)),
+    call(f, self, ...args) {
+      const at = knowsStatements ? BINDERS.get(f) : undefined;
+      // The error is the same for all of them.
+      if (at !== undefined && holdsNoParameters(args[at])) args[at] = new Map();
+      if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
+      if (finisher && f === finisher && args[0]) ((fullLimit = 0), relieve(false));
+      return at === undefined ? call(f, self, ...args) : Reflect.apply(f, self, args);
+    },
     read: callWithCopies,
     indentConsole(_, __, depth) {
       for (; consoleIndent < depth; consoleIndent++) group();

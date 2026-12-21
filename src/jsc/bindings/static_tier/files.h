@@ -65,13 +65,20 @@ static V read_link(const char* link, V expected) {
 static V part_file_link(V path) { return take_path(path) ? read_link(DESK.path, path) : 0; }
 
 // Bun's own code would first read it into memory of the allocator. Only a regular file can be tried without harm, and those of the kernel have no blocks.
+// Any other must not be opened twice either, so that code gets its descriptor.
 static V part_file_content(V path, V wants_text) {
+  if (!take_path(path)) return 0;
+  i64 fd = system_call(SYS_openat, AT_FDCWD, DESK.path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+  if (fd < 0) return usual_failure(fd);
   struct stat s;
-  if (!take_path(path) || system_call(SYS_newfstatat, AT_FDCWD, DESK.path, &s) || !S_ISREG(s.st_mode) || !s.st_blocks || !is_read_at_once(s.st_size)) return 0;
-  i64 fd = system_call(SYS_openat, AT_FDCWD, DESK.path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
-  if (fd < 0) return 0;
-  V content = wants_text == boolean(true) ? P_V(sys_file_text(fd, s.st_size)) : new_bytes(BUFFER_TAG, parts.buffer_prototype, s.st_size);
-  if (is_bytes(content) && !read_exactly(fd, DATA(content), s.st_size)) content = 0;
+  if (system_call(SYS_fstat, fd, &s, 0) || !S_ISREG(s.st_mode) || !s.st_blocks || !s.st_size) return f64_V(fd);
+  V content = 0;
+  u8 few[16];
+  u64 size = s.st_size;
+  if (wants_text != boolean(true)) content = size < sizeof few || is_read_at_once(size) ? new_bytes(BUFFER_TAG, parts.buffer_prototype, size) : 0;
+  else if (size >= sizeof few) content = P_V(sys_file_text(fd, size));
+  else if (read_exactly(fd, (P)few, size)) content = P_V(str_decode(few, size));
+  if (is_bytes(content) && !read_exactly(fd, DATA(content), size)) content = 0;
   return system_call(SYS_close, fd, 0, 0), content;
 }
 

@@ -180,7 +180,7 @@ const OPERATIONS = {
     const convert = r =>
       r[0] ??
       (typeof file === "number" || encodingOf(options, "buffer") !== "buffer"
-        ? fail(-12, ["read"])
+        ? fail(ENOMEM, ["read"])
         : realBinding().readFileSync(file, options));
     return withSignal(newCall(WHOLE, convert, fileOf(file), encodingOf(options, "buffer"), flagsOf(flag ?? 0)), signal);
   },
@@ -247,7 +247,7 @@ const OPERATIONS = {
 
 // Calls
 
-const ENAMETOOLONG = -36;
+const [ENOMEM, ENAMETOOLONG] = [-12, -36];
 function errorOf(errno, [syscall, path, dest], call, key) {
   if (key === "readv" || key === "writev") syscall = call.c < 0 ? key : `p${key}`;
   const showsFd =
@@ -341,6 +341,7 @@ for (const key in OPERATIONS) {
     if (!call || call.signal?.aborted) return realBinding()[`${key}Sync`](...args);
     const isPlainRead = key === "readFile" && !call.a && (call.other === "utf8" || call.other === "buffer");
     const content = isPlainRead && $sys.fileContent(call.file, call.other === "utf8");
+    if (typeof content === "number") return readOpened(content, call);
     if (content) return content;
     const reply = $sys.fileCall(name, call.file, call.other, call.a, call.b, call.c, call.d);
     const errno = reply.pop();
@@ -354,6 +355,18 @@ for (const key in OPERATIONS) {
 
 const ENOENT = -2;
 const plainError = (errno, syscall, path) => require("./errors").systemError(errno, syscall, path);
+/** Of a file that files.h has only opened, or failed to. */
+function readOpened(fd, call) {
+  if (fd < 0) throw errorOf(fd, ["open", call.file], call);
+  try {
+    const reply = $sys.fileCall("readFile", fd, call.other, 0, 0, 0, 0);
+    const errno = reply.pop();
+    if (errno) throw errorOf(errno, errno === ENOMEM ? ["read", call.file] : reply, call);
+    return call.convert(reply);
+  } finally {
+    $sys.closeDescriptor(fd);
+  }
+}
 const { statSync, lstatSync, readlinkSync, realpathSync, realpathNativeSync } = binding;
 const isFlag = x => x === undefined || typeof x === "boolean";
 const statusOf = (path, follows, isExact) =>

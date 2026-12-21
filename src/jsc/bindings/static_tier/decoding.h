@@ -116,11 +116,13 @@ INLINE P decode_few(const u8* bytes, u64 length) {
   for (u64 n = 0; n < count; n++) s[16 + n] = units[n];
   return s;
 }
-// Invalid bytes give null unless it "replaces", and then a string with room for a unit for each byte.
-OUTLINE P decode_exactly(const u8* bytes, u64 length, B replaces = true) {
+// Invalid bytes are replaced, in a string with room for a unit for each byte.
+OUTLINE P decode_exactly(const u8* bytes, u64 length, B* is_replaced = 0) {
   // As a chunk of a stream may be.
   B is_cut = bytes[0] >> 6 == 2 || bytes[length - 1] >= 0xc0 || bytes[length - 2] >= 0xe0 || bytes[length - 3] >= 0xf0;
-  return (is_cut ? 0 : length <= 768 ? decode_short(bytes, length) : decode_long(bytes, length)) ?: replaces ? decode_wide(bytes, length) : 0;
+  if (P s = is_cut ? 0 : length <= 768 ? decode_short(bytes, length) : decode_long(bytes, length)) return s;
+  if (is_replaced) *is_replaced = true;
+  return decode_wide(bytes, length);
 }
 static P str_decode(const u8* bytes, u64 length) {
   if (is_ascii((P)bytes, length)) return str_latin1((const char*)bytes, length);

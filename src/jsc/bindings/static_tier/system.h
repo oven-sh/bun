@@ -53,13 +53,18 @@ static B read_exactly(int fd, P to, u64 size) {
 }
 INLINE B is_read_at_once(u64 size) { return size >= 16 && size < MAX_LENGTH && !lacks_pages_for(4 * size); }
 // Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
-// In parts, invalid ones are left to Bun's own code, whose result has no spare room.
 static P sys_file_text(i64 fd, u64 size) {
   if (!is_read_at_once(size)) return 0;
   P bytes = str_new(size, 0), s = 0;
-  if (read_exactly(fd, DATA(bytes), size)) s = is_ascii(DATA(bytes), size) ? bytes : decode_exactly((u8*)DATA(bytes), size, !HAS_PARTS);
+  B is_replaced = false;
+  if (read_exactly(fd, DATA(bytes), size)) s = is_ascii(DATA(bytes), size) ? bytes : decode_exactly((u8*)DATA(bytes), size, &is_replaced);
   if (s != bytes && !PAGE_OF(bytes)->size) dealloc(bytes);
-  return s;
+  // Much spare room would last as long as the text.
+  if (!HAS_PARTS || !is_replaced || LEN(s) >= size - size / 4 || lacks_pages_for(16 + 2 * size)) return s;
+  P exact = str_new(LEN(s), WIDE);
+  memcpy(DATA(exact), DATA(s), 2ul * LEN(s));
+  if (!PAGE_OF(s)->size) dealloc(s);
+  return exact;
 }
 // Behind the fields of a Stats are the halves of those that a double may round.
 static f64 status[24];

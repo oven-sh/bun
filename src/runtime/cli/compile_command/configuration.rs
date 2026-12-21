@@ -566,7 +566,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
 
     this_transpiler.options.compile_target_builtins = options::CompileTargetBuiltins::Host;
 
-    if !this_transpiler.options.production {
+    if !this_transpiler.options.production && !this_transpiler.options.no_default_conditions {
         this_transpiler
             .options
             .conditions

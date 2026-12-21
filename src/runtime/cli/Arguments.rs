@@ -302,6 +302,9 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--port <STR>                      Set the default port for Bun.serve"),
     parse_param!("-u, --origin <STR>"),
     parse_param!("--conditions <STR>...             Pass custom conditions to resolve"),
+    parse_param!(
+        "--no-default-conditions           Disable default export conditions (like \"bun\", \"node\", \"browser\")"
+    ),
     parse_param!("--fetch-preconnect <STR>...       Preconnect to a URL while code is loading"),
     parse_param!(
         "--experimental-http2-fetch        Offer h2 in fetch() TLS ALPN. Same as BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CLIENT=1"
@@ -543,6 +546,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"port"), Nothing),
         (Long(b"origin"), Nothing),
         (Long(b"conditions"), Nothing),
+        (Long(b"no-default-conditions"), Nothing),
         (
             Long(b"fetch-preconnect"),
             RuntimeRequirement::Feature(Feature::Fetch),
@@ -925,6 +929,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--css-target <STR>...            The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away"
         ),
         parse_param!("--conditions <STR>...            Pass custom conditions to resolve"),
+        parse_param!(
+            "--no-default-conditions          Disable default export conditions (like \"bun\", \"node\", \"browser\")"
+        ),
         parse_param!(
             "--app                            (EXPERIMENTAL) Build a web app for production using Bun Bake."
         ),
@@ -1501,6 +1508,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ) {
         if !args.options(b"--conditions").is_empty() {
             opts.conditions = slice_to_owned(args.options(b"--conditions"));
+        }
+        if args.flag(b"--no-default-conditions") {
+            opts.no_default_conditions = true;
         }
         // `bun run --aot` runs the files that `bun build --compile --aot` compiles.
         let runs_program = !matches!(cmd, CommandTag::BuildCommand | CommandTag::CompileCommand);

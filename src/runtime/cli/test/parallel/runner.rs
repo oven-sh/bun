@@ -358,6 +358,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.pairs(name, values.iter().map(|it| &**it));
     }
     argv.flag("--preserve-symlinks", args.preserve_symlinks == Some(true));
+    argv.flag("--no-default-conditions", args.no_default_conditions);
     argv.flag("--aot-checked=-", crate::cli::run_compiled::is_checked());
     if let Some(flag) = crate::cli::run_compiled::graph_flag_of_test_worker() {
         argv.push(&flag);

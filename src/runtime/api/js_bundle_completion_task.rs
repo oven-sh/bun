@@ -1107,7 +1107,7 @@ impl JSBundleCompletionTask {
             _ => options::CompileTargetBuiltins::Host,
         };
 
-        if !transpiler.options.production {
+        if !transpiler.options.production && !transpiler.options.no_default_conditions {
             transpiler
                 .options
                 .conditions
@@ -1182,6 +1182,7 @@ impl JSBundleCompletionTask {
             extension_order: Vec::new(),
             env_files: Vec::new(),
             conditions: config.conditions.keys().to_vec(),
+            no_default_conditions: config.no_default_conditions,
             // Use the config value, which `configure_bundler` reapplies anyway.
             ignore_dce_annotations: config.ignore_dce_annotations,
             drop: config.drop.keys().to_vec(),

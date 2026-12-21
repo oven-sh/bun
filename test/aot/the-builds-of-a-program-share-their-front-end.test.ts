@@ -28,6 +28,7 @@ const programs = {
   "index.html": "<!doctype html>\n",
   "holds-what-changes.mjs": `import text from "./changes.txt";\nconsole.log(typeof text);\n`,
   "takes-long.mjs": `import { inspect } from "node:util";\nconsole.log(inspect(1));\n`,
+  "waits.mjs": "// Flags: --aot-testing=WaitInWalk\nconsole.log(1);\n",
 };
 const env = { ...bunEnv, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1", BUN_AOT_WRITES_PROGRAM_ALONE: "1" };
 const build = (entry: string, ...flags: string[]) => [
@@ -87,6 +88,24 @@ async function outcomeOf(driver: ReturnType<typeof drive>, root: string) {
     forks: /^.* builds in forks .*$/m.exec(stderr)?.[0],
     exitCode,
   };
+}
+/** The first fork below the driver that has come to the engine and is not `other`. */
+async function forkInEngine(driver: ReturnType<typeof drive>, other?: number) {
+  const compiles = (pid: number) => {
+    try {
+      return readdirSync(`/proc/${pid}/task`).some(
+        thread => readFileSync(`/proc/${pid}/task/${thread}/comm`, "utf8") === "AOT build\n",
+      );
+    } catch {
+      return false;
+    }
+  };
+  while (driver.exitCode === null) {
+    const [, build, fork] = processesBelow(driver.pid);
+    if (fork && fork !== other && compiles(fork)) return { build, fork };
+    await Bun.sleep(5);
+  }
+  throw new Error("the driver ended first");
 }
 const ways = (compiled: string, erased: string, guesses: string, proofs: string) => ({
   "compiled": compiled,
@@ -204,29 +223,33 @@ describe.skipIf(!isLinux || isASAN)("builds that share their front end", () => {
     using folder = tempDir("shared-front-end", programs);
     await using driver = drive(String(folder), ["takes-long.mjs"], 1, "--jobs=1");
     const outcome = outcomeOf(driver, String(folder));
-    const compiles = (pid: number) => {
-      try {
-        return readdirSync(`/proc/${pid}/task`).some(
-          thread => readFileSync(`/proc/${pid}/task/${thread}/comm`, "utf8") === "AOT build\n",
-        );
-      } catch {
-        return false;
-      }
-    };
-    while (driver.exitCode === null) {
-      const [, build, fork] = processesBelow(driver.pid);
-      if (fork && compiles(fork)) {
-        process.kill(-build, "SIGTERM");
-        break;
-      }
-      await Bun.sleep(5);
-    }
+    const { build } = await forkInEngine(driver);
+    process.kill(-build, "SIGTERM");
     expect(await outcome).toEqual({
       ways: { "takes-long.mjs": ways("pass", "no types to erase", "fail", "pass") },
       messages: { "takes-long.mjs": "under --aot-testing=FailSpeculations:3: the build ended with SIGTERM" },
       forks: "1 of 2 builds in forks of the first | 0 held against a build apart",
       exitCode: 1,
     });
+  });
+
+  test("run-parallel.ts gives each build its own time limit", async () => {
+    using folder = tempDir("shared-front-end", programs);
+    const began = performance.now();
+    await using driver = drive(String(folder), ["waits.mjs"], 1, "--jobs=1", "--seconds-of-a-build=7");
+    const outcome = outcomeOf(driver, String(folder));
+    const { fork } = await forkInEngine(driver);
+    await Bun.sleep(1500);
+    process.kill(fork, "SIGKILL");
+    process.kill((await forkInEngine(driver, fork)).fork, "SIGKILL");
+    expect(await outcome).toEqual({
+      ways: { "waits.mjs": ways("fail", "no types to erase", "fail", "fail") },
+      messages: { "waits.mjs": expect.stringMatching(/^the build ended with SIGTERM: it ran over 7 s /) },
+      forks: "2 of 2 builds in forks of the first | 0 held against a build apart",
+      exitCode: 1,
+    });
+    // A build is asked to end three seconds before its limit, and the time of the fork is not that of the first build.
+    expect(performance.now() - began).toBeGreaterThan(4000 + 1400);
   });
 
   test("run-parallel.ts builds all apart where it has slots to spare", async () => {

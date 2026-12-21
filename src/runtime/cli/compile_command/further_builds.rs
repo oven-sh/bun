@@ -121,7 +121,9 @@ fn hand_all_memory_on() -> bool {
             return false;
         };
         // SAFETY: changes no byte and no protection.
-        unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DOFORK) == 0 }
+        let advised = unsafe { libc::madvise(start as *mut _, end - start, libc::MADV_DOFORK) };
+        // ENOMEM: a part was given back since the list was read, and the rest took the advice.
+        advised == 0 || bun_sys::last_errno() == libc::ENOMEM
     })
 }
 

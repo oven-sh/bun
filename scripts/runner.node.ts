@@ -499,6 +499,8 @@ const isSplitAcrossLanes = /^(?:aot|bundler\/trim-by-use)\//;
 // The builds of a program behind the first (test/aot/harness/ways.ts) ask the compiler, and are the same text again.
 const flagsOfAotDriver = (execPath: string) =>
   isCI && (hasSanitizer(execPath) || linuxDistro !== distroOfAotTest("aot/parallel/")) ? ["--no-erased"] : [];
+/** Where the builds of a program are forks of the first, the driver makes them apart once it has slots to spare. */
+const forksOnOneSlot = (execPath: string) => isLinux && !flagsOfAotDriver(execPath).includes("--no-erased");
 function runsOnThisLane(testPath: string, execPath: string) {
   const path = testPath.replaceAll("\\", "/");
   const beginsWithOneOf = (beginnings: string[]) => beginnings.some(beginning => path.startsWith(beginning));
@@ -1747,7 +1749,13 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         return;
       }
       const stdout = [
-        ["bun", aotDriver, ...flagsOfAotDriver(execPath), "--jobs=1", title].join(" "),
+        [
+          "bun",
+          aotDriver,
+          ...flagsOfAotDriver(execPath),
+          ...(forksOnOneSlot(execPath) ? ["--jobs=1"] : []),
+          title,
+        ].join(" "),
         "",
         ...describeAotOutput(`expected, from bun ${title}`, verdict.expected),
         ...describeAotOutput("actual, compiled ahead of time", verdict.actual),
@@ -1788,8 +1796,11 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         }
         // The driver died with these in its hands. Alone, each shows whether it is the one.
         for (const testPath of unfinished) {
-          // With slots to spare the driver builds a program in another way than it did among the others.
-          const alone = await runAotDriver(bunFor(execPath, "aot/"), [testPath], 1);
+          const alone = await runAotDriver(
+            bunFor(execPath, "aot/"),
+            [testPath],
+            forksOnOneSlot(execPath) ? 1 : aotWidth,
+          );
           await reportAotProgram(
             testPath,
             alone.verdicts.get(testPath) ?? failsDriver(testPath, alone.died ?? "no result"),

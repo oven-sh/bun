@@ -7,7 +7,7 @@
 //   --one-guess-in=<n>   see below: which guesses fail on purpose in the build that has such. `<n>:<seed>` draws other turns. Never 1
 //   --root=<folder>   the programs lie under that folder, not under ./parallel
 //   --memory=<MB>     what all that runs at once may hold together. Without it: seven eighths of what the machine has available at the start
-//   --seconds=<n>     the time limit of a run. Default: 90, or 240 under ASAN
+//   --seconds=<n>     the time limit of a run. Default: 90, or 240 under ASAN. --seconds-of-a-build=<n> is that of a build
 //   --more-flags="--aot-check=Validate"   every build takes these flags too: the programs under the compiler's own checks. A check counts, prints and
 //                     keeps more than a build without it: what a program says that a build counts or prints is not asked, and no `// Todo:` is held to fail
 //   --env-of-the-executable="A=b C=d"   every executable runs with these variables too. No build does, and no reference: the programs under a collector that is forced, say.
@@ -531,7 +531,7 @@ async function withSlotsOfBuild<T>(
 const isWindows = process.platform === "win32";
 /** In seconds, for a run or a build of weight one, and for each further unit of weight. Several times what a busy machine takes. */
 const timeLimit = (cmd: string[], weight = 1) =>
-  ((cmd[1] !== "build" && Number(option("seconds"))) || (isASAN || cmd.some(isCheck) ? 240 : 90)) +
+  (Number(option(cmd[1] === "build" ? "seconds-of-a-build" : "seconds")) || (isASAN || cmd.some(isCheck) ? 240 : 90)) +
   (isASAN ? 30 : 15) * (weight - 1);
 const secondsToAnswer = 3;
 
@@ -645,16 +645,37 @@ async function start(cmd: string[], cwd: string, env: Record<string, string | un
     ranOver = true;
     endGroup(pid, signal);
   };
-  const timers = [
-    setTimeout(end, seconds * 1000, "SIGKILL"),
-    ...(answers ? [setTimeout(end, (seconds - secondsToAnswer) * 1000, "SIGTERM")] : []),
+  const endIn = (ms: number) => [
+    setTimeout(end, ms, "SIGKILL"),
+    ...(answers ? [setTimeout(end, ms - secondsToAnswer * 1000, "SIGTERM")] : []),
   ];
+  const timers = endIn(seconds * 1000);
+  /** Each build that the process makes has all the time that their front end has left. */
+  const textOfForks = async () => {
+    let text = "";
+    let left: number | undefined;
+    let ended = 0;
+    for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
+      text += chunk;
+      if (text.includes("[aot] further build 1\n")) left ??= seconds * 1000 - (performance.now() - began);
+      const endedBefore = ended;
+      ended = text.match(/\[aot\] further build \d+ ended by /g)?.length ?? 0;
+      if (ended === endedBefore || ranOver || child.exitCode !== null || child.signalCode) continue;
+      timers.splice(0).forEach(clearTimeout);
+      timers.push(...endIn(left!));
+    }
+    return text;
+  };
   // What a signal ended has printed all that it will. What it leaves behind, as the command that sends the report, has a second.
   if (!isWindows)
     child.exited.then(() => (child.signalCode || forks) && timers.push(setTimeout(endGroup, 1000, pid, "SIGKILL")));
   try {
     // What the child started may hold its pipes open when the child itself is gone: the limits hold until they close.
-    const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      child.stdout.text(),
+      forks ? textOfForks() : child.stderr.text(),
+      child.exited,
+    ]);
     const output: Output = {
       exitCode: child.signalCode ? null : exitCode,
       signal: child.signalCode,
@@ -1358,8 +1379,7 @@ async function startBuild(program: Program, threads: number, executable: string,
     ...program.envOfBuild,
     ...(lines.length && { BUN_AOT_FURTHER_BUILDS: lines.map(flags => flags.join(" ")).join("\n") }),
   };
-  const seconds = timeLimit(cmd, program.weight) * (1 + forksFor.length);
-  return { executable, ...(await start(cmd, dirname(program.path), env, seconds)) };
+  return { executable, ...(await start(cmd, dirname(program.path), env, timeLimit(cmd, program.weight))) };
 }
 // What runs by itself runs behind all others, and until then its executable would take the room of theirs.
 const buildApart = (program: Program) =>

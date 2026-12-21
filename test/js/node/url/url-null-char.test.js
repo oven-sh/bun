@@ -3,8 +3,7 @@ import assert from "node:assert";
 import { URL } from "node:url";
 
 describe("URL", () => {
-  // TODO: Fix error properties
-  test.skip("null character", () => {
+  test("null character", () => {
     assert.throws(
       () => {
         new URL("a\0b");

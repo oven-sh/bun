@@ -44539,8 +44539,8 @@
     "windows-aarch64": 400
   },
   "js/third_party/socket.io/socket.io-namespaces.test.ts": {
-    "default": 300,
-    "asan": 270,
+    "default": 1500,
+    "asan": 2500,
     "musl": 800,
     "windows": 100,
     "windows-aarch64": 300
@@ -44623,8 +44623,8 @@
     "windows-aarch64": 2900
   },
   "js/third_party/webpack/webpack.test.ts": {
-    "default": 100,
-    "asan": 100,
+    "default": 900,
+    "asan": 3000,
     "musl": 100,
     "windows": 100,
     "windows-aarch64": 100

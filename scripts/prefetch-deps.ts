@@ -15,7 +15,11 @@
  * becomes a partial hit until the next image refresh.
  *
  * Usage:
- *   bun scripts/prefetch-deps.ts <prefetchDir>
+ *   bun scripts/prefetch-deps.ts <prefetchDir> [--webkit=prebuilt|local]
+ *
+ * `--webkit` is the build's own flag, and `prebuilt` is its value when absent.
+ * A dep that the build reads from a local checkout (WebKit, with
+ * `--webkit=local`) has nothing to download and is left out.
  *
  * Enumerates variants on the dimensions that affect download URLs (asan, lto,
  * baseline, musl) for the current host os/arch. Variants without a published
@@ -25,7 +29,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, resolve } from "node:path";
-import { resolveConfig, type Config, type PartialConfig } from "./build/config.ts";
+import { resolveConfig, type Config, type PartialConfig, type WebKitMode } from "./build/config.ts";
 import { resolveToolchain } from "./build/configure.ts";
 import { allDeps } from "./build/deps/index.ts";
 import {
@@ -41,11 +45,20 @@ import {
   stampPrebuilt,
   unpackGithubArchive,
 } from "./build/download.ts";
+import { depSource } from "./build/source.ts";
 
-const dest = process.argv[2];
-if (dest === undefined) {
-  process.stderr.write("Usage: bun scripts/prefetch-deps.ts <prefetchDir>\n");
+function usage(): never {
+  process.stderr.write("Usage: bun scripts/prefetch-deps.ts <prefetchDir> [--webkit=prebuilt|local]\n");
   process.exit(1);
+}
+
+const [dest, ...flags] = process.argv.slice(2);
+if (dest === undefined || dest.startsWith("--")) usage();
+let webkit: WebKitMode = "prebuilt";
+for (const flag of flags) {
+  if (flag === "--webkit=prebuilt") webkit = "prebuilt";
+  else if (flag === "--webkit=local") webkit = "local";
+  else usage();
 }
 const byUrlDir = resolve(dest, "by-url");
 const extractedDir = resolve(dest, "extracted");
@@ -59,7 +72,7 @@ const extractedDir = resolve(dest, "extracted");
 // ───────────────────────────────────────────────────────────────────────────
 
 const toolchain = resolveToolchain();
-const base: PartialConfig = { buildType: "Release", ci: true, webkit: "prebuilt" };
+const base: PartialConfig = { buildType: "Release", ci: true, webkit };
 const baseCfg = resolveConfig(base, toolchain);
 
 const variants: PartialConfig[] = [];
@@ -120,7 +133,8 @@ for (const partial of variants) {
 
   for (const dep of allDeps) {
     if (dep.enabled !== undefined && !dep.enabled(cfg)) continue;
-    const src = dep.source(cfg);
+    // Not `dep.source(cfg)`: that is the pinned source, before `cfg.localDeps` redirects it to a checkout.
+    const src = depSource(cfg, dep);
     if (src.kind === "github-archive") {
       add({ url: githubArchiveUrl(src.repo, src.commit), sha256OfFiles: src.sha256 });
     } else if (src.kind === "prebuilt") {

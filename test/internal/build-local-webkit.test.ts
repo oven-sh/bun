@@ -4,13 +4,14 @@
  * compiler runs, and the "checkout" is a few files with the shape of WebKit's.
  */
 import { describe, expect, test } from "bun:test";
-import { isWindows, tempDir } from "harness";
-import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { cxx } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
+import { resolveToolchain } from "../../scripts/build/configure.ts";
 import { allDeps } from "../../scripts/build/deps/index.ts";
 import { lsqpack } from "../../scripts/build/deps/lsqpack.ts";
 import {
@@ -1124,5 +1125,90 @@ describe("Provides.files", () => {
     expect(() => resolveDep(g.n, g.cfg, dep, new Map<DepName, ResolvedDep>())).toThrow(
       "lsquic: Provides.files is for a prebuilt source",
     );
+  });
+});
+
+describe("scripts/prefetch-deps.ts", () => {
+  const repo = join(import.meta.dirname, "..", "..");
+  const script = join(repo, "scripts", "prefetch-deps.ts");
+  const usage = "Usage: bun scripts/prefetch-deps.ts <prefetchDir> [--webkit=prebuilt|local]\n";
+  // A debug build takes seconds to load the build scripts.
+  const runtime = (isDebug && Bun.which("bun")) || bunExe();
+  // The script resolves the host's compilers before it lists a download.
+  const hostHasToolchain = (() => {
+    try {
+      resolveToolchain();
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  const isWebKit = (url: string) => /webkit/i.test(url);
+
+  /**
+   * Runs the script with a `fetch` that writes down each URL and answers 404: to the script, a variant that was never
+   * published. `args` is given the directory to fill, which does not exist.
+   */
+  async function prefetch(args: (prefetchDir: string) => string[]) {
+    using dir = tempDir("prefetch-deps", {
+      "no-network.ts": `
+        import { appendFileSync } from "node:fs";
+        globalThis.fetch = async url => {
+          appendFileSync(process.env.PREFETCH_TEST_URLS, String(url) + "\\n");
+          return new Response("", { status: 404, statusText: "Not Found" });
+        };
+      `,
+      "urls.txt": "",
+      // What a CI image has baked is not read in place of a download.
+      "baked/by-url/.keep": "",
+    });
+    const at = (name: string) => join(String(dir), name);
+    await using proc = Bun.spawn({
+      cmd: [runtime, "--preload", at("no-network.ts"), script, ...args(at("cache"))],
+      env: { ...bunEnv, PREFETCH_TEST_URLS: at("urls.txt"), BUN_BUILD_PREFETCH_DIR: at("baked") },
+      cwd: repo,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const urls = readFileSync(at("urls.txt"), "utf8").split("\n").filter(Boolean).sort();
+    return { urls, stdout, stderr, exitCode, madeDirectory: existsSync(at("cache")) };
+  }
+
+  test
+    .skipIf(!hostHasToolchain)
+    .concurrent(
+      "--webkit=local downloads what the default does, less WebKit, which the build reads from the checkout",
+      async () => {
+        const [byDefault, prebuilt, local] = await Promise.all([
+          prefetch(dir => [dir]),
+          prefetch(dir => [dir, "--webkit=prebuilt"]),
+          prefetch(dir => [dir, "--webkit=local"]),
+        ]);
+        const others = byDefault.urls.filter(url => !isWebKit(url));
+
+        expect(byDefault.urls.length).toBeGreaterThan(others.length);
+        expect(others.length).toBeGreaterThan(5);
+        expect(byDefault.exitCode).toBe(0);
+        expect({ urls: prebuilt.urls, exitCode: prebuilt.exitCode }).toEqual({ urls: byDefault.urls, exitCode: 0 });
+        expect({ urls: local.urls, exitCode: local.exitCode }).toEqual({ urls: others, exitCode: 0 });
+      },
+    );
+
+  test.concurrent.each([
+    ["no directory", () => []],
+    ["a flag before the directory", dir => ["--webkit=local", dir]],
+    ["a WebKit that is neither", dir => [dir, "--webkit=system"]],
+    ["a flag without a value", dir => [dir, "--webkit"]],
+    ["another flag", dir => [dir, "--skip-webkit"]],
+    ["a second directory", dir => [dir, dir]],
+  ] as [string, (dir: string) => string[]][])("%s is a usage error, and nothing is downloaded", async (_, args) => {
+    const { urls, stderr, exitCode, madeDirectory } = await prefetch(args);
+    expect({ urls, stderr, exitCode, madeDirectory }).toEqual({
+      urls: [],
+      stderr: usage,
+      exitCode: 1,
+      madeDirectory: false,
+    });
   });
 });

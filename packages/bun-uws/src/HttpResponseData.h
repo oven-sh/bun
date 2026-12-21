@@ -117,13 +117,15 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         }
     }
 
-    /* Caller of onWritable. It is possible onWritable calls markDone so we need to borrow it. */
+    static bool onWritablePlaceholder(uWS::HttpResponse<SSL>*, uint64_t, void*) { return true; }
+
+    /* Caller of onWritable. It is possible onWritable calls markDone, or registers another onWritable, so we need to borrow it. */
     bool callOnWritable(uWS::HttpResponse<SSL>* response, uint64_t offset) {
         /* Borrow real onWritable */
         auto* borrowedOnWritable = std::move(onWritable);
 
         /* Set onWritable to placeholder */
-        onWritable = [](uWS::HttpResponse<SSL>*, uint64_t, void*) {return true;};
+        onWritable = &onWritablePlaceholder;
 
         /* Run borrowed onWritable */
         bool ret = borrowedOnWritable(response, offset, writableUserData);
@@ -133,9 +135,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
             return ret;
         }
 
-        /* If we still have onWritable (the placeholder) then move back the real one */
-        if (onWritable) {
-            /* We haven't reset onWritable, so give it back */
+        /* Neither cleared nor replaced (which also replaced writableUserData): give the real one back */
+        if (onWritable == &onWritablePlaceholder) {
             onWritable = std::move(borrowedOnWritable);
         }
 

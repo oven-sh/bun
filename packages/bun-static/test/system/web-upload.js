@@ -1,4 +1,4 @@
-// fetch sends a large file to a server that is slow, redirects, or sees it shrink.
+// fetch sends a large file to a server that is slow, redirects, answers early, or sees it change.
 
 import fs from "node:fs";
 import http from "node:http";
@@ -14,7 +14,10 @@ async function main() {
   const server = http.createServer(async (request, response) => {
     await Bun.sleep(30);
     if (request.url === "/abort") return aborter.abort();
-    if (request.url === "/shrink") fs.truncateSync(path, 2e7);
+    if (request.url === "/early") return response.write(Buffer.alloc(2e6));
+    if (request.url === "/remove") return (fs.rmSync(path), request.socket.resetAndDestroy());
+    if (request.url === "/shrink" || request.url === "/replace") fs.truncateSync(path, fs.statSync(path).size - 6e6);
+    if (request.url === "/replace") (fs.rmSync(path), fs.writeFileSync(path, Buffer.alloc(3e7)));
     let [hash, size] = [0, 0];
     request.on("error", () => {});
     request.on("data", bytes => ([hash, size] = [Bun.hash.crc32(bytes, hash), size + bytes.length]));
@@ -31,6 +34,18 @@ async function main() {
   await send("/moved", Bun.file(path).slice(12345, 2e7));
   await send("/abort", Bun.file(path), aborter.signal);
   await send("/shrink", Bun.file(path));
+  await send("/replace", Bun.file(path));
+
+  // Nothing keeps these responses, while the file is still being sent.
+  const drop = () => fetch(`http://127.0.0.1:${server.address().port}/early`, { method: "POST", body: Bun.file(path) });
+  for (let n = 0; n < 10; n++) await drop();
+  const { ino } = fs.statSync(path);
+  const isOfFile = fd => fs.statSync(`/proc/self/fd/${fd}`, { throwIfNoEntry: false })?.ino === ino;
+  const leaks = () => fs.readdirSync("/proc/self/fd").filter(isOfFile).length > 5;
+  for (let n = 0; n < 100 && leaks(); n++) (Bun.gc(true), await Bun.sleep(10));
+  console.log("leaks", leaks());
+
+  await send("/remove", Bun.file(path));
   fs.rmSync(directory, { recursive: true });
   process.exit();
 }

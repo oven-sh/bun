@@ -103,12 +103,7 @@ function loadOf(body, method, compresses) {
 
 /** A server may read as fast as this writes. After so many writes, other events get a turn. */
 const WRITES_PER_TURN = 64;
-function byteOfFile(fd, at) {
-  const byte = Buffer.alloc(1);
-  try {
-    return require("./files").binding.readSync(fd, byte, 0, 1, at) && byte;
-  } catch {}
-}
+const closerOf = fd => () => $sys.closeDescriptor(fd);
 /** See drain.js. */
 class Sink {
   name = "FetchRequestBodySink";
@@ -122,6 +117,8 @@ class Sink {
   #flow;
   /** A descriptor, in place of that. */
   #file;
+  /** Closes it if a response that comes early is dropped. */
+  #guard;
   #onEnd;
   #onError;
   /** In a list, once it has been aborted. */
@@ -133,6 +130,7 @@ class Sink {
     const path = this.#socket.channel.isReady && this.#load.framing && this.#load.file?.range?.store.path;
     if (!path) return this.#drain(this.#load.takeSource());
     this.#file = withTypeErrors(() => require("./files").binding.openSync(path));
+    this.#guard = $prelude.whenUnused(closerOf(this.#file));
     this.#sendFile();
   }
   #drain(source) {
@@ -147,19 +145,25 @@ class Sink {
     if (!left) return (this.#closeFile(), this.end());
     if (!socket.channel.isReady) return;
     const count = $sys.socketSendFile(socket.channel.fd, this.#file, at, Math.min(left, MAX_READ_AT_ONCE));
+    if (count > 0) this.#written += count;
     // The socket only waits for room while it has something to send.
-    const byte = count === EAGAIN && byteOfFile(this.#file, at);
-    if (byte || count > 0) {
-      this.#written += byte ? 1 : count;
-      if (!byte || socket.write(byte)) $prelude.soon(() => this.#sendFile());
-      return;
+    else if (!this.#copyPiece(at, count === EAGAIN ? 1 : Math.min(left, 2 ** 16))) return;
+    $prelude.soon(() => this.#sendFile());
+  }
+  /** This also finds out what is wrong. Returns whether more can follow at once. */
+  #copyPiece(at, most) {
+    const bytes = Buffer.alloc(most);
+    let count;
+    try {
+      count = require("./files").binding.readSync(this.#file, bytes, 0, most, at);
+    } catch (error) {
+      return this.fail(error);
     }
-    // A stream of the rest finds out what is wrong.
-    const rest = file.copy();
-    (rest.range.narrow(this.#written, left, true), this.#closeFile(), this.#drain(rest.source()));
+    this.#written += count;
+    return count ? this.#socket.write(count < most ? bytes.subarray(0, count) : bytes) : this.#mismatch();
   }
   #closeFile() {
-    if (this.#file !== undefined) this.#file = void $sys.closeDescriptor(this.#file);
+    if (this.#file !== undefined) this.#file = this.#guard.release = void this.#guard.release();
   }
   #mismatch() {
     const { file, size } = this.#load;

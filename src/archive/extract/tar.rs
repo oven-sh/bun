@@ -8,11 +8,11 @@ use bun_tar::{Dialect, MemoryDecoder};
 use bun_zip::EntryKind;
 
 use super::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity, is_excluded,
-    most_contents_of, path_for, selects, with_path,
+    Budget, DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity,
+    is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::Result;
-use crate::{Failure, ReadDataError, WriteStrategy, display_path, open_memory, read_data_into};
+use crate::{Failure, WriteStrategy, any_length, display_path, open_memory, read_data_into};
 
 #[derive(Clone, Copy)]
 enum State {
@@ -173,20 +173,33 @@ fn write(
     file: bun_sys::File,
     path: &OSPath,
     strategy: &mut WriteStrategy,
+    budget: Option<&mut Budget>,
 ) -> Result<bun_sys::File> {
-    read_data_into(reader, file, strategy).map_err(|error| match error {
-        ReadDataError::Archive(error) => error.into(),
-        ReadDataError::Sys(err) => Failure::Write(with_path(&err, path)),
+    let written = match budget {
+        None => read_data_into(reader, file, strategy, any_length).map_err(Failure::from),
+        Some(budget) => {
+            let mut paid = 0;
+            read_data_into(reader, file, strategy, |len| {
+                let more = len.max(0).unsigned_abs().saturating_sub(paid);
+                paid += more;
+                budget.spend(more)
+            })
+        }
+    };
+    written.map_err(|error| match error {
+        Failure::Write(err) => Failure::Write(with_path(&err, path)),
+        error => error,
     })
 }
 
-/// Returns how many files, directories and symlinks there are now.
+/// Returns how many files, directories and symlinks there are now. With `budget`, an error leaves the files in front of the one that took too much.
 #[optimize(size)]
 pub fn tarball(
     data: &[u8],
     root: &[u8],
     filter: Option<Filter<'_>>,
     restores_times: bool,
+    mut budget: Option<Budget>,
 ) -> Result<u32> {
     let mut reader = open_memory(data, Dialect::General)?;
     let disk = Destination::make(root).map_err(Failure::Write)?;
@@ -246,7 +259,7 @@ pub fn tarball(
         let file = (disk.create_file(&path, Some(perm))).map_err(Failure::Write)?;
         // A hard link can state the size of its file.
         let written = match entry.size() {
-            1.. => write(&mut reader, file, &path, &mut strategy),
+            1.. => write(&mut reader, file, &path, &mut strategy, budget.as_mut()),
             _ => Ok(file),
         };
         let file = written.inspect_err(|_| _ = disk.remove_file(&path))?;

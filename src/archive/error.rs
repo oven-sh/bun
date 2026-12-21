@@ -49,6 +49,9 @@ pub enum Failure {
     TooManySymlinks,
     #[error("The archive has too many directories")]
     TooManyDirectories,
+    /// With the limit of the caller. See [`Budget`](crate::extract::Budget).
+    #[error("The contents of the selected files are larger than the limit of {0} bytes")]
+    ContentsTooLarge(u64),
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
 }
@@ -58,6 +61,16 @@ impl From<bun_tar::Error> for Failure {
         match e {
             bun_tar::Error::Alloc(e) => Self::Alloc(e),
             e => Self::Tar(e),
+        }
+    }
+}
+
+/// A system call failed for the file of the entry.
+impl From<ReadDataError> for Failure {
+    fn from(e: ReadDataError) -> Self {
+        match e {
+            ReadDataError::Archive(e) => e.into(),
+            ReadDataError::Sys(e) => Self::Write(e),
         }
     }
 }

@@ -193,6 +193,29 @@ pub(crate) fn most_contents_of(len: u64) -> u64 {
     len.saturating_mul(1032).max(64 * 1024 * 1024)
 }
 
+/// What one call may still keep of the contents of files, for a caller that allows less than [`most_contents_of`]. Holes count.
+pub struct Budget {
+    limit: u64,
+    left: u64,
+}
+
+impl Budget {
+    pub fn new(limit: u64) -> Self {
+        Self { limit, left: limit }
+    }
+
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// Before the bytes are kept.
+    pub fn spend(&mut self, bytes: u64) -> Result<(), Failure> {
+        let left = self.left.checked_sub(bytes);
+        self.left = left.ok_or(Failure::ContentsTooLarge(self.limit))?;
+        Ok(())
+    }
+}
+
 /// On disk. In an archive, it takes 2 bytes of a name.
 pub(crate) const DIRECTORY_LEN: u64 = 4096;
 

@@ -19,8 +19,8 @@ use bun_zip::{
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::extract::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, destination_of,
-    folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
+    Budget, DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH,
+    destination_of, folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::{Input, Result, SharedBytes, View};
 
@@ -31,6 +31,8 @@ pub struct ReadOptions<'a> {
     pub password: Option<SharedBytes>,
     /// For the names that the archive does not have in Unicode
     pub encoding: Option<Decode<'a>>,
+    /// The most bytes of the selected entries to decompress, when that is less than [`most_contents_of`] the archive. Directories do not count.
+    pub max_contents: Option<u64>,
 }
 
 fn reader_with(password: Option<&SharedBytes>) -> Reader<'_> {
@@ -481,7 +483,7 @@ fn choose(
     settle_shared_paths(archive, claims, &mut is_picked, encoding)?;
 
     let limit = most_contents_of(input.size());
-    let mut chosen = Vec::new();
+    let (mut chosen, mut decompressed) = (Vec::new(), 0u64);
     chosen.try_reserve_exact(picked.len())?;
     for (index, with) in picked {
         let Some(entry) = archive.entry(index).filter(|_| is_picked.is_set(index)) else {
@@ -490,6 +492,7 @@ fn choose(
         let (contents, kind) = contents_of(&entry)?;
         if kind != EntryKind::Directory {
             total = total.saturating_add(contents.size);
+            decompressed = decompressed.saturating_add(contents.size);
         }
         chosen.push(Chosen {
             index,
@@ -501,6 +504,11 @@ fn choose(
     // DEFLATE keeps to the limit by itself, but leaves nothing of it for others then.
     if !(chosen.iter()).all(|it| matches!(it.contents.method, method::STORE | method::DEFLATE)) {
         chosen.iter_mut().for_each(|it| it.contents.size_step = 0);
+    }
+    if let Some(max) = options.max_contents.filter(|max| *max < limit) {
+        // Below the limit, not even DEFLATE keeps to it by itself.
+        chosen.iter_mut().for_each(|it| it.contents.size_step = 0);
+        Budget::new(max).spend(decompressed)?;
     }
     if total > limit {
         return Err(Problem::ContentsTooLarge(limit).into());

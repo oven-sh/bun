@@ -3328,6 +3328,196 @@ describe("Bun.Archive", () => {
     });
   });
 
+  // The most bytes of file contents that one call of files() or extract() takes out of existing archive data.
+  describe.concurrent("maxExtractedSize", () => {
+    const KiB = 1024;
+    const tooLarge = (max: number) => ({
+      name: "RangeError",
+      code: "ERR_ARCHIVE_TOO_LARGE",
+      message: `The selected files of the archive hold more than the ${max} bytes that maxExtractedSize allows`,
+    });
+    const failure = (promise: Promise<unknown>) =>
+      promise.then(
+        value => ({ resolved: value }),
+        ({ name, code, message }) => ({ name, code, message }),
+      );
+    const sizes = async (archive: Bun.Archive, glob?: string) =>
+      Object.fromEntries([...(await archive.files(glob))].map(([name, file]) => [name, file.size]));
+    const listing = (dir: string) =>
+      (readdirSync(dir, { recursive: true }) as string[]).map(path => path.replaceAll("\\", "/")).sort();
+
+    const tar = buildTarball([
+      { name: "first.bin", data: Buffer.alloc(64 * KiB, "a") },
+      { name: "empty", data: "" },
+      { name: "dir/second.bin", data: Buffer.alloc(64 * KiB, "b") },
+    ]);
+    const total = 128 * KiB;
+    const all = { "first.bin": 64 * KiB, "empty": 0, "dir/second.bin": 64 * KiB };
+
+    describe.each([
+      ["a tarball", tar],
+      ["a tar.gz", Bun.gzipSync(tar)],
+      ["a tar.gz inside gzip", Bun.gzipSync(Bun.gzipSync(tar))],
+    ])("of %s", (_, bytes) => {
+      test("files() reads up to it", async () => {
+        expect(await sizes(new Bun.Archive(bytes, { maxExtractedSize: total }))).toEqual(all);
+        expect(await failure(new Bun.Archive(bytes, { maxExtractedSize: total - 1 }).files())).toEqual(
+          tooLarge(total - 1),
+        );
+      });
+
+      test("extract() writes up to it, and leaves the files in front of the one that goes past it", async () => {
+        using dir = tempDir("archive-max-extracted-size", {});
+        const [whole, part] = ["whole", "part"].map(name => join(String(dir), name));
+        expect(await new Bun.Archive(bytes, { maxExtractedSize: total }).extract(whole)).toBe(3);
+        expect(listing(whole)).toEqual(["dir", "dir/second.bin", "empty", "first.bin"]);
+        expect(await failure(new Bun.Archive(bytes, { maxExtractedSize: total - 1 }).extract(part))).toEqual(
+          tooLarge(total - 1),
+        );
+        expect(listing(part)).toEqual(["dir", "empty", "first.bin"]);
+      });
+
+      test("counts only what the glob selects", async () => {
+        using dir = tempDir("archive-max-extracted-size", {});
+        const archive = new Bun.Archive(bytes, { maxExtractedSize: 64 * KiB });
+        expect(await sizes(archive, "dir/**")).toEqual({ "dir/second.bin": 64 * KiB });
+        expect(await archive.extract(String(dir), { glob: ["**", "!first.bin"] })).toBe(2);
+        expect(await failure(archive.files("**"))).toEqual(tooLarge(64 * KiB));
+      });
+
+      test("every call counts from zero", async () => {
+        using dir = tempDir("archive-max-extracted-size", {});
+        const archive = new Bun.Archive(bytes, { maxExtractedSize: total });
+        for (const round of ["one", "two"]) {
+          const calls = [sizes(archive), sizes(archive), archive.extract(join(String(dir), round))];
+          expect(await Promise.all(calls)).toEqual([all, all, 3]);
+        }
+      });
+    });
+
+    // A megabyte that takes 512 bytes in the archive.
+    const MiB = 1024 * KiB;
+    const layouts: [string, SparseChunk[]][] = [
+      ["data and a hole", [{ offset: 0, data: Buffer.alloc(512, "a") }]],
+      ["a hole and data", [{ offset: MiB - 512, data: Buffer.alloc(512, "b") }]],
+      ["only a hole", []],
+    ];
+    describe.each(
+      layouts.flatMap(([layout, chunks]) => [
+        [`${layout}, as GNU tar writes them`, oldGnuSparseEntry("sparse.bin", MiB, chunks)] as const,
+        [`${layout}, in pax`, paxSparseEntry("sparse.bin", MiB, chunks)] as const,
+      ]),
+    )("counts the holes of a sparse file (%s)", (_, member) => {
+      const bytes = Buffer.concat([ustarEntry("first.txt", Buffer.from("first")), member, Buffer.alloc(1024)]);
+      const [enough, tooLittle] = [MiB + 5, MiB + 4];
+
+      test("in files()", async () => {
+        expect(await sizes(new Bun.Archive(bytes, { maxExtractedSize: enough }))).toEqual({
+          "first.txt": 5,
+          "sparse.bin": MiB,
+        });
+        expect(await failure(new Bun.Archive(bytes, { maxExtractedSize: tooLittle }).files())).toEqual(
+          tooLarge(tooLittle),
+        );
+      });
+
+      test("in extract()", async () => {
+        using dir = tempDir("archive-max-extracted-size", {});
+        const [whole, part] = ["whole", "part"].map(name => join(String(dir), name));
+        expect(await new Bun.Archive(bytes, { maxExtractedSize: enough }).extract(whole)).toBe(2);
+        expect(statSync(join(whole, "sparse.bin")).size).toBe(MiB);
+        expect(await failure(new Bun.Archive(bytes, { maxExtractedSize: tooLittle }).extract(part))).toEqual(
+          tooLarge(tooLittle),
+        );
+        expect(listing(part)).toEqual(["first.txt"]);
+      });
+    });
+
+    test("does not read the holes that go past it into memory", async () => {
+      // Without the option, files() rejects for the holes, as there is more than 64 MiB of them.
+      const member = oldGnuSparseEntry("sparse.bin", 2 ** 33 - 512, [{ offset: 0, data: Buffer.alloc(512, "a") }]);
+      const archive = new Bun.Archive(Buffer.concat([member, Buffer.alloc(1024)]), { maxExtractedSize: 1024 });
+      expect(await failure(archive.files())).toEqual(tooLarge(1024));
+    });
+
+    test("applies to a file on disk, and not to bytes() or blob()", async () => {
+      using dir = tempDir("archive-max-extracted-size", { "in.tar.gz": Bun.gzipSync(tar) });
+      const file = Bun.file(join(String(dir), "in.tar.gz"));
+      expect(await failure(new Bun.Archive(file, { maxExtractedSize: total - 1 }).files())).toEqual(
+        tooLarge(total - 1),
+      );
+      expect(await sizes(new Bun.Archive(file, { maxExtractedSize: total }))).toEqual(all);
+      const archive = new Bun.Archive(tar, { maxExtractedSize: 0 });
+      expect(Buffer.from(await archive.bytes()).equals(tar)).toBe(true);
+      expect(Buffer.from(await (await archive.blob()).bytes()).equals(tar)).toBe(true);
+    });
+
+    test("goes with the options for a tarball", async () => {
+      for (const options of [{ format: "tar" }, { compress: "gzip" }, { compress: "gzip", level: 9 }] as const) {
+        const archive = new Bun.Archive(tar, { ...options, maxExtractedSize: total - 1 });
+        expect(await failure(archive.files())).toEqual(tooLarge(total - 1));
+        expect(await sizes(new Bun.Archive(tar, { ...options, maxExtractedSize: total }))).toEqual(all);
+      }
+    });
+
+    test("0 allows directories and empty files", async () => {
+      using dir = tempDir("archive-max-extracted-size", {});
+      const empty = Buffer.concat([ustarHeader("dir/", 0, "5"), ustarEntry("dir/empty", Buffer.of())]);
+      const archive = new Bun.Archive(Buffer.concat([empty, Buffer.alloc(1024)]), { maxExtractedSize: 0 });
+      expect(await sizes(archive)).toEqual({ "dir/empty": 0 });
+      expect(await archive.extract(String(dir))).toBe(2);
+      const oneByte = Buffer.concat([empty, ustarEntry("a", Buffer.from("a")), Buffer.alloc(1024)]);
+      expect(await failure(new Bun.Archive(oneByte, { maxExtractedSize: 0 }).files())).toEqual(tooLarge(0));
+    });
+
+    test.each([null, undefined])("%p means no limit", async maxExtractedSize => {
+      expect(await sizes(new Bun.Archive(tar, { maxExtractedSize: maxExtractedSize as undefined }))).toEqual(all);
+    });
+
+    test("takes the largest integer that a number holds exactly", async () => {
+      expect(await sizes(new Bun.Archive(tar, { maxExtractedSize: Number.MAX_SAFE_INTEGER }))).toEqual(all);
+    });
+
+    const construct = (data: unknown, options: unknown) => {
+      try {
+        new Bun.Archive(data as Bun.ArchiveInput, options as {});
+      } catch ({ name, code, message }: any) {
+        return { name, code, message };
+      }
+    };
+    const refused = (why: string) => ({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE", message: `Archive: ${why}` });
+
+    test.each([-1, 1.5, NaN, Infinity, -Infinity, 2 ** 53, "1024", true, {}, [[1024]], 1024n])(
+      "the constructor throws for %p",
+      maxExtractedSize => {
+        expect(construct(tar, { maxExtractedSize })).toEqual(
+          refused("maxExtractedSize option must be an integer from 0 to Number.MAX_SAFE_INTEGER"),
+        );
+      },
+    );
+
+    test("is not for a new archive, or for Archive.write()", async () => {
+      using dir = tempDir("archive-max-extracted-size", {});
+      const expected = refused("maxExtractedSize option is only for reading an existing archive");
+      for (const format of [undefined, "tar", "zip"]) {
+        expect(construct({ a: "a" }, { format, maxExtractedSize: 1024 })).toEqual(expected);
+      }
+      for (const data of [{ a: "a" }, tar, new Bun.Archive(tar)]) {
+        expect(() => Bun.Archive.write(join(String(dir), "out.tar"), data, { maxExtractedSize: 1024 } as {})).toThrow(
+          expected.message,
+        );
+      }
+      expect(listing(String(dir))).toEqual([]);
+    });
+
+    test("takes an empty Blob for an archive", async () => {
+      const [blob, buffer] = [new Blob([]), new Uint8Array()].map(it =>
+        failure(new Bun.Archive(it, { maxExtractedSize: 1024 }).files()),
+      );
+      expect(await blob).toEqual(await buffer);
+    });
+  });
+
   describe("TypeScript types", () => {
     test("valid archive options", () => {
       const files = { "hello.txt": "Hello, World!" };

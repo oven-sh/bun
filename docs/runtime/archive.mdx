@@ -185,6 +185,33 @@ To accept only one format, or to read a zip archive that starts like a tarball o
 const upload = new Bun.Archive(await request.blob(), { format: "zip" });
 ```
 
+### Size Limit
+
+A small archive can decompress to a lot of data. For an archive that you do not trust, set `maxExtractedSize` to the most bytes that one call of `extract()` or `files()` may write or load. A call that would go past it rejects with an error whose `code` is `"ERR_ARCHIVE_TOO_LARGE"`:
+
+```ts
+const upload = new Bun.Archive(await request.blob(), {
+  maxExtractedSize: 50 * 1024 * 1024,
+});
+
+try {
+  await upload.extract("./uploads");
+} catch (e) {
+  if ((e as { code?: string }).code === "ERR_ARCHIVE_TOO_LARGE") {
+    console.error("The archive holds more than 50 MiB");
+  }
+}
+```
+
+- The limit counts the contents of the files that the call selects: with a glob, only of those that match it. The holes of a sparse file count. Directories and empty files do not, so the option does not limit the number of entries.
+- Each call of `extract()` or `files()` counts from zero.
+- For a zip archive, Bun adds up the sizes in the headers before it decompresses anything, and then holds each entry to that size. A tarball tells the size of a file only as Bun reads it. The files in front of the one that goes past the limit stay in the target directory.
+- The option can only lower what Bun reads. The limits that Bun has without it stay: see [Zip Archives](#zip-archives) and [Compression](#compression).
+- The value is a whole number of bytes, from 0 to `Number.MAX_SAFE_INTEGER`. The constructor throws for any other number.
+- The option is for existing archive data. The constructor throws if you set it for an object of files, and `Bun.Archive.write()` does not take it.
+
+It is not the `maxSize` option of [`node:zlib`](/runtime/nodejs-compat#node-zlib)'s `ZipFile`, which applies to the size of one entry.
+
 ### Extracting to Disk
 
 Use `.extract()` to write all files to a directory:
@@ -237,6 +264,7 @@ The rules below are the same for tarballs and zip archives, with or without a gl
 
 - `extract()` rejects when it cannot create or write a file or a directory. The error has the `code` of the system call, or `"EXDEV"` for a symlink that is absolute or leads out of the target directory, and the `path` of the entry relative to the target directory.
 - A damaged tarball gives a `ReadError` without a `code`. `extract()` also rejects when the directories of a tarball, at 4 KiB each, add up to more than 64 MiB and more than 1,032 times its size. For a zip archive, see [Zip Archives](#zip-archives).
+- With `maxExtractedSize`, the `code` is `"ERR_ARCHIVE_TOO_LARGE"` when the selected files hold more than that. See [Size Limit](#size-limit).
 - What Bun already wrote stays, except for a file that it could not finish.
 
 On Windows, `extract()` does not check the junctions and symlinks that already exist in the target directory.
@@ -300,7 +328,7 @@ Each `File` object includes:
 
 **Note**: `files()` loads file contents into memory. For large archives, use `extract()` to write directly to disk instead.
 
-The holes of a sparse file take no space in the archive, and `files()` reads them as zeros. `files()` rejects once the holes it read from one archive add up to more than 1,024 times the archive's size as you gave it, which for a `.tar.gz` is the compressed size. It always allows 64 MiB of holes, and never more than 1 GiB. `extract()` has no such limit, because it leaves holes unallocated on disk.
+The holes of a sparse file take no space in the archive, and `files()` reads them as zeros. `files()` rejects once the holes it read from one archive add up to more than 1,024 times the archive's size as you gave it, which for a `.tar.gz` is the compressed size. It always allows 64 MiB of holes, and never more than 1 GiB. `extract()` has no such limit, because it leaves holes unallocated on disk. [`maxExtractedSize`](#size-limit) counts holes for both.
 
 ### Error Handling
 
@@ -334,6 +362,7 @@ Common error scenarios:
 - **Permission denied** - `extract()` throws if the target directory is not writable
 - **Disk full** - `extract()` throws if there's insufficient space
 - **Invalid paths** - Operations throw for malformed file paths
+- **Too much data** - With [`maxExtractedSize`](#size-limit), `extract()` and `files()` reject when the selected files hold more than that
 
 For additional security with untrusted archives, you can enumerate and validate paths before extraction:
 
@@ -497,6 +526,8 @@ Each directory in a path counts as 4 KiB. Deflate never goes past that ratio. Zs
 
 To read such a file, to stream a single entry, or to add entries to an existing zip file, use `ZipFile` from [`node:zlib`](/runtime/nodejs-compat#node-zlib).
 
+To allow less than that, set [`maxExtractedSize`](#size-limit). The `code` of its error is `ERR_ARCHIVE_TOO_LARGE`. Below the limit above, Bun holds each entry to the size in its header, so a file that is longer by a multiple of 4 GiB rejects with `ERR_ZIP_ENTRY_CORRUPT`.
+
 The `password` and `encoding` options tell `files()` and `extract()` how to read an existing zip archive. The constructor throws if you set one for an object of files, or along with `compress` or `format: "tar"`. `Bun.Archive.write()` does not take them. If the data is a tarball, `files()` and `extract()` reject with `ERR_INVALID_ARG_VALUE`.
 
 ### Passwords
@@ -659,12 +690,19 @@ interface ZipArchiveOptions {
   level?: number;
 }
 
+interface ArchiveReadOptions extends ArchiveOptions {
+  /** The most bytes of file contents that one call of files() or extract() takes out of existing archive data. */
+  maxExtractedSize?: number;
+}
+
 interface ZipArchiveReadOptions {
   format?: "zip";
   /** For encrypted entries. */
   password?: string | Bun.ArrayBufferView | ArrayBufferLike;
   /** For paths that the archive does not have in Unicode, such as "shift_jis" or "cp850". */
   encoding?: string;
+  /** The most bytes of file contents that one call of files() or extract() takes out of the archive. */
+  maxExtractedSize?: number;
 }
 
 interface ArchiveExtractOptions {
@@ -682,6 +720,7 @@ class Archive {
    */
   constructor(data: ArchiveInput, options?: ArchiveOptions | ZipArchiveOptions);
   constructor(data: Blob | Bun.ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
+  constructor(data: Blob | Bun.ArrayBufferView | ArrayBufferLike, options: ArchiveReadOptions);
 
   /**
    * Create an archive and write it to a file

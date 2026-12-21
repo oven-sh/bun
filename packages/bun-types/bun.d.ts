@@ -11427,6 +11427,36 @@ declare module "bun" {
   }
 
   /**
+   * Options for existing archive data that is a tarball, or whose format Bun is to detect.
+   * For a zip archive, see {@link ZipArchiveReadOptions}.
+   *
+   * @example
+   * ```ts
+   * const archive = new Bun.Archive(await response.blob(), { maxExtractedSize: 50 * 1024 * 1024 });
+   * await archive.extract("./output");
+   * ```
+   */
+  interface ArchiveReadOptions extends ArchiveOptions {
+    /**
+     * The most bytes that one call of {@link Archive.files} or {@link Archive.extract} takes out of the archive.
+     * Set it for an archive that you do not trust: a small archive can decompress to a lot of data.
+     *
+     * It counts the contents of the files that the call selects, and the holes of sparse files. Directories and empty
+     * files do not count. Each call counts from zero.
+     *
+     * The `code` of the error is `"ERR_ARCHIVE_TOO_LARGE"`. A zip archive rejects before Bun writes anything.
+     * A tarball tells the size of a file only as Bun reads it, so the files in front of the one that goes past
+     * the limit stay.
+     *
+     * The option can only lower what Bun reads: the limits that Bun has without it stay. It is not the `maxSize`
+     * of `ZipFile` in `node:zlib`, which applies to one entry.
+     *
+     * The constructor throws unless the value is an integer from 0 to `Number.MAX_SAFE_INTEGER`.
+     */
+    maxExtractedSize?: number | undefined;
+  }
+
+  /**
    * Options for reading an existing zip archive with {@link Archive.files} and {@link Archive.extract}.
    *
    * Both methods reject with `"ERR_INVALID_ARG_VALUE"` if you set `password` or `encoding` and the data
@@ -11440,7 +11470,7 @@ declare module "bun" {
    * });
    * ```
    */
-  interface ZipArchiveReadOptions {
+  interface ZipArchiveReadOptions extends Pick<ArchiveReadOptions, "maxExtractedSize"> {
     /**
      * Bun detects the format. If you set this option anyway, every method rejects when the data is not a zip archive.
      */
@@ -11613,6 +11643,19 @@ declare module "bun" {
      */
     constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
     /**
+     * Wrap existing archive data, with a limit on what {@link Archive.files} and {@link Archive.extract} take out of it.
+     *
+     * @param data - The tarball or zip archive
+     * @param options - {@link ArchiveReadOptions.maxExtractedSize}, and the options for a tarball
+     *
+     * @example
+     * ```ts
+     * const archive = new Bun.Archive(await response.blob(), { maxExtractedSize: 50 * 1024 * 1024 });
+     * await archive.extract("./output");
+     * ```
+     */
+    constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ArchiveReadOptions);
+    /**
      * Create an `Archive` instance from input data.
      *
      * By default, the archive is an uncompressed tarball. Use `{ compress: "gzip" }` to compress it,
@@ -11624,6 +11667,7 @@ declare module "bun" {
      *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz or zip). `files()` and `extract()`
      *     reject when the entries they select from a zip archive, or the inner layers of a tarball that was gzipped
      *     more than once, decompress to more than 1,032 times its size. Up to 64 MiB are always read.
+     *     {@link ArchiveReadOptions.maxExtractedSize} sets a lower limit.
      * @param options - Archive options, including format and compression settings
      *
      * @example
@@ -11721,6 +11765,9 @@ declare module "bun" {
      * The `code` of an error about the zip archive itself is `"ERR_ZIP_INVALID_ARCHIVE"`, `"ERR_ZIP_UNSUPPORTED_FEATURE"`,
      * `"ERR_ZIP_ENTRY_CORRUPT"`, `"ERR_ZIP_ARCHIVE_TOO_LARGE"`, `"ERR_ZIP_MISSING_PASSWORD"` or
      * `"ERR_ZIP_INVALID_PASSWORD"`.
+     *
+     * With {@link ArchiveReadOptions.maxExtractedSize}, the `code` is `"ERR_ARCHIVE_TOO_LARGE"` when the selected files
+     * hold more than that.
      *
      * @param path - The directory path to extract to
      * @param options - Optional extraction options

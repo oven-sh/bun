@@ -455,8 +455,18 @@ function bridge(roots, units, open) {
   let isFullNext = false;
   /** The last full collection has not swept the engine's heap. */
   let isSweepNext = false;
+  /** Whether nearly all that the tables have gained outlasts a sweep. Without cycles, the handles go. */
+  function sweepsLittle() {
+    const before = weight();
+    return (request(Op.SWEEP), 16 * (before - weight()) < before - lastingWeight);
+  }
   /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
-  function pace(hasHeapGrown, sizeOfHeaps) {
+  function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
+    // The heap of the engine may be held by a few light cycles.
+    if (haveSurvivorsGrown && open && !hasRealms && sweepsLittle()) {
+      (collectBoth(true), (isFullNext = isSweepNext = false));
+      return lastingWeight + EARLY_ALLOWANCE;
+    }
     if (isSweepNext) {
       ((isSweepNext = false), binding.sweep());
       if (!hasHeapGrown) return lastingWeight + EARLY_ALLOWANCE;

@@ -87,6 +87,8 @@ struct Bridge {
   MonotonicTime next_full_collection;
   // The least that the heap of the engine has been since growth last led to a collection of both.
   u64 relieved_bytes { 0 };
+  // Likewise for what its full collections have left.
+  u64 surviving_bytes { 0 };
 
   HashMap<u64, Wrapper> wrappers;
   WTF::Vector<u64> collected;
@@ -187,6 +189,12 @@ static B has_engine_grown(void) {
   u64 bytes = engine_size();
   BRIDGE.relieved_bytes = std::min(BRIDGE.relieved_bytes, bytes);
   return bytes > 2 * BRIDGE.relieved_bytes + (state.used_pages + SPARE_PAGES) * PAGE;
+}
+// Nor does the weight of a cycle show how much of the engine's heap it holds. That survives the engine's own collections.
+static B have_survivors_grown(void) {
+  u64 bytes = BRIDGE.realm->vm().heap.sizeAfterLastFullCollection();
+  BRIDGE.surviving_bytes = std::min(BRIDGE.surviving_bytes, bytes);
+  return bytes > 2 * BRIDGE.surviving_bytes + (state.used_pages + SPARE_PAGES / 4) * PAGE;
 }
 // The size of an object does not tell what it leads to, so the growth of the engine's heap counts too.
 static B is_sweep_due(void) {
@@ -493,10 +501,12 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     RETURN_IF_EXCEPTION(scope, );
   }
   B has_grown = state.used_pages > BRIDGE.page_limit || (BRIDGE.keeps_wrappers && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
-  if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown) || flags & IS_QUESTION || BRIDGE.start) return;
+  B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
+  if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown && !has_survivors) || flags & IS_QUESTION || BRIDGE.start) return;
   u64 next = 2 * std::exchange(BRIDGE.limit, UINT64_MAX);
   u64 page_limit = std::exchange(BRIDGE.page_limit, UINT64_MAX);
-  JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown), JSC::jsNumber(engine_size() + state.used_pages * PAGE) });
+  JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown), JSC::jsNumber(engine_size() + state.used_pages * PAGE), JSC::jsBoolean(has_survivors) });
+  if (has_survivors) BRIDGE.surviving_bytes = BRIDGE.realm->vm().heap.sizeAfterLastFullCollection();
   if (has_grown) BRIDGE.relieved_bytes = engine_size();
   BRIDGE.page_limit = has_grown ? 2 * state.used_pages + SPARE_PAGES : page_limit;
   BRIDGE.limit = scope.exception() ? next : limit.asNumber();

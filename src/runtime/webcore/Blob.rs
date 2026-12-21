@@ -1287,7 +1287,7 @@ impl BlobExt for Blob {
         let global_this = cx.global();
 
         // A file that was empty when its size was asked for may have bytes by now, and those in /proc always say 0.
-        if self.size.get() == 0 && (self.is_file_slice.get() || size_on_disk(self).is_none()) {
+        if self.size.get() == 0 && (self.is_file_slice.get() || !is_file_to_read(self)) {
             return Ok(Blob::default().into_js(global_this));
         }
         let known_size = match self.size.get() {
@@ -4722,6 +4722,14 @@ pub(crate) fn size_on_disk(blob: &Blob) -> Option<SizeType> {
         true => window_size(blob.size.get(), size.saturating_sub(blob.offset.get())),
         false => size,
     })
+}
+
+/// Whether `blob` is a file that is read although its size was 0. A missing one is, since reading it gives the error.
+fn is_file_to_read(blob: &Blob) -> bool {
+    let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return false;
+    };
+    !stat_file(file).is_ok_and(|stat| size_of_regular_file(&stat).is_none())
 }
 
 /// Whether `file` can be opened for writing and holds something that this would lose.

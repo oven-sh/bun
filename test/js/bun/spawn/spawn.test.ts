@@ -9,6 +9,7 @@ import {
   isAndroid,
   isDebug,
   isLinux,
+  isMacOS,
   isPosix,
   isRoot,
   isWindows,
@@ -3157,13 +3158,30 @@ describe("Bun.file(path) as stdout or stderr", () => {
     expect(readFileSync(path("spawnSync.txt"), "utf8")).toBe("out a err a out bc err bc ");
   });
 
-  it.concurrent("resolves a relative path as the child does", async () => {
-    using dir = tempDir("spawn-empties-a-relative-file", { "sub/out.txt": old });
-    const cwd = join(String(dir), "sub");
-    const stdout = Bun.file(isWindows ? join(cwd, "out.txt") : "out.txt");
-    await spawn(write("stdout", "new"), { env: bunEnv, cwd, stdout, stderr: "ignore" }).exited;
-    expect(readFileSync(join(cwd, "out.txt"), "utf8")).toBe("new");
-  });
+  // macOS and Windows open the file before the child is in its own directory.
+  const [written, untouched] = isMacOS || isWindows ? [".", "sub"] : ["sub", "."];
+  it.concurrent.each(["spawn", "spawnSync"])(
+    "%s only changes one of two files with the same relative path",
+    async way => {
+      using dir = tempDir("spawn-relative-output", {
+        "out.txt": old,
+        "err.txt": old,
+        "sub/out.txt": old,
+        "sub/err.txt": old,
+      });
+      const child = `const { writeSync } = require("fs"); writeSync(1, "new"); writeSync(2, "new");`;
+      const script = `
+      const options = { cwd: "sub", stdin: "ignore", stdout: Bun.file("out.txt"), stderr: Bun.file("err.txt") };
+      const child = Bun.${way}([process.execPath, "-e", ${JSON.stringify(child)}], options);
+      process.exit(await child.exited ?? child.exitCode);
+    `;
+      expect(await spawn([bunExe(), "-e", script], { env: bunEnv, cwd: String(dir) }).exited).toBe(0);
+      for (const name of ["out.txt", "err.txt"]) {
+        expect(readFileSync(join(String(dir), untouched, name), "utf8")).toBe(old);
+        expect(readFileSync(join(String(dir), written, name), "utf8")).toBe("new");
+      }
+    },
+  );
 
   it.concurrent("keeps a file that the child reads", async () => {
     using dir = tempDir("spawn-keeps-the-file", { "both.txt": "input" });

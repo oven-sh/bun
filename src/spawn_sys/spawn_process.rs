@@ -369,9 +369,14 @@ impl SpawnOptions<'_> {
         Some((path, stat))
     }
 
-    /// On POSIX the child opens it after its `chdir()`.
+    /// The path of the file that the child gets for `path`. A relative one is in the child's directory only if it is opened after the `chdir()`.
     fn path_in_child(&self, path: &[u8]) -> ZBox {
-        match cfg!(unix) && !self.cwd.is_empty() && !path.starts_with(b"/") {
+        #[cfg(unix)]
+        let is_opened_in_cwd =
+            !posix_spawn::uses_system_spawn(self.pty_slave_fd, self.uid, self.gid);
+        #[cfg(windows)]
+        let is_opened_in_cwd = false;
+        match is_opened_in_cwd && !self.cwd.is_empty() && !path.starts_with(b"/") {
             true => ZBox::from_bytes([&self.cwd[..], b"/", path].concat()),
             false => ZBox::from_bytes(path),
         }

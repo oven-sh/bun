@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isPosix, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, isPosix, isRoot, isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, symlinkSync } from "node:fs";
 import net from "node:net";
@@ -29,8 +29,8 @@ function thrownBy(fn: () => unknown) {
   }
 }
 
-async function output(stdin: any, cwd?: string) {
-  await using proc = Bun.spawn({ cmd: echo, env: bunEnv, stdin, stdout: "pipe", stderr: "inherit", cwd });
+async function output(stdin: any) {
+  await using proc = Bun.spawn({ cmd: echo, env: bunEnv, stdin, stdout: "pipe", stderr: "inherit" });
   const [text, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   return { text, exitCode };
 }
@@ -105,10 +105,29 @@ test("the null device, an empty file and a descriptor are read as before", async
   }
 });
 
-test.if(isPosix)("a relative path starts from the cwd of the process", async () => {
-  using dir = tempDir("spawn-stdin-file", { sub: { "only-in-sub": "text" } });
-  const cwd = join(String(dir), "sub");
-  expect(await output(Bun.file("only-in-sub"), cwd)).toEqual({ text: "text", exitCode: 0 });
+// macOS and Windows open the file before the child is in its own directory.
+const whatIsRead = isMacOS || isWindows ? ["parent", "parent", "ENOENT"] : ["child", "ENOENT", "child"];
+test.each(["spawn", "spawnSync"])("%s finds a relative path in the folder where the file is opened", async way => {
+  using dir = tempDir("spawn-stdin-file", {
+    both: "parent",
+    parent: "parent",
+    sub: { both: "child", child: "child" },
+  });
+  const script = `
+    const read = async name => {
+      try {
+        const options = { cwd: "sub", stdin: Bun.file(name), stdout: "pipe", stderr: "inherit" };
+        const { stdout } = Bun.${way}([process.execPath, "-e", "process.stdin.pipe(process.stdout)"], options);
+        return await new Response(stdout).text();
+      } catch (error) {
+        return error.code;
+      }
+    };
+    console.log(JSON.stringify([await read("both"), await read("parent"), await read("child")]));
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  expect(JSON.parse(await proc.stdout.text())).toEqual(whatIsRead);
+  expect(await proc.exited).toBe(0);
 });
 
 test.if(isPosix)("the error for a cwd that does not exist names it", () => {

@@ -703,6 +703,52 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBe(0);
   });
 
+  // A hash table reads a slot before anything was written to it. In zeros that the allocator did not write, the read
+  // maps the system's page of zeros and adds nothing to what is resident. The write after it is a second fault, which
+  // on most x64 machines interrupts every other thread of the process. Without purges, a page leaves what is resident
+  // for no other reason.
+  test.skipIf(!isLinux || isDebug).each([
+    ["grows to 12000 properties", 12000, "return grow();"],
+    ["is a structuredClone() of one with 12000 properties", 12000, "return structuredClone(source);"],
+    ["is parsed from JSON with 12000 properties", 12000, "return JSON.parse(json);"],
+    ["is a spread of one with 12000 properties", 12000, "return { ...source };"],
+    // These two get a copy of a table that has room for twice as many.
+    ["is frozen with 8200 properties", 8200, "return Object.freeze(grow());"],
+    ["has 8200 properties and one deleted", 8200, "const object = grow(); delete object.k7; return object;"],
+  ])("an object that %s takes one page fault for a page of its property table", async (_, count, body) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const { readFileSync } = require("node:fs");
+        const names = Array.from({ length: ${count} }, (_, index) => "k" + index);
+        const grow = () => {
+          const object = {};
+          for (let index = 0; index < names.length; index++) object[names[index]] = index;
+          return object;
+        };
+        const source = grow(), json = JSON.stringify(source);
+        const make = () => { ${body} };
+        const pageKiB = Number(/KernelPageSize:[^0-9]+([0-9]+) kB/.exec(readFileSync("/proc/self/smaps", "utf8"))[1]);
+        const resident = () => Number(/RssAnon:[^0-9]+([0-9]+) kB/.exec(readFileSync("/proc/self/status", "utf8"))[1]) / pageKiB;
+        const kept = [make(), make(), make()];
+        const faultsBefore = process.resourceUsage().minorPageFault, pagesBefore = resident();
+        for (let count = 0; count < 50; count++) kept.push(make());
+        const faults = process.resourceUsage().minorPageFault - faultsBefore, pages = resident() - pagesBefore;
+        console.log(JSON.stringify({ faults, pages }));
+        `,
+      ],
+      env: { ...bunEnv, MIMALLOC_PURGE_DELAY: "-1" },
+      stderr: "inherit",
+    });
+    const [{ faults, pages }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+    // The index is a third of a table, and the tables are most of the pages.
+    expect(pages).toBeGreaterThan(100);
+    expect(faults / pages).toBeLessThan(1.1);
+    expect(exitCode).toBe(0);
+  });
+
   // A system call fails where a load would end the process. With malloc domains no block is sampled.
   test.skipIf(!isLinux || hasHardenedMalloc)(
     "puts a guard page after a sampled block, and over it once it is freed",

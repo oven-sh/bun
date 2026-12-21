@@ -7641,9 +7641,11 @@ impl NodeFS {
             // 64 KB is about the break-even point for clonefile() to be worth it
             // at least, on an M1 with an NVME SSD.
             if stat_.st_size > 128 * 1024 {
-                if !mode.shouldnt_overwrite() {
-                    // clonefile() will fail if it already exists
-                    let _ = sys::unlink(dest);
+                if !mode.shouldnt_overwrite()
+                    && !Self::remove_before_clone(src, dest)
+                        .map_err(|err| err.with_path(src.as_bytes()))?
+                {
+                    return Ok(());
                 }
                 if Maybe::<ret::CopyFile>::errno_sys_p(
                     bun_sys::c::clonefile_rc(src, dest, 0),

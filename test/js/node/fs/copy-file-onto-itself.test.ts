@@ -1,3 +1,4 @@
+import { $ } from "bun";
 import { expect, test } from "bun:test";
 import { isRoot, isWindows, tempDir } from "harness";
 import fs from "node:fs";
@@ -63,3 +64,23 @@ test.skipIf(isWindows || isRoot).each(cases)(
     expect(fs.readFileSync(old, "utf8")).toBe("old");
   },
 );
+
+test.skipIf(isWindows || isRoot).each(sizes)(
+  "cp in the shell of %d bytes that can't be read leaves the destination as it is",
+  async size => {
+    using dir = tempDir("copy-file-onto-itself", { file: Buffer.alloc(size, "a").toString(), old: "old" });
+    const [file, old] = ["file", "old"].map(name => path.join(String(dir), name));
+    fs.chmodSync(file, 0);
+    expect((await $`cp ${file} ${old}`.quiet().nothrow()).exitCode).not.toBe(0);
+    expect(fs.readFileSync(old, "utf8")).toBe("old");
+  },
+);
+
+test.skipIf(isWindows).each(sizes)("cp -R in the shell of %d bytes through a link to their own folder", async size => {
+  const text = Buffer.alloc(size, "a").toString();
+  using dir = tempDir("copy-file-onto-itself", { from: { sub: { file: text } }, to: { from: {} } });
+  const sub = path.join(String(dir), "from", "sub");
+  fs.symlinkSync(sub, path.join(String(dir), "to", "from", "sub"));
+  await $`cp -R from to`.cwd(String(dir)).quiet().nothrow();
+  expect(fs.readFileSync(path.join(sub, "file"), "utf8") === text).toBe(true);
+});

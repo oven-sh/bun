@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isRoot, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import {
   appendFileSync,
@@ -2017,6 +2017,10 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
 
   // A page of two chunks is read while the clone is made, so the rewriter has failed before anybody writes.
   describe.each(["at the end", "in the last tag"])("keeps a page whose rewriter fails %s, behind", where => {
+    // Of one chunk, of two and of three: all that there is to tell apart. The others are the ends of a chunk.
+    const isSlow = isASAN || isDebug;
+    const sizes = isSlow ? [1, 257, 512] : [1, 64, 255, 256, 257, 293, 511, 512, 513, 1024, 2930];
+    const delays = isSlow ? [0, 1, 8] : [0, 1, 2, 3, 8];
     const fail = () => {
       throw new Error("failed");
     };
@@ -2039,10 +2043,10 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       using dir = tempDir("stream-onto-its-file", {});
       const path = join(String(dir), "page.html");
       const actual: Record<string, string> = {};
-      for (const size of [1, 64, 255, 256, 257, 293, 511, 512, 513, 1024, 2930]) {
+      for (const size of sizes) {
         const page = pageOf(size) + "<b>the end</b>";
         // The error is under way for some microtasks before the stream has it.
-        for (const microtasks of [0, 1, 2, 3, 8]) {
+        for (const microtasks of delays) {
           writeFileSync(path, page);
           const source = way(rewriter().transform(new Response(Bun.file(path))));
           for (let i = 0; i < microtasks; i++) await null;

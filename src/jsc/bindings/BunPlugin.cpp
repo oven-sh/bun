@@ -3448,7 +3448,8 @@ __attribute__((minsize)) static void saveModuleExports(Zig::GlobalObject* global
 }
 
 // Whether `defaultValue`, from the factory's object, is the `default` of the module itself, as in `{ ...require("./module"), name: mock }`. Loads nothing:
-// a factory that has the original's `default` has loaded it. False if `module.exports` is a function, as its callers need a function and the object isn't one.
+// a factory that has the original's `default` has loaded it. False if `module.exports` is a function, as its callers need a function and the object isn't one,
+// and if the object lacks something that `default` has, as in `{ __esModule: true, default: fs, existsSync: mock }`.
 __attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSValue defaultValue)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -3470,6 +3471,18 @@ __attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* glo
         hasOtherExport |= name != vm.propertyNames->__esModule && name != vm.propertyNames->defaultKeyword;
     if (!hasOtherExport)
         return false;
+
+    if (JSObject* defaultObject = defaultValue.getObject(); defaultObject && !defaultObject->isCallable()) {
+        JSC::PropertyNameArrayBuilder namesOfDefault(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+        defaultObject->getPropertyNames(globalObject, namesOfDefault, DontEnumPropertiesMode::Include);
+        RETURN_IF_EXCEPTION(scope, false);
+        for (auto& name : namesOfDefault) {
+            bool isInResult = name == vm.propertyNames->__esModule || result->hasProperty(globalObject, name);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!isInResult)
+                return false;
+        }
+    }
 
     String specifier = mock->specifier->value(globalObject);
     RETURN_IF_EXCEPTION(scope, false);

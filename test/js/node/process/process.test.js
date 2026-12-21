@@ -1137,6 +1137,11 @@ describe("process.exitCode", () => {
     expect(await run(source)).toEqual({ stdout: "exit 4 4", stderr: "", exitCode: 4 });
   });
 
+  it.concurrent.each(["undefined", "null"])("process.exit(%s) exits with 0", async value => {
+    const source = `${onExit} process.exitCode = 4; process.exit(${value});`;
+    expect(await run(source)).toEqual({ stdout: "exit 0 undefined", stderr: "", exitCode: 0 });
+  });
+
   it("works with implicit process.exit", () => {
     const { exitCode, stdout } = spawnSync({
       cmd: [bunExe(), join(import.meta.dir, "process-exitCode-with-exit.js"), "42"],

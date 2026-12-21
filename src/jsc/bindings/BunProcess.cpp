@@ -935,9 +935,9 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionExit, (JSC::JSGlobalObject * globalObje
     auto* zigGlobal = defaultGlobalObject(globalObject);
     auto process = zigGlobal->processObject();
 
-    auto code = callFrame->argument(0);
-    if (!code.isUndefinedOrNull()) {
-        setProcessExitCodeInner(globalObject, process, code);
+    // Without an argument, it exits with process.exitCode. process.exit(undefined) sets that to undefined first, like Node.js.
+    if (callFrame->argumentCount()) {
+        setProcessExitCodeInner(globalObject, process, callFrame->uncheckedArgument(0));
         RETURN_IF_EXCEPTION(throwScope, {});
     }
 

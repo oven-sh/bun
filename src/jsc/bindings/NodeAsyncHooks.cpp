@@ -7,6 +7,7 @@
 #include "JavaScriptCore/Protect.h"
 #include "JavaScriptCore/VMEntryRecord.h"
 
+#include "BunStaticTierLikeness.h"
 #include "ModuleGraph.h"
 #include "NodeAsyncHooks.h"
 #include "ZigGlobalObject.h"
@@ -194,7 +195,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSetAsyncHooksEnabled, (JSC::JSGlobalObject * globalOb
     if (vm.isAsyncContextTrackingEnabled())
         return JSC::JSValue::encode(JSC::jsUndefined());
 
-    if (!isEnabled) {
+    // A static executable does not wait for the first frame. If static code put that in place, it could outlast its job.
+    if (!isEnabled && !Bun__StaticTier__isRunning()) {
         if (trackingWaitsForFirstFrame)
             return JSC::JSValue::encode(JSC::jsUndefined());
         trackingWaitsForFirstFrame = true;

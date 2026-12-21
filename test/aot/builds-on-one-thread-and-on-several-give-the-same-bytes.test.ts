@@ -212,9 +212,8 @@ function contentOf(path: string) {
   }
 }
 
-// A fault between the threads of a build shows where they run at the same time, and beside busy neighbours they take turns. Bun 1.5.0 has one (#51275): of 100 builds of
-// writeCopiesOfRecords() on eight threads, all stopped on four idle processors and 66 with one of the four busy; on eight processors one busy neighbour changed nothing.
-// So a build on several threads holds every slot but one in eight and starts when the one before it has ended. A build on one thread has no such threads: it holds one slot.
+// A race between the threads of a build (#51275) shows only where they run at the same time: one busy neighbour hides it on four processors, though not on eight.
+// So a build on several threads holds every slot but one in eight, and no two of them run at once.
 const slotsOfSeveralThreads = slots - Math.floor(slots / 8);
 const holding = <T>(count: number, work: () => Promise<T>): Promise<T> =>
   count > 1 ? slot(() => holding(count - 1, work)) : slot(work);
@@ -226,10 +225,7 @@ function inTurn<T>(threads: number, work: () => Promise<T>): Promise<T> {
   return mine;
 }
 
-/**
- * The builds of `entry` in `folder`, one on each number of threads. Besides its executable a build writes the program that its front end hands to the engine.
- * With `--explain=statistics` it says what it counts instead.
- */
+/** One build of `entry` in `folder` for each thread count. Beside its executable it writes the program that its front end hands to the engine, or with `--explain=statistics` it prints its counts. */
 const buildsOn = (threadCounts: number[], folder: string, entry: string, counting?: "--explain=statistics") =>
   Promise.all(
     threadCounts.map(threads =>

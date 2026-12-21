@@ -66,12 +66,11 @@ const replacements = {
       }
       Socket.prototype.connect = connect;
       net.Socket = Socket;
-      let state;
+      let state = "closed";
       try {
-        state = identity(fd) === before ? "open" : "another file";
-      } catch {
-        state = "closed";
-      }
+        // Any thread can have opened another file since, which then has the number of the closed one.
+        if (identity(fd) === before) state = "open";
+      } catch {}
       console.log(`${call}, replaced: ${replaced}: ${result}, ${state}`);
     }
   }

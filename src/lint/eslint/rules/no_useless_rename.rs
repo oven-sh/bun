@@ -53,14 +53,14 @@ impl NoUselessRename {
                 Renaming::Import { is_type_only: true } | Renaming::Export { is_type_only: true } => b"type ",
                 Renaming::Destructuring { .. } | Renaming::Import { .. } | Renaming::Export { .. } => b"",
             };
-            // oxlint doesn't check for comments, and keeps the `type`.
-            if file.language().is_oxlint() {
-                return Some(fixer.replace(node, [modifier, file.slice(replacement)].concat()));
-            }
-            if file.comments_in(node).len() > file.comments_in(replacement).len() {
+            // oxlint doesn't check for comments.
+            if !file.language().is_oxlint()
+                && file.comments_in(node).len() > file.comments_in(replacement).len()
+            {
                 return None;
             }
-            Some(fixer.replace(node, file.slice(replacement)))
+            // ESLint leaves out the `type`, and then the name isn't found when the module is loaded.
+            Some(fixer.replace(node, [modifier, file.slice(replacement)].concat()))
         });
     }
 

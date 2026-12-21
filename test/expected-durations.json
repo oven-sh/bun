@@ -16,9 +16,9 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
-  "aot/named-imports-of-native-modules.test.ts": {
-    "default": 18000,
-    "asan": 72000
+  "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
+    "default": 1500,
+    "asan": 6000
   },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
@@ -6398,6 +6398,10 @@
     "musl": 900,
     "windows": 1300,
     "windows-aarch64": 1200
+  },
+  "aot/named-imports-of-native-modules.test.ts": {
+    "default": 18000,
+    "asan": 72000
   },
   "aot/names-from-run-time-in-a-trimmed-executable.test.ts": {
     "default": 2500,

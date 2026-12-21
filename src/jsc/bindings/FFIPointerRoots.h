@@ -42,6 +42,8 @@ private:
         unsigned callSiteIndex { 0 };
         // LLInt returns from every call to the same address. This tells the calls of one parent apart.
         std::optional<unsigned> parentCallSiteIndex {};
+        // Tells apart the functions that one place calls. Null if a tail call can put another function in its place.
+        const void* callee { nullptr };
         bool isCompiled { false };
         // Below `frame`: that of the stub through which compiled code called `ptr()`.
         const JSC::CallFrame* stubFrame { nullptr };

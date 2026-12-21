@@ -4,6 +4,7 @@
 
 #include <JavaScriptCore/AbstractSlotVisitorInlines.h>
 #include <JavaScriptCore/CallFrameInlines.h>
+#include <JavaScriptCore/CodeBlock.h>
 #include <JavaScriptCore/Heap.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/VM.h>
@@ -35,6 +36,11 @@ SUPPRESS_ASAN static unsigned callSiteIndexIn(const void* frame)
     return static_cast<const JSC::CallFrame*>(frame)->unsafeCallSiteIndex().bits();
 }
 
+SUPPRESS_ASAN static const void* calleeIn(const void* frame)
+{
+    return static_cast<const JSC::CallFrame*>(frame)->unsafeCallee().rawPtr();
+}
+
 // Every frame that runs JavaScript is at this address or above. Null if that is not known.
 const void* FFIPointerRoots::topOfJavaScriptStack() const
 {
@@ -44,7 +50,8 @@ const void* FFIPointerRoots::topOfJavaScriptStack() const
 }
 
 // This can still say yes for a function that has returned: where nothing has written over its frame, where the same place
-// calls the same function again, and where an optimizing compiler put the function into its caller.
+// calls the same function again (or any function, if `callee` is null), and where an optimizing compiler put the function
+// into its caller.
 bool FFIPointerRoots::isRunning(const Caller& caller, const void* top) const
 {
     if (caller.isCompiled)
@@ -55,7 +62,10 @@ bool FFIPointerRoots::isRunning(const Caller& caller, const void* top) const
     if (caller.parentCallSiteIndex && callSiteIndexIn(caller.parentFrame) != *caller.parentCallSiteIndex)
         return false;
     if (caller.frame >= top && holdsFrameRecord(caller.frame, caller.parentFrame, caller.returnPC))
-        return true;
+        return !caller.callee || calleeIn(caller.frame) == caller.callee;
+    // Only a tail call moves a frame.
+    if (caller.callee)
+        return false;
     if (!top)
         return true;
     // The stack grows down, and the frame of a callee is next to that of its parent.
@@ -70,6 +80,10 @@ bool FFIPointerRoots::isRunning(const Caller& caller, const void* top) const
 FFIPointerRoots::Caller FFIPointerRoots::callerInBytecode(const JSC::CallFrame* frame, const void* callSite, JSC::EntryFrame* entryFrame)
 {
     Caller caller { frame, frame->callerFrameOrEntryFrame(), frame->returnPCForInspection(), callSite, frame->callSiteAsRawBits() };
+    // hasTailCalls() misses the `return f.@apply(...)` of a builtin, and the DFG can inline `f` there.
+    auto* code = frame->codeBlock()->unlinkedCodeBlock();
+    if (!code->hasTailCalls() && !code->isBuiltinFunction())
+        caller.callee = calleeIn(frame);
     auto* parent = frame->callerFrame();
     if (caller.parentFrame != entryFrame && !parent->isNativeCalleeFrame() && parent->codeBlock())
         caller.parentCallSiteIndex = parent->callSiteAsRawBits();

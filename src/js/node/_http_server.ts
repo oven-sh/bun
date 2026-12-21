@@ -676,7 +676,9 @@ Server.prototype.closeAllConnections = function () {
   if (parsed !== undefined) {
     const connections = parsed.all();
     for (let i = 0, l = connections.length; i < l; i++) {
-      connections[i].socket.destroy();
+      const { socket } = connections[i];
+      ignoreUnheardErrors(socket);
+      socket.destroy();
     }
   }
   // Like Node, this skips the listener, sockets handed to 'connect' / 'upgrade' listeners, and TLS connections still in their handshake.
@@ -1915,10 +1917,13 @@ function socketOnError(this: any, err) {
   }
 }
 function noopOnError() {}
-function refuseRequest(socket, err) {
-  // In the body of an Upgrade request, whose listener may not listen for errors yet. The listener of a pipe throws if there's no other.
+// In the body of an Upgrade request, whose listener may not listen for errors yet. The listener of a pipe throws if there's no other.
+function ignoreUnheardErrors(socket) {
   const upgradeStream = socket[kUpgradeStream];
   if (upgradeStream?.listenerCount("error", noopOnError) === 0) upgradeStream.on("error", noopOnError);
+}
+function refuseRequest(socket, err) {
+  ignoreUnheardErrors(socket);
   socketOnError.$call(socket, err);
 }
 

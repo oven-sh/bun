@@ -6,6 +6,7 @@ import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import { duplexPair, PassThrough, type Duplex } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import tls from "node:tls";
 import { promisify } from "node:util";
 
@@ -279,11 +280,15 @@ test("the stream that stands for a Duplex takes the calls that the Duplex has no
 });
 
 describe("an Upgrade request with a body, on a connection that was emitted as 'connection'", () => {
-  async function upgrade() {
+  async function upgrade(scheme = "http", serverListens = true) {
     const server = http.createServer({ connectionsCheckingInterval: 10 });
-    const front = net.createServer(socket => server.emit("connection", socket));
-    await Promise.all([server, front].map(listener => once(listener.listen(0, "127.0.0.1"), "listening")));
-    const client = net.connect((front.address() as net.AddressInfo).port, "127.0.0.1").on("error", () => {});
+    const emit = (socket: net.Socket) => void server.emit("connection", socket);
+    const front = scheme === "https" ? tls.createServer(tlsCert, emit) : net.createServer(emit);
+    const listeners = serverListens ? [server, front] : [front];
+    await Promise.all(listeners.map(listener => once(listener.listen(0, "127.0.0.1"), "listening")));
+    const to = { port: (front.address() as net.AddressInfo).port, host: "127.0.0.1" };
+    const client = scheme === "https" ? tls.connect({ ...to, ca: tlsCert.cert }) : net.connect(to);
+    client.on("error", () => {});
     client.write("POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\nContent-Length: 4\r\n\r\nBO");
     const [req, stream] = await once(server, "upgrade");
     return {
@@ -309,6 +314,49 @@ describe("an Upgrade request with a body, on a connection that was emitted as 'c
     connection.server.requestTimeout = connection.server.headersTimeout = 1;
     await new Promise(closed => connection.stream.once("close", closed));
     expect(connection.stream.errored.code).toBe("ERR_HTTP_REQUEST_TIMEOUT");
+  });
+
+  // Not with once(), which listens for 'error' too.
+  const closeOf = (emitter: NodeJS.EventEmitter) => new Promise<void>(closed => emitter.once("close", () => closed()));
+
+  describe.each(["http", "https"])("%s: closeAllConnections() behind", scheme => {
+    describe.each([true, false])("a server that listens itself: %p", serverListens => {
+      test.each<[string, (stream: Duplex) => void]>([
+        ["end()", stream => stream.end()],
+        ["end() with a chunk", stream => stream.end("a")],
+      ])("%s, with no listener for 'error'", async (_, finish) => {
+        using connection = await upgrade(scheme, serverListens);
+        const { server, req, stream } = connection;
+        const { socket } = req;
+        const closed = Promise.all([stream, socket].map(closeOf));
+        finish(stream);
+        server.closeAllConnections();
+        await closed;
+        expect([stream.destroyed, socket.destroyed]).toEqual([true, true]);
+      });
+
+      test("end(), with a listener for 'error', which hears of it", async () => {
+        using connection = await upgrade(scheme, serverListens);
+        const { server, stream } = connection;
+        const codes: string[] = [];
+        stream.on("error", (error: NodeJS.ErrnoException) => codes.push(error.code!));
+        const closed = closeOf(stream);
+        stream.end();
+        server.closeAllConnections();
+        await closed;
+        expect(codes).toEqual(["ERR_STREAM_DESTROYED"]);
+      });
+
+      test("the start of a pipeline() to and one from the stream, which both fail", async () => {
+        using connection = await upgrade(scheme, serverListens);
+        const { server, stream } = connection;
+        const source = new PassThrough();
+        source.write("a");
+        const ends = Promise.allSettled([pipeline(source, stream), pipeline(stream, new PassThrough())]);
+        server.closeAllConnections();
+        expect((await ends).map(end => end.status)).toEqual(["rejected", "rejected"]);
+      });
+    });
   });
 });
 

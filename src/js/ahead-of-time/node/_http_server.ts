@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 322912a5b141ab4bd2c692a428742d6b8f2baa44adc24e0bae75fe88bd3f4d5c.
+// Written against that file with the SHA-256 befa146cdcf616918bdb84dfe3fad04e4f8ca62a56dbe621b259a43ae6899800.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1118,7 +1118,9 @@ Server.prototype.closeAllConnections = function (this: $Node.HttpServer) {
   if (parsed !== undefined) {
     const connections = parsed.all();
     for (let i = 0, l = connections.length; i < l; i++) {
-      connections[i].socket!.destroy();
+      const socket = connections[i].socket!;
+      ignoreUnheardErrors(socket);
+      socket.destroy();
     }
   }
   // Like Node, this skips the listener, sockets handed to 'connect' / 'upgrade' listeners, and TLS connections still in their handshake.
@@ -2655,10 +2657,13 @@ function socketOnError(this: $Node.HttpSocket, err: Error) {
   }
 }
 function noopOnError() {}
-function refuseRequest(socket: $Node.HttpSocket, err: Error) {
-  // In the body of an Upgrade request, whose listener may not listen for errors yet. The listener of a pipe throws if there's no other.
+// In the body of an Upgrade request, whose listener may not listen for errors yet. The listener of a pipe throws if there's no other.
+function ignoreUnheardErrors(socket: $Node.HttpSocket) {
   const upgradeStream = socket[kUpgradeStream];
   if (upgradeStream?.listenerCount("error", noopOnError) === 0) upgradeStream.on("error", noopOnError);
+}
+function refuseRequest(socket: $Node.HttpSocket, err: Error) {
+  ignoreUnheardErrors(socket);
   socketOnError.$call(socket, err);
 }
 

@@ -426,7 +426,7 @@ fn reresolve(manager: &mut PackageManager, dep_id: DependencyID) -> crate::Resul
     enqueue_dependency_with_main(manager, dep_id, &dep, None, false)
 }
 
-/// `bun update <name>`: the `plannable_peer_rows` naming a requested package, re-resolved after their manifests are fetched; each is appended to `moved` for `redirect_moved_edges`, and every package in `moved` is registered so the summary prints its update row.
+/// `bun update <name>`: the `plannable_peer_rows` naming a requested package, re-resolved after their manifests are fetched; each is appended to `moved` for `redirect_moved_edges`.
 pub(crate) fn enqueue_peer_rows(
     manager: &mut PackageManager,
     rows: &[DependencyID],
@@ -448,10 +448,6 @@ pub(crate) fn enqueue_peer_rows(
             reresolve(manager, row)?;
         }
     }
-    let mut from: Vec<PackageID> = moved.iter().map(|&(_, from)| from).collect();
-    index_sort::sort_ids_unstable(&mut from, |a, b| a.cmp(&b));
-    from.dedup();
-    register_moved(manager, &from);
     Ok(())
 }
 

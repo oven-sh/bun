@@ -1791,6 +1791,8 @@ fn enqueue_named_updates(
         |i| !matched.is_set(i) && matched_elsewhere.is_set(i),
     );
     enqueue_peer_rows(manager, &peer_rows, &mut named.moved)?;
+    let moved: Vec<PackageID> = named.moved.iter().map(|&(_, from)| from).collect();
+    register_moved(manager, &moved);
     Ok(named)
 }
 
@@ -2726,21 +2728,15 @@ fn reresolve_rows_outside_ranges(
     rebind_to_cleaned_lockfile(manager, before_first_clean);
     manager.lockfile.mark_loaded_packages()?;
     let mut moved: Vec<(DependencyID, PackageID)> = Vec::new();
-    let mut moved_by_own_range: Vec<(DependencyID, PackageID)> = Vec::new();
     let mut peer_rows: Vec<DependencyID> = Vec::new();
     for (row, package_id) in outside {
-        let lockfile = &mut manager.lockfile;
-        let dependency = &lockfile.buffers.dependencies[row];
-        if dependency.behavior.is_peer() {
+        let buffers = &mut manager.lockfile.buffers;
+        if buffers.dependencies[row].behavior.is_peer() {
             peer_rows.push(row);
             continue;
         }
-        if lockfile.overrides.has_rule_for_name(dependency.name_hash) {
-            moved.push((row, package_id));
-        } else {
-            moved_by_own_range.push((row, package_id));
-        }
-        lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
+        buffers.resolutions[row] = OptionalPackageID::NONE;
+        moved.push((row, package_id));
         enqueue_row(manager, row);
     }
     enqueue_peer_rows(manager, &peer_rows, &mut moved)?;
@@ -2751,13 +2747,12 @@ fn reresolve_rows_outside_ranges(
     if manager.log.has_errors() {
         manager.crash();
     }
-    moved.extend_from_slice(&moved_by_own_range);
     redirect_moved_edges(&mut manager.lockfile, &moved, false);
     // The summary has one update line per name, so a package that another dependency still resolves
     // to must not get one.
     let mut replaced =
         IdSet::<PackageID>::init_empty(manager.lockfile.packages.len()).unwrap_or_oom();
-    for &(_, package_id) in &moved_by_own_range {
+    for &(_, package_id) in &moved {
         replaced.set(package_id);
     }
     for &package_id in manager.lockfile.buffers.resolutions.iter() {

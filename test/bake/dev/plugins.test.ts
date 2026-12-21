@@ -1,8 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
-import { casesAtOnce, Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
-
-casesAtOnce(3);
+import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
 devTest("onResolve", {

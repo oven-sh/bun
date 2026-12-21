@@ -326,14 +326,12 @@ export class Dev extends EventEmitter {
     }
 
     const wait = this.waitForHotReload(wantsHmrEvent);
+    const failed = new Promise<never>((_, reject) => wait.catch(reject));
+    failed.catch(() => {});
     const b = {
       write: resetSeenFilesWithResolvers,
       [Symbol.asyncDispose]: async () => {
-        if (wantsHmrEvent && interactive) {
-          await seenFiles.promise;
-        } else if (wantsHmrEvent) {
-          await Promise.race([seenFiles.promise]);
-        }
+        if (wantsHmrEvent) await Promise.race([seenFiles.promise, failed]);
         // One Bun.write can surface as several watcher events (notably on
         // Windows); let them coalesce so releasing the batch bundles once.
         await Bun.sleep(50);
@@ -546,11 +544,14 @@ export class Dev extends EventEmitter {
     await maybeWaitInteractive("open client " + url);
     const href = new URL(url, this.baseUrl).href;
     const spawnAndWait = async () => {
+      // A case that has failed for it goes on unseen, behind its cleanup.
+      if (this.devProcess.killed) throw new Error("DevServer has ended");
       const client = new Client(href, {
         storeHotChunks: options.storeHotChunks,
         hmr: this.nodeEnv === "development",
         expectErrors: !!options.errors,
         allowUnlimitedReloads: options.allowUnlimitedReloads,
+        name: this.output.name.replace("dev", "web"),
       });
       this.startedClients.add(client);
       const onPanic = () => client.output.emit("panic");
@@ -850,7 +851,13 @@ export class Client extends EventEmitter {
 
   constructor(
     url: string,
-    options: { storeHotChunks?: boolean; hmr: boolean; expectErrors?: boolean; allowUnlimitedReloads?: boolean },
+    options: {
+      storeHotChunks?: boolean;
+      hmr: boolean;
+      expectErrors?: boolean;
+      allowUnlimitedReloads?: boolean;
+      name?: string;
+    },
   ) {
     super();
     activeClient = this;
@@ -898,7 +905,7 @@ export class Client extends EventEmitter {
     });
     this.#proc = proc;
     this.hmr = options.hmr;
-    this.output = new OutputLineStream("web", proc.stdout, proc.stderr);
+    this.output = new OutputLineStream(options.name ?? "web", proc.stdout, proc.stderr);
     proc.exited.then(exitCode => (this.output.exitCode = exitCode));
   }
 
@@ -1934,7 +1941,7 @@ export function indexHtmlScript(htmlFiles: string[]) {
 
 const skipTargets = [process.platform, isCI ? "ci" : null].filter(Boolean);
 
-const suiteName = (caller: string) => path.basename(caller, ".test" + path.extname(caller));
+const suiteName = (caller: string) => path.basename(caller).replace(/(?:\.test)?\.[cm]?[jt]sx?(?::\d+)*$/, "");
 
 function testImpl<T extends DevServerTest>(
   description: string,
@@ -1960,9 +1967,13 @@ function testImpl<T extends DevServerTest>(
   }:${basename}-${count}: ${description}`;
 
   const isStressTest = stressTestSelect === "ALL" || (stressTestSelect && name.includes(stressTestSelect));
-  // An install fills a cache that the next case reads.
+  // An install fills a cache that the next case reads. The other two give the watcher 50 ms to see what was written.
   const runsBesideOthers =
-    concurrentFiles.has(basename) && !isStressTest && options.framework !== "react" && !options.fixture;
+    concurrentFiles.has(basename) &&
+    !isStressTest &&
+    options.framework !== "react" &&
+    !options.fixture &&
+    !/expectNoWebSocketActivity|batchChanges/.test(String(options.test));
   const timeout = isStressTest
     ? 11 * 60 * 1000
     : (options.timeoutMultiplier ?? 1) * (isWindows ? 45_000 : 30_000) * WAIT_MULTIPLIER;
@@ -2089,12 +2100,8 @@ function testImpl<T extends DevServerTest>(
     );
 
     let startedClients: Set<Client> | undefined;
-    using _ = {
-      [Symbol.dispose]: () => {
-        if (!concurrentFiles.has(basename)) return killDanglingProcesses();
-        for (const client of startedClients ?? []) client.kill();
-      },
-    };
+    const killClients = () => startedClients?.forEach(client => client.kill());
+    using _ = { [Symbol.dispose]: concurrentFiles.has(basename) ? killClients : killDanglingProcesses };
 
     await using devProcess = Bun.spawn({
       cwd: path.join(root, options.cwd ?? "."),
@@ -2127,13 +2134,18 @@ function testImpl<T extends DevServerTest>(
     if (interactive) {
       console.log("\x1b[35mDev Server PID: " + devProcess.pid + "\x1b[0m");
     }
-    using stream = new OutputLineStream("dev", devProcess.stdout, devProcess.stderr);
+    using stream = new OutputLineStream(runsBesideOthers ? `dev ${count}` : "dev", devProcess.stdout, devProcess.stderr);
     devProcess.exited.then(exitCode => (stream.exitCode = exitCode));
     const port = parseInt((await stream.waitForLine(/localhost:(\d+)/))[1], 10);
     const dev = new Dev(root, port, devProcess, stream, NODE_ENV, options);
     startedClients = dev.startedClients;
+    // Not all that a case waits for ends with the server.
+    const serverEnded = devProcess.exited.then(() => {
+      throw new Error(`DevServer ended with ${devProcess.signalCode ?? `code ${devProcess.exitCode}`}`);
+    });
+    serverEnded.catch(() => {});
     if (dev.nodeEnv === "development") {
-      await dev.connectSocket();
+      await Promise.race([dev.connectSocket(), serverEnded]);
     }
     if (isStressTest) {
       dev.stressTestEndurance = true;
@@ -2142,7 +2154,7 @@ function testImpl<T extends DevServerTest>(
     await maybeWaitInteractive("start");
 
     try {
-      await options.test(dev);
+      await Promise.race([options.test(dev), serverEnded]);
     } catch (err: any) {
       while (err instanceof SuppressedError) {
         logErr(err.suppressed);
@@ -2155,7 +2167,7 @@ function testImpl<T extends DevServerTest>(
       }
       logErr(err);
       console.log("\x1b[31mFailed\x1b[0;2m. Files in " + root + "\x1b[0m\r");
-      throw "\r\x1b[K\x1b[A";
+      throw runsBesideOthers ? name : "\r\x1b[K\x1b[A";
     }
 
     if (interactive) {

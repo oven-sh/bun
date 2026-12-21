@@ -1,5 +1,6 @@
 // Tests for the behavior of bake-harness.ts and client-fixture.mjs themselves.
-import { expect } from "bun:test";
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows } from "harness";
 import { devTest, emptyHtmlFile } from "../bake-harness";
 
 async function rejectionMessage(promise: Promise<unknown>): Promise<string> {
@@ -79,4 +80,20 @@ devTest("disposing a client reports an exit code it produces while it is being d
 
     expect(await rejectionMessage(c[Symbol.asyncDispose]())).toBe('Client exited: "Reload not called"');
   },
+});
+
+test.skipIf(isWindows)("a case beside others fails when its server ends, and its client ends with it", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", require.resolve("./harness-server-ends-fixture.ts")],
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain("DevServer ended with SIGTERM");
+  expect(Array.from(stderr.matchAll(/^\((pass|fail)\).*: ([a-z ]+) \[/gm), it => `${it[2]}: ${it[1]}`).sort()).toEqual([
+    "goes on: pass",
+    "loses its server: fail",
+  ]);
+  expect(exitCode).toBe(1);
 });

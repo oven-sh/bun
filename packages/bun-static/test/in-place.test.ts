@@ -35,6 +35,14 @@ for (const [name, startsEngine] of Object.entries(STARTS_ENGINE))
     expect(await run([exe], { BUN_STATIC_STRESS: "97" })).toMatchObject({ stdout });
   });
 
+test.concurrent.skipIf(!hasTier)("the caches of evaluated code pass the inspector", async () => {
+  using directory = tempDir("bun-static-in-place", {});
+  const [entry, exe] = [join(import.meta.dir, "in-place/caches.js"), `${directory}/main`];
+  await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...PARTS], { BUN_STATIC_INSPECT: "1" });
+  const { stdout } = await run([bunExe(), entry]);
+  for (const seed of "1237") expect(await run([exe], { BUN_STATIC_INSPECT: seed })).toMatchObject({ stdout });
+});
+
 test.concurrent.skipIf(!hasTier).each([
   [
     "reads",

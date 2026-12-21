@@ -215,7 +215,7 @@ OUTLINE i64 search_name(Shape* s, P constant, Cache& cache) {
   Key name = UNTYPED(V, constant);
   i64 n = (str_hash(R_P(name)), shape_search(s, name));
   if (n < 0) return n;
-  if (s->flags & UNIQUE && lasting_key(name) == name) PROPERTIES(s)[n].key = name;
+  if (s->flags & UNIQUE && lasting_key(name) == name) note_store(&(PROPERTIES(s)[n].key = name));
   return cache = { cache.shape & OTHERWISE ? +cache.shape : NO_SHAPE, (u16)n }, n;
 }
 INLINE i64 find_name(Shape* s, P constant, Cache& cache) {

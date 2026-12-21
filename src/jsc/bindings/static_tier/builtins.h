@@ -1026,13 +1026,16 @@ constexpr auto part_clone = clone_in<IN_HEAP>, part_owned_clone = clone_in<IN_RE
 
 // Strings
 
-SHORTCUT(code_at) {
+// Only a rope needs a frame.
+template<B of_rope> OUTLINE V code_in_text(SIX) {
   u64 n = a ? V_i64(a) : 0;
   NEED(is_text(self) && n < LEN(self));
-  i64 code = str_lone_code(V_P(self), n);
+  if (!of_rope && UNLIKELY(is_rope(self))) TAIL code_in_text<true>(f, self, a, b, c, d);
+  i64 code = of_rope ? str_rope_code(V_P(self), n) : str_code(V_P(self), n);
   NEED(code >> 10 != 0x36);
   return f64_V(code);
 }
+constexpr auto part_code_at = code_in_text<false>;
 SHORTCUT(char_at) {
   NEED(is_text(self));
   if (LIKELY((u64)V_i64(a) < LEN(self))) return P_V(str_unit(str_lone_code(V_P(self), V_i64(a))));

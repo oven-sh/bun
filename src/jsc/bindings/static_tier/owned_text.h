@@ -69,6 +69,10 @@ static V part_owned_add(V a, V b) {
 INLINE B is_long_sum(u64 length, u32 wide) { return UNLIKELY(length << wide > MAX_COPIED) && length < MAX_LENGTH; }
 template<auto add> OUTLINE V sum_in_steps(V count, V texts) {
   V *operands = (V*)texts, sum = *operands;
+  u64 length = 0, longest = 0;
+#pragma clang loop unroll(disable) vectorize(disable)
+  for (V s : std::span(operands, count)) length += LEN(s), longest = std::max<u64>(longest, LEN(s));
+  if (length - longest <= MAX_COPIED) TAIL part_concat(count, texts);
   for (u64 n = 1; n < count - 1; n++) sum = add_texts(sum, operands[n]);
   return add(sum, operands[count - 1]);
 }
@@ -117,13 +121,27 @@ OUTLINE V extend_rarely(V a, V b, V own) {
   TAIL extend_slowly(a, b, own);
 }
 INLINE B is_own_text(V a, V own) { return a == UNTYPED(V, own) && a != HOLE; }
-static V part_extend_text(V a, V b, V own) {
-  if (UNLIKELY(!is_own_text(a, own) || !is_text(b))) TAIL extend_rarely(a, b, own);
+template<auto otherwise> INLINE V extend_in_place(V a, V b, V own) {
+  if (UNLIKELY(!is_own_text(a, own) || !is_text(b))) TAIL otherwise(a, b, own);
   u64 left = LEN(a), more = LEN(b);
   if (!more) return a;
-  if (UNLIKELY(IS_WIDE(a) || IS_WIDE(b) || more > MAX_COPIED || !takes_more(V_P(a), more))) TAIL extend_rarely(a, b, own);
+  if (UNLIKELY(IS_WIDE(a) || IS_WIDE(b) || more > MAX_COPIED || !takes_more(V_P(a), more))) TAIL otherwise(a, b, own);
   return LEN(a) = left + more, EXTRA(a) &= 7, copy_chunks(DATA(a) + left, DATA(b), more), a;
 }
+static V part_extend_text(V a, V b, V own) { TAIL extend_in_place<extend_rarely>(a, b, own); }
+OUTLINE V extend_by_sum(V a, V b, V own) {
+  if (is_text(a) && LEN(a) <= MAX_COPIED) {
+    V sum = is_text(b) && LEN(a) && LEN(b) ? short_sum(LEN(a) + LEN(b), a, b) : 0;
+    if (UNTYPED(V, own) = sum ?: HOLE; sum) return sum;
+    if (is_text(b) && (IS_WIDE(a) | IS_WIDE(b)) && LEN(a) && LEN(b) && LEN(a) + LEN(b) < 96) {
+      P parts[] = { V_P(a), V_P(b) };
+      return P_V(concat_wide(2, parts, LEN(a) + LEN(b)));
+    }
+  }
+  TAIL extend_rarely(a, b, own);
+}
+// The same for a string that may well be kept as it is. It gets no more room than a sum would.
+static V part_extend_tightly(V a, V b, V own) { TAIL extend_in_place<extend_by_sum>(a, b, own); }
 template<typename... Values> OUTLINE V extend_wide_by_all(V a, Values... texts) {
   u64 left = LEN(a), more = ((u64)LEN(texts) + ...);
   if (more > MAX_COPIED / 2 || !grows_own_wide(V_P(a), more)) return false;
@@ -139,6 +157,24 @@ template<typename... Values> static V extend_by_all(V a, V own, Values... texts)
   LEN(a) = left + more, EXTRA(a) &= 7;
   P to = DATA(a) + left;
   return (copy_chunks(std::exchange(to, to + LEN(texts)), DATA(texts), LEN(texts)), ...), true;
+}
+// These are known to be strings.
+static V part_extend_by(V a, V own, V count, V list) {
+  P *parts = (P*)list, *end = parts + count;
+  if (!is_own_text(a, own)) return false;
+  u64 left = LEN(a), more = 0, extras = EXTRA(a);
+#pragma clang loop unroll(disable) vectorize(disable)
+  for (P s : std::span(parts, end)) {
+    if (UNLIKELY(P_V(s) == a)) return false;
+    more += LEN(s), extras |= EXTRA(s);
+  }
+  if (UNLIKELY(more > MAX_COPIED) && std::any_of(parts, end, is_rope<P>)) return false;
+  if (UNLIKELY(extras & WIDE)) return grows_own_wide(V_P(a), more) && (copy_wide_parts(DATA(a) + 2 * left, parts, end), true);
+  if (!takes_more(V_P(a), more)) return false;
+  LEN(a) = left + more, EXTRA(a) &= 7;
+#pragma nounroll
+  for (P to = DATA(a) + left; P s : std::span(parts, end)) copy_chunks(std::exchange(to, to + LEN(s)), DATA(s), LEN(s));
+  return true;
 }
 constexpr auto part_extend_by2 = extend_by_all<V, V>;
 constexpr auto part_extend_by3 = extend_by_all<V, V, V>;

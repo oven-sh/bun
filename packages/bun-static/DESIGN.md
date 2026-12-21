@@ -855,7 +855,7 @@ are left out, and the build does not evaluate it. `--keep` lists it in `removed.
   A string crosses the bridge by value. An object that is about to cross releases the region, and ends the program if it is in a frame. An inherited accessor may be the engine's too, so no pattern is owned.
 - **A shortcut has a variant for each home of its result** (`MAKER`).
 - **Some pairs of operations need nothing between them** (`idioms.ts`): a literal pattern and its `test` or `replace`, or an iterator and its spread.
-- **`s += x` appends in place** where only that variable has the string (`appends.ts`).
+- **`s += x` appends in place** where only that variable has the string (`appends.ts`). In short loops and warm code, a short string gets room to grow. In other loops it only fills the cell that a sum would have, since it may be kept.
 
 `test/models.test.ts` holds the models against the built-ins, and `test/fuzzers/proofs/strangers.ts` does so with proxies and objects of the engine. `models.ts` beside it does so for the solver, which ignores the models that `IGNORED` of `world.ts` lists.
 Copying an owned string where it may escape was tried. It made proofs depend on how a function is emitted.

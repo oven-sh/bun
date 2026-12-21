@@ -1766,6 +1766,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             file_type,
             offset: sendfile.offset as u64,
             length: regular_size.map(|_| sendfile.remain as u64),
+            length_of_pipe: (original_size != crate::webcore::blob::MAX_SIZE)
+                .then_some(original_size),
             owner: file_response_stream::StreamOwner::RequestContext(AnyRequestContext::init(
                 self.as_ctx_ptr(),
             )),

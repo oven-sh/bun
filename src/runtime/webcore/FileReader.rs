@@ -45,7 +45,7 @@ pub struct FileReader {
     /// `blob::was_empty` of the blob that this reads, until the first read. If `max_size` gives no end, the stream ends at the size that the file
     /// has then.
     pub(crate) was_empty: Cell<bool>,
-    /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
+    /// Bytes in front of `start_offset` that still have to be skipped: a pipe cannot seek.
     pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
     /// Held while a read can complete from the event loop, until the reader is done.
@@ -298,6 +298,7 @@ impl FileReader {
         let was_lazy = !matches!(self.lazy.get(), Lazy::None);
         let mut lazy_file = None;
         let mut start_offset = self.start_offset;
+        self.bytes_to_skip.set(start_offset.unwrap_or(0));
         let mut pollable = false;
         #[cfg(unix)]
         let mut file_type = FileType::File;
@@ -462,7 +463,6 @@ impl FileReader {
             return None;
         }
         self.global_this.set(global.into());
-        self.bytes_to_skip.set(self.start_offset.unwrap_or(0));
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
@@ -612,12 +612,23 @@ impl FileReader {
             return false;
         }
         let has_more = state != ReadState::Eof;
+        let chunk = match self.bytes_to_skip.get() {
+            0 => chunk,
+            count => {
+                let mut bytes = chunk.take();
+                let skipped = count.min(bytes.len());
+                self.bytes_to_skip.set(count - skipped);
+                if skipped == bytes.len() && has_more {
+                    return true;
+                }
+                bytes.drain(..skipped);
+                Chunk::Owned(bytes)
+            }
+        };
 
         let sink = self.sink.get();
         if sink.is_some() {
-            let skipped = self.bytes_to_skip.get().min(chunk.len());
-            self.bytes_to_skip.update(|count| count - skipped);
-            self.write_chunk_to_sink(sink, &chunk[skipped..], has_more)
+            self.write_chunk_to_sink(sink, &chunk, has_more)
         } else if self.pending.is_pending() {
             // Pipes may return 0-byte reads short of EOF; keep reading.
             if chunk.is_empty() && state == ReadState::Drained {

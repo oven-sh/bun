@@ -17,6 +17,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { isErrored, isReadable } from "node:stream";
@@ -1160,6 +1161,40 @@ describe.each(["empty", "missing"])("a file that was %s when its size was asked 
       stderr: "inherit",
     });
     expect(stdout.toString()).toBe("6000");
+  });
+});
+
+describe.skipIf(isWindows)("a slice of a FIFO is the part that was asked for", () => {
+  const content = Buffer.alloc(300_000, "0123456789abc").toString();
+  const slices = [[3], [3, 7], [0, 5], [200_000], [200_000, 299_000], [400_000], [5, 5]];
+  const readers: Record<string, (slice: Blob) => Promise<string>> = {
+    "text()": slice => slice.text(),
+    "bytes()": async slice => Buffer.from(await slice.bytes()).toString(),
+    "for await": async slice => Buffer.concat(await Array.fromAsync(slice.stream())).toString(),
+    "Response of the stream": slice => new Response(slice.stream()).text(),
+    "a TransformStream": slice => new Response(slice.stream().pipeThrough(new TransformStream())).text(),
+    "Bun.serve()": async slice => {
+      await using server = Bun.serve({ port: 0, fetch: () => new Response(slice) });
+      return await (await fetch(server.url)).text();
+    },
+    "a route": async slice => {
+      await using server = Bun.serve({ port: 0, routes: { "/": new Response(slice) } });
+      return await (await fetch(server.url)).text();
+    },
+  };
+  it.each(Object.keys(readers))("%s", async reader => {
+    using dir = tempDir("bun-file-slice-fifo", {});
+    const read: [number[], boolean, number][] = [];
+    for (const [i, slice] of slices.entries()) {
+      const path = join(String(dir), `fifo-${i}`);
+      mkfifo(path);
+      // It fails when the reader has its part and closes the pipe.
+      const written = writeFile(path, content).catch(() => {});
+      const text = await readers[reader](Bun.file(path).slice(...slice));
+      read.push([slice, text === content.slice(...slice), text.length]);
+      await written;
+    }
+    expect(read).toEqual(slices.map(slice => [slice, true, content.slice(...slice).length]));
   });
 });
 

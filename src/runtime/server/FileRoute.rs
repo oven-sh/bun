@@ -242,10 +242,11 @@ impl FileRoute {
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
+        let part_of_pipe = crate::webcore::blob::part_of_file(&route.blob);
         let (file_type, offset, length) = match route.serve(fd.get(), path, &req, resp, method) {
             Serve::Done => return,
             Serve::File { offset, length } => (FileType::File, offset, Some(length)),
-            Serve::UntilEof(file_type) => (file_type, 0, None),
+            Serve::UntilEof(file_type) => (file_type, part_of_pipe.0, None),
         };
         let server = route.server.get().unwrap();
         FileResponseStream::start(FileResponseStreamOptions {
@@ -256,6 +257,8 @@ impl FileRoute {
             file_type,
             offset,
             length,
+            length_of_pipe: (part_of_pipe.1 != crate::webcore::blob::MAX_SIZE)
+                .then_some(part_of_pipe.1),
             owner: StreamOwner::FileRoute(route),
         });
     }

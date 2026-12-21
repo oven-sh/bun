@@ -4,7 +4,7 @@ import { bunEnv, bunExe } from "harness";
 // Reading a sliced non-regular file blob (like stdin from a pipe) with a size
 // close to Blob.max_size used to overflow when computing the initial read
 // buffer capacity.
-test("Bun.stdin.slice(1).text() does not crash when stdin is a pipe", async () => {
+test("Bun.stdin.slice(1).text() skips the first byte of a pipe", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `process.stdout.write(await Bun.stdin.slice(1).text());`],
     env: bunEnv,
@@ -18,7 +18,7 @@ test("Bun.stdin.slice(1).text() does not crash when stdin is a pipe", async () =
 
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
-  expect(stdout).toBe("hello world");
+  expect(stdout).toBe("ello world");
   expect(exitCode).toBe(0);
 });
 

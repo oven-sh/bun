@@ -1083,13 +1083,10 @@ impl BlobExt for Blob {
 
         let is_path = matches!(file.pathlike, PathOrFileDescriptor::Path(_));
         let mut origin = readable_stream.origin();
-        let reads_the_destination = origin
-            .file
-            .as_ref()
-            .and_then(|reader| reader.stat_file())
-            .is_some_and(|source| is_same_regular_file(&source, stat_file(file)));
+        let reads_the_destination =
+            (origin.files.as_ref()).is_some_and(|files| files.contains(file));
         if reads_the_destination && !origin.is_pumped && has_content_to_lose(&file.pathlike) {
-            origin.file = None;
+            origin.files = None;
             if let Some(promise) = write_whole_stream(self, cx, readable_stream, options)? {
                 return Ok(promise);
             }
@@ -1107,13 +1104,13 @@ impl BlobExt for Blob {
         }
 
         let file = &file.pathlike;
-        let can_lose = reads_the_destination || origin.is_rewritten;
+        let can_lose = reads_the_destination || origin.can_fail;
         let sink_options = streams::FileSinkOptions {
             old_content: match is_path {
                 false => OldContent::Keep,
                 true if can_lose && has_content_to_lose(file) => OldContent::ReplaceLater(Hold {
-                    can_fail: origin.is_rewritten,
-                    reader: origin.file.filter(|_| reads_the_destination),
+                    can_fail: origin.can_fail,
+                    files: origin.files.filter(|_| reads_the_destination),
                 }),
                 true => OldContent::Replace,
             },

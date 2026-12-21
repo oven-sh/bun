@@ -341,6 +341,20 @@ pub(crate) fn in_memory(blob: &Blob) -> sys::Result<Blob> {
     Ok(copy)
 }
 
+/// Whether writing to `file` would change what is still to be read of `store`.
+fn contains(store: &Store, file: &store::File) -> bool {
+    let Data::Parts(parts) = &store.data else {
+        return false;
+    };
+    let Ok(stat) = super::stat_file(file) else {
+        return false;
+    };
+    parts.parts.iter().any(|part| match &part.store.data {
+        Data::File(part) => super::is_same_regular_file(&stat, super::stat_file(part)),
+        _ => false,
+    })
+}
+
 struct Read {
     reader: Reader,
     max: SizeType,
@@ -436,16 +450,31 @@ impl PartsStream {
         Job::<ReadChunk>::schedule(cx, Read::new(reader, CHUNK_SIZE), Delivery(Some(this)));
     }
 
+    /// `None` once it is through.
+    pub(crate) fn ref_guard(&self) -> Option<Rc<Self>> {
+        let this = self.this.take()?;
+        self.this.set(Some(Rc::clone(&this)));
+        Some(this)
+    }
+
+    /// Whether nothing more is read.
+    pub(crate) fn is_through(&self) -> bool {
+        self.ref_guard().is_none()
+    }
+
+    pub(crate) fn size(&self) -> SizeType {
+        self.blob.size.get()
+    }
+
     /// The stream took what there was, or got a consumer.
     pub(crate) fn on_ready(&self) {
         self.stream.unpark();
         let Some(reader) = self.reader.take() else {
             return;
         };
-        let Some(this) = self.this.take() else {
+        let Some(this) = self.ref_guard() else {
             return;
         };
-        self.this.set(Some(Rc::clone(&this)));
         let context = self.global.bun_vm().context_of(self.context);
         Self::read(this, reader, &self.global.js_thread(context));
     }
@@ -469,6 +498,11 @@ impl PartsStream {
             let err = strong::Optional::create(error_to_js(err, &self.global), &self.global);
             stream.on_data(StreamResult::Err(StreamError::JSValue(err)));
         }
+    }
+
+    /// Whether `file` is one of the files that this reads.
+    pub(crate) fn is_reading(&self, file: &store::File) -> bool {
+        self.blob.store().is_some_and(|store| contains(store, file))
     }
 
     /// All of it, also what the stream has got by now.

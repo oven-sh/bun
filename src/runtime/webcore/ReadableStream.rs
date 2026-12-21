@@ -1,5 +1,6 @@
 use core::cell::Cell;
 use core::ffi::c_void;
+use std::rc::Rc;
 
 use crate::webcore::jsc::SysErrorJsc as _;
 use crate::webcore::jsc::bindgen::{JsLocal, JsScope, JsWrapper};
@@ -11,6 +12,7 @@ use bun_removable_features::removable_body_behind_value;
 use bun_sys as syscall;
 
 use crate::webcore::blob::BodyFacts;
+use crate::webcore::blob::parts::PartsStream;
 use crate::webcore::sink::ReadableSinkController;
 use crate::webcore::streams::{self, SourceHandle};
 use crate::webcore::{self, Blob, ByteBlobLoader, ByteStream, FileReader};
@@ -102,12 +104,47 @@ impl Strong {
 /// What a stream is made from, as far as Bun can see.
 #[derive(Default)]
 pub(crate) struct Origin {
-    /// The file that is read for it.
-    pub(crate) file: Option<NativeRef<FileReader>>,
+    pub(crate) files: Option<SourceFiles>,
     /// Whether JavaScript carries the chunks on the way.
     pub(crate) is_pumped: bool,
-    /// Whether an `HTMLRewriter` is at work. Its handlers can fail at any time.
-    pub(crate) is_rewritten: bool,
+    /// Whether it can at any time: the handlers of an `HTMLRewriter` can, and a file in a `Blob` may have changed.
+    pub(crate) can_fail: bool,
+}
+
+/// What is read from disk for a stream.
+#[derive(Clone)]
+pub(crate) enum SourceFiles {
+    One(NativeRef<FileReader>),
+    /// For a `Blob` with files in it.
+    Several(Rc<PartsStream>),
+}
+
+impl SourceFiles {
+    pub(crate) fn contains(&self, file: &webcore::blob::store::File) -> bool {
+        use webcore::blob::{is_same_regular_file, stat_file};
+        match self {
+            Self::One(reader) => (reader.stat_file())
+                .is_some_and(|source| is_same_regular_file(&source, stat_file(file))),
+            Self::Several(parts) => parts.is_reading(file),
+        }
+    }
+
+    /// Whether nothing more is read.
+    pub(crate) fn is_through(&self) -> bool {
+        match self {
+            Self::One(reader) => reader.is_through(),
+            Self::Several(parts) => parts.is_through(),
+        }
+    }
+
+    pub(crate) fn size(&self) -> Option<webcore::blob::SizeType> {
+        match self {
+            Self::One(reader) => {
+                (reader.stat_file()).and_then(|stat| webcore::blob::size_of_regular_file(&stat))
+            }
+            Self::Several(parts) => Some(parts.size()),
+        }
+    }
 }
 
 // ─── extern fns ──────────────────────────────────────────────────────────────
@@ -187,7 +224,7 @@ impl Origin {
         let source = stream.source();
         let mut handle = match source.get() {
             Source::File(reader) => {
-                self.file = Some(reader.ref_guard());
+                self.files = Some(SourceFiles::One(reader.ref_guard()));
                 return None;
             }
             Source::Bytes(bytes) => bytes.producer.get(),
@@ -196,12 +233,17 @@ impl Origin {
         loop {
             handle = match handle {
                 SourceHandle::FileReader(reader) => {
-                    self.file = Some(reader.ref_guard());
+                    self.files = Some(SourceFiles::One(reader.ref_guard()));
+                    return None;
+                }
+                SourceHandle::Parts(parts) => {
+                    self.files = parts.ref_guard().map(SourceFiles::Several);
+                    self.can_fail = true;
                     return None;
                 }
                 SourceHandle::ByteStream(bytes) => bytes.producer.get(),
                 SourceHandle::HTMLRewriter(pipe) => {
-                    self.is_rewritten = true;
+                    self.can_fail = true;
                     removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
                 }
                 SourceHandle::JSController(controller) => {

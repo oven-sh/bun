@@ -16,9 +16,9 @@ use crate::generated_bindgen::file_sink::{
     Bun__FileSink__onRejectStream, Bun__FileSink__onResolveStream,
 };
 use crate::webcore::jsc::{EventLoopHandle, JSGlobalObject, JSValue, JsError, JsResult};
-use crate::webcore::readable_stream::{self, NativeRef, ReadableStream};
+use crate::webcore::readable_stream::{self, ReadableStream, SourceFiles};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
-use crate::webcore::{self, AutoFlusher, FileReader, PathOrFileDescriptor, streams};
+use crate::webcore::{self, AutoFlusher, PathOrFileDescriptor, streams};
 
 bun_core::declare_scope!(FileSink, visible);
 
@@ -83,8 +83,8 @@ pub(crate) struct FileSink {
 pub(crate) struct Hold {
     /// Whether the source can, as the handlers of an `HTMLRewriter`.
     pub(crate) can_fail: bool,
-    /// Still reads the old content for the source.
-    pub(crate) reader: Option<NativeRef<FileReader>>,
+    /// Set if the old content is read for the source.
+    pub(crate) files: Option<SourceFiles>,
 }
 
 /// What the source has given meanwhile.
@@ -99,11 +99,11 @@ impl Held {
     const MAX_LENGTH: usize = 1024 * 1024;
 
     fn is_over(&mut self) -> bool {
-        let reader = &mut self.hold.reader;
-        if reader.as_ref().is_some_and(|reader| !reader.is_through()) {
+        let files = &mut self.hold.files;
+        if files.as_ref().is_some_and(|files| !files.is_through()) {
             return false;
         }
-        *reader = None;
+        *files = None;
         !self.hold.can_fail || self.bytes.len() > Self::MAX_LENGTH
     }
 }
@@ -886,8 +886,7 @@ impl FileSink {
 
     pub(crate) fn hold_content_of(&self, file: Fd, hold: Hold) {
         let mut bytes = Vec::new();
-        let source = hold.reader.as_ref().and_then(|reader| reader.stat_file());
-        if let Some(size) = source.and_then(|stat| webcore::blob::size_of_regular_file(&stat)) {
+        if let Some(size) = hold.files.as_ref().and_then(SourceFiles::size) {
             // About as much will be held. A buffer that grows is copied, and both copies need memory.
             _ = bytes.try_reserve_exact(size as usize);
         }

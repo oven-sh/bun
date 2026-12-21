@@ -177,6 +177,38 @@ describe("a Blob with a Bun.file() in it", () => {
     expect(readFileSync(path, "utf8")).toBe(`<<<<<<${digits}>>>>>>`);
   });
 
+  const detours: Record<string, (blob: Blob) => any> = {
+    "tee()": blob => blob.stream().tee()[0],
+    "clone()": blob => new Response(blob.stream()).clone(),
+    "textStream()": blob => new Response(blob).textStream(),
+    "pipeThrough()": blob => blob.stream().pipeThrough(new TransformStream()),
+    "a rewriter": blob => new HTMLRewriter().transform(new Response(blob)),
+    "a rewriter of tee()": blob => new HTMLRewriter().transform(new Response(blob.stream().tee()[0])),
+  };
+  it.concurrent.each(Object.entries(detours))("can be written to one of its files by way of %s", async (_, detour) => {
+    using dir = tempDir("blob-onto-its-file", {});
+    const path = join(String(dir), "source");
+    for (const size of [1000, 300_000, 3_000_000]) {
+      const text = Buffer.alloc(size, "<p>text</p>\n").toString();
+      writeFileSync(path, text);
+      await Bun.write(path, detour(new Blob(["front", Bun.file(path), "more"])));
+      expect(readFileSync(path, "utf8") === `front${text}more`).toBe(true);
+    }
+  });
+
+  it.concurrent.each(Object.entries(detours))(
+    "leaves the destination as it was if a file has changed: %s",
+    async (_, detour) => {
+      using dir = tempDir("blob-of-a-changed-file", { source: digits, kept: "kept" });
+      const [source, kept] = ["source", "kept"].map(name => join(String(dir), name));
+      const blob = new Blob(["front", Bun.file(source), "more"]);
+      writeFileSync(source, "other length");
+      const error = await (async () => await Bun.write(kept, detour(blob)))().catch(error => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(readFileSync(kept, "utf8")).toBe("kept");
+    },
+  );
+
   it.concurrent.each(["it grew", "it shrank", "it was written again", "it was removed"])(
     "can't be read after a file has changed: %s",
     async change => {

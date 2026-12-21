@@ -294,6 +294,15 @@ const blob = new Blob([
 ]);
 ```
 
+A part can be a [`BunFile`](#bunfile) too. The file stays on disk until you read the `Blob`, also if the `Blob` is the body of a `Request` or `Response`.
+
+```ts
+const blob = new Blob(["<header>", Bun.file("page.html"), "<footer>"]);
+await Bun.write("with-header.html", blob);
+```
+
+The `size` of the `Blob` is known when you create it. If one of its files changes after that, reading the `Blob` fails, as in Node.js. With more than one part, the constructor throws for a file that doesn't exist, for a pipe, and for an S3 file.
+
 Read the contents of a `Blob` asynchronously in various formats.
 
 ```ts

@@ -23,7 +23,7 @@ foo.size; // number of bytes
 foo.type; // MIME type
 ```
 
-A `BunFile` looks up its `size` the first time you read it and keeps it, and `foo.stream()` then ends at that size. If the file can change, create a new `Bun.file(path)` each time, or call `await foo.stat()` for the current size.
+A `BunFile` looks up its `size` the first time you read `foo.size` and keeps it. If the file can change, create a new `Bun.file(path)` each time, or call `await foo.stat()` for the current size. The contents are always read to the end of the file, whatever `foo.size` was.
 
 The reference conforms to the [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) interface, so you can read the contents in various formats.
 
@@ -156,6 +156,8 @@ const response = await fetch("https://bun.com");
 await Bun.write("index.html", response);
 ```
 
+If the response breaks off, the promise rejects and the file holds what had arrived. To keep the old file then, write `await response.blob()` instead.
+
 To change a page in place with [`HTMLRewriter`](/runtime/html-rewriter):
 
 ```ts
@@ -219,6 +221,8 @@ writer.unref();
 // to "re-ref" it later
 writer.ref();
 ```
+
+Don't write to a file with a `FileSink` while you read the same file as a stream. If you write more than you have read, the stream reads your own output, and the file can grow without end. This is the same in Node.js. Read the whole file first, with `await file.text()` or `await file.bytes()`.
 
 ---
 

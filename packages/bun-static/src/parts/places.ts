@@ -29,10 +29,3 @@ export class Places {
     return offset ? this.#of(`${offset}`) : link ? this.#of("@" + link.slice(1)) : 0;
   }
 }
-
-/** By place, the time of the latest write on any way to a point. The first is that of a write without a place. */
-export type Writes = readonly number[];
-export const NO_WRITES: Writes = new Array(PLACES).fill(0);
-export const latest = (a: Writes, b: Writes) => (a === b ? a : a.map((time, place) => Math.max(time, b[place])));
-export const isUnchanged = (writes: Writes, place: Place, since: number) =>
-  writes[0] <= since && writes[place] <= since;

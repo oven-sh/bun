@@ -61,6 +61,7 @@
 #include <wtf/dtoa.h>
 #include <wtf/fast_float/fast_float.h>
 #include <wtf/text/ExternalStringImpl.h>
+#include <wtf/text/StringToIntegerConversion.h>
 #include <wtf/unicode/icu/ICUHelpers.h>
 #include <charconv>
 #include <dirent.h>
@@ -265,12 +266,22 @@ constexpr bool CHECKING = true, CAN_STRESS = true;
 #pragma clang section text = ""
 // An executable without an image is trimmed of the runtime, so nothing else may lead there.
 #define REMOVABLE(...) JSC::callRemovable<Bun::Feature::StaticTier, JSC::RemovedFeatureStub::Abort, __VA_ARGS__>
-template<auto fast, auto checked> static NEVER_INLINE decltype(fast) addressInRuntime()
+// One that is not built with --check is trimmed of the second copy.
+#define IF_CHECKED(...) JSC::callRemovable<Bun::Feature::StaticChecks, JSC::RemovedFeatureStub::Abort, __VA_ARGS__>
+template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
 {
-    decltype(fast) volatile address = program.checking ? checked : fast;
+    decltype(target) volatile address = target;
     return address;
 }
-#define OF_RUNTIME(name) (REMOVABLE(addressInRuntime<Fast::name, Checked::name>)())
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(peek_member)
+static constexpr struct CheckedEntries {
+#define X(name) decltype(&Checked::name) name = Checked::name;
+    RUNTIME_ENTRIES(X)
+#undef X
+} checkedEntries;
+// Every executable keeps this function. If only the first copy did, the second would be kept with it.
+static NEVER_INLINE const CheckedEntries* entriesOfChecked() { return IF_CHECKED(addressInRuntime<&checkedEntries>)(); }
+#define OF_RUNTIME(name) (program.checking ? entriesOfChecked()->name : REMOVABLE(addressInRuntime<Fast::name>)())
 
 // Returns 0 or an errno.
 static int reserveAddresses()
@@ -286,8 +297,8 @@ static int reserveAddresses()
     return isReserved ? 0 : (munmap(base, size), EADDRINUSE);
 }
 
-// Returns why the image cannot be mapped, or null once the program needs the engine.
-static const char* runImage(const char* path, u64 offset, int argc, char** argv)
+// Returns why it cannot be mapped, or null.
+static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
@@ -338,18 +349,31 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
     Thread::currentSingleton();
     JSC::AssertNoGC::initialize();
 #endif
+    return nullptr;
+}
+
+static void enterImage(decltype(&Fast::start) start)
+{
     // Objects on the stack need 32-bit addresses too.
-    switchStack(&engineStack, (P)state.stack_top, OF_RUNTIME(start));
+    switchStack(&engineStack, (P)state.stack_top, start);
     if (getenv("BUN_STATIC_STATS"))
         fputs("starting the engine\n", stderr);
 #if ASSERT_ENABLED
     forgetAssertNoGC();
 #endif
-    if (header.has_system)
+    if (program.has_system)
         Natives::Processes::beforeEngine();
     Bun::suspendFirstFaultHandler();
     awaitsEngine = true;
-    return nullptr;
+}
+
+// Returns why the image cannot be mapped, or null once the program needs the engine.
+static ALWAYS_INLINE const char* runImage(const char* path, u64 offset, int argc, char** argv)
+{
+    const char* failure = REMOVABLE(mapImage)(path, offset, argc, argv);
+    if (!failure)
+        REMOVABLE(enterImage)(OF_RUNTIME(start));
+    return failure;
 }
 
 size_t Natives::Processes::heapSize() { return state.used_pages * PAGE; }
@@ -442,9 +466,13 @@ template<typename Result, typename... Parameters> static void describeFunction(c
     printf("function %s %s %s %lu %lu\n", name, letters, effects, (u64)fast, (u64)checked);
 }
 
-static void describe()
+#define X(name, effects) (void*)Checked::name,
+static void* const checkedFunctions[] = { RUNTIME_FUNCTIONS(X) };
+#undef X
+
+static void describe(void* const* checked)
 {
-#define X(name, effects) describeFunction(#name, #effects, Fast::name, (void*)Checked::name);
+#define X(name, effects) describeFunction(#name, #effects, Fast::name, *checked++);
     RUNTIME_FUNCTIONS(X)
 #undef X
 #define X(_, name, code) printf("shortcut %s %s\n", #name, code);
@@ -544,10 +572,10 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
     if (!isEntryKnown && embedded.hasPayload && argc > 1 && !strncmp(argv[1], names.fork, sizeof names.fork - 1))
         return;
     Bun__StaticTier__denyWriteExecute();
-    const char* failure = REMOVABLE(runImage)(names.self, embedded.offset, argc, argv);
+    const char* failure = runImage(names.self, embedded.offset, argc, argv);
     // There may be no /proc, or its link may lead to ld.so. The caller chooses this path, so it is not for a process with more privileges.
     if (failure && (errno == ENOENT || errno == ENOEXEC) && !getauxval(AT_SECURE))
-        failure = REMOVABLE(runImage)((const char*)getauxval(AT_EXECFN), embedded.offset, argc, argv);
+        failure = runImage((const char*)getauxval(AT_EXECFN), embedded.offset, argc, argv);
     if (failure) {
         fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);
@@ -569,9 +597,13 @@ extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initializeEngine)())
 {
     if (!strcmp(argv[0], "--describe"))
-        REMOVABLE(describe)();
+        REMOVABLE(describe)(IF_CHECKED(addressInRuntime<checkedFunctions>)());
+    else if (!strcmp(argv[0], "--rename") && argc == 6)
+        _exit(!JSC::callRemovable<Bun::Feature::Tools, JSC::RemovedFeatureStub::Abort, StaticEngines::renameEntry>(argv[1], argv[2], argv[3], argv[4], argv[5]));
     else if (!strcmp(argv[0], "--solve") && argc == 2)
-        StaticSolver::solve(argv[1]);
+        JSC::callRemovable<Bun::Feature::Tools, JSC::RemovedFeatureStub::Abort, StaticSolver::solve>(argv[1]);
+    else if (!strcmp(argv[0], "--optimize"))
+        JSC::callRemovable<Bun::Feature::Tools, JSC::RemovedFeatureStub::Abort, StaticOptimizer::optimize>(std::string_view(readInput()));
     else if (!strcmp(argv[0], "--assemble")) {
         bool links = argc < 2 || strcmp(argv[1], "--unlinked");
         // With that, the caller says that it can read them.
@@ -582,7 +614,7 @@ extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initia
         initializeEngine();
         assemble(links);
     } else {
-        fprintf(stderr, "error: cannot run the static image \"%s\": %s\n", argv[0], REMOVABLE(runImage)(argv[0], 0, argc, argv) ?: "it needs AOT");
+        fprintf(stderr, "error: cannot run the static image \"%s\": %s\n", argv[0], runImage(argv[0], 0, argc, argv) ?: "it needs AOT");
         _exit(1);
     }
     _exit(fflush(stdout) || ferror(stdout));

@@ -20,6 +20,7 @@ import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, withNamespaces, workerName, type Bundle } from "./bundle";
 import { asksForThread } from "./computed";
 import { hasMuchDynamicCode, mostlyComputes, Trips } from "./computes";
+import { product } from "./dist";
 import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
@@ -32,6 +33,7 @@ import {
   onlyPassesFiles,
   runningInWorkers,
 } from "./engine";
+import { copyEngine, sourceOfBridge, type Bridge } from "./engines";
 import { CODE_FILE, forkedBy, otherSpellings, seemsToFork } from "./forks";
 import { FrameTable, linkProcedures, ownerOf } from "./frames";
 import { TARGET } from "./home";
@@ -56,8 +58,9 @@ import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./rep
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
-import { NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
+import { forgetSnapshots, NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
 import { EMPTY, type Instr } from "./ssa";
+import { restore } from "./stored";
 import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
 import {
   assembleUnlinked,
@@ -364,7 +367,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       options.origins = bundle.origins;
       let plan = planClosed(bundle.source, signatures, options);
       forSystem = wantsClosed ? undefined : reasonForSystem(bundle.source, plan);
-      if (forSystem && !needsSystemLibrary(bundle.source, systemLibrary())) {
+      if (forSystem && !needsSystemLibrary(bundle.source, wholeLibrary(options))) {
         forSystem = undefined;
         // That may have made a snapshot, and only the latest one can be compiled.
         plan = planClosed(bundle.source, signatures, options);
@@ -551,7 +554,18 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   return fieldOf(image, "reads") ? () => write(1 + +mapsByPage) : undefined;
 }
 
-const KEEPS_RUNTIME = { BUN_STATIC_KEEPS_RUNTIME: "1" };
+/** Runs `bun compile` for an executable that is going to have an image. */
+export function compileWithRuntime(args: string[], cwd?: string, isChecked = false, runsTexts = false) {
+  // Both tiers have to see the same environment, and the static one reads neither file.
+  const flags = ["--no-script", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--env=disable"];
+  for (const name of Object.keys(define)) flags.push(`--define=${name}=${name}`);
+  const kept = {
+    BUN_STATIC_KEEPS_RUNTIME: "1",
+    BUN_STATIC_KEEPS_CHECKS: isChecked ? "1" : undefined,
+    BUN_STATIC_RUNS_TEXTS: runsTexts ? "1" : undefined,
+  };
+  return runBun(["compile", ...flags, ...args], undefined, cwd, TARGET, kept);
+}
 /** Whether `bun compile` leaves out the compilers and the command line, which are over half of Bun. That takes a section of the release's link. */
 async function isTrimmable() {
   const read = async (at: number, size: number) => {
@@ -563,14 +577,16 @@ async function isTrimmable() {
   return (await read(names.readUIntLE(24, 6), names.readUInt32LE(32))).includes(".bun_trim\0");
 }
 /** Makes "file" an executable for a program that has no engine, and returns whether that has a payload. */
-async function copyRuntime(file: string) {
+export async function copyRuntime(file: string, isChecked = false) {
   if (!(await isTrimmable())) return (copyFileSync(TARGET, file), false);
+  const compiled = !isChecked && product("runtime");
+  if (compiled) return (restore(compiled, file), true);
   // The executable has these names in it. No configuration of the program's is meant for this.
   const cwd = `${file}.empty`;
   await Promise.all([Bun.write(join(cwd, "main.js"), ""), Bun.write(join(cwd, "tsconfig.json"), "{}")]);
-  const flags = ["--no-script", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"];
-  await runBun(["compile", ...flags, "main.js", "--outfile", "main"], undefined, cwd, TARGET, KEEPS_RUNTIME);
+  await compileWithRuntime(["main.js", "--outfile", "main"], cwd, isChecked);
   renameSync(join(cwd, "main"), file);
+  rmSync(cwd, { recursive: true });
   return true;
 }
 
@@ -603,18 +619,11 @@ async function buildEngine(
   file: string,
   entry: string,
   bundle: Bundle,
-  program: string,
+  bridge: Bridge,
   given: CompileOptions & { order?: string; forked?: string[]; isRepeated: boolean },
 ) {
   const [{ execArgv = [], script = "" }, others] = [given, embeddedEntries(entry, given)];
-  // Both tiers have to see the same environment, and the static one reads neither file.
-  const environment = [
-    "--no-compile-autoload-dotenv",
-    "--no-compile-autoload-bunfig",
-    "--env=disable",
-    ...(execArgv.length ? [`--compile-exec-argv=${execArgv.join(" ")}`] : []),
-    ...Object.keys(define).map(name => `--define=${name}=${name}`),
-  ];
+  let program = sourceOfBridge(bridge);
   const startsItself = runsAsWorker(entry, bundle);
   if (startsItself) program = runningInWorkers(program, realpathSync(entry));
   // frames.h knows the frames of the bridge by this name.
@@ -652,11 +661,14 @@ async function buildEngine(
   }
   for (const [name, path] of others) name.endsWith(".node") ? files.set(name, Bun.file(path)) : workers.set(name, path);
   let assets = `const __readsDisk = ${!!given.allowCodeFromDisk}, __addons = new Map(), __workers = new Map(${JSON.stringify(names)});\n`;
+  let namesFiles = false;
   const { addons = [], libraries = [] } = bundle;
   const spell = (path: string) => JSON.stringify("./" + relative(dirname(resolve(home, script)), path));
   const mentions = libraries.map(path => `try { require.resolve(${spell(path)}) } catch {} `).join("");
-  const addAddon = (name: string, path: string) =>
-    (assets += `__addons.set(${JSON.stringify(name)}, () => { ${mentions}return require(${spell(path)}) });\n`);
+  const addAddon = (name: string, path: string) => (
+    (namesFiles = true),
+    (assets += `__addons.set(${JSON.stringify(name)}, () => { ${mentions}return require(${spell(path)}) });\n`)
+  );
   for (const path of addons) {
     addAddon(virtualPath(path, realpathSync(entry)), path);
     if (bundle.source.includes('"' + homeOf(path)!.slice(0, -1))) addAddon(path, path);
@@ -718,6 +730,7 @@ async function buildEngine(
     // AOT compiles a module that is named in a statement that it keeps, and does not embed it.
     for (const [n, bytes] of modules.entries())
       assets += `Bun.hash("${basename(write(`static-${n}.wasm`, bytes))}");\n`;
+    namesFiles ||= modules.length > 0;
     for (const [name, contents] of added) roots.add(`--asset=${dirname(write(name, contents))}`);
   }
   // Static code has one thread, so the engine runs the workers.
@@ -733,17 +746,20 @@ async function buildEngine(
     if (given.record) ordering.push("--aot-record-order");
     else if (given.order) ordering.push(`--aot-order=${write("static-engine.order", given.order)}`);
   }
+  const options = [
+    ...(execArgv.length ? [`--compile-exec-argv=${execArgv.join(" ")}`] : []),
+    ...(given.noFunctionSource ? ["--no-compile-function-source"] : []),
+    ...(given.allowCodeFromDisk ? ["--aot-allow-code-from-disk"] : []),
+    ...ordering,
+  ];
+  // These may run built-in modules from their texts, which takes a millisecond more if those are compressed.
+  const runsTexts = !!hasOtherCode || given.allowCodeFromDisk || /\beval["']?: ?(true|!0)/.test(bundle.source);
   const build = (...naming: string[]) =>
-    runBun(
+    compileWithRuntime(
       [
-        "compile",
-        "--no-script",
         ...(unwrapped.length ? [`--root=${home}`] : []),
         ...(hasOtherCode ? [] : [`--loader=${extname(script)}:js`]),
-        ...environment,
-        ...(given.noFunctionSource ? ["--no-compile-function-source"] : []),
-        ...(given.allowCodeFromDisk ? ["--aot-allow-code-from-disk"] : []),
-        ...ordering,
+        ...options,
         ...naming,
         ...roots,
         ...entries,
@@ -751,12 +767,14 @@ async function buildEngine(
         "--outfile",
         file,
       ],
-      undefined,
       given.noFunctionSource ? dirname(home) : undefined,
-      TARGET,
-      KEEPS_RUNTIME,
+      given.check,
+      runsTexts,
     );
   progress("starts on the engine");
+  const hasFiles = hasOtherCode || namesFiles || files.size || roots.size || forks.size || libraries.length;
+  const copied = !hasFiles && !runsTexts && !options.length && !given.check && copyEngine(file, script, bridge);
+  if (copied) return (await copied, progress("has copied the engine"), false);
   async function buildWithUsualNames() {
     write(script, `// @ts-nocheck\n${assets}${program}`);
     await build(...copies, ...(given.assetNaming ? [`--asset-naming=${given.assetNaming}`] : []));
@@ -818,7 +836,13 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     async function build() {
       if (before || asks) await Promise.allSettled([before?.done]);
       forked = asks ? await forkedBy(realpathSync(entry), bundle) : given.prepared?.forked;
-      return buildEngine(file, entry, bundle, program, { ...given, script, order, forked, isRepeated: !!before });
+      return buildEngine(file, entry, bundle, JSON.parse(program), {
+        ...given,
+        script,
+        order,
+        forked,
+        isRepeated: !!before,
+      });
     }
     (engine = { origins, program, order, done: build() }).done.catch(() => {});
   }
@@ -842,7 +866,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       result.image[0].write(`#!/bin/sh\nexec '${TARGET.replaceAll("'", "'\\''")}' --static-tier "$0" "$@"\n`);
       writeFileSync(file, Buffer.concat(result.image), { mode: 0o777 });
     } else {
-      const hasPayload = !!result.engine || (await copyRuntime(file));
+      const hasPayload = !!result.engine || (await copyRuntime(file, given.check));
       finish = embed(file, result.image, hasPayload, execArgv.length > 0, given.mapByPage);
     }
     if ("toPrebuild" in result && result.toPrebuild) {

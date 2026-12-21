@@ -32,12 +32,23 @@ pub(super) fn add_build_option_requirements(
             label: Box::from(&b"--compile-inspector"[..]),
         });
     }
-    // packages/bun-static sets this for the executable that it adds its image to.
-    if bun_core::getenv_z(bun_core::zstr!("BUN_STATIC_KEEPS_RUNTIME")).is_some() {
-        requirements.push(OptionRequirement {
-            requirement: RuntimeRequirement::Feature(Feature::StaticTier),
-            label: Box::from(&b"bun-static"[..]),
-        });
+    // packages/bun-static sets these for the executable that it adds its image to.
+    for (variable, feature) in [
+        (
+            bun_core::zstr!("BUN_STATIC_KEEPS_RUNTIME"),
+            Feature::StaticTier,
+        ),
+        (
+            bun_core::zstr!("BUN_STATIC_KEEPS_CHECKS"),
+            Feature::StaticChecks,
+        ),
+    ] {
+        if bun_core::getenv_z(variable).is_some() {
+            requirements.push(OptionRequirement {
+                requirement: RuntimeRequirement::Feature(feature),
+                label: Box::from(&b"bun-static"[..]),
+            });
+        }
     }
     if options.records_order {
         requirements.push(OptionRequirement {
@@ -222,4 +233,25 @@ fn decide_without_plan(
         has_edges,
         without_tools,
     }
+}
+
+/// For InternalModuleRegistry.cpp, in an executable that has what src/trim/packed_texts.rs writes.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__unpackModuleText(
+    frame: *const u8,
+    frame_length: usize,
+    text: *mut u8,
+    length: usize,
+) -> bool {
+    // SAFETY: the frame is part of the executable, and the text is a new string of that length.
+    let (frame, text) = unsafe {
+        text.write_bytes(0, length);
+        (
+            core::slice::from_raw_parts(frame, frame_length),
+            core::slice::from_raw_parts_mut(text, length),
+        )
+    };
+    let mut out = bun_zstd::Output::slice(text);
+    let mut spare = bun_zstd::SpareTables::default();
+    bun_zstd::decompress_with(&mut spare, frame, &mut out, None).is_ok() && out.room() == 0
 }

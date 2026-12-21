@@ -84,11 +84,13 @@ function bridge(roots, units, open) {
    * The built-ins that keep their identity even if the engine is the first to send them. Looking them all up would load every module and class.
    * So they are listed by a mark, which is the name of a class or a key of a module, and get their positions when something with that mark crosses.
    */
-  const unnamed = new Map(open?.named);
+  const unnamed = new Map();
+  for (let n = 0; open && n < open.marks.length; n++) unnamed.set(open.marks[n], n);
   let namesAll = false;
   /** With `root`, only those whose paths start there. Returns whether `wanted` is among them. */
   function nameMarked(mark, root, wanted) {
-    const listed = unnamed.get(mark);
+    const left = unnamed.get(mark);
+    const listed = typeof left === "number" ? open.named(left) : left;
     if (!listed || (root && !listed.includes(`,["${root}"`))) return false;
     // An object that is only above a member may have a better path elsewhere.
     const isDue = path => !root || (path[0] === root && !path.some(step => step[0] === "prototype"));
@@ -101,7 +103,7 @@ function bridge(roots, units, open) {
         (setPosition(o, position), (isFound ||= o === wanted));
       } catch (error) {
         // Otherwise AOT has left it out, so the engine cannot send it.
-        if (error instanceof RangeError) unnamed.set(mark, listed);
+        if (error instanceof RangeError) unnamed.set(mark, left);
       }
     if (later && !unnamed.has(mark)) unnamed.set(mark, JSON.stringify(later));
     if (later && namesAll) nameMarked(mark);

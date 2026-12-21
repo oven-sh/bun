@@ -119,7 +119,7 @@ keepImport open/host.js open/parts.js
 keepMatch open/parts.js regexp.js
 keepRequests open/generators.js open/parts.js
 keepsImmediates loop.js open/system.js
-keepsInputOfHashes crypto.js open/node.js
+keepsInputOfHashes crypto.js open/node.js open/parts.js
 keepsTimeouts loop.js open/system.js
 keysOf open/objects.js prelude.js
 keysToSend host.js open/host.js

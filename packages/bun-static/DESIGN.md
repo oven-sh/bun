@@ -83,7 +83,9 @@ Assemble     machine code                                        `bun --static-t
 ```
 
 The output is an ordinary Bun executable with the image appended. If anything can reach the engine,
-that executable comes from `bun compile` of the bridge and the units, which starts once there is a plan, and is repeated if the bridge turns out differently. If nothing can, it comes from `bun compile` of an empty program, which leaves out the compilers and the command line. A Bun that was not linked for trimming is copied whole.
+that executable comes from `bun compile` of the bridge and the units, which starts once there is a plan, and is repeated if the bridge turns out differently. If nothing can, it comes from `bun compile` of an empty program, which leaves out the compilers and the command line. The copy of the runtime for `--check` is only kept with that flag. The texts of built-in modules are compressed (`src/trim/packed_texts.rs`), unless workers or code from the disk are likely to run them. A Bun that was not linked for trimming is copied whole.
+
+`build.ts` compiles both kinds ahead (`src/engines.ts`). Its bridges differ in their built-in modules and in whether they have `import.meta`, and read everything else from a string. `dist/` only has the pages that Bun lacks (`src/stored.ts`). What most programs run comes first in each (`runtime/engines.order`, which `src/train-engines.ts` writes). A build copies the smallest that will do, fills in the string, and gives the bridge the name of the entry (`static_tier/engines.h`). A program with units, workers, forks, addons, embedded files, plugins, a rare built-in module or an option of AOT still gets its own.
 
 At run time:
 

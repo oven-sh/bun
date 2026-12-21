@@ -14,17 +14,18 @@ use bun_removable_features::{Feature, FeatureSet, RemovableFeatureState, Removed
 use crate::error::{TrimError, TrimInternalError, UnsupportedReason};
 use crate::icu_data::{find_dead_ranges, remove_items};
 use crate::model::{PlannedIcuPackage, PlannedRange, TrimPlan, TrimSummary, UnrequestedCut};
+use crate::packed_texts;
 use crate::table::{REMOVED_RANGES_HEADER_BYTES, encode_removed_ranges, read_u32};
 
 const STATE_BYTES: u64 = size_of::<RemovableFeatureState>() as u64;
 
 // The index that `bun_exe_format::builtins` reads.
-const MODULE_COUNT_OFFSET: usize = 16;
-const MODULE_RECORDS_OFFSET: usize = 20;
-const MODULE_DATA_OFFSET: usize = 32;
-const MODULE_RECORD_BYTES: usize = 24;
-const TEXT_OFFSET_IN_RECORD: usize = 16;
-const TEXT_LENGTH_IN_RECORD: usize = 20;
+pub(crate) const MODULE_COUNT_OFFSET: usize = 16;
+pub(crate) const MODULE_RECORDS_OFFSET: usize = 20;
+pub(crate) const MODULE_DATA_OFFSET: usize = 32;
+pub(crate) const MODULE_RECORD_BYTES: usize = 24;
+pub(crate) const TEXT_OFFSET_IN_RECORD: usize = 16;
+pub(crate) const TEXT_LENGTH_IN_RECORD: usize = 20;
 const TEXT_FIELDS_OF_RECORD: Range<usize> = TEXT_OFFSET_IN_RECORD..MODULE_RECORD_BYTES;
 
 #[derive(Copy, Clone)]
@@ -81,6 +82,14 @@ pub fn apply_to_template(
     }
     check_removable_bytes(&mut editor, &removable, sections)?;
     clear_removed_module_texts(&mut editor, &removable)?;
+    if packed_texts::is_wanted(plan)
+        && let Some(location) = editor.find_section(KnownSection::BuiltinModules)
+        && let Some(section) = editor.bytes_at_mut(section_range(location, location.size)?)
+        && Builtins::parse(section).is_ok()
+    {
+        removable.extend(packed_texts::pack(section, location.address));
+        removable.sort_by_number(|item| item.range.start);
+    }
     let rest_of_table = if plan.keeps_table {
         None
     } else {

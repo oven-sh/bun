@@ -1,8 +1,7 @@
-// Decides which functions run in the engine, and writes the program that AOT compiles.
-import { readFileSync } from "node:fs";
+// Decides which functions run in the engine, and what its half of the bridge has to know.
 import { isBuiltin } from "node:module";
 import { types } from "node:util";
-import { ownFile } from "./home";
+import type { Bridge } from "./engines";
 import { keyOf, type Arm, type Class, type Instance } from "./infer";
 import { admits, keysOf, type Keys } from "./keys";
 import { COMPUTES_MODULES, giversOfBun, isProvided, NAMES_MODULE } from "./library";
@@ -737,60 +736,55 @@ function openSource(snapshot: Snapshot, builtins: Builtins): Bridge["open"] {
     if (key) keys.add(key);
     byMark.getOrInsert(name || key || null, []).push([n, path]);
   }
-  const named = Array.from(byMark, ([mark, listed]) => [mark, JSON.stringify(listed)]);
-  const optional = {
-    "import.meta": "meta: () => import.meta",
-    "meta.__askPlugins": 'offerPlugins: value => Object.defineProperty(import.meta, "__askPlugins", { value })',
-    "import(": "import: (name, options) => import(name, options)",
-    "require": "require: () => import.meta.require",
-  };
-  const used = Object.entries(optional).flatMap(([spelling, code]) =>
-    snapshot.text.has(spelling) || (spelling === "require" && snapshot.words.has("__module")) ? code : [],
+  const spellings = { meta: "import.meta", offerPlugins: "meta.__askPlugins", import: "import(", require: "require" };
+  const operations = (Object.keys(spellings) as (keyof typeof spellings)[]).filter(
+    name => snapshot.text.has(spellings[name]) || (name === "require" && snapshot.words.has("__module")),
   );
-  // AOT only keeps the modules that it sees by name.
   const imported = snapshot.text.all(/\bimport\("([\w:/]+)"\)/g).filter(isBuiltin);
   // The system library leaves some members of its modules to the engine.
   if (snapshot.parts?.hasSystem) imported.push(...snapshot.text.all(/["`](node:[\w/]+)/g).filter(isBuiltin));
-  used.push(`imports: () => [${imported.map(name => `import("${name}")`)}]`);
   const loadsCode = snapshot.text.own.has(/\b(dlopen|ModuleGraph|Bun\.jest)\b/);
-  return `{ loadsCode: ${loadsCode}, postsMessages: ${snapshot.realm.__mentions.messages}, named: ${JSON.stringify(named)}, keys: ${JSON.stringify([...keys])}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts?.hasSystem && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
+  const movers: ("worker" | "reader")[] = [];
+  if (snapshot.words.has("Worker")) movers.push("worker");
+  if (!snapshot.parts?.hasSystem && snapshot.words.has("byob")) movers.push("reader");
+  const named = [...byMark].map(([mark, listed]): [string | null, string] => [mark, JSON.stringify(listed)]);
+  const postsMessages = snapshot.realm.__mentions.messages;
+  return { loadsCode, postsMessages, named, keys: [...keys], movers, operations, imported };
 }
 
 /** As the script of a worker, the engine's program then runs `entry`. */
 export const runningInWorkers = (program: string, entry: string) =>
   program.replace("\nconst __running = ", head => `${head}!Bun.isMainThread ? import(${JSON.stringify(entry)}) : `);
-/** The program for AOT, or undefined if nothing can start the engine. */
+/** The JSON of a `Bridge`, or undefined if nothing can start the engine. */
 export function engineSource(plan: Plan): string | undefined {
   const { snapshot, objects } = plan.inference;
   if (!plan.owner.keys().some(i => i.op === "native" && i.x === "host_switch")) return;
   const names = new Set([...objects.keys()].flatMap(o => (snapshot.paths.get(o)?.[0] as string) ?? []));
-  // Bun also has two modules that take no prefix.
-  const spelled = (name: string) => name.replace(/^node:(?=(ws|undici)$)/, "");
-  const roots = [...names].map(
-    name =>
-      `[${JSON.stringify(name)}, () => ${name.includes(":") ? `require(${JSON.stringify(spelled(name))})` : name}]`,
+  const paths = Array.from(snapshot.open ? snapshot.prelude("BUILTINS") : [], o => snapshot.paths.get(o)!);
+  return engineProgram(
+    snapshot,
+    names,
+    paths.map(path => [path, markOfPath(path)]),
   );
 }
 /** "names" are the globals and modules that the paths of built-ins start from. */
 export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: Builtins) {
   const units = [...snapshot.units.values()].map(unit => unit.text);
-  // AOT only keeps the modules that it sees by name.
   const program = snapshot.text.own;
   const words = program.has(COMPUTES_MODULES)
     ? NAMES_MODULE.flatMap(pattern => program.all(pattern))
     : program.all(
         /"(node:[\w/]+)(?=")(?<!(?:__module|require)\(".{0,40})|(?:__module|require|import)\("(\w*[-@][\w/-]+)"\)/g,
       );
-  if (
+  const hasPlugins =
     program.has(/(\bBun|"bun"\))\.plugin\b|\bplugin\b[^{};]*\} = (globalThis\.)?Bun\b/) ||
-    (program.has(/\bplugin\b/) && program.has(/\("bun"\)/))
-  )
-    roots.push(`["", () => Bun.plugin]`);
+    (program.has(/\bplugin\b/) && program.has(/\("bun"\)/));
+  const required = [...new Set(words)].filter(isProvided);
   // The system library may leave it to the engine.
-  if (snapshot.parts?.hasSystem && program.has(/\("(node:)?ws"\)/)) roots.push(`["", () => require("ws")]`);
-  for (const name of new Set(words)) if (isProvided(name)) roots.push(`["", () => require("${name}")]`);
-  const givers = snapshot.realm.__mentions.gifts && `[${snapshot.parts?.hasSystem ? "" : giversOfBun(program)}]`;
-  return `const __givers = ${givers};\nconst __later = f => f();\nconst __module = name => process.getBuiltinModule(name);\nconst __running = (() => {\n${runtime.join("\n")}\nreturn bridge;\n})()(new Map([${roots}]), [${units.join(",\n")}], ${snapshot.open ? openSource(snapshot) : "undefined"});\nif (__running) await __running;\nexport {};\n`;
+  if (snapshot.parts?.hasSystem && program.has(/\("(node:)?ws"\)/)) required.unshift("ws");
+  const givers = !snapshot.realm.__mentions.gifts ? undefined : snapshot.parts?.hasSystem ? [] : giversOfBun(program);
+  const open = snapshot.open ? openSource(snapshot, builtins) : undefined;
+  return JSON.stringify({ roots: [...names], required, hasPlugins, units, givers, open } satisfies Bridge);
 }
 
 /** An index of an array may come as text, from a match for one. The name of a method is mostly spelled. */

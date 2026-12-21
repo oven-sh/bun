@@ -26,6 +26,22 @@ const packageWithSecrets = (name: string, head: string, here: string) => ({
 });
 /** The first file is the entry, and one with an arrow is a link. The flags follow the files. */
 const PROGRAMS: Record<string, [Record<string, string>, ...string[]]> = {
+  "built-in modules that run from their compressed texts": [
+    {
+      "main.mjs": `import { Worker } from "worker_threads";
+        const names = JSON.stringify(["punycode", "http2", "dgram"].slice(process.argv.length - 2));
+        new Worker("require('worker_threads').parentPort.postMessage(" + names + ".map(name => Object.keys(require(name))))", { eval: !!process.pid })
+          .on("message", keys => console.log(keys.join()));`,
+    },
+  ],
+  "a file that only a dropped package is seen to read": [
+    {
+      "main.mjs": `import fs from "fs"; import "./variants.mjs"; console.log(fs.readFileSync(new URL("./node_modules/a/a.wasm", import.meta.url)).length);`,
+      "variants.mjs": `export const other = () => import("a");`,
+      "node_modules/a/index.mjs": `import fs from "fs"; export const read = () => fs.readFileSync(new URL("a.wasm", import.meta.url));`,
+      "node_modules/a/a.wasm": "\0asm\x01\0\0\0",
+    },
+  ],
   "a closed entry compares its path with the script's": [
     {
       "main.mjs": `import "./other.mjs"; console.log(process.argv[1].endsWith("/main.mjs"), process.argv.length);`,
@@ -432,6 +448,18 @@ test.skipIf(!hasTier)("a program with no engine leaves out as much of Bun as AOT
   expect(await run(cwd, bunExe(), cli, "main.js", "-o", "other/static", "--strict")).toMatchObject({ exitCode: 0 });
   const hashOf = async (name: string) => Bun.hash(await Bun.file(join(cwd, name)).bytes());
   expect(await hashOf("other/static")).toBe(await hashOf("static"));
+});
+
+test.skipIf(!hasTier)("a program with no engine keeps the libraries that the runtime calls", async () => {
+  using directory = tempDir("bun-static-shipping", {
+    "main.js": String.raw`const text = "\u00e9\ufb01Z\u{1f44d}\u{1f3fd}".repeat(process.argv.length);
+      console.log(text.normalize("NFKD").length, text.toUpperCase(), text.localeCompare("\u00c9\u03b1"));
+      console.log([...new Intl.Segmenter().segment(text)].length, new URL("http://" + text.slice(0, 3)).href);
+      console.log(new RegExp("\\p{Script=Latin}{" + process.argv.length + "}", "u").test(text));`,
+  });
+  const [cwd, cli] = [`${directory}`, join(import.meta.dir, "../cli.ts")];
+  expect(await run(cwd, bunExe(), cli, "main.js", "-o", "static", "--strict")).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, "./static")).toEqual(await run(cwd, bunExe(), "main.js"));
 });
 
 describe.concurrent.skipIf(!hasTier)("without the sources", () => {

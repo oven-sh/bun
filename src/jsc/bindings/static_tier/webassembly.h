@@ -526,7 +526,7 @@ OUTLINE JSValue real_memory(JSC::JSGlobalObject* realm, Memory& memory) {
   auto has_grown = [&vm, object, reservation = memory.reservation](JSC::Wasm::Memory::GrowSuccess, PageCount before, PageCount after) {
     object->growSuccessCallback(vm, before, after);
     // Every executable keeps this function, and would keep what it calls.
-    if (reservation->memory) JSC::callRemovable<Bun::Feature::StaticTier, JSC::RemovedFeatureStub::Abort, note_size>(*reservation->memory, after.bytes());
+    if (reservation->memory) JSC::callRemovable<CHECKING ? Bun::Feature::StaticChecks : Bun::Feature::StaticTier, JSC::RemovedFeatureStub::Abort, note_size>(*reservation->memory, after.bytes());
   };
   // In this mode, it grows where it is.
   Ref handle = adoptRef(*new BufferMemoryHandle(memory.base, memory.size, BufferMemoryHandle::fastMappedBytes(), PageCount::fromBytes(memory.size),

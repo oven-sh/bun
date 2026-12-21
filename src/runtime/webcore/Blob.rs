@@ -916,29 +916,20 @@ impl BlobExt for Blob {
     }
 
     fn get_exists_sync(&self) -> JSValue {
-        // A failed stat is not an answer to keep: the file may exist by now.
-        if let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
-            && file.seekable().is_none()
-        {
-            resolve_file_stat(file);
-        }
-
         // If there's no store that means it's empty and we just return true
         let Some(store) = self.store.get() else {
             return JSValue::TRUE;
         };
-
-        if matches!(store.data, store::Data::Bytes(_) | store::Data::Parts(_)) {
+        JSValue::from(match &store.data {
             // Bytes will never error
-            return JSValue::TRUE;
-        }
-
-        // We say regular files and pipes exist.
-        let store::Data::File(file) = &store.data else {
-            return JSValue::FALSE;
-        };
-        let mode = file.mode();
-        JSValue::from(bun_sys::S::ISREG(mode) || bun_sys::S::ISFIFO(mode))
+            store::Data::Bytes(_) | store::Data::Parts(_) => true,
+            // Regular files and pipes exist. The answer isn't kept: the file can be deleted or grow.
+            store::Data::File(file) => stat_file(file).is_ok_and(|stat| {
+                let mode = stat.st_mode as bun_sys::Mode;
+                bun_sys::S::ISREG(mode) || bun_sys::S::ISFIFO(mode)
+            }),
+            store::Data::S3(_) => false,
+        })
     }
     fn write(
         &self,
@@ -1457,8 +1448,10 @@ impl BlobExt for Blob {
         if let Some(store) = self.store.get() {
             if let store::Data::File(file) = &store.data {
                 // last_modified can be already set during read.
-                if file.last_modified() == jsc::INIT_TIMESTAMP {
-                    resolve_file_stat(file);
+                if file.last_modified() == jsc::INIT_TIMESTAMP
+                    && let Ok(stat) = stat_file(file)
+                {
+                    file.set_last_modified(stat_to_js_mtime(&stat));
                 }
                 return file.last_modified() as f64;
             }
@@ -3900,7 +3893,11 @@ fn forget_size_of_file(blob: &Blob) {
     };
     if blob.is_file_slice.get()
         || file.pathlike.is_fd()
-        || (blob.size.get() == MAX_SIZE && file.seekable() != Some(true))
+        || (blob.size.get() == MAX_SIZE
+            && match file.seekable() {
+                None => file.last_modified() == jsc::INIT_TIMESTAMP,
+                Some(is_regular_file) => !is_regular_file,
+            })
     {
         return;
     }

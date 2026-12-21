@@ -719,7 +719,7 @@ impl<'a> Report<'a> {
             self.if_comment_is_dropped = DroppedComment::HasSuggested;
             let message = const { &Message::new("", "") };
             return self.push_suggestion(
-                SuggestionKind::Suggestion,
+                SuggestionKind::FixWithoutComment,
                 message,
                 &[],
                 Some(fix.clone()),

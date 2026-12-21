@@ -22,6 +22,8 @@ pub enum SuggestionKind {
     /// It may change what the program does. `--fix-suggestions` applies it.
     #[default]
     Suggestion,
+    /// A fix that isn't applied by `--fix`, because it would delete a comment. Otherwise like `Suggestion`.
+    FixWithoutComment,
     /// It may break the program. `--fix-dangerously` applies it.
     DangerousFix,
     /// Only both flags together apply it.

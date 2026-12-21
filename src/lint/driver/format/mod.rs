@@ -183,6 +183,8 @@ pub(crate) struct Meta<'m> {
     pub(crate) found: Counts,
     /// How many files `--fix` wrote.
     pub(crate) fixed: usize,
+    /// `--fix` without `--fix-suggestions`
+    pub(crate) only_fixes: bool,
     /// Set if this run wrote `oxlint-suppressions.json`.
     pub(crate) saved_suppressions: Option<Saved>,
     /// `--all`: don't group identical problems.

@@ -1,6 +1,7 @@
 //! The report for one file: ESLint's `LintResult`.
 
 use bun_lint::context::Severity;
+use bun_lint::fix::SuggestionKind;
 use bun_lint::linter::{LintMessage, ResolvedConfig};
 use bun_lint::source::LineStarts;
 use std::sync::Arc;
@@ -13,6 +14,8 @@ pub(crate) struct Counts {
     pub(crate) warnings: usize,
     pub(crate) fixable_errors: usize,
     pub(crate) fixable_warnings: usize,
+    /// Problems with a fix that would delete a comment.
+    pub(crate) fixes_without_comment: usize,
 }
 
 impl Counts {
@@ -20,6 +23,9 @@ impl Counts {
         let mut counts = Counts::default();
         for message in messages {
             let is_fixable = usize::from(message.fix.is_some());
+            let mut kinds = message.suggestions().iter().map(|it| it.kind);
+            counts.fixes_without_comment +=
+                usize::from(kinds.any(|it| it == SuggestionKind::FixWithoutComment));
             if message.is_fatal || message.severity == Severity::Error {
                 counts.errors += 1;
                 counts.fatal_errors += usize::from(message.is_fatal);
@@ -38,6 +44,7 @@ impl Counts {
         self.warnings += other.warnings;
         self.fixable_errors += other.fixable_errors;
         self.fixable_warnings += other.fixable_warnings;
+        self.fixes_without_comment += other.fixes_without_comment;
     }
 }
 
@@ -143,6 +150,7 @@ impl FileResult {
     pub(crate) fn keep_errors_only(&mut self) {
         self.messages.retain(|it| it.severity == Severity::Error);
         self.suppressed.retain(|it| it.severity == Severity::Error);
+        self.counts.fixes_without_comment = Counts::of(&self.messages).fixes_without_comment;
         self.counts.errors = self.messages.len();
         self.counts.warnings = 0;
         self.counts.fixable_warnings = 0;

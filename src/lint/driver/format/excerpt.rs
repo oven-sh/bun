@@ -531,6 +531,14 @@ fn write_pretty_summary(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) 
             fixable
         );
     }
+    if meta.only_fixes && counts.fixes_without_comment > 0 {
+        pretty!(
+            out,
+            meta.color,
+            "\n<d>{} not fixed, because that would delete a comment. To do it anyway:<r> <cyan>--fix --fix-suggestions<r>",
+            counts.fixes_without_comment
+        );
+    }
 }
 
 pub(super) fn write_pretty(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {

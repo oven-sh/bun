@@ -14,6 +14,11 @@ function thrownBy(fn: () => unknown): any {
   return undefined;
 }
 
+test("ptr() without an argument returns the error that ptr(undefined) returns", () => {
+  expect((ptr as any)()).toEqual((ptr as any)(undefined));
+  expect((ptr as any)()).toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+});
+
 describe.each([
   ["toBuffer", toBuffer],
   ["toArrayBuffer", toArrayBuffer],

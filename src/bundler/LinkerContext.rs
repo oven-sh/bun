@@ -3573,7 +3573,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     if named_import.namespace_ref.is_valid() {
                         self.symbol_mut(tracker.import_ref).import_item_status =
                             ImportItemStatus::Missing;
-                        result.kind = MatchImportKind::NormalAndNamespace;
+                        // Only an earlier hop of the chain gives the import a symbol to bind to.
+                        result.kind = match result.kind {
+                            MatchImportKind::Normal => MatchImportKind::NormalAndNamespace,
+                            _ => MatchImportKind::Namespace,
+                        };
                         result.namespace_ref = tracker.import_ref;
                         result.alias = named_import.alias.expect("infallible: alias present");
                         result.name_loc = named_import.alias_loc;

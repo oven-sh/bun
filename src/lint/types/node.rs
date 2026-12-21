@@ -271,6 +271,21 @@ impl<'a> TsNode<'a> {
         Type::new(self.file, id)
     }
 
+    /// The type that this expression would have in a place where `contextual_type` is expected, for a fix that moves it there.
+    /// Nothing is cached, so call it once. A function in it keeps its parameter types, so ask
+    /// [`is_context_sensitive`](Self::is_context_sensitive) first.
+    pub fn get_type_in_context(self, contextual_type: Option<Type<'a>>) -> Type<'a> {
+        let expected = contextual_type.map(Type::id);
+        let id = (self.file).query(|q| q.type_of_expression_in_context(self.raw, expected));
+        Type::new(self.file, id)
+    }
+
+    /// `checker.isContextSensitive(node)`: the expression is, or holds, a function whose parameters get their types from
+    /// the expression's place.
+    pub fn is_context_sensitive(self) -> bool {
+        self.file.query(|q| q.is_context_sensitive(self.raw))
+    }
+
     /// The text of the `@deprecated` tag among `getJSDocTags(node)`. Only the node's own tags count, nothing is
     /// inherited.
     pub fn deprecation(self) -> Option<&'a [u8]> {

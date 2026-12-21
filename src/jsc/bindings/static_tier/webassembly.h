@@ -51,13 +51,11 @@ struct Instance final : Thing {
   Import* imports;
   P* tables;
   u32 import_count;
-  // The number of the last outermost call that has had to hold it.
-  u64 held_in { 0 };
   // The code does not use this member.
   static Instance*& of(P block) { return *(Instance**)(block + JSInstance::offsetOfJSModule()); }
   u64& global(u32 n) { return *(u64*)(block + GLOBALS + n * sizeof(JSC::Wasm::Global::Value)); }
   Row& import(u32 n) { return *(Row*)(imports + n); }
-  ~Instance() { fastFree(block); }
+  ~Instance();
 };
 struct Memory;
 // The engine's version of a memory has the same addresses, and may live longer.
@@ -116,8 +114,8 @@ struct Global final : Thing {
   void show(Instance& user, u32 index) { user.global(index) = (u64)bits; }
 };
 struct Module { const ModuleInImage* in_image; std::span<const u8> source; };
-// From JavaScript. The outermost one holds the instances that have left a table, since they may be running.
-struct Call { void* frame; Call *outer, *outermost; V held; };
+// From JavaScript.
+struct Call { void* frame; Call* outer; };
 
 // No more than this has ever become resident, since a memory has no huge pages. It is 0 on a system that does not count.
 static i64 faulted_bytes(void) {
@@ -156,7 +154,7 @@ struct World {
   // What the code stores there is not needed.
   P vm;
   Call* call;
-  u64 outermost_calls, turns;
+  u64 turns;
   // Of all things, and of the memories that only the engine still has.
   i64 weight, left_weight;
   // Of any collections, of full ones, and of those together with the engine's.
@@ -164,6 +162,9 @@ struct World {
   Quota reservations, window_bytes;
   WTF::Vector<Module> modules;
   WTF::Vector<std::unique_ptr<Type>> types;
+  // Of all instances.
+  HashSet<void*> blocks;
+  JSC::TinyBloomFilter<u64> block_bits;
   WTF::Vector<std::unique_ptr<Thing>> things;
   WTF::Vector<Memory*> memories;
   WTF::Vector<Table*> lists, shared_tables;
@@ -175,6 +176,7 @@ struct World {
   pthread_t thread;
 };
 
+inline Instance::~Instance() { world->blocks.remove(block), fastFree(block); }
 template<typename T> INLINE T& thing_of(P record) { return *(T*)(Thing*)V_i64(OF_RECORD(record, ADDRESS)); }
 template<typename T> static T& new_thing(P record) {
   T* thing = new T;
@@ -351,7 +353,7 @@ INLINE V call_export(SIX) {
   for (auto at : type.parameters) if (words[at.word] = word_of(at.kind, words[at.word]); UNLIKELY(*throwing)) return 0;
   if (!may_go_on()) return 0;
 
-  Call call { nullptr, world->call, world->call ? world->call->outermost : &call, 0 };
+  Call call { nullptr, world->call };
   world->call = &call;
   Outcome outcome = run_code(words, type.on_stack, &row, &call.frame);
   world->call = call.outer;
@@ -577,6 +579,12 @@ OUTLINE WTF::Vector<char> real_signature(JSObject* o) {
 // For the rest of the runtime
 
 inline namespace Exported {
+// Nothing else may hold an instance that is running, once it has left a table. Each frame of its code has its block.
+RARE UNSANITIZED void mark_running_wasm(Marker& m) {
+  if (!world->call) return;
+  for (P at = (P)__builtin_frame_address(0); at < first_frame; at += 8)
+    if (void* word = UNTYPED(void*, at); !world->block_bits.ruleOut((u64)word) && world->blocks.contains(word)) m.guess(P_R(Instance::of((P)word)->record));
+}
 // Once the marks are final. Returns the bytes of the live cells that are only windows.
 RARE i64 review_wasm(Marker& m) {
   auto is_dead = [&](auto& thing) { return m.is_dead(P_V(thing->record)); };
@@ -768,12 +776,7 @@ static V wasm_element(P record, u32 at) {
 static i64 wasm_function_index(P record, u32 at) { return thing_of<Table>(record).rows()[at].index; }
 static void wasm_set_element(P record, u32 at, V value, u32 index, u32 type) {
   Table& table = thing_of<Table>(record);
-  V before = wasm_element(record, at);
-  if (Instance* instance = table.has_functions && world->call && V_is_ref(before) && before != value ? &thing_of<Instance>(V_P(before)) : nullptr; instance && instance->module) {
-    V& held = world->call->outermost->held;
-    if (!held) held = new_list(4), world->outermost_calls++;
-    if (std::exchange(instance->held_in, world->outermost_calls) != world->outermost_calls) part_push(held, before);
-  }
+  RELEASE_ASSERT(at < table.length());
   if (table.has_functions) table.rows()[at] = V_is_ref(value) ? row_of(V_P(value), index, type) : Row {};
   ELEMENT(table.values(), at) = swapped(value), keep(P_V(record));
 }
@@ -806,6 +809,7 @@ static void wasm_new_instance(P record, i32 module, u32 imports, u32 globals, u3
   u64 imports_at = Instance::GLOBALS + globals * sizeof(JSC::Wasm::Global::Value), tables_at = imports_at + imports * sizeof(Import);
   u64 pointers_at = tables_at + 8 * (tables + imports + 2 * layout.numberOfFunctions), size = pointers_at + 8 * layout.size();
   P block = instance.block = zeroed(size);
+  world->blocks.add(block), world->block_bits.add((u64)block);
   instance.imports = (Import*)(block + imports_at), instance.tables = (P*)(block + tables_at), weigh(instance, size);
   auto* pointers = (const void**)(block + pointers_at);
   set_pointers(pointers);

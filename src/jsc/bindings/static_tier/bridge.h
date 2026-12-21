@@ -221,6 +221,7 @@ struct Marker;
 namespace WebAssembly {
 static struct World* world;
 inline namespace Exported {
+RARE UNSANITIZED void mark_running_wasm(Marker&);
 RARE i64 review_wasm(Marker&);
 static u64 pages_of_windows(void);
 RARE void follow_wasm_tables(void);

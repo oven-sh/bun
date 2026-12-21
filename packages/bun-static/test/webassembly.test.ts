@@ -27,7 +27,7 @@ describe.concurrent.skipIf(!hasTier)("WebAssembly in parts", () => {
     expect(ours.stdout).toBe(stdout);
     expect(ours.hasEngine).toBe(hasEngine);
   }
-  const shared = ["values", "traps", "memory", "tables", "collections"];
+  const shared = ["values", "traps", "memory", "tables", "collections", "running"];
   test.each([...shared, "promises", "members", "literals", "pending", "refusals"])("%s, without the engine", name =>
     compare([name], false),
   );
@@ -70,12 +70,14 @@ describe.concurrent.skipIf(!hasTier)("WebAssembly in parts", () => {
     expect(+(await run([program + "-unsupported"])).stdout).toBeLessThan(100 * 2 ** 20);
   }, 600_000);
 
-  test("frees instances and their memories", async () => {
-    const { stdout, hasEngine } = await run([program, "garbage"], { BUN_STATIC_STATS: "1" });
+  async function expectFreed(name: string) {
+    const { stdout, hasEngine } = await run([program, name], { BUN_STATIC_STATS: "1" });
     expect(hasEngine).toBe(false);
     // All of them have 1.5 GB.
     expect(+stdout).toBeLessThan((isASAN || process.env.BUN_STATIC_TARGET ? 700 : 100) * 2 ** 20);
-  }, 60_000);
+  }
+  test("frees instances and their memories", () => expectFreed("garbage"), 60_000);
+  test("frees instances that leave a table during a call", () => expectFreed("replaced"), 60_000);
 
   test("frees memories that the engine has had", async () => {
     // All of them have 1.6 GB.

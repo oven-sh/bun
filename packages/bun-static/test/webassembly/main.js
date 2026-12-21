@@ -230,6 +230,23 @@ const cases = {
     start({ table, back: () => ([0, 1, 2].forEach(at => table.set(at, null)), collect(), 7) }).initTable(1);
     log(e.indirect(1, 0));
   },
+  // Several of them, one inside the other. They are from an earlier turn, so that no stale word on the stack holds them.
+  async running() {
+    const e = start({ table: new Table({ element: "anyfunc", initial: 16 }) });
+    const { table } = e;
+    const memories = Array.from({ length: 8 }, (_, n) => {
+      const memory = new Memory({ initial: n + 1 });
+      function back() {
+        (table.set(2 * n, null), table.set(2 * n + 1, null));
+        if (n) return (n % 2 ? e.tail : e.indirect)(2 * n - 2, 0);
+        return (collect(), log(memories.filter(memory => memory.deref()).length));
+      }
+      start({ table, memory, back, place: 2 * n }).initTable(2 * n);
+      return new WeakRef(memory);
+    });
+    await new Promise(setImmediate);
+    log(e.indirect(14, 0));
+  },
   async promises() {
     const [module, imports] = [await WebAssembly.compile(bytes), importsWith()];
     log(WebAssembly.validate(bytes), JSON.stringify([Module.imports(module), Module.exports(module)]));
@@ -354,6 +371,18 @@ const cases = {
       if (n % 100 === 0) most = Math.max(most, process.memoryUsage.rss());
     }
     log(most);
+  },
+  replaced() {
+    let most = 0;
+    function back() {
+      // Each puts a function where the one before has its own.
+      for (let n = 0; n < 6000; n++) {
+        start({ table, memory: new Memory({ initial: 4 }) }).fill(0, 1, 4 * 65536);
+        if (n % 100 === 0) most = Math.max(most, process.memoryUsage.rss());
+      }
+    }
+    const { table, call } = start({ back });
+    (call(0), log(most));
   },
   untouched() {
     for (let n = 0; n < 1000; n++) new Uint8Array(start({ memory: new Memory({ initial: 256 }) }).memory.buffer)[0] = 1;

@@ -873,6 +873,7 @@ static void mark_roots(Marker& m) {
   if (m.is_young()) for (R p : recent_prototypes) m.mark(p);
   mark_variables(m);
   if (the_bridge) mark_bridge(m);
+  if (HAS_WASM) mark_running_wasm(m);
   if (prebuild && !has_finished) mark_prebuild(m);
   // In a young collection of a check, this would hide a missing barrier.
   if (!HAS_PARTS && !m.is_young() && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);

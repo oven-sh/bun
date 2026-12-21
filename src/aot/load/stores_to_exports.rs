@@ -10,6 +10,7 @@ use bun_sema::hir::{
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
+use bun_sort::SortByNumber;
 
 use crate::load::react_compiler::module_items::finish_file;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -84,7 +85,7 @@ fn find_uses(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> Us
             uses.used_at.push(hir[ident].pos);
         }
     }
-    uses.used_at.sort_unstable();
+    uses.used_at.sort_by_u32(|&at| at);
     uses
 }
 

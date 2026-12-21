@@ -310,7 +310,7 @@ let let = ;`,
   ],
 ];
 
-async function run(args: string[], files: Record<string, string>, env: Record<string, string> = {}) {
+async function run(args: string[], files: Record<string, string>, env: Record<string, string> = {}, timeout?: number) {
   using dir = tempDir("commonjs-import-order", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), ...args],
@@ -318,6 +318,7 @@ async function run(args: string[], files: Record<string, string>, env: Record<st
     cwd: String(dir),
     stdout: "pipe",
     stderr: "pipe",
+    timeout,
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim().split("\n").join(" "), stderr, exitCode };
@@ -518,6 +519,61 @@ test.concurrent("a plugin imports a module while a file is asked for", async () 
   };
   const result = await run(["--preload", "./plugin.js", "main.mjs"], files);
   expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+});
+
+// The loader has the text of `*.now.*` at once, and the other files are transpiled on a thread.
+const importsAgain = {
+  "plugin.js": `
+    const { readFileSync } = require("fs");
+    Bun.plugin({
+      name: "reads",
+      setup(build) {
+        build.onLoad({ filter: /\\.now\\.[cm]js$/ }, ({ path }) => ({ contents: readFileSync(path, "utf8"), loader: "js" }));
+      },
+    });
+  `,
+  "graphs.mjs": `
+    const load = async () => {
+      const order = [], end = Promise.withResolvers();
+      await new Bun.ModuleGraph({ globals: { order, end: end.resolve } }).import("./main.mjs");
+      await end.promise;
+      return order.join(" ");
+    };
+    for (let count = 1; count <= 3; count++) console.log(...await Promise.all(Array.from({ length: count }, load)));
+  `,
+  "main.mjs": `import "./module.now.mjs"; import "./b.now.cjs"; order.push("main");`,
+  "module.now.mjs": `export {};`,
+  "transpiled.mjs": `export {};`,
+  "other.mjs": `export {};`,
+  "again.now.mjs": `import "./transpiled.mjs"; import "./c.now.cjs";`,
+  "c.now.cjs": `order.push("c");`,
+};
+const again = `import("./again.now.mjs").then(end);`;
+test.concurrent.each([
+  ["its last CommonJS file", { "b.now.cjs": `order.push("b"); ${again}` }, "b main c"],
+  [
+    "the module that imports it",
+    { "b.now.cjs": `order.push("b");`, "main.mjs": `${importsAgain["main.mjs"]} import("./other.mjs"); ${again}` },
+    "b main c",
+  ],
+  [
+    "two files, one after the other",
+    {
+      "b.now.cjs": `order.push("b"); import("./again.now.mjs");`,
+      "c.now.cjs": `order.push("c"); import("./once-more.now.mjs").then(end);`,
+      "once-more.now.mjs": `import "./other.mjs"; import "./d.now.cjs";`,
+      "d.now.cjs": `order.push("d");`,
+    },
+    "b main c d",
+  ],
+])("a Bun.ModuleGraph has loaded everything, and %s imports more", async (_, files, order) => {
+  const args = ["--preload", "./plugin.js", "graphs.mjs"];
+  // Bun.spawn() ends a process that never gets on with it.
+  expect(await run(args, { ...importsAgain, ...files }, {}, 30_000)).toEqual({
+    stdout: Array(6).fill(order).join(" "),
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 test.concurrent.each(["--isolate", "--isolate=modules"])("the test files of a run with %s", async isolate => {

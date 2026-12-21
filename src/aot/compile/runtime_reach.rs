@@ -1254,7 +1254,10 @@ pub(super) fn loads_modules_by_computed_names(
     files.any(|&file| {
         let analysis = application.analysis(file);
         !graph.has_record(file)
-            || parsed_source(application, file).is_none_or(|it| it.builtins.loads_unknown_modules())
+            || parsed_source(application, file).is_none_or(|it| {
+                it.builtins.loads_unknown_modules()
+                    || it.contents.names.asks_unknown_object_for_modules
+            })
             || analysis.import_sites.iter().any(|site| {
                 matches!(
                     graph.find_site_answer(file, site.kind),

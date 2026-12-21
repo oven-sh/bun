@@ -110,6 +110,9 @@ struct Bridge {
   // See anchor_wrapper.
   HashMap<u64, JSC::Strong<JSObject>> anchored;
   WTF::Vector<u64> loosened;
+  // See keep_addressed. The innermost frame is last.
+  struct Addressed { u64 frame, returns_to, site; JSC::Strong<JSObject> buffer; };
+  WTF::Vector<Addressed> addressed, addressed_by_modules;
 };
 static Bridge* the_bridge;
 RARE void make_bridge(void) { the_bridge = new Bridge; }
@@ -345,6 +348,34 @@ OUTLINE B update_original(JSObject* o) {
 }
 INLINE B hands_back(JSObject* o) { return UNLIKELY(o->type() == JSC::JSDateType && BRIDGE.runs_code) && update_original(o); }
 
+// `ptr` of bun:ffi keeps a buffer until its caller returns, or calls it from the same place again. To FFIPointerRoots, all static code is one such place.
+
+// The frames below that address have returned.
+OUTLINE UNSANITIZED void drop_addressed(u64 innermost) {
+  auto& all = BRIDGE.addressed;
+  while (all.size() && (all.last().frame < innermost || return_address((u64*)all.last().frame) != all.last().returns_to)) all.removeLast();
+}
+OUTLINE void keep_addressed(JSObject* buffer) {
+  u64 frame = 0, site = 0;
+  B is_module = false;
+  each_return(32, [&](u32 pc, u64 fp) {
+    if (!frame) each_frame(pc, [&](const Frame& f) { if (!frame && !(f.flags & (UNSEEN | OF_BUILTIN))) frame = fp, site = pc, is_module = !f.end; });
+  }, (u64*)programStack + SAVED_FRAME);
+  if (auto* text = innermost_evaluation; text && (!frame || text->frame < frame)) frame = text->frame, site = (u64)text->instruction, is_module = false;
+  if (!frame) return;
+  drop_addressed(frame);
+  // The statements of a module may be in several procedures, so its buffers stay until the turn ends.
+  auto& all = is_module ? BRIDGE.addressed_by_modules : BRIDGE.addressed;
+  for (u64 n = all.size(); n-- && (is_module || all[n].frame == frame);) if (all[n].site == site) return all[n].buffer.set(buffer->vm(), buffer);
+  all.append({ frame, return_address((u64*)frame), site, { buffer->vm(), buffer } });
+}
+INLINE B takes_address(JSValue x) {
+  auto* f = x.isCell() && x.asCell()->type() == JSC::JSFunctionType ? uncheckedDowncast<JSC::JSFunction>(x) : nullptr;
+  if (!f || !f->isHostFunction()) return false;
+  auto& name = static_cast<JSC::NativeExecutable*>(f->executable())->name();
+  return name.length() == 3 && name == "ptr"_s;
+}
+
 // From the program
 
 struct Message {
@@ -505,6 +536,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     }
     if (values.hasOverflowed()) die("out of memory");
   }
+  if (UNLIKELY(BRIDGE.addressed.size())) drop_addressed((u64)programStack);
   if (UNLIKELY(BRIDGE.dropped_bytes > 16 << 20) && !(flags & IS_QUESTION) && !BRIDGE.start) free_released();
   if (UNLIKELY(!BRIDGE.sentinel)) find_collected();
   if (std::exchange(BRIDGE.has_promises, false)) {
@@ -668,6 +700,8 @@ static JSValue perform(Word word, B is_question) {
   scope.release();
   // It may be too long for the arguments of a call.
   if (JSC::ArgList items; word == Word::List) return JSC::ArgList(values).getSlice(1, items), JSC::constructArray(realm, (JSC::ArrayAllocationProfile*)nullptr, items);
+  // It is the callee, the receiver of `call` or `apply`, or the first argument of Reflect.apply.
+  for (u32 n = 1; word == Word::Call && n <= 3; n++) if (JSValue x = values.at(n + 2); x.isObject() && UNLIKELY(takes_address(values.at(n)))) keep_addressed(JSC::asObject(x));
   if (o && word == Word::Call && o->type() == JSC::JSFunctionType && !uncheckedDowncast<JSC::JSWeakSet>(PART(Special))->has(o)) {
     JSC::ArgList args;
     JSC::ArgList(values).getSlice(3, args);
@@ -710,6 +744,7 @@ static JSValue await_reply(void* (*start)()) {
   switchStack(&engineStack, start == serve ? nullptr : programStack, start);
   if (!--BRIDGE.depth && realm->microtaskQueue().isEmpty()) {
     if (!BRIDGE.keeps_wrappers) end_round();
+    BRIDGE.addressed_by_modules.shrink(0);
     // If the engine knew of those bytes, it would collect during the call that takes them, and keep all of its arguments for long.
     if (UNLIKELY(BRIDGE.shared_text_bytes > 4 << 20)) {
       BRIDGE.shared_text_bytes = 0;

@@ -161,6 +161,27 @@ test.skipIf(!hasTier)(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=closed,parts", "--without=inference", "--sealed"])(
+  "ptr() of bun:ffi keeps its buffer until the caller returns, %s",
+  async flag => {
+    // These end up in several procedures.
+    const others = Array.from(
+      { length: 2000 },
+      (_, n) => `if (process.argv[9] === "${n}") console.log("${"x".repeat(99)}");`,
+    );
+    const source = await Bun.file(join(import.meta.dir, "stale/addresses.mjs")).text();
+    using cwd = tempDir("bun-static-stale", {
+      "main.mjs": flag.endsWith("parts") ? source : source.replace("// Other statements", others.join("\n")),
+    });
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", flag);
+    const lines = (await run("./main")).filter(Boolean);
+    expect(lines.filter(line => !line.endsWith(" true"))).toEqual([]);
+    expect(lines).toHaveLength(10);
+  },
+  600_000,
+);
+
 describe.concurrent.skipIf(!hasTier)("a field that only the build uses keeps what native code has", () => {
   const cc = Bun.which("cc") ?? Bun.which("clang");
   async function compare(cwd: string, load: string, lend: string, show: string, isIntact: string) {

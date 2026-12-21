@@ -1161,6 +1161,8 @@ enum Helpers {
         shares: Arc<Shares>,
         borrowed: AtomicUsize,
     },
+    /// Threads that join by themselves while they wait for something else.
+    Waiting,
 }
 
 // SAFETY: `region` is only read, by `help`, and a `Region` is shared between threads by design.
@@ -1176,7 +1178,7 @@ impl JoinableRegion {
     fn ask(self: &Arc<JoinableRegion>, region: &Region<'_>, own: usize) {
         match &self.helpers {
             Helpers::Idle { left } => self.ask_idle_threads(region, left, own),
-            Helpers::Spare { .. } => {}
+            Helpers::Spare { .. } | Helpers::Waiting => {}
             Helpers::Fitted { .. } if own != 0 => {}
             Helpers::Fitted { fitted, began, .. } => {
                 let for_time = began.elapsed().as_millis() as usize;
@@ -1298,6 +1300,10 @@ impl JoinableRegion {
         if before == JoinableRegion::IS_CLOSED | JoinableRegion::ONE_HELPER {
             bun_threading::Futex::wake(&self.state, 1);
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & JoinableRegion::IS_CLOSED != 0
     }
 
     fn close_and_wait_for_helpers(&self) {
@@ -6611,6 +6617,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             waiting: usize,
             /// Counts commits and discards.
             changes: u64,
+            /// The files that are asked about in parts now. A worker that waits takes part.
+            files_in_parts: Vec<Arc<JoinableRegion>>,
         }
         let activity = Guarded::new(Activity::default());
         let activity_has_changed = bun_threading::Condvar::new();
@@ -6843,7 +6851,32 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         (0..count).for_each(ask_part);
                         meanwhile();
                     } else {
-                        host.parallel_while(count, &ask_part, meanwhile);
+                        let caches = ThreadCaches::default();
+                        let region = Region::new(&caches, count, 1, &ask_part);
+                        let joinable = Arc::new(JoinableRegion {
+                            region: std::ptr::from_ref(&region).cast::<Region<'static>>(),
+                            state: AtomicU32::new(0),
+                            helpers: Helpers::Waiting,
+                        });
+                        {
+                            let mut activity = activity.lock();
+                            activity.files_in_parts.push(Arc::clone(&joinable));
+                            for _ in 0..activity.waiting.min(count.saturating_sub(1)) {
+                                activity_has_changed.notify_one();
+                            }
+                        }
+                        let ask_next_part = |_: usize| {
+                            region.works_on_next_run();
+                        };
+                        region
+                            .panic
+                            .catch(|| host.parallel_while(count, &ask_next_part, meanwhile));
+                        activity
+                            .lock()
+                            .files_in_parts
+                            .retain(|it| !Arc::ptr_eq(it, &joinable));
+                        joinable.close_and_wait_for_helpers();
+                        region.panic.resume();
                     }
                     !was_discarded.into_inner()
                 };
@@ -7117,6 +7150,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // commits or discards a file and already has its next file wakes one waiting worker. So does a worker that
         // takes a file to recheck and leaves another one behind.
         //
+        // While a file is asked about in parts, the workers that wait take some of them.
+        //
         // Every wait ends, because every active worker eventually finds no file. The last one to do so takes the first
         // unchecked file if that was discarded, and otherwise wakes all the others. A worker that wakes up to no change
         // and no active worker returns. A waiting worker holds no lock and no file.
@@ -7174,7 +7209,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 if file.is_some() && is_called_again {
                     return true;
                 }
-                let mut activity = activity.lock();
+                let activity_of_round = activity;
+                let mut activity = activity_of_round.lock();
                 activity.active -= 1;
                 is_active = false;
                 if file.is_some() {
@@ -7195,6 +7231,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     activity_has_changed.notify_all();
                 }
                 while activity.changes == seen && activity.active != 0 && has_file_to_recheck() {
+                    let in_parts = activity.files_in_parts.iter().find(|it| !it.is_closed());
+                    if let Some(parts) = in_parts.map(Arc::clone) {
+                        drop(activity);
+                        parts.help();
+                        activity = activity_of_round.lock();
+                        continue;
+                    }
                     activity.waiting += 1;
                     activity_has_changed.wait_guarded(&mut activity);
                     activity.waiting -= 1;

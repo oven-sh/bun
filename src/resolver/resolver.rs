@@ -2808,9 +2808,18 @@ impl<'a> Resolver<'a> {
                 && (self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out))
                     .is_success()
             {
-                if !Self::tsconfig_yields_to_packages(&tsconfig, dir, import_path, out)
-                    || !self.is_installed(import_path, kind, dir_info, written_in)
-                {
+                let found = out.path_pair.primary.text;
+                let is_own = matches!(&tsconfig, TSConfigRef::OfDirectory(it) if it.is_inside_node_modules());
+                let starts_there = (import_path.starts_with(b"#")
+                    && is_own
+                    && tsconfig.has_paths_key_for(import_path))
+                .then(|| self.package_starts_in_folder_of(found, dir, kind))
+                .flatten();
+                let yields = match starts_there {
+                    Some(starts_there) => !starts_there,
+                    None => Self::tsconfig_yields_to_packages(&tsconfig, dir, import_path, out),
+                };
+                if !yields || !self.is_installed(import_path, kind, dir_info, written_in) {
                     self.keep_behind_preserved_link(dir_info, out);
                     return MatchStatus::Success;
                 }
@@ -2861,6 +2870,40 @@ impl<'a> Resolver<'a> {
             return MatchStatus::Success;
         }
         MatchStatus::NotFound
+    }
+
+    /// Whether "." of the package around `dir`, or else its first subpath with a file, is in the same top folder as `found`.
+    /// All of its files then get the copy of a `#` name that its entry point gets: that of `paths` if so, or else that of "imports".
+    fn package_starts_in_folder_of(
+        &mut self,
+        found: &'static [u8],
+        dir: DirInfoRef,
+        kind: ast::ImportKind,
+    ) -> Option<bool> {
+        let package = dir
+            .enclosing_package_json
+            .filter(|it| !it.name.is_empty())?;
+        let top_folder = |path: &'static [u8]| {
+            let root = bun_paths::dirname(package.source.path.text)?;
+            bun_paths::components(bun_paths::strip_prefix(path, root)?).next()
+        };
+        let exports = package.exports.as_ref();
+        let subpaths = exports.map_or(Vec::new(), |it| it.written_subpaths());
+        let failure = self.esm_failure.take();
+        let mut names = core::iter::once(&b""[..]).chain(subpaths);
+        let start = names.find_map(|subpath| {
+            let (name, out) = (
+                [&package.name, subpath].concat(),
+                &mut MatchResult::default(),
+            );
+            let (no_install, written_in) = (GlobalCache::disable, WrittenIn::Code);
+            (self.load_package(&name, kind, dir, no_install, written_in, out))
+                .is_success()
+                .then_some(out.path_pair.primary.text)
+        });
+        self.esm_failure = failure;
+        let start = top_folder(start?)?;
+        Some(top_folder(found) == Some(start))
     }
 
     /// Whether the package that Node.js would load goes before what `tsconfig` has `found`.

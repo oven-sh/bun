@@ -622,6 +622,8 @@ static std::array<Trimmed, 512 + 1> trimmed_arrays;
 static B has_trimmed_arrays;
 // Since the sample was taken, and until the next is. And so many short arrays keep their room.
 static struct { u32 count, period, pause; } trimming;
+// Of marked storage, since the last full collection. The pace counts on them until the next.
+static i64 trimmed_bytes;
 KEPT_VARIABLES
 INLINE Trimmed& trimmed_at(P a) { return trimmed_arrays[P_R(a) * 0x9e3779b1u >> 23]; }
 // One that is being filled again gets what it had, since doubling would end above that. The next few are likely to be filled again too.
@@ -669,10 +671,14 @@ OUTLINE void give_up_room(P a, u64 size, Trimmed& known) {
   if (trimmed_arrays.back().array == P_R(a)) pause = 32 * std::exchange(count, 0);
   if (++count > period) trimmed_arrays.back().array = P_R(a), count = 0, period = period < 1 << 18 ? 2 * period + 1024 : 0;
   known = { P_R(a), EXTRA(a) >> 2 }, has_trimmed_arrays = true;
+  i64 most = i64_max(until_collection, allowance);
+  if (R cell = start_of_cell(old); is_marked_cell(cell)) trimmed_bytes += size_of_cell(cell);
   P data = alloc_elements(a, capacity * size, false);
   // Nothing else may ever write to it, and the inspector takes a cell that is all poison for a free one.
   HEADER(data) = 0, copy_bytes(data, DATA(a), LEN(a) * size), array_free(a);
   set_data(a, data), EXTRA(a) = capacity << 2 | OWNS_DATA;
+  // Or garbage would fill all of that room, even what the array has never touched.
+  until_collection = i64_min(until_collection, most);
 }
 // After a new length has cut off many elements. An array that has been filled again keeps its room from then on. It does not collect.
 OUTLINE void array_trim(P a, u64 size) {

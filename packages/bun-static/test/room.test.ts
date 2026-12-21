@@ -82,4 +82,16 @@ describe.skipIf(!hasTier)("room", () => {
     },
     300_000,
   );
+
+  test.concurrent.skipIf(isASAN || isDebug).each(["parts", "inference"])(
+    "garbage does not take what an array has given up, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/littered.mjs"), "-o", "main", `--without=${without}`]);
+      const [first, growth] = (await run(cwd, ["./main", "17e6"]))[0].split(" ").map(Number);
+      expect(first).toBe(0.5);
+      expect(growth).toBeLessThan(40);
+    },
+    300_000,
+  );
 });

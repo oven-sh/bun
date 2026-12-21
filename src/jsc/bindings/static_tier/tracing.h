@@ -1021,6 +1021,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   if (m.reason & COMPLETELY) complete_at = i64_max(4 * usage.live, 64 << 20);
   if (m.is_young()) settling_work -= m.reason & FOR_OWNERS || HAS_PARTS ? m.work : 0;
   else full_work = m.work, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
+  if (i64 gone = m.is_young() ? 0 : i64_min(std::exchange(trimmed_bytes, 0), before - usage.live); gone > 0 && !HAS_PARTS) before -= gone, peak_bytes -= gone, peak_live -= gone;
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
   if (is_launching) pace_launch(m);
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
@@ -1033,6 +1034,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   // How many of the unique bodies and the permanent cells have been there since one epoch has ended, and since two have.
   static struct Counts { u64 bodies, permanent; } once, twice;
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
+  is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
   if ((reason & FOR_OWNERS && settling_work <= 0) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
   if (reason & FULLY && !(reason & TOURED) && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
   if (!(reason & FULLY) && HAS_PARTS && (STRESSING && stress.seed ? stress.below(4) : !trust)) reason |= AGAIN;

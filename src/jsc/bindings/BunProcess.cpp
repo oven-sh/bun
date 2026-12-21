@@ -1605,6 +1605,8 @@ static int watchModeStickySignal = 0;
 
 __attribute__((noinline)) static void forwardSignal(int signalNumber, siginfo_t* info, void* context)
 {
+    if (Bun::runActionBelowListener(signalNumber, info, context))
+        return;
     Bun::reportOwnCrash(signalNumber, info, context);
     // We want a function that's equivalent to Bun__onPosixSignal but whose address is different.
     // This is so that we can be sure not to uninstall signal handlers that we didn't install here.
@@ -1628,6 +1630,7 @@ static void installForwardSignalHandler(int signalNumber)
     sigemptyset(&action.sa_mask);
     sigaddset(&action.sa_mask, signalNumber);
     action.sa_flags = SA_RESTART | SA_SIGINFO | (Bun::mayReportOwnCrash(signalNumber) ? SA_ONSTACK : 0);
+    action.sa_flags |= Bun::keepActionBelowListener(signalNumber, forwardSignal);
     Bun::setSignalAction(signalNumber, &action, nullptr);
 }
 
@@ -1638,7 +1641,8 @@ static void uninstallForwardSignalHandler(int signalNumber)
         return;
 #endif
     struct sigaction current;
-    if (Bun::setSignalAction(signalNumber, nullptr, &current) == 0 && current.sa_sigaction == forwardSignal)
+    if (Bun::setSignalAction(signalNumber, nullptr, &current) == 0 && current.sa_sigaction == forwardSignal
+        && !Bun::setActionBehindLastListener(signalNumber))
         Bun::setDefaultSignalAction(signalNumber);
 }
 

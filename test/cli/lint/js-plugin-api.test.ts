@@ -174,6 +174,85 @@ it(Math.random() > 0 ? label : load);
       timeout,
     );
 
+    // Same as ESLint 10.17.0 with @typescript-eslint/parser 8.76.0 and TypeScript 6.0.3, except that TypeScript numbers
+    // the name of a well-known symbol, `__@iterator@9`, so those are left out. `objectFlags` keeps the flags that
+    // `ts.ObjectFlags` documents, from `Class` to `EvolvingArray`.
+    test.concurrent(
+      "a rule walks from a type to its constituents, constraint, signatures' return types and properties",
+      async () => {
+        const reads = `(services, node) => {
+          const type = services.getTypeAtLocation(node);
+          const flags = it => it.flags;
+          const properties = type.isTypeParameter() ? [] : type.getProperties();
+          return [
+            type.types?.map(flags).join(",") ?? "-",
+            type.aliasSymbol?.escapedName ?? "-",
+            (type.objectFlags & 0x1ff) || "-",
+            properties.filter(it => !it.name.startsWith("__@")).map(it => it.name + "/" + it.escapedName).join(",") || "-",
+            type.getCallSignatures().map(it => flags(it.getReturnType())).join(",") || "-",
+            type.getConstructSignatures().map(it => it.getReturnType().symbol?.name).join(",") || "-",
+            type.getConstraint()?.flags ?? "-",
+            [type.isUnion(), type.isIntersection(), type.isLiteral(), type.isTypeParameter(), type.isClassOrInterface()].map(Number).join(""),
+            type.types?.[0] === type.types?.[0] && type.getCallSignatures() === type.getCallSignatures() ? "same" : "differ",
+            type.intrinsicName ?? "-",
+            ["types" in type, "intrinsicName" in type].map(Number).join(""),
+            type.getCallSignatures().map(it => it.getReturnType().intrinsicName).join(",") || "-",
+          ].join(" | ");
+        }`;
+        const files = {
+          ...typed(reads),
+          "a.ts": `declare function it(title: unknown): void;
+interface Shape { __secret: number; area(): number }
+declare const shape: Shape;
+declare const either: string | number;
+declare const both: Shape & { extra: true };
+type Name = "a" | "b";
+declare const label: Name;
+function make(): Shape { return shape; }
+class Store { constructor(public held: number) {} }
+function generic<T extends string>(value: T) { it(value); return value; }
+it(shape);
+it(either);
+it(both);
+it(label);
+it(make);
+it(Store);
+it({ __proto2: 1, plain: "a" });
+it(generic);
+it((x: number) => x > 0);
+it(1 > 0);
+it(undefined);
+`,
+        };
+        const string =
+          "toString/toString,charAt/charAt,charCodeAt/charCodeAt,concat/concat,indexOf/indexOf,lastIndexOf/lastIndexOf," +
+          "localeCompare/localeCompare,match/match,replace/replace,search/search,slice/slice,split/split,substring/substring," +
+          "toLowerCase/toLowerCase,toLocaleLowerCase/toLocaleLowerCase,toUpperCase/toUpperCase," +
+          "toLocaleUpperCase/toLocaleUpperCase,trim/trim,length/length,substr/substr,valueOf/valueOf,codePointAt/codePointAt," +
+          "includes/includes,endsWith/endsWith,normalize/normalize,repeat/repeat,startsWith/startsWith,anchor/anchor,big/big," +
+          "blink/blink,bold/bold,fixed/fixed,fontcolor/fontcolor,fontsize/fontsize,italics/italics,link/link,small/small," +
+          "strike/strike,sub/sub,sup/sup,padStart/padStart,padEnd/padEnd,trimEnd/trimEnd,trimStart/trimStart," +
+          "trimLeft/trimLeft,trimRight/trimRight,matchAll/matchAll,replaceAll/replaceAll,at/at";
+        const { raw, exitCode } = await lint(files, ["-f", "json", "a.ts"]);
+        expect(messagesOf(raw)).toEqual([
+          "- | - | - | - | - | - | 32 | 00010 | same | - | 00 | -",
+          "- | - | 2 | __secret/___secret,area/area | - | - | - | 00001 | same | - | 00 | -",
+          "32,64 | - | - | toString/toString,valueOf/valueOf,toLocaleString/toLocaleString | - | - | 134217728 | 10000 | same | - | 10 | -",
+          "1048576,1048576 | - | - | __secret/___secret,area/area,extra/extra | - | - | 268435456 | 01000 | same | - | 10 | -",
+          `1024,1024 | Name | - | ${string} | - | - | 134217728 | 10000 | same | - | 10 | -`,
+          "- | - | 16 | - | 1048576 | - | - | 00000 | same | - | 00 | -",
+          "- | - | 16 | prototype/prototype | - | Store | - | 00000 | same | - | 00 | -",
+          "- | - | 144 | __proto2/___proto2,plain/plain | - | - | - | 00000 | same | - | 00 | -",
+          "- | - | 16 | - | 524288 | - | - | 00000 | same | - | 00 | -",
+          "- | - | 16 | - | 134217984 | - | - | 00000 | same | - | 00 | boolean",
+          "8192,8192 | - | - | valueOf/valueOf | - | - | 134217984 | 10000 | same | boolean | 11 | -",
+          "- | - | - | - | - | - | - | 00000 | same | undefined | 01 | -",
+        ]);
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
     // Same as ESLint 10.12.0 with @typescript-eslint/parser 8.72.0 and TypeScript 5.9.3.
     test.concurrent(
       "a rule gets the name of a type's symbol, from the type checker",
@@ -648,11 +727,11 @@ declare const either: Shape | Store;
     );
 
     test.concurrent.each([
-      ["(services, node) => services.getTypeAtLocation(node).getProperties()", "Type.getProperties"],
+      ["(services, node) => services.getTypeAtLocation(node).getBaseTypes()", "Type.getBaseTypes"],
       ["(services, node) => services.getTypeAtLocation(node).symbol.flags", "Symbol.flags"],
       [
-        "(services, node) => services.getTypeAtLocation(node).getCallSignatures()[0].getReturnType()",
-        "Signature.getReturnType",
+        "(services, node) => services.getTypeAtLocation(node).getCallSignatures()[0].getParameters()",
+        "Signature.getParameters",
       ],
       ["(services, node) => services.getTypeAtLocation(node.parent.parent.parent)", "getTypeAtLocation(Program)"],
       ["(services, node) => services.getSymbolAtLocation(node)", "getSymbolAtLocation(Identifier)"],

@@ -84,6 +84,9 @@ pub(super) mod ask {
     /// A notification, not a request. Takes the type of a node and that of its parent, in decimal with a space between:
     /// a rule wants the type of such a node, and the answer to [`TYPES`] doesn't include those.
     pub(crate) const WANTED_TYPE: u32 = 22;
+    /// The types that rules can reach from those in the answer to [`TYPES`], and their symbols. See `Graph::write` in
+    /// `types.rs`.
+    pub(crate) const TYPE_GRAPH: u32 = 23;
 }
 
 /// Appends `list` to `lists`, prefixed with its length, and returns its offset. The empty list is at offset 0, so

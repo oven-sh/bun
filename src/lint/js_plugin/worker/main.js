@@ -102,6 +102,7 @@ const PRINTED = 19;
 const TYPES = 20;
 const TYPE_NAMES = 21;
 const WANTED_TYPE = 22;
+const TYPE_GRAPH = 23;
 
 // What `evaluate-eslint.js` has written for a `RegExp`, and `write_option` for `NaN`.
 const revive = (_, value) =>
@@ -396,11 +397,16 @@ function guarded(entry, listener) {
 }
 
 // `members` under the name of one of TypeScript's classes. To read any other member is refused.
-function lookAlike(name, members) {
+// `optional`: members that TypeScript's object has only sometimes, so that reading one that `members` lacks is `undefined`.
+function lookAlike(name, members, optional = []) {
   return new Proxy(members, {
-    get: (_, key) => (key in members || typeof key === "symbol" ? members[key] : refuse(`${name}.${key}`)),
+    get: (_, key) =>
+      key in members || typeof key === "symbol" || optional.includes(key) ? members[key] : refuse(`${name}.${key}`),
   });
 }
+
+// Only a union or an intersection has `types`, and only an intrinsic type has `intrinsicName`. Rules test them with `in`.
+const OPTIONAL_TYPE_MEMBERS = ["types", "intrinsicName"];
 
 // Of the file: `{ asked, services }`. `null` until a rule reads `parserServices`.
 let typed = null;
@@ -442,10 +448,10 @@ function readTypes() {
   // Where the row of a node begins. The rows are sorted.
   const find = (start, end, type) => {
     let low = 0;
-    let high = (words.length - first) / 8;
+    let high = (words.length - first) / 9;
     while (low < high) {
       const middle = (low + high) >> 1;
-      const at = first + middle * 8;
+      const at = first + middle * 9;
       const order = words[at] - start || words[at + 1] - end || words[at + 2] - type;
       if (order === 0) return at;
       if (order < 0) low = middle + 1;
@@ -455,11 +461,99 @@ function readTypes() {
   };
   const signatures = count => Array.from({ length: count }, () => lookAlike("Signature", {}));
   let names = null;
+  const nameOf = number => {
+    names ??= native.askText(TYPE_NAMES).split("\0");
+    return names[number - 1];
+  };
   const symbol = number => {
     if (number === 0) return undefined;
-    names ??= native.askText(TYPE_NAMES).split("\0");
-    const name = names[number - 1];
+    const name = nameOf(number);
     return lookAlike("Symbol", { name, getName: () => name });
+  };
+  // See `Graph::write` in types.rs. The types and the symbols are made once each, so that they compare with `===` as
+  // TypeScript's do.
+  let graph = null;
+  const graphTypes = new Map();
+  const graphSymbols = new Map();
+  const graphSymbol = number => {
+    if (number === 0) return undefined;
+    let known = graphSymbols.get(number);
+    if (known === undefined) {
+      const at = 2 + graph[0] + (number - 1) * 2;
+      const [name, escapedName] = [nameOf(graph[at]), nameOf(graph[at + 1])];
+      known = lookAlike("Symbol", { name, escapedName, getName: () => name, getEscapedName: () => escapedName });
+      graphSymbols.set(number, known);
+    }
+    return known;
+  };
+  // TypeScript 6's `ts.TypeFlags` and `ts.ObjectFlags`, for what `ts.Type`'s methods test.
+  const [UNION, INTERSECTION, TYPE_PARAMETER, INDEX] = [1 << 27, 1 << 28, 1 << 19, 1 << 21];
+  const LITERAL = (1 << 10) | (1 << 11) | (1 << 12);
+  const [CLASS, INTERFACE] = [1, 2];
+  const graphType = number => {
+    let known = graphTypes.get(number);
+    if (known !== undefined) return known;
+    const at = graph[2 + number - 1];
+    const word = offset => graph[at + offset];
+    const isFull = word(7) === 1;
+    const lists = [];
+    if (isFull) {
+      for (let next = at + 8, count = 0; count < 4; count++) {
+        lists.push(graph.subarray(next + 1, next + 1 + graph[next]));
+        next += 1 + graph[next];
+      }
+    }
+    const full = (what, get) => (isFull ? get() : refuse(`${what} (more types than bun lint describes)`));
+    const getFlags = () =>
+      (installedMajor("typescript") ?? refuse("Type.flags without typescript")) < 6 ? word(1) : word(0);
+    const has = flags => (word(0) & flags) !== 0;
+    let callSignatures = null;
+    let constructSignatures = null;
+    const signaturesOf = list =>
+      Array.from(list, returned => lookAlike("Signature", { getReturnType: () => graphType(returned) }));
+    const getProperties = () => full("Type.getProperties", () => Array.from(lists[3], graphSymbol));
+    const members = {
+      get flags() {
+        return getFlags();
+      },
+      getFlags,
+      get objectFlags() {
+        return word(2);
+      },
+      get symbol() {
+        return graphSymbol(word(3));
+      },
+      getSymbol: () => graphSymbol(word(3)),
+      get aliasSymbol() {
+        return graphSymbol(word(4));
+      },
+      getConstraint: () => full("Type.getConstraint", () => (word(5) === 0 ? undefined : graphType(word(5)))),
+      getCallSignatures: () => full("Type.getCallSignatures", () => (callSignatures ??= signaturesOf(lists[1]))),
+      getConstructSignatures: () =>
+        full("Type.getConstructSignatures", () => (constructSignatures ??= signaturesOf(lists[2]))),
+      getProperties,
+      getProperty: name => getProperties().find(it => it.escapedName === name),
+      isUnion: () => has(UNION),
+      isIntersection: () => has(INTERSECTION),
+      isUnionOrIntersection: () => has(UNION | INTERSECTION),
+      isLiteral: () => has(LITERAL),
+      isStringLiteral: () => has(1 << 10),
+      isNumberLiteral: () => has(1 << 11),
+      isTypeParameter: () => has(TYPE_PARAMETER),
+      isIndexType: () => has(INDEX),
+      isClassOrInterface: () => (word(2) & (CLASS | INTERFACE)) !== 0,
+      isClass: () => (word(2) & CLASS) !== 0,
+    };
+    if (has(UNION | INTERSECTION)) {
+      Object.defineProperty(members, "types", {
+        get: () => full("Type.types", () => Array.from(lists[0], graphType)),
+        enumerable: true,
+      });
+    }
+    if (word(6) !== 0) members.intrinsicName = nameOf(word(6));
+    known = lookAlike("Type", members, OPTIONAL_TYPE_MEMBERS);
+    graphTypes.set(number, known);
+    return known;
   };
   const getTypeAtLocation = node => {
     // The file is linted again, with types.
@@ -472,20 +566,45 @@ function readTypes() {
       native.askWords(WANTED_TYPE, kind.join(" "), 0);
     }
     const word = offset => (at === -1 ? 0 : words[at + offset]);
+    if (word(8) !== 0) {
+      graph ??= native.askWords(TYPE_GRAPH, "", 0xffffffff);
+      return graphType(word(8));
+    }
     // TypeScript 6 has renumbered `ts.TypeFlags`.
     const getFlags = () => word((installedMajor("typescript") ?? refuse("Type.flags without typescript")) < 6 ? 4 : 3);
-    return lookAlike("Type", {
-      get flags() {
-        return getFlags();
+    return lookAlike(
+      "Type",
+      {
+        get flags() {
+          return getFlags();
+        },
+        getFlags,
+        getCallSignatures: () => signatures(word(5)),
+        getConstructSignatures: () => signatures(word(6)),
+        get symbol() {
+          return symbol(word(7));
+        },
+        getSymbol: () => symbol(word(7)),
+        // The error type, which is `any`.
+        objectFlags: 0,
+        aliasSymbol: undefined,
+        intrinsicName: "error",
+        getConstraint: () => undefined,
+        getProperties: () => [],
+        getProperty: () => undefined,
+        isUnion: () => false,
+        isIntersection: () => false,
+        isUnionOrIntersection: () => false,
+        isLiteral: () => false,
+        isStringLiteral: () => false,
+        isNumberLiteral: () => false,
+        isTypeParameter: () => false,
+        isIndexType: () => false,
+        isClassOrInterface: () => false,
+        isClass: () => false,
       },
-      getFlags,
-      getCallSignatures: () => signatures(word(5)),
-      getConstructSignatures: () => signatures(word(6)),
-      get symbol() {
-        return symbol(word(7));
-      },
-      getSymbol: () => symbol(word(7)),
-    });
+      OPTIONAL_TYPE_MEMBERS,
+    );
   };
   // A node of TypeScript's tree is only good for asking about it.
   const nodes = new WeakMap();

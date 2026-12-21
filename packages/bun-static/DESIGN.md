@@ -606,7 +606,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 - **A saved profile** knows a place by its declaration and the text of its line (`chunks.ts`, `anchors.ts`). Everything that it says is tested at run time.
 - **Exceptions unwind by tables**, since such a frame has nothing to release. The unwinder stops at a handler or at inferred code, which tests the flag as before.
   The same notes give the names of functions and the text in error messages. They are mapped apart, with the source.
-  The source is compressed in blocks of 4 KB (`src/source.ts`). A block is expanded as far as it is read, and a cache of about 300 KB keeps the excerpts (`static_tier/source.h`).
+  The source is compressed in blocks of 4 KB (`src/source.ts`). A block is expanded as far as it is read, and a cache of about 300 KB keeps the excerpts (`static_tier/source.h`). The latest one stays even if it does not fit, and the room for it until the next rest.
 - **A call** passes the callee, `this` and four arguments in registers. `FunctionInfo` has the entry for that, and a shared `FunctionKind` has the one for inferred code.
 - **Code that runs once**, such as a module's body, has its captured variables and its closures in the image.
 - **Cold code is one call for each operation.** Hot code has fast paths in line. A profile says which blocks are hot, by the most that one run has counted.
@@ -819,7 +819,7 @@ objects each value may be, and `src/parts/facts.ts` reads the answers: types, ki
 - **A proof of ownership notes the facts that it rests on**, and the program tests those. It does without those that cannot be tested, such as which getters a read may run.
 - **What is never reached is a trap.**
 - **The solver is wary** (`is_wary`). It treats these as unknown: frozen literals, descriptors, `apply`, `bind`, changed prototypes, heirs of collections, generators, typed arrays, symbols, `arguments`, conversions, keys that a constructor assigns, and private fields of foreign objects.
-- **It still trusts** the rules of ownership, the models of `lending.ts`, the seal, the types within a function, and `optimize.ts`. An argument of a built-in is not tested for being plain, since each slow path releases the region.
+- **It still trusts** the rules of ownership, the models of `lending.ts`, the seal, the types within a function, and the optimizer. An argument of a built-in is not tested for being plain, since each slow path releases the region.
 
 ### Removal
 
@@ -923,8 +923,8 @@ A recording notes for the shape of each finished literal or instance the types o
 ### Optimizing parts
 
 - **Proofs replace checks** (`proven.ts`): types, slots, absent keys, callees and dead branches. A value from memory stays boxed until it is computed with.
-- **A check is made once** (`optimize.ts`). It numbers values, keeps their ranges, and copies short blocks so that a slow path rejoins only behind the last use of what was checked.
-- **Code that mostly computes has hunches** (`numbers.ts`, `--without hunches`). The uses of a register suggest a number, or an integer of so many bits. `optimize.ts` tests that at the head of a loop, and the rounds that pass keep their numbers without boxes. A round in which a check fails ends in a second copy, and goes back to the tests, which can take 1.6 times as long as without hunches. So there is none about what may be optional, or what a profile has seen otherwise. Sums and products are of integers where their bounds show that a double is exact.
+- **A check is made once** (the optimizer). It numbers values, keeps their ranges, and copies short blocks so that a slow path rejoins only behind the last use of what was checked.
+- **Code that mostly computes has hunches** (`numbers.ts`, `--without hunches`). The uses of a register suggest a number, or an integer of so many bits. The optimizer tests that at the head of a loop, and the rounds that pass keep their numbers without boxes. A round in which a check fails ends in a second copy, and goes back to the tests, which can take 1.6 times as long as without hunches. So there is none about what may be optional, or what a profile has seen otherwise. Sums and products are of integers where their bounds show that a double is exact.
 - **A store only changes its _place_** (`places.ts`): a key, a variable, the elements of arrays, their lengths, or the bytes of typed arrays. What was loaded from other places stays known, and so does the result of a whole read with several ways. A store or a call without a place changes all.
 - **A small loop with hunches has a _steady lane_**, which is a second copy for the rounds behind one that has called nothing. It still knows what that round has loaded and checked. So invariant work leaves the loop, although nothing is ever moved ahead of its condition. The copy is only kept if it saves 15% of the loads and tests.
 - **Built-ins that only compute are in line** behind a test of the callee: `Math` and the tests of `Number` (`math.ts`), and the methods of `DataView` and `Buffer` for one number (`binary.ts`). Without a profile that goes by the name. `Math.sin` and the like are calls that write nothing.

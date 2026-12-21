@@ -1,4 +1,4 @@
-// Guesses from their uses which registers have numbers, and which of those have integers. Nothing relies on that: optimize.ts tests
+// Guesses from their uses which registers have numbers, and which of those have integers. Nothing relies on that: the optimizer tests
 // each hunch, and keeps the number without its box where it holds.
 
 import type { Reg } from "../lower";
@@ -119,7 +119,7 @@ export class Numbers {
   isContainer(r: Reg) {
     return !!(this.#marks[r] & (AS_LIST | AS_RECORD));
   }
-  /** Whether optimize.ts may well know that it is a number. */
+  /** Whether the optimizer may well know that it is a number. */
   isComputed(r: Reg) {
     return this.isNumber(r) || (this.#marks[r] & (FROM_OPERATOR | FROM_OTHER)) === FROM_OPERATOR;
   }

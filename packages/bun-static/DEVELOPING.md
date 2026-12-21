@@ -203,7 +203,7 @@ An object that turns up at places with no bit in common refutes a `flow` or an `
 | ------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `BUN_STATIC_DOUBT=2`      | The solver skips what it would for an ordinary build with that profile                                    |
 | `BUN_STATIC_BUDGETS=2010` | Each digit but 0 replaces one of its limits, so a small program reaches it                                |
-| `BUN_STATIC_RECHECK=1`    | The program still does the loads, operations and tests that `optimize.ts` takes out, and compares the two |
+| `BUN_STATIC_RECHECK=1`    | The program still does the loads, operations and tests that the optimizer takes out, and compares the two |
 
 `bun test/harden/types.ts 1 180` uses all of these. Its probes need no list of hooks: they call each modeled built-in on spies under Bun, and then put code wherever that has looked.
 `types/calls.ts` does so for each model in turn. Its atoms give each operand of one trained operation every kind of value. A new step of the solver needs a line in `types/rules.txt` that is refuted without it.

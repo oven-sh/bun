@@ -309,7 +309,7 @@ const [TINY, SMALL, MEDIUM, MAX_INLINED] = [3, 12, 24, 600];
 const MAIN_CALLER = 0.3;
 /** From this count on, a read of many shapes has a column. That is more memory to write to. */
 const COLUMNED = 50;
-/** In instructions: what optimize.ts may copy to spare one check, in a warm and in a hot function. */
+/** In instructions: what the optimizer may copy to spare one check, in a warm and in a hot function. */
 const BUDGETS = [12, 60];
 
 /** A function that makes a stack trace has to be in it, and so does its caller. */
@@ -1877,7 +1877,7 @@ export class PartEmitter {
       hunches.map(([r, bits]) => [this.#variable(r), bits]),
     );
   }
-  /** The same value. Where it fits the bits of a `Hunch`, optimize.ts goes on without its box. */
+  /** The same value. Where it fits the bits of a `Hunch`, the optimizer goes on without its box. */
   #hunch(v: Value, bits: number): Value {
     if (v.line === undefined || v.unmade || !(v.type & NUMBER) || (v.rep !== "V" && (!bits || v.type === INT)))
       return v;

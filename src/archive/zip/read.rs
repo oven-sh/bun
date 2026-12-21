@@ -921,13 +921,22 @@ pub fn extract(
         }
     }
 
+    // Symlinks leave a file out only for a filter, and only in a destination that is there. Otherwise too much is known to be that before the destination is made.
+    let is_settled = cfg!(not(unix))
+        || filter.is_none()
+        || (options.max_contents.is_some() && !bun_sys::exists(root));
+    if is_settled {
+        hold_to_limit(&mut chosen, input.view(), &options)?;
+    }
     let disk = Destination::make(root).map_err(Failure::Write)?;
     let has_links = chosen.iter().any(|it| it.kind == EntryKind::Symlink);
     let has_followed = cfg!(unix)
         && (has_links || filter.is_some())
         && !disk.is_empty()
         && follow_symlinks(&mut chosen, &mut others, &paths, &disk, filter)?;
-    hold_to_limit(&mut chosen, input.view(), &options)?;
+    if !is_settled {
+        hold_to_limit(&mut chosen, input.view(), &options)?;
+    }
 
     // Otherwise a directory that is listed behind what it contains would not get its permissions.
     sort_by_key(&mut chosen, |entry| match entry.kind {

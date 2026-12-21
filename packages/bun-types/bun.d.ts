@@ -11448,8 +11448,9 @@ declare module "bun" {
      * it adds them up and rejects before it creates a file. Of a tarball, it does not create the file that goes past
      * the limit, and the files in front of it stay.
      *
-     * Bun then reads no more of a file than its header says. A file of 4 GiB or more in a zip archive without Zip64
-     * is longer than that, and rejects with the same `code` as Bun reads it.
+     * When the option is lower than the limit that Bun has without it, Bun reads no more of a file than its header
+     * says. A file of 4 GiB or more in a zip archive without Zip64 is longer than that, and then rejects with the
+     * same `code` as Bun reads it.
      *
      * The option can only lower what Bun reads: the limits that Bun has without it stay, with their own errors.
      * It is not the `maxSize` of `ZipFile` in `node:zlib`, which applies to one entry.

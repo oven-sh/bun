@@ -3958,6 +3958,16 @@ describe.concurrent("the maxExtractedSize option", () => {
     expect(readFileSync(join(part, "first.bin"), "utf8")).toBe("as it was");
   });
 
+  test.each([undefined, "**", ["**", "!dir/stored.bin"]])(
+    "extract() does not make the target directory for an archive that goes past it (glob %p)",
+    async glob => {
+      using dir = tempDir("zip-max-extracted-size", {});
+      const archive = new Bun.Archive(bytes, { maxExtractedSize: 64 * KiB });
+      expect(await failure(archive.extract(join(String(dir), "new", "target"), { glob }))).toEqual(tooLarge(64 * KiB));
+      expect(listing(String(dir))).toEqual([]);
+    },
+  );
+
   test("counts only what the glob selects, and no directories", async () => {
     using dir = tempDir("zip-max-extracted-size", {});
     const archive = new Bun.Archive(bytes, { maxExtractedSize: 65 * KiB });

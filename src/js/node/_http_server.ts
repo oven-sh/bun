@@ -1800,6 +1800,7 @@ Server.prototype[kLeaveHttp] = function (socket, req) {
   if (!socket[kHandedOff]) detachFromHttp(socket, req);
   if (!http.leaveHttp(false)) return;
   leftHttp(socket);
+  this[kTrackedConnections].delete(socket);
   socket[kUpgradeStream] = undefined;
   // The response of a 'request' listener keeps the socket and closes with it, as in Node.
   if (res != null) socket.prependListener("close", nativeSocketOnClose);
@@ -1814,7 +1815,11 @@ function onUpgradeBodyData(this: any, chunk, isLast, event) {
     if (!socket[kHandedOff]) emitUpgrade(socket, this, undefined);
     return;
   }
-  if (isLast && !socket[kHandedOff]) socket[kUpgradeRequest] = this;
+  if (isLast) {
+    // Before the listener sees the end of the body: from there on, closeAllConnections() leaves the connection open.
+    if (socket[kHandedOff]) socket.server[kTrackedConnections].delete(socket);
+    else socket[kUpgradeRequest] = this;
+  }
   onDataIncomingMessage.$call(this, chunk, isLast, event);
 }
 // On a socket: the Upgrade request whose body ended in the read that brought its head, until 'upgrade' is emitted.
@@ -1826,8 +1831,9 @@ function emitUpgrade(socket, req, head) {
   detachFromHttp(socket, req);
   let stream = socket;
   if (head === undefined) {
-    // Node's socketOnEnd stays on the socket until the body has ended.
+    // Node's socketOnEnd stays on the socket until the body has ended, and so do the timeouts and closeAllConnections().
     socket.on("end", socket.end);
+    server[kTrackedConnections].add(socket);
     stream = socket[kUpgradeStream] = new UpgradeStream(socket, req);
     // A `for await` that is left early destroys the request. The rest of the body is dropped, not held back.
     const handle = req[kHandle];
@@ -1910,9 +1916,9 @@ function socketOnError(this: any, err) {
 }
 function noopOnError() {}
 function refuseRequest(socket, err) {
-  // In the body of an Upgrade request, whose listener may not listen for errors yet.
+  // In the body of an Upgrade request, whose listener may not listen for errors yet. The listener of a pipe throws if there's no other.
   const upgradeStream = socket[kUpgradeStream];
-  if (upgradeStream?.listenerCount("error") === 0) upgradeStream.on("error", noopOnError);
+  if (upgradeStream?.listenerCount("error", noopOnError) === 0) upgradeStream.on("error", noopOnError);
   socketOnError.$call(socket, err);
 }
 
@@ -2900,6 +2906,7 @@ function onConnectionClosed(this: any, tracked, left, head) {
   else if (http.closed) leftHttp(socket);
   if (left !== undefined) {
     // Not closed: the body of an accepted Upgrade request has ended, and the connection is the socket's from here on.
+    tracked.delete(socket);
     socket.removeListener("end", socket.end);
     const req = socket[kUpgradeRequest];
     if (req !== undefined) {

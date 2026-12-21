@@ -5602,6 +5602,44 @@ both(p => { p.children; }, /** @type {(p: Base) => void} */ function (p) {});
       expect(exitCode).toBe(1);
     });
 
+    test("a callee that may be undefined is reported if an argument is assigned in a loop", async () => {
+      const body = (call: string) => `  return () => {
+    let x;
+    while (m.a) x = m.b(x);
+    return ${call};
+  };
+`;
+      const calls = [
+        "cb(x)",
+        "o.f(x)",
+        "list[0](x)",
+        "nullable(x)",
+        "either(x)",
+        "typed(x)",
+        "cb!(x)",
+        "cb?.(x)",
+        "m.c(x)",
+      ];
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noUncheckedIndexedAccess: true },
+        }),
+        "index.ts": `declare const m: any, cb: Function | undefined, o: { f?: Function }, list: Function[];
+declare const nullable: Function | null, either: Function | null | undefined, typed: ((x: any) => number) | undefined;
+${calls.map((call, i) => `export function f${i}() {\n${body(call)}}\n`).join("")}`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.split("\n")).toEqual([
+        "index.ts(7,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+        "index.ts(14,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+        "index.ts(21,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+        "index.ts(28,12): error TS2721: Cannot invoke an object which is possibly 'null'.",
+        "index.ts(35,12): error TS2723: Cannot invoke an object which is possibly 'null' or 'undefined'.",
+        "index.ts(42,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     test("checkJs uses JSDoc types", async () => {
       using dir = project({
         "tsconfig.json": JSON.stringify({

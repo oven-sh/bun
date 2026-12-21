@@ -604,14 +604,17 @@ impl<'p, 's> Checker<'p, 's> {
         let outer_errors = self.call_resolution_errors.take();
         let is_re_resolved = std::mem::replace(&mut self.is_call_re_resolved, is_in_progress);
         self.last_call_outcome = CallOutcome::Chosen;
+        let is_outer_callee_any = std::mem::replace(&mut self.is_callee_any, false);
         self.resolutions_with_unused_result += u32::from(is_assigned);
         let cycles = self.cycles;
         let (start, end) = (self.hir(file)[call].pos, self.hir(file)[call].end);
         let outer_call = self.types().enter_call(CallSpan { file, start, end });
         let resolved = self.resolve_signature(file, call);
-        // `resolveUntypedCall`
-        let is_untyped_in_cycle =
-            self.cycles != cycles && resolved.sig.is_none() && resolved.ret == TypeId::ANY;
+        let is_callee_any = std::mem::replace(&mut self.is_callee_any, is_outer_callee_any);
+        let is_any_in_cycle = is_callee_any
+            && self.cycles != cycles
+            && resolved.sig.is_none()
+            && resolved.ret == TypeId::ANY;
         self.resolutions_with_unused_result -= u32::from(is_assigned);
         let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
         self.is_call_re_resolved = is_re_resolved;
@@ -697,7 +700,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.is_in_flow_loop()
         {
             // A task that sees the call resolved also sees these, because one commit publishes them all.
-            if is_untyped_in_cycle
+            if is_any_in_cycle
                 && let ExprKind::Call(c) | ExprKind::New(c) = self.hir(file)[call].kind
             {
                 self.keep_access_of_any(file, self.hir(file)[c].callee, stored);
@@ -1511,6 +1514,7 @@ impl<'p, 's> Checker<'p, 's> {
             let outer = std::mem::replace(&mut self.untyped_call_resolved_again, again);
             let resolved = self.resolve_untyped_call(file, data.args);
             self.untyped_call_resolved_again = outer;
+            self.is_callee_any = true;
             return ResolvedCall {
                 ret: if callee == TypeId::UNRESOLVED {
                     callee

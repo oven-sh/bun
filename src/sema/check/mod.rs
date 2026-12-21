@@ -1606,6 +1606,7 @@ impl<'s> Program<'s> {
             resolved_meanwhile: Vec::new(),
             calls_with_own_instantiation: Vec::new(),
             last_call_outcome: call::CallOutcome::Chosen,
+            is_callee_any: false,
             call_resolution_stack: Vec::new(),
             recursive_call_resolutions: 0,
             resolved_meanwhile_of_class: [0; 256],
@@ -3814,6 +3815,9 @@ pub struct Checker<'p, 's> {
     calls_with_own_instantiation: Vec<(FileId, ExprId)>,
     /// How the last `resolve_call` got the signature it returned.
     last_call_outcome: call::CallOutcome,
+    /// True if `resolve_call_or_new` has just resolved a call whose callee is `any`. A callee of the type `Function` can
+    /// be called without a signature as well, but it's checked like any other.
+    is_callee_any: bool,
     /// `callResolutionStack`. The flag is for a decorator, which is another node than its expression.
     call_resolution_stack: Vec<(FileId, ExprId, bool)>,
     /// How many entries of `call_resolution_stack` have the same call below them (`recursiveResolution`).

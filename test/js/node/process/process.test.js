@@ -1007,6 +1007,136 @@ describe("process.exitCode", () => {
     );
   });
 
+  async function run(source) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+  }
+
+  const onExit = `process.on("exit", code => console.log("exit", code, process.exitCode));`;
+
+  it.concurrent.each([
+    ["undefined", "undefined", 0],
+    ["null", "undefined", 0],
+    ["0", "0", 0],
+    ["-0", "0", 0],
+    [`"3"`, "3", 3],
+    [`" 7 "`, "7", 7],
+    [`"0x10"`, "16", 16],
+    // Node.js gives 256, -1 and -2147483648 to the program. The system gets the same code from both.
+    ["256", "0", 0],
+    ["-1", "255", 255],
+    ["2 ** 31", "0", 0],
+    [`""`, "ERR_INVALID_ARG_TYPE 4", 4],
+    [`"abc"`, "ERR_INVALID_ARG_TYPE 4", 4],
+    ["true", "ERR_INVALID_ARG_TYPE 4", 4],
+    ["{}", "ERR_INVALID_ARG_TYPE 4", 4],
+    ["5n", "ERR_INVALID_ARG_TYPE 4", 4],
+    ["3.5", "ERR_OUT_OF_RANGE 4", 4],
+    ["NaN", "ERR_OUT_OF_RANGE 4", 4],
+    ["Infinity", "ERR_OUT_OF_RANGE 4", 4],
+  ])("set to %s after 4", async (value, read, exitCode) => {
+    const source = `
+      ${onExit}
+      process.exitCode = 4;
+      try { process.exitCode = ${value}; } catch (error) { process.stdout.write(error.code + " "); }
+      console.log(process.exitCode);
+    `;
+    const last = read.split(" ").at(-1);
+    expect(await run(source)).toEqual({ stdout: `${read}\nexit ${exitCode} ${last}`, stderr: "", exitCode });
+  });
+
+  it.concurrent.each(["undefined", "null"])("set to %s in a worker and in a 'beforeExit' listener", async value => {
+    const worker = `
+      const { parentPort } = require("node:worker_threads");
+      process.on("exit", code => parentPort.postMessage(["exit", code, process.exitCode]));
+      process.exitCode = 4;
+      process.exitCode = ${value};
+    `;
+    const source = `
+      ${onExit}
+      process.exitCode = 4;
+      const worker = new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true });
+      worker.on("message", message => console.log("worker", ...message));
+      worker.on("exit", code => console.log("worker", code));
+      process.on("beforeExit", code => { console.log("beforeExit", code); process.exitCode = ${value}; });
+    `;
+    expect(await run(source)).toEqual({
+      stdout: "worker exit 0 undefined\nworker 0\nbeforeExit 4\nexit 0 undefined",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // The process keeps the code that it is exiting with. Node.js exits with 0 after process.exit(5).
+  it.concurrent.each([
+    ["an uncaught error", `throw new Error("uncaught");`, 1, 1],
+    ["a rejection", `Promise.reject(new Error("uncaught"));`, 1, 1],
+    ["process.exitCode = 5", `process.exitCode = 5;`, 5, 5],
+    ["process.exit(5)", `process.exit(5);`, 5, 5],
+  ])("set to undefined in an 'exit' listener after %s", async (_, body, code, exitCode) => {
+    const result = await run(`
+      process.on("exit", code => {
+        process.exitCode = undefined;
+        console.log(code, process.exitCode);
+      });
+      ${body}
+    `);
+    expect({ stdout: result.stdout, exitCode: result.exitCode }).toEqual({ stdout: `${code} undefined`, exitCode });
+  });
+
+  it.concurrent.each(["process.exit();", "process.exit(5);", ""])(
+    "set to undefined in an 'exit' listener behind one that throws: %s",
+    async end => {
+      const { stderr, exitCode } = await run(`
+        process.on("exit", () => { throw new Error("from the listener"); });
+        process.on("exit", () => { process.exitCode = undefined; });
+        ${end}
+      `);
+      expect(stderr).toContain("error: from the listener");
+      expect(exitCode).not.toBe(0);
+    },
+  );
+
+  it.concurrent("set to undefined in a test file doesn't hide a test that failed", async () => {
+    const reset = `test("resets", () => { process.exitCode = 3; process.exitCode = undefined; });`;
+    using dir = tempDir("process-exit-code", {
+      "passes.test.js": reset,
+      "fails.test.js": `test("fails", () => expect(1).toBe(2)); ${reset}`,
+    });
+    const exitCodes = ["passes", "fails"].map(async name => {
+      const cmd = [bunExe(), "test", `./${name}.test.js`];
+      await using proc = Bun.spawn({ cmd, env: bunEnv, cwd: String(dir), stdout: "ignore", stderr: "ignore" });
+      return await proc.exited;
+    });
+    expect(await Promise.all(exitCodes)).toEqual([0, 1]);
+  });
+
+  it.concurrent("an error after process.exitCode = undefined still exits with 1", async () => {
+    const { exitCode } = await run(`process.exitCode = 4; process.exitCode = undefined; throw new Error("uncaught");`);
+    expect(exitCode).toBe(1);
+  });
+
+  const reset = "process.exitCode = 4; process.exitCode = undefined;";
+  describe.each(["", reset])("a throwing 'exit' listener exits with 1: %s", before => {
+    const ends = ["process.exit();", "process.exit(0);", "setTimeout(() => process.exit(), 1);", ""];
+    it.concurrent.each(ends)("%s", async end => {
+      const { stderr, exitCode } = await run(`
+        process.on("exit", () => { throw new Error("from the listener"); });
+        process.on("exit", () => {});
+        ${before}
+        ${end}
+      `);
+      expect(stderr).toContain("error: from the listener");
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  it.concurrent("process.exit() without an argument keeps process.exitCode", async () => {
+    const source = `${onExit} process.exitCode = 4; process.exit();`;
+    expect(await run(source)).toEqual({ stdout: "exit 4 4", stderr: "", exitCode: 4 });
+  });
+
   it("works with implicit process.exit", () => {
     const { exitCode, stdout } = spawnSync({
       cmd: [bunExe(), join(import.meta.dir, "process-exitCode-with-exit.js"), "42"],

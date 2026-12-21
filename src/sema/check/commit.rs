@@ -839,6 +839,7 @@ struct Contender {
 /// task and asks no other thread for anything (`Checker::wait_for_evaluations`). So it gets to the end of a statement or of
 /// its file, and removes there what it has entered, whether it commits, has been discarded, or has met an error or a limit.
 /// The waiting task holds no lock and evaluates nothing inside a `OnceLock`. A call of `Checker::infer_ahead` is like a statement.
+/// Only an evaluation that has ended outlives `check_file` (`Checker::stop_waiting_before_commit`), and a wait for it is limited.
 #[derive(Default)]
 struct Evaluations {
     shards: [OwnCacheLine<EvaluationShard>; 32],
@@ -1921,6 +1922,15 @@ impl Checker<'_, '_> {
     pub fn wait_for_evaluations(&mut self, waits: bool) {
         self.end_evaluations();
         self.awaits_evaluations = waits;
+    }
+
+    /// Like `wait_for_evaluations(false)`, but other tasks keep waiting for `commit_after_file`, which publishes the result.
+    pub fn stop_waiting_before_commit(&mut self) {
+        debug_assert!(self.evaluations.iter().all(|it| it.has_ended));
+        if self.task.was_discarded() {
+            self.end_evaluations();
+        }
+        self.awaits_evaluations = false;
     }
 
     /// Infers and commits the type of a top-level declaration that a check in progress is likely to ask for. To other tasks this is

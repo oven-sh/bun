@@ -47,8 +47,11 @@ const callers = Object.fromEntries(
 );
 
 // Without it, 16 threads took 30 times the processor time of one. With it they take twice as much.
-test("16 threads work out the type of a function that 16 files call about as often as one", async () => {
-  const files = { "costly.ts": costly, ...callers };
+test.each([
+  ["", {}],
+  [", beside an unchecked file", { "unchecked.ts": "// @ts-nocheck\nexport {};\n" }],
+])("16 threads work out the type of a function that 16 files call about as often as one%s", async (_, others) => {
+  const files = { "costly.ts": costly, ...callers, ...others };
   const one = await check(files, 1);
   expect({ errors: one.errors, exitCode: one.exitCode }).toEqual({
     errors: Object.keys(callers).map(file =>

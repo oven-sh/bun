@@ -6750,7 +6750,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let mut checked = checker.check_file(file);
                 note_time(file, check_began);
                 drop(step);
-                checker.wait_for_evaluations(false);
+                match questions.is_none() && request.after_file.is_none() {
+                    true => checker.stop_waiting_before_commit(),
+                    false => checker.wait_for_evaluations(false),
+                }
                 if passes_over_depth_limit && questions.is_none() {
                     loop {
                         match checker.compute_refused_instantiations() {

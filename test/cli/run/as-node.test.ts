@@ -218,6 +218,8 @@ describe("node --check", () => {
     "await.cjs": `var a;\nawait 1;\n`,
     "jsx.js": `var a;\nvar b = <div />;\n`,
     "typed-wrong.ts": `const x: number = 1;\nconst y: = 2;\n`,
+    "export-of-nothing.mjs": `var a;\nexport { b };\n`,
+    "import-and-return.js": `import "./ran.js";\nvar a;\nreturn a;\n`,
     "package.json": `{ "scripts": { "syntax": "node --check ran.js" } }`,
   };
 
@@ -286,6 +288,9 @@ describe("node --check", () => {
     [["--check", "jsx.js"], "jsx.js:2"],
     [["--check", "page.html"], "page.html:1"],
     [["--check", "typed-wrong.ts"], "typed-wrong.ts:2"],
+    [["--check", "export-of-nothing.mjs"], "export-of-nothing.mjs:2"],
+    // Neither CommonJS nor a module. Node.js v26.3.0 passes it in a check, and rejects it in a run.
+    [["--check", "import-and-return.js"], "import-and-return.js:1"],
     [["--import", "./settles-late.mjs", "--check", "unclosed.js"], "unclosed.js:1"],
     [["--import", "./prepare-throws.mjs", "--check", "regex.js"], "regex.js:2"],
     [["--check", "utf16-wrong.mjs"], "utf16-wrong.mjs:2"],

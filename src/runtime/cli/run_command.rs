@@ -2920,7 +2920,8 @@ impl RunCommand {
         ctx.args.disable_default_env_files = true;
 
         if ctx.runtime_options.node_syntax_check {
-            return Self::exec_node_syntax_check(ctx);
+            Self::exec_node_syntax_check(ctx);
+            return Ok(());
         }
 
         // `node --interactive [-e code]`: same gate as AutoCommand — a script
@@ -2974,7 +2975,7 @@ impl RunCommand {
     /// `node --check [file]`: the first argument is the file, and the standard input is read if there is none, or `-`.
     #[cold]
     #[inline(never)]
-    fn exec_node_syntax_check(ctx: &mut ContextData) -> crate::Result<()> {
+    fn exec_node_syntax_check(ctx: &mut ContextData) {
         // The check is what is loaded. An option that `--check` is no conflict with can name a text to run
         // (`-e` in `BUN_OPTIONS`, `--port` as `node`, `--cron-title`): it is not run, and it is not what is checked.
         ctx.runtime_options.eval.script = b"";
@@ -3006,7 +3007,6 @@ impl RunCommand {
         if let Err(err) = Self::boot_main(ctx, main) {
             Self::exec_as_if_node_boot_failed(ctx, &basename, err);
         }
-        Ok(())
     }
 
     #[cold]

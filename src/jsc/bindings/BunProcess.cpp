@@ -202,6 +202,7 @@ JSC_DECLARE_HOST_FUNCTION(Process_functionCwd);
 
 extern "C" uint8_t Bun__getExitCode(void*);
 extern "C" void Bun__setExitCode(void*, uint8_t);
+extern "C" size_t Bun__getUnhandledErrorCount(void*);
 extern "C" void Bun__closeChildIPC(JSGlobalObject*);
 
 extern "C" bool Bun__GlobalObject__connectedIPC(JSGlobalObject*);
@@ -377,6 +378,8 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
     if (process->m_isExiting)
         return;
     process->m_isExiting = true;
+    process->m_exitCodeBeforeListeners = exitCode;
+    process->m_errorsBeforeListeners = Bun__getUnhandledErrorCount(bunVM(globalObject));
     auto& emitter = process->wrapped();
     auto& vm = JSC::getVM(globalObject);
 
@@ -941,6 +944,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionExit, (JSC::JSGlobalObject * globalObje
         RETURN_IF_EXCEPTION(throwScope, {});
     }
 
+    process->m_hasCalledExit = true;
     Process__dispatchOnExit(zigGlobal, Bun__getExitCode(bunVM(zigGlobal)));
     RETURN_IF_EXCEPTION(throwScope, {});
 
@@ -2603,9 +2607,12 @@ bool setProcessExitCodeInner(JSC::JSGlobalObject* lexicalGlobalObject, Process* 
 
     if (code.isUndefinedOrNull()) {
         process->m_isExitCodeObservable = false;
-        // In an 'exit' listener, the process keeps the code that it is exiting with.
+        void* bunVM = process->globalObject()->bunVM();
         if (!process->m_isExiting)
-            Bun__setExitCode(process->globalObject()->bunVM(), 0);
+            Bun__setExitCode(bunVM, 0);
+        // After an error in an 'exit' listener, its code stays.
+        else if (Bun__getUnhandledErrorCount(bunVM) == process->m_errorsBeforeListeners)
+            Bun__setExitCode(bunVM, process->m_hasCalledExit ? 0 : process->m_exitCodeBeforeListeners);
     } else {
         if (code.isString()) {
             auto codeString = code.getString(lexicalGlobalObject);

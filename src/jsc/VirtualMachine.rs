@@ -820,6 +820,11 @@ impl ExitHandler {
         vm.exit_handler.exit_code.set(code);
     }
 
+    #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn Bun__getUnhandledErrorCount(vm: &VirtualMachine) -> usize {
+        vm.unhandled_error_counter.get()
+    }
+
     pub(crate) fn dispatch_on_exit(vm: &VirtualMachine) {
         let exit_code = vm.exit_handler.exit_code.get();
         // `process.on('exit')` handlers are user script (see `on_exit`).

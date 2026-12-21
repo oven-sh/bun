@@ -107,6 +107,11 @@ public:
     // function-local static would be shared across worker threads, so a
     // worker's exit would suppress the main thread's 'exit' event.
     bool m_isExiting = false;
+    // By process.exit(). What an 'exit' listener leaves in process.exitCode is the code then, and 0 if it resets it.
+    bool m_hasCalledExit = false;
+    // Otherwise it exits with this code if a listener resets process.exitCode, like Node.js.
+    uint8_t m_exitCodeBeforeListeners = 0;
+    size_t m_errorsBeforeListeners = 0;
     // DEP0111/DEP0119 latches. Node's deprecate() closures live in each
     // Environment's own JS, so every worker warns once itself.
     bool m_warnedProcessBinding = false;

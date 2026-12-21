@@ -1068,12 +1068,13 @@ describe("process.exitCode", () => {
     });
   });
 
-  // The process keeps the code that it is exiting with. Node.js exits with 0 after process.exit(5).
+  // Where the program ends by itself, it keeps the code that it is exiting with.
   it.concurrent.each([
     ["an uncaught error", `throw new Error("uncaught");`, 1, 1],
     ["a rejection", `Promise.reject(new Error("uncaught"));`, 1, 1],
     ["process.exitCode = 5", `process.exitCode = 5;`, 5, 5],
-    ["process.exit(5)", `process.exit(5);`, 5, 5],
+    ["process.exit(5)", `process.exit(5);`, 5, 0],
+    ["process.exitCode = 5 and process.exit()", `process.exitCode = 5; process.exit();`, 5, 0],
   ])("set to undefined in an 'exit' listener after %s", async (_, body, code, exitCode) => {
     const result = await run(`
       process.on("exit", code => {
@@ -1083,6 +1084,19 @@ describe("process.exitCode", () => {
       ${body}
     `);
     expect({ stdout: result.stdout, exitCode: result.exitCode }).toEqual({ stdout: `${code} undefined`, exitCode });
+  });
+
+  it.concurrent.each([
+    ["", 0],
+    ["process.exitCode = 5;", 5],
+    ["process.exit(5);", 0],
+  ])("set to undefined in an 'exit' listener behind one that sets 4: %s", async (end, exitCode) => {
+    const result = await run(`
+      process.on("exit", () => { process.exitCode = 4; });
+      process.on("exit", () => { process.exitCode = undefined; });
+      ${end}
+    `);
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode });
   });
 
   it.concurrent.each(["process.exit();", "process.exit(5);", ""])(

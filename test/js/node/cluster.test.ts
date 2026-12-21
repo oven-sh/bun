@@ -2992,3 +2992,66 @@ test.skipIf(isWindows)("an http server on port 0 keeps its port when bun --hot r
     exitCode: 0,
   });
 });
+
+test.concurrent.each(["http", "https"])(
+  "a %s server in a worker keeps the AsyncLocalStorage store of listen()",
+  async name => {
+    using dir = tempDir(`cluster-${name}-async-local-storage`, {
+      "main.mjs": `
+      import { AsyncLocalStorage } from "node:async_hooks";
+      import cluster from "node:cluster";
+      import { createServer, request } from "node:${name}";
+
+      if (cluster.isPrimary) {
+        cluster.fork().on("message", message => {
+          console.log(JSON.stringify(message));
+          process.exit();
+        });
+      } else {
+        const storage = new AsyncLocalStorage();
+        const stores = {};
+        const note = event => (stores[event] = storage.getStore() ?? "none");
+        const listen = (port, host) => {
+          const { promise, resolve } = Promise.withResolvers();
+          const server = createServer(${name === "https" ? JSON.stringify(tlsCerts) : "{}"}, (_, response) => {
+            note("request to port " + port);
+            response.end();
+          });
+          const done = event => {
+            note(event + " of port " + port + (host ? " of a foreign address" : ""));
+            resolve();
+          };
+          server.on("error", () => done("error")).on("close", () => done("close"));
+          storage.run("store", () =>
+            server.listen(port, host, () => {
+              note("listening on port " + port);
+              const options = { port: server.address().port, agent: false, rejectUnauthorized: false };
+              storage.exit(() => request(options, response => response.resume().on("end", () => server.close())).end());
+            }),
+          );
+          return promise;
+        };
+        await listen(0);
+        await listen(0, "203.0.113.7");
+        process.send(stores);
+      }
+    `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      "listening on port 0": "store",
+      "request to port 0": "store",
+      "close of port 0": "store",
+      "error of port 0 of a foreign address": "store",
+    });
+    expect(exitCode).toBe(0);
+  },
+);

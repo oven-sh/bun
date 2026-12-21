@@ -180,6 +180,294 @@ describe("Bun.Transpiler replMode", () => {
     });
   });
 
+  // A lowering declares temporaries beside the statement it rewrites and imports its helpers, and
+  // the parser prints the same names for every input. They must stay in the wrapper of their input.
+  describe.each(["transformSync", "transform"] as const)("temporaries of a lowering (%s)", method => {
+    // A lowered input imports its helpers from "bun:wrap".
+    const evalOptions = { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
+    // A field decorator: the field starts at its initial value plus `amount`.
+    // A decorated field reads the temporaries of its class when an instance is made.
+    const add = (amount: number) => () => (initial: number) => initial + amount;
+    const legacy = { tsconfig: { compilerOptions: { experimentalDecorators: true } } };
+
+    function replTranspiler(options: Bun.TranspilerOptions = {}) {
+      const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true, ...options });
+      return async (line: string) => await transpiler[method](line);
+    }
+
+    /** The names that the inputs added to `context`, read from inside it. */
+    function addedNames(context: vm.Context, globals: Record<string, unknown> = {}): string[] {
+      return (vm.runInContext("Object.keys(globalThis)", context) as string[])
+        .filter(name => !Object.hasOwn(globals, name))
+        .sort();
+    }
+
+    /** Evaluates the lines in one context. */
+    async function runSession(
+      lines: string[],
+      { options, globals = {} }: { options?: Bun.TranspilerOptions; globals?: Record<string, unknown> } = {},
+    ) {
+      const transform = replTranspiler(options);
+      const context = vm.createContext({ ...globals });
+      const results: any[] = [];
+      for (const line of lines) {
+        const result = await vm.runInContext(await transform(line), context, evalOptions);
+        results.push(result?.value ?? result);
+      }
+      return { results, added: addedNames(context, globals) };
+    }
+
+    test("a lowered class keeps working after later inputs", async () => {
+      const { results, added } = await runSession(
+        [
+          "class P { @add(100) v = 1 }",
+          "class Q { @add(200) v = 2 }",
+          "[new P().v, new Q().v]",
+          "function tagged(value) { return class extends value { tag = value.name } }",
+          "@tagged class R {}",
+          "@tagged class S {}",
+          "[new R().tag, new S().tag]",
+          // An `accessor` field with a computed key has a temporary too.
+          "class E { accessor [k] = 3 }",
+          "new E().key",
+        ],
+        { globals: { add, k: "key" } },
+      );
+      expect({ fieldDecorators: results[2], classDecorators: results[6], accessor: results[8], added }).toEqual({
+        fieldDecorators: [101, 202],
+        classDecorators: ["R", "S"],
+        accessor: 3,
+        added: ["E", "P", "Q", "R", "S", "tagged"],
+      });
+    });
+
+    test("a class with a legacy decorator keeps its own temporaries after a later one", async () => {
+      const { results, added } = await runSession(
+        [
+          // The key of a decorated field is read through a temporary.
+          "class A { @dec [k1] = 1 }",
+          "class B { @dec [k2] = 2 }",
+          "[Object.keys(new A()), Object.keys(new B())]",
+          // So is the initializer of a field, when the constructor has a parameter that it names.
+          "var x = 1; class C { @dec y = 'c' + x; constructor(x) {} }",
+          "class D { @dec y = 'd' + x; constructor(x) {} }",
+          "[new C(0).y, new D(0).y]",
+        ],
+        { options: legacy, globals: { dec: () => {}, k1: "a", k2: "b" } },
+      );
+      expect({ keys: results[2], initializers: results[5], added }).toEqual({
+        keys: [["a"], ["b"]],
+        initializers: ["c1", "d1"],
+        added: ["A", "B", "C", "D", "x"],
+      });
+    });
+
+    // Each input declares `K<n>`, a class expression with a decorated field,
+    // and the other names listed.
+    test.each([
+      ["in a declaration", [], (n: number) => `var K${n} = class { @add(${n}00) x = ${n} }`],
+      // The temporaries of these three are registered in the scope of the enum (#38761).
+      [
+        "in an enum initializer in a block",
+        [],
+        (n: number) => `var K${n}; { enum E { A = (K${n} = class { @add(${n}00) x = ${n} }, 0) } }`,
+      ],
+      [
+        "in an enum initializer in a namespace",
+        ["N"],
+        (n: number) =>
+          `var K${n}; namespace N${n} { export enum E { A = (K${n} = class { @add(${n}00) x = ${n} }, 0) } }`,
+      ],
+      [
+        "in an enum initializer in a function",
+        ["h"],
+        (n: number) =>
+          `var K${n}; function h${n}() { enum E { A = (K${n} = class { @add(${n}00) x = ${n} }, 0) } }; h${n}()`,
+      ],
+    ] as [string, string[], (n: number) => string][])(
+      "a lowered class expression %s keeps working after a later input",
+      async (_, names, input) => {
+        const { results, added } = await runSession([input(1), input(2), "[new K1().x, new K2().x]"], {
+          globals: { add },
+        });
+        expect({ values: results[2], added }).toEqual({
+          values: [101, 202],
+          added: ["K", ...names].flatMap(name => [name + 1, name + 2]).sort(),
+        });
+      },
+    );
+
+    test("one output evaluated twice makes two classes", async () => {
+      const transform = replTranspiler();
+      const context = vm.createContext({ add, made: [] });
+      const code = await transform("class K { @add(made.length * 100) x = 1 }; made.push(K); made.map(K => new K().x)");
+      const first = await vm.runInContext(code, context, evalOptions);
+      const second = await vm.runInContext(code, context, evalOptions);
+      expect([first.value, second.value]).toEqual([[1], [1, 101]]);
+    });
+
+    test("inputs that overlap dispose their own resources", async () => {
+      const transform = replTranspiler();
+      const log: string[] = [];
+      const holding = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const globals = { log, holding, release };
+      const context = vm.createContext({ ...globals });
+      const resource = (name: string) => `{ async [Symbol.asyncDispose]() { log.push("dispose ${name}") } }`;
+
+      const first = vm.runInContext(
+        await transform(
+          `await using a = ${resource("a")}; holding.resolve(); await release.promise; log.push("first done")`,
+        ),
+        context,
+        evalOptions,
+      );
+      // The first input holds `a` and waits. The second one runs to its end.
+      await holding.promise;
+      await vm.runInContext(
+        await transform(`await using b = ${resource("b")}; log.push("second done")`),
+        context,
+        evalOptions,
+      );
+      release.resolve();
+      await first;
+
+      expect(log).toEqual(["second done", "dispose b", "first done", "dispose a"]);
+      // Neither the stack of a lowered `using` nor a helper is global.
+      expect(addedNames(context, globals)).toEqual([]);
+    });
+
+    test.each([
+      [
+        "TC39",
+        {},
+        // The first input has evaluated the decorators of `u` and waits for those of `v`.
+        "class P { @add(1000) u = 0; @add(await gate.promise) v = 1 }",
+        "class Q { @add(2000) u = 0; @add(200) v = 2 }",
+        "[new P().u, new P().v, new Q().u, new Q().v]",
+        [1000, 101, 2000, 202],
+      ],
+      [
+        "legacy",
+        legacy,
+        // The first input has evaluated the key of its method and waits for the decorator.
+        "class P { @told(await gate.promise) [key('p')]() {} }",
+        "class Q { @told(200) [key('q')]() {} }",
+        "told.calls",
+        ["200 Q.q", "100 P.p"],
+      ],
+    ] as [string, Bun.TranspilerOptions, string, string, string, unknown][])(
+      "inputs that overlap keep their own %s decorators",
+      async (_, options, first, second, read, expected) => {
+        const transform = replTranspiler(options);
+        const gate = Promise.withResolvers<number>();
+        // A legacy method decorator: records the member that it is given.
+        const told = Object.assign(
+          (tag: number) => (target: any, name: string) =>
+            void told.calls.push(`${tag} ${target.constructor.name}.${name}`),
+          { calls: [] as string[] },
+        );
+        const context = vm.createContext({ add, told, key: (name: string) => name, gate });
+        const run = async (line: string) => (await vm.runInContext(await transform(line), context, evalOptions)).value;
+
+        const suspended = vm.runInContext(await transform(first), context, evalOptions);
+        // The second input runs to its end.
+        await run(second);
+        gate.resolve(100);
+        await suspended;
+        expect(await run(read)).toEqual(expected);
+      },
+    );
+
+    test("a `using` that is not lowered stays in the wrapper", async () => {
+      const transform = replTranspiler({ target: "bun" });
+      const log: string[] = [];
+      const globals = { log };
+      const context = vm.createContext({ ...globals });
+      const code = await transform(
+        "using r = { v: 1, [Symbol.dispose]() { log.push('dispose') } }; log.push('body'); r.v",
+      );
+      expect(code).toContain("using r =");
+      const result = await vm.runInContext(code, context, evalOptions);
+      expect({ value: result.value, log, added: addedNames(context, globals) }).toEqual({
+        value: 1,
+        log: ["body", "dispose"],
+        added: [],
+      });
+    });
+
+    test("a temporary stays in the wrapper when the input declares a variable of its name", async () => {
+      // The temporaries of a class are the variables that its wrapper declares with no value.
+      const output = await replTranspiler()("class P { @add(100) v = 1 }");
+      const temporaries = Array.from(output.matchAll(/^  var (_[\w$]+);$/gm), match => match[1]);
+      expect(temporaries.length).toBeGreaterThan(0);
+      // A variable and a temporary of one name print as one name, in a module too, so the value
+      // of the variable is not checked.
+      const declared = `var ${temporaries.join(", ")}; `;
+      const { results } = await runSession(
+        [declared + "class P { @add(100) v = 1 }", declared + "class Q { @add(200) v = 2 }", "[new P().v, new Q().v]"],
+        { globals: { add } },
+      );
+      expect(results[2]).toEqual([101, 202]);
+    });
+
+    test("the module of a named import stays in the wrapper", async () => {
+      const { results, added } = await runSession([
+        "var import_path = 'mine'; import { join } from 'path'; import_path",
+        "import { sep } from 'path'; [typeof join, typeof sep, import_path]",
+      ]);
+      expect({ first: results[0], second: results[1], added }).toEqual({
+        first: "mine",
+        second: ["function", "string", "mine"],
+        added: ["import_path", "join", "sep"],
+      });
+    });
+
+    test("every name the input declares persists beside a lowered class", async () => {
+      const { results, added } = await runSession(
+        [
+          `class Lowered { @add(100) x = 1 }
+           var v = 2; let l = 3; const c = 4;
+           var { a, b: [, d, ...rest], ...others } = { a: 5, b: [0, 6, 7], e: 8 };
+           var twice = 0; var twice = 19;
+           function fn() { return 9 }
+           async function afn() {}
+           function* gen() {}
+           class Cls { static v = 10 }
+           abstract class Abs { static v = 11 }
+           import def, { join, sep as separator } from "node:path";
+           import * as ns from "node:path";
+           import both, * as star from "node:path";
+           import req = require("node:path");
+           enum En { A = 12 }
+           const enum ConstEn { A = 13 }
+           namespace Ns { export const v = 14 }
+           for (var i = 0; i < 15; i++);
+           var merged; function merged() { return 16 }`,
+          `[new Lowered().x, v, l, c, a, d, rest, others, fn(), typeof afn, typeof gen, Cls.v, Abs.v,
+            def === ns.default, join === def.join, separator === def.sep, req === def, both === star.default,
+            En.A, En[12], ConstEn.A, Ns.v, i, merged(), twice]`,
+          // A pattern that declares no name still reports its value.
+          "var [] = [1, 2]",
+          "var {} = { a: 1 }",
+        ],
+        { globals: { add, require } },
+      );
+      expect(results.slice(2)).toEqual([[1, 2], { a: 1 }]);
+      expect(results[1]).toEqual([
+        ...[101, 2, 3, 4, 5, 6, [7], { e: 8 }, 9, "function", "function", 10, 11],
+        ...[true, true, true, true, true],
+        ...[12, "A", 13, 14, 15, 16, 19],
+      ]);
+      expect(added).toEqual(
+        [
+          ...["Lowered", "v", "l", "c", "a", "d", "rest", "others", "twice", "fn", "afn", "gen", "Cls", "Abs"],
+          ...["def", "join", "separator", "ns", "both", "star", "req", "En", "ConstEn", "Ns", "i", "merged"],
+        ].sort(),
+      );
+    });
+  });
+
   describe("object literal detection", () => {
     const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
 
@@ -430,6 +718,14 @@ describe("Bun.Transpiler replMode", () => {
     const context = vm.createContext();
     vm.runInContext(transpiler.transformSync(`switch (1) { case 1: function f() {} eval(""); } f = 5`), context);
     expect(context.f).toBe(5);
+  });
+
+  test("a variable beside a function and eval in a switch persists when minified", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js", replMode: true, minify: true });
+    const context = vm.createContext();
+    const input = `switch (1) { case 1: function f() {} eval(""); } if (1) { var f = 5 } f`;
+    const result = vm.runInContext(transpiler.transformSync(input), context);
+    expect({ value: result.value, f: context.f }).toEqual({ value: 5, f: 5 });
   });
 
   describe("import statements", () => {

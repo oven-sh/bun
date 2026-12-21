@@ -3,7 +3,7 @@
 //! This module provides transformations for REPL mode:
 //! - Wraps the last expression in { value: expr } for result capture
 //! - Wraps code with await in async IIFE with variable hoisting
-//! - Hoists declarations for variable persistence across REPL lines
+//! - Hoists the declarations the input wrote for variable persistence across REPL lines
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
@@ -195,38 +195,33 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         let block_functions = core::mem::take(&mut self.block_functions_of_repl);
         let mut functions_first = BumpVec::<Stmt>::new_in(bump);
 
-        // Process each statement - hoist all declarations for REPL persistence
+        // Process each statement - hoist the declarations the input wrote for REPL persistence
         for stmt in all_stmts.iter() {
             match stmt.data {
                 StmtData::SLocal(local) => {
-                    // Hoist all declarations as var so they become context properties
+                    // Hoist the declarations the input wrote as var so they become context properties
                     // In sloppy mode, var at top level becomes a property of the global/context object
                     // This is essential for REPL variable persistence across vm.runInContext calls
                     let kind = S::Kind::KVar;
 
-                    // Extract individual identifiers from binding patterns for hoisting
                     let mut hoisted_decl_list = BumpVec::<G::Decl>::new_in(bump);
                     for decl in local.decls.slice() {
+                        if local.kind.is_using() || !self.repl_binding_persists(decl.binding) {
+                            inner_stmts.push(self.repl_wrapper_local(
+                                local.kind,
+                                decl.binding,
+                                decl.value,
+                                stmt.loc,
+                            ));
+                            continue;
+                        }
+
+                        // Extract individual identifiers from binding patterns for hoisting
                         self.repl_extract_identifiers_from_binding(
                             decl.binding,
                             &mut hoisted_decl_list,
                         );
-                    }
 
-                    if !hoisted_decl_list.is_empty() {
-                        let decls = G::DeclList::from_bump_vec(hoisted_decl_list);
-                        hoisted_stmts.push(self.s(
-                            S::Local {
-                                kind,
-                                decls,
-                                ..Default::default()
-                            },
-                            stmt.loc,
-                        ));
-                    }
-
-                    // Create assignment expressions for the inner statements
-                    for decl in local.decls.slice() {
                         if let Some(value) = decl.value {
                             // Create assignment expression: binding = value
                             let assign_expr =
@@ -240,6 +235,18 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                             ));
                         }
                     }
+
+                    if !hoisted_decl_list.is_empty() {
+                        let decls = G::DeclList::from_bump_vec(hoisted_decl_list);
+                        hoisted_stmts.push(self.s(
+                            S::Local {
+                                kind,
+                                decls,
+                                ..Default::default()
+                            },
+                            stmt.loc,
+                        ));
+                    }
                 }
                 StmtData::SFunction(mut func) => {
                     // For function declarations:
@@ -247,6 +254,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     // Inner: this.funcName = funcName; function funcName() {}
                     if let Some(name_loc) = func.func.name {
                         let name_ref = name_loc.ref_;
+                        debug_assert!(self.repl_persists(name_ref));
                         hoisted_stmts.push(self.s(
                             S::Local {
                                 kind: S::Kind::KVar,
@@ -339,6 +347,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     // Inner: ClassName = class ClassName {}
                     if let Some(name_loc) = class.class.class_name {
                         let name_ref = name_loc.ref_;
+                        debug_assert!(self.repl_persists(name_ref));
                         hoisted_stmts.push(self.s(
                             S::Local {
                                 kind: S::Kind::KVar,
@@ -420,6 +429,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
                     if !import_data.star_name_loc.is_empty() {
                         // import * as X from 'mod' -> var X = await import('mod')
+                        debug_assert!(self.repl_persists(import_data.namespace_ref));
                         hoisted_stmts.push(self.s(
                             S::Local {
                                 kind: S::Kind::KVar,
@@ -459,10 +469,39 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                             },
                             stmt.loc,
                         ));
+                        if let Some(default_name) = import_data.default_name {
+                            // import X, * as Y from 'mod' -> var X = Y.default
+                            debug_assert!(self.repl_persists(default_name.ref_));
+                            hoisted_stmts.push(self.s(
+                                S::Local {
+                                    kind: S::Kind::KVar,
+                                    decls: repl_one_decl(
+                                        bump,
+                                        Binding::alloc(
+                                            bump,
+                                            B::Identifier {
+                                                r#ref: default_name.ref_,
+                                            },
+                                            default_name.loc,
+                                        ),
+                                    ),
+                                    ..Default::default()
+                                },
+                                stmt.loc,
+                            ));
+                            let namespace =
+                                Expr::init_identifier(import_data.namespace_ref, stmt.loc);
+                            inner_stmts.push(self.repl_assign_default(
+                                default_name,
+                                namespace,
+                                stmt.loc,
+                            ));
+                        }
                     } else if let Some(default_name) = import_data.default_name {
                         // import X from 'mod' -> var X = (await import('mod')).default
                         // import X, { a } from 'mod' -> var __ns = await import('mod'); var X = __ns.default; var a = __ns.a;
                         let default_ref = default_name.ref_;
+                        debug_assert!(self.repl_persists(default_ref));
                         hoisted_stmts.push(self.s(
                             S::Local {
                                 kind: S::Kind::KVar,
@@ -491,42 +530,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                                 bump,
                                 stmt.loc,
                             );
-                            let ns_ref_expr = self.new_expr(
-                                E::Identifier {
-                                    ref_: import_data.namespace_ref,
-                                    ..Default::default()
-                                },
-                                stmt.loc,
-                            );
-                            let dot_default = self.new_expr(
-                                E::Dot {
-                                    target: ns_ref_expr,
-                                    name: b"default".into(),
-                                    name_loc: stmt.loc,
-                                    ..Default::default()
-                                },
-                                stmt.loc,
-                            );
-                            let left = self.new_expr(
-                                E::Identifier {
-                                    ref_: default_ref,
-                                    ..Default::default()
-                                },
-                                default_name.loc,
-                            );
-                            let assign = self.new_expr(
-                                E::Binary {
-                                    op: js_ast::OpCode::BinAssign,
-                                    left,
-                                    right: dot_default,
-                                },
-                                stmt.loc,
-                            );
-                            inner_stmts.push(self.s(
-                                S::SExpr {
-                                    value: assign,
-                                    ..Default::default()
-                                },
+                            let namespace =
+                                Expr::init_identifier(import_data.namespace_ref, stmt.loc);
+                            inner_stmts.push(self.repl_assign_default(
+                                default_name,
+                                namespace,
                                 stmt.loc,
                             ));
                         } else if phase == bun_ast::ImportPhase::Source {
@@ -554,35 +562,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                                 stmt.loc,
                             ));
                         } else {
-                            let dot_default = self.new_expr(
-                                E::Dot {
-                                    target: await_expr,
-                                    name: b"default".into(),
-                                    name_loc: stmt.loc,
-                                    ..Default::default()
-                                },
-                                stmt.loc,
-                            );
-                            let left = self.new_expr(
-                                E::Identifier {
-                                    ref_: default_ref,
-                                    ..Default::default()
-                                },
-                                default_name.loc,
-                            );
-                            let assign = self.new_expr(
-                                E::Binary {
-                                    op: js_ast::OpCode::BinAssign,
-                                    left,
-                                    right: dot_default,
-                                },
-                                stmt.loc,
-                            );
-                            inner_stmts.push(self.s(
-                                S::SExpr {
-                                    value: assign,
-                                    ..Default::default()
-                                },
+                            inner_stmts.push(self.repl_assign_default(
+                                default_name,
+                                await_expr,
                                 stmt.loc,
                             ));
                         }
@@ -697,61 +679,22 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         bump: &'bump Bump,
         loc: bun_ast::Loc,
     ) {
-        // Store the module in the namespace ref: var __ns = await import('mod')
-        hoisted_stmts.push(self.s(
-            S::Local {
-                kind: S::Kind::KVar,
-                decls: repl_one_decl(
-                    bump,
-                    Binding::alloc(
-                        bump,
-                        B::Identifier {
-                            r#ref: import_data.namespace_ref,
-                        },
-                        loc,
-                    ),
-                ),
-                ..Default::default()
-            },
-            loc,
-        ));
-        let left = self.new_expr(
-            E::Identifier {
-                ref_: import_data.namespace_ref,
-                ..Default::default()
+        // var __mod = await import('mod'), under a name that the input cannot have declared
+        let namespace_ref = import_data.namespace_ref;
+        let namespace_name = self.temp_var_name(self.load_name_from_ref(namespace_ref));
+        self.symbols[namespace_ref.inner_index() as usize].original_name = namespace_name;
+        let namespace = Binding::alloc(
+            bump,
+            B::Identifier {
+                r#ref: namespace_ref,
             },
             loc,
         );
-        let ns_assign = self.new_expr(
-            E::Binary {
-                op: js_ast::OpCode::BinAssign,
-                left,
-                right: await_expr,
-            },
-            loc,
-        );
-        inner_stmts.push(self.s(
-            S::SExpr {
-                value: ns_assign,
-                ..Default::default()
-            },
-            loc,
-        ));
+        inner_stmts.push(self.repl_wrapper_local(S::Kind::KVar, namespace, Some(await_expr), loc));
 
-        // For each named import: var name; name = __ns.originalName;
+        // For each named import: var name; name = __mod.originalName;
         for item in import_items.iter() {
             let item_ref = item.name.ref_;
-            hoisted_stmts.push(self.s(
-                S::Local {
-                    kind: S::Kind::KVar,
-                    decls: repl_one_decl(
-                        bump,
-                        Binding::alloc(bump, B::Identifier { r#ref: item_ref }, item.name.loc),
-                    ),
-                    ..Default::default()
-                },
-                loc,
-            ));
             let ns_ref_expr = self.new_expr(
                 E::Identifier {
                     ref_: import_data.namespace_ref,
@@ -770,6 +713,25 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 },
                 loc,
             );
+            let binding = Binding::alloc(bump, B::Identifier { r#ref: item_ref }, item.name.loc);
+            if !self.repl_persists(item_ref) {
+                // A helper that the parser imported
+                inner_stmts.push(self.repl_wrapper_local(
+                    S::Kind::KVar,
+                    binding,
+                    Some(prop_access),
+                    loc,
+                ));
+                continue;
+            }
+            hoisted_stmts.push(self.s(
+                S::Local {
+                    kind: S::Kind::KVar,
+                    decls: repl_one_decl(bump, binding),
+                    ..Default::default()
+                },
+                loc,
+            ));
             let left = self.new_expr(
                 E::Identifier {
                     ref_: item_ref,
@@ -792,6 +754,85 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 },
                 loc,
             ));
+        }
+    }
+
+    /// `name = module.default`
+    fn repl_assign_default(
+        &mut self,
+        name: js_ast::LocRef,
+        module: Expr,
+        loc: bun_ast::Loc,
+    ) -> Stmt {
+        let default = self.new_expr(
+            E::Dot {
+                target: module,
+                name: b"default".into(),
+                name_loc: loc,
+                ..Default::default()
+            },
+            loc,
+        );
+        let assign = self.new_expr(
+            E::Binary {
+                op: js_ast::OpCode::BinAssign,
+                left: Expr::init_identifier(name.ref_, name.loc),
+                right: default,
+            },
+            loc,
+        );
+        self.s(
+            S::SExpr {
+                value: assign,
+                ..Default::default()
+            },
+            loc,
+        )
+    }
+
+    /// A declaration that stays inside the wrapper.
+    fn repl_wrapper_local(
+        &mut self,
+        kind: S::Kind,
+        binding: Binding,
+        value: Option<Expr>,
+        loc: bun_ast::Loc,
+    ) -> Stmt {
+        self.s(
+            S::Local {
+                kind,
+                decls: G::DeclList::init_one(G::Decl { binding, value }),
+                ..Default::default()
+            },
+            loc,
+        )
+    }
+
+    /// Whether the input declared `ref_` at its top level: the module scope's member for its name.
+    fn repl_persists(&self, ref_: Ref) -> bool {
+        // Declarations of one name are merged, and the member can be either of them.
+        let follow = |ref_: Ref| follow_symbols(self.symbols.as_slice(), ref_);
+        let ref_ = follow(ref_);
+        let name = self.symbols[ref_.inner_index() as usize].original_name;
+        self.module_scope()
+            .members
+            .get(name)
+            .is_some_and(|member| follow(member.ref_) == ref_)
+    }
+
+    /// Whether every name that `binding` declares persists.
+    fn repl_binding_persists(&self, binding: Binding) -> bool {
+        match binding.data {
+            B::B::BIdentifier(ident) => self.repl_persists(ident.r#ref),
+            B::B::BArray(arr) => arr
+                .items()
+                .iter()
+                .all(|item| self.repl_binding_persists(item.binding)),
+            B::B::BObject(obj) => obj
+                .properties()
+                .iter()
+                .all(|prop| self.repl_binding_persists(prop.value)),
+            B::B::BMissing(_) => true,
         }
     }
 

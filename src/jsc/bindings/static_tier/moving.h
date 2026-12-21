@@ -281,6 +281,23 @@ static void each_malloc_block(auto visit) {
   mi_free(dump), mi_free((P)own);
 }
 
+// Of a string of the engine. Only one value is listed for all blocks of a size, so such a constant would hide the others, or count with them.
+static UNSANITIZED bool is_hash_or_text(P block, u64 at, u64 size) {
+  if (at < 16) return false;
+  struct { u32 references, length; u64 characters; } own = { 0, UNTYPED(u32, block + 4), UNTYPED(u64, block + 8) }, owner;
+  // A WTF::StringImpl that is followed by its characters.
+  if (own.characters == (u64)block + 20) return at < 20ul + own.length;
+  // The buffer of a WTF::CString has its length there.
+  if (u64 end = 16; own.characters < size - 16) {
+    while (end < size && isASCIIPrintable(block[end])) end++;
+    return at < end && end == 16 + own.characters && !block[end];
+  }
+  // A symbol or a substring, whose characters are among those of its owner. In any other block, that address may not be readable.
+  if (at != 16 || size < 32 || block[16] % 4u != WTF::StringImpl::BufferSubstring) return false;
+  iovec to = { &owner, sizeof owner }, from = { (P)UNTYPED(u64, block + 24), sizeof owner };
+  return process_vm_readv(getpid(), &to, 1, &from, 1, 0) == sizeof owner && own.length <= owner.length && own.characters - owner.characters < 2ul * owner.length;
+}
+
 // For BUN_STATIC_STALE: where there still is an address in a cell that has left. See "Stress" in DEVELOPING.md.
 static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
   static const char* path = getenv("BUN_STATIC_STALE");
@@ -296,12 +313,15 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
       for (auto* random : { &BRIDGE.realm->vm().random(), &BRIDGE.realm->vm().heapRandom() }) if ((u64)(block + at - (P)random) < sizeof *random) return true;
     // Nothing writes or reads the end of a block of weak handles, which has what was there before.
     if (the_bridge && BRIDGE.realm && size == JSC::WeakBlock::blockSize && at >= size - size % sizeof(JSC::WeakImpl) && &((JSC::WeakBlock*)block)->heap() == &BRIDGE.realm->vm().heap) return true;
-    // The hash of a WTF::StringImpl, between the address of its characters and those.
-    if (at == 16 && UNTYPED(u64, block + 8) == (u64)block + 20) return true;
+    if (is_hash_or_text(block, at, size)) return true;
     // A packed pointer has six bytes, at any offset.
     u8 is_resident;
-    for (u64 start = at - std::min<u64>(at, 4), p = 0; start <= at + 1 && start + 6 <= size; start++)
-      if (p = (u64)UNTYPED(u16, block + start + 4) << 32 | UNTYPED(u32, block + start); p >> 40 && !mincore((P)(p & -getpagesize()), 1, &is_resident)) return true;
+    for (u64 start = at - std::min<u64>(at, 4); start <= at + 2 && start + 6 <= size; start++) {
+      u64 p = (u64)UNTYPED(u16, block + start + 4) << 32 | UNTYPED(u32, block + start);
+      // In the table of atoms, one may follow an empty slot, which has what was there before. Unless it points near the table, it may be the top of a tagged value.
+      if (start == at + 2 && std::abs((i64)(p - (u64)block)) >> 32) break;
+      if (p >> 40 && !mincore((P)(p & -getpagesize()), 1, &is_resident)) return true;
+    }
     return false;
   };
   auto search = [&](const char* where, u64 kind, P from, u64 size, R except = 0) UNSANITIZED {

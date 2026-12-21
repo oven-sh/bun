@@ -200,7 +200,9 @@ Loading a module that the build didn't include throws `MODULE_NOT_FOUND`, or `ER
 bun compile ./app.ts './extra/*.ts' ./node_modules/pg/lib/index.js
 ```
 
-Bun interprets the code that it loads from disk. That code can't use the files inside the executable: what it imports is loaded from disk too, as a copy of its own, so it has to be there. An import that leads to a file inside the executable fails. With `--compile-in-place`, that includes every file that you compiled. If the code has to import one of those, pass it as another entry point instead.
+Bun interprets the code that it loads from disk. That code can't use the files inside the executable: what it imports is loaded from disk too, as a copy of its own, so it has to be there. An import that leads to a file inside the executable fails. If the code has to import one of those, pass it as another entry point instead.
+
+With `--compile-in-place`, a compiled file keeps its path, so code from disk gets no copy of it. If you build with `--external <package>` or pass the compiled file as another entry point, the code shares the file with your program. Otherwise, the import fails. An export that the build removed because nothing used it can be missing.
 
 Bun looks for external packages from the working directory.
 

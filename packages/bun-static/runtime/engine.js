@@ -426,8 +426,9 @@ function bridge(roots, units, open) {
   /** Returns the weight at which to do this again. */
   function relieve(hasHeapGrown) {
     const [pagesBefore, before] = [request(Op.SWEEP), weight()];
-    // Looking takes a full collection of the static heap.
-    if (open && hasRealms && pauses <= 0 && !hasHeapGrown && before < 2048 * pagesBefore) return 4096 * pagesBefore;
+    // Looking takes a full collection of the static heap. The limit is 0 if the program has asked for one.
+    const canWait = !hasHeapGrown && fullLimit > 0;
+    if (open && hasRealms && pauses <= 0 && canWait && before < 2048 * pagesBefore) return 4096 * pagesBefore;
     const looks = open && hasRealms && pauses-- <= 0;
     if (looks) (request(Op.TRACE, true), collect(false));
     else if (!open || !hasRealms) collect(hasHeapGrown);

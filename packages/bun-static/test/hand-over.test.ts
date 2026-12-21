@@ -226,6 +226,28 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     });
   });
 
+  test("Bun.gc(true) frees contexts of node:vm, however large the static heap is", async () => {
+    using directory = tempDir("bun-static-contexts", {
+      "main.mjs": `
+        import vm from "node:vm";
+        globalThis.kept = Array.from({ length: 100_000 * process.argv.length }, (_, n) => ({ n }));
+        let left = 20;
+        globalThis.registry = new FinalizationRegistry(() => left--);
+        function add() {
+          const context = vm.createContext({});
+          vm.runInContext("globalThis.f = () => 1", context);
+          registry.register(context);
+        }
+        for (let n = 0; n < 20; n++) add();
+        for (let n = 0; n < 10; n++) (Bun.gc(true), await new Promise(setImmediate));
+        console.log(left);`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without=inference"]);
+    // The engine keeps the last one, and a word on a stack may keep another.
+    expect(+(await run([output])).lines[0]).toBeLessThan(5);
+  });
+
   test("a context of code from disk lasts through the program's callbacks", async () => {
     using directory = tempDir("bun-static-turns", {
       "agent.cjs": `module.exports = new (require("node:async_hooks").AsyncLocalStorage)();`,

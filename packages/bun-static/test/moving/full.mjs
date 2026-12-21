@@ -231,6 +231,17 @@ const cases = {
     ballast.fill(null);
     assert.equal((await fs.promises.readFile("large")).length, bytes.length);
   },
+  async "forms without room"() {
+    const field = '--z\r\nContent-Disposition: form-data; name="a"\r\n\r\n' + "a".repeat(MB / 2) + "\r\n";
+    const formOf = (body, type) => new Response(body, { headers: { "content-type": type } }).formData();
+    const body = new Blob([...Array(192).fill(Buffer.from(field)), "--z--\r\n"]);
+    for (const type of ["multipart/form-data; boundary=z", "application/x-www-form-urlencoded"]) {
+      leave(128);
+      await assert.rejects(formOf(body, type), RangeError);
+      ballast.fill(null).length = 0;
+      assert.equal([...(await formOf(body, type))].length, type[0] === "m" ? 192 : 1);
+    }
+  },
   async "a body without end"() {
     leave(128);
     for (const coding of ["identity", "gzip"]) {

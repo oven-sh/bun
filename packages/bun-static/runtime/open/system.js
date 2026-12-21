@@ -913,6 +913,7 @@ const SYSTEM = {
   },
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
+  needRoom: bytes => needRoom(numberOnly(bytes)),
   /** Calls back in a turn of its own, as finished input does. */
   /** As "soon", but before the immediates that are waiting. */
   post: f => ((hasPosted = true), SYSTEM.soon(f)),

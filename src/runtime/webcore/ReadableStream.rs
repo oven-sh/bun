@@ -107,8 +107,9 @@ pub(crate) struct Origin {
     pub(crate) files: Option<SourceFiles>,
     /// Whether JavaScript carries the chunks on the way.
     pub(crate) is_pumped: bool,
-    /// Whether it can at any time: the handlers of an `HTMLRewriter` can, and a file in a `Blob` may have changed.
-    pub(crate) can_fail: bool,
+    /// For each stream on the way that can fail at any time, whether it has: the handlers of an `HTMLRewriter` can, and a file in a
+    /// `Blob` may have changed.
+    pub(crate) failures: Vec<Rc<Cell<bool>>>,
 }
 
 /// What is read from disk for a stream.
@@ -227,7 +228,14 @@ impl Origin {
                 self.files = Some(SourceFiles::One(reader.ref_guard()));
                 return None;
             }
-            Source::Bytes(bytes) => bytes.producer.get(),
+            Source::Bytes(bytes) => self.go_back_in_bytes(bytes),
+            Source::JavaScript => {
+                // One that has failed has no native source any more.
+                if !ReadableStream__storedError(stream.value).is_empty() {
+                    self.failures.push(Rc::new(Cell::new(true)));
+                }
+                SourceHandle::None
+            }
             _ => SourceHandle::None,
         };
         loop {
@@ -238,12 +246,10 @@ impl Origin {
                 }
                 SourceHandle::Parts(parts) => {
                     self.files = parts.ref_guard().map(SourceFiles::Several);
-                    self.can_fail = true;
                     return None;
                 }
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::ByteStream(bytes) => self.go_back_in_bytes(&bytes),
                 SourceHandle::HTMLRewriter(pipe) => {
-                    self.can_fail = true;
                     removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
                 }
                 SourceHandle::JSController(controller) => {
@@ -257,6 +263,20 @@ impl Origin {
             true => None,
             false => ReadableStream::from_js_direct(before),
         }
+    }
+
+    fn go_back_in_bytes(&mut self, bytes: &NewSource<ByteStream>) -> SourceHandle {
+        let producer = bytes.producer.get();
+        // One that has failed has no producer any more.
+        if bytes.has_failed()
+            || matches!(
+                producer,
+                SourceHandle::HTMLRewriter(_) | SourceHandle::Parts(_)
+            )
+        {
+            self.failures.push(bytes.watch_for_failure());
+        }
+        producer
     }
 }
 

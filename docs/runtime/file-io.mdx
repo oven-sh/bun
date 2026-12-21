@@ -169,7 +169,7 @@ const rewriter = new HTMLRewriter().on("img", {
 await Bun.write("index.html", rewriter.transform(new Response(Bun.file("index.html"))));
 ```
 
-`Bun.write()` reads the whole page before it opens the file. A stream of your own, for example from `pipeThrough()`, must not read the file that you write to, because opening the file empties it. Read the whole file first, with `await file.bytes()` or `await file.text()`.
+The file keeps its content until `Bun.write()` has read all of it, also if you pass a `clone()`, or a stream from `tee()` or `pipeThrough()`. `Bun.write()` can't see what a stream of your own reads, for example an async generator. If it reads the file that you write to, the file is emptied first, and `Bun.write()` returns `0`. Read the file before that, with `await file.bytes()` or `await file.text()`.
 
 `Bun.write()` to a slice of a file, as from `file.slice(0, 1024)`, replaces the whole file.
 

@@ -1103,12 +1103,12 @@ impl BlobExt for Blob {
         }
 
         let file = &file.pathlike;
-        let can_lose = reads_the_destination || origin.can_fail;
+        let can_lose = reads_the_destination || !origin.failures.is_empty();
         let sink_options = streams::FileSinkOptions {
             old_content: match is_path {
                 false => OldContent::Keep,
                 true if can_lose && has_content_to_lose(file) => OldContent::ReplaceLater(Hold {
-                    can_fail: origin.can_fail,
+                    failures: origin.failures,
                     files: origin.files.filter(|_| reads_the_destination),
                 }),
                 true => OldContent::Replace,

@@ -2014,4 +2014,75 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     expect(readFileSync(join(String(dir), "page.html"), "utf8") === pageOf(8)).toBe(true);
     expect(exitCode).toBe(0);
   });
+
+  // A page of two chunks is read while the clone is made, so the rewriter has failed before anybody writes.
+  describe.each(["at the end", "in the last tag"])("keeps a page whose rewriter fails %s, behind", where => {
+    const fail = () => {
+      throw new Error("failed");
+    };
+    const rewriter = () =>
+      where === "at the end" ? longer().onDocument({ end: fail }) : longer().on("b", { element: fail });
+    const ways: Record<string, (response: Response) => Response | ReadableStream> = {
+      "clone()": response => response.clone(),
+      "a clone, the original": response => {
+        response.clone();
+        return response;
+      },
+      "the clone of a clone": response => response.clone().clone(),
+      "tee()[0]": response => response.body!.tee()[0],
+      "tee()[1]": response => response.body!.tee()[1],
+      "pipeThrough()": response => response.body!.pipeThrough(new TransformStream()),
+      "the clone, piped": response => response.clone().body!.pipeThrough(new TransformStream()),
+      "textStream()": response => response.textStream(),
+    };
+    it.each(Object.entries(ways))("%s", async (_, way) => {
+      using dir = tempDir("stream-onto-its-file", {});
+      const path = join(String(dir), "page.html");
+      const actual: Record<string, string> = {};
+      for (const size of [1, 64, 255, 256, 257, 293, 511, 512, 513, 1024, 2930]) {
+        const page = pageOf(size) + "<b>the end</b>";
+        // The error is under way for some microtasks before the stream has it.
+        for (const microtasks of [0, 1, 2, 3, 8]) {
+          writeFileSync(path, page);
+          const source = way(rewriter().transform(new Response(Bun.file(path))));
+          for (let i = 0; i < microtasks; i++) await null;
+          const message = await Bun.write(path, source).then(
+            () => "written",
+            error => error.message,
+          );
+          const isKept = readFileSync(path, "utf8") === page;
+          actual[`${size} KB, ${microtasks} microtasks`] = `${message}, ${isKept ? "as it was" : "changed"}`;
+        }
+      }
+      expect(actual).toEqual(Object.fromEntries(Object.keys(actual).map(name => [name, "failed, as it was"])));
+    });
+  });
+
+  it.each([0, 1, 10])("writes a stream that ends although the one before it has failed, after %d ms", async ms => {
+    using dir = tempDir("stream-onto-its-file", {});
+    const path = join(String(dir), "page.html");
+    const page = pageOf(300);
+    writeFileSync(path, page);
+    const { body } = longer()
+      .onDocument({
+        end() {
+          throw new Error("failed");
+        },
+      })
+      .transform(new Response(Bun.file(path)));
+    const { readable, writable } = new TransformStream();
+    const source = body!.pipeThrough({ readable, writable }, { preventAbort: true });
+    const ended = (async () => {
+      while (writable.locked) await Bun.sleep(1);
+      const writer = writable.getWriter();
+      await writer.write(new TextEncoder().encode("failed"));
+      await writer.close();
+    })();
+    if (ms) await Bun.sleep(ms);
+    await Bun.write(path, source);
+    await ended;
+    const written = readFileSync(path, "utf8");
+    expect(written.endsWith("failed")).toBe(true);
+    expect(toLonger(page).startsWith(written.slice(0, -"failed".length))).toBe(true);
+  });
 });

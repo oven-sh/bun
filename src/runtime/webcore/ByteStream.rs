@@ -1,4 +1,5 @@
 use core::cell::Cell;
+use std::rc::Rc;
 
 use bun_alloc::AllocError;
 use bun_collections::VecExt;
@@ -29,6 +30,9 @@ pub struct ByteStream {
     pub(crate) pending: streams::Pending,
     /// The producer's error, stored by [`Self::append`] until a reader takes it.
     pending_error: Cell<Option<streams::StreamError>>,
+    has_failed: Cell<bool>,
+    /// Set together with `has_failed`.
+    failure_watch: JsCell<Option<Rc<Cell<bool>>>>,
     pub(crate) done: Cell<bool>,
     pub(crate) pending_value: StrongOptional,
     pub(crate) high_water_mark: blob::SizeType,
@@ -53,6 +57,8 @@ impl Default for ByteStream {
             has_received_last_chunk: Cell::new(false),
             pending: streams::Pending::default(),
             pending_error: Cell::new(None),
+            has_failed: Cell::new(false),
+            failure_watch: JsCell::new(None),
             done: Cell::new(false),
             pending_value: StrongOptional::empty(),
             high_water_mark: 0,
@@ -611,6 +617,12 @@ impl ByteStream {
             !self.has_received_last_chunk.get() || matches!(stream, streams::Result::Err(_))
         );
         self.has_received_last_chunk.set(stream.is_done());
+        if matches!(stream, streams::Result::Err(_)) {
+            self.has_failed.set(true);
+            if let Some(watch) = self.failure_watch.get() {
+                watch.set(true);
+            }
+        }
 
         // Snapshot `sink`: write/end may re-enter ByteStream.
         let sink = self.sink.get();
@@ -934,6 +946,18 @@ impl ByteStream {
             self.signal_drained();
         }
         drained
+    }
+
+    /// Whether the producer has failed. The error may still be on its way to the reader, behind chunks or in a pull.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.has_failed.get()
+    }
+
+    /// For somebody who reads what is made from this stream: becomes `true` when the producer fails.
+    pub(crate) fn watch_for_failure(&self) -> Rc<Cell<bool>> {
+        self.failure_watch.with_mut(|watch| {
+            Rc::clone(watch.get_or_insert_with(|| Rc::new(Cell::new(self.has_failed.get()))))
+        })
     }
 
     /// The producer failed before anything attached and [`Self::append`] stored its error.

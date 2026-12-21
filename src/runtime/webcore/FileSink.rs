@@ -1,6 +1,7 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, Ordering};
+use std::rc::Rc;
 
 use bun_io::{
     self, IoEvent, Owner, PollTag, StreamingWriter, WriteHandler, WriteResult, WriteStatus,
@@ -85,8 +86,8 @@ pub(crate) struct FileSink {
 /// Why a file keeps its old content for now.
 #[derive(Clone)]
 pub(crate) struct Hold {
-    /// Whether the source can, as the handlers of an `HTMLRewriter`.
-    pub(crate) can_fail: bool,
+    /// As in `Origin`.
+    pub(crate) failures: Vec<Rc<Cell<bool>>>,
     /// Set if the old content is read for the source.
     pub(crate) files: Option<SourceFiles>,
 }
@@ -103,12 +104,16 @@ impl Held {
     const MAX_LENGTH: usize = 1024 * 1024;
 
     fn is_over(&mut self) -> bool {
+        if self.hold.failures.iter().any(|failure| failure.get()) {
+            // The error comes behind the chunks.
+            return false;
+        }
         let files = &mut self.hold.files;
         if files.as_ref().is_some_and(|files| !files.is_through()) {
             return false;
         }
         *files = None;
-        !self.hold.can_fail || self.bytes.len() > Self::MAX_LENGTH
+        self.hold.failures.is_empty() || self.bytes.len() > Self::MAX_LENGTH
     }
 }
 

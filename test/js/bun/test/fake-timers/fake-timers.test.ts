@@ -6,8 +6,10 @@ import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { spawnSync as childProcessSpawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { mkdirSync, symlinkSync } from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
+import { dirname, join } from "node:path";
 import { performance as perfHooksPerformance, PerformanceObserver } from "node:perf_hooks";
 import nodeTimers, { setTimeout as nodeSetTimeout } from "node:timers";
 import { setTimeout as nodeSetTimeoutPromise } from "node:timers/promises";
@@ -2223,6 +2225,33 @@ describe.concurrent("Date in the code of a DOM package reads the clock of the te
       });
     },
   );
+
+  // https://github.com/oven-sh/bun/issues/51491
+  // The real packages take longer to load in a debug build than a test may take.
+  describe.skipIf(isDebug).each(["jsdom", "happy-dom"])("the real %s", name => {
+    test.each([[[]], [["--isolate"]], [["--parallel=2"]]])(
+      "keeps a cookie until the mocked time passes %j",
+      async flags => {
+        const file = `
+        import { expect, test, vi } from "bun:test";
+        test("cookie", () => {
+          vi.useFakeTimers();
+          vi.setSystemTime(1000);
+          document.cookie = "a=1; expires=" + new Date(Date.now() + 86_400_000).toUTCString();
+          expect(document.cookie).toBe("a=1");
+          vi.setSystemTime(1000 + 2 * 86_400_000);
+          expect(document.cookie).toBe("");
+        });
+      `;
+        using dir = tempDir("fake-timers-real-dom-package", { "1.test.js": file, "2.test.js": file });
+        mkdirSync(join(String(dir), "node_modules"));
+        const target = dirname(Bun.resolveSync(`${name}/package.json`, import.meta.dir));
+        symlinkSync(target, join(String(dir), "node_modules", name), "junction");
+        const { stderr, exitCode } = await run(["test", `--environment=${name}`, ...flags], String(dir));
+        expect({ summary: summary(stderr), exitCode }, stderr).toEqual({ summary: ["2 pass", "0 fail"], exitCode: 0 });
+      },
+    );
+  });
 });
 
 describe("a global with a getter", () => {

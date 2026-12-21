@@ -2477,6 +2477,34 @@ describe("bundler", () => {
         expect(await answer!).toBe("other.js");
       });
 
+      test("a queued call finds a request of its importer that starts while it waits", async () => {
+        const [loading, called, asked] = [0, 1, 2].map(() => Promise.withResolvers<void>());
+        let answer: Promise<string>;
+        const setup = (build: Bun.PluginBuilder, resolveDir: string) => {
+          const importer = path.join(resolveDir, "client.js");
+          answer = loading.promise.then(async () =>
+            path.basename((await build.resolve("pkg", { kind, importer, resolveDir })).path),
+          );
+          // At the call, only the server has requests. The one for "slow.js" outlasts it.
+          const slowStarted = Promise.withResolvers<void>();
+          build.onLoad({ filter: /slow\.js$/ }, async () => void (slowStarted.resolve(), await answer));
+          build.onLoad({ filter: /api\.js$/ }, () => slowStarted.promise);
+          build.onLoad({ filter: /routes\.js$/ }, () => (loading.resolve(), called.promise));
+          build.onResolve({ filter: /^pkg$/ }, () => (called.resolve(), asked.promise));
+          build.onResolve({ filter: /^alias$/ }, async () => (asked.resolve(), await answer, { external: true }));
+        };
+        const app = {
+          "entry.js": `import "./slow.js"; import "./api.js"`,
+          "slow.js": ``,
+          "api.js": `import "./routes.js"`,
+          "routes.js": `import page from "./index.html"; console.log(page)`,
+          "index.html": `<script src="./client.js"></script>`,
+          "client.js": `import "alias"`,
+        };
+        await build({ ...files, ...app }, setup, { target: "bun" });
+        expect(await answer!).toBe("browser.js");
+      });
+
       test("runs the callbacks of a namespace in the order they were added", async () => {
         const order: number[] = [];
         await build({ "entry.js": "" }, build => {

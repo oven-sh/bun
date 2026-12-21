@@ -1,7 +1,7 @@
 // The order of text in the locales and with the options that the prelude does not have, as in JavaScriptCore's IntlCollator.cpp.
 // Spelled: \bCollator\b|\blocaleCompare\b
 
-const { localeFor, matchOf, optionsFrom } = require("./intl");
+const { localeFor, matchOf, optionsFrom, withRecent } = require("./intl");
 
 // intlCompare goes by the places in these lists.
 const OPTIONS = {
@@ -22,20 +22,16 @@ function prepare(locales, given) {
   const options = locale && optionsFrom(given, OPTIONS);
   // Those of a tag that ICU does not have do not count.
   if (!options || (tag !== locales && !matchOf(tag, true))) return;
-  options.caseFirst ??= caseFirst;
-  options.numeric ??= numeric && numeric !== "-kn-false";
+  if (caseFirst) options.caseFirst ??= caseFirst;
+  if (numeric) options.numeric ??= numeric !== "-kn-false";
   const placeOf = key => Math.max(OPTIONS[key].indexOf(options[key]), 0);
   const id = options.usage === "search" ? `${locale}-u-co-search` : locale;
   const places = `${placeOf("sensitivity")}${placeOf("caseFirst")}${placeOf("numeric")}${placeOf("ignorePunctuation")}`;
   return { locale, options, id, places };
 }
-let lastTag, lastState;
-function stateOfTag(tag) {
-  if (tag !== lastTag) [lastState, lastTag] = [prepare(tag), tag];
-  return lastState;
-}
+const stateFor = withRecent(prepare);
 function localeCompare(a, b, locales, given) {
-  const state = typeof locales === "string" && given === undefined ? stateOfTag(locales) : prepare(locales, given);
+  const state = stateFor(locales, given);
   return state && $sys.intlCompare(state.id, state.places, a, b);
 }
 function newCollator(locales, given) {

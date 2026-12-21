@@ -1,5 +1,6 @@
 import { Console } from "node:console";
 import { EventEmitter } from "node:events";
+import { readFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
@@ -117,3 +118,4 @@ for (const line of [
       attempt(() => log(util.parseArgs(config))),
     );
   }
+log(await readFile().catch(error => [`${error}`, error.code]));

@@ -65,15 +65,35 @@ function optionsFrom(given, table) {
   }
   return options;
 }
-/** "complete" gets what "start" returns, unless that was the same lately: toLocaleString() is called again and again. */
-function withRecent(start, complete) {
-  const recent = new Map();
-  return (locales, given) => {
-    const state = start(locales, given);
-    if (!state) return;
-    const key = given === undefined ? state.locale : state.locale + JSON.stringify(state.options);
-    if (recent.size > 16) recent.clear();
-    return recent.get(key) ?? recent.set(key, complete(state)).get(key);
+/** Without the members that are objects. */
+function flatCopyOf(x) {
+  if (!$isObject(x)) return x;
+  const copy = Array.isArray(x) ? [] : {};
+  for (const key of Object.keys(x)) {
+    const value = $prelude.ownValue(x, key);
+    if (!$isObject(value)) copy[key] = value;
+  }
+  return copy;
+}
+const isCopyOf = (copy, x) => copy === x || ($isObject(x) && $prelude.compareData(copy, x) > 0);
+const MAX_RECENT = 16;
+/** Keeps what the function has returned lately, since toLocaleString() is called with the same options again and again. */
+function withRecent(prepare) {
+  const recent = [];
+  let [count, misses] = [0, 0];
+  return (locales, given, kind) => {
+    // While the arguments are always new, it seldom looks.
+    if (++misses > 4 * MAX_RECENT && misses % MAX_RECENT) return prepare(locales, given, kind);
+    for (let n = 0; n < recent.length; n++) {
+      const known = recent[n];
+      if (known.kind === kind && isCopyOf(known.locales, locales) && isCopyOf(known.given, given))
+        return ((misses = 0), known.state);
+    }
+    const state = prepare(locales, given, kind);
+    if (!state || ($prelude.isPolluted() && ($isObject(locales) || $isObject(given)))) return state;
+    const known = { locales: flatCopyOf(locales), given: flatCopyOf(given), kind, state };
+    if (isCopyOf(known.locales, locales) && isCopyOf(known.given, given)) recent[count++ % MAX_RECENT] = known;
+    return state;
   };
 }
 
@@ -90,7 +110,8 @@ function intlClass(name, prepare, members) {
   const { [name]: C } = {
     [name]: function (...args) {
       if (!new.target) return isFormat ? inHeir(this, new C(...args)) : $leaveToEngine(key);
-      const state = prepare(args[0], args[1]);
+      const [locales, options] = args;
+      const state = prepare(locales, options);
       const real = state ? undefined : Reflect.construct($inEngine(key), args);
       states.set(this, real ? { __proto__: null, real } : { ...state });
       $prelude.crossesAs(this, () => real ?? makeReal(state));
@@ -99,12 +120,13 @@ function intlClass(name, prepare, members) {
   const isHeir = o => isPrototypeOf.call(C.prototype, o);
   const inHeir = (o, value) => (isHeir(o) ? Object.defineProperty(o, LEGACY, { value }) : value);
   const makeReal = state =>
-    new ($inEngine(key))(state.locale, state.zone ? { timeZone: state.zone, ...state.options } : state.options);
+    new ($inEngine(key))(
+      Object.hasOwn(state, "tag") ? state.tag : state.locale,
+      state.zone ? { timeZone: state.zone, ...state.options } : state.options,
+    );
   let enginePrototype;
-  function use(o, member, isGetter, args) {
+  function inEngine(o, member, isGetter, args) {
     const state = states.get(o);
-    const found = state?.locale && Object.hasOwn(members, member) ? members[member](state, ...args) : undefined;
-    if (found !== undefined) return found ?? undefined;
     const real = state ? (state.real ??= makeReal(state)) : o;
     // JavaScriptCore keeps the calendar that it has looked up for these, and formats ranges with it.
     if (state?.wasResolved) (real.resolvedOptions(), (state.wasResolved = false));
@@ -112,13 +134,19 @@ function intlClass(name, prepare, members) {
     return isGetter ? value : Reflect.apply(value, real, args);
   }
   for (const [member, isGetter, length] of $data.intlMembers[name]) {
+    const ours = Object.hasOwn(members, member) && members[member];
     const acceptsHeir = isFormat && (member === "format" || member === "resolvedOptions");
     const { [member]: f } = {
       [member](...args) {
         const o = acceptsHeir && !states.has(this) && isHeir(this) ? (this[LEGACY] ?? this) : this;
-        const state = isGetter && member === "format" && states.get(o);
-        if (!state) return use(o, member, isGetter, args);
-        return (state.format ??= state.locale ? x => use(o, member, false, [x]) : use(o, member, true, args));
+        const state = states.get(o);
+        if (state && isGetter && member === "format")
+          return (state.format ??= state.locale
+            ? x => ours(state, x) ?? inEngine(o, member, false, [x])
+            : inEngine(o, member, true, args));
+        const [a, b] = args;
+        const found = ours && state?.locale ? ours(state, a, b) : undefined;
+        return found === undefined ? inEngine(o, member, isGetter, args) : (found ?? undefined);
       },
     };
     Object.defineProperty(member === "constructor" ? C : f, "length", { value: length });
@@ -143,6 +171,18 @@ function stateFor(locales, given, table) {
   const options = locale && optionsFrom(given, table);
   return options && { locale, options };
 }
+const NUMBERING_SYSTEMS = $data.numberingSystems;
+/** The same for a class that has digits. "system" is what the options or the tag ask for, and "tag" is the locale with that. */
+function stateWithDigits(locales, given, table) {
+  const [start, system, more] = typeof locales === "string" && hasExtension(locales) ? locales.split("-u-nu-") : [];
+  const hasSystem = more === undefined && NUMBERING_SYSTEMS.includes(system) && !hasExtension(start);
+  const isInTag = hasSystem && $sys.icuCanonicalLocale(start) && matchOf(start);
+  const state = stateFor(isInTag ? start : locales, given, table);
+  if (!state) return;
+  state.system = state.options.numberingSystem ?? (isInTag ? system : undefined);
+  state.tag = isInTag && state.system === system ? `${state.locale}-u-nu-${system}` : state.locale;
+  return state;
+}
 
 // Dates
 
@@ -164,7 +204,7 @@ const REPEATS = [undefined, ...COUNTS, "short", "long", "narrow"];
 // prettier-ignore
 const DATE_OPTIONS = {
   weekday: WIDTHS, era: WIDTHS, year: COUNTS, month: REPEATS, day: COUNTS, hour: COUNTS, minute: COUNTS, second: COUNTS, fractionalSecondDigits: [1, 2, 3],
-  dayPeriod: WIDTHS, calendar: ["gregory"], numberingSystem: ["latn"],
+  dayPeriod: WIDTHS, calendar: ["gregory"], numberingSystem: NUMBERING_SYSTEMS,
   timeZoneName: Object.keys(ZONE_NAMES), hourCycle: Object.keys(CYCLES), hour12: [true, false], dateStyle: STYLES, timeStyle: STYLES,
   timeZone: x => typeof x === "string" && !/^[+-]/.test(x),
 };
@@ -174,12 +214,17 @@ const PARTS = { 0: "era", 1: "year", 2: "month", 3: "day", 4: "hour", 5: "hour",
   16: "hour", 17: "timeZoneName", 19: "weekday", 24: "timeZoneName", 25: "weekday", 26: "month", 31: "timeZoneName", 35: "dayPeriod", 36: "dayPeriod" };
 /** "kind" is what is between "toLocale" and "String", or undefined for a DateTimeFormat. */
 function prepareDates(locales, given, kind) {
-  const state = stateFor(locales, given, DATE_OPTIONS);
+  const state = recentDates(locales, given, kind);
+  // The zone of the process may have changed since.
+  if (state && (state.options.timeZone || !$prelude.hasOtherZone())) return state;
+}
+const recentDates = withRecent((locales, given, kind) => {
+  const state = stateWithDigits(locales, given, DATE_OPTIONS);
   if (!state) return;
   const { timeZone, hour12, hourCycle, dateStyle, timeStyle, ...others } = state.options;
   const { calendar, numberingSystem, localeMatcher, formatMatcher, ...fields } = others;
   Object.setPrototypeOf(fields, null);
-  const extension = (calendar ? `-ca-${calendar}` : "") + (numberingSystem ? `-nu-${numberingSystem}` : "");
+  const extension = (calendar ? `-ca-${calendar}` : "") + (state.system ? `-nu-${state.system}` : "");
   state.id = extension ? `${state.locale}-u${extension}` : state.locale;
   state.zone =
     timeZone === undefined
@@ -189,6 +234,9 @@ function prepareDates(locales, given, kind) {
         : $sys.icuZoneNamed(timeZone);
   if (!state.zone && timeZone !== undefined) throw new RangeError(`invalid time zone: ${timeZone}`);
   if (!state.zone) return;
+  // The formats with these options share it.
+  state.shared = { pattern: undefined };
+  state.digits = undefined;
   if (dateStyle || timeStyle) {
     const clashes = Object.keys(fields).length || (kind === "Time" && dateStyle) || (kind === "Date" && timeStyle);
     return clashes ? undefined : state;
@@ -205,16 +253,20 @@ function prepareDates(locales, given, kind) {
     state.skeleton += (name === "hour" ? hour : LETTERS[name]).repeat(REPEATS.indexOf(fields[name]));
   state.skeleton += PERIODS[fields.dayPeriod] ?? "";
   state.skeleton += "S".repeat(fields.fractionalSecondDigits) + (ZONE_NAMES[fields.timeZoneName] ?? "");
+  state.digits = digitsFor(state);
   return state;
-}
+});
 /** The usual American forms. ICU takes a megabyte to set up any pattern. */
-function inDigits({ locale, zone, skeleton = "", options }, time) {
+function digitsFor({ locale, skeleton, options, system = "latn" }) {
+  if (!isEnglish(locale) || system !== "latn" || options.hourCycle === "h11" || options.hourCycle === "h24") return;
   let at = skeleton.startsWith("yMd") ? 3 : 0;
-  const count = letter => (skeleton[at] === letter ? (at++, 1 + count(letter)) : 0);
+  const count = letter => (skeleton.charAt(at) === letter ? (at++, 1 + count(letter)) : 0);
   const [hasDay, of24] = [at, count("H")];
   const [hour, minute, second] = [of24 || count("j") || count("h"), count("m"), count("s")];
-  if (!at || at < skeleton.length || (hour ? !minute : minute || second) || !(time >= 0 && time < 4e12)) return;
-  if ((locale !== "en" && locale !== "en-US") || options.hourCycle === "h11" || options.hourCycle === "h24") return;
+  if (at && at === skeleton.length && (hour ? minute : !minute && !second)) return { hasDay, of24, hour, second };
+}
+function inDigits({ hasDay, of24, hour, second }, zone, time) {
+  if (!(time >= 0 && time < 4e12)) return;
   // The methods of Date may go by newer rules for the zone.
   if (zone !== "UTC" && !((time += $sys.icuZoneAt(zone, time, false)) >= 0)) return;
   const day = hasDay && dayInDigits((time / 864e5) | 0);
@@ -239,11 +291,12 @@ function formatDate(state, date = Date.now(), wantsFields) {
   const time = Math.trunc(date);
   if (!(Math.abs(time) <= 8.64e15))
     throw new RangeError(`date value is not finite in DateTimeFormat format${wantsFields ? "ToParts" : ""}()`);
-  const text = !wantsFields && inDigits(state, time);
-  if (text) return [text];
-  state.pattern ??= patternFor(state);
-  return state.pattern && $sys.icuFormatDate(state.id, state.zone, state.pattern, time);
+  const text = !wantsFields && state.digits && inDigits(state.digits, state.zone, time);
+  if (text) return text;
+  const pattern = patternOf(state);
+  return pattern && $sys.icuFormatDate(state.id, state.zone, pattern, time, !wantsFields);
 }
+const patternOf = state => (state.shared.pattern ??= patternFor(state));
 const withoutQuotes = pattern => pattern.replace(/'[^']*'/g, " ");
 function patternFor({ id, skeleton, options: { dateStyle, timeStyle, hour12, hourCycle } }) {
   let pattern = $sys.icuDatePattern(id, skeleton, STYLES.indexOf(dateStyle), STYLES.indexOf(timeStyle));
@@ -285,7 +338,7 @@ function optionsIn(pattern, hasStyles) {
 }
 $provideLazily("Intl.DateTimeFormat", () =>
   intlClass("DateTimeFormat", prepareDates, {
-    format: (state, date) => formatDate(state, date)?.[0],
+    format: (state, date) => formatDate(state, date),
     formatToParts(state, date) {
       const [text, ...fields] = formatDate(state, date, true) ?? [];
       if (text === undefined) return;
@@ -302,24 +355,24 @@ $provideLazily("Intl.DateTimeFormat", () =>
       state.wasResolved = true;
       const { calendar = isEnglish(locale) ? "gregory" : $sys.intlCalendar(locale), dateStyle, timeStyle } = options;
       const start = {
-        locale,
+        locale: state.tag,
         calendar,
-        numberingSystem: options.numberingSystem ?? numberingSystemOf(locale),
+        numberingSystem: state.system ?? numberingSystemOf(locale),
         timeZone,
       };
       // Programs mostly ask this for the zone and the locale.
       if (skeleton === "yMd" && isEnglish(locale))
         return { ...start, year: "numeric", month: "numeric", day: "numeric" };
-      state.pattern ??= patternFor(state);
+      const pattern = patternOf(state);
       const styles = { ...(dateStyle && { dateStyle }), ...(timeStyle && { timeStyle }) };
-      return state.pattern && { ...start, ...optionsIn(state.pattern, !skeleton), ...styles };
+      return pattern && { ...start, ...optionsIn(pattern, !skeleton), ...styles };
     },
   }),
 );
 function dateInLocale(time, name, locales, options) {
   if (time !== time) return "Invalid Date";
   const state = prepareDates(locales, options, name.slice("toLocale".length, -"String".length));
-  return state && formatDate(state, time)?.[0];
+  return state && formatDate(state, time);
 }
 
 // The rest
@@ -385,6 +438,10 @@ $provideLazily("Intl.Locale", () => {
     hourCycle: absent,
     numberingSystem: absent,
     numeric: () => false,
+    getWeekInfo({ locale }) {
+      const [firstDay, ...weekend] = $sys.intlWeek(locale.replaceAll("-", "_")) ?? [];
+      return firstDay && { firstDay, weekend };
+    },
   });
   return Locale;
 });
@@ -477,7 +534,9 @@ module.exports = {
   numberingSystemOf,
   optionsFrom,
   stateFor,
+  stateWithDigits,
   withRecent,
+  NUMBERING_SYSTEMS,
   PLAIN_TAG,
   WIDTHS,
 };

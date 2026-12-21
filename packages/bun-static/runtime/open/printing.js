@@ -38,6 +38,7 @@ const engineHasGroups = () => __mentions.groups && engineLeads;
 function kindToPrint(o) {
   "use shared";
   if ($is(o, "host")) return "";
+  if (typeof o === "object" && !$is(o, "indexed") && isOrdinaryData(o) && !$c_dyn_has_slots(o)) return kindOf(o);
   if ($hasOwn(o, "$$primitive")) return "Wrapper";
   if ($is(o, "typed") || $hasOwn(o, "$$words") || $hasOwn(o, "$$view")) return "View";
   if (isProxy(o)) return "Proxy";
@@ -47,7 +48,7 @@ function kindToPrint(o) {
   if ($hasOwn(o, "$$pattern")) return "RegExp";
   if ($hasOwn(o, "$$time")) return "Date";
   if ($hasOwn(o, "$$handled")) return "Promise";
-  if ($hasOwn(o, "$$repeats")) return "Timer";
+  if ($hasOwn(o, "$$timerState")) return "Timer";
   return $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied") ? "Native" : kindOf(o);
 }
 function isClass(f) {
@@ -70,6 +71,7 @@ Object.assign(SYSTEM, {
   apply: (f, self, args) => $call(f, self, ...listOnly(args)),
   stringify: JSON.stringify,
   parseJSON: JSON.parse,
+  compareData: (a, b) => compareData(a, b),
   isStoredWide: text => $c_str_is_wide(textOnly(text)),
   /** Negative if it has no such property. */
   flagsOf: (o, key) => $c_dyn_flags(objectOnly(o), key),
@@ -98,7 +100,11 @@ Object.assign(SYSTEM, {
         ? ["DataView", o.$$view.length, o.$$view]
         : [o[Symbol.toStringTag], o.$$words.length / 2],
   restOf: steps => restOf(objectOnly(steps)),
-  factsOfTimer: timer => [timer.$$delay < 0 ? "Immediate" : "Timeout", timer.$$number, timer.$$repeats],
+  factsOfTimer: timer => [
+    timer.$$delay < 0 ? "Immediate" : "Timeout",
+    timer.$$number,
+    timerHas(timer, TimerIs.REPEATING),
+  ],
   /** That of an error which the prelude has thrown for Bun. */
   codeOf: error => ($hasOwn(error, "$$errorCode") ? error.$$errorCode : undefined),
   /** The lines to print, if it has no "stack" yet. */

@@ -105,6 +105,7 @@ for (const name of ["os", "node:os", "absent-package", "@absent/package/file.js"
     }
 for (const meta of [import.meta])
   log(typeof meta.resolve, meta.url === import.meta.url, "env" in meta, meta.hot, Object.keys(meta));
+for (const meta of [import.meta]) log(String(meta), "valueOf" in meta, meta.hasOwnProperty("url"), meta.__proto__);
 
 log(util.parseEnv(`A=1\n# no\nexport B = "é\\n2" # why\nC='$A'\nD=\n7=x\n__proto__=y\nA=3`), util.parseEnv(""));
 const file = `${os.tmpdir()}/variables-${process.pid}`;
@@ -123,6 +124,7 @@ log(util.styleText(["bold", "red"], "a", { validateStream: false }), util.styleT
 await new Promise(resolve => util.callbackify(() => Promise.reject(null))(error => resolve(log(error.code))));
 
 log(["", "a", `<a b="c">'日'&`, 1, null].map(text => Bun.escapeHTML(text)));
+log(Bun.escapeHTML(), Bun.escapeHTML.length);
 const ids = Array.from({ length: 50 }, () => Bun.randomUUIDv7());
 log(ids.every((id, n) => /^\w{8}-\w{4}-7\w{3}-[89ab]\w{3}-\w{12}$/.test(id) && !(id <= ids[n - 1])));
 const pieces = [new Uint16Array([1, 2]).subarray(1), Uint8Array.of(3, 4).buffer];

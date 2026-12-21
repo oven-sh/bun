@@ -1,6 +1,8 @@
 // Intl.NumberFormat, as in JavaScriptCore's IntlNumberFormat.cpp. Undefined leaves a case to the engine, which also has the errors.
 
-const { intlClass, stateFor, WIDTHS } = require("./intl");
+const { intlClass, stateWithDigits, NUMBERING_SYSTEMS, WIDTHS } = require("./intl");
+
+const isLetter = c => (c >= "A" && c <= "Z") || (c >= "a" && c <= "z");
 
 // Each table has the words of ICU's skeletons for the values of an option.
 // prettier-ignore
@@ -29,9 +31,10 @@ const DIGIT_OPTIONS = {
 const isUnit = (units = []) => units.length < 3 && units.every(unit => $data.intlUnits.includes(unit));
 const OPTIONS = {
   ...DIGIT_OPTIONS,
-  numberingSystem: ["latn"],
+  numberingSystem: NUMBERING_SYSTEMS,
   style: ["decimal", "percent", "currency", "unit"],
-  currency: x => typeof x === "string" && /^[A-Za-z]{3}$/.test(x),
+  // A pattern would change RegExp.$1 for the program.
+  currency: x => typeof x === "string" && x.length === 3 && [...x].every(isLetter),
   currencyDisplay: Object.keys(CURRENCY_WIDTHS),
   currencySign: ["standard", "accounting"],
   unit: x => typeof x === "string" && isUnit(x.split("-per-")),
@@ -113,12 +116,20 @@ function prepare(state) {
     sign = sign === "auto" ? "accounting" : `accounting-${sign}`;
   return {
     ...state,
-    id: options.numberingSystem ? `${locale}-u-nu-${options.numberingSystem}` : locale,
+    id: state.system ? `${locale}-u-nu-${state.system}` : locale,
     skeleton: `${words} ${digits.skeleton} sign-${sign} group-${useGrouping === "always" ? "on-aligned" : useGrouping || "off"}`,
     resolved: { ...style, ...digits.counts, useGrouping, ...digits.notation, signDisplay, ...digits.rounding },
   };
 }
-const prepareNumbers = require("./intl").withRecent((locales, given) => stateFor(locales, given, OPTIONS), prepare);
+/** For arguments that withRecent() cannot compare, such as an Intl.Locale. */
+const prepared = new Map();
+const prepareNumbers = require("./intl").withRecent((locales, given) => {
+  const state = stateWithDigits(locales, given, OPTIONS);
+  if (!state) return;
+  const key = state.tag + JSON.stringify(state.options);
+  if (prepared.size > 64) prepared.clear();
+  return prepared.get(key) ?? prepared.set(key, prepare(state)).get(key);
+});
 
 /** The digits of what ICU is to take exactly, or "" for what it takes as a number. */
 function exactDigits(x) {
@@ -160,9 +171,9 @@ function formatToParts({ id, skeleton, options }, given) {
   while (open.length) addUpTo(open.at(-1).to, open.pop());
   return parts;
 }
-const resolvedOptions = ({ locale, options, resolved }) => ({
-  locale,
-  numberingSystem: options.numberingSystem ?? require("./intl").numberingSystemOf(locale),
+const resolvedOptions = ({ locale, tag, system, resolved }) => ({
+  locale: tag,
+  numberingSystem: system ?? require("./intl").numberingSystemOf(locale),
   ...resolved,
 });
 $provideLazily("Intl.NumberFormat", () =>

@@ -9,6 +9,7 @@
 #include "stripANSI.h"
 #include "wrapAnsi.h"
 #include <JavaScriptCore/IntlObject.h>
+#include <JavaScriptCore/JSGenericTypedArrayViewConstructor.h>
 #include <unicode/ubrk.h>
 #include <unicode/ucal.h>
 #include <unicode/udat.h>
@@ -16,6 +17,7 @@
 #include <unicode/ulistformatter.h>
 #include <unicode/ureldatefmt.h>
 #include <wtf/SIMDUTF.h>
+#include <wtf/text/Base64.h>
 
 namespace Bun::StaticTier::Natives::Utilities {
 
@@ -98,8 +100,7 @@ bool Bun__StaticTier__needsQuotesInYAML(const Units&);
 void Bun__StaticTier__windowsPath(uint32_t kind, const std::array<Units, 16>&, size_t count, const Sink&);
 }
 
-// The result takes the place of the seed.
-static void quickHash(uint32_t kind, Argument input, Bytes cell)
+uint64_t quickHash(uint32_t kind, const Argument& input, uint64_t seed)
 {
     StringView text = input.text;
     Units units = input.bytes.empty() ? unitsOf(text) : Units { input.bytes.data(), input.bytes.size() };
@@ -111,8 +112,7 @@ static void quickHash(uint32_t kind, Argument input, Bytes cell)
         size_t length = text.is8Bit() ? simdutf::convert_latin1_to_utf8(static_cast<const char*>(units.data), units.length, out) : simdutf::convert_utf16_to_utf8(text.span16().data(), units.length, out);
         units = length ? Units { out, length } : unitsOf(repaired = input.utf8());
     }
-    RELEASE_ASSERT(cell.size() == 8);
-    WTF::unalignedStore(cell.data(), Bun__StaticTier__hash(kind, units, WTF::unalignedLoad<uint64_t>(cell.data())));
+    return Bun__StaticTier__hash(kind, units, seed);
 }
 static int semverCompare(Argument a, Argument b, bool isRange)
 {
@@ -144,7 +144,87 @@ static List markdownToHTML(std::string text, uint32_t given, uint32_t on)
     return out;
 }
 static bool json5IsName(StringView text) { return Bun__StaticTier__isNameInJSON5(unitsOf(text)); }
-static bool globMatches(Bytes pattern, std::string path) { return Bun__StaticTier__globMatches(pattern.empty() ? Units() : Units { pattern.data(), pattern.size() }, unitsOf(path)); }
+static bool globMatches(Bytes pattern, const Argument& path)
+{
+    bool isAscii = path.text.is8Bit() && path.text.containsOnlyASCII();
+    return Bun__StaticTier__globMatches(pattern.empty() ? Units() : Units { pattern.data(), pattern.size() }, isAscii ? unitsOf(path.text) : unitsOf(path.utf8()));
+}
+// Where the value at the start ends. If there is none, the complement of how far JavaScriptCore reads before it gives up.
+template<typename Unit> static int64_t endOfValue(std::span<const Unit> text)
+{
+    size_t at = 0;
+    auto peek = [&](size_t n = 0) -> char16_t { return at + n < text.size() ? text[at + n] : 0; };
+    auto isOneOf = [](char16_t c, std::string_view list) { return c < 128 && std::ranges::find(list, c) != list.end(); };
+    auto take = [&](std::string_view word) { return text.size() - at >= word.size() && std::ranges::equal(word, text.subspan(at, word.size())) && (at += word.size()); };
+    auto skip = [&](auto test) {
+        while (test(peek()))
+            at++;
+    };
+    auto isDigit = [](char16_t c) { return isASCIIDigit(c); };
+    // A mark, a quote for a string, '0' for another scalar, and 0 for anything else.
+    auto next = [&]() -> char {
+        skip([](char16_t c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; });
+        char16_t c = peek();
+        if (c == '"') {
+            for (at++;;) {
+                skip([](char16_t c) { return c >= ' ' && c != '"' && c != '\\'; });
+                if (peek() != '\\')
+                    return peek() == '"' ? (at++, '"') : 0;
+                if (isOneOf(peek(1), "\"\\/bfnrt"))
+                    at += 2;
+                else if (peek(1) == 'u' && isASCIIHexDigit(peek(2)) && isASCIIHexDigit(peek(3)) && isASCIIHexDigit(peek(4)) && isASCIIHexDigit(peek(5)))
+                    at += 6;
+                else
+                    return at += at + 1 == text.size(), 0;
+            }
+        }
+        if (c == ',' || c == ':' || c == '[' || c == ']' || c == '{' || c == '}')
+            return at++, c;
+        if (at += c == '-'; isDigit(peek())) {
+            if (!take("0"))
+                skip(isDigit);
+            if (take(".")) {
+                if (!isDigit(peek()))
+                    return 0;
+                skip(isDigit);
+            }
+            if (size_t n = 1 + isOneOf(peek(1), "+-"); isOneOf(peek(), "eE") && isDigit(peek(n)))
+                at += n, skip(isDigit);
+            return '0';
+        }
+        if (c == '-')
+            return 0;
+        if (take("true") || take("false") || take("null"))
+            return '0';
+        isOneOf(c, ".()=;") ? void(at++) : skip([](char16_t c) { return isASCIIAlphanumeric(c) || c == '_' || c == '$'; });
+        return 0;
+    };
+    std::string closers;
+    constexpr char value = 'v';
+    for (char wanted = value, mayClose = false;;) {
+        char token = next();
+        if (bool closes = std::exchange(mayClose, false) && token == closers.back(); closes || (wanted == value && (token == '0' || token == '"'))) {
+            if (closes)
+                closers.pop_back();
+            if (closers.empty())
+                return at;
+            wanted = ',', mayClose = true;
+        } else if (token == wanted)
+            wanted = token == '"' ? ':' : (token == ',' && closers.back() == '}' ? '"' : value);
+        else if (wanted != value || (token != '[' && token != '{'))
+            return ~at;
+        else
+            closers += token == '[' ? ']' : '}', wanted = token == '[' ? value : '"', mayClose = true;
+    }
+}
+static int64_t jsonEndOfValue(const Argument& source, size_t from)
+{
+    if (source.text.is8Bit()) {
+        std::span<const uint8_t> bytes = source.text.isNull() ? source.bytes : byteCast<uint8_t>(source.text.span8());
+        return endOfValue(bytes.subspan(std::min(from, bytes.size())));
+    }
+    return endOfValue(source.text.span16().subspan(std::min<size_t>(from, source.text.length())));
+}
 static Value windowsPath(Arguments given)
 {
     std::array<std::string, maxArguments> texts;
@@ -199,7 +279,7 @@ static void makeProleptic(const UCalendar* calendar)
 // The offset at a time that is universal or local, and the zone's name then.
 static Value icuZoneAt(StringView zone, double time, bool isLocal, bool wantsName)
 {
-    auto* calendar = cached<ucal_close>(makeString(zone, ' '), [&](UErrorCode* error) {
+    auto* calendar = cached<ucal_close>({ zone }, [&](UErrorCode* error) {
         String id = zoneForICU(zone);
         return ucal_open(StringView(id).upconvertedCharacters(), id.length(), "", UCAL_DEFAULT, error);
     });
@@ -228,23 +308,30 @@ static Value icuDatePattern(Argument locale, StringView skeleton, int dateStyle,
     return U_SUCCESS(error) ? produced(udat_toPattern, format.get(), false) : Value();
 }
 // The text, and then each field with where it starts and ends.
-static Value icuFormatDate(Argument locale, StringView zone, StringView pattern, double time)
+static Value icuFormatDate(Argument locale, StringView zone, StringView pattern, double time, bool isOnlyText)
 {
-    auto* format = cached<udat_close>(makeString(locale.text, ' ', zone, ' ', pattern), [&](UErrorCode* error) {
+    auto* format = cached<udat_close>({ locale.text, zone, pattern }, [&](UErrorCode* error) {
         String id = zoneForICU(zone);
         auto* made = udat_open(UDAT_PATTERN, UDAT_PATTERN, locale.utf8().c_str(), StringView(id).upconvertedCharacters(), id.length(), pattern.upconvertedCharacters(), pattern.length(), error);
         if (U_SUCCESS(*error))
             makeProleptic(udat_getCalendar(made));
         return made;
     });
-    auto* fields = cached<ufieldpositer_close>(emptyString(), ufieldpositer_open);
+    static auto* fields = cached<ufieldpositer_close>(emptyString(), ufieldpositer_open);
     Vector<char16_t, 64> text;
-    if (!format || !fields || U_FAILURE(callBufferProducingFunction(udat_formatForFields, format, time, text, fields)))
+    if (!format || !fields || U_FAILURE(isOnlyText ? callBufferProducingFunction(udat_format, format, time, text, nullptr) : callBufferProducingFunction(udat_formatForFields, format, time, text, fields)))
         return {};
     std::ranges::replace_if(text, [](char16_t c) { return c == 0x202f || c == 0x2009; }, u' ');
-    List out { String(StringImpl::create8BitIfPossible(text.span())) };
-    for (int32_t field, from, to; (field = ufieldpositer_next(fields, &from, &to)) >= 0;)
-        out.insert(out.end(), { field, from, to });
+    String whole = StringImpl::create8BitIfPossible(text.span());
+    if (isOnlyText)
+        return whole;
+    List out;
+    out.reserve(32);
+    out.emplace_back(std::move(whole));
+    for (int32_t field, from, to; (field = ufieldpositer_next(fields, &from, &to)) >= 0;) {
+        for (int32_t number : { field, from, to })
+            out.emplace_back(number);
+    }
     return out;
 }
 static Value icuFormatNumber(Argument locale, StringView skeleton, double x)
@@ -323,12 +410,40 @@ static Value imageRun(Bytes input, std::string settings)
     return result;
 }
 
+// What Uint8Array's own functions call. Undefined and -1 mean that the text is invalid, and what came before that is written.
+static auto decodeBase64(Bytes out, StringView text, bool isURL, uint8_t lastChunk, WTF::OutputSizeIsMaxLength isBounded)
+{
+    auto handling = std::min(static_cast<WTF::LastChunkHandling>(lastChunk), WTF::LastChunkHandling::StopBeforePartial);
+    auto [fails, read, written] = WTF::fromBase64(text, out, isURL ? WTF::Alphabet::Base64URL : WTF::Alphabet::Base64, handling, isBounded);
+    return std::tuple(fails == WTF::FromBase64ShouldThrowError::No, read, written);
+}
+static Value setFromBase64(Bytes out, StringView text, bool isURL, uint8_t lastChunk)
+{
+    auto [isValid, read, written] = decodeBase64(out, text, isURL, lastChunk, WTF::OutputSizeIsMaxLength::Yes);
+    return isValid ? Value(List { read, written }) : Value();
+}
+static Value bytesFromBase64(StringView text, bool isURL, uint8_t lastChunk)
+{
+    Buffer out(WTF::maxLengthFromBase64(text));
+    auto [isValid, read, written] = decodeBase64(out.mutableSpan(), text, isURL, lastChunk, WTF::OutputSizeIsMaxLength::No);
+    if (!isValid)
+        return {};
+    out.shrink(written);
+    return out;
+}
+static double setFromHex(Bytes out, StringView text)
+{
+    size_t count = std::min<size_t>(text.length() / 2, out.size());
+    auto decode = [&](auto digits) { return JSC::decodeHex(digits.first(2 * count), out.first(count)); };
+    return (text.is8Bit() ? decode(text.span8()) : decode(text.span16())) == notFound ? count : -1.0;
+}
+
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(imageRun), STATIC_NATIVE(bytesMask),
+    static constexpr Native natives[] = { STATIC_NATIVE(setFromBase64), STATIC_NATIVE(bytesFromBase64), STATIC_NATIVE(setFromHex), STATIC_NATIVE(imageRun), STATIC_NATIVE(bytesMask),
         STATIC_NATIVE(textWidth), STATIC_NATIVE(textStrip), STATIC_NATIVE(textWrap), STATIC_NATIVE(textSlice),
-        STATIC_NATIVE(bytesAreText), STATIC_NATIVE(bytesOrder), STATIC_NATIVE(quickHash), STATIC_NATIVE(semverCompare), STATIC_NATIVE(textDiff),
-        STATIC_NATIVE(dataTokens), STATIC_NATIVE(markdownToHTML), STATIC_NATIVE(json5IsName), STATIC_NATIVE(globMatches),
+        STATIC_NATIVE(bytesAreText), STATIC_NATIVE(bytesOrder), STATIC_NATIVE(semverCompare), STATIC_NATIVE(textDiff),
+        STATIC_NATIVE(dataTokens), STATIC_NATIVE(markdownToHTML), STATIC_NATIVE(json5IsName), STATIC_NATIVE(jsonEndOfValue), STATIC_NATIVE(globMatches),
         STATIC_NATIVE(yamlNeedsQuotes), STATIC_NATIVE(windowsPath), STATIC_NATIVE(icuCanonicalLocale), STATIC_NATIVE(icuHasLocale),
         STATIC_NATIVE(icuZoneNamed), STATIC_NATIVE(icuHostZone), STATIC_NATIVE(icuZoneAt), STATIC_NATIVE(icuDatePattern), STATIC_NATIVE(icuFormatDate),
         STATIC_NATIVE(icuFormatNumber), STATIC_NATIVE(icuFormatRelative), STATIC_NATIVE(icuFormatList), STATIC_NATIVE(icuBreaks), STATIC_NATIVE(icuLowerCase) };

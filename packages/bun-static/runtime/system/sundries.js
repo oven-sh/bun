@@ -1,32 +1,11 @@
 // Small functions of Bun.
 // Spelled: \b(escapeHTML|concatArrayBuffers)\b|\bBun\.allocUnsafe\b
 
-function entityFor(code) {
-  switch (code) {
-    case 34:
-      return "&quot;";
-    case 38:
-      return "&amp;";
-    case 39:
-      return "&#x27;";
-    case 60:
-      return "&lt;";
-    case 62:
-      return "&gt;";
-  }
-}
-$provide("Bun.escapeHTML", function escapeHTML(given) {
-  const text = arguments.length ? `${given}` : "";
+$provide("Bun.escapeHTML", function escapeHTML(given, _) {
+  const text = `${given}`;
   // The result could be too long for a string.
-  if (text.length > 2 ** 28) return $leaveToEngine("Bun.escapeHTML", text);
-  if (text.length > 32) return $sys.escapedHTML(text) ?? text;
-  let [out, from] = ["", 0];
-  for (let at = 0; at < text.length; at++) {
-    const code = text.charCodeAt(at);
-    const entity = code <= 62 && entityFor(code);
-    if (entity) ((out += text.slice(from, at) + entity), (from = at + 1));
-  }
-  return from ? out + text.slice(from) : text;
+  const escaped = text.length > 2 ** 28 ? undefined : $sys.escapedHTML(text);
+  return escaped === false ? text : (escaped ?? $leaveToEngine("Bun.escapeHTML", text));
 });
 
 const isSize = x => Number.isInteger(x) && x >= 0 && x < 2 ** 31;

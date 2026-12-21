@@ -117,7 +117,8 @@ $provide("node:module.createRequire", function createRequire(given) {
   load.resolve = resolverFor(referrer, real);
   const above = Object.create(Function.prototype);
   for (const key of ["cache", "extensions", "main"]) {
-    const [get, set] = [() => real()[key], value => void (real()[key] = value)];
+    const get = () => (key === "cache" ? cacheOf(real) : real()[key]);
+    const set = value => void (real()[key] = value);
     Object.defineProperty(above, key, { get, set, enumerable: true, configurable: true });
   }
   Object.defineProperties(load, { name: { value: "bound require" }, length: { value: 1 } });
@@ -156,7 +157,8 @@ function newMeta() {
     },
   };
   const added = Object.create(null, { [Symbol.toStringTag]: { value: "ImportMeta", configurable: true } });
-  const holderOf = key => (key in added ? added : key in members ? members : $prelude.engineLeads() ? real() : added);
+  const holderOf = key =>
+    key in added ? added : key in members ? members : $prelude.engineLeads() ? real() : Object.prototype;
   return new Proxy(added, {
     __proto__: null,
     get: (_, key) => holderOf(key)[key],
@@ -177,7 +179,31 @@ function newExtensions() {
   return new Proxy({}, traps);
 }
 
+/** Stands in for "require.cache". Packages look into it, and it is empty as long as the engine has loaded nothing. */
+function newCache() {
+  const traps = { __proto__: null };
+  for (const name of Object.getOwnPropertyNames(Reflect)) {
+    const addsNothing = ["get", "has", "deleteProperty", "ownKeys", "getOwnPropertyDescriptor"].includes(name);
+    traps[name] = (_, key, value) => {
+      const isAbsent = addsNothing && !$prelude.engineLeads() && key !== import.meta.path;
+      const empty = name === "get" ? Object.prototype : { __proto__: null };
+      const holder = isAbsent ? empty : $prelude.engine("moduleCache");
+      return name === "get" ? holder[key] : Reflect[name](holder, key, value);
+    };
+  }
+  traps.getPrototypeOf = () => null;
+  return new Proxy({ [Symbol.for("nodejs.util.inspect.custom")]: () => ({ ...cache }) }, traps);
+}
+let cache;
+/** "real" returns the engine's "require". */
+function cacheOf(real) {
+  if (!$prelude.engineLeads() && !$prelude.namesCache()) return (cache ??= newCache());
+  const found = real().cache;
+  return cache && found === $prelude.engine("moduleCache") ? cache : found;
+}
+
 module.exports = {
+  cache: () => cacheOf(() => $prelude.engine("require")),
   extensions: () => (extensions ??= newExtensions()),
   newMeta,
   errorIfAbsent,

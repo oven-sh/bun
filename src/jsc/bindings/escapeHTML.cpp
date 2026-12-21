@@ -163,19 +163,14 @@ static ALWAYS_INLINE size_t htmlEscapeExtraLen(std::span<const CharacterType> sp
 }
 
 // Shared escape routine for both 8-bit (Latin-1) and 16-bit (UTF-16) input.
-// Throws and returns nullptr if the escaped output would exceed
+// Returns a null string if the escaped output would exceed
 // String::MaxLength — each metacharacter expands up to 6× (`&quot;`/`&#x27;`),
 // so `outLength` can be several times the input length.
 template<typename CharacterType>
-static JSC::JSString* escapeHTMLString(JSC::JSGlobalObject* globalObject, JSC::JSString* input, std::span<const CharacterType> span)
+static WTF::String escapeHTMLFrom(std::span<const CharacterType> span, size_t firstEscape)
 {
-    auto& vm = JSC::getVM(globalObject);
     const size_t length = span.size();
     const CharacterType* const src = span.data();
-    const size_t firstEscape = indexOfHTMLEscape(span);
-    // Nothing to escape — hand back the original string without allocating.
-    if (firstEscape == length)
-        return input;
 
     // Pass 2: exact output length. firstEscape is a metacharacter, so extra > 0.
     const size_t extra = htmlEscapeExtraLen(span.subspan(firstEscape));
@@ -185,19 +180,13 @@ static JSC::JSString* escapeHTMLString(JSC::JSGlobalObject* globalObject, JSC::J
     // `outLength` is a size_t that can reach ~6× the input (well past
     // UINT_MAX for a near-max-length input of all `"`/`'`), so check the full
     // 64-bit value explicitly rather than relying on the allocator.
-    if (outLength > WTF::StringImpl::MaxLength) [[unlikely]] {
-        auto scope = DECLARE_THROW_SCOPE(vm);
-        throwOutOfMemoryError(globalObject, scope);
-        return nullptr;
-    }
+    if (outLength > WTF::StringImpl::MaxLength) [[unlikely]]
+        return {};
 
     std::span<CharacterType> out;
     RefPtr<WTF::StringImpl> impl = WTF::StringImpl::tryCreateUninitialized(outLength, out);
-    if (!impl) [[unlikely]] {
-        auto scope = DECLARE_THROW_SCOPE(vm);
-        throwOutOfMemoryError(globalObject, scope);
-        return nullptr;
-    }
+    if (!impl) [[unlikely]]
+        return {};
 
     CharacterType* dst = out.data();
 
@@ -225,7 +214,35 @@ static JSC::JSString* escapeHTMLString(JSC::JSGlobalObject* globalObject, JSC::J
     }
 
     ASSERT(static_cast<size_t>(dst - out.data()) == outLength);
-    return JSC::jsString(vm, WTF::String(impl.releaseNonNull()));
+    return impl.releaseNonNull();
+}
+
+// Throws and returns nullptr if there is no room for the output.
+template<typename CharacterType>
+static JSC::JSString* escapeHTMLString(JSC::JSGlobalObject* globalObject, JSC::JSString* input, std::span<const CharacterType> span)
+{
+    auto& vm = JSC::getVM(globalObject);
+    const size_t firstEscape = indexOfHTMLEscape(span);
+    // Nothing to escape — hand back the original string without allocating.
+    if (firstEscape == span.size())
+        return input;
+
+    WTF::String escaped = escapeHTMLFrom(span, firstEscape);
+    if (escaped.isNull()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
+    return JSC::jsString(vm, std::move(escaped));
+}
+
+WTF::String escapeHTMLIfNeeded(WTF::StringView text)
+{
+    auto escape = [](auto span) {
+        const size_t firstEscape = indexOfHTMLEscape(span);
+        return firstEscape == span.size() ? WTF::emptyString() : escapeHTMLFrom(span, firstEscape);
+    };
+    return text.is8Bit() ? escape(text.span8()) : escape(text.span16());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionBunEscapeHTML, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

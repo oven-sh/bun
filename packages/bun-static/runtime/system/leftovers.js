@@ -1,16 +1,10 @@
 // Newer and rarer built-ins that the prelude lacks, for their usual arguments. Undefined leaves a call to the engine.
 
 const types = require("node:util/types");
+const byteText = require("./bytetext");
 const TYPED = Object.getPrototypeOf(Uint8Array.prototype);
 const isOwn = (test, x) => !$prelude.isHost(x) && !$prelude.wordsOf(x) && test(x);
-const textOf = (x, encoding) =>
-  isOwn(types.isUint8Array, x) && x.length ? Buffer.prototype.toString.call(x, encoding) : undefined;
 const copyOf = x => (isOwn(types.isTypedArray, x) ? new globalThis[x[Symbol.toStringTag]](x) : undefined);
-/** Only of the text that they would be written as. */
-function bytesOf(text, encoding) {
-  const bytes = typeof text === "string" && Buffer.from(text, encoding);
-  if (bytes && bytes.toString(encoding) === text) return new Uint8Array(bytes);
-}
 function* flatten(lists) {
   for (const list of lists) {
     if (!$isObject(list)) throw new TypeError("GetIteratorFlattenable expects its first argument to be an object");
@@ -37,10 +31,12 @@ const getter = (o, key) => Object.getOwnPropertyDescriptor(o, key)?.get;
 
 module.exports = new Map([
   [atob, fromBase64],
-  [Uint8Array.prototype.toHex, self => textOf(self, "hex")],
-  [Uint8Array.prototype.toBase64, (self, options) => (options === undefined ? textOf(self, "base64") : undefined)],
-  [Uint8Array.fromHex, (_, text) => bytesOf(text, "hex")],
-  [Uint8Array.fromBase64, (_, text, options) => (options === undefined ? bytesOf(text, "base64") : undefined)],
+  [Uint8Array.fromBase64, byteText.fromBase64],
+  [Uint8Array.fromHex, byteText.fromHex],
+  [Uint8Array.prototype.setFromBase64, byteText.setFromBase64],
+  [Uint8Array.prototype.setFromHex, byteText.setFromHex],
+  [Uint8Array.prototype.toBase64, byteText.toBase64],
+  [Uint8Array.prototype.toHex, byteText.toHex],
   [TYPED.toSorted, (self, order) => copyOf(self)?.sort(order)],
   [TYPED.toReversed, self => copyOf(self)?.reverse()],
   [Buffer.prototype.swap16, swapper(2)],

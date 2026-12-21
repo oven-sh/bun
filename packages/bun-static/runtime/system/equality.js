@@ -212,6 +212,8 @@ const inEngine = (key, ...args) => $prelude.engine("read", $inEngine(key), undef
 $provide("Bun.deepEquals", function deepEquals(...args) {
   const [a, b, isStrict = false] = args;
   if (args.length < 2 || typeof isStrict !== "boolean") return inEngine("Bun.deepEquals", ...args);
+  const found = $prelude.compareData(a, b);
+  if (found) return found > 0;
   return new Comparison(isStrict, false, (a, b) => inEngine("Bun.deepEquals", a, b, isStrict)).whole(a, b);
 });
 

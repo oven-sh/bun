@@ -127,6 +127,10 @@ export class Flow {
   crossesBlocks!: Uint8Array;
   /** Of a coroutine: the place in its frame of each register that is live across a suspension, and those that it starts with. */
   slots = new Map<Reg, number>();
+  /** Those that have an integer, with INTEGER_BIAS. That must not depend on the solver, since not all code waits for it. */
+  biased: Reg[] = [];
+  /** Of a generator, those that each suspension keeps. */
+  kept: Reg[][] = [];
   saved: Reg[] = [];
   frameSize = 0;
   resume?: Block;
@@ -316,8 +320,14 @@ export class Flow {
       for (const b of needs) busy[b.id] |= bit;
       if (this.types[r] & (STRING | OBJECT | BIGINT)) for (const b of setIn) filled[b.id] |= bit;
       this.slots.set(r, CAPTURES + 8 * slot);
+      if (this.types[r] && within(this.types[r], INTEGER)) this.biased.push(r);
       if (liveAt.includes(points[0])) this.saved[slot] = r;
       this.frameSize = Math.max(this.frameSize, slot + 1);
+    }
+    if (!lowering.fn.node.async) {
+      const kept = new Map(points.map(b => [b, [] as Reg[]]));
+      for (const { r, liveAt } of ranges) if (this.slots.has(r)) for (const b of liveAt) kept.get(b)?.push(r);
+      this.kept = [...kept.values()];
     }
     const suspends = new Set(points);
     const left = (b: Block) => (suspends.has(b) ? filled[b.id] & busy[b.id] : filled[b.id]);

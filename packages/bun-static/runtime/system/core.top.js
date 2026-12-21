@@ -57,13 +57,14 @@ function $engineFunction(key) {
 }
 /** Makes "instanceof" true for the objects of the engine's version of a class too. */
 function $standsFor(C, key) {
-  return Object.defineProperty(C, Symbol.hasInstance, {
+  const { value } = {
     value(o) {
+      $prelude.noteInstanceTest(value);
       if (Function.prototype[Symbol.hasInstance].call(this, o)) return true;
       return this === C && $prelude.isHost(o) && $prelude.engine("instanceof", o, $inEngine(key));
     },
-    configurable: true,
-  });
+  };
+  return Object.defineProperty(C, Symbol.hasInstance, { value, configurable: true });
 }
 /** The engine's own "Bun.spawn" or "node:fs.cp". */
 function $inEngine(key) {

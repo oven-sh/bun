@@ -148,6 +148,11 @@ export const useNames = (names: Map<string, string>) => void (originalNames = na
 /** What is in front of the key in the name of an accessor or a private member. */
 export const prefixOfName = (n: Node, p = n.parent) =>
   p?.value !== n || n.id ? "" : (/^[gs]et$/.test(p.kind) ? `${p.kind} ` : "") + (p.key?.slot ? "#" : "");
+/** What the key of a method of an object literal most likely is, if that is the symbol of a protocol. */
+export function symbolOfMethod({ method, computed, key }: Node): symbol | undefined {
+  const name = method && computed && key.object?.name === "Symbol" && key.property.name;
+  return /^(iterator|asyncIterator|dispose|asyncDispose)$/.test(name) ? Symbol[name as "iterator"] : undefined;
+}
 function inferredName(n: Node, prelude: boolean): string {
   const p = n.parent;
   const target =

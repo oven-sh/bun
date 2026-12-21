@@ -19,6 +19,7 @@ import {
   mayEvaluate,
   MOSTLY_STATIC,
   OPEN_PRELUDE,
+  postsMessages,
   PRELUDE,
   spelledPrelude,
   takesGifts,
@@ -184,6 +185,7 @@ const SPELLINGS = {
   hooksTraces: /prepare|StackTrace\b(?<!captureStackTrace)/,
   embedded: /"(file:\/\/)?\/\$bunfs\/|\bargv(\[1\]|\.(at|slice)\(1\b)|\[\w*, \w+\b.*\] = \w+\.argv;/,
   gifts: takesGifts,
+  messages: postsMessages,
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,
   parseArgs: /\bparseArgs\b/,
@@ -623,6 +625,7 @@ export class Snapshot {
           ...(this.parts.hasSystem
             ? ["open/system.js", "open/signals.js", "open/utilities.js", "open/printing.js", "open/requests.js"]
             : []),
+          ...(postsMessages(this.text, this.parts.hasSystem) ? ["open/messages.js"] : []),
           ...(this.parts.hasSystem && this.text.has("$prelude.prototypeOfHashes(") ? ["open/hashes.js"] : []),
         ]
       : [];
@@ -1184,7 +1187,7 @@ export class Snapshot {
         Object.entries({ ...SPELLINGS, ...SMALL_SPELLINGS }).map(([what, pattern]) => [
           what,
           typeof pattern === "function"
-            ? pattern(this.text)
+            ? pattern(this.text, !!this.parts?.hasSystem)
             : what in SPELLINGS
               ? this.text.has(pattern)
               : this.open && !this.parts?.hasSystem && pattern.test(this.smallSource),

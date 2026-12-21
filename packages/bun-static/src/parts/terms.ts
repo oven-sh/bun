@@ -180,7 +180,7 @@ export class Terms {
     if (op === "DoubleToFloat") return "f";
     if (op === "IToD" || op === "FloatToDouble") return "d";
     if (op === "BitwiseCast") return this.#floatAt(+first) ? undefined : "d";
-    if (/^(Add|Sub|Mul|Div|Floor|Ceil|FTrunc|Abs|Sqrt)$/.test(op)) return this.#floatAt(+first);
+    if (/^(Add|Sub|Mul|Div|Floor|Ceil|FTrunc|Abs|Sqrt|FMin|FMax)$/.test(op)) return this.#floatAt(+first);
     return first === "d" || first === "f" ? first : undefined;
   }
 

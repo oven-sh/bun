@@ -193,9 +193,9 @@ console.log(f(process.argv.length * 50));`,
 
   test("a key that the text does not show", async () => {
     using cwd = tempDir("bun-static-large", {
-      "main.mjs": '// @bun\nconsole.log(new Set()["\\x69sDisjointFrom"](new Set()), -5n);',
+      "main.mjs": '// @bun\nconsole.log("a"["\\x66ontcolor"]("red"), -5n);',
     });
-    expect((await build(cwd)).startsAgain).toBe("isDisjointFrom");
+    expect((await build(cwd)).startsAgain).toBe("fontcolor");
   });
 
   test("a finished bundle, in which the quick search for declarations goes wrong", async () => {

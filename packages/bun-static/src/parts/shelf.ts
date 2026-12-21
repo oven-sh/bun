@@ -12,6 +12,7 @@ import { addMember, noteMembers, type Member, type Members } from "./members";
 import { nameOfArray } from "./numbers";
 import { positionOfId, type Callee } from "./outline";
 import type { Counts } from "./profile";
+import { hasSymbolKey } from "./symbols";
 import { isTailPlace } from "./tails";
 import type { Description } from "./worker";
 
@@ -117,12 +118,13 @@ export function newShelf(hasMembers = false) {
         const quote = quoteOf(quoted);
         const callee = node?.callee;
         const isElement = (node?.left ?? node?.argument ?? node)?.computed;
-        const object = (counts || callee?.object?.name === "Math") && (callee ?? node)?.object;
+        const object = (counts || /^(Math|Number)$/.test(callee?.object?.name)) && (callee ?? node)?.object;
         words[at++] = (text(node?.type) << 8) | (callee?.name ? 128 : 0) | quote[2];
         words[at++] = node?.start ?? 0;
         words[at++] = quote[0];
         words[at++] = quote[1];
-        words[at++] = text(callee ? (callee.name ?? callee.property?.name) : node?.regex && "/" + node.regex.flags);
+        const name = callee ? (callee.name ?? callee.property?.name) : node?.regex && "/" + node.regex.flags;
+        words[at++] = text(hasSymbolKey(node) ? SYMBOL_KEY : name);
         words[at++] = text(object ? (object.property ?? object).name : isElement ? nameOfArray(node) : undefined);
       }
     }
@@ -167,6 +169,8 @@ class Shelf {
     return n ? this.#bytes.toString("latin1", words[words[2] + n], words[words[2] + n + 1]) : undefined;
   }
 }
+/** In place of the name of the callee. */
+const SYMBOL_KEY = "[]";
 /** All that is left of the node of an instruction. */
 class Sketch {
   constructor(
@@ -186,14 +190,17 @@ class Sketch {
   }
   get callee() {
     const name = this.shelf.text(this.shelf.words[this.at + 4]);
-    if (name && name[0] !== "/")
+    if (name && name[0] !== "/" && (name !== SYMBOL_KEY || this.type === "CallExpression"))
       return this.shelf.words[this.at] & 128 ? { name } : { property: { name }, object: this.object };
+  }
+  get hasSymbolKey() {
+    return this.shelf.text(this.shelf.words[this.at + 4]) === SYMBOL_KEY;
   }
   get regex() {
     const name = this.shelf.text(this.shelf.words[this.at + 4]);
     if (name?.[0] === "/") return { flags: name.slice(1) };
   }
-  /** The last name in it, if the function has run, if that is "Math", or if this is an element. */
+  /** The last name in it, if the function has run, if that is "Math" or "Number", or if this is an element. */
   get object() {
     return { name: this.shelf.text(this.shelf.words[this.at + 5]) };
   }

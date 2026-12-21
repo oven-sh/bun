@@ -219,12 +219,12 @@ INLINE R* append_some(R* out, Words words, auto wanted) {
     return orders;
   }();
 #if CPU(X86_64)
-  u64 set = _mm_movemask_ps((__m128)wanted);
+  u64 set = _mm_movemask_ps((__m128)wanted), count = std::popcount(set);
 #else
-  typedef B Bits __attribute__((ext_vector_type(4)));
-  u32 set = __builtin_bit_cast(u8, __builtin_convertvector(wanted, Bits)) & 15;
+  // Only the vector unit can count bits, so one sum has both.
+  u32 sum = __builtin_reduce_add((Words)wanted & Words { 17, 18, 20, 24 }), set = sum % 16, count = sum / 16;
 #endif
-  return CHUNK(out) = look_up((Chunk)words, CHUNK(&orders[set])), out + std::popcount(set);
+  return CHUNK(out) = look_up((Chunk)words, CHUNK(&orders[set])), out + count;
 }
 
 // See weak.h.
@@ -822,7 +822,7 @@ static void mark_variables(Marker& m) {
   auto span_of = [](auto& variable) { return std::pair((P)&variable, (P)(&variable + 1)); };
   static std::pair<P, P> skipped[] = { span_of(zone_offsets), span_of(small_integers), span_of(partial), span_of(memos), span_of(buckets), span_of(json_steps), span_of(json_leaps), span_of(json_leap_numbers),
     span_of(latest_match.registers), span_of(recent_frames), span_of(recent_handlers), span_of(copy_plans), span_of(structs), span_of(structs_by_name), span_of(molds),
-    span_of(structs_of_declared), span_of(recent_fields), span_of(unset_variables),
+    span_of(structs_of_declared), span_of(recent_fields), span_of(unset_variables), span_of(descents),
     span_of(frames_of_build), span_of(retired_shapes), span_of(permanent_cells), span_of(unique_bodies), span_of(cards_of_build), span_of(shapes_of_owned), span_of(arena_chunks), span_of(arena_owners),
     span_of(outer_arenas), span_of(relied_keys), span_of(struct_shapes), span_of(unused_symbols), span_of(refusals), span_of(weak_tables_made), span_of(transitions),
     span_of(lasting_keys), span_of(watched_entries), span_of(buckets_of_entries),

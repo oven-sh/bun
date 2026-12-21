@@ -50,7 +50,7 @@ export const evaluatorPrelude = (read: (...files: string[]) => string) => `
 const evaluator = (() => {
   "use single";
   ${read(...EVALUATOR)}
-  return { unitOfText, undeclaredIn, runUnit };
+  return { unitOfText, undeclaredIn, isRecent, noteText, runUnit };
 })();
 ${read("evaluator/entry.js")}`;
 /** Whether a program seems to run code from a string. If this is wrong, the engine runs that. */
@@ -75,8 +75,9 @@ export function spelledPrelude(program: ProgramText, hasSystem: boolean) {
     .sort()
     .map(name => {
       const text = readFileSync(join(SPELLED, name), "utf8");
-      const [, unless, pattern] = /^\/\/ Spelled(, without the system library)?: (.*)/m.exec(text)!;
-      return !(unless && hasSystem) && program.has(new RegExp(pattern))
+      const [, unless, isOwn, pattern] =
+        /^\/\/ Spelled(, without the system library)?( by the program itself)?: (.*)/m.exec(text)!;
+      return !(unless && hasSystem) && (isOwn ? program.own : program).has(new RegExp(pattern))
         ? `\n{\n${text.replace(INCLUDE, (_, id) => included(id))}}\n`
         : "";
     })
@@ -88,6 +89,9 @@ export const giversOfBun = (text: ProgramText) =>
   text.all(
     /\bBun\.(?:(?:YAML|TOML|JSON[5CL])\.parse|(?:g(?:un)?zip|(?:in|de)flate|zstd(?:C|Dec)ompress)Sync|readableStreamTo(?:JSON|Bytes|ArrayBuffer))\b/g,
   );
+/** See static_tier/messages.h. */
+export const postsMessages = (text: ProgramText, hasSystem?: boolean) =>
+  !!hasSystem && text.own.has(/\b(Worker|BroadcastChannel)\b|"(node:)?v8"|"bun:jsc"/);
 /** See static_tier/gifts.h. */
 export const takesGifts = (text: ProgramText) =>
   text.has(/"bun:sqlite"|\bcreate(C|Dec)ipheriv\b|\bexec(File)?Sync\b/) ||

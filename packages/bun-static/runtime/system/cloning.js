@@ -48,7 +48,9 @@ function primitiveIn(x) {
       ? String
       : types.isBooleanObject(x)
         ? Boolean
-        : BigInt;
+        : types.isBigIntObject(x) && BigInt;
+  // The result of JSON.rawJSON also has a slot for a primitive.
+  if (!C) throw refusal();
   return C.prototype.valueOf.call(x);
 }
 const isOpaque = x =>
@@ -215,9 +217,9 @@ function clone(x, list, successors, check) {
 }
 /** The copy is in an array. Undefined if to make one might run code, or fail. */
 const plainClone = x => (x == null ? [x] : uncloneable ? undefined : $prelude.plainClone(x));
-function cloneWithOptions(x, options) {
+function cloneWithOptions(x, options, hasOptions) {
   // Without options, the prelude has tried that.
-  if (options == null) return (options === null && plainClone(x)) || clone(x);
+  if (options == null) return (hasOptions && plainClone(x)) || clone(x);
   if (!$isObject(options)) return;
   const { transfer } = options;
   if ($isObject(transfer) && !Array.isArray(transfer) && typeof transfer[Symbol.iterator] === "function")

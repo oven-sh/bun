@@ -109,30 +109,46 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, copy_elements) Y(X, has) Y(X, delete) Y(X, instanceof) Y(X, create) Y(X, instance) Y(X, prototype) Y(X, member) Y(X, get_for) Y(X, spread) Y(X, append) \
   Y(X, truthy) Y(X, kind) Y(X, typeof) Y(X, seq) Y(X, leq) Y(X, lt) Y(X, le) Y(X, gt) Y(X, ge) Y(X, add) Y(X, sub) Y(X, mul) Y(X, div) Y(X, mod) Y(X, pow) \
   Y(X, and) Y(X, or) Y(X, xor) Y(X, shl) Y(X, sar) Y(X, shr) Y(X, increment) Y(X, decrement) Y(X, negate) Y(X, invert) Y(X, tonumber) Y(X, tonumeric) Y(X, tostring) \
-  Y(X, addend) Y(X, sum) Y(X, sum3) Y(X, sum4) Y(X, extend_text) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
-  Y(X, concat2) Y(X, concat3) Y(X, concat4) Y(X, concat) Y(X, iterate) Y(X, next) Y(X, next_pair) Y(X, close) Y(X, abandon) Y(X, take) Y(X, taken) Y(X, await) Y(X, await_step) Y(X, awaited) Y(X, go_on) Y(X, forget) \
+  Y(X, addend) Y(X, sum) Y(X, sum3) Y(X, sum4) Y(X, extend_text) Y(X, extend_by2) Y(X, extend_by3) Y(X, extend_by4) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
+  Y(X, concat2) Y(X, concat3) Y(X, concat4) Y(X, concat) Y(X, iterate) Y(X, next) Y(X, next_pair) Y(X, close) Y(X, abandon) Y(X, take) Y(X, taken) Y(X, await) Y(X, await_step) Y(X, awaited) Y(X, go_on) Y(X, take_turn) Y(X, go_on_to_yield) Y(X, forget) \
   Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
   Y(X, shared_pattern) Y(X, noting_set_computed) Y(X, native_with) Y(X, get_builtin) \
   Y(X, cast) Y(X, doubt_struct) Y(X, doubt_origins) Y(X, doubt_same) Y(X, final) Y(X, packed) Y(X, packed_instance) Y(X, owned_packed) Y(X, owned_packed_instance) Y(X, get_rare) Y(X, put_rare) Y(X, get_declared) Y(X, set_declared) Y(X, offer_declared) Y(X, observed_init) Y(X, observed_this) Y(X, in_own_method) \
-  Y(X, get_unlisted) Y(X, get_at_unlisted) Y(X, get_accessor_at_unlisted) Y(X, set_unlisted) Y(X, offer_unlisted) Y(X, invoke_unlisted0) Y(X, invoke_unlisted1) Y(X, invoke_unlisted2) Y(X, invoke_unlisted3) Y(X, invoke_unlisted4) \
+  Y(X, get_method) Y(X, get_at_unlisted) Y(X, get_accessor_at_unlisted) Y(X, set_at_unlisted) Y(X, offer_at_unlisted) Y(X, get_unlisted) Y(X, set_unlisted) Y(X, offer_unlisted) Y(X, invoke_unlisted0) Y(X, invoke_unlisted1) Y(X, invoke_unlisted2) Y(X, invoke_unlisted3) Y(X, invoke_unlisted4) \
   Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, get_column_at) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
   Y(X, between_steps) Y(X, count_block) Y(X, count_call) Y(X, initialized) Y(X, noting_reveal) Y(X, noting_value) Y(X, noting_callee) Y(X, noting_made) Y(X, noting_instance_made) Y(X, pack) Y(X, noting_has) Y(X, noting_fields) Y(X, instanceof_builtin) Y(X, has_column) Y(X, walk_item) Y(X, sealed_reduce2) Y(X, flatten) Y(X, escaped) Y(X, list) Y(X, lend_keys) \
-  Y(X, native) Y(X, calling_back) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, free_bytes) Y(X, encode_piece) Y(X, quick_hash) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, file_read) Y(X, file_write) Y(X, follower) Y(X, arrival) Y(X, stepped) \
+  Y(X, native) Y(X, calling_back) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, free_bytes) Y(X, encode_piece) Y(X, quick_hash) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, file_read) Y(X, file_write) Y(X, follower) Y(X, arrival) Y(X, unwrapper) Y(X, stepped) \
   Y(X, object_of_fields) Y(X, calling_from_sql) Y(X, count_native) Y(X, sqlite_values) Y(X, sqlite_rows) Y(X, sqlite_bind) Y(X, sqlite_bind_all) \
   Y(X, pending_promise) Y(X, try_fulfill) Y(X, try_react) Y(X, are_usual_bytes) Y(X, put_chunk) Y(X, put_range) Y(X, room_for) Y(X, join_spent) Y(X, join_ascii) Y(X, plain_pairs) Y(X, plain_head) Y(X, texts_of_record) Y(X, is_field_value) \
-  Y(X, frame) Y(X, box) Y(X, drop_boxes) Y(X, drop_frame) Y(X, offer_frame) Y(X, sink) Y(X, deliver) Y(X, deliver_error) Y(X, own_generator) Y(X, iterate_own) \
+  Y(X, frame) Y(X, box) Y(X, drop_boxes) Y(X, drop_frame) Y(X, offer_frame) Y(X, sink) Y(X, deliver) Y(X, deliver_error) Y(X, own_generator) Y(X, relay_step) Y(X, inherits_steps) Y(X, inherits_return) Y(X, blank_frame) Y(X, iterate_own) \
   \
   Y(X, guard) Y(X, census) Y(X, holds) Y(X, doubt) Y(X, doubt_function) Y(X, doubt_key) Y(X, doubt_site) Y(X, doubt_made) Y(X, doubt_calls) Y(X, doubt_entry) Y(X, doubt_frame) Y(X, doubt_exit) \
   Y(X, expect) Y(X, step) Y(X, end_step) Y(X, reveal) Y(X, variable) Y(X, checked_variable) Y(X, declare) Y(X, at_run_time) Y(X, use_function) Y(X, note_store) \
-  Y(X, bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed)
+  Y(X, bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
+  Y(X, get_by_symbol) Y(X, set_by_symbol) Y(X, offer_by_symbol)
 #define PART_FUNCTION(X, name, ...) X(part_##name, writes)
 #define DATE_SHORTCUTS(Y, X, name, field) \
   Y(X, get_##name, "Date#get" field) Y(X, get_utc_##name, "Date#getUTC" field) Y(X, set_##name, "Date#set" field) Y(X, set_utc_##name, "Date#setUTC" field)
+#define DATA_SHORTCUTS(Y, X, T, name) Y(X, get_##T, "DataView#get" name) Y(X, set_##T, "DataView#set" name)
+#define BUFFER_SHORTCUTS(Y, X, T, name) Y(X, read_##T, "Buffer#read" name) Y(X, write_##T, "Buffer#write" name)
+#define WIDE_SHORTCUTS(Y, X, T, of_data, name) DATA_SHORTCUTS(Y, X, T, of_data) BUFFER_SHORTCUTS(Y, X, T, name "LE") BUFFER_SHORTCUTS(Y, X, big_##T, name "BE")
+// Those of numbers.h and views.h.
+#define NUMBER_SHORTCUTS(Y, X) \
+  DATA_SHORTCUTS(Y, X, i8, "Int8") DATA_SHORTCUTS(Y, X, u8, "Uint8") BUFFER_SHORTCUTS(Y, X, i8, "Int8") BUFFER_SHORTCUTS(Y, X, u8, "UInt8") \
+  WIDE_SHORTCUTS(Y, X, i16, "Int16", "Int16") WIDE_SHORTCUTS(Y, X, u16, "Uint16", "UInt16") WIDE_SHORTCUTS(Y, X, i32, "Int32", "Int32") \
+  WIDE_SHORTCUTS(Y, X, u32, "Uint32", "UInt32") WIDE_SHORTCUTS(Y, X, i64, "BigInt64", "BigInt64") WIDE_SHORTCUTS(Y, X, u64, "BigUint64", "BigUInt64") \
+  WIDE_SHORTCUTS(Y, X, f32, "Float32", "Float") WIDE_SHORTCUTS(Y, X, f64, "Float64", "Double") \
+  Y(X, to_bigint, "BigInt") Y(X, as_signed, "BigInt.asIntN") Y(X, as_unsigned, "BigInt.asUintN") \
+  Y(X, i8_new, "Int8Array") Y(X, u8_new, "Uint8Array") Y(X, clamped_new, "Uint8ClampedArray") Y(X, i16_new, "Int16Array") Y(X, u16_new, "Uint16Array") \
+  Y(X, i32_new, "Int32Array") Y(X, u32_new, "Uint32Array") Y(X, f32_new, "Float32Array") Y(X, f64_new, "Float64Array") Y(X, data_view_new, "DataView") \
+  Y(X, typed_from, "TypedArray.from") Y(X, buffer_alloc, "Buffer.alloc Buffer.allocUnsafe") Y(X, is_view, "ArrayBuffer.isView") \
+  Y(X, typed_bytes, "TypedArray#__lookupGetter__('byteLength')") Y(X, typed_offset, "TypedArray#__lookupGetter__('byteOffset')") \
+  Y(X, typed_buffer, "TypedArray#__lookupGetter__('buffer')") Y(X, typed_subarray, "TypedArray#subarray") Y(X, typed_slice, "TypedArray#slice") \
+  Y(X, typed_put, "TypedArray#set") Y(X, buffer_copy, "Buffer#copy") Y(X, buffer_equals, "Buffer#equals") Y(X, typed_each, "TypedArray#forEach") Y(X, typed_some, "TypedArray#some") \
+  Y(X, typed_every, "TypedArray#every") Y(X, typed_first, "TypedArray#find") Y(X, typed_find_index, "TypedArray#findIndex") \
+  Y(X, typed_map, "TypedArray#map") Y(X, typed_reduce, "TypedArray#reduce")
 // The functions of the prelude that have direct code in builtins.h. "#" stands for ".prototype.".
 #define SHORTCUTS(Y, X) \
-  BUFFER_NUMBER(Y, X, i8le, "Int8") BUFFER_NUMBER(Y, X, u8le, "UInt8") BUFFER_NUMBERS(Y, X, i16, "Int16") BUFFER_NUMBERS(Y, X, u16, "UInt16") BUFFER_NUMBERS(Y, X, i32, "Int32") BUFFER_NUMBERS(Y, X, u32, "UInt32") \
-  BUFFER_NUMBERS(Y, X, i64, "BigInt64") BUFFER_NUMBERS(Y, X, u64, "BigUInt64") BUFFER_NUMBERS(Y, X, f32, "Float") BUFFER_NUMBERS(Y, X, f64, "Double") \
-  Y(X, buffer_copy, "Buffer#copy") Y(X, buffer_equals, "Buffer#equals") \
   Y(X, function_call, "Function.prototype.call") Y(X, function_apply, "Function.prototype.apply") Y(X, reflect_apply, "Reflect.apply") \
   Y(X, bind, "Function.prototype.bind") Y(X, to_object, "Object") Y(X, to_text, "String") Y(X, to_boolean, "Boolean") Y(X, date_now, "Date.now") Y(X, max, "Math.max") \
   Y(X, same_value, "Object.is") Y(X, round, "Math.round") Y(X, ceil, "Math.ceil") Y(X, abs, "Math.abs") Y(X, is_integer, "Number.isInteger") Y(X, is_nan, "Number.isNaN") Y(X, is_no_number, "isNaN") \
@@ -142,6 +158,16 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, find, "Array#find") Y(X, find_index, "Array#findIndex") Y(X, find_last, "Array#findLast") Y(X, find_last_index, "Array#findLastIndex") Y(X, map, "Array#map") \
   Y(X, filter, "Array#filter") Y(X, flat_map, "Array#flatMap") Y(X, own_symbols, "Object.getOwnPropertySymbols") Y(X, own_keys, "Reflect.ownKeys") Y(X, keys, "Object.keys") Y(X, values, "Object.values") Y(X, entries, "Object.entries") \
   Y(X, has_own, "Object.hasOwn") Y(X, has_own_property, "Object#hasOwnProperty") Y(X, get_prototype, "Object.getPrototypeOf") Y(X, freeze, "Object.freeze") \
+  Y(X, seal, "Object.seal") Y(X, prevent_extensions, "Object.preventExtensions") Y(X, is_frozen, "Object.isFrozen") Y(X, is_extensible, "Object.isExtensible") \
+  Y(X, own_prototype, "Object#__lookupGetter__('__proto__')") Y(X, is_prototype_of, "Object#isPrototypeOf") Y(X, set_prototype, "Object.setPrototypeOf") \
+  Y(X, own_names, "Object.getOwnPropertyNames") Y(X, count_keys, "countKeys") Y(X, first_names, "firstNames") Y(X, is_enumerable, "Object#propertyIsEnumerable") \
+  Y(X, describe, "Object.getOwnPropertyDescriptor") Y(X, describe_all, "Object.getOwnPropertyDescriptors") Y(X, symbol_for, "Symbol.for") Y(X, proxy_new, "Proxy") \
+  Y(X, get_reflected, "Reflect.get") Y(X, has_reflected, "Reflect.has") Y(X, set_reflected, "Reflect.set") Y(X, delete_reflected, "Reflect.deleteProperty") \
+  Y(X, reflect_describe, "Reflect.getOwnPropertyDescriptor") Y(X, reflect_define, "Reflect.defineProperty") Y(X, reflect_prototype, "Reflect.getPrototypeOf") \
+  Y(X, reflect_construct, "Reflect.construct") Y(X, delete_quietly, "deleteQuietly") Y(X, to_key, "toKey") Y(X, copy_except, "copyExcept") \
+  Y(X, array_fill, "Array#fill") Y(X, array_keys, "Array#keys") Y(X, reduce_right, "Array#reduceRight") Y(X, to_sorted, "Array#toSorted") \
+  Y(X, set_union, "Set#union") Y(X, set_intersection, "Set#intersection") Y(X, set_difference, "Set#difference") Y(X, symmetric_difference, "Set#symmetricDifference") \
+  Y(X, is_subset, "Set#isSubsetOf") Y(X, is_superset, "Set#isSupersetOf") Y(X, is_disjoint, "Set#isDisjointFrom") \
   Y(X, assign, "Object.assign") Y(X, define_property, "Object.defineProperty") Y(X, code_at, "String#charCodeAt String#codePointAt") Y(X, char_at, "String#charAt") \
   Y(X, includes, "String#includes") Y(X, index_of, "String#indexOf") Y(X, starts_with, "String#startsWith") Y(X, ends_with, "String#endsWith") \
   Y(X, last_index_of, "String#lastIndexOf") Y(X, slice, "String#slice") Y(X, substring, "String#substring") Y(X, trim, "String#trim") \
@@ -157,6 +183,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, names_of, "namesOf") Y(X, normalize, "String#normalize") Y(X, from_code, "String.fromCharCode") Y(X, has_private, "hasPrivateField") \
   Y(X, substr, "String#substr") Y(X, text_at, "String#at") Y(X, pad_start, "String#padStart") Y(X, pad_end, "String#padEnd") Y(X, repeat, "String#repeat") \
   Y(X, parse_integer, "parseInt") Y(X, number_text, "Number#toString") Y(X, to_fixed, "Number#toFixed") \
+  Y(X, regexp_new, "RegExp") Y(X, trim_start, "String#trimStart") Y(X, trim_end, "String#trimEnd") Y(X, same_text, "String#toString String#valueOf") \
   Y(X, to_well_formed, "String#toWellFormed") Y(X, test, "RegExp#test") Y(X, exec, "RegExp#exec") \
   Y(X, stringify, "JSON.stringify") Y(X, parse, "JSON.parse") Y(X, map_new, "Map") Y(X, map_has, "Map#has") Y(X, map_put, "Map#set") Y(X, map_delete, "Map#delete") \
   Y(X, set_new, "Set") Y(X, set_has, "Set#has") Y(X, set_put, "Set#add") Y(X, set_delete, "Set#delete") Y(X, weak_map_new, "WeakMap") \
@@ -167,9 +194,13 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, generator_next, "Generator#next") Y(X, delegate_step, "delegateStep") Y(X, cursor_next, "EntrySteps#next") Y(X, set_cursor_next, "SetSteps#next") Y(X, same_object, "iteratorResult") \
   Y(X, group_in_map, "Map.groupBy") Y(X, group_in_object, "Object.groupBy") \
   Y(X, get_store, "getStore") Y(X, new_promise, "newPromise") Y(X, resolve_promise, "resolvePromise") Y(X, promise_of, "Promise.resolve") Y(X, promise, "Promise") \
+  Y(X, reject_promise, "rejectPromise") Y(X, rejection, "Promise.reject") Y(X, with_resolvers, "Promise.withResolvers") Y(X, promise_finally, "Promise#finally") \
+  Y(X, promise_all, "Promise.all") Y(X, promise_race, "Promise.race") Y(X, promise_all_settled, "Promise.allSettled") Y(X, promise_any, "Promise.any") \
+  Y(X, queue_microtask, "queueMicrotask") Y(X, lifted_next, "LiftedSteps#next") Y(X, steps_directly, "stepsDirectly") \
+  Y(X, generator_return, "Generator#return") Y(X, generator_throw, "Generator#throw") \
   Y(X, promise_catch, "Promise#catch") Y(X, async_new, "newAsyncGenerator") Y(X, async_adopt, "METHODS.adopt") Y(X, async_finish, "METHODS.finish") Y(X, async_iterate, "iterateAsync") \
-  Y(X, then, "Promise#then") Y(X, async_next, "AsyncGenerator#next") Y(X, async_yield, "METHODS.yield") Y(X, async_sent, "METHODS.sent") \
-  Y(X, async_returns, "METHODS.returns") Y(X, async_mode, "METHODS.mode") Y(X, async_given, "METHODS.given") Y(X, filled, "filled") Y(X, take_rest, "takeRest") \
+  Y(X, then, "Promise#then") Y(X, async_next, "AsyncGenerator#next") Y(X, async_yield, "METHODS.yield") \
+  Y(X, async_mode, "METHODS.mode") Y(X, async_given, "METHODS.given") Y(X, filled, "filled") Y(X, take_rest, "takeRest") \
   Y(X, lookup_getter, "Object#__lookupGetter__") Y(X, has_instance, "Function.prototype[Symbol.hasInstance]") \
   Y(X, emit, "EventEmitter#emit") Y(X, add_listener, "EventEmitter#addListener") Y(X, remove_listener, "EventEmitter#removeListener") \
   Y(X, listener_count, "EventEmitter#listenerCount") Y(X, next_tick, "queueTick") \
@@ -178,18 +209,16 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   DATE_SHORTCUTS(Y, X, minutes, "Minutes") DATE_SHORTCUTS(Y, X, seconds, "Seconds") DATE_SHORTCUTS(Y, X, milliseconds, "Milliseconds") \
   Y(X, get_weekday, "Date#getDay") Y(X, get_utc_weekday, "Date#getUTCDay") Y(X, get_time, "Date#getTime Date#valueOf") Y(X, set_time, "Date#setTime") \
   Y(X, get_zone_offset, "Date#getTimezoneOffset") Y(X, date_new, "Date") Y(X, date_utc, "Date.UTC") Y(X, parse_date, "Date.parse") \
+  Y(X, utc_text, "Date#toUTCString") Y(X, local_text, "Date#toString") Y(X, day_text, "Date#toDateString") Y(X, clock_text, "Date#toTimeString") \
+  Y(X, date_in_locale, "Date#toLocaleString") Y(X, day_in_locale, "Date#toLocaleDateString") Y(X, clock_in_locale, "Date#toLocaleTimeString") \
+  Y(X, number_in_locale, "Number#toLocaleString") Y(X, old_escape, "escape") Y(X, old_unescape, "unescape") \
   Y(X, iso_text, "Date#toISOString") Y(X, date_json, "Date#toJSON") \
   Y(X, tan, "Math.tan") Y(X, asin, "Math.asin") Y(X, acos, "Math.acos") Y(X, atan, "Math.atan") Y(X, atan2, "Math.atan2") Y(X, log2, "Math.log2") Y(X, log10, "Math.log10") \
   Y(X, hypot, "Math.hypot") Y(X, sign, "Math.sign") Y(X, random, "Math.random") Y(X, to_number, "Number") Y(X, parse_float, "parseFloat") Y(X, is_safe, "Number.isSafeInteger") \
   Y(X, from_point, "String.fromCodePoint") Y(X, collate, "String#localeCompare") Y(X, search, "String#search") Y(X, match_all, "String#matchAll") Y(X, object_create, "Object.create") Y(X, buffer_text, "Buffer#toString") \
-  Y(X, get_i8, "DataView#getInt8") Y(X, get_u8, "DataView#getUint8") Y(X, get_i16, "DataView#getInt16") Y(X, get_u16, "DataView#getUint16") \
-  Y(X, get_i32, "DataView#getInt32") Y(X, get_u32, "DataView#getUint32") Y(X, get_f32, "DataView#getFloat32") Y(X, get_f64, "DataView#getFloat64") \
-  Y(X, set_i8, "DataView#setInt8") Y(X, set_u8, "DataView#setUint8") Y(X, set_i16, "DataView#setInt16") Y(X, set_u16, "DataView#setUint16") \
-  Y(X, set_i32, "DataView#setInt32") Y(X, set_u32, "DataView#setUint32") Y(X, set_f32, "DataView#setFloat32") Y(X, set_f64, "DataView#setFloat64") \
+  NUMBER_SHORTCUTS(Y, X) \
   Y(X, buffer_index_of, "Buffer#indexOf") Y(X, buffer_last_index_of, "Buffer#lastIndexOf") Y(X, buffer_includes, "Buffer#includes") \
   Y(X, buffer_view, "Buffer#subarray Buffer#slice") Y(X, parse_bytes, "parseBytes") Y(X, clz32, "Math.clz32")
-#define BUFFER_NUMBER(Y, X, type, name) Y(X, read_##type, "Buffer#read" name) Y(X, write_##type, "Buffer#write" name)
-#define BUFFER_NUMBERS(Y, X, type, name) BUFFER_NUMBER(Y, X, type##le, name "LE") BUFFER_NUMBER(Y, X, type##be, name "BE")
 // The methods that a sealed program calls without looking them up: a shortcut, the number of arguments and the receiver.
 #define SEALED_METHODS(Y, X) \
   Y(X, includes, 1, A_TEXT) Y(X, index_of, 1, A_TEXT) Y(X, index_of, 2, A_TEXT) Y(X, starts_with, 1, A_TEXT) Y(X, starts_with, 2, A_TEXT) \
@@ -216,6 +245,13 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(cursor_next, "pEntrySteps#next") X(set_cursor_next, "pSetSteps#next") X(set_cursor_prototype, "pSetSteps.prototype") X(steps_prototype, "pSteps.prototype") X(close_key, "sreturn") \
   X(values_text, "svalues") X(twin_key, "h$$twinIn") X(tag_symbol, "pSymbol.toStringTag") \
   X(object_text, "s[object Object]") X(array_text, "s[object Array]") X(string_text, "s[object String]") X(number_text, "s[object Number]") \
+  X(undefined_tag, "s[object Undefined]") X(null_tag, "s[object Null]") X(boolean_tag, "s[object Boolean]") X(function_tag, "s[object Function]") \
+  X(arguments_tag, "s[object Arguments]") X(error_tag, "s[object Error]") X(pattern_tag, "s[object RegExp]") X(date_tag, "s[object Date]") X(tag_prefix, "s[object ") \
+  X(error_key, "h$$error") X(pattern_key, "h$$pattern") X(time_key, "h$$time") X(target_key, "h$$target") X(handler_key, "h$$handler") X(has_key, "shas") \
+  X(describe_key, "sgetOwnPropertyDescriptor") X(define_key, "sdefineProperty") X(proto_key, "s__proto__") X(check_trap, "pcheckTrap") X(object_keys, "pKEYS") \
+  X(data_descriptor, "kvalue writable enumerable configurable") X(accessor_descriptor, "kget set enumerable configurable") \
+  X(descriptor_fields, "pDESCRIPTOR_FIELDS") X(registered_symbols, "pREGISTERED_SYMBOLS") X(long_wrapper, "pLONG_WRAPPER") \
+  X(size_key, "ssize") X(keys_key, "skeys") X(set_has, "pSet#has") X(set_size, "pSet#__lookupGetter__('size')") \
   X(generator_next, "pGenerator#next") X(regexp_match, "pRegExp.prototype[Symbol.match]") \
   X(regexp_replace, "pRegExp.prototype[Symbol.replace]") X(resolve_promise, "presolvePromise") X(bad_receiver, "pbadReceiver") X(flattened, "pflattened") X(jobs, "pjobs") X(ticks, "pticks") \
   X(emitter_prototype, "pEventEmitter.prototype") X(events_key, "s_events") X(events_count_key, "s_eventsCount") X(shape_mode_key, "pSHAPE_MODE") \
@@ -225,7 +261,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(iterator_symbol, "pSymbol.iterator") X(match_symbol, "pSymbol.match") X(replace_symbol, "pSymbol.replace") X(utf8_text, "sutf8") X(bound_text, "sbound ") X(length_key, "slength") \
   X(name_key, "sname") X(last_index_key, "slastIndex") X(get_key, "sget") X(set_key, "sset") X(value_key, "svalue") X(writable_key, "swritable") \
   X(enumerable_key, "senumerable") X(configurable_key, "sconfigurable") X(add_key, "sadd") X(next_key, "snext") X(then_key, "sthen") X(to_json_key, "stoJSON") \
-  X(primitive_key, "h$$primitive") X(reason_key, "h$$reason") X(real_key, "h$$real") X(make_real_key, "h$$makeReal") X(stores_key, "h$$stores") \
+  X(primitive_key, "h$$primitive") X(real_key, "h$$real") X(make_real_key, "h$$makeReal") X(stores_key, "h$$stores") \
   X(map_keys, "k$$values") X(set_keys, "k$$keys") X(weak_map_keys, "k$$weakMap") X(weak_set_keys, "k$$weakSet") X(cursor_keys, "k$$map $$table $$cursor") \
   X(generator_keys, "k$$frame $$ended $$running") X(promise_keys, "k$$state $$handled $$first $$value") \
   X(async_generator_keys, "k$$frame $$requests $$phase $$promise $$mode $$given") X(regexp_keys, "k$$pattern $$lastIndex $$program $$traits") \
@@ -236,22 +272,30 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(protocol_keys, "k$$iterator $$next $$last") X(protocol_prototype, "pProtocolSteps.prototype") X(done_key, "sdone") X(view_values, "pTypedArray#values") \
   X(taker_keys, "k$$steps $$more") X(taker_prototype, "pTaker.prototype") \
   X(date_prototype, "pDate.prototype") X(date_keys, "k$$time") X(date_to_primitive, "pDate.prototype[Symbol.toPrimitive]") X(date_value_of, "pDate#valueOf") \
-  X(iso_text, "pDate#toISOString") X(to_primitive_symbol, "pSymbol.toPrimitive") X(value_of_key, "svalueOf") X(iso_text_key, "stoISOString") \
+  X(iso_text, "pDate#toISOString") X(date_json, "pDate#toJSON") X(to_primitive_symbol, "pSymbol.toPrimitive") X(value_of_key, "svalueOf") X(iso_text_key, "stoISOString") \
   X(search_symbol, "pSymbol.search") X(regexp_search, "pRegExp.prototype[Symbol.search]") X(utf_8_text, "sutf-8") X(latin1_text, "slatin1") X(hex_text, "shex") X(hex_digits, "s0123456789abcdef") \
   X(matches_prototype, "pMatchSteps.prototype") X(matches_next, "pMatchSteps#next") X(matches_keys, "k$$searched $$subject $$from $$regexp") \
   X(environment_handler, "pENVIRONMENT_HANDLER") X(shape_places, "T") \
   X(status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs") X(follower, "qfollower 3 0") X(arrival, "qarrival 3 0") \
   X(exact_status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs atimeNs mtimeNs ctimeNs birthtimeNs") \
   X(promise_then, "pPromise#then") X(promise_of, "pPromise.resolve") X(resolve_key, "sresolve") X(async_next, "pAsyncGenerator#next") \
-  X(generator_return, "pGenerator#return") X(async_function_prototype, "pFUNCTION_PROTOTYPES[1]") \
-  X(bytes_prototype, "pUint8Array.prototype") X(async_iterator_symbol, "pSymbol.asyncIterator") X(own_async_iterator, "pAsyncGenerator.prototype[Symbol.asyncIterator]") \
+  X(resolvers_shape, "kpromise resolve reject") X(fulfilled_shape, "kstatus value") X(rejected_shape, "kstatus reason") X(fulfilled_text, "sfulfilled") X(rejected_text, "srejected") \
+  X(stage_keys, "k$$upstream $$advance $$reader $$hasBegun $$running $$done $$rule $$visitor $$count $$inner $$last") X(stage_prototype, "pHelperSteps.prototype") \
+  X(new_stage, "pnewStage") X(advance_stage, "padvanceStage") X(read_stage, "preadStage") \
+  X(code_key, "scode") X(lifted_keys, "k$$lifted $$next") X(lifted_prototype, "pLiftedSteps.prototype") X(lifted_next, "pLiftedSteps#next") X(unwrapper, "qunwrapper 5 0") \
+  X(generator_return, "pGenerator#return") X(async_function_prototype, "pFUNCTION_PROTOTYPES[1]") X(async_generator_prototype, "pAsyncGenerator.prototype") \
+  /* In the order of their tags. */ \
+  X(i8_prototype, "pInt8Array.prototype") X(bytes_prototype, "pUint8Array.prototype") X(clamped_prototype, "pUint8ClampedArray.prototype") \
+  X(i16_prototype, "pInt16Array.prototype") X(u16_prototype, "pUint16Array.prototype") X(i32_prototype, "pInt32Array.prototype") \
+  X(u32_prototype, "pUint32Array.prototype") X(f32_prototype, "pFloat32Array.prototype") X(f64_prototype, "pFloat64Array.prototype") \
+  X(data_view_prototype, "pDataView.prototype") X(async_iterator_symbol, "pSymbol.asyncIterator") X(own_async_iterator, "pAsyncGenerator.prototype[Symbol.asyncIterator]") \
   X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") \
   X(buffer_prototype, "pBuffer.prototype") X(exec_key, "sexec") X(regexp_exec, "pRegExp#exec") X(in_context, "qin_context 2 0") X(resolver, "qresolver 2 0") X(reaction, "qreaction 5 0")
 
 #define RUNTIME_FUNCTIONS(X) \
   SEALED_METHODS(SEALED_METHOD, X) WALKS(SEALED_WALK, X) \
-  PART_FUNCTIONS(PART_FUNCTION, X) SHORTCUTS(PART_FUNCTION, X) X(dyn_table, writes) X(dyn_trace, writes) X(dyn_matched, writes) X(dyn_latest_match, writes) X(dyn_sets_zone, writes) X(dyn_disabled_storage, writes) \
-  X(dyn_context, writes) X(dyn_enter, writes) X(dyn_pass_context, writes) X(dyn_run_jobs, writes) X(dyn_stop_jobs, writes) X(dyn_distrust_species, writes) X(dyn_gather, writes) X(dyn_plain_copy, writes) X(dyn_clone_members, writes) X(dyn_promise_for, writes) X(dyn_trust_promises, writes) X(forget_everything, writes) \
+  PART_FUNCTIONS(PART_FUNCTION, X) SHORTCUTS(PART_FUNCTION, X) X(dyn_table, writes) X(dyn_trace, writes) X(dyn_matched, writes) X(dyn_latest_match, writes) X(dyn_sets_zone, writes) X(dyn_names_zone, writes) X(dyn_number_form, writes) X(dyn_number_in_form, writes) X(dyn_disabled_storage, writes) \
+  X(dyn_context, writes) X(dyn_enter, writes) X(dyn_pass_context, writes) X(dyn_run_jobs, writes) X(dyn_stage, writes) X(dyn_advance_stage, writes) X(dyn_pull, writes) X(dyn_stop_jobs, writes) X(dyn_distrust_species, writes) X(dyn_plain_copy, writes) X(dyn_clone_members, writes) X(dyn_promise_for, writes) X(forget_everything, writes) \
   X(sys_start_wasm, writes) X(wasm_is_engine_due, writes) X(wasm_new_memory, writes) X(wasm_pages, writes) X(wasm_grow_memory, writes) X(wasm_init_memory, writes) X(wasm_open_window, writes) X(wasm_leave_window, writes) X(wasm_show_memory, writes) \
   X(wasm_new_table, writes) X(wasm_grow_table, writes) X(wasm_element, writes) X(wasm_function_index, writes) X(wasm_set_element, writes) X(wasm_share_table, writes) X(wasm_next_change, writes) X(wasm_new_global, writes) \
   X(wasm_global, writes) X(wasm_set_global, writes) X(wasm_share_global, writes) X(wasm_new_instance, writes) X(wasm_link, writes) X(wasm_copy_global, writes) X(wasm_link_function, writes) \
@@ -308,6 +352,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(native_take_bytes, writes) X(bytes_encode, writes) X(num_half, none) X(num_fused, none) X(sys_zone_offset_anywhen, writes) \
   X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_move_word, writes) \
   X(host_length, writes) X(host_method, writes) X(host_walker, writes) X(host_is_walkable, writes) X(host_access, writes) X(host_access_as, writes) \
+  X(dyn_plan_copy, writes) X(dyn_offer_plan, writes) X(dyn_show_tables, writes) X(host_serializes, writes) X(host_is_leaf, writes) \
+  X(dyn_note_instance_test, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_atomically, writes) X(host_atomically, writes) \
   X(host_kind, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_read_result, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
   X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(url_parse, writes) X(url_part, writes) \
   X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
@@ -322,7 +368,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
-  X(MIN_FAR) X(MAX_PADDED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
+  X(MIN_FAR) X(MAX_PADDED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.
 enum { PREBUILDS = 1, RESTORES, VERIFIES };
@@ -391,6 +437,8 @@ struct State {
   u64 list_flags;
   // The shape and the prototype of an array that needs no care, unless there are such flags.
   u64 plain_layout;
+  // The shape of a DataView. Its slot has the bytes.
+  u64 data_view_shape;
   // See "lend_pair".
   u64 pair[6];
   // From an awaited call to the first instruction of its callee. See "part_offer_frame".

@@ -195,6 +195,13 @@ function isSameData(a, b, depth) {
   if (found) return found > 0;
   if (depth > 40 || !isLiteral(a) || !isLiteral(b)) return;
   if ($is(a, "array") !== $is(b, "array") || ($is(a, "array") && a.length !== b.length)) return false;
+  if (hasOnlyElements(a) && hasOnlyElements(b)) {
+    for (let n = 0; n < a.length; n++) {
+      const isSame = isSameData(a[n], b[n], depth + 1);
+      if (!isSame) return isSame;
+    }
+    return true;
+  }
   const keys = $c_dyn_keys(a, WITH_NAMES | WITH_SYMBOLS);
   if (keys.length !== $c_dyn_keys(b, WITH_NAMES | WITH_SYMBOLS).length) return false;
   if (["constructor", Symbol.toStringTag].some(key => $hasOwn(a, key) || $hasOwn(b, key))) return;
@@ -217,6 +224,12 @@ HOST["node:util.types"].isProxy = function test(x) {
     $is(x, "host") ? !!forward(test, undefined, x) : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive")
   );
 };
+function hasOnlyElements(x) {
+  "use shared";
+  if (!$is(x, "array") || !$isUntouched(x) || !$c_dyn_is_bare(x)) return false;
+  for (let n = 0; n < x.length; n++) if (x[n] === undefined && !$hasOwn(x, n)) return false;
+  return true;
+}
 function isLiteral(x) {
   "use shared";
   if (typeof x !== "object" || !isOrdinaryData(x)) return false;
@@ -323,7 +336,7 @@ function cloneOf(x, copies, depth) {
     $c_dyn_first_key(x) === undefined;
   const isRecord =
     $is(x, "array") || (!$is(x, "indexed") && (!base || base === Object.prototype) && !hasSlotsOfBuiltin(x));
-  if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return copies;
+  if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return cloneLeaf(x, copies);
   const out = $any(
     isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+x.$$time) : isMap(x) ? new Map() : new Set(),
   );
@@ -342,6 +355,7 @@ function cloneOf(x, copies, depth) {
   if ($is(x, "array")) out.length = x.length;
   return isPlain ? out : copies;
 }
+const cloneLeaf = (x, copies) => copies;
 HOST.structuredClone = (...args) => {
   const copies = $any(new Map());
   const copy = args.length === 1 ? cloneOf($any(args[0]), copies, 0) : copies;

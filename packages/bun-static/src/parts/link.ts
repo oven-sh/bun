@@ -332,7 +332,7 @@ export class Linker {
     }
     const codes = [...this.#codes.keys()];
     const areBusy = codes.map(code => this.#marked(hashOfPattern(code)) !== UNUSED || preferred.has(code));
-    this.#matchers = front.assistant.ask("lowerMatchers", codes, !!record, areBusy, this.#sharesSets);
+    this.#matchers = front.assistant.ask("lowerMatchers", codes, !!record, areBusy, this.#sharesSets, !!this.#profile);
     this.#matchers.catch(() => {});
 
     const recording = (this.#recording = record

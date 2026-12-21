@@ -134,7 +134,7 @@ export const DENSE = {};
 export const ABOVE = {};
 
 /** As in `[a, b] = [b, a]`, whose array nothing sees. */
-function isSwap({ left, right, parent: p }: Node) {
+export function isSwap({ left, right, parent: p }: Node) {
   const isUnused = (p?.type === "SequenceExpression" ? p.parent : p)?.type === "ExpressionStatement";
   return (
     isUnused &&
@@ -1408,8 +1408,8 @@ export class Lowering {
     this.fallInto(done);
     return result;
   }
-  protected get yieldsAtOnce() {
-    return this.mayGoOn && this.#sharesJobs;
+  protected awaitYielded(value: Reg) {
+    return this.await(value, this.mayGoOn && this.#sharesJobs);
   }
   /** Awaits a step, and returns its value. A last step leaves through `finish`. */
   protected awaitStep(given: Reg, finish: (step: Reg) => void, isDirect?: Reg, mayGoOn?: boolean) {
@@ -1428,16 +1428,19 @@ export class Lowering {
     this.move(mode, this.get(request, this.const("mode")));
     this.move(sent, this.get(request, this.const("value")));
   }
-  yield(value: Reg): Reg {
+  protected afterAsyncYield(_isUsed: boolean): Reg {
+    const sent = this.invoke(this.promise, HIDDEN + "sent");
+    this.if(this.invoke(this.promise, HIDDEN + "returns"), () => this.return(this.await(sent, false)));
+    return sent;
+  }
+  yield(value: Reg, isUsed = true): Reg {
     if (this.fn.node.async) {
       this.if(
-        this.invoke(this.promise, HIDDEN + "yield", this.await(value, this.yieldsAtOnce)),
+        this.invoke(this.promise, HIDDEN + "yield", this.awaitYielded(value)),
         this.#sharesJobs ? () => this.move(this.isJob, this.const(false)) : undefined,
         () => void this.suspend(),
       );
-      const sent = this.invoke(this.promise, HIDDEN + "sent");
-      this.if(this.invoke(this.promise, HIDDEN + "returns"), () => this.return(this.await(sent, false)));
-      return sent;
+      return this.afterAsyncYield(isUsed);
     }
     this.emit("store", [this.frame, value], VALUE);
     return this.afterYield(this.suspend());
@@ -1772,13 +1775,17 @@ export class Lowering {
         return;
       }
       case "SwitchStatement": {
-        const value = this.expr(n.discriminant);
+        const isByType =
+          n.discriminant.operator === "typeof" && n.cases.every((c: Node) => !c.test || TYPEOF.includes(c.test.value));
+        const value = isByType ? this.typeofOperand(n.discriminant.argument) : this.expr(n.discriminant);
+        const matches = (test: Node) =>
+          isByType ? this.is(value, test.value) : this.emit("seq", [value, this.expr(test)]);
         this.enter(n.scope);
         for (const f of n.scope.functions) this.initialize(f.id.v, this.closure(f));
         const bodies: RegBlock[] = n.cases.map(() => this.newBlock());
         const done = this.newBlock();
         n.cases.forEach((c: Node, i: number) => {
-          if (c.test) this.if(this.emit("seq", [value, this.expr(c.test)]), () => this.jump(bodies[i]));
+          if (c.test) this.if(matches(c.test), () => this.jump(bodies[i]));
         });
         this.jump(bodies[n.cases.findIndex((c: Node) => !c.test)] ?? done);
         this.within({ labels, break: done, unlabeled: true }, () =>
@@ -2278,7 +2285,7 @@ export class Lowering {
       }
       case "YieldExpression": {
         const value = n.argument ? this.expr(n.argument) : this.const(undefined);
-        if (!n.delegate) return this.yield(value);
+        if (!n.delegate) return this.yield(value, n.parent?.type !== "ExpressionStatement");
         if (this.fn.node.async) return this.delegateAsync(value);
         const inner = this.iterate(value, [], item => {
           this.emit("store", [this.frame, item], VALUE);

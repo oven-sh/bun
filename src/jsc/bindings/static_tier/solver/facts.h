@@ -78,7 +78,8 @@ void note_property(Fact& fact, Value v, Key key, B stores) {
   const Field* f = find_field(v, key);
   const Layout::Entry* born = o.layout ? o.layout->find(key) : nullptr;
   u32 slot = born ? born - o.layout->entries.data() : 0;
-  B is_fixed = born && slot < o.layout->ordered && (!has_escaped(v) || o.is_frozen) && !o.is_disordered && !o.has_accessors && !o.is_home && !(stores && (o.is_restricted || born->is_assigned));
+  // The runtime has to see a store to what an heir finds, which may be the method of a struct.
+  B is_fixed = born && slot < o.layout->ordered && (!has_escaped(v) || o.is_frozen) && !o.is_disordered && !o.has_accessors && !o.is_home && !(stores && (o.is_restricted || born->is_assigned || (f && f->inherited)));
   agree(fact.slot, is_fixed ? slot + 1 : MIXED), fact.is_inline &= is_fixed && !has_escaped(v) && !o.has_grown && o.layout->entries.size() <= o.layout->room;
   if (!f || o.is_view || (stores && o.has_accessors) || f->may_trap || is_wholly_lost(v, key)) return (void)(fact.callees.is_known = fact.is_absent = false);
   auto look = [&](u32 node) {

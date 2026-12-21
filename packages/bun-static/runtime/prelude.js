@@ -2081,17 +2081,21 @@ implement(Math, {
       ? $min(+xs[0], +xs[1])
       : xs.length === 3
         ? $min($min(+xs[0], +xs[1]), +xs[2])
-        : xs.length
-          ? +$call(LIST_REDUCE, xs, (a, b) => $min(+a, +b))
-          : Infinity,
+        : xs.length === 4
+          ? $min($min($min(+xs[0], +xs[1]), +xs[2]), +xs[3])
+          : xs.length
+            ? +$call(LIST_REDUCE, xs, (a, b) => $min(+a, +b))
+            : Infinity,
   max: (...xs) =>
     xs.length === 2
       ? $max(+xs[0], +xs[1])
       : xs.length === 3
         ? $max($max(+xs[0], +xs[1]), +xs[2])
-        : xs.length
-          ? +$call(LIST_REDUCE, xs, (a, b) => $max(+a, +b))
-          : -Infinity,
+        : xs.length === 4
+          ? $max($max($max(+xs[0], +xs[1]), +xs[2]), +xs[3])
+          : xs.length
+            ? +$call(LIST_REDUCE, xs, (a, b) => $max(+a, +b))
+            : -Infinity,
   hypot: (...xs) =>
     xs.length === 2
       ? $c_hypot(+xs[0], +xs[1])
@@ -2477,13 +2481,15 @@ function subscribe(promise, reaction) {
   } else if (promise.$$first === undefined) promise.$$first = reaction;
   else $push((promise.$$others ??= []), reaction);
 }
+const rejectionOf = promise => promise.$$reason;
+const setRejection = (promise, reason) => void (promise.$$reason = reason);
 const noteRejection = () => {};
 const noteNativeRejection = () => {};
 function rejectPromise(promise, reason) {
   // A timeout of node:vm passes the handlers of the prelude too.
   if (__open && reason === "Script execution was terminated" && $c_host_is_stopping()) throw reason;
   if (__open) noteRejection(promise, reason);
-  promise.$$reason = reason;
+  setRejection(promise, reason);
   if (!promise.$$handled) $push(rejections, promise);
   settle(promise, REJECTED);
 }
@@ -2508,7 +2514,9 @@ function fulfill(promise, value) {
   settle(promise, FULFILLED);
 }
 function follow(promise, settled) {
-  settled.$$state === FULFILLED ? fulfill(promise, $load(settled, "value")) : rejectPromise(promise, settled.$$reason);
+  settled.$$state === FULFILLED
+    ? fulfill(promise, $load(settled, "value"))
+    : rejectPromise(promise, rejectionOf(settled));
 }
 function toPromise(value) {
   if (value instanceof Promise) return value;
@@ -2519,7 +2527,7 @@ function toPromise(value) {
   return promise;
 }
 function settledValue(promise) {
-  if (promise.$$state === REJECTED) throw promise.$$reason;
+  if (promise.$$state === REJECTED) throw rejectionOf(promise);
   return $load(promise, "value");
 }
 function execute(promise, executor) {
@@ -2538,22 +2546,24 @@ function afterEither(promise, f) {
   const next = newPromise();
   subscribe(promise, () => {
     try {
-      const result = f();
-      const then = $is(result, "object") ? result.then : undefined;
-      if (typeof then !== "function") return follow(next, promise);
-      const isPlain =
-        then === Promise.prototype.then &&
-        (!__open || $is(result, "host") || (isPromise(result) && result.constructor === Promise));
-      const awaited = !isPlain ? newPromise() : __open && !$is(result, "host") ? result : toPromise(result);
-      if (!isPlain) execute(awaited, (resolve, reject) => $call(then, result, resolve, reject));
-      subscribe(awaited, () =>
-        awaited.$$state === REJECTED ? rejectPromise(next, awaited.$$reason) : follow(next, promise),
-      );
+      afterFinally(promise, next, f());
     } catch (error) {
       rejectPromise(next, error);
     }
   });
   return next;
+}
+function afterFinally(promise, next, result) {
+  const then = $is(result, "object") ? result.then : undefined;
+  if (typeof then !== "function") return follow(next, promise);
+  const isPlain =
+    then === Promise.prototype.then &&
+    (!__open || $is(result, "host") || (isPromise(result) && result.constructor === Promise));
+  const awaited = !isPlain ? newPromise() : __open && !$is(result, "host") ? result : toPromise(result);
+  if (!isPlain) execute(awaited, (resolve, reject) => $call(then, result, resolve, reject));
+  subscribe(awaited, () =>
+    awaited.$$state === REJECTED ? rejectPromise(next, rejectionOf(awaited)) : follow(next, promise),
+  );
 }
 class Promise {
   constructor(executor) {
@@ -2572,8 +2582,8 @@ class Promise {
         if (this.$$state === FULFILLED && typeof onValue === "function")
           resolvePromise(next, onValue($load(this, "value")));
         else if (this.$$state === REJECTED && typeof onError === "function")
-          resolvePromise(next, onError(this.$$reason));
-        else if (typeof onValue === "function") rejectPromise(next, this.$$reason);
+          resolvePromise(next, onError(rejectionOf(this)));
+        else if (typeof onValue === "function") rejectPromise(next, rejectionOf(this));
         else follow(next, this);
       } catch (error) {
         rejectPromise(next, error);
@@ -2607,7 +2617,7 @@ class Promise {
     return gather(
       this,
       items,
-      (all, p) => p.$$state === REJECTED && rejectPromise(all, p.$$reason),
+      (all, p) => p.$$state === REJECTED && rejectPromise(all, rejectionOf(p)),
       (all, list) =>
         fulfill(
           all,
@@ -2618,7 +2628,7 @@ class Promise {
   static allSettled(items) {
     const outcome = p =>
       p.$$state === REJECTED
-        ? { status: "rejected", reason: p.$$reason }
+        ? { status: "rejected", reason: rejectionOf(p) }
         : { status: "fulfilled", value: $load(p, "value") };
     return gather(
       this,
@@ -2747,7 +2757,7 @@ class AsyncGenerator {
     }
     const promise = given;
     subscribe(promise, () =>
-      promise.$$state === FULFILLED ? this.$$finish($load(promise, "value")) : this.$$fail(promise.$$reason),
+      promise.$$state === FULFILLED ? this.$$finish($load(promise, "value")) : this.$$fail(rejectionOf(promise)),
     );
   }
 }
@@ -2764,30 +2774,33 @@ function iterateAsync(source) {
   const other = source[Symbol.iterator];
   if (typeof other !== "function") throwTypeError("iterable should have an iterator symbol");
   const iterator = iteratorResult($call(other, source));
-  const { next } = iterator;
-  const step = (method, closes, ...sent) => {
+  return lifted(iterator, iterator.next);
+}
+const lifted = (iterator, next) => ({
+  next: (...x) => liftedStep(iterator, next, true, ...x),
+  return: (...x) => liftedStep(iterator, iterator.return, false, ...x),
+  throw: (...x) => liftedStep(iterator, iterator.throw, true, ...x),
+});
+function returnQuietly(iterator) {
+  try {
+    closeIfPossible(iterator);
+  } catch {}
+}
+function liftedStep(iterator, method, closes, ...sent) {
+  try {
+    if (!closes && method == null) return toPromise({ value: sent[0], done: true });
+    if (method == null) closeIfPossible(iterator);
+    const { done, value } = iteratorResult($call(method, iterator, ...sent));
+    const abandon = error => {
+      if (closes && !done) returnQuietly(iterator);
+      throw error;
+    };
     try {
-      if (!closes && method == null) return toPromise({ value: sent[0], done: true });
-      if (method == null) closeIfPossible(iterator);
-      const { done, value } = iteratorResult($call(method, iterator, ...sent));
-      const abandon = error => {
-        try {
-          if (closes && !done) iterator.return?.();
-        } catch {}
-        throw error;
-      };
-      try {
-        return $call(Promise.prototype.then, toPromise(value), value => ({ value, done: !!done }), abandon);
-      } catch (error) {
-        return abandon(error);
-      }
+      return $call(Promise.prototype.then, toPromise(value), value => ({ value, done: !!done }), abandon);
     } catch (error) {
-      return Promise.reject(error);
+      return abandon(error);
     }
-  };
-  return {
-    next: (...x) => step(next, true, ...x),
-    return: (...x) => step(iterator.return, false, ...x),
-    throw: (...x) => step(iterator.throw, true, ...x),
-  };
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }

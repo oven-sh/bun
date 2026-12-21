@@ -178,6 +178,8 @@ static P str_normalize(P s, u64 form) {
   UErrorCode error = U_ZERO_ERROR;
   auto* normalizer = std::array { unorm2_getNFCInstance, unorm2_getNFDInstance, unorm2_getNFKCInstance, unorm2_getNFKDInstance }[form & 3](&error);
   WTF::Vector<char16_t, 64> out;
+  // Without enough room, it does the work twice.
+  out.reserveCapacity(std::min<u64>(LEN(s) + LEN(s) / 2, HUGE_TEXT));
   if (U_FAILURE(error) || U_FAILURE(callBufferProducingFunction(unorm2_normalize, normalizer, view_of(s).upconvertedCharacters().get(), LEN(s), out))) return 0;
   return !str_fits(out.size(), WIDE) ? EMPTY : str_of(out.span());
 }

@@ -127,11 +127,6 @@ static V value_of(const Natives::Value& value) {
 }
 INLINE V value_or_number(const Natives::Value& value) { return std::holds_alternative<double>(value.held) ? f64_V(purify(*std::get_if<double>(&value.held))) : value_of(value); }
 INLINE std::span<u8> bytes_in(V x) { return { (u8*)DATA(x), (u64)LEN(x) * "\1\1\1\2\2\4\4\4\10\1"[SHORT_TAG(x) - I8_TAG] }; }
-static V new_bigint(i128 x) {
-  V words = P_V(big_small(x));
-  P box = new_cell(8, true);
-  return HEADER(box) = (x ? BIGINT_TAG : ZERO_TAG), UNTYPED(R, box + 4) = words, P_V(box);
-}
 // Bun.hash of a string or a typed array. A seed that is a number must be an integer.
 static V part_quick_hash(V kind, V input, V seed, V is_short) {
   Natives::Argument given;

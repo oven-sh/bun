@@ -9,7 +9,17 @@ import { forgetSites } from "../lower";
 import { isConstructor, isMethod } from "../open/lower";
 import { lastUpTo } from "../origins";
 import { statementsOf } from "../parse";
-import { awaits, functions, isClass, prefixOfName, resolve, useNames, type Fn, type Node } from "../scope";
+import {
+  awaits,
+  functions,
+  isClass,
+  prefixOfName,
+  resolve,
+  symbolOfMethod,
+  useNames,
+  type Fn,
+  type Node,
+} from "../scope";
 import { OWN_BODY, SYSTEM_BODY, SYSTEM_PREFIX } from "../system";
 import { giveWay, textOfError } from "../tools";
 import { annotations, TYPES, useAnnotations } from "./annotations";
@@ -58,6 +68,7 @@ import { settleVariables } from "./settled";
 import { structOf } from "./shapes";
 import { flowOf, labelOf, memberOf, newShelf, shelvedCounts, useShelves, type Label } from "./shelf";
 import { resolveStores, storesOf } from "./stores";
+import { findSymbols } from "./symbols";
 import { readerOf, type Table } from "./table";
 
 export interface Setup {
@@ -77,6 +88,7 @@ export interface Setup {
   hasTimeLimits: boolean;
   showsPrivate: boolean;
   seesDeaths: boolean;
+  collects: boolean;
   guesses: Guess[];
   explains: boolean;
   checks: boolean;
@@ -243,6 +255,8 @@ function describe(flow: Flow) {
     turn: profile?.turnOf(idOf(fn)) ?? 0,
     named: profile?.namedGroupOf(idOf(fn)) ?? UNUSED,
   };
+  const symbol = fn.node.parent?.value === fn.node && symbolOfMethod(fn.node.parent);
+  if (symbol) return { description, name: `[${symbol.description}]` };
   return { description, name: fn.node.shownName ?? prefixOfName(fn.classNode ?? fn.node) + fn.name };
 }
 
@@ -363,7 +377,10 @@ function takeFlow(id: number) {
 const others = new Map<
   number,
   | {
-      fn: Pick<Label, "callee" | "size" | "ignoresSelf" | "makesCalls" | "makesTailCalls"> & { classNode: boolean };
+      fn: Pick<Label, "callee" | "size" | "ignoresSelf" | "makesCalls" | "makesTailCalls"> & {
+        classNode: boolean;
+        takesThis: boolean;
+      };
       flow?: Flow;
     }
   | undefined
@@ -380,6 +397,7 @@ function consult(id: number) {
           makesTailCalls: label.makesTailCalls,
           size: label.size,
           classNode: label.description.constructs === 1,
+          takesThis: label.description.constructs === 2,
         },
       }
     );
@@ -451,6 +469,7 @@ function emit(key: number, order: string, isDraft: boolean) {
         {
           link,
           numberOf,
+          collects: setup.collects,
           // A function that the training has not run is not known to be cold. It may be newer.
           profile: isDraft ? WITHOUT_HEAT : training && shelvedCounts(id) ? training : profile,
           forecast: forecasts && !(training && shelvedCounts(id)) ? forecast : undefined,
@@ -632,7 +651,7 @@ export const REQUESTS = {
     }),
 };
 self.onmessage = ({ data }) => {
-  if (typeof data === "string") return void (source = data);
+  if (typeof data === "string") return findSymbols((source = data));
   try {
     const [name, ...args] = data;
     const value = (REQUESTS as any)[name](...args);

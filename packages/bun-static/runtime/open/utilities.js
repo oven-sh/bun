@@ -35,9 +35,7 @@ function newPattern(source, flags) {
   if (known) return known;
   if (!$c_re_is_valid(source, flags)) throw new SyntaxError($c_re_problem(source, flags));
   $c_re_note_new(textOnly(source), textOnly(flags));
-  const pattern = new Pattern("", flags);
-  [pattern.source, pattern.error] = [source, NOT_COMPILED];
-  return pattern;
+  return uncompiledPattern(textOnly(source), textOnly(flags));
 }
 function finishPattern(pattern) {
   "use shared";
@@ -79,6 +77,29 @@ function addToDigest(state, size, data) {
 // Shared memory. The engine's buffer has the same bytes.
 
 const isSharedBuffer = x => $is(x, "object") && $hasOwn(x, "$$isShared");
+/** For cloneOf: a view, a buffer or a pattern. */
+function cloneLeaf(x, copies) {
+  "use shared";
+  const copy = $is(x, "typed")
+    ? cloneOfView(x, copies)
+    : $prototypeOf(x) === ArrayBuffer.prototype && $hasOwn(x, "$$bytes") && !isSharedBuffer(x) && !x.$$detached
+      ? cloneOfBytes(x.$$bytes)
+      : $prototypeOf(x) === RegExp.prototype && $hasOwn(x, "$$pattern") && regExpLiteral(x.$$pattern);
+  return copy ? ($call(MAP_SET, copies, x, copy), $any(copy)) : copies;
+}
+function cloneOfView(view, copies) {
+  const C = VIEWS[view.$$kindOfArray];
+  // An empty one may be detached.
+  if (!C || !view.length) return;
+  if (!view.$$buffer) return new C(view);
+  const buffer = cloneOf(view.$$buffer, copies, 0);
+  if (buffer !== copies) return new C(buffer, $c_bytes_offset(view, view.$$buffer.$$bytes), view.length);
+}
+function cloneOfBytes(bytes) {
+  const copy = new ArrayBuffer(bytes.length);
+  return ($c_typed_move(copy.$$bytes, 0, bytes, 0, bytes.length, 1), copy);
+}
+
 const storageOf = view => ($is(view, "object") && $hasOwn(view, "$$words") ? view.$$words : view);
 const kindOfBuffer = o => (isSharedBuffer(o) ? "shared" : "buffer");
 function newSharedBuffer(length) {
@@ -183,6 +204,7 @@ Object.assign(SYSTEM, {
   /** The Int32Array behind an array of BigInts. */
   wordsOf: o => ($is(o, "object") && $hasOwn(o, "$$words") ? o.$$words : undefined),
   setWords: (o, words) => void (objectOnly(o).$$words = $any(words)),
+  noteInstanceTest: f => $c_dyn_note_instance_test(objectOnly(f)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */
   localBytes: x => localBytes(x, true),
   /** It is static, and its elements are numbers. */
@@ -231,7 +253,7 @@ Object.assign(SYSTEM, {
   /** It stands for an object with native state. */
   isNative: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied"),
   /** 0 while it is pending, 1 or 2 once it is fulfilled or rejected, and its result. */
-  stateOfPromise: o => (o.$$state === FULFILLED ? [1, o.$$value] : o.$$state === REJECTED ? [2, o.$$reason] : [0]),
+  stateOfPromise: o => (o.$$state === FULFILLED ? [1, o.$$value] : o.$$state === REJECTED ? [2, rejectionOf(o)] : [0]),
   partsOfProxy: o =>
     isProxy(o) && o !== environment && !$hasOwn(o, "$$words") && !$hasOwn(o, "$$primitive")
       ? [o.$$target, o.$$handler]

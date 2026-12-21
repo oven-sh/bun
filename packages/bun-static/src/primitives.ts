@@ -31,6 +31,7 @@ import {
   shl,
   shr,
   signed,
+  slot,
   sub,
   toDouble,
   toInteger,
@@ -52,6 +53,8 @@ const MIN = -(2n ** 63n);
 export const IMMORTAL = -(2 ** 31);
 const EMPTY = RUNTIME.IMAGE + 256 * 20;
 export const NO_INDEX = MIN;
+/** As an `N`. */
+export const NOT_A_NUMBER = MIN + 5n;
 
 // Storage
 
@@ -247,6 +250,20 @@ export function remainder(a: Node, b: Node, isNatural = false) {
   );
 }
 
+/** With the products of `f64_pow`, in its order. */
+export const power = (base: Node, n: number, sofar?: Node): Node =>
+  once(base, x => {
+    const product = n & 1 ? (sofar ? mul(sofar, x) : x) : sofar;
+    return n > 1 ? power(mul(x, x), n >> 1, product) : product;
+  });
+export const powerOfTwo = shared(n =>
+  choose(
+    likely(below(add(n, 1022), 2046)),
+    bits(shl(add(n, 1023), 52)),
+    native("f64_pow", constant("d", 2), toDouble(n)),
+  ),
+);
+
 /** As `mix` in text.h. */
 export const hashOfBits = (x: Node) => shr(mul(bitXor(x, shr(x, 32)), 0x9e3779b97f4a7c15n), 35);
 
@@ -345,10 +362,15 @@ const extreme = (name: string, wins: typeof lt) => (a: Node, b: Node) =>
   );
 
 /** From the least significant. */
-const bytesAt = (view: Node, at: Node, { x: size }: Node, { x: big }: Node) =>
+const bytesAt = (address: Node, { x: size }: Node, { x: big }: Node) =>
   Array.from({ length: big ? Number(size) : 1 }, (_, n) =>
-    place(big ? "u8" : `u${8n * size}`, add(load(DATA(view)), at), big ? Number(size) - 1 - n : 0),
+    place(big ? "u8" : `u${8n * size}`, address, big ? Number(size) - 1 - n : 0),
   );
+/** Its place as a float and as an integer. One whose bytes are in reverse passes through the frame. */
+function floatAt(view: Node, at: Node, { x: size }: Node, { x: big }: Node) {
+  const address = big ? slot("float", 8) : add(load(DATA(view)), at);
+  return (size === 4n ? ["f32", "u32"] : ["f64", "i64"]).map(rep => place(rep, address, 0));
+}
 
 /** The image starts with the strings of one Latin-1 character. */
 export const CHARACTER_SIZE = 20;
@@ -418,16 +440,30 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
     once(x, n =>
       choose(likely(and(ge(n, 0.5), lt(n, 2 ** 51))), node("Floor", "d", [add(n, 0.5)]), native("round_half_up", n)),
     ),
+  // The sum has no bits left for a fraction, so it is rounded to even.
+  clamp_byte: x => once(x, n => choose(gt(n, 0), choose(lt(n, 255), low(bits(add(n, 2 ** 52))), 255), 0)),
+  bytes_get_float(view, at, size, big) {
+    if (size.op !== "Const" || big.op !== "Const") return native("bytes_get_float", view, at, size, big);
+    const [float, word] = floatAt(view, at, size, big);
+    const value = purify(convert(load(float), float.rep, "f64"));
+    return seq(!!big.x && store(word, IN_LINE.bytes_get(view, at, size, big)), value);
+  },
+  bytes_set_float(view, at, size, big, x) {
+    if (size.op !== "Const" || big.op !== "Const") return native("bytes_set_float", view, at, size, big, x);
+    const [float, word] = floatAt(view, at, size, big);
+    const turn = !!big.x && once(load(word), bits => IN_LINE.bytes_set(view, at, size, big, bits));
+    return seq(store(float, convert(x, "f64", float.rep)), turn);
+  },
   bytes_get: (view, at, size, big) =>
     size.op !== "Const" || big.op !== "Const"
       ? native("bytes_get", view, at, size, big)
-      : bytesAt(view, at, size, big)
+      : bytesAt(add(load(DATA(view)), at), size, big)
           .map((p, n) => shl(load(p), 8 * n))
           .reduce((a, b) => add(a, b)),
   bytes_set: (view, at, size, big, value) =>
     size.op !== "Const" || big.op !== "Const"
       ? native("bytes_set", view, at, size, big, value)
-      : seq(bytesAt(view, at, size, big).map((p, n) => store(p, shr(value, 8 * n)))),
+      : once(add(load(DATA(view)), at), to => bytesAt(to, size, big).map((p, n) => store(p, shr(value, 8 * n)))),
   re_search: (code, ...rest) =>
     once(load(place("R", add(load(DATA(code)), shl(lengthOf(code), 2)), -4, "constant")), entry =>
       choose(ne(entry, 0), node("CCall", "i", [entry, ...rest], "writes"), native("re_search", code, ...rest)),

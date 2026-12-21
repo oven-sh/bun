@@ -398,10 +398,11 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
   The build asks the real built-in how it refuses a receiver.
 - **Stack overflow** is checked at one call on each cycle of the call graph.
 - **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). In parts, the runtime's functions for calls enter that loop from the check of the stack that they make anyway, and find tail calls in the table of frames (`src/parts/tails.ts`). Only a direct call that may close a ring has a test of its own. A sealed program has no such loop.
-- **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An open program guesses in the same way that the operands of arithmetic are numbers.
+- **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An element that an innermost loop computes with is guessed to exist. An open program guesses in the same way that the operands of arithmetic are numbers.
 - **A literal of constants** that is only looked into is made once, during the build (`src/tables.ts`).
 - **Regular expressions** are compiled to instructions by `runtime/regexp.js`. Those that the build knows become machine code (`src/patterns.ts`), once for Latin-1 and once for UTF-16, which a pattern made at run time with the same instructions uses too. `static_tier/text.h` interprets the rest. Neither remembers what has failed, so a search has a budget of about half a millisecond, plus up to a microsecond for each character of the text. Rounds of groups and runs that may be read again spend it, over all attempts. Then Yarr finishes the search (`re_hand_over`), so the tier never gives up where the engine finds a match. The budget grows with the whole text because Yarr's table does, and nothing is kept between searches.
   A search that goes on for long skips to a text that every match has (`re_require`).
+  If every match ends with the text and has no letter, it skips to the few characters at the end that a match can have (`tail`), so `/\s+$/` does not read the rest.
   In machine code, a loop of alternatives skips the characters that only lead around it (`idle`), which still count as rounds. A lookaround without choices needs no entry on the stack.
 - **The prelude's `replace`** writes to the runtime's buffer for text from its second match on, as `join` and `JSON.stringify` do. A replacer may use that buffer too, behind what is there. Long pieces, and each 4 K characters of short ones, are added up instead. So it is with `decodeURI`.
 - **JSON** is walked by the prelude, which knows the layouts. `static_tier/json_tokens.h` reads and writes its tokens. The position is in the registers of the patterns, so no code of the program may run while a text is read.
@@ -642,8 +643,12 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 - **An object is made only on the ways that use it** (`delay.ts`, `--without delays`). A closure, a cell, a short literal or an empty table moves down to the last block that all its uses come after, but not into a loop or a `try`, nor past a suspension.
 - **A variable needs no cell if nothing assigns to it once a closure has it** (`settled.ts`, `--without settling`). That goes by positions in the source.
 - **Keys are defined many at a time** while nothing can see the object (`literals.ts`). That covers fields of classes, getters, and what follows a spread. `...(c && { x })` makes no second object.
-- **Built-ins have shortcuts** (`builtins.h`, `dates.h`, `json.h`, `matches.h`, `paths.h`, `tables.h`, `steps.h`, `callbacks.h`). One takes the common case or leaves the whole call to the prelude.
+- **Built-ins have shortcuts** (`builtins.h`, `dates.h`, `json.h`, `matches.h`, `numbers.h`, `paths.h`, `tables.h`, `steps.h`, `callbacks.h`, `views.h`). One takes the common case or leaves the whole call to the prelude.
   They know the order of the prelude's internal slots. Only a pointer into an object itself keeps it, so `keep` one whose shape or elements are read across an allocation.
+- **The runtime steps iterators itself** (`steps.h`), for loops, patterns, spreads, `yield*`, `Array.from` and `groupBy`. A built-in one makes no result objects, even if a method of the program has returned it. In a loop, a typed array stands for its iterator as an array does.
+- **Reflection asks the shape** (`reflection.h`). A shared shape keeps a summary of its keys and their attributes. A unique one keeps the few answers that a new key can update: whether it only has plain names, and whether its indices ascend (`dictionaries.h`).
+  `proxies.h` calls the traps `get`, `has` and `set`, and only goes to the prelude for the invariants if the target has such a property as could break one. `sorting.h` compares the same pairs in the same order as the engine.
+- **A computed key whose name is given a new symbol somewhere has a site** (`symbols.ts`). That takes the first symbol that it meets, and the code compares the key too.
 - **The runtime steps iterators itself** (`steps.h`), for loops, patterns, spreads, `yield*`, `Array.from` and `groupBy`. A built-in one makes no result objects, even if a method of the program has returned it.
 - **A list that is spread into a call is not copied** if the callee reads its arguments before anything can change them (`reads_at_once`).
 - **A sum with a literal string is one concatenation**, as a template is (`#joinedSum` in `lower.ts`). Each operand is converted when its addition would have done so.
@@ -912,6 +917,9 @@ A recording notes for the shape of each finished literal or instance the types o
 - **Proofs replace checks** (`proven.ts`): types, slots, absent keys, callees and dead branches. A value from memory stays boxed until it is computed with.
 - **A check is made once** (`optimize.ts`). It numbers values, keeps their ranges, and copies short blocks so that a slow path rejoins only behind the last use of what was checked.
 - **Code that mostly computes has hunches** (`numbers.ts`, `--without hunches`). The uses of a register suggest a number, or an integer of so many bits. `optimize.ts` tests that at the head of a loop, and the rounds that pass keep their numbers without boxes. A round in which a check fails ends in a second copy, and goes back to the tests, which can take 1.6 times as long as without hunches. So there is none about what may be optional, or what a profile has seen otherwise. Sums and products are of integers where their bounds show that a double is exact.
+- **A store only changes its _place_** (`places.ts`): a key, a variable, the elements of arrays, their lengths, or the bytes of typed arrays. What was loaded from other places stays known, and so does the result of a whole read with several ways. A store or a call without a place changes all.
+- **A small loop with hunches has a _steady lane_**, which is a second copy for the rounds behind one that has called nothing. It still knows what that round has loaded and checked. So invariant work leaves the loop, although nothing is ever moved ahead of its condition. The copy is only kept if it saves 15% of the loads and tests.
+- **Built-ins that only compute are in line** behind a test of the callee: `Math` and the tests of `Number` (`math.ts`), and the methods of `DataView` and `Buffer` for one number (`binary.ts`). Without a profile that goes by the name. `Math.sin` and the like are calls that write nothing.
 - **Any other loop that counts is emitted twice** (`loops.ts`), first for counters that start as integers.
 - **Elements of typed arrays are read and stored in line.** Without a profile, an access has ways for the kinds that the source nearby makes. A NaN that is read takes the slow path, since its box could be a reference.
 - **A switch over integers is a table**, or with a profile a search by weight, since `split.ts` cannot move the targets of a table.
@@ -1039,9 +1047,11 @@ A module that the program does not name is left to the engine, and so is a file 
   `loading.js` fails to find a package by itself where no directory could have it.
 - **An invalid argument gets its error from the library** if `refusals.js` knows both the function and the fault. It looks at a call only once that is on its way to the engine, so a valid call pays nothing.
 - **`Intl` gives ICU the skeletons that JavaScriptCore would.** Any locale or option that it does not know makes the engine's object, which also has the members that the library lacks.
+  Plain options are only resolved once (`withRecent`), and the usual American numbers and dates need no ICU (`formats.h`).
 - **`files.h` answers `stat`, `lstat`, `readlink` and `realpath`** of an ASCII path with the system call and nothing else (`--without paths`). No answer is kept.
   Opening a path without following links would confirm it as its own real one in half the time of asking `/proc`, but would miss its spelling in a directory that ignores case.
 - **Patterns that the build could not compile go to Yarr's interpreter**, which needs no VM (`static_tier/patterns.h`).
+  `new RegExp` of a source that has come before copies a kept pattern (`kept_patterns.h`). The objects of named groups have their shape in advance (`group_names.h`).
 - Such a program starts after Bun has set up the process and parsed its options, not before the initializers. So an option that native code reads holds without the engine. With no options, it starts before Bun reads its payload.
 
 #### Cryptography

@@ -504,6 +504,8 @@ static f64 sys_random(void) {
 [[noreturn]] RARE void sys_broken(P rule) { die(str_encode(str_add(rule, str_ascii(" does not hold")))); }
 
 #include "builtins.h"
+#include "numbers.h"
+#include "views.h"
 #include "calls.h"
 #include "equality.h"
 #include "web.h"

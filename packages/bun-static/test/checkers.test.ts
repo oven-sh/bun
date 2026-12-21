@@ -19,13 +19,12 @@ const WRONG_TYPE: Mistake = ["models.txt", /(isWellFormed\(\).*r = )boolean/, "$
 const LOST_FLOW: Mistake = ["models.txt", /(\n  slice\(.*r = new array); r\[\] = this\[\]/, "$1"];
 const NO_BOUNDS: Mistake = ["emit.ts", /need\(.*\(length, affix.length\)\)\);/, ""];
 const ANY_NAN: Mistake = ["emit.ts", /need\(this.#op\("Equal", line, line\)\), /, ""];
-const ANY_VIEW: Mistake = ["emit.ts", /need\(isIt\), /, "tags[k] === 30 || $&"];
-const ANY_FLOAT: Mistake = [
-  "emit.ts",
-  /need\(this.#isNumber\(v\)\)(?=;\n +const line = !isInteger)/,
-  "isInteger && $&",
-];
+const ANY_VIEW: Mistake = ["emit.ts", /(?<=: \()need\(isIt\), /, "tags[k] === 30 || $&"];
+const ANY_FLOAT: Mistake = ["emit.ts", /need\(this.#isNumber\(v\)\)(?=;\n +if \(tag === CLAMPED)/, "isInteger && $&"];
 const ANY_INTEGER: Mistake = ["optimize.ts", /this.#need\(values.make\("Equal", a, b\), failures\);/, ""];
+const LAST_BYTE: Mistake = ["binary.ts", /w.int\(size - 1\)/, "w.int(size - 2)"];
+const ANY_SHAPE: Mistake = ["binary.ts", /need\(.*data_view_shape.*/, ""];
+const WRONG_PLACE: Mistake = ["emit.ts", /(?<=, )PLACE.elements\)/g, "PLACE.bytes)"];
 const ALL_DEAD: Mistake = ["optimize.ts", / && !needed.has\(step\)/, ""];
 const FAST_PATH: Mistake = ["emit.ts", /key.constant === "endsWith", need/, "false, need"];
 const SLOW_PATH: Mistake = ["emit.ts", /("endsWith", need\), )shortly/, "$1() => this.#int(2)"];
@@ -72,6 +71,14 @@ globalThis.x = process.pid;
 function f(list, n) { list[0] = globalThis.x; globalThis.x = list[n & 7]; }
 for (let n = 0; n < 5000; n++) f(view, n);
 console.log(globalThis.x === process.pid ? "right" : "wrong");`;
+const BYTES = `globalThis.f = (view, at, count) => { for (let n = 0; n < count; n++) view.setUint32(at, view.getUint32(at) + n * 2); };
+const view = new DataView(new ArrayBuffer(8));
+for (let n = 0; n < 5000; n++) f(view, 4, 3);
+console.log(view.getUint32(4) === 30000 ? "right" : "wrong");`;
+const TOTAL = `globalThis.f = (list, at, count) => { for (let n = 0; n < count; n++) list[at] = list[0] + n * 2; };
+const list = [0, 0];
+for (let n = 0; n < 5000; n++) f(list, 0, 3);
+console.log(list[0] === 30000 ? "right" : "wrong");`;
 const SUMS = `globalThis.f = (x, count) => { for (let n = 0; n < count; n++) x = (x + n) | 0; return x; };
 for (let n = 0; n < 5000; n++) f(n, 4);
 console.log(f(1.5, 0) + f(1, 3) === 5.5 ? "right" : "wrong");`;
@@ -101,6 +108,9 @@ describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
     ["the audit, in a NaN", ANY_NAN, FLOATS, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of a number/],
     ["the audit, in a kind of array", ANY_VIEW, FLOATS, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of a typed array/],
     ["the audit, in a stored float", ANY_FLOAT, FLOATS, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of a number/],
+    ["the audit, in the last byte", LAST_BYTE, BYTES, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of/],
+    ["the audit, in a DataView", ANY_SHAPE, BYTES, { BUN_STATIC_AUDIT: "1" }, [], /has no proof of a slot/],
+    ["rechecks, in a place", WRONG_PLACE, TOTAL, { BUN_STATIC_RECHECK: "1" }, [], /refuted\tload/],
     ["rechecks, in a hunch", ANY_INTEGER, SUMS, { BUN_STATIC_RECHECK: "1" }, [], /refuted\trewrite/],
     ["rechecks, in a dead store", ALL_DEAD, SUMS, { BUN_STATIC_RECHECK: "1" }, [], /refuted\trewrite/],
     ["chaos, in a fast path", FAST_PATH, ends(9), { BUN_STATIC_CHAOS: "3" }, [], /wrong/],
@@ -140,7 +150,8 @@ describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
     expect(await outcome(plant(`${directory}`, mistake))).toContain("a store has no barrier");
   });
 
-  const FILLS = /this.#replace\((this.#op\("Add", this.#field\(o, 12\), this.#op\("ZExt32", offset\)\)), 0, value\);/;
+  const FILLS =
+    /this.#replace\((this.#op\("Add", this.#fixedField\(o, 12\), this.#op\("ZExt32", offset\)\)), 0, value, .*/;
   test.each<[string, RegExp, string]>([
     ["nothing wrong", FILLS, "$&"],
     ["no room", /need\(this.#op\("Below", .*, room\)\);/, ""],

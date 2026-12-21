@@ -119,7 +119,7 @@ function finishTurn() {
     if (engineLeads) return runJobsEarly(loaderJobs);
   } while (ticks.length);
   if (failedStream) reportFailedWrite();
-  for (const promise of rejections) if (!promise.$$handled) uncaught(promise.$$reason);
+  for (const promise of rejections) if (!promise.$$handled) uncaught(rejectionOf(promise));
   $truncate(rejections, 0);
 }
 /** Nothing is left that could settle what a top level awaits. */

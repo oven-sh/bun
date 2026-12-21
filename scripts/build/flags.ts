@@ -1998,6 +1998,13 @@ export const fileOverrides: FileOverride[] = [
     desc: "Disable LTO: LLD (first seen with 21; not re-checked on 23) emits glibc versioned symbols (exp@GLIBC_2.17) into .lto_discard which fails to parse '@'",
   },
   {
+    file: "src/jsc/bindings/BunStaticTier.cpp",
+    // The register still has the caller's frame, so a walk from a signal only misses the caller itself.
+    extraFlags: ["-momit-leaf-frame-pointer", "-mreserve-frame-pointer-reg"],
+    when: c => c.linux && c.release && !c.asan,
+    desc: "Generated code calls its small functions all the time, and those that only jump on need no frame.",
+  },
+  {
     file: "packages/bun-usockets/src/crypto/openssl.cpp",
     extraFlags: keepTrimmedFunctions,
     when: c => c.trimmable && c.lto,

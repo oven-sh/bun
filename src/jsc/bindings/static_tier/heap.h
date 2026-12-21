@@ -181,8 +181,9 @@ static void settle(void) { collect(FOR_OWNERS); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.
 OUTLINE void collect_between_jobs(u32 reason);
 static B is_move_overdue, is_shelving_due;
+INLINE B wants_pause(i64 bytes) { return UNLIKELY(until_collection < bytes || is_move_overdue | is_shelving_due); }
 INLINE void pause_between_jobs(i64 bytes) {
-  if (UNLIKELY(until_collection < bytes || is_move_overdue | is_shelving_due) || STRESSING) collect_between_jobs(0);
+  if (wants_pause(bytes) || STRESSING) collect_between_jobs(0);
 }
 INLINE P take_cell(u32 bin);
 static B is_collecting, is_flattening;

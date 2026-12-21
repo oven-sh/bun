@@ -13,7 +13,7 @@ template<u32 key, auto body> OUTLINE V within_frame(SIX) {
 template<typename Visit> INLINE void visit_items(V source, Visit visit) {
   V steps = steps_of(source), item;
   for (u64 n = 0; !*throwing && (item = next_item(steps, n)) != HOLE && !*throwing; n++)
-    if (visit(item, i64_V(n)); UNLIKELY(*throwing) && !is_stopping()) abandon_counted(steps, part_catch());
+    if (visit(item, i64_V(n)); UNLIKELY(*throwing) && !is_stopping()) abandon_counted(steps, part_catch(), 0);
   keep(steps);
 }
 
@@ -46,7 +46,7 @@ OUTLINE V mapped_positions(V source, V map, V self) {
 MAKER(array_from) {
   // The prelude has a loop for typed arrays.
   NEED(self == parts.array_constructor && (!b || can_call(b)) && !is_tagged(a, I8_TAG, BYTES_TAG));
-  if (!b && (is_text(a) ? texts_iterate_plainly() : has_plain_steps(a))) {
+  if (!b && (is_text(a) ? texts_iterate_plainly() : has_plain_steps(a) || are_plain_matches(a))) {
     V list = append_items(new_list<home>(home == IN_HEAP ? 4 : OWNED_ROOM), a);
     PROPAGATE;
     return list;

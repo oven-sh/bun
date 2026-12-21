@@ -241,7 +241,9 @@ module.exports = {
     const onCopy = Array.isArray(self) && onFrozenArray(...operands);
     if (onCopy) return onCopy[0];
     if (f === structuredClone)
-      return ((operands.length > 2 && require("./cloning").cloneWithOptions(a, b)) || [operands])[0];
+      return ((operands.length > 2 && require("./cloning").cloneWithOptions(a, b, operands.length > 3)) || [
+        operands,
+      ])[0];
     if (typeof f.name !== "string") return operands;
     const result = callBuiltin(f, self, a, b, c, d);
     if (result != null) return result;

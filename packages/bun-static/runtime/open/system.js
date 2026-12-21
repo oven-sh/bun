@@ -174,7 +174,7 @@ function giveLead() {
   "use rare";
   beginSetup();
   try {
-    (handOver(), replayChanges());
+    (handOver(), replayChanges(), $c_dyn_show_tables(exposed, exposedIds));
   } finally {
     $c_end_setup();
   }
@@ -186,8 +186,10 @@ function awaitInContext(operation, values) {
   if (found !== values) return found;
   if (!engineLeads) giveLead();
   if (tracesCallers && !operation.endsWith("Timer")) printCallers();
+  const posted = __mentions.messages ? requestWithCopy(operation, values) : values;
+  if (posted !== values) return posted;
   const [outer, context] = [frameOfEngine(), $c_dyn_context()];
-  const isCall = operation === "call" || operation === "construct";
+  const isCall = operation === "call" || operation === "construct" || operation === "startWorker";
   const lends = isCall && outer?.$$lender !== context;
   if (lends) lend(context);
   const inGraph = __mentions.moduleGraphs && lends && outer && engine("frameInGraph", outer, context?.$$lent);
@@ -289,7 +291,7 @@ function runUnannouncedJobs() {
   }
 }
 const weakTargetOf = o => SYSTEM_HOOKS.weakTargetOf?.(o);
-const beforeHandOver = () => void $c_dyn_stop_jobs();
+const beforeHandOver = () => void ($c_dyn_stop_jobs(), $c_dyn_forget_absent_globals());
 function runTick() {
   try {
     ((runningJob = $shift(ticks)), runningJob());
@@ -350,7 +352,7 @@ function drainQueues(keepsRejections, wasDraining) {
       if (promise.$$handled) continue;
       promise.$$isReported = true;
       sealRejected(promise);
-      runReporting(() => (SYSTEM_HOOKS.rejected ?? SYSTEM.report)(promise.$$reason, promise));
+      runReporting(() => (SYSTEM_HOOKS.rejected ?? SYSTEM.report)(rejectionOf(promise), promise));
     }
     if (hasDeferred && !ticks.length) runReporting(runDeferred);
   } while (ticks.length || jobs.length || (rejections.length && !keepsRejections));
@@ -680,7 +682,18 @@ function beforeSwitch() {
   if (dueImmediates > 0) guestNews |= Guest.HAS_DUE_IMMEDIATES;
   if (drains() && !reportsTick) guestNews |= Guest.IS_DRAINING;
   $c_host_wake(timeouts.length ? $at(timeouts, 0).$$due : Infinity, guestNews);
-  ((guestNews = 0), (isAlone = isUndisturbed = false));
+  ((guestNews = 0), (isAlone = isUndisturbed = hasAllTicks = false));
+}
+/** Whether the engine's queue of ticks is known to be empty. */
+let hasAllTicks = false;
+/** Returns whether it has begun with the jobs, so that the others come before any tick. */
+function serveTick(isLast) {
+  hasAllTicks = !!isLast && announcedTicks === 1;
+  runAnnouncedTick();
+  // As the loop that has called this would go on.
+  while (hasAllTicks && ticks.length) runInOwnContext(runTick);
+  if (!hasAllTicks || !jobs.length || !hasOldTickQueue || $c_dyn_context() || $c_host_microtasks()) return false;
+  return (noteIdle(true), finishAlone());
 }
 function takeTurn(turn, detail) {
   const reason = turn & ~Turn.IS_IDLE;
@@ -783,6 +796,9 @@ const SYSTEM = {
   beginSetup: () => beginSetup(),
   endSetup: () => $c_end_setup(),
   engineLeads: () => engineLeads,
+  numberForm: options => $c_dyn_number_form(options),
+  numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),
+  namesZone: () => void $c_dyn_names_zone(),
   isPolluted: () => isPolluted(),
   /** This also counts what is not enumerable. */
   mayInheritOptions: () => hasAddedNames || isPolluted(),
@@ -827,7 +843,7 @@ const SYSTEM = {
     const promise = ownPromise(given);
     if (!isPromise(promise) || ($prototypeOf(promise) !== Promise.prototype && then !== Promise.prototype.then))
       return false;
-    const react = () => (promise.$$state === FULFILLED ? onValue(promise.$$value) : onError(promise.$$reason));
+    const react = () => (promise.$$state === FULFILLED ? onValue(promise.$$value) : onError(rejectionOf(promise)));
     const handled = promise.$$handled;
     promise.$$state === PENDING ? subscribe(promise, react) : $push(jobs, inCurrentContext(react));
     return ((promise.$$handled = handled), true);
@@ -840,7 +856,9 @@ const SYSTEM = {
   },
   /** Handles such a promise without calling its "then". */
   whenSettled: (promise, onValue, onError) =>
-    subscribe(promise, () => (promise.$$state === FULFILLED ? onValue(promise.$$value) : onError?.(promise.$$reason))),
+    subscribe(promise, () =>
+      promise.$$state === FULFILLED ? onValue(promise.$$value) : onError?.(rejectionOf(promise)),
+    ),
   /** Whether it is a Uint8Array that natives can take as it is. */
   isPlainBytes: x => !engineLeads && isBytes(x) && $c_dyn_flags(x, "length") < 0,
   copyOfRange(bytes, from, to) {

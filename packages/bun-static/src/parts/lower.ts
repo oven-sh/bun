@@ -2,7 +2,17 @@
 
 import { isSymbolCall, OF_SYMBOL, SYMBOL_CALL } from "../constants";
 import { RUNS_AGAIN } from "../loader";
-import { FRAME_KEYS, implicitVar, isOnlyPeekedAt, NEEDS_SUPER, READY, VALUE, type Args, type Reg } from "../lower";
+import {
+  FRAME_KEYS,
+  implicitVar,
+  isOnlyPeekedAt,
+  isSwap,
+  NEEDS_SUPER,
+  READY,
+  VALUE,
+  type Args,
+  type Reg,
+} from "../lower";
 import { OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
@@ -13,6 +23,7 @@ import {
   isFunction,
   needsCell,
   says,
+  symbolOfMethod,
   type Fn,
   type Node,
   type PrivateName,
@@ -61,11 +72,12 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
   prototypeToExtend readGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
   template throwAbout throwNeedsNewFor throwReferenceError throwTypeError toKey METHODS.adopt METHODS.fail METHODS.finish
-  Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
+  METHODS.sent Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
     /\s+/,
   ),
   // What emit.ts computes in line.
   ..."abs ceil clz32 floor fround imul max min pow round sqrt trunc".split(" ").map(name => "Math." + name),
+  "isFinite",
   ...(system ? [...KEPT_GLOBALS, "namespaceOf"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),
@@ -893,8 +905,24 @@ export class PartLowering extends OpenLowering {
   protected override get entersContext() {
     return true;
   }
-  protected override get yieldsAtOnce() {
-    return !this.part.without.includes("steps");
+  protected override awaitYielded(value: Reg) {
+    return this.await(value, !this.part.without.includes("steps"), true);
+  }
+  /** The description has the name for the likely key. */
+  protected override nameMember(m: Node, value: Reg, key: Reg) {
+    const [symbol, name] = [symbolOfMethod(m), () => super.nameMember(m, value, key)];
+    symbol ? this.if(this.emit("seq", [key, this.const(symbol)]), undefined, name) : name();
+  }
+  override afterYield(sent: Reg) {
+    const isMode = (n: number) => this.emit("seq", [this.sentMode, this.const(n)]);
+    this.if(isMode(0), undefined, () => (this.if(isMode(2), () => this.end("throw", [sent])), this.return(sent)));
+    return sent;
+  }
+  protected override afterAsyncYield(isUsed: boolean) {
+    const read = (name: string) => this.helper(`METHODS.${name}`, this.promise);
+    const leave = () => this.return(this.await(read("sent"), false));
+    this.if(this.emit("seq", [read("mode"), this.const(0)]), undefined, leave);
+    return isUsed ? read("given") : this.const(undefined);
   }
   protected override awaitStep(given: Reg, finish: (step: Reg) => void, isDirect = this.const(false)) {
     this.placer.holdAt(this.node, positionOfAwait(this.node));
@@ -911,7 +939,7 @@ export class PartLowering extends OpenLowering {
     this.move(mode, this.helper("METHODS.mode", this.promise));
     this.move(sent, this.helper("METHODS.given", this.promise));
   }
-  override await(value: Reg, mayGoOn = this.mayGoOn): Reg {
+  override await(value: Reg, mayGoOn = this.mayGoOn, isYielded = false): Reg {
     const wait = () => {
       this.placer.holdAt(this.node, positionOfAwait(this.node));
       this.runtime("await", this.frame, value);
@@ -919,7 +947,7 @@ export class PartLowering extends OpenLowering {
       return this.runtime("awaited", this.frame);
     };
     if (!mayGoOn) return wait();
-    const ready = this.runtime("go_on", this.isJob, value, this.frame);
+    const ready = this.runtime("go_on", this.isJob, value, this.frame, this.const(isYielded));
     return this.if(this.#isHole(ready), wait, () => ready);
   }
   /** emit.ts does that, once it knows which registers are live. These are the way out of the first call, and the resumption of a finished frame. */
@@ -945,9 +973,10 @@ export class PartLowering extends OpenLowering {
   override refuse(message: string, value?: Reg) {
     return this.helper("throwAbout", this.const(message), ...(value === undefined ? [] : [value]));
   }
-  #closing(steps: Reg, control: object, body: () => void) {
-    this.within({ labels: [], ...control, cleanup: () => this.runtime("close", steps) }, () =>
-      this.try(false, body, error => (this.runtime("abandon", steps, error), this.end("unreachable", []))),
+  /** A loop adds its count, since a typed array may stand for its iterator. */
+  #closing(steps: Reg, control: object, body: () => void, ...count: Reg[]) {
+    this.within({ labels: [], ...control, cleanup: () => this.runtime("close", steps, ...count) }, () =>
+      this.try(false, body, error => (this.runtime("abandon", steps, error, ...count), this.end("unreachable", []))),
     );
   }
   override iterate(source: Reg, labels: string[], body: (value: Reg) => void): Reg {
@@ -962,7 +991,7 @@ export class PartLowering extends OpenLowering {
     this.if(this.#isHole(value), () => this.jump(done));
     this.emit("advance", [index], null, index);
     this.within({ labels, break: done, unlabeled: true }, () =>
-      this.#closing(steps, { labels, continue: head, unlabeled: true }, () => body(value)),
+      this.#closing(steps, { labels, continue: head, unlabeled: true }, () => body(value), index),
     );
     this.jump(head);
     this.block = done;
@@ -997,6 +1026,29 @@ export class PartLowering extends OpenLowering {
     return this.runtime("close", taker);
   }
 
+  /** As in `[a, b] = [b, a]`. The array is only made if the program could tell. */
+  #swap({ left, right }: Node) {
+    const values: Reg[] = right.elements.map((e: Node) => this.emit("mov", [this.expr(e)]));
+    const isPlain = this.emit("undisturbed");
+    const taker = this.if(
+      isPlain,
+      () => this.const(ofPrelude("NOTHING_LEFT")),
+      () => this.quoting(left, () => this.runtime("take", this.emit("array", values))),
+    );
+    this.placer.holdAt(this.node, left.start);
+    const take = (n: number) =>
+      this.if(
+        isPlain,
+        () => values[n],
+        () => this.runtime("taken", taker, this.word(n)),
+      );
+    this.#closing(taker, {}, () =>
+      left.elements.forEach((e: Node, n: number) => this.bindPart(e, () => take(n), false)),
+    );
+    this.if(isPlain, undefined, () => void this.runtime("close", taker));
+    return this.const(undefined);
+  }
+
   /** The system library has namespaces. */
   override importsMembers(n: Node) {
     const v: Var | undefined = n.parent.parent?.id?.v;
@@ -1016,6 +1068,9 @@ export class PartLowering extends OpenLowering {
     // As a minifier writes `true`, `false` and `undefined`.
     if (typeof n.argument?.value === "number" && (n.operator === "!" || n.operator === "void"))
       return this.const(n.operator === "!" ? !n.argument.value : undefined);
+    if (n.operator === "**" && [n.left, n.right].every(({ value }) => Number.isInteger(value)))
+      return this.const(n.left.value ** n.right.value);
+    if (n.type === "AssignmentExpression" && isSwap(n)) return this.#swap(n);
     if (this.#peeked?.has(n)) return this.emit("mov", [this.#peeked.get(n)!]);
     if (this.part.isSystem && n.object?.name === "$prelude") return this.const(ofPrelude("SYSTEM." + n.property.name));
     const call = this.part.isSystem && n.type === "CallExpression" && this.part.textOf(n);

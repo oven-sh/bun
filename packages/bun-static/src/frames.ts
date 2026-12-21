@@ -4,7 +4,7 @@ import type { Class } from "./infer";
 import { hasDirective } from "./lower";
 import { isConstructor } from "./open/lower";
 import { lastUpTo, lineStarts, type Origin, type Origins } from "./origins";
-import { ACTIONS, CALLBACK, frameName, NOWHERE, placeAt, positionOf } from "./places";
+import { ACTIONS, CALLBACK, frameName, NEW, NOWHERE, placeAt, positionOf } from "./places";
 import { RUNTIME } from "./runtime";
 import { isCoroutine, type Fn } from "./scope";
 import type { Snapshot } from "./snapshot";
@@ -53,6 +53,12 @@ export const SHORTCUT_FRAMES = `forEach some every find findIndex findLast findL
 SHORTCUT_FRAMES.push([{ name: "emit", file: "node:events", flags: BUILTIN, end: 0 }, placeAt(0, CALLBACK)]);
 /** The number of a frame that is never shown. See parts/tails.ts. */
 export const NO_TAIL_CALL = SHORTCUT_FRAMES.push([{ name: "", flags: UNSEEN | BUILTIN, end: 0 }, placeAt(0)]);
+SHORTCUT_FRAMES.push(
+  [{ name: "construct", flags: BUILTIN | STANDS_FOR_NEW, end: 0 }, placeAt(0, NEW)],
+  [{ name: "sort", flags: BUILTIN, end: 0 }, placeAt(0, CALLBACK)],
+  [{ name: "toSorted", flags: BUILTIN, end: 0 }, placeAt(0, CALLBACK)],
+  [{ name: "reduceRight", flags: BUILTIN | WRITTEN_IN_JS, end: 0 }, placeAt(0, CALLBACK)],
+);
 const ADDED = "internal:system";
 const TICKS: FrameOwner = { name: "processTicksAndRejections", flags: BUILTIN | WRITTEN_IN_JS, end: 0 };
 const IN_JAVASCRIPT =

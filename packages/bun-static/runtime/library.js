@@ -562,7 +562,7 @@ implement(Symbol, {
         : undefined,
   for(given) {
     const name = `${given}`;
-    return $fold(Symbol.for, name) ?? symbolFor(`@${name}`, name);
+    return $fold(Symbol.for, name) ?? registeredSymbol(name);
   },
 });
 implement(Error, {

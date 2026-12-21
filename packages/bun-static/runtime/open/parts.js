@@ -63,7 +63,6 @@ const METHODS = {
   mode: generator => generator.$$mode,
   given: generator => generator.$$given,
   sent: generator => generator.$$sent(),
-  returns: generator => generator.$$returns(),
 };
 
 // A large program makes many patterns that it never uses, so one is only checked until then.
@@ -72,8 +71,12 @@ const followsProtocol = () => true;
 const NOT_COMPILED = "not compiled";
 function newPattern(source, flags) {
   checkPattern(source, flags);
-  const pattern = new Pattern("", flags);
-  [pattern.source, pattern.error] = [source, NOT_COMPILED];
+  return uncompiledPattern(source, flags);
+}
+function uncompiledPattern(source, flags) {
+  const sorted = flags.length < 2 ? flags : [..."dgimsuvy"].filter(flag => flags.includes(flag)).join("");
+  const pattern = new Pattern(source, sorted, NO_CODE, undefined, 1, 0);
+  pattern.error = NOT_COMPILED;
   return pattern;
 }
 function finishPattern(pattern) {
@@ -99,8 +102,18 @@ function preparePattern(re) {
   const hasIndices = hasFlag(re.$$pattern, "d");
   const bits = (global ? 1 : 0) | (sticky ? 2 : 0) | (unicode ? 4 : 0) | (hasIndices ? 8 : 0) | (names ? 64 : 0);
   re.$$program = code;
-  re.$$traits = error === NOT_COMPILED ? 32 : error ? 16 : bits + 256 * matcher + 2 ** 40 * groups;
+  re.$$traits = 2 ** 52 + (error === NOT_COMPILED ? 32 : error ? 16 : bits + 256 * matcher + 2 ** 40 * groups);
 }
+/** For kept_patterns.h, which leaves an error to the constructor. */
+function patternToKeep(given, flags) {
+  const source = textOnly(given);
+  if (!$c_re_is_valid(source, textOnly(flags))) return;
+  const pattern = patternOfText(source, textOnly(flags));
+  // The one from the first time may keep a longer text alive.
+  if (pattern.source === source) pattern.source = source;
+  return regExpLiteral(pattern);
+}
+const sourceToKeep = re => re.$$pattern.source;
 const startPattern = re => ((re.$$lastIndex = 0), preparePattern(re));
 const keepMatch = (pattern, s) => $c_dyn_matched(s, pattern.groups | 0);
 function latestMatch() {
@@ -349,7 +362,7 @@ class AsyncGenerator {
     }
     const promise = given;
     subscribe(promise, () =>
-      promise.$$state === FULFILLED ? this.$$finish(promise.$$value) : this.$$fail(promise.$$reason),
+      promise.$$state === FULFILLED ? this.$$finish(promise.$$value) : this.$$fail(rejectionOf(promise)),
     );
   }
 }
@@ -363,6 +376,19 @@ function keepRequests(o) {
 const bindToContext = HOST["node:async_hooks.AsyncResource"].bind;
 /** Its shortcut tells no hook about the tick, so with hooks it goes to a function that nothing calls. */
 const queueTick = __mentions.tickHooks ? () => {} : HOST["process.nextTick"];
+/** Where the shortcut of `Symbol.for` looks. It has only the first few, since a program may make any number. */
+const REGISTERED_SYMBOLS = Object.create(null);
+function registeredSymbol(name) {
+  const symbol = REGISTERED_SYMBOLS[name] ?? symbolFor(`@${name}`, name);
+  return registry.size < 1024 ? (REGISTERED_SYMBOLS[name] ??= symbol) : symbol;
+}
+/** For a trap that proxies.h has called. */
+const checkTrap = (name, target, key, value, result) =>
+  orThrow(
+    name === "set" && !result
+      ? refusedByTrap("set", propertyKey(key))
+      : brokenInvariant(textOnly(name), objectOnly(target), propertyKey(key), value, result),
+  );
 const PATH = HOST["node:path"];
 /** Its shortcut parses JSON, or else gives undefined too. */
 const parseBytes = (buffer, from, to) => undefined;
@@ -417,16 +443,73 @@ function hasWaiters() {
 }
 const noteFollower = () => {};
 const noteSpecies = o => void (o === Promise && $c_dyn_distrust_species());
-const gatherPlainly = (C, items, isRace) => (
-  $runtimeOnly(),
-  C === Promise && !speciesChanged ? $c_dyn_gather(items, isRace) : undefined
-);
 function clonePlainly(x, copies, depth) {
   const out = ($runtimeOnly(), $c_dyn_plain_copy(x));
   if (!out) return;
   $call(MAP_SET, copies, x, out);
   return $c_dyn_clone_members(objectOnly(out), cloneOf, copies, depth + 1) ? out : copies;
 }
+// A promise keeps its shape, by which steps.h knows it: the reason is in place of the value, and several reactions are in a list.
+const rejectionOf = promise => promise.$$value;
+const setRejection = (promise, reason) => void $store(promise, "value", reason);
+function addReaction(promise, reaction) {
+  const others = promise.$$first;
+  if ($is(others, "array")) $push(others, $any(reaction));
+  else promise.$$first = $any([others, reaction]);
+}
+function settle(promise, state) {
+  promise.$$state = state;
+  noteContext(promise);
+  const reactions = promise.$$first;
+  promise.$$first = undefined;
+  if ($is(reactions, "array")) for (let i = 0; i < reactions.length; i++) $push(jobs, $at(reactions, i));
+  else if (reactions !== undefined) $push(jobs, reactions);
+}
+// The iterator helpers. See stages.h.
+const [STAGE_MAPS, STAGE_FILTERS, STAGE_FLATTENS, STAGE_TAKES, STAGE_DROPS] = [0, 1, 2, 3, 4];
+const mappedSteps = (steps, change) => $c_dyn_stage(steps, STAGE_MAPS, change, 0);
+const filteredSteps = (steps, test) => $c_dyn_stage(steps, STAGE_FILTERS, test, 0);
+const flattenedSteps = (steps, change) => $c_dyn_stage(steps, STAGE_FLATTENS, change, 0);
+const firstSteps = (count, steps) => $c_dyn_stage(steps, STAGE_TAKES, undefined, count);
+const laterSteps = (count, steps) => $c_dyn_stage(steps, STAGE_DROPS, undefined, count);
+/** What `dyn_stage` does. Inference has the types of the slots from here. */
+function newStage(steps) {
+  const stage = new HelperSteps($any(steps), advanceStage, readStage);
+  return (($any(stage).$$inner = $any(steps)), stage);
+}
+function advanceStage() {
+  return (this.$$last = $c_dyn_advance_stage(this, END_OF_STEPS)) !== END_OF_STEPS;
+}
+function readStage() {
+  return this.$$last;
+}
+function closeUpstream(stage) {
+  if (stage.$$inner) guarded(stage.$$upstream, () => stage.$$inner.$$close());
+  stage.$$upstream.$$close();
+}
+let pulledValue;
+const hasStep = steps => (pulledValue = $c_dyn_pull(steps, END_OF_STEPS)) !== END_OF_STEPS;
+function valueOfStep(steps) {
+  const value = pulledValue;
+  return ((pulledValue = undefined), value);
+}
+/** An async iterator for a synchronous one. The program never sees it. */
+class LiftedSteps {
+  constructor(iterator, next) {
+    $any(this).$$lifted = $any(iterator);
+    this.$$next = $any(next);
+  }
+  next(...sent) {
+    return liftedStep(this.$$lifted, this.$$next, true, ...sent);
+  }
+  return(...sent) {
+    return liftedStep(this.$$lifted, this.$$lifted.return, false, ...sent);
+  }
+  throw(...sent) {
+    return liftedStep(this.$$lifted, this.$$lifted.throw, true, ...sent);
+  }
+}
+const lifted = (iterator, next) => new LiftedSteps(iterator, next);
 let runningJob;
 function runJob(job) {
   const outer = runningJob;
@@ -512,6 +595,9 @@ const HELPERS = [
   () => (__mentions.context && engineLeads ? handleFor($c_host_context(), false) : undefined),
   patternAt,
   re => (finishPattern(re.$$pattern), preparePattern(re)),
+  re => preparePattern(re),
+  patternToKeep,
+  sourceToKeep,
   re => re.$$pattern.names,
   copyExcept,
   rejectPromise,
@@ -520,6 +606,17 @@ const HELPERS = [
   stepsFrom,
   iteratorResult,
   nameOfGroup,
+  (promise, next, result) => {
+    try {
+      afterFinally(promise, next, result);
+    } catch (error) {
+      rejectPromise(next, error);
+    }
+  },
+  errors => new AggregateError(errors),
+  returnQuietly,
+  item => stepsOf(flattenable(item, false)),
+  steps => !!steps.$$step(),
 ];
 
 // Sealed built-ins. See src/parts/sealed.ts.
@@ -609,7 +706,6 @@ function sealBuiltins(text, codes) {
   unsealed = `,${textOnly(codes)},`;
   areBuiltinsSealed = true;
   $c_dyn_sealed();
-  $c_dyn_trust_promises();
   for (const o of STEPPING_PROTOTYPES) {
     watchSealed(objectOnly(o));
     for (const f of functionsIn(objectOnly(o))) watchSealed(objectOnly(f));

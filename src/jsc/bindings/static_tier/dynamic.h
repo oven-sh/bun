@@ -33,16 +33,22 @@ enum {
   // Unique. The instances of a struct inherit from it.
   ABOVE_STRUCT = 1 << 15,
 };
+// In the summary of a shape. A slot is an internal one, and no private name.
+enum { WITH_SYMBOL = 16, WITH_SLOT = 64 };
 typedef struct Property { Key key; u32 flags; } Property;
 // `expected` is the room that objects with this one as their prototype start with.
 // A shape that is not unique has no index, and keeps its latest successor there. Its `credit` has IS_IN_TABLE, IS_PRIVATE and IS_AFTER_GAP.
 // Its `name` is the same in every run and every build. See src/parts/shapes.ts.
+// A unique shape has none, unless it is or was DECLARED. It keeps ASCENDING or NOT_ASCENDING there once that is known.
 // `declared` is its struct, or for a prototype that of the instances. Not every object may have a shape with one. See structs.h.
 // Without `has_heap_keys`, no key is a string of the heap. That bit is low enough for its word not to look like an address.
+// A unique shape keeps two answers once they are known: that all of its properties are listed names without attributes, and that it is of no error, date, pattern or wrapper.
 // If it `ascends`, it is unique, and its keys are integers in ascending order.
 static_assert(1 << 30 <= HEAP);
-typedef struct Shape { u32 flags, count, capacity : 28, has_heap_keys : 1, ascends : 1; R properties, index, parent; u32 uses; u8 expected, credit; u16 declared; u32 name; } Shape;
+typedef struct Shape { u32 flags, count, capacity : 27, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 7, has_plain_tag : 1, credit; u16 declared; u32 name; } Shape;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
+// Whether all that follows an index among the keys is greater indices.
+enum { ASCENDING = 1, NOT_ASCENDING };
 // Behind the header, or behind the four words of an array. No length is as large as an address, so a cache can test any reference.
 // `room` is capacity << 1, plus 1 if the slots are an allocation. A new function has no room, and the slots of its FunctionKind.
 typedef struct Body { R shape, proto, slots; u32 room; } Body;
@@ -187,7 +193,7 @@ constexpr u32 NO_SHAPE = ~0u, BUCKETS = 2048, UNUSUAL = 2;
 // src/open/caches.ts and emit.ts have these offsets, the hash of "first_memo" and MEMOS.
 static_assert(offsetof(Answer, mask) == 8 && offsetof(Answer, offset) == 12 && offsetof(Answer, key) == 16 && offsetof(Site, next) == 20 && sizeof(Site) == 24);
 static_assert(offsetof(Memo, key) == 8 && offsetof(Memo, where) == 12 && sizeof(Memo) == 16 && UNUSUAL == 2 && offsetof(FunctionKind, constructs) == 16);
-static_assert(offsetof(Shape, count) == 4 && offsetof(Shape, expected) == 28 && offsetof(Shape, credit) == 29 && offsetof(Body, slots) == 8 && offsetof(Body, room) == 12);
+static_assert(offsetof(Shape, count) == 4 && offsetof(Shape, uses) == 24 && offsetof(Shape, credit) == 29 && offsetof(Body, slots) == 8 && offsetof(Body, room) == 12);
 enum Access { READS, STORES };
 alignas(64) static Memo memos[MEMOS + MEMOS / 4];
 // In bytes. A small program uses a part of the memos.
@@ -213,6 +219,15 @@ RARE void forget_entries(void) {
   while (watched_entries.length) UNTYPED(R, R_P(watched_entries.items[--watched_entries.length])) = REFUSED_ENTRY;
   buckets_of_entries.reset();
 }
+// Those that may let code replace a property of a unique shape by itself.
+static std::bitset<BUCKETS> buckets_of_stores;
+// Whether an object with that prototype is an instance of a function: the lowest bit of the first is set, and that of the second is the answer.
+struct Descent { R proto, function; };
+static std::array<Descent, 2> descents[128];
+static B has_descents;
+OUTLINE void forget_descents(void) {
+  if (std::exchange(has_descents, false)) std::ranges::fill(descents, std::array<Descent, 2> {});
+}
 static void clear_bucket(u32 n) {
   if (UNLIKELY(buckets_of_entries[n])) forget_entries();
   for (u32 at = std::exchange(buckets[n].rows, 0); at; at = std::exchange(dependents[at].next, std::exchange(free_dependent, at)))
@@ -236,6 +251,7 @@ INLINE Key& unset_variable(Key key) { return unset_variables[key * 0x9e3779b1 >>
 INLINE void forget_key(Shape* s, Key key) {
   if (s->flags & WATCHED) forget_listing(s);
   if (s->flags & WATCHED && is_atom(key)) unset_variable(key) = 0, clear_bucket(key_hash(key) % BUCKETS);
+  if (s->flags & WATCHED && key == REALM->has_instance_key) forget_descents();
 }
 static void forget_keys(Shape* s) {
   for (u32 n = 0; s->flags & WATCHED && n < s->count; n++) forget_key(s, PROPERTIES(s)[n].key);
@@ -244,6 +260,7 @@ RARE void forget_everything(void) {
   listing_changes++;
   if (environment) std::ranges::fill(unset_variables, 0);
   if (watched_entries.length) forget_entries();
+  forget_descents();
   for (u32 n = 0; n < BUCKETS; n++) if (buckets[n].sites | buckets[n].rows) clear_bucket(n);
   while (retired_shapes.length) dealloc(R_P(retired_shapes.items[--retired_shapes.length]));
 }
@@ -254,7 +271,11 @@ INLINE void limit_retired_shapes(void) {
 // A member of a built-in, or a hole. "holder" is the cell of that built-in. A change to any built-in empties them all.
 typedef struct BuiltinCell { u32 value[2]; R holder; Key key; R next; } BuiltinCell;
 static R builtin_cells, environment_handler;
+// The layout of a new promise, while that is known to inherit the original "then" and "constructor". See "are_promises_plain".
+constexpr u64 NO_LAYOUT = ~0ul;
+static u64 plain_promises = NO_LAYOUT;
 INLINE void forget_builtins(Body* b) {
+  if (UNLIKELY(SHAPE(b)->flags & BUILTIN)) plain_promises = NO_LAYOUT;
   for (; UNLIKELY(SHAPE(b)->flags & BUILTIN) && builtin_cells; builtin_cells = ((BuiltinCell*)R_P(builtin_cells))->next) UNTYPED(V, R_P(builtin_cells)) = HOLE;
 }
 // The shape and the prototype. They are stored together too, or this load would wait for the store to reach the cache.
@@ -306,6 +327,7 @@ static void remember(Access access, const Body* b, Key key, u32 where, B is_unus
   if (!find_memo(access, b, key)) make_way(m);
   set_answer(m, Memo { b->shape, b->proto, key + UNUSUAL * is_unusual, where });
   if (!depends) return;
+  if (access == STORES && where < IMAGE) buckets_of_stores[key_hash(key) % BUCKETS] = true;
   u32 at = free_dependent ? std::exchange(free_dependent, dependents[free_dependent].next) : ++dependent_count;
   dependents[at] = { (m - memos) / 4, std::exchange(BUCKET(key).rows, at) };
 }
@@ -486,7 +508,7 @@ static u64 bytes_after_gaps;
 INLINE B has_price(const Shape* from, Key key) { return from->has_heap_keys || key_on_heap(key) || (bytes_after_gaps >= FREE_BYTES_AFTER_GAPS && (is_late(from) || is_late_key(key))); }
 static Shape* new_successor(Shape* from, Key key, u32 flags, B may_go_on) {
   u32 name = name_after(from->name + (key_on_heap(key) ? entry_hash(key) : 0), key, flags);
-  Shape made { key ? from->flags : flags, from->count, from->capacity, from->has_heap_keys || key_on_heap(key), false, from->properties, 0, key ? P_R((P)from) : 0, 0, 0, 0, key && from->declared >= FIRST_STRUCT ? from->declared : 0, name };
+  Shape made { key ? from->flags : flags, from->count, from->capacity, from->has_heap_keys || key_on_heap(key), false, false, from->properties, 0, key ? P_R((P)from) : 0, 0, 0, false, 0, key && from->declared >= FIRST_STRUCT ? from->declared : 0, name };
   if (key) extend_properties(&made, may_go_on), PROPERTIES(&made)[made.count++] = Property { key, flags };
   made.credit = key && key == gap_key() ? IS_AFTER_GAP : from->credit & IS_AFTER_GAP;
   u64 bytes = 2 * sizeof(Shape) + (made.properties == from->properties ? 0 : made.capacity * sizeof(Property));
@@ -550,7 +572,7 @@ OUTLINE Shape* make_unique(Body* b) {
   is_framed((V)b) ? vector_push(&shapes_of_owned, b->shape) : (release_region(), vector_push(unique_bodies, P_R((P)b)));
   B ascends = HAS_PARTS;
   for (u32 n = 0; ascends && n < from->count; n++) ascends = goes_on_ascending(from, n, PROPERTIES(from)[n].key);
-  return &(*SHAPE(b) = Shape { from->flags | UNIQUE, from->count, from->count + 4, from->has_heap_keys, ascends, copy_properties(from, from->count + 4) });
+  return &(*SHAPE(b) = Shape { from->flags | UNIQUE, from->count, from->count + 4, from->has_heap_keys, ascends, false, copy_properties(from, from->count + 4) });
 }
 INLINE void watch(Body* b) {
   if (!(SHAPE(b)->flags & WATCHED)) make_unique(b)->flags |= WATCHED;
@@ -577,7 +599,7 @@ template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Cha
     if (known) *known = { b->shape, (u16)from, (u16)changed[from].flags, P_R((P)next) };
     return (void)(b->shape = P_R((P)next));
   }
-  forget_tally(s = make_unique(b));
+  forget_tally(s = make_unique(b)), s->has_plain_names = false;
   for (Property* p = PROPERTIES(s) + from; p < PROPERTIES(s) + to; p++)
     if (p->key) forget_key(s, p->key), p->flags = change(*p);
 }
@@ -602,6 +624,8 @@ INLINE void own_slots(Body* b) {
   if (UNLIKELY(b->room >> 1 < SHAPE(b)->count)) grow_slots(b);
 }
 // Also squeezes out deleted properties.
+// With what a copy adds, it fits in the capacity of a shape.
+constexpr u32 MAX_PROPERTIES = 120 << 20;
 OUTLINE void grow_properties(Body* b) {
   Shape* s = SHAPE(b);
   u32 live = 0;
@@ -610,11 +634,20 @@ OUTLINE void grow_properties(Body* b) {
     if (p.key && live < n) forget_key(s, p.key), PROPERTIES(s)[live] = p, SLOT(b, live) = SLOT(b, n);
     live += !!p.key;
   }
+  if (live >= MAX_PROPERTIES) die("out of memory: too many properties");
   // Wherever a dictionary has left the shared shapes, it stays just below a power of two. Just above, its index would be twice as large.
   u32 capacity = HAS_PARTS && s->has_heap_keys && live == s->count ? std::bit_ceil(live + 5) - 4 : 2 * live + 4;
   s->count = live, forget_tally(s), note_store(&s->properties);
-  dealloc_unless_image(std::exchange(s->properties, copy_properties(s, s->capacity = capacity)));
+  dealloc_unless_image(std::exchange(s->properties, copy_properties(s, s->capacity = std::min(capacity, MAX_PROPERTIES))));
   dealloc_unless_image(std::exchange(s->index, 0));
+}
+// For whatever goes through all properties, or else it would pass the deleted ones each time.
+static void squeeze_properties(Body* b) {
+  Shape* s = SHAPE(b);
+  if (s->count <= 64 || !(s->flags & UNIQUE) || s->has_plain_names) return;
+  u32 live = 0;
+  for (u32 n = 0; n < s->count && live < s->count / 4; n++) live += !!PROPERTIES(s)[n].key;
+  if (live < s->count / 4) grow_properties(b);
 }
 // The layout of an array that nothing has been done to, while there can be such an array.
 INLINE void disturb_arrays(void) { state.list_flags = IRREGULAR, state.plain_layout = 0; }
@@ -622,6 +655,7 @@ INLINE void disturb_arrays(void) { state.list_flags = IRREGULAR, state.plain_lay
 static struct DescriptorPlan { R shape; u8 present, at[6]; } descriptor_plans[16];
 INLINE void check_guard(Body* b, Key key) {
   if (UNLIKELY(SHAPE(b)->flags & ABOVE_STRUCT)) changes_above_struct(b, key);
+  if (UNLIKELY(SHAPE(b)->flags & WATCHED) && key == REALM->prototype_key) forget_descents();
   if (LIKELY(!(SHAPE(b)->flags & GUARDED))) return;
   std::ranges::fill(descriptor_plans, DescriptorPlan {});
   if (key_position(key) < UINT32_MAX) disturb_arrays();
@@ -641,6 +675,7 @@ OUTLINE P name_without_owner(P s) {
   P copy = str_new(LEN(s), IS_WIDE(s));
   return str_copy(copy, 0, s), EXTRA(copy) = EXTRA(s) & ~VIEW, copy;
 }
+INLINE B ascends(Key before, Key key) { return before && (!(before & 1) || (key & 1 && key > before)); }
 static void add_property(Body* b, Key key, V value, u32 flags) {
   Shape* s = SHAPE(b);
   Shape* next = !(s->flags & UNIQUE) && (is_atom(key) || key < 2 * 16 || (HAS_PARTS && !(key & 1))) && s->count < MAX_SHARED_KEYS ? transition(s, key, flags) : 0;
@@ -652,10 +687,12 @@ static void add_property(Body* b, Key key, V value, u32 flags) {
   if (s->ascends && !goes_on_ascending(s, s->count, key)) s->ascends = false;
   note_store(&(PROPERTIES(s)[s->count++] = Property { key, flags }));
   s->has_heap_keys |= key_on_heap(key);
+  if (UNLIKELY(s->name == ASCENDING) && s->count > 1 && !ascends(PROPERTIES(s)[s->count - 2].key, key)) s->name = NOT_ASCENDING;
+  if (UNLIKELY(s->has_plain_names)) s->has_plain_names = !flags && is_text_key(key) && !may_be_index(key);
   if (s->index) shape_index(s, s->count - 1);
   check_guard(b, key);
-  // A lookup that has gone on to a proxy is in no cache.
-  if (s->flags & WATCHED && b->proto && shape_of(R_P(b->proto))->flags & (EXOTIC ^ DECOY) && !is_hidden(key)) forget_listing(s);
+  // A lookup that has gone on to a proxy is in no cache. For a built-in, see dyn_note_absent_global.
+  if ((s->flags & (WATCHED | BUILTIN)) == WATCHED && b->proto && shape_of(R_P(b->proto))->flags & (EXOTIC ^ DECOY) && !is_hidden(key)) forget_listing(s);
   else forget_key(s, key);
 }
 // Deleting from a dictionary could lead to every order of its keys, so only so many shapes are made for this. The shortcuts of parts expect slots to stay put.
@@ -711,7 +748,7 @@ static void remove_property(Body* b, u32 n) {
   Shape* s = make_unique(b);
   forget_key(s, PROPERTIES(s)[n].key);
   if (tally.of == s && n < tally.walked) tally.listed -= is_listed_name(PROPERTIES(s)[n]);
-  PROPERTIES(s)[n] = {}, s->ascends = false;
+  PROPERTIES(s)[n] = {}, s->ascends = s->has_plain_names = false;
 }
 
 // Objects
@@ -1076,14 +1113,16 @@ OUTLINE P list_keys(P o, u32 mode) {
     for (u64 n = 0; n < elements; n++) if (!is_list(o) || ELEMENT(o, n) != HOLE) ELEMENT(out, LEN(out)++) = 2 * n + 1;
     add([](Key key) { return key_position(key) < UINT32_MAX; });
     B has_indices = LEN(out) > present;
-    if (has_indices) qsort(DATA(out), LEN(out), 8, by_position);
+    u64 sorted = has_indices ? 1 : LEN(out);
+    while (sorted < LEN(out) && key_position(ELEMENT(out, sorted - 1)) < key_position(ELEMENT(out, sorted))) sorted++;
+    if (sorted < LEN(out)) qsort(DATA(out), LEN(out), 8, by_position);
     Key length = is_list(o) ? REALM->length_key : 0;
     if (i64 flags = length ? own_flags(o, length) : -1; flags >= 0 && (mode & WITH_UNLISTED || !(flags & UNLISTED))) ELEMENT(out, LEN(out)++) = length;
     add([&](Key key) { return key != length && (key & 1 || TAG(R_P(key)) == STRING_TAG) && (!has_indices || key_position(key) == UINT32_MAX); });
   }
   if (mode & WITH_SYMBOLS) add([](Key key) { return !(key & 1) && TAG(R_P(key)) == SYMBOL_TAG; });
   for (u64 n = 0; n < LEN(out); n++) ELEMENT(out, n) = key_value(ELEMENT(out, n));
-  if (UNLIKELY(s->count > 4 * LEN(out) + 64) && s->flags & UNIQUE && std::count_if(PROPERTIES(s), PROPERTIES(s) + s->count, [](Property p) { return p.key; }) < s->count / 4) grow_properties(body_of(o));
+  if (UNLIKELY(s->count > 4 * LEN(out) + 64)) squeeze_properties(body_of(o));
   return out;
 }
 // The `uses` of such a shape. No property of a plain one has flags.
@@ -1203,6 +1242,8 @@ INLINE P plain_target(P o) {
   Body* handler = body_of(V_P(SLOT(b, 1)));
   return !handler->proto && shape_find(SHAPE(handler), REALM->get_trap_key) < 0 ? V_P(SLOT(b, 0)) : 0;
 }
+// See proxies.h. They give a hole for what is left to the prelude.
+static V get_in_proxy(P, Key, V receiver), has_in_proxy(P, Key), set_in_proxy(P, Key, V value, V receiver, B may_refuse);
 OUTLINE V get_slowly(P start, Key key, V receiver) {
   if (P target = plain_target(start); target && is_atom(key) && !is_hidden(key)) {
     // That one never changes, so the target is as good as a prototype.
@@ -1218,7 +1259,10 @@ OUTLINE V get_slowly(P start, Key key, V receiver) {
   P o = start;
   i64 n = -1;
   for (; o; o = next_holder(o, key)) {
-    if (UNLIKELY(shape_of(o)->flags & EXOTIC) && !is_hidden(key)) return hook(ON_GET, P_V(o), key_value(key), receiver);
+    if (UNLIKELY(shape_of(o)->flags & EXOTIC) && !is_hidden(key)) {
+      V found = HAS_PARTS ? get_in_proxy(o, key, receiver) : HOLE;
+      return found != HOLE ? found : hook(ON_GET, P_V(o), key_value(key), receiver);
+    }
     if (V element = own_element(o, key); element != HOLE) return element;
     if (is_typed_index(o, key)) return 0;
     if (const Field* f = field_of(o, key)) return list_field(o, f);
@@ -1368,7 +1412,10 @@ OUTLINE B has_slowly(V v, V name, B own) {
   Body* b = body_of(V_P(v));
   if (Memo* m = find_memo(READS, b, key); m && key != REALM->length_key && !(own && SHAPE(b)->flags & EXOTIC)) return own ? is_own(m) : m->where != REALM->undefined;
   for (P o = V_P(v); o; o = own ? 0 : next_holder(o, key)) {
-    if (UNLIKELY(shape_of(o)->flags & EXOTIC) && !is_hidden(key)) return hook(ON_HAS, P_V(o), key_value(key), 2 + own, v) == 3;
+    if (UNLIKELY(shape_of(o)->flags & EXOTIC) && !is_hidden(key)) {
+      V answer = HAS_PARTS && !own ? has_in_proxy(o, key) : HOLE;
+      return (answer != HOLE ? answer : hook(ON_HAS, P_V(o), key_value(key), 2 + own, v)) == 3;
+    }
     if (own_flags(o, key) >= 0) return true;
     if (is_typed_index(o, key)) break;
   }
@@ -1464,6 +1511,7 @@ OUTLINE void set_slowly(V v, Key key, V value, B defines) {
   P start = V_P(v), o = start;
   Body* b = body_of(start);
   if (TAG(o) == HOST_TAG && key & 1 && !defines && V_is_number(value) && host_set_byte(o, key_index(key), V_f64(value))) return;
+  if (HAS_PARTS && SHAPE(b)->flags & EXOTIC && !hidden && !defines && set_in_proxy(o, key, value, v, mode == 1) != HOLE) return;
   if (!hidden && (SHAPE(b)->flags & (EXOTIC | BUILTIN) || is_typed_index(o, key) || (is_list(o) && SHAPE(b)->flags & FIXED_LENGTH))) return leave();
   if (TAG(o) == ARRAY_TAG && key == REALM->length_key) {
     B is_plain = !defines && !(dyn_state(v) & ~(IRREGULAR | SPILLED)) && V_is_number(value) && (u64)V_i64(value) <= UINT32_MAX && V_i64(value) == V_f64(value);
@@ -1486,6 +1534,8 @@ OUTLINE void set_slowly(V v, Key key, V value, B defines) {
   if ((o != start && SHAPE(b)->flags & UNIQUE) || (is_protocol_key(key) && (TAG(start) >= ARRAY_TAG || b->proto == REALM->array)) || !is_cacheable(start, key)) return;
   // It may be or become the method of a struct.
   if (HAS_PARTS && o == start && flags && SHAPE(b)->flags & UNIQUE && TAG(o) == OBJECT_TAG) return;
+  // See "note_descent".
+  if (HAS_PARTS && key == REALM->prototype_key && SHAPE(b)->flags & UNIQUE) return;
   if (o != start && !defines) watch_up_to(start, o);
   // A definition and an assignment have different answers.
   remember(STORES, o == start ? b : &before, key, o == start ? 8 * shape_find(SHAPE(b), key) : b->shape, defines);
@@ -1579,7 +1629,8 @@ OUTLINE void set_computed(V v, V name, V value, B defines) {
       array_reserve(a, n + 1, 8);
       return (void)(ELEMENT(a, LEN(a)++) = value);
     }
-  }
+  } else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && n - LEN(V_P(v)) < 64 && i64_V(n) == name && !list_flags(V_P(v)) && !is_far_index(n, LEN(V_P(v))))
+    return resize(V_P(v), n + 1), (void)(ELEMENT(V_P(v), n) = value);
   if (V_is_number(name) && has_tag(v, OBJECT_TAG, OBJECT_TAG) && V_i64(name) == V_f64(name) && !dyn_state(v))
     if (i64 n = find_index(V_P(v), V_i64(name)); n >= 0) return replace_at(R_P(body_of(V_P(v))->slots) + 8 * n, value);
   Key atom = 0;
@@ -1660,6 +1711,13 @@ static V dyn_entries(V o, B with_keys) {
 OUTLINE B plan_descriptor(DescriptorPlan* plan, const Body* b, P fields) {
   *plan = {};
   for (u32 n = 0; n < std::size(plan->at); n++) {
+    // No other code may ever read these.
+    if (Shape* s = SHAPE(b); HAS_PARTS && !s->flags && s->count <= UINT8_MAX && b->proto == REALM->object) {
+      i64 at = shape_find(s, ELEMENT(fields, n));
+      if (at < 0 ? shape_find(shape_of(R_P(b->proto)), ELEMENT(fields, n)) >= 0 : PROPERTIES(s)[at].flags & ACCESSOR) return false;
+      if (at >= 0) plan->present |= 1 << n, plan->at[n] = at;
+      continue;
+    }
     Memo* m = find_memo(READS, b, ELEMENT(fields, n));
     if (!m || m->key != ELEMENT(fields, n) || (m->where > 8 * UINT8_MAX && m->where != REALM->undefined)) return false;
     if (is_own(m)) plan->present |= 1 << n, plan->at[n] = m->where / 8;
@@ -1702,7 +1760,7 @@ static B dyn_define_plainly(P o, V name, V descriptor, P fields) {
 }
 // Object.defineProperties, if nothing can tell that the descriptors are not all read first. Otherwise it does nothing.
 static B dyn_define_all(P o, V all, P fields) {
-  Shape* s = HAS_PARTS || TAG(o) >= ARRAY_TAG || shape_of(o)->flags ? 0 : record_shape(all);
+  Shape* s = TAG(o) >= ARRAY_TAG || shape_of(o)->flags ? 0 : record_shape(all);
   Descriptor read[16];
   Key keys[std::size(read)];
   if (!s || s->count > std::size(read)) return false;

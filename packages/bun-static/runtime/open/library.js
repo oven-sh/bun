@@ -262,8 +262,9 @@ function subscribe(promise, given) {
     if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
-  else $push((promise.$$others ??= []), reaction);
+  else addReaction(promise, reaction);
 }
+const addReaction = (promise, reaction) => void $push((promise.$$others ??= []), reaction);
 function resolvePromise(promise, given) {
   "use shared";
   const value = ownPromise(given);
@@ -309,7 +310,6 @@ const promiseOf = (C, value) => {
   return (resolve(value), promise);
 };
 const promiseClass = C => ($is(C, "object") ? C : throwTypeError("|this| is not an object"));
-const gatherPlainly = (C, items, isRace) => {};
 function combine(C, items, kind) {
   "use shared";
   "use visible";
@@ -361,7 +361,9 @@ class Promise {
       try {
         const f = this.$$state === FULFILLED ? onValue : onError;
         const value =
-          typeof f !== "function" ? settledValue(this) : f(this.$$state === FULFILLED ? this.$$value : this.$$reason);
+          typeof f !== "function"
+            ? settledValue(this)
+            : f(this.$$state === FULFILLED ? this.$$value : rejectionOf(this));
         other ? $call(other.resolve, undefined, value) : resolvePromise(next, value);
       } catch (error) {
         other ? $call(other.reject, undefined, error) : rejectPromise(next, error);
@@ -420,7 +422,7 @@ class Promise {
     return promiseOf(C, value);
   }
   static all(items) {
-    return gatherPlainly(this, items, 0) ?? combine(this, items, "all");
+    return combine(this, items, "all");
   }
   static allSettled(items) {
     return combine(this, items, "allSettled");
@@ -429,7 +431,7 @@ class Promise {
     return combine(this, items, "any");
   }
   static race(items) {
-    return gatherPlainly(this, items, 1) ?? combine(this, items, "race");
+    return combine(this, items, "race");
   }
 }
 /** Polyfills look at these, and only a call should start the engine. */

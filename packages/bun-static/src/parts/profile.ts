@@ -62,6 +62,10 @@ export interface Facts {
   shapeBits?: number;
   /** In place of a shape, if it has been predicted. See rosters.ts. */
   roster?: string;
+  /** A roster that finds the slot at run time. */
+  learner?: string;
+  /** It is predicted to be one of several methods that instances inherit. */
+  isOnMenu?: boolean;
 }
 
 const inSegments = (words: number) => ((4 * words + RUNTIME.SEGMENT) & -RUNTIME.SEGMENT) / 4;

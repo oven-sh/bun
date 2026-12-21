@@ -114,9 +114,12 @@ import {
   newCell,
   newInArena,
   NO_INDEX,
+  NOT_A_NUMBER,
   numberedLocal,
   place,
   plainStore,
+  power,
+  powerOfTwo,
   primitive,
   purify,
   quotient,
@@ -324,6 +327,8 @@ export class Emitter {
     if (this.#integers?.numbers.has(v)) return this.typed(this.#guessed(v), DOUBLE);
     if (this.#integers?.hits.has(v) && v.type.bits & T.DOUBLE && this.plan.rep(v.type) === "V")
       return { code: this.variable(v), rep: "V", type: T.make(T.DOUBLE) };
+    if (this.#integers?.hits.has(v) && v.type.bits & T.INT && this.plan.rep(v.type) === "N")
+      return { code: this.variable(v), rep: "N", type: v.type, integer: this.variable(v) };
     return v.op === "const" ? this.literal(v.x) : this.typed(this.variable(v), v.type);
   }
   protected hasVariable(v: Instr) {
@@ -1100,7 +1105,7 @@ export class Emitter {
   #asElement(c: Class, v: Value) {
     const rep = this.plan.elementRep(c);
     if (c.kind === "array") return as(v, rep);
-    if (c.name === "Uint8ClampedArray") return native("clamp_byte", this.double(v));
+    if (c.name === "Uint8ClampedArray") return primitive("clamp_byte", this.double(v));
     return rep[0] === "f" ? convert(this.double(v), "f64", rep) : this.#int32(v);
   }
   #putElement(array: Value, c: Class, index: Node, v: Value, isFresh = false) {
@@ -1308,11 +1313,11 @@ export class Emitter {
     return this.made(divides ? quotient(as(a, "i64"), BigInt(b.type.lo)) : toInteger(rounded), "i64");
   }
   protected binary(op: string, a: Value, b: Value, type = this.instr.type): Code {
-    if (op === "**" && constantOf(b.type)?.value === 2)
-      return this.madeNumber(
-        once(this.double(a), x => mul(x, x)),
-        "f64",
-      );
+    const exponent = op === "**" && constantOf(b.type)?.value;
+    if (Number.isInteger(exponent) && exponent >= 2 && exponent <= 16)
+      return this.madeNumber(power(this.double(a), exponent), "f64");
+    if (op === "**" && constantOf(a.type)?.value === 2 && unguessed(b).rep === "i64")
+      return this.madeNumber(powerOfTwo(as(b, "i64")), "f64");
     if (op === "/" && type.bits === T.INT) {
       const of = (x: Node) => quotient(x, BigInt(b.type.lo));
       const divide = (x: Node) => choose(a.type.lo < 0 ? ge(x, 0) : YES, of(x), sub(int(0), of(sub(int(0), x))));
@@ -1392,7 +1397,8 @@ export class Emitter {
     ])
       if (x.rep === "V" && !x.integer && y.rep === "i64" && constantOf(y.type)?.value) return eq(x.code, as(y, "V"));
     const integers = [a, b].every(v => v.rep === "i64" || v.rep === "N");
-    if (integers && !(either & T.NEGZERO) && !(a.type.bits & b.type.bits & T.NAN)) return eq(a.code, b.code);
+    if (integers && !(either & T.NEGZERO))
+      return and(eq(a.code, b.code), a.type.bits & b.type.bits & T.NAN ? ne(a.code, NOT_A_NUMBER) : YES);
     if (T.within(common, T.NUMBER) && [a, b].every(v => T.within(v.type, T.NUMBER | T.UNDEF)))
       return eq(this.double(a), this.double(b));
     if (constantOf(a.type)) [a, b] = [b, a];
@@ -1691,10 +1697,11 @@ export class Emitter {
             const found = this.#loadElement(o, cls);
             if (this.#integers.guessed.has(i))
               return [index(), when(likely(inBounds(o)), this.#checkGuess(found, "before"), this.#leave("before"))];
-            return [
-              index(),
-              when(likely(and(inBounds(o), this.isKind(found, "number"))), this.result(found), this.#leave("before")),
-            ];
+            const fits =
+              plan.rep(i.type) === "N" && found.rep !== "i64"
+                ? isInteger(as(found, "N"))
+                : this.isKind(found, "number");
+            return [index(), when(likely(and(inBounds(o), fits)), this.result(found), this.#leave("before"))];
           }
           const inside = cls
             ? this.#unlessHole(this.#loadElement(o, cls), absent())

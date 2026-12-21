@@ -41,8 +41,11 @@ for (const [name, flags, profiles] of BUILDS)
 
 test.concurrent.skipIf(!hasTier).each([
   ["an await at the top level", "const count = await process.argv.length; console.log(count);"],
+  ["an async generator", "(async function* () { yield 1; })().next().then(console.log);"],
   ["deleting a stack", "const error = new Error(); delete error.stack; console.log(error.stack);"],
   ["a direct eval", "console.log((text => eval(text))(process.argv[2]));"],
+  ["a formula", "for (const { length } of process.argv) console.log(isFinite(Math.fround(length)));"],
+  ["the name of a rare formula", "for (const { tanh, length } of process.argv) console.log(tanh(length * 2));"],
   ["import.meta", "console.log(typeof import.meta[process.argv[2]]);"],
 ])(
   "%s does not compile the prelude twice",

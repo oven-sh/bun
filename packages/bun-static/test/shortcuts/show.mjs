@@ -26,6 +26,14 @@ export function outcome(f, ...args) {
 export function table(name, f, first = [0], second = [0], third = [0]) {
   first.forEach((a, n) => console.log(name, n, second.flatMap(b => third.map(c => outcome(f, a, b, c))).join(" | ")));
 }
+/** The same for data that is too deep or too long for "describe". */
+export function fullTable(name, f, ...values) {
+  function inPieces(...args) {
+    const text = JSON.stringify([f(...args)], (_, x) => (x === undefined || Object.is(x, -0) ? describe(x) : x));
+    return Array.from({ length: Math.ceil(text.length / 200) }, (_, n) => text.substr(200 * n, 200));
+  }
+  table(name, inPieces, ...values);
+}
 
 /** An equal string that is no constant. */
 export const fresh = text => [...text].join("");

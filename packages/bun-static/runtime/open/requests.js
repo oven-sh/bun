@@ -14,6 +14,13 @@ const reparentsGlobal = __spells(/setPrototypeOf\((global(This)?|self)\b|\b(glob
 /** Only an empty object is between the two. */
 const inheritsOnlyObject = o => !engineLeads && !reparentsGlobal && isGlobalObject(o);
 
+/** Libraries keep asking for "window" and the like. */
+function noteAbsent(o, key) {
+  "use shared";
+  if (inheritsOnlyObject(o) && $prototypeOf(o) === REMOTE && typeof key === "string" && !isNamedGlobal(key))
+    $c_dyn_note_absent_global(objectOnly(o), key);
+}
+
 /** Code that runs in the engine has to see what is assigned to it, and loader.js finds the plugins there. */
 const sharesMeta = __spells(/\bimport\.meta\.(__askPlugins|\w+ (\?\?|\|\|)?= )/);
 const newMeta = () => (engineLeads || sharesMeta ? engine("meta") : SYSTEM_HOOKS.fallbacks().newMeta());

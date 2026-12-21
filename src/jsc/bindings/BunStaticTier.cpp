@@ -11,9 +11,9 @@
 #include "BunSignalActions.h"
 #include "BunString.h"
 #include "ErrorCode.h"
-#include "JSNextTickQueue.h"
 #include "ErrorStackTrace.h"
 #include "JS2Native.h"
+#include "JSNextTickQueue.h"
 #include <bitset>
 #include <wtf/HashCountedSet.h>
 #include <wtf/Box.h>
@@ -26,6 +26,8 @@
 #include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSMapInlines.h>
+#include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/JSWeakSet.h>
 #include <JavaScriptCore/JSWebAssemblyInstance.h>
@@ -37,6 +39,7 @@
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/TypedArrayController.h>
+#include <JavaScriptCore/VMEntryRecord.h>
 #include <JavaScriptCore/VMInlines.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/WeakInlines.h>
@@ -56,6 +59,7 @@
 #include <wtf/Scope.h>
 #include <wtf/StackPointer.h>
 #include <wtf/dtoa.h>
+#include <wtf/fast_float/fast_float.h>
 #include <wtf/text/ExternalStringImpl.h>
 #include <wtf/unicode/icu/ICUHelpers.h>
 #include <charconv>
@@ -378,6 +382,11 @@ extern "C" void Bun__StaticTier__expectRealms()
         OF_RUNTIME(expect_realms)();
 }
 
+extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject* wrapper, JSC::EncodedJSValue key)
+{
+    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key))) : 0;
+}
+
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
 {
     if (auto value = JSC::JSValue::decode(encoded); likenessOf && value && value.isObject())
@@ -580,6 +589,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*,
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms() {}
+extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}

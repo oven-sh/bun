@@ -529,9 +529,11 @@ export class OpenLowering extends Lowering {
   /** The value of a member. A function takes its name from a computed key. */
   #named(m: Node, key: Reg) {
     const value = this.expr(m.value);
-    if (m.computed && isAnonymous(m.value))
-      this.helper("nameFunction", value, key, this.const(/^[gs]et$/.test(m.kind) ? `${m.kind} ` : ""));
+    if (m.computed && isAnonymous(m.value)) this.nameMember(m, value, key);
     return value;
+  }
+  protected nameMember({ kind }: Node, value: Reg, key: Reg) {
+    this.helper("nameFunction", value, key, this.const(/^[gs]et$/.test(kind) ? `${kind} ` : ""));
   }
   #member(home: Reg, m: Node, key: Reg, flags: number) {
     if (m.key.private) return this.initialize(m.key.private.functions[m.kind].v, this.expr(m.value));

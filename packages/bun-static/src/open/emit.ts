@@ -1039,7 +1039,7 @@ export class OpenEmitter extends Emitter {
     ]);
   }
   #tryCreate(proto: Node, room: number) {
-    // Its `expected`, below a `credit` that is full.
+    // Its `expected`, below a `credit` that is full. With `has_plain_tag`, it is left to the runtime.
     const expected = sub(load(word(load(word(proto, 4)), 28, "u16")), 0xff00);
     const isSame = room > 2 ? eq(expected, room) : below(expected, 3);
     return when(

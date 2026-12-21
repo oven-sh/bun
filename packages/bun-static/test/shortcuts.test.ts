@@ -17,13 +17,14 @@ async function linesOf(command: string[], env = {}) {
   return out.split("\n");
 }
 
-describe.concurrent.skipIf(!hasTier).each(["dates", "library", "matches", "patterns", "sums"])("%s", name => {
+const NAMES = ["bigints", "dates", "formats", "library", "made", "matches", "patterns", "strings", "sums", "views"];
+describe.concurrent.skipIf(!hasTier).each(NAMES)("%s", name => {
   const source = sourceOf(name);
   test("behave as in Bun", async () => {
     using directory = scratch();
     const exe = directory.file("exe");
     expect(await build(source, exe, [])).toBe("");
-    for (const TZ of name === "dates" ? ZONES : ["UTC"])
+    for (const TZ of name === "dates" || name === "formats" ? ZONES : ["UTC"])
       expect(await linesOf([exe], { TZ })).toEqual(await linesOf([process.execPath, source], { TZ }));
   }, 900_000);
 
@@ -42,11 +43,14 @@ describe.concurrent.skipIf(!hasTier).each(["dates", "library", "matches", "patte
   );
 });
 
-test.concurrent.skipIf(!hasTier)(
-  "a pattern does not call what the program has replaced",
-  async () => {
+test.concurrent.skipIf(!hasTier).each([
+  ["a pattern does not call what the program has replaced", "changed"],
+  ["a typed array goes by what the program has replaced", "changed-views"],
+])(
+  "%s",
+  async (_, name) => {
     using directory = scratch();
-    const [source, exe] = [sourceOf("changed"), directory.file("exe")];
+    const [source, exe] = [sourceOf(name), directory.file("exe")];
     expect(await build(source, exe, [])).toBe("");
     expect(await linesOf([exe])).toEqual(await linesOf([process.execPath, source]));
   },
@@ -144,3 +148,16 @@ test("patterns are guessed from constants", () => {
   const expected = Array.from(source.matchAll(/\/\/ guess: (.*)/g), match => match[1]);
   expect(scan(source, 0, source.length, [])!.patterns).toEqual(expected);
 });
+
+test.skipIf(!hasTier)(
+  "more patterns are compiled if a profile has seen them at work",
+  async () => {
+    const { compilePattern, lowerMatchers } = await import("../src/parts/matchers");
+    const codes = Array.from({ length: 60 }, (_, n) => compilePattern(`/${n}${"[ab]c".repeat(300)}`).code!);
+    const count = (isBusy: boolean, isProfiled: boolean) =>
+      lowerMatchers(codes, false, Array(codes.length).fill(isBusy), false, isProfiled).chosen.length;
+    expect(count(true, true)).toBe(codes.length);
+    expect(Math.max(count(true, false), count(false, true))).toBeLessThan(codes.length);
+  },
+  120_000,
+);

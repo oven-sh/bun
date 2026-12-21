@@ -243,6 +243,7 @@ export class Front {
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
+      collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
       hasTimeLimits,
     };
     this.training = await training;

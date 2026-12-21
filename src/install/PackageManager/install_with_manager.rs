@@ -28,7 +28,7 @@ use crate::resolvers::folder_resolver::FolderResolution;
 use crate::update_transitive::{
     DirectDependencies, TransitiveUpdate, enqueue_peer_rows, moved_targets_after_clean,
     package_after_clean, plannable_peer_rows, print_kept_patched, redirect_moved_edges,
-    warn_unchecked_sources,
+    register_moved, warn_unchecked_sources,
 };
 use crate::{
     Dependency, DependencyID, Features, OptionalDependencyID, OptionalPackageID, PackageID,
@@ -681,16 +681,20 @@ pub fn install_with_manager(
         // A frozen install takes the versions that the lockfile has.
         let is_frozen = manager.options.enable.frozen_lockfile()
             && !matches!(load_result, lockfile::LoadResult::NotFound);
-        if !manager.lockfile.overrides.is_empty() && !manager.options.dry_run && !is_frozen {
-            let outside = rows_outside_overrides(&manager.lockfile);
+        let has_loaded_rows = matches!(load_result, lockfile::LoadResult::Ok { .. });
+        if (has_loaded_rows || !manager.lockfile.overrides.is_empty())
+            && !manager.options.dry_run
+            && !is_frozen
+        {
+            let outside = rows_outside_ranges(&manager.lockfile, has_loaded_rows);
             if !outside.is_empty() {
-                moved_by_overrides = reresolve_rows_outside_overrides(
+                moved_by_overrides = reresolve_rows_outside_ranges(
                     manager,
                     outside,
                     root_package_json_path,
                     &mut root,
                     &lockfile_before_clean,
-                    log_level,
+                    loaded_lockfile_name(&load_result),
                 )?;
                 had_any_diffs |= !moved_by_overrides.is_empty();
             }
@@ -785,6 +789,11 @@ pub fn install_with_manager(
                     )
                 };
                 if same_packages {
+                    check_frozen_ranges(
+                        manager,
+                        root_package_json_path,
+                        loaded_lockfile_name(&load_result),
+                    );
                     break 'frozen_lockfile;
                 }
             }
@@ -2354,45 +2363,63 @@ fn rebind_to_cleaned_lockfile(manager: &mut PackageManager, before_first_clean: 
     }
 }
 
-/// Returns the rows that resolve to a version that their `overrides` rule does not allow, each
-/// with the package it resolves to.
+/// The rows whose locked version isn't in the range of the override that applies to them, or, with
+/// `checks_own_ranges`, in their own range if no override has their name.
 #[inline(never)]
-fn rows_outside_overrides(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
+fn rows_outside_ranges(
+    lockfile: &Lockfile,
+    checks_own_ranges: bool,
+) -> Vec<(DependencyID, PackageID)> {
     let buf = lockfile.buffers.string_bytes.as_slice();
     let names = lockfile.packages.items_name();
     let resolutions = lockfile.packages.items_resolution();
-    (lockfile.buffers.dependencies.iter_enumerated())
-        .zip(lockfile.buffers.resolutions.iter())
-        .filter_map(|((row, dependency), package_id)| {
-            if lockfile.overrides.has_rule_for_name(dependency.name_hash)
-                && !dependency.behavior.is_bundled()
-                && !dependency.behavior.is_optional_peer()
-                && let Some(package_id) = package_id.within(resolutions)
-                && resolutions[package_id].tag == ResolutionTag::Npm
-                && crate::dedupe::applied_override(lockfile, row, dependency).is_some()
-                && crate::dedupe::effective_version(lockfile, row, dependency).is_some_and(
-                    |version| {
-                        version.try_npm().is_some_and(|npm| {
-                            // Under another name the row follows an `npm:` alias, not the rule.
-                            npm.name.slice(buf) == names[package_id].slice(buf)
-                                // An empty range and `*` resolve to `latest`, even if that is a
-                                // prerelease, which no range accepts.
-                                && !npm.version.is_empty()
-                                && !crate::npm::is_any_version_range(version.literal.slice(buf))
-                                && !npm.version.satisfies(
-                                    resolutions[package_id].npm().version,
-                                    buf,
-                                    buf,
-                                )
-                        })
-                    },
-                )
+    let has_overrides = !lockfile.overrides.is_empty();
+    let mut outside = Vec::new();
+    let rows = lockfile.buffers.dependencies.iter_enumerated();
+    for ((row, dependency), package_id) in rows.zip(lockfile.buffers.resolutions.iter()) {
+        let Some(package_id) = package_id.within(resolutions) else {
+            continue;
+        };
+        let ResolutionKind::Npm(npm) = resolutions[package_id].kind() else {
+            continue;
+        };
+        let locked = npm.version;
+        let behavior = dependency.behavior;
+        if behavior.is_bundled() || behavior.is_optional_peer() {
+            continue;
+        }
+        let is_outside = |version: &crate::dependency::Version| {
+            version.try_npm().is_some_and(|npm| {
+                !npm.version.satisfies(locked, buf, buf)
+                    // Under another name the row follows an `npm:` alias, not the rule.
+                    && npm.name.eql(names[package_id], buf, buf)
+                    // An empty range and `*` resolve to `latest`, even if that is a prerelease, which
+                    // no range accepts.
+                    && !npm.version.is_empty()
+                    && !crate::npm::is_any_version_range(version.literal.slice(buf))
+            })
+        };
+        if has_overrides && lockfile.overrides.has_rule_for_name(dependency.name_hash) {
+            if crate::dedupe::applied_override(lockfile, row, dependency).is_some()
+                && crate::dedupe::effective_version(lockfile, row, dependency)
+                    .is_some_and(|version| is_outside(&version))
             {
-                return Some((row, package_id));
+                outside.push((row, package_id));
             }
-            None
-        })
-        .collect()
+            continue;
+        }
+        // Loading bun.lock binds a peer by rules of its own, and an optional dependency that never
+        // resolved by its name.
+        if checks_own_ranges
+            && !behavior.is_peer()
+            && !behavior.is_optional()
+            && !locked.tag.has_pre()
+            && is_outside(lockfile.catalogs.resolve_range(buf, dependency))
+        {
+            outside.push((row, package_id));
+        }
+    }
+    outside
 }
 
 /// Returns true if yarn would accept the locked version of `row`: it satisfies the `resolutions`
@@ -2412,17 +2439,27 @@ fn is_as_yarn_resolves(lockfile: &Lockfile, row: DependencyID, package_id: Packa
     })
 }
 
-/// Resolves the rows in `outside` again and returns the packages that they now resolve to.
+/// Removes the rows from `outside` that may keep their version.
 #[cold]
 #[inline(never)]
-fn reresolve_rows_outside_overrides(
+fn retain_rows_to_resolve_again(
     manager: &mut PackageManager,
-    mut outside: Vec<(DependencyID, PackageID)>,
+    outside: &mut Vec<(DependencyID, PackageID)>,
     root_package_json_path: &ZStr,
-    root: &mut lockfile::Package,
-    before_first_clean: &Lockfile,
-    log_level: Options::LogLevel,
-) -> crate::Result<Vec<PackageID>> {
+) {
+    let ignored_rules = ignored_override_rules(manager, root_package_json_path);
+    if !ignored_rules.is_empty() {
+        let lockfile: &Lockfile = &manager.lockfile;
+        let buf = lockfile.buffers.string_bytes.as_slice();
+        outside.retain(|&(row, _)| {
+            let dependency = &lockfile.buffers.dependencies[row];
+            let name = dependency.name.slice(buf);
+            lockfile.overrides.has_rule_for_name(dependency.name_hash)
+                || !ignored_rules
+                    .iter()
+                    .any(|rule| rule_names_package(rule, name))
+        });
+    }
     // yarn applies `"x@^1.0.0"` in `resolutions` only to dependencies declared as exactly `^1.0.0`.
     // Bun also applies it to overlapping ranges like `^1.1.0`. Rows that follow yarn's rule are
     // accepted too, so that a lockfile migrated from yarn.lock is not rejected.
@@ -2436,7 +2473,7 @@ fn reresolve_rows_outside_overrides(
     let lockfile: &Lockfile = &manager.lockfile;
     let dependencies = lockfile.buffers.dependencies.as_slice();
     let mut is_outside = IdSet::<DependencyID>::init_empty(dependencies.len()).unwrap_or_oom();
-    for &(row, _) in &outside {
+    for &(row, _) in outside.iter() {
         is_outside.set(row);
     }
     // The packages that stay in the lockfile, because a dependency that no rule forbids resolves to
@@ -2471,24 +2508,239 @@ fn reresolve_rows_outside_overrides(
                 })
             })
     });
+}
+
+/// Returns true if the last package in `rule`, like `a/b@^1.0.0`, is `name`.
+fn rule_names_package(rule: &[u8], name: &[u8]) -> bool {
+    (0..rule.len()).any(|at| {
+        (at == 0 || rule[at - 1] == b'/')
+            && (rule[at..].strip_prefix(name))
+                .is_some_and(|rest| rest.first().is_none_or(|&next| next == b'@'))
+    })
+}
+
+/// The keys of `"resolutions"` if `"overrides"` is there too. Bun only reads the latter, but a
+/// lockfile can still have the versions from before it was added.
+fn ignored_override_rules(
+    manager: &mut PackageManager,
+    root_package_json_path: &ZStr,
+) -> Vec<Box<[u8]>> {
+    use lockfile::override_map::Field;
+    let log = manager.log;
+    let WorkspacePackageJsonCacheResult::Entry(entry) = manager
+        .workspace_package_json_cache
+        .get_with_path(log, root_package_json_path.as_bytes(), Default::default())
+    else {
+        return Vec::new();
+    };
+    if !matches!(Field::of(&entry.root), Some((Field::Overrides, _))) {
+        return Vec::new();
+    }
+    let Some(rules) = entry.root.get(Field::Resolutions.json_name().as_bytes()) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if rules.is_object() {
+        rules.for_each_property(|rule, _, _| names.push(Box::from(rule)));
+    }
+    names
+}
+
+/// Returns true if Bun 1.3 and older accepted `version` for `range`. They read `>=0.5 0` as
+/// `>=0.5 || 0`, so lockfiles that they wrote can have a version that `range` doesn't accept.
+#[cold]
+fn older_bun_accepts(range: &[u8], version: bun_semver::Version, buf: &[u8]) -> bool {
+    let accepts = |part: &[u8]| {
+        bun_semver::query::parse(part, bun_semver::SlicedString::init(part, part))
+            .satisfies(version, part, buf)
+    };
+    let (mut start, mut at, mut joins_next) = (0, 0, true);
+    while at < range.len() {
+        let len = strings::index_of_any(&range[at..], b" \t").unwrap_or(range.len() - at);
+        let word = &range[at..at + len];
+        if let Some(first) = word.first() {
+            let is_plain = first.is_ascii_digit() || b"xX*v=".contains(first);
+            if is_plain && !joins_next {
+                if accepts(&range[start..at]) {
+                    return true;
+                }
+                start = at;
+            }
+            joins_next = word.iter().all(|c| b"<>=~^|-".contains(c));
+        }
+        at += len + 1;
+    }
+    start != 0 && accepts(&range[start..])
+}
+
+/// `a asks for b@^2.0.0, but bun.lock gives it 1.0.0`
+struct RowOutsideRange<'a> {
+    lockfile: &'a Lockfile,
+    lockfile_name: &'a str,
+    row: DependencyID,
+    package_id: PackageID,
+}
+
+impl core::fmt::Display for RowOutsideRange<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use bun_core::fmt::escape_control_chars;
+        let buf = self.lockfile.buffers.string_bytes.as_slice();
+        let dependency = &self.lockfile.buffers.dependencies[self.row];
+        let owner = (self.lockfile.get_parent_pkg_of_dependency(self.row))
+            .filter(|&owner| owner != PackageID::ROOT)
+            .map(|owner| self.lockfile.packages.items_name()[owner].slice(buf))
+            .unwrap_or(b"package.json");
+        let range = self.lockfile.catalogs.resolve_range(buf, dependency);
+        write!(
+            f,
+            "{} asks for {}@{}, but {} gives it {}",
+            escape_control_chars(owner),
+            escape_control_chars(dependency.name.slice(buf)),
+            escape_control_chars(range.literal.slice(buf)),
+            self.lockfile_name,
+            (self.lockfile.packages.items_resolution()[self.package_id])
+                .npm()
+                .version
+                .fmt(buf),
+        )
+    }
+}
+
+/// Exits if the lockfile gives a package a version outside of the range that it asks for.
+fn check_frozen_ranges(
+    manager: &mut PackageManager,
+    root_package_json_path: &ZStr,
+    lockfile_name: &'static str,
+) {
+    let mut outside = rows_outside_ranges(&manager.lockfile, true);
+    // A frozen install takes the versions that the lockfile has for an override.
+    outside.retain(|&(row, _)| {
+        let dependency = &manager.lockfile.buffers.dependencies[row];
+        !(manager.lockfile.overrides).has_rule_for_name(dependency.name_hash)
+    });
+    if !outside.is_empty() {
+        report_frozen_ranges(manager, outside, root_package_json_path, lockfile_name);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn report_frozen_ranges(
+    manager: &mut PackageManager,
+    mut outside: Vec<(DependencyID, PackageID)>,
+    root_package_json_path: &ZStr,
+    lockfile_name: &'static str,
+) {
+    retain_rows_to_resolve_again(manager, &mut outside, root_package_json_path);
+    let is_silent = manager.options.log_level == Options::LogLevel::Silent;
+    let lockfile: &Lockfile = &manager.lockfile;
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let describe = |&(row, package_id): &(DependencyID, PackageID)| RowOutsideRange {
+        lockfile,
+        lockfile_name,
+        row,
+        package_id,
+    };
+    let (by_older_bun, wrong): (Vec<_>, Vec<_>) =
+        outside.into_iter().partition(|&(row, package_id)| {
+            let dependency = &lockfile.buffers.dependencies[row];
+            let range = lockfile.catalogs.resolve_range(buf, dependency);
+            let version = lockfile.packages.items_resolution()[package_id]
+                .npm()
+                .version;
+            older_bun_accepts(range.literal.slice(buf), version, buf)
+        });
+    if let Some(first) = by_older_bun.first().map(describe)
+        && !is_silent
+    {
+        match by_older_bun.len() {
+            1 => bun_core::warn!("{}. Run 'bun install' to resolve it again", first),
+            count => bun_core::warn!(
+                "{}, and {} more like it. Run 'bun install' to resolve them again",
+                first,
+                count - 1
+            ),
+        }
+    }
+    if wrong.is_empty() {
+        return;
+    }
+    if !is_silent {
+        for row in &wrong {
+            Output::err_generic("{}", format_args!("{}", describe(row)));
+        }
+        bun_core::note!("run 'bun install' and commit {}", lockfile_name);
+    }
+    Global::crash();
+}
+
+/// Names the rows in `outside` that no override is about.
+fn note_rows_outside_ranges(
+    manager: &PackageManager,
+    outside: &[(DependencyID, PackageID)],
+    lockfile_name: &str,
+) {
+    if manager.options.log_level == Options::LogLevel::Silent {
+        return;
+    }
+    let lockfile: &Lockfile = &manager.lockfile;
+    let mut rows = outside
+        .iter()
+        .filter(|&&(row, _)| {
+            let dependency = &lockfile.buffers.dependencies[row];
+            !lockfile.overrides.has_rule_for_name(dependency.name_hash)
+        })
+        .map(|&(row, package_id)| RowOutsideRange {
+            lockfile,
+            lockfile_name,
+            row,
+            package_id,
+        });
+    let Some(first) = rows.next() else {
+        return;
+    };
+    match rows.count() {
+        0 => bun_core::note!("{}. Resolved it again", first),
+        more => bun_core::note!("{}, and {} more like it. Resolved them again", first, more),
+    }
+}
+
+/// Resolves the rows in `outside` again and returns the packages that they now resolve to.
+#[cold]
+#[inline(never)]
+fn reresolve_rows_outside_ranges(
+    manager: &mut PackageManager,
+    mut outside: Vec<(DependencyID, PackageID)>,
+    root_package_json_path: &ZStr,
+    root: &mut lockfile::Package,
+    before_first_clean: &Lockfile,
+    lockfile_name: &'static str,
+) -> crate::Result<Vec<PackageID>> {
+    let log_level = manager.options.log_level;
+    retain_rows_to_resolve_again(manager, &mut outside, root_package_json_path);
     if outside.is_empty() {
         return Ok(Vec::new());
     }
+    note_rows_outside_ranges(manager, &outside, lockfile_name);
 
     rebind_to_cleaned_lockfile(manager, before_first_clean);
     manager.lockfile.mark_loaded_packages()?;
     let mut moved: Vec<(DependencyID, PackageID)> = Vec::new();
+    let mut moved_by_own_range: Vec<(DependencyID, PackageID)> = Vec::new();
     let mut peer_rows: Vec<DependencyID> = Vec::new();
     for (row, package_id) in outside {
-        if manager.lockfile.buffers.dependencies[row]
-            .behavior
-            .is_peer()
-        {
+        let lockfile = &mut manager.lockfile;
+        let dependency = &lockfile.buffers.dependencies[row];
+        if dependency.behavior.is_peer() {
             peer_rows.push(row);
             continue;
         }
-        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
-        moved.push((row, package_id));
+        if lockfile.overrides.has_rule_for_name(dependency.name_hash) {
+            moved.push((row, package_id));
+        } else {
+            moved_by_own_range.push((row, package_id));
+        }
+        lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
         enqueue_row(manager, row);
     }
     enqueue_peer_rows(manager, &peer_rows, &mut moved)?;
@@ -2499,7 +2751,22 @@ fn reresolve_rows_outside_overrides(
     if manager.log.has_errors() {
         manager.crash();
     }
+    moved.extend_from_slice(&moved_by_own_range);
     redirect_moved_edges(&mut manager.lockfile, &moved, false);
+    // The summary has one update line per name, so a package that another dependency still resolves
+    // to must not get one.
+    let mut replaced =
+        IdSet::<PackageID>::init_empty(manager.lockfile.packages.len()).unwrap_or_oom();
+    for &(_, package_id) in &moved_by_own_range {
+        replaced.set(package_id);
+    }
+    for &package_id in manager.lockfile.buffers.resolutions.iter() {
+        if let Some(package_id) = package_id.within_set(&replaced) {
+            replaced.unset(package_id);
+        }
+    }
+    let replaced: Vec<PackageID> = replaced.iter().collect();
+    register_moved(manager, &replaced);
 
     let before_clean = clean_lockfile(manager, log_level)?;
     *root = *manager.lockfile.packages.get(0);

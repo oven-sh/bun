@@ -117,7 +117,13 @@ impl Query {
         }
     }
 
-    pub(crate) fn satisfies(&self, version: Version, query_buf: &[u8], version_buf: &[u8]) -> bool {
+    #[inline]
+    pub(crate) fn satisfies(
+        &self,
+        version: &Version,
+        query_buf: &[u8],
+        version_buf: &[u8],
+    ) -> bool {
         let mut node = self;
         loop {
             if !node.range.satisfies(version, query_buf, version_buf) {
@@ -223,7 +229,7 @@ impl List {
         }
     }
 
-    pub(crate) fn satisfies(&self, version: Version, list_buf: &[u8], version_buf: &[u8]) -> bool {
+    pub(crate) fn satisfies(&self, version: &Version, list_buf: &[u8], version_buf: &[u8]) -> bool {
         let mut node = self;
         loop {
             if node.head.satisfies(version, list_buf, version_buf) {
@@ -411,7 +417,7 @@ impl Group {
         if version.tag.has_pre() {
             self.head.satisfies_pre(version, group_buf, version_buf)
         } else {
-            self.head.satisfies(version, group_buf, version_buf)
+            self.head.satisfies(&version, group_buf, version_buf)
         }
     }
 
@@ -436,7 +442,7 @@ impl Group {
         group_buf: &[u8],
         version_buf: &[u8],
     ) -> bool {
-        self.head.satisfies(version, group_buf, version_buf)
+        self.head.satisfies(&version, group_buf, version_buf)
     }
 }
 

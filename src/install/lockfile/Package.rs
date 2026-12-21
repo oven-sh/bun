@@ -1214,15 +1214,6 @@ impl Diff {
                 if is_explicit_update_target
                     || (from_dep.version.tag() == dependency::version::Tag::Tarball
                         && pm.repins_tarball(from_dep, from_buf!(), named_update_here))
-                    || locked.is_some_and(|locked| {
-                        Self::locked_version_is_out_of_range(
-                            &pm.lockfile,
-                            locked,
-                            to_lockfile,
-                            to_deps,
-                            cur_to_i,
-                        )
-                    })
                     // Bun 1.4 and older could leave out the packages that a workspace depends on.
                     // These are the rows that `verify_resolutions` fails the install for.
                     || (!frozen
@@ -1751,42 +1742,6 @@ impl Diff {
         }
     }
 
-    /// A one-sided merge can leave a pin that the unchanged range rules out. Only flags clear cases.
-    fn locked_version_is_out_of_range(
-        from_lockfile: &Lockfile,
-        locked: PackageID,
-        to_lockfile: &Lockfile,
-        to_deps: &[Dependency],
-        to_i: usize,
-    ) -> bool {
-        let to_dep = &to_deps[to_i];
-        let packages = &from_lockfile.packages;
-        let to_buf = to_lockfile.buffers.string_bytes.as_slice();
-        let declared = to_lockfile.catalogs.resolve_range(to_buf, to_dep);
-        let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
-            (packages.items_resolution().get(locked)).map(ResolutionType::kind),
-            declared.try_npm(),
-        ) else {
-            return false;
-        };
-        let from_buf = from_lockfile.buffers.string_bytes.as_slice();
-        // bun.lock binds rows by name, so an optional row that never resolved can point anywhere.
-        !to_dep.behavior.is_peer()
-            && !to_dep.behavior.is_optional()
-            // `*` can pin the prerelease that `latest` points at, which no range "satisfies".
-            && !resolved.version.tag.has_pre()
-            && (npm.name).eql(packages.items_name()[locked], to_buf, from_buf)
-            && !to_lockfile.overrides.has_rule_for_name(to_dep.name_hash)
-            && !(npm.version).satisfies(resolved.version, to_buf, from_buf)
-            // A name in two groups gets one version, which only has to fit one of the ranges.
-            && (to_deps.iter())
-                .filter(|other| {
-                    other.name_hash == to_dep.name_hash && !other.behavior.is_workspace()
-                })
-                .count()
-                == 1
-    }
-
     /// `to` is about to replace `from_id`. Its dependencies keep the resolutions that `generate`
     /// would let the root's dependencies keep.
     pub(crate) fn keep_resolutions(pm: &mut PackageManager, from_id: PackageID, to: &Package) {
@@ -1803,14 +1758,7 @@ impl Diff {
             let to_dep = &lockfile.buffers.dependencies[to_i];
             let kept = Self::locked_for(lockfile, from, to_dep, |from_dep, locked| {
                 lockfile.packages.items_resolution()[locked].tag != ResolutionTag::Folder
-                    && ((Dependency::eql(to_dep, from_dep, buf, buf)
-                        && !Self::locked_version_is_out_of_range(
-                            lockfile,
-                            locked,
-                            lockfile,
-                            to.dependencies.get(&lockfile.buffers.dependencies),
-                            to_i.index() - to.dependencies.begin() as usize,
-                        ))
+                    && (Dependency::eql(to_dep, from_dep, buf, buf)
                         || Self::locked_version_satisfies(lockfile, locked, to_dep, buf))
             });
             if let Some(locked) = kept {

@@ -1810,27 +1810,6 @@ describe("bundler", () => {
     ],
   });
 
-  // The order of e2.js serves { get: () => v1 }, which counts as a read of v1, but not the read of x in m1.js. The order
-  // of e1.js serves x, so the chunk stays with it.
-  itBundled("splitting/SharedChunkOwnerKeepsChunkWhenItServesRunTimeNames", {
-    files: {
-      "/e1.js": `import { v1 } from "./m1.js"; console.log("e1", v1);`,
-      "/e2.js": `import { table } from "./barrel.js"; console.log("e2", table.get());`,
-      "/m0.js": `import { v1 } from "./m1.js"; export const table = { get: () => v1 };`,
-      "/m1.js": `import { x } from "./barrel.js"; export const v1 = 2 + x;`,
-      "/barrel.js": `export * from "./m0.js"; export * from "./impl.cjs";`,
-      "/impl.cjs": `module.exports = { x: 200 };`,
-    },
-    entryPoints: ["/e1.js", "/e2.js"],
-    splitting: true,
-    outdir: "/out",
-    format: "esm",
-    run: [
-      { file: "/out/e1.js", stdout: "e1 202" },
-      { file: "/out/e2.js", stdout: "e2 202" },
-    ],
-  });
-
   // No order serves each read here. Lowering "using" puts bk in the part with the "export *", and main.js still has to
   // get an order that serves the read of bk in m0.js.
   itBundled("splitting/SharedChunkOwnerBindingInPartWithRunTimeExportStar", {
@@ -1858,31 +1837,6 @@ describe("bundler", () => {
     outdir: "/out",
     format: "esm",
     run: { file: "/out/main.js", stdout: "main 1\n1,200" },
-  });
-
-  // No order serves every read that the barrel could need: each has m0.js ahead of the "export *" of impl2.cjs, and the
-  // one of e3.js has m1.js ahead of all. But impl.cjs gives x, and m1.js reads no name of ns.
-  itBundled("splitting/SharedChunkOwnerLikelyReadsOfRunTimeNames", {
-    files: {
-      "/e1.js": `import { v0 } from "./m0.js"; console.log("e1", v0);`,
-      "/e2.js": `import { v0 } from "./m0.js"; console.log("e2", v0);`,
-      "/e3.js": `import { v1 } from "./m1.js"; console.log("e3", v1);`,
-      "/m0.js": `import { x } from "./barrel.js"; export let v0 = 1 + x;`,
-      "/m1.js": `import * as ns from "./barrel.js"; export const captured = [ns]; export const v1 = 2;`,
-      "/barrel.js": `export * from "./m0.js"; export * from "./inner.js"; export * from "./impl2.cjs";`,
-      "/inner.js": `export * from "./impl.cjs"; export * from "./m1.js";`,
-      "/impl.cjs": `module.exports = { x: 200 };`,
-      "/impl2.cjs": `module.exports = { z: 1 };`,
-    },
-    entryPoints: ["/e1.js", "/e2.js", "/e3.js"],
-    splitting: true,
-    outdir: "/out",
-    format: "esm",
-    run: [
-      { file: "/out/e1.js", stdout: "e1 201" },
-      { file: "/out/e2.js", stdout: "e2 201" },
-      { file: "/out/e3.js", stdout: "e3 2" },
-    ],
   });
 
   // The order of e2.js has the "export *" of outer.js ahead of the one of inner.js. No import names what that loses, and
@@ -1946,63 +1900,86 @@ describe("bundler", () => {
     });
   }
 
-  // The order of e2.js has the second "export *" of outer.js ahead of the one of inner.js. x comes from the first one.
-  itBundled("splitting/SharedChunkOwnerSecondExportStarOfNestedBarrel", {
-    files: {
-      "/e1.js": `import { rv } from "./r.js"; import { mv } from "./m.js"; console.log("e1", rv, mv);`,
-      "/e2.js": /* js */ `
+  // The order of e2.js has the "export *" of inner.js in outer.js ahead of the one that it copies from. x comes from
+  // impl.cjs.
+  for (const [name, outer] of Object.entries({
+    "First": `export * from "./inner.js"; export * from "./impl.cjs";`,
+    "Second": `export * from "./impl.cjs"; export * from "./inner.js";`,
+  })) {
+    itBundled("splitting/SharedChunkOwnerNestedBarrel" + name, {
+      files: {
+        "/e1.js": `import { rv } from "./r.js"; import { mv } from "./m.js"; console.log("e1", rv, mv);`,
+        "/e2.js": /* js */ `
         import "./inner.js"; import { mv } from "./m.js"; import { rv } from "./r.js";
         console.log("e2", rv, mv);
       `,
-      "/outer.js": `export * from "./impl.cjs"; export * from "./inner.js";`,
-      "/inner.js": `import "./m.js"; export * from "./impl2.cjs";`,
-      "/m.js": `import { rv } from "./r.js"; export const mv = rv + 1;`,
-      "/r.js": `import { x } from "./outer.js"; export const rv = x * 2;`,
-      "/impl.cjs": `module.exports = { x: 200 };`,
-      "/impl2.cjs": `module.exports = { z: 1 };`,
-    },
-    entryPoints: ["/e1.js", "/e2.js"],
-    splitting: true,
-    outdir: "/out",
-    format: "esm",
-    run: [
-      { file: "/out/e1.js", stdout: "e1 400 401" },
-      { file: "/out/e2.js", stdout: "e2 400 401" },
-    ],
-  });
+        "/outer.js": outer,
+        "/inner.js": `import "./m.js"; export * from "./impl2.cjs";`,
+        "/m.js": `import { rv } from "./r.js"; export const mv = rv + 1;`,
+        "/r.js": `import { x } from "./outer.js"; export const rv = x * 2;`,
+        "/impl.cjs": `module.exports = { x: 200 };`,
+        "/impl2.cjs": `module.exports = { z: 1 };`,
+      },
+      entryPoints: ["/e1.js", "/e2.js"],
+      splitting: true,
+      outdir: "/out",
+      format: "esm",
+      run: [
+        { file: "/out/e1.js", stdout: "e1 400 401" },
+        { file: "/out/e2.js", stdout: "e2 400 401" },
+      ],
+    });
+  }
 
-  // Lowering "using" puts the read of x in the same part as an "export *" whose names nobody reads.
-  itBundled("splitting/SharedChunkOwnerReadInPartWithUnreadExportStar", {
-    files: {
-      "/e1.js": `import { v0 } from "./m0.js"; console.log("e1", v0);`,
-      "/e2.js": `import { v1 } from "./m1.js"; console.log("e2", v1);`,
-      "/m0.js": /* js */ `
-        import { x } from "./barrel.js";
-        export * from "./impl2.cjs";
-        export let v0 = 1 + x;
-        using res = { [Symbol.dispose]() {} };
-      `,
-      "/m1.js": /* js */ `
-        import * as ns from "./barrel.js";
-        export const captured = [ns];
-        export * from "./impl2.cjs";
-        export let v1 = 2;
-      `,
-      "/barrel.js": /* js */ `
-        export * from "./m1.js"; export * from "./m0.js"; export * from "./impl.cjs"; export * from "./impl2.cjs";
-      `,
-      "/impl.cjs": `module.exports = { x: 200 };`,
-      "/impl2.cjs": `module.exports = { z: 1 };`,
+  // Only the order of e2.js serves the read of yv in x.js. No order serves all that could be a read of the barrel: r.js
+  // names x, and the second barrel stores a name, too.
+  for (const [name, files] of Object.entries<Record<string, string>>({
+    "ImportedWithBinding": {
+      "/r.js": `import { x, hv } from "./barrel.js"; export const rv = hv + "!"; export const getX = () => x;`,
     },
-    entryPoints: ["/e1.js", "/e2.js"],
-    splitting: true,
-    outdir: "/out",
-    format: "esm",
-    run: [
-      { file: "/out/e1.js", stdout: "e1 201" },
-      { file: "/out/e2.js", stdout: "e2 2" },
-    ],
-  });
+    "OfNamespace": {
+      "/r.js": `import * as ns from "./barrel.js"; export const rv = ns.hv + "!"; export const getX = () => ns.x;`,
+    },
+    "ReExportedWithBinding": {
+      "/r.js": `import { x, hv } from "./re.js"; export const rv = hv + "!"; export const getX = () => x;`,
+      "/re.js": `export { x, hv } from "./barrel.js";`,
+    },
+    "OfBarrelThatStoresOnExports": {
+      "/r.js": `import * as ns from "./barrel.js"; export const rv = "7!"; export const getX = () => ns.x;`,
+      "/barrel.js": /* js */ `
+        export * from "./impl.cjs"; export * from "./h.js"; export * from "./r.js";
+        if (globalThis) exports.late = 5;
+      `,
+      "/h.js": `export const hv = String(7);`,
+    },
+  })) {
+    itBundled("splitting/SharedChunkOwnerBindingBesideRunTimeName" + name, {
+      files: {
+        "/e1.js": /* js */ `
+          import { yv } from "./y.js"; import { xv } from "./x.js"; import { rv, getX } from "./r.js";
+          console.log("e1", xv, yv, rv, getX());
+        `,
+        "/e2.js": /* js */ `
+          import { xv } from "./x.js"; import { yv } from "./y.js"; import { rv, getX } from "./barrel.js";
+          console.log("e2", xv, yv, rv, getX());
+        `,
+        "/x.js": `import { yv } from "./y.js"; export const xv = yv + 1; export function fx() { return xv }`,
+        "/y.js": `import { fx } from "./x.js"; export const yv = Number("1"); export function fy() { return fx() }`,
+        "/barrel.js": `export * from "./h.js"; export * from "./r.js"; export * from "./impl.cjs";`,
+        "/h.js": `export const hv = 7;`,
+        "/impl.cjs": `module.exports = { x: 200 };`,
+        ...files,
+      },
+      entryPoints: ["/e1.js", "/e2.js"],
+      splitting: true,
+      outdir: "/out",
+      format: "esm",
+      run: [
+        { file: "/out/e1.js", stdout: "e1 2 1 7! 200" },
+        { file: "/out/e2.js", stdout: "e2 2 1 7! 200" },
+      ],
+    });
+  }
 
   // m2.js reads x ahead of "export *" of impl.cjs in both orders, so none is safe. The chunk still leaves the order of
   // e1.js, which does not serve the read of v1 in m0.js either.

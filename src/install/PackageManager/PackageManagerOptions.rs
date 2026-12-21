@@ -402,8 +402,8 @@ impl Options {
         config.requires_custom_request_ctx = true;
         match certificate.read() {
             Ok([cert, key]) => {
-                config.cert = Some(vec![SensitiveCString::new(&cert)].into_boxed_slice());
-                config.key = Some(vec![SensitiveCString::new(&key)].into_boxed_slice());
+                config.cert = Some(Box::new([cert]));
+                config.key = Some(Box::new([key]));
             }
             // As in npm, only this is no certificate.
             Err(file) if file.error.get_errno() == bun_sys::E::ENOENT => {

@@ -5971,7 +5971,7 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
       (host: string) => ({ "project/.npmrc": pair(`${host}/other`) }),
       false,
     ],
-    // The HTTP thread reads the files when the first request that presents them connects.
+    // The first request under the key of a pair reads its files, and a file that doesn't exist is a warning.
     [
       "a pair of a registry that gets no request is not read",
       (host: string) => ({ "project/.npmrc": pair("registry.example", "/no/such.pem", "/no/such.key") }),
@@ -5987,6 +5987,7 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
       ...files(host),
     });
     expect(result.stderr).not.toContain("error:");
+    expect(result.stderr).not.toContain("could not find the .npmrc");
     expect({ ...result, stderr: "", seen: server.seen }).toEqual({
       ...installed,
       stderr: "",

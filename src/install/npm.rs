@@ -7,7 +7,7 @@ use crate::bun_json as JSON;
 use crate::bun_schema::api;
 use bun_alloc::AllocError;
 use bun_collections::{HashMap, IdentityContext, index_sort};
-use bun_core::{Global, Output, fmt as bun_fmt};
+use bun_core::{Global, Output, SensitiveCString, fmt as bun_fmt};
 use bun_core::{MutableString, strings};
 use bun_dotenv::Loader as DotEnv;
 use bun_http::{self as http, HeaderBuilder};
@@ -760,15 +760,20 @@ pub mod registry {
 
         /// The PEM text of the certificate and of the key. BoringSSL reads a file by its path too,
         /// but on Windows its `fopen` is narrow, and the path of an `.npmrc` can be anything.
-        pub(crate) fn read(&self) -> Result<[Vec<u8>; 2], UnreadableFile<'_>> {
+        pub(crate) fn read(&self) -> Result<[SensitiveCString; 2], UnreadableFile<'_>> {
             let read = |option, path| {
                 let mut with_drive = bun_paths::Path::from(path);
                 with_drive.add_current_drive();
-                (File::read_from(Fd::cwd(), &with_drive)).map_err(|error| UnreadableFile {
-                    option,
-                    path,
-                    error,
-                })
+                // One allocation, of the file's size.
+                let mut text =
+                    File::read_from(Fd::cwd(), &with_drive).map_err(|error| UnreadableFile {
+                        option,
+                        path,
+                        error,
+                    })?;
+                let copy = SensitiveCString::new(&text);
+                bun_core::secure_zero(&mut text);
+                Ok(copy)
             };
             Ok([
                 read("certfile", &*self.certfile)?,
@@ -796,7 +801,7 @@ pub mod registry {
                 });
             };
             // The error of the `SSL_CTX` that `key` and the certificate don't make.
-            let load_error = |key: Option<&[bun_core::SensitiveCString]>| {
+            let load_error = |key: Option<&[SensitiveCString]>| {
                 let options = bun_uws::socket_context::BunSocketContextOptions {
                     cert: Some(cert).into(),
                     key: key.into(),

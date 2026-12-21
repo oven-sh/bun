@@ -378,6 +378,54 @@ describe("bundler", () => {
     cjs2esm: true,
     run: { stdout: "1 1" },
   });
+  // A missing `default` is no error in these, so the module needs no wrapper.
+  const reExportsDefault = `export { default as T, a } from "./shim.cjs";`;
+  for (const [name, importer, code, target, star = ""] of [
+    ["ExportFromInTypeScript", "index.ts", reExportsDefault, "esm.mjs"],
+    ["ImportThenExportInTypeScript", "index.ts", `import T, { a } from "./shim.cjs"; export { T, a };`, "esm.mjs"],
+    ["ExportFromOfTypeScript", "index.mjs", reExportsDefault, "esm.ts"],
+    ["ExportStarOfCommonJS", "index.mjs", reExportsDefault, "esm.mjs", `export * from "./star.mjs";`],
+  ]) {
+    itBundled(`cjs2esm/ModuleExportsEqualsRequireOfESMUnreadDefault${name}`, {
+      files: {
+        "/entry.ts": `import { a } from "./${importer}"; console.log(a);`,
+        [`/${importer}`]: code,
+        "/shim.cjs": `module.exports = require("./${target}");`,
+        [`/${target}`]: `export const a = 1; ${star}`,
+        "/star.mjs": `export * from "./dynamic.cjs";`,
+        "/dynamic.cjs": `Object.assign(exports, { b: 2 });`,
+      },
+      onAfterBundle(api) {
+        api.expectFile("/out.js").not.toContain("require_shim");
+      },
+      run: { stdout: "1" },
+    });
+  }
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMUnreadDefaultKeepsOrder", {
+    files: {
+      "/a.ts": `import "./setup.mjs"; import "./lib.mjs";`,
+      "/b.ts": `export { default as T } from "./shim.cjs"; import "./lib.mjs";`,
+      "/shim.cjs": `module.exports = require("./setup.mjs");`,
+      "/setup.mjs": `export const x = (globalThis.config = 1);`,
+      "/lib.mjs": `console.log(globalThis.config);`,
+    },
+    entryPoints: ["/a.ts", "/b.ts"],
+    splitting: true,
+    outdir: "/out",
+    run: [
+      { file: "/out/a.js", stdout: "1" },
+      { file: "/out/b.js", stdout: "1" },
+    ],
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMReadAndExportedInTypeScript", {
+    files: {
+      "/entry.ts": `import value from "./shim.cjs"; console.log(JSON.stringify(value)); export { value };`,
+      "/shim.cjs": `module.exports = require("./esm.mjs");`,
+      "/esm.mjs": `export * from "./cycle.mjs";`,
+      "/cycle.mjs": `export * from "./shim.cjs"; export const a = 1;`,
+    },
+    run: { stdout: `{"a":1}` },
+  });
   itBundled("cjs2esm/ModuleExportsEqualsRequireOfStandInForCommonJS", {
     files: {
       "/entry.mjs": /* js */ `
@@ -435,6 +483,18 @@ describe("bundler", () => {
       "/node_modules/lib/module.js": `export const a = 1;`,
     },
     run: { stdout: "1 true" },
+  });
+  // main.js is only found after module.js is parsed.
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfModuleFieldThatRedirects", {
+    files: {
+      "/entry.mjs": `import { a, load } from "lib"; console.log(a, load());`,
+      "/late.cjs": `module.exports = require("lib").a;`,
+      "/node_modules/lib/package.json": `{ "main": "main.js", "module": "module.js" }`,
+      "/node_modules/lib/main.js": `module.exports = require("./module.js");`,
+      "/node_modules/lib/module.js": `module.exports = require("./impl.js");`,
+      "/node_modules/lib/impl.js": `exports.a = 1; exports.load = () => require("../../late.cjs");`,
+    },
+    run: { stdout: "1 1" },
   });
   itBundled("cjs2esm/ModuleExportsBasedOnNodeEnvProduction", {
     files: {

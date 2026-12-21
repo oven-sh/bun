@@ -2169,29 +2169,70 @@ pub mod bv2_impl {
     impl<'a> BundleV2<'a> {
         /// The imports of `default` from a redirect to an ES module that has none. That `default` is what
         /// `require()` returns, so these link to the redirect itself. All other imports lead past it.
+        ///
+        /// That wraps the module, which keeps all of its exports and can change when it runs. So this
+        /// lists only the imports for which `advance_import_tracker` would fail the build.
         fn imports_that_stop_at_redirects(&self) -> ImportSet {
+            use bun_ast::{ImportItemStatus, ImportRecordFlags};
+
             let mut stops = ImportSet::new();
             // An app build can `require()` neither a chunk nor a client reference.
             if self.framework.is_some() {
                 return stops;
             }
             let ast = &self.graph.ast;
+            let loaders = self.graph.input_files.items_loader();
             let redirects = ast.items_redirect_import_record_index();
             let import_records = ast.items_import_records();
-            let leads_to_no_default = |record: &ImportRecord| {
-                let last = redirect_chain(redirects, import_records, record.source_index).last();
-                last.is_some_and(|last| {
-                    let target = last.source_index.get() as usize;
-                    ast.items_exports_kind().get(target) == Some(&ExportsKind::Esm)
-                        && !ast.items_flags()[target]
+            let redirect_target = |record: &ImportRecord| {
+                let last = redirect_chain(redirects, import_records, record.source_index).last()?;
+                Some(last.source_index.get() as usize)
+            };
+            // Behind `export *` of anything but an ES module, a missing name may be looked up at run time.
+            let has_static_exports = |file: usize| {
+                let mut seen = bun_hash::FxHashSet::default();
+                let mut stack = vec![file];
+                while let Some(file) = stack.pop() {
+                    if ast.items_exports_kind().get(file) != Some(&ExportsKind::Esm)
+                        || ast.items_flags()[file]
                             .contains(crate::bundled_ast::Flags::FORCE_CJS_TO_ESM)
-                        && !ast.items_named_exports()[target].contains(b"default")
+                    {
+                        return false;
+                    }
+                    if seen.insert(file) {
+                        for &star in ast.items_export_star_import_records()[file].iter() {
+                            let record = &import_records[file][star as usize];
+                            let direct = record.source_index.get() as usize;
+                            stack.push(redirect_target(record).unwrap_or(direct));
+                        }
+                    }
+                }
+                true
+            };
+            let needs_default = |importer: usize, record: usize, target: usize| {
+                let imports = &ast.items_named_imports()[importer];
+                (imports.keys().iter().zip(imports.values())).any(|(ref_, import)| {
+                    let symbol = &ast.items_symbols()[importer][ref_.inner_index() as usize];
+                    // "export { name }" counts as a use
+                    let may_be_type = import.is_exported
+                        && (loaders[target].is_typescript()
+                            || (loaders[importer].is_typescript()
+                                && symbol.use_count_estimate <= 1));
+                    import.import_record_index as usize == record
+                        && import.alias.is_some_and(|it| it.slice() == b"default")
+                        && symbol.import_item_status == ImportItemStatus::None
+                        && !may_be_type
                 })
             };
             for (importer, records) in import_records.iter().enumerate() {
                 for (i, record) in records.iter().enumerate() {
-                    if (record.flags).contains(bun_ast::ImportRecordFlags::CONTAINS_DEFAULT_ALIAS)
-                        && leads_to_no_default(record)
+                    if (record.flags).contains(ImportRecordFlags::CONTAINS_DEFAULT_ALIAS)
+                        && !record.flags.contains(ImportRecordFlags::IS_UNUSED)
+                        && let Some(target) = redirect_target(record)
+                        && let Some(exports) = ast.items_named_exports().get(target)
+                        && !exports.contains(b"default")
+                        && has_static_exports(target)
+                        && needs_default(importer, i, target)
                     {
                         stops.insert((importer, i));
                     }

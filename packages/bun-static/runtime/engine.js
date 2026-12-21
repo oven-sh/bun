@@ -1173,6 +1173,9 @@ function bridge(roots, units, open) {
       options[lines[at]] = lines[at + 1][0] === '"' ? lines[at + 1].slice(1) : JSON.parse(lines[at + 1]);
     return [locale, options];
   }
+  const [firstZones, variables] = [new Map(), process.env];
+  /** The default formatters serve one zone. With a list of locales, one is made for the current zone. */
+  const isInLaterZone = name => firstZones.getOrInsert(name, variables.TZ) !== variables.TZ;
   const QUESTIONS = {
     "this use of Intl": (setup, kind, name, x) => (kind === "Date" ? new Date(x) : x)[name](...fromSetup(setup)),
     "arithmetic on a BigInt": (op, a, b) => OPERATORS[op](a, b).toString(16),
@@ -1182,7 +1185,8 @@ function bridge(roots, units, open) {
     "joining buffers": (at, x) =>
       (at < 0 ? Buffer.concat([Buffer.alloc(0)], x) : Buffer.concat([...Array(at).fill(Buffer.alloc(0)), x])).length,
     "making a date": (how, ...args) => (how === "new" ? +new Date(...args) : Date[how](...args)),
-    "this method of a date": (time, name, ...args) => new Date(time)[name](...args),
+    "this method of a date": (time, name, ...args) =>
+      name.startsWith("toLocale") && isInLaterZone(name) ? new Date(time)[name]([]) : new Date(time)[name](...args),
     "converting to a BigInt": x => BigInt(x).toString(16),
     "this method of a primitive": (x, name, ...args) => x[name](...args),
     "a format string in console.log": (fd, ...items) => callOriginal(console, fd === 1 ? "log" : "error", items),

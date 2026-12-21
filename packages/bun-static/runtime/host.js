@@ -1113,9 +1113,11 @@ for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(
     [name](...args) {
       if ($is(this, "host")) return forward(method, this, ...args);
       const time = timeOf(this);
+      const [first, second] = args;
       if (kind === "toLocale")
-        return args.length ? showTo(method, this, ...args) : ask("this method of a date", time, name);
-      const [first] = args;
+        return first === undefined && second === undefined
+          ? ask("this method of a date", time, name)
+          : showTo(method, this, ...args);
       if (name === "setTime") return (this.$$time = clipTime(+first));
       if (!isField) return (this.$$time = +ask("this method of a date", time, name, +first));
       if (args.length === 1 && typeof first === "number" && time === time)

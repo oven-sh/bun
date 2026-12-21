@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use bun_collections::CaseInsensitiveAsciiStringArrayHashMap;
+use bun_collections::{KeyedStringContext, StringArrayHashMap};
 use bun_core::strings;
 
 use crate::is_token;
@@ -1689,7 +1689,7 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
     out.push(b'/');
     out.extend(subtype.iter().map(u8::to_ascii_lowercase));
 
-    let mut seen = CaseInsensitiveAsciiStringArrayHashMap::<()>::new();
+    let mut seen = StringArrayHashMap::<(), KeyedStringContext>::new();
     while pos < input.len() {
         pos += 1; // consume ';'
         while pos < input.len() && HTTP_WHITESPACE.contains(&input[pos]) {
@@ -1725,15 +1725,17 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
             Cow::Borrowed(v)
         };
 
-        if !is_token(name)
-            || !value.iter().all(|&c| is_http_quoted_string_token(c))
-            || seen.get_or_put(name).found_existing
-        {
+        if !is_token(name) || !value.iter().all(|&c| is_http_quoted_string_token(c)) {
             continue;
         }
 
+        let parameter_start = out.len();
         out.push(b';');
         out.extend(name.iter().map(u8::to_ascii_lowercase));
+        if seen.get_or_put(&out[parameter_start + 1..]).found_existing {
+            out.truncate(parameter_start);
+            continue;
+        }
         out.push(b'=');
         if is_token(&value) {
             out.extend_from_slice(&value);

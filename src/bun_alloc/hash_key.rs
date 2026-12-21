@@ -1,4 +1,13 @@
+use std::sync::LazyLock;
+
 use crate::mimalloc::random_words;
+
+/// For tables in memory only: the key differs in each process.
+#[inline]
+pub fn hash_with_process_key(bytes: &[u8]) -> u64 {
+    static KEY: LazyLock<HashKey> = LazyLock::new(HashKey::random);
+    KEY.hash(bytes)
+}
 
 /// A random key for hashes of bytes. For two inputs of up to 4 KB that differ, fewer than one key in 2^50 gives one hash.
 ///

@@ -211,6 +211,13 @@ describe("fetch data urls", () => {
       await fetch(req);
     }).toThrow("failed to fetch the data URL");
   });
+  it("keeps the first of the parameters whose names differ only in case, in their order", async () => {
+    const names = Array.from({ length: 2_000 }, (_, i) => `name-${i}`);
+    const first = names.map((name, i) => `;${name}=${i}`).join("");
+    const again = names.map(name => `;${name.toUpperCase()}=again`).join("");
+    const { headers } = await fetch(`data:text/plain${first}${again};last=1,x`);
+    expect(headers.get("content-type")).toBe(`text/plain${first};last=1`);
+  });
 });
 
 describe("AbortSignal", () => {

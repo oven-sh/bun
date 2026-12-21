@@ -1189,6 +1189,7 @@ pub mod heap_breakdown;
 
 mod hash_key;
 use hash_key::HashKey;
+pub use hash_key::hash_with_process_key;
 
 // ──────────────────────────────────────────────────────────────────────────
 // IndexMap / Result

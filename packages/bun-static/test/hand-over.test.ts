@@ -109,6 +109,24 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(stderr.match(/^request: /gm)!.length).toBeLessThan(200);
   });
 
+  test("a fetch does not send it the program's context", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        new HTMLRewriter();
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("a") });
+        const get = async () => (await fetch(server.url)).text();
+        console.log(await get(), await new AsyncLocalStorage().run(1, get), typeof Bun.ModuleGraph);
+        server.stop(true);`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without=inference"]);
+    const { lines, stderr } = await run([output], { BUN_STATIC_STATS: "requests" });
+    expect(lines).toEqual(["a a function"]);
+    expect(stderr).toContain("request: joinLoop");
+    expect(stderr).not.toContain("request: frame");
+  });
+
   test("the frames of the loop keep nothing from a collection that the program asks for", async () => {
     using directory = tempDir("bun-static-turns", {
       "main.js": `

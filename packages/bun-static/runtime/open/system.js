@@ -921,7 +921,7 @@ const SYSTEM = {
   crossed: o => o.$$real,
   tellOfMask,
   trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),
-  isInGraph: () => __mentions.moduleGraphs && engineLeads && engine("isInGraph"),
+  isInGraph: () => __mentions.moduleGraphs && !!engineFrameIn($c_dyn_context()) && engine("isInGraph"),
   pollWith: poll => void ((SYSTEM_HOOKS.poll = poll), engineLeads && joinEngine()),
   /** Calls a function of one of the engine's modules, if and as soon as the engine starts. */
   callLater: (module, name, value) => tellEngine("callMember", module, name, value),

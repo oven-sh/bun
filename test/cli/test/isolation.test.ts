@@ -357,14 +357,13 @@ describe.concurrent("bun test --isolate", () => {
   });
 
   test.each([
-    { where: "with --isolate", args: ["--isolate"], realm: "" },
-    { where: "in a --parallel worker", args: ["--parallel=2"], realm: "" },
-    { where: "after a ShadowRealm read it", args: [], realm: `new ShadowRealm().evaluate("void Bun.s3");` },
-  ])("Bun.s3 works in every file $where", async ({ args, realm }) => {
+    { where: "with --isolate", args: ["--isolate"] },
+    { where: "with --isolate=modules", args: ["--isolate=modules"] },
+    { where: "in a --parallel worker", args: ["--parallel=2"] },
+  ])("Bun.s3 works in every file $where", async ({ args }) => {
     const file = `
       import { expect, test } from "bun:test";
       test("reads a file", async () => {
-        ${realm}
         expect(Bun.s3).toBeInstanceOf(Bun.S3Client);
         expect(Bun.s3).toBe(Bun.s3);
         expect(await Bun.s3.file("key").text()).toBe("/bucket/key");
@@ -376,6 +375,8 @@ describe.concurrent("bun test --isolate", () => {
       ...bunEnv,
       HTTP_PROXY: undefined,
       http_proxy: undefined,
+      ALL_PROXY: undefined,
+      all_proxy: undefined,
       S3_ENDPOINT: server.url.origin,
       S3_BUCKET: "bucket",
       S3_ACCESS_KEY_ID: "id",

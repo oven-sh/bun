@@ -36,6 +36,7 @@ import { createRequire } from "node:module";
 import * as fs from "node:fs";
 const require = createRequire(import.meta.url);
 export const doors: Record<string, any> = {
+  "Bun.s3": Bun.s3,
   "an addon": ${carrier},
   "process.versions": process.versions,
   "process.execArgv": process.execArgv,

@@ -488,7 +488,7 @@ describe("bytecode cache portability", () => {
           "js": "3fd14cb8a974dc1337986df74012a93f2fdaf6dedc9735591aaa51f243ab9b88",
           "jsc": {
             "bytes": 1869688,
-            "sha256": "a35bcc5c6eb8bf143b4ef381ea1297548ef91785804fd0841ee35845a585bdbb",
+            "sha256": "85b18590626f928cf130f5036b9a28fe23ccdef09f3e8cf885bf864b7ee32a16",
           },
         },
         "bun build --bytecode big.js": {
@@ -509,7 +509,7 @@ describe("bytecode cache portability", () => {
           "js": "719c591e7a84c3b3edcd86d1c96f5c946ea5fb68621b7b2a1a82055577b7e620",
           "jsc": {
             "bytes": 2207344,
-            "sha256": "c7a78778f4d2c0a508592c91e97ce191ce34f2b7e10dc07a54c5c70193b93b1b",
+            "sha256": "0bec70f6bb38fe28afdd1bc464f24d1854f1766f268e4e09e07b1e7a1334f087",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
@@ -523,7 +523,7 @@ describe("bytecode cache portability", () => {
           "js": "0253a5c6257de3564f8385864fe2f3bcd664bd186fb9d545b493c3ead2294295",
           "jsc": {
             "bytes": 20933568,
-            "sha256": "2a02ac572dbc3021cf1554d4b90de9fb679e174c688907f4f40a68de27a5ed79",
+            "sha256": "2cf37e8a27196397741606b56ff75bc0f10dd1a4529110d1cc35786a3eaf7017",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -558,14 +558,14 @@ describe("bytecode cache portability", () => {
           "js": "13a72d109260dd6a6a473644f13bd7fe148dffdc92af6d394cb99b3946f61b1c",
           "jsc": {
             "bytes": 1818000,
-            "sha256": "ba617c48eb7f450b69a29ff84b2e7e1b2ba58fce8124c654693a94872fd680dd",
+            "sha256": "164f741682bdfad6d1b54ebd426d84b811d8e923d3af1e71c479a57ca8318da7",
           },
         },
         "bun build --bytecode undici/index.js": {
           "js": "88f7d141b479025e4d4293690d2fc35ecba980ddd82140851c3bfffef5a6f159",
           "jsc": {
             "bytes": 846624,
-            "sha256": "860411838efb09d71d94907a02df7acaa749e4bcc5c501020eb205f7dd65b7d4",
+            "sha256": "d36403faaed8f9bf2add6d23a2423acb46ca290c9618800d8c833f40760e342d",
           },
         },
         "vm.Script big.js": {

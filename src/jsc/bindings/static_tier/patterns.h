@@ -3,6 +3,10 @@
 
 // The program of one. Its source is behind this, in UTF-16.
 struct YarrProgram { u32 groups, mark, serial, flags, length; };
+// In place of a length. A long source is not copied: the string is the only property of the program's typed array.
+constexpr u32 SOURCE_APART = ~0u;
+// Null if it is behind the program.
+static StringView source_apart(YarrProgram* p, P code) { return p->length == SOURCE_APART ? view_of(V_P(SLOT(body_of(code), 0))) : StringView(); }
 // No destructor tells when a pattern is gone, so only the latest ones stay compiled. Each may be used as sticky or not.
 struct YarrEntry { u32 serial; JSC::Yarr::BytecodePattern* forms[2]; };
 LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
@@ -57,7 +61,7 @@ static B has_only_plain_classes(StringView source) {
   // The name of each property of strings has that.
   return has_class && !source.contains("_Emoji"_s) && !source.contains("_Sequence"_s);
 }
-static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky) {
+static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringView apart = {}) {
   using namespace JSC::Yarr;
   static u32 serials;
   if (!yarr_allocator) yarr_allocator = new YarrAllocator;
@@ -72,13 +76,16 @@ static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky) {
   auto flags = OptionSet<Flags>::fromRaw(p->flags);
   auto error = JSC::Yarr::ErrorCode::NoError;
   flags.set(Flags::Sticky, sticky);
-  String source = StringImpl::create8BitIfPossible(std::span((const char16_t*)(p + 1), p->length));
+  String source = apart.isNull() ? String(StringImpl::create8BitIfPossible(std::span((const char16_t*)(p + 1), p->length))) : apart.toStringWithoutCopying();
   if (flags.contains(Flags::UnicodeSets) && !flags.contains(Flags::IgnoreCase) && has_only_plain_classes(source) && !hasError(checkSyntax(source, "u"_s)))
     flags = (flags - Flags::UnicodeSets) | Flags::Unicode;
   YarrPattern pattern(source, flags, error, ExecutionMode::IncludeSubpatterns, PatternAnalysis::Performed);
   if (hasError(error) || pattern.offsetsSize() > RE_REGISTERS) return 0;
   p->groups = pattern.m_numSubpatterns + 1;
-  return entry->forms[sticky] = share_ranges(byteCompile(pattern, &yarr_allocator->frames, error, nullptr, source).release());
+  auto* form = byteCompile(pattern, &yarr_allocator->frames, error, nullptr, source).release();
+  // Those characters may move or be freed. "yarr_interpret" lends them again.
+  if (form && !apart.isNull()) form->m_source = {};
+  return entry->forms[sticky] = share_ranges(form);
 }
 // A longer source is looked up by its length, and may stay a rope. link.ts and open/utilities.js have the same number.
 constexpr u64 LONG_SOURCE = 8192;
@@ -138,34 +145,43 @@ INLINE void note_search(P pattern, P s) {
   if (UNLIKELY(marks)) record_search(pattern, s);
 }
 // Fills in a program that has room for the source and for a last word of 0. Returns whether it compiles.
+// In parts, a program without room for the source keeps the string instead.
 static B re_compile(P code, P source, P flags) {
   auto* p = (YarrProgram*)DATA(code);
   auto parsed = JSC::Yarr::parseFlags(view_of(flags));
-  if (!parsed || 4ul * LEN(code) < sizeof *p + 2ul * LEN(source) + 4) return false;
-  *p = { 0, YARR_MARK, 0, parsed->toRaw(), LEN(source) };
-  for (u32 n = 0; n < LEN(source); n++) ((char16_t*)(p + 1))[n] = str_code(source, n);
+  B has_room = 4ul * LEN(code) >= sizeof *p + 2ul * LEN(source) + 4;
+  if (!parsed || (!has_room && (!HAS_PARTS || 4ul * LEN(code) < sizeof *p + 4 || shape_of(code)->count))) return false;
+  if (!has_room) flatten(source), add_property(body_of(code), parts.value_key, P_V(without_owner(unowned(source))), 0);
+  *p = { 0, YARR_MARK, 0, parsed->toRaw(), has_room ? LEN(source) : SOURCE_APART };
+  if (has_room) for (u32 n = 0; n < LEN(source); n++) ((char16_t*)(p + 1))[n] = str_code(source, n);
   if (marks) record_pattern(source, flags);
   B compiles;
-  return in_yarr([&] { compiles = yarr_form(p, parsed->contains(JSC::Yarr::Flags::Sticky)); }), compiles;
+  StringView apart = source_apart(p, code);
+  return in_yarr([&] { compiles = yarr_form(p, parsed->contains(JSC::Yarr::Flags::Sticky), apart); }), compiles;
 }
-OUTLINE i32 yarr_interpret(YarrProgram* p, P s, i64 from, B sticky) {
+OUTLINE i32 yarr_interpret(YarrProgram* p, P s, i64 from, B sticky, P code) {
   i32 at = -1;
+  StringView apart = source_apart(p, code);
   in_yarr([&] {
-    auto* form = yarr_form(p, sticky);
+    auto* form = yarr_form(p, sticky, apart);
     auto splits_pair = [&](i64 n) { return form->eitherUnicode() && n > 0 && n < LEN(s) && U16_IS_LEAD(str_code(s, n - 1)) && U16_IS_TRAIL(str_code(s, n)); };
     if (!form || (sticky && splits_pair(from))) return;
+    // Yarr compiles the source again if the flat program gives up.
+    B lends = !apart.isNull() && form->m_flatProgram;
+    if (lends) form->m_source = apart.toStringWithoutCopying();
     do at = JSC::Yarr::interpret(form, view_of(s), from + splits_pair(from), (u32*)state.re_registers);
     while (splits_pair(from = at));
+    if (lends) form->m_source = {};
   });
   return at;
 }
 // Nearly every pattern has a flat program. That does not recurse, so it runs on any stack.
-INLINE i32 yarr_match(YarrProgram* p, P s, i64 from, B sticky) {
+INLINE i32 yarr_match(YarrProgram* p, P s, i64 from, B sticky, P code) {
   using enum JSC::Yarr::JSRegExpResult;
   YarrEntry& entry = yarr_entries[p->serial & (yarr_room - 1)];
   auto* flat = entry.serial == p->serial && entry.forms[sticky] ? entry.forms[sticky]->m_flatProgram.get() : nullptr;
   auto may_split_pair = [&](u32 n) __attribute__((always_inline)) { return IS_WIDE(s) && flat->isInUnicodeMode && n < LEN(s) && U16_IS_TRAIL(((u16*)DATA(s))[n]); };
-  if (UNLIKELY(!flat || may_split_pair(from))) return yarr_interpret(p, s, from, sticky);
+  if (UNLIKELY(!flat || may_split_pair(from))) return yarr_interpret(p, s, from, sticky, code);
   if (!IS_WIDE(s) && flat->firstUnits.isKnown && from < LEN(s) && !flat->firstUnits.contains((Latin1Character)(u8)DATA(s)[from])) return -1;
   u32* found = (u32*)state.re_registers;
   auto result = NoMatch;
@@ -175,11 +191,11 @@ INLINE i32 yarr_match(YarrProgram* p, P s, i64 from, B sticky) {
   };
   // Compiling has set the options.
   ASSERT_ENABLED ? with_yarr_options(match) : match();
-  return result == NoMatch ? -1 : LIKELY(result == Match && !may_split_pair(*found)) ? *found : yarr_interpret(p, s, from, sticky);
+  return result == NoMatch ? -1 : LIKELY(result == Match && !may_split_pair(*found)) ? *found : yarr_interpret(p, s, from, sticky, code);
 }
-// The text is flat.
-INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky) {
-  i32 at = (from = i64_max(from, 0)) > LEN(s) ? -1 : yarr_match(p, s, from, sticky);
+// The text is flat. The last argument is the typed array of the program, if it has one.
+INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky, P code = 0) {
+  i32 at = (from = i64_max(from, 0)) > LEN(s) ? -1 : yarr_match(p, s, from, sticky, code);
   if (at < 0) return -1;
 #pragma clang loop unroll(disable) vectorize(disable)
   for (u32 n = 2; n < 2 * p->groups; n += 2)
@@ -187,16 +203,18 @@ INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky) {
   return at;
 }
 // One that keeps Yarr busy is known by its source.
-RARE void record_yarr_search(YarrProgram* p) {
+RARE void record_yarr_search(P code) {
+  auto* p = (YarrProgram*)DATA(code);
   static auto* counts = new HashMap<YarrProgram*, u8>;
   if (++counts->add(p, 0).iterator->value) return;
   u32 crc = ~0u;
-  for (u8 byte : std::span((u8*)(p + 1), 2 * p->length)) crc = add_to_crc(crc, byte);
+  if (p->length == SOURCE_APART) for (char16_t unit : source_apart(p, code).codeUnits()) crc = add_to_crc(add_to_crc(crc, unit), unit >> 8);
+  else for (u8 byte : std::span((u8*)(p + 1), 2 * p->length)) crc = add_to_crc(crc, byte);
   note_use(~crc);
 }
 static i64 yarr_search(P code, P s, i64 from, B sticky) {
-  if (UNLIKELY(marks)) record_yarr_search((YarrProgram*)DATA(code));
-  return yarr_run((YarrProgram*)DATA(code), s, from, sticky);
+  if (UNLIKELY(marks)) record_yarr_search(code);
+  return yarr_run((YarrProgram*)DATA(code), s, from, sticky, code);
 }
 // The first position that the texts of every match leave for one.
 static i64 yarr_first_start(JSC::Yarr::BytecodePattern& form, P s, i64 from) {

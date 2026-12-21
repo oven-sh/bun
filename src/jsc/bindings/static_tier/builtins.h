@@ -1431,7 +1431,7 @@ OUTLINE V prepare_pattern(SIX) {
   NEED(!(flags & (IS_FOREIGN | (refused))))
 OUTLINE i64 re_search_by_code(V re, P s, i64 from, i64 sticky) {
   P code = V_P(FIELD(re, PATTERN_CODE));
-  if (auto* p = (YarrProgram*)DATA(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky);
+  if (auto* p = (YarrProgram*)DATA(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
   u32 compiled = UNTYPED(u32, DATA(code) + 4ul * (LEN(code) - 1));
   if (compiled && !is_prebuilding) FIELD(re, PATTERN_FLAGS) = (V)FIELD(re, PATTERN_FLAGS) + 256ul * compiled;
   return compiled ? generated<i64>(compiled, s, from, sticky) : re_search(code, s, from, sticky);

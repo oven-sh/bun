@@ -41,7 +41,9 @@ function finishPattern(pattern) {
   "use shared";
   if (pattern.error !== NOT_COMPILED) return;
   const [source, flags] = [sourceForYarr(pattern), textOnly(pattern.flags)];
-  const code = new Int32Array(7 + (source.length >> 1));
+  // A source that has been rewritten is longer.
+  const isShared = source.length > 128 && source.length === textOnly(pattern.source).length;
+  const code = new Int32Array(isShared ? 7 : 7 + (source.length >> 1));
   if (!$c_re_compile(code, source, flags))
     throw new SyntaxError("Invalid regular expression: regular expression too large");
   [pattern.code, pattern.groups, pattern.error] = [code, code[0] | 0, ""];

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5d62bd36ff01a99fdd71b65b818d67cf7775cdeb756f0b564ae734c301a971c1.
+// Written against that file with the SHA-256 322912a5b141ab4bd2c692a428742d6b8f2baa44adc24e0bae75fe88bd3f4d5c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1804,7 +1804,7 @@ Server.prototype[kRealListen] = function (
         // Like Node 26, a body is parsed and delivered through req. The connection leaves HTTP behind it.
         if (hasBody) {
           socketHandle.leaveHttpAfterBody();
-          handle.ondata = onUpgradeBodyData.bind(http_req);
+          handle.ondata = onUpgradeBodyData.bind(http_req, socket);
           handle.notifyWhenReadParsed();
           return;
         }
@@ -2560,8 +2560,14 @@ Server.prototype[kLeaveHttp] = function (
   if (!req.complete) onDataIncomingMessage.$call(req, undefined, true, NodeHTTPResponseAbortEvent.none as number);
 };
 // The body of an accepted Upgrade request. Node parses the whole read before it emits 'upgrade': onConnectionClosed() emits it for a body that came with its head.
-function onUpgradeBodyData(this: $Node.IncomingMessage, chunk: Buffer | undefined, isLast: boolean, event: number) {
-  const socket = this.socket as $Node.HttpServerSocket;
+// Not req.socket: that is null for a request whose body isn't read to its end.
+function onUpgradeBodyData(
+  this: $Node.IncomingMessage,
+  socket: $Node.HttpServerSocket,
+  chunk: Buffer | undefined,
+  isLast: boolean,
+  event: number,
+) {
   if (event === NodeHTTPResponseAbortEvent.readParsed) {
     if (!socket[kHandedOff]) emitUpgrade(socket, this, undefined);
     return;

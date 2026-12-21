@@ -431,6 +431,39 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
     expect(other.marks()).toEqual(["<end>"]);
   });
 
+  test.each<[string, (req: http.IncomingMessage) => Promise<void> | void]>([
+    [
+      "leaves `for await`",
+      async req => {
+        for await (const _ of req) break;
+      },
+    ],
+    ["sets req.socket to null", req => void (req.resume().socket = null!)],
+    [
+      "leaves `for await` with an object of its own in req.client",
+      async req => {
+        Object.assign(req, { client: { clientId: "a" } });
+        for await (const _ of req) break;
+      },
+    ],
+  ])("a body that isn't read to its end: a listener that %s gets what follows it", async (_what, letGo) => {
+    using connection = await open();
+    const { server, client } = connection;
+    client.write(upgrade("Content-Length: 4"));
+    const [req, stream] = await once(server, "upgrade");
+    const left = letGo(req);
+    const follows = once(stream, "data");
+    client.write("BODY<tunnel>");
+    await left;
+    expect(String((await follows)[0])).toBe("<tunnel>");
+    // The body has ended, so the connection is the listener's.
+    server.closeAllConnections();
+    connection.read();
+    stream.end("<end>");
+    await connection.closed;
+    expect(connection.marks()).toEqual(["<end>"]);
+  });
+
   test.concurrent("a listener that leaves `for await` while the body is held back gets what follows it", async () => {
     using connection = await open();
     const { server, client } = connection;

@@ -207,6 +207,15 @@ static P str_slice(P s, i64 from, i64 to) {
   P slice = UNLIKELY((u64)to > LEN(s) || (u64)from > to || is_rope(s)) ? 0 : ready_slice(s, from, to - from);
   return LIKELY(slice) ? slice : str_slice_any(s, from, to);
 }
+// Where a view starts in the string that has its characters, modulo 2 ** 31. A sum goes by its longer operand. Otherwise -1.
+static i64 str_offset(P s) {
+  if (!(EXTRA(s) & VIEW)) return -1;
+  u64 before = 0;
+  while (is_sum(s))
+    if (ROPE(s)->split >= LEN(s) / 2) s = R_P(ROPE(s)->left);
+    else before += ROPE(s)->split, s = R_P(ROPE(s)->right);
+  return is_rope(s) ? -1 : ((EXTRA(s) & VIEW ? (DATA(s) - DATA(R_P(OWNER(s)))) >> IS_WIDE(s) : 0) - before) & INT32_MAX;
+}
 INLINE P without_owner(P s);
 // A slice that keeps little else alive, for where the engine makes a new string. A field often outlives its document.
 static P str_excerpt(P s, u64 from, u64 to) {

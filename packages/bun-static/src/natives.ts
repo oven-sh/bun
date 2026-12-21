@@ -86,6 +86,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_count: native("ss", T.LENGTH),
   str_split: native("pss", T.int(0, T.MAX_LENGTH + 1)),
   str_slice: native("sii", STRING),
+  str_offset: native("s", T.INT32),
   str_excerpt: native("sii", STRING),
   key_slice: native("sii", STRING),
   str_find: native("ssi", POSITION),

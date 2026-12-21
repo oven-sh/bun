@@ -4,36 +4,51 @@
 const [MAX_UNSHARED, BLOCK] = [64 * 1024, 128 * 1024];
 /** For each buffer, a weak reference to the last copy of each of its blocks. */
 const blocksOf = new WeakMap();
-/** For bytes that have just been made, the ASCII text or the view of the engine's that they are from. */
+/** The same for all texts, by the hash of a block. To keep a new text instead would also keep what has been sent of it. */
+const blocksOfTexts = new Map();
+let mostOfTexts = 0;
+/** For bytes that have just been made, the view of the engine's that they are from, or for a text its offset from the start of a block. */
 const origins = new WeakMap();
+/** As in hashes.js. */
+const WYHASH = 0;
 
-function withOrigin(bytes, chunk, encoding) {
+/** The substrings and sums of a text have its blocks. Other blocks are counted from the end, since the start is more likely to vary. */
+function offsetOf(text, length) {
+  const offset = length === text.length ? $prelude.offsetOfText(text) : -1;
+  return (offset < 0 ? -length : offset) & (BLOCK - 1);
+}
+function withOrigin(bytes, chunk) {
   if (bytes.length <= MAX_UNSHARED || bytes === chunk) return bytes;
-  const isUtf8 = encoding == null || encoding === "utf8" || encoding === "utf-8";
-  const isAscii = typeof chunk === "string" && bytes.length === chunk.length && isUtf8;
-  if (isAscii || $prelude.isHost(chunk)) origins.set(bytes, chunk);
+  if (typeof chunk === "string") origins.set(bytes, offsetOf(chunk, bytes.length));
+  else if ($prelude.isHost(chunk)) origins.set(bytes, chunk);
   return bytes;
+}
+function tidyBlocksOfTexts() {
+  if (blocksOfTexts.size < mostOfTexts) return blocksOfTexts;
+  blocksOfTexts.forEach((weak, hash) => weak.deref() || blocksOfTexts.delete(hash));
+  mostOfTexts = 2 * blocksOfTexts.size + 1024;
+  return blocksOfTexts;
 }
 
 const plainCopy = (bytes, sent) => [[$copyOfRange(bytes, Math.min(sent, bytes.length), bytes.length)], 0];
-/** Returns the pieces that have all bytes from "sent" on, and the offset of those in the first. One above MAX_UNSHARED may be a text. */
+/** Returns the pieces that have all bytes from "sent" on, and the offset of those in the first. */
 function copiesOf(bytes, sent) {
   const { length } = bytes;
   if (length - sent <= MAX_UNSHARED) return plainCopy(bytes, sent);
   const origin = origins.get(bytes);
-  const isText = typeof origin === "string";
-  const [buffer, start] = origin ? [origin, 0] : $prelude.placeOfBytes(bytes);
-  const blocks = isText ? new Map() : blocksOf.get(buffer);
+  const isText = typeof origin === "number";
+  const [buffer, start] = isText ? [null, origin] : origin ? [origin, 0] : $prelude.placeOfBytes(bytes);
+  const blocks = isText ? tidyBlocksOfTexts() : blocksOf.get(buffer);
   // Most buffers are only sent once, and one large copy is quicker.
   if (!blocks) return (blocksOf.set(buffer, new Map()), plainCopy(bytes, sent));
   const pieces = [];
   const first = Math.max(sent - ((start + sent) % BLOCK), 0);
   for (let from = first, n = Math.floor((start + from) / BLOCK); from < length; n++) {
     const to = Math.min((n + 1) * BLOCK - start, length);
-    let piece = blocks.get(n)?.deref();
-    if (isText && to - from > MAX_UNSHARED) piece = origin.slice(from, to);
-    else if (piece?.length !== to - from || !$prelude.hasBytesAt(bytes, from, piece))
-      blocks.set(n, new (require("./references").WeakRef)((piece = $copyOfRange(bytes, from, to))));
+    const key = isText ? $sys.quickHash(WYHASH, bytes.subarray(from, to), 0, false) : n;
+    let piece = blocks.get(key)?.deref();
+    if (piece?.length !== to - from || !$prelude.hasBytesAt(bytes, from, piece))
+      blocks.set(key, new (require("./references").WeakRef)((piece = $copyOfRange(bytes, from, to))));
     (pieces.push(piece), (from = to));
   }
   return [pieces, sent - first];

@@ -85,7 +85,7 @@ function dataOf(chunk, encoding, borrows) {
   if (borrows && isForBorrowing(chunk)) return new Borrowed(chunk, encoding);
   const bytes = isText ? Buffer.from(chunk, encoding) : chunk.byteLength ? require("./contexts").ownBytes(chunk) : "";
   return bytes.length > MAX_SHORT || bytes === ""
-    ? withOrigin(bytes, chunk, encoding)
+    ? withOrigin(bytes, chunk)
     : Buffer.prototype.toString.call(bytes, "latin1");
 }
 

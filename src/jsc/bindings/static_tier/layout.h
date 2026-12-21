@@ -314,7 +314,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(math_log10, none) X(math_log1p, none) X(math_atan2, none) X(math_hypot, none) X(f64_mod, none) X(f64_pow, none) X(f64_min, none) \
   X(f64_max, none) X(f64_N, none) X(round_half_up, none) X(wrap_int32, none) X(num_clamp, none) X(clamp_byte, none) X(str_flatten, writes) X(str_rope_code, writes) X(str_matches, reads) \
   X(str_compare, reads) X(str_find, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(spells_number, writes) X(far_set, writes) X(far_resize, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) \
-  X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(bytes_offset, reads) X(bytes_get, reads) \
+  X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(str_offset, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(begin_turns, writes) X(end_turn, writes) X(scrub_stack, writes) X(spoil, writes) \
   X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_next_dead, writes) X(weak_link, writes) \
   X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(is_nearly_full, writes) X(str_fits, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \

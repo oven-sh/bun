@@ -59,6 +59,24 @@ const CASES = {
         for (const peer of peers) peer.destroy();
       }
   },
+  async texts() {
+    const before = process.memoryUsage.rss();
+    const list = Array.from({ length: 4e5 }, (_, n) => n);
+    const page = list.join("\u00e9");
+    let log = list.join();
+    for (const textFor of [
+      n => JSON.stringify({ n, list }),
+      () => page,
+      n => log.slice(99 * n, -1 - 1001 * n),
+      n => (log += n),
+    ]) {
+      const peers = await stall("http", 90, (target, n) => target.end(textFor(n)));
+      // Bun has a copy of these for each peer.
+      console.log(!Bun.isStandaloneExecutable || process.memoryUsage.rss() - before < 150e6);
+      await logInput("http", peers.slice(-3));
+      for (const peer of peers) peer.destroy();
+    }
+  },
   async changes() {
     for (const kind in KINDS) {
       // Bun reads the buffer of such a response when its turn comes.

@@ -977,6 +977,7 @@ const SYSTEM = {
   /** Their ArrayBuffer and their offset in that, whatever their getters say. */
   placeOfBytes: bytes =>
     $is(bytes, "typed") ? [bufferOf(bytes), $c_bytes_offset(bytes, bufferOf(bytes).$$bytes)] : [bytes, 0],
+  offsetOfText: text => (typeof text === "string" ? $c_str_offset(text) : -1),
   hasBytesAt(bytes, from, part) {
     if (!$is(bytes, "typed") || !$is(part, "typed")) return false;
     const offset = $c_bytes_offset(bytes, bufferOf(bytes).$$bytes) + (numberOnly(from) | 0);

@@ -20,7 +20,6 @@ function copyLast(channel, bytes) {
   if (isFirst) channel.offset = offset;
   for (const piece of pieces) queue.push(piece);
 }
-const firstOf = queue => (typeof queue[0] === "string" ? (queue[0] = Buffer.from(queue[0], "latin1")) : queue[0]);
 
 const [MAX_SMALL, MAX_LOOSE] = [512, 512];
 /** A buffer takes more memory than a few bytes do, and a peer that does not read can cause any number of those. */
@@ -87,7 +86,7 @@ class Channel {
   #flush(hasRoom = true) {
     for (noteSent(); this.unsent; hasRoom = true) {
       if (hasRoom && this.queue.length > 1) joinFirst(this.queue);
-      const count = $sys.writeSome(this.fd, firstOf(this.queue), this.offset, this.isSocket);
+      const count = $sys.writeSome(this.fd, this.queue[0], this.offset, this.isSocket);
       if (count === EAGAIN) return false;
       if (count < 0) return ((this.queue = []), (this.offset = this.unsent = 0), count);
       this.unsent -= count;
@@ -255,7 +254,7 @@ class SecureChannel {
     // A slow peer does not make all of a large write exist twice. But a stream may end before it asks for more.
     while (this.waiting && (!this.below.unsent || this.below.stream)) {
       if (!this.offset && this.queue.length > 1) joinFirst(this.queue);
-      const count = $sys.tlsWrite(this.id, firstOf(this.queue), this.offset);
+      const count = $sys.tlsWrite(this.id, this.queue[0], this.offset);
       if (count > 0) this.waiting -= count;
       if (count > 0 && (this.offset += count) === this.queue[0].length) (this.queue.shift(), (this.offset = 0));
       const status = count < 0 ? count : this.#send();

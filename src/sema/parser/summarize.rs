@@ -395,8 +395,9 @@ fn parse_file_as(
             }
         }
         // `parseSourceFileWorker`: only a file with an `ExternalModuleIndicator` has an [Await]
-        // context at its top level.
+        // context at its top level. `bun run` has no such rule.
         let parse_again = first.has_top_level_await
+            && !compiles
             && !every_file_is_a_module
             && !first.file.has_module_syntax
             && (dialect.script

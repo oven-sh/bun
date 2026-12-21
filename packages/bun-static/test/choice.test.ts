@@ -35,6 +35,8 @@ function step(f) {
 }`;
 const LINES = `require("node:readline").createInterface({ input: require("node:fs").createReadStream("/dev/null") })
   .on("line", line => (pairs[0].x += parseFloat(line))).on("close", () => console.log(pairs[0].x));`;
+const serving = (value: string, first = "") =>
+  `Bun.serve({ port: 0, fetch(request) { ${first} return Response.json(${value}); } }).stop();`;
 const CLOSED = /^\d+ functions;/;
 const MANY = Array.from({ length: 1100 }, (_, k) => `v${k}`);
 const LONG_TEXT = `console.log("${"x".repeat(100_000)}".slice(-n));`;
@@ -173,6 +175,26 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       [],
       /in parts.*would start the engine/,
     ],
+    ...[
+      ["with a callback", serving("process.argv.map(word => word.length)")],
+      ["with a loop", serving("0", "for (const word of process.argv.slice(n)) if (word === request.url) return;")],
+      ["a list", serving("text", `let text = ""; for (let k = 0; k < n; k++) text += "<li>" + k;`)],
+      [
+        "with node:http",
+        `import { createServer } from "node:http";
+        createServer((_, response) => response.end(process.argv.find(word => word.length))).listen(0).unref();`,
+      ],
+      [
+        "its default export",
+        `setTimeout(() => process.exit(0));
+        export default { unix: "\\0static-" + process.pid, development: false, fetch: () => Response.json(process.argv.map(word => word.length)) };`,
+      ],
+    ].map(([how, source]): [string, string, string[], RegExp] => [
+      `with fixed layouts that serves ${how} has it too`,
+      source,
+      [],
+      /in parts.*would start the engine/,
+    ]),
     [
       "with fixed layouts and a trip on each turn has it too",
       `import { spawnSync } from "node:child_process"; for (let k = 0; k < n; k++) spawnSync("true");`,
@@ -230,6 +252,44 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       `import { execSync } from "node:child_process"; for (const byte of execSync("echo a")) console.log(byte * n);`,
       [],
     ],
+    ["that serves a recursion", `const f = k => (k < 2 ? k : f(k - 1) + f(k - 2)); ${serving("f(n)")}`, []],
+    ...Object.entries({
+      "adds": "sum += k",
+      "adds BigInts": "if (BigInt(k) + 1n) sum++",
+      "multiplies": "sum *= k",
+      "calls Math": "sum = Math.hypot(sum, k)",
+      "has a loop": "for (let j = 0; j < k; j++) sum++",
+      "has a callback": "process.argv.forEach(() => sum++)",
+      "calls a function": "sum = same(k)",
+      "makes an instance": "if (new Box() instanceof Box) sum++",
+    }).map(([what, step]): [string, string, string[]] => [
+      `that serves with a loop that ${what}`,
+      `const same = x => x; class Box {} ${serving("sum", `let sum = 1; for (let k = 0; k < n; k++) ${step};`)}`,
+      [],
+    ]),
+    [
+      "that serves with a loop in a callback",
+      serving("process.argv.filter(word => { for (const letter of word) if (letter === request.url) return true; })"),
+      [],
+    ],
+    ["with a loop beside a server", `for (let k = 0; k < n; k++) console.log(k); ${serving("n")}`, []],
+    [
+      "with a loop in a timer beside a server",
+      `setTimeout(() => { for (let k = 0; k < n; k++) console.log(k); }); ${serving("n")}`,
+      [],
+    ],
+    [
+      "with a loop in a job beside a server",
+      `Promise.resolve().then(() => { for (let k = 0; k < n; k++) console.log(k); }); ${serving("n")}`,
+      [],
+    ],
+    [
+      "that shares a loop with its server",
+      `const lengths = () => process.argv.map(word => word.length); console.log(lengths().length); ${serving("lengths()")}`,
+      [],
+    ],
+    ["that may serve", `if (n > 9) ${serving("n")}`, []],
+    ["whose default export is no server", `export default { n }; if (n > 9) fetch("data:,");`, []],
     ["that may start a child process", RARE_CHILD, []],
     [
       "that may call what starts one",

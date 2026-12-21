@@ -4,6 +4,7 @@ import type { Instance } from "./infer";
 import { targets, type Plan } from "./plan";
 import { isFunction, type Node } from "./scope";
 import type { Instr } from "./ssa";
+import { NUMBER } from "./types";
 
 /** Programs that are faster open have about none, and applications half or more. */
 const MAX_DYNAMIC_SHARE = 0.1;
@@ -69,6 +70,15 @@ export function mostlyComputes(plan: Plan, mayNeedLibraryOften: boolean) {
 
 // Closed programs
 
+/** Whether a file is the entry, or its default export the options of a server (`SERVE` in loader.ts). */
+const HOLDS_IN_ENTRY = /^true$|\.main\b|\.stop !== "function"$/;
+const STARTS_SERVER = /\b(serve|createServer)\d*$/;
+/** Other than `++`, `--` and sums of strings. */
+const isArithmetic = ({ node, type }: Instr) =>
+  /^([-*/%^&|]|\*\*|<<|>>>?)=?$/.test(node?.operator) ||
+  (/^\+=?$/.test(node?.operator) && !!(type.bits & NUMBER || type.cls.length)) ||
+  node?.callee?.object?.name === "Math";
+
 const leaves = (n: Node): boolean =>
   n?.type === "BlockStatement" ? leaves(n.body.at(-1)) : /^(Continue|Return)Statement/.test(n?.type);
 /** Whether its parent may well run without it. A test for the entry has become a constant, or still names it. */
@@ -77,7 +87,7 @@ function isBranch(n: Node, source: string) {
   if (type === "BlockStatement")
     return body.some((s: Node) => s.end <= n.start && s.type === "IfStatement" && leaves(s.consequent));
   if (type === "IfStatement" || type === "ConditionalExpression")
-    return n !== test && !/^true$|\.main\b/.test(source.slice(test.start, test.end));
+    return n !== test && !HOLDS_IN_ENTRY.test(source.slice(test.start, test.end));
   return type === "LogicalExpression" ? n === right : type === "SwitchCase" || type === "CatchClause";
 }
 
@@ -118,15 +128,27 @@ export class Trips {
   }
   #regularIn = (f: Instance) => f.instrs().filter(i => f.fn.prelude || this.#isRegular(i));
 
-  /** A use of an API of the engine that each run seems to get to. */
+  #below = (first: Instance[]) => reachedFrom(first, f => f.instrs().flatMap(this.#callees));
+  #textOf = ({ start, end }: Node) => this.#source.slice(start, end);
+
+  /** One that each run seems to get to. */
+  #certainAmong(instrs: Instr[]) {
+    const regular = instrs.filter(i => this.#isRegular(i));
+    if (!regular.length) return;
+    // Not by way of jobs and timers, which do not tell under what condition they were made.
+    const called = reachedFrom([this.plan.inference.roots.main], f => this.#regularIn(f).flatMap(this.#callees));
+    return regular.find(i => called.has(this.plan.owner.get(i)!));
+  }
+  /** Of an API of the engine. */
   certainUse() {
     const isUse = (i: Instr) =>
       i.arms.some(arm => this.#helpers.has(arm.target?.fn) && !arm.type.cls.some(c => c.host));
-    const uses = this.#own.filter(i => isUse(i) && this.#isRegular(i));
-    if (!uses.length) return;
-    // Not by way of jobs and timers, which do not tell under what condition they were made.
-    const called = reachedFrom([this.plan.inference.roots.main], f => this.#regularIn(f).flatMap(this.#callees));
-    return uses.find(i => called.has(this.plan.owner.get(i)!));
+    return this.#certainAmong(this.#own.filter(isUse));
+  }
+  /** The call that makes it. */
+  certainServer() {
+    const startsServer = (i: Instr) => this.#callsEngine(i) && STARTS_SERVER.test(this.#textOf(i.node.callee));
+    return this.#certainAmong(this.#own.filter(startsServer));
   }
 
   /** The functions in which the program seems to make a trip on each call. */
@@ -148,13 +170,27 @@ export class Trips {
     for (const i of this.#own) for (const n of outward(i.node).filter(isLoop)) loops.getOrInsert(n, []).push(i);
     for (const [loop, instrs] of loops) {
       // If the program itself yields what a loop awaits, it has another loop for that.
-      if (loop.await || READS_ARGUMENTS.test(this.#source.slice(loop.start, loop.body.start))) continue;
-      if (!instrs.some(i => makesTrip(i) && this.#isRegular(i, loop))) return true;
+      const isIdle = loop.await || READS_ARGUMENTS.test(this.#source.slice(loop.start, loop.body.start));
+      if (isIdle || instrs.some(i => makesTrip(i) && this.#isRegular(i, loop))) loops.delete(loop);
     }
 
-    const recursive = this.#own.filter(i => i.op !== "entry" && this.plan.recursions.has(i));
+    const stayingIn = (calls: Instr[]) => calls.flatMap(this.#callees).filter(f => !f.fn.prelude && !travelers.has(f));
+    if (stayingIn(this.#own.filter(i => i.op !== "entry" && this.plan.recursions.has(i))).length) return true;
     const builtins = [...new Set(this.#own.flatMap(this.#callees))].filter(f => f.fn.prelude);
-    const repeated = [...recursive, ...builtins.flatMap(f => f.instrs().filter(loopsAround))].flatMap(this.#callees);
-    return repeated.some(f => !f.fn.prelude && !travelers.has(f));
+    const callbacks = stayingIn(builtins.flatMap(f => f.instrs().filter(loopsAround)));
+    if (!loops.size && !callbacks.length) return false;
+    const [inLoops, inCallbacks] = [[...loops.values()].flat(), callbacks.flatMap(f => f.instrs())];
+    const nests = inLoops.some(i => loopsAround(i) > 1) || inCallbacks.some(loopsAround);
+    return nests || !this.certainServer() || !this.#arePlainInHandlers([...inLoops, ...inCallbacks]);
+  }
+
+  /** Whether they only look things up or list them, in functions that are only reached by way of the engine. */
+  #arePlainInHandlers(repeated: Instr[]) {
+    const { inference, owner } = this.plan;
+    const outsideOfHandlers = this.#below(Object.values(inference.roots));
+    return (
+      repeated.every(i => !outsideOfHandlers.has(owner.get(i)!) && !isArithmetic(i)) &&
+      [...this.#below(repeated.flatMap(this.#callees))].every(f => f.fn.prelude)
+    );
   }
 }

@@ -261,7 +261,7 @@ function planOpen(
 function reasonForSystem(source: string, plan: Plan) {
   if (plan.errors.length || USES_NO_HEAP.test(source)) return;
   const trips = new Trips(plan);
-  const use = trips.certainUse();
+  const use = trips.certainUse() ?? trips.certainServer();
   if (!use || trips.leaveRoomToCompute()) return;
   return `a host API that would start the engine\n  in ${locate(plan, plan.inference.snapshot.source, use)}`;
 }

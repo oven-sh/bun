@@ -942,14 +942,33 @@ describe.concurrent("Bun REPL", () => {
         exitCode: 0,
       });
     });
+
+    test("a class declaration with a legacy decorator reports the class", async () => {
+      using dir = tempDir("repl-legacy-class", legacyDirectory);
+      const { outputs, stderr, exitCode } = await runRepl(
+        [
+          "function dec() {}",
+          "class M { @dec m() {} }",
+          "class F { @dec p = 1 }",
+          "class SF { @dec static s = 1 }",
+          "class R { m(@dec x) {} }",
+          ".exit",
+        ],
+        { cwd: String(dir) },
+      );
+      expect(outputs).toEqual(["undefined", "[class M]", "[class F]", "[class SF]", "[class R]"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("-e / --eval and -p / --print", () => {
-    async function runReplWith(args: string[]) {
+    async function runReplWith(args: string[], cwd?: string) {
       await using proc = Bun.spawn({
         cmd: [bunExe(), "repl", ...args],
         stdout: "pipe",
         stderr: "pipe",
+        cwd,
         env: { ...bunEnv, NO_COLOR: "1" },
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -1024,6 +1043,15 @@ describe.concurrent("Bun REPL", () => {
       expect(stdout).toBe("{\n  a: 1,\n  b: 2,\n}\n");
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
+    });
+
+    test("-p prints the class for a class declaration with a legacy decorator", async () => {
+      using dir = tempDir("repl-print-class", legacyDirectory);
+      const { stdout, stderr, exitCode } = await runReplWith(
+        ["-p", "function dec() {} class M { @dec m() {} }"],
+        String(dir),
+      );
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[class M]\n", stderr: "", exitCode: 0 });
     });
 
     test("-e with thrown error writes to stderr and exits with code 1", async () => {

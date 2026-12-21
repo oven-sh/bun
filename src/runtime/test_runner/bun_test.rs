@@ -1283,24 +1283,14 @@ impl BunTest {
 
         done_callback.ensure_still_alive();
 
-        // Drain unhandled promise rejections.
-        loop {
-            // Prevent the user's Promise rejection from going into the uncaught promise rejection queue.
-            if !result.is_empty() {
-                if let Some(promise) = result.as_promise() {
-                    if promise.status() == PromiseStatus::Rejected {
-                        promise.set_handled();
-                    }
-                }
-            }
-
-            let prev_unhandled_count = vm.unhandled_error_counter.get();
-            let _ = global_this.handle_rejected_promises();
-            if vm.unhandled_error_counter.get() == prev_unhandled_count {
-                break;
+        let mut is_pending = false;
+        // Prevent the user's Promise rejection from going into the uncaught promise rejection queue.
+        if let Some(promise) = (!result.is_empty()).then(|| result.as_promise()).flatten() {
+            match promise.status() {
+                PromiseStatus::Rejected => promise.set_handled(),
+                status => is_pending = status == PromiseStatus::Pending,
             }
         }
-
         let mut uncalled_done = None;
         if !done_callback.is_empty() && !result.is_empty() {
             if let Some(dcb_data) = done_callback.as_class_ref::<DoneCallback>() {
@@ -1314,6 +1304,10 @@ impl BunTest {
                 debug_assert!(false); // this should be unreachable, we create DoneCallback above
             }
         }
+
+        let waits_for_matchers = cfg_data.sequence(this).is_some_and(|sequence| sequence.has_matchers_to_wait_for());
+        let has_ended = !is_pending && uncalled_done.is_none() && !waits_for_matchers;
+        this.execution.settle_rejections(this, &cfg_data, has_ended);
 
         if !result.is_empty() {
             if let Some(promise) = result.as_promise() {
@@ -1347,10 +1341,10 @@ impl BunTest {
                         return Some(cfg_data);
                     }
                     PromiseStatus::Rejected => {
+                        // What was reported above can also have rejected it.
+                        promise.set_handled();
                         let value = promise.result(global_this.vm());
                         this.on_uncaught_exception(global_this, Some(value), true, &cfg_data);
-
-                        // We previously marked it as handled above.
 
                         return Some(cfg_data);
                     }

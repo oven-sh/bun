@@ -127,6 +127,12 @@ async function main() {
   await new ReadableStream({ start: plain, cancel: plain }).cancel();
   await new WritableStream({ start: plain, write: plain }).getWriter().write();
   console.log(flush());
+  const follow = inside("p => Promise.prototype.then.call(p, x => (lines.push(x), { then }), x => -x)");
+  for (const prototype of [null, inside("Promise.prototype")])
+    for (const make of [() => Promise.resolve(2), () => Promise.reject(3), async () => await 4]) {
+      const promise = Object.setPrototypeOf(make(), prototype);
+      console.log("another prototype", await follow(promise), flush());
+    }
   const circular = inside("({ then(f) { f(this.promise); } })");
   await report("itself", (circular.promise = Promise.resolve(circular)));
 }

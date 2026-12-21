@@ -750,7 +750,7 @@ function serve(request, values) {
     case Op.FAIL:
       return typeof o === "string" && $c_sys_trap(o);
   }
-  if (request === Op.THEN && o instanceof Promise) {
+  if (request === Op.THEN && (__open ? $is(o, "object") && $hasOwn(o, "$$handled") : o instanceof Promise)) {
     // Unless the program subscribes too, a rejection is for the engine's promise to report.
     const handled = o.$$handled || 1;
     const settleCopy = () =>

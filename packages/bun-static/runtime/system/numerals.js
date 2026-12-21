@@ -1,6 +1,6 @@
 // Intl.NumberFormat, as in JavaScriptCore's IntlNumberFormat.cpp. Undefined leaves a case to the engine, which also has the errors.
 
-const { intlClass, stateWithDigits, NUMBERING_SYSTEMS, WIDTHS } = require("./intl");
+const { intlClass, isEnglish, stateWithDigits, NUMBERING_SYSTEMS, WIDTHS } = require("./intl");
 
 const isLetter = c => (c >= "A" && c <= "Z") || (c >= "a" && c <= "z");
 
@@ -118,6 +118,8 @@ function prepare(state) {
     ...state,
     id: state.system ? `${locale}-u-nu-${state.system}` : locale,
     skeleton: `${words} ${digits.skeleton} sign-${sign} group-${useGrouping === "always" ? "on-aligned" : useGrouping || "off"}`,
+    // The usual ones need no ICU.
+    form: isEnglish(locale) && !state.system ? $prelude.numberForm({ ...options }) : -1,
     resolved: { ...style, ...digits.counts, useGrouping, ...digits.notation, signDisplay, ...digits.rounding },
   };
 }
@@ -136,7 +138,9 @@ function exactDigits(x) {
   if (typeof x === "number" || typeof x === "boolean" || x == null) return "";
   if (typeof x === "bigint" || (typeof x === "string" && /^-?(0|[1-9]\d{0,40})(\.\d{1,40})?$/.test(x))) return `${x}`;
 }
-function format({ id, skeleton }, x) {
+function format({ id, skeleton, form }, x) {
+  const text = form >= 0 && $prelude.numberInForm(x, form);
+  if (text) return text;
   const digits = exactDigits(x);
   if (digits !== undefined) return $sys.intlFormatNumber(id, skeleton, Number(x), digits);
 }

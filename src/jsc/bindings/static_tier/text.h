@@ -85,6 +85,11 @@ OUTLINE P str_wide_unit(u32 code) {
   return DATA(s) - 16;
 }
 INLINE P str_unit(u16 code) { return LIKELY(code < 256) ? (P)IMAGE + code * 20 : str_wide_unit(code); }
+// The same if that needs no call, or else null.
+INLINE P ready_unit(u16 code) {
+  P wide = (P)WIDE_UNITS + 20 * code;
+  return LIKELY(code < 256) ? (P)IMAGE + code * 20 : HEADER(wide) ? DATA(wide) - 16 : 0;
+}
 static P str_latin1(const char* text, u64 length) {
   P s = str_new(length, 0);
   copy_bytes(DATA(s), text, length);
@@ -184,16 +189,23 @@ OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   return str_of_two_chunks((P)both, length);
 }
 INLINE B has_short_cell(void) { return has_cell(bin_of(32)); }
-static P str_slice(P s, i64 from, i64 to) {
-  u64 length = to - from;
-  if (UNLIKELY((u64)to > LEN(s) || (u64)from > to || IS_WIDE(s) || is_rope(s))) return str_slice_any(s, from, to);
-  P data = DATA(s) + from;
-  if (length < 2) return length ? str_unit((u8)*data) : EMPTY;
+// A slice that needs no call, and so no collection. Otherwise null. The range is inside of the text, which is flat.
+template<B wide> INLINE P ready_slice(P s, u64 from, u64 length) {
+  P data = DATA(s) + (from << wide);
+  if (length < 2) return !length ? EMPTY : ready_unit(wide ? UNTYPED(u16, data) : (u8)*data);
   if (length == LEN(s)) return unowned(s);
-  if (length <= 16) return LIKELY(has_short_cell()) ? str_short(CHUNK(data), length) : str_slice_any(s, from, to);
-  if (length <= 24) return LIKELY(has_cell(bin_of(40))) ? str_of_two_chunks(data, length) : str_slice_any(s, from, to);
-  if (UNLIKELY(!has_cell(bin_of(VIEW_SIZE)))) return str_slice_any(s, from, to);
-  return str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, data, length);
+  if (length > 24) return LIKELY(has_cell(bin_of(VIEW_SIZE))) ? str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, data, length) : 0;
+  if (length > 16) return !wide && LIKELY(has_cell(bin_of(40))) ? str_of_two_chunks(data, length) : 0;
+  if (UNLIKELY(!has_short_cell())) return 0;
+  if (!wide) return str_short(CHUNK(data), length);
+  Chunk a = CHUNK(data), b = CHUNK(data + (length > 8 ? 16 : 0));
+  if (hits_of((Chunk)(__builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31) != 0) & first_bytes(length))) return 0;
+  return str_short(__builtin_shufflevector(a, b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), length);
+}
+INLINE P ready_slice(P s, u64 from, u64 length) { return UNLIKELY(IS_WIDE(s)) ? ready_slice<true>(s, from, length) : ready_slice<false>(s, from, length); }
+static P str_slice(P s, i64 from, i64 to) {
+  P slice = UNLIKELY((u64)to > LEN(s) || (u64)from > to || is_rope(s)) ? 0 : ready_slice(s, from, to - from);
+  return LIKELY(slice) ? slice : str_slice_any(s, from, to);
 }
 INLINE P without_owner(P s);
 // A slice that keeps little else alive, for where the engine makes a new string. A field often outlives its document.
@@ -419,10 +431,18 @@ OUTLINE B str_matches_any(P s, P part, i64 at) {
     if (u64 hits = hits_of(units_at(s, at + n) != units_at(part, n))) return n + first_of(hits) / 2 >= LEN(part);
   return true;
 }
+// The part ends inside of the text. A short one needs no frame.
+OUTLINE B str_matches_inside(P s, P part, u64 at) {
+  if (LEN(part) > 32 || is_rope(s)) return str_matches_any(s, part, at);
+#pragma nounroll
+  for (u64 n = 0; n < LEN(part); n += 8)
+    if (u64 hits = hits_of(units_at(s, at + n) != units_at(part, n))) return n + first_of(hits) / 2 >= LEN(part);
+  return true;
+}
 INLINE B str_matches(P s, P part, i64 at) {
   u64 length = LEN(part);
   if (at < 0 || at + length > LEN(s)) return false;
-  if (UNLIKELY(length > 16 || IS_WIDE(s) | IS_WIDE(part) || is_rope(s))) return str_matches_any(s, part, at);
+  if (UNLIKELY(length > 16 || IS_WIDE(s) | IS_WIDE(part) || is_rope(s))) return str_matches_inside(s, part, at);
   return !hits_of((Chunk)(CHUNK(DATA(s) + at) != CHUNK(DATA(part))) & first_bytes(length));
 }
 constexpr u64 MAX_SHORT_TEXT = 192;
@@ -556,7 +576,7 @@ OUTLINE i64 str_find_last_any(P s, P part, i64 at) {
         if (auto starts = units_at(s, at - 7) == first; hits_of(starts) && (hits = hits_of(starts & (*(WideChunk*)(end + 2 * at) == last)))) break;
       if (hits && (at -= 7 - (63 - __builtin_clzl(hits)) / HIT_BITS / 2, LEN(part) <= 2)) break;
     }
-    if (matches_within(s, part, at, patience)) break;
+    if (at >= 0 && str_code(s, at) == str_code(part, 0) && matches_within(s, part, at, patience)) break;
     at--;
   }
   return i64_max(at, -1);

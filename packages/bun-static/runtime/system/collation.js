@@ -35,7 +35,7 @@ function localeCompare(a, b, locales, given) {
   return state && $sys.intlCompare(state.id, state.places, a, b);
 }
 function newCollator(locales, given) {
-  const { locale, options, id, places } = prepare(locales, given) ?? {};
+  const { locale, options, id, places } = stateFor(locales, given) ?? {};
   if (!id) return;
   const makeReal = () => $prelude.engine("new", Intl.Collator, typeof locales === "string" ? locales : locale, options);
   const compare = (a, b) => $sys.intlCompare(id, places, a, b) ?? makeReal().compare(a, b);

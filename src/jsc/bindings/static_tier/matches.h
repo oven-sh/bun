@@ -5,7 +5,12 @@
 
 static V named_match(V re, V s) {
   release_region();
-  V match = latest_match_list<IN_HEAP, IN_HEAP>(s), names = helper(GROUP_NAMES, re);
+  V match = latest_match_list<IN_HEAP, IN_HEAP>(s);
+  if (GroupNames known = group_names(re); LIKELY(known.shape)) {
+    V groups = known.object([&](u32 n) -> V { return ELEMENT(match, n); });
+    return part_store(body_of(V_P(match))->slots + 16, groups), match;
+  }
+  V names = *throwing ? 0 : helper(GROUP_NAMES, re);
   if (*throwing) return 0;
   u32 count = 0;
   for (u32 n = 0; n < LEN(names); n++) count += is_text(ELEMENT(names, n));
@@ -28,7 +33,7 @@ OUTLINE V execute_named(SIX) {
 // More than this is added up, so that a long result is not in memory twice, and may be a rope.
 constexpr i64 MOST_BUFFERED = 4096, MOST_AT_ONCE = 512;
 // Calls it for the latest match, and converts the result.
-template<u32 frame> INLINE V replacement_by(V replacer, V s) {
+template<u32 frame> INLINE V replacement_by(V replacer, V s, const GroupNames& names) {
   release_region();
   V args[MAX_REPLACED_GROUPS + 3];
   u32 count = latest_match.groups;
@@ -36,8 +41,8 @@ template<u32 frame> INLINE V replacement_by(V replacer, V s) {
     const i32* range = latest_match.registers + 2 * n;
     args[n] = range[1] < 0 ? 0 : slice_of(s, range[0], range[1]);
   }
-  args[count] = f64_V(latest_match.registers[0]), args[count + 1] = s, args[count + 2] = 0;
-  state.call = count + 2, state.arguments = args;
+  args[count] = f64_V(latest_match.registers[0]), args[count + 1] = s, args[count + 2] = UNLIKELY(names.shape) ? names.object([&](u32 n) { return args[n]; }) : 0;
+  state.call = count + 2 + !!names.shape, state.arguments = args;
   V result = call_in_frame<frame, AS_ANNOUNCED>(replacer, 0, args[0], args[1], args[2], args[3]);
   if (UNLIKELY(*throwing) || LIKELY(is_text(result))) return result;
   return is_simple(result) ? P_V(to_string(result)) : in_frame<frame>(helper(TO_STRING, result));
@@ -51,12 +56,13 @@ OUTLINE V with_buffered(V out, i64 begin, i64 at, V s, i64 from, i64 to, V piece
 // As replaceMatches of runtime/regexp.js, from the latest match on. The replacer may use the buffer too, behind what is there.
 template<B is_all> INLINE P replaced_by_calls(V s, V re, V replacer) {
   B goes_on = flags_of_pattern(re) & IS_GLOBAL;
+  GroupNames names = UNLIKELY(traits_of(re) & HAS_NAMES) ? group_names(re) : GroupNames {};
   // The replacer may compile the pattern again.
   if (goes_on) re = copy_of_pattern(re);
   V out = P_V(EMPTY);
   for (i64 begin = text_begin(), at = begin, from = 0;;) {
     i64 start = latest_match.registers[0], end = latest_match.registers[1];
-    V piece = replacement_by<is_all ? REPLACE_ALL_FRAME : REPLACE_FRAME>(replacer, s);
+    V piece = replacement_by<is_all ? REPLACE_ALL_FRAME : REPLACE_FRAME>(replacer, s, names);
     if (UNLIKELY(*throwing)) return text_reset(begin), nullptr;
     if (!goes_on || !search(re, s, i64_max(end, start + 1), 0)) {
       if (!LEN(out) && at == begin && !from) return str_splice(V_P(s), start, end, V_P(piece));

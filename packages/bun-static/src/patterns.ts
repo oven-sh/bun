@@ -82,6 +82,8 @@ const [
 ] = Array(18).keys();
 /** The other patterns are interpreted, which tests cannot get to with few of them. */
 const MAX_TOTAL_INSTRUCTIONS = +(process.env.BUN_STATIC_MATCHER_BUDGET ?? 30000);
+/** Those that a profile has seen at work may have so many times that. */
+const PROFILED_FACTOR = 4;
 
 /** As `re_end`. */
 const endOf = (code: Int32Array) => code.length - 1 - (code.at(-3)! && (code.at(-3)! + 5) >> 1);
@@ -158,11 +160,15 @@ const [BUDGET_SHIFT, BUDGET_BASE] = [8, 512];
 const [RETRY_COST, RUN_SHIFT] = [8, 3];
 /** A run of up to so many characters costs nothing. */
 const FREE_RUN = 32;
+/** How far a search goes back from the end. See `tail`. */
+const MAX_TAIL = 32;
 
 const PARAMETERS = ["s", "first", "sticky"].map(name => parameter(name));
 const [s, first, sticky] = PARAMETERS;
-const [from, last, at, top, data, length, lowest, limit, entry, tried, budget, patience] =
-  "from last at top data length lowest limit entry tried budget patience".split(" ").map(name => variable(name));
+const [from, last, at, top, data, length, lowest, limit, entry, tried, budget, patience, tailStart] =
+  "from last at top data length lowest limit entry tried budget patience tailStart"
+    .split(" ")
+    .map(name => variable(name));
 const advance = set(at, add(at, 1));
 const findEntry = set(entry, add(load(state("re_stack")), shl(top, 2)));
 const word = (n: number) => place("i32", entry, 4 * n, "backtracking");
@@ -241,6 +247,21 @@ class Program {
         for (const to of this.successors(pc)) seen.add(to);
     }
     return next;
+  }
+
+  /** The characters of the matches that start inside of the text, if each of those goes on to its end, as in `^ +| +$`. */
+  tail() {
+    const { code } = this;
+    const ranges: number[] = [];
+    const seen = new Set([this.positions[0]]);
+    for (const pc of seen) {
+      const op = code[pc];
+      if (op === MATCH || op === BACKREF || op === STEP || ranges.length > 256) return;
+      if (op === CHAR || op === RUN || op === POINT) ranges.push(...this.ranges(pc));
+      if (op === POINT) ranges.push(0xd800, 0xdfff);
+      if ((op !== START && op !== END) || code[pc + 1]) for (const to of this.successors(pc)) seen.add(to);
+    }
+    return ranges;
   }
 
   /** Sets that include the first characters of each match, of which there are that many. */
@@ -348,13 +369,15 @@ export class Patterns {
     longest = Infinity,
     /** These come first. */
     busy = new Set<Int32Array>(),
+    isProfiled = false,
   ) {
     let total = 0;
     for (const code of codes.toSorted((a, b) => +busy.has(b) - +busy.has(a) || a.length - b.length)) {
-      if (total > MAX_TOTAL_INSTRUCTIONS) break;
+      const most = MAX_TOTAL_INSTRUCTIONS * (isProfiled && busy.has(code) ? PROFILED_FACTOR : 1);
+      if (total > most) break;
       const program = new Program(code);
-      if (busy.has(code) && total + program.positions.length > MAX_TOTAL_INSTRUCTIONS) continue;
-      if (program.positions.length > longest || (total += program.positions.length) > MAX_TOTAL_INSTRUCTIONS) continue;
+      if (busy.has(code) && total + program.positions.length > most) continue;
+      if (program.positions.length > longest || (total += program.positions.length) > most) continue;
       const name = `pattern${this.names.size}`;
       this.names.set(code, name);
       const ifWide = when(unlikely(isWide(s)), [call(`wide_${name}`, PARAMETERS, at), ret(at)]);
@@ -676,6 +699,19 @@ export class Patterns {
       !isAnchored &&
       (!seek || wide) &&
       positions.some(pc => pc > repeats && code[pc] === CHAR && !program.conditional.has(pc));
+    // Going back from the end is quicker, unless it has to go through words.
+    const tail = !isAnchored && farthest >= 2 ** 29 && program.tail();
+    const hasStart = positions.some(pc => code[pc] === START);
+    const isNearEnd = gt(add(tailStart, MAX_TAIL), length);
+    const skipToTail =
+      tail &&
+      !tail.some((c, n) => n % 2 === 0 && [65, 97].some(a => c < a + 26 && tail[n + 1] >= a)) &&
+      when(and(lt(tailStart, 0), lt(at, last), hasStart ? ne(at, 0) : YES), [
+        set(tailStart, length),
+        loop(and(gt(tailStart, at), isNearEnd, isIn(tail, sub(tailStart, 1))), set(tailStart, sub(tailStart, 1))),
+        when(isNearEnd, set(at, tailStart)),
+        when(gt(at, last), ret(int(-1))),
+      ]);
     const saved = { ...register(0), base: add(shl(bitXor(load(word(0)), -1), 2), RUNTIME.STATE) };
     const backIntoRun = () => [set(lowest, load(word(2))), isLimited && spend(RETRY_COST)];
     const retry = [
@@ -696,8 +732,10 @@ export class Patterns {
       isAnchored ? set(last, min(last, int(0))) : when(ne(sticky, 0), set(last, min(last, at))),
       farthest < 2 ** 29 && !isAnchored && set(at, max(at, sub(length, farthest))),
       requires && set(patience, add(at, 128)),
+      skipToTail && set(tailStart, -1),
       isLimited && set(budget, shl(add(length, BUDGET_BASE + positions.length), BUDGET_SHIFT)),
       label("search"),
+      skipToTail,
       requires &&
         when(unlikely(and(gt(at, patience), lt(add(at, 128), last))), [
           set(patience, native("re_require", this.image.dataOf(code), s, at)),
@@ -708,7 +746,7 @@ export class Patterns {
       start &&
         !isAnchored &&
         when(
-          positions.some(pc => code[pc] === START) ? ne(at, 0) : YES,
+          hasStart ? ne(at, 0) : YES,
           skip(start.ranges, false, shortest ? add(last, 1) : min(length, add(last, 1)), true),
         ),
       when(gt(at, last), ret(int(-1))),

@@ -93,11 +93,13 @@ struct JSONWriter {
     static constexpr char words[][8] = { "null", "null", "false", "true" };
     return (P)memcpy(at, words[v & 3], 8) + 4 + (v == 2);
   }
+  // Of an object with "toJSON".
+  [[gnu::noinline]] P date(P at, V v) { return begins_like(v, shapes.date) && has_plain_json(v) ? string(at, date_text(time_of(v))) : 0; }
   // A cycle soon leads back to the ancestor, which is the one at the last depth that is a power of two.
   P members(P at, V v, u32 depth, V ancestor) {
     B is_array = is_regular(v);
     V given = v;
-    if (depth > MAX_JSON_DEPTH || v == ancestor || !(is_array || is_in_order(v, ACCESSOR) || is_in_order(v = unpacked(v), ACCESSOR)) || look(given, parts.to_json_key)) return 0;
+    if (depth > MAX_JSON_DEPTH || v == ancestor || !(is_array || is_in_order(v, ACCESSOR) || is_in_order(v = unpacked(v), ACCESSOR)) || look(given, parts.to_json_key)) return date(at, given);
     const Property* p = is_array ? 0 : PROPERTIES(SHAPE(BODY(v)));
     *at++ = is_array ? '[' : '{', ancestor = depth & (depth - 1) ? ancestor : given;
     for (P slot = is_array ? DATA(v) : R_P(BODY(v)->slots), end = slot + 8ul * (is_array ? LEN(v) : SHAPE(BODY(v))->count); slot < end; slot += 8, p += !!p) {
@@ -260,15 +262,59 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
       if (UNLIKELY((i8)(c ^ 2) <= 32 || c == '\\')) has_changed = true;
       return P_V(str_unit(c));
     }
-    return shared_text(units, length, [&] {
-      P s = is_utf8 ? checked_copy((u8*)units, length) : sizeof(Unit) == 1 ? str_latin1((P)units, length) : str_narrowed(units, length);
-      return length <= 24 ? interned(s) : s;
-    });
+    return shared_text(units, length, [&] __attribute__((always_inline)) { return new_string(units, length); });
+  }
+  [[gnu::noinline]] P new_string(const Unit* units, u64 length) {
+    P s = is_utf8 ? checked_copy((u8*)units, length) : sizeof(Unit) == 1 ? str_latin1((P)units, length) : str_narrowed(units, length);
+    return length <= 24 ? interned(s) : s;
   }
   // These return a hole for an error.
   V string() {
     u64 from = std::exchange(at, plain_end());
     return unit() == '"' ? plain_string(from, at++ - from) : (at = from, escaped_string());
+  }
+  // As "shared_text", for the start of a chunk. The rest of that is zero.
+  ALWAYS_INLINE static V short_string(Chunk c, u64 length) {
+    auto [low, high] = std::bit_cast<std::array<u64, 2>>(c);
+    u32 hash = mix(low + high * 0x85ebca6b);
+    auto& recent = recent_texts[hash % std::size(recent_texts)];
+    P s = R_P(recent.string);
+    if (recent.hash == hash && s && LEN(s) == length && !IS_WIDE(s) && !hits_of((Chunk)((CHUNK(DATA(s)) & first_bytes(length)) != c))) return P_V(s);
+    return new_short_string(c, length, hash);
+  }
+  [[gnu::noinline]] static V new_short_string(Chunk c, u64 length, u32 hash) {
+    P s = find_atom(str_short(c, length));
+    return recent_texts[hash % std::size(recent_texts)] = { P_R(s), hash }, has_recent_texts = true, P_V(s);
+  }
+  // As "string", for a caller that has its own position, which is at the quote.
+  ALWAYS_INLINE V string_at(const Unit* units, u64& n, u64 end) {
+    u64 from = n + 1, to = from;
+    if (LIKELY(from + 16 * (sizeof(Unit) - 1) < end)) {
+      Chunk c = is_utf8 ? chunk_once((u8*)units + from) : saturated(units + from);
+      u64 quotes = hits_of(c == '"'), hits = hits_of(sizeof(Unit) == 1 ? is_odd(c) : is_odd(c) | (Chunk)(c == 255));
+      if (hits & -hits & quotes) {
+        u64 length = first_of(quotes);
+        if (LIKELY((n = from + length + 1) <= end)) return length > 1 ? short_string(c & first_bytes(length), length) : P_V(length ? str_unit(c[0]) : EMPTY);
+      }
+      if (!hits) to += 16;
+    }
+    if (to < end && (to = plain_end(to)) < end && units[to] == '"') [[clang::always_inline]] return n = to + 1, plain_string(from, to - from);
+    V v = (at = from, escaped_string());
+    return n = at, v;
+  }
+  // The same for "value". Most integers need no call either.
+  ALWAYS_INLINE V value_at(const Unit* units, u64& n, u64 end, u32 depth) {
+    Unit c = n < end ? once(units + n) : 0;
+    if (c == '"') return string_at(units, n, end);
+    if (u64 whole = c - '0', digit; whole - 1 < 9 && n + 16 < end)
+#pragma unroll 5
+      for (u64 k = 1; k < 16; k++, whole = 10 * whole + digit) {
+        if (digit = (c = once(units + n + k)) - '0'; digit < 10) continue;
+        if (c == '.' || (c | 32) == 'e') break;
+        return n += k, i64_V(whole);
+      }
+    V v = (at = n, value(depth));
+    return n = at, v;
   }
   // Copies up to what is neither plain nor an escape of one letter, or until the room is used up.
   template<typename To> u64 unescape(u64 to) {
@@ -342,14 +388,42 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
   V value(u32 depth) {
     i32 c = peek();
     if (c == '"') return at++, string();
-    if (c == '{' || c == '[') return at++, depth > MAX_JSON_DEPTH ? HOLE : c == '[' ? array(depth) : sizeof(Unit) == 1 && depth < 8 ? record(depth) : object(depth, REALM->empty_shape, true);
-    if (c == 't' || c == 'f' || c == 'n') {
-      for (const char* word = c == 't' ? "true" : c == 'f' ? "false" : "null"; *word; at++) if (unit() != *word++) return HOLE;
-      return c == 'n' ? 1 : boolean(c == 't');
+    if (c == '{' || c == '[') return at++, depth > MAX_JSON_DEPTH ? HOLE : c == '[' ? array(depth) : depth < 8 ? record(depth) : object(depth, REALM->empty_shape, true);
+    if (c == 't') return word("true", boolean(true));
+    if (c == 'f') return word("false", boolean(false));
+    if (c == 'n') return word("null", 1);
+    const Unit *units = (Unit*)DATA(source), *first = units + at + (c == '-'), *next = first, *end = units + LEN(source);
+    u64 whole = 0;
+    auto take_digits = [&] __attribute__((always_inline)) {
+      const Unit* from = next;
+      for (u32 digit; next < end && (digit = once(next) - '0') < 10; next++) whole = 10 * whole + digit;
+      return next - from;
+    };
+    u64 count = take_digits();
+    if (UNLIKELY(!count || (count > 1 && *first == '0'))) return any_number(c);
+    Unit behind = next < end ? *next : 0;
+    u64 places = behind == '.' ? (next++, take_digits()) : 0;
+    if (places < (behind == '.') || count + places > 19) return any_number(c);
+    if (UNLIKELY(next < end && (*next | 32) == 'e')) {
+      Unit sign = ++next < end ? *next : 0;
+      u64 significant = std::exchange(whole, 0);
+      if (next += sign == '+' || sign == '-'; take_digits() - 1ul > 3) return any_number(c);
+      places += sign == '-' ? whole : -whole, whole = significant;
     }
-    u64 from = at, whole = 0;
-    for (; unit() - '0' + 0u < 10; at++) whole = 10 * whole + (unit() - '0');
-    if (at - from - 1 < (c == '0' ? 1 : 15) && unit() != '.' && (unit() | 32) != 'e') return i64_V(whole);
+    if (UNLIKELY(whole >> 53 || places >= std::size(POWERS_OF_TEN))) return at = next - units, long_decimal(whole, places, c == '-');
+    // Both are exact, so their quotient is rounded once.
+    f64 size = places ? (i64)whole / POWERS_OF_TEN[places] : (i64)whole;
+    return at = next - units, f64_V(c == '-' ? -size : size);
+  }
+  [[gnu::noinline]] static V long_decimal(u64 whole, i64 places, B is_negative) {
+    f64 x;
+    return fast_float::to_float(is_negative, fast_float::compute_float<fast_float::binary_format<f64>>(-places, whole), x), f64_V(x);
+  }
+  template<u64 size> ALWAYS_INLINE V word(const char (&text)[size], V meaning) {
+    return at + size - 1 <= LEN(source) && std::equal(text, text + size - 1, (Unit*)DATA(source) + at) ? (at += size - 1, meaning) : HOLE;
+  }
+  [[gnu::noinline]] V any_number(i32 c) {
+    u64 from = at;
     at = from + (c == '-');
     if (!(unit() == '0' ? ++at : digits()) || (unit() == '.' && (at++, !digits())) || ((unit() | 32) == 'e' && (at++, at += unit() == '+' || unit() == '-', !digits()))) return HOLE;
     Sequence piece { {}, at - from, P_R(DATA(source) + from * sizeof(Unit)), sizeof(Unit) - 1 };
@@ -364,14 +438,24 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
     if (UNLIKELY(LEN(source) > LONG_SOURCE)) scrub_stack();
     return read_in_frame(source);
   }
-  V array(u32 depth) {
+  // They have just been stored, so a wider read would have to wait.
+  ALWAYS_INLINE static void copy_stored(V* to, V* from, u64 count) { while (count--) UNTYPED(V, to + count) = read_once<V>(from + count); }
+  [[gnu::noinline]] V array(u32 depth) {
     u32 bottom = LEN(stack);
-    if (peek() != ']') do
-      if (part_push(stack, value(depth + 1)) == HOLE) return HOLE;
-    while (eat(','));
+    const Unit* units = (Unit*)DATA(source);
+    if (peek() != ']')
+      for (u64 n = at, end = LEN(source);;) {
+        if (part_push(stack, value_at(units, n, end, depth + 1)) == HOLE) return HOLE;
+        if (n < end && units[n] == ',') n++;
+        else if (at = n; eat(',')) n = at;
+        else break;
+        if (n < end && units[n] <= ' ') at = n, peek(), n = at;
+      }
     if (!eat(']')) return HOLE;
     V out = new_list(LEN(stack) - bottom);
-    copy_bytes(DATA(out), DATA(stack) + 8ul * bottom, 8ul * (LEN(out) = LEN(stack) - bottom));
+    V *from = (V*)DATA(stack) + bottom, *to = (V*)DATA(out);
+    if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) memcpy(to, from, 8 * count);
+    else copy_stored(to, from, count);
     return LEN(stack) = bottom, out;
   }
   // Reads a key, if that leads to another shared shape. One that has come behind this shape before only needs comparing.
@@ -406,30 +490,37 @@ template<typename Unit, B is_utf8 = false> struct JSONReader {
   // The usual object has few keys, which have come in this order before. Its values wait in this frame.
   [[gnu::noinline]] V record(u32 depth) {
     V values[32];
-    const u8* bytes = (u8*)DATA(source);
+    const Unit* units = (Unit*)DATA(source);
     u64 n = at, end = LEN(source), count = 0;
     R shape = REALM->empty_shape;
     // Skips white space.
     auto comes = [&](u8 c) __attribute__((always_inline)) {
-      for (; n < end; n++) if (u8 b = bytes[n]; LIKELY(b > 32) || (b != 32 && b != 10 && b != 13 && b != 9)) return b == c;
+      for (; n < end; n++) if (Unit b = units[n]; LIKELY(b > 32) || (b != 32 && b != 10 && b != 13 && b != 9)) return b == c;
       return false;
     };
-    while (comes('"') && count < std::size(values)) {
-      const u8* key = bytes + n + 1;
-      u32 place = (shape * 0x85ebca6b + (UNTYPED(u32, key) & 0xffffff)) * 0x9e3779b1 >> 21;
-      auto& leap = json_leaps[json_leap_numbers[place]];
-      u64 size = leap.size, head = std::min(size, 16ul);
-      auto differences = [&](u64 k) __attribute__((always_inline)) { return (Chunk)(CHUNK(key + k) != CHUNK(leap.text + k)); };
-      if (LIKELY(leap.from == shape && n + size < end && !hits_of((differences(0) | differences(size - head)) & first_bytes(head)))) shape = leap.to, n += size + 1;
-      else if (R next = (at = n + 1, learn_leap(shape, place))) shape = next, n = at;
-      else break;
-      V v;
-      if (u64 to; comes('"') && (to = plain_end(n + 1)) < end && bytes[to] == '"') v = plain_string(n + 1, to - n - 1), n = to + 1;
-      else if (at = n, v = n < end && bytes[n] == '"' ? (at++, escaped_string()) : value(depth + 1), n = at; v == HOLE) return HOLE;
+    for (u8 number = 0; comes('"') && count < std::size(values);) {
+      const Unit* key = units + n + 1;
+      auto leaps = [&](auto& leap) __attribute__((always_inline)) {
+        u64 size = leap.size, head = std::min(size, 16ul);
+        auto differences = [&](u64 k) __attribute__((always_inline)) { return (Chunk)(saturated(key + k) != CHUNK(leap.text + k)); };
+        if (UNLIKELY(leap.from != shape || n + (sizeof(Unit) == 1 ? size : std::max(size, 8ul)) >= end || hits_of((differences(0) | differences(size - head)) & first_bytes(head)))) return false;
+        return shape = leap.to, n += size + 1, true;
+      };
+      // The keys of a record were mostly learned in a row. That guess need not wait for the text.
+      if (!count || !leaps(json_leaps[++number])) {
+        u32 start = sizeof(Unit) == 1 ? UNTYPED(u32, key) & 0xffffff : key[0] | key[1] << 8 | (u32)key[2] << 16, place = (shape * 0x85ebca6b + start) * 0x9e3779b1 >> 21;
+        if (!leaps(json_leaps[number = json_leap_numbers[place]])) {
+          R next = (at = n + 1, learn_leap(shape, place));
+          if (!next) break;
+          shape = next, n = at;
+        }
+      }
+      V v = (comes('"'), value_at(units, n, end, depth + 1));
+      if (v == HOLE) return HOLE;
       if (values[count++] = v; comes(',') && ++n) continue;
       if (!comes('}')) return HOLE;
       V out = new_object(shape, count, with());
-      return copy_bytes(R_P(BODY(out)->slots), (P)values, 8 * count), at = n + 1, out;
+      return copy_stored((V*)R_P(BODY(out)->slots), values, count), at = n + 1, out;
     }
     for (V v : std::span(values, count)) part_push(stack, v);
     return at = n, object(depth, shape, count == std::size(values));

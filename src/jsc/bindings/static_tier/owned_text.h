@@ -99,7 +99,6 @@ INLINE B takes_more(P s, u64 more) {
 OUTLINE V extend_slowly(V a, V b, V own) {
   u64 left = LEN(a), length = left + LEN(b), wide = IS_WIDE(a) | IS_WIDE(b);
   P out = V_P(a);
-  if (a == UNTYPED(V, own) && LEN(b) <= MAX_COPIED && a != b && grows_own_wide(out, LEN(b))) return copy_wide(DATA(out) + 2 * left, V_P(b)), a;
   if (a != UNTYPED(V, own) || wide != IS_WIDE(a) || !takes_more(out, LEN(b))) {
     if (a != UNTYPED(V, own) || length > MAX_COPIED) return UNTYPED(V, own) = add_texts(a, b);
     str_copy(out = str_new(2 * length + 32, wide), 0, V_P(a));
@@ -107,9 +106,40 @@ OUTLINE V extend_slowly(V a, V b, V own) {
   return LEN(out) = length, EXTRA(out) &= 7, str_copy(out, left, V_P(b)), UNTYPED(V, own) = P_V(out);
 }
 COUNTED(extend_other, V a, V b, V) { return operate_counted<ADD>(a, b); }
-static V part_extend_text(V a, V b, V own) {
+static V part_extend_text(V a, V b, V own);
+OUTLINE V extend_by_number(V a, V b, V own) { TAIL part_extend_text(a, numeral(b), own); }
+OUTLINE V extend_rarely(V a, V b, V own) {
+  if (is_text(a) && V_is_number(b)) TAIL extend_by_number(a, b, own);
   if (UNLIKELY(!is_text(a) || !is_text(b) || LEN(a) + LEN(b) >= MAX_LENGTH)) TAIL counted<extend_other_counted>(a, b, own);
-  if (!LEN(a) || !LEN(b)) return P_V(unowned(V_P(LEN(a) ? a : b)));
-  if (a != UNTYPED(V, own) || IS_WIDE(a) | IS_WIDE(b) || LEN(b) > MAX_COPIED || !takes_more(V_P(a), LEN(b))) TAIL extend_slowly(a, b, own);
-  return copy_chunks(DATA(a) + LEN(a), DATA(b), LEN(b)), LEN(a) += LEN(b), EXTRA(a) &= 7, a;
+  u64 left = LEN(a);
+  if (!left || !LEN(b)) return P_V(unowned(V_P(left ? a : b)));
+  if (a == UNTYPED(V, own) && LEN(b) <= MAX_COPIED && a != b && grows_own_wide(V_P(a), LEN(b))) return copy_wide(DATA(a) + 2 * left, V_P(b)), a;
+  TAIL extend_slowly(a, b, own);
 }
+INLINE B is_own_text(V a, V own) { return a == UNTYPED(V, own) && a != HOLE; }
+static V part_extend_text(V a, V b, V own) {
+  if (UNLIKELY(!is_own_text(a, own) || !is_text(b))) TAIL extend_rarely(a, b, own);
+  u64 left = LEN(a), more = LEN(b);
+  if (!more) return a;
+  if (UNLIKELY(IS_WIDE(a) || IS_WIDE(b) || more > MAX_COPIED || !takes_more(V_P(a), more))) TAIL extend_rarely(a, b, own);
+  return LEN(a) = left + more, EXTRA(a) &= 7, copy_chunks(DATA(a) + left, DATA(b), more), a;
+}
+template<typename... Values> OUTLINE V extend_wide_by_all(V a, Values... texts) {
+  u64 left = LEN(a), more = ((u64)LEN(texts) + ...);
+  if (more > MAX_COPIED / 2 || !grows_own_wide(V_P(a), more)) return false;
+  P parts[] = { V_P(texts)... };
+  return copy_wide_parts(DATA(a) + 2 * left, parts, std::end(parts)), true;
+}
+// For "s += x + y". If it is quick to do, this appends the operands, so that their sum is not needed. Returns whether it has.
+template<typename... Values> static V extend_by_all(V a, V own, Values... texts) {
+  if (!is_own_text(a, own) || !((is_text(texts) && texts != a) && ...)) return false;
+  if (UNLIKELY((EXTRA(a) | ... | EXTRA(texts)) & WIDE)) return extend_wide_by_all(a, texts...);
+  u64 left = LEN(a), more = ((u64)LEN(texts) + ...);
+  if (more > MAX_COPIED || !takes_more(V_P(a), more)) return false;
+  LEN(a) = left + more, EXTRA(a) &= 7;
+  P to = DATA(a) + left;
+  return (copy_chunks(std::exchange(to, to + LEN(texts)), DATA(texts), LEN(texts)), ...), true;
+}
+constexpr auto part_extend_by2 = extend_by_all<V, V>;
+constexpr auto part_extend_by3 = extend_by_all<V, V, V>;
+constexpr auto part_extend_by4 = extend_by_all<V, V, V, V>;

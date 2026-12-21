@@ -15,6 +15,8 @@ export interface Appends {
   sites: Map<RegInstr, Reg>;
   /** In front of each of these, the strings of those variables stop being theirs alone. */
   shares: Map<RegInstr, Reg[]>;
+  /** The sums that are only made for the append that follows, with that. */
+  operands: Map<RegInstr, RegInstr>;
 }
 
 export function findAppends(flow: Flow, matters: (b: Block) => boolean): Appends | undefined {
@@ -65,9 +67,14 @@ export function findAppends(flow: Flow, matters: (b: Block) => boolean): Appends
   const shares = new Map<RegInstr, Reg[]>();
   for (const r of new Set(sites.values()))
     for (const i of flow.usersOf(r)) if (!onlyLooks(i, r, r) && !isBorrow(i, r)) shares.getOrInsert(i, []).push(r);
+  const operands = new Map<RegInstr, RegInstr>();
   for (const [i, r] of sites) {
     const [b, n] = places.get(i)!;
+    const sum = b.instrs[n - 1];
+    const isSum = sum?.op === "concat" || (sum?.op === "binary" && sum.x === "+" && flow.types[sum.dst] === STRING);
+    if (isSum && sum.dst === i.args[1] && sum.dst !== i.args[0] && flow.sets[sum.dst] === 1)
+      if (flow.usersOf(sum.dst).length === 1 && !flow.constants[sum.dst]) operands.set(sum, i);
     if (flow.usersOf(i.dst).length > 1) shares.getOrInsert(b.instrs[n + 1], []).push(r);
   }
-  return sites.size ? { sites, shares } : undefined;
+  return sites.size ? { sites, shares, operands } : undefined;
 }

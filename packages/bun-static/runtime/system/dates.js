@@ -7,8 +7,12 @@ const ERA = 146097 * DAY;
 let zone;
 /** Undefined if the engine has to be asked. */
 function hostZone() {
-  zone ??= $sys.icuHostZone() ?? "";
-  if (!$prelude.hasOtherZone()) return /^(UTC$|[A-Z]\w+\/)/.test(zone) ? zone : undefined;
+  if (zone === undefined) {
+    const name = $sys.icuHostZone() ?? "";
+    zone = /^(UTC$|[A-Z]\w+\/)/.test(name) ? name : "";
+    if (zone) $prelude.namesZone();
+  }
+  if (zone && !$prelude.hasOtherZone()) return zone;
 }
 const offsetAt = (time, isLocal) => (Math.abs(time) < 9e15 ? $sys.icuZoneAt(hostZone(), time, isLocal) : NaN);
 const clipped = time => (Math.abs(time) <= 8.64e15 ? time + 0 : NaN);

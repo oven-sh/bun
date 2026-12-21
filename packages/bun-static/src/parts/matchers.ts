@@ -56,13 +56,19 @@ export function marksOfMatchers(patterns: Map<Int32Array, string>) {
 
 type LinkKind = Exclude<keyof Tables, "lengthOfCode"> | "lane";
 /** For the busy ones of these, and then the shortest. Its text has links to their tables, so this need not wait for the image. */
-export function lowerMatchers(codes: Int32Array[], records: boolean, areBusy: boolean[], sharesSets: boolean) {
+export function lowerMatchers(
+  codes: Int32Array[],
+  records: boolean,
+  areBusy: boolean[],
+  sharesSets: boolean,
+  isProfiled: boolean,
+) {
   const [links, positions] = [[] as [LinkKind, any][], new Map(codes.map((code, n) => [code, n]))];
   const link = (kind: LinkKind) => (value: any) => spellingOf(links.push([kind, positions.get(value) ?? value]) - 1);
   const tables = { array: link("array"), bytes: link("bytes"), dataOf: link("dataOf") } as Tables;
   if (sharesSets) tables.lengthOfCode = code => withSharedSets(code, () => 0).length;
   const busy = new Set(codes.filter((_, n) => areBusy[n]));
-  const patterns = new Patterns(tables, codes, (compiler ??= loadCompiler()).runOf, MAX_INSTRUCTIONS, busy);
+  const patterns = new Patterns(tables, codes, (compiler ??= loadCompiler()).runOf, MAX_INSTRUCTIONS, busy, isProfiled);
   const [marks, roots] = [marksOfMatchers(patterns.names), [...patterns.names.values()]];
   const prologue = records ? marking(name => marks.get(name) ?? 0, link("lane")) : undefined;
   const { text, names, order } = linearize(patterns.procedures, roots, new Set(), 0, 150, { prologue });

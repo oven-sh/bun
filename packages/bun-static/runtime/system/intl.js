@@ -340,11 +340,14 @@ $provideLazily("Intl.DateTimeFormat", () =>
   intlClass("DateTimeFormat", prepareDates, {
     format: (state, date) => formatDate(state, date),
     formatToParts(state, date) {
-      const [text, ...fields] = formatDate(state, date, true) ?? [];
-      if (text === undefined) return;
+      // The text is in front of them.
+      const fields = formatDate(state, date, true);
+      if (!fields) return;
+      const text = fields[0];
       const parts = [];
-      for (let n = 0, at = 0; ; at = fields[n + 2], n += 3) {
-        const [type, from] = [PARTS[fields[n]], fields[n + 1] ?? text.length];
+      for (let n = 1, at = 0; ; at = fields[n + 2], n += 3) {
+        const type = n < fields.length && PARTS[fields[n]];
+        const from = n < fields.length ? fields[n + 1] : text.length;
         if (from > at) parts.push({ type: "literal", value: text.slice(at, from) });
         if (!type) return n < fields.length ? undefined : parts;
         parts.push({ type, value: text.slice(from, fields[n + 2]) });
@@ -530,6 +533,7 @@ module.exports = {
   newSegmenter,
   canonicalLocale,
   intlClass,
+  isEnglish,
   localeFor,
   numberingSystemOf,
   optionsFrom,

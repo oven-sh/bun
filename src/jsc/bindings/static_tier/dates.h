@@ -16,9 +16,10 @@ INLINE V set_time(V date, f64 time) { return set_field(date, 0, f64_V(time)), f6
 static B has_set_zone;
 static void dyn_sets_zone(void) { has_set_zone = true; }
 static f64 sys_zone_offset_anywhen(f64 time, B is_local);
+INLINE B is_in_first_zone(void) { return !has_set_zone && !is_prebuilding && !(the_bridge && host_has_other_zone()); }
 // As zoneOffset of host.js: in milliseconds, or NaN.
 OUTLINE f64 usual_offset(f64 time) {
-  if (!is_usual_time(time) || has_set_zone || is_prebuilding || (the_bridge && host_has_other_zone())) return NAN;
+  if (!is_usual_time(time) || !is_in_first_zone()) return NAN;
   f64 offset = sys_zone_offset(time);
   return offset == offset ? offset : sys_zone_offset_anywhen(time, false);
 }
@@ -71,10 +72,30 @@ OUTLINE f64 changed_time(f64 shown, u32 field, B is_local, V a, V b, V c, V d) {
   for (u32 n = 0; n < state.call; n++) if (!fields.take(field + n, args[n])) return NAN;
   return fields.time(is_local);
 }
+// Where a second local field is read, the others mostly follow.
+PROCESS_VARIABLES
+static struct { V time, read_once; f64 shown; i32 fields[DATE_WEEKDAY + 1]; } latest_date;
+KEPT_VARIABLES
+OUTLINE V note_date_fields(DateField wanted) {
+#pragma unroll
+  for (u32 n = 0; n <= DATE_WEEKDAY; n++) latest_date.fields[n] = date_field(latest_date.shown, n);
+  return latest_date.time = latest_date.read_once, i64_V(latest_date.fields[wanted]);
+}
+template<DateField field> OUTLINE V get_first_field(SIX) {
+  NEED(begins_like(self, shapes.date));
+  V time = FIELD(self, 0);
+  if (time == latest_date.read_once && is_in_first_zone()) return time == latest_date.time ? i64_V(latest_date.fields[field]) : note_date_fields(field);
+  f64 shown = shown_time<true>(self);
+  NEED(is_usual_time(shown));
+  return latest_date.read_once = time, i64_V(date_field(latest_date.shown = shown, field));
+}
 template<DateField field, B is_local> static V get_date_field(SIX) {
-  f64 time = shown_time<is_local>(self);
-  NEED(is_usual_time(time));
-  return i64_V(date_field(time, field));
+  if constexpr (is_local) {
+    if (!begins_like(self, shapes.date) || FIELD(self, 0) != latest_date.time || has_set_zone || the_bridge) TAIL get_first_field<field>(f, self, a, b, c, d);
+    return i64_V(latest_date.fields[field]);
+  }
+  NEED(is_usual_time(time_of(self)));
+  return i64_V(date_field(time_of(self), field));
 }
 template<DateField field, B is_local> static V set_date_field(SIX) {
   f64 time = changed_time(shown_time<is_local>(self), field, is_local, a, b, c, d);
@@ -131,8 +152,11 @@ OUTLINE V time_or_same(V v) {
   return is_plain ? +FIELD(v, 0) : v;
 }
 INLINE B has_short_year(f64 time) { return time >= 0 && time < 25e13; }
-SHORTCUT(iso_text) { NEED(has_short_year(time_of(self))); return P_V(date_text(V_f64(FIELD(self, 0)))); }
+INLINE B has_unsigned_year(f64 time) { return time > -62e12 && time < 25e13; }
+SHORTCUT(iso_text) { NEED(has_unsigned_year(time_of(self))); return P_V(date_text(V_f64(FIELD(self, 0)))); }
+INLINE B has_plain_iso_text(V v) { return has_unsigned_year(time_of(v)) && time_or_same(v) != v && look(v, parts.iso_text_key) == parts.iso_text; }
+INLINE B has_plain_json(V date) { return look(date, parts.to_json_key) == parts.date_json && has_plain_iso_text(date); }
 SHORTCUT(date_json) {
-  NEED(has_short_year(time_of(self)) && time_or_same(self) != self && look(self, parts.iso_text_key) == parts.iso_text);
+  NEED(has_plain_iso_text(self));
   return P_V(date_text(V_f64(FIELD(self, 0))));
 }

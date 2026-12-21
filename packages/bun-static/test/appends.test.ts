@@ -15,7 +15,7 @@ const FORMS: Record<string, [plain: string, nested: string]> = {
     "(flip() ? E : E) ¦ E + E ¦ short(V += E) ¦ (V += E, E) ¦ short(V, V += E) ¦ (V = E) ¦ fail() ¦ PAUSE ¦ short(V + (V += E))",
   ],
   S: [
-    "V += E; ¦ V += E; ¦ V += E; V += E; ¦ V = V + E; ¦ kept.push(V.length);",
+    "V += E; ¦ V += E; ¦ V += E; V += E; ¦ V = V + E; ¦ V += E + '.'; ¦ V += `<${E}>`; ¦ kept.push(V.length);",
     "S S ¦ S S S ¦ if (flip()) { S } else { S } ¦ for (let n = 0; n < 4; n++) { S S } ¦ try { S S } catch { S } ¦ try { S } finally { S } ¦ " +
       "{ const old = V; S S kept.push(old); } ¦ { const old = V; S S kept.push(old.length, old === V); } ¦ V = V; ¦ V = V + E; ¦ kept.push(V); ¦ " +
       "{ let old = V; try { S old = V; S fail(); } catch { kept.push(old.length); } } ¦ kept.push(V += E); ¦ keys.add(V); ¦ " +

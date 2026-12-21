@@ -12,13 +12,28 @@ static WTF::BumpPointerAllocator* yarr_allocator;
 // They are compiled again when they are next used.
 static void forget_yarr(void) { memset(yarr_entries, 0, yarr_room * sizeof *yarr_entries), yarr_allocator = nullptr; }
 
-// Yarr checks the thread's own stack, and reads a few options.
-template<typename Run> INLINE void in_yarr(Run run) {
+// Yarr reads a few options.
+INLINE void with_yarr_options(auto run) {
   auto& options = g_jscConfig.options;
   B is_early = !options.isFinalized;
   if (is_early) options.allowUnfinalizedAccess = options.useRegExpAlternationFactoring = true, options.maxRegExpStackSize = 192 * MB;
-  Natives::onThreadStack(run);
+  run();
   if (is_early) options.allowUnfinalizedAccess = false;
+}
+// It also checks the thread's own stack.
+INLINE void in_yarr(auto run) { with_yarr_options([&] { Natives::onThreadStack(run); }); }
+// Whether a valid source has a class, but none that needs the flag "v". With that flag, Yarr goes through each code point of a class.
+static B has_only_plain_classes(StringView source) {
+  B has_class = false, is_inside = false;
+  for (u32 at = 0; at + 1 < source.length(); at += 1 + (source[at] == '\\')) {
+    char16_t c = source[at], next = source[at + 1];
+    if (is_inside && (c == '[' || (c == '\\' && next == 'q') || (c == next && (c == '-' || c == '&')))) return false;
+    // A modifier may ignore case, which the two flags do differently.
+    if (c == '(' && next == '?' && at + 2 < source.length() && isASCIIAlpha(source[at + 2])) return false;
+    if (c == '[' || c == ']') has_class = true, is_inside = c == '[';
+  }
+  // The name of each property of strings has that.
+  return has_class && !source.contains("_Emoji"_s) && !source.contains("_Sequence"_s);
 }
 static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky) {
   using namespace JSC::Yarr;
@@ -36,6 +51,8 @@ static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky) {
   auto error = JSC::Yarr::ErrorCode::NoError;
   flags.set(Flags::Sticky, sticky);
   String source = StringImpl::create8BitIfPossible(std::span((const char16_t*)(p + 1), p->length));
+  if (flags.contains(Flags::UnicodeSets) && !flags.contains(Flags::IgnoreCase) && has_only_plain_classes(source) && !hasError(checkSyntax(source, "u"_s)))
+    flags = (flags - Flags::UnicodeSets) | Flags::Unicode;
   YarrPattern pattern(source, flags, error, ExecutionMode::IncludeSubpatterns, PatternAnalysis::Performed);
   if (hasError(error) || pattern.offsetsSize() > RE_REGISTERS) return 0;
   p->groups = pattern.m_numSubpatterns + 1;
@@ -109,9 +126,8 @@ static B re_compile(P code, P source, P flags) {
   B compiles;
   return in_yarr([&] { compiles = yarr_form(p, parsed->contains(JSC::Yarr::Flags::Sticky)); }), compiles;
 }
-INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky) {
+OUTLINE i32 yarr_interpret(YarrProgram* p, P s, i64 from, B sticky) {
   i32 at = -1;
-  if ((from = i64_max(from, 0)) > LEN(s)) return -1;
   in_yarr([&] {
     auto* form = yarr_form(p, sticky);
     auto splits_pair = [&](i64 n) { return form->eitherUnicode() && n > 0 && n < LEN(s) && U16_IS_LEAD(str_code(s, n - 1)) && U16_IS_TRAIL(str_code(s, n)); };
@@ -119,7 +135,31 @@ INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky) {
     do at = JSC::Yarr::interpret(form, view_of(s), from + splits_pair(from), (u32*)state.re_registers);
     while (splits_pair(from = at));
   });
+  return at;
+}
+// Nearly every pattern has a flat program. That does not recurse, so it runs on any stack.
+INLINE i32 yarr_match(YarrProgram* p, P s, i64 from, B sticky) {
+  using enum JSC::Yarr::JSRegExpResult;
+  YarrEntry& entry = yarr_entries[p->serial & (yarr_room - 1)];
+  auto* flat = entry.serial == p->serial && entry.forms[sticky] ? entry.forms[sticky]->m_flatProgram.get() : nullptr;
+  auto may_split_pair = [&](u32 n) __attribute__((always_inline)) { return IS_WIDE(s) && flat->isInUnicodeMode && n < LEN(s) && U16_IS_TRAIL(((u16*)DATA(s))[n]); };
+  if (UNLIKELY(!flat || may_split_pair(from))) return yarr_interpret(p, s, from, sticky);
+  if (!IS_WIDE(s) && flat->firstUnits.isKnown && from < LEN(s) && !flat->firstUnits.contains((Latin1Character)(u8)DATA(s)[from])) return -1;
+  u32* found = (u32*)state.re_registers;
+  auto result = NoMatch;
+  auto match = [&] __attribute__((always_inline)) {
+    result = IS_WIDE(s) ? matchFlatProgram(*flat, view_of(s), from, found) : matchFlatProgram(*flat, std::span((const Latin1Character*)DATA(s), LEN(s)), from, found);
+    if (UNLIKELY(result == JITCodeFailure)) result = matchFlatProgramBehindSurrogate(*flat, view_of(s), from, found);
+  };
+  // Compiling has set the options.
+  ASSERT_ENABLED ? with_yarr_options(match) : match();
+  return result == NoMatch ? -1 : LIKELY(result == Match && !may_split_pair(*found)) ? *found : yarr_interpret(p, s, from, sticky);
+}
+// The text is flat.
+INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky) {
+  i32 at = (from = i64_max(from, 0)) > LEN(s) ? -1 : yarr_match(p, s, from, sticky);
   if (at < 0) return -1;
+#pragma clang loop unroll(disable) vectorize(disable)
   for (u32 n = 2; n < 2 * p->groups; n += 2)
     if (i32* range = state.re_registers + n; range[0] < 0 || range[1] < range[0]) range[0] = range[1] = -1;
   return at;

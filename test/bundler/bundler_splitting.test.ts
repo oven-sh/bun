@@ -1931,6 +1931,67 @@ describe("bundler", () => {
     });
   }
 
+  // A wait for a "__reExport()" that gives the reader nothing would leave no safe order.
+  for (const [name, { e1, e2, ...files }] of Object.entries<Record<string, string>>({
+    // Nobody reads the z that barrel.js copies from m0.js.
+    "UnreadCopy": {
+      "/e1.js": `import { v2 } from "./barrel.js"; console.log("e1", v2);`,
+      "/e2.js": `import { v0 } from "./m0.js"; console.log("e2", v0);`,
+      "/barrel.js": `export * from "./m2.js"; export * from "./m0.js"; export * from "./impl.cjs";`,
+      "/m2.js": `import "./m0.js"; export const v2 = 3;`,
+      e1: "e1 3",
+      e2: "e2 201",
+    },
+    // m0.js reads x, and barrel.js copies z from m0.js itself.
+    "CopyFromReader": {
+      "/e1.js": `import { v0 } from "./m0.js"; console.log("e1", v0);`,
+      "/e2.js": `import { z } from "./barrel.js"; console.log("e2", z);`,
+      "/barrel.js": `export * from "./impl.cjs"; export * from "./m0.js"; globalThis.loaded = 1;`,
+      e1: "e1 201",
+      e2: "e2 1",
+    },
+  })) {
+    itBundled("splitting/SharedChunkOwnerRunTimeExportStar" + name, {
+      files: {
+        "/m0.js": `import { x } from "./barrel.js"; export const v0 = 1 + x; export * from "./impl2.cjs";`,
+        "/impl.cjs": `module.exports = { x: 200 };`,
+        "/impl2.cjs": `module.exports = { z: 1 };`,
+        ...files,
+      },
+      entryPoints: ["/e1.js", "/e2.js"],
+      splitting: true,
+      outdir: "/out",
+      format: "esm",
+      run: [
+        { file: "/out/e1.js", stdout: e1 },
+        { file: "/out/e2.js", stdout: e2 },
+      ],
+    });
+  }
+
+  // outer.js copies the name that barrel.js stores, so the order of e1.js is right: m2.js, barrel.js, outer.js.
+  itBundled("splitting/SharedChunkOwnerExportStarOfNameStoredOnExports", {
+    files: {
+      "/e1.js": /* js */ `
+        import * as ns from "./outer.js";
+        const captured = ns;
+        console.log("e1", Object.keys(captured).sort().join(), captured.getLate());
+      `,
+      "/e2.js": `import { getLate } from "./barrel.js"; console.log("e2", getLate());`,
+      "/outer.js": `export * from "./barrel.js";`,
+      "/barrel.js": `export * from "./m2.js"; if (globalThis) exports.late = 9;`,
+      "/m2.js": `import { late } from "./outer.js"; export const getLate = () => late;`,
+    },
+    entryPoints: ["/e1.js", "/e2.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/e1.js", stdout: "e1 getLate,late 9" },
+      { file: "/out/e2.js", stdout: "e2 9" },
+    ],
+  });
+
   // Only the order of e2.js serves the read of yv in x.js. No order serves all that could be a read of the barrel: r.js
   // names x, and the second barrel stores a name, too.
   for (const [name, files] of Object.entries<Record<string, string>>({

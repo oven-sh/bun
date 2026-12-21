@@ -11,6 +11,7 @@ use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
+use crate::bundled_ast::Flags as AstFlags;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -657,7 +658,7 @@ struct LoadTimeReads {
     /// Per file: the id of its part 0. The id of a part is that plus its index.
     first_part_id: Vec<u32>,
     /// From this id on, each stands for a `DependencyTarget::Symbol`, a hoisted part that names its declarations, or for
-    /// the `DependencyTarget::RunTimeNames` of a file, one that names each part of the file that gives such names.
+    /// the names that the `__reExport()` of a part gives.
     first_symbol_id: u32,
     file_of_part: Vec<IndexInt>,
     /// `Hoisted` also for a part that does not run where it prints.
@@ -665,8 +666,21 @@ struct LoadTimeReads {
     /// `dependents[dependents_start[id]..dependents_start[id + 1]]`: the parts that name a binding of part `id`.
     dependents_start: Vec<u32>,
     dependents: Vec<u32>,
-    /// The ids that stand for a `DependencyTarget::RunTimeNames`.
+    /// The ids that stand for the names of a `__reExport()`.
     run_time_names: FxHashSet<u32>,
+}
+
+/// A part with a `__reExport()`, and the file that it copies names from.
+struct RunTimeExportStar {
+    id: u32,
+    target: Index,
+}
+
+/// Part `id` of `file` reads run-time names of the file `of`.
+struct RunTimeNamesRead {
+    of: IndexInt,
+    file: IndexInt,
+    id: u32,
 }
 
 struct ReadsScratch {
@@ -703,17 +717,13 @@ impl LoadTimeReads {
         let mut effects = vec![LoadEffect::Hoisted; file_of_part.len()];
         // An id, and one of its dependents.
         let mut edges: Vec<(u32, u32)> = Vec::new();
-        // For a `DependencyTarget` that gets an id of its own.
-        let mut id_of_target: FxHashMap<(IndexInt, DependencyTarget), u32> = FxHashMap::default();
-        let mut run_time_names: FxHashSet<u32> = FxHashSet::default();
+        let mut id_of_symbol: FxHashMap<(IndexInt, u32), u32> = FxHashMap::default();
+        // The run-time `export *` statements of each file, and the parts that import run-time names.
+        let mut stars_of_file: FxHashMap<IndexInt, Vec<RunTimeExportStar>> = FxHashMap::default();
+        let mut name_reads: Vec<RunTimeNamesRead> = Vec::new();
+        let ast_flags = c.graph.ast.items_flags();
         let exports_kind = c.graph.ast.items_exports_kind();
         let mut seen = FxHashSet::default();
-        let mut id_of = |other: IndexInt, target: DependencyTarget| {
-            *id_of_target.entry((other, target)).or_insert_with(|| {
-                file_of_part.push(other);
-                file_of_part.len() as u32 - 1
-            })
-        };
         for source_index in c.graph.reachable_files.iter() {
             let file = source_index.get() as usize;
             if !c.graph.files_live.is_set(file) || css[file].is_some() {
@@ -734,21 +744,17 @@ impl LoadTimeReads {
                 // Without the namespace object, `__reExport()` is left out.
                 if flags[file].wrap == Wrap::None
                     && exports_kind[file].is_esm_with_dynamic_fallback()
+                    && !ast_flags[file].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
                     && c.graph.parts_live[file].is_set(NAMESPACE_EXPORT_PART_INDEX as usize)
                 {
                     for star in run_time_export_stars_of(c, file, part) {
                         effects[id as usize] = LoadEffect::Evaluates;
-                        let names = id_of(file as IndexInt, DependencyTarget::RunTimeNames);
-                        run_time_names.insert(names);
-                        edges.push((id, names));
-                        edges.push((names, first_part_id[file] + NAMESPACE_EXPORT_PART_INDEX));
-                        // "__reExport(exports_this, exports_other)" copies the names that `exports_other` has by then.
-                        let other = star.source_index;
-                        if other.is_valid()
-                            && exports_kind[other.get() as usize].is_esm_with_dynamic_fallback()
-                        {
-                            edges.push((id_of(other.get(), DependencyTarget::RunTimeNames), id));
-                        }
+                        stars_of_file.entry(file as IndexInt).or_default().push(
+                            RunTimeExportStar {
+                                id,
+                                target: star.source_index,
+                            },
+                        );
                     }
                 }
                 // `__reExport()` copies getters, which reads no binding.
@@ -775,17 +781,82 @@ impl LoadTimeReads {
                             records[record as usize].source_index.get() == other
                         };
                         if part.stmts.slice().iter().any(is_import) {
-                            edges.push((id_of(other, dependency.target), id));
+                            name_reads.push(RunTimeNamesRead {
+                                of: other,
+                                file: file as IndexInt,
+                                id,
+                            });
                         }
                         continue;
                     }
-                    if let DependencyTarget::Symbol(_) = dependency.target {
-                        dependent = id_of(other, dependency.target);
+                    if let DependencyTarget::Symbol(symbol) = dependency.target {
+                        dependent = *id_of_symbol.entry((other, symbol)).or_insert_with(|| {
+                            file_of_part.push(other);
+                            file_of_part.len() as u32 - 1
+                        });
                         edges.push((dependent, id));
                     }
                     let parts = c.graph.unseen_parts_of(dependency, &mut seen).iter();
                     let first_id = first_part_id[other as usize];
                     edges.extend(parts.map(|it| (first_id + it, dependent)));
+                }
+            }
+        }
+
+        let mut run_time_names: FxHashSet<u32> = FxHashSet::default();
+        let mut names_of_star: FxHashMap<u32, u32> = FxHashMap::default();
+        for (&file, stars) in &stars_of_file {
+            for star in stars {
+                let names = *names_of_star.entry(star.id).or_insert_with(|| {
+                    file_of_part.push(file);
+                    file_of_part.len() as u32 - 1
+                });
+                run_time_names.insert(names);
+                edges.push((star.id, names));
+                edges.push((
+                    names,
+                    first_part_id[file as usize] + NAMESPACE_EXPORT_PART_INDEX,
+                ));
+            }
+        }
+        // `export *` of `target` can give a name that does not come from `reader` itself.
+        let gives_names_to = |target: Index, reader: IndexInt| {
+            let mut seen: Vec<Index> = vec![target];
+            let mut next = 0;
+            while let Some(&target) = seen.get(next) {
+                next += 1;
+                if target.is_valid() && target.get() == reader {
+                    continue;
+                }
+                let stars = match target.is_valid() {
+                    true => stars_of_file.get(&target.get()),
+                    false => None,
+                };
+                let Some(stars) = stars else {
+                    return true;
+                };
+                for star in stars {
+                    if !seen.contains(&star.target) {
+                        seen.push(star.target);
+                    }
+                }
+            }
+            false
+        };
+        let mut copied: FxHashSet<(u32, IndexInt)> = FxHashSet::default();
+        while let Some(read) = name_reads.pop() {
+            for star in stars_of_file.get(&read.of).into_iter().flatten() {
+                if !gives_names_to(star.target, read.file) {
+                    continue;
+                }
+                edges.push((names_of_star[&star.id], read.id));
+                // "__reExport(exports_this, exports_target)" copies the names that `exports_target` has by then.
+                if star.target.is_valid() && copied.insert((star.id, star.target.get())) {
+                    name_reads.push(RunTimeNamesRead {
+                        of: star.target.get(),
+                        file: read.of,
+                        id: star.id,
+                    });
                 }
             }
         }

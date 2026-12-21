@@ -4,7 +4,7 @@ import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
 import { originalNames } from "../scope";
 import { cutsOf } from "../skim";
-import type { SystemLibrary } from "../system";
+import { withoutGaps, type SystemLibrary } from "../system";
 import { progress } from "../tools";
 import { annotations, checkApplied, checkBranded, fileAt, readAnnotations, useAnnotations } from "./annotations";
 import { CENSUS } from "./census";
@@ -52,6 +52,8 @@ export interface PartOptions {
   explain?: boolean;
   without?: string[];
   keep?: string;
+  /** For build.ts: has all of the system library, and writes what precompiled.ts reads. */
+  precompiles?: boolean;
   /** By bootstrap.ts. */
   prepared?: { cuts?: number[]; forked?: string[]; system: SystemLibrary };
 }
@@ -113,6 +115,7 @@ export class Front {
     const count = Math.min(navigator.hardwareConcurrency, Math.ceil(Math.sqrt((size + 1) / 6e4)));
     this.helpers = Array.from({ length: count }, () => new Helper(source));
     if (count === navigator.hardwareConcurrency) for (const helper of this.helpers.slice(1)) helper.tell("giveWay");
+    if (system?.precompiled) for (const helper of this.helpers) helper.tell("usePrecompiled", system.precompiled);
     this.assistant = new Helper(source);
     this.planner = count > 4 ? new Helper("") : this.helpers[0];
     this.#startPrelude([]);
@@ -144,8 +147,10 @@ export class Front {
     const { source, helpers, system } = this;
     useChunks(chunksOf(source, cuts));
     for (const helper of helpers) helper.ask("useChunks", chunks).catch(() => {});
-    const size = Math.min(PART_SIZE, 2 ** Math.floor(Math.log2(source.length / MIN_PARTS)));
-    const ranges = rangesOf(partEnds(size, system?.source.length ?? 0, at => annotations && fileAt(at).owned));
+    const size = Math.min(PART_SIZE, 2 ** Math.floor(Math.log2((source.length - (system?.padding ?? 0)) / MIN_PARTS)));
+    const [systemEnd, starts] = [system?.source.length ?? 0, system?.starts];
+    const ends = partEnds(size, systemEnd, at => annotations && fileAt(at).owned);
+    const ranges = rangesOf(starts ? [...starts.slice(1), ...ends.filter(end => end > systemEnd)] : ends);
     const results = distribute(
       helpers,
       "scan",
@@ -232,11 +237,12 @@ export class Front {
       outline: { ...rest, variables: new Map(), treatments: new Map() },
       script: this.script,
       names: originalNames,
+      symbolsOfLibrary: this.system?.symbols,
       records: !!options.record,
       sealed: !!options.sealed,
       infersRecords: !!options.withRecords && !options.without?.includes("records"),
       unsealed: unseal([...this.#unsealed]),
-      isSmall: source.length < MAX_SMALL_SOURCE,
+      isSmall: source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE,
       guessesHeat: this.guessesHeat,
       savesProfile: !!options.saveProfile,
       provesAll: this.provesAll,
@@ -385,9 +391,15 @@ export class Front {
   }
 
   #startPrelude(more: string[]) {
-    const [{ source, script, system }, { check, without }] = [this, this.options];
+    const [{ script, system }, { check, without }] = [this, this.options];
+    const source = withoutGaps(this.source, system);
     const words = [...fixed("s"), ...fixed("p").flatMap(wordsOfBuiltin), ...LOWERED_KEYS, ...more];
-    const library = system && { modules: system.modules, members: system.members, end: system.source.length };
+    const library = system && {
+      modules: system.modules,
+      members: system.members,
+      gaps: system.gaps,
+      end: system.source.length - system.padding,
+    };
     this.prelude?.stop();
     const order = { script, check, without, words, system: library };
     this.prelude =

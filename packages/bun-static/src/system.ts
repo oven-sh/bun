@@ -1,9 +1,11 @@
 // The system library of a program in parts: runtime/system, and the modules of src/js that it compiles. See DESIGN.md.
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { deserialize, serialize } from "bun:jsc";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { basename, join } from "node:path";
 import { withImportedConstants, withPlainConstants } from "./constants";
+import { product } from "./dist";
 import { ownFile } from "./home";
 import {
   callForError,
@@ -15,6 +17,9 @@ import {
   SUPPORT,
   TWINS,
 } from "./library";
+import type { PartOptions } from "./parts/front";
+import type { Precompiled } from "./parts/precompiled";
+import { symbolsIn } from "./parts/symbols";
 import { matchesInCode } from "./skim";
 import { applyEdits, type Edit } from "./sloppy";
 import { ProgramText } from "./text";
@@ -28,6 +33,14 @@ export interface SystemLibrary {
   members: string[];
   /** What stack traces call its modules. */
   files: [lastLine: number, name: string, isOwn?: boolean][];
+  /** Where each of its parts starts, and then the program. A file is one part, and has the same position in every program. */
+  starts: number[];
+  precompiled?: Precompiled;
+  /** A comment takes the place of the files that are left out. "padding" is the length of all those. */
+  gaps: [from: number, to: number][];
+  padding: number;
+  /** Of all files, also those that the program lacks. See parts/symbols.ts. */
+  symbols: string[];
 }
 
 /** The library's top-level names start with this. */
@@ -135,24 +148,39 @@ function modulesNamedBy(program: ProgramText) {
   return names;
 }
 
-/** As much of the library as the program may reach, or else all of it. The rest is left to the engine. */
-export function systemLibrary(
-  text?: string,
-  options?: { allowCodeFromDisk?: boolean; without?: string[] },
-): SystemLibrary {
-  const shares = options?.allowCodeFromDisk && !options.without?.includes("sharing");
-  const marks = options?.allowCodeFromDisk ? `\n__readsDisk ${shares ? "__sharesObjects" : ""}` : "";
-  const program = text === undefined ? undefined : new ProgramText(text + marks);
+/** The code of a file, and the files that it needs. */
+type Linked = { code: string; needs: string[] };
+/** All that is the same for each program. */
+interface Catalog {
+  /** For the files that have one, the pattern that a program has to match, or false if no program gets it that way. */
+  spelled: Map<string, string | false>;
+  providers: Map<string, string>;
+  own: Set<string>;
+  allModules: string[];
+  allMembers: string[];
+  top: Linked;
+  files: Pick<Map<string, Linked>, "get">;
+  /** By the argument of "$optional", or by a module, the code that gets it. */
+  requires: Pick<Map<string, string>, "get">;
+}
+const suffix = (id: string) => id.replace(/\W/g, c => (c === "/" ? "__" : "_"));
+const loaderOf = (id: string) => `${SYSTEM_PREFIX}load_${suffix(id)}()`;
+/** One wide character would double the size of the program's text. */
+function narrow(code: string) {
+  const escaped = code.replace(/[^\0-\x7f]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return Buffer.from(escaped, "latin1").toString("latin1");
+}
+
+function catalogOfSources(shares?: boolean): Catalog {
   const names = readdirSync(DIRECTORY).sort();
   const areas: Area[] = names.filter(name => name.endsWith(".build.ts")).map(name => require(join(DIRECTORY, name)));
   const data = Object.assign({}, ...areas.map(area => area.data));
   const own = new Map([["support", transpiler.transformSync(readFileSync(SUPPORT, "utf8"))]]);
-  /** Whether the program matches the pattern, for the files that have one. */
-  const spelled = new Map<string, boolean>();
+  const spelled: Catalog["spelled"] = new Map();
   for (const name of names.filter(name => name.endsWith(".js"))) {
     const [id, code] = [`./${name.slice(0, -3)}`, readFileSync(join(DIRECTORY, name), "utf8")];
     const pattern = /^\/\/ Spelled: (.*)/m.exec(code)?.[1];
-    if (pattern) spelled.set(id, program?.has(new RegExp(pattern)) ?? true);
+    if (pattern) spelled.set(id, pattern);
     own.set(id, transpiler.transformSync(code));
   }
   const tops = [...own.keys()].filter(id => id.endsWith(".top"));
@@ -170,8 +198,7 @@ export function systemLibrary(
   const allMembers = [...providers.keys()].filter(key => /^((node|bun):[^.]+\.)?[\w.@]+$/.test(key));
 
   const needed = new Set<string>();
-  const suffix = (id: string) => id.replace(/\W/g, c => (c === "/" ? "__" : "_"));
-  const load = (id: string) => (needed.add(id), `${SYSTEM_PREFIX}load_${suffix(id)}()`);
+  const load = (id: string) => (needed.add(id), loaderOf(id));
   const provided = (key: string) => `$provided("${key}", ${load(providers.get(key)!)})`;
   function moduleFor(given: string, from?: string) {
     const id = withPrefix(given);
@@ -199,51 +226,174 @@ export function systemLibrary(
       .replace(/(?<![\w$]|(?<!\.\.)\.)\$data\.(\w+)/g, (_, name) => `(${JSON.stringify(data[name])})`);
   }
 
-  const [bodies, named] = [new Map<string, string>(), program && modulesNamedBy(program)];
-  const fileFor = (key: string) => providers.get(key) ?? key;
-  const linkedTop = link("top", top);
-  for (const key of [...allModules.filter(id => named?.has(id) ?? true), ...allMembers, ...spelled.keys()])
-    if (spelled.get(fileFor(key)) ?? true) needed.add(fileFor(key));
-  const codes = new Map<string, string>();
+  const linked = (id: string, code: string) => (needed.clear(), { code: narrow(link(id, code)), needs: [...needed] });
   const patchesOf = (id: string) => areas.flatMap(area => area.patches?.[id] ?? []);
+  const codes = new Map<string, string>();
   const codeOf = (id: string) =>
     codes.getOrInsertComputed(id, () => withPlainConstants(id, own.get(id) ?? fromBun(id, patchesOf(id))));
   const privateCodeOf = (id: string) => (withPrefix(id).includes(":") || providers.has(id) ? undefined : codeOf(id));
-  for (const id of needed) bodies.set(id, link(id, withImportedConstants(codeOf(id), privateCodeOf)));
-  const isIncluded = (key: string) => needed.has(fileFor(key));
+  return {
+    ...{ spelled, providers, own: new Set(own.keys()), allModules, allMembers },
+    top: linked("top", top),
+    files: { get: id => linked(id, withImportedConstants(codeOf(id), privateCodeOf)) },
+    requires: { get: id => link("top", moduleFor(id)) },
+  };
+}
+
+/** The files that the program may reach, or else all of them, in their order. */
+function filesFor({ spelled, providers, allModules, allMembers, top, files }: Catalog, program?: ProgramText) {
+  const named = program && modulesNamedBy(program);
+  const keys = [...allModules.filter(id => named?.has(id) ?? true), ...allMembers, ...spelled.keys()];
+  const [needed, found] = [new Set(top.needs), new Map<string, Linked>()];
+  for (const id of new Set(keys.map(key => providers.get(key) ?? key))) {
+    const pattern = spelled.get(id);
+    if (pattern === undefined || (pattern && (program?.has(new RegExp(pattern)) ?? true))) needed.add(id);
+  }
+  for (const id of needed) for (const other of found.getOrInsert(id, files.get(id)!).needs) needed.add(other);
+  return new Map([...needed].sort().map(id => [id, found.get(id)!]));
+}
+const END_OF_OWN_FILES = `function ${SYSTEM_PREFIX}endOfOwnFiles() {}\n`;
+function textOfFile(id: string, code: string) {
+  const [state, body] = [`${SYSTEM_PREFIX}state_${suffix(id)}`, SYSTEM_BODY + suffix(id)];
+  return `var ${state};
+function ${loaderOf(id)} { if (!${state}) { $prelude.beginSetup(); try { ${body}(${state} = { exports: {} }); } finally { $prelude.endSetup(); } } return ${state}.exports; }
+function ${body}(module) {\n${code}}\n`;
+}
+
+type LibraryOptions = PartOptions & { allowCodeFromDisk?: boolean };
+interface FixedCatalog extends Catalog {
+  /** Where each file is in every program. */
+  positions: Map<string, number>;
+  endOfOwnFiles: number;
+  /** The expressions that depend on the program. Each has become a call of a function outside of the files. */
+  varying: string[];
+  symbols: string[];
+}
+const OPTIONAL = new RegExp(`${SYSTEM_PREFIX}optional\\("([^"]+)"\\)`, "g");
+const VARYING = new RegExp(`${OPTIONAL.source}|\\bimport\\.meta\\.\\w+`, "g");
+/** For such a function, and for all that the library says of a module or a member. */
+const [ROOM_OF_VARYING, ROOM_OF_KEY] = [160, 160];
+
+function fixedCatalog(shares?: boolean): FixedCatalog {
+  const catalog = catalogOfSources(shares);
+  const numbers = new Map<string, number>();
+  const withCalls = ({ code, needs }: Linked) => ({
+    code: replaceInCode(code, VARYING, text => `${SYSTEM_PREFIX}varying${numbers.getOrInsert(text, numbers.size)}()`),
+    needs,
+  });
+  const top = withCalls(catalog.top);
+  const files = new Map(Array.from(filesFor(catalog), ([id, file]) => [id, withCalls(file)]));
+  const [varying, positions] = [[...numbers.keys()], new Map<string, number>()];
+  const keys = catalog.allModules.length + catalog.allMembers.length;
+  let [end, endOfOwnFiles] = [top.code.length + ROOM_OF_VARYING * varying.length + ROOM_OF_KEY * keys, 0];
+  for (const [id, { code }] of files) {
+    if (!endOfOwnFiles && !id.startsWith("./")) end = (endOfOwnFiles = end) + END_OF_OWN_FILES.length;
+    positions.set(id, end);
+    end += textOfFile(id, code).length;
+  }
+  const optionals = Array.from(varying.join().matchAll(OPTIONAL), ([, id]) => id);
+  const requires = new Map([...optionals, ...catalog.allModules].map(id => [id, catalog.requires.get(id)!]));
+  const symbols = [...symbolsIn([top, ...files.values()].map(({ code }) => code).join("\n"))];
+  return { ...catalog, top, files, requires, positions, endOfOwnFiles, varying, symbols };
+}
+export function writeCatalog(directory: string) {
+  writeFileSync(join(directory, "catalog"), serialize(fixedCatalog(), { binaryType: "nodebuffer" }));
+}
+/** These do not change the code of the library. */
+const MAY_BE_WITHOUT = ["inference", "closed", "bootstrap"];
+function canLink({ sealed, record, profile, observe, check, allowCodeFromDisk, without = [] }: LibraryOptions) {
+  const isPlain = !(sealed || record || profile || observe || check || allowCodeFromDisk);
+  return isPlain && without.every(name => MAY_BE_WITHOUT.includes(name));
+}
+/** For all that only searches the text. */
+export const withoutGaps = (source: string, system?: Partial<SystemLibrary>) =>
+  system?.gaps
+    ? applyEdits(
+        source,
+        system.gaps.map(([from, to]): Edit => [from, to, ""]),
+      )
+    : source;
+
+function countLines(text: string) {
+  let count = 0;
+  for (let at = 0; (at = text.indexOf("\n", at) + 1);) count++;
+  return count;
+}
+
+/** As much of the library as the program may reach, or else all of it. The rest is left to the engine. */
+export function systemLibrary(text?: string, options?: LibraryOptions): SystemLibrary {
+  const shares = options?.allowCodeFromDisk && !options.without?.includes("sharing");
+  const marks = options?.allowCodeFromDisk ? `\n__readsDisk ${shares ? "__sharesObjects" : ""}` : "";
+  const program = text === undefined || options?.precompiles ? undefined : new ProgramText(text + marks);
+  const directory = options && !shares && !options.without?.includes("precompiled") && product("library");
+  const catalog: FixedCatalog = directory
+    ? deserialize(readFileSync(join(directory, "catalog")))
+    : fixedCatalog(shares);
+  const [{ providers, allModules, allMembers, requires, top }, needed] = [catalog, filesFor(catalog, program)];
+  const isIncluded = (key: string) => needed.has(providers.get(key) ?? key);
   const [modules, members] = [allModules.filter(isIncluded), allMembers.filter(isIncluded)];
-  const withOptions = (id: string, code: string) =>
-    code.replace(new RegExp(`${SYSTEM_PREFIX}optional\\("([^"]+)"\\)`, "g"), (_, other) => {
-      if (isIncluded(withPrefix(other))) return link(id, `require("${other}")`);
-      if (!program) throw new Error(`${id} asks for ${other}, which the library never has`);
-      return "(void 0)";
-    });
+  function optional(id: string) {
+    if (isIncluded(withPrefix(id))) return `(${requires.get(id)})`;
+    if (!program) throw new Error(`a file asks for ${id}, which the library never has`);
+    return "(void 0)";
+  }
+  const withOptions = (code: string) => code.replace(OPTIONAL, (_, id) => optional(id));
 
   const cases = [
-    ...modules.map(id => `case "${id}": return { value: ${moduleFor(id)} };`),
-    ...members.map(key => `case "${key}": return $descriptorOf("${key}", ${load(providers.get(key)!)});`),
+    ...modules.map(id => `case "${id}": return { value: ${requires.get(id)} };`),
+    ...members.map(
+      key => `case "${key}": return ${SYSTEM_PREFIX}descriptorOf("${key}", ${loaderOf(providers.get(key)!)});`,
+    ),
   ];
-  let source = withOptions("top", linkedTop);
-  source += link("top", `function $supplierOf(key) { switch (key) {\n${cases.join("\n")}\n} }\n`);
+  const functions = catalog.varying.map(
+    (code, n) => `function ${SYSTEM_PREFIX}varying${n}() { return ${withOptions(code)};`,
+  );
+  let head = functions.map(code => code.padEnd(ROOM_OF_VARYING - 2) + "}\n").join("");
+  if (head.length > ROOM_OF_VARYING * functions.length) throw new Error("ROOM_OF_VARYING is too small");
+  head += `function ${SYSTEM_PREFIX}supplierOf(key) { switch (key) {\n${cases.join("\n")}\n} }\n`;
   // The engine keeps the modules that the library names.
   if (program?.has(COMPUTES_MODULES) || program?.has(/\bFunction\((?!"[^"]*"\))|"(node:)?vm"/))
-    source += `/* ${JSON.stringify(allModules.filter(id => !isIncluded(id)))} */\n`;
-  const countLines = (text: string) => text.split("\n").length - 1;
-  const files: SystemLibrary["files"] = [[countLines(source), "internal:system"]];
-  const sorted = [...needed].sort();
-  const lastOwn = sorted.findLast(id => id.startsWith("./"));
-  for (const id of sorted) {
-    const mark = id === lastOwn ? `function ${SYSTEM_PREFIX}endOfOwnFiles() {}` : "";
-    const [state, body] = [`${SYSTEM_PREFIX}state_${suffix(id)}`, SYSTEM_BODY + suffix(id)];
-    const text = `var ${state};
-function ${load(id)} { if (!${state}) { $prelude.beginSetup(); try { ${body}(${state} = { exports: {} }); } finally { $prelude.endSetup(); } } return ${state}.exports; }
-function ${body}(module) {\n${withOptions(id, bodies.get(id)!)}}${mark}\n`;
-    source += text;
-    const name = id.includes(":") ? id : id.replace(/^\.\/|^(?=support)/, "internal/system/").replace("/", ":");
-    files.push([files.at(-1)![0] + countLines(text), name, own.has(id)]);
+    head += `/* ${JSON.stringify(allModules.filter(id => !isIncluded(id)))} */\n`;
+
+  const library: SystemLibrary = {
+    source: "",
+    modules,
+    members,
+    files: [[0, "internal:system"]],
+    starts: [],
+    gaps: [],
+    padding: 0,
+    symbols: catalog.symbols,
+  };
+  const [{ starts }, fixed] = [library, [] as number[]];
+  function skipTo(at: number) {
+    const room = at - library.source.length;
+    if (!room) return;
+    library.gaps.push([at - room, at]);
+    library.padding += room;
+    library.source += `/*${"~".repeat(room - 5)}*/\n`;
+    library.files.at(-1)![0]++;
   }
-  // One wide character would double the size of the program's text.
-  source = source.replace(/[^\0-\x7f]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-  source = Buffer.from(source, "latin1").toString("latin1");
-  return { source: `${source}${SYSTEM_PREFIX}start();\n`, modules, members, files };
+  function add(code: string, isFixed: boolean) {
+    starts.push(library.source.length);
+    if (isFixed) fixed.push(library.source.length);
+    library.source += code;
+    library.files.at(-1)![0] += countLines(code);
+  }
+  add(top.code, true);
+  add(head, false);
+  const firstOther = needed.keys().find(id => !id.startsWith("./"));
+  for (const [id, { code }] of needed) {
+    if (id === firstOther) (skipTo(catalog.endOfOwnFiles), add(END_OF_OWN_FILES, true));
+    const name = id.includes(":") ? id : id.replace(/^\.\/|^(?=support)/, "internal/system/").replace("/", ":");
+    skipTo(catalog.positions.get(id)!);
+    library.files.push([library.files.at(-1)![0], name, catalog.own.has(id)]);
+    add(textOfFile(id, code), true);
+  }
+  // A part starts with a declaration.
+  starts.push(library.source.length);
+  library.source += `var ${SYSTEM_PREFIX}end;\n${SYSTEM_PREFIX}start();\n`;
+  starts.push(library.source.length);
+  if (directory && canLink(options)) library.precompiled = { directory, starts, fixed, writes: !!options.precompiles };
+  return library;
 }

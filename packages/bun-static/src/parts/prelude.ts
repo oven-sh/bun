@@ -31,7 +31,8 @@ export interface Order {
   script: string;
   check?: boolean;
   without?: string[];
-  system?: Pick<SystemLibrary, "modules" | "members"> & { end: number };
+  /** The prelude gets the source without the gaps, and "end" is a position there. */
+  system?: Pick<SystemLibrary, "modules" | "members"> & Partial<Pick<SystemLibrary, "gaps">> & { end: number };
   /** What the program may use as a key, although its text does not show that. */
   words: string[];
 }

@@ -1,0 +1,92 @@
+// The back end takes an address for any other constant. So it is given several, and what then differs in the code is where they are.
+
+import { RUNTIME } from "../runtime";
+
+/** The code of a procedure, and the address that it has for each link. */
+export type Sample = { code: Uint8Array; addresses: Int32Array };
+
+/** How instructions hold 32 bits. The first byte that differs is one of the first four of those. */
+const X64 = {
+  size: 4,
+  alignment: 1,
+  read: (code: DataView, at: number) => code.getInt32(at, true),
+  write: (code: DataView, at: number, value: number) => code.setInt32(at, value, true),
+  /** Whether the assembler may have chosen other instructions for it. It keeps a word that ends in 40 zeros as data. */
+  isSpecial: (value: number, code: DataView, at: number) => !(value & 0xff) && at >= 4 && !code.getInt32(at - 4),
+};
+/** A movz and a movk. */
+const ARM64: typeof X64 = {
+  size: 8,
+  alignment: 4,
+  read: (code, at) => ((code.getInt32(at, true) >> 5) & 0xffff) | ((code.getInt32(at + 4, true) >> 5) << 16),
+  write(code, at, value) {
+    for (const end = at + 8; at < end; at += 4, value >>= 16)
+      code.setInt32(at, (code.getInt32(at, true) & ~(0xffff << 5)) | ((value & 0xffff) << 5), true);
+  },
+  // One half would do, or it is a pattern of bits.
+  isSpecial: value => [0, 0xffff, value >>> 16].includes(value & 0xffff) || !((value + (value & -value)) & value),
+};
+const FIELD = process.arch === "x64" ? X64 : ARM64;
+/** Code has an address, or that of its card. */
+const SHIFTS = [0, Math.log2(RUNTIME.CARD)];
+const [AT, LINK, SHIFT, ADDEND, RELOCATION] = Array(5).keys();
+const viewOf = (code: Uint8Array) => new DataView(code.buffer, code.byteOffset, code.length);
+
+/** They are anywhere in the image, and always the same for a seed. */
+export const madeUpAddresses = (length: number, seed: number) =>
+  Int32Array.from(
+    { length },
+    (_, link) => RUNTIME.IMAGE + 4 * (Bun.hash.xxHash32(`${link}`, seed) % ((RUNTIME.CODE - RUNTIME.IMAGE) / 4)),
+  );
+
+/** Returns false if the back end might not have made that code. */
+export function relocate(code: Uint8Array, relocations: Int32Array, addresses: Int32Array) {
+  const view = viewOf(code);
+  for (let n = 0; n < relocations.length; n += RELOCATION) {
+    const value = (addresses[relocations[n + LINK]] >> relocations[n + SHIFT]) + relocations[n + ADDEND];
+    if (FIELD.isSpecial(value, view, relocations[n + AT])) return false;
+    FIELD.write(view, relocations[n + AT], value);
+  }
+  return true;
+}
+
+/** Whether two links are on one card that the code marks. The back end may then load that constant only once. */
+export function sharesCard(relocations: Int32Array, addresses: Int32Array) {
+  let links: Map<number, number> | undefined;
+  for (let n = 0; n < relocations.length; n += RELOCATION) {
+    const [link, shift] = [relocations[n + LINK], relocations[n + SHIFT]];
+    if (shift && (links ??= new Map()).getOrInsert(addresses[link] >> shift, link) !== link) return true;
+  }
+  return false;
+}
+
+/** Nothing, unless they turn the first sample into each of the others. */
+export function findRelocations(samples: Sample[], links: Uint32Array) {
+  const [{ code }, views] = [samples[0], samples.map(sample => viewOf(sample.code))];
+  if (samples.some(sample => sample.code.length !== code.length)) return;
+  function explain(at: number) {
+    if (at < 0 || at % FIELD.alignment || at + FIELD.size > code.length) return;
+    const values = views.map(view => FIELD.read(view, at));
+    for (const shift of SHIFTS)
+      for (const link of links) {
+        const addend = values[0] - (samples[0].addresses[link] >> shift);
+        let n = 1;
+        while (n < values.length && values[n] - (samples[n].addresses[link] >> shift) === addend) n++;
+        if (n === values.length) return [at, link, shift, addend];
+      }
+  }
+  const found: number[] = [];
+  for (let at = 0; at < code.length; at++) {
+    if (code[at] === samples[1].code[at]) continue;
+    const relocation = explain(at) ?? explain(at - 1) ?? explain(at - 2) ?? explain(at - 3);
+    if (!relocation) return;
+    found.push(...relocation);
+    at = relocation[AT] + FIELD.size - 1;
+  }
+  const relocations = Int32Array.from(found);
+  function follows(sample: Sample) {
+    const copy = Uint8Array.from(code);
+    return relocate(copy, relocations, sample.addresses) && !Buffer.compare(sample.code, copy);
+  }
+  return samples.every(follows) ? relocations : undefined;
+}

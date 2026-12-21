@@ -78,7 +78,9 @@ function ofLibrary([[format, { marks, places, runs }], ...all]: Row[]): Row[] {
 function shareKnown([[format], ...rows]: Row[], stored: Map<string, Record<string, any>>) {
   const matters = (value: any[]) =>
     isCounts(value) ? Math.max(...value[3]) >= OFTEN : isFacts(value) && (value[3] || value[5]);
-  const gistOf = (value: any[] = []) => (isCounts(value) ? value[1].length : `${[value[3], value[5], value[6]]}`);
+  // For a shape, a call has the number of its callee, which changes whenever that moves.
+  const gistOf = (value: any[] = []) =>
+    isCounts(value) ? value[1].length : `${[value[3], (value[4] || !value[3]) && value[5], value[6]]}`;
   let [total, unknown] = [0, 0];
   for (const [slot, values] of rows) {
     const keys = Object.keys(values).filter(key => matters(values[key]));

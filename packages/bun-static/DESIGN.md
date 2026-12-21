@@ -1060,6 +1060,20 @@ A module that the program does not name is left to the engine, and so is a file 
   `new RegExp` of a source that has come before copies a kept pattern (`kept_patterns.h`). The objects of named groups have their shape in advance (`group_names.h`).
 - Such a program starts after Bun has set up the process and parsed its options, not before the initializers. So an option that native code reads holds without the engine. With no options, it starts before Bun reads its payload.
 
+#### The precompiled library
+
+Even the smallest program in parts has 1.4 MB of the library. So `bun run build` compiles all of it once (`precompile.ts`), and a build only links the files that it has (`--without precompiled`).
+It is not used with an option that changes the library's code, such as `--sealed`, `--record`, `--profile`, `--check` or `--allow-code-from-disk` (`canLink` in `system.ts`).
+That only saves time: the library has the same layout and the same code if it is compiled with the program, as it is for `BUN_STATIC_VERIFY` and `BUN_STATIC_AUDIT`.
+
+- **Each file is a part, and has the same position in every program.** Ids, claims and spans are positions, so none of them has to be rewritten. A comment fills the place of a file that is left out.
+- **Nothing in a file depends on the program.** `$optional` and `import.meta` become calls of functions in front of the files, which are compiled each time. Predictions are not used in it.
+  The code has a second variant for programs with time limits. The two builds must agree on all else, which finds most new dependencies on the program.
+- **A helper reads the result of a step instead of taking it** (`parts/precompiled.ts`): the scan, the lowered functions, their summaries, and the machine code of each batch.
+  The linker does not know of that. It is asked for the same links in the same order.
+- **The back end knows nothing of relocations** (`parts/relocations.ts`). Each batch is translated with four sets of addresses, and what differs must be explained by a link and an offset.
+- **A function is compiled for the program after all** if it has no such explanation, if the emitter looked at a file that the program lacks, or if the back end might treat its addresses specially: one is missing, two are equal, or one has a shorter encoding.
+
 #### Cryptography
 
 The library checks the shapes of the arguments, and leaves any that Bun would convert or refuse to the engine. Whether a key, a signature or a tag is valid is decided by Bun's own code:

@@ -20,7 +20,7 @@ import {
   type Fn,
   type Node,
 } from "../scope";
-import { OWN_BODY, SYSTEM_BODY, SYSTEM_PREFIX } from "../system";
+import { OWN_BODY, SYSTEM_BODY, SYSTEM_PREFIX, withoutGaps } from "../system";
 import { giveWay, textOfError } from "../tools";
 import { annotations, TYPES, useAnnotations } from "./annotations";
 import {
@@ -35,7 +35,7 @@ import {
 } from "./assemble";
 import { audit } from "./audit";
 import { chaotic } from "./chaos";
-import { useChunks } from "./chunks";
+import { shared, useChunks } from "./chunks";
 import { DeclaredLowering, type Sighting } from "./declared";
 import { doubt, DOUBTS } from "./doubts";
 import { checkDrops, UNDECIDED } from "./drops";
@@ -51,11 +51,30 @@ import { checkLoans } from "./loans";
 import { idOf, PartLowering, standInFor, type Part } from "./lower";
 import { compilePattern, lowerMatchers } from "./matchers";
 import { viewsMadeIn, type Views } from "./numbers";
-import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, MAIN, RESUME, TREATMENTS, type SharedOutline } from "./outline";
+import { optimizeAll, type Written } from "./optimize";
+import {
+  FIRST_FUNCTION,
+  FOR_CALLER,
+  INITIALIZER,
+  MAIN,
+  positionOfId,
+  RESUME,
+  TREATMENTS,
+  type SharedOutline,
+} from "./outline";
 import { boxesOf, type Depth } from "./owned";
 import { explainPlans, finishPlans, MIN_RUNS, planOf, startPlans, usePlans, type Hints, type Plans } from "./ownership";
 import { useGuesses, type Guess } from "./packing";
 import { applyFacts, exportPart } from "./phases";
+import {
+  noteConsulted,
+  openBatch,
+  stored,
+  usePrecompiled,
+  watchCallees,
+  type BatchReader,
+  type BatchWriter,
+} from "./precompiled";
 import { forgetPredictions, predict, summarize, usePredictions } from "./predict";
 import { explainPredictions } from "./predict/explain";
 import type { Needs, Order } from "./prelude";
@@ -81,13 +100,14 @@ import {
 } from "./shelf";
 import { linkStock } from "./stock/link";
 import { resolveStores, storesOf } from "./stores";
-import { findSymbols } from "./symbols";
+import { findSymbols, useSymbolsOfLibrary } from "./symbols";
 import { readerOf, type Table } from "./table";
 
 export interface Setup {
   outline: SharedOutline;
   script: string;
   names: Map<string, string>;
+  symbolsOfLibrary?: string[];
   records: boolean;
   sealed: boolean;
   infersRecords: boolean;
@@ -380,6 +400,11 @@ function lower(from: number, to: number) {
   };
 }
 
+function inSharedMemory(part: ReturnType<typeof lower>) {
+  part.exported.code = new Int32Array(shared(part.exported.code).buffer);
+  return { ...part, shelf: shared(part.shelf) };
+}
+
 const guessesHeat = (part: Part) => setup.guessesHeat && !part.isSystem;
 function waitsForPlans(counts?: { peaks?: Uint32Array }) {
   // The plans tell which facts need guards.
@@ -409,6 +434,7 @@ const others = new Map<
   | undefined
 >();
 function consult(id: number) {
+  noteConsulted(id);
   return others.getOrInsertComputed(id, () => {
     const label = labelOf(id);
     return (
@@ -442,13 +468,18 @@ function emit(key: number, order: string, isDraft: boolean) {
   others.clear();
   const result: Lowered = { links: [], groups: [], descriptions: [], names: [], ids: [] };
   const [known, numbers, spellings] = [new Map<string, number>(), new Map<number, number>(), [] as string[]];
-  const needed = new Set<number>();
-  function link(name: string, group: number) {
-    if (isDraft && name[0] === "c") return spellingOf(0);
+  /** By the procedure at hand, each with the first group that needs it. */
+  const needed = new Map<number, number>();
+  function need(name: string, group: number) {
     const n = known.getOrInsert(name, known.size);
     if (n === spellings.length) (spellings.push(spellingOf(n)), result.links.push(name), result.groups.push(UNUSED));
     if (group < result.groups[n]) result.groups[n] = group;
-    needed.add(n);
+    return n;
+  }
+  function link(name: string, group: number) {
+    if (isDraft && name[0] === "c") return spellingOf(0);
+    const n = need(name, group);
+    if (group < needed.getOrInsert(n, UNUSED)) needed.set(n, group);
     return spellings[n];
   }
   const numberOf = (id: number) => (id < FIRST_FUNCTION ? id : numbers.getOrInsert(id, FIRST_FUNCTION + numbers.size));
@@ -468,12 +499,26 @@ function emit(key: number, order: string, isDraft: boolean) {
       .map(depth => [id, depth] as const),
   );
   const forecasts = !profile && !records && !setup.without.includes("predictions");
+  const withStruct = (id: number, d: Description) => {
+    if (forecasts && d.struct) d.struct = forecast.structOf(id) || d.struct;
+    return d;
+  };
+  const { reader, writer } = openBatch(key, setup.hasTimeLimits ? "limited" : "code", result);
+  reader?.ids.forEach(numberOf);
   for (const [id, depth] of queue) {
+    const ready = reader?.take(id, need);
+    for (const { procedure, description } of ready ?? []) {
+      if (!setup.quotes) procedure.spans = undefined;
+      procedures.push(procedure as Emitted);
+      result.descriptions.push(withStruct(id, description));
+      result.names.push(procedure.name);
+    }
+    if (ready) continue;
     // With fast paths, a batch leaves a hundred times as much garbage as text.
     if (performance.now() > collected + TIDY_EVERY) collect();
     const flow = takeFlow(id);
     const [{ fn, part }, { description, name }] = [flow.lowering, labelOf(id)!];
-    if (forecasts && description.struct) description.struct = forecast.structOf(id) || description.struct;
+    withStruct(id, description);
     if (flow.blocks.some(b => b.isRemoved)) description.removed = [...unreachedBlocksOf(id)];
     const refuse = (fault: string) => {
       const [text, log] = [
@@ -496,7 +541,8 @@ function emit(key: number, order: string, isDraft: boolean) {
           collects: setup.collects,
           // A function that the training has not run is not known to be cold. It may be newer.
           profile: isDraft ? WITHOUT_HEAT : training && shelvedCounts(id) ? training : profile,
-          forecast: forecasts && !(training && shelvedCounts(id)) ? forecast : undefined,
+          // The library's code is the same in all programs.
+          forecast: forecasts && !part.isSystem && !(training && shelvedCounts(id)) ? forecast : undefined,
           otherFunction,
           memberOf,
           sourceOf: id => consult(id)?.fn,
@@ -530,8 +576,8 @@ function emit(key: number, order: string, isDraft: boolean) {
       texts.push(emitter.finish());
       procedures.push({
         id,
-        links: Uint32Array.from(needed),
-        size: texts.at(-1)!.length,
+        links: Uint32Array.from(needed.keys()),
+        size: 0,
         name,
         hasTrap: emitter.hasTrap,
         group: facts.group,
@@ -539,7 +585,9 @@ function emit(key: number, order: string, isDraft: boolean) {
         frames: packFrames(frames, numberOf),
         calls: new Uint32Array(calls),
       });
+      emitted.push(procedures.at(-1)!);
       result.names.push(name);
+      writer?.add(id, { ...facts, struct: labelOf(id)!.description.struct }, needed);
     };
     add(flow.blocks[0], depth ? { ...description, id: id + FOR_CALLER[depth], blocks: 0, named: UNUSED } : description);
     if (flow.resume)
@@ -614,6 +662,7 @@ export const REQUESTS = {
       postMessage({ item, value: (REQUESTS as any)[name](...items[item]) });
   },
   useChunks,
+  usePrecompiled,
   useAnnotations,
   candidates(from: number, to: number) {
     const { main, part } = (profile?.clear(), load(from, to));
@@ -626,7 +675,8 @@ export const REQUESTS = {
     return [...candidates];
   },
   /** The JSON of a `Scanned`, or "" if the cuts may be wrong. */
-  scan: (from: number, to: number, impostors: string[]) => JSON.stringify(scan(source, from, to, impostors)) ?? "",
+  scan: (from: number, to: number, impostors: string[]) =>
+    stored("scan", from, () => JSON.stringify(scan(source, from, to, impostors)) ?? ""),
   readProfile: (path: string) => readProfile(path, source),
   readTraining,
   /** "treatments" has in ascending order four times each position, plus an index of TREATMENTS. */
@@ -640,15 +690,17 @@ export const REQUESTS = {
     setup.outline.treatments = { get: treatmentAt, has: position => !!treatmentAt(position) };
     profile = counts && new (chaotic(counts.saved ? SavedProfile : Recording))(counts, source);
     training = trained && new (chaotic(SavedProfile))(trained, source);
+    useSymbolsOfLibrary(given.symbolsOfLibrary);
+    if (training) watchCallees(training);
     if (profile instanceof Recording && given.savesProfile) profile.entries = new Map();
   },
-  lower,
+  lower: (from: number, to: number) => stored("lowered", from, () => lower(from, to), inSharedMemory),
   useCode: (parts: Int32Array[], shelves: Uint32Array[]) => (useParts(parts), useShelves(shelves)),
   gatherMembers,
   useMembers,
   /** Only this thread, and the processes that it starts. */
   giveWay: () => giveWay(0),
-  summarize,
+  summarize: (ids: Int32Array) => stored(`summary${ids[0] % 8}`, positionOfId(ids[0]), () => summarize(ids)),
   predict,
   usePredictions,
   explainPredictions,
@@ -676,9 +728,11 @@ export const REQUESTS = {
     const parts = orders.map(({ key, addresses, keep }) => {
       const part = pending.get(key)!;
       pending.delete(key);
+      part.text = Bun.zstdDecompressSync(part.text);
+      part.writer?.finish(part.procedures, part.text, addresses);
       withAddresses(part.text, addresses);
       if (keep) writeFileSync(keep, part.text);
-      return part;
+      return { ...part, ...part.reader?.link(part.procedures, part.text, addresses) };
     });
     translate(parts, threads).forEach((functions, n) => {
       const { ids, merge } = parts[n];

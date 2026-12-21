@@ -2,7 +2,7 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::regex::ast::Kind as RegexKind;
 use bun_lint::regex::{Mode, Options as RegexOptions, parse_pattern};
-use bun_lint::types::utils::get_constrained_type_at_location;
+use bun_lint::types::utils::{can_be_missing, get_constrained_type_at_location};
 use bun_lint::types::{NameOf, SyntaxKind, TsNode};
 use bun_lint::utils::eslint_utils::get_static_value;
 use bun_lint::utils::ts_utils::is_static_member_access_of_value;
@@ -340,7 +340,8 @@ impl PreferIncludes {
             if call_node.is_chain_root() && !is_oxlint {
                 continue;
             }
-            report.fix(|fixer| {
+            let is_safe = || !call_node.is_in_optional_chain();
+            report.fix_where_safe(is_safe, |fixer| {
                 let mut fixes = vec![
                     fixer.replace(property, "includes"),
                     fixer.remove(Span::new(call_node.span().end, compare_node.span().end)),
@@ -386,7 +387,9 @@ impl PreferIncludes {
         if includes.is_none_or(|it| it.declarations().next().is_none()) {
             return;
         }
-        cx.report(call_node, PREFER_STRING_INCLUDES).fix(|fixer| {
+        // `test(undefined)` searches the text `"undefined"`, and `undefined.includes()` throws.
+        let is_safe = || !can_be_missing(argument);
+        cx.report(call_node, PREFER_STRING_INCLUDES).fix_where_safe(is_safe, |fixer| {
             if is_oxlint {
                 return tsgolint_fix_test_call(fixer, call_node, obj, regex, argument, &text);
             }

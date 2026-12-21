@@ -12248,22 +12248,33 @@ export const f = (object: { inner?: Inner }) => [
         expect(exitCode).toBe(1);
       });
 
-      // oxlint 1.87 with tsgolint 7.1.2000 reports the same chain, and its fix writes the comment twice.
-      test("--fix keeps the cast inside an optional chain", async () => {
-        const text = (value: string) =>
-          `/** @param {{ inner: { name?: { first: string } } }} object */\nexport const f = object => ${value};\n`;
-        const cast = "/** @type {{ name?: { first: string } }} */ (object.inner)";
-        const { files } = await lint(
-          {
-            ...project,
-            ".oxlintrc.json": oxlintrc(["prefer-optional-chain"]),
-            "a.mjs": text(`${cast}.name && ${cast}.name.first`),
-          },
-          ["--type-aware", "--fix"],
-          { reads: ["a.mjs"] },
-        );
-        expect(files["a.mjs"]).toBe(text(`${cast}.name?.first`));
-      });
+      // oxlint 1.87 with tsgolint 7.1.2000 reports the chain with the cast inside, and its fix writes the comment twice.
+      // Like `bun lint`, it doesn't report the chain that starts with the cast. tsgolint 7.0.2003 fixed that one too.
+      test.each(["--fix", "--fix-dangerously"])(
+        "%s keeps the cast inside an optional chain, and leaves a chain that starts with a cast",
+        async flag => {
+          const inside = (value: string) =>
+            `/** @param {{ inner: { name?: { first: string } } }} object */\nexport const f = object => ${value};\n`;
+          const cast = "/** @type {{ name?: { first: string } }} */ (object.inner)";
+          const first = (value: string) =>
+            `/** @param {{ inner?: { name: string } }} object */\nexport const f = object => ${value};\n`;
+          const maybe = "/** @type {{ name: string } | undefined} */ (object.inner)";
+          const { files } = await lint(
+            {
+              ...project,
+              ".oxlintrc.json": oxlintrc(["prefer-optional-chain"]),
+              "a.mjs": inside(`${cast}.name && ${cast}.name.first`),
+              "b.mjs": first(`${maybe} && ${maybe}.name`),
+            },
+            ["--type-aware", flag],
+            { reads: ["a.mjs", "b.mjs"] },
+          );
+          expect(files).toEqual({
+            "a.mjs": inside(`${cast}.name?.first`),
+            "b.mjs": first(`${maybe} && ${maybe}.name`),
+          });
+        },
+      );
 
       test("without a config, an operand has the type that it's cast to", async () => {
         const text = `async function later() {}

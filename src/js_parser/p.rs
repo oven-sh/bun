@@ -212,6 +212,13 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
+    pub(crate) stores_on_exports_in_esm: bool,
+    /// The file uses `exports` other than to access a property, so any code may store names on it.
+    pub(crate) exports_escape: bool,
+    /// A call of `exports.foo()` passes the whole object as `this`.
+    pub(crate) passes_exports_as_this: bool,
+    /// See `Ast::reads_any_own_export`.
+    pub(crate) reads_any_own_export: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
@@ -5298,6 +5305,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             export.assign_count = export.assign_count.saturating_add(1);
         }
         if used_as.is_callee() {
+            self.passes_exports_as_this = true;
             self.symbols[ref_.inner_index() as usize].set_called_as_method(true);
             let call = self
                 .import_symbol_property_uses
@@ -5497,6 +5505,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // do it at compile time using expression substitution here.
                 let exports_ref = self.exports_ref;
                 self.record_usage(exports_ref);
+                self.exports_escape = true;
                 self.deoptimize_common_js_named_exports();
                 return Some(self.new_expr(
                     E::Identifier {
@@ -8344,6 +8353,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             require_ref,
 
             force_cjs_to_esm,
+            stores_on_own_namespace: exports_kind == js_ast::ExportsKind::Esm
+                && uses_exports_ref
+                && self.may_store_on_exports(),
+            reads_any_own_export: self.reads_any_own_export,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
             uses_module_ref,
             uses_exports_ref,
@@ -8640,6 +8653,10 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allow_private_identifiers: false,
             has_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
+            stores_on_exports_in_esm: false,
+            exports_escape: false,
+            passes_exports_as_this: false,
+            reads_any_own_export: false,
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,

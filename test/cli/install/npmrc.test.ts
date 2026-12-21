@@ -5998,6 +5998,33 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
     });
   });
 
+  // As in npm. The warning is Bun's.
+  test.each([
+    ["certfile", "certs/client.pem"],
+    ["keyfile", "certs/client.key"],
+  ])("a pair whose %s doesn't exist is no certificate, and one warning says which file", async (option, file) => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": trusting(host) + pair(host) + `//${host}/:_authToken=TOKEN\n`,
+      [file]: undefined,
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect({
+      ...result,
+      stderr: result.stderr.split("\n").filter(line => line.startsWith("warn:")),
+      seen: server.seen,
+    }).toEqual({
+      ...installed,
+      stderr: [`warn: could not find the .npmrc ${option} '<dir>/${file}', so no client certificate is sent`],
+      seen: ["/pkg", "/pkg/-/pkg-1.0.0.tgz"].map(path => ({
+        path,
+        certificate: false,
+        authorization: "Bearer TOKEN",
+      })),
+    });
+  });
+
   // The certificate only says who the client is. Which servers the client trusts stays as configured.
   test.each([
     ["--cafile", ["--cafile", "../certs/ca.pem"], {}],
@@ -6167,21 +6194,11 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
   describe("a pair that can't be loaded fails each request at the first attempt, and one line says which file", () => {
     // `reason` is what BoringSSL says when it reads the file.
     const cases = [
-      ["a certfile that doesn't exist", { "certs/client.pem": undefined }, "find", "certfile", "pem", ""],
-      ["a keyfile that doesn't exist", { "certs/client.key": undefined }, "find", "keyfile", "key", ""],
-      [
-        "a certfile that is not PEM",
-        { "certs/client.pem": "not a certificate" },
-        "load",
-        "certfile",
-        "pem",
-        "NO_START_LINE",
-      ],
-      ["a keyfile that is not PEM", { "certs/client.key": "not a key" }, "load", "keyfile", "key", "NO_START_LINE"],
+      ["a certfile that is not PEM", { "certs/client.pem": "not a certificate" }, "certfile", "pem", "NO_START_LINE"],
+      ["a keyfile that is not PEM", { "certs/client.key": "not a key" }, "keyfile", "key", "NO_START_LINE"],
       [
         "a keyfile of another certificate",
         { "certs/client.key": readFileSync(join(keys, "rsa_private.pem"), "utf8") },
-        "load",
         "keyfile",
         "key",
         "KEY_VALUES_MISMATCH",
@@ -6189,22 +6206,18 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
       [
         "an encrypted keyfile",
         { "certs/client.key": readFileSync(join(keys, "rsa_private_encrypted.pem"), "utf8") },
-        "load",
         "keyfile",
         "key",
         "BAD_DECRYPT",
       ],
     ] as const;
-    const missingKey = cases[1];
-    type Case = readonly [string, Record<string, string | undefined>, string, string, string, string];
+    const [, notPemKey, mismatched] = cases;
+    type Case = readonly [string, Record<string, string>, string, string, string];
 
     /** The one line that names the file, and how often stderr has a line like it. */
-    function causeIn(stderr: string, [, , verb, option, extension, reason]: Case, level = "error") {
-      const line = `${level}: could not ${verb} the .npmrc ${option} '<dir>/certs/client.${extension}'`;
-      const whole = new RegExp(
-        `^${RegExp.escape(line)}${reason && `: error:\\w+:[^:\\n]+:OPENSSL_internal:${reason}`}$`,
-        "m",
-      );
+    function causeIn(stderr: string, [, , option, extension, reason]: Case, level = "error") {
+      const line = `${level}: could not load the .npmrc ${option} '<dir>/certs/client.${extension}'`;
+      const whole = new RegExp(`^${RegExp.escape(line)}: error:\\w+:[^:\\n]+:OPENSSL_internal:${reason}$`, "m");
       return { named: whole.test(stderr), lines: stderr.match(/could not (find|load) the \.npmrc/g)?.length ?? 0 };
     }
     const once = { named: true, lines: 1 };
@@ -6234,14 +6247,14 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
     // With a lockfile, no manifest is requested.
     test("bun install from bun.lock: the tarball request fails the same way", async () => {
       const { stderr, exitCode, seen } = await failing(["install", "--verbose"], () => ({
-        ...missingKey[1],
+        ...notPemKey[1],
         "project/bun.lock": JSON.stringify({
           lockfileVersion: 1,
           workspaces: { "": { name: "app", dependencies: { pkg: "1.0.0", "other-pkg": "1.0.0" } } },
           packages: { pkg: ["pkg@1.0.0", "", {}, ""], "other-pkg": ["other-pkg@1.0.0", "", {}, ""] },
         }),
       }));
-      expect({ cause: causeIn(stderr, missingKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect({ cause: causeIn(stderr, notPemKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
       expect(stderr).toContain("error: FailedToOpenSocket downloading tarball pkg@1.0.0\n");
       expect(stderr).not.toContain("Retry");
     });
@@ -6254,9 +6267,9 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
         "project/.npmrc": trusting(host) + pair(host, "../good/client.pem", "../good/client.key") + pair(files.host),
         "good/client.pem": tls.cert,
         "good/client.key": tls.key,
-        ...missingKey[1],
+        ...notPemKey[1],
       });
-      expect({ cause: causeIn(result.stderr, missingKey), registry: server.seen, files: files.seen }).toEqual({
+      expect({ cause: causeIn(result.stderr, notPemKey), registry: server.seen, files: files.seen }).toEqual({
         cause: once,
         registry: [{ path: "/pkg", certificate: true, authorization: null }],
         files: [],
@@ -6267,33 +6280,33 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
 
     test("an optional dependency: a warning, and the install goes on", async () => {
       const { stderr, exitCode, seen } = await failing(["install"], () => ({
-        ...missingKey[1],
+        ...notPemKey[1],
         "project/package.json": JSON.stringify({
           name: "app",
           version: "1.0.0",
           optionalDependencies: { pkg: "1.0.0" },
         }),
       }));
-      expect({ cause: causeIn(stderr, missingKey, "warn"), exitCode, seen }).toEqual({
+      expect({ cause: causeIn(stderr, notPemKey, "warn"), exitCode, seen }).toEqual({
         cause: once,
         exitCode: 0,
         seen: [],
       });
-      expect(stderr).not.toContain("error:");
+      // BoringSSL's reason has an "error:" of its own.
+      expect(stderr).not.toMatch(/^error:/m);
     });
 
     test.each([
       [["pm", "view", "pkg"], "FailedToOpenSocket: could not send the request to the registry\n"],
       [["publish"], "FailedToOpenSocket: failed to publish package\n"],
     ] as const)("%j", async (cmd, failure) => {
-      const { stderr, exitCode, seen } = await failing([...cmd], () => missingKey[1]);
-      expect({ cause: causeIn(stderr, missingKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      const { stderr, exitCode, seen } = await failing([...cmd], () => notPemKey[1]);
+      expect({ cause: causeIn(stderr, notPemKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
       expect(stderr).toEndWith(failure);
     });
 
     test("behind an HTTP proxy, where the certificate is for the TLS session inside the tunnel", async () => {
       using proxy = await connectProxy();
-      const mismatched = cases[4];
       const { stderr, exitCode, seen } = await failing(["install"], () => mismatched[1], proxy.env);
       expect({ cause: causeIn(stderr, mismatched), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
       expect(proxy.connects).toBeGreaterThan(0);
@@ -6318,7 +6331,7 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
 
       test.skipIf(!runs)("is not a pair that can't be loaded, and the request is tried again", async () => {
         const { stderr, exitCode } = await unreachable("https", {});
-        expect({ cause: causeIn(stderr, missingKey), exitCode }).toEqual({
+        expect({ cause: causeIn(stderr, notPemKey), exitCode }).toEqual({
           cause: { named: false, lines: 0 },
           exitCode: 1,
         });
@@ -6327,8 +6340,8 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
 
       // Nothing reads the pair of a request that connects without TLS.
       test.skipIf(!runs)("over http, a pair that can't be loaded changes nothing", async () => {
-        const { stderr, exitCode } = await unreachable("http", missingKey[1]);
-        expect({ cause: causeIn(stderr, missingKey), exitCode }).toEqual({
+        const { stderr, exitCode } = await unreachable("http", notPemKey[1]);
+        expect({ cause: causeIn(stderr, notPemKey), exitCode }).toEqual({
           cause: { named: false, lines: 0 },
           exitCode: 1,
         });

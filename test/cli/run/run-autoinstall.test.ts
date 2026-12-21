@@ -3221,12 +3221,13 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
     expect(result).toEqual({ ...fromPrivateRegistry, created: ["app", "bun-install", "home"] });
   });
 
-  // A `certfile=` + `keyfile=` pair is the TLS client certificate of its registry, as in `bun install`. A pair that
-  // can't be loaded fails the import, and says which file.
+  // A `certfile=` + `keyfile=` pair is the TLS client certificate of its registry, as in `bun install`. A file that
+  // doesn't exist means no certificate. A file that can't be loaded fails the import, and a note says which file.
   cell.each([
-    ["the client certificate of .npmrc is presented", true],
-    ["a client certificate whose keyfile doesn't exist", false],
-  ])("%s", async (_, hasKey) => {
+    ["the client certificate of .npmrc is presented", tls.key, [true, true]],
+    ["a client certificate whose keyfile doesn't exist is not presented", undefined, [false, false]],
+    ["a client certificate whose keyfile can't be loaded", "not a key", []],
+  ] as const)("%s", async (_, key, presented) => {
     const [{ manifest, tarball }] = await built.PRIVATE;
     const certificates: boolean[] = [];
     // It asks each client for a certificate without requiring one. The harness certificate is self-signed, so it is
@@ -3249,21 +3250,21 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
         files: () => ({
           "app/.npmrc": `@corp:registry=https://${host}/\n//${host}/:certfile=client.pem\n//${host}/:keyfile=client.key\n`,
           "app/client.pem": tls.cert,
-          ...(hasKey && { "app/client.key": tls.key }),
+          ...(key !== undefined && { "app/client.key": key }),
           "app/x.mjs": importIt,
         }),
         // The runtime reads neither `cafile=` nor `ca=`.
         env: (_, dir) => ({ NODE_EXTRA_CA_CERTS: join(dir, "app", "client.pem") }),
       });
-      const keyfile = join("app", "client.key");
+      const keyfile = RegExp.escape(join("app", "client.key"));
       expect({ ...result, seen: [], certificates }).toEqual(
-        hasKey
-          ? { ...fromPrivateRegistry, seen: [], certificates: [true, true] }
+        presented.length > 0
+          ? { ...fromPrivateRegistry, seen: [], certificates: [...presented] }
           : {
               ...fromPrivateRegistry,
               stdout: "",
               stderr: expect.stringMatching(
-                new RegExp(`\nnote: could not find the \\.npmrc keyfile '[^'\n]*${RegExp.escape(keyfile)}'\n`),
+                new RegExp(`\nnote: could not load the \\.npmrc keyfile '[^'\n]*${keyfile}': error:.*NO_START_LINE\n`),
               ),
               seen: [],
               certificates: [],

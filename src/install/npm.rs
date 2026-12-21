@@ -695,9 +695,10 @@ pub mod registry {
         key: Box<[u8]>,
         pub(crate) certfile: Box<[u8]>,
         pub(crate) keyfile: Box<[u8]>,
-        /// Set by the first request that presents it. The HTTP thread reads the two files when that
-        /// request connects, and keeps one `SSL_CTX` and one socket pool per value.
-        pub(crate) tls: OnceCell<http::ssl_config::SharedPtr>,
+        /// Set by the first request under the key: `None` if a file doesn't exist, which as in
+        /// npm means no certificate. The HTTP thread reads the two files when that request
+        /// connects, and keeps one `SSL_CTX` and one socket pool per value.
+        pub(crate) tls: OnceCell<Option<http::ssl_config::SharedPtr>>,
         /// Each request under the key fails for the same reason, which is said once.
         pub(crate) was_reported: Cell<bool>,
     }
@@ -706,7 +707,7 @@ pub mod registry {
     pub(crate) struct UnusableClientCertificate {
         problem: &'static str,
         path: Box<[u8]>,
-        /// Of BoringSSL's error queue, or 0.
+        /// Of BoringSSL's error queue.
         error: u32,
         /// In `Options::client_certificates`.
         pub(crate) index: usize,
@@ -714,13 +715,10 @@ pub mod registry {
 
     impl core::fmt::Display for UnusableClientCertificate {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "{} '{}'", self.problem, bstr::BStr::new(&self.path))?;
-            if self.error == 0 {
-                return Ok(());
-            }
             let mut buf = [0u8; 256];
             let reason = bun_boringssl_sys::error_string(self.error, &mut buf);
-            write!(f, ": {}", bstr::BStr::new(reason))
+            let (problem, path) = (self.problem, bstr::BStr::new(&self.path));
+            write!(f, "{problem} '{path}': {}", bstr::BStr::new(reason))
         }
     }
 
@@ -735,16 +733,22 @@ pub mod registry {
             }
         }
 
+        /// The option whose file doesn't exist, and its path.
+        pub(crate) fn missing_file(&self) -> Option<(&'static str, &[u8])> {
+            [("certfile", &*self.certfile), ("keyfile", &*self.keyfile)]
+                .into_iter()
+                .find(|(_, path)| {
+                    let mut with_drive = bun_paths::Path::from(*path);
+                    with_drive.add_current_drive();
+                    !bun_sys::exists_z(&with_drive)
+                })
+        }
+
         /// Which of the two files an `SSL_CTX` cannot be built from, and why. `index` is of `self`.
         #[cold]
         pub(crate) fn why_unusable(&self, index: usize) -> Option<UnusableClientCertificate> {
             use bun_boringssl_sys::{ERR_clear_error, ERR_get_error};
             use bun_core::ZBox;
-            let exists = |path: &[u8]| {
-                let mut with_drive = bun_paths::Path::from(path);
-                with_drive.add_current_drive();
-                bun_sys::exists_z(&with_drive)
-            };
             let (certfile, keyfile) = (
                 ZBox::from_bytes(&self.certfile),
                 ZBox::from_bytes(&self.keyfile),
@@ -765,11 +769,7 @@ pub mod registry {
                 ERR_clear_error();
                 error
             };
-            let (problem, path, error) = if !exists(&self.certfile) {
-                ("could not find the .npmrc certfile", &self.certfile, 0)
-            } else if !exists(&self.keyfile) {
-                ("could not find the .npmrc keyfile", &self.keyfile, 0)
-            } else if let Some(error) = load_error(None) {
+            let (problem, path, error) = if let Some(error) = load_error(None) {
                 ("could not load the .npmrc certfile", &self.certfile, error)
             } else if let Some(error) = load_error(Some((&*keyfile).into())) {
                 ("could not load the .npmrc keyfile", &self.keyfile, error)

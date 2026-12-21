@@ -362,7 +362,7 @@ impl Options {
                 .then(|| ClientCertificate::find_entry(&self.client_certificates, &registry))
                 .flatten()
         })?;
-        Some(entry.tls.get_or_init(|| self.tls_config(entry)).clone())
+        entry.tls.get_or_init(|| self.tls_config(entry)).clone()
     }
 
     /// Why `request` failed, if that is a `.npmrc` client certificate that the HTTP thread cannot
@@ -378,7 +378,7 @@ impl Options {
         }
         let tls = request?.tls_props_of_last_hop()?;
         let index = self.client_certificates.iter().position(|entry| {
-            (entry.tls.get()).is_some_and(|own| core::ptr::eq(&raw const **own, &raw const **tls))
+            matches!(entry.tls.get(), Some(Some(own)) if core::ptr::eq(&raw const **own, &raw const **tls))
         })?;
         self.client_certificates[index].why_unusable(index)
     }
@@ -395,9 +395,20 @@ impl Options {
     fn tls_config(
         &self,
         certificate: &Npm::registry::ClientCertificate,
-    ) -> bun_http::ssl_config::SharedPtr {
+    ) -> Option<bun_http::ssl_config::SharedPtr> {
         use bun_core::SensitiveCString;
         use bun_http::ssl_config::{Builder, CertificateList, global_registry};
+        if let Some((option, path)) = certificate.missing_file() {
+            // In auto-install, stderr is the script's.
+            if !self.runtime_auto_install && self.log_level != LogLevel::Silent {
+                bun_core::warn!(
+                    "could not find the .npmrc {} '{}', so no client certificate is sent",
+                    option,
+                    bstr::BStr::new(path),
+                );
+            }
+            return None;
+        }
         let mut config = Builder::default();
         config.requires_custom_request_ctx = true;
         config.cert_file_name = Some(SensitiveCString::new(&certificate.certfile));
@@ -412,7 +423,7 @@ impl Options {
                 config.ca = Some(CertificateList::new(self.ca.iter().map(|ca| &**ca)));
             }
         }
-        global_registry::intern(config.build(true, None, None))
+        Some(global_registry::intern(config.build(true, None, None)))
     }
 }
 

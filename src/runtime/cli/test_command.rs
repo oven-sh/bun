@@ -2788,7 +2788,7 @@ impl TestCommand {
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
         // `globals = "vitest"` holds from here on. A preload, a worker and the process of a compiled run get the environment below.
-        crate::test_runner::vitest_scope::sync(vm);
+        crate::dispatch::fold(crate::test_runner::vitest_scope::sync(vm));
         if run_compiled::is_requested(ctx) {
             run_compiled::hand_on_environment(&env_loader.map);
         }
@@ -3908,6 +3908,8 @@ impl TestCommand {
             if failed_to_load {
                 let global = vm.global();
                 vm.unhandled_rejection(global, promise.result(global.vm()), promise.to_js());
+                // A file that failed before its transpile was done has not said what it imports.
+                crate::dispatch::fold(crate::test_runner::vitest_scope::sync(vm));
             }
 
             'blk: {

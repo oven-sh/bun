@@ -5834,6 +5834,96 @@ describe.concurrent("process.env.VITEST", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([[[]], [["--isolate"]], [["--isolate=modules"]]])(
+    `a preload that does not import "vitest" never has it, nor does a process that it starts: %j`,
+    async flags => {
+      const { log, exitCode } = await runTests(
+        {
+          // With --isolate the preload runs again for each file, and only its first load is transpiled.
+          "preload.js": `${show("preload")} ${showChild("preload")}`,
+          "a.test.js": `import { test } from "vitest"; test("a", () => { ${show("a")} });`,
+          "b.test.js": `import { test } from "bun:test"; test("b", () => { ${show("b")} });`,
+          "c.test.js": `import { test } from "vitest"; test("c", () => { ${show("c")} });`,
+        },
+        ["--preload", "./preload.js", ...flags],
+        { VITEST: undefined },
+      );
+      const preload = [`preload ${isNotSet}`, "preload child undefined"];
+      const again = flags.length ? preload : [];
+      expect(log).toEqual([...preload, `a ${isSet}`, ...again, `b ${isNotSet}`, ...again, `c ${isSet}`]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test(`a file that fails to load after one that imports "vitest" does not keep it`, async () => {
+    const { log, exitCode } = await runTests(
+      {
+        "preload.js": `import { afterAll } from "bun:test"; afterAll(() => { ${show("afterAll")} });`,
+        "a.test.js": `import { test } from "vitest"; test("a", () => { ${show("a")} });`,
+        "b.test.js": `import { test } from "bun:test"; test("b", () => {`,
+      },
+      ["--preload", "./preload.js"],
+      { VITEST: undefined },
+    );
+    expect(log).toEqual([`a ${isSet}`, `afterAll ${isNotSet}`]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("an empty value is back after the file, not gone", async () => {
+    const show = (name: string) =>
+      `console.log("${name}", JSON.stringify([process.env.VITEST, "VITEST" in process.env]));`;
+    const { log, exitCode } = await runTests(
+      {
+        "a.test.js": `import { test } from "bun:test"; test("a", () => { ${show("a")} });`,
+        "b.test.js": `import { test } from "vitest"; test("b", () => { ${show("b")} });`,
+        "c.test.js": `import { test } from "bun:test"; test("c", () => { ${show("c")} });`,
+      },
+      [],
+      { VITEST: "" },
+    );
+    expect(log).toEqual([`a ["",true]`, `b ["true",true]`, `c ["",true]`]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("process.env and an object in its place each get back what they had", async () => {
+    const show = (name: string) => `console.log("${name}", JSON.stringify([process.env.VITEST, Bun.env.VITEST]));`;
+    const { log, exitCode } = await runTests(
+      {
+        "a.test.js": `import { test } from "bun:test"; test("a", () => { process.env = { ...process.env, VITEST: "2" }; ${show("a")} });`,
+        "b.test.js": `import { test } from "vitest"; test("b", () => { ${show("b")} });`,
+        "c.test.js": `import { test } from "bun:test"; test("c", () => { ${show("c")} process.env = { VITEST: false }; });`,
+        // A value that is no string is the test's own.
+        "d.test.js": `import { test } from "vitest"; test("d", () => { ${show("d")} });`,
+        "e.test.js": `import { test } from "bun:test"; test("e", () => { ${show("e")} });`,
+      },
+      [],
+      { VITEST: "1" },
+    );
+    expect(log).toEqual([`a ["2","1"]`, `b ["true","true"]`, `c ["2","1"]`, `d [false,"true"]`, `e [false,"1"]`]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("what a setter throws at the store of the variable fails the file", async () => {
+    const { log, errors, results, exitCode } = await runTests(
+      {
+        "preload.js": `
+          process.env.HOME;
+          Object.defineProperty(Object.prototype, "VITEST", { configurable: true, get() {}, set() { throw new Error("from the setter"); } });
+        `,
+        "a.test.js": `import { test } from "vitest"; test("a", () => { console.log("a ran"); });`,
+        "b.test.js": `import { test } from "bun:test"; test("b", () => { console.log("b ran"); });`,
+      },
+      ["--preload", "./preload.js"],
+      { VITEST: undefined },
+    );
+    expect({ log, errors, results }).toEqual({
+      log: ["b ran"],
+      errors: ["error: from the setter"],
+      results: ["(pass) b"],
+    });
+    expect(exitCode).toBe(1);
+  });
+
   test("a value that a test stored stays, and vi.unstubAllEnvs() brings the runner's back", async () => {
     const { log, exitCode } = await runTests(
       {

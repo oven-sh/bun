@@ -576,8 +576,8 @@ fn continue_load<'a>(
         (*transpiler).options.test_file_imports_vitest = false;
         if (*transpiler).options.rewrite_jest_for_tests {
             (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
-                crate::test_runner::vitest_scope::will_load_test_file(vm);
-                crate::test_runner::jest::Jest::own_globals(global)
+                crate::test_runner::vitest_scope::will_load_test_file(vm)
+                    .and_then(|()| crate::test_runner::jest::Jest::own_globals(global))
             })
             .map_err(|_| bun_jsc::CrateError::JSError)?;
         }
@@ -707,12 +707,11 @@ fn import_preload<'a>(
             crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
         // SAFETY: nothing up the stack borrows the options.
         unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
-        // Nothing transpiles a compiled preload, so this is where what it imports is known.
+        // Before the preload runs: `--isolate` loads it again for each test file, and not every load transpiles it.
         // SAFETY: as above.
-        if unsafe { (*transpiler).options.rewrite_jest_for_tests }
-            && bun_jsc::compiled_program::is_compiled_module(path_text)
-        {
-            removable_body_behind_value!(Test, { crate::test_runner::vitest_scope::sync(vm) });
+        if unsafe { (*transpiler).options.rewrite_jest_for_tests } {
+            removable_body_behind_value!(Test, { crate::test_runner::vitest_scope::sync(vm) })
+                .map_err(|_| bun_jsc::CrateError::JSError)?;
         }
         bun_core::StringView::from_bytes(path_text)
     };
@@ -1806,7 +1805,8 @@ fn transpile_source_code<const DATA_ONLY: bool>(
     let mut resolved_source = transpile_source_code_of_any_provenance::<DATA_ONLY>(jsc_vm, args)?;
     if args.extra.decides_globals_of_vitest.get() {
         // Not where the option is stored: there the syntax tree is alive, and this can run script.
-        removable_body_behind_value!(Test, { crate::test_runner::vitest_scope::sync(jsc_vm) });
+        removable_body_behind_value!(Test, { crate::test_runner::vitest_scope::sync(jsc_vm) })
+            .map_err(|_| crate::Error::JSError)?;
     }
     resolved_source.is_static |= is_input_static(jsc_vm, args);
     Ok(resolved_source)

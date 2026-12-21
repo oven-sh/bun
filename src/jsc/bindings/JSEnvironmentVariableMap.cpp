@@ -1072,69 +1072,54 @@ static JSObject* objectInPlaceOf(Zig::GlobalObject* globalObject, JSObject* proc
     return object;
 }
 
-// One variable of one environment object: `value` is stored, or the variable is deleted for a null `value`. With `onlyIf`, only while
-// the variable has that value. `previous` gets what the variable was, null if the object did not have it. False: nothing was stored.
-// The object's own methods read and store, so each kind of it keeps what it holds beside its properties.
-static bool exchangeEnvironmentVariable(JSGlobalObject* globalObject, JSObject* env, const Identifier& name, const String* onlyIf, const String& value, String* previous)
+// `process.env[name] = value` for the test runner, or `delete process.env[name]` for a dead `value`. With `onlyIf`, only while the variable has
+// that value. `previous` gets what the variable was, dead if the object did not have it. False: nothing was stored, or the store threw.
+// `inItsPlace`: not the object that this global made for `process.env`, but the one that a test has put in its place.
+// The object's own methods read and store, so each kind of it keeps what it holds beside its properties. They can run script: the traps of
+// windowsEnv() are script, and so is a setter that the program has put on `Object.prototype`.
+extern "C" bool Bun__ProcessEnv__exchange(JSGlobalObject* lexicalGlobalObject, bool inItsPlace, const BunString* name, const BunString* onlyIf, const BunString* value, BunString* previous)
 {
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     VM& vm = globalObject->vm();
-    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* env = globalObject->m_processEnvObject.get();
+    if (inItsPlace)
+        env = objectInPlaceOf(globalObject, env);
+    if (!env)
+        return false;
     // Script that a store runs can put another object in the place of this one.
     JSC::EnsureStillAliveScope keepEnv(env);
+    auto propertyName = Identifier::fromString(vm, name->toWTFString());
 
     String current;
     PropertySlot slot(env, PropertySlot::InternalMethodType::GetOwnProperty);
-    bool hasProperty = env->methodTable()->getOwnPropertySlot(env, globalObject, name, slot);
-    if (!scope.exception() && hasProperty) {
-        JSValue currentValue = slot.getValue(globalObject, name);
-        if (!scope.exception() && currentValue.isString())
-            current = asString(currentValue)->value(globalObject);
+    bool hasProperty = env->methodTable()->getOwnPropertySlot(env, globalObject, propertyName, slot);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (hasProperty) {
+        JSValue currentValue = slot.getValue(globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+        // No variable of an environment: a value of the test's own, in the object that it put in the place of `process.env`.
+        if (!currentValue.isString())
+            return false;
+        current = asString(currentValue)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
     }
-    if (scope.exception() || (onlyIf && current != *onlyIf)) {
-        (void)scope.tryClearException();
+    if (onlyIf && current != onlyIf->toWTFString(BunString::NonNull))
         return false;
-    }
-    if (previous)
-        *previous = current;
+    *previous = current.isNull() ? BunString { .tag = BunStringTag::Dead } : Bun::toStringRef(current).leak();
 
-    if (value.isNull()) {
-        JSCell::deleteProperty(env, globalObject, name);
+    if (value->tag == BunStringTag::Dead) {
+        JSCell::deleteProperty(env, globalObject, propertyName);
     } else {
         PutPropertySlot putSlot(env, true);
-        env->methodTable()->put(env, globalObject, name, jsString(vm, value), putSlot);
+        env->methodTable()->put(env, globalObject, propertyName, jsString(vm, value->toWTFString(BunString::NonNull)), putSlot);
     }
-    bool isStored = !scope.exception();
-    (void)scope.tryClearException();
+    RETURN_IF_EXCEPTION(scope, false);
     // Each delete and each store after one adds to the object's chain of structures. Past the limit of that chain the object is a dictionary that
     // no inline cache reads, and JSC flattens one only once.
     if (env->structure()->isUncacheableDictionary())
         env->flattenDictionaryObject(vm);
-    return isStored;
-}
-
-// `process.env[name] = value`, or `delete process.env[name]` for a dead `value`, as exchangeEnvironmentVariable() does it. It changes the object
-// that this global made for `process.env`, if it has made one, and an object that a test has put in its place. `previous` gets what a read
-// of `process.env[name]` gave, dead if there was no such variable. False: nothing was stored.
-// A store can run script: the traps of windowsEnv() are script, and so is a setter that the program has put on `Object.prototype`.
-extern "C" bool Bun__ProcessEnv__exchange(JSGlobalObject* lexicalGlobalObject, const BunString* name, const BunString* onlyIf, const BunString* value, BunString* previous)
-{
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    VM& vm = globalObject->vm();
-    JSObject* env = globalObject->m_processEnvObject.get();
-    JSObject* replacement = objectInPlaceOf(globalObject, env);
-    auto propertyName = Identifier::fromString(vm, name->toWTFString());
-    String expected = onlyIf ? onlyIf->toWTFString() : String();
-    String stored = value->tag == BunStringTag::Dead ? String() : value->toWTFString();
-
-    String read;
-    bool isStored = false;
-    if (replacement)
-        isStored = exchangeEnvironmentVariable(globalObject, replacement, propertyName, onlyIf ? &expected : nullptr, stored, &read);
-    if (env)
-        isStored |= exchangeEnvironmentVariable(globalObject, env, propertyName, onlyIf ? &expected : nullptr, stored, isStored ? nullptr : &read);
-    if (previous && isStored)
-        *previous = read.isNull() ? BunString { .tag = BunStringTag::Dead } : Bun::toStringRef(read).leak();
-    return isStored;
+    return true;
 }
 
 extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject, FfiSlice<std::array<StringImpl*, 2>> variables)

@@ -12,6 +12,7 @@ const ask = async (label, load) => {
 };
 
 const made = createRequire(import.meta.url);
+const osName = "os";
 const quiet = process.argv.length > 90;
 test(tag, async () => {
   await ask("require", () => typeof require("bun:fs").readFileSync);
@@ -19,6 +20,11 @@ test(tag, async () => {
   await ask("import()", async () => typeof (await import("bun:fs")).readFileSync);
   await ask("require.resolve", () => require.resolve("bun:fs"));
   await ask("a choice, require", () => require(quiet ? "bun:os" : "bun:fs") === require("node:fs"));
+  await ask("a choice, one name in a constant, require", () => require(quiet ? osName : "bun:fs") === require("node:fs"));
+  await ask("the constant last, require", () => require(!quiet ? "bun:fs" : osName) === require("node:fs"));
+  await ask("a choice of three, one name in a constant, require", () => require(quiet ? osName : !quiet ? "bun:path" : "bun:fs") === require("node:path"));
+  await ask("a choice, one name in a constant, import()", async () => (await import(quiet ? osName : "bun:fs")).default === require("node:fs"));
+  await ask("a choice of three, one name in a constant, import()", async () => (await import(quiet ? osName : !quiet ? "bun:path" : "bun:fs")).default === require("node:path"));
   await ask("a choice of three, require", () => require(quiet ? "bun:os" : !quiet ? "bun:path" : "./a-none.cjs") === require("node:path"));
   await ask("a choice, import()", async () => (await import(quiet ? "bun:os" : "bun:fs")).default === require("node:fs"));
   await ask("a choice, require.resolve", () => require.resolve(quiet ? "bun:os" : "bun:fs"));
@@ -57,11 +63,17 @@ const ask = async (label, load) => {
 };
 
 const made = createRequire(__filename);
+const osName = "os";
 const quiet = process.argv.length > 90;
 test(tag, async () => {
   await ask("require", () => typeof require("bun:fs").readFileSync);
   await ask("module.require", () => typeof module.require("bun:fs").readFileSync);
   await ask("a choice, require", () => require(quiet ? "bun:os" : "bun:fs") === require("node:fs"));
+  await ask("a choice, one name in a constant, require", () => require(quiet ? osName : "bun:fs") === require("node:fs"));
+  await ask("the constant last, require", () => require(!quiet ? "bun:fs" : osName) === require("node:fs"));
+  await ask("a choice of three, one name in a constant, require", () => require(quiet ? osName : !quiet ? "bun:path" : "bun:fs") === require("node:path"));
+  await ask("a choice, one name in a constant, import()", async () => (await import(quiet ? osName : "bun:fs")).default === require("node:fs"));
+  await ask("a choice of three, one name in a constant, import()", async () => (await import(quiet ? osName : !quiet ? "bun:path" : "bun:fs")).default === require("node:path"));
   await ask("what createRequire made", () => typeof made("bun:fs"));
   await ask("require.call", () => typeof require.call(null, "bun:fs"));
   await ask("require.apply", () => typeof require.apply(null, ["bun:fs"]));

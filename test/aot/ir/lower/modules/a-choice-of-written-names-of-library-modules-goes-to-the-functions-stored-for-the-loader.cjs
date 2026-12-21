@@ -8,9 +8,9 @@
 // CHECK-LABEL: function {{*}}name="choose"
 // CHECK: = AreLoaderFunctionsStored
 // CHECK: SwitchString
-// CHECK: [[first]] = String string="os"
+// CHECK: [[first]] = String string="node:url"
 // CHECK: = RequireDynamic [[first]]
-// CHECK: [[second]] = String string="node:url"
+// CHECK: [[second]] = String string="os"
 // CHECK: = RequireDynamic [[second]]
 // CHECK: = RequireModule
 

@@ -430,7 +430,7 @@ describe.concurrent.each(commands)("bun %s", command => {
     using trace = tempDir("bun-lint-git-trace", {});
     const three = await bun(root, [...writing[command], "--staged"], { GIT_TRACE: join(String(trace), "trace") });
     expect(three.exitCode).toBe(0);
-    expect(read(String(trace), "trace")).not.toMatch(/fast-import|update-index/);
+    expect(read(String(trace), "trace")).not.toMatch(/check-attr|fast-import|update-index/);
     expect(await git(root, "status", "--porcelain")).toBe(status);
   });
 
@@ -1183,7 +1183,7 @@ describe.concurrent("bun fmt --staged", () => {
     using trace = tempDir("bun-lint-git-trace", {});
     const { exitCode } = await bun(root, ["fmt", "--staged"], { GIT_TRACE: join(String(trace), "trace") });
     expect(exitCode).toBe(0);
-    expect(read(String(trace), "trace")).not.toMatch(/fast-import|update-index/);
+    expect(read(String(trace), "trace")).not.toMatch(/check-attr|fast-import|update-index/);
     expect(await git(root, "show", ":partly.js")).toBe(tidy);
     expect(read(root, "partly.js")).toBe(tidy + tidy.replace("a", "b"));
   });
@@ -1380,7 +1380,9 @@ test.concurrent("bun fmt --staged counts a partly staged file once, and asks git
   expect(stdout).toBe("partly.js\nsub/partly.js\nwhole.js\n");
   expect(stderr).toContain("Formatted 3 files, 1 unchanged ");
   expect(exitCode).toBe(0);
-  const asked = read(String(trace), "trace").match(/built-in: git (check-attr|config|fast-import|update-index) .*$/gm);
+  const asked = read(String(trace), "trace").match(
+    /built-in: git (check-attr|config|fast-import|update-index) [^\r\n]*/g,
+  );
   expect(asked).toEqual([
     "built-in: git check-attr -z --stdin text crlf eol filter",
     "built-in: git fast-import --quiet",

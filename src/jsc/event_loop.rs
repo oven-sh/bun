@@ -175,6 +175,7 @@ mod drain_result {
 unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
+    safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject);
 }
 
 impl JSGlobalObject {
@@ -1148,6 +1149,7 @@ impl EventLoop {
             if vm.jsc_vm().execution_forbidden() || !vm.script_allowed() {
                 return Err(TopLevelWaitError::Stopped);
             }
+            Bun__StaticTier__runEntry(vm.global());
             self.tick();
             if promise.status() != PromiseStatus::Pending {
                 break;

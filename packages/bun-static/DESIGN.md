@@ -1108,6 +1108,8 @@ With the system library, the engine hears of less:
   `AbortSignal.timeout` only leaves its time with the loop, and the signal asks whether that has had its turn. The loop keeps the signal itself while something listens to it or once the engine has it.
 - **Immediates** stay in the static queue. One entry of the engine's stands for all that were made between two switches, so both kinds keep their order.
 - **When the engine gives static code a turn,** it says whether it has ticks or jobs. If not, static code runs its own, and goes on with its next timer or event, up to its first request (`finishAlone`). The engine then ends the turn. If the request came from a job, it begins with the other jobs.
+- **The engine's ticks and jobs have no request below them,** as they have no script below them in Bun.
+  So to run them in the middle of a turn, static code replies early and leaves its stack as it is (`pauseTurn`). The engine's loop runs them, and then resumes it (`Guest::finishTurn`). The entry and a timer that the engine has can pause too.
 - **The turn in which the engine starts** goes on where it was. Static code fires the rest of its timeouts itself, and the rest of its immediates are all that the engine's first turn has.
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.

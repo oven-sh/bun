@@ -738,6 +738,11 @@ extern "C" fn Bun__StaticTier__queueImmediates(ends_turn: bool) {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__runJobs() {
+    VirtualMachine::get().drain_microtasks();
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__holdLoop(is_held: bool) {
     let vm = VirtualMachine::get();
     crate::jsc_hooks::timer_all().increment_timer_ref(if is_held { 1 } else { -1 }, vm.uws_loop());

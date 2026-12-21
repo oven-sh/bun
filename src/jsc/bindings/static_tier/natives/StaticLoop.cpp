@@ -21,14 +21,18 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unicode/utf8.h>
+#include <wtf/MainThread.h>
 #include <wtf/NumberOfCores.h>
 #include <wtf/PageBlock.h>
+#include <wtf/SetForScope.h>
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void Bun__StaticCodec__freeSpare();
+extern "C" bool Bun__StaticTier__hasSystem();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
+extern "C" void Bun__StaticTier__runJobs();
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
@@ -471,8 +475,10 @@ enum class Turn {
 };
 // Added to one of those.
 constexpr int IsIdle = 4;
+// In place of those.
+constexpr int Resume = -1;
 static Zig::GlobalObject* realm;
-static JSC::EncodedJSValue callback;
+static JSC::EncodedJSValue callback, timerCallback;
 static thread_local bool isHere;
 static double firstDue;
 static bool isHeld, hasSources, isWatched, firesTimeouts, hasFailed, hasDueImmediates, isAmongJobs, hasAskedToCollect;
@@ -488,18 +494,47 @@ void finishJobs()
     Bun__isNextTickQueueNew() ? Bun__ageNextTickQueue() : realm->vm().drainMicrotasks();
 }
 
-static void give(Turn turn, double detail = 0)
+bool isCalledByLoop;
+static unsigned pauses;
+
+static JSC::EncodedJSValue encode(double n) { return JSC::JSValue::encode(JSC::jsNumber(n)); }
+
+static void call(JSC::EncodedJSValue f, JSC::EncodedJSValue a, JSC::EncodedJSValue b)
 {
-    auto encode = [](double n) { return JSC::JSValue::encode(JSC::jsNumber(n)); };
     // The frames of a turn have slots that they never write, so an old address would keep its cell in every turn.
     if (hasAskedToCollect) [[unlikely]]
         Bun__zeroStackBelow();
+    SetForScope scope(isCalledByLoop, !realm->vm().entryScope);
+    Bun__EventLoop__runCallback2(realm, f, JSC::JSValue::encode(JSC::jsUndefined()), a, b);
+}
+
+// The program pauses where Bun runs the jobs in the middle of an event. Its own stack stays as it is, and that of the engine has no script.
+static void finishTurn(JSC::JSValue context)
+{
+    for (;;) {
+        if (std::exchange(isAmongJobs, false))
+            finishJobs();
+        if (!pauses)
+            return;
+        pauses--;
+        Bun__StaticTier__runJobs();
+        realm->m_asyncContextData->putInternalField(realm->vm(), 0, context);
+        call(callback, encode(Resume), encode(0));
+    }
+}
+
+static void runTurn(JSC::EncodedJSValue f, JSC::EncodedJSValue a, JSC::EncodedJSValue b)
+{
+    // A job may run the loop, and a turn in there must not resume the one around it.
+    SetForScope scope(pauses, 0u);
+    JSC::JSValue context = realm->m_asyncContextData->getInternalField(0);
     Bun__EventLoop__enter(realm);
-    Bun__EventLoop__runCallback2(realm, callback, JSC::JSValue::encode(JSC::jsUndefined()), encode(static_cast<int>(turn) + (isIdle() ? IsIdle : 0)), encode(detail));
-    if (std::exchange(isAmongJobs, false))
-        finishJobs();
+    call(f, a, b);
+    finishTurn(context);
     Bun__EventLoop__exit(realm);
 }
+
+static void give(Turn turn, double detail = 0) { runTurn(callback, encode(static_cast<int>(turn) + (isIdle() ? IsIdle : 0)), encode(detail)); }
 
 void wakeAt(double due, unsigned news)
 {
@@ -507,6 +542,7 @@ void wakeAt(double due, unsigned news)
     if (news & IsAmongJobs)
         isAmongJobs = true;
     drains = news & IsDraining;
+    pauses += !!(news & Pauses);
     if (news & IsAmongImmediates)
         Bun__StaticTier__queueImmediates(true);
     if (news & HasNewImmediates)
@@ -532,10 +568,10 @@ static long long beforeWait(long long limit)
     return limit < 0 ? own : std::min(own, limit);
 }
 
-void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, bool polls)
+void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, JSC::JSValue runTimer, bool polls)
 {
-    JSC::gcProtect(takeTurn);
-    realm = defaultGlobalObject(global), callback = JSC::JSValue::encode(takeTurn), isHere = true;
+    JSC::gcProtect(takeTurn), JSC::gcProtect(runTimer);
+    realm = defaultGlobalObject(global), callback = JSC::JSValue::encode(takeTurn), timerCallback = JSC::JSValue::encode(runTimer), isHere = true;
     us_loop_set_guest(uws_get_loop(), [] { give(Turn::Events); }, beforeWait);
     if (polls && !std::exchange(isWatched, true))
         RELEASE_ASSERT(!us_loop_watch_guest(Loop::poller()));
@@ -563,6 +599,23 @@ extern "C" bool Bun__StaticTier__watches(int fd)
 }
 // If the program does get to run, it names the next one.
 extern "C" void Bun__StaticTier__fireTimeouts(uint64_t spare) { firstDue = INFINITY, give(Turn::Timeouts, spare / 1e6); }
+// The entry is evaluated in a microtask, and goes on with the turn in which the program has started the engine.
+extern "C" void Bun__StaticTier__runEntry(Zig::GlobalObject* global)
+{
+    if (!Bun__StaticTier__hasSystem() || !isMainThread() || isHere)
+        return;
+    Bun__EventLoop__enter(global);
+    isCalledByLoop = true;
+    Bun__StaticTier__runJobs();
+    isCalledByLoop = false;
+    finishTurn(JSC::jsUndefined());
+    Bun__EventLoop__exit(global);
+}
+// Returns whether the function is that of the timers that the program has given to the engine, and has been called.
+extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue f, JSC::EncodedJSValue id, JSC::EncodedJSValue repeats)
+{
+    return isHere && f == timerCallback && !realm->vm().entryScope && (runTurn(f, id, repeats), true);
+}
 // Returns whether there are more.
 extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive)
 {

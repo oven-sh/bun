@@ -497,7 +497,21 @@ const noteIdle = isIdle => void (isAlone = isIdle && !announcedJobs && !announce
 function finishEngineTurn(isAmongJobs = finishAlone()) {
   "use shared";
   if (ticks.length || jobs.length || (!isAlone && (!rejections.length || $c_host_microtasks())))
-    noteIdle(!!engine("finishTurn", isAmongJobs));
+    noteIdle(!!(isInLoop && $c_host_may_pause() ? pauseTurn(isAmongJobs) : engine("finishTurn", isAmongJobs)));
+}
+/** Returns to the engine's loop for the ticks and the jobs, so that they have no request below them. */
+function pauseTurn(isAmongJobs) {
+  const frame = frameOfEngine();
+  guestNews |= Guest.PAUSES | (isAmongJobs ? Guest.IS_AMONG_JOBS : 0);
+  const isIdle = leaveToEngine();
+  // What the engine's "enterWith" has entered lasts until the outermost function returns.
+  if (frame !== frameOfEngine() && hasCaller()) enterFrame(frame);
+  return isIdle;
+}
+function hasCaller() {
+  "use rare";
+  const o = $create(null);
+  return (noteFrames(o, 1), callSitesOf(o).length > 0);
 }
 /** What has arrived comes before a timeout. A child takes a few steps from its exit to its "close". */
 function catchUp(isForEngine) {
@@ -572,8 +586,10 @@ function endTopLevel() {
 const isBusy = () =>
   (!endAsFailed || topLevels > 0) &&
   (hasTimersToRun() || holds > 0 || tasks.length > 0 || (eventSources > 0 && waitsForAnything()));
+/** Until then the entry of the engine must not end, since a top level may yet await. */
+let isInLoop = false;
 function drainJobs() {
-  (finishTopLevel(), finishTurn());
+  ((isInLoop = true), finishTopLevel(), finishTurn());
   do {
     while (isBusy() && !engineLeads) runTimers();
     if (!engineLeads) SYSTEM_HOOKS.takeSignals?.();
@@ -648,6 +664,7 @@ const Guest = {
   IS_AMONG_JOBS: 16,
   IS_AMONG_IMMEDIATES: 32,
   IS_DRAINING: 128,
+  PAUSES: 256,
 };
 const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4 };
 let hasJoined = false;

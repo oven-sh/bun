@@ -394,6 +394,11 @@ extern "C" bool Bun__StaticTier__isRunning()
     return arguments;
 }
 
+extern "C" bool Bun__StaticTier__hasSystem()
+{
+    return arguments && program.has_system;
+}
+
 extern "C" bool Bun__StaticTier__hasFrames()
 {
     return likenessOf;
@@ -583,6 +588,8 @@ extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }
 extern "C" bool Bun__StaticTier__hasPoll() { return false; }
 extern "C" bool Bun__StaticTier__watches(int) { return false; }
 extern "C" void Bun__StaticTier__fireTimeouts(uint64_t) {}
+extern "C" void Bun__StaticTier__runEntry(JSC::JSGlobalObject*) {}
+extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }

@@ -1413,7 +1413,13 @@ function bridge(roots, units, open) {
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */
       joinLoop: (f, polls) =>
-        binding.joinLoop((turn, detail) => void request(Op.CALL, f, undefined, turn, detail), polls),
+        binding.joinLoop(
+          (turn, detail) => void (turn < 0 ? binding.resume() : request(Op.CALL, f, undefined, turn, detail)),
+          runTimer,
+          polls,
+        ),
+      /** It is replaced if the entry waits for this. */
+      endTopLevel() {},
       /** Unlike that of bun:jsc, this runs the ticks first. */
       finishTurn(isAmongJobs) {
         if (isAmongJobs) binding.finishJobs();

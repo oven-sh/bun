@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
@@ -27,6 +27,51 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     const stderr = expect.stringContaining("starting the engine");
     expect(await run([output, "0", "300"], { BUN_STATIC_STATS: "1" })).toMatchObject({ lines, stderr });
     for (let n = 0; n < 200; n++) expect(await run([output, `${n}`, `${n}`])).toMatchObject({ lines: [lines[n]] });
+  });
+
+  test("its jobs have no script below them, whatever event they follow", async () => {
+    using directory = tempDir("bun-static-callers", {});
+    const [source, output] = await build("callers.mjs", `${directory}`, "--without=inference", "--check");
+    const variables = { KEYS: JSON.stringify(tls), DIRECTORY: `${directory}` };
+    const { lines: names } = await run([bunExe(), source]);
+    const { lines } = await run([bunExe(), source, "first", ...names], variables);
+    expect(lines.filter(line => !line.endsWith(":"))).toEqual(["drained, call: call"]);
+    expect(await run([output, "first", ...names], variables)).toMatchObject({ lines });
+    const each: string[] = [];
+    for (const name of names) each.push(...(await run([output, "event", name], variables)).lines);
+    expect(each).toEqual(lines);
+  });
+
+  test("a context that its code enters lasts to the end of that event", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.js": `
+        const storage = require("node:vm").runInThisContext(
+          'new (process.getBuiltinModule("node:async_hooks").AsyncLocalStorage)()',
+        );
+        function receive(name, next) {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = ({ data }) => {
+            (console.log(name, storage.getStore()), storage.enterWith(data));
+            if (data === 2) (port1.close(), next());
+          };
+          (port2.postMessage(1), port2.postMessage(2));
+        }
+        setImmediate(receive, "message", () => {
+          const server = require("node:http").createServer((request, response) => {
+            (storage.enterWith("request"), request.socket.destroy(), server.close());
+            console.log(storage.getStore());
+          });
+          server.listen(0, () => fetch("http://localhost:" + server.address().port).catch(() => {}));
+          storage.run("timeout", () => {
+            setTimeout(() => console.log(storage.getStore()));
+            (require("node:fs").stat("/", () => storage.enterWith("stat")), Bun.sleepSync(5));
+          });
+        });`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    const { lines } = await run([output]);
+    expect(lines.sort()).toEqual(["message undefined", "message undefined", "request", "timeout"]);
   });
 
   test("a turn that does not need it makes no requests", async () => {

@@ -231,7 +231,7 @@ void describe();
 
 // The static event loop as a guest of the engine's. Times are milliseconds of the monotonic clock.
 namespace Guest {
-void join(JSC::JSGlobalObject*, JSC::JSValue takeTurn, bool polls);
+void join(JSC::JSGlobalObject*, JSC::JSValue takeTurn, JSC::JSValue runTimer, bool polls);
 enum News : unsigned {
     KeepsAlive = 1,
     ExpectsEvents = 2,
@@ -244,7 +244,11 @@ enum News : unsigned {
     // See careful_switches in heap.h.
     HasAskedToCollect = 64,
     IsDraining = 128,
+    // The program has returned in the middle of its turn, and goes on when the engine has run the ticks and the jobs.
+    Pauses = 256,
 };
+// Whether the outermost request comes straight from the engine's loop. Only that one may pause.
+extern bool isCalledByLoop;
 void wakeAt(double due, unsigned news);
 void finishJobs();
 // The program runs ticks, or jobs that have followed one.

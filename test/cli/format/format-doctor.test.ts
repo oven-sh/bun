@@ -76,7 +76,7 @@ Plugins that use your installed Prettier: prettier-plugin-astro
 
 You can remove: prettier-plugin-svelte
 Still needed:   @ianvs/prettier-plugin-sort-imports, prettier, prettier-plugin-astro (some files go to them)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(isUntouched).toBe(true);
     expect(exitCode).toBe(0);
@@ -101,7 +101,7 @@ Not checked:    other tools' configs, CI files, Git hooks
           { name: "prettier", reason: "files", by: null },
           { name: "prettier-plugin-astro", reason: "files", by: null },
         ],
-        not_checked: ["other tools' configs", "CI files", "Git hooks"],
+        not_checked: ["imports in your code", "other tools' configs", "CI files", "Git hooks"],
       },
       notes: [],
     });
@@ -121,7 +121,7 @@ Not checked:    other tools' configs, CI files, Git hooks
 Built-in plugins: @trivago/prettier-plugin-sort-imports
 
 You can remove: @trivago/prettier-plugin-sort-imports, prettier
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(exitCode).toBe(0);
   });
@@ -140,7 +140,7 @@ Not checked:    other tools' configs, CI files, Git hooks
 Built-in plugins: prettier-plugin-tailwindcss
 
 You can remove: prettier, prettier-plugin-tailwindcss
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(exitCode).toBe(0);
   });
@@ -188,7 +188,7 @@ Not checked:    other tools' configs, CI files, Git hooks
 Built-in plugins: prettier-plugin-svelte
 
 You can remove: prettier, prettier-plugin-svelte
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
       expect(exitCode).toBe(0);
     });
@@ -210,7 +210,7 @@ ${"bunfig.toml" in files ? "Using bunfig.toml ([fmt])\n" : ""}
     2 files are formatted natively
 
 You can remove: prettier, prettier-plugin-svelte
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 
 note: Svelte files are not formatted (svelte = false)
 `);
@@ -230,7 +230,7 @@ Using bunfig.toml ([fmt])
 Built-in plugins: prettier-plugin-svelte
 
 You can remove: prettier, prettier-plugin-svelte
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
         expect(exitCode).toBe(0);
       },
@@ -250,7 +250,7 @@ Using bunfig.toml ([fmt])
 Built-in plugins: prettier-plugin-svelte
 
 You can remove: prettier, prettier-plugin-svelte
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 
 note: Some Svelte files are not formatted (svelte = false in an override)
 `);
@@ -290,7 +290,7 @@ note: Some Svelte files are not formatted (svelte = false in an override)
 Built-in plugins: prettier-plugin-packagejson
 
 You can remove: prettier, prettier-plugin-packagejson
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
       expect(exitCode).toBe(0);
     },
@@ -359,7 +359,7 @@ Still needed:   prettier, prettier-plugin-astro (some files go to them)
         { name: "prettier-plugin-astro", reason: "files", by: null },
         { name: "prettier-plugin-css-order", reason: "skipped_files", by: null },
       ],
-      not_checked: ["other tools' configs", "CI files", "Git hooks"],
+      not_checked: ["imports in your code", "other tools' configs", "CI files", "Git hooks"],
     });
     expect(exitCode).toBe(0);
   });
@@ -380,7 +380,7 @@ Plugins that are not supported: prettier-plugin-css-order
 
 You can remove: prettier-plugin-other
 Still needed:   prettier, prettier-plugin-css-order (the skipped files need them)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(exitCode).toBe(0);
   });
@@ -402,7 +402,7 @@ Not checked:    other tools' configs, CI files, Git hooks
 
 You can remove: prettier
 Still needed:   prettier-config-shared (prettier.config.cjs loads it)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(exitCode).toBe(0);
   });
@@ -434,7 +434,7 @@ Not checked:    other tools' configs, CI files, Git hooks
     expect(JSON.parse(stdout).packages).toEqual({
       removable: names.toSorted(),
       needed: [],
-      not_checked: ["other tools' configs", "CI files", "Git hooks"],
+      not_checked: ["imports in your code", "other tools' configs", "CI files", "Git hooks"],
     });
     expect(exitCode).toBe(0);
   });
@@ -462,7 +462,7 @@ Not checked:    other tools' configs, CI files, Git hooks
     expect(staged.stdout).toEndWith(`\nStill needed:   prettier (lint-staged runs it)\n`);
     expect(dependent.stdout).toEndWith(`\nStill needed:   prettier (eslint-plugin-prettier needs it)\n`);
     expect(free.stdout).toEndWith(
-      `\nYou can remove: prettier\nNot checked:    other tools' configs, CI files, Git hooks\n`,
+      `\nYou can remove: prettier\nNot checked:    imports in your code, other tools' configs, CI files, Git hooks\n`,
     );
   });
 
@@ -487,7 +487,7 @@ Not checked:    other tools' configs, CI files, Git hooks
     expect(optional.stdout).toEndWith(`
 You can remove: oxfmt
 Still needed:   shared-config (oxfmt.config.mts loads it)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(required.stdout).toEndWith(`
 Still needed:   oxfmt (shared-config needs it)
@@ -506,7 +506,7 @@ Still needed:   oxfmt (shared-config needs it)
     3 files are formatted natively
 
 You can remove: oxfmt
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(isUntouched).toBe(true);
     expect(exitCode).toBe(0);

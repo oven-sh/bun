@@ -597,9 +597,10 @@ export function runSetupFunction(
       resolved = result.resolved;
     }
 
-    // The `message` of `new Error("a")`. A getter or a proxy trap could throw, so none is run.
+    // The `message` of `new Error("a")` is not enumerable, so the spread below misses it.
+    // This read skips a getter or a proxy, which could throw.
     const ownMessageOf = (it: unknown) => {
-      const value = $isObject(it) && !$isProxyObject(it) && Object.getOwnPropertyDescriptor(it, "message")?.value;
+      const value = $isObject(it) && !$isProxyObject(it) && $Object.$getOwnPropertyDescriptor(it, "message")?.value;
       return typeof value === "string" ? value : "";
     };
     const complete = (message: string | object) => ({

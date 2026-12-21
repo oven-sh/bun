@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
 import {
   chmodSync,
   closeSync,
@@ -113,6 +113,63 @@ describe.concurrent.each(commands)("%s", (_, args, expected) => {
     );
     const isWhole = (content: string) => content === text || Bun.deepEquals(tryParse(content), expected);
     expect(texts.filter(content => !isWhole(content))).toEqual([]);
+  });
+});
+
+// A new file that is renamed over the old one has none of these.
+describe.concurrent("the file keeps its access list, flags and streams", () => {
+  const output = async (cmd: string[]) => {
+    await using proc = Bun.spawn({ cmd, env: bunEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return stdout;
+  };
+  const writers: [string, string[], string][] = [
+    ...commands.map(([name, args]): [string, string[], string] => [name, args, "package.json"]),
+    ["bun fmt", ["fmt", "a.ts"], "a.ts"],
+  ];
+
+  test.skipIf(!isWindows).each(writers)("%s on Windows", async (_, args, name) => {
+    using dir = tempDir("text-file-windows", { ...files, "a.ts": "let a   =   1\n" });
+    const path = join(String(dir), name);
+    const before = read(path);
+    writeFileSync(`${path}:note`, "a note");
+    // Everyone may read it.
+    await output(["icacls", path, "/grant", "*S-1-1-0:(R)"]);
+    await output(["attrib", "+H", path]);
+    const state = async () => [
+      await output(["icacls", path]),
+      await output(["attrib", path]),
+      read(`${path}:note`),
+      statSync(path, { bigint: true }).ino,
+    ];
+    const old = await state();
+    const { stderr, exitCode } = await run(String(dir), args);
+    expect(read(path), stderr).not.toBe(before);
+    expect(await state()).toEqual(old);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(!isMacOS).each(writers)("%s on macOS", async (_, args, name) => {
+    for (const change of [
+      ["/bin/chmod", "+a", "everyone allow read"],
+      ["/usr/bin/chflags", "hidden"],
+    ]) {
+      using dir = tempDir("text-file-macos", { ...files, "a.ts": "let a   =   1\n" });
+      const path = join(String(dir), name);
+      const before = read(path);
+      await output([...change, path]);
+      const state = async () => [
+        // The line of the file itself has its size and time.
+        (await output(["/bin/ls", "-le", path])).split("\n").slice(1),
+        await output(["/usr/bin/stat", "-f", "%Sf", path]),
+      ];
+      const old = await state();
+      const { stderr, exitCode } = await run(String(dir), args);
+      expect(read(path), stderr).not.toBe(before);
+      expect(await state()).toEqual(old);
+      expect(exitCode).toBe(0);
+    }
   });
 });
 

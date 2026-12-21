@@ -328,22 +328,13 @@ pub(crate) fn write_atomically(
     path: &[u8],
     text: &[u8],
 ) -> Result<(), Vec<u8>> {
-    let resolve = || {
+    let real = {
         let mut buffer = path_buffer_pool::get();
         bun_sys::realpath(&to_syscall_path(path), &mut buffer)
             .map(<[u8]>::to_vec)
-            .map_err(|error| describe(&error))
+            .map_err(|error| describe(&error))?
     };
-    let mut real = resolve();
-    let escapes = |real: &Vec<u8>| escapes_repository(cwd, path, real);
-    // When an open file is renamed over, NTFS moves it to a special directory. If another thread, which reached the file
-    // by a different path, replaces it after it was opened here, the real path points there or can't be determined.
-    // Resolving again finds the new file.
-    if cfg!(windows) && real.as_ref().map_or(true, escapes) {
-        real = resolve();
-    }
-    let real = real?;
-    if escapes(&real) {
+    if escapes_repository(cwd, path, &real) {
         return Err(ESCAPES_REPOSITORY.to_vec());
     }
     if !already_written.0.lock().insert(real.clone()) {

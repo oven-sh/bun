@@ -886,9 +886,24 @@ void JSDatabaseSync::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     Base::visitChildren(thisObject, visitor);
     visitor.append(thisObject->m_authorizer);
     visitor.append(thisObject->m_limits);
+    visitor.append(thisObject->m_runResultStructure);
     thisObject->m_callbacks.visit(thisObject, visitor);
 }
 DEFINE_VISIT_CHILDREN(JSDatabaseSync);
+
+Structure* JSDatabaseSync::createRunResultStructure(JSGlobalObject* lexicalGlobalObject)
+{
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    Structure* structure = globalObject->structureCache().emptyObjectStructureForPrototype(globalObject, globalObject->objectPrototype(), 2);
+    PropertyOffset offset;
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "changes"_s), 0, offset);
+    RELEASE_ASSERT(offset == 0);
+    structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "lastInsertRowid"_s), 0, offset);
+    RELEASE_ASSERT(offset == 1);
+    m_runResultStructure.set(vm, this, structure);
+    return structure;
+}
 
 GCClient::IsoSubspace* JSDatabaseSync::subspaceForImpl(VM& vm)
 {
@@ -2439,7 +2454,7 @@ static EncodedJSValue statementStepRun(VM& vm, JSGlobalObject* globalObject, Thr
         changesValue = jsNumber(static_cast<double>(changes));
         rowidValue = jsNumber(static_cast<double>(rowid));
     }
-    JSObject* result = constructEmptyObject(vm, defaultGlobalObject(globalObject)->nodeSqliteRunResultStructure());
+    JSObject* result = constructEmptyObject(vm, self->database()->runResultStructure(globalObject));
     result->putDirectOffset(vm, 0, changesValue);
     result->putDirectOffset(vm, 1, rowidValue);
     return JSValue::encode(result);

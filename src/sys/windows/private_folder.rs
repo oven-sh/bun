@@ -393,7 +393,9 @@ impl User {
         for number in 0..NUMBERED {
             let path = join(&shared.path, &format!("{prefix}{number}"));
             match self.try_make_private(&path, win32::FILE_CREATE) {
-                Ok(folder) => return folder,
+                Ok(Some(folder)) => return Some(folder),
+                // Something else is wrong with this name, such as a folder there that is being deleted.
+                Ok(None) => {}
                 Err(Taken) => {
                     if let Some(folder) = self.take_unused(&path) {
                         return Some(folder);
@@ -1138,6 +1140,35 @@ mod tests {
 
         drop((second, shared));
         std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_is_being_deleted_is_passed_over() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_DELETE_ON_CLOSE: DWORD = 0x0400_0000;
+
+        let (parent, shared) = create_parent("folder-being-deleted");
+        let make = || User::current().unwrap().make_empty_in(&shared).unwrap();
+        let path = path_of(&make());
+        // The folder is deleted once both are closed. Until then nothing can have its name.
+        let open = |flags| {
+            std::fs::OpenOptions::new()
+                .access_mode(win32::DELETE)
+                .custom_flags(win32::FILE_FLAG_BACKUP_SEMANTICS | flags)
+                .open(&path)
+                .unwrap()
+        };
+        let last = open(0);
+        drop(open(FILE_FLAG_DELETE_ON_CLOSE));
+        let user = User::current().unwrap();
+        let again = user.try_make_private(path.to_str().unwrap().as_bytes(), win32::FILE_CREATE);
+        assert!(matches!(again, Ok(None)));
+        let next = make();
+        assert_ne!(path_of(&next), path);
+        drop(last);
+
+        drop((next, shared));
         std::fs::remove_dir_all(&parent).unwrap();
     }
 

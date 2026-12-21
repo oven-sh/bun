@@ -5291,7 +5291,9 @@ exports.format = async (text, { parser }) => {
         expect(left.sort()).toEqual([...names, "ends.astro"]);
         expect(readFileSync(join(String(dir), "many/ends.astro"), "utf8")).toBe("<p   >ends</p>\n");
         for (const name of names) {
-          expect(["<p   >a</p>\n", "<p >a</p>\n"]).toContain(readFileSync(join(String(dir), "many", name), "utf8"));
+          const text = readFileSync(join(String(dir), "many", name), "utf8");
+          // On Windows a file is written in place. If it gets shorter, it has more line ends for a moment.
+          expect(["<p   >a</p>\n", "<p >a</p>\n"]).toContain(isWindows ? text.replace(/\n+$/, "\n") : text);
         }
       },
       timeout,

@@ -213,9 +213,20 @@ unsafe extern "C" {
 
 impl Origin {
     fn go_back(&mut self, stream: &ReadableStream) {
+        // Pipes can form a ring. `met` moves up to the current stream after 1, 2, 4, 8... steps, so a ring of any length leads back to it.
+        let mut met = stream.value;
+        let (mut steps, mut steps_to_move) = (0usize, 1usize);
         let mut before = self.go_back_in_native(stream);
         while let Some(stream) = before {
             self.is_pumped = true;
+            if stream.value == met {
+                return;
+            }
+            steps += 1;
+            if steps == steps_to_move {
+                met = stream.value;
+                (steps, steps_to_move) = (0, steps_to_move * 2);
+            }
             before = self.go_back_in_native(&stream);
         }
     }

@@ -130,6 +130,8 @@ math.test.ts:
 
 `--isolate`, `--parallel`, `--rerun-each`, `--coverage` and snapshots work as in `bun test`. `--isolate=modules` runs like `--isolate`. `--watch`, `--hot` and `--inspect` exit with an error.
 
+`fn.toString()` returns the function as you wrote it, without types. Without `--aot`, it returns Bun's own printing of it, so hashes and snapshots of a function's text differ.
+
 `--shard=i/n` groups test files that import the same code, so it can split them differently from `bun test`. Every machine needs the same checkout, and the same `--timings` file if you pass one.
 
 ### What differs from an executable

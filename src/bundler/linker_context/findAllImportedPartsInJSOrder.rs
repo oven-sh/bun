@@ -676,10 +676,11 @@ struct RunTimeExportStar {
     target: Index,
 }
 
-/// Part `id` needs run-time names of the file `of`, for a read in `file`.
+/// Part `id` needs run-time names of the file `of`, for a read by the part `reader`, or by any file without a run-time
+/// `export *` if that is `u32::MAX`.
 struct RunTimeNamesRead {
     of: IndexInt,
-    file: IndexInt,
+    reader: u32,
     id: u32,
 }
 
@@ -778,12 +779,15 @@ impl LoadTimeReads {
                                 StmtData::SExportFrom(export) => export.import_record_index,
                                 _ => return false,
                             };
-                            records[record as usize].source_index.get() == other
+                            let record = &records[record as usize];
+                            record.source_index.get() == other
+                                && !(record.flags)
+                                    .contains(ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT)
                         };
                         if part.stmts.slice().iter().any(is_import) {
                             name_reads.push(RunTimeNamesRead {
                                 of: other,
-                                file: file as IndexInt,
+                                reader: id,
                                 id,
                             });
                         }
@@ -815,15 +819,18 @@ impl LoadTimeReads {
                 edges.push((star.id, names));
             }
         }
-        // `export *` of `target` can give a name that does not come from `reader` itself.
-        let gives_names_to = |target: Index, reader: IndexInt| {
+        for read in &mut name_reads {
+            if !stars_of_file.contains_key(&file_of_part[read.reader as usize]) {
+                read.reader = u32::MAX;
+            }
+        }
+        // `export *` of `target` can give a name that does not come from a later part of the reading file itself.
+        let gives_names_to = |target: Index, reader: u32, reading_file: IndexInt| {
             let mut seen: Vec<Index> = vec![target];
             let mut next = 0;
             while let Some(&target) = seen.get(next) {
                 next += 1;
-                if target.is_valid() && target.get() == reader {
-                    continue;
-                }
+                let is_reading_file = target.is_valid() && target.get() == reading_file;
                 let stars = match target.is_valid() {
                     true => stars_of_file.get(&target.get()),
                     false => None,
@@ -832,6 +839,10 @@ impl LoadTimeReads {
                     return true;
                 };
                 for star in stars {
+                    // One part can hold both statements. The imported files print ahead of it.
+                    if is_reading_file && star.id >= reader {
+                        continue;
+                    }
                     if !seen.contains(&star.target) {
                         seen.push(star.target);
                     }
@@ -839,19 +850,32 @@ impl LoadTimeReads {
             }
             false
         };
-        let mut copied: FxHashSet<(u32, IndexInt, IndexInt)> = FxHashSet::default();
+        // The id that stands for all run-time names of a file, for one `reader`.
+        let mut names_of_file: FxHashMap<(IndexInt, u32), u32> = FxHashMap::default();
         while let Some(read) = name_reads.pop() {
-            for star in stars_of_file.get(&read.of).into_iter().flatten() {
-                if !gives_names_to(star.target, read.file) {
+            let Some(stars) = stars_of_file.get(&read.of) else {
+                continue;
+            };
+            if let Some(&names) = names_of_file.get(&(read.of, read.reader)) {
+                edges.push((names, read.id));
+                continue;
+            }
+            file_of_part.push(read.of);
+            let names = file_of_part.len() as u32 - 1;
+            names_of_file.insert((read.of, read.reader), names);
+            edges.push((names, read.id));
+            run_time_names.insert(names);
+            let reading_file = file_of_part.get(read.reader as usize).copied();
+            for star in stars {
+                if !gives_names_to(star.target, read.reader, reading_file.unwrap_or(u32::MAX)) {
                     continue;
                 }
-                edges.push((names_of_star[&star.id], read.id));
+                edges.push((names_of_star[&star.id], names));
                 // "__reExport(exports_this, exports_target)" copies the names that `exports_target` has by then.
-                if star.target.is_valid() && copied.insert((star.id, star.target.get(), read.file))
-                {
+                if star.target.is_valid() {
                     name_reads.push(RunTimeNamesRead {
                         of: star.target.get(),
-                        file: read.file,
+                        reader: read.reader,
                         id: star.id,
                     });
                 }

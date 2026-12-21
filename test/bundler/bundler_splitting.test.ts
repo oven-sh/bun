@@ -1998,6 +1998,81 @@ describe("bundler", () => {
     ],
   });
 
+  // A bare import reads no name, also where barrel.js imports itself.
+  itBundled("splitting/SharedChunkOwnerBarrelImportsItself", {
+    files: {
+      "/e1.js": `import { v } from "./m.js"; console.log("e1", v);`,
+      "/e2.js": `import { f } from "./barrel.js"; console.log("e2", f());`,
+      "/barrel.js": `import "./barrel.js"; export * from "./m.js"; export * from "./impl.cjs";`,
+      "/m.js": `
+        import * as ns from "./barrel.js";
+        export * from "./impl2.cjs";
+        export function f() { return 1; }
+        const { x } = ns;
+        export const v = x * 2;
+      `,
+      "/impl.cjs": `module.exports = { x: 200 };`,
+      "/impl2.cjs": `module.exports = { z: 1 };`,
+    },
+    entryPoints: ["/e1.js", "/e2.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/e1.js", stdout: "e1 400" },
+      { file: "/out/e2.js", stdout: "e2 1" },
+    ],
+  });
+
+  // "using" puts the import and the "export *" of m.js in one part. The "export *" runs after barrel.js, so barrel.js can't
+  // wait for it. The order of e1.js has barrel.js first.
+  itBundled("splitting/SharedChunkOwnerRunTimeExportStarInPartWithImport", {
+    files: {
+      "/e1.js": `import { v } from "./m.js"; console.log("e1", v);`,
+      "/e2.js": `import { z } from "./barrel.js"; console.log("e2", z);`,
+      "/barrel.js": `export * from "./impl.cjs"; export * from "./m.js"; globalThis.loaded = 1;`,
+      "/m.js": `
+        import { x } from "./barrel.js";
+        using r = { [Symbol.dispose]() {} };
+        export const v = 1 + x;
+        export * from "./impl2.cjs";
+      `,
+      "/impl.cjs": `module.exports = { x: 200 };`,
+      "/impl2.cjs": `module.exports = { z: 1 };`,
+    },
+    entryPoints: ["/e1.js", "/e2.js"],
+    splitting: true,
+    target: "browser",
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/e1.js", stdout: "e1 201" },
+      { file: "/out/e2.js", stdout: "e2 1" },
+    ],
+  });
+
+  // r.js reads the y of its own "export *" through two barrels, and can: the "export *" comes ahead of the import. The
+  // order of e1.js has outer.js first.
+  itBundled("splitting/SharedChunkOwnerReadOfOwnRunTimeName", {
+    files: {
+      "/e1.js": `import { hv } from "./inner.js"; import { rv } from "./r.js"; console.log("e1", rv, hv);`,
+      "/e2.js": `import { rv } from "./r.js"; import { hv } from "./h.js"; console.log("e2", rv, hv);`,
+      "/outer.js": `export * from "./inner.js";`,
+      "/inner.js": `import "./outer.js"; export * from "./r.js"; export * from "./h.js";`,
+      "/r.js": `export * from "./impl.cjs"; import { y } from "./outer.js"; export const rv = y + 1;`,
+      "/h.js": `export const hv = String(7);`,
+      "/impl.cjs": `module.exports = { y: 5 };`,
+    },
+    entryPoints: ["/e1.js", "/e2.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/e1.js", stdout: "e1 6 7" },
+      { file: "/out/e2.js", stdout: "e2 6 7" },
+    ],
+  });
+
   // m.js only holds the object at load, so the order of e1.js is right: inner.js gets x before outer.js copies it.
   itBundled("splitting/SharedChunkOwnerKeepsChunkWithHeldNamespaceObject", {
     files: {

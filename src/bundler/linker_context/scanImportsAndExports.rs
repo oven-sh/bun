@@ -1386,30 +1386,26 @@ pub(crate) fn scan_imports_and_exports(
                         });
                         // This reads a name from the dynamic export fallback object. Unlike
                         // esbuild, other imports do not depend on it: it keeps every export alive.
-                        if reads_any_name
-                            || imports.any(|(_, import)| {
-                                !import.alias_is_star
-                                    && import.alias.is_some_and(|alias| {
-                                        !meta.resolved_exports[other_id].contains(alias.slice())
-                                    })
-                            })
-                        {
-                            let part_index = part_index as u32;
-                            if reads_any_name {
-                                uses.generate_symbol_import_and_use(
-                                    source_index,
-                                    part_index,
-                                    exports_refs[other_id],
-                                    1,
-                                    Index::source(other_source_index),
-                                );
-                            } else {
-                                uses.generate_run_time_names_use(
-                                    source_index,
-                                    part_index,
-                                    other_source_index,
-                                );
-                            }
+                        if reads_any_name {
+                            uses.generate_symbol_import_and_use(
+                                source_index,
+                                part_index as u32,
+                                exports_refs[other_id],
+                                1,
+                                Index::source(other_source_index),
+                            );
+                        }
+                        if imports.any(|(_, import)| {
+                            !import.alias_is_star
+                                && import.alias.is_some_and(|alias| {
+                                    !meta.resolved_exports[other_id].contains(alias.slice())
+                                })
+                        }) {
+                            uses.generate_run_time_names_use(
+                                source_index,
+                                part_index as u32,
+                                other_source_index,
+                            );
                         }
                     }
                 }

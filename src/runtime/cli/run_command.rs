@@ -902,6 +902,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             )?;
         }
 
+        if ctx.debug.run_in_bun {
+            Self::node_shim_before_boot(ctx);
+        }
+
         // The shell does not need to initialize JSC (saves 1-3ms).
         if let BootMain::File {
             path: entry_path, ..
@@ -1293,6 +1297,9 @@ enum Unchecked {
 // `on_unhandled_rejection_before_close` is a plain fn pointer stored on the
 // VM, so it has no way to reach the stack-local `Run`; the flag lives here.
 static ANY_UNHANDLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `PATH` in the env loader of this process has what [`RunCommand::path_for_run`] adds.
+static PATH_IS_CONFIGURED_FOR_RUN: AtomicBool = AtomicBool::new(false);
 
 impl Run<'_> {
     /// `onUnhandledRejectionBeforeClose` — record that *something* rejected so
@@ -1892,7 +1899,46 @@ impl RunCommand {
             force_using_bun,
         )?;
         this_transpiler.env_mut().map.put(b"PATH", &new_path);
+        PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// `--bun` / `[run] bun = true` for the boots that do not pass through
+    /// [`Self::configure_path_for_run`]: a file that the fast path of `bun run` opens, `-e`, `-p`,
+    /// `--interactive`, a `.sh` file and `bun repl`. Only the `node` shim: no `node_modules/.bin`.
+    ///
+    /// Runs before the VM or the shell exists, so it makes the env loader that they adopt, and
+    /// loads what `bun run <script>` has loaded when it reads `PATH`: the process environment and
+    /// the `--env-file` files.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".text.unlikely.node_shim_before_boot")
+    )]
+    pub(crate) fn node_shim_before_boot(ctx: &mut ContextData) {
+        // Run as `node`, the shim that ran this process is on `PATH` already.
+        if PATH_IS_CONFIGURED_FOR_RUN.load(Ordering::Relaxed)
+            || cli::PRETEND_TO_BE_NODE.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        // A second process must not read a pipe that the first one has read.
+        cli::run_compiled::read_no_environment_file_again(ctx);
+        let Ok(env) = Transpiler::prepare(ctx.log, ctx.args.absolute_working_dir.as_deref(), None)
+        else {
+            return;
+        };
+        // SAFETY: `prepare` returns the loader of the process, which nothing else has borrowed
+        // before a VM exists.
+        let env = unsafe { &mut *env };
+        env.load_process();
+        let _ = env.load_from_cwd(&ctx.args.env_files, true);
+        // Without a shim `PATH` stays as it is.
+        if let Ok(new_path) = Self::path_for_run(env, b"", None, b"", true) {
+            env.map.put(b"PATH", &new_path);
+            PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Builds a new PATH with `node_modules/.bin` for each ancestor of `cwd`
@@ -1949,10 +1995,7 @@ impl RunCommand {
             ) {
                 Ok(()) => {}
                 Err(crate::Error::Alloc(bun_alloc::AllocError)) => bun_core::out_of_memory(),
-                Err(other) => panic!(
-                    "unexpected error from createFakeTemporaryNodeExecutable: {}",
-                    other.name()
-                ),
+                Err(other) => return Err(other),
             }
 
             if force_using_bun {

@@ -1780,4 +1780,118 @@ describe.concurrent("bun run", () => {
       exitCode: 0,
     });
   });
+
+  // https://github.com/oven-sh/bun/issues/51535
+  // Only `bun run <name>` put the `node` shim on PATH. A file that is opened directly (`./x.js`, an
+  // absolute path, `bun x.js`), `-e`, `-p` and a `.sh` file never got it.
+  describe("--bun gives child processes bun as node", () => {
+    const nodeVersion = `Bun.spawnSync({ cmd: ["node", "-p", "process.versions.bun"] }).stdout.toString().trim()`;
+    const probeExpression = `(() => { try { return ${nodeVersion}; } catch { return "no node"; } })()`;
+    const files = {
+      "probe.js": `console.log(${probeExpression});`,
+      "probe.sh": `node -p "process.versions.bun"`,
+      "path.js": `console.log(JSON.stringify({ PATH: process.env.PATH, NODE: process.env.NODE ?? null }));`,
+      // No `node` in here.
+      "bin/.keep": "",
+    };
+    // Windows env keys are case-insensitive, and an outer `bun run` exports NODE.
+    const envWithoutNode = (dir: string) => ({
+      ...Object.fromEntries(
+        Object.entries(bunEnv).filter(([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH"].includes(k.toUpperCase())),
+      ),
+      PATH: join(dir, "bin"),
+    });
+    const run = async (dir: string, args: string[], stdin?: string) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        cwd: dir,
+        env: envWithoutNode(dir),
+        stdin: stdin === undefined ? "ignore" : Buffer.from(stdin),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim(), stderr, exitCode };
+    };
+    const ranBun = { stdout: process.versions.bun, stderr: "", exitCode: 0 };
+
+    const entryPoints: [string, (dir: string) => string[]][] = [
+      ["bun run --bun probe.js", () => ["run", "--bun", "probe.js"]],
+      ["bun run --bun ./probe.js", () => ["run", "--bun", "./probe.js"]],
+      ["bun run --bun ../<dir>/probe.js", dir => ["run", "--bun", `../${basename(dir)}/probe.js`]],
+      ["bun run --bun <absolute>/probe.js", dir => ["run", "--bun", join(dir, "probe.js")]],
+      ["bun --bun probe.js", () => ["--bun", "probe.js"]],
+      ["bun --bun ./probe.js", () => ["--bun", "./probe.js"]],
+      ["bun --bun <absolute>/probe.js", dir => ["--bun", join(dir, "probe.js")]],
+      ["bun --bun -e", () => ["--bun", "-e", files["probe.js"]]],
+      ["bun --bun -p", () => ["--bun", "-p", probeExpression]],
+      ["bun run --bun ./probe.sh", () => ["run", "--bun", "./probe.sh"]],
+      ["bun --bun ./probe.sh", () => ["--bun", "./probe.sh"]],
+    ];
+    for (const [name, args] of entryPoints) {
+      it(name, async () => {
+        using dir = tempDir("bun-run-node-shim-entry", files);
+        expect(await run(String(dir), args(String(dir)))).toEqual(ranBun);
+      });
+    }
+
+    for (const args of [["probe.js"], ["./probe.js"], ["run", "./probe.js"], ["-e", files["probe.js"]]]) {
+      it(`[run] bun = true in bunfig.toml: bun ${args[0] === "-e" ? "-e" : args.join(" ")}`, async () => {
+        using dir = tempDir("bun-run-node-shim-bunfig", { ...files, "bunfig.toml": "[run]\nbun = true\n" });
+        expect(await run(String(dir), args)).toEqual(ranBun);
+      });
+    }
+
+    it("bun repl --bun", async () => {
+      using dir = tempDir("bun-run-node-shim-repl", files);
+      const { stdout, exitCode } = await run(
+        String(dir),
+        ["repl", "--bun"],
+        `console.log("node is " + ${probeExpression})\n`,
+      );
+      expect(stdout).toContain("node is " + process.versions.bun);
+      expect(exitCode).toBe(0);
+    });
+
+    it.skipIf(isWindows)("a child with a `#!/usr/bin/env node` line", async () => {
+      using dir = tempDir("bun-run-node-shim-shebang", {
+        ...files,
+        "child.js": `#!/usr/bin/env node\nconsole.log(process.versions.bun);\n`,
+        "parent.js": `
+          const child = Bun.spawnSync({ cmd: [import.meta.dir + "/child.js"], stderr: "inherit" });
+          console.log(child.stdout.toString().trim());
+          process.exit(child.exitCode);
+        `,
+      });
+      chmodSync(join(String(dir), "child.js"), 0o755);
+      expect(await run(String(dir), ["run", "--bun", "./parent.js"])).toEqual(ranBun);
+    });
+
+    it("puts the shim on PATH once, and node_modules/.bin only for bun run <name>", async () => {
+      using dir = tempDir("bun-run-node-shim-once", files);
+      const pathOf = async (...args: string[]) => {
+        const { stdout, stderr, exitCode } = await run(String(dir), args);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        const { PATH, NODE } = JSON.parse(stdout) as { PATH: string; NODE: string | null };
+        const entries = PATH.split(isWindows ? ";" : ":");
+        return {
+          shims: entries.filter(entry => /bun-node/.test(entry)).length,
+          hasBinOfNodeModules: entries.some(entry => /node_modules[\\/]\.bin$/.test(entry)),
+          hasNode: NODE !== null,
+        };
+      };
+      expect({
+        "run --bun path.js": await pathOf("run", "--bun", "path.js"),
+        "run --bun ./path.js": await pathOf("run", "--bun", "./path.js"),
+        "--bun path.js": await pathOf("--bun", "path.js"),
+        "path.js": await pathOf("path.js"),
+      }).toEqual({
+        "run --bun path.js": { shims: 1, hasBinOfNodeModules: true, hasNode: true },
+        "run --bun ./path.js": { shims: 1, hasBinOfNodeModules: false, hasNode: true },
+        "--bun path.js": { shims: 1, hasBinOfNodeModules: false, hasNode: true },
+        // Without the flag a file that is opened directly starts with the environment as it is.
+        "path.js": { shims: 0, hasBinOfNodeModules: false, hasNode: false },
+      });
+    });
+  });
 });

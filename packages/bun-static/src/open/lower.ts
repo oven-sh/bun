@@ -811,6 +811,18 @@ export class OpenLowering extends Lowering {
     return object ?? this.emit("object", values, { keys, tag: "" });
   }
   protected override step(iterator: Reg, stop: () => void): Reg {
+    if (this.snapshot.parts) return this.#step(iterator, stop);
+    const [result, done] = [this.nextReg++, this.newBlock()];
+    this.if(this.helper("stepsInRuntime", iterator), () => {
+      this.emit("mov", [this.helper("nextEntry", iterator)], null, result);
+      this.if(this.helper("endsEntries", result), stop);
+      this.if(this.helper("isKnownEntry", result), () => this.jump(done));
+    });
+    this.emit("mov", [this.#step(iterator, stop)], null, result);
+    this.fallInto(done);
+    return result;
+  }
+  #step(iterator: Reg, stop: () => void): Reg {
     if (this.fn.prelude || !this.snapshot.words?.has("yield")) return super.step(iterator, stop);
     this.if(this.helper("stepOf", iterator), undefined, stop);
     return this.helper("currentOf", iterator);

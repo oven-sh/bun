@@ -1649,10 +1649,11 @@ for (const proto of [Map.prototype, Set.prototype]) {
       return this.$$size;
     },
     has(key) {
+      if (__open) return findKey(this, key) >= 0;
       return this.$$find(key, hashOf(key)) >= 0;
     },
     delete(key) {
-      const i = this.$$find(key, hashOf(key));
+      const i = __open ? findKey(this, key) : this.$$find(key, hashOf(key));
       if (i < 0) return false;
       unlink(this.$$table, this.$$buckets, i);
       this.$$size = (this.$$size - 1) & 536870911;
@@ -1673,24 +1674,24 @@ for (const proto of [Map.prototype, Set.prototype]) {
         $call(f, self, steps.$$current(), $at(this.$$keys, steps.$$index), this);
     },
     keys() {
-      return new Cursor(this, "keys");
+      return __open ? stepsOver(this, Cursor, "keys") : new Cursor(this, "keys");
     },
     values() {
-      return new Cursor(this, "values");
+      return __open ? stepsOver(this, Cursor, "values") : new Cursor(this, "values");
     },
     entries() {
-      return new Cursor(this, "entries");
+      return __open ? stepsOver(this, Cursor, "entries") : new Cursor(this, "entries");
     },
   });
 }
 implement(Map.prototype, {
   get(key) {
-    const i = this.$$find(key, hashOf(key));
+    const i = __open ? findKey(this, key) : this.$$find(key, hashOf(key));
     if (i >= 0) return $at(this.$$values, i);
   },
   set(key, value) {
     const hash = hashOf(key);
-    const i = this.$$find(key, hash);
+    const i = __open && $isDynamic(this) ? findKey(this, key) : this.$$find(key, hash);
     if (i >= 0) $put(this.$$values, i, value);
     else {
       this.$$insert(key, hash, i);
@@ -1702,7 +1703,7 @@ implement(Map.prototype, {
 implement(Set.prototype, {
   add(key) {
     const hash = hashOf(key);
-    const i = this.$$find(key, hash);
+    const i = __open && $isDynamic(this) ? findKey(this, key) : this.$$find(key, hash);
     if (i < 0) this.$$insert(key, hash, i);
     return this;
   },
@@ -1744,11 +1745,12 @@ function internalSlots(o, isMap, isSet, isRegExp) {
 }
 function slotsOfTable(o, isMap) {
   const { keys, values } = isMap ? Map.prototype : Set.prototype;
-  const slots = { $$unhashed: true };
+  const slots = {};
   initializeTable.call(slots);
   slots.$$keys = [...keys.call(o)];
   slots.$$size = slots.$$keys.length;
   if (isMap) slots.$$values = [...values.call(o)];
+  slots.$$unhashed = true;
   return slots;
 }
 

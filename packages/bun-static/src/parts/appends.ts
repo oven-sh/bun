@@ -13,6 +13,8 @@ const LOOKS = new Set("br not is seq typeof nonnull".split(" "));
 export interface Appends {
   /** With the variable that gets the result. */
   sites: Map<RegInstr, Reg>;
+  /** The variables whose strings get room to grow. Elsewhere, that would cost more memory than it saves time. */
+  roomy: Set<Reg>;
   /** In front of each of these, the strings of those variables stop being theirs alone. */
   shares: Map<RegInstr, Reg[]>;
   /** The sums that are only made for the append that follows, with that. */
@@ -21,14 +23,19 @@ export interface Appends {
 
 export function findAppends(flow: Flow, matters: (b: Block) => boolean): Appends | undefined {
   const sites = new Map<RegInstr, Reg>();
-  const wanted = new Set<Reg>();
-  for (const b of flow.blocks)
+  const [wanted, roomy] = [new Set<Reg>(), new Set<Reg>()];
+  let endOfLoop = -1;
+  for (const b of flow.blocks) {
+    for (const before of b.preds) endOfLoop = Math.max(endOfLoop, before.id);
     b.instrs.forEach((i, n) => {
       const next = b.instrs[n + 1];
       if (i.op !== "binary" || i.x !== "+" || next.op !== "mov" || next.args[0] !== i.dst) return;
-      if (flow.types[i.dst] & STRING && flow.sets[i.dst] === 1)
-        (sites.set(i, next.dst), matters(b) && wanted.add(next.dst));
+      if (!(flow.types[i.dst] & STRING) || flow.sets[i.dst] !== 1) return;
+      sites.set(i, next.dst);
+      if (matters(b)) roomy.add(next.dst);
+      if (matters(b) || b.id <= endOfLoop) wanted.add(next.dst);
     });
+  }
   if (!wanted.size) return;
 
   const places = new Map<RegInstr, [Block, number]>();
@@ -76,5 +83,5 @@ export function findAppends(flow: Flow, matters: (b: Block) => boolean): Appends
       if (flow.usersOf(sum.dst).length === 1 && !flow.constants[sum.dst]) operands.set(sum, i);
     if (flow.usersOf(i.dst).length > 1) shares.getOrInsert(b.instrs[n + 1], []).push(r);
   }
-  return sites.size ? { sites, shares, operands } : undefined;
+  return sites.size ? { sites, roomy, shares, operands } : undefined;
 }

@@ -1026,19 +1026,23 @@ constexpr auto part_clone = clone_in<IN_HEAP>, part_owned_clone = clone_in<IN_RE
 
 // Strings
 
-SHORTCUT(code_at) {
+// Only a rope needs a frame.
+template<B of_rope> OUTLINE V code_in_text(SIX) {
   u64 n = a ? V_i64(a) : 0;
   NEED(is_text(self) && n < LEN(self));
-  i64 code = str_lone_code(V_P(self), n);
+  if (!of_rope && UNLIKELY(is_rope(self))) TAIL code_in_text<true>(f, self, a, b, c, d);
+  i64 code = of_rope ? str_rope_code(V_P(self), n) : str_code(V_P(self), n);
   NEED(code >> 10 != 0x36);
   return f64_V(code);
 }
+constexpr auto part_code_at = code_in_text<false>;
 SHORTCUT(char_at) {
   NEED(is_text(self));
   if (LIKELY((u64)V_i64(a) < LEN(self))) return P_V(str_unit(str_lone_code(V_P(self), V_i64(a))));
   NEED(V_f64(a) >= LEN(self) || V_f64(a) <= -1);
   return P_V(EMPTY);
 }
+static V part_wide_letter(V code) { return P_V(str_wide_unit(code)); }
 #define NEED_TEXTS NEED(is_text(self) && is_text(a) && is_position(b))
 SHORTCUT(from_code) { NEED(state.call == 1 && V_is_number(a)); return P_V(str_unit(to_int32(V_f64(a)))); }
 SHORTCUT(from_point) { NEED(state.call == 1 && i64_V((u16)V_i64(a)) == a); return P_V(str_unit(V_i64(a))); }

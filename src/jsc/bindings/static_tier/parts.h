@@ -1478,9 +1478,18 @@ template<u32 op> INLINE V operate_counted(V a, V b) {
   P x = to_string(a), y = to_string(b);
   return LEN(x) + LEN(y) >= MAX_LENGTH ? too_long() : P_V(str_add(x, y));
 }
-OUTLINE V add_texts(V a, V b) {
+OUTLINE V add_any_texts(V a, V b) {
   P sum = str_add(V_P(a), V_P(b));
   return keep(a), keep(b), P_V(sum);
+}
+// Most long sums add a little to a string that grows, which takes no call either.
+OUTLINE V add_texts(V a, V b) {
+  u64 left = LEN(a), more = LEN(b);
+  if (left <= MAX_COPIED || more - 1 >= MAX_COPIED || IS_WIDE(b) || !can_grow(V_P(a), more) || FENCING) TAIL add_any_texts(a, b);
+  P buffer = R_P(OWNER(a)), data = DATA(a);
+  if (UNLIKELY(HEADER(buffer) & IS_PILED || !has_cell(bin_of(VIEW_SIZE)))) TAIL add_any_texts(a, b);
+  P sum = str_view(buffer, data, left + more);
+  return LEN(buffer) += more, copy_chunks(data + left, DATA(b), more), P_V(sum);
 }
 // The usual sum takes no call: it is short, it is Latin-1, and a cell is at hand. Otherwise 0.
 template<typename... Values> INLINE V short_sum(u64 length, V first, Values... rest) {
@@ -1498,7 +1507,13 @@ template<typename... Values> INLINE V short_sum(u64 length, V first, Values... r
   ((copy_chunks(out + 16 + at, DATA(rest), LEN(rest)), at += LEN(rest)), ...);
   return P_V(out);
 }
-OUTLINE V new_numeral(V v) { return P_V(str_number(V_f64(v))); }
+OUTLINE V any_numeral(V v) { return P_V(str_number(V_f64(v))); }
+OUTLINE V new_numeral(V v) {
+  u64 n = V_i64(v);
+  if (n < std::size(small_integers) || n >= 1000000 || i64_V(n) != v || !has_short_cell()) TAIL any_numeral(v);
+  return P_V(str_numeral(numeral_of(n, false)));
+}
+static V part_numeral(V integer) { return P_V(str_integer(integer)); }
 INLINE V numeral(V v) {
   u64 n = V_i64(v);
   return LIKELY(n < std::size(small_integers) && i64_V(n) == v && small_integers[n]) ? small_integers[n] : new_numeral(v);

@@ -75,6 +75,33 @@ setTimeout(() => {
   const tree = depth => (depth ? "(" + tree(depth - 1) + "," + tree(depth - 1) + ")" : texts[below(19)]);
   console.log(tree(11));
 
+  const numbers = [0, 9, 10, 999, 1000, 1023, 1024, 10001, 99999, 100000, 999999, 1e6, 1e8].flatMap(n =>
+    [0, 0.5, 0.25, 0.1, 0.001, 0.000001, 0.999999, 0.100001, 1e-7].flatMap(x => [n + x, -n - x]),
+  );
+  table("numerals", x => [`${x}`, "<" + x + ">", `${x | 0}`, [x, x].join(), JSON.stringify([x, { x }])], numbers);
+  const written = [];
+  for (let length = 0; length < 100; length++)
+    for (const odd of ["", '"', "\\", "\x1f", " !#\x7f\xa2", "\u3042"])
+      written.push(textOf("ab", length) + odd, odd + textOf("ab", length));
+  table("written", s => [JSON.stringify({ [s]: [s] }), JSON.stringify([{ s }], null, 1)], written);
+  const words = ["true", "false", "null", "tru", "fals", "nul", "truee", "falsy", "nulL", "{}", "[]", "{", "[", ";"];
+  table("words", (text, x) => JSON.parse(text.replace("X", x)), ["[X]", "[X", "[X,1]", '{"a":X}', "[[X] ]"], words);
+  // The loop is too long for its string to get room.
+  function escaped(s, states) {
+    let out = "";
+    for (let n = -1; n <= s.length; n++) {
+      const c = s.charAt(n);
+      if (c === "," || c === ".") out += "&" + c + ";";
+      else if (c === "/" || c === "1") out += c.charCodeAt();
+      else if (c === "@" && n % 2) states.push(out);
+      else if (c === "%" && n < 20) out += out;
+      else if (c === "\t") out += `<${n}:${c}:${s.charAt(n + 0.5)}>`;
+      else out += c;
+    }
+    return [out, states];
+  }
+  table("escaped", s => escaped(s, []), texts);
+
   const dates = [
     new Date(0),
     { at: new Date(1.7e12) },

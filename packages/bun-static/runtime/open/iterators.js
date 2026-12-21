@@ -74,6 +74,35 @@ const isPlainSteps = (iterator, next) =>
       $hasOwn(iterator, "$$list") ||
       $hasOwn(iterator, "$$subject") ||
       ($hasOwn(iterator, "$$upstream") && iterator.return === HELPER_RETURN)));
+/** As "$$find", or ~MAX_CHAIN if that has to do it. See static_tier/chained_tables.h. No key may escape for this. */
+function findInRuntime(map, key) {
+  if ($isDynamic(key)) return $c_dyn_find_key(map, key);
+  if (typeof key === "string") return $c_dyn_find_key(map, key);
+  return typeof key === "number" ? $c_dyn_find_key(map, key) : ~MAX_CHAIN;
+}
+function findKey(map, key) {
+  "use inline";
+  if ($isDynamic(map)) {
+    const known = findInRuntime(map, key);
+    if (known > ~MAX_CHAIN) return known;
+  }
+  return map.$$find(key, hashOf(key));
+}
+const stepsOver = (map, Cursor, kind) =>
+  ($isDynamic(map) && $c_dyn_entry_steps(Cursor.prototype, map, kind)) || new Cursor(map, kind);
+/** The shape of those that "stepsOver" gets from the runtime. */
+const ENTRY_STEPS = {
+  $$map: undefined,
+  $$kind: undefined,
+  $$index: undefined,
+  $$serial: undefined,
+  $$removed: undefined,
+};
+const stepsInRuntime = steps => $isDynamic(steps) && $c_dyn_is_like(steps, ENTRY_STEPS);
+const [END_OF_ENTRIES, UNKNOWN_ENTRY] = [{}, {}];
+const nextEntry = steps => $c_dyn_next_entry(steps, END_OF_ENTRIES, UNKNOWN_ENTRY);
+const endsEntries = item => item === END_OF_ENTRIES;
+const isKnownEntry = item => item !== UNKNOWN_ENTRY;
 function closeSteps(steps) {
   const close = $isDynamic(steps) ? steps.return : undefined;
   if (close != null) iteratorResult($call(close, steps));

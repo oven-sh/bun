@@ -264,8 +264,9 @@ export const powerOfTwo = shared(n =>
   ),
 );
 
-/** As `mix` in text.h. */
-export const hashOfBits = (x: Node) => shr(mul(bitXor(x, shr(x, 32)), 0x9e3779b97f4a7c15n), 35);
+/** As "hash_bits" in static_tier/text.h. */
+export const hashOfBits = (x: Node, isNumber: Node) =>
+  shr(mul(bitXor(x, shr(x, 32)), choose(isNumber, int(0xc375d3390972e715n), int(0x9e3779b97f4a7c15n))), 35);
 
 export const min = (a: Node, b: Node) => node("Select", "i", [lt(a, b), a, b]);
 export const max = (a: Node, b: Node) => node("Select", "i", [gt(a, b), a, b]);

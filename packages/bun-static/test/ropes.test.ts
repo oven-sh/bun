@@ -263,6 +263,28 @@ const STATES = `
   }
   console.log(true);`;
 
+// Texts that are built recursively. Some parts are read, kept or appended to on the way.
+const TREES = `
+  const kept = [];
+  const leaf = () => (["ab", "\\xe9\\n", "cde", "\\u3042", "\\ud83d\\ude00"][below(below(9) ? 3 : 5)] + below(99)).repeat([0, 2, 60, 90, 130, 900][below(6)]).slice(below(3));
+  const reads = [digest, s => s.slice(-9), s => s.slice(0, -3) + "!", s => s.charAt(300), s => s.charCodeAt(), s => Buffer.from(s).toString("hex"), s => JSON.stringify([s])];
+  const sums = [
+    f => "(" + f() + "," + f() + ")",
+    f => \`<a>\${f()}</a>\${below(2e6)}<b>\${f()}</b>\`,
+    f => f() + f(),
+    f => { const s = f(); return s + "" + s; },
+    f => { let s = "<ul>"; for (let n = below(5); n--; ) s += f(); return s + "</ul>"; },
+    f => { let s = f(); for (let n = below(4); n--; ) s += \`<li id="\${n}">\${f()}</li>\${n > 1 ? s : ""}\`; return s; },
+    f => { let s = f(); for (let n = 0; n < 4; n++) { s += n === 1 ? s : "ab"; if (n === 2) kept.push(s + f()); } return s; },
+  ];
+  function tree(depth) {
+    const s = depth ? sums[below(sums.length)](() => tree(depth - 1)) : leaf();
+    if (!below(40)) console.log(digest(String(reads[below(reads.length)](s))));
+    if (!below(30)) kept.push(s);
+    return s;
+  }
+  for (let n = 0; n < 150; n++) console.log(digest(tree(n % 7)), kept.splice(0, 3).map(digest).join());`;
+
 describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
   const checked = [...flags, "--check"];
   test("a rope reads like its text", () =>
@@ -295,6 +317,7 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
       test("strings are compressed at work, and expanded if they are read much", () =>
         agrees(PAUSE + AT_WORK, flags, [{}], "1 true true\n", 600));
     }
+    test("random trees", () => agrees(TREES, checked, [{}, { BUN_STATIC_STRESS: "2" }]));
     test("JSON that is only encoded takes no room", () => agrees(UNREAD_JSON, flags, [{}], "1 true 200\n"));
     test("small pieces do not keep their texts", () => agrees(SMALL_PIECES, flags, [{}], "true 400\n"));
   }

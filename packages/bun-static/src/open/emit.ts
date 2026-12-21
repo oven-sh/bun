@@ -1078,7 +1078,7 @@ export class OpenEmitter extends Emitter {
     return choose(likely(hasOne), proto, native(i.x, boxed(a)));
   }
   #native(i: Instr, args: Value[]): Code {
-    if (i.x === "dyn_is_like") return this.made(this.#modelSlot(args[0], Object.keys(args[1].type.only)[0])![0], "B");
+    if (i.x === "dyn_is_like") return this.made(this.#isLike(args[0], args[1].type.only), "B");
     const { params } = DYNAMIC_NATIVES[i.x];
     const fits = (v: Value, letter: string) =>
       letter === "k"
@@ -1119,14 +1119,19 @@ export class OpenEmitter extends Emitter {
       NEW,
     );
   }
+  #isLike(object: Value, model: object) {
+    const o = boxed(object);
+    return likely(
+      and(object.type.bits & ~T.STRING ? isReference(o) : YES, eq(low(load(word(o, 4))), this.#shapeOf(model))),
+    );
+  }
   /** Where such a copy has this slot, and whether the object is one. */
   #modelSlot(object: Value, key: Key): [Node, Place] | undefined {
     const model = isHidden(key) && this.inference.snapshot.prelude("MODELS").find((m: object) => key in m);
     if (!model) return;
-    const o = boxed(object);
     return [
-      likely(and(object.type.bits & ~T.STRING ? isReference(o) : YES, eq(low(load(word(o, 4))), this.#shapeOf(model)))),
-      word(load(word(o, 12)), 8 * Object.keys(model).indexOf(key as string), "V"),
+      this.#isLike(object, model),
+      word(load(word(boxed(object), 12)), 8 * Object.keys(model).indexOf(key as string), "V"),
     ];
   }
   #infoOf(closure: Instr) {

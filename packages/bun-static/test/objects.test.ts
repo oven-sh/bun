@@ -1,7 +1,7 @@
 // Reflection, proxies, dictionaries and collections: each operation with each sort of operand, once before and once after it is cached.
 
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FUNCTIONS, RUNTIME } from "../src/runtime";
 import { build, run, scratch } from "./fuzzers/parts/batch";
@@ -91,6 +91,23 @@ test.concurrent.skipIf(!hasTier)(
     );
     expect(await build(source, exe, [])).toBe("");
     expect(await linesOf([exe])).toEqual(["true", "true", "true", "true", ""]);
+  },
+  900_000,
+);
+
+test.concurrent.skipIf(!hasTier).each([
+  ["closed", "parts", "x"],
+  ["open", "parts,closed", "x"],
+  ["dynamic", "parts,closed", "(process.argv[9] ? Bun[process.argv[9]](x) : x)"],
+])(
+  "maps and sets with inference behave as in Bun, %s",
+  async (_, without, leaked) => {
+    using directory = scratch();
+    const [source, exe] = ["chains.mjs", "exe"].map(directory.file);
+    const text = readFileSync(join(import.meta.dir, "objects/chains.mjs"), "utf8");
+    writeFileSync(source, text.replace("x => x;", `x => ${leaked};`));
+    expect(await build(source, exe, ["--without", without, "--check"])).toBe("");
+    expect(await linesOf([exe], { BUN_STATIC_STRESS: "5000" })).toEqual(await linesOf([process.execPath, source]));
   },
   900_000,
 );

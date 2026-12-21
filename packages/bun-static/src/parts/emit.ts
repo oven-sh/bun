@@ -996,10 +996,11 @@ export class PartEmitter {
   #sum(i: RegInstr, operands: Value[], make: () => Value): Value {
     const { sites, slots, operands: sums } = this.#body.appends ?? {};
     const append = this.#isHot && sums?.get(i);
-    if (!append || operands.length < 2 || operands.length > 4) return make();
+    if (!append || operands.length < 2 || (operands.length > 4 && i.op !== "concat")) return make();
     const quickly = (need: Need) => {
       const [text, own] = [this.#value(append.args[0]), slots!.get(sites!.get(append)!)!];
-      need(this.#test(`extend_by${operands.length}`, text, own, ...operands));
+      if (operands.length <= 4) need(this.#test(`extend_by${operands.length}`, text, own, ...operands));
+      else need(this.#test("extend_by", text, own, this.#int(operands.length), this.#list(operands)));
       return this.#address(linkOf(""));
     };
     return this.#made(this.#either("i", quickly, () => this.#as(make(), "V"), false));
@@ -1994,8 +1995,11 @@ export class PartEmitter {
       isTest
         ? this.#made(this.#test(binary, a, b), "B")
         : this.#made(isUnary(i) ? this.#stub(unary, a) : this.#make(binary, a, b));
-    const { sites, slots } = this.#body.appends ?? {};
-    if (sites?.has(i)) return this.#made(this.#stub("extend_text", a, b, slots!.get(sites.get(i)!)!));
+    const { sites, slots, roomy } = this.#body.appends ?? {};
+    if (sites?.has(i)) {
+      const r = sites.get(i)!;
+      return this.#made(this.#stub(roomy!.has(r) ? "extend_text" : "extend_tightly", a, b, slots!.get(r)!));
+    }
     if (this.#body.appends?.operands.has(i)) return this.#sum(i, [a, b], slowly);
     const areIntegers = within(a.type | b.type, INTEGER);
     const pays = this.#isHot
@@ -3505,10 +3509,17 @@ export class PartEmitter {
   #character(text: Value, index: Value, need: Need) {
     return this.#letter(this.#intrinsic("String.prototype.charCodeAt", text, index, need)!.line!, need);
   }
-  /** The common case of `charAt`, in a loop. */
+  /** The common case of `charCodeAt()`, and of `charAt` in a loop. */
   #onText(builtin: string, self: Value, args: Value[]) {
+    if (builtin === "String.prototype.charCodeAt" && !args.length && this.#isHot)
+      return (need: Need) =>
+        this.#as(this.#intrinsic(builtin, self, { type: INT, rep: "I", line: this.#int(0) }, need)!, "V");
     if (SHORTCUTS.get(builtin) !== "char_at" || !this.#isHot || !this.#isInLoop || !(args[0]?.type & NUMBER)) return;
-    return (need: Need) => this.#character(self, args[0], need);
+    return (need: Need) => {
+      const code = this.#intrinsic("String.prototype.charCodeAt", self, args[0], need)!.line!;
+      const wide = () => this.#stub("wide_letter", code);
+      return this.#either("i", need => this.#letter(code, need), wide);
+    };
   }
   /** A rope has none. */
   #characters(text: Line, need: Need) {
@@ -4709,6 +4720,7 @@ export class PartEmitter {
       }
       case "tostring": {
         if (a.type === STRING) return a;
+        if (this.#isWarm && within(a.type, INTEGER)) return this.#made(this.#stub("numeral", this.#as(a, "I")));
         const slowly = () => this.#stub(i.x === "+" ? "addend" : "tostring", a);
         if (!this.#isWarm || !seems(a, SEEN.string)) return this.#made(slowly());
         return this.#made(

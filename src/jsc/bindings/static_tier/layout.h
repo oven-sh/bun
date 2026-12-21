@@ -113,7 +113,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, copy_elements) Y(X, has) Y(X, delete) Y(X, instanceof) Y(X, create) Y(X, instance) Y(X, prototype) Y(X, member) Y(X, get_for) Y(X, spread) Y(X, append) \
   Y(X, truthy) Y(X, kind) Y(X, typeof) Y(X, seq) Y(X, leq) Y(X, lt) Y(X, le) Y(X, gt) Y(X, ge) Y(X, add) Y(X, sub) Y(X, mul) Y(X, div) Y(X, mod) Y(X, pow) \
   Y(X, and) Y(X, or) Y(X, xor) Y(X, shl) Y(X, sar) Y(X, shr) Y(X, increment) Y(X, decrement) Y(X, negate) Y(X, invert) Y(X, tonumber) Y(X, tonumeric) Y(X, tostring) \
-  Y(X, addend) Y(X, sum) Y(X, sum3) Y(X, sum4) Y(X, extend_text) Y(X, extend_by2) Y(X, extend_by3) Y(X, extend_by4) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
+  Y(X, addend) Y(X, sum) Y(X, sum3) Y(X, sum4) Y(X, extend_text) Y(X, extend_tightly) Y(X, wide_letter) Y(X, numeral) Y(X, extend_by) Y(X, extend_by2) Y(X, extend_by3) Y(X, extend_by4) Y(X, test_literal) Y(X, misses) Y(X, append_keys) Y(X, append_values) Y(X, append_entries) Y(X, append_distinct) Y(X, sealed_append) Y(X, sealed_iterate) Y(X, owned_sealed_iterate) \
   Y(X, concat2) Y(X, concat3) Y(X, concat4) Y(X, concat) Y(X, iterate) Y(X, next) Y(X, next_pair) Y(X, close) Y(X, abandon) Y(X, take) Y(X, taken) Y(X, await) Y(X, await_step) Y(X, awaited) Y(X, go_on) Y(X, take_turn) Y(X, go_on_to_yield) Y(X, forget) \
   Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
   Y(X, shared_pattern) Y(X, noting_set_computed) Y(X, native_with) Y(X, get_builtin) \
@@ -307,6 +307,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(wasm_new_function, writes) X(wasm_read_text, writes) X(wasm_find_module, writes) X(wasm_read_source, writes) X(wasm_leave_source, writes) X(wasm_new_type, writes) X(wasm_signature, writes) \
   X(word_error, writes) X(quoted_text, writes) X(json_problem, writes) X(dyn_is_bare, reads) X(dyn_distrust_patterns, writes) X(dyn_changes_builtin, writes) X(dyn_note_module, writes) \
   X(settle, writes) X(dyn_start, reads) X(dyn_frames, writes) X(dyn_awaits, writes) X(dyn_frames_text, writes) X(dyn_sites, writes) X(frames_capture, writes) X(frames_text, writes) X(re_is_valid, reads) X(re_recorded, reads) X(re_note_new, writes) X(re_compile, writes) X(re_problem, writes) \
+  X(dyn_find_key, writes) X(dyn_entry_steps, writes) X(dyn_next_entry, writes) \
   X(dyn_stamp, writes) X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
   X(math_cbrt, none) X(math_sin, none) X(math_cos, none) X(math_tan, none) X(math_asin, none) X(math_acos, none) X(math_atan, none) \
   X(math_sinh, none) X(math_cosh, none) X(math_tanh, none) X(math_exp, none) X(math_expm1, none) X(math_log, none) X(math_log2, none) \

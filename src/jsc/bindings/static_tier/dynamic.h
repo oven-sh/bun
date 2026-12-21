@@ -67,6 +67,9 @@ typedef struct Realm {
   R throwing, thrown, private_names, empty_shape, undefined, object, array, string, number, boolean, symbol, bigint, has_instance;
   Key length_key, prototype_key, constructor_key, has_instance_key, get_trap_key;
   Key iterator_key, far_key, bound_key, stack_key;
+  // For chained_tables.h.
+  Key keys_key, oldest_key, values_key;
+  R entry_steps_shape;
   R guards;
   R hooks[HOOKS];
 } Realm;

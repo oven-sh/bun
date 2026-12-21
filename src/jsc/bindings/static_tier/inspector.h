@@ -367,7 +367,7 @@ public:
     u32 width = TABLE_WIDTH(t), mask = 2 * room_in(P_V(t), width) - 1, *index = index_in(P_V(t));
     for (u32 n = 0; n < LEN(t) >> width; n++)
       if (V key = ELEMENT(t, n << width); V_is_ref(key) && is_value(key) && (!has_content(key) || TAG(key) == STRING_TAG))
-        for (u32 hash = has_content(key) ? EXTRA(key) >> 3 : mix(key), at = hash; at - hash < 32 && index[at & mask] != ((hash & ~mask) | (n + 1)); at++)
+        for (u32 hash = has_content(key) ? EXTRA(key) >> 3 : hash_bits(key), at = hash; at - hash < 32 && index[at & mask] != ((hash & ~mask) | (n + 1)); at++)
           if (!index[at & mask]) { need(phase == BEFORE ? ++lost_keys : lost_keys-- && (stale_words || !(reason & MOVING) || has_bit(pinned, P_R(t))), "a table cannot find its key", key); break; }
     return true;
   }

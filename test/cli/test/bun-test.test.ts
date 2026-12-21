@@ -3862,6 +3862,30 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
     expect({ errors, exitCode }).toEqual({ errors: expected, exitCode: code });
   });
 
+  const wait = "await new Promise<void>(resolve => setTimeout(resolve));";
+  test.each([
+    ["after a timer", wait, ""],
+    ["after a timer, with an afterEach()", wait, "afterEach(() => {});"],
+    ["right away", "", ""],
+  ])("is an error between tests if the test then calls skip(): %s", async (_, wait, hook) => {
+    const { stderr, errors, exitCode } = await runFiles({
+      "a.test.ts": `
+        import { afterEach, test } from "vitest";
+        ${hook}
+        test("a", async ({ skip }) => {
+          ${wait}
+          Promise.reject(new Error("left"));
+          skip();
+        });
+        test("next", () => {}, { retry: 1 });
+      `,
+    });
+    expect(stderr).toContain("(skip) a");
+    expect(stderr).toContain("(pass) next");
+    expect(stderr.split("# Unhandled error between tests")).toHaveLength(2);
+    expect({ errors, exitCode }).toEqual({ errors: ["error: left"], exitCode: 1 });
+  });
+
   test.each(["() =>", "async () =>"])("fails only the attempt that left it if a later hook throws: %s", async hook => {
     const file = `
       let attempts = 0;

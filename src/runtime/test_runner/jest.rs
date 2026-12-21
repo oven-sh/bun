@@ -622,6 +622,8 @@ pub(crate) mod on_unhandled_rejection {
                     if sequence.test_entry != Some(charged)
                         // An expected failure has to come from the test's own callback, not from a stray rejection.
                         || matches!(mode, ScopeMode::Failing | ScopeMode::Fails)
+                        // Only what `skip()` throws is hidden.
+                        || sequence.result.get() == bun_test::Execution::Result::Skip
                     {
                         // mark errors in hooks as 'unhandled error between tests'
                         current_state_data = RefDataValue::Start;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d310a918d5d5fa80dfd74c27b04c7bf950ea64979b2b882632993c64d356de25.
+// Written against that file with the SHA-256 69143e8202e60e2659cf6005f2aa9eb646864affed9c5911455ae728050aa374.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -48,6 +48,7 @@ const fs = require("node:fs");
 const { $data } = require("node:fs/promises");
 const FileHandle = $data.FileHandle;
 const netSymbols = require("internal/net/symbols");
+const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::bunnetserveroptions::") as typeof netSymbols.bunSocketServerOptions)
   : netSymbols.bunSocketServerOptions;
@@ -4763,6 +4764,7 @@ class ServerHttp2Session extends Http2Session {
       this.#alpnProtocol = "h2c";
     }
     this[bunHTTP2Socket] = socket;
+    socket[kCarriesHttp2] = true;
     const nativeSocket = socket._handle;
     this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);
     this.#encrypted = socket instanceof TLSSocket;
@@ -5975,6 +5977,7 @@ class ClientHttp2Session extends Http2Session {
     if (typeof options?.createConnection === "function") {
       socket = options.createConnection(url, options);
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
 
       if (socket.connecting || socket.secureConnecting) {
         const connectEvent = socket instanceof tls.TLSSocket ? "secureConnect" : "connect";
@@ -6002,6 +6005,7 @@ class ClientHttp2Session extends Http2Session {
         onConnect.bind(this),
       );
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
     }
     this.#encrypted = socket instanceof TLSSocket;
     const nativeSocket = socket._handle;

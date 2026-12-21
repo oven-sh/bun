@@ -393,6 +393,7 @@ describe("ES Decorators", () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         const order = [];
         function track(name) {
+          order.push(name);
           return function(value, ctx) {
             order.push(name + ":" + ctx.kind + ":" + ctx.name);
             return value;
@@ -408,11 +409,11 @@ describe("ES Decorators", () => {
         console.log(order.join("\\n"));
       `);
       expect(stderr).toBe("");
-      expect(stdout).toContain("method:method:foo");
-      expect(stdout).toContain("field:field:x");
-      expect(stdout).toContain("getter:getter:y");
-      expect(stdout).toContain("setter:setter:y");
-      expect(stdout).toContain("cls:class:Foo");
+      // They are applied in another order: methods and accessors, then fields, then the class.
+      expect(stdout.trim().split("\n")).toEqual([
+        ...["cls", "method", "field", "getter", "setter"],
+        ...["method:method:foo", "getter:getter:y", "setter:setter:y", "field:field:x", "cls:class:Foo"],
+      ]);
       expect(exitCode).toBe(0);
     });
   });

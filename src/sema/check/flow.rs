@@ -220,6 +220,9 @@ pub(super) struct FlowMemo {
     /// `asserted`. So zeros mean not computed, and the list of a large file needs no memory where nobody asks. An
     /// entry whose call has been settled since is stale and gets recomputed.
     calls_before: [Vec<(u32, u64)>; 2],
+    /// The flow nodes that each `Checker::calls_before` in progress has passed, the outermost one's first. For each:
+    /// what the assertion there is about.
+    passed: Vec<(FlowId, SubjectSet)>,
     /// The subjects that the bits of `CallsBefore::asserted` in `calls_before` stand for: those of every assertion
     /// that `calls_before` has passed in the file. See `AssertedSubjects`.
     asserted: FxHashSet<(u32, u32)>,
@@ -7236,13 +7239,28 @@ impl<'p, 's> Checker<'p, 's> {
     /// there's no such node, `NEVER_RETURNS` if there's none and every path ends at a call that
     /// never returns, and `u32::MAX` if it isn't known.
     fn calls_before(&mut self, file: FileId, flow: FlowId, paths: Paths) -> CallsBefore {
+        let first = self.flow_memo.passed.len();
+        let found = self.calls_before_passing(file, flow, paths, first);
+        self.flow_memo.passed.truncate(first);
+        found
+    }
+
+    /// `calls_before`, which adds the nodes that it passes to `FlowMemo::passed`, where its own begin at `first`. It
+    /// recurses at every join, so a list of its own would take most of its stack frame.
+    #[inline(always)]
+    fn calls_before_passing(
+        &mut self,
+        file: FileId,
+        flow: FlowId,
+        paths: Paths,
+        first: usize,
+    ) -> CallsBefore {
         let bound = self.bound(file);
         let at_node = |unsettled: u32| CallsBefore {
             unsettled,
             asserted: SubjectSet::default(),
         };
-        let mut passed: SmallVec<[(FlowId, SubjectSet); 16]> = SmallVec::new();
-        // The index in `passed` of the last loop label with a back edge.
+        // The index in `FlowMemo::passed` of the last loop label with a back edge.
         let mut last_loop = None;
         let mut at = flow;
         let mut found = loop {
@@ -7250,7 +7268,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.flow_memo.is_up_to_date(file, known.unsettled) {
                 break known;
             }
-            passed.push((at, SubjectSet::default()));
+            self.flow_memo.passed.push((at, SubjectSet::default()));
             at = match bound.flow[at.idx()] {
                 // The walk has the declared type there, but a declaration isn't reachable from it.
                 Flow::Unreachable if paths == Paths::ToDeclaration => {
@@ -7268,7 +7286,7 @@ impl<'p, 's> Checker<'p, 's> {
                         match self.sig_predicate(sig) {
                             Some(predicate) if predicate.asserts => {
                                 let asserted = self.subjects_of_assertion(file, call, predicate);
-                                if let Some(passed) = passed.last_mut() {
+                                if let Some(passed) = self.flow_memo.passed.last_mut() {
                                     passed.1 = asserted;
                                 }
                             }
@@ -7297,7 +7315,7 @@ impl<'p, 's> Checker<'p, 's> {
                     [] => break at_node(0),
                     [entry] => entry,
                     [entry, ..] => {
-                        last_loop = Some(passed.len() - 1);
+                        last_loop = Some(self.flow_memo.passed.len() - 1);
                         entry
                     }
                 },
@@ -7351,7 +7369,8 @@ impl<'p, 's> Checker<'p, 's> {
                 break at_node(0);
             }
         };
-        for (i, &(at, asserted)) in passed.iter().enumerate().rev() {
+        for i in (first..self.flow_memo.passed.len()).rev() {
+            let (at, asserted) = self.flow_memo.passed[i];
             // A loop whose entry is unreachable has neverType, not `unreachableNeverType`.
             if found.unsettled == NEVER_RETURNS && last_loop == Some(i) {
                 found.unsettled = at.0;

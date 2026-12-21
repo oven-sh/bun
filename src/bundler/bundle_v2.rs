@@ -6158,9 +6158,12 @@ pub mod bv2_impl {
                             import_record.path = bun_paths::fs::Path::init(builtin);
                         }
                         import_record.source_index = Index::INVALID;
-                        import_record
-                            .flags
-                            .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS);
+                        import_record.flags.set(
+                            bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
+                            !crate::resolve_import::is_bare_import_of_unknown_builtin(
+                                import_record,
+                            ),
+                        );
 
                         // don't link bun
                         continue;

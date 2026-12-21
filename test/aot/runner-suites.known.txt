@@ -68,8 +68,13 @@ test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes all of them > 12 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes all of them > 3 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes all of them > 48 files
+test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes the bun:sql adapters, in it and in a ShadowRealm > 12 files
+test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes the bun:sql adapters, in it and in a ShadowRealm > 3 files
+test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes the bun:sql adapters, in it and in a ShadowRealm > 48 files
 test/cli/test/isolation.test.ts: bun test --isolate > with --isolate, a BroadcastChannel left open in a ShadowRealm stops receiving messages
 test/cli/test/isolation.test.ts: bun test --isolate > with --isolate=modules, a BroadcastChannel left open in a ShadowRealm stops receiving messages
+test/cli/test/isolation.test.ts: bun test --isolate=modules > a MySQL client of Bun.SQL > settles its queries after a ShadowRealm loaded bun:sql
+test/cli/test/isolation.test.ts: bun test --isolate=modules > a Postgres client of Bun.SQL > settles its queries after a ShadowRealm loaded bun:sql
 # These ask what plain Bun keeps from one test file to the next: the cache of sources of --isolate, how often code is generated, which sources are parsed. A compiled file never gets there.
 test/cli/test/isolation.test.ts: --isolate parses the source of an internal module for the first file that loads it, and for no other
 test/cli/test/isolation.test.ts: --isolate: code is generated once for the modules every file loads, however many there are

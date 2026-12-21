@@ -239,7 +239,7 @@ pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
 
 // ─── sql_jsc bridge — `bun_sql_jsc::jsc::SqlRuntimeHooks` vtable ─────────────
 //
-// `bun_sql_jsc` cannot name `RuntimeState` / `socket::ssl_config::ParsedTls`
+// `bun_sql_jsc` cannot name `socket::ssl_config::ParsedTls`
 // (this crate depends on it). Instead of Rust→Rust
 // `extern "C"` re-decls (which let the two sides silently disagree on pointee
 // layout), the low tier defines [`bun_sql_jsc::jsc::SqlRuntimeHooks`] and this
@@ -270,10 +270,7 @@ mod sql_hooks {
     }
 
     #[bun_core::define_linked(bun_sql_jsc)]
-    static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks = SqlRuntimeHooks {
-        sql_rare: crate::jsc_hooks::sql_rare,
-        ssl_config_from_js,
-    };
+    static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks = SqlRuntimeHooks { ssl_config_from_js };
 }
 
 // ─── entry-point promise reactions (used by `--print`) ───────────────────────

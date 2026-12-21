@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { endChildren, spawn } from "../children";
 
 afterAll(endChildren);
@@ -18,14 +18,19 @@ const env = {
   FORCE_COLOR: undefined,
 };
 
-async function doctor(files: Record<string, string>, args: string[] = []) {
+/** `links` has, for each link to a directory, its path and where it leads. `cwd` is where the command runs. */
+async function doctor(files: Record<string, string>, args: string[] = [], { links = {}, cwd = "." } = {}) {
   using dir = tempDir("bun-lint-doctor", files);
+  for (const [path, target] of Object.entries<string>(links)) {
+    mkdirSync(dirname(join(String(dir), path)), { recursive: true });
+    symlinkSync(join(String(dir), target), join(String(dir), path), "junction");
+  }
   const list = () => (readdirSync(String(dir), { recursive: true }) as string[]).sort();
   const before = list();
   await using proc = spawn({
     cmd: [bunExe(), "lint", "--threads", "2", "--doctor", ...args],
     env,
-    cwd: String(dir),
+    cwd: join(String(dir), cwd),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -55,6 +60,12 @@ function plugin(name: string, rules: string[], { isModule = false, version = "99
 
 const dependencies = (...names: string[]) =>
   JSON.stringify({ name: "app", type: "module", devDependencies: Object.fromEntries(names.map(name => [name, "*"])) });
+
+/** `files` with the package `name` in `directory`, not in `node_modules`: where a workspace has it, or a `link:` dependency. */
+const movedTo = (directory: string, name: string, files: Record<string, string>) =>
+  Object.fromEntries(
+    Object.entries(files).map(([path, text]) => [path.replace(`node_modules/${name}/`, `${directory}/`), text]),
+  );
 
 // Plugins that aren't built in get loaded in a JavaScript VM, and starting one takes seconds in a debug build.
 const timeout = isDebug || isASAN ? 120_000 : 10_000;
@@ -580,6 +591,349 @@ Still needed:   eslint (eslint-plugin-first needs it)
                 eslint-plugin-first (its rules run in JavaScript)
 `);
     expect(exitCode).toBe(0);
+  });
+
+  // The module loader reports where such a package really is, and that path doesn't name it.
+  describe("a dependency that node_modules links to a directory", () => {
+    const mine = movedTo("packages/eslint-plugin-mine", "eslint-plugin-mine", plugin("eslint-plugin-mine", ["a"]));
+    const toMine = { "node_modules/eslint-plugin-mine": "packages/eslint-plugin-mine" };
+    const usesMine = `import mine from "eslint-plugin-mine";
+      export default [{ plugins: { mine }, rules: { "mine/a": "error" } }];`;
+    const runs = (name: string) => `
+    1 rule runs in JavaScript
+        ${name}    1
+
+Still needed:   ${name} (its rules run in JavaScript)
+`;
+    const runsMine = runs("eslint-plugin-mine");
+    const removable = (name: string) => `
+You can remove: ${name}
+Not checked:    other tools' configs, CI files, Git hooks
+`;
+    const inner = `const inner = { rules: { a: { create: () => ({}) } } };
+      module.exports = { ...inner, configs: { recommended: { plugins: { inner }, rules: { "inner/a": "error" } } } };`;
+    const manifest = (name: string) => JSON.stringify({ name, version: "1.0.0", main: "index.js" });
+
+    type Project = { files: Record<string, string>; links: Record<string, string>; cwd?: string; args?: string[] };
+    test.each<[string, Project & { end: string }]>([
+      [
+        "a workspace plugin whose rules run in JavaScript is still needed",
+        {
+          files: { ...mine, "package.json": dependencies("eslint-plugin-mine"), "eslint.config.js": usesMine },
+          links: toMine,
+          end: runsMine,
+        },
+      ],
+      [
+        "so is one that an ESLint 8 config names",
+        {
+          files: {
+            ...mine,
+            "package.json": dependencies("eslint-plugin-mine"),
+            ".eslintrc.json": JSON.stringify({ root: true, plugins: ["mine"], rules: { "mine/a": "error" } }),
+          },
+          links: toMine,
+          end: runsMine,
+        },
+      ],
+      [
+        "so is one that is hoisted to the root of the workspace",
+        {
+          files: {
+            ...mine,
+            "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+            "packages/app/package.json": dependencies("eslint-plugin-mine"),
+            "packages/app/eslint.config.js": usesMine,
+          },
+          links: toMine,
+          cwd: "packages/app",
+          end: runsMine,
+        },
+      ],
+      [
+        "so is one whose directory has another name",
+        {
+          files: {
+            ...movedTo("vendor/rules", "my-rules", plugin("my-rules", ["a"])),
+            "package.json": dependencies("eslint-plugin-mine"),
+            "eslint.config.js": usesMine,
+          },
+          links: { "node_modules/eslint-plugin-mine": "vendor/rules" },
+          end: runsMine,
+        },
+      ],
+      [
+        "so is an alias that a package manager's store has under the real name",
+        {
+          files: {
+            ...movedTo(
+              "node_modules/.pnpm/eslint-plugin-real@1.0.0/node_modules/eslint-plugin-real",
+              "eslint-plugin-real",
+              plugin("eslint-plugin-real", ["a"]),
+            ),
+            "package.json": dependencies("eslint-plugin-mine"),
+            "eslint.config.js": usesMine,
+          },
+          links: {
+            "node_modules/eslint-plugin-mine":
+              "node_modules/.pnpm/eslint-plugin-real@1.0.0/node_modules/eslint-plugin-real",
+          },
+          end: runsMine,
+        },
+      ],
+      [
+        "so is one that doesn't export the plugin object its configs use",
+        {
+          files: {
+            "packages/eslint-plugin-inner/package.json": manifest("eslint-plugin-inner"),
+            "packages/eslint-plugin-inner/index.js": inner,
+            "package.json": dependencies("eslint-plugin-inner"),
+            "eslint.config.js": `import inner from "eslint-plugin-inner";\nexport default [inner.configs.recommended];\n`,
+          },
+          links: { "node_modules/eslint-plugin-inner": "packages/eslint-plugin-inner" },
+          end: runs("eslint-plugin-inner"),
+        },
+      ],
+      [
+        "what it depends on is still needed too",
+        {
+          files: {
+            ...mine,
+            "packages/eslint-plugin-mine/package.json": JSON.stringify({
+              ...JSON.parse(mine["packages/eslint-plugin-mine/package.json"]),
+              peerDependencies: { eslint: ">=9" },
+            }),
+            "package.json": dependencies("eslint", "eslint-plugin-mine"),
+            "eslint.config.js": usesMine,
+          },
+          links: toMine,
+          end: `
+Still needed:   eslint (eslint-plugin-mine needs it)
+                eslint-plugin-mine (its rules run in JavaScript)
+`,
+        },
+      ],
+      [
+        "a workspace package that the config only imports is still needed",
+        {
+          files: {
+            "packages/eslint-config-mine/package.json": manifest("eslint-config-mine"),
+            "packages/eslint-config-mine/index.js": `module.exports = [{ rules: { "no-var": "error" } }];`,
+            "package.json": dependencies("eslint-config-mine"),
+            "eslint.config.js": `import mine from "eslint-config-mine";\nexport default mine;\n`,
+          },
+          links: { "node_modules/eslint-config-mine": "packages/eslint-config-mine" },
+          end: `\nStill needed:   eslint-config-mine (eslint.config.js loads it)\n`,
+        },
+      ],
+      [
+        "two dependencies linked to one directory are both still needed",
+        {
+          files: {
+            ...mine,
+            "package.json": dependencies("eslint-plugin-mine", "eslint-plugin-other"),
+            "eslint.config.js": usesMine,
+          },
+          links: { ...toMine, "node_modules/eslint-plugin-other": "packages/eslint-plugin-mine" },
+          end: `
+Still needed:   eslint-plugin-mine (its rules run in JavaScript)
+                eslint-plugin-other (eslint.config.js loads it)
+`,
+        },
+      ],
+      [
+        "a package in the node_modules of a workspace package is not that workspace package",
+        {
+          files: {
+            "packages/eslint-config-mine/package.json": manifest("eslint-config-mine"),
+            "packages/eslint-config-mine/index.js": `module.exports = [require("eslint-plugin-inner").configs.recommended];`,
+            "packages/eslint-config-mine/node_modules/eslint-plugin-inner/package.json":
+              manifest("eslint-plugin-inner"),
+            "packages/eslint-config-mine/node_modules/eslint-plugin-inner/index.js": inner,
+            "package.json": dependencies("eslint-config-mine"),
+            "eslint.config.js": `import mine from "eslint-config-mine";\nexport default mine;\n`,
+          },
+          links: { "node_modules/eslint-config-mine": "packages/eslint-config-mine" },
+          end: `
+    1 rule runs in JavaScript
+        eslint-plugin-inner    1
+
+Still needed:   eslint-config-mine (eslint.config.js loads it)
+`,
+        },
+      ],
+      [
+        "so is a scoped one that is an ES module",
+        {
+          files: {
+            ...movedTo(
+              "packages/eslint-plugin",
+              "@acme/eslint-plugin",
+              plugin("@acme/eslint-plugin", ["a"], { isModule: true }),
+            ),
+            "package.json": dependencies("@acme/eslint-plugin"),
+            "eslint.config.js": `import acme from "@acme/eslint-plugin";
+              export default [{ plugins: { acme }, rules: { "acme/a": "error" } }];`,
+          },
+          links: { "node_modules/@acme/eslint-plugin": "packages/eslint-plugin" },
+          end: runs("@acme/eslint-plugin"),
+        },
+      ],
+      [
+        "so is one in a scope that is a link",
+        {
+          files: {
+            ...movedTo("packages/eslint-plugin", "@acme/eslint-plugin", plugin("@acme/eslint-plugin", ["a"])),
+            "package.json": dependencies("@acme/eslint-plugin"),
+            "eslint.config.js": `import acme from "@acme/eslint-plugin";
+              export default [{ plugins: { acme }, rules: { "acme/a": "error" } }];`,
+          },
+          links: { "node_modules/@acme": "packages" },
+          end: runs("@acme/eslint-plugin"),
+        },
+      ],
+      [
+        "so is one in a node_modules that is a link",
+        {
+          files: {
+            ...movedTo("store/eslint-plugin-mine", "eslint-plugin-mine", plugin("eslint-plugin-mine", ["a"])),
+            "package.json": dependencies("eslint-plugin-mine"),
+            "eslint.config.js": usesMine,
+          },
+          links: { "node_modules": "store" },
+          end: runsMine,
+        },
+      ],
+      [
+        "so is one that is found past a directory that isn't a package",
+        {
+          files: {
+            ...mine,
+            "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+            "packages/app/package.json": dependencies("eslint-plugin-mine"),
+            "packages/app/eslint.config.js": usesMine,
+            "packages/app/node_modules/eslint-plugin-mine/.cache/left": "",
+          },
+          links: toMine,
+          cwd: "packages/app",
+          end: runsMine,
+        },
+      ],
+      [
+        "so is one that is found past a link to nothing",
+        {
+          files: {
+            ...mine,
+            "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+            "packages/app/package.json": dependencies("eslint-plugin-mine"),
+            "packages/app/eslint.config.js": usesMine,
+          },
+          links: { ...toMine, "packages/app/node_modules/eslint-plugin-mine": "packages/app/gone" },
+          cwd: "packages/app",
+          end: runsMine,
+        },
+      ],
+      [
+        "a workspace package that is the config is still needed",
+        {
+          files: {
+            "packages/eslint-config-mine/package.json": manifest("eslint-config-mine"),
+            "packages/eslint-config-mine/index.js": `module.exports = [{ rules: { "no-var": "error" } }];`,
+            "package.json": dependencies("eslint-config-mine"),
+          },
+          links: { "node_modules/eslint-config-mine": "packages/eslint-config-mine" },
+          args: ["--config", "node_modules/eslint-config-mine/index.js"],
+          end: `\nStill needed:   eslint-config-mine (node_modules/eslint-config-mine/index.js loads it)\n`,
+        },
+      ],
+      [
+        "of two directories that are linked, one in the other, a module is in the inner one",
+        {
+          files: {
+            ...movedTo("tools/eslint-plugin-mine", "eslint-plugin-mine", plugin("eslint-plugin-mine", ["a"])),
+            "tools/package.json": manifest("eslint-config-tools"),
+            "package.json": dependencies("eslint-config-tools", "eslint-plugin-mine"),
+            "eslint.config.js": usesMine,
+          },
+          links: {
+            "node_modules/eslint-config-tools": "tools",
+            "node_modules/eslint-plugin-mine": "tools/eslint-plugin-mine",
+          },
+          end: `
+    1 rule runs in JavaScript
+        eslint-plugin-mine    1
+
+You can remove: eslint-config-tools
+Still needed:   eslint-plugin-mine (its rules run in JavaScript)
+Not checked:    other tools' configs, CI files, Git hooks
+`,
+        },
+      ],
+      [
+        "a workspace plugin that an oxlint config names by its path is removable",
+        {
+          files: {
+            ...mine,
+            "package.json": dependencies("eslint-plugin-mine"),
+            ".oxlintrc.json": JSON.stringify({
+              jsPlugins: [{ name: "mine", specifier: "./packages/eslint-plugin-mine/index.js" }],
+              rules: { "mine/a": "error" },
+            }),
+          },
+          links: toMine,
+          end: removable("eslint-plugin-mine"),
+        },
+      ],
+    ])(
+      "%s",
+      async (_, { files, links, cwd, args, end }) => {
+        const { stdout, exitCode, isUntouched } = await doctor(files, args, { links, cwd });
+        expect(stdout).toEndWith(end);
+        expect(isUntouched).toBe(true);
+        expect(exitCode).toBe(0);
+      },
+      timeout,
+    );
+
+    // Every workspace package with a config file of its own has that file loaded, whether or not anything imports the package.
+    test(
+      "a workspace package is removable if only its own config file is loaded",
+      async () => {
+        const files = {
+          ...mine,
+          "packages/eslint-plugin-mine/eslint.config.mjs": `const own = { rules: { a: { create: () => ({}) } } };
+            export default [{ plugins: { own }, rules: { "own/a": "error" } }];`,
+          "package.json": dependencies("eslint-plugin-mine"),
+          "eslint.config.js": `export default [{ rules: { "no-var": "error" } }];`,
+        };
+        const { stdout, exitCode } = await doctor(files, [], { links: toMine });
+        expect(stdout).toStartWith(`Using eslint.config.js (ESLint flat config)
+Also packages/eslint-plugin-mine/eslint.config.mjs
+`);
+        expect(stdout).toEndWith(`
+    1 rule runs in JavaScript
+        packages/eslint-plugin-mine/eslint.config.mjs    1
+${removable("eslint-plugin-mine")}`);
+        expect(exitCode).toBe(0);
+      },
+      timeout,
+    );
+
+    test(
+      "-f json names the package, not the path of its module",
+      async () => {
+        const files = { ...mine, "package.json": dependencies("eslint-plugin-mine"), "eslint.config.js": usesMine };
+        const { stdout, exitCode } = await doctor(files, ["-f", "json"], { links: toMine });
+        const { rules, packages } = JSON.parse(stdout);
+        expect({ javascript: rules.javascript, removable: packages.removable, needed: packages.needed }).toEqual({
+          javascript: { "eslint-plugin-mine": ["mine/a"] },
+          removable: [],
+          needed: [{ name: "eslint-plugin-mine", reason: "rules", by: null }],
+        });
+        expect(exitCode).toBe(0);
+      },
+      timeout,
+    );
   });
 
   // eslint-plugin-unicorn does this.

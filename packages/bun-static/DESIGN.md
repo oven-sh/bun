@@ -1145,7 +1145,7 @@ With the system library, the engine hears of less:
 - **The turn in which the engine starts** goes on where it was. Static code fires the rest of its timeouts itself, and the rest of its immediates are all that the engine's first turn has.
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
-In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on.
+In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on. The runtime's calls of accessors and bound functions look at it too (`call_at_limit`).
 And `BunStaticTierGuard.h` does a script's reads and stores in the script's own realm, so that the traps hand it nothing of the main one.
 It hands out the usual trap only for an object that is known to inherit from the main realm's `Object.prototype`, which takes one request for each new wrapper.
 Plain objects and arrays say so as they cross, and that holds until any exposed object changes its prototype.

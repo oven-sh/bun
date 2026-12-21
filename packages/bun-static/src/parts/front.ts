@@ -88,6 +88,7 @@ export class Front {
   /** That of the system library, if the program has none. */
   training?: Summary;
   outline!: Outline;
+  hasTimeLimits = false;
   /** The functions that have the top-level code. */
   starts: number[] = [];
   stores!: Promise<ResolvedStores>;
@@ -199,7 +200,7 @@ export class Front {
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
-    const hasTimeLimits = /["'`](node:)?vm["'`]/.test(source.slice(system.length));
+    this.hasTimeLimits = /["'`](node:)?vm["'`]/.test(source.slice(system.length));
     this.outline = (await scanning) ?? (await this.#scan(withSystem([0, ...parsed()])))!;
     const { variables, treatments, ends, graph, modules, members, ...rest } = this.outline;
     progress(`found ${variables.size} top-level variables in ${ends.length} parts`);
@@ -254,7 +255,7 @@ export class Front {
       showsPrivate,
       seesDeaths,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
-      hasTimeLimits,
+      hasTimeLimits: this.hasTimeLimits,
     };
     this.training = await training;
     await Promise.all(helpers.map(helper => helper.ask("prepare", setup, table, treated, profile, this.training)));

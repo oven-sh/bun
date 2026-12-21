@@ -126,7 +126,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   \
   Y(X, guard) Y(X, census) Y(X, holds) Y(X, doubt) Y(X, doubt_function) Y(X, doubt_key) Y(X, doubt_site) Y(X, doubt_made) Y(X, doubt_calls) Y(X, doubt_entry) Y(X, doubt_frame) Y(X, doubt_exit) \
   Y(X, expect) Y(X, step) Y(X, end_step) Y(X, reveal) Y(X, variable) Y(X, checked_variable) Y(X, declare) Y(X, at_run_time) Y(X, use_function) Y(X, note_store) \
-  Y(X, bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
+  Y(X, bound) Y(X, stoppable_bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
   Y(X, get_by_symbol) Y(X, set_by_symbol) Y(X, offer_by_symbol)
 #define PART_FUNCTION(X, name, ...) X(part_##name, writes)
 #define DATE_SHORTCUTS(Y, X, name, field) \

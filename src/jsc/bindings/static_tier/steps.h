@@ -203,7 +203,7 @@ INLINE B is_protocol_steps(V steps) { return LAYOUT(steps + 4) == layout_of(shap
 // Its Symbol.iterator, if that is a method of the program. Otherwise 0.
 INLINE V own_iterator_method(V v) {
   V method = is_tagged(v, OBJECT_TAG, OBJECT_TAG) ? look(v, parts.iterator_symbol) : 0;
-  return is_of_part(method) && !is_stack_low() ? method : 0;
+  return is_of_part(method) && !is_at_limit() ? method : 0;
 }
 OUTLINE V other_steps(V source) {
   if (is_attached_view(source) && look(source, parts.iterator_symbol) == parts.view_values && look(parts.index_prototype, parts.next_key) == parts.index_next)

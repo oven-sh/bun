@@ -245,6 +245,8 @@ RARE V end_by_fact(void* at, const char* message) {
 // In place of code that is proven not to run.
 RARE V part_removed(void) { return end_by_fact(__builtin_return_address(0), "the program has reached code that its build removed. Build it with --without solver"); }
 INLINE B is_stopping(void) { return (i64)__atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED) < 0; }
+// That, or the stack is low.
+INLINE B is_at_limit(void) { return UNLIKELY((u64)currentStackPointer() < __atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED)); }
 ONLY_COUNTED(overflow, V) { return state.waiter = 0, is_stopping() ? throw_counted(P_V(str_ascii("Script execution was terminated"))) : helper(COMPLAIN, 0); }
 ONLY_COUNTED(catch_unless_stopped, V) { return is_stopping() ? (*throwing = true, 0) : part_catch(); }
 
@@ -507,7 +509,7 @@ OUTLINE V get_rarely(V v, V key, V site, V, V, V) {
   if (Memo* m = V_is_ref(v) && !is_bodiless(V_P(v)) ? find_memo(READS, quick_body(v), key) : 0) {
     V found = value_by(m, quick_body(v));
     if (m->key == key && !site) return found;
-    if (V getter = m->key != key ? +ELEMENT(found, 0) : 0; getter && (u64)__builtin_frame_address(0) >= STACK_BOTTOM + STACK_GUARD) {
+    if (V getter = m->key != key ? +ELEMENT(found, 0) : 0; getter && !is_at_limit()) {
       state.call = 0;
       TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
     }
@@ -604,7 +606,7 @@ template<Home home> static V new_instance(V target, V fields) {
 }
 constexpr auto part_instance = new_instance<IN_HEAP>;
 static V part_get_accessor(V v, V key, SPARE) {
-  IF_REMEMBERED(v, key + UNUSUAL, pair) if (V getter = ELEMENT(pair, 0); LIKELY(getter && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD)) {
+  IF_REMEMBERED(v, key + UNUSUAL, pair) if (V getter = ELEMENT(pair, 0); LIKELY(getter && !is_at_limit())) {
     state.call = 0;
     TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
   }
@@ -624,7 +626,7 @@ static V part_get_at(V v, V site, SPARE) {
       if (wants_answer((Site*)site)) TAIL answer_site(value_by(m, b), site, (V)m, 0, 0, 0);
       return value_by(m, b);
     }
-    if (V getter = m->key == key + UNUSUAL ? +ELEMENT(value_by(m, b), 0) : 0; getter && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD) {
+    if (V getter = m->key == key + UNUSUAL ? +ELEMENT(value_by(m, b), 0) : 0; getter && !is_at_limit()) {
       state.call = 0;
       TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
     }
@@ -1237,13 +1239,17 @@ OUTLINE V construct_plainly(V f, V target, V a, V b, V c, V d) {
   return *throwing || is_object(result) ? result : self;
 }
 INLINE B is_stack_low(void) { return UNLIKELY((u64)currentStackPointer() < STACK_BOTTOM + STACK_GUARD); }
-INLINE V call_on(V f, V self, u64 count, const V* args, V target) {
-  if (is_stack_low()) return overflow_counted(0);
+INLINE V call_unchecked(V f, V self, u64 count, const V* args, V target) {
   state.call = count | target << 32;
   state.arguments = args;
   auto at = [&](u64 n) { return n < count ? UNTYPED(V, args + n) : 0; };
   B is_plain = UNLIKELY(target) && INFO(f)->kind()->constructs == TAKES_THIS;
   return (is_plain ? construct_plainly : DIRECT(f))(f, is_plain ? target : self, at(0), at(1), at(2), at(3));
+}
+RARE V call_at_limit(V f, V self, u64 count, const V* args, V target);
+INLINE V call_on(V f, V self, u64 count, const V* args, V target) {
+  if (is_at_limit()) return call_at_limit(f, self, count, args, target);
+  return call_unchecked(f, self, count, args, target);
 }
 // A function may allocate before it reads state.arguments, which is no root, and its caller may be done with the list.
 OUTLINE V call_and_keep(V f, V self, u64 count, const V* args, V target) {

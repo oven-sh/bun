@@ -66,6 +66,16 @@ INLINE B same_value_zero(V a, V b) { return a == b || part_seq(a, b) || (V_is_nu
 // Functions
 
 #include "tails.h"
+// A recursion of accessors, conversions or bound built-ins has no check that node:vm could stop it at.
+// The system library makes such calls too and has to go on, so this only stops one that leads to very many others.
+RARE V call_at_limit(V f, V self, u64 count, const V* args, V target) {
+  static u32 depth, calls;
+  calls = depth ? calls + 1 : 0;
+  if (is_stack_low() || (calls > 100000 && !setups && is_stopping())) return overflow_counted(0);
+  SetForScope deeper(depth, depth + 1);
+  V result = call_unchecked(f, self, count, args, target);
+  return keep((V)args), result;
+}
 SHORTCUT(function_call) {
   NEED(is_callable(self) && state.call);
   V fifth = --state.call >= 4 ? UNTYPED(V, ++state.arguments + 3) : 0;
@@ -170,6 +180,11 @@ static V part_bound(SIX) {
   if (UNLIKELY(state.call + count > 4)) TAIL counted<bound_counted>(f, self, a, b, c, d);
   for (state.call += count; count; count--) d = c, c = b, b = a, a = CAPTURE(f, 1 + count);
   TAIL DIRECT(CAPTURE(f, 0))(CAPTURE(f, 0), CAPTURE(f, 1), a, b, c, d);
+}
+// In a program that names node:vm.
+static V part_stoppable_bound(SIX) {
+  if (UNLIKELY(is_stopping())) TAIL counted<bound_counted>(f, self, a, b, c, d);
+  TAIL part_bound(f, self, a, b, c, d);
 }
 OUTLINE V new_wrapper(SIX);
 // For all but a plain call of String or Number.

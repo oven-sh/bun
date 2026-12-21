@@ -19,7 +19,8 @@ const KINDS = { __proto__: null, md5: 0, sha1: 1, sha224: 2, sha256: 3, sha384: 
 let lastName, lastKind;
 function kindOf(name) {
   if (typeof name !== "string") return;
-  if (name !== lastName) [lastName, lastKind] = [name, KINDS[name] ?? $sys.digestNamed(name)];
+  if (name !== lastName) lastKind = KINDS[name] ?? $sys.digestNamed(name);
+  lastName = name;
   return lastKind;
 }
 const sizeOf = kind => (kind < SIZES.length ? SIZES[kind] : $sys.digestSize(kind));
@@ -76,7 +77,7 @@ class Hash {
   #isFinished = false;
   constructor(algorithm, options) {
     if (algorithm === RESUMED) {
-      [this.#kind, this.#state, this.#digest] = options;
+      ({ kind: this.#kind, state: this.#state, digest: this.#digest } = options);
       this.#isFinished = !!this.#digest;
       return;
     }
@@ -121,7 +122,7 @@ class Hmac {
   #kind;
   #state;
   constructor(algorithm, key, options) {
-    if (algorithm === RESUMED) return void ([this.#kind, this.#state] = key);
+    if (algorithm === RESUMED) return void ({ kind: this.#kind, state: this.#state } = key);
     const kind = kindOf(algorithm);
     const secret = kind !== undefined && secretOf(key, options);
     if (!secret) return new (engineBinding().Hmac)(algorithm, key, options);
@@ -150,14 +151,12 @@ for (const { name, prototype } of [Hash, Hmac]) {
 }
 
 /** A handle for the state of one from open/hashes.js. An HMAC has an outer state. That of a finished hash starts with its digest. */
-function resume(size, state, outer, isFinished) {
-  const kind = SIZES.indexOf(size);
-  const { length } = $sys.digestStart(kind);
-  const full = Buffer.alloc(outer ? 2 * length : length);
-  full.set(state.subarray(0, length));
-  if (!outer) return new Hash(RESUMED, [kind, full, isFinished ? full.subarray(0, size) : undefined]);
-  full.set(outer.subarray(0, length), length);
-  return new Hmac(RESUMED, [kind, isFinished ? undefined : full]);
+function resume(size, inner, outer, isFinished) {
+  let kind = 0;
+  while (SIZES[kind] < size) kind++;
+  const state = $prelude.inRow($prelude.sizeOfView($sys.digestStart(kind)), inner, outer);
+  if (outer) return new Hmac(RESUMED, { kind, state: isFinished ? undefined : state });
+  return new Hash(RESUMED, { kind, state, digest: isFinished ? $prelude.inRow(size, inner) : undefined });
 }
 
 function oneShotDigest(algorithm, input, encoding, outputLength, hasOptions) {

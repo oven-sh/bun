@@ -138,4 +138,12 @@ Object.assign(SYSTEM, {
   prototypeOfHashes: name => (HASH_PROTOTYPES[name] ??= newHashPrototype(name)),
   movedHandle: handle => movedHandle(handle),
   latePrototype: load => latePrototype(load),
+  /** One or two arrays of bytes in a row, each cut or padded to the length. */
+  inRow(given, first, second) {
+    const length = numberOnly(given) & 255;
+    const row = new Uint8Array(second ? 2 * length : length);
+    if ($is(first, "typed")) $c_bytes_move(row, 0, first, 0, $min(first.length, length));
+    if ($is(second, "typed")) $c_bytes_move(row, length, second, 0, $min(second.length, length));
+    return row;
+  },
 });

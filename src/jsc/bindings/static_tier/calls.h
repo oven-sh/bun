@@ -126,6 +126,12 @@ static V value_of(const Natives::Value& value) {
   return list;
 }
 INLINE V value_or_number(const Natives::Value& value) { return std::holds_alternative<double>(value.held) ? f64_V(purify(*std::get_if<double>(&value.held))) : value_of(value); }
+static B exceeds_lengths(const Natives::Value& value) {
+  if (auto* x = std::get_if<String>(&value.held)) return x->length() >= MAX_LENGTH;
+  if (auto x = value.bytes()) return x->size() > MAX_BYTES;
+  auto* items = std::get_if<Natives::List>(&value.held);
+  return items && std::ranges::any_of(*items, exceeds_lengths);
+}
 INLINE std::span<u8> bytes_in(V x) { return { (u8*)DATA(x), (u64)LEN(x) * "\1\1\1\2\2\4\4\4\10\1"[SHORT_TAG(x) - I8_TAG] }; }
 // Bun.hash of a string or a typed array. A seed that is a number must be an integer.
 static V part_quick_hash(V kind, V input, V seed, V is_short) {
@@ -160,7 +166,7 @@ static V call_native(V number, u64 count, P values) {
     Natives::Value value;
     ~Made() { if (!std::holds_alternative<double>(value.held)) std::destroy_at(&value); }
   } made { Natives::call(number, { given, count }) };
-  V result = value_or_number(made.value);
+  V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : value_or_number(made.value);
   return std::destroy_n(given, count), result;
 }
 OUTLINE V apply_native(V number, V list) { return call_native(number, LEN(list), DATA(list)); }

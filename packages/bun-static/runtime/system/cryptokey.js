@@ -4,10 +4,13 @@
 const { asInterface, constructInEngine, hide, readInEngine, withOwnProperties } = require("./interfaces");
 
 /** In the order of their bits. */
+// prettier-ignore
 const USAGES = [
-  ...["encrypt", "decrypt", "sign", "verify", "deriveKey", "deriveBits", "wrapKey", "unwrapKey"],
-  ...["encapsulateKey", "encapsulateBits", "decapsulateKey", "decapsulateBits"],
+  "encrypt", "decrypt", "sign", "verify", "deriveKey", "deriveBits", "wrapKey", "unwrapKey",
+  "encapsulateKey", "encapsulateBits", "decapsulateKey", "decapsulateBits",
 ];
+const USAGE_BITS = { __proto__: null };
+for (let n = 0; n < USAGES.length; n++) USAGE_BITS[USAGES[n]] = 1 << n;
 const TYPES = ["public", "private", "secret"];
 const OURS = Symbol();
 const namesOfUsages = bits => USAGES.filter((_, n) => bits & (1 << n));
@@ -59,7 +62,7 @@ const { inspect } = {
 hide(CryptoKey.prototype, INSPECT, inspect);
 
 /** Takes what "describe" returns in C++, and the name of the algorithm. */
-const newKey = ([sealed, type, isExtractable, usages], name) =>
+const newKey = ({ 0: sealed, 1: type, 2: isExtractable, 3: usages }, name) =>
   new CryptoKey(OURS, { sealed, type: TYPES[type], name, isExtractable, usages });
 
-module.exports = { USAGES, namesOfUsages, newKey, stateOf };
+module.exports = { USAGES, USAGE_BITS, namesOfUsages, newKey, stateOf };

@@ -31,7 +31,7 @@
 #include "OpenSSLUtilities.h"
 #include "ZigGlobalObject.h"
 #include "ncrypto.h"
-#include <wtf/JSONValues.h>
+#include <wtf/text/StringToIntegerConversion.h>
 
 namespace Bun::StaticTier::Natives::WebCrypto {
 
@@ -232,11 +232,11 @@ static ASCIILiteral dictionaryFor(const Facts& facts)
     return facts.algorithm == AlgorithmID::ECDSA || facts.algorithm == AlgorithmID::ECDH ? "EcKey"_s : "RsaHashedImport"_s;
 }
 
-static JsonWebKey webKeyOf(StringView json);
+static JsonWebKey webKeyOf(StringView text);
 
 static RefPtr<CryptoKey> parse(Buffer material, const Facts& facts)
 {
-    auto data = facts.format == CryptoKeyFormat::Jwk ? KeyData(webKeyOf(String::fromUTF8(material.span()))) : KeyData(WTF::move(material));
+    auto data = facts.format == CryptoKeyFormat::Jwk ? KeyData(webKeyOf(byteCast<Latin1Character>(material.span()))) : KeyData(WTF::move(material));
     Argument variant, absent;
     variant.text = StringView::fromLatin1(facts.variant);
     absent.number = -1;
@@ -297,6 +297,9 @@ static Buffer materialOf(CryptoKey& key)
 // The sealed key, its type, whether it is extractable, and its usages. An import of the material must give the same key.
 static Value describe(CryptoKey& key, CryptoKeyFormat format, std::span<const uint8_t> material)
 {
+    // Each of its forms has to fit a static Buffer or string.
+    if (material.size() > 1 << 28)
+        return {};
     auto facts = factsOf(key, format);
     ASSERT(parse(Buffer(material), facts));
     auto sealed = SealedKeys::seal(material, facts);
@@ -362,19 +365,30 @@ static constexpr std::pair<ASCIILiteral, String JsonWebKey::*> webKeyStrings[] =
 #undef X
 };
 
-// Its "key_ops" are a bitmap.
-static JsonWebKey webKeyOf(StringView json)
+// Each member starts with "name=number:". The number is the length of a string that follows, or else the bits of "ext" or "key_ops".
+static JsonWebKey webKeyOf(StringView text)
 {
-    auto members = JSON::Value::parseJSON(json)->asObject();
+    auto take = [&](unsigned length, unsigned gap) {
+        auto taken = text.left(length);
+        text = text.substring(taken.length() + gap);
+        return taken;
+    };
     JsonWebKey key {};
-    for (auto [name, member] : webKeyStrings)
-        key.*member = members->getString(name);
-    key.ext = members->getBoolean("ext"_s);
-    if (auto usages = members->getInteger("key_ops"_s)) {
-        key.usages = *usages;
-        key.key_ops.emplace();
-        for (unsigned rest = *usages; rest; rest &= rest - 1)
-            key.key_ops->append(static_cast<CryptoKeyUsage>(std::countr_zero(rest)));
+    while (!text.isEmpty()) {
+        auto name = take(text.find('='), 1);
+        unsigned number = parseInteger<unsigned>(take(text.find(':'), 1)).value_or(0);
+        if (name == "ext"_s)
+            key.ext = !!number;
+        else if (name == "key_ops"_s) {
+            key.usages = number;
+            key.key_ops.emplace();
+            for (unsigned rest = number; rest; rest &= rest - 1)
+                key.key_ops->append(static_cast<CryptoKeyUsage>(std::countr_zero(rest)));
+        }
+        for (auto [known, member] : webKeyStrings) {
+            if (name.length() == known.length() && name == known)
+                key.*member = number ? take(number, 0).toString() : emptyString();
+        }
     }
     return key;
 }
@@ -400,7 +414,7 @@ static Value membersOf(const JsonWebKey& key)
     return members;
 }
 
-// Takes a CryptoKeyFormat, the bytes or the JSON, whether it is extractable, and its usages.
+// Takes a CryptoKeyFormat, the bytes or the text of a JWK, whether it is extractable, and its usages.
 static Value subtleImport(Arguments given)
 {
     ncrypto::ClearErrorOnReturn clearErrors;
@@ -410,19 +424,16 @@ static Value subtleImport(Arguments given)
     Value result;
     auto take = [&](CryptoKey& key) {
         // To keep the input is faster than an export. But a long one may be mostly ignored, and each use parses a secret key.
-        bool isJSON = format == CryptoKeyFormat::Jwk;
-        size_t size = isJSON ? given[1].text.length() : given[1].bytes.size();
+        bool isText = format == CryptoKeyFormat::Jwk;
+        std::span<const uint8_t> input = given[1].bytes;
+        if (isText && given[1].text.is8Bit())
+            input = byteCast<uint8_t>(given[1].text.span8());
         if (auto* hmac = dynamicDowncast<CryptoKeyHMAC>(key))
             result = describe(key, CryptoKeyFormat::Raw, hmac->key().span());
-        else if (key.type() == CryptoKeyType::Secret ? isJSON : size > 2048)
+        else if (key.type() == CryptoKeyType::Secret ? isText : input.empty() || input.size() > 2048)
             result = describeExport(key, false);
-        else if (!isJSON)
-            result = describe(key, format, given[1].bytes);
-        else {
-            auto text = given[1].utf8();
-            result = describe(key, format, byteCast<uint8_t>(std::span<const char>(text)));
-            OPENSSL_cleanse(text.data(), text.size());
-        }
+        else
+            result = describe(key, format, input);
     };
     registry().create(parameters->identifier)->importKey(format, WTF::move(data), *parameters, given[2].as<bool>(), given[3].as<int>(), WTF::move(take), failInto(result));
     return result;

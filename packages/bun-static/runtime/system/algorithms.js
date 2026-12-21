@@ -1,11 +1,12 @@
 // Reads the arguments of crypto.subtle. Whatever Bun would convert or refuse is undefined here, and left to the engine.
 
 const { bufferIs, bytesOf, ofView } = require("./cryptocommon");
-const { USAGES, stateOf } = require("./cryptokey");
+const { USAGES, USAGE_BITS, stateOf } = require("./cryptokey");
 
 /** It is neither shared nor resizable. */
 function bytes(x) {
-  if ($prelude.hasOwnBytes(x)) return x;
+  const own = $prelude.ownBytesOf(x);
+  if (own) return own;
   const buffer = ArrayBuffer.isView(x) ? ofView(x, "buffer") : x;
   if (!require("node:util/types").isArrayBuffer(buffer)) return;
   if (!bufferIs(buffer, "resizable") && !bufferIs(buffer, "detached")) return bytesOf(x);
@@ -13,7 +14,7 @@ function bytes(x) {
 const text = x => (typeof x === "string" ? x : undefined);
 const integer = bits => x => (Number.isInteger(x) && x >= 0 && x < 2 ** bits ? x : undefined);
 const [octet, short, long] = [integer(8), integer(16), integer(32)];
-const key = x => stateOf(x)?.sealed;
+const key = x => stateOf(x) && x;
 const ABSENT = -1;
 const optional = read => x => (x === undefined ? ABSENT : read(x));
 const hash = x => entryFor(x, DIGEST)?.name;
@@ -92,8 +93,12 @@ function parametersOf(algorithm, operation) {
   if (!entry) return;
   const given = $isObject(algorithm) ? algorithm : {};
   const parameters = [entry.dictionary, entry.name, ABSENT, ABSENT, ABSENT];
-  let n = 2;
-  for (const [member, read] of entry.members) if ((parameters[n++] = read(given[member])) === undefined) return;
+  for (let n = 0; n < entry.members.length && n < 3; n++) {
+    const { 0: member, 1: read } = entry.members[n];
+    const value = read(given[member]);
+    if (value === undefined) return;
+    parameters[2 + n] = read === key ? stateOf(value).sealed : value;
+  }
   return parameters;
 }
 
@@ -107,29 +112,33 @@ function bitsOfUsages(usages) {
   if (!Array.isArray(usages)) return;
   let bits = 0;
   for (const usage of usages) {
-    const position = USAGES.indexOf(usage);
-    if (position < 0) return;
-    bits |= 1 << position;
+    const bit = typeof usage === "string" && USAGE_BITS[usage];
+    if (!bit) return;
+    bits |= bit;
   }
   return bits;
 }
 
-const JWK_MEMBERS = "alg crv d dp dq e ext k key_ops kty n oth p priv pub q qi use x y".split(" ");
+// prettier-ignore
+const JWK_MEMBERS = ["alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p", "priv", "pub", "q", "qi", "use", "x", "y"];
 /** As "webKeyOf" takes it in C++. */
 function textOfWebKey(given) {
-  if (!$isObject(given) || ArrayBuffer.isView(given) || require("node:util/types").isAnyArrayBuffer(given)) return;
-  const members = { __proto__: null };
-  for (const name of JWK_MEMBERS) {
+  if (!$isObject(given) || ArrayBuffer.isView(given) || $prelude.sizeOfBuffer(given) !== undefined) return;
+  if ($prelude.isHost(given) && require("node:util/types").isAnyArrayBuffer(given)) return;
+  let members = "";
+  for (let n = 0; n < JWK_MEMBERS.length; n++) {
+    const name = JWK_MEMBERS[n];
     const value = given[name];
     if (value === undefined) continue;
-    if (name === "ext") members.ext = !!value;
+    if (name === "ext") members += value ? "ext=1:" : "ext=0:";
     else if (name === "key_ops") {
-      members.key_ops = bitsOfUsages(value);
-      if (members.key_ops === undefined || new Set(value).size !== [...value].length) return;
-    } else if (typeof value === "string" && name !== "oth") members[name] = value;
+      const bits = bitsOfUsages(value);
+      if (bits === undefined || new Set(value).size !== [...value].length) return;
+      members += `key_ops=${bits}:`;
+    } else if (typeof value === "string" && name !== "oth") members += `${name}=${value.length}:${value}`;
     else return;
   }
-  return $prelude.stringify(members);
+  return members;
 }
 /** Takes what "membersOf" returns in C++. */
 function webKeyOf(members) {

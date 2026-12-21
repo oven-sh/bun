@@ -1,4 +1,6 @@
 // What the parts of node:crypto, crypto.subtle and Bun's hashers have in common.
+// The bytes and the state of a CryptoKey, and the state of a digest, must not get to a built-in that the program may have replaced.
+// The iterator of arrays is one, so they are in no array that is spread or taken apart. See test/crypto/watched.js.
 
 /** Work on more bytes than this is worth a thread. */
 const LARGE = 80 << 10;
@@ -31,7 +33,8 @@ function writableBytesOf(x) {
 }
 /** A typed array that "$sys" can read, for a view or a buffer. Only the engine knows which functions take a detached one. */
 function bytesOf(x) {
-  if ($prelude.hasOwnBytes(x)) return x;
+  const own = $prelude.ownBytesOf(x);
+  if (own) return own;
   if ($prelude.isTypedArray(x)) return $prelude.sizeOfView(x) || !isDetached(x) ? x : undefined;
   if (!$isObject(x) || (!$prelude.isHostViewAbove(x, 0) && isDetached(x))) return;
   const { isAnyArrayBuffer, isDataView } = require("node:util/types");
@@ -48,7 +51,7 @@ function inputOf(x, encoding) {
 const viewOrText = (x, encoding) => (typeof x === "string" || ArrayBuffer.isView(x) ? inputOf(x, encoding) : undefined);
 /** What "update" takes. It ignores an unknown encoding. */
 function chunkOf(x, encoding) {
-  if (typeof x !== "string") return $prelude.hasOwnBytes(x) ? x : ArrayBuffer.isView(x) ? bytesOf(x) : undefined;
+  if (typeof x !== "string") return ArrayBuffer.isView(x) ? bytesOf(x) : undefined;
   if (!isEncoding(encoding)) return Buffer.from(x);
   if (x.length % 2 === 0 || encoding.toLowerCase() !== "hex") return Buffer.from(x, encoding);
 }
@@ -82,10 +85,11 @@ function fail(C, code, message) {
 }
 
 /** As "inThread", but the program may change its bytes meanwhile, and it needs no free descriptor. */
-function inBackground(callback, native, ...given) {
-  const args = given.map(x => (typeof x === "object" && x !== null ? $sys.bytesCopy(x) : x));
-  const finish = result => callback(typeof result === "number" ? $sys.callNumbered(native, ...args) : result);
-  require("./loop").inThread(finish, native, ...args);
+function inBackground(callback, native, ...args) {
+  for (let n = 0; n < args.length; n++) if ($isObject(args[n])) args[n] = $sys.bytesCopy(args[n]);
+  const finish = result =>
+    callback(typeof result === "number" ? $sys.callNumbered(native, ...$prelude.elementsOf(args)) : result);
+  require("./loop").inThread(finish, native, ...$prelude.elementsOf(args));
 }
 
 let binding;

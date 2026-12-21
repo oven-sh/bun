@@ -62,7 +62,7 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
   return serve($sys.nextEvent(timeout, onlyOfBatch || (hasSent && hasImmediates) || round === endedRound), round);
 });
 
-const jobs = new Map();
+const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
 /** Returns whether any had finished. */
 function takeJobs() {
@@ -76,8 +76,12 @@ function takeJobs() {
 $prelude.hooks.takeJobs = takeJobs;
 $prelude.hooks.someJobHas = (test, most) => {
   if (jobs.size > most) return true;
-  for (const { args } of jobs.values()) if (args.flat().some(test)) return true;
-  return false;
+  const passes = x => (!$prelude.isTypedArray(x) && Array.isArray(x) ? x.some(test) : test(x));
+  let found = false;
+  jobs.forEach(({ args }) => {
+    for (let n = 0; n < args.length; n++) found ||= passes(args[n]);
+  });
+  return found;
 };
 /** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
 function inThread(callback, native, ...args) {
@@ -89,7 +93,7 @@ function inThread(callback, native, ...args) {
   }
   jobs.set(++jobCount, { callback, args, context: $sys.context() });
   $prelude.hold(1);
-  $sys.startJob(jobCount, native, ...args);
+  $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
 }
 
 module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent };

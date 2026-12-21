@@ -59,7 +59,7 @@ const BUILTINS = new Map<unknown, Link>(
     ofPrelude(code),
   ]),
 );
-/** The system library goes on with these, and with the functions of Math, if the program replaces them. */
+/** The system library goes on with these, with the functions of Math and with ArrayBuffer.isView if the program replaces them. */
 const KEPT_GLOBALS =
   `setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask Promise URL
   URLSearchParams AbortController AbortSignal Event EventTarget TextDecoder TextEncoder performance Buffer`.split(
@@ -81,7 +81,9 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   ...(system ? [...KEPT_GLOBALS, "namespaceOf"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),
-  ...(system.match(/\$prelude\.\w+|\bMath\.[a-z]\w+/g) ?? []).map(code => code.replace("$prelude", "SYSTEM")),
+  ...(system.match(/\$prelude\.\w+|\bMath\.[a-z]\w+|\bArrayBuffer\.isView/g) ?? []).map(code =>
+    code.replace("$prelude", "SYSTEM"),
+  ),
   ...(system.match(SYMBOL_CALL) ?? []).map(call => OF_SYMBOL + call),
 ];
 export const LOWERED_KEYS = "constructor done length name next prototype return then throw value".split(" ");
@@ -850,7 +852,9 @@ export class PartLowering extends OpenLowering {
     return n.operator === ">" ? isUndefined : this.emit("not", [isUndefined]);
   }
   #isKept({ object, property, computed }: Node) {
-    return this.part.isSystem && object?.name === "Math" && !computed && /^[a-z]/.test(property.name);
+    if (!this.part.isSystem || !object || computed) return false;
+    if (object.name === "Math") return /^[a-z]/.test(property.name);
+    return object.name === "ArrayBuffer" && property.name === "isView";
   }
   /** As Bun's `$call` and `$apply`, the system library's do not ask the function. One of node:vm would get objects of this realm. */
   #invokerOf({ object, property, computed }: Node) {
@@ -1075,7 +1079,7 @@ export class PartLowering extends OpenLowering {
     if (this.part.isSystem && n.object?.name === "$prelude") return this.const(ofPrelude("SYSTEM." + n.property.name));
     const call = this.part.isSystem && n.type === "CallExpression" && this.part.textOf(n);
     if (call && isSymbolCall(call)) return this.#spelled(call);
-    if (this.#isKept(n)) return this.const(ofPrelude("Math." + n.property.name));
+    if (this.#isKept(n)) return this.const(ofPrelude(`${n.object.name}.${n.property.name}`));
     if (this.part.isSystem && n.object?.name === "$sys") return this.const(numberOfNative(n.property.name));
     if (n.object?.callee?.name === "__module" && this.#isImport(n.object))
       return n.property.name === "__namespace"

@@ -237,7 +237,7 @@ function refuse(error) {
 // The first three return their operands to let the request go on.
 module.exports = {
   call(operands) {
-    const [f, self, a, b, c, d] = operands;
+    const [f, self, a, b, c, d] = $prelude.elementsOf(operands);
     const onCopy = Array.isArray(self) && onFrozenArray(...operands);
     if (onCopy) return onCopy[0];
     if (f === structuredClone)

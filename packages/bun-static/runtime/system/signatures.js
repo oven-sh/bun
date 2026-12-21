@@ -58,7 +58,10 @@ class Signature {
   #finish(key, signature) {
     const settings = this.#state && settingsOf(key, this.#verifies);
     // A getter may have ended it.
-    const result = settings && this.#state && $sys.signatureOfDigest(...settings, this.#kind, this.#state, signature);
+    const result =
+      settings &&
+      this.#state &&
+      $sys.signatureOfDigest(...$prelude.elementsOf(settings), this.#kind, this.#state, signature);
     if (typeof result === "string") fail(Error, "ERR_CRYPTO_OPERATION_FAILED", result);
     if (result !== undefined) this.#state = undefined;
     return result;

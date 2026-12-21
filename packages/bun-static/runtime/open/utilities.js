@@ -74,9 +74,20 @@ function addToDigest(state, size, data) {
   return true;
 }
 
+const PRIVATE_MAPS = Object.create(null);
+for (const key of ["get", "set", "delete", "forEach", "size"])
+  Object.defineProperty(PRIVATE_MAPS, key, Object.getOwnPropertyDescriptor(Map.prototype, key));
+
 // Shared memory. The engine's buffer has the same bytes.
 
 const isSharedBuffer = x => $is(x, "object") && $hasOwn(x, "$$isShared");
+const unlessEmptyOrShared = x => ($is(x, "typed") && x.length > 0 && !isSharedBuffer(x.$$buffer) ? x : undefined);
+function ownBytesBehind(x) {
+  "use shared";
+  if (!$is(x, "object")) return;
+  if ($hasOwn(x, "$$view")) return unlessEmptyOrShared(x.$$view);
+  if ($hasOwn(x, "$$bytes") && x.$$bytes.length && !isSharedBuffer(x)) return new Uint8Array(x);
+}
 /** For cloneOf: a view, a buffer or a pattern. */
 function cloneLeaf(x, copies) {
   "use shared";
@@ -217,8 +228,17 @@ Object.assign(SYSTEM, {
     if (bytes.length > HUGE) needRoomToDecode(bytes, 0, bytes.length, "base64");
     return $c_bytes_digits(bytes, 0, bytes.length, isURL ? BASE64_URL : BASE64, pads ? 1 : 0);
   },
-  /** Such an array is neither empty nor shared. */
-  hasOwnBytes: x => $is(x, "typed") && x.length > 0 && !isSharedBuffer(x.$$buffer),
+  /** Such an array, or one for a static ArrayBuffer or DataView, unless it is empty or shared. */
+  ownBytesOf: x => ($is(x, "typed") ? unlessEmptyOrShared(x) : ownBytesBehind(x)),
+  /** It keeps the members that Map.prototype starts with. */
+  newPrivateMap: () => Object.setPrototypeOf(new Map(), PRIVATE_MAPS),
+  /** For a spread or a pattern that does not hand the array to an iterator of the program's. */
+  elementsOf(list) {
+    if (!$is(list, "array") || $isUntouched(list)) return list;
+    let n = 0;
+    const next = () => (n < list.length ? { done: false, value: list[n++] } : { done: true, value: undefined });
+    return { [Symbol.iterator]: () => ({ __proto__: null, next }) };
+  },
   /** The count of the bytes of such an array, whatever it says of itself. */
   sizeOfView: x => ($is(x, "typed") ? x.length * x.$$size : 0),
   /** "ArrayBuffer.isView" does not know one that is too large to copy. */

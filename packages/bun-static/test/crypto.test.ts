@@ -40,9 +40,11 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
       }
   });
   test("ignores what the program replaces", () => compare("replaced.js", [], [environments[0]]));
+  test("keeps keys and states from what the program replaces", () => compare("watched.js", [], [environments[0]]));
   test("takes no defaults from Object.prototype", () => compare("inherited.js", [], [environments[0]]));
+  test("reads the members of a JWK as they are", () => compare("webkeys.js", [], [environments[0]]));
   // With ASAN, the whole heap is smaller than that.
-  test.skipIf(isASAN)("encrypts 512 MB", () => compare("huge.js", [], [{}]));
+  test.skipIf(isASAN)("takes data and keys of 512 MB", () => compare("huge.js", [], [{}]));
   // ASAN keeps what has been freed.
   test.skipIf(isASAN)("takes no more memory than Bun", async () => {
     using directory = tempDir("bun-static-crypto", {});

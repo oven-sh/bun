@@ -195,6 +195,8 @@ const jsFixtures = [
   "array-prototype-flat-trailing-holes-and-empty-arrays.js",
   "big-int-to-string-small.js",
   "typedarray-constructor-iterator-before-length.js",
+  "array-iterator-next-typed-array-detached-or-exhausted.js",
+  "array-iterator-next-in-loop-entered-by-osr.js",
   // Reoptimization: after a watchpoint fires, and after exits at the entry of optimized code
   "recompile-after-watchpoints-fire-one-after-another.js",
   "repeated-entry-exits-accumulate-baseline-time.js",

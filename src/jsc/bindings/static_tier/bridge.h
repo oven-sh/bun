@@ -731,6 +731,8 @@ BINDING(connect) {
 // Serves the request that the engine was started for, and returns when the program's top level has ended.
 BINDING(run) {
   JSValue reply = await_reply(serve);
+  // What the top level has left on the stack would show through the frames that serve each turn.
+  careful_switches |= 1;
   return Natives::Guest::isCalledByLoop = false, reply;
 }
 // Goes on with a turn that has paused, and tells it whether the engine is idle.

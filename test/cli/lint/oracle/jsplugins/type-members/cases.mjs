@@ -1,10 +1,8 @@
-// Inputs for the test of what a rule reads from a type: the files that have every kind of node, and one with the types whose
-// members differ.
-import { cases as nodeCases, linted as nodeFiles } from "../types/cases.mjs";
-
-export const linted = [...nodeFiles, "members.ts"];
+// Inputs for the test of what a rule reads from a type: a file with the types whose members differ.
+export const linted = ["members.ts"];
 export const cases = {
-  ...nodeCases,
+  "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "es2022", "module": "esnext", "types": [], "noEmit": true } }
+`,
   "members.ts": `declare function it(...values: unknown[]): void;
 declare function same(...values: unknown[]): void;
 type Alias = string | number;
@@ -15,6 +13,7 @@ interface Shape { a: 1 }
 interface __Shape { a: 1 }
 class Store<T> { held!: T; static create(): Store<number> { return new Store(); } }
 class __Store {}
+class Private { #secret() {} method() { it(this.#secret, this); } }
 enum Color { Red, Green = "g" }
 enum One { Only }
 declare const alias: Alias;
@@ -60,6 +59,8 @@ declare function load(from: string): Alias;
 declare function make(): () => Store<string>;
 declare function returnsVoid(): void;
 declare function returnsSelf<T>(value: T): T;
+declare const emptyLiteral: {};
+const instantiated = returnsSelf<string>;
 declare const construct: { new (): Store<number>; new (a: string): __Store; (): Color };
 declare const arrow: () => Promise<void>;
 function typed<T extends Shape, K extends keyof T>(t: T, k: K) { it(t, k, t[k]); }
@@ -70,6 +71,7 @@ it(load, make, returnsVoid, returnsSelf, construct, arrow, typed, it);
 it(Store, new Store<string>(), Store.create(), __Store, new __Store(), Color, Color.Red, Color.Green, One, One.Only);
 it({ a: 1 }, () => 1, class {}, function named() {}, [1, "a"], [1, "a"] as const, \`t\`, 1 + 1, "a" + 1, -1, 1n);
 it(missing, alias.nope, new Missing(), unresolved);
+it(emptyLiteral, instantiated, [][Symbol.iterator], Symbol.iterator);
 same(alias, alias2, underscored, 1, 1, "a", "a", shape, shape2, maybe);
 same(list, [""], readonlyList, new Store<string>(), new Store<string>(), new Store<number>(), Store.create());
 same(load, load, make, make(), arrow, () => 1, () => 1);

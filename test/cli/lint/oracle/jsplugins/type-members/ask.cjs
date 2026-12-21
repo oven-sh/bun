@@ -60,9 +60,10 @@ function describe(checker, type) {
         .filter(it => type[it]())
         .map(it => it.slice(2))
         .join("|"),
-    types: () => ("types" in type ? listOf(type.types) : type.types === undefined ? "" : "not in"),
-    intrinsicName: () =>
-      "intrinsicName" in type ? type.intrinsicName : type.intrinsicName === undefined ? "" : "not in",
+    // Rules test with `in` whether a type has these.
+    in: () => ["types", "intrinsicName", "value"].filter(it => it in type).join(" "),
+    types: () => (type.types === undefined ? "" : listOf(type.types)),
+    intrinsicName: () => type.intrinsicName ?? "",
     aliasSymbol: () => (type.aliasSymbol === undefined ? "" : symbolOf(type.aliasSymbol)),
     value: () => valueOf(type.value) ?? "",
     symbol: () => (type.symbol === undefined ? "" : symbolOf(type.symbol)),
@@ -117,8 +118,9 @@ function answerFor(context, node) {
 // Which of the types of `nodes` are one object, as a number for each: that of the first node whose type is the same object.
 function sameOf(context, nodes) {
   const { getTypeAtLocation } = services(context);
-  const numbersOf = things => things.map(it => (it === undefined ? "-" : things.indexOf(it))).join("");
-  const types = nodes.map(getTypeAtLocation);
+  const numbersOf = things => things.map(it => (it === undefined ? "-" : things.indexOf(it))).join(",");
+  // The last one is TypeScript's `errorType`: a statement has it.
+  const types = [...nodes, nodes[0].parent.parent].map(getTypeAtLocation);
   const constituents = types.flatMap(it => it.types ?? [it]);
   const returned = types.flatMap(it => it.getCallSignatures().map(it => it.getReturnType()));
   return [

@@ -7,14 +7,15 @@
 //! `typedServices` in `worker/main.js` makes objects that look like TypeScript's from them. Whatever else a rule reads
 //! from these objects is refused by name, for the file: see [`Host::refuse`](super::Host::refuse).
 //!
-//! Each node has a row with what every rule that uses types reads. The rest of what is known about a type is in the
-//! [`Table`], which a file gets once a rule has [read](wanted) something that's in it.
+//! Each node has a row that says which type it has, and each of these types has its [`facts`]: what every rule that
+//! uses types reads. The rest of what is known about a type is in the [`Table`], which a file gets once a rule has
+//! [read](wanted) something that's in it.
 
 use super::{ast, wire};
 use crate::ast::File;
 use crate::estree::TypeAtLocation;
 use crate::types::{
-    IdSet, Indexed, Literal, Signature, SymbolFlags, TsNode, TsSymbol, Type, TypeFlags,
+    IdMap, IdSet, Indexed, Literal, Signature, SymbolFlags, TsNode, TsSymbol, Type, TypeFlags,
 };
 use bun_core::printer::json_stringify;
 use bun_core::strings::Utf16OffsetTable;
@@ -69,14 +70,12 @@ pub(super) mod wanted {
     /// `type.types`, `type.intrinsicName`, `type.aliasSymbol`, `type.value`, `checker.isArrayType(type)`,
     /// `checker.isTupleType(type)` and `symbol.escapedName`.
     pub(crate) const STRUCTURE: u32 = 1;
-    /// `signature.getReturnType()`, for the signatures of a type that a rule reaches without a signature.
+    /// Which signatures `type.getCallSignatures()` and `type.getConstructSignatures()` are, and what each returns.
     pub(crate) const RETURNS: u32 = 2;
-    /// What the table [leaves out](super::Types::add_table) otherwise. Only with the other two, and only one file is
-    /// given it, after a rule has read that there.
-    pub(crate) const REST: u32 = 4;
-    /// What all files are given once a rule has wanted it.
-    pub(crate) const FOR_ALL_FILES: u32 = STRUCTURE | RETURNS;
-    pub(crate) const ALL: u32 = STRUCTURE | RETURNS | REST;
+    pub(crate) const ALL: u32 = STRUCTURE | RETURNS;
+    /// Not of the table: the types of all kinds of node, for the one file. The table says which signatures a type has
+    /// only for the types that the rows lead to, so a rule can miss them until every node has its row.
+    pub(crate) const ALL_KINDS: u32 = 4;
 }
 
 /// What rules can learn about the types in a file.
@@ -120,22 +119,25 @@ impl<'a> Symbols<'a> {
 
 /// `type.flags` [twice](in_both_numberings), the lengths of `type.getCallSignatures()` and
 /// `type.getConstructSignatures()`, the [number](Symbols) of `type.symbol`, or 0 without one, and the type's
-/// [index](Indexed) plus 1. `None` is TypeScript's `errorType`, which has 0 there.
-fn facts<'a>(ty: Option<Type<'a>>, symbols: &mut Symbols<'a>, names: &mut Vec<u8>) -> [u32; 6] {
-    let [flags, flags_before_6] = in_both_numberings(ty.map_or(TypeFlags::ANY, Type::flags));
-    let symbol = ty.and_then(Type::symbol);
+/// [index](Indexed) plus 1, which no other type of the program has: all of a file's types are in one table. An index
+/// is below 2^31, so the sum doesn't wrap.
+fn facts<'a>(ty: Type<'a>, symbols: &mut Symbols<'a>, names: &mut Vec<u8>) -> [u32; 6] {
+    let [flags, flags_before_6] = in_both_numberings(ty.flags());
     [
         flags,
         flags_before_6,
-        ty.map_or(0, |it| it.get_call_signatures().len() as u32),
-        ty.map_or(0, |it| it.get_construct_signatures().len() as u32),
-        symbol.map_or(0, |it| symbols.number_of(it, names)),
-        ty.map_or(0, |it| it.index() + 1),
+        ty.get_call_signatures().len() as u32,
+        ty.get_construct_signatures().len() as u32,
+        (ty.symbol()).map_or(0, |it| symbols.number_of(it, names)),
+        ty.index() + 1,
     ]
 }
 
-/// The most types that a [`Table`] has besides those of the nodes, and as many again that only signatures return.
-/// Without a limit, one union with a hundred thousand constituents would be sent for every file that mentions it.
+/// The most types of a union or of an intersection that a [`Table`] lists. It depends on nothing but the type, so
+/// whether a rule gets `type.types` doesn't depend on what else is in the file, or on which nodes have rows.
+///
+/// Each list is a copy of one that the type checker has, and each type is in the table once, so the table takes no more
+/// than a fraction of what the checker has allocated for the same types.
 const MOST_TYPES: usize = 1 << 14;
 
 /// `checker.isArrayType(type)`
@@ -144,23 +146,29 @@ const IS_ARRAY: u32 = 1;
 const IS_TUPLE: u32 = 2;
 /// The record says which signatures the type has.
 const HAS_SIGNATURES: u32 = 4;
-/// The table has every type of `type.types`, and the record says which they are.
+/// The record says which types `type.types` are: there are no more than [`MOST_TYPES`].
 const HAS_TYPES: u32 = 8;
 
 /// `symbol.escapedName` is `symbol.name`.
 const SAME: u32 = 0;
 /// It's `symbol.name` after a `_`.
 const WITH_UNDERSCORE: u32 = 1;
-const NOT_KNOWN: u32 = 2;
+/// It isn't known, for one of three reasons. `worker/main.js` has a text for each.
+const OF_PRIVATE_NAME: u32 = 2;
+const OF_WELL_KNOWN_SYMBOL: u32 = 3;
+const WITHOUT_NAMED_DECLARATION: u32 = 4;
 
-/// How `symbol.escapedName` is made from `symbol.name`, as one of the three above. TypeScript adds a `_` to a name from
+/// How `symbol.escapedName` is made from `symbol.name`, as one of the five above. TypeScript adds a `_` to a name from
 /// the source that begins with `__`, and not to one that it gives itself, such as `__type`. Only a name from the source
 /// is the name of a declaration, and the symbol of a type literal or of an object literal never has one. For a private
 /// name and for a well-known symbol, TypeScript has a number in `__#1@#x` and `__@iterator@2` that isn't known here.
 fn escaping(symbol: TsSymbol) -> u32 {
     let name = symbol.name();
-    if name.starts_with(b"#") || name.starts_with(b"__@") {
-        return NOT_KNOWN;
+    if name.starts_with(b"#") {
+        return OF_PRIVATE_NAME;
+    }
+    if name.starts_with(b"__@") {
+        return OF_WELL_KNOWN_SYMBOL;
     }
     if !name.starts_with(b"__")
         || symbol.has_flags(SymbolFlags::TYPE_LITERAL | SymbolFlags::OBJECT_LITERAL)
@@ -178,7 +186,7 @@ fn escaping(symbol: TsSymbol) -> u32 {
             true => WITH_UNDERSCORE,
             false => SAME,
         },
-        _ => NOT_KNOWN,
+        _ => WITHOUT_NAMED_DECLARATION,
     }
 }
 
@@ -186,8 +194,6 @@ fn escaping(symbol: TsSymbol) -> u32 {
 struct Table<'a> {
     types: Vec<Type<'a>>,
     known: IdSet<Type<'a>>,
-    /// How many more types fit.
-    left: usize,
     signatures: Vec<Signature<'a>>,
     signature_numbers: FxHashMap<Signature<'a>, u32>,
     /// See [`wire::push_list`].
@@ -199,28 +205,26 @@ struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    /// Adds `ty` and the types that it's a union or an intersection of, and theirs, as far as they [fit](MOST_TYPES).
-    /// The type of a node, `is_root`, always fits.
-    fn add(&mut self, ty: Type<'a>, is_root: bool) {
+    /// Adds `ty` and the types that it's a union or an intersection of, and theirs, but for a type with more than
+    /// [`MOST_TYPES`] of them.
+    fn add(&mut self, ty: Type<'a>) {
         let mut at = self.types.len();
-        self.add_one(ty, is_root);
+        self.add_one(ty);
         while let Some(&ty) = self.types.get(at) {
             at += 1;
-            for member in ty.types().iter() {
-                self.add_one(member, false);
+            let members = ty.types();
+            if members.len() <= MOST_TYPES {
+                for member in members.iter() {
+                    self.add_one(member);
+                }
             }
         }
     }
 
-    fn add_one(&mut self, ty: Type<'a>, is_root: bool) {
-        if self.known.contains(ty) || (!is_root && self.left == 0) {
-            return;
+    fn add_one(&mut self, ty: Type<'a>) {
+        if self.known.insert(ty) {
+            self.types.push(ty);
         }
-        if !is_root {
-            self.left -= 1;
-        }
-        self.known.insert(ty);
-        self.types.push(ty);
     }
 
     /// The number of a string among the [`Table::values`], counted from 1.
@@ -277,8 +281,7 @@ impl<'a> Table<'a> {
         symbols: &mut Symbols<'a>,
         names: &mut Vec<u8>,
     ) -> [u32; 13] {
-        let [flags, flags_before_6, calls, constructs, symbol, id] =
-            facts(Some(ty), symbols, names);
+        let [flags, flags_before_6, calls, constructs, symbol, id] = facts(ty, symbols, names);
         let alias = ty.alias_symbol();
         let intrinsic =
             ty.intrinsic_name()
@@ -291,7 +294,7 @@ impl<'a> Table<'a> {
                     }
                 });
         let members = ty.types();
-        let has_types = members.iter().all(|it| self.known.contains(it));
+        let has_types = members.len() <= MOST_TYPES;
         let members: Vec<u32> = match has_types {
             true => members.iter().map(|it| it.index() + 1).collect(),
             false => Vec::new(),
@@ -326,9 +329,10 @@ impl<'a> Table<'a> {
 }
 
 impl Types {
-    /// Appends nine words for each node of `file` that [has a type](crate::estree::VNode::type_at_location): the start
-    /// and the end of its `range`, its [`NodeType`](crate::estree::NodeType), and the [`facts`] of its type. They're
-    /// sorted. With `kinds`, which is sorted too, only for nodes of these kinds. The name of the symbol with the number
+    /// Appends how many nodes of `file` [have a type](crate::estree::VNode::type_at_location), then four words for each
+    /// of them: the start and the end of its `range`, its [`NodeType`](crate::estree::NodeType), and the number of its
+    /// type, counted from 1. They're sorted. Then come the [`facts`] of each of these types, in the order of their
+    /// numbers. With `kinds`, which is sorted too, only for nodes of these kinds. The name of the symbol with the number
     /// `n` is the `n`th of [`Types::names`].
     ///
     /// With anything `wanted`, also [adds the table](Types::add_table) for these types.
@@ -342,9 +346,11 @@ impl Types {
         let writer = ast::walk(file, &offsets, &[]);
         let tree = writer.view();
         let type_of = |at: u32| tree.types.get(at as usize).copied().unwrap_or_default();
-        let mut symbols = Symbols::default();
-        let mut roots: Vec<Type<'a>> = Vec::new();
-        let mut rows: Vec<[u32; 9]> = (0..)
+        // TypeScript's `errorType`, which is one type, is the answer for a node that's no part of an expression too.
+        let error = file.type_checker().get_error_type();
+        let mut numbers: IdMap<Type<'a>, u32> = IdMap::new();
+        let mut types: Vec<Type<'a>> = Vec::new();
+        let mut rows: Vec<[u32; 4]> = (0..)
             .zip(tree.nodes)
             .zip(tree.parents)
             .filter(|&((at, _), &parent)| {
@@ -352,40 +358,40 @@ impl Types {
             })
             .filter_map(|((_, node), _)| {
                 let ty = match node.type_at_location() {
-                    TypeAtLocation::Type(ty) => Some(ty),
-                    TypeAtLocation::Error => None,
+                    TypeAtLocation::Type(ty) => ty,
+                    TypeAtLocation::Error => error,
                     TypeAtLocation::Unknown => return None,
                 };
-                if wanted != 0 {
-                    roots.extend(ty);
-                }
+                let next = types.len() as u32 + 1;
+                let number = *numbers.get_or_insert_with(ty, || {
+                    types.push(ty);
+                    next
+                });
                 let (node_type, span) = node.type_and_span();
-                let [flags, flags_before_6, calls, constructs, symbol, id] =
-                    facts(ty, &mut symbols, &mut self.names);
                 Some([
                     offsets.to_utf16(span.start),
                     offsets.to_utf16(span.end),
                     node_type as u32,
-                    flags,
-                    flags_before_6,
-                    calls,
-                    constructs,
-                    symbol,
-                    id,
+                    number,
                 ])
             })
             .collect();
         rows.shared_sort_unstable();
+        self.words.push(rows.len() as u32);
         self.words.extend(rows.iter().flatten());
+        let mut symbols = Symbols::default();
+        for &ty in &types {
+            (self.words).extend(facts(ty, &mut symbols, &mut self.names));
+        }
         if wanted != 0 {
-            self.add_table(roots, symbols, wanted);
+            self.add_table(types, symbols, wanted);
         }
     }
 
-    /// Writes [`Types::table`] for the types of the nodes, `roots`: these types, and those that they are unions or
-    /// intersections of. What it has of these doesn't depend on what is `wanted`. With [`wanted::RETURNS`], also what
-    /// the signatures of all of these return, and what those types are unions or intersections of. With
-    /// [`wanted::REST`], the same for the signatures of the types that signatures return, and so on, which is far more.
+    /// Writes [`Types::table`] for the types of the nodes, `roots`: these types, and [those that they are unions or
+    /// intersections of](Table::add). With [`wanted::RETURNS`], also which signatures each of these has, what the
+    /// signatures return, and what those types are unions or intersections of. Which signatures a type has that only a
+    /// signature returns isn't in it: that could go on and on.
     ///
     /// It starts with three counts: of the types, of the symbols, and of the signatures. Then come the
     /// [records](Table::record) of the types, sorted. Then one word for each symbol: the [`escaping`] of its name. Then
@@ -396,7 +402,6 @@ impl Types {
         let mut table = Table {
             types: Vec::new(),
             known: IdSet::new(),
-            left: MOST_TYPES,
             signatures: Vec::new(),
             signature_numbers: FxHashMap::default(),
             lists: vec![0],
@@ -405,25 +410,18 @@ impl Types {
             intrinsic_names: FxHashMap::default(),
         };
         for root in roots {
-            table.add(root, true);
+            table.add(root);
         }
-        let follows_all = wanted & wanted::REST != 0;
-        let mut with_signatures = match wanted & wanted::RETURNS != 0 {
+        let with_signatures = match wanted & wanted::RETURNS != 0 {
             true => table.types.len(),
             false => 0,
         };
-        table.left = MOST_TYPES;
-        let mut at = 0;
-        while at < with_signatures {
+        for at in 0..with_signatures {
             let ty = table.types[at];
-            at += 1;
             let signatures =
                 (ty.get_call_signatures().iter()).chain(ty.get_construct_signatures().iter());
             for signature in signatures {
-                table.add(signature.get_return_type(), false);
-            }
-            if follows_all {
-                with_signatures = table.types.len();
+                table.add(signature.get_return_type());
             }
         }
         let mut records: Vec<[u32; 13]> = Vec::with_capacity(table.types.len());

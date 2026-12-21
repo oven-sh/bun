@@ -1598,6 +1598,8 @@ impl<'a> P<'a, '_> {
         let mut target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
         end_substituted_optional_chain(&mut call.optional_chain, &call.target, &mut target_out);
 
+        let is_kept_module_require = e_.args.len_u32() == 1 && p.is_kept_module_require(&e_.target);
+
         // Copy the call side effect flag over if this is a known target
         // copy the small inline payloads out first so the `match &e_.target.data`
         // borrow doesn't overlap the `e_.can_be_unwrapped_if_unused = …` write below.
@@ -1799,6 +1801,7 @@ impl<'a> P<'a, '_> {
             if is_macro_ref
                 || matches!(e_.target.data, Data::ERequireCallTarget)
                 || matches!(e_.target.data, Data::ERequireResolveCallTarget)
+                || is_kept_module_require
             {
                 p.options.ignore_dce_annotations = true;
                 p.should_fold_typescript_constant_expressions = true;
@@ -1824,12 +1827,16 @@ impl<'a> P<'a, '_> {
                 }
             }
 
-            let visited_args = if matches!(
-                e_.target.data,
-                Data::ERequireCallTarget | Data::ERequireResolveCallTarget
-            ) && let [specifier] = e_.args.slice_mut()
-            {
+            let names_module = is_kept_module_require
+                || matches!(
+                    e_.target.data,
+                    Data::ERequireCallTarget | Data::ERequireResolveCallTarget
+                );
+            let visited_args = if names_module && let [specifier] = e_.args.slice_mut() {
                 p.visit_specifier(specifier);
+                if is_kept_module_require {
+                    p.print_builtin_as_in_require(specifier);
+                }
                 1
             } else {
                 usize::from(

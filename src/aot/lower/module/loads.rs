@@ -10,7 +10,7 @@ use bun_sema::hir::{
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxImport, OwnRequire, RequireCallForm,
     ResolvedForm, ResolvedFrom, does_import_meta_resolve_ask_resolver,
-    find_base_that_a_call_made_of_own_file, find_chosen_require_base,
+    find_base_that_a_call_made_of_own_file, find_chosen_require_base, find_module_of_require_call,
     find_module_printed_as_require, find_names_folded_by_transpiler,
     find_other_values_of_own_require, find_own_require, find_require_call,
     holds_import_meta_require, is_call_of_create_require,
@@ -171,11 +171,7 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let may_member_be_replaced = match self.hir[root].kind {
             ExprKind::ImportMeta => self.bound.import_meta_may_be_modified(),
-            _ => {
-                root != callee
-                    && root_path.id == BuiltinId::ModuleRequire
-                    && may_require_get_members(self.hir, self.bound)
-            }
+            _ => root != callee && may_replace_members_of(self.hir, self.bound, root_path.id),
         };
         let may_holder_be_replaced = matches!(self.hir[root].kind, ExprKind::Ident(_))
             && matches!(self.bound.binding(root), Binding::Symbol(_))
@@ -278,20 +274,20 @@ impl FileLowering<'_, '_, '_, '_> {
         name.is_some()
             && is_choice(self.hir.skip_type_assertions(name))
             && !self.is_name_read_by_transpiler(name)
-            && find_names_folded_by_transpiler(self.hir, self.decisions(), name)
-                .iter()
-                .any(|&arm| self.is_name_for_transpiler_alone(arm))
+            && self.holds_name_for_transpiler_alone(name)
+    }
+
+    fn holds_name_for_transpiler_alone(&self, name: ExprId) -> bool {
+        find_names_folded_by_transpiler(self.hir, self.decisions(), name)
+            .iter()
+            .any(|&arm| self.is_name_for_transpiler_alone(arm))
     }
 
     /// Whether the transpiler prints a name of the call other than it is written.
     fn prints_other_name(&self, form: SiteCall, name: ExprId) -> bool {
         match form {
             SiteCall::ArmReadByTranspiler => true,
-            SiteCall::ReadByTranspiler => {
-                find_names_folded_by_transpiler(self.hir, self.decisions(), name)
-                    .iter()
-                    .any(|&arm| self.is_name_for_transpiler_alone(arm))
-            }
+            SiteCall::ReadByTranspiler => self.holds_name_for_transpiler_alone(name),
             SiteCall::SkipsCache | SiteCall::AsWritten => false,
         }
     }
@@ -323,7 +319,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         let is_require_of_file = matches!(hir[callee].kind, ExprKind::Ident(_))
             && bound.binding(callee) == Binding::CommonJs(CommonJsVariable::Require);
-        is_require_of_file || find_module_printed_as_require(hir, bound, callee).is_some()
+        is_require_of_file || find_module_of_require_call(hir, bound, callee).is_some()
     }
 
     fn is_name_read_by_transpiler(&self, name: ExprId) -> bool {
@@ -3231,6 +3227,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 }
 
+/// Whether the program may have put something else in place of a member of `holder` that loads modules.
+pub(crate) fn may_replace_members_of(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    holder: BuiltinId,
+) -> bool {
+    match holder {
+        BuiltinId::ModuleRequire => may_require_get_members(hir, bound),
+        BuiltinId::ModuleObject => hir.keeps_module_require,
+        _ => false,
+    }
+}
+
 /// Returns true if the options of a `require` say nothing that its candidates don't hold already: every name is known, so each candidate is the form under the type that the front end read, and nothing at run time can change that type.
 pub(crate) fn has_settled_type(
     hir: &hir::File<'_>,
@@ -3322,8 +3331,11 @@ fn lower_tested_call(
         }
         Chain::No | Chain::Continue => {}
     }
-    let values = match site.form {
-        SiteCall::ArmReadByTranspiler => {
+    let name = hir.ids(hir[id].args).next();
+    let prints_other_name =
+        name.is_some_and(|name| lowering.file.prints_other_name(site.form, name));
+    let values = match prints_other_name {
+        true => {
             let mut arguments = hir.ids(hir[id].args);
             let name = arguments.next().expect("the name has arms");
             let joins_texts = !matches!(operation, ModuleOperation::RequireResolve);
@@ -3331,9 +3343,7 @@ fn lower_tested_call(
             let others = arguments.map(|argument| lowering.lower_expression(argument));
             Arguments::Values(std::iter::once(name).chain(others).collect())
         }
-        SiteCall::SkipsCache | SiteCall::AsWritten | SiteCall::ReadByTranspiler => {
-            lowering.lower_arguments(hir[id].args)
-        }
+        false => lowering.lower_arguments(hir[id].args),
     };
     let Arguments::Values(values) = values else {
         unreachable!("a module call with a spread argument is an ordinary call");

@@ -764,6 +764,7 @@ impl Stretch {
             is_forced_module: _,
             script_for_project: _,
             runs_beside_loader: _,
+            keeps_module_require: _,
             legacy_decorators: _,
             source_len: _,
             text: _,

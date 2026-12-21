@@ -181,7 +181,7 @@ pub struct Options<'a, 'log> {
     /// module rather than becoming a redirect to what it re-exports.
     pub is_entry_point: bool,
 
-    /// A first pass found that "var require = require || fn" is `fn`.
+    /// A first pass found that "var require = require || fn" is `fn`, or that only calls of `module.require` ask for the wrapper.
     pub is_without_commonjs_wrapper: bool,
 }
 
@@ -2230,17 +2230,20 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
         }
 
-        // "var require = require || fn" was taken for the `require` of the CommonJS wrapper. Only now it is known
-        // whether the file gets one for another reason. If not, start again with `fn`.
-        if p.leaves_out_var_require
+        // "var require = require || fn" was taken for the `require` of the CommonJS wrapper, or "module.require()" was kept for
+        // its `module`. Only now it is known whether the file gets one for another reason. If not, start again without it.
+        let needs_wrapper = p.is_deoptimized_commonjs()
+            || uses_exports_ref
+            || (uses_module_ref && !p.only_calls_module_require())
+            || p.has_top_level_return
+            || p.has_with_scope;
+        let takes_require_of_wrapper = p.leaves_out_var_require
             && p.reassignments.has_var_require_with_fallback
-            && p.options.module_type != options::ModuleType::Cjs
-            && !(exports_kind == js_ast::ExportsKind::Cjs
-                && (p.is_deoptimized_commonjs()
-                    || uses_exports_ref
-                    || uses_module_ref
-                    || p.has_top_level_return
-                    || p.has_with_scope))
+            && p.options.module_type != options::ModuleType::Cjs;
+        let takes_module_of_wrapper =
+            p.module_requires_kept > 0 && p.options.module_type == options::ModuleType::Esm;
+        if (takes_require_of_wrapper || takes_module_of_wrapper)
+            && !(exports_kind == js_ast::ExportsKind::Cjs && needs_wrapper)
         {
             p.restore_log(log_at_start);
             let mut options = core::mem::replace(

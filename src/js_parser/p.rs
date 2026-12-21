@@ -336,6 +336,8 @@ pub struct P<'a, 'log> {
     pub(crate) commonjs_module_exports_assigned_deoptimized: bool,
     /// Uses of `module` that became `module.exports` and stay in its use count.
     pub(crate) module_exports_rewrite_count: u32,
+    /// Calls of `module.require` that stay as they are written.
+    pub(crate) module_requires_kept: u32,
     /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
     pub(crate) is_module_hidden: bool,
     /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
@@ -8779,6 +8781,7 @@ impl<'a, 'log> P<'a, 'log> {
             commonjs_named_exports: Default::default(),
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
+            module_requires_kept: 0,
             is_module_hidden: false,
             is_module_initialized: false,
             has_function_named_module_in_block: false,

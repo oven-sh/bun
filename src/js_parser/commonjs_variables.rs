@@ -148,6 +148,57 @@ impl<'a> P<'a, '_> {
         self.is_module_initialized && end != i32::MAX && !runs_before
     }
 
+    /// Whether "module.require()" stays as it is written. At run time, the `module` of a CommonJS file has a `require`, which the
+    /// program may have replaced. A file with the syntax of an ES module has no `module`.
+    pub(crate) fn keeps_module_require(&self) -> bool {
+        self.options.features.commonjs_at_runtime
+            && !self.options.bundle
+            && !self.has_es_module_syntax
+            && !self.options.is_without_commonjs_wrapper
+    }
+
+    /// Whether the target of a call is the "module.require" that `keeps_module_require` is about.
+    pub(crate) fn is_kept_module_require(&self, target: &Expr) -> bool {
+        let object = match target.data {
+            ExprData::EDot(dot)
+                if dot.name.slice() == b"require" && dot.optional_chain.is_none() =>
+            {
+                dot.target
+            }
+            ExprData::EIndex(index) if index.optional_chain.is_none() => match index.index.data {
+                ExprData::EString(name) if name.eql_comptime(b"require") => index.target,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        matches!(object.data, ExprData::EIdentifier(id) if id.ref_.eql(self.module_ref))
+            && self.keeps_module_require()
+    }
+
+    /// The transpiler prints `require("bun:fs")` as `require("fs")`, and so it does with `module.require("bun:fs")`. The loader
+    /// doesn't know the longer name.
+    pub(crate) fn print_builtin_as_in_require(&mut self, name: &mut Expr) {
+        match name.data {
+            ExprData::EString(mut text) => {
+                text.resolve_rope_if_needed(self.arena);
+                if let Some(builtin) = Alias::bun_prefixed_builtin(text.string(self.arena)) {
+                    *name = self.new_expr(E::String::init(builtin), name.loc);
+                }
+            }
+            ExprData::EIf(mut choice) => {
+                self.print_builtin_as_in_require(&mut choice.yes);
+                self.print_builtin_as_in_require(&mut choice.no);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the file has no other use of `module` than to call the `module.require` that it keeps, so nothing in it replaces that.
+    pub(crate) fn only_calls_module_require(&self) -> bool {
+        let uses = self.symbols[self.module_ref.inner_index() as usize].use_count_estimate;
+        uses > 0 && uses == self.module_requires_kept
+    }
+
     /// Whether this can be "module.require" in a bundled file that also declares `module`, other than with a plain "var module".
     pub(crate) fn is_require_of_declared_module(&self, expr: Expr) -> bool {
         self.options.bundle

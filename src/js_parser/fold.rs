@@ -402,8 +402,10 @@ impl<'a> P<'a, '_> {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if used_as == UsedAs::CallTarget
-                            && name == b"require"
+                        let calls_require = used_as == UsedAs::CallTarget && name == b"require";
+                        if calls_require && p.keeps_module_require() {
+                            p.module_requires_kept += 1;
+                        } else if calls_require
                             && !p.is_module_require_hidden(target.loc)
                             && !(p.is_module_initialized
                                 && p.reassignments.may_assign(b"module", p.define))

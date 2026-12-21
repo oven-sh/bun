@@ -80,3 +80,44 @@ test("module.require() after 'var module' loads its file", async () => {
   );
   expect(found).toEqual(bodies.map(([body, output]) => [body, output, 0]));
 });
+
+test("module.require() in a test calls what the file has put there", async () => {
+  const replacements = {
+    stored: [`module.require = name => ({ x: "own " + name });`, "own ./b.js"],
+    assigned: [`Object.assign(module, { require: name => ({ x: "own " + name }) });`, "own ./b.js"],
+    wrapped: [
+      `const load = module.require; module.require = name => ({ x: "own " + load.call(module, name).x });`,
+      "own 7",
+    ],
+    "put there by another file": [`require("./put.js")(module);`, "own ./b.js"],
+    nothing: ["", "7"],
+  };
+  const calls = [
+    `module.require("./b.js").x`,
+    `module?.require("./b.js").x`,
+    `module.require?.("./b.js").x`,
+    `(() => module.require("./b.js").x)()`,
+  ];
+  const tests = Object.entries(replacements).map(([name, [replace]], index) => [
+    `${index}.test.cjs`,
+    `${replace}\ntest("${name}", () => {\n${calls.map(call => `  console.log(${call});\n`).join("")}});\n`,
+  ]);
+  using dir = tempDir("aot-module-require-in-a-test", {
+    "package.json": "{}\n",
+    "b.js": `exports.x = 7;\n`,
+    "put.js": `module.exports = it => { it.require = name => ({ x: "own " + name }); };\n`,
+    ...Object.fromEntries(tests),
+    "builtins.test.cjs": `test("built-in modules", () => {
+  console.log(module.require("bun:path") === require("path"), module.require(module.id === "" ? "bun:os" : "bun:path") === require("path"));
+  module.require = name => "own " + name;
+  console.log(module.require("bun:path"), module.require(module.id === "" ? "bun:os" : "bun:path"));
+});\n`,
+  });
+  const right = Object.values(replacements).flatMap(([, output]) => calls.map(() => output));
+  right.push("true true", "own path own path");
+  for (const flags of [[], ["--aot"]]) {
+    const { stdout, exitCode } = await run([bunExe(), "test", ...flags, "./"], String(dir), bunEnv);
+    const printed = stdout.split("\n").filter(line => line && !line.startsWith("bun test"));
+    expect({ flags, printed, exitCode }).toEqual({ flags, printed: right, exitCode: 0 });
+  }
+});

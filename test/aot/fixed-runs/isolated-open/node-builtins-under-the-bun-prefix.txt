@@ -74,6 +74,9 @@ test(tag, async () => {
   await ask("a choice of three, one name in a constant, require", () => require(quiet ? osName : !quiet ? "bun:path" : "bun:fs") === require("node:path"));
   await ask("a choice, one name in a constant, import()", async () => (await import(quiet ? osName : "bun:fs")).default === require("node:fs"));
   await ask("a choice of three, one name in a constant, import()", async () => (await import(quiet ? osName : !quiet ? "bun:path" : "bun:fs")).default === require("node:path"));
+  await ask("a choice, module.require", () => module.require(quiet ? "bun:os" : "bun:fs") === require("node:fs"));
+  await ask("a choice, one name without the prefix, module.require", () => module.require(quiet ? "os" : "bun:fs") === require("node:fs"));
+  await ask("a choice, one name in a constant, module.require", () => module.require(quiet ? osName : "bun:fs") === require("node:fs"));
   await ask("what createRequire made", () => typeof made("bun:fs"));
   await ask("require.call", () => typeof require.call(null, "bun:fs"));
   await ask("require.apply", () => typeof require.apply(null, ["bun:fs"]));

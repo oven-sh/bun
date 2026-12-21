@@ -10,18 +10,16 @@ use bun_sema::hir::{
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxCallee, JsxImport, RequireCallForm,
     find_module_printed_as_require, find_require_call, is_named_key, jsx_callee,
-    may_require_get_members,
 };
 use smallvec::SmallVec;
 
 use super::walker::bindings_of;
 use super::{Access, ArgumentRead, Context, DeclarationRead, PatternRole, Runs, Task, Walker};
-use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self, Scope};
 use crate::builtins::{Intrinsic, Mutability, Resolved};
 use crate::ir::ClassSlot;
 use crate::lower::jsx::find_key_argument;
-use crate::lower::module::has_settled_type;
+use crate::lower::module::{has_settled_type, may_replace_members_of};
 use crate::lower::scope::lexical_owners::{ScopeObjectSearch, find_binding_looked_for};
 use crate::lower::scope::plan::is_instance_jsx_import;
 use crate::lower::scope::{
@@ -635,9 +633,7 @@ impl Walker<'_, '_> {
             && bound.dynamic_lookup_scope(NodeData::Expr(name)).is_none()
             && table::entry(root_path.id).scope == Scope::Module
             && root_path.mutability == Mutability::AlwaysLocked
-            && !(root != callee
-                && root_path.id == BuiltinId::ModuleRequire
-                && may_require_get_members(hir, bound))
+            && !(root != callee && may_replace_members_of(hir, bound, root_path.id))
     }
 
     fn record_argument_read(&mut self, call: &Call, context: Context) {

@@ -4,10 +4,13 @@ const { NO_BYTES } = require("./contents");
 const { call } = require("./serving");
 
 /** "Demand" of exchange.rs. */
-const [CHUNK, ALL, NEVER] = [1, 2, 3];
+const [CHUNK, ALL, NEVER, PAUSE] = [1, 2, 3, 4];
 const PIECE = 2 ** 24;
 /** A chunk takes far more room than so many bytes. After too many such, those that come in one turn are joined. */
 const [TINY, MAX_TINY_CHUNKS] = [32, 4096];
+/** As in facts.js. */
+const HEAP_SIZE = 3;
+const [LARGE, CROWDED] = [2 ** 20, 2 ** 29];
 const releaserOf = id => ({ release: () => $sys.uploadFree(id) });
 function takeUpload(id, size) {
   const bytes = new Uint8Array(size);
@@ -40,7 +43,7 @@ class Inflow {
     if (this.isDone) return;
     if (bytes?.length) this.#bytes = bytes;
     this.isDone = isLast;
-    if (this.#gatherer) return void (isLast && this.#resolve());
+    if (this.#gatherer) return void (isLast && this.#onComplete());
     if (this.#isWanted) return this.#deliver();
     const size = bytes ? 0 : $sys.uploadSize(this.#id);
     if (size) this.#finalizer = require("./finalizers").releaseWith(this, releaserOf(this.#id), size);
@@ -77,6 +80,13 @@ class Inflow {
     } catch (error) {
       this.#failWith(error);
     }
+  }
+  #onComplete() {
+    // Stale words in the frames of the native server may keep what was made of the last body, and leave no room for this one.
+    if (this.#bytes || $sys.uploadSize(this.#id) < LARGE || $sys.processFact(HEAP_SIZE) < CROWDED)
+      return this.#resolve();
+    this.#demand(PAUSE);
+    $prelude.soon(() => (this.#demand(ALL), this.#resolve()));
   }
   #resolve() {
     const bytes = this.#take();

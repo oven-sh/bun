@@ -32,6 +32,8 @@ enum Demand {
     Chunk,
     All,
     Never,
+    /// All of it has come, and the next request waits until the program has taken it.
+    Pause,
 }
 
 /// The part of a body that waits for the socket.
@@ -125,9 +127,10 @@ impl Exchange {
     }
 
     fn pause_or_resume(&self) {
-        let pauses = self.awaits_body.get()
-            && self.demand.get() == Demand::NotYet
-            && upload::size_of(self.id) >= MAX_UNREAD;
+        let pauses = match self.demand.get() {
+            Demand::NotYet => self.awaits_body.get() && upload::size_of(self.id) >= MAX_UNREAD,
+            demand => demand == Demand::Pause,
+        };
         match (self.response.get(), self.is_paused.replace(pauses), pauses) {
             (Some(response), false, true) => response.pause(),
             (Some(response), true, false) => response.resume(),
@@ -300,7 +303,7 @@ fn on_data(id: *mut c_void, _: AnyResponse, chunk: &[u8], is_last: bool) {
             true
         }
         Demand::All => is_all,
-        Demand::Never => return,
+        Demand::Never | Demand::Pause => return,
     };
     if is_passed_on {
         emit(

@@ -164,19 +164,26 @@ const closer = fd => () => $sys.fileCall("close", fd);
 /** The pieces of a regular file, from a descriptor that it closes. */
 function piecesOfFile(fd, size, at, limit) {
   const guard = $prelude.whenUnused(closer(fd));
-  let reading;
-  const close = () => Promise.allSettled([reading]).then(() => (guard.release = void guard.release?.()));
+  let reading, undelivered;
+  const release = () => (guard.release = void guard.release?.());
+  function close() {
+    // Most reads are done at once, and only delivered later. By then a server may have dropped thousands of such streams.
+    if (!$prelude.hooks.someJobHas?.(x => x === fd, 256)) (release(), $sys.freeBytes(undelivered));
+    return Promise.allSettled([reading]).then(release);
+  }
   /** Bun sees the end along with the last piece, so what is appended because of that piece is not read. */
   const isAtEnd = count => count && count < CHUNK && at === size && binding.fstatSync(fd).size === size;
   function pull(callback) {
     const wanted = Math.min(Math.max(size - at, 4096), CHUNK, limit);
-    const bytes = $sys.roomFor(wanted) ?? Buffer.allocUnsafe(wanted);
+    const bytes = (undelivered = $sys.roomFor(wanted) ?? Buffer.allocUnsafe(wanted));
     reading = binding.read(fd, bytes, 0, bytes.length, at).then(
-      count => (
-        (at = at === null ? at : at + count),
-        (limit = isAtEnd(count) ? 0 : limit - count),
-        callback(!count ? (close(), null) : count < wanted ? $sys.copyOfBytes(bytes, 0, count) : bytes)
-      ),
+      count => {
+        undelivered = undefined;
+        if (!guard.release) return callback(null);
+        at = at === null ? at : at + count;
+        limit = isAtEnd(count) ? 0 : limit - count;
+        callback(!count ? (close(), null) : count < wanted ? $sys.copyOfBytes(bytes, 0, count) : bytes);
+      },
       error => (close(), callback(null, error)),
     );
   }

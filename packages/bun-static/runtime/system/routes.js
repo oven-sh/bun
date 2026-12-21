@@ -102,7 +102,6 @@ function readRoutes(routes) {
     const content = contentOf(path, value);
     return content && fixed.push({ method, path, content });
   }
-  // Bun also sees the routes of a prototype.
   if (![null, Object.prototype].includes(Object.getPrototypeOf(routes))) return;
   for (const path of Object.keys(routes)) {
     const value = routes[path];

@@ -101,13 +101,20 @@ extern "C" fn Bun__StaticWeb__formPairs(input: &Lent, out: &Results) -> bool {
 
 /// For each entry: its name, the start and the length of its value, and whether it is a file.
 /// For a file, also its name, its type and whether that was set. If false, the last result says what is wrong.
+/// Of a form with very many it gives the first, and then where the form ends. The rest begins behind the last value.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__formParts(input: &Lent, boundary: &Lent, out: &Results) -> bool {
-    for_each_multipart_entry(
+    const MAX_ENTRIES: usize = 2048;
+    let mut count = 0;
+    let result = for_each_multipart_entry(
         input.bytes(),
         boundary.bytes(),
         &mut (),
         |(), name, field, input| {
+            count += 1;
+            if count > MAX_ENTRIES {
+                return Err(bun_jsc::JsError::OutOfMemory);
+            }
             out.text(name.slice(input));
             out.number(field.value.as_ptr().addr() - input.as_ptr().addr());
             out.number(field.value.len());
@@ -121,9 +128,17 @@ extern "C" fn Bun__StaticWeb__formParts(input: &Lent, boundary: &Lent, out: &Res
             }
             Ok(())
         },
-    )
-    .inspect_err(|error| out.text(error.name().as_bytes()))
-    .is_ok()
+    );
+    if count > MAX_ENTRIES {
+        let last = [b"--", boundary.bytes(), b"--"].concat();
+        if let Some(at) = strings::last_index_of(input.bytes(), &last) {
+            out.number(at + last.len());
+            return true;
+        }
+    }
+    result
+        .inspect_err(|error| out.text(error.name().as_bytes()))
+        .is_ok()
 }
 
 /// Nothing if a TextDecoder cannot have it.

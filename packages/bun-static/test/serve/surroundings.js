@@ -132,6 +132,22 @@ if (process.env.ENGINE_AT) {
   show(brief(before.text), brief(after.text), server.subscriberCount("all"), server.pendingWebSockets);
   for (const path of ["/", "/cookies"]) await ask(server, `GET ${path}`);
 }
+if (process.env.ENGINE_AT) {
+  // These requests have begun before the engine takes over.
+  const answer = text => () => new Response(text);
+  using server = serve({ fetch: answer("old"), routes: { "/a": answer("old a"), "/b": new Response("old b") } });
+  const clients = ["/", "/a", "/b", "/", "/a", "/c"].map(path => open(server, `GET ${path} HTTP/1.1\r\n`));
+  const finish = client => (client.send("Host: example\r\nConnection: close\r\n\r\n"), client.closed);
+  await ask(server, "GET /");
+  server.reload({
+    fetch: answer("new"),
+    routes: { "__proto__": { "/b": answer("inherited") }, "/a": answer("new a"), "/c": new Response("c") },
+  });
+  for (const client of clients.splice(0, 3)) show(brief(await finish(client)));
+  show(/^HTTP.1.1 503|\nc$/.test(await finish(clients.pop())));
+  server.reload({ fetch: answer("newer") });
+  for (const client of clients) show(brief(await finish(client)));
+}
 {
   // Nothing takes these errors, but the entry is still waiting.
   const message = (socket, text) => (text === "rejects" ? Promise.reject(text) : socket.send(JSON.parse(text)));

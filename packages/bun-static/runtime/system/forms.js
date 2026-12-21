@@ -4,12 +4,22 @@
 // prettier-ignore
 const { IN_ENGINE, OURS, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, anyBytesIn, copyOf, decodeText, encodeText, joinBytes } = require("./interfaces");
 const { usvString, iteratorClass, forEachEntry } = require("./records");
-const { newType, Part, partOfBytes } = require("./contents");
+const { NO_TYPE, newType, Part, partOfBytes } = require("./contents");
 
 /** The value of an entry that is no text. */
 class Upload {
   constructor(part, name, file) {
     [this.part, this.name, this.file] = [part, name, file];
+  }
+}
+/** The same in less room than a Part takes. */
+class ParsedUpload {
+  file;
+  constructor(bytes, mime, typeWasSet, name) {
+    [this.bytes, this.mime, this.typeWasSet, this.name] = [bytes, mime, typeWasSet, name];
+  }
+  get part() {
+    return partOfBytes(this.bytes).typed(this.mime, this.typeWasSet);
   }
 }
 function shown(value) {
@@ -193,22 +203,29 @@ function pairsIn(bytes) {
 function formOfBytes(bytes, encoding, isOwn) {
   if ($prelude.isHost(bytes)) return $inEngine("FormData.from")(bytes, encoding === true ? undefined : encoding);
   if (encoding === true) return new FormData(OURS, pairsIn(bytes));
-  const found = $sys.formParts(bytes, encoding);
+  const list = [];
+  for (let rest = bytes; rest;) rest = addEntries(list, rest, encoding, isOwn ? 0.8 * bytes.length : Infinity);
+  return new FormData(OURS, list);
+}
+/** Returns the bytes that are left, if there are very many entries. */
+function addEntries(list, bytes, boundary, mostCopied) {
+  const found = $sys.formParts(bytes, boundary);
   if (!found) throw new RangeError("Out of memory");
   if (typeof found === "string") throw parseError(`FormData parse error ${found}`);
-  const list = [];
-  for (let n = 0; n < found.length;) {
+  for (let n = 0, to = 0, mime = NO_TYPE; n < found.length;) {
+    if (n === found.length - 1) return bytes.subarray(to, found[n]);
     const [name, from, size, isFile] = [found[n++], found[n++], found[n++], found[n++]];
+    to = from + size;
     if (!isFile) {
-      list.push(name, decodeText(bytes, from, from + size));
+      list.push(name, decodeText(bytes, from, to));
       continue;
     }
-    const [filename, mime, wasSet] = [found[n++], newType(found[n++], found[n++], found[n++]), found[n++]];
-    const content = bytes.subarray(from, from + size);
-    const part = partOfBytes(isOwn && size > 0.8 * bytes.length ? content : copyOf(content));
-    list.push(name, new Upload(part.typed(mime, !!wasSet), filename));
+    const [filename, given, header, isCustom, wasSet] = [found[n++], found[n++], found[n++], found[n++], found[n++]];
+    if (given !== mime.given || header !== mime.header || !!isCustom !== mime.isCustom)
+      mime = newType(given, header, isCustom);
+    const content = bytes.subarray(from, to);
+    list.push(name, new ParsedUpload(size > mostCopied ? content : copyOf(content), mime, !!wasSet, filename));
   }
-  return new FormData(OURS, list);
 }
 const formOfPromise = (promise, encoding) =>
   require("./consumers").converted(promise, bytes => formOfBytes(anyBytesIn(bytes), encoding, true));

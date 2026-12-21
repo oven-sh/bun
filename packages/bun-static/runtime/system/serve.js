@@ -257,11 +257,17 @@ class Listener {
   }
   /** The connections that are still here get the new handlers too. */
   #reloadInEngine(given) {
-    this.real.reload(require("./movedserver").optionsForEngine(this, given));
+    const { optionsForEngine, onlyHandlers, refuse } = require("./movedserver");
+    const converted = optionsForEngine(this, given);
+    this.real.reload(converted);
     const { error, webSocket, websocket } = $optionsIn(given);
     const handlers = [webSocket, websocket].find(isGiven);
     if (handlers) this.webSocket = require("./peers").readWebSocketOptions(handlers) ?? this.webSocket;
     if (isGiven(error)) this.onError = { callback: error, context: $sys.context() };
+    if (!this.isOpen) return;
+    const { fetch, routes = converted.static } = converted;
+    const read = routes => readOptions({ __proto__: null, fetch, routes }, this);
+    this.configure(read(onlyHandlers(routes)) ?? read({ "/*": refuse }));
   }
   closeIdle() {
     return this.#isClosing ? 0 : call($sys.serverCloseIdle, [this.id]);

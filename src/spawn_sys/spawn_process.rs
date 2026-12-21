@@ -364,13 +364,46 @@ impl SpawnOptions<'_> {
         let Stdio::Path(path) = stdio else {
             return None;
         };
-        // On POSIX the child opens it after its `chdir()`.
-        let path = match cfg!(unix) && !self.cwd.is_empty() && !path.starts_with(b"/") {
-            true => ZBox::from_bytes([&self.cwd[..], b"/", path].concat()),
-            false => ZBox::from_bytes(path),
-        };
+        let path = self.path_in_child(path);
         let stat = PosixStat::init(&bun_sys::stat(&path).ok()?);
         Some((path, stat))
+    }
+
+    /// On POSIX the child opens it after its `chdir()`.
+    fn path_in_child(&self, path: &[u8]) -> ZBox {
+        match cfg!(unix) && !self.cwd.is_empty() && !path.starts_with(b"/") {
+            true => ZBox::from_bytes([&self.cwd[..], b"/", path].concat()),
+            false => ZBox::from_bytes(path),
+        }
+    }
+
+    /// Fails if the file for stdin cannot be read. The child opens it itself, and its error would not tell the file from the command.
+    #[cfg(unix)]
+    fn check_stdin_file(&self) -> bun_sys::Result<()> {
+        let Stdio::Path(path) = &self.stdin else {
+            return Ok(());
+        };
+        let path = self.path_in_child(path);
+        let stat = bun_sys::stat(&path).map_err(|err| {
+            let has_cwd =
+                self.cwd.is_empty() || bun_sys::stat(&ZBox::from_bytes(&self.cwd)).is_ok();
+            let missing = if has_cwd { path.as_bytes() } else { &self.cwd };
+            err.with_path_and_syscall(missing, bun_sys::Tag::open)
+        })?;
+        let stat = PosixStat::init(&stat);
+        match bun_sys::kind_from_mode(stat.mode as bun_sys::Mode) {
+            bun_sys::FileKind::Directory => {
+                let err = bun_sys::Error::from_code(bun_sys::E::EISDIR, bun_sys::Tag::read);
+                Err(err.with_path(path.as_bytes()))
+            }
+            bun_sys::FileKind::File => {
+                File::open(&path, bun_sys::O::RDONLY | bun_sys::O::CLOEXEC, 0)
+                    .map(drop)
+                    .map_err(|err| err.with_path(path.as_bytes()))
+            }
+            // To open a FIFO would let its writer go on.
+            _ => Ok(()),
+        }
     }
 }
 
@@ -753,6 +786,9 @@ pub fn spawn_process_posix(
             bun_sys::Tag::posix_spawn,
         )));
     }
+    if let Err(err) = options.check_stdin_file() {
+        return Ok(Err(err));
+    }
     options.empty_output_files();
 
     // Reshaped for borrowck: we
@@ -803,7 +839,8 @@ pub fn spawn_process_posix(
                 actions.dup2(Fd::stdout(), Fd::stderr());
             }
             Stdio::Path(path) => {
-                actions.open(fileno, path, flag | bun_sys::O::CREAT, 0o664)?;
+                let create = if i == 0 { 0 } else { bun_sys::O::CREAT };
+                actions.open(fileno, path, flag | create, 0o664)?;
             }
             Stdio::Buffer => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]

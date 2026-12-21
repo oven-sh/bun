@@ -1450,16 +1450,28 @@ mod spawn_process_body {
                 }
                 (Stdio::Path(path), _) => {
                     has_inherited_fd = true;
-                    let access = match index {
+                    let flags = match index {
                         0 => O::RDONLY,
-                        1 | 2 => O::WRONLY,
-                        _ => O::RDWR,
+                        1 | 2 => O::WRONLY | O::CREAT,
+                        _ => O::RDWR | O::CREAT,
                     };
                     let file = match stdout_file.take() {
                         Some(file) if index == 2 && options.shares_output_file() => file,
                         _ => {
                             let path = bun_core::ZBox::from_bytes(path);
-                            bun_sys::File::open(&path, access | O::CREAT, 0o644)?
+                            let blame = |err: bun_sys::Error| err.with_path(path.as_bytes());
+                            let file = bun_sys::File::open(&path, flags, 0o644).map_err(blame)?;
+                            if index == 0
+                                && let Ok(stat) = file.stat()
+                                && bun_sys::S::ISDIR(stat.st_mode as _)
+                            {
+                                let err = bun_sys::Error::from_code(
+                                    bun_sys::E::EISDIR,
+                                    bun_sys::Tag::read,
+                                );
+                                return Err(blame(err));
+                            }
+                            file
                         }
                     };
                     let descriptor = duplicate_fd(file.fd())?;

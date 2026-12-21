@@ -4668,8 +4668,9 @@ pub(crate) fn part_for_child(
     if size == 0 {
         return Some(Ok(PartForChild::Bytes(Vec::new())));
     }
-    if flavor == Flavor::Async {
-        return Some(check_readable(&file.pathlike, &stat).map(|()| PartForChild::Stream));
+    let is_readable = check_readable(&file.pathlike, &stat);
+    if flavor == Flavor::Async || is_readable.is_err() {
+        return Some(is_readable.map(|()| PartForChild::Stream));
     }
     if let Some(size_of_file) = size_of_regular_file(&stat) {
         let read = match &file.pathlike {

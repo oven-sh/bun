@@ -1060,6 +1060,10 @@ fn spawn_maybe_sync(
                         .global()
                         .throw_value(c.target.blame(&err).to_js(cx.global())));
                 }
+                // It has the path of a file for stdio.
+                if matches!(err.syscall, sys::Tag::open | sys::Tag::read) {
+                    return Err(cx.global().throw_value(err.to_js(cx.global())));
+                }
                 match err.get_errno() {
                     sys::Errno::EACCES
                     | sys::Errno::ENOENT

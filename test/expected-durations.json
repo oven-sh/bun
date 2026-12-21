@@ -16,9 +16,9 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
-  "aot/side-effects-patterns-under-a-folder-named-like-a-pattern.test.ts": {
-    "default": 1000,
-    "asan": 4000
+  "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
+    "default": 1500,
+    "asan": 6000
   },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
@@ -3909,6 +3909,10 @@
   "aot/shards-are-dealt-by-what-the-test-files-reach.test.ts": {
     "default": 6700,
     "asan": 7400
+  },
+  "aot/side-effects-patterns-under-a-folder-named-like-a-pattern.test.ts": {
+    "default": 1000,
+    "asan": 4000
   },
   "aot/sites-that-can-never-be-filled-take-no-room-from-the-others.test.ts": {
     "default": 16100,

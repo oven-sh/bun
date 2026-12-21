@@ -8954,6 +8954,8 @@ extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::Gl
                 continue;
             // Another test file may have loaded this test file before its own turn.
             bool runsAgain = JSC::AOT::didEndMocksOfTestFile(globalObject, *module);
+            // The end of a mock has let go of it already, if it required the mocked file.
+            runsAgain |= JSC::AOT::evaluatedBy(globalObject, *module) == JSC::AOT::LoadedBy::Nobody;
             if (JSC::AOT::releaseModuleAndImporters(globalObject, *module, std::nullopt) || runsAgain)
                 retainedModules.remove(key);
             if (!retainedModules.contains(key))

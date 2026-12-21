@@ -536,6 +536,8 @@ pub struct PackageManager {
     pub subcommand: Subcommand,
     pub(crate) update_requests: Box<[UpdateRequest]>,
     pub(crate) update_request_index: update_request::UpdateRequestIndex,
+    /// The dependencies that the patterns of `bun update` match, until they become `update_requests`.
+    pub(crate) names_matched_by_patterns: Vec<&'static [u8]>,
     pub audit_fix_pins: Box<[crate::audit_fix::PlannedFix]>,
 
     /// Only set in `bun pm`
@@ -1501,6 +1503,7 @@ fn allocate_package_manager(
         wr!(to_update, false);
         wr!(update_requests, Box::default());
         wr!(update_request_index, Default::default());
+        wr!(names_matched_by_patterns, Vec::new());
         wr!(audit_fix_pins, Box::default());
         wr!(root_package_id, RootPackageId::default());
         wr!(workspace_root_name_hash, 0);

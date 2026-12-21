@@ -334,8 +334,12 @@ pub(super) fn edit_update_aliases_of_requests(
     options: EditOptions,
 ) -> bool {
     let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased() && r.name == name);
+    let is_package_request = |package: &[u8]| {
+        (updates.iter()).any(|r| r.is_aliased() && !r.is_from_pattern && r.name == package)
+    };
     let is_alias_of_request = |key: &[u8], literal: &[u8]| {
-        split_npm_alias(literal).is_some_and(|(alias, _)| is_request(&alias[b"npm:".len()..]))
+        split_npm_alias(literal)
+            .is_some_and(|(alias, _)| is_package_request(&alias[b"npm:".len()..]))
             && !is_request(key)
     };
     edit_update_entries(

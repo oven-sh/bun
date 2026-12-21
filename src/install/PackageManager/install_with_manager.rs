@@ -1813,14 +1813,15 @@ fn index_of_named_update(
             return None;
         }
         let name = manager.lockfile.packages.items_name()[package_id].slice(buf);
-        return manager.index_of_update_request(name_hash, name);
+        return manager.index_of_package_update_request(name_hash, name);
     }
     let realname = dependency.realname();
     if realname.eql(dependency.name, buf, buf) {
         return None;
     }
     let realname = realname.slice(buf);
-    manager.index_of_update_request_named(realname)
+    let name_hash = bun_semver::string::Builder::string_hash(realname);
+    manager.index_of_package_update_request(name_hash, realname)
 }
 
 #[cold]

@@ -4040,7 +4040,10 @@ fn names_update_request(
 ) -> bool {
     let buf = this.lockfile.buffers.string_bytes.as_slice();
     this.is_update_request(dependency.name_hash, dependency.name.slice(buf))
-        || (name_hash != dependency.name_hash && this.is_update_request(name_hash, name.slice(buf)))
+        || (name_hash != dependency.name_hash
+            && this
+                .index_of_package_update_request(name_hash, name.slice(buf))
+                .is_some())
 }
 
 /// Only applies to a dependency that keeps its declared specifier. If an override or a catalog

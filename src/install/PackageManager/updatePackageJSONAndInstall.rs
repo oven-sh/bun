@@ -115,6 +115,11 @@ pub fn update_package_json_and_install_with_manager(
             &mut update_requests,
             subcommand,
         );
+        for name in core::mem::take(&mut manager.names_matched_by_patterns) {
+            if !update_requests.iter().any(|request| request.name == name) {
+                update_requests.push(UpdateRequest::from_pattern(name));
+            }
+        }
     }
     update_package_json_and_install_with_manager_with_updates(
         manager,

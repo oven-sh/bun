@@ -20,6 +20,9 @@ pub struct UpdateRequest {
     pub version: dependency::Version,
     pub(crate) source: VersionSource<'static>,
     pub failed: bool,
+    /// A pattern such as `my-*` matched this name. It asks for the dependencies with that name. A
+    /// name that the user typed also asks for the ones that install its package by another name.
+    pub(crate) is_from_pattern: bool,
     /// This must be cloned to handle when the AST store resets.
     /// ARENA-owned (AST `Expr.Data` store);
     /// only valid while the store that allocated it is alive.
@@ -43,6 +46,7 @@ impl Default for UpdateRequest {
             version: dependency::Version::default(),
             source: VersionSource::Cli(b""),
             failed: false,
+            is_from_pattern: false,
             e_string: None,
         }
     }
@@ -61,7 +65,7 @@ pub struct UpdateRequestIndex(
 );
 
 /// Leaks `b`.
-fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
+pub(crate) fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
     bun_core::asan::ignore_object(b.as_ptr().cast());
     Box::leak(b)
 }
@@ -136,6 +140,29 @@ impl UpdateRequest {
             name
         } else {
             self.literal(lockfile)
+        }
+    }
+
+    /// The request for the dependencies named `name`, which a pattern matched.
+    pub(crate) fn from_pattern(name: &'static [u8]) -> UpdateRequest {
+        let name_hash = StringBuilder::string_hash(name);
+        let no_version = &name[name.len()..];
+        let version = Dependency::parse_with_optional_tag(
+            SemverString::init(name, name),
+            name_hash,
+            no_version,
+            None,
+            &SlicedString::init(name, no_version),
+            None,
+            None,
+        );
+        UpdateRequest {
+            name,
+            name_hash,
+            version: version.unwrap_or_default(),
+            source: VersionSource::Cli(name),
+            is_from_pattern: true,
+            ..UpdateRequest::default()
         }
     }
 
@@ -299,9 +326,14 @@ impl PackageManager {
             .map(|offset| first + 1 + offset)
     }
 
-    /// For callers that only have the name; lockfile-driven callers pass the hash they already hold.
-    pub(crate) fn index_of_update_request_named(&self, name: &[u8]) -> Option<usize> {
-        self.index_of_update_request(bun_semver::string::Builder::string_hash(name), name)
+    /// The request that reaches a dependency by the package it installs, whose own name differs.
+    pub(crate) fn index_of_package_update_request(
+        &self,
+        package_name_hash: PackageNameHash,
+        package_name: &[u8],
+    ) -> Option<usize> {
+        self.index_of_update_request(package_name_hash, package_name)
+            .filter(|&index| !self.update_requests[index].is_from_pattern)
     }
 
     #[inline]

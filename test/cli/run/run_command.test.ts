@@ -330,7 +330,8 @@ test.concurrent.skipIf(isWindows)(
       }),
       "child.js": `${raiseCtrlC}
         process.once("SIGINT", () => {
-          require("fs").openSync("fifo", "w");
+          // Not "w": that waits for a reader, and there is none if the shell heard of the Ctrl+C before it got to "cat".
+          require("fs").openSync("fifo", "r+");
           process.kill(process.pid, "SIGINT");
         });
         setInterval(() => {}, 1000);

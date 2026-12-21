@@ -96,6 +96,10 @@
     "default": 13000,
     "asan": 52000
   },
+  "aot/a-file-that-bun-run-does-not-parse-stops-the-build.test.ts": {
+    "default": 5000,
+    "asan": 8500
+  },
   "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
     "default": 60000,
     "asan": 240000

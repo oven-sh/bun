@@ -672,7 +672,7 @@ const GRAPH_WITH_A_MISTAKE: [(&str, &str); 4] = [
     ("sibling.js", "export {};\n"),
     (
         "broken.js",
-        "import './below.js';\nexport let part = 1;\nlet part = 2;\n",
+        "import './below.js';\nexport let part = 1;\nbreak;\n",
     ),
     ("below.js", "export {};\n"),
 ];

@@ -5,12 +5,12 @@ use bun_sema::session::Session;
 use bun_sema_parser::{CompileParseOptions, parse_for_compile_with_literals};
 use bun_sema_standalone as _;
 
-use super::{ReadText, find_first_difference, find_text_read_differently};
+use super::{OtherReading, ReadText, Refusal, find_first_difference, find_other_reading};
 use crate::compile::testing::default_settings;
 
 type Literals = Vec<(u32, u32)>;
 
-fn find_after(path: &str, text: &str, change: impl FnOnce(&mut Literals)) -> Option<(u32, u32)> {
+fn find_after(path: &str, text: &str, change: impl FnOnce(&mut Literals)) -> Option<OtherReading> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let options = CompileParseOptions {
@@ -30,6 +30,7 @@ fn find_after(path: &str, text: &str, change: impl FnOnce(&mut Literals)) -> Opt
     let loader = match path.rsplit_once('.') {
         Some((_, "tsx")) => Loader::Tsx,
         Some((_, "ts" | "mts" | "cts")) => Loader::Ts,
+        Some((_, "jsx")) => Loader::Jsx,
         _ => Loader::Js,
     };
     let read = ReadText {
@@ -37,7 +38,7 @@ fn find_after(path: &str, text: &str, change: impl FnOnce(&mut Literals)) -> Opt
         literals: &literals,
         comments: &file.comments,
     };
-    find_text_read_differently(path.as_bytes(), text, loader, &default_settings(), read)
+    find_other_reading(path.as_bytes(), text, loader, &default_settings(), read)
 }
 
 #[test]
@@ -109,7 +110,7 @@ fn both_readings_have_the_same_literals() {
         ),
         (
             "arrows.ts",
-            "a ? (b) : (c): 'd' => e; a ? (b: 'f') : 'g'; const h = async <T extends 'i'>(j = 'k') => /l/; (m = { n: 'o' }) => 'p';",
+            "a ? (b) : (c): 'd' => e; a ? (b: 'f') => b : 'g'; const h = async <T extends 'i'>(j = 'k') => /l/; (m = { n: 'o' }) => 'p';",
         ),
         ("mark.ts", "\u{feff}f('a'); // b"),
         (
@@ -122,6 +123,10 @@ fn both_readings_have_the_same_literals() {
     }
 }
 
+fn differs_from(range: (u32, u32)) -> Option<OtherReading> {
+    Some(OtherReading::DiffersFrom(range))
+}
+
 #[test]
 fn first_difference_is_found() {
     let text = "f('a', 'b', g<h>('c')); // d";
@@ -131,23 +136,49 @@ fn first_difference_is_found() {
             literals.remove(at);
         })
     };
-    assert_eq!(without(0), Some((2, 5)));
-    assert_eq!(without(1), Some((7, 10)));
-    assert_eq!(without(2), Some((13, 14)));
-    assert_eq!(without(3), Some((17, 20)));
+    assert_eq!(without(0), differs_from((2, 5)));
+    assert_eq!(without(1), differs_from((7, 10)));
+    assert_eq!(without(2), differs_from((13, 14)));
+    assert_eq!(without(3), differs_from((17, 20)));
     let longer = find_after("a.ts", text, |literals| literals[1].1 = 20);
-    assert_eq!(longer, Some((7, 10)));
+    assert_eq!(longer, differs_from((7, 10)));
     let another = find_after("a.ts", text, |literals| literals.insert(0, (0, 1)));
-    assert_eq!(another, Some((0, 1)));
+    assert_eq!(another, differs_from((0, 1)));
     let operator = find_after("b.js", "a; await b;", |literals| literals.clear());
-    assert_eq!(operator, Some((3, 8)));
+    assert_eq!(operator, differs_from((3, 8)));
 }
 
 #[test]
-fn file_that_bun_run_refuses_is_not_compared() {
-    let text = "f(019.5, 'a');";
-    assert_eq!(find_after("a.cjs", text, |_| {}), None);
-    assert_eq!(find_after("a.cjs", text, |literals| literals.clear()), None);
+fn file_that_bun_run_refuses_is_found() {
+    let refused = |range, message: &[u8]| {
+        let message = message.to_vec();
+        Some(OtherReading::Refused(Refusal { range, message }))
+    };
+    for (path, text, range, message) in [
+        (
+            "a.ts",
+            "type T = unique string;",
+            (16, 22),
+            "Expected \";\" but found \"string\"",
+        ),
+        (
+            "bom.ts",
+            "\u{feff}type T = unique string;",
+            (19, 25),
+            "Expected \";\" but found \"string\"",
+        ),
+        (
+            "b.ts",
+            "let a;\ntype T = asserts a;",
+            (24, 25),
+            "Expected \";\" but found \"a\"",
+        ),
+    ] {
+        let found = find_after(path, text, |_| {});
+        assert_eq!(found, refused(range, message.as_bytes()), "{path}");
+        let without_literals = find_after(path, text, |literals| literals.clear());
+        assert_eq!(without_literals, found, "{path}");
+    }
 }
 
 #[test]

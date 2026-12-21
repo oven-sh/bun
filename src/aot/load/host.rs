@@ -47,7 +47,7 @@ use crate::diagnostics::{
     FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
 };
 use crate::load::builtin_uses::{self, BuiltinUseInput};
-use crate::load::bun_run_parser::{ReadText, find_text_read_differently, parses_in_bun_run};
+use crate::load::bun_run_parser::{OtherReading, ReadText, find_other_reading, parses_in_bun_run};
 use crate::load::bundled_commonjs::{
     blank_commonjs_wrapper, blank_commonjs_wrapper_with_tail, is_bundled_commonjs,
 };
@@ -119,12 +119,16 @@ fn describe_parse_failure(hir: &hir::File<'_>, text: &[u8]) -> Option<Vec<u8>> {
     if let Some((_, template)) = bun_sema::messages::message(first.code) {
         bun_sema::messages::format(&mut sentence, template, &first.args);
     }
-    let before = &text[..text.len().min(first.start as usize)];
+    append_place(&mut sentence, text, first.start);
+    Some(sentence)
+}
+
+fn append_place(sentence: &mut Vec<u8>, text: &[u8], start: u32) {
+    let before = &text[..text.len().min(start as usize)];
     let line = bun_core::strings::count_char(before, b'\n') + 1;
     let bytes_of_line = before.iter().rev().take_while(|&&byte| byte != b'\n');
     let column = bytes_of_line.count() + 1;
     sentence.extend_from_slice(format!(" ({line}:{column})").as_bytes());
-    Some(sentence)
 }
 
 fn ask_by_syntax<'r, 's>(
@@ -2308,7 +2312,7 @@ impl CodeHost for LoadHost<'_> {
             true => describe_parse_failure(&hir, text),
             false => None,
         };
-        let parse_failure = parse_failure.filter(|_| {
+        let mut parse_failure = parse_failure.filter(|_| {
             !fails_where_loaded || !parses_in_bun_run(path, text, loader, request.settings)
         });
         if parse_failure.is_some()
@@ -2328,17 +2332,33 @@ impl CodeHost for LoadHost<'_> {
             && parse_failure.is_none()
             && !hir.ran_out_of_stack
             && syntax_errors_of(&hir).next().is_none();
-        let read_differently = is_compiled.then(|| {
+        let other_reading = is_compiled.then(|| {
             let read = ReadText {
                 parsed: parsed_text,
                 literals: &literals,
                 comments: &hir.comments,
             };
-            find_text_read_differently(path, text, loader, request.settings, read)
+            find_other_reading(path, text, loader, request.settings, read)
         });
-        let diagnostics = (read_differently.flatten().into_iter())
-            .map(|range| FileDiagnostic::new(Code::TextIsReadDifferently, range, &[]))
-            .collect();
+        let diagnostic = match other_reading.flatten() {
+            None => None,
+            Some(OtherReading::DiffersFrom(range)) => {
+                Some(FileDiagnostic::new(Code::TextIsReadDifferently, range, &[]))
+            }
+            Some(OtherReading::Refused(refusal)) if fails_where_loaded => {
+                let mut sentence = refusal.message;
+                append_place(&mut sentence, text, refusal.range.0);
+                parse_failure = Some(sentence);
+                hir = parse_for_compile(arena, &compile_options, EMPTY_MODULE, atoms);
+                None
+            }
+            Some(OtherReading::Refused(refusal)) => Some(FileDiagnostic::new(
+                Code::TextIsRefused,
+                refusal.range,
+                &[&refusal.message],
+            )),
+        };
+        let diagnostics = diagnostic.into_iter().collect();
         let is_only_read_as_typescript = is_language_assumed
             && !script_kind.is_javascript()
             && parse_failure.is_none()

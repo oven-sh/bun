@@ -2027,6 +2027,7 @@
     "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts",
     "aot/an-import-call-below-a-refused-require-settles.test.ts",
     "aot/init-paths-in-an-executable.test.ts",
-    "aot/code-from-disk-behind-a-resolve-hook.test.ts"
+    "aot/code-from-disk-behind-a-resolve-hook.test.ts",
+    "aot/a-file-that-bun-run-does-not-parse-stops-the-build.test.ts"
   ]
 }

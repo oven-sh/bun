@@ -36,6 +36,7 @@ pub use self::paths::{EntryPointPaths, FolderPaths, FollowedName};
 pub use bun_aot_interface::compile::{EntryPointPaths, FolderPaths, FollowedName};
 
 use self::load_stage::AssetReads;
+use self::lower_stage::may_fail_where_loaded;
 use self::module_list::ListedModules;
 use self::program_reach::LeftOutCode;
 use self::runtime_reach::KnownRegions;
@@ -70,7 +71,7 @@ use crate::statistics::{
 use bun_ast::Log;
 use bun_options_types::aot_options::{ExplainSet, TargetPlatform};
 use bun_sema::atom::Interner;
-use bun_sema::check::aot::BuiltinTypeSymbols;
+use bun_sema::check::aot::{BuiltinTypeSymbols, FileOrigin};
 use bun_sema::program::FileId;
 use bun_sema::resolve::CodeHost;
 use bun_sema::session::Session;
@@ -78,6 +79,7 @@ use bun_sema_driver::{
     ChosenThreads, CompileRequest, LoadedProgram, ThreadCaches, drop_thread_caches,
     for_each_parallel_in_runs, run_on_one_thread_while,
 };
+use bun_sort::SharedSort;
 use bun_sys::{Fd, File};
 use core::fmt;
 use core::time::Duration;
@@ -188,7 +190,7 @@ pub(crate) struct Build<'a> {
     files_of_guesses: Vec<FileId>,
     /// Those of them that failed to load, and what failed. Sorted.
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
-    /// `Code::TextIsReadDifferently`
+    /// `Code::TextIsReadDifferently` and `Code::TextIsRefused`
     files_read_differently: Vec<Diagnostic>,
     pub(crate) started_workers: StartedWorkers,
     importers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -577,8 +579,9 @@ impl<'a> Build<'a> {
                 }
                 build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
                 build.stop_if_errors(Stage::BindModules)?;
+                build.refuse_files_that_may_fail_where_loaded(&loaded, &bound);
                 let units = build.check_and_lower(&loaded, &bound);
-                build.report_files_read_differently(&loaded);
+                build.report_files_read_differently(&loaded, &bound);
                 (loaded.finish_asset_reads)();
                 build.diagnostics.add_load_messages(loaded.messages);
                 build.stop_if_errors(Stage::Lower)?;
@@ -593,14 +596,47 @@ impl<'a> Build<'a> {
         output
     }
 
-    /// Only if the program has no other error.
-    fn report_files_read_differently(&mut self, loaded: &LoadedBuild<'_, '_>) {
+    /// Such as one that only a Worker may start. It throws there, as with any other error.
+    fn refuse_files_that_may_fail_where_loaded(
+        &mut self,
+        loaded: &LoadedBuild<'_, '_>,
+        bound: &BoundBuild,
+    ) {
+        let project = ProjectId::Application;
+        let graph = &bound.projects.application.graph;
+        let program = loaded.project(project).loaded;
+        let may_fail = |&file: &FileId| {
+            may_fail_where_loaded(project, false, graph, file)
+                || program.origin(file) == FileOrigin::EvaluatedText
+        };
+        let found = core::mem::take(&mut self.files_read_differently);
+        for diagnostic in found {
+            let file = diagnostic.span.map(|span| span.file);
+            match file.filter(may_fail) {
+                Some(file) => {
+                    let sentence = diagnostic.code.message(&diagnostic.arguments);
+                    self.refused_guessed_files.push((file, sentence));
+                }
+                None => self.files_read_differently.push(diagnostic),
+            }
+        }
+        self.refused_guessed_files.shared_sort();
+        self.refused_guessed_files.dedup_by_key(|it| it.0);
+    }
+
+    /// Only if the program has no other error. A file that nothing in the program can load isn't checked, so it has none here.
+    fn report_files_read_differently(&mut self, loaded: &LoadedBuild<'_, '_>, bound: &BoundBuild) {
         let found = core::mem::take(&mut self.files_read_differently);
         if self.diagnostics.has_errors() && !self.diagnostics.has_internal_errors() {
             return;
         }
         let view = loaded.project(ProjectId::Application).view();
-        for diagnostic in found {
+        let left_out = &bound.projects.application.left_out.files;
+        let is_left_out = |it: &Diagnostic| {
+            let file = it.span.map(|span| span.file);
+            file.is_some_and(|file| left_out.binary_search(&file).is_ok())
+        };
+        for diagnostic in found.into_iter().filter(|it| !is_left_out(it)) {
             self.diagnostics.add(Some(view), diagnostic);
         }
     }

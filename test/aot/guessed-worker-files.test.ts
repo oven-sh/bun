@@ -334,6 +334,10 @@ const refused: Record<
     files: { "job.js": "const = ;\n" },
     says: `"job.js" is compiled only because a Worker may start from it, and it can't be compiled: `,
   },
+  "code that `bun run` doesn't parse": {
+    files: { "job.ts": "// @ts-nocheck\ntype Id = unique string;\n" },
+    says: `"job.ts" is compiled only because a Worker may start from it, and it can't be compiled: Expected ";" but found "string"`,
+  },
   "an import that leads nowhere": {
     files: { "job.js": `import "./absent.js";\n` },
     says: `TS100150: Could not resolve: "./absent.js"`,

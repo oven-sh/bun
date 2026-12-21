@@ -1,5 +1,9 @@
 // A rule that reports, for each node, what `bun lint` knows of its type besides `flags`: see `describe`. For each call of `same()`
 // it reports which of the arguments' types, symbols and constituents are one object.
+//
+// Its option says what it doesn't read: for a node, as its file, its lines and columns and its kind, the names of the facts, or
+// none of them for all. `bun lint` doesn't run a rule in a file where it reads what isn't known.
+const { basename } = require("node:path");
 
 // This is what `getParserServices` in @typescript-eslint/utils does.
 function services(context) {
@@ -10,16 +14,6 @@ function services(context) {
     );
   }
   return services;
-}
-
-// What `read` returns, or that `bun lint` refuses it.
-function attempt(read) {
-  try {
-    return read();
-  } catch (error) {
-    if (error.message.includes("that bun lint does not have")) return "refused";
-    throw error;
-  }
 }
 
 const predicates = [
@@ -44,16 +38,16 @@ const valueOf = value =>
 
 // A type in a few words, for a type that another one refers to.
 function brief(type) {
-  const symbol = attempt(() => type.symbol?.escapedName);
+  const symbol = type.symbol?.escapedName;
   const named = type.intrinsicName ?? valueOf(type.value) ?? (symbol && nameOf(symbol)) ?? "?";
   return [named, ...predicates.filter(it => type[it]()).map(it => it.slice(2))].join("/");
 }
 
-// What a rule can read from `type`, each thing only if TypeScript has it: see `facts`.
-function describe(checker, type) {
+// What a rule can read from `type`, each thing only if TypeScript has it: see `facts`. Those of `unread` aren't read.
+function describe(checker, type, unread) {
   // TypeScript 6 and `bun lint` don't put the constituents of a union in the same order.
   const listOf = types => `[${types.map(brief).sort().join(", ")}]`;
-  const returned = signatures => signatures.map(it => attempt(() => brief(it.getReturnType()))).join(", ");
+  const returned = signatures => signatures.map(it => brief(it.getReturnType())).join(", ");
   const facts = {
     is: () =>
       predicates
@@ -85,7 +79,7 @@ function describe(checker, type) {
         .filter(it => it !== true)
         .join(" "),
   };
-  const said = Object.entries(facts).map(([name, read]) => [name, attempt(read)]);
+  const said = Object.entries(facts).map(([name, read]) => [name, unread.includes(name) ? "refused" : read()]);
   return said
     .filter(it => it[1] !== "")
     .map(it => it.join(": "))
@@ -103,16 +97,14 @@ function kindOf(node) {
 function answerFor(context, node) {
   const { getTypeAtLocation, program, esTreeNodeToTSNodeMap } = services(context);
   const checker = program.getTypeChecker();
-  try {
-    const type = getTypeAtLocation(node);
-    const again = checker.getTypeAtLocation(esTreeNodeToTSNodeMap.get(node));
-    return (type === again ? "" : "not the checker's; ") + describe(checker, type);
-  } catch (error) {
-    if (error.message.includes("that bun lint does not have")) return "refused";
-    // TypeScript itself, for a file that's a module.
-    if (error instanceof TypeError && node.type === "Program") return "throws";
-    throw error;
-  }
+  const { start, end } = node.loc;
+  const range = `${start.line}:${start.column + 1}-${end.line}:${end.column + 1}`;
+  const unread = context.options[0]?.[`${basename(context.filename)} ${range} ${kindOf(node)}`];
+  // Without a name, the type of the node isn't asked for.
+  if (unread?.length === 0) return "refused";
+  const type = getTypeAtLocation(node);
+  const again = checker.getTypeAtLocation(esTreeNodeToTSNodeMap.get(node));
+  return (type === again ? "" : "not the checker's; ") + describe(checker, type, unread ?? []);
 }
 
 // Which of the types of `nodes` are one object, as a number for each: that of the first node whose type is the same object.
@@ -136,12 +128,13 @@ function sameOf(context, nodes) {
 module.exports = {
   rules: {
     all: {
+      meta: { schema: [{ type: "object" }] },
       create: context => ({
         "*"(node) {
           context.report({ node, message: `${kindOf(node)}: ${answerFor(context, node)}` });
         },
         "CallExpression[callee.name='same']"(node) {
-          context.report({ node: node.callee, message: `same: ${attempt(() => sameOf(context, node.arguments))}` });
+          context.report({ node: node.callee, message: `same: ${sameOf(context, node.arguments)}` });
         },
       }),
     },

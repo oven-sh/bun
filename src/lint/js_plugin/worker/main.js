@@ -370,21 +370,37 @@ async function loadPlugin([location, position, firstRule]) {
 // ------------- types -------------
 
 // What a rule reads from the types and isn't known here. The other side knows this text: `UNKNOWN_TYPE_INFORMATION` in `host.rs`.
+// It counts where it is read and not where it is thrown to, because a rule can catch it: typescript-eslint's own rules call the
+// type checker in a `try`, and go on without an answer.
 class Refusal extends Error {}
 function refuse(what) {
-  throw new Refusal(`You have used a rule which requires type information that bun lint does not have: ${what}`);
+  const error = new Refusal(
+    `You have used a rule which requires type information that bun lint does not have: ${what}`,
+  );
+  const position = currentRule?.position;
+  if (position !== undefined && !refusals.has(position)) {
+    refusals.set(position, fileSettings.freezes ? saidByOxlint(error) : error.message);
+  }
+  throw error;
 }
 
-// What `refuse` threw on the file and the rule didn't catch, by the position of the rule. Such a rule is not called again, and the
-// others continue only to show which of them are refused too: the file is linted again without all of these.
+// What `refuse` threw on the file, by the position of the rule that read it. Such a rule is not called again, and the others
+// continue only to show which of them are refused too: the file is linted again without all of these.
 let refusals = new Map();
 
-// Adds `error`, which `entry` threw, to the `refusals` if it is one. False if the run ends with it: it is none, or no rule is left
-// that can be refused.
-function continuesAfter(entry, error) {
-  if (!(error instanceof Refusal)) return false;
-  refusals.set(entry.position, fileSettings.freezes ? saidByOxlint(error) : error.message);
-  return refusals.size < (typed?.asked.size ?? 0);
+// The error that a rule got when it asked for a type in a file that has none yet, and the rule's position. The file is linted
+// again, with types, even if the rule caught it.
+let typesRequest = null;
+
+// What the other side is told about the `typesRequest`.
+function describeTypesRequest() {
+  const { error, position } = typesRequest;
+  return FAILED + JSON.stringify([position, fileSettings.freezes ? saidByOxlint(error) : error.message, null]);
+}
+
+// True if `error`, which a rule threw, is a refusal, and a rule is left that can be refused. If not, the run ends with it.
+function continuesAfter(error) {
+  return error instanceof Refusal && refusals.size < (typed?.asked.size ?? 0);
 }
 
 function guarded(entry, listener) {
@@ -393,7 +409,7 @@ function guarded(entry, listener) {
     try {
       Reflect.apply(listener, undefined, arguments);
     } catch (error) {
-      if (!continuesAfter(entry, error)) throw error;
+      if (!continuesAfter(error)) throw error;
     }
   };
 }
@@ -815,8 +831,11 @@ function readTypes() {
     fileSettings.languageOptions.parserOptions;
   const file = new FileTypes();
   const getTypeAtLocation = node => {
-    // The file is linted again, with types.
-    if (file.extent === 0) throw new Error("You have used a rule which requires type information.");
+    if (file.extent === 0) {
+      const error = new Error("You have used a rule which requires type information.");
+      typesRequest ??= { error, position: currentRule?.position ?? null };
+      throw error;
+    }
     const kind = [node, node.parent ?? node].map(it => native.typeId(it.type));
     const type = file.typeAt(node.range[0], node.range[1], kind[0]);
     if (type !== undefined) return type;
@@ -1633,7 +1652,7 @@ function reset() {
   nodes = [];
   groupByKey = new Map();
   groups = [];
-  currentRule = currentNode = typed = null;
+  currentRule = currentNode = typed = typesRequest = null;
   refusals = new Map();
   isCreating = false;
   // Some are left if another rule's `create` or `before` threw. They aren't for the next file.
@@ -1687,7 +1706,7 @@ function lint() {
           ? listenersOfOnce(entry)
           : entry.rule.create(fileContext.extend(entry.own));
     } catch (error) {
-      if (!continuesAfter(entry, error)) throw error;
+      if (!continuesAfter(error)) throw error;
       listeners = {};
     }
     isCreating = false;
@@ -1843,12 +1862,14 @@ function respond(kind) {
     if (missing === NEEDS_SETTINGS) return `${NEEDS_SETTINGS}[]`;
     if (missing !== null) return NEEDS_PLUGINS + JSON.stringify(missing);
     if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals, it => [it[0], it[1], null]).flat());
+    if (typesRequest !== null) return describeTypesRequest();
     const used = usedVariables();
     native.sendReports();
     return used.length === 0 ? DONE : DONE + JSON.stringify(used);
   } catch (error) {
     // Without these rules, it's thrown again.
     if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals, it => [it[0], it[1], null]).flat());
+    if (typesRequest !== null && typesRequest.error !== error) return describeTypesRequest();
     // The node is the plugin's to change.
     let line = null;
     try {

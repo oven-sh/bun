@@ -229,6 +229,36 @@ declare const either: Shape | Store;
       async () => {
         const oracle = join(import.meta.dir, "oracle", "jsplugins", "types");
         const expected = readFileSync(join(oracle, "expected.txt"), "utf8").trim().split("\n");
+        // The nodes that have no type here. The rule doesn't ask for them: if it did for any node, it wouldn't run in the file.
+        const unknown = [
+          "all.tsx 1:1-180:1 Program",
+          "all.tsx 19:1-19:7 Identifier in MetaProperty.meta",
+          "all.tsx 28:27-28:35 TSTypeParameterInstantiation",
+          "all.tsx 33:29-33:32 Identifier in MetaProperty.meta",
+          "all.tsx 100:36-100:42 TSSymbolKeyword",
+          "all.tsx 104:12-104:14 UnaryExpression",
+          "all.tsx 106:28-106:43 TSImportType",
+          "all.tsx 110:17-110:18 JSXIdentifier in JSXNamespacedName.namespace",
+          "all.tsx 120:12-120:31 AssignmentPattern",
+          "all.tsx 137:14-137:17 TSQualifiedName",
+          "all.tsx 138:13-138:18 TSQualifiedName",
+          "all.tsx 138:13-138:16 TSQualifiedName",
+          "all.tsx 140:24-140:32 TSTypeParameterInstantiation",
+          "all.tsx 140:44-140:47 MemberExpression",
+          "all.tsx 140:44-140:45 Identifier in MemberExpression.object",
+          "all.tsx 140:46-140:47 Identifier in MemberExpression.property",
+          "all.tsx 141:24-141:27 MemberExpression",
+          "all.tsx 141:24-141:25 Identifier in MemberExpression.object",
+          "all.tsx 141:26-141:27 Identifier in MemberExpression.property",
+          "all.tsx 141:31-141:34 MemberExpression",
+          "all.tsx 141:31-141:32 Identifier in MemberExpression.object",
+          "all.tsx 141:33-141:34 Identifier in MemberExpression.property",
+          "all.tsx 179:49-179:60 Property",
+          "all.tsx 179:54-179:60 FunctionExpression",
+          "all.tsx 179:62-179:73 Property",
+          "all.tsx 179:67-179:73 FunctionExpression",
+          "assertion.ts 1:1-3:1 Program",
+        ];
         const files = {
           ...typeCases,
           "node_modules/typescript/package.json": `{ "name": "typescript", "version": "5.9.3" }`,
@@ -237,7 +267,7 @@ declare const either: Shape | Store;
             files: ["**/*.ts", "**/*.tsx"],
             plugins: { ask: require("./ask.cjs") },
             languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
-            rules: { "ask/all": "error" },
+            rules: { "ask/all": ["error", ${JSON.stringify(unknown)}] },
           }];`,
         };
         const { raw, stderr, exitCode } = await lint(files, ["-f", "json", ...typeFiles]);
@@ -274,7 +304,7 @@ declare const either: Shape | Store;
           "UnaryExpression",
         ]);
         expect(said.filter(isRefused).length).toBe(27);
-        expect(stderr).not.toContain(" did not run because");
+        expect(stderr).not.toContain(" did not run ");
         expect(exitCode).toBe(1);
       },
       timeout,
@@ -657,27 +687,8 @@ declare const either: Shape | Store;
         // TypeScript makes the type of an object literal again each time it's asked for.
         const recorded = readFileSync(join(oracle, "expected.txt"), "utf8").replaceAll(": not the checker's; ", ": ");
         const expected = recorded.trim().split("\n");
-        const files = {
-          ...memberCases,
-          "node_modules/typescript/package.json": `{ "name": "typescript", "version": "6.0.3" }`,
-          "ask.cjs": readFileSync(join(oracle, "ask.cjs"), "utf8"),
-          "eslint.config.cjs": `module.exports = [{
-            files: ["**/*.ts"],
-            plugins: { ask: require("./ask.cjs") },
-            languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
-            rules: { "ask/all": "error" },
-          }];`,
-        };
-        const { raw, stderr, exitCode } = await lint(files, ["-f", "json", ...memberFiles]);
-        type Message = { line: number; column: number; endLine: number; endColumn: number; message: string };
-        const results: { filePath: string; messages: Message[] }[] = JSON.parse(raw);
-        const said = results.flatMap(({ filePath, messages }) =>
-          messages.map(
-            it => `${basename(filePath)} ${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message}`,
-          ),
-        );
-        expect(said.length).toBe(expected.length);
-        expect(said.filter((line, i) => line !== expected[i])).toEqual([
+        // Where the rule doesn't say what ESLint says.
+        const differences = [
           // These four nodes have no type here: the file, the `-20n` and the `-1.5` of a type, and the `symbol` of `unique symbol`.
           "members.ts 1:1-75:1 Program: refused",
           // In TypeScript the `escapedName` of a private member has a number: `__#1@#secret`.
@@ -713,7 +724,41 @@ declare const either: Shape | Store;
           "members.ts 69:18-69:30 Identifier in CallExpression.arguments: symbol: refused; calls: string",
           // `__@iterator@10` in TypeScript.
           "members.ts 69:32-69:51 MemberExpression: symbol: refused; calls: ArrayIterator",
-        ]);
+        ];
+        // What isn't known here, the rule doesn't read: if it did for any node, it wouldn't run in the file. For each node, the
+        // names of what it doesn't read, or none of them for all.
+        const unread = Object.fromEntries(
+          differences.flatMap(line => {
+            const at = line.indexOf(": ");
+            const refused = line
+              .slice(at + 2)
+              .split("; ")
+              .filter(it => it.endsWith("refused"));
+            const names = refused.map(it => it.slice(0, -": refused".length)).filter(it => it !== "");
+            return refused.length === 0 ? [] : [[line.slice(0, at), names]];
+          }),
+        );
+        const files = {
+          ...memberCases,
+          "node_modules/typescript/package.json": `{ "name": "typescript", "version": "6.0.3" }`,
+          "ask.cjs": readFileSync(join(oracle, "ask.cjs"), "utf8"),
+          "eslint.config.cjs": `module.exports = [{
+            files: ["**/*.ts"],
+            plugins: { ask: require("./ask.cjs") },
+            languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+            rules: { "ask/all": ["error", ${JSON.stringify(unread)}] },
+          }];`,
+        };
+        const { raw, stderr, exitCode } = await lint(files, ["-f", "json", ...memberFiles]);
+        type Message = { line: number; column: number; endLine: number; endColumn: number; message: string };
+        const results: { filePath: string; messages: Message[] }[] = JSON.parse(raw);
+        const said = results.flatMap(({ filePath, messages }) =>
+          messages.map(
+            it => `${basename(filePath)} ${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message}`,
+          ),
+        );
+        expect(said.length).toBe(expected.length);
+        expect(said.filter((line, i) => line !== expected[i])).toEqual(differences);
         expect(stderr).not.toContain(" did not run ");
         expect(exitCode).toBe(1);
       },
@@ -991,6 +1036,11 @@ function typed<T>(generic: T) { it(generic); }
 
     test.concurrent.each([
       ["(services, node) => services.getTypeAtLocation(node).getProperties()", "Type.getProperties"],
+      // typescript-eslint's rules do this around some calls of the type checker.
+      [
+        '(services, node) => { try { services.getTypeAtLocation(node).getProperties(); } catch { return "caught"; } }',
+        "Type.getProperties",
+      ],
       ["(services, node) => services.getTypeAtLocation(node).getConstraint()", "Type.getConstraint"],
       ["(services, node) => services.getTypeAtLocation(node).objectFlags", "Type.objectFlags"],
       ["(services, node) => services.getTypeAtLocation(node).target", "Type.target"],

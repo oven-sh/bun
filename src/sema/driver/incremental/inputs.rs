@@ -265,7 +265,7 @@ impl Host for IncrementalHost<'_> {
         fn parse_json(arena: &Arena, text: &[u8]) -> Option<Json>;
         fn parallel(count: usize, work: &(dyn Fn(usize) + Sync));
         fn parallel_while(count: usize, work: &(dyn Fn(usize) + Sync), meanwhile: &mut dyn FnMut());
-        fn run_regions_inline(work: &mut dyn FnMut());
+        fn run_regions_on_idle_threads(work: &mut dyn FnMut());
         fn is_single_threaded() -> bool;
         fn ends_the_process(has_a_run: bool) -> bool;
         fn helpers_now() -> Option<usize>;

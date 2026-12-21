@@ -211,7 +211,7 @@ pub fn for_each_parallel_in_runs(
     let runners = threads.clamp(1, count.div_ceil(run));
     if runs_regions_inline() {
         region.work_off();
-    } else if is_pool_thread() {
+    } else if borrows_only_idle_threads() {
         region.work_off_with_idle_threads(runners - 1);
     } else {
         region_pool().each((), |(), (), _| region.work_off(), &vec![(); runners]);
@@ -229,7 +229,7 @@ pub(crate) fn for_each_parallel_while(
     work: &(dyn Fn(usize) + Sync),
     meanwhile: &mut dyn FnMut(),
 ) {
-    if count == 0 || runs_regions_inline() || is_pool_thread() {
+    if count == 0 || runs_regions_inline() || borrows_only_idle_threads() {
         for_each_parallel_in_runs(caches, threads, count, run, work);
         return meanwhile();
     }
@@ -257,7 +257,7 @@ pub(crate) fn for_each_fitted(
 ) {
     let most = threads.clamp(1, count.div_ceil(run).max(1));
     let first = fitted.threads().min(most);
-    if first == most || runs_regions_inline() || is_pool_thread() {
+    if first == most || runs_regions_inline() || borrows_only_idle_threads() {
         return for_each_parallel_while(caches, first, count, run, work, meanwhile);
     }
     let region = Region::new(caches, count, run, work);
@@ -304,7 +304,7 @@ pub(crate) fn for_each_with_helpers(
         helpers => helpers,
     };
     let region = Region::new(caches, count, run, work);
-    if is_pool_thread() {
+    if borrows_only_idle_threads() {
         region.work_off_with_idle_threads(helpers);
     } else {
         region_pool().each_while(
@@ -327,7 +327,7 @@ pub(crate) fn for_each_with_share(
     work: &(dyn Fn(usize) + Sync),
 ) {
     let region = Region::new(caches, count, run, work);
-    if runs_regions_inline() || is_pool_thread() {
+    if runs_regions_inline() || borrows_only_idle_threads() {
         region.work_off();
         return region.panic.resume();
     }
@@ -351,7 +351,7 @@ pub(crate) fn work_with_share(
     needed: &(dyn Fn() -> usize + Sync),
     work: &(dyn Fn(WorkUntil) -> bool + Sync),
 ) {
-    if runs_regions_inline() || is_pool_thread() {
+    if runs_regions_inline() || borrows_only_idle_threads() {
         work(WorkUntil::Done);
         return;
     }
@@ -681,29 +681,47 @@ impl Drop for PlaceOfThread {
 fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
     let place = PlaceOfThread::take();
     let sizes = last_round_stack_sizes(memory_for_last_rounds(), place.0);
-    if !sizes
-        .iter()
-        .any(|&size| run_on_new_thread(host, size, work))
-    {
+    if !sizes.iter().any(|&size| run_on_new_thread(size, work)) {
         host.parallel(1, &|_| work());
     }
 }
 
 /// Returns false if there can be no thread with a stack of that `size`.
-fn run_on_new_thread(host: &dyn Host, size: usize, work: &(dyn Fn() + Sync)) -> bool {
+fn run_on_new_thread(size: usize, work: &(dyn Fn() + Sync)) -> bool {
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().stack_size(size);
         let started = thread.spawn_scoped(scope, || {
             bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
-            host.run_regions_inline(&mut || work());
+            run_regions_inline_during(&mut || work());
         });
         started.is_ok()
     })
 }
 
-/// A pool thread that waited until other pool threads have started its tasks could wait forever, because they may all be waiting like it.
+thread_local! {
+    static BORROWS_ONLY_IDLE_THREADS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until `work` returns, parallel regions that start on the calling thread run on it and on the threads of the pool that
+/// are idle, like they do on a pool thread.
+pub(crate) fn run_regions_on_idle_threads(work: &mut dyn FnMut()) {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BORROWS_ONLY_IDLE_THREADS.set(self.0);
+        }
+    }
+    let _reset = Reset(BORROWS_ONLY_IDLE_THREADS.replace(true));
+    work();
+}
+
 fn is_pool_thread() -> bool {
     !bun_threading::thread_pool::Thread::current().is_null()
+}
+
+/// A pool thread that waited until other pool threads have started its tasks could wait forever, because they may all be waiting like it.
+fn borrows_only_idle_threads() -> bool {
+    is_pool_thread() || BORROWS_ONLY_IDLE_THREADS.get()
 }
 
 /// From now on parallel regions run on their own pool. This is for work that blocks its thread on something Bun's pool
@@ -4334,8 +4352,8 @@ impl Host for WithOutputs<'_> {
             None => self.disk.parallel_while(count, work, meanwhile),
         }
     }
-    fn run_regions_inline(&self, work: &mut dyn FnMut()) {
-        self.disk.run_regions_inline(work);
+    fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut()) {
+        self.disk.run_regions_on_idle_threads(work);
     }
     fn is_single_threaded(&self) -> bool {
         (self.built_now).is_some_and(|built_now| self.helpers(built_now) == 0)
@@ -5873,9 +5891,9 @@ fn check_named_files(
         found_by_pass: pass.map(|it| it.found),
         reparser: spares_trees.then_some(bun_sema::program::Reparser {
             host,
-            with_more_stack: |host, work| {
-                if !run_on_new_thread(host, LAST_ROUND_STACK_SIZES[1], work) {
-                    run_on_new_thread(host, WORKER_STACK_SIZE as usize, work);
+            with_more_stack: |_, work| {
+                if !run_on_new_thread(LAST_ROUND_STACK_SIZES[1], work) {
+                    run_on_new_thread(WORKER_STACK_SIZE as usize, work);
                 }
             },
         }),

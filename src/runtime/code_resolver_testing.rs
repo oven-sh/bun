@@ -150,8 +150,8 @@ impl Host for DiskWithBuiltinModules {
         self.disk.parallel_while(count, work, meanwhile);
     }
 
-    fn run_regions_inline(&self, work: &mut dyn FnMut()) {
-        self.disk.run_regions_inline(work);
+    fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut()) {
+        self.disk.run_regions_on_idle_threads(work);
     }
 }
 

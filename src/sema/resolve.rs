@@ -256,8 +256,9 @@ pub trait Host: Sync {
         self.parallel(count, work);
         meanwhile();
     }
-    /// Runs `work`.
-    fn run_regions_inline(&self, work: &mut dyn FnMut()) {
+    /// Runs `work`. The regions that it starts with `parallel` run on the calling thread, joined by threads that have
+    /// nothing to do. They never wait for a busy thread, so `work` may be what `parallel_while` runs meanwhile.
+    fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut()) {
         work();
     }
     /// True if `parallel` would currently run only on the calling thread, however many threads are requested.

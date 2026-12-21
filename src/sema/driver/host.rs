@@ -2033,7 +2033,7 @@ impl Host for Disk {
         let run = chunk_len_for(count);
         self.on_threads(count, run, work, meanwhile);
     }
-    fn run_regions_inline(&self, work: &mut dyn FnMut()) {
-        crate::run_regions_inline_during(work);
+    fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut()) {
+        crate::run_regions_on_idle_threads(work);
     }
 }

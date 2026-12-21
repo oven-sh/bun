@@ -6946,7 +6946,9 @@ impl<'s> Files<'s> {
         let mut code_files = build.as_ref().map(|build| {
             build.load_code_files(spawn_background_readers, &early_prefetch, &mut || {
                 if root_files.is_none() {
-                    host.run_regions_inline(&mut || root_files = Some(find_root_files(None)));
+                    host.run_regions_on_idle_threads(&mut || {
+                        root_files = Some(find_root_files(None))
+                    });
                     let prefetch = early_prefetch.get_or_init(Prefetch::expecting_seeds);
                     let seeds = root_files.iter().flat_map(|found: &RootFiles| &found.seeds);
                     for &(path, is_lib) in seeds {

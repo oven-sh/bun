@@ -677,8 +677,8 @@ macro_rules! delegate_host_without_reads_to_disk {
         ) {
             self.0.parallel_while(count, work, meanwhile);
         }
-        fn run_regions_inline(&self, work: &mut dyn FnMut()) {
-            self.0.run_regions_inline(work);
+        fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut()) {
+            self.0.run_regions_on_idle_threads(work);
         }
         fn is_single_threaded(&self) -> bool {
             self.0.is_single_threaded()

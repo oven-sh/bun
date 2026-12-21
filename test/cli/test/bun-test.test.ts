@@ -165,6 +165,39 @@ describe("bun test", () => {
       expect(stderr).toContain("2 pass");
       expect(stderr).not.toContain("foo");
     });
+
+    it("if there are several, will run each file whose path holds one of them", () => {
+      const paths = [
+        "a.test.ts",
+        "lib/src/a.test.ts",
+        "src/a.test.ts",
+        "src/a.test.tsx",
+        "src/ab/a.spec.ts",
+        "src/b.test.ts",
+        "src/b/c_test.ts",
+        "srcs/c.test.ts",
+      ];
+      const files = Object.fromEntries(
+        paths.map(path => [path, `import { test } from "bun:test"; test("ran ${path}", () => {});`]),
+      );
+      for (const filters of [
+        ["src/a.test.ts", "src/b.test.ts"],
+        ["src/a.test.tsx", "src/a.test.ts", "src/a.test.ts"],
+        ["src/a", "src/ab", "src/a.test.tsx"],
+        ["b/", "srcs", "nothing"],
+        ["c.test", "c_", "z", "lib/src/a.test.ts/"],
+        ["rc/a.", "rc/b.", "rc/c."],
+        ["", "src/b.test.ts"],
+        ["nothing", "src/a.test.tsxs"],
+      ]) {
+        const stderr = runTest({ cwd: tempDirWithFiles("bun-test-several-filters", files), args: filters });
+        const ran = paths.filter(path => stderr.includes(`ran ${path}\n`) || stderr.includes(`ran ${path} [`));
+        expect({ filters, ran }).toEqual({
+          filters,
+          ran: paths.filter(path => filters.some(filter => path.includes(filter))),
+        });
+      }
+    });
   });
 
   test("works with require", () => {

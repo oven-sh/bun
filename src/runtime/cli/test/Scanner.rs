@@ -18,7 +18,8 @@ pub(crate) struct Scanner<'a> {
     pub(crate) exclusion_names: &'a [&'a [u8]],
     /// When this list is empty, no filters are applied.
     /// "test" suffixes (e.g. .spec.*) are always applied when traversing directories.
-    pub(crate) filter_names: &'a [Box<[u8]>],
+    filter_names: &'a [Box<[u8]>],
+    sorted_filters: SortedFilters<'a>,
     /// Glob patterns for paths to ignore. Matched against the path relative to the
     /// project root (top_level_dir). When a file matches any pattern, it is excluded.
     pub(crate) path_ignore_patterns: &'a [bun_glob::Prepared<&'a [u8]>],
@@ -41,6 +42,43 @@ pub(crate) struct Scanner<'a> {
     dirs_in_cycles: StringSet,
     /// Of the `SymlinkToAncestor` entries that were scanned.
     scanned_target_keys: StringSet,
+}
+
+/// The filters in a form that takes one lookup per position of a path. There can be hundreds, such as a list of test files.
+#[derive(Default)]
+struct SortedFilters<'a> {
+    /// Sorted, without the empty one and without those that start with another filter, since they match nothing more.
+    filters: Vec<&'a [u8]>,
+    has_empty: bool,
+}
+
+impl<'a> SortedFilters<'a> {
+    fn new(names: &'a [Box<[u8]>]) -> SortedFilters<'a> {
+        let mut filters: Vec<&[u8]> = names.iter().map(|name| &**name).collect();
+        index_sort::sort_slice_by(&mut filters, |a, b| a.cmp(b));
+        let empty = filters.partition_point(|filter| filter.is_empty());
+        filters.drain(..empty);
+        filters.dedup_by(|filter, before| strings::starts_with(filter, before));
+        SortedFilters {
+            filters,
+            has_empty: empty > 0,
+        }
+    }
+
+    /// Whether `text` starts with a filter. No filter starts with another one, so only the last one that sorts up to `text` can
+    /// match.
+    fn matches_start_of(&self, text: &[u8]) -> bool {
+        let end = self.filters.partition_point(|&filter| filter <= text);
+        end > 0 && strings::starts_with(text, self.filters[end - 1])
+    }
+
+    fn matches_part_of(&self, text: &[u8]) -> bool {
+        match self.filters[..] {
+            [] => false,
+            [filter] => strings::contains(text, filter),
+            _ => (0..text.len()).any(|at| self.matches_start_of(&text[at..])),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -129,6 +167,7 @@ impl<'a> Scanner<'a> {
         Scanner {
             exclusion_names: &[],
             filter_names: &[],
+            sorted_filters: SortedFilters::default(),
             path_ignore_patterns: &[],
             dirs_to_scan: Fifo::new(),
             options: &transpiler.options,
@@ -144,6 +183,11 @@ impl<'a> Scanner<'a> {
             dirs_in_cycles: StringSet::new(),
             scanned_target_keys: StringSet::new(),
         }
+    }
+
+    pub(crate) fn set_filter_names(&mut self, names: &'a [Box<[u8]>]) {
+        self.filter_names = names;
+        self.sorted_filters = SortedFilters::new(names);
     }
 
     #[inline]
@@ -399,32 +443,14 @@ impl<'a> Scanner<'a> {
         false
     }
 
-    pub(crate) fn does_absolute_path_match_filter(&self, name: &[u8]) -> bool {
-        if self.filter_names.is_empty() {
-            return true;
-        }
-
-        for filter_name in self.filter_names {
-            if strings::starts_with(name, filter_name) {
-                return true;
-            }
-        }
-
-        false
+    fn does_absolute_path_match_filter(&self, name: &[u8]) -> bool {
+        self.filter_names.is_empty()
+            || self.sorted_filters.has_empty
+            || self.sorted_filters.matches_start_of(name)
     }
 
-    pub(crate) fn does_path_match_filter(&self, name: &[u8]) -> bool {
-        if self.filter_names.is_empty() {
-            return true;
-        }
-
-        for filter_name in self.filter_names {
-            if strings::index_of(name, filter_name).is_some() {
-                return true;
-            }
-        }
-
-        false
+    fn does_path_match_filter(&self, name: &[u8]) -> bool {
+        self.filter_names.is_empty() || self.sorted_filters.matches_part_of(name)
     }
 
     /// Returns true if the given path matches any of the path ignore patterns.

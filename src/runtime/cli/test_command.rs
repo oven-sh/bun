@@ -2918,7 +2918,7 @@ impl TestCommand {
                     .collect();
                 &filter_names_normalized
             };
-            scanner.filter_names = filters;
+            scanner.set_filter_names(filters);
 
             let (top_level_dir, root) = (scanner.fs().top_level_dir(), &ctx.debug.test_directory);
             let mut joined = Path::resolve(&[top_level_dir, root]);

@@ -454,6 +454,7 @@ struct State {
   // While the program writes or reads a message, all of the prelude may use the reserve of the stack.
   u64 is_in_message;
   // The number of arguments, plus new.target << 32. If there are more than four, all of them are in memory.
+  // It outlasts the call, so it is no root. A callee reads new.target before it allocates.
   u64 call;
   // See region.h.
   u64 region, is_overdue;

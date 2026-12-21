@@ -1319,7 +1319,10 @@ INLINE V has_thrown(SIX) { return 0; }
 OUTLINE V construct_by_mold(V f, V target, V a, V b, V c, V d) {
   Mold& mold = mold_of(target);
   if (UNLIKELY(!fits(mold, target))) TAIL counted<construct_plainly>(f, target, a, b, c, d);
-  V self = cast_in(mold), result = (keep(target), DIRECT(f)(f, self, a, b, c, d));
+  V self = cast_in(mold);
+  // See "provoke".
+  if (keep(target); STRESSING) state.call |= target << 32;
+  V result = DIRECT(f)(f, self, a, b, c, d);
   if (UNLIKELY(*throwing)) TAIL counted<has_thrown>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
   return UNLIKELY(result) && is_object(result) ? result : self;
 }

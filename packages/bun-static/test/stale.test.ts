@@ -51,7 +51,12 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
 
   test
     .skipIf(isASAN)
-    .each([["list.mjs --without=inference"], ["versions.mjs --without=inference"], ["versions.mjs --without=closed"]])(
+    .each([
+      ["list.mjs --without=inference"],
+      ["versions.mjs --without=inference"],
+      ["versions.mjs --without=closed"],
+      ["classes.mjs --without=inference"],
+    ])(
     "do not keep what has left a queue: %s",
     async command => {
       using cwd = tempDir("bun-static-stale", {});

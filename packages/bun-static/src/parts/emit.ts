@@ -525,6 +525,7 @@ export class PartEmitter {
   /** How many lines are worth optimizing. Hot ones count for more. */
   #warmLines = 0;
   #parameters: Line[];
+  #target?: Line;
   /** Where a tail call of the function itself goes, with "this" and the arguments in those variables. Each tests a permit first. */
   #start?: { block: number; variables: number[]; permits: Line[] };
   /** Where a frame goes instead of returning, if it is the next job. */
@@ -572,6 +573,11 @@ export class PartEmitter {
       flow.lowering.fn.name === "next" ||
       flow.code.id % 31 === 0 ||
       around.without.includes("recursion");
+    // Before anything is allocated: state.call is no root, and the caller may be done with new.target.
+    if (blocks.some(b => b.instrs.some(i => i.op === "target"))) {
+      this.#target = this.#field(this.#state("call"), 4);
+      this.claims?.halves.add(this.#target);
+    }
     if (this.#body.slots && !around.without.includes("steps") && blocks.some(awaitsStep))
       this.lines.push(`Jump ${(this.#restart = this.#nextBlock++)}`, `Block ${this.#restart}`);
     this.#planStorage(blocks, depth);
@@ -4420,11 +4426,8 @@ export class PartEmitter {
         return this.#made(this.#make(i.op, this.#int(i.x), "-", ...parameters.slice(2)));
       case "undisturbed":
         return this.#made(this.#not(this.#loadFixed(this.#state("list_flags"), 0)), "B");
-      case "target": {
-        if (call) return call.target;
-        const target = this.#field(this.#state("call"), 4);
-        return (this.claims?.halves.add(target), this.#made(target));
-      }
+      case "target":
+        return call ? call.target : this.#made(this.#target!);
 
       case "jmp":
         return void this.#line(`Jump ${this.#label(succs[0])}`);

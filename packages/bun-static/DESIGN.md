@@ -713,7 +713,7 @@ What has no proven owner is freed by a generational collector that marks (`stati
 The runtime has to keep to these rules:
 
 1. **A reference is stored with a barrier**: `STORED`, `SLOT`, `ELEMENT`, `CAPTURE` or `part_store`, or `note_stores` after a copy. So is a pointer to new storage. Only filling a new cell needs none.
-2. **Only the roots keep anything alive.** A reference in memory from `malloc`, or in one of the `PROCESS_VARIABLES`, has to be marked in `mark_roots`. An address that is not marked is used again.
+2. **Only the roots keep anything alive.** A reference in memory from `malloc`, or in one of the `PROCESS_VARIABLES`, has to be marked in `mark_roots`. An address that is not marked is used again. What passes through `state` is read before the next allocation, as `new.target` is, or is kept by whoever lends it, as the list of the arguments is.
 3. **A collection may start wherever an object, a string or much storage is allocated**, but not in `alloc`. Storage from that lives while its object does, or by `make_permanent`.
 4. **Whatever has a tag and is no string is in a page for objects**, as from `part_alloc`.
 5. **An address that outlasts a job is one that the marker sees**, even if something else keeps its cell alive. So a cache in the image needs the barrier too. See "Moving".

@@ -39,6 +39,8 @@ OUTLINE UNSANITIZED void scrub_stack(void) {
 OUTLINE UNSANITIZED void provoke(void) {
   u64* fp = (u64*)__builtin_frame_address(0);
   if (!stress.seed || (u64)fp >= HEAP) return;
+  // Reading new.target from there after this would mostly work by luck.
+  if (state.call >> 32 >= HEAP) state.call = (u32)state.call;
   u64 place = 0;
   for (u32 n = 0; n < 7 && has_own_caller(fp); n++, fp = (u64*)*fp) place = (place ^ fp[1]) * 0x9e3779b97f4a7c15;
   u16& visits = stress.visits[place >> 48];

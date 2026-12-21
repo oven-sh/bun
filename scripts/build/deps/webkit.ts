@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-98ba5155977261a0fdb17431816ab17b7fff031b";
+export const WEBKIT_VERSION = "autobuild-79282e78df1eebe6bf1e0f181d052929a7def8d1";
 
 /**
  * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the

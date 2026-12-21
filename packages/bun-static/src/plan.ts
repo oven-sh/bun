@@ -40,7 +40,8 @@ const SIZES: Record<Rep, number> = {
   N32: 4,
 };
 const MAX_VALUE_SIZE = 32;
-const SPELLS_FFI = /\bbun:ffi\b|\bFFI\b/;
+/** A program that gives addresses to native code matches both. */
+const SIGNS_OF_FFI = [/\bbun:ffi\b|\bFFI\b/, /\b(ptr|dlopen|linkSymbols|CFunction|JSCallback|cc)\b/];
 const MAX_OPTIONAL_FIELDS = 8;
 const FIRST_TAG = 16;
 const ELEMENT_WRITES = ["push", "put", "pop", "shift", "truncate", "clear", "swap", "keys"];
@@ -291,7 +292,7 @@ export class Plan {
     this.#dropIdleStores();
     for (const i of this.owner.keys()) if (i.op === "keep") i.args = [];
     for (const i of this.owner.keys()) if (i.op === "freeze" || (i.op === "attributes" && i.args[2])) this.#restrict(i);
-    if (!inference.snapshot.parts && inference.snapshot.text.has(SPELLS_FFI)) this.#findKeepers();
+    if (!inference.snapshot.parts && SIGNS_OF_FFI.every(sign => inference.snapshot.text.has(sign))) this.#findKeepers();
     if (!options.without.includes("values")) this.#findValues();
     if (!options.without.includes("regions")) this.#findArenas();
   }

@@ -182,6 +182,24 @@ test.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=closed,part
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier)(
+  "the name of bun:ffi alone keeps no object on the heap",
+  async () => {
+    async function classesWith(name: string) {
+      using cwd = tempDir("bun-static-stale", {
+        "main.mjs": `const bytes = new Uint8Array(process.argv.length);
+          const places = process.argv.map((_, at) => ({ bytes, at }));
+          for (const place of places) console.log("${name}", place.bytes[place.at]);`,
+      });
+      const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main"];
+      await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, env: bunEnv, stderr: "pipe" });
+      return (await Promise.all([proc.stdout.text(), proc.stderr.text()])).join("").match(/classes: .*/)![0];
+    }
+    expect(await classesWith("bun:ffi")).toBe(await classesWith("other"));
+  },
+  600_000,
+);
+
 describe.concurrent.skipIf(!hasTier)("a field that only the build uses keeps what native code has", () => {
   const cc = Bun.which("cc") ?? Bun.which("clang");
   async function compare(cwd: string, load: string, lend: string, show: string, isIntact: string) {

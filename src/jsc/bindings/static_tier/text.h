@@ -226,6 +226,11 @@ INLINE P copy_wide(P to, P s) {
   for (u64 n = 0; n < length; n += 8) *(WideChunk*)(to + 2 * n) = units_at(s, n);
   return to + 2 * length;
 }
+// None of them is a rope.
+INLINE void copy_wide_parts(P to, P* part, P* end) {
+#pragma nounroll
+  while (part < end) to = copy_wide(to, *part++);
+}
 INLINE void copy_parts(P to, P* part, P* end) {
 #pragma nounroll
   for (; part < end; part++) {
@@ -252,25 +257,37 @@ INLINE P concat_short(u64 count, P* parts, u64 length) {
   for (u64 n = 1, at = 0; n < count; n++) chunk = followed_by(chunk, at += LEN(parts[n - 1]), parts[n]);
   return str_short(chunk, length);
 }
+OUTLINE P concat_wide(u64 count, P* parts, u64 length) {
+  P out = str_in(roomy_bin(2 * length), length);
+  return copy_wide_parts(out + 16, parts, parts + count), EXTRA(out) = WIDE, out;
+}
 // Adding to a view at an edge of its buffer writes in place, which makes `s + x` and `x + s` amortized O(|x|).
 OUTLINE P concat(u64 count, P* parts) {
   u64 length = 0, at = 0;
   u32 wide = 0;
+#pragma nounroll
   for (u64 n = 0; n < count; n++) length += LEN(parts[n]), wide |= IS_WIDE(parts[n]);
   P out;
   if (length <= 16 && !wide) return concat_short(count, parts, length);
   if (length <= MAX_COPIED && !wide) return out = str_in(roomy_bin(length), length), copy_parts(out + 16, parts, parts + count), out;
-  if (length < 96) {
-    P to = (out = str_in(roomy_bin(2 * length), length)) + 16;
-#pragma nounroll
-    for (u64 n = 0; n < count; n++) to = copy_wide(to, parts[n]);
-    return EXTRA(out) = WIDE, out;
-  }
+  if (length < 96) return concat_wide(count, parts, length);
   u64 longest = 0, before = 0;
+#pragma nounroll
   for (u64 n = 0, sum = 0; n < count; sum += LEN(parts[n++]))
     if (LEN(parts[n]) > LEN(parts[longest])) longest = n, before = sum;
   P main = parts[longest];
-  if (LEN(main) < (longest ? MAX_COPIED : 96)) {
+  B is_short = LEN(main) < (longest ? MAX_COPIED : 96);
+  if (is_short && wide && length <= MAX_SMALL / 4) return concat_wide(count, parts, length);
+  // A little is put around a string that has room for it.
+  if (longest && !is_short && !wide && length - LEN(main) <= MAX_COPIED && EXTRA(main) & VIEW && !is_rope(main))
+    if (Growth sum { main, before, LEN(main), length, 0 }; sum.claims_room()) {
+      P to = sum.data;
+#pragma nounroll
+      for (u64 n = 0; n < count; n++)
+        if (P start = std::exchange(to, to + LEN(parts[n])); n != longest) copy_bytes(start, DATA(parts[n]), to - start);
+      return str_view(sum.buffer, sum.data, length);
+    }
+  if (is_short) {
     out = str_new(length, wide);
     for (u64 n = 0; n < count; at += LEN(parts[n++])) str_copy(out, at, parts[n]);
     return out;
@@ -310,11 +327,6 @@ INLINE B can_grow(P s, u64 more, u32 wide = 0) {
 }
 // A small piece of a buffer would take the room of the string that grows there, and keep all of it.
 INLINE B can_grow_wide(P s, u64 more) { return LEN(s) > MAX_COPIED && can_grow(s, more, WIDE) && LEN(s) >= LEN(R_P(OWNER(s))) / 2; }
-// None of them is a rope.
-INLINE void copy_wide_parts(P to, P* part, P* end) {
-#pragma nounroll
-  while (part < end) to = copy_wide(to, *part++);
-}
 INLINE P grown_wide(P s, u64 more, P* part, P* end) {
   P buffer = R_P(OWNER(s));
   return LEN(buffer) += more, copy_wide_parts(DATA(s) + 2 * LEN(s), part, end), str_view(buffer, DATA(s), LEN(s) + more);
@@ -1104,11 +1116,24 @@ INLINE u64 eight_digits(u32 value) {
   all = (all - 100 * high) << 16 | high, high = all * 103 >> 10 & 0xf000f000f000f;
   return (all - 10 * high) << 8 | high;
 }
+// The same for six digits, which most numbers fit. It takes a third of the time.
+INLINE u64 six_digits(u32 value) {
+  static constexpr auto triples = [] {
+    std::array<u32, 1000> triples;
+    for (u32 n = 0; n < 1000; n++) triples[n] = n / 100 | n / 10 % 10 << 8 | n % 10 << 16;
+    return triples;
+  }();
+  return triples[value / 1000] | (u64)triples[value % 1000] << 24;
+}
 struct Numeral { Chunk chunk; u64 length; };
 constexpr u64 MAX_NUMERAL = 100000000000000;
 // The point is in front of the last "fraction" digits, of which there are at most 13. To trim them, not all may be zero.
 INLINE Numeral numeral_of(u64 value, B is_negative, u64 fraction = 0, B trims = false) {
   typedef u64 Halves __attribute__((vector_size(16)));
+  if (!fraction && !is_negative && value < 1000000) {
+    u64 digits = six_digits(value), zeros = __builtin_ctzl(digits | 1ul << 40) / 8;
+    return { (Chunk)Halves { (digits >> 8 * zeros) + 0x303030303030 }, 6 - zeros };
+  }
   Chunk digits = (Chunk)(value < 100000000 ? Halves { 0, eight_digits(value) } : Halves { eight_digits(value / 100000000), eight_digits(value % 100000000) });
   u64 shown = hits_of(digits != 0) | 1ul << (15 - fraction) * HIT_BITS, length = 16 - first_of(shown) + is_negative;
   u8 point = length - fraction;
@@ -1121,7 +1146,11 @@ INLINE P str_numeral(Numeral n) { return str_short(n.chunk, n.length); }
 // Of what is not an integer. Its length is 0 unless six decimals give the very number. No two numerals of up to 15 digits do, so none is shorter.
 INLINE Numeral numeral_of_fraction(f64 value) {
   i64 millionths = fabs(value) < 1e8 ? (i64)(fabs(value) * 1e6 + 0.5) : 0;
-  return millionths / 1e6 == fabs(value) ? numeral_of(millionths, value < 0, 6, true) : Numeral {};
+  if (millionths / 1e6 != fabs(value)) return {};
+  if (value < 0 || value >= 1e6) return numeral_of(millionths, value < 0, 6, true);
+  u64 whole = (i64)value, decimals = six_digits(millionths - 1000000 * whole), digits = six_digits(whole), zeros = __builtin_ctzl(digits | 1ul << 40) / 8;
+  Chunk all = std::bit_cast<Chunk>(std::array { (digits + 0x2e303030303030) << 8, decimals + 0x303030303030 });
+  return { look_up(all, PLACES + (u8)(zeros + 1)), 15 - zeros - __builtin_clzl(decimals) / 8 };
 }
 static P str_number(f64);
 OUTLINE P str_new_integer(i64 value) {

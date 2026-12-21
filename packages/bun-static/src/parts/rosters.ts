@@ -32,18 +32,23 @@ export function linksOf(roster: Roster) {
 
 /** The entries of all rosters overlap. Since they start at different places, no two have the same one for a shape. */
 const STRIDE = 4;
+/**
+ * Shapes take 9 words and are made in blocks of 56. With this stride, no two shapes of a block evict each other.
+ * Only so many rosters get it, or it would take a large program more than a megabyte.
+ */
+const [WIDE_STRIDE, MAX_WIDE] = [59, 512];
 export function rosterPlacers(image: ShapedImage, addressOf: (link: string) => number) {
-  function overlapping(stride: number) {
+  function overlapping(stride: number, wide = 0) {
     let end = 0;
     return () => {
-      image.array(Array(image.reserve(0) === end ? stride : COLUMN).fill(-1));
+      image.array(Array(image.reserve(0) !== end ? COLUMN : wide-- > 0 ? WIDE_STRIDE : stride).fill(-1));
       return (end = image.reserve(0)) - 4 * COLUMN;
     };
   }
   return {
     // The menu of a key has pairs of a shape and the method that it inherits.
     M: overlapping(2 * STRIDE + 2),
-    Q: overlapping(STRIDE),
+    Q: overlapping(STRIDE, MAX_WIDE),
     R(roster: Roster) {
       const [[, ...claims], { code }] = [claimsOf(roster), linksOf(roster)];
       const keys = claims.flatMap(([key, position, kind]) => [image.dynamicKey(key), position | (kind << 16)]);

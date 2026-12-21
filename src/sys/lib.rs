@@ -5426,7 +5426,8 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
 
 /// `normalizePathWindows` — convert a (possibly relative) path into an NT
 /// object name for `NtCreateFile` against `dir_fd`: absolute inputs become
-/// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names.
+/// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names,
+/// and a single name stays as it is.
 #[cfg(windows)]
 pub fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
     reject_empty_nt_name(path, Tag::open)?;
@@ -5509,9 +5510,12 @@ pub fn normalize_path_windows_opts(
         _ => path,
     };
 
-    // Relative path with no separators or `.` can be passed straight through
-    // to `NtCreateFile` against `RootDirectory`.
-    if !(rel.iter()).any(|&unit| is_sep(unit) || unit == u16::from(b'.')) {
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+    // `NtCreateFile` opens a single name in `RootDirectory`, which is the handle itself.
+    let is_file_name =
+        opts.add_nt_prefix && !matches!(path, [DOT] | [DOT, DOT]) && !path.contains(&COLON);
+    if !(rel.iter()).any(|&unit| is_sep(unit) || (unit == DOT && !is_file_name)) {
         out.set(path);
         return Ok(out);
     }
@@ -8703,16 +8707,27 @@ mod normalize_path_windows_tests {
     }
 
     #[test]
-    fn dot_in_name_resolves_under_base() {
+    fn dot_in_name_stays_relative() {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_dotname");
         let dir = open_dir_handle(&tree.0);
-        // Dot without separator routes to fd resolution (not the bare
-        // passthrough) and needs no `..` clamp.
+        for name in ["a.b", ".a", "a.", "...", "a"] {
+            assert_eq!(normalize(dir.fd(), name), name);
+        }
+        // Win32 would look for it in the working directory.
         assert_eq!(
-            normalize(dir.fd(), "a.b"),
-            format!("{}\\a.b", normalize(dir.fd(), "."))
+            normalize_opts(dir.fd(), "a.b", false),
+            format!("\\\\?\\GLOBALROOT{}\\a.b", normalize(dir.fd(), "."))
         );
+
+        std::fs::write(tree.0.join("a.b"), b"text").unwrap();
+        let name = wide("a.b");
+        let file = File::from_fd(openat_windows(dir.fd(), &name, O::RDONLY, 0).unwrap());
+        let mut bytes = Vec::new();
+        file.read_to_end_into(&mut bytes).unwrap();
+        assert_eq!(bytes, b"text");
+        let missing = openat_windows(dir.fd(), &wide("b.a"), O::RDONLY, 0);
+        assert_eq!(missing.unwrap_err().get_errno(), E::ENOENT);
     }
 
     #[test]

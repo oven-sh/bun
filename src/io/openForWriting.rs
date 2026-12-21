@@ -109,7 +109,7 @@ pub fn open_for_writing_impl<P>(
     mode: Mode,
     force_sync: bool,
     is_pollable: fn(mode: Mode) -> bool,
-    openat: fn(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> bun_sys::Result<Fd>,
+    openat: impl Fn(Fd, &ZStr, i32, Mode) -> bun_sys::Result<Fd>,
 ) -> bun_sys::Result<OpenedForWriting>
 where
     P: OpenForWritingInput,

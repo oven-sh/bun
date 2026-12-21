@@ -15,7 +15,8 @@ use crate::shell::builtins::{
     yes,
 };
 use crate::shell::interpreter::{
-    EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode, shell_openat,
+    EnvId, Interpreter, NodeId, ShellExecEnv, ShellInterpreter, is_pollable_from_mode,
+    redirection_openat,
 };
 use crate::shell::io::{InKind, OutKind};
 use crate::shell::io_reader::IOReader;
@@ -336,26 +337,17 @@ impl Builtin {
                 let path: &bun_core::ZStr = &bun_core::ZBox::from_bytes(&raw[..raw.len() - 1]);
                 let perm: bun_sys::Mode = 0o666;
                 let cwd_fd = Self::cwd(interp, cmd);
+                let ctrl_c_count = interp.as_cmd(cmd).ctrl_c_count;
 
                 if redirect.stdin() {
                     let flags = redirect.to_flags();
-                    let opened = shell_openat(cwd_fd, path, flags, perm).or_else(|error| {
+                    let opened = redirection_openat(cwd_fd, path, flags, perm, ctrl_c_count);
+                    let opened = opened.or_else(|error| {
                         let cwd = Self::shell(interp, cmd).cwd();
                         open_embedded_shell_operand(cwd, path.as_bytes(), flags, error)
                     });
                     match opened {
-                        Err(e) => {
-                            let sys = e.to_shell_system_error();
-                            return Some(Self::cmd_write_failing_error(
-                                interp,
-                                cmd,
-                                format_args!(
-                                    "bun: {}: {}",
-                                    bstr::BStr::new(sys.message.byte_slice()),
-                                    bstr::BStr::new(path.as_bytes()),
-                                ),
-                            ));
-                        }
+                        Err(e) => return Some(Self::redirection_failed(interp, cmd, &e, path)),
                         Ok(f) => {
                             let r = interp.init_exclusive_reader(bun_sys::File::from_fd(f));
                             Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
@@ -397,6 +389,7 @@ impl Builtin {
         let perm: bun_sys::Mode = 0o666;
         let cwd_fd = Self::cwd(interp, cmd);
         let cwd = Self::shell(interp, cmd).cwd();
+        let ctrl_c_count = interp.as_cmd(cmd).ctrl_c_count;
         let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
         let result = refused.and_then(|()| {
             bun_io::open_for_writing_impl(
@@ -406,22 +399,13 @@ impl Builtin {
                 perm,
                 false,
                 is_pollable_from_mode,
-                shell_openat,
+                |dir, path: &bun_core::ZStr, flags, perm| {
+                    redirection_openat(dir, path, flags, perm, ctrl_c_count)
+                },
             )
         });
         let opened = match result {
-            Err(e) => {
-                let sys = e.to_shell_system_error();
-                return Some(Self::cmd_write_failing_error(
-                    interp,
-                    cmd,
-                    format_args!(
-                        "bun: {}: {}",
-                        bstr::BStr::new(sys.message.byte_slice()),
-                        bstr::BStr::new(path.as_bytes()),
-                    ),
-                ));
-            }
+            Err(e) => return Some(Self::redirection_failed(interp, cmd, &e, path)),
             Ok(f) => {
                 note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
                 f
@@ -597,6 +581,25 @@ impl Builtin {
         }
         let parent = interp.as_cmd(cmd).base.parent;
         interp.child_done(parent, cmd, 1)
+    }
+
+    /// The file of a redirection could not be opened, so the command does not start.
+    pub(crate) fn redirection_failed(
+        interp: &mut Interpreter,
+        cmd: NodeId,
+        error: &bun_sys::Error,
+        path: &bun_core::ZStr,
+    ) -> Yield {
+        if error.get_errno() == bun_sys::E::EINTR {
+            let base = &mut interp.as_cmd_mut(cmd).base;
+            base.interrupted = true;
+            let parent = base.parent;
+            let exit_code = bun_sys::SignalCode::SIGINT.to_exit_code().into();
+            return interp.child_done(parent, cmd, exit_code);
+        }
+        let message = error.to_shell_system_error().message;
+        let path = bstr::BStr::new(path.as_bytes());
+        Self::cmd_write_failing_error(interp, cmd, format_args!("bun: {message}: {path}"))
     }
 
     pub(crate) fn done(interp: &mut Interpreter, cmd: NodeId, exit_code: ExitCode) -> Yield {

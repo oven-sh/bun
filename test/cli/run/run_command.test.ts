@@ -319,7 +319,7 @@ test.concurrent("Ctrl+C in $(...) does not run the command that the word belongs
   }
 });
 
-// The shell opens a FIFO itself and waits until the other end is opened, so it starts `last.js` only after the Ctrl+C.
+// The shell opens the FIFO itself and waits for its other end, so it has started `child.js` alone when Ctrl+C arrives.
 test.concurrent.skipIf(isWindows)(
   "Ctrl+C while the commands of a pipeline are being started ends the pipeline (--shell=bun)",
   async () => {
@@ -329,11 +329,6 @@ test.concurrent.skipIf(isWindows)(
         scripts: { go: "bun child.js | cat < fifo | bun last.js; echo after" },
       }),
       "child.js": `${raiseCtrlC}
-        process.once("SIGINT", () => {
-          // Not "w": that waits for a reader, and there is none if the shell heard of the Ctrl+C before it got to "cat".
-          require("fs").openSync("fifo", "r+");
-          process.kill(process.pid, "SIGINT");
-        });
         setInterval(() => {}, 1000);
         raiseCtrlC();
       `,

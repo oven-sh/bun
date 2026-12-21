@@ -327,6 +327,15 @@ test.concurrent("syncBuiltinESMExports() keeps spies on a namespace and mocks of
       syncBuiltinESMExports();
       expect([streams.ReadStream, isRead()]).toEqual(["mock", true]);
     });
+
+    // Last, because it removes the mocks.
+    test("Bun.plugin.clearAll() keeps a spy on the namespace", () => {
+      const spy = spyOn(namespace, "hostname").mockReturnValue("spy");
+      Bun.plugin.clearAll();
+      syncBuiltinESMExports();
+      expect(namespace.hostname()).toBe("spy");
+      spy.mockRestore();
+    });
   `;
   using dir = tempDir("sync-builtin-esm-exports-spy", {
     "spy.test.mjs": source,
@@ -340,6 +349,6 @@ test.concurrent("syncBuiltinESMExports() keeps spies on a namespace and mocks of
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain("5 pass");
+  expect(stderr).toContain("6 pass");
   expect(exitCode).toBe(0);
 });

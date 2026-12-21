@@ -1789,36 +1789,69 @@ fn method_of_a_built_in_value_is_no_choice_among_functions_of_the_program() {
     );
 }
 
-#[test]
-fn choice_among_functions_of_the_program_is_listed_outside_a_loop_too() {
-    use TypeOriginReason::ManyFunctions;
-    let program = Marked::new("function a(b, c) { ^b(); c.^d() }");
-    let calls: Vec<_> = program.places.iter().map(|&at| CALL(at)).collect();
+/// The calls are at the places of `text`, each with an origin of its own.
+fn choices(text: &str, in_loop_at: &[usize], parent: Option<u32>) -> (Marked, Vec<Cause>) {
+    use TypeOriginReason::{ManyFunctions, PropertyRead};
+    let program = Marked::new(text);
+    let of_parent = parent.map(|at| origin_at(PropertyRead, location(PROGRAM, at)));
     let origins = program.places.iter();
     let origins = origins.map(|&at| origin_at(ManyFunctions, location(PROGRAM, at)));
-    let records = (0..)
-        .zip(&calls)
-        .map(|(origin, &call)| with_origin(call, origin));
-    let causes = program.causes(
-        b"",
-        &records.collect::<Vec<_>>(),
-        &origins.collect::<Vec<_>>(),
+    let origins: Vec<_> = (origins.chain(of_parent.map(|it| named(it, b"__proto__")))).collect();
+    let calls = (0..).zip(&program.places);
+    let calls = calls.map(
+        |(origin, &at)| match in_loop_at.contains(&(origin as usize)) {
+            true => in_loop(with_origin(CALL(at), origin)),
+            false => with_origin(CALL(at), origin),
+        },
     );
+    let of_parent = parent.map(|at| with_origin(CHECK(at), program.places.len() as u32));
+    let records: Vec<_> = calls.chain(of_parent).collect();
+    let causes = program.causes(b"__proto__", &records, &origins);
+    (program, causes)
+}
+
+#[test]
+fn choice_among_functions_of_the_program_is_listed_outside_a_loop_too() {
+    let (program, causes) = choices("function a(b, c) { ^b(); c.^d(); ^b() }", &[2], None);
     let found: Vec<_> = causes.iter().map(|it| (it.position, it.advice)).collect();
-    let [own, unknown] = program.places[..] else {
+    let [own, unknown, own_in_loop] = program.places[..] else {
         panic!("{:?}", program.places);
     };
     assert_eq!(
         found,
         [
+            (at(PROGRAM, own_in_loop), Advice::FixIfCalledOften),
             (at(PROGRAM, own), Advice::FixIfCalledOften),
-            (at(PROGRAM, unknown), Advice::CostsLittle),
+            (at(PROGRAM, unknown), Advice::LeaveToRuntime),
         ]
     );
-    let fix = program.with_names(b"", |names| BString::from(fix_of(&causes[0], names)));
+    let fixes = program.with_names(b"", |names| {
+        [1, 2].map(|cause| BString::from(fix_of(&causes[cause], names)))
+    });
+    let fix = "Call each function by its name, for example in a switch";
     assert_eq!(
-        fix,
-        "Only worth it if this code runs a lot. Call each function by its name, for example in a switch"
+        fixes,
+        [
+            format!("Only worth it if this code runs a lot. {fix}"),
+            format!(
+                "Nothing to fix if the functions belong to Bun, Node.js or a package. Otherwise it's only worth it if this code runs a lot. {fix}"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn choice_in_a_class_with_an_unseen_parent_may_be_among_functions_of_the_parent() {
+    let text = "class A { write(b) { ^b() } } class C { write(b) { ^b() } } $d.e";
+    let parent = strings::index_of(text.as_bytes(), b"A").expect("a place") as u32;
+    let (program, causes) = choices(text, &[], Some(parent));
+    let advice_at = |place| {
+        let cause = causes.iter().find(|it| it.position == at(PROGRAM, place));
+        cause.expect("a cause").advice
+    };
+    assert_eq!(
+        [advice_at(program.places[0]), advice_at(program.places[1])],
+        [Advice::LeaveToRuntime, Advice::FixIfCalledOften]
     );
 }
 

@@ -403,22 +403,38 @@ impl Outline {
             match tree.function_with_parameter(callee) {
                 Some(function) if tree.is_handed_on(function) => {}
                 Some(_) => self.own_calls.push(hir[callee].pos),
-                None if table::find_name(tree.name_of_method(callee)).is_some() => {}
-                None => self.calls_by_name.push((last_token(hir, callee), name)),
+                None => {
+                    let is_name_of_builtin =
+                        table::find_name(tree.name_of_method(callee)).is_some();
+                    let call = (last_token(hir, callee), name, is_name_of_builtin);
+                    self.calls_by_name.push(call);
+                }
             }
         }
     }
 
     pub(super) fn find_own_calls(&mut self, own_names: &FxHashSet<Atom>) {
         let calls = take(&mut self.calls_by_name).into_iter();
-        let with_own_name = calls.filter(|it| own_names.contains(&it.1));
-        self.own_calls.extend(with_own_name.map(|it| it.0));
+        for (offset, name, is_name_of_builtin) in calls {
+            match (own_names.contains(&name), is_name_of_builtin) {
+                (true, false) => self.own_calls.push(offset),
+                (true, true) => self.own_calls_by_names_of_builtins.push(offset),
+                (false, _) => {}
+            }
+        }
         sort_by_offset(&mut self.own_calls, |&it| it);
+        sort_by_offset(&mut self.own_calls_by_names_of_builtins, |&it| it);
     }
 
     /// At the call of a parameter that the program passes, or of a name that it gives to a function and no built-in has.
     pub(in crate::report) fn may_call_own_function(&self, offset: u32) -> bool {
         self.own_calls.binary_search(&offset).is_ok()
+    }
+
+    /// The same, and a built-in may have the name too. For a call that the engine says is no call of a built-in.
+    pub(in crate::report) fn may_call_own_function_of_any_name(&self, offset: u32) -> bool {
+        let by_shared_names = &self.own_calls_by_names_of_builtins;
+        self.may_call_own_function(offset) || by_shared_names.binary_search(&offset).is_ok()
     }
 }
 

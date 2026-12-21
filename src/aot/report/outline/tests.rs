@@ -561,6 +561,10 @@ fn call_may_reach_an_own_function_by_a_parameter_or_a_name() {
         answers(text, Outline::may_call_own_function),
         [true, false, true, false, false]
     );
+    assert_eq!(
+        answers(text, Outline::may_call_own_function_of_any_name),
+        [true, false, true, true, false]
+    );
 }
 
 #[test]

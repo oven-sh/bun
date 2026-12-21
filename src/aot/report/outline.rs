@@ -168,8 +168,10 @@ pub struct Outline {
     changed_fields: Vec<Atom>,
     fields_relied_on: Vec<(u32, Atom)>,
     names_of_functions: Vec<Atom>,
-    calls_by_name: Vec<(u32, Atom)>,
+    /// With whether a built-in has the name too.
+    calls_by_name: Vec<(u32, Atom, bool)>,
     own_calls: Vec<u32>,
+    own_calls_by_names_of_builtins: Vec<u32>,
 }
 
 /// What the module graph knows about a file.

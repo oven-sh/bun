@@ -1360,24 +1360,52 @@ console.log(total);
 `,
 };
 
-// The first pair alone is called in pass(), but the second one has the same shape, so either may be called there.
-const choosesAmongOwnFunctions: Files = {
-  "main.ts": `type Pair = { check: (value: any) => boolean; clean: (value: any) => any };
+// Each of these calls may run one of two functions, and none is in a loop. The report can say which functions only by
+// the name at the call: `check` and `clean` name functions of main.ts, `callback` comes from the parent of Sink, and the
+// calls in the package are not the program's.
+const choosesAmongFunctions: Files = {
+  "main.ts": `import { Writable } from "node:stream";
+import { pick } from "picks";
+type Pair = { check: (value: any) => boolean; clean: (value: any) => any };
 const makers: (() => Pair)[] = [
   () => ({ check: (value: any) => "id" in value, clean: (value: any) => ({ id: value.id }) }),
   () => ({ check: (value: any) => "name" in value, clean: (value: any) => ({ name: value.name }) }),
 ];
 const { check, clean } = makers[0]!();
-const other = makers[1]!();
+const pair = makers[1]!();
 function pass(value: any) {
   if (!check(value)) throw new Error("invalid");
   return clean(value);
 }
+function passMember(value: any) {
+  return pair.check(value);
+}
+class Sink extends Writable {
+  _write(chunk: Buffer, encoding: string, callback: () => void) {
+    callback();
+  }
+}
 function run(step: (value: any) => any, value: any) {
   return step(value);
 }
-console.log(run(pass, { id: 1 }).id, run(other.clean, { name: "a" }).name, other.check({ name: "a" }));
+new Sink().write("a");
+console.log(run(pass, { id: 1 }).id, run(passMember, { name: "a" }), pick(1), pick(2));
 `,
+  "node_modules/picks/package.json": JSON.stringify({
+    name: "picks",
+    version: "1.0.0",
+    type: "module",
+    main: "index.js",
+    types: "index.d.ts",
+  }),
+  "node_modules/picks/index.js": `const makers = [() => ({ clean: value => value + 1 }), () => ({ clean: value => value + 2 })];
+const { clean } = makers[0]();
+const other = makers[1]();
+export function pick(value) {
+  return clean(value) + other.clean(value);
+}
+`,
+  "node_modules/picks/index.d.ts": `export declare function pick(value: number): number;\n`,
 };
 
 const loadedAtRunTime: Files = {
@@ -1806,18 +1834,24 @@ describe.concurrent("--explain", () => {
       expect(entriesIn(lines).map(([, place]) => place!.trim())).toEqual(["at main.ts:4:14", "at main.ts:4:57"]);
     }));
 
-  // Nothing of a function that is called by value is copied into its caller, which costs more than the call.
-  test("a call of one of several functions of the program is listed outside a loop too", () =>
+  // Nothing of a function that is called by value is copied into its caller, which can cost more than the function does.
+  // So no such call "costs little", and one that looks like a call of the program's own functions is listed.
+  test("a call of one of several functions is listed outside a loop where the functions look like the program's", () =>
     slot(async () => {
-      const { causes } = await explain(choosesAmongOwnFunctions);
-      const calls = causes.filter(cause => cause.why === "many-functions");
-      expect(calls.map(({ line, runs, level, fix }) => ({ line, runs, level, fix }))).toEqual(
-        [9, 10].map(line => ({
-          line,
-          runs: "per-call",
-          level: "note",
-          fix: "Only worth it if this code runs a lot. Call each function by its name, for example in a switch",
-        })),
+      const { causes } = await explain(choosesAmongFunctions);
+      const calls = causes.filter(cause => cause.why === "many-functions" && cause.runs === "per-call");
+      const fix = "Call each function by its name, for example in a switch";
+      const toList = `Only worth it if this code runs a lot. ${fix}`;
+      const toLeave = `Nothing to fix if the functions belong to Bun, Node.js or a package. Otherwise it's only worth it if this code runs a lot. ${fix}`;
+      expect(calls.map(cause => `${lineOf(cause)}: ${cause.fix}`).sort()).toEqual(
+        [
+          `main.ts:11: ${toList}`,
+          `main.ts:12: ${toList}`,
+          `main.ts:15: ${toList}`,
+          `main.ts:19: ${toLeave}`,
+          "node_modules/picks/index.js:5: Nothing to fix. Only the author of 'picks' can change this",
+          "node_modules/picks/index.js:5: Nothing to fix. Only the author of 'picks' can change this",
+        ].sort(),
       );
     }));
 

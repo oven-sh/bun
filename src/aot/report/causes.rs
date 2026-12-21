@@ -1474,9 +1474,13 @@ fn fix_is_a_guess(cause: &Cause, names: Names<'_>) -> bool {
 
 /// The program calls a variable, or a method with the name of one of its own functions.
 fn may_call_own_function(cause: &Cause, names: Names<'_>) -> bool {
+    calls_where(Outline::may_call_own_function, cause, names)
+}
+
+fn calls_where(question: fn(&Outline, u32) -> bool, cause: &Cause, names: Names<'_>) -> bool {
     let operations = most_frequent(&cause.affected).iter();
     let mut calls = operations.filter(|it| it.is_in_program() && it.is(OperationClass::Call));
-    calls.any(|it| names.outline_says(Outline::may_call_own_function, it.position()))
+    calls.any(|it| names.outline_says(question, it.position()))
 }
 
 /// A copy or a conversion takes time too, so it has to save the same work many times over.
@@ -1518,7 +1522,7 @@ fn advice_in_loop(cause: &Cause, names: Names<'_>) -> Advice {
     }
 }
 
-fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
+fn advice_for(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Advice {
     let (topic, worst) = (cause.topic, cause.worst());
     let is_about_callee = topic == Topic::Cause(UnprovenCause::UnknownCallee);
     let is_about_error = topic == Topic::Origin(TypeOriginReason::CaughtException);
@@ -1527,9 +1531,11 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
         && class_origin(cause, names) == Some(ModuleOrigin::Runtime);
     let can_be_copied =
         worst.is_in_program() && comes_from_outside(topic) || is_passed_to_package(cause, names);
-    let chooses_among_own_functions = topic == Topic::Origin(TypeOriginReason::ManyFunctions)
-        && !cause.is_in_package
-        && may_call_own_function(cause, names);
+    let is_choice = topic == Topic::Origin(TypeOriginReason::ManyFunctions);
+    // A method of a class with an unseen parent gets its callbacks from the parent.
+    let chooses_among_own_functions = is_choice
+        && !known.is_in_heir(cause.position, names)
+        && calls_where(Outline::may_call_own_function_of_any_name, cause, names);
     match worst.frequency {
         // A cause that the compiler didn't record is a bug of its own, wherever the operation is.
         _ if topic == Topic::Cause(UnprovenCause::Unknown) => Advice::ReportBug,
@@ -1543,8 +1549,9 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
         _ if is_about_callee => Advice::LeaveToRuntime,
         _ if is_about_runtime_class => Advice::LeaveToRuntime,
         _ if is_about_error && worst.may_remain => Advice::CostsLittle,
-        // Nothing of the function is copied into the caller, and that costs more than the call.
-        Frequency::EachCall if chooses_among_own_functions => Advice::FixIfCalledOften,
+        // Where the call stays as it is, nothing of the function is copied into the caller. That costs more than the call.
+        _ if chooses_among_own_functions => Advice::FixIfCalledOften,
+        Frequency::EachCall if is_choice => Advice::LeaveToRuntime,
         Frequency::EachCall if is_optional(topic) => Advice::CostsLittle,
         _ if cause.is_in_package && !can_be_copied => Advice::LeaveToPackage,
         _ if is_optional(topic) => Advice::Optional,
@@ -1647,7 +1654,7 @@ fn cause_of(
         pass_over_method_calls(&mut cause);
     }
     cause.topic = topic_by_use(&cause, known, names);
-    cause.advice = advice_for(&cause, names);
+    cause.advice = advice_for(&cause, known, names);
     for access in (cause.affected.iter()).filter(|it| it.is_access_that_adds_up()) {
         (cause.accesses_that_add_up).add_for_origin(access.module_origin, 1);
     }
@@ -1899,6 +1906,7 @@ fn fix_of(cause: &Cause, names: Names<'_>) -> Vec<u8> {
         _ => wording_of(cause, names).fix.as_bytes(),
     };
     let package = package_of(cause, names);
+    let is_choice = cause.topic == Topic::Origin(TypeOriginReason::ManyFunctions);
     let condition: &[u8] = match cause.advice {
         Advice::RunsOnce => return b"Nothing to fix. This runs once".to_vec(),
         Advice::CostsLittle if cause.worst().frequency == Frequency::BesideWait => {
@@ -1907,6 +1915,13 @@ fn fix_of(cause: &Cause, names: Names<'_>) -> Vec<u8> {
         Advice::CostsLittle => return b"Nothing to fix. It costs little here".to_vec(),
         Advice::ReadsOnce => {
             return b"Nothing to fix. This uses each value once, and so would a copy".to_vec();
+        }
+        Advice::LeaveToRuntime if is_choice && cause.is_in_package => {
+            let author: &[u8] = b"Nothing to fix. Only the author of '";
+            return [author, package, b"' can change this"].concat();
+        }
+        Advice::LeaveToRuntime if is_choice => {
+            b"Nothing to fix if the functions belong to Bun, Node.js or a package. Otherwise it's only worth it if this code runs a lot. "
         }
         Advice::LeaveToRuntime if cause.topic != Topic::Cause(UnprovenCause::UnknownCallee) => {
             return b"Nothing to fix. The class belongs to Bun".to_vec();

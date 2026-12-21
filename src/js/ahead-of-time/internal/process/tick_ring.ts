@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/tick_ring.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 132e8b1f157f1cfc3bce82f7b46a94113bc77b1a110fefda8b4502e76dcb3aa4.
+// Written against that file with the SHA-256 b5805f9b389bd72094b6ccf0c61062e41b4d5639c3d33ca7579b61763b67f8be.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // The ticks that wait are in a ring of nodes, from `ring.read` up to `ring.write`, which is always free.

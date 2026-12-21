@@ -65,20 +65,17 @@ interface TickBlock {
 let firstBlock: TickBlock | undefined;
 let lastBlock: TickBlock | undefined;
 
+// Both ways to grow stay in one function, which is too large to be inlined. A small growRing() that calls another function for the blocks
+// is inlined into takeTick() and nextTick(), and they are then too large for their own callers.
 function growRing(after: Tick): Tick {
-  if (ring.spare >= 0) {
-    ("unlikely");
-    return growByBlock(after);
+  if (ring.spare < 0) {
+    const tick = new Tick();
+    tick.next = after.next;
+    after.next = tick;
+    ring.spare = (ring.spare + 1) | 0;
+    return tick;
   }
-  const tick = new Tick();
-  tick.next = after.next;
-  after.next = tick;
-  ring.spare = (ring.spare + 1) | 0;
-  return tick;
-}
-
-// The stack may end in here: the ring changes once all nodes are made.
-function growByBlock(after: Tick): Tick {
+  // The stack may end in here: the ring changes once all nodes are made.
   const ticks = $newArrayWithSize<Tick>(kTicksInBlock);
   const first = new Tick();
   $putByValDirect(ticks, 0, first);

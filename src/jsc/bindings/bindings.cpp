@@ -2765,7 +2765,7 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__unwrapBoxedPrimitive(JSGlobalObject
     // The formats would all write an empty object. They call no toJSON() of the program, as they call none of other objects.
     if (Bun::isDecimal(object)) [[unlikely]] {
         if (JSC::Options::useDecimalToJSON())
-            return JSValue::encode(jsString(globalObject->vm(), Bun::textOfDecimal(object)));
+            return JSValue::encode(Bun::jsTextOfDecimal(globalObject->vm(), object));
         throwTypeError(globalObject, scope, "Decimal cannot be serialized. Use its toString()"_s);
         return {};
     }
@@ -6199,8 +6199,9 @@ extern "C" bool Bun__CloneableDecimal__isInstance(JSC::EncodedJSValue value)
     return value && JSC::DecimalObject::canBeCloned() && Bun::isDecimal(JSC::JSValue::decode(value));
 }
 
-extern "C" BunString Bun__CloneableDecimal__text(JSC::DecimalObject* decimal)
+extern "C" NEVER_INLINE BunString Bun__CloneableDecimal__text(JSC::DecimalObject* decimal)
 {
+    BUN_REMOVABLE_DEFINITION(Decimal, Bun__CloneableDecimal__text);
     return Bun::toStringRef(decimal->textForClone()).leak();
 }
 

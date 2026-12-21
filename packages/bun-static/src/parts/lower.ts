@@ -618,7 +618,9 @@ export class PartLowering extends OpenLowering {
     return this.if(
       this.#isHole(found),
       () =>
-        v.kind === "arguments" ? this.#getArgument(v, this.read(n.object), key) : this.get(this.read(n.object), key),
+        v.kind === "arguments" && !isCounter(n.property)
+          ? this.#getArgument(v, this.read(n.object), key)
+          : this.get(this.read(n.object), key),
       () => found,
     );
   }
@@ -1222,9 +1224,12 @@ function argumentsIn(v: Var) {
   if (all === v || all.refs.some(({ node }) => node.parent?.init === node && node.parent.id.v === v)) return all;
 }
 
-/** Whether it is the `i` of a `for (let i = 0; ; i++)` around it. */
-function isCounter(key: Node) {
+/** As `i` or `i + 1`, where there is an `i++` or a `for (let i = 0; ; )`. With code for names, its loop would not be tight. */
+function isCounter(key: Node): boolean {
+  if (key.type === "UpdateExpression" || typeof key.value === "number") return true;
+  if (key.type === "BinaryExpression") return key.operator !== "+" || isCounter(key.right) || isCounter(key.left);
   const v: Var | undefined = key.v;
+  if (v?.refs.some(({ node }) => node.parent?.type === "UpdateExpression")) return true;
   if (!v?.refs.every(({ node }) => /^(Update|Binary|Member|Call)Expression/.test(node.parent?.type))) return false;
   for (let n = key; n; n = n.parent)
     if (n.init?.declarations?.some((d: Node) => d.id.v === v && typeof d.init?.value === "number")) return true;

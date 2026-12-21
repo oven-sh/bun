@@ -48,6 +48,27 @@ test.concurrent.skipIf(!hasTier)(
 );
 
 test.concurrent.skipIf(!hasTier)(
+  "a loop that counts through arguments has no code for names",
+  async () => {
+    using directory = scratch();
+    async function sizeWith(name: string, loop: string) {
+      const [source, exe] = [name + ".cjs", name].map(directory.file);
+      const sum = (n: number) => `function () { var all = arguments, sum = ${n}; ${loop}; return sum; }`;
+      writeFileSync(source, `for (const f of [${[...Array(500).keys().map(sum)]}]) console.log(f(...process.argv));`);
+      const cli = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, "--without=inference"];
+      expect(await run(cli, {}, 600)).toMatchObject({ code: 0 });
+      return Bun.file(exe).size;
+    }
+    const [usual, other] = await Promise.all([
+      sizeWith("usual", "for (var i = 0; i < all.length; i++) sum += all[i]"),
+      sizeWith("other", "var i = 0; for (; i < all.length; i++) sum += all[i]"),
+    ]);
+    expect(Math.abs(other - usual)).toBeLessThan(20_000);
+  },
+  900_000,
+);
+
+test.concurrent.skipIf(!hasTier)(
   "a missing argument is not inherited",
   async () => {
     using directory = scratch();

@@ -1,5 +1,5 @@
 use bun_collections::VecExt;
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 use std::sync::LazyLock;
 
 use crate::Error;
@@ -62,10 +62,20 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
         return Ok(registry_url.username.to_vec());
     }
 
-    // An `_auth` whose username could not be derived still authenticates the request.
-    let Some(authorization) = registry.authorization(&registry_url) else {
+    let whoami_href = format!(
+        "{}/-/whoami",
+        bstr::BStr::new(strings::without_trailing_slash(registry_url.href)),
+    )
+    .into_bytes();
+    let url = URL::parse(&whoami_href);
+
+    // An `_auth` whose username could not be derived still authenticates the request, and so
+    // does a client certificate, as in npm.
+    let authorization = registry.authorization(&registry_url);
+    let client_certificate = (manager.options).client_certificate(registry, &url, true);
+    if authorization.is_none() && client_certificate.is_none() {
         return Err(WhoamiError::NeedAuth);
-    };
+    }
 
     let auth_type: &[u8] = match &manager.options.publish_config.auth_type {
         Some(auth_type) => auth_type.as_str().as_bytes(),
@@ -82,30 +92,32 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
         bstr::BStr::new(ci_name.unwrap_or(b"")),
     );
     // no otp needed, just use auth-type from options
-    let header_list: [(&[u8], &[u8]); 8] = [
-        (b"accept", b"*/*"),
-        (b"accept-encoding", b"gzip/deflate"),
-        (b"authorization", &authorization),
+    let mut header_list: Vec<(&[u8], &[u8])> =
+        vec![(b"accept", b"*/*"), (b"accept-encoding", b"gzip/deflate")];
+    if let Some(authorization) = &authorization {
+        header_list.push((b"authorization", authorization));
+    }
+    header_list.extend_from_slice(&[
         (b"npm-auth-type", auth_type),
         (b"npm-command", b"whoami"),
         (b"user-agent", user_agent.as_bytes()),
         (b"Connection", b"keep-alive"),
         (b"Host", registry_url.host),
-    ];
+    ]);
     let headers = HeaderBuilder::from_pairs(&header_list)?;
 
-    let print_buf = format!(
-        "{}/-/whoami",
-        bstr::BStr::new(strings::without_trailing_slash(registry_url.href)),
-    )
-    .into_bytes();
-
     let mut response_buf = MutableString::init(1024);
-    let url = URL::parse(&print_buf);
     let href = url.href;
     let header_buf: &[u8] = headers.content.written_slice();
 
-    let req = manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
+    let req = manager.registry_request(
+        client_certificate,
+        http::Method::GET,
+        url,
+        headers.entries,
+        header_buf,
+        b"",
+    );
 
     let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(res) => res,
@@ -686,6 +698,30 @@ pub mod registry {
         /// Set by the first request that presents it. The HTTP thread reads the two files when that
         /// request connects, and keeps one `SSL_CTX` and one socket pool per value.
         pub(crate) tls: OnceCell<http::ssl_config::SharedPtr>,
+        /// Each request under the key fails for the same reason, which is said once.
+        pub(crate) was_reported: Cell<bool>,
+    }
+
+    /// Displays as `could not load the .npmrc keyfile '<path>': <BoringSSL's reason>`.
+    pub(crate) struct UnusableClientCertificate {
+        problem: &'static str,
+        path: Box<[u8]>,
+        /// Of BoringSSL's error queue, or 0.
+        error: u32,
+        /// In `Options::client_certificates`.
+        pub(crate) index: usize,
+    }
+
+    impl core::fmt::Display for UnusableClientCertificate {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "{} '{}'", self.problem, bstr::BStr::new(&self.path))?;
+            if self.error == 0 {
+                return Ok(());
+            }
+            let mut buf = [0u8; 256];
+            let reason = bun_boringssl_sys::error_string(self.error, &mut buf);
+            write!(f, ": {}", bstr::BStr::new(reason))
+        }
     }
 
     impl ClientCertificate {
@@ -695,7 +731,57 @@ pub mod registry {
                 certfile: api.certfile.clone(),
                 keyfile: api.keyfile.clone(),
                 tls: OnceCell::new(),
+                was_reported: Cell::new(false),
             }
+        }
+
+        /// Which of the two files an `SSL_CTX` cannot be built from, and why. `index` is of `self`.
+        #[cold]
+        pub(crate) fn why_unusable(&self, index: usize) -> Option<UnusableClientCertificate> {
+            use bun_boringssl_sys::{ERR_clear_error, ERR_get_error};
+            use bun_core::ZBox;
+            let exists = |path: &[u8]| {
+                let mut with_drive = bun_paths::Path::from(path);
+                with_drive.add_current_drive();
+                bun_sys::exists_z(&with_drive)
+            };
+            let (certfile, keyfile) = (
+                ZBox::from_bytes(&self.certfile),
+                ZBox::from_bytes(&self.keyfile),
+            );
+            // The error of the `SSL_CTX` that `key_file_name` and the certificate don't make.
+            let load_error = |key_file_name| {
+                let options = bun_uws::socket_context::BunSocketContextOptions {
+                    cert_file_name: Some((&*certfile).into()),
+                    key_file_name,
+                    ..Default::default()
+                };
+                let mut err = bun_uws::create_bun_socket_error_t::none;
+                let error = match options.create_ssl_context(&mut err) {
+                    Some(_) => None,
+                    // The first one is the cause of the ones after it.
+                    None => Some(ERR_get_error()),
+                };
+                ERR_clear_error();
+                error
+            };
+            let (problem, path, error) = if !exists(&self.certfile) {
+                ("could not find the .npmrc certfile", &self.certfile, 0)
+            } else if !exists(&self.keyfile) {
+                ("could not find the .npmrc keyfile", &self.keyfile, 0)
+            } else if let Some(error) = load_error(None) {
+                ("could not load the .npmrc certfile", &self.certfile, error)
+            } else if let Some(error) = load_error(Some((&*keyfile).into())) {
+                ("could not load the .npmrc keyfile", &self.keyfile, error)
+            } else {
+                return None;
+            };
+            Some(UnusableClientCertificate {
+                problem,
+                path: path.clone(),
+                error,
+                index,
+            })
         }
 
         /// Like `UrlAuth::find_entry`.

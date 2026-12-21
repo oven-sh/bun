@@ -304,9 +304,12 @@ impl Options {
         }
     }
 
-    /// False if `tarball_credentials` finds nothing for a tarball URL, whatever the URL is.
+    /// False if neither `tarball_credentials` nor `client_certificate` finds anything for a
+    /// tarball URL, whatever the URL is.
     pub(crate) fn has_tarball_url_credentials(&self) -> bool {
-        self.scope.has_credentials() || !self.url_auth.is_empty()
+        self.scope.has_credentials()
+            || !self.url_auth.is_empty()
+            || !self.client_certificates.is_empty()
     }
 
     /// Follows the order of npm's `getAuth`: the `.npmrc` line for the tarball's own URL, or else
@@ -337,11 +340,11 @@ impl Options {
 
     /// The `.npmrc` client certificate of a request to `url`, as the TLS options of that request.
     /// It is found like `tarball_credentials` finds a credential: under the URL's own key, or else
-    /// under the key of `scope`, the registry that named `url`, if the two share an origin. No
-    /// other source can hold one, so it combines with whatever credential the request has.
+    /// under the key of `scope`, the registry that the request is for, if the two share an origin.
+    /// No other source can hold one, so it combines with whatever credential the request has.
     pub fn client_certificate(
         &self,
-        scope: Option<&Npm::registry::Scope>,
+        scope: &Npm::registry::Scope,
         url: &bun_url::URL,
         // As in `tarball_credentials`.
         normalized: bool,
@@ -354,12 +357,38 @@ impl Options {
             .then(|| ClientCertificate::find_entry(&self.client_certificates, url))
             .flatten();
         let entry = own.or_else(|| {
-            let registry = scope?.url.url();
+            let registry = scope.url.url();
             same_origin(url, &registry)
                 .then(|| ClientCertificate::find_entry(&self.client_certificates, &registry))
                 .flatten()
         })?;
         Some(entry.tls.get_or_init(|| self.tls_config(entry)).clone())
+    }
+
+    /// Why `request` failed, if that is a `.npmrc` client certificate that the HTTP thread cannot
+    /// load. No other attempt changes that. The HTTP thread only says `FailedToOpenSocket`, which
+    /// is also its name for a `connect(2)` that fails at once, so this loads the two files again.
+    pub(crate) fn unusable_client_certificate(
+        &self,
+        request: Option<&bun_http::AsyncHTTP<'_>>,
+        response: &bun_http::HTTPClientResult<'_>,
+    ) -> Option<Npm::registry::UnusableClientCertificate> {
+        if !matches!(response.fail, Some(bun_http::Error::FailedToOpenSocket)) {
+            return None;
+        }
+        let tls = request?.tls_props_of_last_hop()?;
+        let index = self.client_certificates.iter().position(|entry| {
+            (entry.tls.get()).is_some_and(|own| core::ptr::eq(&raw const **own, &raw const **tls))
+        })?;
+        self.client_certificates[index].why_unusable(index)
+    }
+
+    /// Each request under one `.npmrc` key fails for the same reason, which is said once. True
+    /// if this is that time.
+    pub(crate) fn is_first_report(&self, cause: &Npm::registry::UnusableClientCertificate) -> bool {
+        !self.client_certificates[cause.index]
+            .was_reported
+            .replace(true)
     }
 
     /// The certificate changes who the client is, and not which servers it trusts.

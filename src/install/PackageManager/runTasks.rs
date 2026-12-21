@@ -367,11 +367,12 @@ pub(crate) fn run_tasks(
                 // Headers can arrive and the connection still die before the
                 // body does; for a 2xx/3xx that is a failed download too (an
                 // error status keeps its own handling below).
+                let unusable_client_certificate = (manager.options)
+                    .unusable_client_certificate(task.http.as_deref(), &task.response);
                 let (download_failed, retry) = download_outcome(
-                    manager,
-                    task.http.as_deref(),
                     &task.response,
                     manager.options.runtime_auto_install,
+                    unusable_client_certificate.is_some(),
                 );
                 if download_failed && task.retried > 0 {
                     throttle_after_network_error(manager, &mut has_network_error);
@@ -435,6 +436,11 @@ pub(crate) fn run_tasks(
                         Requirement::Optional
                     };
                     let log_mark = manager.log.msgs.len();
+                    if let Some(cause) = (unusable_client_certificate.as_ref())
+                        .filter(|cause| manager.options.is_first_report(cause))
+                    {
+                        add_error_or_warning(manager.log, requirement, format_args!("{cause}"));
+                    }
                     add_error_or_warning_pretty!(
                         manager.log,
                         requirement,
@@ -603,11 +609,12 @@ pub(crate) fn run_tasks(
                 // NetworkTask back here to be retried like any failed download.
                 debug_assert!(!matches!(task.streaming, Streaming::Committed(_)));
 
+                let unusable_client_certificate = (manager.options)
+                    .unusable_client_certificate(task.http.as_deref(), &task.response);
                 let (download_failed, retry) = download_outcome(
-                    manager,
-                    task.http.as_deref(),
                     &task.response,
                     manager.options.runtime_auto_install,
+                    unusable_client_certificate.is_some(),
                 );
                 if download_failed && task.retried > 0 {
                     throttle_after_network_error(manager, &mut has_network_error);
@@ -660,7 +667,7 @@ pub(crate) fn run_tasks(
 
                 let Some(metadata) = task.response.metadata.as_ref().filter(|_| !download_failed)
                 else {
-                    let Some(requirement) = caller.dispatch_tarball_error(
+                    let requirement = caller.dispatch_tarball_error(
                         manager,
                         task.task_id,
                         extract.subject,
@@ -668,7 +675,15 @@ pub(crate) fn run_tasks(
                         &extract.resolution,
                         err,
                         task.url(),
-                    ) else {
+                    );
+                    if let Some(cause) = (unusable_client_certificate.as_ref())
+                        .filter(|cause| manager.options.is_first_report(cause))
+                    {
+                        // Without a requirement, the linker reports an error.
+                        let requirement = requirement.unwrap_or(Requirement::Required);
+                        add_error_or_warning(manager.log, requirement, format_args!("{cause}"));
+                    }
+                    let Some(requirement) = requirement else {
                         continue;
                     };
 
@@ -1171,10 +1186,10 @@ pub(crate) fn run_tasks(
 /// or 3xx response. `blocking` means the caller blocks on this one request, so it isn't retried
 /// after a timeout or a 501 (Not Implemented).
 pub(crate) fn download_outcome(
-    manager: &PackageManager,
-    request: Option<&http::AsyncHTTP<'_>>,
     response: &http::HTTPClientResult<'static>,
     blocking: bool,
+    // `Options::unusable_client_certificate` has a result.
+    unusable_client_certificate: bool,
 ) -> (bool, bool) {
     let proxy_status = response
         .proxy_connect_response
@@ -1197,8 +1212,7 @@ pub(crate) fn download_outcome(
                 | http::Error::ERR_TLS_CERT_ALTNAME_INVALID
                 | http::Error::TooManyRedirects
         )
-    ) || request
-        .is_some_and(|request| manager.failed_on_client_certificate(request, response));
+    ) || unusable_client_certificate;
     let silence = matches!(response.fail, Some(http::Error::Timeout))
         || response.connect_errno == Some(bun_errno::SystemErrno::ETIMEDOUT);
     let retry = !is_final

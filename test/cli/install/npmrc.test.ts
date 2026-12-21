@@ -16,7 +16,7 @@ import {
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { connect, createServer as createNetServer, type AddressInfo } from "node:net";
+import { connect, createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { dirname, join } from "path";
 import { TestRegistry } from "registry";
@@ -6164,80 +6164,188 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
     });
   });
 
-  describe("a pair that can't be loaded is one error that names the file, and no request", () => {
+  describe("a pair that can't be loaded fails each request at the first attempt, and one line says which file", () => {
+    // `reason` is what BoringSSL says when it reads the file.
     const cases = [
-      [
-        "a certfile that doesn't exist",
-        { "certs/client.pem": undefined },
-        "could not find the .npmrc certfile '<dir>/certs/client.pem'",
-      ],
-      [
-        "a keyfile that doesn't exist",
-        { "certs/client.key": undefined },
-        "could not find the .npmrc keyfile '<dir>/certs/client.key'",
-      ],
+      ["a certfile that doesn't exist", { "certs/client.pem": undefined }, "find", "certfile", "pem", ""],
+      ["a keyfile that doesn't exist", { "certs/client.key": undefined }, "find", "keyfile", "key", ""],
       [
         "a certfile that is not PEM",
         { "certs/client.pem": "not a certificate" },
-        "could not load the .npmrc certfile '<dir>/certs/client.pem': it can't be read, or it holds no valid PEM certificate",
+        "load",
+        "certfile",
+        "pem",
+        "NO_START_LINE",
       ],
+      ["a keyfile that is not PEM", { "certs/client.key": "not a key" }, "load", "keyfile", "key", "NO_START_LINE"],
       [
         "a keyfile of another certificate",
         { "certs/client.key": readFileSync(join(keys, "rsa_private.pem"), "utf8") },
-        "could not load the .npmrc keyfile '<dir>/certs/client.key': it can't be read, it is encrypted, or it does not match the certfile",
+        "load",
+        "keyfile",
+        "key",
+        "KEY_VALUES_MISMATCH",
       ],
       [
         "an encrypted keyfile",
         { "certs/client.key": readFileSync(join(keys, "rsa_private_encrypted.pem"), "utf8") },
-        "could not load the .npmrc keyfile '<dir>/certs/client.key': it can't be read, it is encrypted, or it does not match the certfile",
+        "load",
+        "keyfile",
+        "key",
+        "BAD_DECRYPT",
       ],
-    ] as [string, Record<string, string | undefined>, string][];
+    ] as const;
+    const missingKey = cases[1];
+    type Case = readonly [string, Record<string, string | undefined>, string, string, string, string];
+
+    /** The one line that names the file, and how often stderr has a line like it. */
+    function causeIn(stderr: string, [, , verb, option, extension, reason]: Case, level = "error") {
+      const line = `${level}: could not ${verb} the .npmrc ${option} '<dir>/certs/client.${extension}'`;
+      const whole = new RegExp(
+        `^${RegExp.escape(line)}${reason && `: error:\\w+:[^:\\n]+:OPENSSL_internal:${reason}`}$`,
+        "m",
+      );
+      return { named: whole.test(stderr), lines: stderr.match(/could not (find|load) the \.npmrc/g)?.length ?? 0 };
+    }
+    const once = { named: true, lines: 1 };
 
     async function failing(
       cmd: string[],
-      files: Record<string, string | undefined>,
+      files: (host: string) => Record<string, string | undefined>,
       env: Record<string, string | undefined> = {},
     ) {
       using server = await mtlsServer(registry());
       const { host } = server;
       const npmrc = trusting(host) + pair(host) + `//${host}/:_authToken=TOKEN\n`;
-      // Two packages: the first failure ends the install.
+      // Two packages, so two requests fail.
       const dependencies = { pkg: "1.0.0", "other-pkg": "1.0.0" };
-      const result = await run(cmd, { "project/.npmrc": npmrc, ...files }, { env, dependencies });
+      const result = await run(cmd, { "project/.npmrc": npmrc, ...files(host) }, { env, dependencies });
       return { ...result, seen: server.seen };
     }
 
-    test.each(cases)("bun install: %s", async (_, files, message) => {
-      expect(await failing(["install"], files)).toEqual({
-        stdout: expect.any(String),
-        stderr: expect.stringMatching(new RegExp(`^(?:(?!error:).*\n)*error: ${RegExp.escape(message)}\n$`)),
-        exitCode: 1,
-        seen: [],
-      });
+    test.each(cases)("bun install: %s", async (...testCase) => {
+      const { stderr, exitCode, seen } = await failing(["install", "--verbose"], () => testCase[1]);
+      expect({ cause: causeIn(stderr, testCase), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect(stderr).toContain("error: FailedToOpenSocket downloading package manifest pkg\n");
+      expect(stderr).toContain("error: FailedToOpenSocket downloading package manifest other-pkg\n");
+      expect(stderr).not.toContain("Retry");
     });
 
-    test.each([[["pm", "view", "pkg"]], [["publish"]]])("%j", async cmd => {
-      const [, files, message] = cases[1];
-      const result = await failing(cmd, files);
-      expect(result.stderr).toEndWith(`error: ${message}\n`);
-      expect(result.stderr.match(/error:/g)).toHaveLength(1);
-      expect({ exitCode: result.exitCode, seen: result.seen }).toEqual({ exitCode: 1, seen: [] });
+    // With a lockfile, no manifest is requested.
+    test("bun install from bun.lock: the tarball request fails the same way", async () => {
+      const { stderr, exitCode, seen } = await failing(["install", "--verbose"], () => ({
+        ...missingKey[1],
+        "project/bun.lock": JSON.stringify({
+          lockfileVersion: 1,
+          workspaces: { "": { name: "app", dependencies: { pkg: "1.0.0", "other-pkg": "1.0.0" } } },
+          packages: { pkg: ["pkg@1.0.0", "", {}, ""], "other-pkg": ["other-pkg@1.0.0", "", {}, ""] },
+        }),
+      }));
+      expect({ cause: causeIn(stderr, missingKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect(stderr).toContain("error: FailedToOpenSocket downloading tarball pkg@1.0.0\n");
+      expect(stderr).not.toContain("Retry");
+    });
+
+    test("a tarball on another origin, whose own pair can't be loaded", async () => {
+      using files = await mtlsServer(registry());
+      using server = await mtlsServer(registry(() => `https://${files.host}/pkg-1.0.0.tgz`));
+      const { host } = server;
+      const result = await run(["install"], {
+        "project/.npmrc": trusting(host) + pair(host, "../good/client.pem", "../good/client.key") + pair(files.host),
+        "good/client.pem": tls.cert,
+        "good/client.key": tls.key,
+        ...missingKey[1],
+      });
+      expect({ cause: causeIn(result.stderr, missingKey), registry: server.seen, files: files.seen }).toEqual({
+        cause: once,
+        registry: [{ path: "/pkg", certificate: true, authorization: null }],
+        files: [],
+      });
+      expect(result.stderr).toContain("error: FailedToOpenSocket downloading tarball pkg@1.0.0\n");
+      expect(result.exitCode).toBe(1);
+    });
+
+    test("an optional dependency: a warning, and the install goes on", async () => {
+      const { stderr, exitCode, seen } = await failing(["install"], () => ({
+        ...missingKey[1],
+        "project/package.json": JSON.stringify({
+          name: "app",
+          version: "1.0.0",
+          optionalDependencies: { pkg: "1.0.0" },
+        }),
+      }));
+      expect({ cause: causeIn(stderr, missingKey, "warn"), exitCode, seen }).toEqual({
+        cause: once,
+        exitCode: 0,
+        seen: [],
+      });
+      expect(stderr).not.toContain("error:");
+    });
+
+    test.each([
+      [["pm", "view", "pkg"], "FailedToOpenSocket: could not send the request to the registry\n"],
+      [["publish"], "FailedToOpenSocket: failed to publish package\n"],
+    ] as const)("%j", async (cmd, failure) => {
+      const { stderr, exitCode, seen } = await failing([...cmd], () => missingKey[1]);
+      expect({ cause: causeIn(stderr, missingKey), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
+      expect(stderr).toEndWith(failure);
     });
 
     test("behind an HTTP proxy, where the certificate is for the TLS session inside the tunnel", async () => {
       using proxy = await connectProxy();
-      const [, files, message] = cases[3];
-      const result = await failing(["install"], files, proxy.env);
-      expect(result.stderr).toEndWith(`error: ${message}\n`);
-      expect({ exitCode: result.exitCode, seen: result.seen }).toEqual({ exitCode: 1, seen: [] });
+      const mismatched = cases[4];
+      const { stderr, exitCode, seen } = await failing(["install"], () => mismatched[1], proxy.env);
+      expect({ cause: causeIn(stderr, mismatched), exitCode, seen }).toEqual({ cause: once, exitCode: 1, seen: [] });
       expect(proxy.connects).toBeGreaterThan(0);
+    });
+
+    // The HTTP thread says `FailedToOpenSocket` for a `connect(2)` that fails at once too. On Linux that is a
+    // broadcast address, and elsewhere it can be a closed port.
+    describe.each([
+      ["a closed port", "127.0.0.1", true],
+      ["an address that connect(2) fails for at once", "255.255.255.255", isLinux],
+    ] as const)("a registry that can't be reached (%s)", (_, hostname, runs) => {
+      async function unreachable(scheme: string, files: Record<string, string | undefined>) {
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const host = `${hostname}:${listener.port}`;
+        listener.stop(true);
+        return run(
+          ["install", "--verbose"],
+          { "project/.npmrc": `registry=${scheme}://${host}/\n` + pair(host), ...files },
+          { env: { BUN_CONFIG_HTTP_RETRY_COUNT: "2" } },
+        );
+      }
+
+      test.skipIf(!runs)("is not a pair that can't be loaded, and the request is tried again", async () => {
+        const { stderr, exitCode } = await unreachable("https", {});
+        expect({ cause: causeIn(stderr, missingKey), exitCode }).toEqual({
+          cause: { named: false, lines: 0 },
+          exitCode: 1,
+        });
+        expect(stderr).toContain("Retry 2/2");
+      });
+
+      // Nothing reads the pair of a request that connects without TLS.
+      test.skipIf(!runs)("over http, a pair that can't be loaded changes nothing", async () => {
+        const { stderr, exitCode } = await unreachable("http", missingKey[1]);
+        expect({ cause: causeIn(stderr, missingKey), exitCode }).toEqual({
+          cause: { named: false, lines: 0 },
+          exitCode: 1,
+        });
+        expect(stderr).toContain("Retry 2/2");
+      });
     });
   });
 
-  /** An HTTP proxy that opens a tunnel for each CONNECT. */
-  async function connectProxy() {
+  /**
+   * A proxy that opens a tunnel for each CONNECT. With `secure`, the client talks TLS to the proxy itself, which asks
+   * for a certificate like `mtlsServer` does.
+   */
+  async function connectProxy({ secure = false } = {}) {
+    const certificates: boolean[] = [];
     let connects = 0;
-    const server = createNetServer(client => {
+    const onClient = (client: Socket) => {
+      if (secure) certificates.push((client as TLSSocket).authorized);
       client.on("error", () => {});
       client.once("data", head => {
         const [, hostname, port] = /^CONNECT (.+):(\d+) /.exec(head.toString())!;
@@ -6249,11 +6357,16 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
         upstream.on("error", () => client.destroy());
         client.on("close", () => upstream.destroy());
       });
-    });
+    };
+    const server = secure
+      ? createTlsServer({ ...tls, ca: tls.cert, requestCert: true, rejectUnauthorized: false }, onClient)
+      : createNetServer(onClient);
     await once(server.listen(0, "127.0.0.1"), "listening");
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const url = `${secure ? "https" : "http"}://localhost:${(server.address() as AddressInfo).port}`;
     return {
       env: { https_proxy: url, HTTPS_PROXY: url, no_proxy: undefined, NO_PROXY: undefined },
+      /** One entry per connection to a `secure` proxy: whether the client presented the certificate to it. */
+      certificates,
       get connects() {
         return connects;
       },
@@ -6275,6 +6388,110 @@ describe.concurrent("certfile + keyfile are the TLS client certificate of the re
       certificates: [true, true],
     });
     expect(proxy.connects).toBeGreaterThan(0);
+  });
+
+  // The request's TLS options are for each TLS session that the request opens, as with fetch().
+  test.each([
+    ["with the pair, it is presented to the proxy too, if the proxy asks", true],
+    ["without a pair, nothing is presented to either", false],
+  ])("through an HTTPS proxy: %s", async (_, hasPair) => {
+    using proxy = await connectProxy({ secure: true });
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(
+      ["install"],
+      { "project/.npmrc": trusting(host) + (hasPair ? pair(host) : "") },
+      { env: proxy.env },
+    );
+    expect(result.stderr).not.toContain("error:");
+    expect({
+      ...result,
+      stderr: "",
+      registry: server.seen.map(seen => seen.certificate),
+      proxy: [...new Set(proxy.certificates)],
+    }).toEqual({ ...installed, stderr: "", registry: [hasPair, hasPair], proxy: [hasPair] });
+  });
+
+  // As in npm, a pair is enough to ask who the client is and to publish.
+  test.each([
+    [["pm", "whoami"], "/-/whoami"],
+    [["publish"], "/app"],
+  ])("%j with a pair and no other credential", async (cmd, requested) => {
+    using server = await mtlsServer(registry());
+    const { host } = server;
+    const result = await run(cmd, { "project/.npmrc": trusting(host) + pair(host) });
+    expect(result.stderr).not.toContain("error:");
+    expect(server.seen).toEqual([{ path: requested, certificate: true, authorization: null }]);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("bun publish polls the doneUrl of a web login with the registry's pair, wherever on its origin that is", async () => {
+    let polls = 0;
+    using server = await mtlsServer((req, res, port) => {
+      if (req.url === "/-/v1/done") {
+        return ++polls === 1
+          ? res.writeHead(202, { "retry-after": "0" }).end("{}")
+          : res.end(JSON.stringify({ token: "otp-from-web-login" }));
+      }
+      if (req.headers["npm-otp"] !== undefined) return res.end("{}");
+      res.writeHead(401, { "www-authenticate": "OTP" });
+      // A pair under the key of the `doneUrl` itself is not the registry's, and is not used.
+      res.end(JSON.stringify({ authUrl: "customapp://login", doneUrl: `https://localhost:${port}/-/v1/done` }));
+    });
+    const { host } = server;
+    const result = await run(["publish"], {
+      "project/.npmrc":
+        `registry=https://${host}/npm/\ncafile=../certs/ca.pem\n//${host}/npm/:_authToken=TOKEN\n` +
+        pair(`${host}/npm`) +
+        pair(`${host}/-/v1`, "/no/such.pem", "/no/such.key"),
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect({ seen: server.seen, exitCode: result.exitCode }).toEqual({
+      seen: ["/npm/app", "/-/v1/done", "/-/v1/done", "/npm/app"].map(path => ({
+        path,
+        certificate: true,
+        authorization: "Bearer TOKEN",
+      })),
+      exitCode: 0,
+    });
+  });
+
+  // Dependencies are resolved by name: `outer`, `pending`, `vendored`. `outer` lists the URL of `inner` first, which
+  // gets no certificate on its own. The download waits for the turn of `inner`, when `vendored` has listed the URL too.
+  test("a tarball URL that another package lists before a file: folder of the project does gets the registry's pair", async () => {
+    const outerTarball = "/npm/outer/-/outer-1.0.0.tgz";
+    const outerAsked = Promise.withResolvers<void>();
+    using server = await mtlsServer(async (req, res, port) => {
+      const manifest = (name: string, dependencies: Record<string, string>) => {
+        const dist = { tarball: `https://localhost:${port}/npm/${name}/-/${name}-1.0.0.tgz` };
+        const versions = { "1.0.0": { name, version: "1.0.0", dependencies, dist } };
+        res.end(JSON.stringify({ name, "dist-tags": { latest: "1.0.0" }, versions }));
+      };
+      if (req.url === outerTarball) outerAsked.resolve();
+      if (req.url!.endsWith(".tgz")) return res.end(await tarball);
+      if (req.url === "/npm/outer") return manifest("outer", { inner: `https://localhost:${port}/other/inner.tgz` });
+      await outerAsked.promise;
+      manifest("pending", {});
+    });
+    const { host } = server;
+    const result = await run(["install"], {
+      "project/.npmrc": `registry=https://${host}/npm/\ncafile=../certs/ca.pem\n` + pair(`${host}/npm`),
+      "project/package.json": JSON.stringify({
+        name: "app",
+        version: "1.0.0",
+        dependencies: { outer: "1.0.0", pending: "1.0.0", vendored: "file:./vendored" },
+      }),
+      "project/vendored/package.json": JSON.stringify({
+        name: "vendored",
+        version: "1.0.0",
+        dependencies: { inner: `https://${host}/other/inner.tgz` },
+      }),
+    });
+    expect(result.stderr).not.toContain("error:");
+    expect({ inner: server.seen.filter(seen => seen.path === "/other/inner.tgz"), exitCode: result.exitCode }).toEqual({
+      inner: [{ path: "/other/inner.tgz", certificate: true, authorization: null }],
+      exitCode: 0,
+    });
   });
 });
 

@@ -239,10 +239,12 @@ impl<'a> AsyncHTTP<'a> {
         &MAX_SIMULTANEOUS_REQUESTS
     }
 
-    /// The TLS options before redirects.
-    pub fn tls_props(&self) -> Option<&SSLConfigSharedPtr> {
+    /// The TLS options that the last hop was to connect with, to its server or to its proxy.
+    pub fn tls_props_of_last_hop(&self) -> Option<&SSLConfigSharedPtr> {
         let client = &self.client;
-        (client.tls_props_before_redirect.as_ref()).or(client.tls_props.as_ref())
+        let connects_with_tls =
+            client.url.get().is_https() || client.http_proxy().is_some_and(URL::is_https);
+        client.tls_props.as_ref().filter(|_| connects_with_tls)
     }
 
     /// The URL before redirects.

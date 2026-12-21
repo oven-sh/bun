@@ -1548,68 +1548,84 @@ describe.concurrent("bun-install", () => {
     });
 
     // The `certfile` + `keyfile` pair of the registry's `.npmrc` key goes where its token goes.
-    it.each([
-      { name: "presents the client certificate after an upgrade from http to https on the same port", samePort: true },
-      { name: "presents no client certificate after an upgrade from http to https on another port", samePort: false },
-    ])("$name", async ({ samePort }) => {
-      // `target` asks each client for a certificate without requiring one. The harness certificate is self-signed,
-      // so it is the server's, the client's and the CA of both.
-      const received: { pathname: string; certificate: boolean }[] = [];
-      const targetServer = createHttpsServer(
-        { ...tls, ca: tls.cert, requestCert: true, rejectUnauthorized: false },
-        (req, res) => {
-          received.push({ pathname: req.url!, certificate: (req.socket as TLSSocket).authorized });
-          if (req.url === tarballPath) return res.end(readFileSync(tgz));
-          const dist = { integrity, tarball: `http://127.0.0.1:${registryPort}${tarballPath}` };
-          const versions = { "1.0.0": { name: "no-deps", version: "1.0.0", dist } };
-          res.end(JSON.stringify({ name: "no-deps", "dist-tags": { latest: "1.0.0" }, versions }));
-        },
-      );
-      await once(targetServer.listen(0, "127.0.0.1"), "listening");
-      const httpsPort = (targetServer.address() as AddressInfo).port;
-      await using registry = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        fetch: req => Response.redirect(`https://127.0.0.1:${targetPort}${new URL(req.url).pathname}`, 308),
-      });
-      using bothSchemes = samePort ? await serveBothSchemes(registry.port!, httpsPort) : undefined;
-      const registryPort = bothSchemes?.port ?? registry.port;
-      const targetPort = bothSchemes?.port ?? httpsPort;
-
-      using dir = tempDir("client-certificate-across-redirects", {
-        "package.json": JSON.stringify({ name: "app", version: "1.0.0", dependencies: { "no-deps": "1.0.0" } }),
-        ".npmrc": [
-          `registry=http://127.0.0.1:${registryPort}/`,
-          `//127.0.0.1:${registryPort}/:certfile=cafile`,
-          `//127.0.0.1:${registryPort}/:keyfile=keyfile`,
-          ``,
-        ].join("\n"),
-        "cafile": tls.cert,
-        "keyfile": tls.key,
-      });
-      try {
-        await using proc = spawn({
-          cmd: [bunExe(), "install", "--cafile", "cafile"],
-          cwd: String(dir),
-          env: { ...env, BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache") },
-          stdout: "pipe",
-          stderr: "pipe",
+    describe.each([
+      { name: "on the same port presents the client certificate", samePort: true },
+      { name: "on another port presents no client certificate", samePort: false },
+    ])("an upgrade from http to https $name", ({ samePort }) => {
+      it.each([
+        [["install"], manifestPath],
+        [["info", "no-deps"], manifestPath],
+        [["pm", "view", "no-deps"], manifestPath],
+        [["pm", "whoami"], "/-/whoami"],
+        [["pm", "diff", "no-deps"], manifestPath],
+        [["audit"], "/-/npm/v1/security/advisories/bulk"],
+        [["publish"], "/app"],
+      ])("%j", async (cmd, requested) => {
+        // `target` asks each client for a certificate without requiring one. The harness certificate is
+        // self-signed, so it is the server's, the client's and the CA of both.
+        const received: { pathname: string; certificate: boolean }[] = [];
+        const targetServer = createHttpsServer(
+          { ...tls, ca: tls.cert, requestCert: true, rejectUnauthorized: false },
+          (req, res) => {
+            received.push({ pathname: req.url!, certificate: (req.socket as TLSSocket).authorized });
+            if (req.url === tarballPath) return res.end(readFileSync(tgz));
+            if (req.url === "/-/whoami") return res.end(JSON.stringify({ username: "me" }));
+            if (req.url !== manifestPath) return res.end("{}");
+            const dist = { integrity, tarball: `http://127.0.0.1:${registryPort}${tarballPath}` };
+            const versions = { "1.0.0": { name: "no-deps", version: "1.0.0", dist } };
+            res.end(JSON.stringify({ name: "no-deps", "dist-tags": { latest: "1.0.0" }, versions }));
+          },
+        );
+        await once(targetServer.listen(0, "127.0.0.1"), "listening");
+        const httpsPort = (targetServer.address() as AddressInfo).port;
+        await using registry = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch: req => Response.redirect(`https://127.0.0.1:${targetPort}${new URL(req.url).pathname}`, 308),
         });
-        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        using bothSchemes = samePort ? await serveBothSchemes(registry.port!, httpsPort) : undefined;
+        const registryPort = bothSchemes?.port ?? registry.port;
+        const targetPort = bothSchemes?.port ?? httpsPort;
 
-        expect({ stderr, received }).toEqual({
-          stderr: expect.stringContaining("Saved lockfile"),
-          received: [
-            { pathname: manifestPath, certificate: samePort },
-            { pathname: tarballPath, certificate: samePort },
-          ],
+        using dir = tempDir("client-certificate-across-redirects", {
+          "package.json": JSON.stringify({ name: "app", version: "1.0.0", dependencies: { "no-deps": "1.0.0" } }),
+          // `bun install` resolves from the registry.
+          ...(cmd[0] !== "install" && {
+            "bun.lock": JSON.stringify({
+              lockfileVersion: 1,
+              workspaces: { "": { name: "app", dependencies: { "no-deps": "1.0.0" } } },
+              packages: { "no-deps": ["no-deps@1.0.0", "", {}, integrity] },
+            }),
+          }),
+          ".npmrc": [
+            `registry=http://127.0.0.1:${registryPort}/`,
+            `//127.0.0.1:${registryPort}/:certfile=cafile`,
+            `//127.0.0.1:${registryPort}/:keyfile=keyfile`,
+            `//127.0.0.1:${registryPort}/:_authToken=${token}`,
+            ``,
+          ].join("\n"),
+          "cafile": tls.cert,
+          "keyfile": tls.key,
         });
-        expect(stdout).toContain("1 package installed");
-        expect(exitCode).toBe(0);
-      } finally {
-        targetServer.closeAllConnections();
-        targetServer.close();
-      }
+        try {
+          await using proc = spawn({
+            cmd: [bunExe(), ...cmd, "--cafile", "cafile"],
+            cwd: String(dir),
+            env: { ...env, BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache") },
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited, proc.stdout.text()]);
+
+          expect(stderr).not.toContain("error:");
+          expect(received[0]).toEqual({ pathname: requested, certificate: samePort });
+          expect(received.map(request => request.certificate)).not.toContain(!samePort);
+          expect(exitCode).toBe(0);
+        } finally {
+          targetServer.closeAllConnections();
+          targetServer.close();
+        }
+      });
     });
 
     // The commands that send one request at a time follow the same rule.

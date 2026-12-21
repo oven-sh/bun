@@ -553,7 +553,7 @@ impl PublishCommand {
                 let version = dependency::without_build_tag(version);
                 manager.options.apply_publish_config(&root, &bump, &name);
                 let registry = manager.scope_for_package_name(&name);
-                Self::require_credentials(registry);
+                Self::require_credentials(manager, registry);
                 let exists = Self::check_package_version_exists(manager, &name, version, registry);
                 manager.options.set_publish_target(&cli_target);
                 if exists {
@@ -679,6 +679,7 @@ impl PublishCommand {
         };
 
         let req = manager.registry_request(
+            (manager.options).client_certificate(registry, &package_url, true),
             http::Method::GET,
             package_url,
             headers.entries,
@@ -708,8 +709,12 @@ impl PublishCommand {
         manager.options.do_.recursive() || !manager.options.filter_patterns.is_empty()
     }
 
-    fn require_credentials(registry: &Npm::Registry::Scope) {
-        if registry.authorization_parts(&registry.url.url()).is_none() {
+    /// As in npm, a client certificate is a credential.
+    fn require_credentials(manager: &PackageManager, registry: &Npm::Registry::Scope) {
+        let url = registry.url.url();
+        if registry.authorization_parts(&url).is_none()
+            && (manager.options.client_certificate(registry, &url, true)).is_none()
+        {
             Output::err_generic(
                 bun_core::pretty_str!(
                     stderr,
@@ -764,7 +769,7 @@ impl PublishCommand {
         let registry = manager.scope_for_package_name(&ctx.package_name);
         let registry_url = registry.url.url();
 
-        Self::require_credentials(registry);
+        Self::require_credentials(manager, registry);
 
         if manager.options.publish_config.tolerate_republish {
             let version_without_build_tag = dependency::without_build_tag(&ctx.package_version);
@@ -812,7 +817,9 @@ impl PublishCommand {
         let mut response_buf = MutableString::init(1024);
         let publish_url = Self::package_url(registry, &ctx.package_name);
 
+        let client_certificate = (manager.options).client_certificate(registry, &publish_url, true);
         let req = manager.registry_request(
+            client_certificate.clone(),
             http::Method::PUT,
             publish_url.clone(),
             publish_headers.entries,
@@ -873,6 +880,7 @@ impl PublishCommand {
         response_buf.reset();
 
         let otp_req = manager.registry_request(
+            client_certificate,
             http::Method::PUT,
             publish_url.clone(),
             otp_headers.entries,
@@ -1023,10 +1031,9 @@ impl PublishCommand {
             loop {
                 response_buf.reset();
 
-                // Not a WHATWG serialization, so only the registry's own `.npmrc` key applies to it.
-                let req = manager.registry_request_named_by(
-                    registry,
-                    false,
+                let req = manager.registry_request(
+                    // Not a WHATWG serialization, so only the registry's own `.npmrc` key applies.
+                    (manager.options).client_certificate(registry, &done_url, false),
                     http::Method::GET,
                     done_url.clone(),
                     auth_headers.entries.clone()?,

@@ -104,6 +104,23 @@ pub(crate) fn arm(
 }
 
 impl PackageManager {
+    /// True if `Options::unusable_client_certificate` has a result. Says it once, and the caller
+    /// says which request failed.
+    fn report_unusable_client_certificate(
+        &self,
+        request: &AsyncHTTP<'_>,
+        response: &HTTPClientResult<'static>,
+    ) -> bool {
+        let cause = (self.options).unusable_client_certificate(Some(request), response);
+        if let Some(cause) = cause
+            .as_ref()
+            .filter(|cause| self.options.is_first_report(cause))
+        {
+            Output::err_generic("{}", (cause,));
+        }
+        cause.is_some()
+    }
+
     /// Sends a request that the registry must not get twice, and waits for the answer.
     pub fn send_once(
         &self,
@@ -111,8 +128,7 @@ impl PackageManager {
         response_buffer: &mut MutableString,
     ) -> bun_http::Result<HTTPResponseMetadata> {
         let (request, response) = request.send_sync_for_result(response_buffer)?;
-        // For what it says. The caller reports the failure.
-        self.failed_on_client_certificate(&request, &response);
+        self.report_unusable_client_certificate(&request, &response);
         response.into_metadata()
     }
 
@@ -129,7 +145,8 @@ impl PackageManager {
             response_buffer.reset();
             let response;
             (request, response) = request.send_sync_for_result(response_buffer)?;
-            let (_, retry) = download_outcome(self, Some(&request), &response, true);
+            let unusable = self.report_unusable_client_certificate(&request, &response);
+            let (_, retry) = download_outcome(&response, true, unusable);
             if !retry || attempt >= self.options.max_retry_count {
                 return response.into_metadata();
             }

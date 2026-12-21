@@ -551,7 +551,7 @@ impl NetworkTask {
 
         self.response_buffer = MutableString::init(0);
 
-        let tls_props = pm.options.client_certificate(Some(scope), url.get(), true);
+        let tls_props = pm.options.client_certificate(scope, url.get(), true);
         let mut request = AsyncHTTP::init(
             http::Method::GET,
             url,
@@ -721,7 +721,7 @@ impl NetworkTask {
                 let options = &pm.options;
                 let credentials = (options.tarball_credentials(scope, url, normalized))
                     .and_then(|credentials| credentials.authorization_parts(url));
-                let tls_props = options.client_certificate(Some(scope), url, normalized);
+                let tls_props = options.client_certificate(scope, url, normalized);
                 (credentials, tls_props)
             }
         };

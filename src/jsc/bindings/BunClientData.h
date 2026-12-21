@@ -92,6 +92,7 @@ class GlobalObject;
 class VersionSqlite3;
 
 namespace Bun {
+class FFIPointerRoots;
 class GCPerformanceEntries;
 class StrongRootBlock;
 struct IsolatedInternalModule;
@@ -268,6 +269,8 @@ public:
     void didCreateGlobalObject(JSC::JSGlobalObject*);
     size_t globalObjectCount() const;
 
+    Bun::FFIPointerRoots& ffiPointerRoots(JSC::VM&);
+
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.
     JSC::JSGlobalObject* defaultGlobalObject { nullptr };
@@ -405,6 +408,9 @@ private:
 
     Bun::HeapSizeAfterLastCollection m_heapSizeAfterLastCollection;
     JSC::WeakGCSet<JSC::JSGlobalObject> m_globalObjects;
+
+    // Made by the first `ptr()` of bun:ffi.
+    std::unique_ptr<Bun::FFIPointerRoots> m_ffiPointerRoots;
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;

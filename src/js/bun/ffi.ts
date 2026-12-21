@@ -68,8 +68,8 @@ const FFIType = {
 const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
 
 var ffi: $Node.FFIObject = globalThis.Bun.FFI;
-const ptr = (arg1: ArrayBufferView | ArrayBufferLike, arg2?: number) =>
-  typeof arg2 === "undefined" ? ffi.ptr(arg1) : ffi.ptr(arg1, arg2);
+// Not wrapped: it keeps the buffer alive until the function that calls it returns.
+const ptr = ffi.ptr;
 const toBuffer = ffi.toBuffer;
 const toArrayBuffer = ffi.toArrayBuffer;
 const nativeDLOpen = ffi.dlopen;

@@ -4847,6 +4847,20 @@ impl NodeFS {
         })
     }
 
+    /// `clonefile()` fails if `dest` exists, so that goes first. It stays if `src` can't be read, and if both are the same file, which
+    /// is when this is `false`.
+    #[cfg(target_os = "macos")]
+    fn remove_before_clone(src: &ZStr, dest: &ZStr) -> Maybe<bool> {
+        let src_file = sys::File::from_fd(sys::open(src, sys::O::RDONLY, 0)?);
+        let source = sys::fstat(src_file.fd())?;
+        let is_same_file = sys::stat(dest)
+            .is_ok_and(|it| (it.st_dev, it.st_ino) == (source.st_dev, source.st_ino));
+        if !is_same_file {
+            let _ = sys::unlink(dest);
+        }
+        Ok(!is_same_file)
+    }
+
     /// A device has no size, so its copy is an empty file, as in libuv.
     #[cfg(unix)]
     fn copy_device(
@@ -4913,9 +4927,8 @@ impl NodeFS {
                 // 64 KB is about the break-even point for clonefile() to be worth it
                 // at least, on an M1 with an NVME SSD.
                 if stat_.st_size > 128 * 1024 {
-                    if !args.mode.shouldnt_overwrite() {
-                        // clonefile() will fail if it already exists
-                        let _ = sys::unlink(dest);
+                    if !args.mode.shouldnt_overwrite() && !Self::remove_before_clone(src, dest)? {
+                        return Ok(());
                     }
                     if Maybe::<ret::CopyFile>::errno_sys_p(
                         bun_sys::c::clonefile_rc(src, dest, 0),

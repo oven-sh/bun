@@ -2,18 +2,18 @@
 //! `bun_spawn::process` so the fd/action plumbing has no event-loop
 //! dependency. `Process`/`Poller`/`WaiterThread`/`sync` stay in `bun_spawn`.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(unix)]
 use core::ffi::CStr;
 #[cfg(unix)]
 use core::sync::atomic::Ordering;
 #[cfg(windows)]
 use std::os::windows::io::{BorrowedHandle, OwnedHandle};
 
-#[cfg(unix)]
-use bun_core::CStrList;
+use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
-use bun_core::{CStrRef, ZBox};
+#[cfg(unix)]
+use bun_core::{CStrList, ZBox, ZStr};
 #[cfg(windows)]
 use bun_sys::windows::process::InheritedHandles;
 use bun_sys::{self, Fd, File, PosixStat};
@@ -313,23 +313,26 @@ pub struct SpawnOptions<'a> {
 }
 
 impl SpawnOptions<'_> {
-    /// Empties the files that stdout and stderr are redirected to, as `>` does in a shell.
+    /// Empties the files that stdout and stderr are redirected to, as `>` does in a shell. `program` is what the child executes.
     ///
-    /// The child opens them itself and reports what is wrong with them. A file that is in use keeps its content: `/dev/stdout` can be the log of this process.
-    pub fn empty_output_files(&self) {
-        let mut in_use = None;
-        for (path, found) in [&self.stdout, &self.stderr]
-            .into_iter()
+    /// Right before the start, and not if that is certain to fail. The child reports why, since it opens the files itself. A file that is in use keeps its content: `/dev/stdout` can be the log of this process.
+    #[cfg(unix)]
+    fn empty_output_files(&self, program: &CStr) {
+        let stdio = [&self.stdout, &self.stderr].into_iter();
+        let mut outputs: Vec<_> = stdio
             .filter_map(|stdio| self.stat_path(stdio))
-        {
-            // To open a FIFO would show its reader an end.
-            if found.size == 0 || !is_regular_file(&found) {
-                continue;
-            }
-            let in_use = in_use.get_or_insert_with(|| self.files_in_use());
-            if in_use.contains(&(found.dev, found.ino)) {
-                continue;
-            }
+            .filter(|(_, found)| has_content(found))
+            .collect();
+        if outputs.is_empty() {
+            return;
+        }
+        let inputs = core::iter::once(&self.stdin).chain(&*self.extra_fds);
+        let in_use = self.files_in_use(inputs.filter_map(|stdio| Some(self.stat_path(stdio)?.1)));
+        outputs.retain(|(_, found)| !in_use.contains(&(found.dev, found.ino)));
+        if outputs.is_empty() || !self.can_start(program) {
+            return;
+        }
+        for (path, found) in outputs {
             let flags = bun_sys::O::WRONLY | bun_sys::O::NONBLOCK | bun_sys::O::NOCTTY;
             if let Ok(file) = File::open(&path, flags | bun_sys::O::CLOEXEC, 0)
                 && let Ok(opened) = file.stat().map(|stat| PosixStat::init(&stat))
@@ -340,26 +343,65 @@ impl SpawnOptions<'_> {
         }
     }
 
+    /// Returns false if it is certain that the child will not find its directory, the program or one of its files.
+    #[cfg(unix)]
+    fn can_start(&self, program: &CStr) -> bool {
+        // The child has changed its directory by the time it looks for the program.
+        let in_cwd = |path: &[u8]| match self.cwd.is_empty() || path.starts_with(b"/") {
+            true => ZBox::from_bytes(path),
+            false => ZBox::from_bytes([&self.cwd[..], b"/", path].concat()),
+        };
+        let stdio = [&self.stdout, &self.stderr].map(|stdio| (stdio, bun_sys::O::WRONLY));
+        let extra = self.extra_fds.iter();
+        let mut files = (stdio.into_iter()).chain(extra.map(|stdio| (stdio, bun_sys::O::RDWR)));
+        bun_sys::stat(&in_cwd(b".")).is_ok()
+            && files.all(|(stdio, access)| match stdio {
+                Stdio::Path(path) => can_open(&self.path_in_child(path), access),
+                Stdio::Pipe(fd) => bun_sys::get_fcntl_flags(*fd).is_ok(),
+                _ => true,
+            })
+            && bun_sys::stat(&in_cwd(program.to_bytes())).is_ok_and(|stat| {
+                let mode = stat.st_mode as bun_sys::Mode;
+                bun_sys::is_regular_file(mode) && mode & 0o111 != 0
+            })
+    }
+
+    /// Those of the opened files for stdout and stderr that `>` would empty in a shell. `files` has the index of the descriptor for each.
+    #[cfg(windows)]
+    pub fn files_to_empty(&self, files: Vec<(usize, File)>) -> Vec<File> {
+        let stat = |file: &File| Some(PosixStat::init(&file.stat().ok()?));
+        let (mut outputs, inputs): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|(index, _)| matches!(index, 1 | 2));
+        outputs.retain(|(_, file)| stat(file).is_some_and(|found| has_content(&found)));
+        if !outputs.is_empty() {
+            let in_use = self.files_in_use(inputs.iter().filter_map(|(_, file)| stat(file)));
+            outputs.retain(|(_, file)| {
+                stat(file).is_some_and(|found| !in_use.contains(&(found.dev, found.ino)))
+            });
+        }
+        outputs.into_iter().map(|(_, file)| file).collect()
+    }
+
     /// Whether stdout and stderr are the same path. They are opened once then, so that neither writes over the other.
     pub fn shares_output_file(&self) -> bool {
         matches!((&self.stdout, &self.stderr), (Stdio::Path(stdout), Stdio::Path(stderr)) if stdout == stderr)
     }
 
-    /// The device and inode of each file that the child reads, or that a descriptor of this process is open for.
-    fn files_in_use(&self) -> Vec<(u64, u64)> {
+    /// The device and inode of each file that the child reads, which are `inputs`, or that a descriptor of this process is open for.
+    fn files_in_use(&self, inputs: impl Iterator<Item = PosixStat>) -> Vec<(u64, u64)> {
         let stat_fd = |fd| Some(PosixStat::init(&bun_sys::fstat(fd).ok()?));
         let own = [Fd::stdin(), Fd::stdout(), Fd::stderr()].map(stat_fd);
-        let inputs = core::iter::once(&self.stdin).chain(&*self.extra_fds);
-        let paths = inputs.map(|stdio| Some(self.stat_path(stdio)?.1));
         let stdio = [&self.stdin, &self.stdout, &self.stderr].into_iter();
         let given = stdio.chain(&*self.extra_fds).map(|stdio| match stdio {
             Stdio::Pipe(fd) => stat_fd(*fd),
             _ => None,
         });
-        let found = own.into_iter().chain(paths).chain(given).flatten();
+        let found = own.into_iter().chain(given).flatten().chain(inputs);
         found.map(|stat| (stat.dev, stat.ino)).collect()
     }
 
+    #[cfg(unix)]
     fn stat_path(&self, stdio: &Stdio) -> Option<(ZBox, PosixStat)> {
         let Stdio::Path(path) = stdio else {
             return None;
@@ -370,12 +412,10 @@ impl SpawnOptions<'_> {
     }
 
     /// The path of the file that the child gets for `path`. A relative one is in the child's directory only if it is opened after the `chdir()`.
+    #[cfg(unix)]
     fn path_in_child(&self, path: &[u8]) -> ZBox {
-        #[cfg(unix)]
         let is_opened_in_cwd =
             !posix_spawn::uses_system_spawn(self.pty_slave_fd, self.uid, self.gid);
-        #[cfg(windows)]
-        let is_opened_in_cwd = false;
         match is_opened_in_cwd && !self.cwd.is_empty() && !path.starts_with(b"/") {
             true => ZBox::from_bytes([&self.cwd[..], b"/", path].concat()),
             false => ZBox::from_bytes(path),
@@ -412,8 +452,24 @@ impl SpawnOptions<'_> {
     }
 }
 
-fn is_regular_file(stat: &PosixStat) -> bool {
-    bun_sys::kind_from_mode(stat.mode as bun_sys::Mode) == bun_sys::FileKind::File
+fn has_content(stat: &PosixStat) -> bool {
+    stat.size > 0 && bun_sys::kind_from_mode(stat.mode as bun_sys::Mode) == bun_sys::FileKind::File
+}
+
+/// Whether the child can open the file for its output. Creates a missing one, as the child would.
+#[cfg(unix)]
+fn can_open(path: &ZStr, access: i32) -> bool {
+    let mode = match access {
+        bun_sys::O::RDWR => libc::R_OK | libc::W_OK,
+        _ => libc::W_OK,
+    };
+    let is_folder = |stat: bun_sys::Stat| bun_sys::S::ISDIR(stat.st_mode as _);
+    if bun_sys::access(path, mode).is_ok() {
+        return !bun_sys::stat(path).is_ok_and(is_folder);
+    }
+    // Only now, since closing a file drops the `fcntl()` locks that this process has on it. `access()` can be wrong about a network folder.
+    let flags = access | bun_sys::O::CREAT | bun_sys::O::NONBLOCK | bun_sys::O::NOCTTY;
+    File::open(path, flags | bun_sys::O::CLOEXEC, 0o664).is_ok()
 }
 
 impl Default for SpawnOptions<'_> {
@@ -794,7 +850,6 @@ pub fn spawn_process_posix(
     if let Err(err) = options.check_stdin_file() {
         return Ok(Err(err));
     }
-    options.empty_output_files();
 
     // Reshaped for borrowck: we
     // index spawned.{stdin,stdout,stderr} via a helper closure.
@@ -1025,6 +1080,7 @@ pub fn spawn_process_posix(
 
     let argv0 = options.argv0.or_else(|| argv.first());
     let argv0_cstr = argv0.expect("argv[0] is required").to_cstr();
+    options.empty_output_files(argv0_cstr);
     let spawn_result = posix_spawn::spawn_z(argv0_cstr, Some(&actions), Some(&attr), argv, envp);
 
     match spawn_result {

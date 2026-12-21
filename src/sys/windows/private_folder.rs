@@ -1272,6 +1272,7 @@ mod tests {
                 Some(Descriptor::from_pipe(stdout.theirs).unwrap()),
                 Some(Descriptor::open_null_device(StreamDirection::Output).unwrap()),
             ],
+            files_to_empty: &[],
             inherited_handles: InheritedHandles::Explicit(None),
             console: Console::Hidden,
             hide_window: true,

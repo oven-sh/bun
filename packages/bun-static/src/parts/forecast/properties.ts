@@ -4,11 +4,12 @@ import { RUNTIME } from "../../runtime";
 import { HIDDEN } from "../../scope";
 import type { Flow } from "../flow";
 import type { IrInstr } from "../ir";
-import type { Prediction } from "../predict";
+import { originOf, type Prediction } from "../predict";
 import { FINDS_CLOSURE, IS_ELSEWHERE, IS_OWN, OF_OBJECT, RUNS_CODE, type Facts } from "../profile";
-import { rosterOfKeys, rosterOfMember, type Claim } from "../rosters";
+import { learningRoster, rosterOfKeys, rosterOfMember, type Claim } from "../rosters";
 import { targetOf, USUAL_SHARE, type Target } from "./callees";
-import { layoutsAt, type Layout } from "./layouts";
+import { instanceOf, layoutsAt, type Layout } from "./layouts";
+import { predictionOf } from "./scramble";
 
 const { ABSENT, CLAIMS_WRITES, CLAIMS_INSIDE, CLAIMS_METHOD, CLAIMS_GETTER, CLAIMS_NOTHING_ABOVE, CLAIMS_ANSWER } =
   RUNTIME;
@@ -58,10 +59,46 @@ function bySlot(flow: Flow, i: IrInstr, key: string, layouts: Layout[]): Partial
   return { ...OWN, slot, roster: rosterOfKeys(claims) };
 }
 
+/** The origin of the objects, if they all seem to have the key in the same slot, whichever that is. */
+function originWith(i: IrInstr, key: unknown, prediction?: Prediction) {
+  if (prediction?.where !== "own" || !(i.op === "get" || (i.op === "set" && !i.x))) return;
+  if (typeof key !== "string" || /^(length|lastIndex|prototype|\d.*|)$/.test(key)) return;
+  const { receivers, manyReceivers } = prediction;
+  const origins = receivers.map(([number]) => originOf(number));
+  if (manyReceivers || !origins.length || origins.some(({ kind }) => kind !== "instance")) return;
+  const [turn, ...others] = origins.map(({ fn }) => instanceOf(fn).turns.get(key));
+  const areAlike =
+    turn === undefined
+      ? !others.length && origins[0].keys.some(([name, odds]) => name === key && odds > 0.5)
+      : others.every(other => other === turn);
+  return areAlike ? receivers[0][0] : undefined;
+}
+/** By that origin, the keys that a function uses, with CLAIMS_WRITES or 0. */
+const keysByOrigin = new WeakMap<Flow, ReturnType<typeof keysByOriginIn>>();
+function keysByOriginIn({ blocks, constants, code }: Flow) {
+  const all = new Map<number, Map<string, number>>();
+  for (const { instrs } of blocks)
+    for (const i of instrs as IrInstr[]) {
+      const key = (i.op === "get" || i.op === "set") && constants[i.args[1]]?.x;
+      const origin = key ? originWith(i, key, predictionOf(code.id, i.index)) : undefined;
+      const keys = origin === undefined ? undefined : all.getOrInsert(origin, new Map());
+      keys?.set(key, keys.get(key)! | (i.op === "set" ? CLAIMS_WRITES : 0));
+    }
+  return all;
+}
+function byLearning(flow: Flow, i: IrInstr, key: string, prediction: Prediction): Partial<Facts> | undefined {
+  const origin = originWith(i, key, prediction);
+  const keys = origin === undefined ? undefined : keysByOrigin.getOrInsertComputed(flow, keysByOriginIn).get(origin);
+  // A single read does as well with a site.
+  if (keys?.has(key) && (keys.size > 1 || keys.get(key)))
+    return { kinds: OF_OBJECT, learner: learningRoster(keys, `${flow.code.id} ${origin}`) };
+}
+
+const areInstances = (layouts: Layout[]) =>
+  layouts.reduce((sum, { family, share }) => (family.keepsStruct ? sum + share : sum), 0) >= USUAL_SHARE;
 /** Where the objects are instances that inherit one method or getter. */
 function byMember(key: string, claims: number, layouts: Layout[], member?: Target): Partial<Facts> | undefined {
-  const ofInstances = layouts.reduce((sum, { family, share }) => (family.keepsStruct ? sum + share : sum), 0);
-  if (!member?.isMember || key.startsWith(HIDDEN) || ofInstances < USUAL_SHARE) return;
+  if (!member || key.startsWith(HIDDEN) || !areInstances(layouts)) return;
   const { callee, kinds } = member;
   const roster = rosterOfMember(key, claims | (kinds & FINDS_CLOSURE ? CLAIMS_ANSWER : 0), callee);
   return { roster, slot: ABSENT, claims, callee, kinds: OF_OBJECT | kinds, whereabouts: IS_ELSEWHERE };
@@ -81,10 +118,13 @@ export function ofProperty(
   const isPlain = isKnown && (i.op === "get" || (i.op === "set" && !i.x));
   const own = layouts[0] && (byShape(i, key, prediction, layouts[0]) ?? (isPlain && bySlot(flow, i, key, layouts)));
   if (own) return own;
+  const learned = byLearning(flow, i, key, prediction);
+  if (learned) return learned;
   if (i.op !== "get") return;
   switch (prediction.where) {
     case "inherited":
-      return byMember(key, CLAIMS_METHOD, layouts, method);
+      if (method || i.node.type !== "CallExpression") return byMember(key, CLAIMS_METHOD, layouts, method);
+      return areInstances(layouts) ? { kinds: OF_OBJECT, isOnMenu: true } : undefined;
     case "getter": {
       const getter = targetOf(prediction);
       const kinds = OF_OBJECT | RUNS_CODE | (getter?.kinds ?? 0);

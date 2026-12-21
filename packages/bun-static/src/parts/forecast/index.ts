@@ -6,7 +6,7 @@ import type { Flow } from "../flow";
 import type { IrInstr } from "../ir";
 import { VIEWS } from "../numbers";
 import { FIRST_FUNCTION } from "../outline";
-import { KINDS, originOf, type Prediction } from "../predict";
+import { heatOf, KINDS, originOf, type Prediction } from "../predict";
 import { OF_LIST, OF_OTHER, type Facts } from "../profile";
 import { SEEN } from "../seen";
 import { forgetCallees, kindOfHolder, targetOf } from "./callees";
@@ -61,12 +61,20 @@ export const forecast = {
       typeof key === "number" ? calleeOf(flow, i, i.node.callee?.property?.name) : ofAccess(flow, i as IrInstr, key);
     return facts && { ...NO_FACTS, ...facts };
   },
+  callersOf: (id: number) => heatOf(id)?.callers || Infinity,
+  seemsToCall: (flow: Flow, call: RegInstr, id: number) => targetOf(predictionFor(flow, call))?.callee === id,
+  areObjects(flow: Flow, i: RegInstr) {
+    const [a = 0, b = 0] = predictionFor(flow, i)?.operands ?? [];
+    return !!((a | b) & (KINDS.record | KINDS.array | KINDS.function)) && !((a | b) & (KINDS.number | KINDS.string));
+  },
+  whereIs: (flow: Flow, read: RegInstr) => predictionFor(flow, read)?.where,
   /** Of an operand, as bits of SEEN, or 0. That mostly saves code, which is not worth a risk in a loop. */
   kindsOf(flow: Flow, i: RegInstr, r: number, isInLoop: boolean) {
     let kinds = predictionFor(flow, i)?.operands[i.args.indexOf(r)] ?? 0;
     if (i.op === "runtime" || i.op === "next") return r === i.args[0] && kinds & KINDS.array ? SEEN.list : 0;
     // A program that asks for a type has reason to expect several.
-    if (i.op === "is" || !kinds || isInLoop) return 0;
+    const isLink = (i.op === "br" || i.op === "not") && (kinds & ~KINDS.nullish) === KINDS.record;
+    if (i.op === "is" || !kinds || (isInLoop && !isLink)) return 0;
     if (i.op === "seq" && i.args.some(r => typeof flow.constants[r]?.x === "string")) return 0;
     if (i.op === "br" || i.op === "not") kinds |= KINDS.nullish;
     else if (i.op !== "seq" && i.op !== "leq") kinds &= ~KINDS.nullish;

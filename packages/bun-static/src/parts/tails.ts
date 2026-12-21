@@ -3,11 +3,20 @@
 
 import { NO_TAIL_CALL } from "../frames";
 import { ACTIONS, TAIL_CALL } from "../places";
+import type { RegInstr } from "../ssa";
+import type { Flow } from "./flow";
 
 export const isTailPlace = (place: number) => place % ACTIONS === TAIL_CALL;
 /** Takes a function and a place in it, and so on for what is inlined there. */
 export const areTailCalls = (frames: number[]) =>
   frames.length > 0 && frames.every((place, n) => n % 2 === 0 || isTailPlace(place));
+
+/** Whether a function has tail calls, and could start again with only other values of its parameters. */
+export function canStartAgain({ blocks, resume }: Flow) {
+  const instrs = blocks.flatMap(b => b.instrs);
+  const readsCall = (i: RegInstr) => /^(count|many|rest|target)$/.test(i.op) || (i.op === "argument" && i.x >= 4);
+  return !resume && instrs.some(i => i.op === "call" && isTailPlace(i.site)) && !instrs.some(readsCall);
+}
 
 /** Whether nothing but copies and jumps is between a line and the return of its value. */
 function isReturned(lines: string[], from: number, blocks: Map<string, number>) {

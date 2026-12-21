@@ -16,12 +16,14 @@ import { MAY, type Known as Proven } from "./facts";
 import * as types from "./flow";
 import { CAPTURES } from "./lower";
 import { guessed, guessedIn } from "./packing";
-import { claimsOf } from "./rosters";
+import { claimsOf, offsetOfPosition } from "./rosters";
 import { Terms, valueOf, type Known, type Term } from "./terms";
 
 export class Claims {
   /** By line, the type of the result of an operation or of a slot of the frame. */
   types = new Map<number, number>();
+  /** Those that get a variable which stands for such a slot, of an inlined generator. */
+  kept = new Set<number>();
   /** The lines that lowering has made a closure, a cell or a record of. */
   records = new Set<number>();
   /** The tags of the objects in the frame, and of the lists that walks fill. */
@@ -193,7 +195,10 @@ function kindsAfter(test: Term, outcome: boolean, subject: Term): number {
   })[+outcome];
 }
 
+const kindsOfType = (type: number) => BY_TYPE.reduce((all, [bits, kinds]) => (type & bits ? all | kinds : all), 0);
+
 class Audit extends Terms {
+  #kept: Map<Term, number[]>;
   #claimed = new Map<Term, number>();
   #records = new Set<Term>();
   #claims: Claims;
@@ -227,10 +232,8 @@ class Audit extends Terms {
     const isReached = (line: number) => this.blockOf[line].order;
     for (const [line, type] of claims.types)
       if (type !== types.ANY && isReached(line) && this.at(line).block === this.blockOf[line])
-        this.#claimed.set(
-          this.at(line),
-          BY_TYPE.reduce((all, [bits, kinds]) => (type & bits ? all | kinds : all), 0),
-        );
+        this.#claimed.set(this.at(line), kindsOfType(type));
+    this.#kept = Map.groupBy([...claims.kept].filter(isReached), line => this.at(line));
     this.#proven = Map.groupBy(
       claims.known.filter(({ line }) => isReached(line)),
       ({ line }) => this.at(line),
@@ -258,7 +261,12 @@ class Audit extends Terms {
     return this.#proven.get(value)?.filter(({ from }) => start < from && from <= end) ?? [];
   }
   #kindsAt = ([v]: Term[], start: number, end: number) =>
-    this.#provenOf(v, start, end).reduce((kinds, { known }) => kinds & kindsOfProven(known), this.#kindsOf(v));
+    this.#provenOf(v, start, end).reduce((kinds, { known }) => kinds & kindsOfProven(known), this.#kindsOf(v)) &
+    this.#kindsKept(v, start, end);
+  #kindsKept(v: Term, start: number, end: number) {
+    const type = this.#claims.types.get(this.#kept.get(v)?.find(line => start <= line && line <= end)!);
+    return type && type !== types.ANY ? kindsOfType(type) : ALL;
+  }
   #hasProven(object: Term, test: (claim: Claims["known"][0]) => unknown) {
     const alone = ([o]: Term[], start: number, end: number) => +!this.#provenOf(o, start, end).some(test);
     return this.#proven.has(object) && this.proves(this.#line, [object], 1, { alone, after: () => 1 });
@@ -328,6 +336,15 @@ class Audit extends Terms {
       return !callee && claim && (!writes || !!(claim[2] & RUNTIME.CLAIMS_WRITES)) && fieldOf(a, o, 4);
     });
   }
+  /** Whether it is the position of a key in a roster that has the object's shape. */
+  #isLearned(position: Term, object: Term, writes: boolean) {
+    const [link, roster] = [position.args[0].x, position.args[0].x.slice(1)];
+    if (link[0] !== "R" || !this.#isFresh(position)) return false;
+    const [callee, ...claims] = claimsOf(roster);
+    const claim = !callee && claims.find(([key]) => offsetOfPosition(roster, key) === +position.x);
+    if (!claim || (writes && !(claim[2] & RUNTIME.CLAIMS_WRITES))) return false;
+    return this.#holds("Equal", [object], (a, b, [o]) => rosterOf(b, a) === `Q${roster}` && fieldOf(a, o, 4));
+  }
   #hasSlot(object: Term, offset: number, writes: boolean) {
     if (this.#hasProven(object, ({ slot }) => slot === offset / 8)) return this.#is(object, tagged(TAG.object));
     const isClaimed = (shape: string) =>
@@ -339,10 +356,13 @@ class Audit extends Terms {
       const properties = a.op === "Load" && !a.isWord && +a.x === offset && b.op === "Link" && bare(a.args[0]);
       return properties && properties.op === "Load" && +properties.x === 12 && fieldOf(properties.args[0], o, 4);
     };
+    const isDataView = (a: Term, b: Term, [o]: Term[]) =>
+      b.op === "Load" && !+b.x && isConstant(b.args[0], RUNTIME["&state.data_view_shape"]) && fieldOf(a, o, 4);
     return (
       (offset !== 8 * RUNTIME.ABSENT && this.#holds("Equal", [object], byClaim)) ||
       this.#holds("Equal", [object], byKey) ||
-      this.#isListed(object, offset, writes)
+      this.#isListed(object, offset, writes) ||
+      (!offset && !writes && this.#holds("Equal", [object], isDataView) && this.#is(object, SHAPED))
     );
   }
   /** Whether its shape has that slot inside, or is the origin of one that has. Then the shape may be replaced too. */
@@ -447,7 +467,7 @@ class Audit extends Terms {
     // Only a typed array has numbers without boxes.
     if (
       float &&
-      !(isPointer(parts[0]) && parts[0].args[0].x === "8" && this.#is(parts[0].args[0].args[0], VIEWS[size]))
+      !(isPointer(parts[0]) && parts[0].args[0].x === "8" && this.#is(parts[0].args[0].args[0], VIEWS[size] | VIEWS[1]))
     )
       return "a typed array";
     const offset = parts.reduce((sum, { op, x }) => (op === "Const" ? sum + +x : sum), +access.x);
@@ -474,8 +494,9 @@ class Audit extends Terms {
     // What closure_at of parts.h reads.
     if (fixed?.x[0] === "i" && !rest.length && !writes) return offset + size > INFO.name && "a description";
     if (fixed && rest.length) {
-      const row = rest.length === 1 && "KQ".includes(fixed.x[0]) && size === 4 && rest[0];
-      return !(row && bare(row).op === "BitAnd" && isConstant(bare(row).args[1], 4 * RUNTIME.COLUMN - 4)) && "a row";
+      const width = { K: 4, Q: 4, M: 8 }[fixed.x[0]] ?? 0;
+      const row = rest.length === 1 && size === 4 && offset < width && bare(rest[0]);
+      return !(row && row.op === "BitAnd" && isConstant(row.args[1], 4 * RUNTIME.COLUMN - width)) && "a row";
     }
     if (fixed && (fixed.op === "Slot" ? size < 8 : !BY_LINK[fixed.x[0]])) return false;
 
@@ -560,6 +581,15 @@ class Audit extends Terms {
           const isAtAnEnd = least > 0 && rest.every((term, n) => !n && fieldOf(term, object, 4));
           return !(isAtAnEnd && this.#holds("AboveEqual", [object], isEnough, true)) && "bounds";
         }
+        // Any bytes may be taken for a larger number.
+        const isAtByte = size > 1 && (size < 8 || isFloat) && !offset && rest.length === 1;
+        if (isAtByte && this.#is(object, VIEWS[1])) {
+          const last = this.pure("Add", [rest[0], this.pure("Const", [], `${size - 1}`)]);
+          if (this.#isInside(rest[0], object) && this.#isInside(last, object)) return false;
+        } else if (size > 1 && (size < 8 || isFloat) && !rest.length && this.#is(object, VIEWS[1])) {
+          const [first, step] = [offset, size - 1].map(n => this.pure("Const", [], `${n}`));
+          if (this.#isInside(first, object) && this.#isInside(this.pure("Add", [first, step]), object)) return false;
+        }
         const isText = !writes && size <= 2 && this.#is(object, STRING);
         if (
           isText
@@ -576,6 +606,8 @@ class Audit extends Terms {
         if (object.op === "ZExt32" && !this.#halves.has(object))
           return (writes || index === undefined || !this.#isInside(index, object)) && "a key";
         if (!rest.length) return !this.#hasSlot(object, offset, writes) && "a slot";
+        if (index && bare(index as Term).op === "Load16Z" && bare(index as Term).args[0].op === "Link")
+          return !this.#isLearned(bare(index as Term), object, writes) && "a roster";
         if (index) return (writes || !this.#isFromColumn(bare(index as Term), object)) && "a column";
         const [site] = bare(rest[0]).args;
         if (!writes || offset || !this.#isCurrent(rest[0], site, 12) || !this.#fitsSite(object, site)) return "a cache";
@@ -631,6 +663,7 @@ class Audit extends Terms {
       op === "Get" &&
       this.#claims.types.get(this.#line) === types.STRING &&
       !this.#claims.solved.has(this.#line) &&
+      !this.#claims.kept.has(this.#line) &&
       this.at(this.#line).op === "Phi" &&
       !this.#hasType(this.at(this.#line), STRING)
     )
@@ -690,7 +723,7 @@ class Audit extends Terms {
     }
   }
 }
-const OF_FLOATS = /^(Add|Sub|Mul|Div|Floor|Ceil|FTrunc|Abs|Sqrt|FloatToDouble|DoubleToFloat)$/;
+const OF_FLOATS = /^(Add|Sub|Mul|Div|Floor|Ceil|FTrunc|Abs|Sqrt|FMin|FMax|FloatToDouble|DoubleToFloat)$/;
 const isLoaded = (term: Term): boolean =>
   term.op === "FloatToDouble" ? isLoaded(term.args[0]) : term.op === "Load" && !!term.float;
 /** Whether it comes from a box or from a typed array. */

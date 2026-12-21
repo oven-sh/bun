@@ -9,7 +9,7 @@ const { ABSENT, CLAIMS_ANSWER, COLUMN } = RUNTIME;
 
 /** As JSON. Its link "Q" has the entries, and "R" the claims. */
 export type Roster = string;
-export type Claim = [key: string, position: number, kind: number];
+export type Claim = [key: string, position: number, kind: number, user?: string];
 type Claims = [callee: number, ...Claim[]];
 
 /** Of shapes that have these keys in these slots. The kind of one that is stored to is CLAIMS_WRITES. */
@@ -17,6 +17,11 @@ export const rosterOfKeys = (claims: Claim[]): Roster => JSON.stringify([0, ...c
 /** Of shapes that inherit that method or getter. With CLAIMS_ANSWER it is a closure, and the first word of "R". */
 export const rosterOfMember = (key: string, kind: number, callee: number): Roster =>
   JSON.stringify([callee, [key, ABSENT, kind]] satisfies Claims);
+/** The same, if the runtime has to find the slots. No other "user" has it, whose objects may differ. */
+export const learningRoster = (keys: Map<string, number>, user: string) =>
+  rosterOfKeys(Array.from(keys, ([key, kind]) => [key, 0, kind | CLAIMS_ANSWER, user]));
+/** Where "R" then has the position of a key. */
+export const offsetOfPosition = (roster: Roster, key: string) => 24 + 8 * linksOf(roster).keys.indexOf(key);
 export const claimsOf = (roster: Roster): Claims => JSON.parse(roster);
 /** The links that its claims have the addresses of. */
 export function linksOf(roster: Roster) {
@@ -28,12 +33,17 @@ export function linksOf(roster: Roster) {
 /** The entries of all rosters overlap. Since they start at different places, no two have the same one for a shape. */
 const STRIDE = 4;
 export function rosterPlacers(image: ShapedImage, addressOf: (link: string) => number) {
-  let end = 0;
-  return {
-    Q() {
-      image.array(Array(image.reserve(0) === end ? STRIDE : COLUMN).fill(-1));
+  function overlapping(stride: number) {
+    let end = 0;
+    return () => {
+      image.array(Array(image.reserve(0) === end ? stride : COLUMN).fill(-1));
       return (end = image.reserve(0)) - 4 * COLUMN;
-    },
+    };
+  }
+  return {
+    // The menu of a key has pairs of a shape and the method that it inherits.
+    M: overlapping(2 * STRIDE + 2),
+    Q: overlapping(STRIDE),
     R(roster: Roster) {
       const [[, ...claims], { code }] = [claimsOf(roster), linksOf(roster)];
       const keys = claims.flatMap(([key, position, kind]) => [image.dynamicKey(key), position | (kind << 16)]);

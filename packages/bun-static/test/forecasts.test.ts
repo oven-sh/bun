@@ -32,13 +32,19 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
   /** No site ever has an answer. */
   const COUNTING: Mistake[] = [
     ["emit.ts", /^  #(bySite|setBySite)\(.*/gm, "$& need(this.#word(0));"],
-    ["emit.ts", /if \(!builtin && id < FIRST_FUNCTION\) \{/, "$& return this.#made(slowly());"],
-    counting(/^(get|set|offer|define|invoke|call)/),
+    ["emit.ts", /^  #callUnknown\(.*/m, '$& return this.#callAny("call", f, self, args);'],
+    counting(/^(get|set|offer|define|invoke|call|new)/),
   ];
   test("that come true leave nothing to look up", async () => {
     // Stress ends all structs early.
     const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, [], ...COUNTING);
     expect(result).toEqual(await inBun("forecasts/right.js"));
+  });
+  test("leave the system library the shapes that its profile knows", async () => {
+    const [file, place, text] = COUNTING[2];
+    const counting = `${text}`.replace('"use"', '"take"').replace("|offer|define|invoke|call)", ")\\b");
+    const { stdout } = await inParts("forecasts/trained.js", {}, [], [file, place, counting]);
+    expect(stdout).toBe("hits\n");
   });
   test("can be turned off", async () => {
     const { stdout } = await inParts("forecasts/right.js", {}, ["--without", "inference,predictions"], ...COUNTING);
@@ -51,6 +57,8 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
       from,
       to.replace('this.flow.code.name.startsWith("use")', "this.flow.lowering.part.isSystem"),
     ]);
+    // Nor has a column an answer. How often it misses depends on which shapes share the low bits of their addresses.
+    inLibrary.push(["emit.ts", /^  #positionIn\(.*/m, "$& need(this.#word(0));"]);
     const [lookups, otherwise] = await Promise.all(
       [[], ["--without", "inference,predictions"]].map(async flags =>
         parseInt((await inParts("forecasts/library.js", {}, flags, ...inLibrary)).stdout),
@@ -81,13 +89,15 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     [{ BUN_STATIC_FICKLE: "1" }, []],
     [{ BUN_STATIC_RECHECK: "1" }, []],
   ])("may be broken, with %j %j", async (env, flags) => {
-    expect(await inParts("forecasts/broken.js", env, flags)).toEqual(await inBun("forecasts/broken.js"));
+    for (const file of ["forecasts/broken.js", "forecasts/changed.js"])
+      expect(await inParts(file, env, flags)).toEqual(await inBun(file));
   });
 
   test.each([
     ["forecasts/broken.js", "1:1"],
     ["forecasts/right.js", "2:1"],
     ["forecasts/right.js", "3:4"],
+    ["forecasts/changed.js", "9:2"],
     ["parts/structs.js", "4:2"],
     ["parts/members.js", "5:1"],
     ["parts/numbers.js", "6:1"],
@@ -104,7 +114,9 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
 
   test.each<[string, Mistake]>([
     ["no check", ["emit.ts", /need\(this.#op\("Equal", shape, entry\)\);/, ""]],
-    ["no bounds", ["emit.ts", /4 \* RUNTIME.COLUMN - 4/g, "8 * RUNTIME.COLUMN - 4"]],
+    ["no bounds", ["emit.ts", /4 \* RUNTIME.COLUMN - size/g, "8 * RUNTIME.COLUMN - size"]],
+    ["no such position", ["emit.ts", /offsetOfPosition\(roster, key\)/, "$& + 2"]],
+    ["narrow rows", ["emit.ts", /#rowOf\(object, need, 8\)/, "#rowOf(object, need)"]],
     ["too few keys", ["rosters.ts", /\[0, \.\.\.claims/, "$&.slice(0, 1)"]],
     ["keys that may be read-only", ["forecast/properties.ts", /writes \? CLAIMS_WRITES/, "writes ? 0"]],
     ["slots that may be outside", ["forecast/properties.ts", /roster: /, "claims: CLAIMS_INSIDE, $&"]],

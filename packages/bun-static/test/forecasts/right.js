@@ -198,4 +198,70 @@ function useCallback(f, n) {
 const callbacks = [];
 trial("callback", n => (callbacks.push(x => x + n), useCallback(callbacks[n], n)));
 
+function Cell(value) {
+  this.value = value;
+}
+Cell.prototype.plus = function (n) {
+  return this.value + n;
+};
+function useAssigned(n) {
+  let sum = 0;
+  for (let k = 0; k < n; k++) {
+    const cell = new Cell(k);
+    if (cell instanceof Cell && !(cell instanceof Point)) sum = cell.plus(sum);
+  }
+  return sum;
+}
+trial("assigned method", n => useAssigned(n % 5));
+
+class Sides1 {
+  count() {
+    return 1;
+  }
+}
+class Sides2 {
+  count() {
+    return 2;
+  }
+}
+class Sides3 {
+  count() {
+    return 3;
+  }
+}
+class Sides4 {
+  count() {
+    return 4;
+  }
+}
+const figures = [new Sides1(), new Sides2(), new Sides3(), new Sides4()];
+function useMenu() {
+  let sum = 0;
+  // The call itself would count as a miss.
+  for (let n = 0; n < figures.length; n++)
+    try {
+      figures[n].count(fail(n));
+    } catch (thrown) {
+      sum += thrown;
+    }
+  return sum;
+}
+function fail(n) {
+  if (n >= 0) throw n;
+}
+trial("many methods", useMenu);
+
+class Reader {
+  constructor(options) {
+    Object.assign(this, options);
+    this.at = 0;
+    this.step = 2;
+  }
+}
+function useLearned(reader) {
+  return (reader.at += reader.step);
+}
+const reader = new Reader(JSON.parse('{ "a": 1, "b": 2 }'));
+trial("learned slots", () => useLearned(reader));
+
 export {};

@@ -84,6 +84,8 @@ export class Instance {
   /** The instructions that have been followed. */
   steps = 0;
   #isMade = false;
+  /** The keys that it may get while it is made, and how many come before each. */
+  readonly turns = new Map<string, number>();
   #isTooLong = false;
   #running: number[] = [];
   /** The keys that every instance gets, and with them those that a constructor may add by itself. */
@@ -186,6 +188,7 @@ export class Instance {
   #add({ isConstructor }: Frame, key: unknown, odds: Odds) {
     if (!isName(key)) return this.#reshaped(odds);
     const isSure = isCertain(odds) && (isConstructor || !odds.keys().some(stage => stage.isOpen));
+    this.turns.getOrInsert(key, this.turns.size);
     if (isSure) this.#certain.add(key);
     if (isSure || isConstructor) this.#possible.add(key);
     return changed(odds, stage => stage.with(key));

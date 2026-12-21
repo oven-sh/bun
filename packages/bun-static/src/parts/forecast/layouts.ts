@@ -37,7 +37,7 @@ export function forgetLayouts() {
 }
 
 const codeOf = (id: number) => codes.getOrInsertComputed(id, functionOf);
-function instanceOf(id: number) {
+export function instanceOf(id: number) {
   return instances.getOrInsertComputed(id, () => {
     const instance = new Instance(id, codeOf);
     steps += instance.steps;

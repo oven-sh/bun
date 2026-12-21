@@ -4,14 +4,13 @@
  * compiler runs, and the "checkout" is a few files with the shape of WebKit's.
  */
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { cxx } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
-import { resolveToolchain } from "../../scripts/build/configure.ts";
 import { allDeps } from "../../scripts/build/deps/index.ts";
 import { lsqpack } from "../../scripts/build/deps/lsqpack.ts";
 import {
@@ -41,6 +40,7 @@ import {
   type ResolvedDep,
 } from "../../scripts/build/source.ts";
 import { generateUnifiedSources } from "../../scripts/build/unified.ts";
+import { parseArgs, prefetchItems, type PrefetchItem } from "../../scripts/prefetch-deps.ts";
 
 /** A fully-populated fake toolchain; resolveConfig never spawns any of these. */
 function mockToolchain(): Toolchain {
@@ -1130,24 +1130,34 @@ describe("Provides.files", () => {
 
 describe("scripts/prefetch-deps.ts", () => {
   const repo = join(import.meta.dirname, "..", "..");
-  const script = join(repo, "scripts", "prefetch-deps.ts");
   const usage = "Usage: bun scripts/prefetch-deps.ts <prefetchDir> [--webkit=prebuilt|local]\n";
-  // A debug build takes seconds to load the build scripts.
-  const runtime = (isDebug && Bun.which("bun")) || bunExe();
-  // The script resolves the host's compilers before it lists a download.
-  const hostHasToolchain = (() => {
-    try {
-      resolveToolchain();
-      return true;
-    } catch {
-      return false;
-    }
-  })();
-  const isWebKit = (url: string) => /webkit/i.test(url);
+
+  test("--webkit=local downloads what the default does, less WebKit, which the build reads from the checkout", () => {
+    const list = (webkit: "prebuilt" | "local") =>
+      prefetchItems(
+        { os: "linux", arch: "x64", linuxSysroot: "/fake/linux-sysroot", buildType: "Release", ci: true, webkit },
+        mockToolchain(),
+      ).items;
+    const isWebKit = (item: PrefetchItem) => /webkit/i.test(item.url);
+
+    const prebuilt = list("prebuilt");
+    const others = prebuilt.filter(item => !isWebKit(item));
+    expect(prebuilt.length).toBeGreaterThan(others.length);
+    expect(others.length).toBeGreaterThan(5);
+    expect(list("local")).toEqual(others);
+  });
+
+  test("the flag is the build's, after the directory", () => {
+    expect([["cache"], ["cache", "--webkit=prebuilt"], ["cache", "--webkit=local"]].map(parseArgs)).toEqual([
+      { dest: "cache", webkit: "prebuilt" },
+      { dest: "cache", webkit: "prebuilt" },
+      { dest: "cache", webkit: "local" },
+    ]);
+  });
 
   /**
-   * Runs the script with a `fetch` that writes down each URL and answers 404: to the script, a variant that was never
-   * published. `args` is given the directory to fill, which does not exist.
+   * Runs the script with a `fetch` that writes down each URL. `args` is given the directory to fill, which does not
+   * exist.
    */
   async function prefetch(args: (prefetchDir: string) => string[]) {
     using dir = tempDir("prefetch-deps", {
@@ -1159,42 +1169,27 @@ describe("scripts/prefetch-deps.ts", () => {
         };
       `,
       "urls.txt": "",
-      // What a CI image has baked is not read in place of a download.
-      "baked/by-url/.keep": "",
     });
     const at = (name: string) => join(String(dir), name);
     await using proc = Bun.spawn({
-      cmd: [runtime, "--preload", at("no-network.ts"), script, ...args(at("cache"))],
-      env: { ...bunEnv, PREFETCH_TEST_URLS: at("urls.txt"), BUN_BUILD_PREFETCH_DIR: at("baked") },
+      cmd: [
+        bunExe(),
+        "--preload",
+        at("no-network.ts"),
+        join(repo, "scripts", "prefetch-deps.ts"),
+        ...args(at("cache")),
+      ],
+      env: { ...bunEnv, PREFETCH_TEST_URLS: at("urls.txt") },
       cwd: repo,
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    const urls = readFileSync(at("urls.txt"), "utf8").split("\n").filter(Boolean).sort();
+    const urls = readFileSync(at("urls.txt"), "utf8").split("\n").filter(Boolean);
     return { urls, stdout, stderr, exitCode, madeDirectory: existsSync(at("cache")) };
   }
 
-  test
-    .skipIf(!hostHasToolchain)
-    .concurrent(
-      "--webkit=local downloads what the default does, less WebKit, which the build reads from the checkout",
-      async () => {
-        const [byDefault, prebuilt, local] = await Promise.all([
-          prefetch(dir => [dir]),
-          prefetch(dir => [dir, "--webkit=prebuilt"]),
-          prefetch(dir => [dir, "--webkit=local"]),
-        ]);
-        const others = byDefault.urls.filter(url => !isWebKit(url));
-
-        expect(byDefault.urls.length).toBeGreaterThan(others.length);
-        expect(others.length).toBeGreaterThan(5);
-        expect(byDefault.exitCode).toBe(0);
-        expect({ urls: prebuilt.urls, exitCode: prebuilt.exitCode }).toEqual({ urls: byDefault.urls, exitCode: 0 });
-        expect({ urls: local.urls, exitCode: local.exitCode }).toEqual({ urls: others, exitCode: 0 });
-      },
-    );
-
+  // Each of these is refused before the script looks for a compiler.
   test.concurrent.each([
     ["no directory", () => [], ""],
     [
@@ -1217,9 +1212,9 @@ describe("scripts/prefetch-deps.ts", () => {
   ] as [string, (dir: string) => string[], string][])(
     "%s is an error that says what is wrong, and nothing is downloaded",
     async (_, args, problem) => {
-      const { urls, stderr, exitCode, madeDirectory } = await prefetch(args);
-      expect({ urls, stderr, exitCode, madeDirectory }).toEqual({
+      expect(await prefetch(args)).toEqual({
         urls: [],
+        stdout: "",
         stderr: problem + usage,
         exitCode: 1,
         madeDirectory: false,

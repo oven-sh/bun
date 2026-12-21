@@ -658,7 +658,7 @@ fn resolve_file_loaded_another_way<'r>(
     let path = match resolve_specifier(context, key, specifier, kind) {
         CodeResolution::External {
             specifier: path,
-            kind: ExternalKind::HostValue,
+            kind: ExternalKind::UncompiledCode,
         } if context.host.leaves_to_run_time(path) => path,
         _ => return resolution,
     };

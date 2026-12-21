@@ -723,6 +723,10 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             CodeResolution::External {
                 specifier,
                 kind: ExternalKind::UncompiledCode,
+            } if self.resolver.code_host().leaves_to_run_time(specifier) => return Ok(()),
+            CodeResolution::External {
+                specifier,
+                kind: ExternalKind::UncompiledCode,
             } => match self.find_module_of_data_url(specifier) {
                 Some(file) => ComputedCandidate::File(file),
                 None => return Err(ComputedUnknown::ExternalCandidate),

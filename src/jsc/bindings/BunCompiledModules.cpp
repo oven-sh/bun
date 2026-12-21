@@ -2569,7 +2569,7 @@ bool isFileInExecutable(const String& path)
 
 JSValue errorIfHostObjectOutsideImageIsRefused(JSGlobalObject* globalObject, ErrorCode code, const String& path)
 {
-    if (!hasCompiledModules() || !AOT::rejectsUncompiledHostObjects(globalObject))
+    if (!hasCompiledModules() || (isBunTest && runsCompiledModules()) || !AOT::rejectsUncompiledHostObjects(globalObject))
         return {};
     return createNotInExecutableError(globalObject, code, path, NotInExecutable::HostObject);
 }

@@ -421,7 +421,7 @@ impl<'a> FileFinder<'a> {
             CodeResolution::External {
                 specifier: path,
                 kind: ExternalKind::UncompiledCode,
-            } => Some(path.to_vec()),
+            } if !self.host.leaves_to_run_time(path) => Some(path.to_vec()),
             _ => None,
         }
     }

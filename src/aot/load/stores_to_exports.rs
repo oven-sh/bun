@@ -153,8 +153,8 @@ fn find_own_variables(hir: &File<'_>, bound: &Bound<'_>) -> Vec<u32> {
     let idents = exprs.filter(|&it| matches!(hir[it].kind, ExprKind::Ident(_)));
     let own = idents.filter(|&it| match bound.binding(it) {
         Binding::Symbol(symbol) => bound.binding_kind(symbol) != BindingKind::Import,
-        Binding::Free => false,
-        Binding::Arguments(_) | Binding::CommonJs(_) => true,
+        Binding::CommonJs(CommonJsVariable::Exports | CommonJsVariable::Module) => true,
+        Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
     });
     let mut found: Vec<u32> = own.map(|it| hir[it].pos).collect();
     found.sort_by_u32(|&at| at);
@@ -171,10 +171,14 @@ fn is_free_of_checks(
     let mut stored = access;
     let mut statement = loop {
         match bound.parent_of_expr(stored) {
-            Parent::Expr(parent)
-                if matches!(hir[parent].kind, ExprKind::Assign { target, value, .. }
-                    if target == stored || value == stored && stored != access) =>
-            {
+            Parent::Expr(parent) => {
+                match hir[parent].kind {
+                    ExprKind::Assign { target, .. } if target == stored || stored != access => {}
+                    ExprKind::Binary {
+                        op: BinOp::Comma, ..
+                    } if stored != access => {}
+                    _ => return false,
+                }
                 stored = parent;
             }
             Parent::Stmt(statement) if matches!(hir[statement].kind, StmtKind::Expr(_)) => {
@@ -188,7 +192,7 @@ fn is_free_of_checks(
             Parent::File => return true,
             Parent::Stmt(parent) => {
                 match hir[parent].kind {
-                    StmtKind::Block(_) => {}
+                    StmtKind::Block(_) | StmtKind::Try { .. } => {}
                     StmtKind::If { test, .. }
                         if !has_any_in(own_variables, hir[parent].start..hir[test].end) => {}
                     _ => return false,
@@ -450,6 +454,14 @@ mod tests {
             (
                 "const is = () => typeof exports === 'object'; if (!imported) { if (is()) exports.b = 1; }",
                 "",
+            ),
+            (
+                "const is = () => typeof exports === 'object'; exports.b = 1, exports.c = 2; a = (0, exports.d);",
+                "%exports:b as b, %exports:c as c",
+            ),
+            (
+                "const is = () => typeof exports === 'object'; try { if (typeof require === 'function') exports.b = 1; } catch {}",
+                "%exports:b as b",
             ),
             (
                 "const size = () => typeof module.exports; exports.b = 1;",

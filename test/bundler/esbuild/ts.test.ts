@@ -2816,7 +2816,7 @@ describe("bundler", () => {
       "/types.ts": /* ts */ `
         export interface T { value: number }
         export const value = 1;
-        Object.assign(exports, { extra: 2 });
+        if (typeof exports !== "undefined") Object.assign(exports, { extra: 2 });
       `,
     },
     run: { stdout: "1" },

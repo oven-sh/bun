@@ -332,14 +332,9 @@ impl SpawnOptions<'_> {
         if outputs.is_empty() || !self.can_start(program) {
             return;
         }
-        for (path, found) in outputs {
-            let flags = bun_sys::O::WRONLY | bun_sys::O::NONBLOCK | bun_sys::O::NOCTTY;
-            if let Ok(file) = File::open(&path, flags | bun_sys::O::CLOEXEC, 0)
-                && let Ok(opened) = file.stat().map(|stat| PosixStat::init(&stat))
-                && (opened.dev, opened.ino) == (found.dev, found.ino)
-            {
-                let _ = bun_sys::ftruncate(file.fd(), 0);
-            }
+        for (path, _) in outputs {
+            // Not by opening it, see `can_open`.
+            let _ = bun_sys::truncate(&path, 0);
         }
     }
 
@@ -441,6 +436,8 @@ impl SpawnOptions<'_> {
                 let err = bun_sys::Error::from_code(bun_sys::E::EISDIR, bun_sys::Tag::read);
                 Err(err.with_path(path.as_bytes()))
             }
+            // Not by opening it, see `can_open`.
+            bun_sys::FileKind::File if bun_sys::access(&path, libc::R_OK).is_ok() => Ok(()),
             bun_sys::FileKind::File => {
                 File::open(&path, bun_sys::O::RDONLY | bun_sys::O::CLOEXEC, 0)
                     .map(drop)

@@ -8,7 +8,29 @@ struct YarrEntry { u32 serial; JSC::Yarr::BytecodePattern* forms[2]; };
 LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
 static u32 yarr_room = 1024, yarr_misses;
 
-static WTF::BumpPointerAllocator* yarr_allocator;
+// A class such as \p{L} takes kilobytes, and many patterns have the same ones. Yarr only reads these, so they can share a list.
+using WideRanges = WTF::Vector<JSC::Yarr::CharacterRange>;
+struct SharedRanges { WideRanges ranges; u32 users = 0; };
+static struct YarrAllocator { WTF::BumpPointerAllocator frames; SharedRanges shared[64]; }* yarr_allocator;
+static WideRanges* long_ranges_of(JSC::Yarr::BytecodePattern* form) {
+  return form && form->m_flatProgram && form->m_flatProgram->wideRanges.size() >= 64 ? &form->m_flatProgram->wideRanges : nullptr;
+}
+static JSC::Yarr::BytecodePattern* share_ranges(JSC::Yarr::BytecodePattern* form) {
+  WideRanges* own = long_ranges_of(form);
+  if (!own) return form;
+  auto& all = yarr_allocator->shared;
+  SharedRanges* s = std::ranges::find_if(all, [&](SharedRanges& s) { return s.ranges.size() == own->size() && !memcmp(s.ranges.begin(), own->begin(), own->sizeInBytes()); });
+  if (s == std::end(all) && (s = std::ranges::find(all, 0u, &SharedRanges::users)) == std::end(all)) return form;
+  if (!s->users++) s->ranges = WTF::move(*own);
+  // It does not own that buffer, so only "delete_form" may destroy it.
+  return own->clear(), memcpy((void*)own, &s->ranges, sizeof *own), form;
+}
+static void delete_form(JSC::Yarr::BytecodePattern* form) {
+  if (WideRanges* own = long_ranges_of(form))
+    for (SharedRanges& s : yarr_allocator->shared)
+      if (s.users && s.ranges.begin() == own->begin() && (std::construct_at(own), !--s.users)) s.ranges.clear();
+  delete form;
+}
 // They are compiled again when they are next used.
 static void forget_yarr(void) { memset(yarr_entries, 0, yarr_room * sizeof *yarr_entries), yarr_allocator = nullptr; }
 
@@ -38,13 +60,13 @@ static B has_only_plain_classes(StringView source) {
 static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky) {
   using namespace JSC::Yarr;
   static u32 serials;
-  if (!yarr_allocator) yarr_allocator = new BumpPointerAllocator;
+  if (!yarr_allocator) yarr_allocator = new YarrAllocator;
   YarrEntry* entry = yarr_entries + (p->serial & (yarr_room - 1));
   if (!p->serial || entry->serial != p->serial) {
     // More patterns are in use than there is room for.
     if (p->serial && ++yarr_misses > yarr_room && yarr_room < std::size(yarr_entries)) yarr_room *= 2, yarr_misses = 0;
     entry = yarr_entries + ((p->serial = ++serials) & (yarr_room - 1));
-    for (auto* form : std::exchange(*entry, { p->serial, {} }).forms) delete form;
+    for (auto* form : std::exchange(*entry, { p->serial, {} }).forms) delete_form(form);
   }
   if (entry->forms[sticky]) return entry->forms[sticky];
   auto flags = OptionSet<Flags>::fromRaw(p->flags);
@@ -56,7 +78,7 @@ static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky) {
   YarrPattern pattern(source, flags, error, ExecutionMode::IncludeSubpatterns, PatternAnalysis::Performed);
   if (hasError(error) || pattern.offsetsSize() > RE_REGISTERS) return 0;
   p->groups = pattern.m_numSubpatterns + 1;
-  return entry->forms[sticky] = byteCompile(pattern, yarr_allocator, error, nullptr, source).release();
+  return entry->forms[sticky] = share_ranges(byteCompile(pattern, &yarr_allocator->frames, error, nullptr, source).release());
 }
 // A longer source is looked up by its length, and may stay a rope. link.ts and open/utilities.js have the same number.
 constexpr u64 LONG_SOURCE = 8192;
@@ -225,7 +247,7 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i6
     takes_over |= is_thorough && !sticky && (start > from + 64 || flat->skipsStartsBehindFailedRuns);
   });
   i64 at = start > length ? -1 : !takes_over ? RE_GO_ON : yarr_run(p, (P)&text, from, sticky);
-  if (p->serial) for (auto* form : std::exchange(yarr_entries[p->serial & (yarr_room - 1)], {}).forms) delete form;
+  if (p->serial) for (auto* form : std::exchange(yarr_entries[p->serial & (yarr_room - 1)], {}).forms) delete_form(form);
   return fastFree(p), at;
 }
 // Why a pattern is invalid.

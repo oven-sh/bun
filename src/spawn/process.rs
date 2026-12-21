@@ -1370,6 +1370,7 @@ mod spawn_process_body {
             }
         };
         options.empty_output_files();
+        let mut stdout_file = None;
         let mut descriptors = Vec::with_capacity(fd_count);
         let mut pipes = Vec::with_capacity(fd_count);
         let mut has_inherited_fd = false;
@@ -1454,8 +1455,18 @@ mod spawn_process_body {
                         1 | 2 => O::WRONLY,
                         _ => O::RDWR,
                     };
-                    let path = bun_core::ZBox::from_bytes(path);
-                    duplicate_fd(bun_sys::File::open(&path, access | O::CREAT, 0o644)?.fd())?
+                    let file = match stdout_file.take() {
+                        Some(file) if index == 2 && options.shares_output_file() => file,
+                        _ => {
+                            let path = bun_core::ZBox::from_bytes(path);
+                            bun_sys::File::open(&path, access | O::CREAT, 0o644)?
+                        }
+                    };
+                    let descriptor = duplicate_fd(file.fd())?;
+                    if index == 1 {
+                        stdout_file = Some(file);
+                    }
+                    descriptor
                 }
             };
             descriptors.push(descriptor);

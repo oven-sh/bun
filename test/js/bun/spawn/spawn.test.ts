@@ -3146,6 +3146,17 @@ describe("Bun.file(path) as stdout or stderr", () => {
     expect(readFileSync(path("spawnSync.txt"), "utf8")).toBe("new");
   });
 
+  it.concurrent("keeps both outputs if they go into the same file", async () => {
+    using dir = tempDir("spawn-one-file-for-both", {});
+    const path = (name: string) => join(String(dir), name);
+    const code = `const { writeSync } = require("fs"); for (const text of ["a ", "bc "]) { writeSync(1, "out " + text); writeSync(2, "err " + text); }`;
+    const options = (name: string) => ({ env: bunEnv, stdout: Bun.file(path(name)), stderr: Bun.file(path(name)) });
+    await spawn([bunExe(), "-e", code], options("spawn.txt")).exited;
+    expect(readFileSync(path("spawn.txt"), "utf8")).toBe("out a err a out bc err bc ");
+    spawnSync([bunExe(), "-e", code], options("spawnSync.txt"));
+    expect(readFileSync(path("spawnSync.txt"), "utf8")).toBe("out a err a out bc err bc ");
+  });
+
   it.concurrent("resolves a relative path as the child does", async () => {
     using dir = tempDir("spawn-empties-a-relative-file", { "sub/out.txt": old });
     const cwd = join(String(dir), "sub");

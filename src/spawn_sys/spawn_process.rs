@@ -340,6 +340,11 @@ impl SpawnOptions<'_> {
         }
     }
 
+    /// Whether stdout and stderr are the same path. They are opened once then, so that neither writes over the other.
+    pub fn shares_output_file(&self) -> bool {
+        matches!((&self.stdout, &self.stderr), (Stdio::Path(stdout), Stdio::Path(stderr)) if stdout == stderr)
+    }
+
     /// The device and inode of each file that the child reads, or that a descriptor of this process is open for.
     fn files_in_use(&self) -> Vec<(u64, u64)> {
         let stat_fd = |fd| Some(PosixStat::init(&bun_sys::fstat(fd).ok()?));
@@ -793,6 +798,9 @@ pub fn spawn_process_posix(
             }
             Stdio::Ipc | Stdio::Ignore => {
                 actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT, 0o664);
+            }
+            Stdio::Path(_) if i == 2 && options.shares_output_file() => {
+                actions.dup2(Fd::stdout(), Fd::stderr());
             }
             Stdio::Path(path) => {
                 actions.open(fileno, path, flag | bun_sys::O::CREAT, 0o664)?;

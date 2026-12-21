@@ -576,7 +576,10 @@ If an environment variable is not set, `import.meta.env.FOO` is `undefined`, and
 `ReferenceError: process is not defined` in the browser.
 
 A `define` for `import.meta.env` wins over `env`. A `define` for `process.env.FOO` also keeps the variable out of
-`import.meta.env.FOO`, and one for all of `process.env` keeps every variable out of `import.meta.env`.
+`import.meta.env.FOO`.
+
+Under a `define` for all of `process.env`, such as `"process.env" = "{}"`, the variables that `env` names still replace
+`process.env.FOO`, and `import.meta.env.FOO` is `undefined`.
 
 </Note>
 

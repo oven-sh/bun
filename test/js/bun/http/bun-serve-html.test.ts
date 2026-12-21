@@ -2871,6 +2871,12 @@ describe("import.meta.env in a page", () => {
         expect(await textOfPage(development, "BUN_PUBLIC_*", { [key]: value }, app)).not.toContain(hidden);
       });
 
+      test.concurrent("env still replaces process.env.X under a define for process.env", async () => {
+        const app = `console.log("read", process.env.BUN_PUBLIC_NAMED, import.meta.env.BUN_PUBLIC_NAMED);`;
+        const text = await textOfPage(development, "BUN_PUBLIC_*", { "process.env": "{}" }, app);
+        expect(text).toMatch(/"read", ?"named value", ?[^"]/);
+      });
+
       test.concurrent("a variable with a dot in its name", async () => {
         const app = `console.log(import.meta.env.BUN_PUBLIC_HIDDEN.WITH_DOT, process.env.BUN_PUBLIC_HIDDEN.WITH_DOT);`;
         const keys = ["process.env.BUN_PUBLIC_HIDDEN.WITH_DOT", 'process.env["BUN_PUBLIC_HIDDEN.WITH_DOT"]'];

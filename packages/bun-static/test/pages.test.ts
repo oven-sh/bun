@@ -203,3 +203,28 @@ main(process.argv[2] ? 400 : 30);`,
     expect(Math.max(...sizes)).toBeWithin(400 * 128, 400 * 256);
   });
 });
+
+test.concurrent.skipIf(!hasTier)("without a profile, a lazy module is apart from what each start needs", async () => {
+  // Each is long enough for a part of its own.
+  const numbers = [0, 1, 2, 3];
+  using cwd = tempDir("bun-static-pages", {
+    ...Object.fromEntries(
+      numbers.map(n => [
+        `lazy${n}.cjs`,
+        `console.log("lazy", "${Buffer.alloc(200_000, `${n}`)}".indexOf(process.argv[2]));`,
+      ]),
+    ),
+    "main.cjs": `const all = [${numbers.map(n => `() => require("./lazy${n}.cjs")`)}];
+for (const load of all.slice(0, process.argv.length)) load();`,
+  });
+  const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", "--without", "inference"];
+  expect(await run(cwd, ...command, "--keep", "kept")).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, "./main", "bcd")).toEqual({ ...(await run(cwd, bunExe(), "main.cjs", "bcd")), exitCode: 0 });
+  const [map, source] = await Promise.all(
+    ["perf.map", "program.js"].map(name => Bun.file(join(cwd, "kept", name)).text()),
+  );
+
+  const texts = Array.from(map.matchAll(/@(\d+)$/gm), ([, from]) => source.substr(+from, 100));
+  const bodies = texts.flatMap((text, n) => (/^function\(\)[^]*"lazy"/.test(text) ? n : []));
+  expect(bodies.map(n => n - bodies[0])).toEqual(numbers);
+});

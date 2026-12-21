@@ -7,6 +7,7 @@
 import { lastUpTo } from "../origins";
 import type { Block, Flow } from "./flow";
 import { idOf, Link } from "./lower";
+import { MAIN } from "./outline";
 import { heatOf as predictedHeatOf } from "./predict";
 
 /** What a block gets: calls that have leads, plain calls, the fast paths that are short, or all of them. */
@@ -260,5 +261,6 @@ export function heatOf(flow: Flow) {
   });
   const runsOnce = lowering.runsOnce(lowering.fn);
   const isHot = grades.some(grade => grade >= GRADE.hot) && (!runsOnce || scripts.has(id));
-  return { grades, isHot, turn: runsOnce ? 1 : REACHES[predictedOf(id).reach][1] };
+  // Each start runs the top level of every part, but perhaps few of the modules that are wrapped in it.
+  return { grades, isHot, turn: id % 4 === MAIN ? 0 : runsOnce ? 1 : REACHES[predictedOf(id).reach][1] };
 }

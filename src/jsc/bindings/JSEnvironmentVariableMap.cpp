@@ -1055,6 +1055,45 @@ extern "C" void Bun__SharedEnvStore__join(SharedEnvStore* store, JSGlobalObject*
 
 extern "C" JSObject* Bun__ProcessEnv__ifCreated(JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject)->m_processEnvObject.get(); }
 
+// `process.env[name] = value` on the object that this global has for it, or `delete process.env[name]` for a dead `value`. With `onlyIf`, only while the
+// variable has that value. `previous` gets what the variable was, dead if the object did not have it. False: there is no object yet, or nothing was stored.
+// The object's own methods store, so each kind of it keeps what it holds beside its properties. On Windows those are the traps of windowsEnv().
+extern "C" bool Bun__ProcessEnv__exchange(JSGlobalObject* lexicalGlobalObject, const BunString* name, const BunString* onlyIf, const BunString* value, BunString* previous)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    JSObject* env = globalObject->m_processEnvObject.get();
+    if (!env)
+        return false;
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+
+    auto propertyName = Identifier::fromString(vm, name->toWTFString());
+    String current;
+    PropertySlot slot(env, PropertySlot::InternalMethodType::GetOwnProperty);
+    bool hasProperty = env->methodTable()->getOwnPropertySlot(env, globalObject, propertyName, slot);
+    if (!scope.exception() && hasProperty) {
+        JSValue currentValue = slot.getValue(globalObject, propertyName);
+        if (!scope.exception() && currentValue.isString())
+            current = asString(currentValue)->value(globalObject);
+    }
+    if (scope.exception() || (onlyIf && current != onlyIf->toWTFString())) {
+        (void)scope.tryClearException();
+        return false;
+    }
+    if (previous)
+        *previous = current.isNull() ? BunString { .tag = BunStringTag::Dead } : Bun::toStringRef(current).leak();
+
+    if (value->tag == BunStringTag::Dead) {
+        JSCell::deleteProperty(env, globalObject, propertyName);
+    } else {
+        PutPropertySlot putSlot(env, false);
+        env->methodTable()->put(env, globalObject, propertyName, jsString(vm, value->toWTFString()), putSlot);
+    }
+    bool isStored = !scope.exception();
+    (void)scope.tryClearException();
+    return isStored;
+}
+
 extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject, FfiSlice<std::array<StringImpl*, 2>> variables)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);

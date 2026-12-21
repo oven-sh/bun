@@ -12,7 +12,7 @@ const beforeTheTestTimesOut = isASAN && isCI ? 60_000 : 4000;
 async function runTests(
   files: Record<string, string>,
   args: string[] = [],
-  env: Record<string, string> = {},
+  env: Record<string, string | undefined> = {},
   killedAfterMs?: number,
 ) {
   using dir = tempDir("vitest-flavor", files);
@@ -5579,4 +5579,177 @@ test.concurrent("node:module doesn't report vitest or @jest/globals as builtin m
     "fs true true true true",
   ]);
   expect(exitCode).toBe(0);
+});
+
+// Vitest sets VITEST=true in every worker, and code under test reads it to know that a test runs it.
+describe.concurrent("process.env.VITEST", () => {
+  // What the file sees, and what a module that it imports saw while it loaded.
+  const show = (name: string) =>
+    `console.log(${JSON.stringify(name)}, [process.env.VITEST, import.meta.env.VITEST, Bun.env.VITEST, "VITEST" in process.env, Object.keys(process.env).includes("VITEST")].map(String).join(" "));`;
+  const showChild = (name: string) =>
+    `console.log(${JSON.stringify(name + " child")}, Bun.spawnSync({ cmd: [process.execPath, "-e", "console.log(process.env.VITEST)"] }).stdout.toString().trim());`;
+  const isSet = "true true true true true";
+  const isNotSet = "undefined undefined undefined false false";
+  const files = {
+    "a.test.js": `import { test } from "bun:test"; ${show("a")} test("a", () => { ${show("a test")} });`,
+    "b.test.js": `import { test } from "vitest"; import "./b-guard.js"; ${show("b")} ${showChild("b")} test("b", () => { ${show("b test")} });`,
+    "b-guard.js": `if (process.env.VITEST !== "true") throw new Error("real work is disabled in tests"); ${show("b guard")}`,
+    "c.test.js": `import { test } from "@jest/globals"; ${show("c")} ${showChild("c")} test("c", () => { ${show("c test")} });`,
+    "d.test.js": `import { test } from "vitest"; ${show("d")} test("d", () => { ${show("d test")} });`,
+    "e.test.js": `${show("e")} test("e", () => { ${show("e test")} });`,
+  };
+
+  // --parallel prints what a file wrote with its results, when the file is done.
+  const shown = ({ stdout, stderr }: { stdout: string; stderr: string }) =>
+    (stdout + stderr)
+      .split("\n")
+      .filter(line => /^(preload|[a-e]) /.test(line))
+      .sort();
+
+  test.each([[[]], [["--isolate"]], [["--isolate=modules"]], [["--parallel=2"]]])(
+    `is "true" while a file that imports "vitest" runs, and not set for the other files: %j`,
+    async flags => {
+      const result = await runTests(files, flags, { VITEST: undefined });
+      const expected = [
+        `a ${isNotSet}`,
+        `a test ${isNotSet}`,
+        `b ${isSet}`,
+        "b child true",
+        `b guard ${isSet}`,
+        `b test ${isSet}`,
+        `c ${isNotSet}`,
+        "c child undefined",
+        `c test ${isNotSet}`,
+        `d ${isSet}`,
+        `d test ${isSet}`,
+        `e ${isNotSet}`,
+        `e test ${isNotSet}`,
+      ];
+      expect(shown(result)).toEqual(expected.sort());
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  test("is set again for each run of --rerun-each", async () => {
+    const { log, exitCode } = await runTests(
+      {
+        "a.test.js": `import { test } from "vitest"; test("a", () => { console.log("a", process.env.VITEST); });`,
+        "b.test.js": `import { test } from "bun:test"; test("b", () => { console.log("b", process.env.VITEST); });`,
+      },
+      ["--rerun-each=2"],
+      { VITEST: undefined },
+    );
+    expect(log).toEqual(["a true", "a true", "b undefined", "b undefined"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([[[]], [["--isolate"]], [["--parallel=2"]]])(
+    `is "true" from the start with globals = "vitest": %j`,
+    async flags => {
+      const result = await runTests(
+        {
+          "bunfig.toml": `[test]\nglobals = "vitest"\npreload = ["./preload.js"]`,
+          "preload.js": show("preload"),
+          "a.test.js": `import { test } from "bun:test"; ${show("a")} ${showChild("a")} test("a", () => { ${show("a test")} });`,
+          "b.test.js": `${show("b")} test("b", () => { ${show("b test")} });`,
+        },
+        flags,
+        // As Vitest does, and as `bun test` does for VITEST_POOL_ID: the runner's value replaces an inherited one.
+        { VITEST: "false" },
+      );
+      // With --isolate and in each worker of --parallel, the preload runs for every file.
+      expect([...new Set(shown(result))]).toEqual(
+        [`a ${isSet}`, "a child true", `a test ${isSet}`, `b ${isSet}`, `b test ${isSet}`, `preload ${isSet}`].sort(),
+      );
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  const given = "false false false true true";
+  test.each([
+    ["the environment", [], {}, { VITEST: "false" }],
+    ["the environment, --isolate", ["--isolate"], {}, { VITEST: "false" }],
+    ["the environment, --isolate=modules", ["--isolate=modules"], {}, { VITEST: "false" }],
+    [".env.test", [], { ".env.test": "VITEST=false" }, { VITEST: undefined }],
+  ] as const)("a value from %s is back after the file", async (_, flags, more, env) => {
+    const { log, exitCode } = await runTests({ ...files, ...more }, [...flags], env);
+    expect(log).toEqual([
+      `a ${given}`,
+      `a test ${given}`,
+      `b guard ${isSet}`,
+      `b ${isSet}`,
+      "b child true",
+      `b test ${isSet}`,
+      `c ${given}`,
+      "c child false",
+      `c test ${given}`,
+      `d ${isSet}`,
+      `d test ${isSet}`,
+      `e ${given}`,
+      `e test ${given}`,
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([[[]], [["--isolate"]], [["--isolate=modules"]]])(
+    "a value that a preload assigned is back after the file: %j",
+    async flags => {
+      const { log, exitCode } = await runTests(
+        {
+          "preload.js": `process.env.VITEST = "1";`,
+          "a.test.js": `import { test } from "vitest"; test("a", () => { console.log("a", process.env.VITEST); });`,
+          "b.test.js": `import { test } from "bun:test"; test("b", () => { console.log("b", process.env.VITEST); });`,
+          "c.test.js": `import { test } from "vitest"; test("c", () => { console.log("c", process.env.VITEST); });`,
+          "d.test.js": `import { test } from "bun:test"; test("d", () => { console.log("d", process.env.VITEST); });`,
+        },
+        ["--preload", "./preload.js", ...flags],
+        { VITEST: undefined },
+      );
+      expect(log).toEqual(["a true", "b 1", "c true", "d 1"]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test.each([[[]], [["--isolate"]]])(
+    `a preload that imports "vitest" has it, the file after it does not: %j`,
+    async flags => {
+      const { log, exitCode } = await runTests(
+        {
+          "preload.js": `import { beforeAll } from "vitest"; ${show("preload")}`,
+          "a.test.js": `import { test } from "bun:test"; test("a", () => { ${show("a")} });`,
+          "b.test.js": `import { test } from "vitest"; test("b", () => { ${show("b")} });`,
+        },
+        ["--preload", "./preload.js", ...flags],
+        { VITEST: undefined },
+      );
+      const preload = flags.length ? [`preload ${isSet}`] : [];
+      expect(log).toEqual([`preload ${isSet}`, `a ${isNotSet}`, ...preload, `b ${isSet}`]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test("a value that a test stored stays, and vi.unstubAllEnvs() brings the runner's back", async () => {
+    const { log, exitCode } = await runTests(
+      {
+        "a.test.js": `
+          import { test, vi } from "vitest";
+          test("a", () => {
+            vi.stubEnv("VITEST", "stubbed");
+            console.log("a", process.env.VITEST);
+            vi.unstubAllEnvs();
+            console.log("a", process.env.VITEST);
+          });
+        `,
+        "b.test.js": `import { test } from "bun:test"; test("b", () => { console.log("b", process.env.VITEST); });`,
+        "c.test.js": `import { test } from "vitest"; test("c", () => { console.log("c", process.env.VITEST); process.env.VITEST = "stored"; });`,
+        "d.test.js": `import { test } from "bun:test"; test("d", () => { console.log("d", process.env.VITEST); delete process.env.VITEST; });`,
+        "e.test.js": `import { test } from "vitest"; test("e", () => { console.log("e", process.env.VITEST); delete process.env.VITEST; });`,
+        "f.test.js": `import { test } from "bun:test"; test("f", () => { console.log("f", process.env.VITEST); });`,
+      },
+      [],
+      { VITEST: undefined },
+    );
+    expect(log).toEqual(["a stubbed", "a true", "b undefined", "c true", "d stored", "e true", "f undefined"]);
+    expect(exitCode).toBe(0);
+  });
 });

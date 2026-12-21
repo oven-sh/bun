@@ -522,6 +522,33 @@ In `bun test`, `"vitest"` is a built-in module, like `"bun:test"` and `"@jest/gl
 
 In a file that imports from `"vitest"`, the globals (`test`, `describe`, `beforeEach`, ...) come from `"vitest"` too. Set [`globals = "vitest"`](/test/configuration#globals) in `bunfig.toml` to do that for every file.
 
+### `process.env.VITEST`
+
+Vitest runs tests with `VITEST=true` in the environment. Application code reads it to know that a test runs it:
+
+```ts title="model.ts" icon="/icons/typescript.svg"
+if (process.env.VITEST) {
+  throw new Error("model calls are disabled in tests");
+}
+```
+
+`bun test` sets `VITEST` to `"true"` while a test file that imports from `"vitest"` loads and runs, and while a preload script that imports from `"vitest"` loads. With [`globals = "vitest"`](/test/configuration#globals), it's set for the whole run. `import.meta.env.VITEST` and child processes get it too. As in Vitest, `"true"` replaces a value that was already in the environment. When the next file doesn't import from `"vitest"`, the earlier value is back.
+
+In every other case `bun test` leaves `VITEST` alone, because libraries read it to detect Vitest. So these don't see it:
+
+- A file that imports only from `"bun:test"` or `"@jest/globals"`, or that uses the globals without `globals = "vitest"`.
+- A module that such a file or a preload script loaded first. A check at the top of a module runs once, when the module is first loaded. With `--isolate`, that's once per file.
+
+Vitest also sets `TEST=true`. `bun test` doesn't.
+
+To set it for every file, add it to [`.env.test`](/test/configuration#environment-variables) or run `VITEST=true bun test`:
+
+```ini title=".env.test" icon="settings"
+VITEST=true
+```
+
+`NODE_ENV` is `"test"` in both runners [unless you set it](/test/runtime-behavior#node_env), so a check of `process.env.NODE_ENV === "test"` works in every file.
+
 ### Types
 
 TypeScript reads the types for `"vitest"` from the `vitest` package. Once you uninstall it, use the ones in `bun-types`:

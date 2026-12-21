@@ -25,6 +25,10 @@ You can override this by setting `NODE_ENV` explicitly:
 NODE_ENV=development bun test
 ```
 
+### VITEST
+
+`bun test` sets `$VITEST` to `"true"` in test files that import from `"vitest"`, and in every file with `globals = "vitest"`. It isn't set in other files. See [`process.env.VITEST`](/test/writing-tests#process-env-vitest).
+
 ### TZ (Timezone)
 
 `bun test` uses UTC (`Etc/UTC`) as the time zone unless the `TZ` environment variable overrides it. This keeps date and time behavior consistent across machines.

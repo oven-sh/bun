@@ -572,14 +572,19 @@ fn continue_load<'a>(
     }
 
     // SAFETY: nothing up the stack borrows the options; each access ends within its statement.
-    unsafe {
-        (*transpiler).options.test_file_imports_vitest = false;
-        if (*transpiler).options.rewrite_jest_for_tests {
-            (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
-                crate::test_runner::jest::Jest::own_globals(global)
-            })
-            .map_err(|_| bun_jsc::CrateError::JSError)?;
-        }
+    if unsafe { (*transpiler).options.rewrite_jest_for_tests } {
+        let own_test_globals = removable_body_behind_value!(Test, {
+            use crate::test_runner::{jest, vitest_scope};
+            vitest_scope::set_file_imports_vitest(vm, false);
+            vitest_scope::will_load_test_file(vm);
+            jest::Jest::own_globals(global)
+        })
+        .map_err(|_| bun_jsc::CrateError::JSError)?;
+        // SAFETY: as above.
+        unsafe { (*transpiler).options.own_test_globals = own_test_globals };
+    } else {
+        // SAFETY: as above.
+        unsafe { (*transpiler).options.test_file_imports_vitest = false };
     }
 
     vm.load_after_preloads(then)
@@ -705,7 +710,14 @@ fn import_preload<'a>(
         let imports_vitest =
             crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
         // SAFETY: nothing up the stack borrows the options.
-        unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+        if unsafe { (*transpiler).options.rewrite_jest_for_tests } {
+            removable_body_behind_value!(Test, {
+                crate::test_runner::vitest_scope::set_file_imports_vitest(vm, imports_vitest)
+            });
+        } else {
+            // SAFETY: as above.
+            unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+        }
         bun_core::StringView::from_bytes(path_text)
     };
     // Report a preload that fails to resolve the same way as one that fails to load.
@@ -2185,8 +2197,12 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                             .as_slice()
                             .iter()
                             .any(|record| record.path.text == b"vitest");
-                    // SAFETY: a field write on the JS thread.
-                    unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+                    removable_body_behind_value!(Test, {
+                        crate::test_runner::vitest_scope::set_file_imports_vitest(
+                            jsc_vm,
+                            imports_vitest,
+                        )
+                    });
                 }
 
                 let source = &parse_result.source;

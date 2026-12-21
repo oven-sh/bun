@@ -2700,6 +2700,7 @@ impl TestCommand {
                 summary: Cell::default(),
                 node_test_used: Cell::new(false),
                 environment_is_left: Cell::new(false),
+                env_of_vitest: Default::default(),
             },
             repeat_count: ctx.test_options.repeat_count.max(1),
             last_printed_dot: Cell::new(false),
@@ -2786,6 +2787,7 @@ impl TestCommand {
         env_loader.map.put_default(b"NODE_ENV", b"test");
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
+        crate::test_runner::vitest_scope::did_load_env(vm);
         if run_compiled::is_requested(ctx) {
             run_compiled::hand_on_environment(&env_loader.map);
         }

@@ -149,6 +149,16 @@ void FFIPointerRoots::removeReturned()
     m_roots.removeAllMatching([this, top = topOfJavaScriptStack()](const Root& root) { return !isRunning(root.caller, top); });
 }
 
+bool FFIPointerRoots::currentThreadHasRoots()
+{
+    if (m_roots.isEmpty() || !isSameEntry())
+        return false;
+    // Removed, not skipped: a Thread without roots can come back on another stack.
+    while (!m_roots.isEmpty() && !isRunning(m_roots.last().caller, topOfJavaScriptStack()))
+        m_roots.removeLast();
+    return !m_roots.isEmpty();
+}
+
 void FFIPointerRoots::setAside(const ScopedLambda<void(JSC::JSValue)>& keep, const ScopedLambda<void()>& function)
 {
     removeReturned();

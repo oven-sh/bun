@@ -27,7 +27,7 @@ public:
     void add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr);
 
     // Threads with different stacks take turns on a VM. One that has roots sets them aside while the others run.
-    bool currentThreadHasRoots() const { return !m_roots.isEmpty() && isSameEntry(); }
+    bool currentThreadHasRoots();
     void setAside(const ScopedLambda<void(JSC::JSValue)>& keep, const ScopedLambda<void()>&);
 
 private:

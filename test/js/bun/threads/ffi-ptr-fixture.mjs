@@ -1,4 +1,5 @@
 import { ptr, read } from "bun:ffi";
+import { heapStats } from "bun:jsc";
 import assert from "node:assert/strict";
 
 const make = byte => new Uint8Array(64).fill(byte);
@@ -45,6 +46,12 @@ function whileWaiting(length, wait) {
   for (const thread of threads) thread.join();
 }
 
+// The reviver cannot be inlined. Once its frame is written over, looking for it from another stack runs off this one.
+function takeAddressAndReturn() {
+  JSON.parse("0", () => void ptr(new Int16Array(64)));
+  clobber(2000);
+}
+
 const cases = {
   // So many that frames are copied away from their stacks.
   "Threads wait"() {
@@ -69,12 +76,34 @@ const cases = {
       count(state, "waiting");
       waitUntil(state, "turn", turn);
       assert.equal(read.u8(ptr(make(turn))), turn);
+      takeAddressAndReturn();
       count(state, "turn");
     };
     const threads = Array.from({ length: 64 }, (_, i) => new Thread(run, 1 + ((i * 27) % 64)));
     waitUntil(state, "waiting", threads.length);
     count(state, "turn");
     for (const thread of threads) thread.join();
+  },
+  "Threads wait after an inner function has returned"() {
+    whileWaiting(8, state => {
+      takeAddressAndReturn();
+      waitUntil(state, "done", 1);
+    });
+  },
+  "Threads wait after the function has returned"() {
+    const state = { waiting: 0, done: 0 };
+    const run = () => {
+      takeAddressAndReturn();
+      count(state, "waiting");
+      waitUntil(state, "done", 1);
+    };
+    const threads = Array.from({ length: 64 }, () => new Thread(run));
+    waitUntil(state, "waiting", threads.length);
+    Bun.gc(true);
+    const { Int16Array: left = 0 } = heapStats().objectTypeCounts;
+    count(state, "done");
+    for (const thread of threads) thread.join();
+    assert(left < threads.length / 4, `${left} buffers are left`);
   },
 };
 

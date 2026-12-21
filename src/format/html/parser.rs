@@ -30,7 +30,10 @@ struct TreeBuilder<'a, 't, 'k> {
     /// The index where this builder's tokens end, and the token it sees there instead.
     end: usize,
     eof: Token,
-    container_stack: Vec<Id>,
+    container_stack: Vec<Container>,
+    /// How many open elements have each name, and how many blocks are open (`None`). Only kept once a closing tag or brace had nothing to
+    /// close.
+    open_names: Option<FxHashMap<Option<FullName<'a>>, u32>>,
     /// The parent of nodes that aren't in any container.
     root: Id,
     errors: Vec<SyntaxError<'a>>,
@@ -42,8 +45,16 @@ struct TreeBuilder<'a, 't, 'k> {
     case_ends: FxHashMap<usize, usize>,
 }
 
+/// An element or a block that is open.
+#[derive(Copy, Clone)]
+struct Container {
+    id: Id,
+    /// The innermost element that is open with this one, which can be this one.
+    closest_element: Option<Id>,
+}
+
 /// A name with its namespace: `:namespace:name`.
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 struct FullName<'a> {
     prefix: &'a [u8],
     name: &'a [u8],
@@ -151,7 +162,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
             }
         }
         for index in 0..self.container_stack.len() {
-            let container = self.container_stack[index];
+            let container = self.container_stack[index].id;
             if self.tree[container].kind == Kind::AngularControlFlowBlock {
                 let name = self.full_name_of(container).name;
                 self.error(
@@ -164,15 +175,70 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     }
 
     fn container(&self) -> Option<Id> {
-        self.container_stack.last().copied()
+        self.container_stack.last().map(|it| it.id)
     }
 
     fn closest_element_like_parent(&self) -> Option<Id> {
-        self.container_stack
-            .iter()
-            .rev()
-            .copied()
-            .find(|&id| self.tree[id].kind == Kind::Element)
+        self.container_stack.last()?.closest_element
+    }
+
+    /// The key of a container in `open_names`.
+    fn open_name_of(&self, id: Id) -> Option<FullName<'a>> {
+        (self.tree[id].kind == Kind::Element).then(|| self.full_name_of(id))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn count_open_names(&mut self) {
+        let mut open_names = FxHashMap::default();
+        for container in &self.container_stack {
+            *open_names
+                .entry(self.open_name_of(container.id))
+                .or_default() += 1;
+        }
+        self.open_names = Some(open_names);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_open_name(&mut self, id: Id) {
+        let name = self.open_name_of(id);
+        if let Some(open_names) = &mut self.open_names {
+            *open_names.entry(name).or_default() += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_open_names_from(&mut self, index: usize) {
+        for index in index..self.container_stack.len() {
+            let name = self.open_name_of(self.container_stack[index].id);
+            if let Some(count) = self.open_names.as_mut().and_then(|it| it.get_mut(&name)) {
+                *count -= 1;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_none_open(&self, name: Option<FullName<'a>>) -> bool {
+        let count = self.open_names.as_ref().and_then(|it| it.get(&name));
+        count.is_none_or(|&count| count == 0)
+    }
+
+    /// Closes the container at `index` and all that are in it.
+    fn close_containers_from(&mut self, index: usize) {
+        if self.open_names.is_some() {
+            self.remove_open_names_from(index);
+        }
+        self.container_stack.truncate(index);
+    }
+
+    fn close_last_container(&mut self) {
+        if self.open_names.is_some() {
+            self.remove_open_names_from(self.container_stack.len().saturating_sub(1));
+        }
+        self.container_stack.pop();
     }
 
     fn add_to_parent(&mut self, node: Node<'a>) -> Id {
@@ -302,6 +368,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
                 parts: Parts::None,
             },
             container_stack: Vec::new(),
+            open_names: None,
             root: case,
             errors: Vec::new(),
             parser: self.parser,
@@ -391,7 +458,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
             .and_then(|it| self.definition_of_node(it))
             .is_some_and(|it| it.is_void)
         {
-            self.container_stack.pop();
+            self.close_last_container();
         }
     }
 
@@ -496,10 +563,21 @@ impl<'a> TreeBuilder<'a, '_, '_> {
 
     fn push_container(&mut self, node: Node<'a>, is_closed_by_child: bool) {
         if is_closed_by_child {
-            self.container_stack.pop();
+            self.close_last_container();
         }
+        let is_element = node.kind == Kind::Element;
         let id = self.add_to_parent(node);
-        self.container_stack.push(id);
+        let closest_element = match is_element {
+            true => Some(id),
+            false => self.closest_element_like_parent(),
+        };
+        self.container_stack.push(Container {
+            id,
+            closest_element,
+        });
+        if self.open_names.is_some() {
+            self.add_open_name(id);
+        }
     }
 
     fn consume_element_end_tag(&mut self, end_tag_token: Token) {
@@ -527,9 +605,15 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         expected_kind: Kind,
         end_span: Option<Span>,
     ) -> bool {
+        if self.open_names.is_some()
+            && (expected_kind == Kind::Element) == expected_name.is_some()
+            && self.is_none_open(expected_name)
+        {
+            return false;
+        }
         let mut unexpected_close_tag_detected = false;
         for stack_index in (0..self.container_stack.len()).rev() {
-            let id = self.container_stack[stack_index];
+            let id = self.container_stack[stack_index].id;
             let kind = self.tree[id].kind;
             // A block's name has no namespace and is never compared.
             let name = self.full_name_of(id);
@@ -546,7 +630,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
                 if let Some(end_span) = end_span {
                     node.span.end = end_span.end;
                 }
-                self.container_stack.truncate(stack_index);
+                self.close_containers_from(stack_index);
                 return !unexpected_close_tag_detected;
             }
             if kind == Kind::AngularControlFlowBlock
@@ -556,6 +640,9 @@ impl<'a> TreeBuilder<'a, '_, '_> {
             {
                 unexpected_close_tag_detected = true;
             }
+        }
+        if self.open_names.is_none() {
+            self.count_open_names();
         }
         false
     }
@@ -720,6 +807,7 @@ pub(crate) fn parse<'a>(
             parts: Parts::None,
         }),
         container_stack: Vec::new(),
+        open_names: None,
         root,
         errors: Vec::new(),
         parser: options.parser,

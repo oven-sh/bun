@@ -8303,6 +8303,12 @@ try {
       ["component.html", '<a b="', "{{a}}", '"></a>'],
       ["component.html", "", "{a, plural, =0 {b}}", ""],
       ["component.html", "{a, plural, ", "=0 {b} ", "}"],
+      ["html", "<div>".repeat(count), "</b>", ""],
+      ["html", `<svg>${"<g>".repeat(count)}`, "</b>", ""],
+      ["vue", `<template>${"<div>".repeat(count)}`, "</b>", ""],
+      ["component.html", "<div>".repeat(count), "}", ""],
+      ["component.html", "@if (a) {".repeat(count), "</b>", ""],
+      ["component.html", "@if (a) {".repeat(count), "<b></b>", ""],
     ];
     const texts = shapes.map(([, before, unit, after]) => before + unit.repeat(count) + after);
     const ordinary =

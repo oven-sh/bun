@@ -558,8 +558,8 @@ impl ReadOrder {
         let mut edges: Vec<Vec<u32>> = vec![Vec::new(); files_len];
         let mut node_of_part: HashMap<u32, u32> = HashMap::default();
         while let Some((node, id)) = pending.pop() {
-            for &dependent in reads.dependents_of(id) {
-                if !reads.is_edge_of(of, id, dependent, false) {
+            for &(dependent, names) in reads.dependents_of(id) {
+                if !names.count_for(of, false) {
                     continue;
                 }
                 let file = reads.file_of_part[dependent as usize];
@@ -660,13 +660,33 @@ impl<'a> Trial<'a> {
 /// Which reads a check is about.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadsOf {
-    /// Of bindings and of run-time names, which `__reExport(exports_barrel, ...)` gives to `exports_barrel`.
     All,
-    /// `All`, but a use of a namespace object reads no run-time name, and the first part that gives a file's names gives all.
+    /// All but those of `Names::RunTimeUnlikely`.
     Likely,
-    /// The run-time names of `Likely`.
     LikelyRunTimeNames,
     Bindings,
+}
+
+/// What a dependent names of a part. `exports.x = 1` in an ES module and `__reExport(exports_barrel, ...)` give names to
+/// a namespace object at run time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    Bindings,
+    RunTime,
+    /// A use of the whole object, what a part other than the first gives to it, or a copy that no `import` reads.
+    RunTimeUnlikely,
+}
+
+impl Names {
+    /// `is_given`: the search starts here.
+    fn count_for(self, of: ReadsOf, is_given: bool) -> bool {
+        match of {
+            ReadsOf::All => true,
+            ReadsOf::LikelyRunTimeNames if is_given => self == Names::RunTime,
+            ReadsOf::Likely | ReadsOf::LikelyRunTimeNames => self != Names::RunTimeUnlikely,
+            ReadsOf::Bindings => self == Names::Bindings,
+        }
+    }
 }
 
 /// What the live parts do at load, and which parts name a binding of which.
@@ -681,11 +701,15 @@ struct LoadTimeReads {
     effects: Vec<LoadEffect>,
     /// `dependents[dependents_start[id]..dependents_start[id + 1]]`: the parts that name a binding of part `id`.
     dependents_start: Vec<u32>,
-    dependents: Vec<u32>,
-    /// The ids that stand for a `DependencyTarget::RunTimeNames`, with the first part of the file that gives such names.
-    run_time_names: FxHashMap<u32, u32>,
-    /// The parts with a `__reExport()` that gives no run-time name that an `import` names.
-    unread_export_stars: FxHashSet<u32>,
+    dependents: Vec<(u32, Names)>,
+}
+
+/// The part `export_star` gives the names `from` to the file of the names `to`.
+struct CopiedNames {
+    from: u32,
+    to: u32,
+    export_star: u32,
+    is_first: bool,
 }
 
 struct ReadsScratch {
@@ -721,14 +745,14 @@ impl LoadTimeReads {
 
         let mut effects = vec![LoadEffect::Hoisted; file_of_part.len()];
         // An id, and one of its dependents.
-        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut edges: Vec<(u32, u32, Names)> = Vec::new();
         // For a `DependencyTarget` that gets an id of its own.
         let mut id_of_target: FxHashMap<(IndexInt, DependencyTarget), u32> = FxHashMap::default();
-        let mut run_time_names = FxHashMap::default();
-        // The part of a `__reExport()`, and the id of the names that it gives.
-        let mut export_stars: Vec<(u32, u32)> = Vec::new();
+        let mut first_giver_of_names: FxHashMap<u32, u32> = FxHashMap::default();
+        // The ids of the names that an `import` reads, or a `__reExport()` whose names one reads.
+        let mut read_names: FxHashSet<u32> = FxHashSet::default();
+        let mut copies: Vec<CopiedNames> = Vec::new();
         let exports_kind = c.graph.ast.items_exports_kind();
-        let exports_refs = c.graph.ast.items_exports_ref();
         let ast_flags = c.graph.ast.items_flags();
         let mut seen = FxHashSet::default();
         let mut id_of = |other: IndexInt, target: DependencyTarget| {
@@ -760,31 +784,42 @@ impl LoadTimeReads {
                     && c.graph.parts_live[file].is_set(NAMESPACE_EXPORT_PART_INDEX as usize)
                 {
                     let mut stars = run_time_export_stars_of(c, file, part).peekable();
-                    let has_star = stars.peek().is_some();
-                    // `exports.x = 1` in an ES module gives a run-time name too.
-                    let stores = ast_flags[file].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
-                        && part_index as u32 != NAMESPACE_EXPORT_PART_INDEX
-                        && part.symbol_uses.contains(&exports_refs[file]);
-                    if has_star || stores {
-                        let names_of_this = id_of(file as IndexInt, DependencyTarget::RunTimeNames);
-                        run_time_names.entry(names_of_this).or_insert(id);
-                        edges.push((id, names_of_this));
-                        edges.push((
-                            names_of_this,
-                            first_part_id[file] + NAMESPACE_EXPORT_PART_INDEX,
-                        ));
-                        if has_star {
-                            effects[id as usize] = LoadEffect::Evaluates;
-                            export_stars.push((id, names_of_this));
-                        }
+                    let object = first_part_id[file] + NAMESPACE_EXPORT_PART_INDEX;
+                    if stars.peek().is_some() {
+                        effects[id as usize] = LoadEffect::Evaluates;
                     }
-                    for star in stars {
+                    let stores = || {
+                        ast_flags[file].contains(AstFlags::STORES_ON_OWN_NAMESPACE)
+                            && effects[id as usize] != LoadEffect::Hoisted
+                            && part.dependencies.iter().any(|it| {
+                                it.source_index.get() as usize == file
+                                    && it.target
+                                        == DependencyTarget::Part(NAMESPACE_EXPORT_PART_INDEX)
+                            })
+                    };
+                    if stars.peek().is_some() || stores() {
+                        let names = id_of(file as IndexInt, DependencyTarget::RunTimeNames);
+                        let is_first = *first_giver_of_names.entry(names).or_insert(id) == id;
+                        let kind = if is_first {
+                            Names::RunTime
+                        } else {
+                            Names::RunTimeUnlikely
+                        };
+                        edges.push((id, names, kind));
+                        edges.push((names, object, Names::RunTimeUnlikely));
                         // "__reExport(exports_this, exports_other)" copies the names that `exports_other` has by then.
-                        let other = star.source_index;
-                        if other.is_valid()
-                            && exports_kind[other.get() as usize].is_esm_with_dynamic_fallback()
-                        {
-                            edges.push((id_of(other.get(), DependencyTarget::RunTimeNames), id));
+                        for star in stars {
+                            let other = star.source_index;
+                            if other.is_valid()
+                                && exports_kind[other.get() as usize].is_esm_with_dynamic_fallback()
+                            {
+                                copies.push(CopiedNames {
+                                    from: id_of(other.get(), DependencyTarget::RunTimeNames),
+                                    to: names,
+                                    export_star: id,
+                                    is_first,
+                                });
+                            }
                         }
                     }
                 }
@@ -794,83 +829,68 @@ impl LoadTimeReads {
                     if dependency.target == DependencyTarget::RunTimeNames {
                         // With an `export *`, each part of the file has the dependencies of `__reExport()`.
                         let records = c.graph.ast.items_import_records()[file].as_slice();
-                        let imports_other =
-                            |&record: &u32| records[record as usize].source_index.get() == other;
-                        if part.import_record_indices.slice().iter().any(imports_other) {
-                            edges.push((id_of(other, dependency.target), id));
+                        let is_import = |stmt: &bun_ast::Stmt| {
+                            let record = match &stmt.data {
+                                StmtData::SImport(import) => import.import_record_index,
+                                StmtData::SExportFrom(export) => export.import_record_index,
+                                _ => return false,
+                            };
+                            records[record as usize].source_index.get() == other
+                        };
+                        if part.stmts.slice().iter().any(is_import) {
+                            let names = id_of(other, dependency.target);
+                            read_names.insert(names);
+                            edges.push((names, id, Names::RunTime));
                         }
                         continue;
                     }
                     if let DependencyTarget::Symbol(_) = dependency.target {
                         dependent = id_of(other, dependency.target);
-                        edges.push((dependent, id));
+                        edges.push((dependent, id, Names::Bindings));
                     }
                     let parts = c.graph.unseen_parts_of(dependency, &mut seen).iter();
-                    edges.extend(parts.map(|it| (first_part_id[other as usize] + it, dependent)));
+                    let first_id = first_part_id[other as usize];
+                    edges.extend(parts.map(|it| (first_id + it, dependent, Names::Bindings)));
                 }
             }
         }
         effects.resize(file_of_part.len(), LoadEffect::Hoisted);
+        let is_read = |copy: &CopiedNames, read_names: &FxHashSet<u32>| {
+            copy.is_first && read_names.contains(&copy.to)
+        };
+        while (copies.iter()).any(|copy| is_read(copy, &read_names) && read_names.insert(copy.from))
+        {
+        }
+        edges.extend(copies.iter().map(|copy| {
+            let is_likely = is_read(copy, &read_names);
+            let names = if is_likely {
+                Names::RunTime
+            } else {
+                Names::RunTimeUnlikely
+            };
+            (copy.from, copy.export_star, names)
+        }));
 
         let mut dependents_start: Vec<u32> = vec![0; file_of_part.len() + 2];
-        for &(id, _) in &edges {
+        for &(id, _, _) in &edges {
             dependents_start[id as usize + 2] += 1;
         }
         for i in 2..dependents_start.len() {
             dependents_start[i] += dependents_start[i - 1];
         }
-        let mut dependents: Vec<u32> = vec![0; edges.len()];
-        for (id, dependent) in edges {
-            dependents[dependents_start[id as usize + 1] as usize] = dependent;
+        let mut dependents = vec![(0, Names::Bindings); edges.len()];
+        for (id, dependent, names) in edges {
+            dependents[dependents_start[id as usize + 1] as usize] = (dependent, names);
             dependents_start[id as usize + 1] += 1;
         }
 
-        let mut reads = LoadTimeReads {
+        LoadTimeReads {
             first_part_id,
             first_symbol_id,
             file_of_part,
             effects,
             dependents_start,
             dependents,
-            run_time_names,
-            unread_export_stars: FxHashSet::default(),
-        };
-        // A `__reExport()` whose names only an unread one copies is unread too.
-        loop {
-            let unread: FxHashSet<u32> = export_stars.iter().map(|&(id, _)| id).collect();
-            export_stars.retain(|&(_, names)| {
-                let object = reads.namespace_part_of(names);
-                (reads.dependents_of(names).iter()).all(|it| *it == object || unread.contains(it))
-            });
-            if export_stars.len() == unread.len() {
-                reads.unread_export_stars = unread;
-                break;
-            }
-        }
-        reads
-    }
-
-    /// The id of the namespace part of the file that has `id`.
-    fn namespace_part_of(&self, id: u32) -> u32 {
-        let file = self.file_of_part[id as usize];
-        self.first_part_id[file as usize] + NAMESPACE_EXPORT_PART_INDEX
-    }
-
-    /// `dependent` names part `id` in a way that counts for `of`. `is_given`: the search starts at `id`.
-    fn is_edge_of(&self, of: ReadsOf, id: u32, dependent: u32, is_given: bool) -> bool {
-        if of == ReadsOf::All {
-            return true;
-        }
-        let first_export_star = self.run_time_names.get(&dependent);
-        let is_likely_name = first_export_star == Some(&id);
-        match of {
-            ReadsOf::LikelyRunTimeNames if is_given => is_likely_name,
-            ReadsOf::Bindings => first_export_star.is_none(),
-            _ if self.run_time_names.contains_key(&id) => {
-                dependent != self.namespace_part_of(id)
-                    && !self.unread_export_stars.contains(&dependent)
-            }
-            _ => first_export_star.is_none() || is_likely_name,
         }
     }
 
@@ -893,7 +913,7 @@ impl LoadTimeReads {
         false
     }
 
-    fn dependents_of(&self, id: u32) -> &[u32] {
+    fn dependents_of(&self, id: u32) -> &[(u32, Names)] {
         let (start, end) = (
             self.dependents_start[id as usize] as usize,
             self.dependents_start[id as usize + 1] as usize,
@@ -925,8 +945,8 @@ impl LoadTimeReads {
             let file = self.file_of_part[written as usize];
             queue.push(written);
             while let Some(id) = queue.pop() {
-                for &dependent in self.dependents_of(id) {
-                    if !self.is_edge_of(of, id, dependent, id == written) {
+                for &(dependent, names) in self.dependents_of(id) {
+                    if !names.count_for(of, id == written) {
                         continue;
                     }
                     if self.effects[dependent as usize] == LoadEffect::Evaluates {

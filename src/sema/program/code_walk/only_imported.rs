@@ -30,6 +30,10 @@ fn loading_kind(site: ImportSiteKind) -> Option<CodeImportKind> {
     }
 }
 
+fn requires(site: ImportSiteKind) -> bool {
+    loading_kind(site) == Some(CodeImportKind::Require)
+}
+
 fn visit_named_files(
     file: &WalkedFile<'_, '_>,
     visit: &mut dyn FnMut(u32, Option<ImportSiteKind>, bool),
@@ -52,8 +56,37 @@ fn visit_named_files(
     }
 }
 
+#[derive(Copy, Clone, PartialEq)]
+struct FileThatNames {
+    /// `WalkedFile::version`, if the file is parsed.
+    version: Option<u32>,
+    is_module: bool,
+    is_of_host: bool,
+    /// A load, a `require()`, a mock of a file that nothing but the running program knows.
+    loads_unknown_file: bool,
+    requires_unknown_file: bool,
+    mocks_unknown_file: bool,
+}
+
+impl FileThatNames {
+    fn of(file: &WalkedFile<'_, '_>) -> FileThatNames {
+        FileThatNames {
+            version: file.parsed.is_some().then_some(file.version),
+            is_module: is_module(file),
+            is_of_host: file.target.host_module.is_some(),
+            loads_unknown_file: names_unknown_file(file, &|site| loading_kind(site).is_some()),
+            requires_unknown_file: names_unknown_file(file, &requires),
+            mocks_unknown_file: names_unknown_file(file, &|site| {
+                matches!(site, ImportSiteKind::MockModule(_))
+            }),
+        }
+    }
+}
+
 /// For each file, those that it names, as `visit_named_files` lists them.
+#[derive(PartialEq)]
 struct NamedFiles {
+    files: Vec<FileThatNames>,
     starts: Vec<u32>,
     named: Vec<(u32, Option<ImportSiteKind>)>,
     /// For each entry of `named`, `CodeTarget::is_name_followed`.
@@ -61,23 +94,37 @@ struct NamedFiles {
 }
 
 impl NamedFiles {
-    fn new(files: &[WalkedFile<'_, '_>]) -> NamedFiles {
-        let mut starts = Vec::with_capacity(files.len() + 1);
-        let mut named = Vec::with_capacity(files.iter().map(|file| file.targets.len()).sum());
+    fn new(host: &dyn Host, walked: &[WalkedFile<'_, '_>]) -> NamedFiles {
+        let read = find_in_every_file(host, walked, &|file| {
+            let mut named = Vec::with_capacity(file.targets.len());
+            visit_named_files(file, &mut |target, site, followed| {
+                named.push((target, site, followed));
+            });
+            Some((FileThatNames::of(file), named))
+        });
+        let mut files = Vec::with_capacity(read.len());
+        let mut starts = Vec::with_capacity(read.len() + 1);
+        let mut named = Vec::with_capacity(read.iter().map(|(_, (_, named))| named.len()).sum());
         let mut is_followed = Vec::with_capacity(named.capacity());
         starts.push(0);
-        for file in files {
-            visit_named_files(file, &mut |target, site, followed| {
+        for (_, (file, named_by_file)) in read {
+            files.push(file);
+            for (target, site, followed) in named_by_file {
                 named.push((target, site));
                 is_followed.push(followed);
-            });
+            }
             starts.push(named.len() as u32);
         }
         NamedFiles {
+            files,
             starts,
             named,
             is_followed,
         }
+    }
+
+    fn is_module(&self, file: u32) -> bool {
+        self.files[file as usize].is_module
     }
 
     fn of(&self, file: u32) -> &[(u32, Option<ImportSiteKind>)] {
@@ -168,20 +215,14 @@ impl LoadOrder {
         self.above.len() as u32 - 1
     }
 
-    fn new(
-        context: &CodeLoadContext<'_, '_, '_>,
-        state: &WalkState<'_, '_>,
-        is_of_program: &[bool],
-        named: &NamedFiles,
-    ) -> LoadOrder {
-        let files = &state.files;
-        let count = files.len() + 2;
+    fn new(entry_points: &[EntryPoint], is_of_program: &[bool], named: &NamedFiles) -> LoadOrder {
+        let count = named.files.len() + 2;
         let StatementsFollowed {
             importers,
             imported_in_order,
             may_be_mocked,
             run_by_statements,
-        } = follow_statements(files, is_of_program, named);
+        } = follow_statements(is_of_program, named);
         let mut order = LoadOrder {
             above: vec![NOT_LOADED; count],
             left_at: vec![NOT_LOADED; count],
@@ -193,23 +234,18 @@ impl LoadOrder {
         };
         let (any_file, host) = (order.any_file(), order.host());
         let mut loads: Vec<(u32, u32)> = Vec::new();
-        for (index, file) in (0..).zip(files) {
+        for (index, file) in (0..).zip(&named.files) {
             if !is_of_program[index as usize] {
                 continue;
             }
-            let targets = file.targets.iter().copied();
-            let targets = targets.filter(|&target| target != NOT_LOADED);
-            loads.extend(targets.map(|target| (index, target)));
-            if loads_under_unknown_name(file) {
+            loads.extend(named.of(index).iter().map(|it| (index, it.0)));
+            if file.loads_unknown_file {
                 loads.push((index, any_file));
             }
         }
         let of_program = (0..any_file).filter(|&file| is_of_program[file as usize]);
         loads.extend(of_program.map(|file| (any_file, file)));
-        for entry_point in &context.entry_points() {
-            let file = state.index_of[&context.canonical_key(entry_point.key)];
-            loads.push((host, file));
-        }
+        loads.extend(entry_points.iter().map(|it| (host, it.file)));
         let loads = FileLists::new(count, &loads);
 
         let mut in_order_left: Vec<u32> = Vec::with_capacity(count);
@@ -408,19 +444,14 @@ struct StatementsFollowed {
     run_by_statements: Vec<u32>,
 }
 
-fn follow_statements(
-    files: &[WalkedFile<'_, '_>],
-    is_of_program: &[bool],
-    named: &NamedFiles,
-) -> StatementsFollowed {
+fn follow_statements(is_of_program: &[bool], named: &NamedFiles) -> StatementsFollowed {
+    let files = &named.files;
     let count = files.len() + 2;
     let of_program = || (0..files.len() as u32).filter(move |&file| is_of_program[file as usize]);
     let mut may_be_mocked = vec![false; files.len()];
     let mut is_any_file_mocked = false;
     for index in of_program() {
-        is_any_file_mocked |= names_unknown_file(&files[index as usize], &|site| {
-            matches!(site, ImportSiteKind::MockModule(_))
-        });
+        is_any_file_mocked |= files[index as usize].mocks_unknown_file;
         for &(target, site) in named.of(index) {
             may_be_mocked[target as usize] |= matches!(site, Some(ImportSiteKind::MockModule(_)));
         }
@@ -436,7 +467,7 @@ fn follow_statements(
                 imported_in_order.push((index, target));
             }
             let imported = &files[target as usize];
-            if !is_module(imported) && imported.target.host_module.is_none() {
+            if !imported.is_module && !imported.is_of_host {
                 run_by_statements.push(target);
             }
         }
@@ -508,6 +539,11 @@ fn find_awaited_imports(
     named: &[(u32, Option<ImportSiteKind>)],
 ) -> FxHashMap<u32, Vec<AwaitedImport>> {
     let mut by_file: FxHashMap<u32, Vec<AwaitedImport>> = FxHashMap::default();
+    let is_import_call =
+        |it: &(u32, Option<ImportSiteKind>)| matches!(it.1, Some(ImportSiteKind::ImportCall(_)));
+    if !named.iter().any(is_import_call) {
+        return by_file;
+    }
     let Some(parsed) = &file.parsed else {
         return by_file;
     };
@@ -590,20 +626,22 @@ struct RequiresOfUnknownNames<'f> {
 fn find_requires_of_unknown_names<'f>(
     files: &'f [WalkedFile<'_, '_>],
     is_of_program: &[bool],
+    named: &NamedFiles,
     order: &LoadOrder,
 ) -> Vec<RequiresOfUnknownNames<'f>> {
     let mut found: Vec<RequiresOfUnknownNames<'f>> = Vec::new();
-    for (index, file) in (0..).zip(files) {
+    let requires_unknown = (0..)
+        .zip(&named.files)
+        .filter(|it| it.1.requires_unknown_file);
+    for (index, _) in requires_unknown.filter(|it| is_of_program[it.0 as usize]) {
+        let file = &files[index as usize];
         let Some(parsed) = &file.parsed else {
             continue;
         };
-        if !is_of_program[index as usize] {
-            continue;
-        }
         let LoadKey { path, loader } = file.target.key;
         let requirer = (path, loader, index);
         let sites = list_sites_of_unknown_names(parsed);
-        for site in sites.filter(|it| loading_kind(it.kind) == Some(CodeImportKind::Require)) {
+        for site in sites.filter(|it| requires(it.kind)) {
             let attributes = LoaderAttributes::of_site(&parsed.parse.hir, site);
             let place = found.iter().position(|it| it.attributes == attributes);
             let place = place.unwrap_or_else(|| {
@@ -626,10 +664,6 @@ fn find_requires_of_unknown_names<'f>(
     found
 }
 
-fn loads_under_unknown_name(file: &WalkedFile<'_, '_>) -> bool {
-    names_unknown_file(file, &|site| loading_kind(site).is_some())
-}
-
 fn is_import_statement(site: Option<ImportSiteKind>) -> bool {
     matches!(
         site,
@@ -641,7 +675,7 @@ fn is_import_statement(site: Option<ImportSiteKind>) -> bool {
     )
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Debug)]
 struct LoadsOfFile {
     may_be_required: bool,
     runs_inside_require: bool,
@@ -651,16 +685,75 @@ struct LoadsOfFile {
     requirer_by_unknown_name: Option<u32>,
 }
 
+#[derive(PartialEq)]
+struct EntryPoint {
+    file: u32,
+    /// `CodeLoadContext::loads_that_alone_name`
+    loads_that_alone_name: Option<Vec<NamingLoad>>,
+}
+
+/// The last answers of `find_files_that_require_may_load()`, and everything that they follow from.
+pub(super) struct KnownLoads {
+    named: NamedFiles,
+    entry_points: Vec<EntryPoint>,
+    /// In the order of the files.
+    answers: Vec<(u32, LoadsOfFile)>,
+}
+
+impl KnownLoads {
+    fn answers_for(&self, asked: &[(u32, ())]) -> Option<Vec<LoadsOfFile>> {
+        let answer = |&(file, ()): &(u32, ())| {
+            let place = self.answers.binary_search_by_key(&file, |it| it.0);
+            place.ok().map(|place| self.answers[place].1)
+        };
+        asked.iter().map(answer).collect()
+    }
+}
+
+/// `asked` is in the order of the files.
 fn find_files_that_require_may_load(
     context: &CodeLoadContext<'_, '_, '_>,
+    state: &mut WalkState<'_, '_>,
+    asked: &[(u32, ())],
+) -> Vec<LoadsOfFile> {
+    let named = NamedFiles::new(context.host, &state.files);
+    let entry_points = context.entry_points();
+    let entry_points = entry_points.iter().map(|it| EntryPoint {
+        file: state.index_of[&context.canonical_key(it.key)],
+        loads_that_alone_name: context.loads_that_alone_name(it.key),
+    });
+    let entry_points: Vec<EntryPoint> = entry_points.collect();
+    let known = state.known_loads.as_ref();
+    let known = known.filter(|it| it.named == named && it.entry_points == entry_points);
+    if let Some(answers) = known.and_then(|it| it.answers_for(asked)) {
+        debug_assert_eq!(
+            answers,
+            work_out_which_files_require_may_load(context, state, &named, &entry_points, asked)
+        );
+        return answers;
+    }
+    let answers =
+        work_out_which_files_require_may_load(context, state, &named, &entry_points, asked);
+    let answers_by_file = asked.iter().map(|it| it.0).zip(answers.iter().copied());
+    state.known_loads = Some(KnownLoads {
+        answers: answers_by_file.collect(),
+        named,
+        entry_points,
+    });
+    answers
+}
+
+fn work_out_which_files_require_may_load(
+    context: &CodeLoadContext<'_, '_, '_>,
     state: &WalkState<'_, '_>,
+    named: &NamedFiles,
+    entry_points: &[EntryPoint],
     asked: &[(u32, ())],
 ) -> Vec<LoadsOfFile> {
     let files = &state.files;
-    let is_of_program = find_files_of_program(context, state);
-    let named = NamedFiles::new(files);
-    let order = LoadOrder::new(context, state, &is_of_program, &named);
-    let is_module = |file: u32| is_module(&files[file as usize]);
+    let is_of_program = find_files_of_program_by(named, entry_points);
+    let order = LoadOrder::new(entry_points, &is_of_program, named);
+    let is_module = |file: u32| named.is_module(file);
     let mut named_behind = vec![BEHIND_NO_LOAD; files.len()];
     let mut required_behind = vec![BEHIND_NO_LOAD; files.len()];
     let mut imported_behind = vec![BEHIND_NO_LOAD; files.len()];
@@ -687,9 +780,9 @@ fn find_files_that_require_may_load(
         let is_resolve = |site| matches!(site, Some(ImportSiteKind::RequireResolve(_)));
         resolved.get_or_init(|| find_named(&is_resolve))[index as usize] && !is_imported(index)
     };
-    for entry_point in &context.entry_points() {
-        let index = state.index_of[&context.canonical_key(entry_point.key)];
-        let Some(loads) = context.loads_that_alone_name(entry_point.key) else {
+    for entry_point in entry_points {
+        let index = entry_point.file;
+        let Some(loads) = &entry_point.loads_that_alone_name else {
             named_behind[index as usize] = order.load_in(order.host());
             continue;
         };
@@ -713,6 +806,7 @@ fn find_files_that_require_may_load(
             continue;
         }
         let awaited = find_awaited_imports(file, named.of(index));
+        let behind = order.load_in(index);
         let is_followed = named.is_followed_of(index).iter();
         for (&(target, site), &is_followed) in named.of(index).iter().zip(is_followed) {
             let kind = match site.map(loading_kind) {
@@ -729,22 +823,22 @@ fn find_files_that_require_may_load(
             {
                 continue;
             }
-            order.note(&order.load_in(index), &mut required_behind[target as usize]);
+            order.note(&behind, &mut required_behind[target as usize]);
             if is_followed && is_imported(target) {
                 continue;
             }
-            order.note(&order.load_in(index), &mut named_behind[target as usize]);
+            order.note(&behind, &mut named_behind[target as usize]);
             let starts_synchronous_load =
                 kind == Some(CodeImportKind::Require) && is_module(target);
-            if starts_synchronous_load
-                && order.note(&order.load_in(index), &mut imported_behind[target as usize])
+            if starts_synchronous_load && order.note(&behind, &mut imported_behind[target as usize])
             {
                 to_visit.push(target);
             }
         }
     }
     // A `require()` of a name that is not followed may load any file that an import names.
-    let requires_of_unknown_names = find_requires_of_unknown_names(files, &is_of_program, &order);
+    let requires_of_unknown_names =
+        find_requires_of_unknown_names(files, &is_of_program, named, &order);
     let mut requirers_by_unknown_names: FxHashMap<u32, u32> = FxHashMap::default();
     for &(file, ()) in asked {
         let path = files[file as usize].target.key.path;
@@ -890,6 +984,32 @@ pub(super) fn find_files_of_program(
     find_files_reached(context, state, |_| true)
 }
 
+/// `find_files_of_program`, from what the files name.
+fn find_files_of_program_by(named: &NamedFiles, entry_points: &[EntryPoint]) -> Vec<bool> {
+    let count = named.files.len();
+    let mut written: Vec<u32> = Vec::new();
+    let mut named_from: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for entry_point in entry_points {
+        let Some(loads) = &entry_point.loads_that_alone_name else {
+            written.push(entry_point.file);
+            continue;
+        };
+        for load in loads {
+            if let Some(named) = named_from.get_mut(load.written_in.0 as usize) {
+                named.push(entry_point.file);
+            }
+        }
+    }
+    let mut is_reached = vec![false; count];
+    reach(
+        &|file| named.of(file).iter().map(|it| it.0),
+        &named_from,
+        written,
+        &mut is_reached,
+    );
+    is_reached
+}
+
 fn find_files_reached(
     context: &CodeLoadContext<'_, '_, '_>,
     state: &WalkState<'_, '_>,
@@ -899,7 +1019,7 @@ fn find_files_reached(
     let named_from = entry_points.list_what_each_file_names(state.files.len(), counts);
     let mut is_reached = vec![false; state.files.len()];
     reach(
-        &state.files,
+        &|file| targets_of(&state.files[file as usize]),
         &named_from,
         entry_points.written,
         &mut is_reached,
@@ -930,16 +1050,20 @@ fn names_unknown_file_where_nothing_is_written(file: &WalkedFile<'_, '_>) -> boo
     names_unknown_file_at(file, &|site| !guessed.contains(&site.specifier_node))
 }
 
-fn reach(
-    files: &[WalkedFile<'_, '_>],
+fn targets_of(file: &WalkedFile<'_, '_>) -> impl Iterator<Item = u32> {
+    let targets = file.targets.iter().copied();
+    targets.filter(|&target| target != NOT_LOADED)
+}
+
+fn reach<T: Iterator<Item = u32>>(
+    targets_of: &dyn Fn(u32) -> T,
     named_from: &[Vec<u32>],
     mut to_visit: Vec<u32>,
     is_reached: &mut [bool],
 ) {
     while let Some(file) = to_visit.pop() {
         if !std::mem::replace(&mut is_reached[file as usize], true) {
-            let targets = files[file as usize].targets.iter().copied();
-            to_visit.extend(targets.filter(|&target| target != NOT_LOADED));
+            to_visit.extend(targets_of(file));
             to_visit.extend_from_slice(&named_from[file as usize]);
         }
     }
@@ -958,7 +1082,7 @@ pub(super) fn find_file_of_kind_that_loader_decides(
     let mut is_reached_by_guess = vec![false; state.files.len()];
     let named_by_nobody = vec![Vec::new(); state.files.len()];
     reach(
-        &state.files,
+        &|file| targets_of(&state.files[file as usize]),
         &named_by_nobody,
         guesses.collect(),
         &mut is_reached_by_guess,
@@ -1080,7 +1204,7 @@ pub(super) fn add_both_module_forms<'r>(
             forget_parsed_file(state, index);
         }
     }
-    let has_forgotten = forget_importers(state, &given);
+    let has_forgotten = forget_importers(context.host, state, &given);
     for requirer in asked_again {
         if state.files[requirer as usize].parsed.is_some() {
             forget_parsed_file(state, requirer);
@@ -1089,7 +1213,7 @@ pub(super) fn add_both_module_forms<'r>(
     has_forgotten || !given.is_empty()
 }
 
-fn forget_importers(state: &mut WalkState<'_, '_>, imported: &[u32]) -> bool {
+fn forget_importers(host: &dyn Host, state: &mut WalkState<'_, '_>, imported: &[u32]) -> bool {
     if imported.is_empty() {
         return false;
     }
@@ -1097,7 +1221,7 @@ fn forget_importers(state: &mut WalkState<'_, '_>, imported: &[u32]) -> bool {
     for &file in imported {
         is_imported[file as usize] = true;
     }
-    let named = NamedFiles::new(&state.files);
+    let named = NamedFiles::new(host, &state.files);
     let imports = |file: &u32| {
         named.of(*file).iter().any(|&(target, site)| {
             site.map(loading_kind) == Some(Some(CodeImportKind::Import))

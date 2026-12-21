@@ -144,12 +144,11 @@ pub(crate) fn parsed_source<'s>(files: &Files<'s>, file: FileId) -> Option<&'s P
 pub(crate) fn may_evaluate_text(files: &Files<'_>) -> bool {
     let sources = || {
         let compiled = files.compiled_files().iter();
-        compiled.filter_map(|&file| Some((file, parsed_source(files, file)?)))
+        compiled.filter_map(|&file| parsed_source(files, file))
     };
-    sources().any(|(_, source)| source.builtins.evaluator_comes_out())
-        || (sources().any(|(_, source)| source.builtins.mentions_evaluator())
-            && sources()
-                .any(|(file, source)| source.builtins.may_call_unnamed_evaluator(files.hir(file))))
+    sources().any(|source| source.builtins.evaluator_comes_out())
+        || (sources().any(|source| source.builtins.mentions_evaluator())
+            && sources().any(|source| source.builtins.may_call_unnamed_evaluator()))
 }
 
 fn is_name_of_evaluator(name: Atom) -> bool {

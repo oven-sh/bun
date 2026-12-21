@@ -1023,6 +1023,7 @@ fn bind_scanned_modules(
         other_modules: modules.other_modules,
         external_kinds: modules.external_kinds,
         runs_code_out_of_sight: modules.runs_code_out_of_sight,
+        may_run_unseen_code: OnceLock::new(),
         synthetic_exports: synthetic.into_list(),
         errors,
         failures,

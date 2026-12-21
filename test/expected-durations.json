@@ -671,6 +671,10 @@
     "default": 4000,
     "asan": 5600
   },
+  "aot/create-require-beside-many-test-files.test.ts": {
+    "default": 4000,
+    "asan": 5600
+  },
   "aot/imports-by-file-url.test.ts": {
     "default": 520,
     "asan": 1000

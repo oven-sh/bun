@@ -56,6 +56,7 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
       ["versions.mjs --without=inference"],
       ["versions.mjs --without=closed"],
       ["classes.mjs --without=inference"],
+      ["classes.mjs --without=closed"],
     ])(
     "do not keep what has left a queue: %s",
     async command => {

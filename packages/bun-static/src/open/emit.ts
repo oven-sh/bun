@@ -1191,7 +1191,8 @@ export class OpenEmitter extends Emitter {
       case "setTarget":
         return store(this.global("target", "V"), boxed(a));
       case "target":
-        return this.#found(load(this.global("target", "V")));
+        // It would be a root until the next construction.
+        return [this.#found(load(this.global("target", "V"))), store(this.global("target", "V"), 0)];
       case "isDynamic":
         return this.made(isDynamic(a.type) ? YES : NO, "B");
       case "state":

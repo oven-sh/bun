@@ -174,25 +174,53 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
 // Nor may the calls add up, or go on once the disk has turned out to be slow.
 static struct InlineTime {
     static constexpr Seconds burst = 10_ms, slow = 10_ms, maxPause = 5_s;
-    // To give a call to a thread would take this one about as long.
-    static constexpr Seconds handOver = 50_us;
+    // To give a call to a thread would take this one about as long, and less among many.
+    static constexpr Seconds handOver = 50_us, busyHandOver = 10_us;
     MonotonicTime began, pausedUntil;
     Seconds spent;
+    // Not so for a program that makes one small call at a time.
+    bool gainsFromThread = false;
+    // How long such calls have slept, less what threads would have cost.
+    Seconds waited;
+    Seconds pause;
+    // To tell sleep from work takes a system call, so only the calls after a long one are watched.
+    unsigned callsToWatch = 0;
+    long sleepsBefore = 0;
 
+    static long sleeps()
+    {
+        rusage usage;
+        return getrusage(RUSAGE_THREAD, &usage) ? 0 : usage.ru_nvcsw;
+    }
     // A burst lasts until the loop delivers the reply to its first call.
     bool begin(bool isFirst)
     {
         began = MonotonicTime::now();
         if (isFirst)
             spent = {};
-        return spent < burst && began >= pausedUntil;
+        if (spent >= burst || began < pausedUntil)
+            return false;
+        gainsFromThread = !isFirst;
+        if (callsToWatch)
+            sleepsBefore = sleeps();
+        return true;
     }
     void end()
     {
         auto now = MonotonicTime::now();
-        spent += std::max(now - began - handOver, 0_s);
-        if (now - began > slow)
-            pausedUntil = now + std::min((now - began) * 10, maxPause);
+        Seconds took = now - began;
+        long sleepsNow = took > handOver * 2 ? sleeps() : sleepsBefore;
+        bool mayHaveSlept = std::exchange(sleepsBefore, sleepsNow) != sleepsNow, hasSlept = mayHaveSlept && callsToWatch;
+        callsToWatch = mayHaveSlept ? 512 : callsToWatch - !!callsToWatch;
+        spent += std::max(took - handOver, 0_s);
+        waited = std::max(waited + (hasSlept && gainsFromThread ? took : 0_s) - busyHandOver, 0_s);
+        if (took <= slow && waited <= slow)
+            return;
+        // Each new try of a disk that stays slow blocks the loop again.
+        bool staysSlow = hasSlept && began < pausedUntil + pause;
+        pause = std::min(std::max({ took * 10, waited * 10, staysSlow ? pause * 2 : 0_s }), maxPause);
+        pausedUntil = now + pause;
+        waited = {};
     }
 } inlineTime;
 
@@ -212,10 +240,13 @@ static Value fileTry(Arguments given)
     bool onlyReads = name == "stat"_s || name == "lstat"_s || name == "access"_s || name == "readdir"_s || name == "readlink"_s
         || ((name == "readFile"_s || name == "open"_s) && !(flags & O_CREAT));
     bool frees = flags & O_TRUNC || name == "unlink"_s || name == "rm"_s || name == "writeBlob"_s || name.endsWith("truncate"_s);
-    if (!inlineTime.begin(given[0].as<int>() & First) || mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
-        || (use == TwoNames && mayWait(given[3], use | Freeing)))
+    if (!inlineTime.begin(given[0].as<int>() & First))
         return {};
-    Value reply = callNative(fileJob, given.subspan(1));
+    // This can wait for the disk too, so its time counts either way.
+    bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
+        || (use == TwoNames && mayWait(given[3], use | Freeing));
+    inlineTime.gainsFromThread |= needsThread;
+    Value reply = needsThread ? Value() : callNative(fileJob, given.subspan(1));
     inlineTime.end();
     return reply;
 }

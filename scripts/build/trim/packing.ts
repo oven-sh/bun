@@ -4,6 +4,8 @@ export interface Constant {
   output: string;
   // Of the features that keep it.
   set: number;
+  // See clusters.ts.
+  cluster?: number | undefined;
   size: number;
   alignment: number;
 }
@@ -12,6 +14,7 @@ export interface Constant {
 export const batchSize = 64;
 const commonAlignment = 16;
 
+const belongTogether = (a: Constant, b: Constant | undefined) => a.set === b?.set && a.cluster === b.cluster;
 const paddingAt = (offset: number, alignment: number) => -offset & (alignment - 1);
 
 /** The least padding wins. Then what is hardest to place, and then what leaves the best start for the next. */
@@ -20,7 +23,7 @@ function costAt(offset: number, { size, alignment }: Constant): number {
   return (paddingAt(offset, alignment) * 16 + ease) * 16 + paddingAt(offset + size, commonAlignment);
 }
 
-/** The lines of an order file, with neighboring constants of one set reordered for less padding. */
+/** The lines of an order file, with neighboring constants of one set and cluster reordered for less padding. */
 export function withConstantsPacked(lines: string[], constantOfName: Map<string, Constant>): string[] {
   const namesOf = Map.groupBy(new Set(lines), line => constantOfName.get(line));
   const outputs = Map.groupBy(
@@ -33,7 +36,7 @@ export function withConstantsPacked(lines: string[], constantOfName: Map<string,
     let offset = 0;
     for (let next = 0; next < constants.length;) {
       const batch = [constants[next++]!];
-      while (batch.length < batchSize && constants[next]?.set === batch[0]!.set) batch.push(constants[next++]!);
+      while (batch.length < batchSize && belongTogether(batch[0]!, constants[next])) batch.push(constants[next++]!);
       while (batch.length > 0) {
         const best = batch.reduce((best, it) => (costAt(offset, it) < costAt(offset, best) ? it : best));
         batch.splice(batch.indexOf(best), 1);

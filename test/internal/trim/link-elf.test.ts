@@ -521,6 +521,15 @@ describeLink("a trimmable link", () => {
     expect(lines.filter((name, index) => Math.abs(Number(name) - index) >= batchSize)).toEqual([]);
   });
 
+  test("moves no constant into a cluster", () => {
+    const constants = new Map([
+      ["first", { output: ".rodata", set: 0, cluster: 0, size: 5, alignment: 1 }],
+      ["second", { output: ".rodata", set: 0, cluster: 1, size: 16, alignment: 8 }],
+      ["outside", { output: ".rodata", set: 0, size: 16, alignment: 16 }],
+    ]);
+    expect(withConstantsPacked([...constants.keys()], constants)).toEqual(["first", "second", "outside"]);
+  });
+
   test("fills the padding between constants with others", async () => {
     const names = ["wide0", "wide1", "wide2", "short0", "short1", "short2"];
     const define = (name: string) =>

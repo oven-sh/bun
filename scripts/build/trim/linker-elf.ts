@@ -86,6 +86,7 @@ function orderOf(graph: SectionGraph, byRank: Partition, model: FeatureModel, co
       const constant = {
         output,
         set: partition.setOf[node]!,
+        cluster: place?.cluster,
         size: graph.size[node]!,
         alignment: graph.alignment[node]!,
       };

@@ -40,6 +40,7 @@ const SIZES: Record<Rep, number> = {
   N32: 4,
 };
 const MAX_VALUE_SIZE = 32;
+const SPELLS_FFI = /\bbun:ffi\b|\bFFI\b/;
 const MAX_OPTIONAL_FIELDS = 8;
 const FIRST_TAG = 16;
 const ELEMENT_WRITES = ["push", "put", "pop", "shift", "truncate", "clear", "swap", "keys"];
@@ -290,6 +291,7 @@ export class Plan {
     this.#dropIdleStores();
     for (const i of this.owner.keys()) if (i.op === "keep") i.args = [];
     for (const i of this.owner.keys()) if (i.op === "freeze" || (i.op === "attributes" && i.args[2])) this.#restrict(i);
+    if (!inference.snapshot.parts && inference.snapshot.text.has(SPELLS_FFI)) this.#findKeepers();
     if (!options.without.includes("values")) this.#findValues();
     if (!options.without.includes("regions")) this.#findArenas();
   }
@@ -345,15 +347,28 @@ export class Plan {
     const stores = instrs.filter(i => i.op === "store" && isIdleKey(i.x));
     if (!stores.length) return;
     const lists = instrs.flatMap(i => (i.op === "native" && i.x === "weak_watch" ? i.args[0].type.cls : []));
-    const [leads, holders] = [new Set(lists.flatMap(c => c.elements.type.cls)), new Map<Class, Class[]>()];
+    const leads = this.#leadingTo(lists.flatMap(c => c.elements.type.cls));
+    for (const i of stores)
+      if (i.args[1].type.cls.some(c => leads.has(c))) this.idleKeys.add(i.x);
+      else Object.assign(i, { op: "keep", arms: [] });
+  }
+  /** Those classes, and all that may lead to one. */
+  #leadingTo(targets: Iterable<Class>) {
+    const [leads, holders] = [new Set(targets), new Map<Class, Class[]>()];
     for (const c of this.inference.classes.values())
       if (c.dynamic || c.host || c.replacement) leads.add(c);
       else if (this.allocated.has(c))
         for (const { type } of this.slots(c)) for (const to of type.cls) holders.getOrInsert(to, []).push(c);
     for (const c of leads) for (const holder of holders.get(c) ?? []) leads.add(holder);
-    for (const i of stores)
-      if (i.args[1].type.cls.some(c => leads.has(c))) this.idleKeys.add(i.x);
-      else Object.assign(i, { op: "keep", arms: [] });
+    return leads;
+  }
+  /** These may hold bytes that native code has the address of. A value or an object on the stack loses a field that is not read again. */
+  keepers = new Set<Class>();
+  #findKeepers() {
+    for (const c of this.#leadingTo(this.allocated.keys().filter(c => c.kind === "typed"))) {
+      const maker = this.owner.get(this.allocated.get(c)!);
+      if (maker && !maker.fn.prelude && c.kind !== "function" && c.kind !== "cell") this.keepers.add(c);
+    }
   }
   slots(c: Class): Slot[] {
     return [...c.fields.values(), c.elements, c.computed, c.unconverted];
@@ -370,6 +385,7 @@ export class Plan {
         c.kind === "bigint" ||
         c.reflected ||
         c.leaksFromConstructor ||
+        this.keepers.has(c) ||
         c.kind === "cell"
       )
         continue;

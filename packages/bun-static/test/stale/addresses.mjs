@@ -12,6 +12,17 @@ function check(...addresses) {
   return addresses.every(address => read.u8(address, 63) === 1);
 }
 const nested = depth => !depth || [ptr(make()), nested(depth - 1)].reduce((address, rest) => rest && check(address));
+const addressOf = (bytes, depth = process.argv.length) => (depth ? addressOf(bytes, depth - 1) + 0 : ptr(bytes));
+class Texture {
+  pixels = make();
+  address = ptr(this.pixels);
+}
+class Owner {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.address = addressOf(bytes);
+  }
+}
 
 const CALLERS = {
   local() {
@@ -31,6 +42,17 @@ const CALLERS = {
     let last = first;
     for (let n = 0; n < 100; n++) last = ptr(make());
     return check(first, last);
+  },
+  owner() {
+    const [first, second] = [new Owner(make()), new Owner(make())];
+    reuse();
+    return read.u8(first.address) === 1 && read.u8(second.address) === 1;
+  },
+  async ownerAcrossAwait() {
+    const texture = new Texture();
+    await new Promise(resolve => setImmediate(resolve));
+    reuse();
+    return read.u8(texture.address) === 1;
   },
   async afterAwait() {
     await new Promise(resolve => setImmediate(resolve));

@@ -114,7 +114,7 @@ export class Ownership {
     // The frame may be left before the callee is done.
     for (const i of this.tails.rings) for (const v of i.args) this.#escaping.add(base(v));
     for (const i of plan.options.without.includes("stack") ? [] : plan.owner.keys()) {
-      if (!created(i).length) continue;
+      if (!created(i).length || plan.keepers.has(created(i)[0])) continue;
       const [c, other] = created(i);
       if (c.dynamic || other || i.arms.length > 1 || i.op === "typed" || !plan.mayBeOwned(c) || this.#escaping.has(i))
         continue;

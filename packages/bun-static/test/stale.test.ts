@@ -177,7 +177,7 @@ test.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=closed,part
     await run(bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", flag);
     const lines = (await run("./main")).filter(Boolean);
     expect(lines.filter(line => !line.endsWith(" true"))).toEqual([]);
-    expect(lines).toHaveLength(10);
+    expect(lines).toHaveLength(12);
   },
   600_000,
 );

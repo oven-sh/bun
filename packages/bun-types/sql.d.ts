@@ -948,6 +948,10 @@ declare module "bun" {
        *
        * MySQL: a query that Bun has sent runs to the end and settles with its
        * result.
+       *
+       * A query with a {@link cursor}: the cursor closes and the query rejects
+       * with that code, on every adapter, even if the server has run the
+       * statement. On PostgreSQL the error then has the `hint`.
        */
       cancel(): Query<T>;
 
@@ -993,6 +997,69 @@ declare module "bun" {
        * ```
        */
       writable(): WritableStream<string | NodeJS.TypedArray | DataView | ArrayBufferLike>;
+
+      /**
+       * Reads the result in batches of `rows` rows (default 1), each when the
+       * batch before it is dealt with. Bun does not keep the rows of a batch,
+       * so a result of any size fits in memory.
+       *
+       * Without a callback it returns an async iterable, and the query starts
+       * at the first `next()`. To stop early, leave the `for await` loop: the
+       * `break` resolves when the connection can run the next query. Await
+       * the query after the loop to read its {@link ResultMetadata}. Call
+       * `next()` again only after the batch of the call before it arrived.
+       *
+       * Call it before the query starts, for one statement. The last batch of
+       * a result can have fewer rows, and an empty result has no batch.
+       *
+       * - PostgreSQL: the server sends a batch when Bun asks for it. The query
+       *   uses the extended protocol. The time your code takes counts for the
+       *   `statement_timeout` of the server.
+       * - MySQL: the server sends the whole result, and Bun stops reading the
+       *   socket while no batch is asked for. A server that cannot send for
+       *   longer than its `net_write_timeout` closes the connection. When you
+       *   stop early in a statement that reads, outside a transaction or a
+       *   reserved connection, Bun closes the connection unless the whole
+       *   result has arrived. Otherwise Bun reads and drops the rest of the
+       *   result.
+       * - SQLite: a statement that only reads stays on the last row of a
+       *   batch. Any other statement runs to its end before the first batch.
+       *
+       * Until the query settles, its connection runs nothing else. A query
+       * that you await on that connection from the loop body, such as one on
+       * the same transaction, never settles.
+       *
+       * @example
+       * ```ts
+       * for await (const rows of sql`SELECT * FROM events`.cursor(500)) {
+       *   await upload(rows);
+       * }
+       * ```
+       */
+      cursor(rows?: number): AsyncIterableIterator<T>;
+
+      /**
+       * Reads the result in batches of `rows` rows (default 1) and gives each
+       * one to `fn`. Bun awaits what `fn` returns before it reads the next
+       * batch. See the overload without a callback.
+       *
+       * The query resolves to an array without rows that has the
+       * {@link ResultMetadata}, once `fn` has dealt with the last batch.
+       * `count` is the number of rows that `fn` got. To stop early, return
+       * {@link SQL.CLOSE}. On PostgreSQL and MySQL, `affectedRows` is then `0`
+       * and the other fields of the metadata are `null`. If `fn` throws, the
+       * query rejects with that error.
+       *
+       * @example
+       * ```ts
+       * await sql`SELECT * FROM events`.cursor(500, async rows => {
+       *   await upload(rows);
+       *   if (enough()) return sql.CLOSE;
+       * });
+       * ```
+       */
+      cursor(fn: (rows: T) => unknown): Query<T>;
+      cursor(rows: number, fn: (rows: T) => unknown): Query<T>;
 
       /**
        * Starts executing the query. Queries are lazy: they only run when
@@ -1192,6 +1259,17 @@ declare module "bun" {
      * prints `[REDACTED]` for the password and the TLS key.
      */
     options: Bun.__internal.DistributedMerge<SQL.Options>;
+
+    /**
+     * What the callback of {@link SQL.Query.cursor} returns to read no more
+     * rows. Every client has it: `sql.CLOSE`, and `tx.CLOSE` in a transaction.
+     */
+    static readonly CLOSE: unique symbol;
+    readonly CLOSE: typeof SQL.CLOSE;
+
+    /** The same value as {@link SQL.CLOSE} */
+    static readonly END: typeof SQL.CLOSE;
+    readonly END: typeof SQL.CLOSE;
 
     /**
      * Commits a distributed transaction, also known as a prepared transaction

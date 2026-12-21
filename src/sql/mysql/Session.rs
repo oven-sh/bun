@@ -280,6 +280,27 @@ impl Session {
         }))
     }
 
+    /// Whether the packet at the front of `buffer` is a row of the result that is being read. `None`: too little
+    /// of it has arrived to tell.
+    pub fn next_is_row(&self, buffer: &[u8]) -> Option<bool> {
+        let State::Ready(Reply::Rows {
+            columns_eof_due: false,
+            ..
+        }) = self.state
+        else {
+            return Some(false);
+        };
+        let (header, payload) = PacketHeader::decode(buffer)?;
+        if header.length == 0 {
+            return Some(false);
+        }
+        let kind = PacketType(*payload.first()?);
+        // As `Packet::is_terminator`.
+        let is_terminator =
+            kind == PacketType::EOF && (header.length as usize) < PacketHeader::MAX_PAYLOAD_LENGTH;
+        Some(kind != PacketType::ERROR && !is_terminator)
+    }
+
     #[cold]
     fn join_packets<'a>(
         &self,

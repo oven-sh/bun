@@ -12,6 +12,9 @@
 export const prestartMap = {
   "js/sql/sql-mysql": ["mysql_plain", "mariadb_plain"],
   "js/sql/sql-mysql.test": ["mysql_native_password", "mysql_tls"],
+  "js/sql/sql-mysql-cursor": ["mysql_native_password", "mysql_tls"],
+  "js/sql/sql-cursor": ["postgres_plain", "mysql_plain", "mariadb_plain"],
+  "js/sql/postgres-cursor": ["postgres_plain"],
   "js/sql/sql-mysql.auth": ["mysql_native_password"],
   "js/sql/sql-mariadb": ["mariadb_plain"],
   "js/sql/sql-empty-column-name": ["mysql_plain", "mariadb_plain"],

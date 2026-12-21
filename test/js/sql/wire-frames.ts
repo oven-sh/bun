@@ -39,6 +39,32 @@ export async function loopbackFence(): Promise<void> {
   server.close();
 }
 
+/**
+ * All that a program writes to `stream`. Once `marker` is in it, and the program has had the time to end if nothing
+ * keeps it alive, `then` runs.
+ */
+export async function outputAround(
+  stream: ReadableStream<Uint8Array>,
+  marker: string,
+  then: () => unknown,
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let output = "";
+  let ran = false;
+  for (;;) {
+    if (!ran && output.includes(marker)) {
+      ran = true;
+      // A program with an empty event loop is gone in fewer turns of it than these take.
+      for (let turn = 0; turn < 20; turn++) await loopbackFence();
+      await then();
+    }
+    const { value, done } = await reader.read();
+    if (done) return output + decoder.decode();
+    output += decoder.decode(value, { stream: true });
+  }
+}
+
 const heldPorts: net.Socket[] = [];
 
 /**
@@ -819,6 +845,12 @@ export function mysqlOkPacket(
     seq,
     Buffer.from([header, 0x00, 0x00, statusFlags & 0xff, (statusFlags >> 8) & 0xff, 0x00, 0x00]),
   );
+}
+
+// MySQL EOF_Packet — page_protocol_basic_eof_packet.html: Int<1>(0xfe) Int<2>(warnings) Int<2>(status)
+// A server sends it behind the column definitions and behind the rows to a client without CLIENT_DEPRECATE_EOF.
+export function mysqlEofPacket(seq: number, statusFlags: number = MYSQL_SERVER_STATUS_AUTOCOMMIT): Buffer {
+  return mysqlRawPacket(seq, Buffer.from([0xfe, 0x00, 0x00, statusFlags & 0xff, (statusFlags >> 8) & 0xff]));
 }
 
 // MySQL ERR_Packet — page_protocol_basic_err_packet.html:

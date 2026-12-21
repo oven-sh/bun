@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 
 use crate::generated_bindgen::js_my_sql_query::js_MySQLQuery as js;
 use crate::jsc::{
@@ -11,6 +11,7 @@ use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{JSArray, JsCell};
 use bun_ptr::{BackRef, RefPtr};
+use bun_sql::mysql::cursor::{Cursor, Row, only_reads};
 use bun_sql::mysql::protocol::any_mysql_error::{self as AnyMySQLError};
 use bun_sql::mysql::protocol::column_definition41::ColumnDefinition41;
 use bun_sql::mysql::protocol::prepared_statement::{Execute, set_statement_id};
@@ -38,6 +39,14 @@ pub struct JSMySQLQuery {
     pub(crate) protocol: Protocol,
     pub(crate) result_mode: Cell<SQLQueryResultMode>,
     undescribed: JsCell<Undescribed<Vec<ColumnDefinition41>>>,
+    /// For `query.cursor()`. Set before the query runs.
+    cursor: OnceCell<Box<CursorState>>,
+}
+
+struct CursorState {
+    cursor: Cell<Cursor>,
+    /// From `do_run` until the reply is over: the consumer asks the connection for rows.
+    connection: JsCell<Option<RefPtr<MySQLConnection>>>,
 }
 
 /// `rejected`: JS has its answer. The rest of the server's is read and dropped.
@@ -58,8 +67,9 @@ enum State {
     Running {
         statement: RefPtr<MySQLStatement>,
         rejected: bool,
-        /// KILL QUERY between two of them ends the text silently, after a further result was promised.
-        several_statements: bool,
+        /// Nothing is written behind it. A text of several statements: KILL QUERY between two of them ends it
+        /// silently, after a further result was promised. A cursor: its reply is read as its consumer asks.
+        alone: bool,
     },
     Done,
 }
@@ -131,6 +141,7 @@ impl JSMySQLQuery {
             },
             result_mode: Cell::new(SQLQueryResultMode::Objects),
             undescribed: JsCell::new(Undescribed::default()),
+            cursor: OnceCell::new(),
         });
         let this = js::wrap(this, global_this);
         let this_value = this.to_js();
@@ -146,7 +157,7 @@ impl JSMySQLQuery {
         self: &RefPtr<Self>,
         this_value: JsWrapper<'_, Self>,
         cx: &mut JsScope<'_>,
-        connection: &MySQLConnection,
+        connection: &RefPtr<MySQLConnection>,
         query: JsLocal<'_>,
     ) -> JsResult<()> {
         debug!("doRun");
@@ -169,6 +180,9 @@ impl JSMySQLQuery {
             return Ok(());
         }
         self.state.set(State::Queued);
+        if let Some(state) = self.cursor.get() {
+            state.connection.set(Some(connection.clone()));
+        }
         js::target_set_cached(this_value.to_js(), global_object, query);
         // Until it ends: the wrapper holds the target, the parameters and the rows.
         self.this_value.upgrade(global_object);
@@ -271,7 +285,7 @@ impl JSMySQLQuery {
         let statement = self.description(result.has_columns).unwrap_or_else(reject);
 
         if !self.state.with_mut(|state| state.result(is_last_result)) {
-            return;
+            return self.end_closed_cursor(None);
         }
 
         let Some(this_value) = self.this_value.try_get() else {
@@ -286,6 +300,9 @@ impl JSMySQLQuery {
             return;
         };
         debug_assert!(function.is_callable(), "onQueryResolveFn is not callable");
+        if let Some(state) = self.cursor.get() {
+            state.on_result(is_last_result);
+        }
 
         let pending_value = self.get_pending_value().unwrap_or(JSValue::UNDEFINED);
         pending_value.ensure_still_alive();
@@ -340,7 +357,7 @@ impl JSMySQLQuery {
     /// a rejection is still to be delivered to JS.
     fn reject_when(&self, transition: fn(&mut State) -> bool, err: JSValue) {
         if !self.state.with_mut(transition) {
-            return;
+            return self.end_closed_cursor(Some(err));
         }
         let _downgrade = DowngradeOnDrop(self);
 
@@ -366,12 +383,143 @@ impl JSMySQLQuery {
             return;
         };
         debug_assert!(function.is_callable(), "onQueryRejectFn is not callable");
+        if let Some(state) = self.cursor.get().filter(|_| self.is_completed()) {
+            state.connection.set(None);
+        }
         vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
             self.global_object(),
             this_value,
             &[target_value, js_error],
+        );
+    }
+
+    pub fn set_cursor(&self, rows: u32) {
+        if let State::New = self.state.get() {
+            let _ = self.cursor.set(Box::new(CursorState {
+                cursor: Cell::new(Cursor::new(rows)),
+                connection: JsCell::new(None),
+            }));
+        }
+    }
+
+    pub fn cursor_read(&self, _: &mut JsScope<'_>, rows: u32) {
+        if let Some(state) = self.cursor.get()
+            && state.update(|cursor| cursor.ask(rows))
+        {
+            self.ask_connection(state);
+        }
+    }
+
+    /// `exclusive`: no other query waits for the connection.
+    pub fn cursor_close(&self, _: &mut JsScope<'_>, exclusive: bool) {
+        let Some(state) = self.cursor.get().filter(|_| !self.is_completed()) else {
+            return;
+        };
+        // A transaction by hand is lost with its connection, and so is what a statement has written so far.
+        let retire = exclusive
+            && (state.connection.get().as_ref()).is_some_and(|it| !it.get_in_transaction())
+            && only_reads(self.query.to_utf8().slice());
+        if !state.update(|cursor| cursor.close(retire)) {
+            return;
+        }
+        let _entered = VirtualMachine::get().enter_event_loop_scope_without_checkpoint();
+        // As for a request that user code has seen rejected: what is left of the rows is not decoded.
+        self.state.with_mut(State::discard_response);
+        self.end_closed_cursor(None);
+        self.ask_connection(state);
+    }
+
+    /// The consumer wants rows, or none: the connection may have them in its read buffer.
+    fn ask_connection(&self, state: &CursorState) {
+        if self.written_command().is_some()
+            && let Some(connection) = state.connection.get().clone()
+        {
+            connection.on_cursor_demand();
+        }
+    }
+
+    /// A cursor that its consumer closed is rejected for the rows that are left of it, and it still ends: the
+    /// query settles when the connection can run the next one. `error`: what ended it, if not the server's reply.
+    #[cold]
+    fn end_closed_cursor(&self, error: Option<JSValue>) {
+        let Some(state) = self.cursor.get().filter(|_| self.is_completed()) else {
+            return;
+        };
+        state.connection.set(None);
+        let Cursor::Closed { .. } = state.cursor.replace(Cursor::Ended) else {
+            return;
+        };
+        let _downgrade = DowngradeOnDrop(self);
+        let Some(this_value) = self.this_value.try_get() else {
+            return;
+        };
+        let Some(target_value) = js::target_get_cached(this_value) else {
+            return;
+        };
+        let vm = VirtualMachine::get();
+        let context = &vm.sql_state().mysql_context;
+        // The result that the consumer left is `null`.
+        let (function, arguments) = match error {
+            Some(error) => (
+                &context.on_query_reject_fn,
+                [target_value, error.to_error().unwrap_or(error)],
+            ),
+            None => (&context.on_query_resolve_fn, [target_value, JSValue::NULL]),
+        };
+        let Some(function) = function.get() else {
+            return;
+        };
+        vm.event_loop().run_callback(
+            bun_event_loop::ContextId::NONE,
+            function,
+            self.global_object(),
+            this_value,
+            &arguments,
+        );
+    }
+
+    /// `None`: it is no cursor.
+    #[inline]
+    pub(crate) fn cursor(&self) -> Option<Cursor> {
+        self.cursor.get().map(|state| state.cursor.get())
+    }
+
+    /// What the connection does with the next row of the reply.
+    pub(crate) fn next_cursor_row(&self) -> Row {
+        let rejected = self.is_discarding_response();
+        self.cursor()
+            .map_or(Row::Read, |cursor| cursor.next_row(rejected))
+    }
+
+    /// A row that `next_cursor_row` said to read was read. A batch that it completes goes to the consumer.
+    pub(crate) fn on_cursor_row(&self) {
+        let Some(state) = self.cursor.get().filter(|_| !self.is_discarding_response()) else {
+            return;
+        };
+        if !state.update(Cursor::on_row) {
+            return;
+        }
+        let Some(this_value) = self.this_value.try_get() else {
+            return;
+        };
+        let Some(target_value) = js::target_get_cached(this_value) else {
+            return;
+        };
+        let vm = VirtualMachine::get();
+        let Some(function) = vm.sql_state().mysql_context.on_query_resolve_fn.get() else {
+            return;
+        };
+        let rows = self.get_pending_value().unwrap_or(JSValue::UNDEFINED);
+        rows.ensure_still_alive();
+        self.set_pending_value(JSValue::UNDEFINED);
+        vm.event_loop().run_callback(
+            bun_event_loop::ContextId::NONE,
+            function,
+            self.global_object(),
+            this_value,
+            &[target_value, rows],
         );
     }
 
@@ -389,13 +537,14 @@ impl JSMySQLQuery {
                 return Err(AnyMySQLError::Error::WrongNumberOfParametersProvided);
             }
             connection.write(|out| out.extend_from_slice(&execute));
-            self.set_running(statement, false);
+            self.set_running(connection, statement, false);
             return Ok(());
         }
         if self.protocol == Protocol::Text {
             let query = self.query.to_utf8();
             connection.write(|out| mysql_request::execute_query(query.slice(), out));
             self.set_running(
+                connection,
                 RefPtr::new(MySQLStatement::unprepared()),
                 strings::contains_char(query.slice(), b';'),
             );
@@ -442,7 +591,7 @@ impl JSMySQLQuery {
                 }
                 .write(out)
             });
-            return self.set_running(statement, false);
+            return self.set_running(connection, statement, false);
         }
         let mut execute = Vec::new();
         // The server refuses to prepare more than it can count in 16 bits, and says it better.
@@ -460,11 +609,20 @@ impl JSMySQLQuery {
         });
     }
 
-    fn set_running(&self, statement: RefPtr<MySQLStatement>, several_statements: bool) {
+    fn set_running(
+        &self,
+        connection: &MySQLConnection,
+        statement: RefPtr<MySQLStatement>,
+        several_statements: bool,
+    ) {
+        let is_cursor = self.is_cursor();
+        if is_cursor {
+            connection.on_cursor_written();
+        }
         self.state.set(State::Running {
             statement,
             rejected: false,
-            several_statements,
+            alone: several_statements || is_cursor,
         });
     }
 
@@ -477,6 +635,8 @@ impl JSMySQLQuery {
         } = self.state.replace(State::Done)
         {
             self.state.set(State::Prepared { statement, execute });
+        } else {
+            self.end_closed_cursor(None);
         }
     }
 
@@ -505,13 +665,13 @@ impl JSMySQLQuery {
     /// It is written, and the next request can be written behind it.
     #[inline]
     pub(crate) fn can_be_followed(&self) -> bool {
-        matches!(
-            self.state.get(),
-            State::Running {
-                several_statements: false,
-                ..
-            }
-        )
+        matches!(self.state.get(), State::Running { alone: false, .. })
+    }
+
+    /// Written only at the head of the queue: the connection reads as the consumer asks from its first packet on.
+    #[inline]
+    pub(crate) fn is_cursor(&self) -> bool {
+        self.cursor.get().is_some()
     }
 
     #[inline]
@@ -541,6 +701,22 @@ impl JSMySQLQuery {
     #[inline]
     fn global_object(&self) -> &JSGlobalObject {
         self.global_object.get()
+    }
+}
+
+impl CursorState {
+    fn update<R>(&self, f: impl FnOnce(&mut Cursor) -> R) -> R {
+        let mut cursor = self.cursor.get();
+        let result = f(&mut cursor);
+        self.cursor.set(cursor);
+        result
+    }
+
+    fn on_result(&self, is_last_result: bool) {
+        self.update(Cursor::on_result);
+        if is_last_result {
+            self.connection.set(None);
+        }
     }
 }
 

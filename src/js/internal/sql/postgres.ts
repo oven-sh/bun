@@ -16,7 +16,8 @@ const {
   // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 } = require("internal/sql/pool") as typeof import("./pool").default;
 const {
-  symbols: { _results, _handle, _copy },
+  SQLQueryFlags,
+  symbols: { _results, _handle, _stream, _flags },
 } = require("internal/sql/query");
 
 const { PostgresError } = require("internal/sql/errors");
@@ -193,6 +194,10 @@ function getArrayType(typeNameOrID: number | ArrayType | undefined): ArrayType |
 
 initPostgres(
   function onResolvePostgresQuery(query, result, commandTag, count, is_last, statement) {
+    if (query[_flags] & SQLQueryFlags.cursor) {
+      const { onPostgresResult } = require("internal/sql/cursor") as typeof import("./cursor").default;
+      return onPostgresResult(cmds, query, result, commandTag, count, is_last, statement);
+    }
     if (is_last) {
       query.resolve(query[_results]);
       return;
@@ -255,6 +260,13 @@ class PostgresAdapter extends BaseSQLAdapter<$Bindgen.PostgresSQLConnection, $Bi
 
   json(value: unknown) {
     return new SQLJSONParameter(value);
+  }
+
+  cursorCancelledError(message: string, sent: boolean) {
+    return new PostgresError(message, {
+      code: "ERR_POSTGRES_QUERY_CANCELLED",
+      hint: sent ? "The server has received the query and may still run it. Its result is discarded." : undefined,
+    });
   }
 
   getDistributedTransactionCommands(name: string): TransactionCommands | null {
@@ -702,7 +714,7 @@ class CopySource {
 
   constructor(query: Query<any, any>) {
     this.query = query;
-    query[_copy] = this;
+    query[_stream] = this;
   }
 
   attach(handle: CopyHandle) {
@@ -777,7 +789,7 @@ class CopySink {
 
   constructor(query: Query<any, any>) {
     this.query = query;
-    query[_copy] = this;
+    query[_stream] = this;
   }
 
   attach(handle: CopyHandle) {

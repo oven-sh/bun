@@ -1,5 +1,7 @@
 import type { DatabaseAdapter, SQLHelper } from "./shared.ts";
 
+type Cursor = import("./cursor").Cursor;
+
 const _resolve = Symbol("resolve");
 const _reject = Symbol("reject");
 const _handle = Symbol("handle");
@@ -12,15 +14,20 @@ const _results = Symbol("results");
 const _adapter = Symbol("adapter");
 const _waiter = Symbol("waiter");
 const _settled = Symbol("settled");
-const _copy = Symbol("copy");
+const _stream = Symbol("stream");
 
 const PublicPromise = Promise;
+
+/// `sql.CLOSE`: what the callback of a cursor returns to end the result early.
+const CLOSE = Symbol("sql.CLOSE");
 
 export interface BaseQueryHandle<Connection> {
   cancel?(): void;
   setMode(mode: SQLQueryResultMode): void;
   run(connection: Connection, query: Query<any, any>): void | Promise<void>;
 }
+
+export type QueryHandler = (query: Query<any, any>, handle: any) => unknown;
 
 export type { Query, SQLQueryResultMode };
 export type QueryStrings = string | TemplateStringsArray | SQLHelper<any> | Query<any, any>;
@@ -29,15 +36,16 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   public [_reject]: (reason?: Error) => void;
   public [_handle]: Handle | null;
   /// null: the query settled, and no longer keeps what the handler is bound to
-  public [_handler]: ((query: Query<T, Handle>, handle: Handle | null) => unknown) | null;
+  public [_handler]: QueryHandler | null;
   public [_queryStatus]: SQLQueryStatus;
   public [_strings]: QueryStrings;
   public [_values]: any[];
   public [_flags]: SQLQueryFlags;
   public [_waiter]: ((err: Error | null, connection: any) => void) | null;
   public [_settled]: Promise<void> | null;
-  /// What is behind the stream of a query with SQLQueryFlags.copy. No other query has the property.
-  declare public [_copy]: { attach(handle: Handle): void; abandon(why: string): void };
+  /// What is behind the stream of a query with SQLQueryFlags.copy, or the Cursor of one with SQLQueryFlags.cursor.
+  /// No other query has the property.
+  declare public [_stream]: { attach(handle: Handle): void; abandon(why: string): void; exclusive?: boolean };
 
   public readonly [_adapter]: DatabaseAdapter<any, any, Handle>;
 
@@ -63,8 +71,8 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
       if (mode !== SQLQueryResultMode.objects) {
         handle.setMode(mode);
       }
-      if (flags & SQLQueryFlags.copy) {
-        this[_copy].attach(handle);
+      if (flags & (SQLQueryFlags.copy | SQLQueryFlags.cursor)) {
+        this[_stream].attach(handle);
       }
       return (this[_handle] = handle);
     } catch (err) {
@@ -118,7 +126,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   #run() {
-    const { [_handler]: handler, [_queryStatus]: status, [_flags]: flags } = this;
+    const { [_queryStatus]: status, [_flags]: flags } = this;
 
     if (status & (SQLQueryStatus.executed | SQLQueryStatus.error)) {
       return;
@@ -136,6 +144,12 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
       return;
     }
 
+    // then() would take the rows that the iterator is for.
+    if (flags & SQLQueryFlags.cursor && (this[_stream] as unknown as Cursor).awaitsIterator()) {
+      this.reject($ERR_INVALID_STATE("The query of cursor() without a callback starts when its rows are iterated"));
+      return;
+    }
+
     this[_queryStatus] |= SQLQueryStatus.executed;
     let handle: Handle | null = null;
     if (!(flags & SQLQueryFlags.deferredText)) {
@@ -146,7 +160,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     }
 
     try {
-      handler!(this, handle);
+      this[_handler]!(this, handle);
     } catch (err) {
       this.reject(err as Error);
     }
@@ -211,8 +225,8 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     }
 
     this[_queryStatus] |= SQLQueryStatus.cancelled;
-    if (this[_flags] & SQLQueryFlags.copy) {
-      this[_copy].abandon("Query cancelled");
+    if (this[_flags] & (SQLQueryFlags.copy | SQLQueryFlags.cursor)) {
+      this[_stream].abandon("Query cancelled");
     }
 
     const waiter = this[_waiter];
@@ -274,6 +288,9 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
     if (this[_queryStatus] & SQLQueryStatus.executed) {
       throw $ERR_INVALID_STATE("readable() and writable() must be called before the query starts");
     }
+    if (this[_flags] & SQLQueryFlags.cursor) {
+      throw $ERR_INVALID_STATE("The query has a cursor");
+    }
     this[_flags] |= SQLQueryFlags.simple | SQLQueryFlags.copy;
     return adapter.copyStream(this, writable);
   }
@@ -284,6 +301,40 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
 
   writable() {
     return this.#copyStream(true) as WritableStream<string | ArrayBufferView | ArrayBufferLike>;
+  }
+
+  /// The rows in batches of `rows`, each read when the one before it is dealt with. With `fn`: the query, which
+  /// gives every batch to `fn` and settles after the last one. Without: the batches as an async iterator, which
+  /// starts the query at its first next().
+  cursor(rows?: number | ((rows: any[]) => unknown), fn?: (rows: any[]) => unknown) {
+    if ($isCallable(rows)) {
+      // cursor(fn, rows) would read one row at a time without a word.
+      if (fn !== undefined) {
+        throw $ERR_INVALID_ARG_TYPE("rows", "number", rows);
+      }
+      fn = rows;
+      rows = 1;
+    }
+    rows ??= 1;
+    if (this[_flags] & SQLQueryFlags.notTagged) {
+      throw this[_adapter].notTaggedCallError();
+    }
+    // The most that an Execute of PostgreSQL can ask for.
+    require("internal/validators").validateInteger(rows, "rows", 1, 2 ** 31 - 1);
+    if (fn !== undefined && !$isCallable(fn)) {
+      throw $ERR_INVALID_ARG_TYPE("fn", "function", fn);
+    }
+    if (this[_queryStatus] & SQLQueryStatus.executed) {
+      throw $ERR_INVALID_STATE("cursor() must be called before the query starts");
+    }
+    if (this[_flags] & (SQLQueryFlags.copy | SQLQueryFlags.cursor)) {
+      throw $ERR_INVALID_STATE("The query has a stream or a cursor already");
+    }
+    this[_flags] |= SQLQueryFlags.cursor;
+    // What only a cursor needs is a module of its own: a program without one does not load it.
+    const { Cursor, CursorIterator } = require("internal/sql/cursor") as typeof import("./cursor").default;
+    const cursor = new Cursor(this, rows as number, fn);
+    return fn !== undefined ? this : new CursorIterator(cursor);
   }
 
   then<TResult1 = T, TResult2 = never>(
@@ -350,6 +401,7 @@ enum SQLQueryFlags {
   /// the handler gets no handle: it finds the text (sql.file()) and calls setText()
   deferredText = 1 << 6,
   copy = 1 << 9,
+  cursor = 1 << 10,
 }
 /// Bits 7 and 8 of the flags: the SQLQueryResultMode asked for before the handle exists.
 const resultModeShift = 7;
@@ -364,6 +416,7 @@ const enum SQLQueryStatus {
 
 export default {
   Query,
+  CLOSE,
   onQuerySettled,
   SQLQueryFlags,
   SQLQueryResultMode,
@@ -375,6 +428,7 @@ export default {
     _flags,
     _results,
     _waiter,
-    _copy,
+    _stream,
+    _adapter,
   },
 };

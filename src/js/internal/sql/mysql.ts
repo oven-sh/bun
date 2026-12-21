@@ -8,7 +8,8 @@ const { SQLResultArray } = require("internal/sql/shared");
 // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 const { BaseSQLAdapter, addResult, onRejectQuery } = require("internal/sql/pool") as typeof import("./pool").default;
 const {
-  symbols: { _results, _handle },
+  SQLQueryFlags,
+  symbols: { _results, _handle, _flags },
 } = require("internal/sql/query");
 const { MySQLError } = require("internal/sql/errors");
 
@@ -19,6 +20,10 @@ const {
 } = $bindgen("mysql.bind.ts", "binding") as MySQLDotZig;
 
 initMySQL(function onResolveMySQLQuery(query, result, count, is_last, last_insert_rowid, affected_rows, statement) {
+  if (query[_flags] & SQLQueryFlags.cursor) {
+    const { onMySQLResult } = require("internal/sql/cursor") as typeof import("./cursor").default;
+    return onMySQLResult(query, result, is_last, last_insert_rowid, affected_rows, statement);
+  }
   $assert(result instanceof SQLResultArray, "Invalid result array");
 
   result.count = count || affected_rows || 0;

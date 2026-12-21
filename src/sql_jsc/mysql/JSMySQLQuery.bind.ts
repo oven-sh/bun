@@ -14,8 +14,11 @@ export const MySQLQuery = b.class({
   internalFields: ["pendingValue", "target", "binding"],
   proto: {
     cancel: { capability: "js" },
+    cursorClose: { args: { exclusive: b.bool.loose }, capability: "js" },
+    cursorRead: { args: { rows: b.u32 }, capability: "js" },
     describeResult: { ...js, args: { number: b.any }, returns: b.any.returning("object", "null") },
     run: { ...js, args: { connection: MySQLConnection, query: b.any }, passThis: true, rustName: "do_run" },
+    setCursor: { args: { rows: b.u32 } },
     setMode: { ...js, args: { mode: b.any } },
     setPendingValue: { args: { value: b.any }, rustName: "set_pending_value_from_js" },
   },

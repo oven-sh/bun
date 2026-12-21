@@ -161,12 +161,14 @@ fn array_literal(global: &JSGlobalObject, list: JSValue, tag: types::Tag) -> JsR
 }
 
 /// An accessor of `values` still runs user code, and so does the `toString()` of bytes that a retry sends as text.
+/// `cursor_rows`: not 0 for a portal, whose Execute asks for that many rows.
 pub(crate) fn bind_and_execute(
     connection: &PostgresSQLConnection,
     global: &JSGlobalObject,
     statement: &PostgresSQLStatement,
     values: JSValue,
     formats: types::ResultFormats,
+    cursor_rows: u32,
 ) -> Result<(), AnyPostgresError> {
     let len = statement.parameter_types().len();
     let name = &statement.name;
@@ -230,7 +232,10 @@ pub(crate) fn bind_and_execute(
         }
 
         length.end_message(out)?;
-        out.extend_from_slice(&frontend::EXECUTE_AND_SYNC);
+        match cursor_rows {
+            0 => out.extend_from_slice(&frontend::EXECUTE_AND_SYNC),
+            rows => frontend::execute_and_flush(out, rows),
+        }
         Ok(())
     })
 }

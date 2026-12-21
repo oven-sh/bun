@@ -45,6 +45,7 @@ const sqliteResults = await sqlite`
 - Automatic configuration with environment variables
 - PostgreSQL `LISTEN` / `NOTIFY`
 - PostgreSQL `COPY` as web streams
+- Cursors, to read a large result in batches
 
 ---
 
@@ -725,6 +726,7 @@ What `cancel()` does depends on how far the query got:
 - A cancel request stops whatever the connection runs when it arrives, so Bun doesn't send one while another query it sent on that connection waits for its result. If Bun can't deliver the request, the query rejects like one in the last row.
 - An `ERR_POSTGRES_QUERY_CANCELLED` error without a `hint` means that the query never reached the server, so it is safe to run again.
 - SQLite runs a query inside the call that starts it. `cancel()` only stops a query that has not started, with `ERR_SQLITE_QUERY_CANCELLED`.
+- `cancel()` on a query with a [cursor](#cursors) also closes the cursor, on every adapter. The query rejects with the `QUERY_CANCELLED` code even if the server has run it. On PostgreSQL the error then has the `hint`.
 
 ### Unhandled rejections
 
@@ -1604,6 +1606,65 @@ const { count } = await query; // 2
 
 ---
 
+## Cursors
+
+`await query` keeps every row of the result in memory. `query.cursor(rows)` reads `rows` rows at a time (default 1), and reads the next batch only when you are done with the one before it.
+
+```ts
+for await (const rows of sql`SELECT * FROM events ORDER BY id`.cursor(500)) {
+  await upload(rows); // an array of up to 500 rows
+}
+```
+
+With a callback, the query is still a promise. Bun awaits the callback before it reads the next batch:
+
+```ts
+const { count } = await sql`SELECT * FROM events`.cursor(500, async rows => {
+  await upload(rows);
+  if (enough()) return sql.CLOSE; // read no more rows
+});
+```
+
+To stop early, leave the `for await` loop or return `sql.CLOSE` (also `sql.END`) from the callback. The `break` resolves when the connection can run the next query. If the callback throws, the query rejects with that error.
+
+- Call `cursor()` before the query starts. `.values()` and `.raw()` work with it. Use one statement for each cursor.
+- The last batch of a result can have fewer rows. An empty result has no batch.
+- The query resolves to an array without rows that has the [result metadata](#result-metadata). `count` is the number of rows that you got. After an early stop on PostgreSQL and MySQL, `affectedRows` is `0` and the other fields are `null`: the server did not finish the result. With `for await`, the query starts at the first `next()`. To read the metadata, await the query after the loop.
+- The query has a connection for itself until it settles, also outside a transaction. A pool with `max: 1` runs nothing else meanwhile.
+- A query on the connection of an open cursor waits for the cursor: the same transaction, the same reserved connection, or a pool with `max: 1`. Do not await such a query in the callback or in the loop body. The cursor waits for your code, so neither finishes, and the program waits.
+- A cursor that is still open when its transaction, savepoint or reservation ends is closed. `sql.begin` rolls back and rejects with `ERR_POSTGRES_QUERY_CANCELLED` (or the `MYSQL` / `SQLITE` code). Read the cursor to its end, or leave the loop, before the callback returns.
+- `query.cancel()` closes the cursor, and the query rejects with the same code. On PostgreSQL the error has a `hint` when the server has the query. A statement that writes may have written.
+- Call `next()` again only after the batch of the call before it arrived. A second call before that rejects with `ERR_INVALID_STATE`.
+- An iterator that you drop without a `break` or `return()` keeps its connection until the garbage collector finds it, which can take long. `idleTimeout` does not close it.
+- The iterator works where an async iterable does: `Readable.from(query.cursor(100))`, `ReadableStream.from(...)`.
+
+How each database limits memory:
+
+| Database   | What happens between batches                                                                                                                                                                                                    |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PostgreSQL | The server sends a batch when Bun asks for it, one round trip for each batch. The query uses the extended protocol, so a text of several statements fails with `errno` `"42601"`.                                               |
+| MySQL      | The server sends the whole result. Bun stops reading the socket while you have not asked for a batch, and the server waits.                                                                                                     |
+| SQLite     | A statement that only reads stays on the last row of the batch. Any other statement runs to its end before the first batch, as it does without a cursor, so it holds no lock while you read. Its rows are in memory until then. |
+
+What an open cursor costs on the server:
+
+- PostgreSQL keeps the statement open. It holds its locks on the tables and its snapshot, so a waiting `ALTER TABLE` blocks other queries and `VACUUM` cannot remove the rows that it can still see. The time that your code takes counts for `statement_timeout` and `transaction_timeout`. The server plans the query without parallel workers.
+- MySQL keeps a thread that waits to send. Bun reads the socket again when your code has taken every row of the last read, which is up to 512 KB of rows. If that takes longer than the server's `net_write_timeout` (60 seconds by default), the server closes the connection and the query rejects with `ERR_MYSQL_CONNECTION_CLOSED`. For slow work on each batch, raise the timeout of the session first: reserve a connection, run `SET SESSION net_write_timeout = 600` on it, and run the cursor on it.
+
+MySQL cannot stop a result that the server has started to send. What happens when you stop early depends on the statement and on where it runs:
+
+| The query                                                                                                                                                                                                                                                | When you stop early                                                                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| One statement that reads, on the pool and outside a transaction. It starts with `SELECT`, `SHOW`, `TABLE` or `VALUES`. It can also start with `WITH`, `EXPLAIN` or `DESCRIBE`, if the words `INSERT`, `UPDATE`, `DELETE` and `REPLACE` are nowhere in it | Bun drops what it has received. If that is not the whole result, it closes the connection. The pool opens another when it needs one. |
+| Any other statement, or a text of several statements                                                                                                                                                                                                     | Bun reads and drops the rest of the result. This takes as long as the server takes to send it.                                       |
+| Any query in `sql.begin`, on a reserved connection, or after a `START TRANSACTION` of your own                                                                                                                                                           | The same, because the connection has to stay.                                                                                        |
+
+So a statement that writes and returns rows, such as MariaDB's `INSERT ... RETURNING`, writes every row, and every statement of a text runs. Add a `LIMIT` when you know how many rows you need. A connection that closes ends the statement that it runs: if a `SELECT` calls a function that writes, the server rolls that back.
+
+On SQLite, the statements behind the first one in a text run when the cursor has read every row, and do not run after an early stop.
+
+---
+
 ## Prepared Statements
 
 By default, Bun's SQL client creates named prepared statements for queries it can infer are static, which is faster.
@@ -1760,15 +1821,15 @@ The client raises these errors while it decodes a result, after the server ran t
 
 MySQL and MariaDB errors are `SQL.MySQLError`s.
 
-| Server and Query Errors                         | Description                                                                              |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `ERR_MYSQL_SERVER_ERROR`                        | Error from the server. `errno` has the MySQL error number and `sqlState` the SQLSTATE    |
-| `ERR_MYSQL_SYNTAX_ERROR`                        | Invalid SQL syntax (`errno` 1064)                                                        |
-| `ERR_MYSQL_WRONG_NUMBER_OF_PARAMETERS_PROVIDED` | The number of parameters does not match the placeholders                                 |
-| `ERR_MYSQL_QUERY_CANCELLED`                     | [`query.cancel()`](#execute-and-cancelling-queries) on a query that Bun had not sent     |
-| `ERR_MYSQL_NOT_TAGGED_CALL`                     | Query was called without a tagged call                                                   |
-| `ERR_MYSQL_UNSAFE_TRANSACTION`                  | `BEGIN` or `START TRANSACTION` on a pool with more than one connection                   |
-| `ERR_MYSQL_INVALID_TRANSACTION_STATE`           | A query ran after its transaction or savepoint ended, or `begin()` was called inside one |
+| Server and Query Errors                         | Description                                                                                                                                                                        |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ERR_MYSQL_SERVER_ERROR`                        | Error from the server. `errno` has the MySQL error number and `sqlState` the SQLSTATE                                                                                              |
+| `ERR_MYSQL_SYNTAX_ERROR`                        | Invalid SQL syntax (`errno` 1064)                                                                                                                                                  |
+| `ERR_MYSQL_WRONG_NUMBER_OF_PARAMETERS_PROVIDED` | The number of parameters does not match the placeholders                                                                                                                           |
+| `ERR_MYSQL_QUERY_CANCELLED`                     | [`query.cancel()`](#execute-and-cancelling-queries) on a query that Bun had not sent, or on a [cursor](#cursors). A cursor that was open when its transaction or reservation ended |
+| `ERR_MYSQL_NOT_TAGGED_CALL`                     | Query was called without a tagged call                                                                                                                                             |
+| `ERR_MYSQL_UNSAFE_TRANSACTION`                  | `BEGIN` or `START TRANSACTION` on a pool with more than one connection                                                                                                             |
+| `ERR_MYSQL_INVALID_TRANSACTION_STATE`           | A query ran after its transaction or savepoint ended, or `begin()` was called inside one                                                                                           |
 
 | Connection Errors              | Description                                                                                            |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------ |

@@ -43,7 +43,9 @@ use bun_sql::postgres::AnyPostgresError;
 use bun_sql::postgres::PostgresErrorOptions;
 use bun_sql::postgres::frontend;
 use bun_sql::postgres::handshake::{ChannelBinding, ConnectionStrings, Handshake, Phase, Refusal};
-use bun_sql::postgres::pipeline::{self, Cached, OnCancel, OnError, Protocol, Step, Turn};
+use bun_sql::postgres::pipeline::{
+    self, Cached, OnCancel, OnClose, OnError, OnSuspended, Protocol, Step, Turn,
+};
 use bun_sql::postgres::postgres_protocol as protocol;
 use bun_sql::postgres::postgres_types::{Int4, ResultFormats};
 use bun_sql::postgres::socket_monitor as SocketMonitor;
@@ -355,10 +357,13 @@ impl PostgresSQLConnection {
             return;
         }
         let flags = self.flags.get();
-        // What a paused COPY TO STDOUT waits for is its consumer, which is in this process.
+        // What a paused COPY TO STDOUT or the portal of a cursor waits for is its consumer, which is in this process.
+        // A request behind the portal waits for the portal: a program that awaits it would end without a word.
+        let waits_for_consumer = flags.contains(ConnectionFlags::COPY_OUT_PAUSED)
+            || (flags.contains(ConnectionFlags::PORTAL_SUSPENDED)
+                && !self.pipeline.get().is_followed());
         let idle = !flags.contains(ConnectionFlags::KEEP_ALIVE_REQUESTED)
-            && (flags.contains(ConnectionFlags::COPY_OUT_PAUSED)
-                || (!self.has_requests() && self.write_buffer.get().is_empty()));
+            && (waits_for_consumer || (!self.has_requests() && self.write_buffer.get().is_empty()));
         if idle {
             self.poll_ref.unref(self.vm_ctx());
         } else {
@@ -794,6 +799,28 @@ impl Seat {
         self.session.cancel(self.turn);
     }
 
+    pub(crate) fn is_written(&self) -> bool {
+        self.session.pipeline.get().is_written(self.turn)
+    }
+
+    /// The consumer of a cursor asks for its next `rows` rows.
+    pub(crate) fn read_portal(&self, rows: u32) {
+        let session = &*self.session;
+        if session.pipeline.with_mut(|it| it.resume_portal(self.turn)) {
+            session.write_to_portal(|out| frontend::execute_and_flush(out, rows));
+        }
+    }
+
+    /// The consumer of a cursor wants no more rows.
+    pub(crate) fn close_portal(&self) {
+        let session = &self.session;
+        match session.pipeline.with_mut(|it| it.close_portal(self.turn)) {
+            OnClose::Now => session.end_portal(true),
+            OnClose::Unwritten => session.cancel(self.turn),
+            OnClose::Later | OnClose::Ended | OnClose::Nothing => {}
+        }
+    }
+
     /// `None`: the backend has gone on to another request.
     fn cancel_request(&self) -> Option<[u8; 16]> {
         let session = &*self.session;
@@ -1006,6 +1033,16 @@ impl PostgresSQLConnection {
             return;
         };
         request.cancel_copy();
+        // Between two Executes of a portal, and after the last one, the backend runs nothing of it: a
+        // CancelRequest would stop nothing, or what another request has started by the time it arrives.
+        let closed = self.pipeline.with_mut(|it| it.close_portal(turn));
+        if let OnClose::Now | OnClose::Ended = closed {
+            if let OnClose::Now = closed {
+                self.end_portal(true);
+            }
+            let error = self.cancelled_error(Some(CANCELLED_ON_THE_WIRE));
+            return self.reject_in_flight(turn, error);
+        }
         match self.pipeline.with_mut(|it| it.cancel(turn)) {
             None => {}
             Some(OnCancel::Unqueued(entry)) => {
@@ -1154,7 +1191,7 @@ impl PostgresSQLConnection {
         protocol: Protocol,
     ) -> Seat {
         let statement = match protocol {
-            Protocol::Extended { .. } if self.names_statements() => self
+            Protocol::Extended { .. } if self.names_statements() && !request.wants_text() => self
                 .statements
                 .with_mut(|cache| cache.get_or_add(request.query.to_utf8().slice(), types)),
             _ => PostgresSQLStatement::new(None, declared(types), JsCell::default()),
@@ -1168,7 +1205,35 @@ impl PostgresSQLConnection {
 
     fn reject_in_flight(&self, turn: Turn, error: JSValue) {
         if let Some(request) = self.pipeline.with_mut(|it| it.reject(turn).cloned()) {
+            self.sync_portal(turn, true);
             request.reject(error, self.global());
+        }
+    }
+
+    /// Every way a portal ends goes through here once, or through `Seat::close_portal`: the server says
+    /// ReadyForQuery only after a Sync, and the batch of a portal has none.
+    fn sync_portal(&self, turn: Turn, close: bool) {
+        if self.pipeline.with_mut(|it| it.sync_portal(turn)) {
+            self.end_portal(close);
+        }
+    }
+
+    fn end_portal(&self, close: bool) {
+        self.write_to_portal(|out| {
+            if close {
+                out.extend_from_slice(&frontend::CLOSE_PORTAL);
+            }
+            out.extend_from_slice(&frontend::SYNC);
+        });
+    }
+
+    /// Nothing else is written while a portal is open, so no other request is in the buffer.
+    fn write_to_portal(&self, message: impl FnOnce(&mut Vec<u8>)) {
+        self.update_flags(|f| f.remove(ConnectionFlags::PORTAL_SUSPENDED));
+        if self.is_ready() {
+            self.write(message);
+            self.flush_data();
+            self.update_poll_ref();
         }
     }
 
@@ -1328,7 +1393,15 @@ impl PostgresSQLConnection {
             },
         };
         request.formats.set(formats);
-        PostgresRequest::bind_and_execute(self, self.global(), statement, values, formats)
+        let cursor_rows = request.cursor_rows.get();
+        PostgresRequest::bind_and_execute(
+            self,
+            self.global(),
+            statement,
+            values,
+            formats,
+            cursor_rows,
+        )
     }
 
     fn read_messages(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
@@ -1413,6 +1486,10 @@ impl PostgresSQLConnection {
                 self.pipeline.with_mut(Pipeline::on_bind_complete)?;
             }
             b'3' => reader.eat_message(&protocol::CLOSE_COMPLETE)?,
+            b's' => {
+                reader.eat_message(&protocol::PORTAL_SUSPENDED)?;
+                self.on_portal_suspended();
+            }
             b't' => {
                 let types = protocol::ParameterDescription::decode_internal(reader)?.parameters;
                 self.pipeline
@@ -1525,10 +1602,15 @@ impl PostgresSQLConnection {
     }
 
     fn on_result(&self, tag: &[u8]) -> Result<(), AnyPostgresError> {
-        let (request, statement, turn) = self.pipeline.with_mut(|it| {
-            it.on_result()
-                .map(|head| (head.request.clone(), head.statement.as_ptr(), head.turn()))
+        let (request, statement, turn, owes_sync) = self.pipeline.with_mut(|it| {
+            let head = it.on_result()?;
+            let (request, statement, turn) =
+                (head.request.clone(), head.statement.as_ptr(), head.turn());
+            Ok::<_, AnyPostgresError>((request, statement, turn, it.sync_portal(turn)))
         })?;
+        if owes_sync {
+            self.end_portal(false);
+        }
         // SAFETY: the queue owns a ref on `statement` until user code runs. `PostgresSQLQuery::on_result`
         // reads it only before its callback.
         let statement = unsafe { &*statement };
@@ -1536,6 +1618,22 @@ impl PostgresSQLConnection {
             self.reject_in_flight(turn, self.global().take_exception(err));
         }
         Ok(())
+    }
+
+    fn on_portal_suspended(&self) {
+        let deliver = self.pipeline.with_mut(|it| match it.on_portal_suspended() {
+            OnSuspended::Deliver(request) => Some(Some(request.clone())),
+            OnSuspended::Close => Some(None),
+            OnSuspended::Nothing => None,
+        });
+        match deliver {
+            Some(Some(request)) => {
+                self.update_flags(|f| f.insert(ConnectionFlags::PORTAL_SUSPENDED));
+                request.on_cursor_rows(self.global());
+            }
+            Some(None) => self.end_portal(true),
+            None => {}
+        }
     }
 
     fn on_ready_for_query(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
@@ -1628,6 +1726,8 @@ impl PostgresSQLConnection {
         }) else {
             return self.fail_with_js_value(js_err);
         };
+        // After an error the server reads on at the next Sync, and a Close before it is skipped.
+        self.sync_portal(turn, false);
         match outcome {
             OnError::Retry { cancelled: false } => {}
             OnError::Retry { cancelled: true } => {

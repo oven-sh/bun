@@ -55,11 +55,9 @@ impl MySQLRequestQueue {
 
     pub(crate) fn is_waiting_to_write(&self) -> bool {
         let written = self.written.get();
-        self.requests
-            .get()
-            .get(written)
-            .is_some_and(|request| request.is_pending())
-            && (written == 0 || Self::can_pipeline())
+        self.requests.get().get(written).is_some_and(|request| {
+            request.is_pending() && (written == 0 || (Self::can_pipeline() && !request.is_cursor()))
+        })
     }
 
     pub(crate) fn init() -> Self {
@@ -76,6 +74,11 @@ impl MySQLRequestQueue {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.requests.get().is_empty()
+    }
+
+    /// A request waits behind the head.
+    pub(crate) fn is_followed(&self) -> bool {
+        self.requests.get().len() > 1
     }
 
     pub(crate) fn is_head_in_flight(&self) -> bool {

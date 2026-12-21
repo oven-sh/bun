@@ -117,6 +117,7 @@ using namespace JSC;
     macro(join) \
     macro(json) \
     macro(kResistStopPropagation) \
+    macro(iterateArray) \
     macro(lazy) \
     macro(lightStandardStreams) \
     macro(lineText) \

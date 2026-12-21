@@ -10,7 +10,7 @@ type SQLResultArray<T> = import("./shared").SQLResultArray<T>;
 // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 const { SQLDialect, SQLResultArray, firstKeyword } =
   require("internal/sql/shared") as typeof import("./shared").default;
-const { SQLQueryResultMode } = require("internal/sql/query");
+const { SQLQueryResultMode, SQLQueryFlags } = require("internal/sql/query");
 const { closeTimeoutMs } = require("internal/sql/pool");
 const { SQLiteError } = require("internal/sql/errors");
 const { reportUncaughtException } = require("internal/shared");
@@ -32,11 +32,11 @@ function lastInsertRowid(db: Database) {
 }
 
 class SQLiteQueryHandle implements BaseQueryHandle<Database> {
-  private mode = SQLQueryResultMode.objects;
+  protected mode = SQLQueryResultMode.objects;
 
-  private readonly sql: string;
-  private readonly values: unknown[] | Record<string, unknown>;
-  private readonly adapter: SQLiteAdapter;
+  protected readonly sql: string;
+  protected readonly values: unknown[] | Record<string, unknown>;
+  protected readonly adapter: SQLiteAdapter;
 
   public constructor(sql: string, values: unknown[] | Record<string, unknown>, adapter: SQLiteAdapter) {
     this.sql = sql;
@@ -49,6 +49,10 @@ class SQLiteQueryHandle implements BaseQueryHandle<Database> {
   }
 
   run(db: Database, query: Query<any, any>) {
+    query.resolve(this.execute(db));
+  }
+
+  protected execute(db: Database) {
     const { sql, values, mode, adapter } = this;
     const command = firstKeyword(sql);
     let result: SQLResultArray<unknown>;
@@ -111,7 +115,7 @@ class SQLiteQueryHandle implements BaseQueryHandle<Database> {
       if (adapter.closed) db.close();
     }
     result.command = command;
-    query.resolve(result);
+    return result;
   }
 }
 
@@ -139,6 +143,8 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
   private inBegin: boolean = false;
   private waitingBegins: OnConnected<Database>[] = [];
   private closeHandlers: Set<(err: Error) => void> = new Set();
+  /// The cursors whose statement is on a row. null: there has been none.
+  public openCursors: Set<{ abort(err: Error): void }> | null = null;
 
   constructor(connectionInfo: DefinedSQLiteOptions) {
     super();
@@ -176,7 +182,11 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
     }
   }
 
-  createQueryHandle(sql: string, values: unknown[] | Record<string, unknown>): SQLiteQueryHandle {
+  createQueryHandle(sql: string, values: unknown[] | Record<string, unknown>, flags: number): SQLiteQueryHandle {
+    if (flags & SQLQueryFlags.cursor) {
+      const { SQLiteCursorHandle } = require("internal/sql/cursor") as typeof import("./cursor").default;
+      return new SQLiteCursorHandle(sql, values, this);
+    }
     return new SQLiteQueryHandle(sql, values, this);
   }
   error(code: string, message: string) {
@@ -231,6 +241,13 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
     this.closed = true;
 
     this.storedError = new Error("Connection closed");
+
+    const openCursors = this.openCursors;
+    if (openCursors !== null) {
+      for (const cursor of Array.from(openCursors)) {
+        cursor.abort(this.connectionClosedError());
+      }
+    }
 
     if (this.db) {
       try {
@@ -305,4 +322,6 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
 
 export default {
   SQLiteAdapter,
+  SQLiteQueryHandle,
+  toSQLiteError,
 };

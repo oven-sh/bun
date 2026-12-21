@@ -2446,6 +2446,9 @@ struct QueryFrame {
     keeps_reported: bool,
     /// Something was reported while it was the innermost one.
     has_reported: bool,
+    /// An error in another file than the visited one was discarded while it was the innermost one. The check of that file reports
+    /// it, so it has to get there again.
+    has_lost_error_of_other_file: bool,
     /// It's `left_frame`, and something that was reported under it hadn't been discarded when it was left.
     is_left_with_errors: bool,
     /// `getNarrowableTypeForReference` reached `isConstraintPosition` under it, so whether the
@@ -2478,6 +2481,7 @@ impl QueryFrame {
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
+            has_lost_error_of_other_file: false,
             is_left_with_errors: false,
             may_substitute_constraints: false,
             is_quick_type: false,
@@ -4382,6 +4386,7 @@ impl<'p, 's> Checker<'p, 's> {
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
+            has_lost_error_of_other_file: false,
             is_left_with_errors: false,
             may_substitute_constraints: false,
             is_quick_type: false,
@@ -7899,12 +7904,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Returns permission to store the result of the query that `leave` has just returned `Err` for, because it depends on
     /// resolutions in progress. It's for a result that tsgo assigns anyway. `None` if a limit, a rejected query, a barrier or a
-    /// loop has changed the result.
+    /// loop has changed the result, or if the check of another file has to compute it again to report an error.
     #[cold]
     #[inline(never)]
     fn stored_in_cycle(&self) -> Option<Stored> {
         let frame = self.left_frame.as_ref()?;
-        match frame.incomplete_flow {
+        match frame.incomplete_flow || frame.has_lost_error_of_other_file {
             true => None,
             false => self.stored_in_cycle_since(frame.serial),
         }

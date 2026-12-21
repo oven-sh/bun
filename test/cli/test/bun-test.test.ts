@@ -3839,6 +3839,29 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
     expect({ errors: rest.errors, exitCode: rest.exitCode }).toEqual({ errors, exitCode: errors.length ? 1 : 0 });
   });
 
+  test.each([
+    ["test.fails", "(pass) a", ["error: the hook ran"], 0],
+    ["test", "(fail) a", ["error: own", "error: the hook ran"], 1],
+  ])("can be handled by onTestFailed() if %s() threw", async (test, result, expected, code) => {
+    const { stderr, errors, exitCode } = await runFiles({
+      "a.test.ts": `
+        import { onTestFailed, test } from "vitest";
+        let left: Promise<never>;
+        ${test}("a", async () => {
+          onTestFailed(() => {
+            console.error("error: the hook ran");
+            left.catch(() => {});
+          });
+          await new Promise<void>(resolve => setTimeout(resolve));
+          left = Promise.reject(new Error("left"));
+          throw new Error("own");
+        });
+      `,
+    });
+    expect(stderr).toContain(result);
+    expect({ errors, exitCode }).toEqual({ errors: expected, exitCode: code });
+  });
+
   test.each(["() =>", "async () =>"])("fails only the attempt that left it if a later hook throws: %s", async hook => {
     const file = `
       let attempts = 0;

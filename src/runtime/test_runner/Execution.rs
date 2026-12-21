@@ -300,8 +300,9 @@ impl ExecutionSequence {
             false => entry.next.get(),
         };
         self.deferred.with_taken(|deferred| {
-            // An `onTestFailed` callback only runs if the test has failed by then.
-            next.is_some() || deferred.iter().any(|(when, _)| *when != Deferred::OnTestFailed)
+            // The ones that `take_deferred` runs. An `onTestFailed` callback needs a test that has failed by then.
+            next.is_some()
+                || deferred.iter().any(|(when, _)| *when != Deferred::OnTestFailed || self.attempt_failed(buntest))
         })
     }
 

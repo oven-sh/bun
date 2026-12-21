@@ -71,6 +71,12 @@ test.concurrent.skipIf(!hasTier)(
   },
   600_000,
 );
+for (const flags of ["--without inference --check", "--sealed"])
+  test.concurrent.skipIf(!hasTier)(
+    `a store after a stack overflow with ${flags}`,
+    async () => void (await agrees(pathOf("stores.js"), flags.split(" "))),
+    600_000,
+  );
 test.concurrent.skipIf(!hasTier)(
   "cloning a pattern leaves the layout of the others",
   async () => {

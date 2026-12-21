@@ -3094,11 +3094,23 @@
   "a.ts:8:17+1 typescript(no-redundant-type-constituents)"
  ],
  "prefer-optional-chain/or-chains-that-end-with-a-boolean": [
+  "a.ts:10:5+10 typescript(prefer-optional-chain)",
   "a.ts:11:5+10 typescript(prefer-optional-chain)",
+  "a.ts:12:5+12 typescript(prefer-optional-chain)",
+  "a.ts:13:5+12 typescript(prefer-optional-chain)",
+  "a.ts:14:1+15 typescript(prefer-optional-chain)",
+  "a.ts:15:19+10 typescript(prefer-optional-chain)",
+  "a.ts:16:19+10 typescript(prefer-optional-chain)",
   "a.ts:17:5+8 typescript(prefer-optional-chain)",
   "a.ts:18:5+8 typescript(prefer-optional-chain)",
+  "a.ts:19:5+18 typescript(prefer-optional-chain)",
+  "a.ts:20:5+17 typescript(prefer-optional-chain)",
+  "a.ts:21:5+23 typescript(prefer-optional-chain)",
+  "a.ts:22:54+20 typescript(prefer-optional-chain)",
   "a.ts:22:83+18 typescript(prefer-optional-chain)",
+  "a.ts:5:5+10 typescript(prefer-optional-chain)",
   "a.ts:6:5+10 typescript(prefer-optional-chain)",
+  "a.ts:7:5+12 typescript(prefer-optional-chain)",
   "a.ts:8:5+10 typescript(prefer-optional-chain)",
   "a.ts:9:5+11 typescript(prefer-optional-chain)"
  ],
@@ -8914,8 +8926,7 @@
   "sentinel.ts:3:1+17 typescript(prefer-optional-chain)"
  ],
  "audit/prefer-optional-chain/option-check-string": [
-  "or-string.ts:5:1+15 typescript(prefer-optional-chain)",
-  "property-string.ts:5:1+17 typescript(prefer-optional-chain)",
+  "base-string-deeper.ts:5:1+28 typescript(prefer-optional-chain)",
   "sentinel.ts:3:1+17 typescript(prefer-optional-chain)"
  ],
  "audit/prefer-optional-chain/option-require-nullish": [
@@ -9628,5 +9639,51 @@
   "a.ts:11:1+64 typescript(prefer-optional-chain)",
   "a.ts:8:1+52 typescript(prefer-optional-chain)",
   "a.ts:9:1+41 typescript(prefer-optional-chain)"
+ ],
+ "prefer-optional-chain/literal-types-and-casts": [
+  "a.ts:10:1+17 typescript(prefer-optional-chain)",
+  "a.ts:11:1+16 typescript(prefer-optional-chain)",
+  "a.ts:13:1+19 typescript(prefer-optional-chain)",
+  "a.ts:14:1+10 typescript(prefer-optional-chain)",
+  "a.ts:18:1+33 typescript(prefer-optional-chain)",
+  "a.ts:9:1+13 typescript(prefer-optional-chain)",
+  "casts.ts:14:1+52 typescript(prefer-optional-chain)",
+  "casts.ts:15:1+52 typescript(prefer-optional-chain)",
+  "casts.ts:16:1+48 typescript(prefer-optional-chain)",
+  "casts.ts:17:1+54 typescript(prefer-optional-chain)",
+  "casts.ts:18:1+34 typescript(prefer-optional-chain)",
+  "upstream.ts:10:21+27 typescript(prefer-optional-chain)",
+  "upstream.ts:11:39+24 typescript(prefer-optional-chain)",
+  "upstream.ts:14:1+59 typescript(prefer-optional-chain)",
+  "upstream.ts:8:21+25 typescript(prefer-optional-chain)",
+  "upstream.ts:9:16+13 typescript(prefer-optional-chain)"
+ ],
+ "prefer-optional-chain/check-string-off": [
+  "a.ts:11:1+22 typescript(prefer-optional-chain)",
+  "a.ts:12:1+26 typescript(prefer-optional-chain)",
+  "a.ts:13:1+27 typescript(prefer-optional-chain)",
+  "a.ts:14:1+35 typescript(prefer-optional-chain)",
+  "a.ts:15:1+41 typescript(prefer-optional-chain)",
+  "a.ts:21:1+24 typescript(prefer-optional-chain)",
+  "a.ts:23:1+24 typescript(prefer-optional-chain)",
+  "a.ts:24:1+28 typescript(prefer-optional-chain)",
+  "a.ts:25:1+29 typescript(prefer-optional-chain)",
+  "a.ts:28:1+38 typescript(prefer-optional-chain)",
+  "a.ts:9:1+22 typescript(prefer-optional-chain)",
+  "upstream.ts:5:1+33 typescript(prefer-optional-chain)"
+ ],
+ "prefer-optional-chain/check-boolean-number-and-bigint-off": [
+  "a.ts:16:1+22 typescript(prefer-optional-chain)",
+  "a.ts:17:1+26 typescript(prefer-optional-chain)",
+  "a.ts:18:1+21 typescript(prefer-optional-chain)",
+  "a.ts:19:1+25 typescript(prefer-optional-chain)",
+  "a.ts:20:1+25 typescript(prefer-optional-chain)",
+  "a.ts:26:1+15 typescript(prefer-optional-chain)",
+  "a.ts:27:1+19 typescript(prefer-optional-chain)",
+  "a.ts:29:1+25 typescript(prefer-optional-chain)",
+  "a.ts:30:1+29 typescript(prefer-optional-chain)",
+  "a.ts:6:1+19 typescript(prefer-optional-chain)",
+  "a.ts:7:1+23 typescript(prefer-optional-chain)",
+  "a.ts:8:1+23 typescript(prefer-optional-chain)"
  ]
 }

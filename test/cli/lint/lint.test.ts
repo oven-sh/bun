@@ -5588,7 +5588,8 @@ maybe(() => { return f; });
       });
 
       // The next tests lint the projects in oracle/plugins/oxlint. expected.json is what oxlint 1.87.0 with tsgolint
-      // 7.0.2003 reports for them.
+      // 7.0.2003 reports for them. Five projects of prefer-optional-chain are recorded with tsgolint 7.1.2000: see the
+      // header of oracle/plugins/oxlint/compare.ts.
       const found = (raw: string, names: string[]) => {
         const byProject = Object.fromEntries(names.map((it): [string, Set<string>] => [it, new Set()]));
         for (const it of JSON.parse(raw).diagnostics) {
@@ -6610,7 +6611,8 @@ maybe(() => { return f; });
       test.serial.each(fixKinds)(
         "the `%s` flags make the same changes as oxlint (type-aware rules: %p)",
         async (flags, typed) => {
-          // fixes.expected.json has the files as fixed by oxlint 1.87.0 with tsgolint 7.0.2003.
+          // fixes.expected.json has the files as fixed by oxlint 1.87.0 with tsgolint 7.0.2003, or with 7.1.2000 for a
+          // case that fixes.ts says so of.
           const some = fixCases
             .map((it, index) => ({ it, directory: directoryOf(index) }))
             .filter(({ it }) => !!it.typed === typed);
@@ -12194,7 +12196,7 @@ export async function f(a, b, flag, object) {
   return [
     object.inner && /** @type {{ name?: string }} */ (object.inner).name,
     /** @type {{ name?: string } | undefined} */ (object.inner) && object.inner.name,
-    /** @type {{ name?: string } | undefined} */ (object.inner) && /** @type {{ name?: string } | undefined} */ (object.inner).name, // 50 prefer-optional-chain
+    /** @type {{ name?: string } | undefined} */ (object.inner) && /** @type {{ name?: string } | undefined} */ (object.inner).name,
     flag && /** @type {string | undefined} */ (object.inner && object.inner.name), // 48 prefer-optional-chain
     object[/** @type {"key"} */ ("key")],
     /** @type {number} */ (/** @type {unknown} */ (nothing())), // 52 no-confusing-void-expression
@@ -12219,18 +12221,24 @@ export function optional(value = /** @type {string | undefined} */ (undefined)) 
         expect(exitCode).toBe(1);
       });
 
-      // This is what oxlint 1.87 with tsgolint reports. It doesn't compare the types of the casts.
-      test("with an oxlint config, prefer-optional-chain reports a chain that starts with a cast, in TypeScript too", async () => {
+      // This is what oxlint 1.87 with tsgolint 7.1.2000 reports (oxc-project/tsgolint#1560). tsgolint 7.0.2003 also
+      // reported lines 3, 4, 5, 9 and 10, which start with a cast. For a cast inside the chain it doesn't compare the
+      // types of the casts.
+      test("with an oxlint config, prefer-optional-chain doesn't report a chain that starts with a cast, in TypeScript too", async () => {
         const text = `type Inner = { name: string };
 export const f = (object: { inner?: Inner }) => [
-  (object.inner as Inner | undefined) && (object.inner as Inner | undefined).name, // 3 prefer-optional-chain
-  (object.inner as Inner | undefined) && (object.inner as Inner | null).name, // 3 prefer-optional-chain
-  (<Inner | undefined>object.inner) && (<Inner | undefined>object.inner).name, // 3 prefer-optional-chain
+  (object.inner as Inner | undefined) && (object.inner as Inner | undefined).name,
+  (object.inner as Inner | undefined) && (object.inner as Inner | null).name,
+  (<Inner | undefined>object.inner) && (<Inner | undefined>object.inner).name,
   (object.inner satisfies Inner | undefined) && (object.inner satisfies Inner | undefined).name,
   object.inner && (object.inner as Inner).name,
   (object.inner as Inner | undefined) && object.inner.name,
-  (object.inner as Inner | undefined) != null && (object.inner as Inner | undefined).name, // 3 prefer-optional-chain
-  !(object.inner as Inner | undefined) || !(object.inner as Inner | undefined).name, // 3 prefer-optional-chain
+  (object.inner as Inner | undefined) != null && (object.inner as Inner | undefined).name,
+  !(object.inner as Inner | undefined) || !(object.inner as Inner | undefined).name,
+  object.inner && object.inner.name, // 3 prefer-optional-chain
+  (object.inner as Inner).name && (object.inner as Inner).name.length, // 3 prefer-optional-chain
+  (object.inner as Inner).name && (object.inner as Inner | undefined)!.name.length, // 3 prefer-optional-chain
+  (object as { inner?: Inner }).inner && (object as { inner?: Inner }).inner.name, // 3 prefer-optional-chain
 ];
 `;
         const { stdout, exitCode } = await lint(
@@ -12241,20 +12249,21 @@ export const f = (object: { inner?: Inner }) => [
         expect(exitCode).toBe(1);
       });
 
-      test("--fix keeps the cast that an optional chain starts with", async () => {
+      // oxlint 1.87 with tsgolint 7.1.2000 reports the same chain, and its fix writes the comment twice.
+      test("--fix keeps the cast inside an optional chain", async () => {
         const text = (value: string) =>
-          `/** @param {{ inner?: { name: string } }} object */\nexport const f = object => ${value};\n`;
-        const cast = "/** @type {{ name: string } | undefined} */ (object.inner)";
+          `/** @param {{ inner: { name?: { first: string } } }} object */\nexport const f = object => ${value};\n`;
+        const cast = "/** @type {{ name?: { first: string } }} */ (object.inner)";
         const { files } = await lint(
           {
             ...project,
             ".oxlintrc.json": oxlintrc(["prefer-optional-chain"]),
-            "a.mjs": text(`${cast} && ${cast}.name`),
+            "a.mjs": text(`${cast}.name && ${cast}.name.first`),
           },
           ["--type-aware", "--fix"],
           { reads: ["a.mjs"] },
         );
-        expect(files["a.mjs"]).toBe(text(`${cast}?.name`));
+        expect(files["a.mjs"]).toBe(text(`${cast}.name?.first`));
       });
 
       test("without a config, an operand has the type that it's cast to", async () => {

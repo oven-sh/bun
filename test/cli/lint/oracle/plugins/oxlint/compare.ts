@@ -7,6 +7,14 @@
 // oxlint 1.87.0 and tsgolint 7.0.2003. A report is `file:line:column+length rule`. Duplicates are kept, because two
 // reports can start at the same position. labels.json likewise has `file rule line:column+length "text" | ..` for each
 // report with more than one label or with label text.
+//
+// Five projects of `prefer-optional-chain` are recorded with tsgolint 7.1.2000 and not with 7.0.2003:
+// `or-chains-that-end-with-a-boolean`, `literal-types-and-casts`, `check-string-off`,
+// `check-boolean-number-and-bigint-off` and `audit/prefer-optional-chain/option-check-string`. They are about three
+// changes of 7.1.2000 that `bun lint` has: an option like `checkString` is applied to each operand that is tested for
+// truthiness, and to its own type (oxc-project/tsgolint#1414, #1418), a chain whose operand has a literal type, as
+// `boolean` does, is reported, and a chain that starts with a cast isn't (#1560). `bun lint` doesn't have the other
+// changes of 7.1.2000 to this rule, so the other projects of the rule are recorded with 7.0.2003.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";

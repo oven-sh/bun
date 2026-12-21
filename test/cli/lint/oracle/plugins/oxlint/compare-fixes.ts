@@ -2,7 +2,8 @@
 //
 //   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2003> bun compare-fixes.ts [--record]
 //
-// Without OXLINT_BIN, oxlint's output is read from fixes.expected.json, which `--record` writes.
+// Without OXLINT_BIN, oxlint's output is read from fixes.expected.json, which `--record` writes. A case that fixes.ts
+// says is recorded with tsgolint 7.1.2000 is recorded with that, see compare.ts.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

@@ -1585,6 +1585,15 @@ node:net.Socket.prototype [kCloseRawConnection]()
 node:net.Socket.prototype [kCloseRawConnection]("a", 1)
   throws TypeError: undefined is not an object <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
+node:net.Socket.prototype [kOpenFd]()
+  undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:net.Socket.prototype [kOpenFd]("a", 1)
+  throws TypeError ERR_INVALID_ARG_TYPE: SocketOptions.socket is required, stores _handle <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:net.Socket.prototype [kReinitializeHandle]()
   throws TypeError: undefined is not an object, stores _handle <- every object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
@@ -1757,6 +1766,15 @@ later: throws TypeError: what is called is not a function
 later: throws TypeError: what is called is not a function
 later: throws TypeError: undefined is not an object
 later: throws TypeError: undefined is not an object
+later: throws TypeError: what is called is not a function
+later: throws TypeError: what is called is not a function
+later: throws TypeError: what is called is not a function
+later: throws TypeError: what is called is not a function
+later: throws TypeError: undefined is not an object
+later: throws TypeError: undefined is not an object
+later: throws TypeError: undefined is not an object
+later: throws TypeError: what is called is not a function
+later: throws TypeError: what is called is not a function
 later: throws TypeError: undefined is not an object
 later: throws TypeError: undefined is not an object
 "

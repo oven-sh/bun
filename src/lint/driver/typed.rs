@@ -937,7 +937,7 @@ struct FixPass {
     tolerated_before: usize,
 }
 
-/// True if one of `rules` is built in and needs types.
+/// True if one of `rules` is built in and needs types. A JavaScript rule only tells by asking for them.
 fn need_types(rules: &[RuleId]) -> bool {
     let needs_types = |rule: &RuleId| match rule {
         RuleId::Known(meta) | RuleId::Named(meta, _) => meta.needs_types(),
@@ -1086,6 +1086,7 @@ pub(crate) fn lint(
                 }
                 finish(result, Some(text.clone()), Some(fixed.count));
                 if let Some(done) = &mut done[index] {
+                    done.fixes_need_types = need_types(&fixed.applied);
                     done.fixed_text = Some(fixed.output);
                 }
                 continue;

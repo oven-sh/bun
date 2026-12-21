@@ -193,20 +193,21 @@ struct Staged {
 
 impl Staged {
     /// Returns `new_text` as the blob that `git add` stores for a fully staged file with that text. `None` if that's
-    /// the staged blob. `stores_lf` tells whether git stores LF for the CRLF of this file. It's only called if
-    /// `new_text` has CRLF and neither the blob nor reading it brought that in.
+    /// the staged blob. `stores_lf` tells whether git stores LF for the CRLF of this file, given whether the staged
+    /// blob has CRLF. It's only called if `new_text` has CRLF that reading the blob didn't bring in.
     fn blob_for(
         &self,
         new_text: &[u8],
-        stores_lf: impl FnOnce() -> Result<bool, Vec<u8>>,
+        stores_lf: impl FnOnce(bool) -> Result<bool, Vec<u8>>,
     ) -> Result<Option<Vec<u8>>, Vec<u8>> {
         let stored = match self.is_converted {
             true => Cow::Owned(with_stored_line_endings(&self.text)),
             false => Cow::Borrowed(&self.text[..]),
         };
-        let has_new_crlf =
-            || strings::contains(new_text, b"\r\n") && !strings::contains_char(&stored, b'\r');
-        let new = match self.is_converted || (has_new_crlf() && stores_lf()?) {
+        let has_crlf = |text: &[u8]| strings::contains(text, b"\r\n");
+        let is_stored_with_lf =
+            self.is_converted || (has_crlf(new_text) && stores_lf(has_crlf(&stored))?);
+        let new = match is_stored_with_lf {
             true => with_stored_line_endings(new_text),
             false => new_text.to_vec(),
         };
@@ -590,13 +591,14 @@ impl<'e> Files<'e> {
         let Some(staged) = staged else {
             return Err(b"it is not staged".to_vec());
         };
-        let stores_lf = || {
+        // Where git decides by the content, it leaves the CRLF of a file that has some in the index.
+        let stores_lf = |blob_has_crlf: bool| {
             Ok(match self.attributes_of(&path)?.line_endings {
                 LineEndings::Lf => true,
                 LineEndings::AsIs => false,
-                LineEndings::LfIfText => !looks_binary_to_git(text),
+                LineEndings::LfIfText => !blob_has_crlf && !looks_binary_to_git(text),
                 LineEndings::Unspecified => {
-                    self.converts_by_default()? && !looks_binary_to_git(text)
+                    !blob_has_crlf && self.converts_by_default()? && !looks_binary_to_git(text)
                 }
             })
         };
@@ -717,14 +719,21 @@ impl<'e> Files<'e> {
     }
 
     /// Puts what this run wrote into the index: the texts that [`save`] kept for it, and `rewritten_files`, which are
-    /// absolute paths of files that this run rewrote on disk. Those are staged as `git add` does, except that paths
-    /// are never treated as patterns and there can be any number of them.
-    #[optimize(size)]
-    pub(crate) fn finish(&self, rewritten_files: &[Vec<u8>]) -> Result<(), Fatal> {
+    /// absolute paths of files that this run rewrote on disk. Returns the errors to print. One half failing doesn't
+    /// stop the other.
+    pub(crate) fn finish(&self, rewritten_files: &[Vec<u8>]) -> Vec<Vec<u8>> {
         if *self.only != Only::Staged {
-            return Ok(());
+            return Vec::new();
         }
-        self.write_new_blobs()?;
+        let results = [self.write_new_blobs(), self.stage(rewritten_files)];
+        let errors = results.into_iter().filter_map(Result::err);
+        errors.map(|it| it.0).collect()
+    }
+
+    /// Stages `rewritten_files` as `git add` does, except that paths are never treated as patterns and there can be
+    /// any number of them.
+    #[optimize(size)]
+    fn stage(&self, rewritten_files: &[Vec<u8>]) -> Result<(), Fatal> {
         let mut input = Vec::new();
         for path in rewritten_files {
             let path = self.as_listed(path);
@@ -748,9 +757,8 @@ impl<'e> Files<'e> {
         }
     }
 
-    /// Stores `new_blobs` in the repository and points their index entries at them, with two git commands however
-    /// many there are. Git stores them as they are. [`Files::keep_for_index`] has made each what `git add` would
-    /// store.
+    /// Stores `new_blobs` in the repository and points their index entries at them. Git stores them as they are.
+    /// [`Files::keep_for_index`] has made each what `git add` would store.
     #[optimize(size)]
     fn write_new_blobs(&self) -> Result<(), Fatal> {
         let blobs = std::mem::take(&mut *self.new_blobs.lock());
@@ -761,6 +769,29 @@ impl<'e> Files<'e> {
             let first = "Cannot write the changed staged files to the index\n  The index is unchanged. Run this again";
             with_git_stderr(first, finished)
         };
+        let ids = match self.store_at_once(&blobs)? {
+            Some(ids) => ids,
+            None => self.store_one_by_one(&blobs).map_err(|it| failure(&it))?,
+        };
+        let mut entries = Vec::new();
+        for (blob, id) in blobs.iter().zip(&ids) {
+            let mode: &[u8] = match blob.is_executable {
+                true => b"100755 ",
+                false => b"100644 ",
+            };
+            entries.extend_from_slice(&[mode, id, b"\t", &blob.path[..], b"\0"].concat());
+        }
+        let updated = self.git(&[b"update-index", b"-z", b"--index-info"], &entries)?;
+        match updated.is_ok {
+            true => Ok(()),
+            false => Err(failure(&updated)),
+        }
+    }
+
+    /// Stores `blobs` with one git command, and returns their IDs. `None` if that command failed. Some
+    /// distributions package it apart from git.
+    #[optimize(size)]
+    fn store_at_once(&self, blobs: &[Blob]) -> Result<Option<Vec<Vec<u8>>>, Fatal> {
         let mut stream = Vec::new();
         for (index, blob) in blobs.iter().enumerate() {
             let header = format!("blob\nmark :{}\ndata {}\n", index + 1, blob.content.len());
@@ -775,22 +806,28 @@ impl<'e> Files<'e> {
         let stored = self.git(&[b"fast-import", b"--quiet"], &stream)?;
         let ids: Vec<&[u8]> = strings::split(stored.stdout.trim_ascii(), b"\n").collect();
         let is_id = |id: &&[u8]| !id.is_empty() && id.iter().all(u8::is_ascii_hexdigit);
-        if !stored.is_ok || ids.len() != blobs.len() || !ids.iter().all(is_id) {
-            return Err(failure(&stored));
+        let is_stored = stored.is_ok && ids.len() == blobs.len() && ids.iter().all(is_id);
+        Ok(is_stored.then(|| ids.into_iter().map(<[u8]>::to_vec).collect()))
+    }
+
+    /// Stores `blobs` with one git command each, and returns their IDs. `Err` is the command that failed.
+    #[optimize(size)]
+    fn store_one_by_one(&self, blobs: &[Blob]) -> Result<Vec<Vec<u8>>, Finished> {
+        let mut ids = Vec::with_capacity(blobs.len());
+        for blob in blobs {
+            // Without a path, no filter runs.
+            let stored = self.git(&[b"hash-object", b"-w", b"--stdin"], &blob.content);
+            let stored = stored.unwrap_or_else(|Fatal(why)| Finished {
+                is_ok: false,
+                stdout: Vec::new(),
+                stderr: why,
+            });
+            match object_id(&stored) {
+                Some(id) => ids.push(id.to_vec()),
+                None => return Err(stored),
+            }
         }
-        let mut entries = Vec::new();
-        for (blob, id) in blobs.iter().zip(ids) {
-            let mode: &[u8] = match blob.is_executable {
-                true => b"100755 ",
-                false => b"100644 ",
-            };
-            entries.extend_from_slice(&[mode, id, b"\t", &blob.path[..], b"\0"].concat());
-        }
-        let updated = self.git(&[b"update-index", b"-z", b"--index-info"], &entries)?;
-        match updated.is_ok {
-            true => Ok(()),
-            false => Err(failure(&updated)),
-        }
+        Ok(ids)
     }
 }
 

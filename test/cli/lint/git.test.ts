@@ -534,6 +534,47 @@ describe.concurrent.each(commands)("bun %s", command => {
     expect(await git(root, "show", ":partly.js")).toBe(before);
   });
 
+  // Alpine Linux has `git fast-import` in a package of its own.
+  test.skipIf(isWindows)(
+    "works with a git that has no fast-import, and stages the other files if git fails",
+    async () => {
+      const names = ["one.js", "two.js", "whole.js"];
+      using repo = await repository(Object.fromEntries(names.map(name => [name, tidy])));
+      const { root } = repo;
+      using shim = tempDir("bun-lint-git-shim", {});
+      const realGit = Bun.which("git", { PATH: env.PATH });
+      const script = `#!/bin/sh
+if [ "$1" = fast-import ]; then echo "git: 'fast-import' is not a git command. See 'git --help'." >&2; exit 1; fi
+if [ "$1" = hash-object ] && [ -n "$FAILS_TO_STORE" ]; then echo "fatal: unable to write" >&2; exit 128; fi
+exec '${realGit}' "$@"
+`;
+      write(String(shim), "git", script);
+      chmodSync(join(String(shim), "git"), 0o755);
+      const PATH = `${String(shim)}:${env.PATH}`;
+      const text = (name: string, from: string) => from.replaceAll("a", name.replace(/\W/g, "_"));
+      const stage = async () => {
+        for (const name of names) write(root, name, text(name, before));
+        await git(root, "add", "-A");
+        for (const name of names.slice(0, 2)) write(root, name, text(name, before) + tidy.replace("a", "unstaged"));
+      };
+
+      await stage();
+      const failed = await bun(root, [...writing[command], "--staged"], { PATH, FAILS_TO_STORE: "1" });
+      expect(failed.stderr).toContain(
+        "error: Cannot write the changed staged files to the index\n  The index is unchanged. Run this again\n  fatal: unable to write\n",
+      );
+      expect(failed.exitCode).toBe(2);
+      expect(await git(root, "show", ":one.js")).toBe(text("one.js", before));
+      expect(await git(root, "show", ":whole.js")).toBe(text("whole.js", after[command]));
+
+      await stage();
+      const { stderr, exitCode } = await bun(root, [...writing[command], "--staged"], { PATH });
+      expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+      for (const name of names) expect(await git(root, "show", `:${name}`)).toBe(text(name, after[command]));
+      expect(await git(root, "status", "--porcelain")).toBe("MM one.js\nMM two.js\nM  whole.js\n");
+    },
+  );
+
   test("each partly staged file gets its own staged version, also from a pack", async () => {
     const names = ["one.js", "sub/two.js", "three.js", "sub/deep/four.js"];
     using repo = await repository(Object.fromEntries(names.map(name => [name, tidy])));
@@ -569,14 +610,20 @@ describe.concurrent.each(commands)("bun %s", command => {
     const more = before + "export const unstaged = 1;\n";
     write(root, "partly.js", more);
 
-    const { stderr, exitCode } = await bun(root, [...writing[command], "--staged"]);
-    expect(stderr).toContain(
-      "its staged version cannot be written, because .gitattributes sets a filter for it\n  Stage the rest of the file with git add. Then run this again.\n",
-    );
-    expect(stderr).toContain("partly.js");
-    expect(exitCode).toBe(2);
-    expect(await git(root, "show", ":partly.js")).toBe(before);
-    expect(read(root, "partly.js")).toBe(more);
+    const refused = async () => {
+      const { stderr, exitCode } = await bun(root, [...writing[command], "--staged"]);
+      expect(stderr).toContain(
+        "its staged version cannot be written, because .gitattributes sets a filter for it\n  Stage the rest of the file with git add. Then run this again.\n",
+      );
+      expect(stderr).toContain("partly.js");
+      expect(exitCode).toBe(2);
+      expect(await git(root, "show", ":partly.js")).toBe(before);
+      expect(read(root, "partly.js")).toBe(more);
+    };
+    await refused();
+    // The same with a configuration of oxlint, whose other errors have exit code 1.
+    write(root, ".oxlintrc.json", "{}");
+    await refused();
   });
 
   test.skipIf(isWindows || isRoot)("a file on disk that can't be written is an error", async () => {
@@ -750,21 +797,99 @@ describe.concurrent("bun lint --staged --fix fixes both versions of a partly sta
     expect(read(repo.root, "partly.js")).toBe((staged + unstaged).replaceAll("1", "2"));
   });
 
-  test("a fix that needs types is only in the staged version, with a warning", async () => {
+  const withoutTypes =
+    "warn: partly.ts: the file on disk has unstaged changes and was fixed without types. A fix that needs types is only in the staged version\n";
+
+  test.each([
+    ["without a configuration file", {}, ["--rule", "@typescript-eslint/no-unnecessary-type-assertion: error"]],
+    [
+      "with a configuration of oxlint",
+      { ".oxlintrc.json": '{ "rules": { "typescript/no-unnecessary-type-assertion": "error" } }' },
+      [],
+    ],
+  ] as const)("a fix that needs types is only in the staged version, with a warning, %s", async (_, more, flags) => {
     const needless = "declare const kit: { title: string };\nexport const title = () => kit.title as string;\n";
-    using repo = await repository({ "tsconfig.json": '{ "compilerOptions": { "lib": ["es2022"], "types": [] } }' });
+    using repo = await repository({
+      "tsconfig.json": '{ "compilerOptions": { "lib": ["es2022"], "types": [] } }',
+      ...more,
+    });
     const { root } = repo;
-    write(root, "partly.ts", before + needless);
+    write(root, "partly.ts", needless);
     await git(root, "add", "-A");
-    write(root, "partly.ts", before + needless + unstaged);
-    const flags = ["--type-aware", "--rule", "@typescript-eslint/no-unnecessary-type-assertion: error"];
-    const { stderr, exitCode } = await bun(root, [...writing.lint, "--staged", ...flags]);
-    expect(stderr).toContain(
-      "warn: partly.ts: only the staged version got the fixes that need types. The file on disk has unstaged changes and was fixed without types\n",
+    write(root, "partly.ts", needless + unstaged);
+    const { stderr, exitCode } = await bun(root, ["lint", "--fix", "--staged", "--type-aware", ...flags]);
+    expect(stderr).toContain(withoutTypes);
+    expect(exitCode).toBe(0);
+    expect(await git(root, "show", ":partly.ts")).toBe(needless.replace(" as string", ""));
+    expect(read(root, "partly.ts")).toBe(needless + unstaged);
+  });
+
+  // This is what `getParserServices` in @typescript-eslint/utils does. `reads` is what the rule does with the types.
+  const typedRule = (reads: string) => `{
+  meta: { fixable: "code" },
+  create(context) {
+    const services = context.sourceCode.parserServices;
+    if (services.program == null) {
+      throw new Error("You have used a rule which requires type information, but don't have parserOptions set to generate type information for this file. See https://tseslint.com/typed-linting for enabling linting with type information.\\nParser: (unknown)");
+    }
+    return {
+      Literal(node) {
+        if (node.value !== 1) return;
+        ${reads}
+        context.report({ node, message: "No 1", fix: fixer => fixer.replaceText(node, "2") });
+      },
+    };
+  },
+}`;
+  test.each([
+    ["reads types", 'if (typeof services.getTypeAtLocation(node).flags !== "number") return;', true],
+    ["asks for types and reads none", "", false],
+  ])("a rule of a JavaScript plugin that %s", async (_, reads, needsTypes) => {
+    using repo = await repository({
+      ".gitignore": "node_modules\n",
+      "tsconfig.json": '{ "compilerOptions": { "lib": ["es2022"], "types": [] } }',
+      "node_modules/typescript/package.json": '{ "name": "typescript", "version": "6.0.3" }',
+      "eslint.config.mjs": `export default [{
+  files: ["**/*.ts"],
+  languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+  plugins: { local: { rules: { typed: ${typedRule(reads)} } } },
+  rules: { "local/typed": "error" },
+}];\n`,
+    });
+    const { root } = repo;
+    write(root, "partly.ts", tidy);
+    await git(root, "add", "-A");
+    write(root, "partly.ts", tidy + unstaged);
+    const { stderr, exitCode } = await bun(root, ["lint", "--fix", "--staged"]);
+    expect(stderr.split("\n").filter(it => it.startsWith("warn: "))).toEqual(
+      needsTypes ? [withoutTypes.trimEnd()] : [],
     );
     expect(exitCode).toBe(0);
-    expect(await git(root, "show", ":partly.ts")).toBe(after.lint + needless.replace(" as string", ""));
-    expect(read(root, "partly.ts")).toBe(after.lint + needless + unstaged);
+    expect(await git(root, "show", ":partly.ts")).toBe(tidy.replace("1", "2"));
+    expect(read(root, "partly.ts")).toBe(needsTypes ? tidy + unstaged : (tidy + unstaged).replaceAll("1", "2"));
+  });
+
+  test("a file on disk that only the parser of the config can read keeps its text, with a warning", async () => {
+    // `import.source(..)` is a syntax error for Bun's parser, but Babel may accept it.
+    using repo = await repository({
+      "eslint.config.mjs": `export default [{
+  languageOptions: { parser: { meta: { name: "@babel/eslint-parser" }, parseForESLint() { throw new Error("called"); } } },
+  rules: { "prefer-const": "error" },
+}];\n`,
+      "partly.mjs": tidy,
+    });
+    const { root } = repo;
+    write(root, "partly.mjs", before);
+    await git(root, "add", "-A");
+    const more = before + "export const b = await import.source('./b.wasm');\n";
+    write(root, "partly.mjs", more);
+    const { stderr, exitCode } = await bun(root, ["lint", "--fix", "--staged"]);
+    expect(stderr).toContain(
+      "warn: partly.mjs: only the staged version was fixed. The file on disk has unstaged changes and was left as it is, because it can only be read by the parser in your config or by eslint\n",
+    );
+    expect(exitCode).toBe(0);
+    expect(await git(root, "show", ":partly.mjs")).toBe(after.lint);
+    expect(read(root, "partly.mjs")).toBe(more);
   });
 
   test("a file on disk that already has the fixes isn't linted again", async () => {
@@ -1170,6 +1295,26 @@ describe.concurrent.each(commands)(
       // What git would check out is what is on disk, without the unstaged line.
       expect(await git(root, "diff", "--numstat")).toBe("1\t0\tpartly.js\n");
     });
+  },
+);
+
+test.concurrent.each(commands)(
+  "bun %s --staged stores LF for a partly staged file with the text attribute, whatever its blob has",
+  async command => {
+    const crlf = (text: string) => text.replaceAll("\n", "\r\n");
+    using repo = await repository({ "partly.js": tidy, "whole.js": tidy });
+    const { root } = repo;
+    for (const name of ["partly.js", "whole.js"]) write(root, name, crlf(before));
+    await git(root, "add", "-A");
+    expect(await git(root, "show", ":partly.js")).toBe(crlf(before));
+    // From here on, `git add` stores LF for these files.
+    write(root, ".gitattributes", "*.js text\n");
+    write(root, "partly.js", crlf(before + tidy.replace("a", "b")));
+
+    const flags = command === "fmt" ? ["--end-of-line", "crlf"] : [];
+    const { exitCode } = await bun(root, [...writing[command], "--staged", ...flags]);
+    expect(exitCode).toBe(0);
+    for (const name of ["partly.js", "whole.js"]) expect(await git(root, "show", `:${name}`)).toBe(after[command]);
   },
 );
 

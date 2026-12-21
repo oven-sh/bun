@@ -2397,7 +2397,7 @@ impl Run<'_> {
                     false => self.warn(&message),
                 }
             }
-            if let Err(Fatal(error)) = only.finish(&written_paths) {
+            for error in only.finish(&written_paths) {
                 self.error(&error);
             }
         }

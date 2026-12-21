@@ -62,6 +62,8 @@ const kBody = Symbol("kBody");
 // A fetched response has a body stream even when it has no body (204, HEAD):
 // https://github.com/node-fetch/node-fetch/blob/8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f/src/index.js#L253-L286
 const kFetched = Symbol("kFetched");
+// The signal of the request, or the Request that has one. A Request makes its signal when it is asked for it.
+const kSignalSource = Symbol("kSignalSource");
 const HeadersPrototype = Headers.prototype;
 
 function closeEmptyBody(controller: ReadableStreamDefaultController) {
@@ -118,6 +120,7 @@ class Response extends WebResponse {
   [kBody]: any;
   [kHeaders];
   [kFetched]: boolean | undefined;
+  [kSignalSource]: AbortSignal | globalThis.Request | undefined;
 
   constructor(body, init) {
     const { Readable, Stream } = require("node:stream");
@@ -136,7 +139,13 @@ class Response extends WebResponse {
         if (!this[kFetched]) return null;
         web = new ReadableStream({ start: closeEmptyBody });
       }
-      body = this[kBody] = new (require("internal/webstreams_adapters")._ReadableFromWeb)({ responseBody: true }, web);
+      const source = this[kSignalSource];
+      const requestSignal =
+        source instanceof WebRequest ? (source as globalThis.Request).signal : (source as AbortSignal | undefined);
+      body = this[kBody] = new (require("internal/webstreams_adapters")._ReadableFromWeb)(
+        { responseBody: true, requestSignal },
+        web,
+      );
     }
 
     return body;
@@ -151,6 +160,7 @@ class Response extends WebResponse {
     // clone() moved the body to a new web stream, so `body` gets a new node stream, as in node-fetch.
     this[kBody] = undefined;
     if (this[kFetched]) cloned[kFetched] = true;
+    if (this[kSignalSource]) cloned[kSignalSource] = this[kSignalSource];
     return cloned;
   }
 
@@ -188,6 +198,7 @@ var ResponsePrototype = Response.prototype;
 
 const kUrl = Symbol("kUrl");
 const ObjectHasOwn = Object.hasOwn;
+const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 
 // https.Agent applies `agent.options` to every tls.connect() it makes.
 function tlsFromAgent(agent, url) {
@@ -248,6 +259,16 @@ async function fetch(
     init = require("internal/shared").withMembers(init!, members);
   }
   init = withWebBody(init, webStreamFromOldStyleStream);
+  let signalSource: AbortSignal | globalThis.Request | undefined =
+    url instanceof WebRequest ? (url as globalThis.Request) : undefined;
+  const signal = init?.signal;
+  if (signal !== undefined) {
+    signalSource = signal ?? undefined;
+    // A getter runs once. That of a Request has no side effects.
+    if (!(init instanceof WebRequest) && ObjectGetOwnPropertyDescriptor(init!, "signal")?.value !== signal) {
+      init = require("internal/shared").withMembers(init!, { signal });
+    }
+  }
   let response;
   try {
     response = await nativeFetch.$call(undefined, url, init);
@@ -256,6 +277,7 @@ async function fetch(
   }
   Object.setPrototypeOf(response, ResponsePrototype);
   response[kFetched] = true;
+  if (signalSource) response[kSignalSource] = signalSource;
   return response;
 }
 

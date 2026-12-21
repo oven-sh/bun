@@ -47,9 +47,11 @@ class ReadableFromWeb extends Readable {
   #responseBody: boolean;
   // Readable.fromWeb() of a native stream passes the reader it took at the call, which is never released, as in Node.
   #lockedForGood: boolean;
+  // node-fetch, undici: what the program can abort the request of `stream` with.
+  #requestSignal: AbortSignal | undefined;
 
   constructor(options: StreamReadableFromReadableStreamOptions, stream: ReadableStream, reader?: DefaultReader) {
-    const { objectMode, highWaterMark, encoding, signal, responseBody = false } = options;
+    const { objectMode, highWaterMark, encoding, signal, responseBody = false, requestSignal } = options;
     super({
       objectMode,
       highWaterMark,
@@ -59,6 +61,7 @@ class ReadableFromWeb extends Readable {
     this.#stream = reader ? undefined : stream;
     this.#closed = false;
     this.#responseBody = responseBody;
+    this.#requestSignal = requestSignal;
     this.#lockedForGood = reader !== undefined;
     // Not through super(): an aborted signal calls _destroy() at once, which reads the fields above.
     if (signal) addAbortSignal(signal, this);
@@ -86,6 +89,11 @@ class ReadableFromWeb extends Readable {
       }
     }
     this.#closed = true;
+    const requestSignal = this.#requestSignal;
+    // The program aborted the request itself. As in both packages, that is no uncaught error if nothing listens for it.
+    // A timeout is one: the program doesn't know yet that the body is incomplete.
+    if (requestSignal?.aborted && error === requestSignal.reason && error?.name !== "TimeoutError")
+      this.on("error", noop);
     this.destroy(error);
   }
 
@@ -595,6 +603,7 @@ interface StreamReadableFromReadableStreamOptions {
   objectMode?: boolean;
   signal?: AbortSignal;
   responseBody?: boolean;
+  requestSignal?: AbortSignal;
 }
 
 function newStreamReadableFromReadableStream(

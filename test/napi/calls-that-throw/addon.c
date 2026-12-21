@@ -119,6 +119,17 @@ static napi_status smallBuffers(napi_env env) {
 }
 CALL(buffers, smallBuffers(env))
 
+static napi_status wrapAgainOf(napi_env env, napi_value object) {
+  static int first, second;
+  void* found;
+  napi_status status = napi_wrap(env, object, &first, NULL, NULL, NULL);
+  if (status == napi_ok) status = napi_remove_wrap(env, object, &found);
+  if (status == napi_ok) status = napi_wrap(env, object, &second, NULL, NULL, NULL);
+  if (status == napi_ok) status = napi_unwrap(env, object, &found);
+  return status == napi_ok && found != &second ? napi_generic_failure : status;
+}
+CALL(wrapAgain, wrapAgainOf(env, a[0]))
+
 static napi_value init(napi_env env, napi_value exports) {
 #define EXPORT(name) {#name, NULL, name, NULL, NULL, NULL, napi_default, NULL}
   napi_property_descriptor all[] = {
@@ -128,7 +139,7 @@ static napi_value init(napi_env env, napi_value exports) {
       EXPORT(toObject), EXPORT(instanceOf), EXPORT(construct), EXPORT(call), EXPORT(makeCallback), EXPORT(runScript),
       EXPORT(define), EXPORT(throwThenCall), EXPORT(bigint), EXPORT(dataView), EXPORT(dataViewPastTheEnd),
       EXPORT(typedArrayOfADetachedBuffer), EXPORT(bufferOfADetachedBuffer),
-      EXPORT(bufferThatIsTooLarge), EXPORT(buffers),
+      EXPORT(bufferThatIsTooLarge), EXPORT(buffers), EXPORT(wrapAgain),
   };
   napi_define_properties(env, exports, sizeof all / sizeof *all, all);
   return exports;

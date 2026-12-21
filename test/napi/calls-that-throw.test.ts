@@ -65,6 +65,9 @@ typedArrayOfADetachedBuffer: 10 Underlying ArrayBuffer has been detached from th
 bufferOfADetachedBuffer: 10 Underlying ArrayBuffer has been detached from the view or out-of-bounds
 bufferThatIsTooLarge: 9 Out of memory
 buffers: 0
+wrapAgain: 0
+wrapAgain: 0
+wrapAgain: 0
 `.trim();
 
 describe.skipIf(!compiler)("Node-API calls that throw", () => {
@@ -118,5 +121,18 @@ describe.skipIf(!compiler)("Node-API calls that throw", () => {
     const { lines, stderr, exitCode, signalCode } = await run([join(sources, "calls.js")]);
     expect(lines).toEqual(expected.split("\n"));
     expect({ stderr, exitCode, signalCode }).toEqual({ stderr: "", exitCode: 0, signalCode: null });
+  });
+
+  // cl.exe has no constructor functions.
+  test.skipIf(isWindows)("an init function of an addon that registers itself", async () => {
+    const path = join(folder, "throws-in-init.node");
+    await compile("throws-in-init.c", path);
+    const load = `try { process.dlopen({ exports: {} }, ${JSON.stringify(path)}); console.log("loaded"); } catch (e) { console.log(e.code, e.message); }`;
+    expect(await run(["-e", load])).toEqual({
+      lines: ["ERR_INIT thrown by init"],
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
   });
 });

@@ -761,6 +761,7 @@ void Napi::executePendingNapiModule(Zig::GlobalObject* globalObject, const napi_
 
     Bun::NapiHandleScope handleScope(globalObject);
     JSValue resultValue = toJS(mod.nm_register_func(env.ptr(), toNapi(object, globalObject)));
+    env->throwPendingException();
     RETURN_IF_EXCEPTION(scope, void());
 
     if (resultValue.isEmpty()) {
@@ -905,7 +906,12 @@ extern "C" napi_status napi_remove_wrap(napi_env env, napi_value js_object,
         napi_instance->napiRef = nullptr;
     } else {
         const JSC::Identifier& propertyName = WebCore::builtinNames(vm).napiWrappedContentsPrivateName();
-        jsc_object->deleteProperty(globalObject, propertyName);
+        // The deleteProperty() of a Proxy ignores private names, and the wrap is a property of the Proxy itself.
+        JSC::DeletePropertySlot slot;
+        if (jsc_object->type() == JSC::ProxyObjectType)
+            JSC::JSObject::deleteProperty(jsc_object, globalObject, propertyName, slot);
+        else
+            jsc_object->methodTable()->deleteProperty(jsc_object, globalObject, propertyName, slot);
     }
 
     if (result) {

@@ -83,5 +83,8 @@ const calls = [
   ["bufferOfADetachedBuffer"],
   ["bufferThatIsTooLarge"],
   ["buffers"],
+  ["wrapAgain", {}],
+  ["wrapAgain", new Proxy({}, {})],
+  ["wrapAgain", trapped("deleteProperty")],
 ];
 for (const [name, ...args] of calls) console.log(`${name}: ${addon[name](...args).replace(/ \(evaluating .*/, "")}`);

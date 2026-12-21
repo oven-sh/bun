@@ -7484,6 +7484,9 @@
     "windows": 5800,
     "windows-aarch64": 8500
   },
+  "bake/dev/harness-cases-that-fail.test.ts": {
+    "default": 2700
+  },
   "bake/dev/harness.test.ts": {
     "default": 2200,
     "asan": 2300,

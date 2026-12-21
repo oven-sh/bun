@@ -76,10 +76,59 @@ fn sloppy_labeled_function_is_hoisted() {
 }
 
 #[test]
-fn module_goal_rebinds_labeled_function() {
-    analyzed("a.mjs", "label: function f() {} f;", |s| {
-        assert_ne!(s.hir.strictness, Strictness::BySyntax);
-        only_implicit_block_symbol(s);
-        assert_eq!(s.binding("f", 0), Free);
+fn module_declares_labeled_function_around_its_label() {
+    for path in ["a.mjs", "a.js", "a.ts"] {
+        for end in ["", " export {};"] {
+            for text in SLOPPY_LABELED_FUNCTIONS {
+                let text = format!("{text}{end}");
+                analyzed(path, &text, |s| {
+                    assert!(s.implicit_block_symbols().is_empty(), "{path}: {text}");
+                    let declared = s.bound.declared_symbol(Decl::Fn(s.function("f")));
+                    assert_eq!(s.binding("f", 0), Symbol(declared), "{path}: {text}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn module_leaves_labeled_function_in_its_block() {
+    analyzed("a.mjs", "{ label: function f() {} f; } f;", |s| {
+        assert!(s.implicit_block_symbols().is_empty());
+        let declared = s.bound.declared_symbol(Decl::Fn(s.function("f")));
+        assert_eq!(s.binding("f", 0), Symbol(declared));
+        assert_eq!(s.binding("f", 1), Free);
     });
+}
+
+#[test]
+fn directive_or_class_in_module_ends_labeled_function() {
+    for &text in STRICT_LABELED_FUNCTIONS {
+        analyzed("a.mjs", text, |s| {
+            only_implicit_block_symbol(s);
+            assert_eq!(s.binding("f", 0), Free, "{text}");
+        });
+    }
+}
+
+#[test]
+fn module_may_declare_variable_beside_labeled_function() {
+    for text in [
+        "var f; label: function f() {}",
+        "label: function f() {} var f;",
+        "function f() {} label: function f() {}",
+    ] {
+        analyzed("a.mjs", text, |s| {
+            assert!(s.bound.runtime.early_redeclarations().is_empty(), "{text}");
+        });
+    }
+    for text in [
+        "let f; label: function f() {}",
+        "{ label: function f() {} var f; }",
+        "{ class f {} label: function f() {} }",
+    ] {
+        analyzed("a.mjs", text, |s| {
+            assert!(!s.bound.runtime.early_redeclarations().is_empty(), "{text}");
+        });
+    }
 }

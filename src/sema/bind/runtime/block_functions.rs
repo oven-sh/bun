@@ -1,5 +1,5 @@
 use super::binding_kinds::record_binding_kind;
-use super::bits::{has_bit, insert_bit};
+use super::bits::insert_bit;
 use super::declaration_kinds::{
     Declaration, DeclarationKind, FunctionPosition, declaration_kind, function_position,
 };
@@ -7,32 +7,8 @@ use super::declarations::{Declarations, append_symbol, is_var_scope};
 use super::lookup::COMMONJS_VARIABLES;
 use super::{AnnexBFunction, Binding, BindingKind, CodeUnit, ParameterVarCopy};
 use crate::atom::known;
-use crate::bind::{
-    BoundBuilder, ClassOwner, Decl, FnOwner, ScopeId, ScopeKind, SymFlags, SymbolId,
-};
+use crate::bind::{ClassOwner, Decl, FnOwner, ScopeId, ScopeKind, SymFlags, SymbolId};
 use crate::hir::*;
-
-pub(super) fn has_sloppy_labeled_function(
-    hir: &File<'_>,
-    bound: &BoundBuilder,
-    strict_scopes: &[u64],
-) -> bool {
-    if hir.rare_syntax & rare::DECLARATION_AS_BODY == 0 {
-        return false;
-    }
-    hir.stmts
-        .iter()
-        .zip(bound.stmt_scope.iter())
-        .any(|(statement, &scope)| {
-            let StmtKind::Labeled { body, .. } = statement.kind else {
-                return false;
-            };
-            let body = hir.stmts.get(body.idx());
-            body.is_some_and(|body| matches!(body.kind, StmtKind::Fn(_)))
-                && scope.is_some()
-                && !has_bit(strict_scopes, scope.idx())
-        })
-}
 
 pub(super) fn is_block_function_declaration(hir: &File<'_>, f: FnId) -> bool {
     let func = &hir[f];

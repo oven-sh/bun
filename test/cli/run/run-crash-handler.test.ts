@@ -8,6 +8,7 @@ import {
   isDebug,
   isGlibc,
   isLinux,
+  isMacOS,
   isPosix,
   isWindows,
   mergeWindowEnvs,
@@ -333,6 +334,28 @@ describe.if(isLinux && !isASAN)("operator new that fails to allocate", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+// On macOS `operator new` is the C++ library's. It throws, and no code of the executable catches.
+test.if(isMacOS && !isASAN)(
+  "operator new of the C++ library that fails to allocate reports out of memory",
+  async () => {
+    const script = `
+    const { dlopen } = require("bun:ffi");
+    const { symbols } = dlopen("/usr/lib/libc++abi.dylib", { _Znwm: { args: ["u64"], returns: "ptr" } });
+    symbols._Znwm(2n ** 62n);`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: noReportEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toContain("Bun has run out of memory");
+    expect(stderr).not.toContain("A C++ exception occurred");
+    expect(proc.signalCode).toBe("SIGABRT");
+    expect(exitCode).not.toBe(0);
+  },
+);
 
 // The report header names the CPU features the crash handler detected. On
 // x86_64 that detection uses cpuid directly (CPUFeatures.cpp). Every supported

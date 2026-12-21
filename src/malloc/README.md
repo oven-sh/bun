@@ -2,6 +2,7 @@
 
 Bun's memory allocator. It replaced Bun's fork of mimalloc and keeps its C interface (`mi_*`), which JavaScriptCore links
 against, and its `MIMALLOC_*` environment variables. `src/global_allocator` gives it the names `malloc` and `operator new`.
+On macOS `MimallocOverrideDarwin.cpp` gives it the name `malloc`, and `operator new` is the C++ library's.
 
 The one big difference from mimalloc: **nothing about a block is stored in or next to it.** There are no free lists. A bit
 in a separate mapping says whether a block is live. So
@@ -130,7 +131,7 @@ hints to the processor (`cpu.rs`), and the places that give memory away.
 | New and freed blocks are filled                                                                          | debug        |
 | Freed blocks and the slack after a block are poisoned                                                    | ASAN         |
 
-A failed check panics. The executable's `free` and `operator delete` let memory that is not the allocator's pass, because
+A failed check panics. The executable's `free`, and its `operator delete` except on macOS, let memory that is not the allocator's pass, because
 shared libraries allocate some of what they are given. If another thread frees a block and its own thread frees it again, that is caught later, when the
 remote bits are merged, and before the block is handed out again.
 

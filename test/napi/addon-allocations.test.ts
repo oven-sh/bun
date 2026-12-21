@@ -28,6 +28,7 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
   const folder = String(tempDir("addon-allocations", {}));
   afterAll(() => rmSync(folder, { recursive: true, force: true }));
   const addon = join(folder, "allocations.node");
+  const weakStubs = join(folder, "weak-stubs.node");
 
   const exitLibrary = join(folder, "exit-instead-of-quick-exit.so");
 
@@ -81,6 +82,7 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
   beforeAll(async () => {
     await Promise.all([
       compile("addon.cpp", addon),
+      compile("weak-stubs.cpp", weakStubs),
       ...(isLinux ? [compile("exit-instead-of-quick-exit.cpp", exitLibrary)] : []),
     ]);
   }, 120_000);
@@ -93,6 +95,20 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
   ];
   // When a thread ends is not tied to when the process does.
   const whenAThreadEnds = ["released by a thread-local destructor"];
+
+  // The addon of Dawn (the webgpu package) has such stubs. On macOS the loader looks in the runtime for a function to
+  // put in their place only where the runtime's header has MH_WEAK_DEFINES.
+  test("a Node-API function of the runtime takes the place of an addon's weak stub of it", async () => {
+    const script = `console.log(require(${JSON.stringify(weakStubs)}).text);`;
+    await using child = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+    expect({ stdout, stderr, exitCode, signalCode: child.signalCode }).toEqual({
+      stdout: "made by the runtime\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  }, 120_000);
 
   describe.each(Object.keys(variants))("with %s", variant => {
     const { env, callsExit } = variants[variant];

@@ -7164,7 +7164,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     using Status = JSC::CyclicModuleRecord::Status;
     auto* linked = loaded.esmNamespace ? dynamicDowncast<JSC::CyclicModuleRecord>(loaded.esmNamespace->moduleRecord()) : nullptr;
     JSC::JSPromise* pendingBody = nullptr;
+    bool hadYetToRun = false;
     if (linked && linked->status() == Status::Linked && !linked->hasLiveExports() && !anyUnevaluatedImport(linked, [](JSC::CyclicModuleRecord* imported) { return imported->status() == Status::Evaluating; })) {
+        hadYetToRun = true;
         JSC::JSPromise* evaluating = linked->evaluate(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         evaluating->markAsHandled();
@@ -7556,7 +7558,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 #endif
         if (scope.exception() && mock->readUninitializedVariable && !loaded.compiledModule && scope.tryClearException()) [[unlikely]] {
             // No import is left to wait for if an importer that has yet to run is linked to the module. The factory is called again for that namespace.
-            if (loaded.esmNamespace && hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))
+            // An earlier call like this one has evicted the importers, so the registry does not have them: the module had yet to run, which only they can ask for.
+            if (loaded.esmNamespace && (hadYetToRun || hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe))))
                 callHoistedFactoryAgainAfterTopLevelCode(globalObject, mock, loaded.esmNamespace);
             if (previous && !previous->isFromPreload) {
                 unmockModule(globalObject, previous, specifier, mock);

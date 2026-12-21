@@ -119,6 +119,7 @@ test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test import
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that throws is the only error: a factory that rejects, after an await
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that throws is the only error: a factory that throws at the call
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that throws is the only error: a factory that throws at the call, after an await
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > two files that a module imports, each with a mock of a module that it imports
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > vi.mock() of bun:test
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > vi.mock() of vitest
 test/js/bun/test/mock/mock-hoist.test.ts: errors > a jest.mock() factory can read a later const though an earlier file or a preload loaded the module: ["--isolate"]

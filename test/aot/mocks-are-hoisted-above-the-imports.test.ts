@@ -36,6 +36,7 @@ const differs = {
     "top-level code that throws is the only error: a factory that rejects, after an await",
     "top-level code that throws is the only error: a factory that throws at the call",
     "top-level code that throws is the only error: a factory that throws at the call, after an await",
+    "two files that a module imports, each with a mock of a module that it imports",
     "vi.mock() of bun:test",
     "vi.mock() of vitest",
     ...isolations.map(flags => `the files of the issue: ${flags}`),
@@ -96,6 +97,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(123 + 38 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(123 + 39 - passing - differing.length);
   },
 );

@@ -1108,6 +1108,37 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
     ).toEqual(mocked);
   });
 
+  test("two files that a module imports, each with a mock of a module that it imports", async () => {
+    expect(
+      await events({
+        ...linked,
+        "setup.ts": `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`,
+        "other-setup.ts": `
+          import { vi } from "vitest";
+          import { override } from "./helper";
+          vi.mock("./other", () => { events.push("other factory"); return { other: override({ label: "other" }).label }; });
+        `,
+        "subject.ts": `
+          import "./setup";
+          import { label } from "./dependency";
+          import "./other-setup";
+          import { other } from "./other";
+          export const read = () => [label, other];
+        `,
+      }),
+    ).toEqual([
+      [
+        ["real-mock", "other-mock"],
+        "load dependency",
+        "factory",
+        "load other",
+        "other factory",
+        "factory",
+        "other factory",
+      ],
+    ]);
+  });
+
   test("a test file without a mock call imports the file and the module", async () => {
     expect(
       await events({

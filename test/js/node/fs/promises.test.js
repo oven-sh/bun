@@ -1,4 +1,4 @@
-import { isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
 const assert = require("assert");
@@ -666,4 +666,41 @@ describe("a call that takes a FileHandle", () => {
     expect(handle.fd).toBe(-1);
     expect(fs.readFileSync(path, "utf8")).toBe("chunk");
   });
+});
+
+test.concurrent("a FileHandle calls what fs/promises held when it was loaded", async () => {
+  using dir = tempDir("fs-promises-replaced", {
+    "file.txt": "hello",
+    "index.js": `
+      const { once } = require("node:events");
+      const fsPromises = require("node:fs/promises");
+      const { open } = fsPromises;
+      for (const name of ["readFile", "fstat", "close"]) {
+        fsPromises[name] = () => {
+          throw new Error("replaced " + name);
+        };
+      }
+      (async () => {
+        const [first, second] = [await open("file.txt"), await open("file.txt")];
+        const closed = once(first, "close");
+        const text = await first.readFile("utf8");
+        const { size } = await first.stat();
+        const chunks = await second.createReadStream({ encoding: "utf8" }).toArray();
+        await first.close();
+        await closed;
+        console.log(JSON.stringify({ text, size, chunks, sameClass: first.constructor === second.constructor }));
+      })();
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "index.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({ text: "hello", size: 5, chunks: ["hello"], sameClass: true });
+  expect(exitCode).toBe(0);
 });

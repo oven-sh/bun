@@ -70,11 +70,12 @@ function runAnnouncedJob() {
   const count = earlyJobs;
   return ((earlyJobs = 0), count);
 }
-/** The engine calls this in a microtask, which stands for the jobs of those that wait. */
+/** The engine calls this in a microtask, which stands for the jobs of those that wait. In a closed program, a fulfilled promise has its value already. */
 function settleNow(promise, isFulfilled, value) {
   if (__open && !isFulfilled && $is(value, "host")) noteNativeRejection(promise, value);
   const count = jobs.length;
-  isFulfilled ? fulfill(promise, value) : rejectPromise(promise, value);
+  if (!isFulfilled) rejectPromise(promise, value);
+  else __open ? fulfill(promise, value) : settle(promise, FULFILLED);
   if (jobs.length !== count + 1) return;
   try {
     ((settling = (settling + 1) | 0), runInOwnContext($pop(jobs)));

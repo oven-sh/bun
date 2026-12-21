@@ -111,7 +111,19 @@ RARE void make_bridge(void) { the_bridge = new Bridge; }
 #define PART(name) BRIDGE.parts[(int)Part::name]
 INLINE u64 table_key(i32 id) { return (u32)id + 1ul; }
 
-static String text_of(P s) { return flatten(s), IS_WIDE(s) ? String(std::span((const char16_t*)DATA(s), LEN(s))) : String(std::span((const Latin1Character*)DATA(s), LEN(s))); }
+template<typename Unit> static String copy_for_engine(P s) {
+  constexpr u64 PIECE = 1024;
+  if (LEN(s) <= PIECE) return String(std::span((const Unit*)DATA(s), LEN(s)));
+  std::span<Unit> units;
+  String copy = String::createUninitialized(LEN(s), units);
+  P to = (P)units.data(), from = DATA(s);
+  // On AMD, the instruction that libc uses for long copies takes 16 times as long if the target is a few bytes further into its page.
+  // That is so whenever both strings have pages of their own, since the engine's header is longer.
+  u64 size = units.size_bytes(), step = ((u64)to - (u64)from) % 4096 < 64 ? PIECE : size;
+  for (u64 at = 0; at < size; at += step) memcpy(to + at, from + at, std::min(step, size - at));
+  return copy;
+}
+static String text_of(P s) { return flatten(s), IS_WIDE(s) ? copy_for_engine<char16_t>(s) : copy_for_engine<Latin1Character>(s); }
 static P str_of(StringView text) {
   if (text.isEmpty()) return EMPTY;
   P s = str_new(text.length(), !text.is8Bit());

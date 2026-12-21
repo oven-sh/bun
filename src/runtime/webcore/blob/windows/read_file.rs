@@ -2,7 +2,7 @@ use core::convert::Infallible;
 
 use bun_core::vec::append_with;
 use bun_jsc::job::{CancelTokens, OwnedJob, Running};
-use bun_jsc::{JSTimeType, Job, JsResult, JsThread};
+use bun_jsc::{Job, JsResult, JsThread};
 use bun_ptr::RefPtr;
 use bun_sys::windows::named_pipe;
 use bun_sys::{self as sys, Stat};
@@ -13,7 +13,7 @@ use crate::node::fs::error_for_caller;
 use crate::webcore::blob::read_file::{
     PendingReadFileCompletion, ReadFileCompletion, directory_error,
 };
-use crate::webcore::blob::{Blob, SizeType, Store, part_of_file, stat_to_js_mtime};
+use crate::webcore::blob::{Blob, SizeType, Store, part_of_file};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
 const MAX_BUFFER_LEN: usize = bun_jsc::ArrayBuffer::MAX_SIZE as usize;
@@ -24,8 +24,6 @@ pub(crate) struct ReadFile {
     offset: SizeType,
     max_length: SizeType,
     result: Result<Vec<u8>, Failure>,
-    /// Copied to the store in `then`.
-    last_modified: Option<JSTimeType>,
 }
 
 enum Failure {
@@ -60,9 +58,6 @@ impl OwnedJob for ReadFile {
     }
 
     fn then(this: Self, completion: Self::Js, _: &JsThread<'_>) -> JsResult<()> {
-        if let Some(last_modified) = this.last_modified {
-            this.store.data.as_file().set_last_modified(last_modified);
-        }
         let result = match this.result {
             Ok(bytes) => Ok(bytes.into()),
             Err(Failure::Directory) => Err(directory_error(pathlike(&this.store))),
@@ -90,7 +85,6 @@ impl ReadFile {
             offset,
             max_length,
             result: Ok(Vec::new()),
-            last_modified: None,
         };
         read.target.mark_busy();
         Job::<Self>::schedule(cx, read, PendingReadFileCompletion::new(completion));
@@ -99,7 +93,6 @@ impl ReadFile {
     fn open(&mut self) -> Result<(JobFile, Stat), Failure> {
         let file = JobFile::open_source(&self.target).map_err(Failure::System)?;
         let stat = (file.stat()).map_err(|err| Failure::System(strip_error_context(&err)))?;
-        self.last_modified = Some(stat_to_js_mtime(&stat));
         if sys::S::ISDIR(stat.st_mode as _) {
             return Err(Failure::Directory);
         }

@@ -1447,7 +1447,6 @@ impl BlobExt for Blob {
     fn get_last_modified(&self) -> f64 {
         if let Some(store) = self.store.get() {
             if let store::Data::File(file) = &store.data {
-                // last_modified can be already set during read.
                 if file.last_modified() == jsc::INIT_TIMESTAMP
                     && let Ok(stat) = stat_file(file)
                 {
@@ -3891,13 +3890,11 @@ fn forget_size_of_file(blob: &Blob) {
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
         return;
     };
+    // Also for its slices.
+    file.set_last_modified(jsc::INIT_TIMESTAMP);
     if blob.is_file_slice.get()
         || file.pathlike.is_fd()
-        || (blob.size.get() == MAX_SIZE
-            && match file.seekable() {
-                None => file.last_modified() == jsc::INIT_TIMESTAMP,
-                Some(is_regular_file) => !is_regular_file,
-            })
+        || (blob.size.get() == MAX_SIZE && file.seekable() != Some(true))
     {
         return;
     }
@@ -4774,7 +4771,7 @@ fn update_file_stat(blob: &Blob) {
     }
 }
 
-/// resolve file stat like size, last_modified
+/// For the size, and for what reads the file.
 fn resolve_file_stat(file: &store::File) {
     // the file may not exist yet. That's okay.
     let Ok(stat) = stat_file(file) else { return };
@@ -4784,7 +4781,6 @@ fn resolve_file_stat(file: &store::File) {
         MAX_SIZE
     };
     file.set_stat(stat.st_mode as bun_sys::Mode, max_size);
-    file.set_last_modified(stat_to_js_mtime(&stat));
 }
 
 /// Whether a second Blob over `store` reads the same bytes from the start.

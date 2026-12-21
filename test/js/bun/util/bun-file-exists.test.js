@@ -55,16 +55,35 @@ test.each([
 });
 
 test.each([
+  ["size", file => file.size],
+  ["the size of a slice", file => file.slice(-100).size],
+  ["exists()", file => file.exists()],
+  ["text()", file => file.text()],
+  ["Response.body", file => new Response(file).text()],
+])("lastModified is looked up when it's read first, not by %s", async (_, look) => {
+  using dir = tempDir("bun-file-last-modified-later", { "file.txt": "boop" });
+  const file = Bun.file(join(String(dir), "file.txt"));
+  utimesSync(file.name, 1000, 1000);
+  await look(file);
+  utimesSync(file.name, 2000, 2000);
+  expect(file.lastModified).toBe(2_000_000);
+  utimesSync(file.name, 3000, 3000);
+  expect([file.lastModified, Bun.file(file.name).lastModified]).toEqual([2_000_000, 3_000_000]);
+});
+
+test.each([
   ["lastModified", file => file.lastModified],
   ["text()", file => file.text()],
 ])("lastModified is new after file.writer() when %s came first", async (_, look) => {
   using dir = tempDir("bun-file-last-modified", { "file.txt": "boop" });
   const file = Bun.file(join(String(dir), "file.txt"));
+  const slice = file.slice(1);
   utimesSync(file.name, 1000, 1000);
   await look(file);
-  expect(file.lastModified).toBe(1_000_000);
+  expect([file.lastModified, slice.lastModified]).toEqual([1_000_000, 1_000_000]);
   const writer = file.writer();
   writer.write("boop");
   await writer.end();
   expect(file.lastModified).toBeGreaterThan(1_000_000);
+  expect(slice.lastModified).toBeGreaterThan(1_000_000);
 });

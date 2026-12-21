@@ -279,15 +279,22 @@ const leastSweep = () => 512 + $c_dyn_used_pages();
 const noteTables = () => $c_weak_note_tables(exposed, exposedIds, handles);
 /** The image may have the same text, and then a long one need not be flattened, or stay on the heap. */
 const sourceInImage = (source, flags) => source;
+/** For further flags of the recent sources. All have to fit in the first "yarr_room" of patterns.h, or they would make it grow. */
+const MAX_OTHER_FLAGS = 512;
+let otherFlags = 0;
 /** A table would make the patterns dynamic. */
 function recentPattern(source, flags) {
   "use shared";
   source = sourceInImage(source, flags);
-  let entry = recentPatterns.get(source);
-  if (entry?.flags !== flags) {
-    if (recentPatterns.size === 256) recentPatterns.clear();
-    source = $c_str_excerpt(source, 0, source.length);
-    (entry = $any({ flags })).$$pattern = newPattern(source, flags);
+  const first = recentPatterns.get(source);
+  let entry = first;
+  while (entry && entry.flags !== flags) entry = entry.next;
+  if (!entry) {
+    if (recentPatterns.size === 256) (recentPatterns.clear(), (otherFlags = 0));
+    source = first ? textOnly(first.source) : $c_str_excerpt(source, 0, source.length);
+    const next = first && recentPatterns.size && otherFlags < MAX_OTHER_FLAGS ? first : undefined;
+    (entry = $any({ flags, source, next })).$$pattern = newPattern(source, flags);
+    if (next) otherFlags++;
     recentPatterns.set(source, entry);
   }
   return entry.$$pattern;

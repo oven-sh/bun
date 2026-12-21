@@ -1998,6 +1998,54 @@ describe("bundler", () => {
     ],
   });
 
+  // As above, but r.js also has an "export *" after the import, which can't give it a name.
+  itBundled("splitting/SharedChunkOwnerReadBetweenOwnRunTimeExportStars", {
+    files: {
+      "/e1.js": `import { hv } from "./inner.js"; import { rv } from "./r.js"; console.log("e1", rv, hv);`,
+      "/e2.js": `import { rv } from "./r.js"; import { hv } from "./h.js"; console.log("e2", rv, hv);`,
+      "/outer.js": `export * from "./inner.js";`,
+      "/inner.js": `import "./outer.js"; export * from "./r.js"; export * from "./h.js";`,
+      "/r.js": `
+        export * from "./impl.cjs";
+        import { y } from "./outer.js";
+        export const rv = y + 1;
+        export * from "./impl2.cjs";
+      `,
+      "/h.js": `export const hv = String(7);`,
+      "/impl.cjs": `module.exports = { y: 5 };`,
+      "/impl2.cjs": `module.exports = { z: 1 };`,
+    },
+    entryPoints: ["/e1.js", "/e2.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/e1.js", stdout: "e1 6 7" },
+      { file: "/out/e2.js", stdout: "e2 6 7" },
+    ],
+  });
+
+  // outer.js and inner.js have an "export *" of each other. inner.js gives outer.js only names that outer.js has.
+  itBundled("splitting/SharedChunkOwnerRunTimeExportStarOfEachOther", {
+    files: {
+      "/e1.js": `import { b } from "./outer.js"; console.log("e1", b);`,
+      "/e2.js": `import { a } from "./a.js"; console.log("e2", a);`,
+      "/outer.js": `export * from "./inner.js"; export * from "./impl.cjs"; export * from "./b.js";`,
+      "/inner.js": `export * from "./a.js"; export * from "./outer.js";`,
+      "/a.js": `import { x } from "./inner.js"; export const a = x * 2;`,
+      "/b.js": `export const b = String(7);`,
+      "/impl.cjs": `module.exports = { x: 200 };`,
+    },
+    entryPoints: ["/e1.js", "/e2.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/e1.js", stdout: "e1 7" },
+      { file: "/out/e2.js", stdout: "e2 400" },
+    ],
+  });
+
   // A bare import reads no name, also where barrel.js imports itself.
   itBundled("splitting/SharedChunkOwnerBarrelImportsItself", {
     files: {

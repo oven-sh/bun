@@ -824,13 +824,20 @@ impl LoadTimeReads {
                 read.reader = u32::MAX;
             }
         }
-        // `export *` of `target` can give a name that does not come from a later part of the reading file itself.
-        let gives_names_to = |target: Index, reader: u32, reading_file: IndexInt| {
-            let mut seen: Vec<Index> = vec![target];
-            let mut next = 0;
+        // One part of the reading file can hold both statements. The imported files print ahead of it.
+        let is_too_late = |file: IndexInt, star: &RunTimeExportStar, reader: u32, reading_file| {
+            file == reading_file && star.id >= reader
+        };
+        // `export *` of `target` can give `of` a name that comes neither from `of` nor from a later part of the reading
+        // file.
+        let gives_names_to = |of: IndexInt, target: Index, reader: u32, reading_file: IndexInt| {
+            if target.is_valid() && target.get() == of {
+                return false;
+            }
+            let mut seen: Vec<Index> = vec![Index::source(of), target];
+            let mut next = 1;
             while let Some(&target) = seen.get(next) {
                 next += 1;
-                let is_reading_file = target.is_valid() && target.get() == reading_file;
                 let stars = match target.is_valid() {
                     true => stars_of_file.get(&target.get()),
                     false => None,
@@ -839,11 +846,9 @@ impl LoadTimeReads {
                     return true;
                 };
                 for star in stars {
-                    // One part can hold both statements. The imported files print ahead of it.
-                    if is_reading_file && star.id >= reader {
-                        continue;
-                    }
-                    if !seen.contains(&star.target) {
+                    if !is_too_late(target.get(), star, reader, reading_file)
+                        && !seen.contains(&star.target)
+                    {
                         seen.push(star.target);
                     }
                 }
@@ -866,8 +871,11 @@ impl LoadTimeReads {
             edges.push((names, read.id));
             run_time_names.insert(names);
             let reading_file = file_of_part.get(read.reader as usize).copied();
+            let reading_file = reading_file.unwrap_or(u32::MAX);
             for star in stars {
-                if !gives_names_to(star.target, read.reader, reading_file.unwrap_or(u32::MAX)) {
+                if is_too_late(read.of, star, read.reader, reading_file)
+                    || !gives_names_to(read.of, star.target, read.reader, reading_file)
+                {
                     continue;
                 }
                 edges.push((names_of_star[&star.id], names));

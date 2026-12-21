@@ -815,7 +815,7 @@ _bun_compile_completion() {
         '--aot-harden[Make a bug in the compiler harder to turn into a memory bug]:aot-harden' \
         '--aot-order[Lay the executable out by order files that runs of it wrote]:aot-order:_files' \
         '--aot-record-order[Build an executable that writes an order file when it runs]' \
-        '--aot-small-wasm[Compile each WebAssembly function once, with bounds checks. Makes the executable smaller and WebAssembly slower]' \
+        '--aot-small-wasm[Keep one copy of each WebAssembly function, the one that checks every access. Makes the executable smaller and WebAssembly slower]' \
         '--obfuscate[Strip function names and source locations from the executable and write them to a source map]' \
         '--compile-inspector[Let a debugger attach to the executable]' \
         '--compile-in-place[Keep modules at their paths on disk. The executable only runs on the machine that built it]' \

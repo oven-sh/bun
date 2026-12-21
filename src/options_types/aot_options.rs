@@ -107,7 +107,7 @@ pub struct AotOptions {
     pub ir_output_path: Option<Box<[u8]>>,
     pub order_files: Vec<u8>,
     pub records_order: bool,
-    /// `--aot-small-wasm`: each WebAssembly function has one copy of its code, which checks the bounds of every access. The same copy runs with a memory that has guard pages and with one that has none.
+    /// `--aot-small-wasm`: each WebAssembly function has one copy of its code, which checks the bounds of every access and tests every reference for null. The same copy runs with a memory that has guard pages and with one that has none.
     pub keeps_one_wasm_copy: bool,
     /// The absolute paths of what the build writes besides the executable: the metafiles, the map of `--sourcemap=external`. What an earlier build left there is not what a computed path means.
     pub other_products: Vec<Vec<u8>>,

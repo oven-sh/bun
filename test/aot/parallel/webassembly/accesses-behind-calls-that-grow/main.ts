@@ -1,10 +1,12 @@
-// An access to linear memory behind a call that grew the memory: a call of the module, and a call of JavaScript. A memory without guard pages moves when it grows, so the code behind the call has to ask again where it lies and how long it is. And accesses at the end of a memory, of a shared one too, which faults between its size and its maximum.
-// COUNTER in every build: WasmInstancesUsingImageCode = 7
+// An access to linear memory behind a call that grew the memory: a call of the module, and a call of JavaScript. A memory without guard pages moves when it grows, so the code behind the call has to ask again where it lies and how long it is. And accesses at the end of a memory, of a shared one too, which faults between its size and its maximum. The same in functions that the baseline tier compiles.
+// Under: --aot-small-wasm: without the access that traps, a load that nothing uses and a narrowed load passed the end of a memory with guard pages
+// COUNTER in every build: WasmInstancesUsingImageCode = 9
 // COUNTER in every build: WasmInstancesInterpreted = 0
-// COUNTER in every build: WasmModulesFoundBeforeParsing = 2
+// COUNTER in every build: WasmModulesFoundBeforeParsing = 3
 /// <reference path="../wasm-files.d.ts" />
 // Env of the executable: BUN_JSC_crashIfInterpreterIsUsed=1
 import path from "./module.wasm";
+import baselinePath from "./baseline.wasm";
 import sharedPath from "./shared.wasm";
 
 function outcomeOf(run: () => unknown): string {
@@ -24,6 +26,7 @@ async function moduleAt(path: string) {
 const page = 65536;
 const module = await moduleAt(path);
 const shared = await moduleAt(sharedPath);
+const baseline = await moduleAt(baselinePath);
 
 // What the import does at its next calls: the number of pages it grows the memory by, one entry a call.
 function instanceOf(module: WebAssembly.Module, growth: number[] = []) {
@@ -80,4 +83,13 @@ function instanceOf(module: WebAssembly.Module, growth: number[] = []) {
 {
   const { e, calls } = instanceOf(shared, [0, 2]);
   console.log("shared behind call", outcomeOf(() => e.storeBehindCall(page, 5)), e.storeBehindCall(3 * page - 4, 6), outcomeOf(() => e.storeBehindCall(3 * page, 7)), calls.join(), e.pages());
+}
+{
+  const { e } = instanceOf(baseline);
+  console.log("baseline ends", e.touch(page - 4), outcomeOf(() => e.touch(page - 3)), outcomeOf(() => e.touch(-1)), e.loadWide(page - 16), outcomeOf(() => e.loadWide(page - 15)), outcomeOf(() => e.loadWide(page)), e.storeWide(page - 16, 5n), outcomeOf(() => e.storeWide(page - 8, 6n)), e.loadWide(page - 16));
+  console.log("baseline throws", e.throwBehindStore(page - 1, 77), outcomeOf(() => e.throwBehindStore(page, 78)));
+}
+{
+  const { e, calls } = instanceOf(baseline, [0, 1, 0, 2]);
+  console.log("baseline behind call", outcomeOf(() => e.storeBehindCall(page, 5)), e.storeBehindCall(page, 5), e.storeBehindCall(page + 8, 6), e.storeBehindCall(4 * page - 4, 7), outcomeOf(() => e.storeBehindCall(4 * page, 8)), calls.join(), e.pages());
 }

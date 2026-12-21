@@ -80,15 +80,17 @@ As in Node.js, the flag doesn't cover `node:vm` and `module._compile`. Use `=str
 
 ### Keep one copy of WebAssembly code
 
-An executable has two copies of each function of a `.wasm` module that has a memory. The fast copy doesn't check that an address is inside the memory. It relies on guard pages behind the memory, which take more than 4 GB of address space for each memory. The other copy checks each address. It runs when the process can't reserve that address space, for example under `ulimit -v` or in a program with thousands of memories.
+An executable has two copies of most functions of a `.wasm` module. The fast copy leaves two checks to the processor: that an address is inside the memory, and that a reference isn't null. It relies on guard pages behind the memory, which take more than 4 GB of address space for each memory. The other copy makes those checks itself. It runs when the process can't reserve that address space, for example under `ulimit -v`.
 
-`--aot-small-wasm` only builds a copy that checks, and runs it with every memory. In `Bun.build`, the option is `compile: { aotSmallWasm: true }`.
+`--aot-small-wasm` only builds the copy that checks, and runs it with every memory. In `Bun.build`, the option is `compile: { aotSmallWasm: true }`.
 
 ```bash terminal icon="terminal"
 bun compile --aot-small-wasm ./server.ts
 ```
 
-The WebAssembly code in the executable is about a third smaller. On Linux x64, that is 1.4 MB less for `libpg-query` and 13 MB less for `@electric-sql/pglite`. Code that spends its time in WebAssembly takes about 20% longer. Without guard pages it runs faster than before, because the optimizing compiler now writes the copy that checks.
+The WebAssembly code in the executable is 30% to 45% smaller. That is 1.4 MB less for `libpg-query`, 13 MB less for `@electric-sql/pglite` and 28 MB less for `@swc/wasm`.
+
+Code that spends its time in WebAssembly runs slower. In measurements on Linux x64, these packages used 5% to 20% more processor time. A loop in a function that catches exceptions used 32% more. When the memory has no guard pages, the same code runs up to twice as fast as without the flag, because the optimizing compiler now writes the copy that checks.
 
 ## Using a removed feature
 

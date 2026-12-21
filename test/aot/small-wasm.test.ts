@@ -1,8 +1,10 @@
 // A function of a WebAssembly module with a memory has two copies of its code in an executable: one for a memory with guard pages, which
-// leaves an access behind the end to the fault handler, and one that checks the bounds of each access. --aot-small-wasm keeps the second
-// alone, written by the optimizing tier, and runs it with every memory. The modules are those of parallel/webassembly.
+// leaves an access behind the end to the fault handler, and one that checks the bounds of each access. A function that reads a field of
+// a reference has two as well: one leaves a null reference to the fault handler, and one tests the reference. --aot-small-wasm keeps the
+// copy that checks alone and runs it with every memory. The optimizing tier writes it wherever it writes the copy that does not check.
+// The modules are those of parallel/webassembly.
 import { describe, expect } from "bun:test";
-import { rmSync } from "fs";
+import { readdirSync, readFileSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { built, slot, spawned, unsupported } from "./harness/commands";
@@ -15,9 +17,14 @@ const programs = [
   "accesses-behind-calls-that-grow/main.ts",
   "bounds-checked-memory/main.ts",
   "faults-without-frame/main.ts",
+  "gc-objects/main.ts",
   "proven-addresses/main.ts",
   "shared-memory-atomics/main.ts",
 ];
+// Each of these builds every program of the folder with the flag, and run-parallel.ts holds what it prints to plain Bun.
+const builtWithTheFlag = ["small-wasm/main.ts", "small-wasm-without-fast-memory/main.ts"];
+// It imports other programs too, and runs them without guard pages as the second of the two above does.
+const alsoImportsPrograms = "checking-flavor/main.ts";
 
 const sources = {
   "entry.ts": programs.map(name => `await import(${JSON.stringify(join(stored, name))});`).join("\n") + "\n",
@@ -67,6 +74,26 @@ describe.skipIf(!!unsupported)("compile/aot/small-wasm", () => {
   let small: ReturnType<typeof build> | undefined;
   const usualBuild = () => (usual ??= build("usual", []));
   const smallBuild = () => (small ??= build("small", [buildFlags.smallWasm]));
+
+  test.each(builtWithTheFlag)("%s imports every program of parallel/webassembly", name => {
+    const inFolder = readdirSync(stored, { withFileTypes: true })
+      .map(entry =>
+        entry.isDirectory()
+          ? readdirSync(join(stored, entry.name))
+              .filter(file => /^main\.[cm]?[jt]s$/.test(file))
+              .map(file => entry.name + "/" + file)
+          : /(?<!\.d)\.[cm]?[jt]s$/.test(entry.name)
+            ? [entry.name]
+            : [],
+      )
+      .flat()
+      .filter(program => !builtWithTheFlag.includes(program) && program !== alsoImportsPrograms)
+      .sort();
+    const imported = [...readFileSync(join(stored, name), "utf8").matchAll(/^await import\("\.\.\/(.+)"\);$/gm)]
+      .map(match => match[1])
+      .sort();
+    expect(imported).toEqual(inFolder);
+  });
 
   test("each function has one copy, and the code of the modules is smaller", async () => {
     const [usual, small] = await Promise.all([usualBuild(), smallBuild()]);

@@ -4813,7 +4813,7 @@
         },
         {
           "name": "aot-small-wasm",
-          "description": "With --aot: compile each WebAssembly function once, with bounds checks. Makes the executable smaller and WebAssembly slower",
+          "description": "With --aot: keep one copy of each WebAssembly function, the one that checks every access. Makes the executable smaller and WebAssembly slower",
           "hasValue": false,
           "required": false,
           "multiple": false

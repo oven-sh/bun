@@ -4424,15 +4424,18 @@ declare module "bun" {
     /**
      * Keep one copy of each WebAssembly function in the executable, not two. Requires `aot: true`.
      *
-     * By default, a function of a module with a memory has two copies. The fast one runs when the
-     * memory has guard pages. The other one checks the bounds of each access, and runs when the
-     * process can't reserve the address space for guard pages. With `aotSmallWasm: true`, the
-     * executable only has a copy that checks bounds, and it runs with every memory. The WebAssembly
-     * code in the executable is about a third smaller and runs slower.
+     * By default, most functions of a module have two copies. The fast one leaves two checks to the
+     * processor: that an address is inside the memory, and that a reference isn't null. It runs when
+     * the memory has guard pages. The other one makes those checks itself. It runs when the process
+     * can't reserve the address space for guard pages, for example under `ulimit -v`.
+     *
+     * With `aotSmallWasm: true`, the executable only has the copy that checks, and it runs with every
+     * memory. The WebAssembly code in the executable is 30% to 45% smaller. Code that spends its time
+     * in WebAssembly runs slower when the memory has guard pages, and faster when it has none.
      *
      * Equivalent CLI flag: `--aot-small-wasm`
      *
-     * @see https://bun.com/docs/compiler/size#make-it-smaller
+     * @see https://bun.com/docs/compiler/size#keep-one-copy-of-webassembly-code
      *
      * @default false
      */

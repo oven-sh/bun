@@ -483,6 +483,8 @@ for (const log of result.logs) {
 
 [`bun compile`](/compiler/aot) always type checks, because it uses your types to generate machine code. `bun check --aot ./server.ts` reports every error that the build would report, and builds nothing. Like the build, it takes entry points. It also reports the type errors in code that the executable leaves out, such as a function that nothing calls. `bun compile --check` stops at those too.
 
+`bun check --aot` doesn't run the plugins that you pass to `Bun.build()`. [Builds with plugins](/compiler/aot#builds-with-plugins) lists what can differ.
+
 Type errors in the TypeScript of a package don't stop the build:
 
 - `bun check --aot` prints one warning for each package that has them, and exits with 0. `bun check --aot --all` lists each error.

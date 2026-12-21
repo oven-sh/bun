@@ -1768,6 +1768,29 @@ impl Run<'_> {
         self.out
     }
 
+    /// Ends a `--staged` run that has written files. Says for which partly staged files only the staged text was
+    /// formatted (`only_staged`), and puts what was written into the index. `written_paths` are the files that were
+    /// rewritten on disk.
+    fn finish_staged(
+        &mut self,
+        only: &git::Files,
+        only_staged: &Guarded<Vec<(Vec<u8>, git::OnlyStaged)>>,
+        written_paths: &[Vec<u8>],
+    ) {
+        let mut only_staged = std::mem::take(&mut *only_staged.lock());
+        sort_slice_by(&mut only_staged[..], |a, b| a.0.cmp(&b.0));
+        for (path, why) in only_staged {
+            let message = only.only_staged_message(&path, "formatted", &why);
+            match why.is_error() {
+                true => self.error(&message),
+                false => self.warn(&message),
+            }
+        }
+        for error in only.finish(written_paths) {
+            self.error(&error);
+        }
+    }
+
     /// Prettier's `formatFiles`
     fn format_files(
         mut self,
@@ -2286,7 +2309,6 @@ impl Run<'_> {
 
         let (mut different, mut failed) = (0usize, 0usize);
         let mut unchanged = meanwhile.unchanged.load(Ordering::Relaxed);
-        let mut written_paths = Vec::new();
         let mut warnings = std::mem::take(warnings.get_mut());
         sort_slice_by(&mut warnings[..], |a, b| a.0.cmp(&b.0));
         let mut warnings = warnings.into_iter().peekable();
@@ -2312,6 +2334,17 @@ impl Run<'_> {
                 }
             }
         }
+        // Known before anything is printed, because an error below ends the run.
+        let written_paths: Vec<Vec<u8>> = (expanded.iter().zip(&results))
+            .filter_map(|(it, done)| match (it, done) {
+                (Expanded::File(target), Some(Done::Different(_)))
+                    if !is_read_only && only.is_some() =>
+                {
+                    Some(target.path.clone())
+                }
+                _ => None,
+            })
+            .collect();
         for (index, (it, done)) in expanded.iter().zip(results).enumerate() {
             let target = match it {
                 Expanded::Error(error) => {
@@ -2350,6 +2383,10 @@ impl Run<'_> {
                 Some(Done::Failed(error)) if config::is_invalid_value(&error) => {
                     self.error(&error);
                     self.out.exit_code = 1;
+                    // The other files are written already.
+                    if let Some(only) = &only {
+                        self.finish_staged(only, &only_staged, &written_paths);
+                    }
                     return self.out;
                 }
                 Some(Done::Failed(error)) => {
@@ -2363,9 +2400,6 @@ impl Run<'_> {
                 }
                 Some(Done::Different(took)) => {
                     different += 1;
-                    if !is_read_only && only.is_some() {
-                        written_paths.push(target.path.clone());
-                    }
                     match (conventions, options.check) {
                         (Conventions::Oxfmt, true) => self.log_with_time(&display_name, took),
                         // oxfmt doesn't list the files it writes.
@@ -2388,18 +2422,7 @@ impl Run<'_> {
             }
         }
         if let Some(only) = &only {
-            let mut only_staged = std::mem::take(&mut *only_staged.lock());
-            sort_slice_by(&mut only_staged[..], |a, b| a.0.cmp(&b.0));
-            for (path, why) in only_staged {
-                let message = only.only_staged_message(&path, "formatted", &why);
-                match why.is_error() {
-                    true => self.error(&message),
-                    false => self.warn(&message),
-                }
-            }
-            for error in only.finish(&written_paths) {
-                self.error(&error);
-            }
+            self.finish_staged(only, &only_staged, &written_paths);
         }
         for warning in std::mem::take(&mut *configs.warnings.lock()) {
             self.warn(&warning);

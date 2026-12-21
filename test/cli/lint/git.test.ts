@@ -1399,6 +1399,29 @@ exports.__unstable__loadDesignSystem = async () => ({
     expect(existsSync(join(root, "gone.js"))).toBe(false);
   });
 
+  test("stages what it wrote if an invalid option of another file's config ends the run", async () => {
+    using repo = await repository({
+      ".prettierrc": "{}\n",
+      "bad/.prettierrc": '{ "printWidth": 1.5 }\n',
+      "bad/a.js": tidy,
+      "partly.js": tidy,
+      "whole.js": tidy,
+    });
+    const { root } = repo;
+    for (const name of ["bad/a.js", "partly.js", "whole.js"]) write(root, name, before);
+    await git(root, "add", "-A");
+    const unstaged = tidy.replace("a", "b");
+    write(root, "partly.js", before + unstaged);
+
+    const { stderr, exitCode } = await bun(root, ["fmt", "--staged"]);
+    expect(stderr).toContain("error: Invalid printWidth value. Expected an integer, but received 1.5.\n");
+    expect(exitCode).toBe(1);
+    // Both were written on disk before the error was printed, so the index has them too.
+    for (const name of ["partly.js", "whole.js"]) expect(await git(root, "show", `:${name}`)).toBe(after.fmt);
+    expect(read(root, "partly.js")).toBe(after.fmt + unstaged);
+    expect(await git(root, "status", "--porcelain")).toBe("M  bad/a.js\nMM partly.js\nM  whole.js\n");
+  });
+
   test("writes both versions of a partly staged file that Prettier formats", async () => {
     // Stubs. This Prettier collapses repeated spaces, and fails on one word.
     using repo = await repository({

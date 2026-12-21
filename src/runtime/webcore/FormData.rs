@@ -200,6 +200,7 @@ fn to_js_from_url_encoded_data(global: &JSGlobalObject, input: &[u8]) -> JsResul
     let form = DOMFormData::default();
     form_urlencoded::parse(query, |name, value| form.push((name, Value::String(value))))
         .map_err(|_| global.throw_out_of_memory())?;
+    form.did_parse(input.len());
     Ok(form.to_js(global))
 }
 
@@ -269,6 +270,7 @@ pub(crate) fn to_js_from_multipart_data(
         }
     }
 
+    form.did_parse(input.len());
     Ok(form.to_js(global))
 }
 

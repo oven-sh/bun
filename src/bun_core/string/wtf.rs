@@ -306,7 +306,8 @@ pub trait WTFStringImplExt {
 impl WTFStringImplExt for WTFStringImplStruct {
     #[inline]
     fn cost_during_gc(&self) -> usize {
-        WTFStringImpl__costDuringGC(self)
+        let cost = self.cost_during_gc_unless_substring();
+        cost.unwrap_or_else(|| WTFStringImpl__costDuringGC(self))
     }
 
     #[inline]

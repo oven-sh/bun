@@ -886,6 +886,11 @@ pub mod store {
             let parts = self.parts.iter().map(|part| part.store.memory_cost());
             size_of_val(&*self.parts) + parts.sum::<usize>()
         }
+
+        fn memory_per_holder(&self) -> usize {
+            let parts = (self.parts.iter()).map(|part| part.store.memory_per_holder());
+            size_of_val(&*self.parts) + parts.sum::<usize>()
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -942,6 +947,17 @@ pub mod store {
             } else {
                 0
             }
+        }
+
+        /// The bytes in memory, divided among those who hold them now. For an owner that goes on to hold them when the others
+        /// are gone.
+        pub fn memory_per_holder(&self) -> usize {
+            let size = match &self.data {
+                Data::Bytes(bytes) => bytes.len() as usize,
+                Data::File(_) | Data::S3(_) => 0,
+                Data::Parts(parts) => parts.memory_per_holder(),
+            };
+            size / self.ref_count.get().max(1) as usize
         }
 
         #[inline]

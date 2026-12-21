@@ -588,6 +588,8 @@ impl WTFStringImplStruct {
     // ---------------------------------------------------------------------
     // These details must stay in sync with WTFStringImpl.h in WebKit!
     // ---------------------------------------------------------------------
+    pub(crate) const S_HASH_MASK_BUFFER_OWNERSHIP: u32 = 0b11;
+    pub(crate) const BUFFER_SUBSTRING: u32 = 2;
     pub(crate) const S_HASH_FLAG_8BIT_BUFFER: u32 = 1 << 2;
     pub(crate) const S_HASH_FLAG_STRING_KIND_IS_ATOM: u32 = 1 << 4;
     pub(crate) const S_HASH_FLAG_STRING_KIND_IS_SYMBOL: u32 = 1 << 5;
@@ -615,6 +617,18 @@ impl WTFStringImplStruct {
     #[inline]
     pub fn memory_cost(&self) -> usize {
         self.byte_length()
+    }
+    /// `StringImpl::costDuringGC()`, or `None` for a substring, which holds the characters of another string.
+    #[inline]
+    pub fn cost_during_gc_unless_substring(&self) -> Option<usize> {
+        if self.is_static() {
+            return Some(0);
+        }
+        let ownership = self.m_hash_and_flags.get() & Self::S_HASH_MASK_BUFFER_OWNERSHIP;
+        if ownership == Self::BUFFER_SUBSTRING {
+            return None;
+        }
+        Some((self.byte_length()).div_ceil(self.ref_count().max(1) as usize))
     }
     #[inline]
     pub fn ref_count(&self) -> u32 {

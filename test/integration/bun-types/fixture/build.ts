@@ -126,30 +126,12 @@ async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCa
   }
 }
 
-declare const compiled: { contents: string; warnings: { code: string; message: string }[] };
-builder
-  .onLoad({ filter: /a/ }, () => compiled)
-  .onLoad({ filter: /b/ }, () => ({ contents: "", warnings: ["a"], errors: [new Error("b")] }));
-declare const diagnostics: { text: string; message: string | null }[];
-builder.onLoad({ filter: /a/ }, () => ({ contents: "", warnings: diagnostics }));
-declare const loadResult: Bun.OnLoadResultSourceCode;
-loadResult.warnings?.push({ text: "a" });
-builder.resolve("a", { kind: "entry-point" }).then(({ errors }) => errors.map(error => error.text));
-
-declare const resolveResult: Bun.OnResolveResult;
-resolveResult satisfies { path?: string; errors?: { text?: string }[]; warnings?: { text?: string }[] };
-resolveResult.errors?.map(error => error.notes?.map(note => note.text));
-resolveResult.errors?.map((error): string | undefined => error.message);
-interface ResolvedAndLoaded extends Bun.OnResolveResult, Bun.OnLoadResultSourceCode {
-  id: string;
-}
-
-declare const messages: { errors: unknown[]; warnings: readonly string[] };
-builder
-  .onStart(() => messages)
-  .onResolve({ filter: /a/ }, ({ path }) => ({ path, ...messages }))
-  .onLoad({ filter: /a/ }, async () => ({ contents: "", loader: "js", ...messages }))
-  .onLoad({ filter: /b/ }, () => messages)
-  .onEnd(() => messages);
 // @ts-expect-error
-builder.onResolve({ filter: /a/ }, () => ({ errors: { text: "a" } }));
+builder.onLoad({ filter: /a/ }, () => ({ contents: "", warnings: [{ messageText: "a" }] }));
+
+declare const resolveResult: NonNullable<Awaited<ReturnType<Parameters<Bun.PluginBuilder["onResolve"]>[1]>>>;
+resolveResult satisfies Partial<Bun.OnResolveResult>;
+
+interface PluginError extends Bun.PluginMessage, Error {
+  code: string;
+}

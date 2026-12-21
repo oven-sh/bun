@@ -7307,10 +7307,6 @@ declare module "bun" {
 
   interface PluginMessage {
     text?: string;
-    /**
-     * Used when it is a string and there is no `text`, as in an `Error`
-     */
-    message?: any;
     location?: PluginMessageLocation | null;
     notes?: { text?: string; location?: PluginMessageLocation | null }[];
   }
@@ -7325,16 +7321,6 @@ declare module "bun" {
     errors?: PluginMessage[];
     warnings?: PluginMessage[];
   }
-
-  /**
-   * A result as a callback can return it. A message is a {@link PluginMessage},
-   * a string or an `Error`. Any other value is logged without text.
-   */
-  type PluginCallbackResult<Result> = Omit<Result, keyof PluginMessages> & {
-    // `unknown[]` is deliberate: Bun 1.4 did not check these, and plugins return the arrays of other tools.
-    // `PluginMessage[]` is there so that editors suggest `text`.
-    [Key in keyof PluginMessages]: readonly PluginMessage[] | readonly unknown[] | undefined;
-  };
 
   interface OnLoadResultSourceCode extends PluginMessages {
     /**
@@ -7550,7 +7536,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onStart(callback: OnStartCallback<PluginCallbackResult<PluginMessages> | void>): this;
+    onStart(callback: OnStartCallback<PluginMessages | void>): this;
     /**
      * Register a callback that runs when bundling ends, after all modules
      * have been bundled and the build is complete.
@@ -7569,7 +7555,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onEnd(callback: OnEndCallback<PluginCallbackResult<PluginMessages> | void>): this;
+    onEnd(callback: OnEndCallback<PluginMessages | void>): this;
     /**
      * Register a callback that runs once the build is over and every
      * {@link onEnd} callback has finished, whether or not the build succeeded.
@@ -7596,12 +7582,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onLoad(
-      constraints: PluginConstraints,
-      callback: OnLoadCallback<
-        OnLoadResult | PluginCallbackResult<OnLoadResultSourceCode> | PluginCallbackResult<OnLoadMessages>
-      >,
-    ): this;
+    onLoad(constraints: PluginConstraints, callback: OnLoadCallback<OnLoadResult | OnLoadMessages>): this;
     /**
      * Register a callback to resolve imports matching a filter and/or namespace
      * @param constraints The constraints to apply the plugin to
@@ -7619,10 +7600,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onResolve(
-      constraints: PluginConstraints,
-      callback: OnResolveCallback<Partial<OnResolveResult> | PluginCallbackResult<Partial<OnResolveResult>>>,
-    ): this;
+    onResolve(constraints: PluginConstraints, callback: OnResolveCallback<Partial<OnResolveResult>>): this;
     /**
      * Resolve a path as the build would: with the `onResolve` callbacks, then
      * with the bundler's resolver. Only in the bundler, and only while an

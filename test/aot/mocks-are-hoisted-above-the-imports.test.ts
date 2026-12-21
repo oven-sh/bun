@@ -10,8 +10,36 @@ import { test } from "./supported";
 const isolations = [`[]`, `["--isolate"]`, `["--isolate=modules"]`];
 const laterConst = "factory can read a later const though an earlier file or a preload loaded the module";
 
+const inAnImportedFile = "a factory in a file that a test imports reads what that file declares below the call";
+
 // A case that comes to agree turns this test red: take it out of its list.
 const differs = {
+  "a compiled file throws what its factory threw at the mock call, and the factory is not called again": [
+    "a chain of jest.mock()",
+    "a factory before jest.requireActual()",
+    "a later const",
+    "a module that the file imports below the call is loaded with the mock",
+    "a module that the test file imports is linked to both: bun:test",
+    "a module that the test file imports is linked to both: vitest, which runs its imports one at a time",
+    "a test file without a mock call imports the file and the module",
+    "an async factory after vi.importActual()",
+    "an async factory before its first await",
+    "an async factory before vi.importActual()",
+    "an awaited vi.mock() with an async factory after vi.importActual()",
+    "an import of the module below the call calls the factory, and the linked importer gets that mock",
+    "jest.mock()",
+    "the end of the mock restores the module for the importer that was linked to it",
+    "the global jest",
+    "the global vi",
+    "top-level code that never ends does not hold the tests of a file that does not wait for it",
+    "top-level code that throws is the only error: a factory that rejects",
+    "top-level code that throws is the only error: a factory that rejects, after an await",
+    "top-level code that throws is the only error: a factory that throws at the call",
+    "top-level code that throws is the only error: a factory that throws at the call, after an await",
+    "vi.mock() of bun:test",
+    "vi.mock() of vitest",
+    ...isolations.map(flags => `the files of the issue: ${flags}`),
+  ].map(name => `${inAnImportedFile} > ${name}`),
   "a compiled module stays loaded for the next test file": ["jest", "vi"].flatMap(api =>
     isolations.map(flags => `errors > a ${api}.mock() ${laterConst}: ${flags}`),
   ),
@@ -35,6 +63,7 @@ const sections = {
   "modes": 7,
   "a top-level variable in a factory of jest.mock": 18,
   "a top-level variable in a factory of vi.mock": 18,
+  [inAnImportedFile]: 1,
   "errors": 3,
   "source locations": 4,
 };
@@ -67,6 +96,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(122 + 12 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(123 + 38 - passing - differing.length);
   },
 );

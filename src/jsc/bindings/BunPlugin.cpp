@@ -8425,10 +8425,9 @@ static JSC::AbstractModuleRecord* recordOfFactoryFile(Zig::GlobalObject* globalO
     return entry ? entry->record() : nullptr;
 }
 
-// The top-level code of the file that declares the factory of `mock`, while it waits at a top-level await.
-static JSC::JSPromise* pendingTopLevelCodeOfFactoryFile(Zig::GlobalObject* globalObject, JSModuleMock* mock)
+// The top-level code of `file`, while it waits at a top-level await.
+static JSC::JSPromise* pendingTopLevelCode(JSC::AbstractModuleRecord* file)
 {
-    auto* file = recordOfFactoryFile(globalObject, mock);
     JSC::JSPromise* topLevelCode = file ? file->asyncCapability() : nullptr;
     return topLevelCode && topLevelCode->status() == JSC::JSPromise::Status::Pending ? topLevelCode : nullptr;
 }
@@ -8467,10 +8466,10 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionCallHoistedFactoryAgain, __at
         return JSValue::encode(jsUndefined());
     }
 
-    if (JSC::JSPromise* topLevelCode = pendingTopLevelCodeOfFactoryFile(globalObject, mock))
+    auto* file = recordOfFactoryFile(globalObject, mock);
+    if (JSC::JSPromise* topLevelCode = pendingTopLevelCode(file))
         return JSValue::encode(thenWithContext(globalObject, topLevelCode, jsFunctionCallHoistedFactoryAgain, jsFunctionCallHoistedFactoryAgain, context));
     // The loader reports what the top-level code threw.
-    auto* file = recordOfFactoryFile(globalObject, mock);
     if (auto* cyclic = file ? dynamicDowncast<JSC::CyclicModuleRecord>(file) : nullptr; cyclic && cyclic->evaluationError()) {
         mock->hasPendingPatch = false;
         if (!linked)
@@ -8545,7 +8544,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__forgetPendingModulePatches(Zig::
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__clearPendingVitestPatches(Zig::GlobalObject* globalObject)
 {
     // Nor has a factory that waits for the top-level code of its file anything to settle.
-    forEachPendingModulePatch(globalObject, [&](JSModuleMock* mock) { mock->hasPendingPatch = !mock->isOfVitest() && !(mock->isCalledAgain && pendingTopLevelCodeOfFactoryFile(globalObject, mock)); });
+    forEachPendingModulePatch(globalObject, [&](JSModuleMock* mock) { mock->hasPendingPatch = !mock->isOfVitest() && !(mock->isCalledAgain && pendingTopLevelCode(recordOfFactoryFile(globalObject, mock))); });
 }
 
 __attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* globalObject)
@@ -9958,6 +9957,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionMockModuleFactoryReject, (JSC::JSGlobalObject
     if (mock->isFromPreload && mock->wasFactoryStartedByRequire && globalObject->vm().hasCompiledCode() && Bun__AOT__runsTestFilesAgain()) [[unlikely]]
         Bun::recordRepeatedFileRun(globalObject, specifier, "a factory that a require() started failed in a later run of a test file"_s);
 #endif
+    // The module is still under its key, and the patch waits for the second call.
     if (mock->readUninitializedVariable && !mock->isCalledAgain && !vm.hasCompiledCode()) {
         Zig::callHoistedFactoryAgainAfterTopLevelCode(globalObject, mock, nullptr);
         return JSC::JSValue::encode(JSC::jsUndefined());

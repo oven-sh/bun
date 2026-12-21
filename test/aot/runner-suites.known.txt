@@ -95,6 +95,32 @@ test/cli/test/test-changed.test.ts: bun test --changed --watch > trigger file pa
 test/cli/test/test-environment.test.ts: test environment > without --isolate > switching environments works even if a file leaves builtins patched
 test/cli/test/test-shard.test.ts: --timings > --parallel with --timings cuts chunks by duration and dispatches each chunk slowest-first
 test/cli/test/test-shard.test.ts: --timings > --shard with --timings cuts path-sorted files into runs of equal total time
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a chain of jest.mock()
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory before jest.requireActual()
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a later const
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the file imports below the call is loaded with the mock
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the test file imports is linked to both: bun:test
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the test file imports is linked to both: vitest, which runs its imports one at a time
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a test file without a mock call imports the file and the module
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an async factory after vi.importActual()
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an async factory before its first await
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an async factory before vi.importActual()
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an awaited vi.mock() with an async factory after vi.importActual()
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an import of the module below the call calls the factory, and the linked importer gets that mock
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > jest.mock()
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the end of the mock restores the module for the importer that was linked to it
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the files of the issue: ["--isolate"]
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the files of the issue: ["--isolate=modules"]
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the files of the issue: []
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the global jest
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the global vi
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that never ends does not hold the tests of a file that does not wait for it
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that throws is the only error: a factory that rejects
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that throws is the only error: a factory that rejects, after an await
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that throws is the only error: a factory that throws at the call
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > top-level code that throws is the only error: a factory that throws at the call, after an await
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > vi.mock() of bun:test
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > vi.mock() of vitest
 test/js/bun/test/mock/mock-hoist.test.ts: errors > a jest.mock() factory can read a later const though an earlier file or a preload loaded the module: ["--isolate"]
 test/js/bun/test/mock/mock-hoist.test.ts: errors > a jest.mock() factory can read a later const though an earlier file or a preload loaded the module: ["--isolate=modules"]
 test/js/bun/test/mock/mock-hoist.test.ts: errors > a jest.mock() factory can read a later const though an earlier file or a preload loaded the module: []

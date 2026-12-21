@@ -1000,9 +1000,18 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
   const mocked = [["real-mock", "load dependency", "factory", "factory"]];
 
   test.each([
-    ["vi.mock() of vitest", `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`],
-    ["vi.mock() of bun:test", `import { vi } from "bun:test"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`],
-    ["jest.mock()", `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", ${factory});`],
+    [
+      "vi.mock() of vitest",
+      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`,
+    ],
+    [
+      "vi.mock() of bun:test",
+      `import { vi } from "bun:test"; import { override } from "./helper"; vi.mock("./dependency", ${factory});`,
+    ],
+    [
+      "jest.mock()",
+      `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", ${factory});`,
+    ],
     [
       "a chain of jest.mock()",
       `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", ${factory}).mock("./other", () => ({ other: "mocked" }));`,
@@ -1082,9 +1091,9 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
   });
 
   test.each([
-    [`import { test } from "bun:test";`, ""],
-    [`import { test } from "vitest";`, `import "./other";`],
-  ])("the test file imports both files: %s %s", async (header, other) => {
+    ["bun:test", `import { test } from "bun:test";`],
+    ["vitest, which runs its imports one at a time", `import { test } from "vitest"; import "./other";`],
+  ])("a module that the test file imports is linked to both: %s", async (_, header) => {
     expect(
       await events({
         ...linked,
@@ -1092,7 +1101,6 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
         "both.ts": `import "./setup"; export { label } from "./dependency";`,
         "hoist.test.ts": `
           ${header}
-          ${other}
           import { label } from "./both";
           test("print", () => console.log(JSON.stringify([label, ...globalThis.events.filter(event => event != "load other")])));
         `,
@@ -1198,11 +1206,11 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
 
   // The factory is not called again. The loader reports what the top-level code threw.
   test.each([
-    ["", `() => ({ label: later })`],
-    ["await 0;", `() => ({ label: later })`],
-    ["", `async () => { await 0; return { label: later }; }`],
-    ["await 0;", `async () => { await 0; return { label: later }; }`],
-  ])("top-level code that throws is the only error: %s %s", async (awaited, thrower) => {
+    ["a factory that throws at the call", "", `() => ({ label: later })`],
+    ["a factory that throws at the call, after an await", "await 0;", `() => ({ label: later })`],
+    ["a factory that rejects", "", `async () => { await 0; return { label: later }; }`],
+    ["a factory that rejects, after an await", "await 0;", `async () => { await 0; return { label: later }; }`],
+  ])("top-level code that throws is the only error: %s", async (_, awaited, thrower) => {
     const { stderr, exitCode } = await run({
       ...linked,
       "setup.ts": `

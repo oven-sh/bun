@@ -15,6 +15,7 @@ use bun_core::{ZStr, strings};
 use bun_glob as glob;
 use bun_install::PackageManager;
 use bun_install::package_manager::LogLevel;
+use bun_install::package_manager::PackSpec;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::package_manager::workspace_package_json_cache as WorkspacePackageJSONCache;
 use bun_install_types::DependencyGroup;
@@ -96,11 +97,8 @@ pub(crate) struct BundledDep {
 }
 
 impl PackCommand {
-    pub(crate) fn exec_with_manager(
-        ctx: Command::Context<'_>,
-        manager: &mut PackageManager,
-        original_cwd: &[u8],
-    ) {
+    /// Prints the header, and resolves `--filename` and `--destination`.
+    fn begin(manager: &mut PackageManager, original_cwd: &[u8]) {
         if manager.options.log_level != LogLevel::Silent
             && manager.options.log_level != LogLevel::Quiet
         {
@@ -144,6 +142,14 @@ impl PackCommand {
             };
             *option = crate::cli::cli_dupe(&abs);
         }
+    }
+
+    pub(crate) fn exec_with_manager(
+        ctx: Command::Context<'_>,
+        manager: &mut PackageManager,
+        original_cwd: &[u8],
+    ) {
+        Self::begin(manager, original_cwd);
 
         let abs_pkg_json = manager.original_package_json_path.to_zbox();
 
@@ -176,6 +182,138 @@ impl PackCommand {
                 PackError::RestrictedUnscopedPackage | PackError::PrivatePackage => unreachable!(),
             }
         }
+    }
+
+    /// `bun pm pack <spec>`: writes the tarball that the registry has for `spec`, byte for byte.
+    pub(crate) fn exec_spec(
+        manager: &mut PackageManager,
+        spec: &PackSpec,
+        original_cwd: &[u8],
+    ) -> Result<(), crate::Error> {
+        use crate::cli::pm_diff_command::{fetch_manifest, fetch_tarball};
+        use bun_install::dependency::Value;
+        use bun_install::npm::{FindVersionError, FindVersionResult, ManifestFormat};
+
+        #[cold]
+        fn report_no_version(
+            spec: &PackSpec,
+            err: bun_install::Error,
+            age_gate_ms: Option<f64>,
+        ) -> ! {
+            let log = bun_ast::Log::init();
+            bun_install::package_manager::enqueue::log_no_version_found(
+                &log,
+                spec.name,
+                &spec.version,
+                spec.version_buf,
+                err,
+                age_gate_ms,
+            );
+            let _ = log.print(Output::error_writer());
+            Global::exit(1);
+        }
+
+        Self::begin(manager, original_cwd);
+        let manager = &*manager;
+        let options = &manager.options;
+        let name = spec.name;
+        let typed_version = match &spec.version.value {
+            Value::DistTag(dist_tag) => dist_tag.tag.slice(spec.version_buf),
+            _ => spec.version.literal.slice(spec.version_buf),
+        };
+
+        let scope = manager.scope_for_package_name(name);
+        let age_gate_ms = options.minimum_release_age_ms;
+        // Only the full document has the publish times.
+        let format = match age_gate_ms {
+            Some(_) => ManifestFormat::Extended,
+            None => ManifestFormat::Abbreviated,
+        };
+        let (_, manifest) = fetch_manifest(manager, scope, name, typed_version, format)?;
+
+        let found = match manifest.find_for_dependency(
+            &spec.version,
+            spec.version_buf,
+            age_gate_ms,
+            options.minimum_release_age_excludes,
+        ) {
+            FindVersionResult::Found(result)
+            | FindVersionResult::FoundWithFilter { result, .. } => Some(result),
+            // As for `bun add`: a mirror that lags behind its own dist-tags, or a registry that
+            // serves none.
+            FindVersionResult::Err(FindVersionError::NotFound)
+                if matches!(&spec.version.value, Value::DistTag(_))
+                    && typed_version == b"latest" =>
+            {
+                manifest
+                    .find_any_version(age_gate_ms, options.minimum_release_age_excludes)
+                    .unwrap()
+            }
+            FindVersionResult::Err(FindVersionError::NotFound) => None,
+            FindVersionResult::Err(
+                FindVersionError::TooRecent | FindVersionError::AllVersionsTooRecent,
+            ) => report_no_version(spec, bun_install::Error::TooRecentVersion, age_gate_ms),
+        };
+        let Some(found) = found else {
+            let err = match &spec.version.value {
+                Value::DistTag(_) => bun_install::Error::DistTagNotFound,
+                _ => bun_install::Error::NoMatchingVersion,
+            };
+            report_no_version(spec, err, age_gate_ms);
+        };
+
+        let version = found.version.fmt(&manifest.string_buf).to_string();
+        let label = format!("{}@{version}", bstr::BStr::new(name));
+        let tarball_bytes =
+            fetch_tarball(manager, scope, name, &manifest, found, label.as_bytes())?;
+
+        let mut shasum: [u8; sha::SHA1::DIGEST] = [0; sha::SHA1::DIGEST];
+        sha::SHA1::hash(&tarball_bytes, &mut shasum);
+        let mut integrity: [u8; sha::SHA512::DIGEST] = [0; sha::SHA512::DIGEST];
+        sha::SHA512::hash(&tarball_bytes, &mut integrity);
+
+        let bare_filename =
+            fmt_tarball_filename(name, version.as_bytes(), TarballNameStyle::Normalize);
+        let (abs_tarball_dest, abs_tarball_dest_dir_end) = tarball_destination(
+            options.pack_destination,
+            options.pack_filename,
+            original_cwd,
+            bare_filename,
+        );
+        if !options.dry_run {
+            let _ = Dir::cwd().make_path(&abs_tarball_dest.as_bytes()[..abs_tarball_dest_dir_end]);
+            let is_typed_filename = !options.pack_filename.is_empty();
+            match open_tarball(&abs_tarball_dest, is_typed_filename) {
+                Some(fd) => {
+                    if let Err(err) = File::borrow(&fd).write_all(&tarball_bytes) {
+                        fail_write_tarball(err, &abs_tarball_dest);
+                    }
+                    finish_tarball(&abs_tarball_dest, is_typed_filename);
+                }
+                None => {
+                    write_tarball_in_place(&abs_tarball_dest, &tarball_bytes, is_typed_filename)
+                }
+            }
+        }
+
+        let log_level = options.log_level;
+        if options.pack_destination.is_empty() && options.pack_filename.is_empty() {
+            Context::print_tarball_path(bare_filename, log_level);
+        } else {
+            Context::print_tarball_path(bstr::BStr::new(abs_tarball_dest.as_bytes()), log_level);
+        }
+        if log_level != LogLevel::Silent && log_level != LogLevel::Quiet {
+            bun_core::prettyln!(
+                "\n<r><b><blue>Shasum<r>: {}",
+                bun_fmt::bytes_to_hex_lower_string(&shasum),
+            );
+            bun_core::prettyln!(
+                "<b><blue>Integrity<r>: {}",
+                bun_fmt::integrity::<true>(integrity),
+            );
+            bun_core::prettyln!("<b><blue>Packed size<r>: {}", fmt_size(tarball_bytes.len()));
+        }
+        Ok(())
     }
 }
 

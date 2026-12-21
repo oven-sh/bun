@@ -1923,7 +1923,9 @@ pub(crate) fn is_any_version_range(literal: &[u8]) -> bool {
 }
 
 impl PackageManifest {
-    pub(crate) fn find_for_dependency(
+    /// The version of this manifest that a new resolution of `version` picks. The strings of
+    /// `version` are in `buf`. A lockfile, an override or a workspace can decide otherwise.
+    pub fn find_for_dependency(
         &self,
         version: &crate::dependency::Version,
         buf: &[u8],
@@ -1976,7 +1978,7 @@ impl PackageManifest {
 
     /// Resolves npm's `*`: `latest`, even if it's a prerelease, unless it's deprecated. Otherwise
     /// the highest release.
-    pub(crate) fn find_any_version(
+    pub fn find_any_version(
         &self,
         minimum_release_age_ms: Option<f64>,
         exclusions: Option<&MinimumReleaseAgeExcludes>,

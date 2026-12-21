@@ -7,7 +7,7 @@ use bun_core::{Global, Output, env_var, fmt as bun_fmt};
 use bun_install::lockfile::{LoadResult, Lockfile, package::PackageColumns as _, reachable, tree};
 use bun_install::npm as Npm;
 use bun_install::package_manager_real::{
-    CommandLineArguments, Subcommand, fetch_cache_directory_path, get_cache_directory,
+    CommandLineArguments, PackSpec, Subcommand, fetch_cache_directory_path, get_cache_directory,
     node_can_import_from, package_json_write_back, package_manager_options::LogLevel,
     setup_global_dir,
 };
@@ -299,7 +299,10 @@ impl PackageManagerCommand {
             ScanCommand::exec_with_manager(pm, &cwd);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pack") {
-            PackCommand::exec_with_manager(ctx, pm, &cwd);
+            match PackSpec::parse(&positionals[1..], &cwd) {
+                Some(spec) => PackCommand::exec_spec(pm, &spec, &cwd)?,
+                None => PackCommand::exec_with_manager(ctx, pm, &cwd),
+            }
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"whoami") {
             let username = match Npm::whoami(pm) {

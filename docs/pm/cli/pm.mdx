@@ -85,6 +85,46 @@ bun pm pack --quiet
 my-package-1.0.0.tgz
 ```
 
+## Download a published package
+
+Give `bun pm pack` the name of a package to download the tarball that the registry has for it. The file has the same bytes as the registry's, and the current directory does not need a `package.json`.
+
+```bash terminal icon="terminal"
+bun pm pack is-number@7.0.0
+```
+
+```txt
+bun pack v1.3.9
+
+is-number-7.0.0.tgz
+
+Shasum: 7535345b896734d5f80c4d06c50955527a14f12b
+Integrity: sha512-41Cifkg6e8Tyl[...]WZUBlbGXYxxng==
+Packed size: 3.73KB
+```
+
+The version can be exact, a range, or a dist-tag. Without one, `bun pm pack` downloads the `latest` version of the registry. A scoped package `@scope/name` is written to `scope-name-<version>.tgz`.
+
+```bash terminal icon="terminal"
+bun pm pack is-number           # latest
+bun pm pack "is-number@^6"      # the newest 6.x
+bun pm pack @types/node@latest  # types-node-<version>.tgz
+```
+
+`bun pm pack <package>` reads the registry, scopes and tokens from `bunfig.toml` and `.npmrc`, as `bun install` does. It checks the tarball against the integrity that the registry lists for it, and it honors [`minimumReleaseAge`](/pm/cli/install#minimum-release-age).
+
+A name is always a package of the registry, also in a project or a workspace that has a package or a folder with that name. The lockfile, `overrides`, catalogs and workspaces of the project do not change which version is downloaded. To pack local code, run `bun pm pack` without a name.
+
+The options behave as follows with a package name:
+
+- `--destination <dir>` and `--filename <name>`: Choose where the tarball is written.
+- `--dry-run`: Download and check the tarball, and print its name, but do not write it.
+- `--quiet`: Print only the tarball filename.
+- `--ignore-scripts`: Has no effect. No scripts run.
+- `--gzip-level`: Not supported, because the tarball is not compressed again.
+
+`bun pm pack` downloads one package for each run, and only from a registry. It exits with an error for a tarball file, a URL, a git repository, or a folder other than the current one. To pack another folder, use `--cwd`.
+
 ## bin
 
 To print the path to the `bin` directory for the local project:

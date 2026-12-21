@@ -3094,6 +3094,115 @@ describe("minimum-release-age", () => {
     });
   });
 
+  // regular-package: 1.0.0 is 30 days old, 2.0.0 10, 2.1.0 6 and 3.0.0 (`latest`) 1.
+  describe("bun pm pack of a package from the registry", () => {
+    const gate = `${5 * SECONDS_PER_DAY}`;
+    const fullDocument = "application/json, */*";
+    const abbreviatedDocument = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
+
+    async function pack(args: string[], bunfig?: object) {
+      using dir = tempDir("pack-minimum-release-age", {
+        ...(bunfig && { "bunfig.toml": Bun.TOML.stringify({ install: bunfig }) }),
+      });
+      const firstRequest = registryRequests.length;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "pm", "pack", ...args, "--quiet", "--no-verify"],
+        cwd: String(dir),
+        env: { ...bunEnv, BUN_CONFIG_REGISTRY: mockRegistryUrl, NPM_CONFIG_REGISTRY: mockRegistryUrl, NO_COLOR: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return {
+        stdout,
+        stderr,
+        exitCode,
+        tarballs: (await readdir(String(dir))).filter(file => file.endsWith(".tgz")),
+        requests: registryRequests.slice(firstRequest).filter(r => r.pathname.startsWith("/regular-package")),
+      };
+    }
+
+    test("an exact version that is too recent is an error, and its tarball is not requested", async () => {
+      const { stdout, stderr, exitCode, tarballs, requests } = await pack([
+        "regular-package@3.0.0",
+        "--minimum-release-age",
+        gate,
+      ]);
+      expect(stderr).toBe(
+        `error: No version matching "3.0.0" found for specifier "regular-package" (blocked by minimum-release-age: ${gate} seconds)\n`,
+      );
+      expect(stdout).toBe("");
+      expect(tarballs).toEqual([]);
+      expect(requests).toEqual([{ pathname: "/regular-package", accept: fullDocument }]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
+      { spec: "regular-package", resolved: "2.1.0" },
+      { spec: "regular-package@latest", resolved: "2.1.0" },
+      { spec: "regular-package@>=1", resolved: "2.1.0" },
+      { spec: "regular-package@1.0.0", resolved: "1.0.0" },
+    ])("$spec is $resolved", async ({ spec, resolved }) => {
+      const { stdout, stderr, exitCode, tarballs, requests } = await pack([spec, "--minimum-release-age", gate]);
+      expect(stderr).toBe("");
+      expect(stdout).toBe(`regular-package-${resolved}.tgz\n`);
+      expect(tarballs).toEqual([`regular-package-${resolved}.tgz`]);
+      expect(requests).toEqual([
+        { pathname: "/regular-package", accept: fullDocument },
+        { pathname: `/regular-package/-/regular-package-${resolved}.tgz`, accept: "*/*" },
+      ]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("a range with only versions that are too recent is an error", async () => {
+      const { stderr, exitCode, tarballs } = await pack(["regular-package@^3", "--minimum-release-age", gate]);
+      expect(stderr).toBe(
+        `error: No version matching "^3" found for specifier "regular-package" (blocked by minimum-release-age: ${gate} seconds)\n`,
+      );
+      expect(tarballs).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a tag with only versions that are too recent is an error", async () => {
+      const { stderr, exitCode, tarballs } = await pack(["all-future-package", "--minimum-release-age", gate]);
+      expect(stderr).toBe(
+        `error: Package "all-future-package" with tag "latest" not found (all versions blocked by minimum-release-age: ${gate} seconds)\n`,
+      );
+      expect(tarballs).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("minimumReleaseAge of bunfig.toml applies", async () => {
+      const { stdout, stderr, exitCode } = await pack(["regular-package"], {
+        minimumReleaseAge: 5 * SECONDS_PER_DAY,
+      });
+      expect(stderr).toBe("");
+      expect(stdout).toBe("regular-package-2.1.0.tgz\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test("a package in minimumReleaseAgeExcludes is not held back", async () => {
+      const { stdout, stderr, exitCode } = await pack(["regular-package"], {
+        minimumReleaseAge: 5 * SECONDS_PER_DAY,
+        minimumReleaseAgeExcludes: ["regular-package"],
+      });
+      expect(stderr).toBe("");
+      expect(stdout).toBe("regular-package-3.0.0.tgz\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test("without a minimum release age, the abbreviated document is requested", async () => {
+      const { stdout, stderr, exitCode, requests } = await pack(["regular-package"]);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("regular-package-3.0.0.tgz\n");
+      expect(requests).toEqual([
+        { pathname: "/regular-package", accept: abbreviatedDocument },
+        { pathname: "/regular-package/-/regular-package-3.0.0.tgz", accept: "*/*" },
+      ]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
   describe("invalid inputs", () => {
     test("rejects negative minimum-release-age", async () => {
       using dir = tempDir("negative-age", {

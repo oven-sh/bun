@@ -372,6 +372,113 @@ const PM_SUBCOMMAND_FLAGS: &[(&[u8], &[&[u8]])] = &[
     (b"why", &[b"--top", b"--depth"]),
 ];
 
+/// The registry package that `bun pm pack <spec>` downloads.
+pub struct PackSpec {
+    pub name: &'static [u8],
+    pub version: crate::dependency::Version,
+    /// The strings of `version` point into this.
+    pub version_buf: &'static [u8],
+}
+
+impl PackSpec {
+    /// `args` are the positionals after `pack`, typed in `cwd`. Returns `None` if there are none,
+    /// or the one names `cwd`, because both pack the current folder. Exits if `args` are anything
+    /// else than one package of a registry.
+    pub fn parse(args: &[&[u8]], cwd: &[u8]) -> Option<PackSpec> {
+        use crate::dependency::{DependencyExt as _, Value};
+        let typed = match args {
+            [] => return None,
+            [one] => *one,
+            _ => {
+                Output::err_generic(
+                    "bun pm pack downloads one package at a time, and got {}",
+                    (args.len(),),
+                );
+                Global::exit(1);
+            }
+        };
+        if strings::trim(typed, b" \n\r\t").is_empty() {
+            Output::err_generic("bun pm pack got an empty package name", ());
+            Global::exit(1);
+        }
+        let mut other_folder: Option<Path> = None;
+        // `UpdateRequest::parse_positional` has no name for `x.tgz`.
+        let kind = if crate::dependency::Dependency::is_tarball(typed) {
+            if strings::contains(typed, b"://") {
+                "a tarball URL"
+            } else {
+                "a tarball file"
+            }
+        } else {
+            let (request, version_buf) = crate::UpdateRequest::parse_positional(
+                None,
+                &bun_ast::Log::init(),
+                typed,
+                Subcommand::Pm,
+            );
+            let registry_name = match &request.version.value {
+                Value::Npm(npm) => Some(npm.name),
+                Value::DistTag(dist_tag) => Some(dist_tag.name),
+                _ => None,
+            };
+            // `a@npm:b@1` names two packages, and `npm:b@1` leaves `name` empty.
+            if registry_name.is_some_and(|name| name.slice(version_buf) == request.name)
+                && !request.name.is_empty()
+            {
+                return Some(PackSpec {
+                    name: request.name,
+                    version: request.version,
+                    version_buf,
+                });
+            }
+            match &request.version.value {
+                Value::Npm(_) | Value::DistTag(_) => "an npm alias",
+                Value::Folder(folder) => {
+                    let folder = Path::resolve(&[cwd, folder.slice(version_buf)]);
+                    if is_same_folder(&folder, cwd) {
+                        return None;
+                    }
+                    other_folder = Some(folder);
+                    "a folder"
+                }
+                Value::Tarball(_) => "a tarball",
+                Value::Git(_) | Value::Github(_) => "a git repository",
+                Value::Symlink(_) => "a link",
+                Value::Workspace(_) => "a workspace",
+                Value::Catalog(_) => "a catalog entry",
+                Value::Uninitialized => "not a package",
+            }
+        };
+        Output::err_generic(
+            "bun pm pack can only download a package from a registry, and \"{}\" is {}",
+            (bun_core::fmt::for_terminal(bstr::BStr::new(typed)), kind),
+        );
+        if let Some(folder) = other_folder {
+            bun_core::note!(
+                "to pack that folder, run \"bun pm pack\" with --cwd \"{}\"",
+                bun_core::fmt::EscapeControlChars(bstr::BStr::new(folder.as_bytes())),
+            );
+        }
+        Global::exit(1);
+    }
+}
+
+/// Returns true if `folder` and `cwd`, both absolute, are one folder, also through a symlink.
+fn is_same_folder(folder: &Path, cwd: &[u8]) -> bool {
+    if bun_paths::strip_prefix(folder.as_bytes(), cwd) == Some(b"".as_slice()) {
+        return true;
+    }
+    let mut folder_buf = bun_paths::path_buffer_pool::get();
+    let mut cwd_buf = bun_paths::path_buffer_pool::get();
+    match (
+        bun_sys::realpath(folder, &mut folder_buf),
+        bun_sys::realpath(&Path::from(cwd), &mut cwd_buf),
+    ) {
+        (Ok(folder), Ok(cwd)) => folder == cwd,
+        _ => false,
+    }
+}
+
 /// How `bun install`, `add`, `remove` and `update` treat a flag that belongs to npm, yarn or pnpm.
 #[derive(Clone, Copy)]
 enum ForeignFlag {
@@ -1266,9 +1373,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/outdated<r>
                 bun_core::pretty_str!(
                     stdout,
                     r"
-<b>Usage<r>: <b><green>bun pm pack<r> <cyan>[flags]<r>
+<b>Usage<r>: <b><green>bun pm pack<r> <cyan>[flags]<r> <blue>[name@version]<r>
 
-  Create a tarball for the current project.
+  Create a tarball for the current project, or download the tarball of a package from the registry.
 
 <b>Flags:<r>"
                 ),
@@ -1279,6 +1386,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/outdated<r>
 
 <b>Examples:<r>
   <b><green>bun pm pack<r>
+
+  <d>Download the tarball that the registry has for a package.<r>
+  <b><green>bun pm pack<r> <blue>is-number@7.0.0<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/pm#pack<r>.
 "
@@ -2162,9 +2272,21 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                     Global::exit(1);
                 }
             }
+            let pack_spec = match cli.positionals {
+                [b"pm", b"pack", args @ ..] => PackSpec::parse(args, cwd),
+                _ => None,
+            };
+            if pack_spec.is_some() && cli.pack_gzip_level.is_some() {
+                Output::err_generic(
+                    "--gzip-level cannot be used with a package to download, because the tarball is written as the registry has it",
+                    (),
+                );
+                Global::exit(1);
+            }
             cli.no_project_ok = match pm_command {
                 b"" | b"diff" | b"view" | b"cache" | b"whoami" | b"default-trusted" => true,
                 b"bin" | b"ls" | b"list" => cli.global,
+                b"pack" => pack_spec.is_some(),
                 _ => false,
             };
             cli.diff_unminify = args.flag(b"--unminify");
